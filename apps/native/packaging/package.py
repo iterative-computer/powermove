@@ -17,6 +17,7 @@ from pathlib import Path
 import plistlib
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -161,6 +162,12 @@ def native_file(path):
 # user's /Applications/Powermove.app to a new path on the V2 update.
 EXECUTABLE = "Powermove"
 HELPERS = ("pm-store-helper", "pm-glsl-compiler")
+# pm-store-helper runs V8 inside its Seatbelt sandbox (store.sb allows
+# dynamic-code-generation); under the hardened runtime V8 aborts with SIGTRAP
+# reserving its CodeRange unless this helper carries allow-jit.
+HELPER_ENTITLEMENTS = {
+    "pm-store-helper": HERE / "entitlements" / "store-helper.plist",
+}
 
 
 # Bundle resources the app reads by name (bundle-dev.sh copies the same set).
@@ -328,11 +335,59 @@ def sign(app, identity=None, *, adhoc_proof=False):
     for target in nested_code(app):
         if target == app / "Contents" / "MacOS" / EXECUTABLE:
             continue  # app signing seals its executable with the main entitlements
-        run(["codesign", "--force", timestamp, *runtime, "--sign", identity,
-             "--preserve-metadata=identifier,entitlements", target])
+        entitlements = (
+            HELPER_ENTITLEMENTS.get(target.name)
+            if target.parent == app / "Contents" / "MacOS"
+            else None
+        )
+        if entitlements:
+            run(["codesign", "--force", timestamp, *runtime, "--sign", identity,
+                 "--preserve-metadata=identifier", "--entitlements", entitlements, target])
+        else:
+            run(["codesign", "--force", timestamp, *runtime, "--sign", identity,
+                 "--preserve-metadata=identifier,entitlements", target])
     run(["codesign", "--force", timestamp, *runtime, "--sign", identity,
          "--entitlements", HERE / "entitlements" / "app.plist", *proof_requirement, app])
     run(["codesign", "--verify", "--deep", "--strict", "--all-architectures", app])
+
+
+def verify_helpers(app):
+    """Verify bundled helper entitlements and that pm-store-helper boots V8
+    into macOS Seatbelt confinement under its signed runtime."""
+    macos()
+    app = Path(app).resolve(strict=True)
+    for name, plist_path in HELPER_ENTITLEMENTS.items():
+        helper = app / "Contents/MacOS" / name
+        if not helper.is_file():
+            raise ValueError(f"{name} is missing from {app}")
+        expected = plistlib.loads(plist_path.read_bytes())
+        output = subprocess.run(
+            ["codesign", "--display", "--entitlements", ":-", str(helper)],
+            check=True, capture_output=True,
+        ).stdout
+        actual = plistlib.loads(output) if b"<?xml" in output else {}
+        if actual != expected:
+            raise ValueError(f"{name} entitlements mismatch: expected {expected}, got {actual}")
+    store_helper = app / "Contents/MacOS/pm-store-helper"
+    init = json.dumps({
+        "v": 1, "kind": "init", "cluster": "release-verify", "scope": "release-verify",
+        "limits": {
+            "heap": 64 * 1024 * 1024, "external": 16 * 1024 * 1024,
+            "source": 4 * 1024 * 1024, "host_ops": 1000,
+            "op_bytes": 1024 * 1024, "ops": 1000, "response": 1024 * 1024,
+            "timeout_ms": 5000, "queue": 64,
+        },
+    }).encode("utf-8")
+    frame = struct.pack("<I", len(init)) + init
+    result = subprocess.run([str(store_helper)], input=frame, capture_output=True, timeout=15)
+    if len(result.stdout) < 4:
+        raise ValueError(f"pm-store-helper failed to start (rc={result.returncode})")
+    length = struct.unpack("<I", result.stdout[:4])[0]
+    if len(result.stdout) < 4 + length:
+        raise ValueError("pm-store-helper returned a truncated ready frame")
+    reply = json.loads(result.stdout[4:4 + length].decode("utf-8"))
+    if reply.get("kind") != "ready" or reply.get("confinement", {}).get("seatbelt") is not True:
+        raise ValueError(f"pm-store-helper did not establish seatbelt confinement: {reply}")
 
 
 CREATE_DMG = "create-dmg@8.1.0"
@@ -600,6 +655,7 @@ def main():
     feed.add_argument("--notes", type=Path, help="Markdown release notes")
     feed.add_argument("--download-base", help="local proofs only: a loopback URL serving the ZIP")
     commands.add_parser("continuity").add_argument("artifact", type=Path)
+    commands.add_parser("verify-helpers").add_argument("artifact", type=Path)
     verify = commands.add_parser("verify-sparkle-archive")
     verify.add_argument("artifact", type=Path)
     for name in ("sign", "dmg", "transition-zip", "notarize"):
@@ -622,6 +678,8 @@ def main():
               download_base=args.download_base)
     elif args.command == "continuity":
         continuity(args.artifact)
+    elif args.command == "verify-helpers":
+        verify_helpers(args.artifact)
     elif args.command == "symbols":
         symbols(args.executable, args.destination, args.version, args.build)
     elif args.command == "verify-sparkle-archive":

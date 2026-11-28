@@ -78,6 +78,7 @@ app)
     # The exact check Squirrel.Mac makes before it swaps V1 for this app.
     [ "$channel" = cutover ] && package continuity "$app"
   fi
+  package verify-helpers "$app"
   package symbols --executable "$release/powermove-native" --destination "$out/symbols" \
     --version "$PM_RELEASE_VERSION" --build "$PM_RELEASE_VERSION"
   echo "$app"

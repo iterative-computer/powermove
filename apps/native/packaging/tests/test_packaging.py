@@ -251,6 +251,57 @@ class PackagingTests(unittest.TestCase):
         self.assertTrue(all("runtime" in c for c in calls[:-1]))
         self.assertTrue(all("requirements" not in arg for c in calls for arg in c))
 
+    def test_store_helper_gets_jit_entitlement_while_other_helpers_do_not(self):
+        self.bundle()
+        (self.app / "Contents/Resources/Assets.car").write_bytes(b"synthetic catalog")
+        with patch.object(package, "macos"), patch.object(package, "run") as run:
+            package.sign(self.app, "synthetic identity selector")
+        calls = {c[-1]: c for c in ([str(x) for x in call.args[0]] for call in run.call_args_list[:-1])}
+        store_helper = calls[str(self.app / "Contents/MacOS/pm-store-helper")]
+        self.assertIn("--entitlements", store_helper)
+        self.assertEqual(
+            store_helper[store_helper.index("--entitlements") + 1],
+            str(package.HERE / "entitlements/store-helper.plist"),
+        )
+        self.assertIn("--preserve-metadata=identifier", store_helper)
+        self.assertNotIn("--preserve-metadata=identifier,entitlements", store_helper)
+        for name in ("pm-glsl-compiler", "ffmpeg", "ffprobe"):
+            other = calls[str(self.app / "Contents/MacOS" / name)]
+            self.assertNotIn("--entitlements", other)
+            self.assertIn("--preserve-metadata=identifier,entitlements", other)
+
+    def test_verify_helpers_checks_entitlements_and_seatbelt_ready_frame(self):
+        self.bundle()
+        entitlements = (package.HERE / "entitlements/store-helper.plist").read_bytes()
+        ready = json.dumps({"v": 1, "kind": "ready", "confinement": {"platform": "macos", "seatbelt": True}}).encode()
+        ready_frame = package.struct.pack("<I", len(ready)) + ready
+
+        def ok_run(argv, **_):
+            if argv[0] == "codesign":
+                return unittest.mock.Mock(returncode=0, stdout=entitlements)
+            return unittest.mock.Mock(returncode=1, stdout=ready_frame)
+
+        with patch.object(package, "macos"), patch.object(package.subprocess, "run", side_effect=ok_run):
+            package.verify_helpers(self.app)
+
+        def missing_jit_run(argv, **_):
+            if argv[0] == "codesign":
+                return unittest.mock.Mock(returncode=0, stdout=b"")
+            return unittest.mock.Mock(returncode=1, stdout=ready_frame)
+
+        with patch.object(package, "macos"), patch.object(package.subprocess, "run", side_effect=missing_jit_run):
+            with self.assertRaisesRegex(ValueError, "entitlements mismatch"):
+                package.verify_helpers(self.app)
+
+        def crashed_helper_run(argv, **_):
+            if argv[0] == "codesign":
+                return unittest.mock.Mock(returncode=0, stdout=entitlements)
+            return unittest.mock.Mock(returncode=-5, stdout=b"")
+
+        with patch.object(package, "macos"), patch.object(package.subprocess, "run", side_effect=crashed_helper_run):
+            with self.assertRaisesRegex(ValueError, "failed to start"):
+                package.verify_helpers(self.app)
+
     def test_signing_refuses_file_and_directory_symlinks_escaping_the_app(self):
         self.bundle()
         for directory in (False, True):
@@ -359,8 +410,10 @@ class PackagingTests(unittest.TestCase):
     def test_entitlements_are_minimal_and_have_no_broad_keychain_or_memory_bypass(self):
         app = plistlib.loads((package.HERE / "entitlements/app.plist").read_bytes())
         helper = plistlib.loads((package.HERE / "entitlements/helper.plist").read_bytes())
+        store_helper = plistlib.loads((package.HERE / "entitlements/store-helper.plist").read_bytes())
         self.assertEqual(app, {"com.apple.security.cs.allow-jit": True})
         self.assertEqual(helper, {})
+        self.assertEqual(store_helper, {"com.apple.security.cs.allow-jit": True})
 
 
 class AdhocProofSafetyTests(unittest.TestCase):

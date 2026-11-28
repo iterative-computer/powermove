@@ -52,6 +52,7 @@ def synthetic(root):
         resources = contents / "Resources"
         resources.mkdir()
         shutil.copy2(binary, contents / "MacOS/Powermove")
+        shutil.copy2(binary, contents / "MacOS/pm-store-helper")
         shutil.copy2(binary, contents / "Helpers/proof-helper")
         (contents / "Info.plist").write_bytes(plistlib.dumps({"CFBundleIdentifier": identifier, "CFBundleExecutable": "Powermove", "CFBundlePackageType": "APPL", "CFBundleVersion": version, "CFBundleShortVersionString": version, "LSMinimumSystemVersion": "14.0"}))
         catalog = package.NATIVE / "bundle/Assets.xcassets"
@@ -67,6 +68,10 @@ def synthetic(root):
     entitlement_data = run(["codesign", "-d", "--entitlements", ":-", apps[1]]).stdout
     entitlements = plistlib.loads(entitlement_data)
     checks["only_reviewed_jit_entitlement"] = entitlements == {"com.apple.security.cs.allow-jit": True}
+    store_helper_entitlements = plistlib.loads(run(["codesign", "-d", "--entitlements", ":-", apps[1] / "Contents/MacOS/pm-store-helper"]).stdout)
+    checks["store_helper_only_reviewed_jit_entitlement"] = store_helper_entitlements == {"com.apple.security.cs.allow-jit": True}
+    proof_helper_entitlements = run(["codesign", "-d", "--entitlements", ":-", apps[1] / "Contents/Helpers/proof-helper"]).stdout
+    checks["other_helper_no_entitlements"] = b"<?xml" not in proof_helper_entitlements
     damaged = apps[1] / "Contents/Helpers/proof-helper"
     with damaged.open("ab") as f:
         f.write(b"synthetic tamper")
