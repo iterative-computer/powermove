@@ -50,6 +50,8 @@ pub const DESATURATION: f64 = 1.5;
 /// Where the gamut move turns from the straight line to the OKLab ray.
 pub const BLEND_START: f64 = 1.0;
 pub const BLEND_END: f64 = 1.5;
+/// OKLab chroma below which a colour is neutral (above f32 round-off).
+const NEUTRAL: f64 = 1e-5;
 /// Bisection steps of the search along the OKLab ray.
 pub const BISECTIONS: u32 = 20;
 
@@ -115,9 +117,9 @@ fn distance(g0: f64, c: [f64; 3]) -> f64 {
     c.iter().fold(0.0, |r: f64, &v| {
         let d = v - g0;
         if d > 1e-12 {
-            r.max(d / (1.0 - g0))
+            r.max(d / (1.0 - g0).max(1e-9))
         } else if d < -1e-12 {
-            r.max(-d / g0)
+            r.max(-d / g0.max(1e-9))
         } else {
             r
         }
@@ -150,7 +152,7 @@ pub fn map(c: [f64; 3], peak: f64) -> [f64; 3] {
     let k = shoulder(y, peak / SDR_WHITE) / y;
     let mut c1 = c.map(|v| v * k);
     let mut lab = oklab(c1);
-    if lab[1].hypot(lab[2]) < 1e-7 {
+    if lab[1].hypot(lab[2]) < NEUTRAL {
         return c1.map(|v| v.clamp(0.0, 1.0));
     }
     if k < 1.0 {
@@ -224,8 +226,8 @@ fn pm_perceptual_shoulder(x: f32, peak: f32) -> f32 {{
 
 fn pm_perceptual_distance(g0: f32, c: vec3<f32>) -> f32 {{
     let d = c - vec3<f32>(g0);
-    let up = select(vec3<f32>(0.0), d / (1.0 - g0), d > vec3<f32>(1e-12));
-    let dn = select(vec3<f32>(0.0), -d / g0, d < vec3<f32>(-1e-12));
+    let up = select(vec3<f32>(0.0), d / max(1.0 - g0, 1e-9), d > vec3<f32>(1e-12));
+    let dn = select(vec3<f32>(0.0), -d / max(g0, 1e-9), d < vec3<f32>(-1e-12));
     let m = max(up, dn);
     return max(m.x, max(m.y, m.z));
 }}
@@ -236,7 +238,7 @@ fn pm_perceptual_sdr(c: vec3<f32>, peak: f32) -> vec3<f32> {{
     let k = pm_perceptual_shoulder(y, peak / {white}) / y;
     var c1 = c * k;
     var lab = pm_oklab(c1);
-    if (length(lab.yz) < 1e-7) {{ return clamp(c1, vec3<f32>(0.0), vec3<f32>(1.0)); }}
+    if (length(lab.yz) < {neutral}) {{ return clamp(c1, vec3<f32>(0.0), vec3<f32>(1.0)); }}
     if (k < 1.0) {{
         let g = pow(k, {desaturation});
         lab = vec3<f32>(lab.x, lab.yz * g);
@@ -278,6 +280,7 @@ fn pm_perceptual_sdr(c: vec3<f32>, peak: f32) -> vec3<f32> {{
         power = f(POWER),
         desaturation = f(DESATURATION),
         bisections = BISECTIONS,
+        neutral = f(NEUTRAL),
         blend0 = f(BLEND_START),
         blend1 = f(BLEND_END),
     )
@@ -446,6 +449,15 @@ mod tests {
         let white = map([1.0; 3], HLG_PEAK)[0];
         assert!((0.90..0.92).contains(&white), "{white}");
         assert_eq!(map([HLG_PEAK / SDR_WHITE; 3], HLG_PEAK), [1.0; 3]);
+        // A peak white off neutral by round-off (as f32 decoding leaves it)
+        // is white too, never a division by the white grey point's zero room.
+        let off = map([4.926_108, 4.926_109, 4.926_107], HLG_PEAK);
+        assert!(off.iter().all(|&v| v > 0.999), "{off:?}");
+        let tinted = map([4.93, 4.92, 4.90], HLG_PEAK);
+        assert!(
+            tinted.iter().all(|&v| v.is_finite() && v > 0.99),
+            "{tinted:?}"
+        );
         assert_eq!(map([0.0; 3], HLG_PEAK), [0.0; 3]);
         let peak = HLG_PEAK / SDR_WHITE;
         let mut last = 0.0;
