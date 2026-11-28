@@ -46,7 +46,9 @@ pub fn offered(paths: &[PathBuf]) -> Option<Vec<PathBuf>> {
                 .ok()?
                 .flatten()
                 .map(|entry| entry.path())
-                .filter(|p| p.is_file() && frame(p).as_ref() == Some(&run))
+                // Check filename pattern before `is_file()` to avoid stat()
+                // syscalls on thousands of unrelated entries in large folders.
+                .filter(|p| frame(p).as_ref() == Some(&run) && p.is_file())
                 .collect();
             frames.sort();
             (frames.len() >= 2).then_some(frames)

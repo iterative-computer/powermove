@@ -383,6 +383,7 @@ pub struct Host {
     /// The window's open panels, and closed built-ins whose isolates are going.
     open: BTreeSet<String>,
     parking: BTreeSet<String>,
+    unparking: BTreeSet<String>,
     memory_recovery: BTreeMap<String, MemoryRecovery>,
     /// The clip painters' revision the timeline last asked for.
     painters: u64,
@@ -1848,16 +1849,32 @@ impl Controller {
         let Some(runtime) = self.builtins.runtime.clone() else {
             return;
         };
-        let Some(ticket) = runtime.unpark(panel) else {
+        if !self.builtins.unparking.insert(panel.to_owned()) {
             return;
-        };
+        }
         let id = panel.to_owned();
         cx.spawn(async move |this, cx| {
+            // Spawning a V8 isolate for a reopened panel is worker work: keep
+            // it off the main thread just like `park`.
+            let ticket = {
+                let runtime = runtime.clone();
+                let panel = id.clone();
+                cx.background_executor()
+                    .spawn(async move { runtime.unpark(&panel) })
+                    .await
+            };
+            let Some(ticket) = ticket else {
+                let _ = this.update(cx, |v, _| {
+                    v.builtins.unparking.remove(&id);
+                });
+                return;
+            };
             let result = match ticket {
                 Ok(ticket) => ticket.await.map(|evaluation| evaluation.generation.number),
                 Err(error) => Err(error),
             };
             let _ = this.update(cx, |v, cx| {
+                v.builtins.unparking.remove(&id);
                 if !v.builtins.owns_runtime(&runtime) {
                     return;
                 }

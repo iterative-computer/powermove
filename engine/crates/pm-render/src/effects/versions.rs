@@ -295,40 +295,62 @@ pub fn missing_effects(
         }
         let Some(comp) = comp_node(&id) else { continue };
         let layers = node::array(node::member(Some(comp), "layers")).unwrap_or(&[]);
-        let layer_id = |l: &Node| {
-            node::js_value_opt(node::member(Some(l), "id"))
-                .to_js_string()
-                .to_string_lossy()
-        };
+        // Pre-index layer IDs and matte sources once per composition so
+        // hidden-group and matte checks stay O(N) instead of O(N^2 * depth)
+        // on large projects.
+        let layer_ids: Vec<String> = layers
+            .iter()
+            .map(|l| {
+                node::js_value_opt(node::member(Some(l), "id"))
+                    .to_js_string()
+                    .to_string_lossy()
+            })
+            .collect();
+        let mut by_id = std::collections::HashMap::<&str, usize>::with_capacity(layers.len());
+        for (idx, id) in layer_ids.iter().enumerate() {
+            by_id.entry(id.as_str()).or_insert(idx);
+        }
         // A matte source draws even when it is switched off.
-        let matte = |l: &Node| {
-            let id = layer_id(l);
-            layers.iter().any(|o| {
+        let matte_sources: std::collections::HashSet<String> = layers
+            .iter()
+            .map(|o| {
                 node::js_value_opt(node::member(Some(o), "matteSource"))
                     .to_js_string()
                     .to_string_lossy()
-                    == id
             })
-        };
-        let hidden_group = |l: &Node| {
-            let mut at = node::member(Some(l), "group");
+            .collect();
+        let mut hidden_cache: Vec<Option<bool>> = vec![None; layers.len()];
+        let hidden_group = |start: usize, cache: &mut [Option<bool>]| {
+            if let Some(cached) = cache[start] {
+                return cached;
+            }
+            let mut at = node::member(Some(&layers[start]), "group");
+            let mut hidden = false;
             for _ in 0..64 {
                 let Some(g) = at.filter(|g| node::truthy(Some(g))) else {
-                    return false;
+                    break;
                 };
                 let g = node::js_value_opt(Some(g)).to_js_string().to_string_lossy();
-                let Some(group) = layers.iter().find(|o| layer_id(o) == g) else {
-                    return false;
+                let Some(&group_idx) = by_id.get(g.as_str()) else {
+                    break;
                 };
-                if off(node::member(Some(group), "on")) {
-                    return true;
+                if off(node::member(Some(&layers[group_idx]), "on")) {
+                    hidden = true;
+                    break;
                 }
-                at = node::member(Some(group), "group");
+                if let Some(cached) = cache[group_idx] {
+                    hidden = cached;
+                    break;
+                }
+                at = node::member(Some(&layers[group_idx]), "group");
             }
-            false
+            cache[start] = Some(hidden);
+            hidden
         };
-        for layer in layers {
-            if (off(node::member(Some(layer), "on")) || hidden_group(layer)) && !matte(layer) {
+        for (idx, layer) in layers.iter().enumerate() {
+            if (off(node::member(Some(layer), "on")) || hidden_group(idx, &mut hidden_cache))
+                && !matte_sources.contains(&layer_ids[idx])
+            {
                 continue;
             }
             if crate::js::layer_type(layer) == "precomp"
@@ -370,4 +392,49 @@ pub(crate) fn main_definition(key: &str) -> Option<&'static Definition> {
     let key = key.strip_prefix("pm.history.main.")?;
     let (id, version) = key.rsplit_once('.')?;
     main_catalog().get(id, version.parse().ok()?)
+}
+
+#[cfg(test)]
+mod missing_effects_tests {
+    use super::missing_effects;
+    use serde_json::json;
+
+    #[test]
+    fn missing_effects_handles_groups_mattes_and_large_layer_counts() {
+        let mut layers = vec![
+            json!({"id": "g_off", "type": "group", "on": false}),
+            json!({"id": "g_child", "type": "group", "on": true, "group": "g_off"}),
+            json!({"id": "hidden_layer", "type": "rect", "on": true, "group": "g_child", "fx": [{"type": "ext.hidden", "on": true}]}),
+            json!({"id": "matte_src", "type": "rect", "on": false, "fx": [{"type": "ext.matte", "on": true}]}),
+            json!({"id": "matte_user", "type": "rect", "on": true, "matteSource": "matte_src", "fx": [{"type": "ext.visible", "on": true}]}),
+        ];
+        for i in 0..1000 {
+            layers.push(json!({
+                "id": format!("L{i}"),
+                "type": "rect",
+                "on": i % 2 == 0,
+                "group": if i % 3 == 0 { serde_json::Value::String("g_child".into()) } else { serde_json::Value::Null },
+                "fx": [{"type": "ext.bulk", "on": true}]
+            }));
+        }
+        let doc = pm_model::Document::new(
+            Some(
+                pm_model::json::parse(
+                    &json!({"compId": "main", "layers": layers}).to_string(),
+                )
+                .unwrap(),
+            ),
+            1,
+        );
+        let unavailable = |ty: &str, _: Option<&pm_model::Node>| Some(None).filter(|_| ty.starts_with("ext."));
+        let start = std::time::Instant::now();
+        let found = missing_effects(&doc, "main", &unavailable);
+        assert!(start.elapsed() < std::time::Duration::from_secs(1), "took {:?}", start.elapsed());
+        let map: std::collections::BTreeMap<_, _> = found.into_iter().map(|m| (m.effect, m.layers)).collect();
+        assert!(!map.contains_key("ext.hidden"));
+        assert_eq!(map.get("ext.matte"), Some(&1));
+        assert_eq!(map.get("ext.visible"), Some(&1));
+        // Even indices not divisible by 3: 0..1000 where i%2==0 && i%3!=0 -> 333 layers
+        assert_eq!(map.get("ext.bulk"), Some(&333));
+    }
 }

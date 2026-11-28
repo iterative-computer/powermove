@@ -1788,6 +1788,31 @@ impl Viewer {
             Ok(())
         })
     }
+    /// Applies an optional display tick and reads the viewer's status and
+    /// stamp in a single lock acquisition (the main-thread playback loop calls
+    /// this on every vsync).
+    pub fn tick_and_status(&self, tick: Option<(f64, f64)>) -> (ViewerStatus, Option<Stamp>) {
+        let mut state = self.shared.state.lock().unwrap();
+        let Some(v) = state.views.get_mut(&self.id) else {
+            return (ViewerStatus::default(), None);
+        };
+        if let Some((target, interval)) = tick
+            && target.is_finite()
+            && interval.is_finite()
+            && (0.001..=0.1).contains(&interval)
+        {
+            v.phase = Some((target, interval));
+            self.shared.wake.try_send(()).ok();
+        }
+        let mut status = v.status.clone();
+        if v.refine_progress_stamp != Some(v.stamp) {
+            status.refine_progress = None;
+        }
+        if v.export_estimate_stamp != Some(v.stamp) {
+            status.export_estimate = ExportEstimateState::Idle;
+        }
+        (status, Some(v.stamp))
+    }
     pub fn status(&self) -> ViewerStatus {
         self.shared
             .state
@@ -3036,6 +3061,15 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
         }
         // Completion is distinct from display. Never synthesize presentedTime.
         let mut scrub_present_retry = f64::INFINITY;
+        // Settled IOSurface readbacks (full 4K/5K RGBA16F copies) run after
+        // releasing `shared.state` so the main-thread 120 Hz playback loop
+        // never blocks on a GPU/IOSurface copy.
+        let mut pending_settled_copies: Vec<(
+            u64,
+            Arc<pm_gpu::bridge_out::surface::ExportedSurface>,
+            Stamp,
+            Ticks,
+        )> = Vec::new();
         let mut i = 0;
         while i < flights.len() {
             // Retired once its completion handler has recorded the outcome:
@@ -3301,8 +3335,8 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                 // A newly settled picture is copied out of the pool, once:
                 // the viewer's still (`Picture`), without pinning a surface.
                 // Only at rest: frames read from disk are settled while
-                // playing, scrubbing or skimming too, and each copy is the
-                // whole picture, taken here under the state lock.
+                // playing, scrubbing or skimming too. The actual IOSurface
+                // readback happens below after releasing `shared.state`.
                 let resting = f.spec.moment == Moment::Paused
                     && v.skim.is_none()
                     && v.stamp == f.stamp
@@ -3310,14 +3344,9 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                     && runtime.get(&f.id).is_some_and(|r| {
                         !r.scrub && r.transport.rate() == pm_protocol::common::PlaybackRate::STOPPED
                     });
-                if resting
+                let needs_settled_copy = resting
                     && v.status.frame.as_ref().is_some_and(|r| r.settled && r.gpu_ok)
-                    && v.status.settled_picture.as_ref().is_none_or(|p| p.stamp != f.stamp || p.time != f.spec.time)
-                {
-                    v.status.settled_picture = Picture::copy(&f.submission.surface, f.stamp, f.spec.time);
-                    v.status.settled_copies += 1;
-                    v.settled_seq = SETTLED_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-                }
+                    && v.status.settled_picture.as_ref().is_none_or(|p| p.stamp != f.stamp || p.time != f.spec.time);
                 // A stale, failed or dropped frame did not answer the input.
                 // Keep its origin through retries; never consume a newer one.
                 if t.gpu_ok
@@ -3342,8 +3371,35 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                     r.settle_at = (t.disk != 2)
                         .then(|| (f.stamp, trace::now() + policy::SETTLE_IDLE_SECONDS));
                 }
+                drop(t);
+                if needs_settled_copy {
+                    pending_settled_copies.push((f.id, f.submission.surface, f.stamp, f.spec.time));
+                }
             }
             state.notify();
+        }
+        if !pending_settled_copies.is_empty() {
+            drop(state);
+            let copied: Vec<_> = pending_settled_copies
+                .into_iter()
+                .map(|(id, surface, stamp, time)| (id, stamp, time, Picture::copy(&surface, stamp, time)))
+                .collect();
+            state = shared.state.lock().unwrap();
+            let mut updated = false;
+            for (id, stamp, time, picture) in copied {
+                if let Some(v) = state.views.get_mut(&id)
+                    && v.stamp == stamp
+                    && v.status.settled_picture.as_ref().is_none_or(|p| p.stamp != stamp || p.time != time)
+                {
+                    v.status.settled_picture = picture;
+                    v.status.settled_copies += 1;
+                    v.settled_seq = SETTLED_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                    updated = true;
+                }
+            }
+            if updated {
+                state.notify();
+            }
         }
         if state.stop {
             break;

@@ -296,6 +296,7 @@ pub fn install(entity: &Entity<Controller>, cx: &mut App) {
     let mut studio_status = None;
     let mut measured = None::<(f32, Slot)>;
     let mut last_playhead_style = None::<(u32, u32, f32, u64)>;
+    let mut last_timecode_style = None::<(u64, u32, u32, u32)>;
     let mut last_playing_event = None::<bool>;
     // The display link's next vsync (host seconds): where a playing playhead
     // and timecode will be seen, rather than where the last sample stood.
@@ -341,10 +342,13 @@ pub fn install(entity: &Entity<Controller>, cx: &mut App) {
                         }) });
                     }
                 }
-                if let Some((target, interval)) = ticks.borrow_mut().take() { vsync=Some(target); let _=viewer.display_tick(target, interval); }
-                let status=viewer.status();
+                let tick = ticks.borrow_mut().take();
+                if let Some((target, _)) = tick {
+                    vsync = Some(target);
+                }
+                let (status, viewer_stamp) = viewer.tick_and_status(tick);
                 if status.frame.as_ref().is_some_and(|f| v.published.as_ref().is_some_and(|p| f.stamp.doc_id == p.snapshot.doc_id) && f.gpu_ok && f.completion_host_seconds.is_some()) { v.pro_media.first_frame_ready(); }
-                if status.frame.as_ref().is_some_and(|frame| frame.gpu_ok && !frame.stand_ins && viewer.stamp().is_some_and(|stamp| frame.stamp.generation == stamp.generation && frame.stamp.revision == stamp.revision && frame.stamp.doc_id == stamp.doc_id)) {
+                if status.frame.as_ref().is_some_and(|frame| frame.gpu_ok && !frame.stand_ins && viewer_stamp.is_some_and(|stamp| frame.stamp.generation == stamp.generation && frame.stamp.revision == stamp.revision && frame.stamp.doc_id == stamp.doc_id)) {
                     host.borrow_mut().reveal_viewer_raster();
                 }
                 // Shown only once the viewer's ghost is gone: while the panel
@@ -444,10 +448,30 @@ pub fn install(entity: &Entity<Controller>, cx: &mut App) {
                     let metrics=host.tokens.metrics;
                     unsafe {
                         let colors=&host.tokens.colors;
-                        let _:()=msg_send![&*layers.timecode,setContentsScale:scale];
-                        let _:()=msg_send![&*layers.timecode,setFontSize:host.tokens.typography.timecode as f64];
-                        // The text ink, as the paused readout (the accent marks the playhead alone).
-                        let _:()=msg_send![&*layers.timecode,setForegroundColor:&*cg!(colors.text)];
+                        let timecode_style_key = (
+                            scale.to_bits(),
+                            host.tokens.typography.timecode.to_bits(),
+                            colors.text,
+                            colors.panel,
+                        );
+                        if last_timecode_style != Some(timecode_style_key) {
+                            last_timecode_style = Some(timecode_style_key);
+                            let fg = cg!(colors.text);
+                            let bg = crate::playhead::colour(colors.panel, 0.);
+                            let font_size = host.tokens.typography.timecode as f64;
+                            let _:()=msg_send![&*layers.timecode,setContentsScale:scale];
+                            let _:()=msg_send![&*layers.timecode,setFontSize:font_size];
+                            // The text ink, as the paused readout (the accent marks the playhead alone).
+                            let _:()=msg_send![&*layers.timecode,setForegroundColor:&*fg];
+                            // A clear ground over the translucent header. The time is this
+                            // layer's paused too: the panel hears play start and stop only
+                            // later, so trading the readout back and forth showed both times
+                            // at once, or neither. Only the open time field takes its place.
+                            let _:()=msg_send![&*layers.timecode,setBackgroundColor:&*bg];
+                            let _:()=msg_send![&*viewer_time,setContentsScale:scale];
+                            let _:()=msg_send![&*viewer_time,setFontSize:font_size];
+                            let _:()=msg_send![&*viewer_time,setForegroundColor:&*fg];
+                        }
                         let style_key = (
                             host.tokens.playhead().color,
                             host.tokens.playhead().halo.0,
@@ -466,17 +490,9 @@ pub fn install(entity: &Entity<Controller>, cx: &mut App) {
                         // The playhead ends where the tracks do, above the bottom bar.
                         let bar=v.builtins.timeline.as_ref().map_or(0.,|t|t.read(cx).bar_height()) as f32;
                         let offset=column+(seconds-scroll_time)*pps;
-                        // A clear ground over the translucent header. The time is this
-                        // layer's paused too: the panel hears play start and stop only
-                        // later, so trading the readout back and forth showed both times
-                        // at once, or neither. Only the open time field takes its place.
-                        let _:()=msg_send![&*layers.timecode,setBackgroundColor:&*crate::playhead::colour(colors.panel, 0.)];
                         let viewer_bar=v.builtins.viewer_place;
                         let text:*mut AnyObject=msg_send![&*layers.timecode,string];
                         let _:()=msg_send![&*viewer_time,setString:text];
-                        let _:()=msg_send![&*viewer_time,setContentsScale:scale];
-                        let _:()=msg_send![&*viewer_time,setFontSize:host.tokens.typography.timecode as f64];
-                        let _:()=msg_send![&*viewer_time,setForegroundColor:&*cg!(colors.text)];
                         // With a timeline on screen its head shows the time: the viewer shows none.
                         let _:()=msg_send![&*viewer_time,setHidden:viewer_bar.is_none()||!playing||geometry.is_some()||v.timeline_shown==Some(true)];
                         let head_shown=geometry.is_some_and(|(r,_)|offset>=column&&offset<=r.w as f64);

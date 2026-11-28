@@ -62,22 +62,34 @@ impl Controller {
             if let Ok(paths) = rx.recv().await
                 && !paths.is_empty()
             {
-                let _ = this.update(cx, |v, cx| {
-                    let place_at = (place && replace.is_none() && v.places_imports()).then(|| v.time());
-                    if replace.is_none() {
-                        let plan = plan_import(paths, false);
-                        return v.bring(plan, place_at.map(|at| (at, None)), None, cx);
-                    }
-                    v.import(
-                        ImportRequest {
-                            paths,
-                            replace,
-                            place_at,
-                            ..Default::default()
-                        },
-                        cx,
-                    );
-                });
+                if replace.is_none() {
+                    // `plan_import` scans sibling directories for image
+                    // sequences; run it off the main thread so large folders
+                    // (Downloads, Desktop, iCloud) never block the UI.
+                    let plan = cx
+                        .background_executor()
+                        .spawn(async move { plan_import(paths, false) })
+                        .await;
+                    let _ = this.update(cx, |v, cx| {
+                        if v.session.is_none() {
+                            return;
+                        }
+                        let place_at = (place && v.places_imports()).then(|| v.time());
+                        v.bring(plan, place_at.map(|at| (at, None)), None, cx);
+                    });
+                } else {
+                    let _ = this.update(cx, |v, cx| {
+                        v.import(
+                            ImportRequest {
+                                paths,
+                                replace,
+                                place_at: None,
+                                ..Default::default()
+                            },
+                            cx,
+                        );
+                    });
+                }
             }
         })
         .detach();
@@ -694,7 +706,26 @@ impl Controller {
                 self.import_captions(path, at, cx);
             }
         }
-        self.bring(plan_import(media, alt), place, folder, cx);
+        if media.is_empty() {
+            return;
+        }
+        // Keep drag-and-drop promised/temp files alive across the background
+        // directory scan (`plan_import`) until `bring` hands them to imports.
+        let received = lookup_received_drop(&media);
+        cx.spawn(async move |this, cx| {
+            let plan = cx
+                .background_executor()
+                .spawn(async move { plan_import(media, alt) })
+                .await;
+            let _ = this.update(cx, |v, cx| {
+                if v.session.is_none() {
+                    return;
+                }
+                v.bring(plan, place, folder, cx);
+                drop(received);
+            });
+        })
+        .detach();
     }
     /// Imports what `plan` brings: kept folders into the Project panel, files
     /// placed at `place` (a time and a place in the stack), and the sequence
@@ -1224,7 +1255,7 @@ fn folder_frames(dir: &std::path::Path) -> Vec<PathBuf> {
         .flatten()
         .flatten()
         .map(|entry| entry.path())
-        .filter(|p| p.is_file() && pm_builtins::media_import::classify(p).is_some())
+        .filter(|p| pm_builtins::media_import::classify(p).is_some() && p.is_file())
         .collect();
     frames.sort();
     frames
