@@ -11,9 +11,10 @@
 //!    chromaticity (hue and saturation) is kept and in-gamut diffuse colours
 //!    come out unchanged.
 //!    Colour fades as light is compressed: OKLab chroma is scaled by
-//!    (compressed / original luminance)^[`DESATURATION`] at constant
-//!    lightness and hue, so a 1,000 cd/m² sun goes to white as the
-//!    references do instead of staying a yellow disc.
+//!    (compressed / original luminance)^[`DESATURATION`] at constant hue,
+//!    keeping the shoulder's luminance, so a 1,000 cd/m² sun or a 10,000
+//!    cd/m² test bar goes to white as the references do instead of staying a
+//!    yellow disc or settling on grey.
 //! 2. Gamut: what still does not fit Rec.709 (a BT.2020 colour, or a colour
 //!    too bright for its saturation) moves toward an adaptive grey point
 //!    (Ottosson's L0: a nearly neutral colour keeps its lightness, a strongly
@@ -157,8 +158,12 @@ pub fn map(c: [f64; 3], peak: f64) -> [f64; 3] {
     }
     if k < 1.0 {
         let g = k.powf(DESATURATION);
-        lab = [lab[0], lab[1] * g, lab[2] * g];
-        c1 = oklab_inverse(lab);
+        let faded = oklab_inverse([lab[0], lab[1] * g, lab[2] * g]);
+        // Keep the shoulder's luminance, so a fully faded highlight is white.
+        let yf = Y709[0] * faded[0] + Y709[1] * faded[1] + Y709[2] * faded[2];
+        let s = if yf > 1e-12 { k * y / yf } else { 1.0 };
+        c1 = faded.map(|v| v * s);
+        lab = oklab(c1);
     }
     let chroma = lab[1].hypot(lab[2]);
     let l0 = grey_point(lab[0], chroma);
@@ -240,9 +245,10 @@ fn pm_perceptual_sdr(c: vec3<f32>, peak: f32) -> vec3<f32> {{
     var lab = pm_oklab(c1);
     if (length(lab.yz) < {neutral}) {{ return clamp(c1, vec3<f32>(0.0), vec3<f32>(1.0)); }}
     if (k < 1.0) {{
-        let g = pow(k, {desaturation});
-        lab = vec3<f32>(lab.x, lab.yz * g);
-        c1 = pm_oklab_inverse(lab);
+        let faded = pm_oklab_inverse(vec3<f32>(lab.x, lab.yz * pow(k, {desaturation})));
+        let yf = dot(faded, vec3<f32>({y0}, {y1}, {y2}));
+        c1 = faded * select(1.0, k * y / yf, yf > 1e-12);
+        lab = pm_oklab(c1);
     }}
     let chroma = length(lab.yz);
     let ld = lab.x - 0.5;
@@ -561,6 +567,21 @@ mod tests {
             let moved = map(std::array::from_fn(|i| blue[i] + d[i]), HLG_PEAK);
             let de = de2000(lab(base), lab(moved));
             assert!(de < 0.5, "{d:?}: {base:?} -> {moved:?}, ΔE {de}");
+        }
+    }
+
+    /// Saturated bars far above the content peak (100 % PQ, 10,000 cd/m²)
+    /// fade to white, as ACES 2.0 renders them, not to grey.
+    #[test]
+    fn bars_above_the_peak_fade_to_white() {
+        for primary in [
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [1.0, 1.0, 0.0],
+            [0.0, 1.0, 1.0],
+        ] {
+            let out = map(primary.map(|v| v * 10_000.0 / SDR_WHITE), HLG_PEAK);
+            assert!(out.iter().all(|&v| v > 0.9), "{primary:?}: {out:?}");
         }
     }
 
