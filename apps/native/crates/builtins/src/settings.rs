@@ -618,8 +618,13 @@ impl Backend {
             );
         }
         rows.push(json!({"id":"project.colorDepth","section":"project","group":"Composition",
-            "label":"Color Depth","control":"choice","value":root.get("colorDepth")
-                .map(|n| wire(&n.to_value())).unwrap_or(json!(8)),
+            // As the renderer reads it (and Powermove 1's normalizeColorDepth):
+            // 8 and 32 as written, anything else, absent included, 16.
+            "label":"Color Depth","control":"choice","value":match root.get("colorDepth")
+                .and_then(|n| n.to_value().as_f64()) {
+                Some(d) if d == 8. || d == 32. => json!(d as u32),
+                _ => json!(16),
+            },
             "options":[{"v":8,"label":"8-bit"},{"v":16,"label":"16-bit"},{"v":32,"label":"32-bit float"}],
             "detail":"Precision per color channel. Applies to every composition in this project.",
             "binding":fields["project.colorDepth"],"disabled":false}));
