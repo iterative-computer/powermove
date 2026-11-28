@@ -1502,6 +1502,8 @@ fn project_color_depth_uses_real_kernel_receipts_and_one_undo() {
         .find(|r| r["id"] == "project.colorDepth")
         .unwrap();
     assert_eq!(row["options"][2], json!({"v":32,"label":"32-bit float"}));
+    // A project without a depth renders at 16 bits: the row says so.
+    assert_eq!(row["value"], json!(16));
     for value in [json!(12), json!("16"), json!(16.5), json!(null)] {
         assert!(backend.native_command("panel.settings", &json!({"revision":publication["revision"],"action":{"type":"write","id":"project.colorDepth","value":value}})).is_err());
     }

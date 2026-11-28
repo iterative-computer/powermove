@@ -314,3 +314,64 @@ fn an_agent_adds_an_effect_whose_defaults_size_from_the_frame() {
     assert_eq!(fx.len(), 1, "{fx:?}");
     assert_eq!(fx[0]["type"], "gradient");
 }
+
+/// Undo returns a grade's values bit for bit, step by step: wheels, a
+/// curve's points and a reset to the controls' defaults, each one Undo.
+#[test]
+fn undo_returns_every_grading_value_exactly() {
+    let f = Fixture::new();
+    let wheels = f.agent(vec![
+        json!({"type":"add_effect","target":"clip","effect":"colorWheels"}),
+    ])[0]["effectId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let curve = f.agent(vec![
+        json!({"type":"add_effect","target":"clip","effect":"colorCurves",
+        "parameters":{"count":3,"x1":0.5,"y1":0.5,"x2":1,"y2":1}}),
+    ])[0]["effectId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let set = |path: String, value: f64| json!({"type":"set_property","target":"clip","path":path,"value":value,"mode":"static"});
+    let mut states = vec![f.fx()];
+    for step in [
+        vec![set(format!("{wheels}.liftMaster"), 0.037)],
+        vec![
+            set(format!("{wheels}.gammaRed"), -0.213),
+            set(format!("{wheels}.gainBlue"), 1.117),
+        ],
+        vec![set(format!("{wheels}.pivot"), 0.4)],
+        vec![
+            set(format!("{curve}.x1"), 0.333),
+            set(format!("{curve}.y1"), 0.4441),
+        ],
+        // Reset, as the panel's double-click: each control to its default.
+        vec![
+            set(format!("{wheels}.liftMaster"), 0.),
+            set(format!("{wheels}.gammaRed"), 0.),
+            set(format!("{wheels}.gainBlue"), 1.),
+            set(format!("{wheels}.pivot"), 0.435),
+        ],
+    ] {
+        f.agent(step);
+        states.push(f.fx());
+    }
+    let p = &states.last().unwrap()[0]["p"];
+    assert_eq!(p["pivot"]["v"], 0.435);
+    assert_eq!(p["gainBlue"]["v"], 1.0);
+    while states.len() > 1 {
+        f.host
+            .lock()
+            .unwrap()
+            .undo(&f.id, pm_kernel::Origin::Agent, 907)
+            .unwrap();
+        states.pop();
+        assert_eq!(
+            &f.fx(),
+            states.last().unwrap(),
+            "undo to step {}",
+            states.len() - 1
+        );
+    }
+}
