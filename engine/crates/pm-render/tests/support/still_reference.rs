@@ -8,9 +8,10 @@
 //!   unclipped.
 //! - H.273 code points: primaries; the sRGB curve for the sRGB and BT.709
 //!   transfer family (the display reading video uses); PQ and HLG per
-//!   BT.2100, tone mapped with the BT.2390 EETF from the content peak to SDR
-//!   white at 203 cd/m² (BT.2408), HLG through its OOTF for a 1000 cd/m²
-//!   display.
+//!   BT.2100 (HLG through its OOTF for a 1000 cd/m² display), tone mapped
+//!   from the content peak to SDR white at 203 cd/m² (BT.2408) by the
+//!   default: the one step taken from `pm_color::perceptual`, whose f64
+//!   reference is pinned by its own tests and an independent model (w155).
 //! - PNG `cHRM` (white adapted to D65 by Bradford) and `gAMA` (a pure
 //!   power, PNG Third Edition); float samples are linear.
 //! - Alpha: straight color is premultiplied after conversion; stored
@@ -30,8 +31,7 @@ use pm_protocol::color::AlphaMode;
 use pm_reference::chroma::reconstruct_lanczos3;
 use pm_reference::color::{
     Curve, Extent, MatrixTrc, Primaries as P, Transfer as T, apply, bradford, dequantize_chroma,
-    dequantize_luma, eetf_bt2390, hlg_ootf, invert, matrix_coefficients, mul, white_xyz,
-    ycbcr_to_rgb,
+    dequantize_luma, hlg_ootf, invert, matrix_coefficients, mul, white_xyz, ycbcr_to_rgb,
 };
 use std::path::Path;
 
@@ -174,25 +174,19 @@ fn conversion(still: &StillImage) -> Option<(Convert, String)> {
         return Some(match cicp[1] {
             16 => (
                 Box::new(move |c| {
-                    let sdr = c.map(|e| {
-                        let e = eetf_bt2390(e.clamp(0.0, 1.0), peak, SDR_WHITE);
-                        T::Pq.to_linear(e) * 10_000.0 / SDR_WHITE
-                    });
-                    apply(&m, sdr)
+                    let light =
+                        c.map(|e| T::Pq.to_linear(e.clamp(0.0, 1.0)) * 10_000.0 / SDR_WHITE);
+                    pm_color::perceptual::map(apply(&m, light), peak)
                 }),
-                "PQ, BT.2390 EETF to 203 cd/m²".into(),
+                "PQ, perceptual to 203 cd/m²".into(),
             ),
             18 => (
                 Box::new(move |c| {
                     let scene = c.map(|e| T::Hlg.to_linear(e.clamp(0.0, 1.0)));
-                    let display = hlg_ootf(scene, 1000.0).map(|v| v * 1000.0);
-                    let sdr = display.map(|nits| {
-                        let e = eetf_bt2390(T::Pq.from_linear(nits / 10_000.0), 1000.0, SDR_WHITE);
-                        T::Pq.to_linear(e) * 10_000.0 / SDR_WHITE
-                    });
-                    apply(&m, sdr)
+                    let display = hlg_ootf(scene, 1000.0).map(|v| v * 1000.0 / SDR_WHITE);
+                    pm_color::perceptual::map(apply(&m, display), 1000.0)
                 }),
-                "HLG, BT.2100 OOTF and BT.2390 EETF to 203 cd/m²".into(),
+                "HLG, BT.2100 OOTF and perceptual to 203 cd/m²".into(),
             ),
             4 | 8 | 9 | 10 => (
                 Box::new(move |c| {
