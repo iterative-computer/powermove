@@ -15,14 +15,21 @@
 //!    lightness and hue, so a 1,000 cd/m² sun goes to white as the
 //!    references do instead of staying a yellow disc.
 //! 2. Gamut: what still does not fit Rec.709 (a BT.2020 colour, or a colour
-//!    too bright for its saturation) is compressed in OKLab at constant hue,
-//!    along the line toward Ottosson's adaptive grey point `L0` (a nearly
-//!    neutral colour keeps its lightness, a strongly coloured one also moves
-//!    toward mid lightness, so very bright colours go toward white while
-//!    saturated ones keep their colour). The distance to the Rec.709 boundary
-//!    along that line is compressed: identity below [`THRESHOLD`] of it, then
-//!    a power curve with slope 1 that approaches the boundary and never
-//!    reaches it, so nothing clips and distinct colours stay distinct.
+//!    too bright for its saturation) moves toward an adaptive grey point
+//!    (Ottosson's L0: a nearly neutral colour keeps its lightness, a strongly
+//!    coloured one moves toward mid lightness, so very bright colours go
+//!    toward white while saturated ones keep their colour). Its distance `r`
+//!    to the Rec.709 cube is measured in linear light along the straight line
+//!    from that grey, exactly (the cube is convex, so `r` is continuous), and
+//!    compressed: identity below [`THRESHOLD`], then a power curve with slope
+//!    1 that approaches the boundary and never reaches it, so nothing clips
+//!    and distinct colours stay distinct. Far outside (`r` ≥
+//!    [`BLEND_END`]) the colour moves along its OKLab constant-hue ray to the
+//!    point with the compressed distance; up to the boundary it moves along
+//!    the straight line (constant CIE xy hue), because next to the Rec.709
+//!    blue primary no constant-OKLab-hue path toward grey stays inside the
+//!    cube; in between the two blend smoothly. Both lie inside, so the result
+//!    does.
 //!
 //! [`map`] is the f64 reference; [`wgsl`] defines `pm_perceptual_sdr`, the
 //! same steps in f32.
@@ -40,12 +47,11 @@ pub const POWER: f64 = 1.2;
 pub const ALPHA: f64 = 2.0;
 /// How quickly compressed highlights lose colour.
 pub const DESATURATION: f64 = 1.5;
-/// The boundary search: equal steps along the line to 1 / THRESHOLD, then
-/// bisection of the step that leaves.
-pub const STEPS: u32 = 16;
+/// Where the gamut move turns from the straight line to the OKLab ray.
+pub const BLEND_START: f64 = 1.0;
+pub const BLEND_END: f64 = 1.5;
+/// Bisection steps of the search along the OKLab ray.
 pub const BISECTIONS: u32 = 20;
-/// Tolerance of the Rec.709 cube test.
-const EPS: f64 = 1e-5;
 
 /// Rec.709 luminance.
 const Y709: [f64; 3] = [0.2126, 0.7152, 0.0722];
@@ -102,31 +108,20 @@ pub fn shoulder(x: f64, peak: f64) -> f64 {
     pq_eotf(ek + (e1 - ek) * s * t / (1.0 + (s - 1.0) * t)) / SDR_WHITE
 }
 
-/// Inside the Rec.709 cube; the lower tolerance is relative to the colour's
-/// largest component, so a colour near black is judged as a bright one is.
-fn inside(lab: [f64; 3]) -> bool {
-    let c = oklab_inverse(lab);
-    let low = -EPS * c[0].max(c[1]).max(c[2]).max(1e-30);
-    c.iter().all(|&v| (low..=1.0 + EPS).contains(&v))
-}
-
-/// The first point at which the line from (L0, 0, 0) through `lab` leaves
-/// the Rec.709 cube, as a multiple of the colour's own distance; `None` when
-/// it stays inside up to 1 / THRESHOLD.
-fn first_exit(l0: f64, lab: [f64; 3]) -> Option<f64> {
-    let at = |s: f64| [l0 + s * (lab[0] - l0), s * lab[1], s * lab[2]];
-    let h = 1.0 / THRESHOLD / f64::from(STEPS);
-    let i = (1..=STEPS).find(|&i| !inside(at(f64::from(i) * h)))?;
-    let (mut lo, mut hi) = (f64::from(i - 1) * h, f64::from(i) * h);
-    for _ in 0..BISECTIONS {
-        let mid = (lo + hi) / 2.0;
-        if inside(at(mid)) {
-            lo = mid;
+/// The distance of `c` from grey `g0` relative to the Rec.709 cube along
+/// the straight line between them (1 on the boundary, below 1 inside): the
+/// inverse of the largest `s` with `g0 + s (c - g0)` inside.
+fn distance(g0: f64, c: [f64; 3]) -> f64 {
+    c.iter().fold(0.0, |r: f64, &v| {
+        let d = v - g0;
+        if d > 1e-12 {
+            r.max(d / (1.0 - g0))
+        } else if d < -1e-12 {
+            r.max(-d / g0)
         } else {
-            hi = mid;
+            r
         }
-    }
-    Some(lo)
+    })
 }
 
 /// The compression of a distance `r` relative to the boundary.
@@ -165,12 +160,29 @@ pub fn map(c: [f64; 3], peak: f64) -> [f64; 3] {
     }
     let chroma = lab[1].hypot(lab[2]);
     let l0 = grey_point(lab[0], chroma);
-    let Some(s) = first_exit(l0, lab) else {
+    let g0 = l0.clamp(0.0, 1.0).powi(3);
+    let r = distance(g0, c1);
+    if r <= THRESHOLD {
         return c1.map(|v| v.clamp(0.0, 1.0));
-    };
-    let r = 1.0 / s.max(1e-12);
-    let f = if r > THRESHOLD { compress(r) / r } else { 1.0 };
-    oklab_inverse([l0 + f * (lab[0] - l0), f * lab[1], f * lab[2]]).map(|v| v.clamp(0.0, 1.0))
+    }
+    let target = compress(r);
+    // Along the straight line.
+    let line = c1.map(|v| g0 + target / r * (v - g0));
+    // Along the OKLab ray, the point at the compressed distance.
+    let at = |x: f64| oklab_inverse([l0 + x * (lab[0] - l0), x * lab[1], x * lab[2]]);
+    let (mut lo, mut hi) = (0.0, 1.0);
+    for _ in 0..BISECTIONS {
+        let mid = (lo + hi) / 2.0;
+        if distance(g0, at(mid)) <= target {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    let ray = at(lo);
+    let u = ((r - BLEND_START) / (BLEND_END - BLEND_START)).clamp(0.0, 1.0);
+    let w = u * u * (3.0 - 2.0 * u);
+    std::array::from_fn(|i| (line[i] + w * (ray[i] - line[i])).clamp(0.0, 1.0))
 }
 
 /// WGSL defining `pm_perceptual_sdr(c: vec3<f32>, peak: f32) -> vec3<f32>`,
@@ -210,10 +222,12 @@ fn pm_perceptual_shoulder(x: f32, peak: f32) -> f32 {{
     return pm_pq_eotf(vec3<f32>(ek + (e1 - ek) * s * t / (1.0 + (s - 1.0) * t))).x / {white};
 }}
 
-fn pm_perceptual_inside(lab: vec3<f32>) -> bool {{
-    let c = pm_oklab_inverse(lab);
-    let low = -{eps} * max(max(c.r, max(c.g, c.b)), 1e-30);
-    return all(c >= vec3<f32>(low)) && all(c <= vec3<f32>(1.0 + {eps}));
+fn pm_perceptual_distance(g0: f32, c: vec3<f32>) -> f32 {{
+    let d = c - vec3<f32>(g0);
+    let up = select(vec3<f32>(0.0), d / (1.0 - g0), d > vec3<f32>(1e-12));
+    let dn = select(vec3<f32>(0.0), -d / g0, d < vec3<f32>(-1e-12));
+    let m = max(up, dn);
+    return max(m.x, max(m.y, m.z));
 }}
 
 fn pm_perceptual_sdr(c: vec3<f32>, peak: f32) -> vec3<f32> {{
@@ -230,32 +244,24 @@ fn pm_perceptual_sdr(c: vec3<f32>, peak: f32) -> vec3<f32> {{
     }}
     let chroma = length(lab.yz);
     let ld = lab.x - 0.5;
-    let g = 0.5 + abs(ld) + {alpha} * chroma;
-    let l0 = 0.5 * (1.0 + sign(ld) * (g - sqrt(max(g * g - 2.0 * abs(ld), 0.0))));
+    let e = 0.5 + abs(ld) + {alpha} * chroma;
+    let l0 = 0.5 * (1.0 + sign(ld) * (e - sqrt(max(e * e - 2.0 * abs(ld), 0.0))));
+    let g0 = pow(clamp(l0, 0.0, 1.0), 3.0);
+    let r = pm_perceptual_distance(g0, c1);
+    if (r <= {threshold}) {{ return clamp(c1, vec3<f32>(0.0), vec3<f32>(1.0)); }}
+    let x = (r - {threshold}) / (1.0 - {threshold});
+    let goal = {threshold} + (1.0 - {threshold}) * x / pow(1.0 + pow(x, {power}), 1.0 / {power});
+    let line = vec3<f32>(g0) + goal / r * (c1 - vec3<f32>(g0));
     let d = vec3<f32>(lab.x - l0, lab.yz);
-    let h = 1.0 / {threshold} / f32({steps}u);
-    var hi = 0.0;
-    for (var i = 1u; i <= {steps}u; i++) {{
-        let s = f32(i) * h;
-        if (!pm_perceptual_inside(vec3<f32>(l0, 0.0, 0.0) + s * d)) {{
-            hi = s;
-            break;
-        }}
-    }}
-    if (hi == 0.0) {{ return clamp(c1, vec3<f32>(0.0), vec3<f32>(1.0)); }}
-    var lo = hi - h;
+    var lo = 0.0;
+    var hi = 1.0;
     for (var i = 0u; i < {bisections}u; i++) {{
         let mid = (lo + hi) / 2.0;
-        if (pm_perceptual_inside(vec3<f32>(l0, 0.0, 0.0) + mid * d)) {{ lo = mid; }} else {{ hi = mid; }}
+        if (pm_perceptual_distance(g0, pm_oklab_inverse(vec3<f32>(l0, 0.0, 0.0) + mid * d)) <= goal) {{ lo = mid; }} else {{ hi = mid; }}
     }}
-    let r = 1.0 / max(lo, 1e-12);
-    var f = 1.0;
-    if (r > {threshold}) {{
-        let x = (r - {threshold}) / (1.0 - {threshold});
-        f = ({threshold} + (1.0 - {threshold}) * x / pow(1.0 + pow(x, {power}), 1.0 / {power})) / r;
-    }}
-    let out = pm_oklab_inverse(vec3<f32>(l0, 0.0, 0.0) + f * d);
-    return clamp(out, vec3<f32>(0.0), vec3<f32>(1.0));
+    let ray = pm_oklab_inverse(vec3<f32>(l0, 0.0, 0.0) + lo * d);
+    let w = smoothstep({blend0}, {blend1}, r);
+    return clamp(mix(line, ray, w), vec3<f32>(0.0), vec3<f32>(1.0));
 }}
 "#,
         m1 = m(M1),
@@ -264,7 +270,6 @@ fn pm_perceptual_sdr(c: vec3<f32>, peak: f32) -> vec3<f32> {{
         m2i = m(M2_INV),
         knee = f(KNEE),
         white = f(SDR_WHITE),
-        eps = f(EPS),
         y0 = f(Y709[0]),
         y1 = f(Y709[1]),
         y2 = f(Y709[2]),
@@ -272,8 +277,9 @@ fn pm_perceptual_sdr(c: vec3<f32>, peak: f32) -> vec3<f32> {{
         threshold = f(THRESHOLD),
         power = f(POWER),
         desaturation = f(DESATURATION),
-        steps = STEPS,
         bisections = BISECTIONS,
+        blend0 = f(BLEND_START),
+        blend1 = f(BLEND_END),
     )
 }
 
@@ -456,10 +462,11 @@ mod tests {
         assert_eq!(shoulder(0.95, 1.0), 0.95);
     }
 
-    /// Bright and BT.2020 colours keep their OKLab hue (the perceptual hue
-    /// the mapping holds) and come back inside Rec.709 without clipping:
-    /// a 600 cd/m² red goes toward white instead of turning orange (BT.2390
-    /// per channel gave 255, 94, 35).
+    /// Bright and BT.2020 colours keep their OKLab hue within 2° (exactly
+    /// far outside Rec.709; the straight-line move near the boundary drifts
+    /// by at most that) and come back inside Rec.709 without clipping: a
+    /// 600 cd/m² red goes toward white instead of turning orange (BT.2390 per
+    /// channel gave 255, 94, 35).
     #[test]
     fn saturated_highlights_keep_their_hue() {
         let to_709 = conversion(Primaries::Bt2020, Primaries::Bt709).unwrap();
@@ -481,7 +488,7 @@ mod tests {
                     let out = map(c, HLG_PEAK);
                     assert!(out.iter().all(|v| (0.0..=1.0).contains(v)), "{out:?}");
                     let d = hue_difference(hue(oklab(out)), hue(oklab(c)));
-                    assert!(d.abs() < 0.05, "{nits} {primary:?} {bt2020}: {d}");
+                    assert!(d.abs() < 2.0, "{nits} {primary:?} {bt2020}: {d}");
                 }
             }
         }
@@ -505,6 +512,44 @@ mod tests {
         let chroma = |c: [f64; 3]| oklab(c)[1].hypot(oklab(c)[2]);
         let before = apply(&to_709, [1.0, 1.0, 0.682]);
         assert!(chroma(sun) < 0.2 * chroma(before), "{sun:?}");
+    }
+
+    /// Fully saturated in-gamut colours move only inside the threshold band
+    /// (ΔE2000 ≤ 2.5), and next to the Rec.709 blue primary, where no
+    /// constant-OKLab-hue path toward grey stays inside the cube, a change of
+    /// 0.001 in a component changes the result by a similar amount, not more
+    /// (an OKLab-only search once turned it into ΔE 5 and amplified noise
+    /// thirteenfold).
+    #[test]
+    fn saturated_in_gamut_colours_stay_put_and_continuous() {
+        for i in 0..72 {
+            let h = f64::from(i) / 72.0 * 6.0;
+            let x = 1.0 - ((h % 2.0) - 1.0).abs();
+            let rgb = match h as u32 {
+                0 => [1.0, x, 0.0],
+                1 => [x, 1.0, 0.0],
+                2 => [0.0, 1.0, x],
+                3 => [0.0, x, 1.0],
+                4 => [x, 0.0, 1.0],
+                _ => [1.0, 0.0, x],
+            };
+            let c = rgb.map(|v| srgb_decode(v) * 0.6);
+            let de = de2000(lab(c), lab(map(c, HLG_PEAK)));
+            assert!(de <= 2.5, "{rgb:?}: {de}");
+        }
+        let blue = [0.0, 0.0, 0.74];
+        let base = map(blue, HLG_PEAK);
+        for d in [
+            [1e-3, 0.0, 0.0],
+            [-1e-3, 0.0, 0.0],
+            [0.0, 1e-3, 0.0],
+            [0.0, -1e-3, 0.0],
+            [-1e-3, -1e-3, 0.0],
+        ] {
+            let moved = map(std::array::from_fn(|i| blue[i] + d[i]), HLG_PEAK);
+            let de = de2000(lab(base), lab(moved));
+            assert!(de < 0.5, "{d:?}: {base:?} -> {moved:?}, ΔE {de}");
+        }
     }
 
     /// Ramps from black to the peak stay monotonic in OKLab lightness for
