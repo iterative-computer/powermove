@@ -1394,11 +1394,14 @@ fn camera_log_converts_as_each_vendor_publishes() {
             );
         }
 
+        // The curve as published: Tone Mapping None (an Apple Log source in
+        // an SDR project otherwise takes Apple's Rec.709 look, pinned in
+        // pm-color's apple_log tests and pm-render's footage test).
         let doc = document(
             vec![clip_layer("clip", vec![])],
             vec![],
             json!({"clip": video_asset("clip", "log.mkv",
-                Some(json!({"primaries": prim, "transfer": trc})))}),
+                Some(json!({"primaries": prim, "transfer": trc, "toneMapping": "none"})))}),
             json!({}),
         );
         let got = patch_means(&png16(&doc, &m, dir.path(), &format!("interp-{trc}")), W, H);
