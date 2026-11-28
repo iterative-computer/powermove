@@ -10,6 +10,10 @@
 //!    the content's peak. Every component is scaled by the same factor, so
 //!    chromaticity (hue and saturation) is kept and in-gamut diffuse colours
 //!    come out unchanged.
+//!    Colour fades as light is compressed: OKLab chroma is scaled by
+//!    (compressed / original luminance)^[`DESATURATION`] at constant
+//!    lightness and hue, so a 1,000 cd/m² sun goes to white as the
+//!    references do instead of staying a yellow disc.
 //! 2. Gamut: what still does not fit Rec.709 (a BT.2020 colour, or a colour
 //!    too bright for its saturation) is compressed in OKLab at constant hue,
 //!    along the line toward Ottosson's adaptive grey point `L0` (a nearly
@@ -34,6 +38,8 @@ pub const POWER: f64 = 1.2;
 /// How strongly a coloured value is pulled toward mid lightness (Ottosson's
 /// adaptive L0 α).
 pub const ALPHA: f64 = 2.0;
+/// How quickly compressed highlights lose colour.
+pub const DESATURATION: f64 = 1.5;
 /// The boundary search: equal steps along the line to 1 / THRESHOLD, then
 /// bisection of the step that leaves.
 pub const STEPS: u32 = 16;
@@ -96,10 +102,12 @@ pub fn shoulder(x: f64, peak: f64) -> f64 {
     pq_eotf(ek + (e1 - ek) * s * t / (1.0 + (s - 1.0) * t)) / SDR_WHITE
 }
 
+/// Inside the Rec.709 cube; the lower tolerance is relative to the colour's
+/// largest component, so a colour near black is judged as a bright one is.
 fn inside(lab: [f64; 3]) -> bool {
-    oklab_inverse(lab)
-        .iter()
-        .all(|&v| (-EPS..=1.0 + EPS).contains(&v))
+    let c = oklab_inverse(lab);
+    let low = -EPS * c[0].max(c[1]).max(c[2]).max(1e-30);
+    c.iter().all(|&v| (low..=1.0 + EPS).contains(&v))
 }
 
 /// The first point at which the line from (L0, 0, 0) through `lab` leaves
@@ -145,12 +153,17 @@ pub fn map(c: [f64; 3], peak: f64) -> [f64; 3] {
         return [0.0; 3];
     }
     let k = shoulder(y, peak / SDR_WHITE) / y;
-    let c1 = c.map(|v| v * k);
-    let lab = oklab(c1);
-    let chroma = lab[1].hypot(lab[2]);
-    if chroma < 1e-7 {
+    let mut c1 = c.map(|v| v * k);
+    let mut lab = oklab(c1);
+    if lab[1].hypot(lab[2]) < 1e-7 {
         return c1.map(|v| v.clamp(0.0, 1.0));
     }
+    if k < 1.0 {
+        let g = k.powf(DESATURATION);
+        lab = [lab[0], lab[1] * g, lab[2] * g];
+        c1 = oklab_inverse(lab);
+    }
+    let chroma = lab[1].hypot(lab[2]);
     let l0 = grey_point(lab[0], chroma);
     let Some(s) = first_exit(l0, lab) else {
         return c1.map(|v| v.clamp(0.0, 1.0));
@@ -199,16 +212,23 @@ fn pm_perceptual_shoulder(x: f32, peak: f32) -> f32 {{
 
 fn pm_perceptual_inside(lab: vec3<f32>) -> bool {{
     let c = pm_oklab_inverse(lab);
-    return all(c >= vec3<f32>(-{eps})) && all(c <= vec3<f32>(1.0 + {eps}));
+    let low = -{eps} * max(max(c.r, max(c.g, c.b)), 1e-30);
+    return all(c >= vec3<f32>(low)) && all(c <= vec3<f32>(1.0 + {eps}));
 }}
 
 fn pm_perceptual_sdr(c: vec3<f32>, peak: f32) -> vec3<f32> {{
     let y = dot(c, vec3<f32>({y0}, {y1}, {y2}));
     if (!(y > 0.0)) {{ return vec3<f32>(0.0); }}
-    let c1 = c * (pm_perceptual_shoulder(y, peak / {white}) / y);
-    let lab = pm_oklab(c1);
+    let k = pm_perceptual_shoulder(y, peak / {white}) / y;
+    var c1 = c * k;
+    var lab = pm_oklab(c1);
+    if (length(lab.yz) < 1e-7) {{ return clamp(c1, vec3<f32>(0.0), vec3<f32>(1.0)); }}
+    if (k < 1.0) {{
+        let g = pow(k, {desaturation});
+        lab = vec3<f32>(lab.x, lab.yz * g);
+        c1 = pm_oklab_inverse(lab);
+    }}
     let chroma = length(lab.yz);
-    if (chroma < 1e-7) {{ return clamp(c1, vec3<f32>(0.0), vec3<f32>(1.0)); }}
     let ld = lab.x - 0.5;
     let g = 0.5 + abs(ld) + {alpha} * chroma;
     let l0 = 0.5 * (1.0 + sign(ld) * (g - sqrt(max(g * g - 2.0 * abs(ld), 0.0))));
@@ -251,6 +271,7 @@ fn pm_perceptual_sdr(c: vec3<f32>, peak: f32) -> vec3<f32> {{
         alpha = f(ALPHA),
         threshold = f(THRESHOLD),
         power = f(POWER),
+        desaturation = f(DESATURATION),
         steps = STEPS,
         bisections = BISECTIONS,
     )
@@ -466,6 +487,24 @@ mod tests {
         }
         let red = map([600.0 / SDR_WHITE, 0.0, 0.0], HLG_PEAK);
         assert!(red[0] > 0.99 && red[1] > 0.15 && red[1] < 0.3, "{red:?}");
+    }
+
+    /// A 1,000 cd/m² yellowish white (a sun clipped in BT.2020, as graded
+    /// HLG holds it) goes to white instead of staying a yellow disc.
+    #[test]
+    fn compressed_highlights_go_to_white() {
+        let to_709 = conversion(Primaries::Bt2020, Primaries::Bt709).unwrap();
+        let sun = map(
+            apply(
+                &to_709,
+                [1000.0 / SDR_WHITE, 1000.0 / SDR_WHITE, 682.0 / SDR_WHITE],
+            ),
+            HLG_PEAK,
+        );
+        assert!(sun.iter().all(|&v| v > 0.95), "{sun:?}");
+        let chroma = |c: [f64; 3]| oklab(c)[1].hypot(oklab(c)[2]);
+        let before = apply(&to_709, [1.0, 1.0, 0.682]);
+        assert!(chroma(sun) < 0.2 * chroma(before), "{sun:?}");
     }
 
     /// Ramps from black to the peak stay monotonic in OKLab lightness for
