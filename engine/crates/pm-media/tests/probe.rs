@@ -131,6 +131,162 @@ fn color_interpretation_follows_section_9() {
     assert_eq!(p.video.unwrap().alpha, Some(AlphaSource::HevcAlphaLayer));
 }
 
+/// A 10-bit HEVC MOV written by VideoToolbox with these H.273 tags (None:
+/// untagged), then `bsf` (an `hevc_metadata` rewrite of the bitstream's VUI)
+/// over a stream copy that keeps the tags in the `colr` atom.
+fn hevc10(
+    dir: &Path,
+    name: &str,
+    tags: Option<(&str, &str)>,
+    bsf: Option<&str>,
+) -> std::path::PathBuf {
+    let encoded = dir.join(format!("encoded-{name}"));
+    let mut cmd = Command::new(ffmpeg_bin());
+    cmd.args(["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi"])
+        .args(["-i", "testsrc2=size=160x90:rate=30:duration=0.5"]);
+    let filter = match tags {
+        Some((primaries, transfer)) => format!(
+            "setparams=color_primaries={primaries}:color_trc={transfer}:colorspace=bt2020nc:range=tv,format=p010le"
+        ),
+        None => "format=p010le".into(),
+    };
+    let out = cmd
+        .args(["-vf", &filter])
+        .args([
+            "-c:v",
+            "hevc_videotoolbox",
+            "-profile:v",
+            "main10",
+            "-tag:v",
+            "hvc1",
+        ])
+        .arg(&encoded)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let Some(bsf) = bsf else {
+        return encoded;
+    };
+    let path = dir.join(name);
+    let (primaries, transfer) = tags.expect("tags to keep in colr");
+    let out = Command::new(ffmpeg_bin())
+        .args(["-hide_banner", "-loglevel", "error", "-y", "-i"])
+        .arg(&encoded)
+        .args(["-c", "copy", "-tag:v", "hvc1", "-bsf:v", bsf])
+        .args(["-color_primaries", primaries, "-color_trc", transfer])
+        .args(["-colorspace", "bt2020nc", "-color_range", "tv"])
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    path
+}
+
+/// An HDR clip is read as HDR from its own tags at import, with no Interpret
+/// Footage choice: HLG (also as an iPhone signals it for older decoders,
+/// BT.2020 10-bit in the bitstream and HLG in the `colr` atom) and PQ get
+/// their tone map for a Standard project; an untagged clip keeps the
+/// section 9 defaults; an explicit interpretation saved with a project wins.
+#[test]
+fn hdr_clips_read_as_hdr_from_their_tags() {
+    use pm_media::interpret::{Interpretation, Origin, resolve_video};
+    use pm_protocol::color::Transfer;
+    let dir = tmp_dir();
+    let read = |path: &Path, interp: &Interpretation| {
+        let video = probe(path).unwrap().probe.video.unwrap();
+        (video.color.tagged.clone(), resolve_video(&video, interp))
+    };
+    let none = Interpretation::default();
+    let hlg = hevc10(
+        dir.path(),
+        "hlg.mov",
+        Some(("bt2020", "arib-std-b67")),
+        None,
+    );
+    let iphone = hevc10(
+        dir.path(),
+        "iphone.mov",
+        Some(("bt2020", "arib-std-b67")),
+        Some("hevc_metadata=transfer_characteristics=14"),
+    );
+    let pq = hevc10(dir.path(), "pq.mov", Some(("bt2020", "smpte2084")), None);
+    for (path, transfer) in [
+        (&hlg, Transfer::Hlg),
+        (&iphone, Transfer::Hlg),
+        (&pq, Transfer::Pq),
+    ] {
+        let (_, r) = read(path, &none);
+        let name = path.file_name().unwrap().to_string_lossy();
+        assert_eq!(r.transfer.value, transfer, "{name}");
+        assert!(
+            matches!(r.transfer.origin, Origin::File { .. }),
+            "{name}: {:?}",
+            r.transfer.origin
+        );
+        assert_eq!(r.primaries.value, Primaries::Bt2020, "{name}");
+        assert_eq!(r.matrix.value, MatrixCoefficients::Bt2020Ncl, "{name}");
+        let tone = r.tone_map.unwrap_or_else(|| panic!("{name}: no tone map"));
+        assert_eq!(
+            (tone.transfer, tone.peak_nits, tone.method),
+            (transfer, 1000.0, 1),
+            "{name}"
+        );
+    }
+    // The split signalling really is split: the bitstream says BT.2020 10-bit.
+    let out = Command::new(ffmpeg_bin().with_file_name("ffprobe"))
+        .args([
+            "-v",
+            "error",
+            "-select_streams",
+            "v",
+            "-read_intervals",
+            "%+#1",
+        ])
+        .args(["-show_entries", "frame=color_transfer", "-of", "csv=p=0"])
+        .arg(&iphone)
+        .output()
+        .unwrap();
+    let frame = String::from_utf8_lossy(&out.stdout);
+    assert!(frame.starts_with("bt2020-10"), "{frame}");
+
+    // Untagged 10-bit HEVC: the shared table's SDR defaults (160×90 is SD:
+    // SMPTE 170M primaries), no tone map.
+    let untagged = hevc10(dir.path(), "untagged.mov", None, None);
+    let (tagged, r) = read(&untagged, &none);
+    assert_eq!(tagged.transfer, None, "{tagged:?}");
+    assert_eq!(
+        (r.transfer.value, r.primaries.value),
+        (Transfer::DisplayE, Primaries::Bt601_525)
+    );
+    assert!(matches!(r.transfer.origin, Origin::Default { .. }));
+    assert!(r.tone_map.is_none());
+
+    // An interpretation saved with the project keeps its choice.
+    let (saved, issues) = Interpretation::from_json(&serde_json::json!({
+        "transfer": "displayE", "primaries": "bt709", "toneMapping": "bt2446a"
+    }));
+    assert!(issues.is_empty(), "{issues:?}");
+    let (_, r) = read(&hlg, &saved);
+    assert_eq!(
+        (r.transfer.value, r.primaries.value),
+        (Transfer::DisplayE, Primaries::Bt709)
+    );
+    assert!(r.transfer.origin.is_override() && r.primaries.origin.is_override());
+    assert!(r.tone_map.is_none());
+    let (chosen, _) = Interpretation::from_json(&serde_json::json!({"toneMapping": "bt2446a"}));
+    let (_, r) = read(&iphone, &chosen);
+    assert_eq!(r.transfer.value, Transfer::Hlg);
+    assert_eq!(r.tone_map.unwrap().method, 4);
+}
+
 /// Packed RGB with alpha first (QuickTime Animation's `argb`), `abgr` and
 /// paletted video are R′G′B′: no matrix, full range, like `rgb24` and `gbrp`.
 #[test]
