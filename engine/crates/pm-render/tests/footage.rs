@@ -1838,7 +1838,11 @@ fn apple_log_in_an_sdr_project_takes_apples_look_unless_none_is_chosen() {
     }));
     let gamut = mul(&invert(&P::BT709.to_xyz()), &P::BT2020.to_xyz());
     let (mut worst_look, mut worst_none) = (0f64, 0f64);
-    for ((a, b), n) in raw.chunks_exact(4).zip(look.chunks_exact(4)).zip(none.chunks_exact(4)) {
+    for ((a, b), n) in raw
+        .chunks_exact(4)
+        .zip(look.chunks_exact(4))
+        .zip(none.chunks_exact(4))
+    {
         let codes = [a[0], a[1], a[2]].map(|c| T::Srgb.to_linear(f64::from(c)));
         let light = apply(&gamut, codes.map(|c| Curve::AppleLog.to_linear(c)));
         let want = pm_color::apple_log::look(light);
