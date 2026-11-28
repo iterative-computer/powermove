@@ -108,9 +108,9 @@ pub struct Interpretation {
     /// Which picture of a still with a gain map is read: the HDR picture
     /// (the default) or its SDR base only.
     pub gain_map: Option<crate::image::Rendition>,
-    /// How an HDR source is tone mapped into an SDR project
-    /// ([`TONE_MAPPING`], an index of `pm_color::cst::SOURCE_TONE_MAPPING`); `None`
-    /// is the default, BT.2390 per channel.
+    /// How an HDR or Apple Log source is tone mapped into an SDR project
+    /// ([`TONE_MAPPING`], an index of `pm_color::cst::SOURCE_TONE_MAPPING`);
+    /// `None` is the source's default ([`default_tone_mapping`]).
     pub tone_mapping: Option<u32>,
     /// Set when the frames come from a converted copy of the asset's
     /// original (a proxy or optimized media): the original's own reading,

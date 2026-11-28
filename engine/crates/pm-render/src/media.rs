@@ -1026,8 +1026,11 @@ fn video_color(
             (true, AlphaMode::Opaque) if interp.alpha.is_none() => AlphaMode::Straight,
             (true, other) => other,
         },
+        // A sequence's proxy or optimized movie carries its frames' light
+        // (pm-proxy's BT.2020 PQ), which draws as the frames do: untone
+        // mapped unless Interpret Footage chooses a tone mapping.
         tone_map: pm_media::interpret::default_tone_mapping(desc.transfer)
-            .filter(|_| !hdr_light)
+            .filter(|_| !hdr_light && (!sequence || interp.tone_mapping.is_some()))
             .map(|automatic| {
                 reading
                     .tone_map
