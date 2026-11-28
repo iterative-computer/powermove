@@ -1850,11 +1850,21 @@ impl Properties {
                 ("iridescence", "Iridescence", Some((0., 1200., 10.)), "nm"),
             ] {
                 let path = format!("mi.{index}.{key}");
+                let control_id = format!("3d.part.{index}.{key}");
+                let keep_control = self.handles.contains_key(&control_id);
                 if stored.get(key).is_some() {
                     let binding = Binding::Property(PropertyId::new(layer, &path));
                     if let Ok(state) = model.binding_state(&binding, time) {
                         let value = super::data::wire(&state.value);
-                        let lease = self.lease(model, &path, binding)?;
+                        // Once a row was issued under its 3d.part.* control lease, keep the
+                        // same row id and binding handle after the first edit creates the
+                        // stored mi.* channel so an open Color Picker or live scrub is never
+                        // torn down and rolled back mid-gesture.
+                        let (row_id, lease) = if keep_control {
+                            (control_id.clone(), self.control_lease(&control_id))
+                        } else {
+                            (path.clone(), self.lease(model, &path, binding)?)
+                        };
                         let control = match (range, &value) {
                             (_, Value::String(_)) => {
                                 json!({"kind":"colour","binding":lease,"value":value})
@@ -1871,14 +1881,13 @@ impl Properties {
                         } else {
                             "static"
                         };
-                        rows.push(json!({"id":path,"label":label,"locked":locked,"animation":animation,"control":control}));
+                        rows.push(json!({"id":row_id,"label":label,"locked":locked,"animation":animation,"control":control}));
                         continue;
                     }
                 }
                 // Not overridden yet: the part's own value; the first edit
                 // creates the override.
-                let id = format!("3d.part.{index}.{key}");
-                let lease = self.control_lease(&id);
+                let lease = self.control_lease(&control_id);
                 let material_key = match key {
                     "metallic" => "metalness",
                     "emissionColor" => "emissive",
@@ -1898,7 +1907,7 @@ impl Properties {
                         json!({"kind":"number","axes":[{"binding":lease,"value":if value.is_number() { value } else { json!(min) },"unit":unit,"step":step,"precision":2,"min":min,"max":max}]})
                     }
                 };
-                rows.push(json!({"id":id,"label":label,"locked":locked,"animation":null,"control":control}));
+                rows.push(json!({"id":control_id,"label":label,"locked":locked,"animation":null,"control":control}));
             }
             // AE 27: a layer, group or composition as the part's material.
             let mut options = vec![json!({"v":null,"label":"None"})];
@@ -2085,15 +2094,40 @@ impl Properties {
             ),
         ] {
             let path = format!("ms.{surface}.{key}");
-            if extrude::has_override(record, surface, key)
-                && let Some(r) = channel(self, model, &path, label, unit, range)?
-            {
-                rows.push(r);
-                continue;
+            let control_id = format!("3d.extrude.{surface}.{key}");
+            let keep_control = self.handles.contains_key(&control_id);
+            if extrude::has_override(record, surface, key) {
+                if keep_control {
+                    let binding = Binding::Property(PropertyId::new(layer, &path));
+                    if let Ok(state) = model.binding_state(&binding, time) {
+                        let value = super::data::wire(&state.value);
+                        let lease = self.control_lease(&control_id);
+                        let control = match (range, &value) {
+                            (_, Value::String(_)) => {
+                                json!({"kind":"colour","binding":lease,"value":value})
+                            }
+                            (Some((min, max, step)), Value::Number(_)) => {
+                                json!({"kind":"number","axes":[{"binding":lease,"value":value,"unit":unit,"step":step,"precision":precision,"min":min,"max":max}]})
+                            }
+                            _ => continue,
+                        };
+                        let animation = if state.key_at_playhead {
+                            "key-at-playhead"
+                        } else if state.animated {
+                            "animated"
+                        } else {
+                            "static"
+                        };
+                        rows.push(row(&control_id, label, json!(animation), control));
+                        continue;
+                    }
+                } else if let Some(r) = channel(self, model, &path, label, unit, range)? {
+                    rows.push(r);
+                    continue;
+                }
             }
             // Not stored yet: what it starts from, created on first edit.
-            let id = format!("3d.extrude.{surface}.{key}");
-            let lease = self.control_lease(&id);
+            let lease = self.control_lease(&control_id);
             let value = extrude::surface_value(record, surface, key);
             let control = match range {
                 None => json!({"kind":"colour","binding":lease,"value":value}),
@@ -2101,7 +2135,7 @@ impl Properties {
                     json!({"kind":"number","axes":[{"binding":lease,"value":value,"unit":unit,"step":step,"precision":precision,"min":min,"max":max}]})
                 }
             };
-            rows.push(row(&id, label, Value::Null, control));
+            rows.push(row(&control_id, label, Value::Null, control));
         }
         // Color and Emission maps: a live layer, group or composition
         // can paint the surface or make it glow (AE 27 layers as materials).
@@ -4079,6 +4113,34 @@ impl Properties {
                 )));
             }
         }
+        // Part material and extrusion surface rows kept under their initial
+        // 3d.part.* / 3d.extrude.* row id after their first edit still expose
+        // keyframe/expression actions via their underlying mi.* / ms.* channel.
+        let synthetic_channel = row
+            .strip_prefix("3d.part.")
+            .and_then(|rest| rest.split_once('.'))
+            .filter(|(idx, prop)| {
+                idx.parse::<u64>().is_ok()
+                    && pm_scene3d::part_material::PROPERTIES.contains(prop)
+            })
+            .map(|(idx, prop)| format!("mi.{idx}.{prop}"))
+            .or_else(|| {
+                row.strip_prefix("3d.extrude.")
+                    .and_then(|rest| rest.split_once('.'))
+                    .filter(|(surf, prop)| {
+                        matches!(*surf, "front" | "bevel" | "side" | "back")
+                            && matches!(
+                                *prop,
+                                "color"
+                                    | "roughness"
+                                    | "metallic"
+                                    | "opacity"
+                                    | "emissionColor"
+                                    | "emissionIntensity"
+                            )
+                    })
+                    .map(|(surf, prop)| format!("ms.{surf}.{prop}"))
+            });
         let handle = self.handles.get(path).ok_or("Unknown property row")?;
         if intent["type"] == "set-value" {
             let value =
@@ -4086,7 +4148,8 @@ impl Properties {
             return self.write(model, caller, handle, value, time).map(Some);
         }
         let group;
-        let has_group = group_channels.as_ref().is_some_and(|c| c.len() > 1);
+        let has_group = group_channels.as_ref().is_some_and(|c| c.len() > 1)
+            || synthetic_channel.is_some();
         let handle = if let Some(channels) = group_channels.as_ref().filter(|c| c.len() > 1) {
             let layer = model.primary().ok_or("No selected layer")?.to_owned();
             group = self
@@ -4097,6 +4160,16 @@ impl Properties {
                         .iter()
                         .map(|channel| Binding::Property(PropertyId::new(&layer, channel)))
                         .collect(),
+                )
+                .map_err(|e| e.to_string())?;
+            &group
+        } else if let Some(channel) = synthetic_channel.as_deref() {
+            let layer = model.primary().ok_or("No selected layer")?.to_owned();
+            group = self
+                .adapter
+                .register(
+                    model,
+                    vec![Binding::Property(PropertyId::new(&layer, channel))],
                 )
                 .map_err(|e| e.to_string())?;
             &group

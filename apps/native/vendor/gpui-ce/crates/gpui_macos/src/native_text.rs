@@ -1666,14 +1666,20 @@ fn place(key: usize, apply: bool) -> bool {
                         w.makeFirstResponder(Some(v));
                     }
                     if let Editor::Field(v) = &state.editor {
-                        w.makeFirstResponder(Some(v));
-                        unsafe {
-                            v.selectText(None);
+                        if v.currentEditor().is_none() {
+                            unsafe {
+                                v.selectText(None);
+                            }
+                        }
+                        if v.currentEditor().is_none() {
+                            w.makeFirstResponder(Some(v));
                         }
                         if let Some(ed) = v.currentEditor() {
                             configure_editor(&ed, !state.kind.number());
                             if let Some((start, end)) = state.selection_pending.take() {
                                 ed.setSelectedRange(selection_range(start, end, ed.string().length()));
+                            } else {
+                                ed.setSelectedRange(NSRange::new(0, ed.string().length()));
                             }
                         }
                     }

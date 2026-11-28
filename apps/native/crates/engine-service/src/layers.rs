@@ -4,6 +4,29 @@ use foreign_types::ForeignTypeRef;
 use objc2::{MainThreadMarker, class, msg_send, rc::Retained, runtime::AnyObject};
 use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
 
+/// Suppress CoreAnimation's implicit 0.25s fade/transition actions on a viewer
+/// layer so sublayer additions, removals and visibility swaps never flash dark.
+unsafe fn disable_layer_actions(layer: *mut AnyObject) {
+    let null: *const AnyObject = msg_send![class!(NSNull), null];
+    let null = unsafe { &*null };
+    let keys = [
+        NSString::from_str("sublayers"),
+        NSString::from_str("hidden"),
+        NSString::from_str("bounds"),
+        NSString::from_str("position"),
+        NSString::from_str("frame"),
+        NSString::from_str("contents"),
+        NSString::from_str("opacity"),
+        NSString::from_str("onOrderIn"),
+        NSString::from_str("onOrderOut"),
+    ];
+    let key_refs: Vec<&NSString> = keys.iter().map(|k| &**k).collect();
+    let vals = vec![null; keys.len()];
+    let actions =
+        objc2_foundation::NSDictionary::<NSString, AnyObject>::from_slices(&key_refs, &vals);
+    let _: () = msg_send![layer, setActions: &*actions];
+}
+
 /// Configure a caller-owned below-slot. Resize/placement remains the shell's
 /// CATransaction responsibility. Call Viewer::configure in that transaction.
 pub fn configure_layer(
@@ -18,6 +41,7 @@ pub fn configure_layer(
     layer.set_presents_with_transaction(false);
     unsafe {
         let p = layer.as_ptr() as *mut AnyObject;
+        disable_layer_actions(p);
         // Diagnostics: PM_FIX_LAYER_EDR=0 asks for SDR composition;
         // PM_FIX_LAYER_DRAWABLES=N changes the drawable queue depth.
         let edr = pm_media::decode::diag::knob("PM_FIX_LAYER_EDR") != Some(0);
@@ -314,4 +338,33 @@ pub(crate) fn mastering_space(
         let _: () = msg_send![class!(CATransaction), commit];
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod layer_action_tests {
+    use super::*;
+
+    #[test]
+    fn configured_metal_layer_suppresses_implicit_core_animation_transitions() {
+        let Some(device) = metal::Device::system_default() else {
+            return;
+        };
+        let layer = metal::MetalLayer::new();
+        let p = layer.as_ptr() as *mut AnyObject;
+        unsafe { disable_layer_actions(p) };
+        let sub: Retained<AnyObject> =
+            unsafe { Retained::from_raw(msg_send![class!(CALayer), new]).unwrap() };
+        unsafe {
+            let _: () = msg_send![p, setHidden: true];
+            let _: () = msg_send![p, setHidden: false];
+            let _: () = msg_send![p, addSublayer: &*sub];
+            let _: () = msg_send![&*sub, removeFromSuperlayer];
+            let keys: *mut AnyObject = msg_send![p, animationKeys];
+            assert!(
+                keys.is_null(),
+                "viewer Metal layer must never run implicit CoreAnimation transitions"
+            );
+        }
+        drop(device);
+    }
 }

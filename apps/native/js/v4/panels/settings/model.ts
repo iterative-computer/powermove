@@ -297,9 +297,12 @@ export class SettingsModel {
   get searchingExtensions() {
     return !!(this.query.trim() || this.extensionQuery.trim());
   }
+  get autoExpandExtensionGroups() {
+    return this.searchingExtensions || this.extensionType !== "All Types";
+  }
   extensionGroupOpen(category: ExtensionCategory) {
     return this.openExtensionGroups.has(category) ||
-      (this.searchingExtensions && !this.closedSearchGroups.has(category));
+      (this.autoExpandExtensionGroups && !this.closedSearchGroups.has(category));
   }
   setExtensionGroupOpen(category: ExtensionCategory, open: boolean) {
     if (open) {
@@ -466,7 +469,8 @@ export class SettingsModel {
   }
   filterExtensions(query: string, type: ExtensionType = this.extensionType) {
     if (query === this.extensionQuery && type === this.extensionType) return;
-    if (query.trim() !== this.extensionQuery.trim()) this.closedSearchGroups.clear();
+    if (query.trim() !== this.extensionQuery.trim() || type !== this.extensionType)
+      this.closedSearchGroups.clear();
     this.extensionQuery = query;
     this.extensionType = type;
     this.reindex();

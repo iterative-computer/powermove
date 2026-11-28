@@ -558,74 +558,97 @@ function ExtensionRows({
   model: SettingsModel;
 }) {
   const { rows, range, anchorId } = model.extensionList(category);
+  const open = model.extensionGroupOpen(category);
+  const attention = rows.filter((item) => item.attention).length;
+  const countLabel = `${rows.length} ${rows.length === 1 ? "extension" : "extensions"}`;
   return (
-    <Group title={`${category} · ${rows.length}`} symbol={extensionSymbols[category]}>
-      <virtual-list
-        id={`settings.extensions.${category}`}
-        role="list"
-        label={category}
-        count={rows.length}
-        range={range}
-        metadata={{
-          rowCount: rows.length,
-          rowFloor: Math.min(rows.length, 40),
-          rowHeightToken: "metrics.form_row",
-          anchorId: anchorId ?? "",
-        }}
-        onRangeChange={(event) => {
-          if (event.range)
-            model.viewport(category, event.range[0], event.range[1] - event.range[0]);
-        }}
-      >
-        {rows.slice(...range).map((item) => (
-          <div
-            key={item.id}
-            id={`settings.extension.${item.id}`}
-            role="listitem"
-            label={item.name}
-            metadata={{ settingsLayout: "row" }}
+    <div role="group" label={category} metadata={{ settingsLayout: "group" }}>
+      <UI.FormGroup label={category}>
+        <UI.PushButton
+          id={`settings.extensions.toggle.${category}`}
+          label={`${category}, ${countLabel}`}
+          attr={{ "aria-expanded": open }}
+          metadata={{
+            settingsLayout: "disclosureRow",
+            symbol: extensionSymbols[category],
+            title: category,
+            count: rows.length,
+            expanded: open,
+            ...(attention > 0 ? { attention } : {}),
+          }}
+          onClick={() => model.setExtensionGroupOpen(category, !open)}
+        >
+          {`${category} · ${rows.length}`}
+        </UI.PushButton>
+        {open ? (
+          <virtual-list
+            id={`settings.extensions.${category}`}
+            role="list"
+            label={category}
+            count={rows.length}
+            range={range}
+            metadata={{
+              rowCount: rows.length,
+              rowFloor: Math.min(rows.length, 40),
+              rowHeightToken: "metrics.form_row",
+              anchorId: anchorId ?? "",
+            }}
+            onRangeChange={(event) => {
+              if (event.range)
+                model.viewport(category, event.range[0], event.range[1] - event.range[0]);
+            }}
           >
-            <UI.PushButton
-              tabIndex={-1}
-              label={item.name}
-              children={[]}
-              metadata={{ settingsLayout: "nameButton" }}
-              onClick={() => model.viewExtension(item.id)}
-            />
-            <div metadata={{ settingsLayout: "line" }}>
-              <text metadata={{ settingsLayout: "secondary" }} style={{ whiteSpace: "nowrap" }}>
-                {[item.author, item.source].filter(Boolean).join(" · ")}
-              </text>
-              {item.attention && (
-                <text role="status" metadata={{ settingsLayout: "error" }} style={{ whiteSpace: "nowrap" }}>
-                  {attentionLabel(item)}
-                </text>
-              )}
-              <UI.Switch
-                {...(item.binding
-                  ? { binding: item.binding, disabled: !model.services || model.pending.has(item.id) }
-                  : { disabled: true as const })}
+            {rows.slice(...range).map((item) => (
+              <div
+                key={item.id}
+                id={`settings.extension.${item.id}`}
+                role="listitem"
                 label={item.name}
-                value={item.enabled}
-                onChange={(event) => {
-                  if (typeof event.value === "boolean")
-                    void model.perform({
-                      type: "extension.enabled",
-                      id: item.id,
-                      enabled: event.value,
-                    });
-                }}
-              />
-              <Button
-                label="Details"
-                accessibilityLabel={`Details for ${item.name}`}
-                onClick={() => model.viewExtension(item.id)}
-              />
-            </div>
-          </div>
-        ))}
-      </virtual-list>
-    </Group>
+                metadata={{ settingsLayout: "row" }}
+              >
+                <UI.PushButton
+                  tabIndex={-1}
+                  label={item.name}
+                  children={[]}
+                  metadata={{ settingsLayout: "nameButton" }}
+                  onClick={() => model.viewExtension(item.id)}
+                />
+                <div metadata={{ settingsLayout: "line" }}>
+                  <text metadata={{ settingsLayout: "secondary" }} style={{ whiteSpace: "nowrap" }}>
+                    {[item.author, item.source].filter(Boolean).join(" · ")}
+                  </text>
+                  {item.attention && (
+                    <text role="status" metadata={{ settingsLayout: "error" }} style={{ whiteSpace: "nowrap" }}>
+                      {attentionLabel(item)}
+                    </text>
+                  )}
+                  <UI.Switch
+                    {...(item.binding
+                      ? { binding: item.binding, disabled: !model.services || model.pending.has(item.id) }
+                      : { disabled: true as const })}
+                    label={item.name}
+                    value={item.enabled}
+                    onChange={(event) => {
+                      if (typeof event.value === "boolean")
+                        void model.perform({
+                          type: "extension.enabled",
+                          id: item.id,
+                          enabled: event.value,
+                        });
+                    }}
+                  />
+                  <Button
+                    label="Details"
+                    accessibilityLabel={`Details for ${item.name}`}
+                    onClick={() => model.viewExtension(item.id)}
+                  />
+                </div>
+              </div>
+            ))}
+          </virtual-list>
+        ) : null}
+      </UI.FormGroup>
+    </div>
   );
 }
 function Extensions({ model, bindings }: SettingsPanelProps) {

@@ -1020,8 +1020,17 @@ impl Builtins {
             .iter()
             .filter_map(|id| Some((id.as_str(), records.get(id)?)))
             .collect();
-        let (layers, commands) = placement(&published, &items, at, index, None, still, run)
-            .ok_or("Open a project first")?;
+        let (layers, commands) = placement(
+            &published,
+            &items,
+            &std::collections::HashMap::new(),
+            at,
+            index,
+            None,
+            still,
+            run,
+        )
+        .ok_or("Open a project first")?;
         let call = pm_kernel::Call::Transact {
             label: Some("Add to Timeline".into()),
             expected_revision: Some(published.revision()),
@@ -1307,6 +1316,10 @@ impl Builtins {
                 .filter(|_| request.replace.is_none())
             {
                 Some(at) => {
+                    let retained_paths: std::collections::HashMap<&str, PathBuf> = items
+                        .iter()
+                        .map(|i| (i.id.as_str(), i.original.path()))
+                        .collect();
                     let items: Vec<(&str, &Value)> = items
                         .iter()
                         .filter(|i| {
@@ -1318,6 +1331,7 @@ impl Builtins {
                     placement(
                         &published,
                         &items,
+                        &retained_paths,
                         at,
                         request.place_index,
                         request.placed_as.as_ref(),
@@ -1422,8 +1436,17 @@ pub fn place_items(
         .iter()
         .filter_map(|id| Some((id.as_str(), records.get(id)?)))
         .collect();
-    let (mut layers, mut commands) =
-        placement(published, &items, at, index, None, still, None).ok_or("Open a project first")?;
+    let (mut layers, mut commands) = placement(
+        published,
+        &items,
+        &std::collections::HashMap::new(),
+        at,
+        index,
+        None,
+        still,
+        None,
+    )
+    .ok_or("Open a project first")?;
     let open = published.snapshot.open_comp();
     let comps = root
         .get("comps")
@@ -1515,8 +1538,17 @@ pub fn comp_from_asset(
             background: None,
         },
     };
-    let (layers, mut commands) = placement(published, &[(asset, &record)], 0., None, None, None, None)
-        .ok_or("Open a project first")?;
+    let (layers, mut commands) = placement(
+        published,
+        &[(asset, &record)],
+        &std::collections::HashMap::new(),
+        0.,
+        None,
+        None,
+        None,
+        None,
+    )
+    .ok_or("Open a project first")?;
     for command in &mut commands {
         if let Command::Layer(LayerCommand::Add(add)) = command {
             add.comp = Some(comp_id.clone());
@@ -1526,12 +1558,182 @@ pub fn comp_from_asset(
     Ok((comp_id, layers, commands))
 }
 
+fn svg_property(value: Value) -> Value {
+    let mut prop = Map::new();
+    prop.insert("v", value);
+    prop.insert("kf", Value::Array(vec![]));
+    Value::Object(prop)
+}
+
+fn is_svg_asset(published: &Published, id: &str, asset: &Value) -> bool {
+    if asset
+        .get("name")
+        .and_then(Value::as_str)
+        .is_some_and(|name| {
+            Path::new(name)
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("svg"))
+        })
+    {
+        return true;
+    }
+    published
+        .media
+        .get(id)
+        .is_some_and(|entry| {
+            entry
+                .media_type
+                .as_str()
+                .is_some_and(|m| m.eq_ignore_ascii_case("image/svg+xml"))
+        })
+}
+
+fn read_svg_bytes(
+    published: &Published,
+    id: &str,
+    asset: &Value,
+    retained_paths: &std::collections::HashMap<&str, PathBuf>,
+) -> Option<Vec<u8>> {
+    if let Some(path) = retained_paths.get(id)
+        && let Ok(bytes) = std::fs::read(path)
+    {
+        return Some(bytes);
+    }
+    if let Some(entry) = published.media.get(id) {
+        match &entry.source {
+            pm_kernel::project_io::MediaSource::Memory(bytes) => return Some(bytes.to_vec()),
+            pm_kernel::project_io::MediaSource::File { path, .. } => {
+                if let Ok(bytes) = std::fs::read(path) {
+                    return Some(bytes);
+                }
+            }
+            pm_kernel::project_io::MediaSource::Embedded {
+                file,
+                offset,
+                length,
+                ..
+            } => {
+                use std::io::{Read, Seek, SeekFrom};
+                if let Ok(mut f) = std::fs::File::open(&file.path)
+                    && f.seek(SeekFrom::Start(*offset)).is_ok()
+                {
+                    let mut bytes = Vec::with_capacity((*length).min(64 * 1024 * 1024) as usize);
+                    if f.take(*length).read_to_end(&mut bytes).is_ok() {
+                        return Some(bytes);
+                    }
+                }
+            }
+        }
+    }
+    asset
+        .get("sourcePath")
+        .and_then(Value::as_str)
+        .and_then(|path| std::fs::read(path).ok())
+}
+
+fn svg_shape_content(bytes: &[u8], fit: Option<(f64, f64)>) -> Option<Map> {
+    let doc = pm_media::image::svg::SvgDocument::from_data(bytes).ok()?;
+    let vector = doc.extract_vector();
+    if vector.paths.is_empty() {
+        return None;
+    }
+    let scale = match fit {
+        Some((fw, fh)) if vector.width > 0. && vector.height > 0. => {
+            (fw / vector.width).min(fh / vector.height)
+        }
+        _ => 1.0,
+    };
+    let mut paths = Vec::with_capacity(vector.paths.len());
+    for svg_path in vector.paths {
+        let mut p = Map::new();
+        for (k, v) in [
+            ("x", 0.),
+            ("y", 0.),
+            ("rotation", 0.),
+            ("scaleX", 100.),
+            ("scaleY", 100.),
+            ("trimStart", 0.),
+            ("trimEnd", 100.),
+            ("trimOffset", 0.),
+            ("copies", 1.),
+            ("repeatX", 30.),
+            ("repeatY", 0.),
+            ("repeatRotation", 0.),
+        ] {
+            p.insert(k, svg_property(Value::from(v)));
+        }
+        p.insert("closed", svg_property(Value::Bool(svg_path.closed)));
+        p.insert("fill", svg_property(Value::from(svg_path.fill.as_str())));
+        p.insert(
+            "fillEnabled",
+            svg_property(Value::Bool(svg_path.fill_enabled)),
+        );
+        p.insert(
+            "fillOpacity",
+            svg_property(Value::from(svg_path.fill_opacity)),
+        );
+        p.insert("stroke", svg_property(Value::from(svg_path.stroke.as_str())));
+        p.insert(
+            "strokeWidth",
+            svg_property(Value::from(svg_path.stroke_width * scale)),
+        );
+        p.insert(
+            "strokeOpacity",
+            svg_property(Value::from(svg_path.stroke_opacity)),
+        );
+        if let Some(group) = &svg_path.fill_group {
+            p.insert("fillGroup", Value::from(group.as_str()));
+        }
+        if svg_path.fill_rule != "nonzero" || svg_path.fill_group.is_some() {
+            p.insert("fillRule", Value::from(svg_path.fill_rule));
+        }
+        let vertices = svg_path
+            .vertices
+            .into_iter()
+            .map(|v| {
+                let mut vp = Map::new();
+                for (k, value) in [
+                    ("x", v.x * scale),
+                    ("y", v.y * scale),
+                    ("inX", v.in_x * scale),
+                    ("inY", v.in_y * scale),
+                    ("outX", v.out_x * scale),
+                    ("outY", v.out_y * scale),
+                ] {
+                    vp.insert(k, svg_property(Value::from(value)));
+                }
+                let mut vertex = Map::new();
+                vertex.insert("id", Value::from(pm_kernel::new_id("v").as_str()));
+                vertex.insert("p", Value::Object(vp));
+                Value::Object(vertex)
+            })
+            .collect();
+        let mut entry = Map::new();
+        entry.insert("id", Value::from(pm_kernel::new_id("path").as_str()));
+        entry.insert("name", Value::from(svg_path.name.as_str()));
+        entry.insert("parent", Value::Null);
+        entry.insert("vertices", Value::Array(vertices));
+        entry.insert("p", Value::Object(p));
+        paths.push(Value::Object(entry));
+    }
+    let mut content = Map::new();
+    content.insert("w", Value::from(vector.width * scale));
+    content.insert("h", Value::from(vector.height * scale));
+    content.insert("paths", Value::Array(paths));
+    if vector.compound {
+        content.insert("compound", Value::Bool(true));
+    }
+    Some(content)
+}
+
 /// `PM.commandForAsset` for each asset: new layer ids and the commands
 /// adding them at `at`, from stack `index` down. `None`: no project to
 /// place in.
+#[allow(clippy::too_many_arguments)]
 fn placement(
     published: &Published,
     items: &[(&str, &Value)],
+    retained_paths: &std::collections::HashMap<&str, PathBuf>,
     at: f64,
     index: Option<usize>,
     placed_as: Option<&PlacedAs>,
@@ -1632,33 +1834,49 @@ fn placement(
             continue;
         }
         let start = starts[n];
-        let mut content = Map::new();
-        content.insert("asset", Value::from(id));
-        match kind {
-            "audio" => {
-                for (key, value) in [("trim", 0.), ("gain", 1.), ("fadeIn", 0.), ("fadeOut", 0.)] {
-                    content.insert(key, Value::from(value));
+        let svg_shape = (kind == "image" && is_svg_asset(published, id, asset))
+            .then(|| read_svg_bytes(published, id, asset, retained_paths))
+            .flatten()
+            .and_then(|bytes| svg_shape_content(&bytes, placed_as.and_then(|p| p.fit)));
+        let (layer_type, content) = if let Some(shape_content) = svg_shape {
+            ("shape", shape_content)
+        } else {
+            let mut content = Map::new();
+            content.insert("asset", Value::from(id));
+            match kind {
+                "audio" => {
+                    for (key, value) in [("trim", 0.), ("gain", 1.), ("fadeIn", 0.), ("fadeOut", 0.)] {
+                        content.insert(key, Value::from(value));
+                    }
                 }
+                "video" => {
+                    content.insert("trim", Value::from(0.));
+                    content.insert("speed", Value::from(1.));
+                    let audio = asset.get("hasAudio").cloned().unwrap_or(Value::Bool(false));
+                    content.insert("embeddedAudio", audio);
+                }
+                _ => {}
             }
-            "video" => {
-                content.insert("trim", Value::from(0.));
-                content.insert("speed", Value::from(1.));
-                let audio = asset.get("hasAudio").cloned().unwrap_or(Value::Bool(false));
-                content.insert("embeddedAudio", audio);
+            if kind != "audio" {
+                let (mut cw, mut ch) = (field("w").unwrap_or(w), field("h").unwrap_or(h));
+                if let Some((fw, fh)) = placed_as.and_then(|p| p.fit)
+                    && let (Some(aw), Some(ah)) = (field("w"), field("h"))
+                {
+                    let scale = (fw / aw).min(fh / ah);
+                    (cw, ch) = (aw * scale, ah * scale);
+                }
+                content.insert("w", Value::from(cw));
+                content.insert("h", Value::from(ch));
             }
-            _ => {}
-        }
-        if kind != "audio" {
-            let (mut cw, mut ch) = (field("w").unwrap_or(w), field("h").unwrap_or(h));
-            if let Some((fw, fh)) = placed_as.and_then(|p| p.fit)
-                && let (Some(aw), Some(ah)) = (field("w"), field("h"))
-            {
-                let scale = (fw / aw).min(fh / ah);
-                (cw, ch) = (aw * scale, ah * scale);
-            }
-            content.insert("w", Value::from(cw));
-            content.insert("h", Value::from(ch));
-        }
+            (
+                if kind == "audio" || kind == "video" {
+                    kind
+                } else {
+                    "image"
+                },
+                content,
+            )
+        };
         let layer = pm_kernel::commands::new_id("L");
         layers.push(layer.clone());
         let name = match placed_as {
@@ -1668,12 +1886,7 @@ fn placement(
         commands.push(
             LayerCommand::Add(Box::new(pm_kernel::commands::layers::AddLayer {
                 id: layer,
-                layer_type: if kind == "audio" || kind == "video" {
-                    kind
-                } else {
-                    "image"
-                }
-                .into(),
+                layer_type: layer_type.into(),
                 comp: None,
                 name,
                 from: run.map(|_| start),
@@ -1699,6 +1912,66 @@ fn placement(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn svg_import_and_placement_creates_shape_layer_not_image() {
+        let f = fixture();
+        let svg = write(
+            &f.root,
+            "icon.svg",
+            br##"<svg xmlns="http://www.w3.org/2000/svg" width="120" height="80" viewBox="0 0 120 80">
+              <rect x="10" y="10" width="40" height="30" fill="#ff3366"/>
+              <path fill="#22cc88" fill-rule="evenodd" d="M 60 10 H 110 V 70 H 60 Z M 75 25 H 95 V 55 H 75 Z"/>
+            </svg>"##,
+        );
+        let outcome = f
+            .runtime
+            .import_media(
+                document(&f),
+                &f.root,
+                ImportRequest {
+                    paths: vec![svg],
+                    place_at: Some(0.),
+                    ..Default::default()
+                },
+                &AtomicBool::new(false),
+            )
+            .unwrap();
+        assert_eq!(outcome.imported, ["icon.svg"]);
+        let published = f.actor.handle().published("p").unwrap();
+        let root_node = published.snapshot.root().unwrap();
+        let open = published.snapshot.open_comp();
+        let comp = pm_kernel::model::comp_node(root_node, open.as_deref()).unwrap_or(root_node);
+        let comp_wire = crate::data::wire(&comp.to_value());
+        let layers = comp_wire["layers"].as_array().expect("layers");
+        assert_eq!(layers.len(), 1);
+        let layer = &layers[0];
+        assert_eq!(layer["type"].as_str(), Some("shape"));
+        assert_eq!(layer["d"]["w"].as_f64(), Some(120.));
+        assert_eq!(layer["d"]["h"].as_f64(), Some(80.));
+        assert_eq!(layer["d"]["compound"].as_bool(), Some(true));
+        let paths = layer["d"]["paths"].as_array().expect("vector paths");
+        assert_eq!(paths.len(), 3);
+        assert_eq!(paths[0]["p"]["fill"]["v"].as_str(), Some("#ff3366"));
+
+        // Dragging the already-imported SVG asset from the Project panel also
+        // creates a shape layer, not an image layer.
+        let (_, commands) =
+            place_items(&published, &outcome.assets, &[], 1.0, None, None).unwrap();
+        assert_eq!(commands.len(), 1);
+        match &commands[0] {
+            Command::Layer(LayerCommand::Add(add)) => {
+                assert_eq!(add.layer_type, "shape");
+                assert!(
+                    add.content
+                        .get("paths")
+                        .and_then(Value::as_array)
+                        .is_some_and(|p| p.len() == 3)
+                );
+            }
+            other => panic!("expected AddLayer for SVG, got {other:?}"),
+        }
+    }
+
     #[test]
     fn models_use_the_shared_import_and_scene_placement() {
         let f = fixture();

@@ -5144,9 +5144,36 @@ impl crate::gizmo::Host for ControllerDelegate {
             let center = v.viewer_center();
             v.view.navigate(change, center, limit);
             v.write_view(Some(crate::gizmo::NAVIGATION_IDLE), cx);
-            let mut host = v.host.borrow_mut();
-            host.viewer_transform(v.dimensions, Some(v.view.scale.get()), v.view.shown_pan());
-            host.place_cached_viewer();
+            let needs_refresh = {
+                let mut host = v.host.borrow_mut();
+                host.viewer_transform(v.dimensions, Some(v.view.scale.get()), v.view.shown_pan());
+                host.place_cached_viewer()
+            };
+            if needs_refresh
+                && let Some(viewer) = &v.viewer
+            {
+                let layer = metal::MetalLayer::new();
+                let old = v.host.borrow().viewer_layer();
+                if pm_engine_service::layers::configure_layer(
+                    objc2::MainThreadMarker::new().unwrap(),
+                    &layer,
+                    &old.device(),
+                )
+                .is_ok()
+                    && v.host.borrow_mut().stage_viewer_raster(layer.clone())
+                {
+                    let crop = v.host.borrow().viewer_crop.get().map(
+                        |[x, y, canvas_width, canvas_height]| pm_engine_service::Crop {
+                            x,
+                            y,
+                            canvas_width,
+                            canvas_height,
+                        },
+                    );
+                    let _ = viewer.retarget(layer, crop);
+                    v.builtins.frame_outline = Default::default();
+                }
+            }
             cx.notify();
         });
     }

@@ -6246,6 +6246,35 @@ fn properties_select_model_nodes_and_keyframe_their_transform() {
     assert_eq!(scale["control"]["axes"][0]["min"], 0);
     assert_eq!(scale["control"]["axes"][0]["max"], 10000);
     assert!(row(&p, "3d.part.0.roughness")["control"].is_object());
+    // Editing an unstored Part Material color (swatch or color picker hex) keeps
+    // the row id and binding handle stable across the first and subsequent writes
+    // so the open color picker is never torn down and rolled back mid-gesture.
+    let color_before = row(&p, "3d.part.0.color");
+    let color_handle = color_before["control"]["binding"]["handle"]
+        .as_str()
+        .expect("part material color handle")
+        .to_owned();
+    let write_color = |presenter: &crate::properties::Properties, hex: &str| {
+        let mut model = inspector();
+        let req = presenter
+            .write(&mut model, native, &color_handle, pm_model::Value::from(hex), 0.)
+            .expect("write part material color");
+        run(req);
+    };
+    write_color(&presenter, "#ff3366");
+    let p_after_first = presenter.snapshot(&mut inspector(), 0., false).unwrap();
+    let color_after_first = row(&p_after_first, "3d.part.0.color");
+    assert_eq!(color_after_first["control"]["binding"]["handle"], color_handle);
+    assert_eq!(color_after_first["control"]["value"], "#ff3366");
+    write_color(&presenter, "#22cc88");
+    let p_after_second = presenter.snapshot(&mut inspector(), 0., false).unwrap();
+    let color_after_second = row(&p_after_second, "3d.part.0.color");
+    assert_eq!(color_after_second["control"]["binding"]["handle"], color_handle);
+    assert_eq!(color_after_second["control"]["value"], "#22cc88");
+    // Restore clean state for the remaining part transform assertions.
+    run(Request::new(native, pm_kernel::HistoryCall::Undo));
+    run(Request::new(native, pm_kernel::HistoryCall::Undo));
+    let _ = presenter.snapshot(&mut inspector(), 0., false).unwrap();
 
     let visibility = |value| json!({"type":"set-value","row":"3d.part.0.visible","value":value});
     send(&mut presenter, visibility(false), 0.);

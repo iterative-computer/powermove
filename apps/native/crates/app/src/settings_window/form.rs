@@ -1018,11 +1018,205 @@ impl Drop for VirtualList {
     }
 }
 
+struct DisclosureRow {
+    container: Retained<NSView>,
+    icon: Retained<NSImageView>,
+    title: Retained<NSTextField>,
+    attention: Retained<NSTextField>,
+    count: Retained<NSTextField>,
+    chevron: Retained<NSImageView>,
+    control: FormControl,
+    symbol: String,
+    expanded: Option<bool>,
+}
+
+impl DisclosureRow {
+    fn new(mtm: objc2::MainThreadMarker, control: FormControl) -> Self {
+        let container = NSView::new(mtm);
+        container.setTranslatesAutoresizingMaskIntoConstraints(false);
+        container
+            .heightAnchor()
+            .constraintGreaterThanOrEqualToConstant(row_height())
+            .setActive(true);
+
+        let line = Pile::new(mtm, true, space().md as f64, row_inset(), row_padding());
+
+        let icon = NSImageView::new(mtm);
+        icon.setTranslatesAutoresizingMaskIntoConstraints(false);
+        icon.setImageScaling(NSImageScaling::ScaleProportionallyUpOrDown);
+        icon.setContentTintColor(Some(&NSColor::secondaryLabelColor()));
+        constraints(&[
+            icon.widthAnchor()
+                .constraintEqualToConstant(text_size().base as f64),
+            icon.heightAnchor()
+                .constraintEqualToConstant(text_size().base as f64),
+        ]);
+
+        let title = NSTextField::labelWithString(&NSString::from_str(""), mtm);
+        title.setTranslatesAutoresizingMaskIntoConstraints(false);
+        title.setFont(Some(&font(text_size().base, st().heading_weight)));
+        title.setTextColor(Some(&NSColor::labelColor()));
+        title.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
+
+        let attention = NSTextField::labelWithString(&NSString::from_str(""), mtm);
+        attention.setTranslatesAutoresizingMaskIntoConstraints(false);
+        attention.setFont(Some(&font(text_size().xs, regular())));
+        attention.setTextColor(Some(&NSColor::systemRedColor()));
+        attention.setHidden(true);
+
+        let count = NSTextField::labelWithString(&NSString::from_str(""), mtm);
+        count.setTranslatesAutoresizingMaskIntoConstraints(false);
+        count.setFont(Some(&font(text_size().xs, regular())));
+        count.setTextColor(Some(&NSColor::secondaryLabelColor()));
+
+        let chevron = NSImageView::new(mtm);
+        chevron.setTranslatesAutoresizingMaskIntoConstraints(false);
+        chevron.setImageScaling(NSImageScaling::ScaleProportionallyUpOrDown);
+        chevron.setContentTintColor(Some(&NSColor::secondaryLabelColor()));
+        constraints(&[
+            chevron
+                .widthAnchor()
+                .constraintEqualToConstant(text_size().xs as f64),
+            chevron
+                .heightAnchor()
+                .constraintEqualToConstant(text_size().xs as f64),
+        ]);
+
+        line.set(&[
+            (icon.as_ref() as &NSView).retain(),
+            (title.as_ref() as &NSView).retain(),
+            flexible_space(mtm),
+            (attention.as_ref() as &NSView).retain(),
+            (count.as_ref() as &NSView).retain(),
+            (chevron.as_ref() as &NSView).retain(),
+        ]);
+
+        let hit = control.view();
+        hit.setTranslatesAutoresizingMaskIntoConstraints(false);
+        if let Some(button) = hit.downcast_ref::<NSButton>() {
+            button.setBordered(false);
+            button.setTransparent(true);
+            button.setTitle(&NSString::from_str(""));
+        }
+
+        container.addSubview(&line.stack);
+        container.addSubview(hit);
+        constraints(&[
+            line.stack
+                .leadingAnchor()
+                .constraintEqualToAnchor(&container.leadingAnchor()),
+            line.stack
+                .trailingAnchor()
+                .constraintEqualToAnchor(&container.trailingAnchor()),
+            line.stack
+                .topAnchor()
+                .constraintEqualToAnchor(&container.topAnchor()),
+            line.stack
+                .bottomAnchor()
+                .constraintEqualToAnchor(&container.bottomAnchor()),
+            hit.leadingAnchor()
+                .constraintEqualToAnchor(&container.leadingAnchor()),
+            hit.trailingAnchor()
+                .constraintEqualToAnchor(&container.trailingAnchor()),
+            hit.topAnchor()
+                .constraintEqualToAnchor(&container.topAnchor()),
+            hit.bottomAnchor()
+                .constraintEqualToAnchor(&container.bottomAnchor()),
+        ]);
+
+        Self {
+            container,
+            icon,
+            title,
+            attention,
+            count,
+            chevron,
+            control,
+            symbol: String::new(),
+            expanded: None,
+        }
+    }
+
+    fn update(&mut self, node: &Node, surface: &Surface) {
+        let meta = metadata(node);
+        let title_str = meta["title"]
+            .as_str()
+            .map(str::to_owned)
+            .unwrap_or_else(|| button_title(surface, node));
+        let ns_title = NSString::from_str(&title_str);
+        if self.title.stringValue() != ns_title {
+            self.title.setStringValue(&ns_title);
+        }
+
+        let count_str = meta["count"]
+            .as_u64()
+            .map(|n| n.to_string())
+            .unwrap_or_default();
+        let ns_count = NSString::from_str(&count_str);
+        if self.count.stringValue() != ns_count {
+            self.count.setStringValue(&ns_count);
+        }
+
+        let attn = meta["attention"].as_u64().unwrap_or(0);
+        if attn > 0 {
+            let attn_text = NSString::from_str(&format!("{attn} needs attention"));
+            if self.attention.stringValue() != attn_text {
+                self.attention.setStringValue(&attn_text);
+            }
+            self.attention.setHidden(false);
+        } else {
+            self.attention.setHidden(true);
+        }
+
+        let symbol = meta["symbol"].as_str().unwrap_or("puzzlepiece.extension");
+        if self.symbol != symbol {
+            self.symbol = symbol.to_owned();
+            let image = NSImage::imageWithSystemSymbolName_accessibilityDescription(
+                &NSString::from_str(symbol),
+                None,
+            );
+            self.icon.setImage(image.as_deref());
+        }
+
+        let expanded = meta["expanded"].as_bool().unwrap_or(false);
+        if self.expanded != Some(expanded) {
+            self.expanded = Some(expanded);
+            let chevron_name = if expanded {
+                "chevron.down"
+            } else {
+                "chevron.right"
+            };
+            let image = NSImage::imageWithSystemSymbolName_accessibilityDescription(
+                &NSString::from_str(chevron_name),
+                None,
+            )
+            .and_then(|img| {
+                img.imageWithSymbolConfiguration(
+                    &NSImageSymbolConfiguration::configurationWithPointSize_weight_scale(
+                        text_size().xs as f64,
+                        unsafe { NSFontWeightSemibold },
+                        NSImageSymbolScale::Medium,
+                    ),
+                )
+            });
+            self.chevron.setImage(image.as_deref());
+        }
+
+        self.control.update(&Value::Null, &[], disabled(node));
+        let hit = self.control.view();
+        hit.setAccessibilityLabel(Some(&NSString::from_str(label(node))));
+        if let Some(button) = hit.downcast_ref::<NSButton>() {
+            button.setTitle(&NSString::from_str(""));
+        }
+    }
+}
+
 enum Widget {
     Pile(Pile),
     Group(Group),
     Header(Pile, Retained<NSView>, usize),
     Row(Row),
+    DisclosureRow(DisclosureRow),
     Virtual(VirtualList),
     Control(FormControl),
     Text {
@@ -1054,6 +1248,7 @@ impl Widget {
             Self::Pile(value) | Self::Header(value, ..) => &value.stack,
             Self::Group(value) => &value.box_view,
             Self::Row(value) => value.view(),
+            Self::DisclosureRow(value) => &value.container,
             Self::Virtual(value) => &value.scroll,
             Self::Control(value) => value.view(),
             Self::Text { container, .. } => container,
@@ -1101,6 +1296,7 @@ impl Render<'_, '_> {
             .unwrap_or_else(|| self.create(node, component));
         match &mut widget {
             Widget::Group(group) => group.set(self.children(&node.children)),
+            Widget::DisclosureRow(row) => row.update(node, self.surface),
             Widget::Virtual(list) => list.update(node, self.surface, self.children(&node.children)),
             Widget::Row(row) => {
                 let mut leading = None;
@@ -1290,6 +1486,49 @@ impl Render<'_, '_> {
                 .detach();
             }
             return Widget::Virtual(VirtualList::new(mtm, tx));
+        }
+        if layout(node) == "disclosureRow" {
+            let (tx, rx) = async_channel::unbounded();
+            let name = label(node);
+            let identifier = semantic(node).unwrap_or(name);
+            let control = FormControl::new(
+                &ControlSpec {
+                    kind: Kind::Push,
+                    label: "",
+                    identifier,
+                    value: &Value::Null,
+                    options: Vec::new(),
+                    disabled: disabled(node),
+                    default: false,
+                    destructive: false,
+                    inline: false,
+                    quiet: true,
+                    pull: false,
+                    tint: None,
+                    symbol: None,
+                    glass: false,
+                    well: false,
+                },
+                self.tokens,
+                tx,
+            );
+            let (id, generation) = (node.id, self.generation);
+            if let Some(cx) = self.cx.as_deref_mut() {
+                cx.spawn(async move |owner, cx| {
+                    while let Ok(value) = rx.recv().await {
+                        if owner
+                            .update(cx, |owner, cx| {
+                                owner.settings_control(generation, id, Kind::Push, value, cx);
+                            })
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                })
+                .detach();
+            }
+            return Widget::DisclosureRow(DisclosureRow::new(mtm, control));
         }
         if layout(node) == "help" {
             return Widget::Help(help_button(mtm, &text(self.surface, node)));

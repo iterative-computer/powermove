@@ -3774,7 +3774,14 @@ impl Editor {
                             this.resize_live = true;
                             let mut layout = original.clone();
                             if let Some(geometry) = &this.resize_geometry {
-                                layout.resize_from_geometry(d, delta, this.dock_bounds, &this.tokens, geometry, true);
+                                layout.resize_from_geometry(
+                                    d,
+                                    delta,
+                                    this.dock_bounds,
+                                    &this.tokens,
+                                    geometry,
+                                    Some(&this.dock_natural_heights),
+                                );
                             }
                             if layout != this.layout {
                                 this.layout = layout;
@@ -3881,7 +3888,7 @@ impl Editor {
                         this.dock_bounds,
                         &this.tokens,
                         &this.geometry,
-                        true,
+                        Some(&this.dock_natural_heights),
                     );
                     this.save();
                     cx.notify();
@@ -5162,7 +5169,7 @@ impl Editor {
                                     this.dock_bounds,
                                     &this.tokens,
                                     &this.geometry,
-                                    true,
+                                    Some(&this.dock_natural_heights),
                                 )
                             {
                                 this.slides.armed = true;

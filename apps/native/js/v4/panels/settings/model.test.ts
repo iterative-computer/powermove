@@ -585,13 +585,26 @@ test("extension categories combine search, capability and status", async () => {
   model.dispose();
 });
 
-test.skip("extension disclosure persists across navigation (pending adapter)", () => {
-  const { model } = fixture({ extensions: [extension()] });
+test("extension disclosure starts collapsed, persists across navigation, and auto-expands on search or type filter", () => {
+  const { model } = fixture({
+    extensions: [
+      { ...extension(0), type: "Effects" },
+      { ...extension(1), type: "Panels" },
+    ],
+  });
   model.show("extensions");
   expect(model.extensionGroupOpen("Effects")).toBe(false);
+  expect(model.extensionGroupOpen("Panels")).toBe(false);
   model.setExtensionGroupOpen("Effects", true);
   model.select("general");
   model.select("extensions");
   expect(model.extensionGroupOpen("Effects")).toBe(true);
+  expect(model.extensionGroupOpen("Panels")).toBe(false);
+  model.filterExtensions("", "Panels");
+  expect(model.extensionGroupOpen("Panels")).toBe(true);
+  model.filterExtensions("", "All Types");
+  expect(model.extensionGroupOpen("Panels")).toBe(false);
+  model.filterExtensions("Fixture 1");
+  expect(model.extensionGroupOpen("Panels")).toBe(true);
   model.dispose();
 });

@@ -27,6 +27,7 @@ fn main() {
     macos::scrolled_out(mtm);
     macos::lazy_in_regions(mtm);
     macos::vanished_region(mtm);
+    macos::occluded_native_control(mtm);
     println!("hosted_present: ok");
 }
 #[cfg(not(target_os = "macos"))]
@@ -724,11 +725,18 @@ mod macos {
             assert!(!probe::pending(&gpui), "a field at rest moved at {y}");
             assert!(!probe::place(&gpui));
         }
-        // Clicked: its editor shows where the row now is.
+        // Clicked: its editor shows where the row now is, stays open, and takes the keyboard.
         field.begin_editing();
         field.stage(rect(10., 200., 90., 22.), clip);
         probe::painted(&gpui);
         assert!(probe::place(&gpui), "the editor shows");
+        assert!(field.is_editing(), "dense number field must stay in editing mode after focusing");
+        assert!(field.snapshot_visible(), "dense number field wrapper must stay visible");
+        assert!(field.has_keyboard(), "dense number field must hold AppKit's field editor");
+        assert!(
+            field.take_events().is_empty(),
+            "focusing a dense number field must not immediately end/commit the edit"
+        );
         drop(field);
         // A control below its clip (scrolled out), moving on below it.
         let button: Retained<NSView> = unsafe {
@@ -909,15 +917,15 @@ mod macos {
         assert!(probe::place(&gpui));
         assert!(!slot.wrapper().isHidden());
         assert!(unsafe { slot.wrapper().superview() }.is_some_and(|v| v == content));
-        // The wrapper keeps 8 pt around the control for a glass rim and
-        // shadow (P-SLOT-BLEED); the control stands at its bounds inside it.
-        assert_eq!(slot.wrapper().frame(), rect(2., 248., 96., 40.));
+        // The wrapper keeps 24 pt around the control for a glass rim and
+        // shadow (P-SLOT-BLEED), clamped to the clip; the control stands at its bounds inside it.
+        assert_eq!(slot.wrapper().frame(), rect(0., 232., 114., 68.));
         let control = slot
             .wrapper()
             .subviews()
             .firstObject()
             .expect("the control");
-        assert_eq!(control.frame(), rect(8., 8., 80., 24.));
+        assert_eq!(control.frame(), rect(10., 24., 80., 24.));
         // A press in the bleed, outside the control, is GPUI's (a point in
         // the content view's coordinates); one on the control is the control's.
         assert!(slot.wrapper().hitTest(NSPoint::new(4., 250.)).is_none());
@@ -935,7 +943,7 @@ mod macos {
         slot.stage(rect(10., 100., 80., 24.), clip);
         probe::painted(&gpui);
         assert!(probe::place(&gpui));
-        assert_eq!(slot.wrapper().frame(), rect(2., 168., 96., 40.));
+        assert_eq!(slot.wrapper().frame(), rect(0., 152., 114., 72.));
         // Paint E leaves it out: the present hides it.
         probe::painted(&gpui);
         assert!(probe::pending(&gpui));
@@ -1134,6 +1142,66 @@ mod macos {
         // And hidden again with Home.
         viewer_slot::show(&view, &layer, false);
         assert!(view.isHidden());
+        window.close();
+    }
+
+    /// An opaque GPUI popover (such as Inspector's color picker) hides native
+    /// controls beneath it whether those controls are staged before or after
+    /// `occlude_below` (including via `keep()` on another panel), and they
+    /// reappear on the next paint once the overlay closes.
+    pub fn occluded_native_control(mtm: MainThreadMarker) {
+        use gpui_macos::native_control::occlude_below;
+        let rect =
+            |x: f64, y: f64, w: f64, h: f64| NSRect::new(NSPoint::new(x, y), NSSize::new(w, h));
+        let window = unsafe {
+            NSWindow::initWithContentRect_styleMask_backing_defer(
+                NSWindow::alloc(mtm),
+                rect(-20000., -20000., 400., 300.),
+                NSWindowStyleMask::Borderless,
+                NSBackingStoreType::Buffered,
+                true,
+            )
+        };
+        unsafe { window.setReleasedWhenClosed(false) };
+        let content = window.contentView().expect("a content view");
+        let gpui = NSView::initWithFrame(NSView::alloc(mtm), content.bounds());
+        content.addSubview(&gpui);
+        let button: Retained<NSView> = Retained::into_super(Retained::into_super(
+            NSButton::initWithFrame(NSButton::alloc(mtm), NSRect::ZERO),
+        ));
+        let slot = NativeControlSlot::new(&gpui, button);
+        let bounds = rect(100., 120., 80., 24.);
+        let clip = rect(0., 0., 400., 300.);
+        let overlay = rect(80., 100., 140., 120.);
+
+        // Visible normally.
+        slot.stage(bounds, clip);
+        probe::painted(&gpui);
+        assert!(probe::place(&gpui));
+        assert!(!slot.wrapper().isHidden());
+
+        // Control staged BEFORE overlay is hidden.
+        slot.stage(bounds, clip);
+        occlude_below(&gpui, overlay);
+        probe::painted(&gpui);
+        assert!(probe::place(&gpui));
+        assert!(slot.wrapper().isHidden(), "staged before overlay must hide");
+
+        // Overlay staged BEFORE another panel keeps/stages the control still hides it.
+        occlude_below(&gpui, overlay);
+        slot.keep();
+        probe::painted(&gpui);
+        probe::place(&gpui);
+        assert!(slot.wrapper().isHidden(), "kept after overlay must stay hidden");
+
+        // Overlay closes: control reappears on the next paint.
+        slot.keep();
+        probe::painted(&gpui);
+        assert!(probe::place(&gpui));
+        assert!(!slot.wrapper().isHidden(), "control must reappear after overlay closes");
+
+        drop(slot);
+        probe::forget(&gpui);
         window.close();
     }
 }

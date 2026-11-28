@@ -6032,6 +6032,39 @@ fn double_clicking_precomp_and_group_in_timeline_focuses_like_a_composition(
     );
 }
 
+#[gpui::test]
+fn keyframe_at_zero_drags_keyframe_instead_of_column_splitter(cx: &mut TestAppContext) {
+    let mut s = stage(cx, 1);
+    let ids = keyed(&mut s, cx, &[0., 1.]);
+    let before_column = s.surface.read_with(&s.vcx, |t, _| t.layer_column());
+    let key = property_key_center(&mut s, "l0", "opacity");
+    // Grab slightly left of the t = 0 diamond center (overlapping the layers
+    // column divider / splitter hit zone) and drag right: this must drag the
+    // keyframe, never resize the layers column.
+    let from = key + point(px(-2.), px(0.));
+    let pps = s.surface.read_with(&s.vcx, |t, _| t.pps());
+    let to = from + point(px((0.5 * pps) as f32), px(0.));
+    s.vcx
+        .simulate_mouse_down(from, MouseButton::Left, Modifiers::none());
+    s.idle(cx);
+    s.vcx
+        .simulate_mouse_move(to, MouseButton::Left, Modifiers::none());
+    s.idle(cx);
+    s.vcx
+        .simulate_mouse_up(to, MouseButton::Left, Modifiers::none());
+    s.idle(cx);
+    let after_column = s.surface.read_with(&s.vcx, |t, _| t.layer_column());
+    assert!(
+        (after_column - before_column).abs() < 1e-3,
+        "dragging a keyframe at t=0 must not resize the layers list column ({before_column} -> {after_column})"
+    );
+    assert!(
+        key_time(&s, &ids[0]) > 0.25,
+        "keyframe at t=0 must move when dragged across the divider, got {}",
+        key_time(&s, &ids[0])
+    );
+}
+
 // Headless measurements through mounted app objects and their kernel workers.
 #[path = "drag_latency_timeline_tests.rs"]
 mod drag_latency_metrics;

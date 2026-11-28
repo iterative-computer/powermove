@@ -46,6 +46,287 @@ pub struct SvgDocument {
     tree: usvg::Tree,
 }
 
+/// One cubic Bezier vertex extracted from an SVG path, with tangents relative
+/// to `(x, y)` in layer pixels centered on the SVG's viewBox.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SvgVertex {
+    pub x: f64,
+    pub y: f64,
+    pub in_x: f64,
+    pub in_y: f64,
+    pub out_x: f64,
+    pub out_y: f64,
+}
+
+/// One editable vector contour extracted from an SVG document.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SvgPath {
+    pub name: String,
+    pub vertices: Vec<SvgVertex>,
+    pub closed: bool,
+    pub fill_enabled: bool,
+    pub fill: String,
+    /// Percent `0..=100`.
+    pub fill_opacity: f64,
+    pub stroke: String,
+    pub stroke_width: f64,
+    /// Percent `0..=100`.
+    pub stroke_opacity: f64,
+    pub fill_group: Option<String>,
+    pub fill_rule: &'static str,
+}
+
+/// Editable vector geometry extracted from an SVG for native shape layers.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SvgVector {
+    pub width: f64,
+    pub height: f64,
+    pub compound: bool,
+    pub paths: Vec<SvgPath>,
+}
+
+fn hex_color(c: usvg::Color) -> String {
+    format!("#{:02x}{:02x}{:02x}", c.red, c.green, c.blue)
+}
+
+fn paint_color(paint: &usvg::Paint) -> (String, f64) {
+    match paint {
+        usvg::Paint::Color(c) => (hex_color(*c), 1.0),
+        usvg::Paint::LinearGradient(g) => g
+            .stops()
+            .first()
+            .map(|s| (hex_color(s.color()), f64::from(s.opacity().get())))
+            .unwrap_or_else(|| ("#ffffff".into(), 1.0)),
+        usvg::Paint::RadialGradient(g) => g
+            .stops()
+            .first()
+            .map(|s| (hex_color(s.color()), f64::from(s.opacity().get())))
+            .unwrap_or_else(|| ("#ffffff".into(), 1.0)),
+        usvg::Paint::Pattern(_) => ("#808080".into(), 1.0),
+    }
+}
+
+fn transform_point(t: tiny_skia::Transform, p: tiny_skia::Point, cx: f64, cy: f64) -> (f64, f64) {
+    let x = f64::from(t.sx) * f64::from(p.x) + f64::from(t.kx) * f64::from(p.y) + f64::from(t.tx);
+    let y = f64::from(t.ky) * f64::from(p.x) + f64::from(t.sy) * f64::from(p.y) + f64::from(t.ty);
+    (x - cx, y - cy)
+}
+
+fn extract_subpaths(
+    data: &tiny_skia::Path,
+    t: tiny_skia::Transform,
+    cx: f64,
+    cy: f64,
+) -> Vec<(Vec<SvgVertex>, bool)> {
+    let mut subpaths: Vec<(Vec<SvgVertex>, bool)> = Vec::new();
+    let mut current: Vec<SvgVertex> = Vec::new();
+    let mut closed = false;
+
+    let flush = |current: &mut Vec<SvgVertex>,
+                 closed: &mut bool,
+                 subpaths: &mut Vec<(Vec<SvgVertex>, bool)>| {
+        if current.len() >= 2 {
+            if *closed && current.len() > 2 {
+                let first = &current[0];
+                let last = &current[current.len() - 1];
+                if (first.x - last.x).hypot(first.y - last.y) < 1e-4 {
+                    let (in_x, in_y) = (last.in_x, last.in_y);
+                    current.pop();
+                    current[0].in_x = in_x;
+                    current[0].in_y = in_y;
+                }
+            }
+            subpaths.push((std::mem::take(current), *closed));
+        } else {
+            current.clear();
+        }
+        *closed = false;
+    };
+
+    for seg in data.segments() {
+        match seg {
+            tiny_skia::PathSegment::MoveTo(p) => {
+                flush(&mut current, &mut closed, &mut subpaths);
+                let (x, y) = transform_point(t, p, cx, cy);
+                current.push(SvgVertex {
+                    x,
+                    y,
+                    in_x: 0.0,
+                    in_y: 0.0,
+                    out_x: 0.0,
+                    out_y: 0.0,
+                });
+            }
+            tiny_skia::PathSegment::LineTo(p) => {
+                let (x, y) = transform_point(t, p, cx, cy);
+                if let Some(last) = current.last()
+                    && (x - last.x).hypot(y - last.y) < 1e-5
+                {
+                    continue;
+                }
+                current.push(SvgVertex {
+                    x,
+                    y,
+                    in_x: 0.0,
+                    in_y: 0.0,
+                    out_x: 0.0,
+                    out_y: 0.0,
+                });
+            }
+            tiny_skia::PathSegment::QuadTo(c, p) => {
+                let (qcx, qcy) = transform_point(t, c, cx, cy);
+                let (x, y) = transform_point(t, p, cx, cy);
+                let Some(last) = current.last_mut() else {
+                    continue;
+                };
+                let (x0, y0) = (last.x, last.y);
+                let c1x = x0 + (2.0 / 3.0) * (qcx - x0);
+                let c1y = y0 + (2.0 / 3.0) * (qcy - y0);
+                let c2x = x + (2.0 / 3.0) * (qcx - x);
+                let c2y = y + (2.0 / 3.0) * (qcy - y);
+                last.out_x = c1x - x0;
+                last.out_y = c1y - y0;
+                current.push(SvgVertex {
+                    x,
+                    y,
+                    in_x: c2x - x,
+                    in_y: c2y - y,
+                    out_x: 0.0,
+                    out_y: 0.0,
+                });
+            }
+            tiny_skia::PathSegment::CubicTo(c1, c2, p) => {
+                let (c1x, c1y) = transform_point(t, c1, cx, cy);
+                let (c2x, c2y) = transform_point(t, c2, cx, cy);
+                let (x, y) = transform_point(t, p, cx, cy);
+                let Some(last) = current.last_mut() else {
+                    continue;
+                };
+                last.out_x = c1x - last.x;
+                last.out_y = c1y - last.y;
+                current.push(SvgVertex {
+                    x,
+                    y,
+                    in_x: c2x - x,
+                    in_y: c2y - y,
+                    out_x: 0.0,
+                    out_y: 0.0,
+                });
+            }
+            tiny_skia::PathSegment::Close => {
+                closed = true;
+                flush(&mut current, &mut closed, &mut subpaths);
+            }
+        }
+    }
+    flush(&mut current, &mut closed, &mut subpaths);
+    subpaths
+}
+
+fn collect_group(
+    group: &usvg::Group,
+    parent_opacity: f64,
+    cx: f64,
+    cy: f64,
+    next_group: &mut usize,
+    compound: &mut bool,
+    out: &mut Vec<SvgPath>,
+) {
+    let opacity = (parent_opacity * f64::from(group.opacity().get())).clamp(0.0, 1.0);
+    if opacity <= 0.0 {
+        return;
+    }
+    for node in group.children() {
+        match node {
+            usvg::Node::Group(g) => {
+                collect_group(g, opacity, cx, cy, next_group, compound, out);
+            }
+            usvg::Node::Text(t) => {
+                collect_group(t.flattened(), opacity, cx, cy, next_group, compound, out);
+            }
+            usvg::Node::Path(p) => {
+                if !p.is_visible() {
+                    continue;
+                }
+                let (fill_enabled, fill, fill_opacity, fill_rule) = match p.fill() {
+                    Some(fill) => {
+                        let (color, paint_a) = paint_color(fill.paint());
+                        let alpha = (f64::from(fill.opacity().get()) * paint_a * opacity * 100.0)
+                            .clamp(0.0, 100.0);
+                        let rule = match fill.rule() {
+                            usvg::FillRule::EvenOdd => "evenodd",
+                            usvg::FillRule::NonZero => "nonzero",
+                        };
+                        (alpha > 0.0, color, alpha, rule)
+                    }
+                    None => (false, "#ffffff".into(), 100.0, "nonzero"),
+                };
+                let t = p.abs_transform();
+                let sx = f64::from(t.sx).hypot(f64::from(t.ky));
+                let sy = f64::from(t.kx).hypot(f64::from(t.sy));
+                let scale = ((sx + sy) * 0.5).max(1e-6);
+                let (stroke, stroke_width, stroke_opacity) = match p.stroke() {
+                    Some(stroke) => {
+                        let (color, paint_a) = paint_color(stroke.paint());
+                        let alpha =
+                            (f64::from(stroke.opacity().get()) * paint_a * opacity * 100.0)
+                                .clamp(0.0, 100.0);
+                        let width = if alpha > 0.0 {
+                            f64::from(stroke.width().get()) * scale
+                        } else {
+                            0.0
+                        };
+                        (color, width, alpha)
+                    }
+                    None => ("#ffffff".into(), 0.0, 100.0),
+                };
+                if !fill_enabled && stroke_width <= 0.0 {
+                    continue;
+                }
+                let subpaths = extract_subpaths(p.data(), t, cx, cy);
+                if subpaths.is_empty() {
+                    continue;
+                }
+                let is_compound = subpaths.len() > 1;
+                let fill_group = if is_compound {
+                    *compound = true;
+                    let id = *next_group;
+                    *next_group += 1;
+                    Some(id.to_string())
+                } else {
+                    None
+                };
+                let base_name = if p.id().is_empty() {
+                    None
+                } else {
+                    Some(p.id().to_owned())
+                };
+                for (idx, (vertices, closed)) in subpaths.into_iter().enumerate() {
+                    let name = match &base_name {
+                        Some(base) if is_compound => format!("{base} {}", idx + 1),
+                        Some(base) => base.clone(),
+                        None => format!("Path {}", out.len() + 1),
+                    };
+                    out.push(SvgPath {
+                        name,
+                        vertices,
+                        closed,
+                        fill_enabled,
+                        fill: fill.clone(),
+                        fill_opacity,
+                        stroke: stroke.clone(),
+                        stroke_width,
+                        stroke_opacity,
+                        fill_group: fill_group.clone(),
+                        fill_rule,
+                    });
+                }
+            }
+            usvg::Node::Image(_) => {}
+        }
+    }
+}
+
 impl SvgDocument {
     pub fn open(path: &Path) -> Result<SvgDocument> {
         let data = std::fs::read(path)?;
@@ -62,6 +343,31 @@ impl SvgDocument {
     pub fn size(&self) -> (f64, f64) {
         let s = self.tree.size();
         (f64::from(s.width()), f64::from(s.height()))
+    }
+
+    /// Extracts editable cubic Bezier vector contours centered around `(0, 0)`
+    /// for creating native shape layers.
+    pub fn extract_vector(&self) -> SvgVector {
+        let (width, height) = self.size();
+        let (cx, cy) = (width / 2.0, height / 2.0);
+        let mut paths = Vec::new();
+        let mut next_group = 0usize;
+        let mut compound = false;
+        collect_group(
+            self.tree.root(),
+            1.0,
+            cx,
+            cy,
+            &mut next_group,
+            &mut compound,
+            &mut paths,
+        );
+        SvgVector {
+            width,
+            height,
+            compound,
+            paths,
+        }
     }
 
     /// Rasterizes the whole document stretched to `width` × `height`.
@@ -308,5 +614,50 @@ mod tests {
             utf8_source(body.as_bytes()),
             std::borrow::Cow::Borrowed(_)
         ));
+    }
+
+    #[test]
+    fn extracts_vector_paths_curves_and_compound_holes() {
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="80" viewBox="0 0 100 80">
+          <g opacity="0.5" transform="translate(10, 0)">
+            <rect id="box" x="0" y="10" width="20" height="20" fill="#ff0000" stroke="#00ff00" stroke-width="2"/>
+          </g>
+          <path id="curve" d="M 0 0 Q 20 0 20 20" fill="none" stroke="#0000ff" stroke-width="3"/>
+          <path id="donut" fill="#112233" fill-rule="evenodd" d="M 10 10 H 90 V 70 H 10 Z M 30 20 H 70 V 60 H 30 Z"/>
+        </svg>"##;
+        let doc = SvgDocument::from_data(svg.as_bytes()).unwrap();
+        let vec = doc.extract_vector();
+        assert_eq!((vec.width, vec.height), (100.0, 80.0));
+        assert!(vec.compound);
+        assert_eq!(vec.paths.len(), 4);
+
+        let rect = &vec.paths[0];
+        assert_eq!(rect.name, "box");
+        assert!(rect.closed);
+        assert!(rect.fill_enabled);
+        assert_eq!(rect.fill, "#ff0000");
+        assert!((rect.fill_opacity - 50.0).abs() < 1e-3);
+        assert_eq!(rect.stroke, "#00ff00");
+        assert!((rect.stroke_width - 2.0).abs() < 1e-3);
+        assert_eq!(rect.vertices.len(), 4);
+        // x=0 + translate(10) - cx(50) = -40, y=10 - cy(40) = -30
+        assert!((rect.vertices[0].x - (-40.0)).abs() < 1e-3);
+        assert!((rect.vertices[0].y - (-30.0)).abs() < 1e-3);
+
+        let curve = &vec.paths[1];
+        assert!(!curve.closed);
+        assert!(!curve.fill_enabled);
+        assert_eq!(curve.stroke, "#0000ff");
+        assert_eq!(curve.vertices.len(), 2);
+        assert!(curve.vertices[0].out_x.abs() > 1.0);
+        assert!(curve.vertices[1].in_y.abs() > 1.0);
+
+        let outer = &vec.paths[2];
+        let inner = &vec.paths[3];
+        assert!(outer.fill_group.is_some());
+        assert_eq!(outer.fill_group, inner.fill_group);
+        assert_eq!(outer.fill_rule, "evenodd");
+        assert_eq!(inner.fill_rule, "evenodd");
+        assert_eq!(outer.fill, "#112233");
     }
 }

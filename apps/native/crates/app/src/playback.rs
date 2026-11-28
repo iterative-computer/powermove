@@ -104,18 +104,29 @@ pub struct FrameOutline(Option<Retained<AnyObject>>);
 impl FrameOutline {
     pub fn show(&mut self, host: &pm_shell::Host, visible: bool, color: u32, width: f32) {
         let metal = host.viewer_layer();
-        let parent = foreign_types::ForeignType::as_ptr(&metal) as *mut AnyObject;
-        let outline = self.0.get_or_insert_with(|| unsafe {
-            let l: Retained<AnyObject> =
-                Retained::from_raw(msg_send![objc2::class!(CALayer), new]).unwrap();
-            let _: () = msg_send![parent, addSublayer: &*l];
-            // kCALayerWidthSizable | kCALayerHeightSizable: tracks the shell's frame changes.
-            let _: () = msg_send![&*l, setAutoresizingMask: 2u32 | 16u32];
-            l
-        });
+        self.show_on(
+            foreign_types::ForeignType::as_ptr(&metal) as *mut AnyObject,
+            visible,
+            color,
+            width,
+        );
+    }
+
+    fn show_on(&mut self, parent: *mut AnyObject, visible: bool, color: u32, width: f32) {
+        if !visible && self.0.is_none() {
+            return;
+        }
         unsafe {
             let _: () = msg_send![objc2::class!(CATransaction), begin];
             let _: () = msg_send![objc2::class!(CATransaction), setDisableActions: true];
+            let outline = self.0.get_or_insert_with(|| {
+                let l: Retained<AnyObject> =
+                    Retained::from_raw(msg_send![objc2::class!(CALayer), new]).unwrap();
+                let _: () = msg_send![parent, addSublayer: &*l];
+                // kCALayerWidthSizable | kCALayerHeightSizable: tracks the shell's frame changes.
+                let _: () = msg_send![&*l, setAutoresizingMask: 2u32 | 16u32];
+                l
+            });
             let bounds: NSRect = msg_send![parent, bounds];
             let w = width as f64;
             let _: () = msg_send![&**outline, setFrame: NSRect::new(
@@ -132,7 +143,10 @@ impl Drop for FrameOutline {
     fn drop(&mut self) {
         if let Some(layer) = &self.0 {
             unsafe {
+                let _: () = msg_send![objc2::class!(CATransaction), begin];
+                let _: () = msg_send![objc2::class!(CATransaction), setDisableActions: true];
                 let _: () = msg_send![&**layer, removeFromSuperlayer];
+                let _: () = msg_send![objc2::class!(CATransaction), commit];
             }
         }
     }
@@ -193,7 +207,10 @@ impl Placeholder {
 impl Drop for Placeholder {
     fn drop(&mut self) {
         unsafe {
+            let _: () = msg_send![objc2::class!(CATransaction), begin];
+            let _: () = msg_send![objc2::class!(CATransaction), setDisableActions: true];
             let _: () = msg_send![&*self.layer, removeFromSuperlayer];
+            let _: () = msg_send![objc2::class!(CATransaction), commit];
         }
     }
 }
@@ -735,6 +752,32 @@ mod placeholder_tests {
         assert!(!super::placeholder_kept(Some(7), true, Some(7)), "a new open's poster");
         assert!(!super::placeholder_kept(Some(7), false, Some(8)), "another document");
         assert!(!super::placeholder_kept(None, false, Some(7)), "none shown");
+    }
+
+    #[test]
+    fn frame_outline_never_triggers_implicit_transition_on_viewer_layer() {
+        use objc2::{msg_send, rc::Retained, runtime::AnyObject};
+        let parent: Retained<AnyObject> =
+            unsafe { Retained::from_raw(msg_send![objc2::class!(CALayer), new]).unwrap() };
+        let parent_ptr = Retained::as_ptr(&parent) as *mut AnyObject;
+        let mut outline = super::FrameOutline::default();
+
+        // Hidden outline before creation must not touch the viewer layer's sublayers.
+        outline.show_on(parent_ptr, false, 0x333333, 1.);
+        assert!(outline.0.is_none());
+        let keys: *mut AnyObject = unsafe { msg_send![&*parent, animationKeys] };
+        assert!(keys.is_null(), "hidden FrameOutline triggered animations");
+
+        // Showing and dropping the outline must not attach a CoreAnimation
+        // `transition` fade to the viewer Metal layer.
+        outline.show_on(parent_ptr, true, 0x333333, 1.);
+        assert!(outline.0.is_some());
+        let keys: *mut AnyObject = unsafe { msg_send![&*parent, animationKeys] };
+        assert!(keys.is_null(), "FrameOutline::show triggered implicit transition");
+
+        drop(outline);
+        let keys: *mut AnyObject = unsafe { msg_send![&*parent, animationKeys] };
+        assert!(keys.is_null(), "FrameOutline::drop triggered implicit transition");
     }
 }
 

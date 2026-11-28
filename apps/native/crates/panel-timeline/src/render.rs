@@ -3217,10 +3217,16 @@ impl Frame {
         let op = self
             .ops
             .iter()
-            .filter(|o| !o.decorative && o.id.starts_with("key:") && o.clip.is_none_or(|clip| clip.contains(x, y)))
+            .filter(|o| !o.decorative && o.id.starts_with("key:"))
             .filter(|o| {
                 let (cx, cy) = centre(o);
-                (cx - x).abs() < reach && (cy - y).abs() <= row / 2.
+                let visible = o.clip.is_none_or(|clip| {
+                    y >= clip.y
+                        && y < clip.y + clip.height
+                        && cx >= clip.x - 1.
+                        && cx <= clip.x + clip.width + 1.
+                });
+                visible && (cx - x).abs() < reach && (cy - y).abs() <= row / 2.
             })
             .min_by(|a, b| (centre(a).0 - x).abs().total_cmp(&(centre(b).0 - x).abs()))?;
         key_identity(op)

@@ -241,11 +241,33 @@
   // Measure contribution content without running an idle measurement loop.
   const contributionHeight = (root) => {
     const origin = root.getBoundingClientRect().top;
-    let height = root.scrollHeight;
+    const scrollTop = root.scrollTop || 0;
+    const children = root.children?.length ? [...root.children] : null;
+    let height = children ? 0 : root.scrollHeight;
+    if (children) {
+      const rootStyle = getComputedStyle(root) || {};
+      const padBottom = parseFloat(rootStyle.paddingBottom) || 0;
+      for (const child of children) {
+        const style = getComputedStyle(child) || {};
+        if (style.position === 'fixed' || style.display === 'none') continue;
+        const marginBottom = parseFloat(style.marginBottom) || 0;
+        height = Math.max(
+          height,
+          child.getBoundingClientRect().bottom - origin + scrollTop + marginBottom + padBottom,
+        );
+      }
+      if (root.clientHeight > 0 && root.scrollHeight > root.clientHeight + 1) {
+        height = Math.max(height, root.scrollHeight);
+      }
+      if (height <= 0) height = root.scrollHeight;
+    }
     for (const node of root.querySelectorAll('*')) {
       const style = getComputedStyle(node);
       if (style.position === 'fixed' || !['auto', 'scroll'].includes(style.overflowY)) continue;
-      height = Math.max(height, node.getBoundingClientRect().bottom - origin + Math.max(0, node.scrollHeight - node.clientHeight));
+      height = Math.max(
+        height,
+        node.getBoundingClientRect().bottom - origin + scrollTop + Math.max(0, node.scrollHeight - node.clientHeight),
+      );
     }
     return height;
   };
@@ -312,6 +334,7 @@
   };
   const contributionBounds = new WeakMap();
   const applyContributionBounds = (root, rect) => {
+    const prev = contributionBounds.get(root);
     const bounds = {
       display: 'block', position: 'fixed', left: rect.x + 'px', top: rect.y + 'px',
       width: rect.w + 'px', height: rect.h + 'px', 'box-sizing': 'border-box',
@@ -323,6 +346,7 @@
       if (root.style.getPropertyValue(key) !== value || root.style.getPropertyPriority(key) !== 'important')
         root.style.setProperty(key, value, 'important');
     }
+    if (!prev || Math.abs(prev.w - rect.w) > 0.5) measureContributions();
   };
   const restoreContributionBounds = (root) => {
     if (slotOwner !== null) {

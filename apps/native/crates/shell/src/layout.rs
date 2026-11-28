@@ -676,7 +676,7 @@ impl Layout {
         natural: Option<&BTreeMap<String, f32>>,
     ) {
         let geometry = self.geometry_impl(bounds, t, natural);
-        self.resize_from_geometry(divider, delta, bounds, t, &geometry, natural.is_some());
+        self.resize_from_geometry(divider, delta, bounds, t, &geometry, natural);
     }
 
     pub(crate) fn resize_from_geometry(
@@ -686,7 +686,7 @@ impl Layout {
         bounds: Rect,
         t: &Tokens,
         geometry: &Geometry,
-        natural: bool,
+        natural: Option<&BTreeMap<String, f32>>,
     ) {
         if !self.placed_in(geometry, divider.dock) {
             return;
@@ -706,12 +706,13 @@ impl Layout {
                 return;
             };
             let total = a + b;
-            let side = natural
+            let side = natural.is_some()
                 && matches!(self.docks[divider.dock].id.as_str(), "left" | "right");
             let groups = &self.docks[divider.dock].groups;
             let least = |g: &Group| {
                 if side {
-                    side_group_resize_floor(g, t, None)
+                    let measured = natural.and_then(|n| n.get(g.active()).copied());
+                    side_group_resize_floor(g, t, measured)
                 } else {
                     group_least(g, t)
                 }
@@ -1687,7 +1688,7 @@ impl Layout {
         natural: Option<&BTreeMap<String, f32>>,
     ) -> bool {
         let geometry = self.geometry_impl(bounds, t, natural);
-        self.reset_split_from_geometry(divider, bounds, t, &geometry, natural.is_some())
+        self.reset_split_from_geometry(divider, bounds, t, &geometry, natural)
     }
 
     pub(crate) fn reset_split_from_geometry(
@@ -1696,7 +1697,7 @@ impl Layout {
         bounds: Rect,
         t: &Tokens,
         geometry: &Geometry,
-        natural: bool,
+        natural: Option<&BTreeMap<String, f32>>,
     ) -> bool {
         let Some(i) = divider.group else {
             return false;
@@ -1986,6 +1987,17 @@ fn dock_floor(d: &Dock, t: &Tokens) -> f32 {
 }
 /// Electron's minimum for a fluid side panel, before content preference.
 pub const SIDE_FLUID_FLOOR: f32 = 200.;
+/// Compact minimum for a non-Properties side panel whose measured content is
+/// genuinely shorter than `SIDE_FLUID_FLOOR` (e.g. Project with 1–2 items),
+/// avoiding wasted empty space while keeping a usable panel body.
+const SIDE_COMPACT_FLOOR: f32 = 120.;
+/// Comfortable height for an auto-sized Agent panel when competing in a
+/// multi-panel column (welcome + composer without empty void).
+const AGENT_COMFORT_FLOOR: f32 = 280.;
+/// Comfortable browsing floor for an already-scrolling list/inspector panel
+/// when trimming excess height to keep sibling panels visible.
+const SCROLLING_PANEL_COMFORT: f32 = 300.;
+const SCROLLING_PROPERTIES_COMFORT: f32 = 280.;
 
 /// Threads reports its pinned composer's height, including when a draft grows.
 fn side_group_minimum(g: &Group, t: &Tokens, measured: Option<f32>) -> f32 {
@@ -2001,8 +2013,12 @@ fn side_group_resize_floor(g: &Group, t: &Tokens, measured: Option<f32>) -> f32 
     let minimum = side_group_minimum(g, t, measured);
     if g.collapsed || g.size.is_some() || g.active() == "agent" {
         minimum
-    } else {
+    } else if is_properties(g.active()) {
         minimum.max(side_panel_floor(g.active()))
+    } else if let Some(h) = measured.filter(|h| h.is_finite() && *h > 0.) {
+        minimum.max(h.clamp(SIDE_COMPACT_FLOOR, SIDE_FLUID_FLOOR))
+    } else {
+        minimum.max(SIDE_FLUID_FLOOR)
     }
 }
 
@@ -2010,8 +2026,16 @@ fn is_properties(id: &str) -> bool {
     matches!(id, "inspector" | "properties")
 }
 
+fn is_agent_panel(id: &str) -> bool {
+    matches!(id, "agent" | "threads" | "chat")
+}
+
 fn side_panel_floor(id: &str) -> f32 {
     if is_properties(id) { 150. } else { SIDE_FLUID_FLOOR }
+}
+
+fn side_panel_fraction(id: &str) -> f32 {
+    if is_properties(id) { 0.8 } else { 0.6 }
 }
 
 /// The automatic floor includes useful content space, capped before long lists
@@ -2031,11 +2055,16 @@ pub fn side_group_floor(g: &Group, window_height: f32, t: &Tokens, natural: Opti
         _ => SIDE_FLUID_FLOOR,
     };
     let preferred = natural.filter(|h| g.active() != "agent" && h.is_finite() && *h > 0.);
-    let floor = side_panel_floor(g.active());
-    let fraction = if is_properties(g.active()) { 0.8 } else { 0.6 };
+    let base_floor = side_panel_floor(g.active());
+    let floor = if preferred.is_some() && !is_properties(g.active()) {
+        SIDE_COMPACT_FLOOR.max(minimum)
+    } else {
+        base_floor
+    };
+    let fraction = side_panel_fraction(g.active());
     preferred
         .unwrap_or(initial)
-        .clamp(floor, (window_height * fraction).max(floor))
+        .clamp(floor, (window_height * fraction).max(base_floor))
         .max(minimum)
 }
 
@@ -2047,6 +2076,14 @@ fn side_group_heights(
     natural: &BTreeMap<String, f32>,
     bases: &BTreeMap<String, f32>,
 ) -> Vec<f32> {
+    let open_count = groups.iter().filter(|g| !g.collapsed).count();
+    let is_auto = |g: &Group| !g.collapsed && g.size.is_none() && !bases.contains_key(&g.tabs[0]);
+    let measured_content = |g: &Group| {
+        (g.active() != "agent")
+            .then(|| natural.get(g.active()).copied())
+            .flatten()
+            .filter(|h| h.is_finite() && *h > 0.)
+    };
     let mut heights: Vec<f32> = groups
         .iter()
         .map(|g| {
@@ -2056,21 +2093,145 @@ fn side_group_heights(
             {
                 basis.max(side_group_resize_floor(g, t, measured))
             } else {
-                side_group_floor(g, window_height, t, measured)
+                let mut h = side_group_floor(g, window_height, t, measured);
+                if is_auto(g) && open_count >= 2 {
+                    let minimum = side_group_minimum(g, t, measured);
+                    let id = g.active();
+                    if is_agent_panel(id) && open_count >= 3 {
+                        let target = (viewport_height * 0.42)
+                            .clamp(minimum.max(AGENT_COMFORT_FLOOR), 400.);
+                        h = h.min(target).max(minimum);
+                    } else if measured_content(g).is_some() {
+                        // In a multi-panel side column (e.g. left dock above the
+                        // timeline), cap huge panels against the column viewport
+                        // rather than the full window so one long list doesn't
+                        // monopolize the column, while finite control panels
+                        // still fit without internal double-scrolling.
+                        let share = if open_count == 2 {
+                            if is_properties(id) { 0.75 } else { 0.72 }
+                        } else {
+                            0.68
+                        };
+                        let cap = (viewport_height * share)
+                            .max(side_group_resize_floor(g, t, measured));
+                        h = h.min(cap).max(minimum);
+                    }
+                }
+                h
             }
         })
         .collect();
     // Properties follows its content even when it is the only group in the
     // column. Its saved splitter height also takes precedence over spare space.
     let fills_column = |g: &Group| !g.collapsed && g.size.is_none() && !is_properties(g.active());
-    let flex = groups.iter().filter(|g| fills_column(g)).count();
     let gaps = t.metrics.dock_gap * groups.len().saturating_sub(1) as f32;
-    let extra = (viewport_height - gaps - heights.iter().sum::<f32>()).max(0.);
-    if flex > 0 {
-        let each = extra / flex as f32;
-        for (g, h) in groups.iter().zip(&mut heights) {
-            if fills_column(g) {
-                *h += each;
+    let available = (viewport_height - gaps).max(0.);
+    let sum: f32 = heights.iter().sum();
+
+    if sum > available && open_count >= 2 {
+        // When a multi-panel column overflows, trim ONLY auto-sized panels that
+        // have painless slack (already-scrolling lists above a comfortable
+        // browsing height, or an auto Agent panel above its idle comfort height).
+        // Compact/finite panels stay unclipped so they never double-scroll, and
+        // panels never get crushed below comfortable minimums.
+        let mut over = sum - available;
+        let slacks: Vec<f32> = groups
+            .iter()
+            .zip(&heights)
+            .map(|(g, &h)| {
+                if !is_auto(g) {
+                    return 0.;
+                }
+                let minimum = side_group_minimum(g, t, natural.get(g.active()).copied());
+                let id = g.active();
+                if is_agent_panel(id) {
+                    (h - minimum.max(AGENT_COMFORT_FLOOR)).max(0.)
+                } else if let Some(content) = measured_content(g)
+                    && content > h + 1.
+                {
+                    let comfort = if is_properties(id) {
+                        SCROLLING_PROPERTIES_COMFORT
+                    } else {
+                        SCROLLING_PANEL_COMFORT
+                    };
+                    let floor = comfort.max(side_group_resize_floor(g, t, Some(content)));
+                    (h - floor).max(0.)
+                } else {
+                    0.
+                }
+            })
+            .collect();
+        let total_slack: f32 = slacks.iter().sum();
+        if total_slack > 0. {
+            let take = over.min(total_slack);
+            for (h, slack) in heights.iter_mut().zip(&slacks) {
+                if *slack > 0. {
+                    *h -= *slack * take / total_slack;
+                }
+            }
+            over -= take;
+        }
+        let _ = over;
+    }
+
+    let mut extra = (available - heights.iter().sum::<f32>()).max(0.);
+    let flex = groups.iter().filter(|g| fills_column(g)).count();
+    if flex > 0 && extra > 0. {
+        // Pass 1: give spare height first to fluid panels whose measured content
+        // is still clipped (`natural > height`) instead of padding short panels
+        // that already show all of their content.
+        let unmet: Vec<f32> = groups
+            .iter()
+            .zip(&heights)
+            .map(|(g, &h)| {
+                if !fills_column(g) {
+                    return 0.;
+                }
+                measured_content(g).map_or(0., |content| (content - h).max(0.))
+            })
+            .collect();
+        let total_unmet: f32 = unmet.iter().sum();
+        if total_unmet > 0. {
+            let take = extra.min(total_unmet);
+            for (h, need) in heights.iter_mut().zip(&unmet) {
+                if *need > 0. {
+                    *h += *need * take / total_unmet;
+                }
+            }
+            extra = (extra - take).max(0.);
+        }
+        // Pass 2: give remaining spare height to naturally expandable fluid
+        // panels (Agent/Threads, unmeasured panels, or still-overflowing lists)
+        // so already-complete compact panels (e.g. Project with 2 items) don't
+        // accumulate dead empty space.
+        if extra > 0. {
+            let expandable: Vec<usize> = groups
+                .iter()
+                .enumerate()
+                .filter(|&(i, g)| {
+                    fills_column(g)
+                        && (is_agent_panel(g.active())
+                            || measured_content(g).is_none_or(|content| content > heights[i] + 1.))
+                })
+                .map(|(i, _)| i)
+                .collect();
+            if !expandable.is_empty() {
+                let each = extra / expandable.len() as f32;
+                for i in expandable {
+                    heights[i] += each;
+                }
+                extra = 0.;
+            }
+        }
+        // Pass 3: every fluid panel already shows 100% of its content and none
+        // is an expandable container; share any leftover space evenly among the
+        // fluid panels so the column fills its viewport cleanly.
+        if extra > 0. {
+            let each = extra / flex as f32;
+            for (g, h) in groups.iter().zip(&mut heights) {
+                if fills_column(g) {
+                    *h += each;
+                }
             }
         }
     } else if extra > 0.
@@ -2203,6 +2364,78 @@ fn design_right_dock_fills_spare_height_below_properties() {
         (h[0] + h[1] + t.metrics.dock_gap - viewport).abs() < 0.01,
         "right column should fill viewport {viewport}, got {h:?}"
     );
+}
+
+#[cfg(test)]
+#[test]
+fn smart_column_keeps_short_panels_compact_and_gives_controls_enough_room() {
+    let t = Tokens::new(pm_design::Scheme::Dark, Default::default());
+    let group = |id: &str| Group {
+        tabs: vec![id.into()],
+        active: 0,
+        collapsed: false,
+        size: None,
+    };
+    // Left dock above Timeline: short Project (2 items), full 3D Camera Tracker
+    // form (510 pt), and idle Agent.
+    let groups = [group("assets"), group("camera-tracker"), group("agent")];
+    let natural = BTreeMap::from([
+        ("assets".to_owned(), 148.),
+        ("camera-tracker".to_owned(), 510.),
+    ]);
+    let h = side_group_heights(&groups, 750., 1050., &t, &natural, &BTreeMap::new());
+    // Project stays tight at its measured content height instead of inflating to 200 pt.
+    assert_eq!(h[0], 148., "short Project shouldn't waste empty space: {h:?}");
+    // 3D Camera Tracker gets its full control height without internal double-scroll.
+    assert_eq!(h[1], 510., "control panel should fit its controls: {h:?}");
+    // Agent gets comfortable idle room (280 pt) instead of bloating to 400 pt or crushing.
+    assert!(
+        h[2] >= 280. && h[2] <= 320.,
+        "Agent should stay balanced in a 3-panel column: {h:?}"
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn smart_column_trims_scrolling_list_to_fit_and_directs_spare_space_to_demand() {
+    let t = Tokens::new(pm_design::Scheme::Dark, Default::default());
+    let group = |id: &str| Group {
+        tabs: vec![id.into()],
+        active: 0,
+        collapsed: false,
+        size: None,
+    };
+    // 1) Right dock with compact Properties + long Effects list + compact Easing:
+    // trimming only the already-scrolling Effects list lets all 3 fit cleanly.
+    let right = [group("inspector"), group("fxbrowser"), group("easing")];
+    let natural = BTreeMap::from([
+        ("inspector".to_owned(), 260.),
+        ("fxbrowser".to_owned(), 2000.),
+        ("easing".to_owned(), 250.),
+    ]);
+    let gaps = 2. * t.metrics.dock_gap;
+    let h = side_group_heights(&right, 920., 1000., &t, &natural, &BTreeMap::new());
+    assert_eq!(h[0], 260.);
+    assert_eq!(h[2], 250.);
+    assert!(
+        (h.iter().sum::<f32>() + gaps - 920.).abs() < 0.01,
+        "trimming already-scrolling Effects should let all 3 fit: {h:?}"
+    );
+    assert!(h[1] >= 300., "Effects keeps generous browsing height: {h:?}");
+
+    // 2) Spare height goes to panels with unmet demand or expandable Agent,
+    // never padding an already-complete short Project panel.
+    let two = [group("assets"), group("agent")];
+    let h2 = side_group_heights(
+        &two,
+        750.,
+        1000.,
+        &t,
+        &BTreeMap::from([("assets".to_owned(), 148.)]),
+        &BTreeMap::new(),
+    );
+    assert_eq!(h2[0], 148., "short Project shouldn't soak up spare space: {h2:?}");
+    assert!((h2[0] + h2[1] + t.metrics.dock_gap - 750.).abs() < 0.01, "{h2:?}");
 }
 
 fn group_heights(groups: &[Group], space: f32, t: &Tokens) -> Vec<f32> {

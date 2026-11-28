@@ -35,6 +35,11 @@ impl State {
         crate::slot_region::content_view(&self.gpui, region, apply)?;
         let serial = crate::slot_region::serial(&self.gpui, region)?;
         let last = crate::composition::last_paint(self.key());
+        if let Some(paint) = last
+            && is_occluded(self.key(), paint, &self.gpui, placement)
+        {
+            return None;
+        }
         let alpha = self
             .alpha
             .get()
@@ -102,6 +107,11 @@ impl State {
     /// one not placed yet reads as a move.
     fn target(&self, apply: bool) -> Option<(NSRect, NSRect, bool, Option<Retained<NSView>>)> {
         let placement = self.placed()?;
+        if let Some(paint) = crate::composition::last_paint(self.key())
+            && is_occluded(self.key(), paint, &self.gpui, placement)
+        {
+            return None;
+        }
         let (bounds, clip) = (placement.bounds, placement.clip);
         // Whether it shows is the control's own; the wrapper takes its bleed.
         let own = Self::visible_rect(bounds, clip);
@@ -160,7 +170,15 @@ fn bled(bounds: NSRect) -> NSRect {
         NSSize::new(bounds.size.width + 2. * BLEED, bounds.size.height + 2. * BLEED),
     )
 }
-thread_local! {static SLOTS:RefCell<HashMap<usize,Vec<Weak<State>>>>=RefCell::new(HashMap::new());}
+thread_local! {
+    static SLOTS: RefCell<HashMap<usize, Vec<Weak<State>>>> = RefCell::new(HashMap::new());
+    /// Opaque GPUI overlay rects staged during the active paint (top-down GPUI
+    /// window points). Evaluated during `pending`/`present` as well as eagerly
+    /// in `occlude_below` so controls kept by another panel after the overlay
+    /// paints (such as Timeline's `Layers | Tracks` switch over Inspector's
+    /// color picker) stay hidden regardless of panel paint order.
+    static OCCLUSIONS: RefCell<HashMap<usize, (u64, Vec<NSRect>)>> = RefCell::new(HashMap::new());
+}
 pub struct NativeControlSlot {
     state: Rc<State>,
 }
@@ -266,13 +284,49 @@ pub(crate) fn has_slots(key: usize) -> bool {
     })
 }
 
-/// Hide any native control already staged earlier in the current paint whose
-/// visible window rectangle intersects `overlay` (top-down GPUI points), so
-/// floating GPUI popovers (such as the color picker) never let controls behind
-/// them bleed through or intercept pointer clicks.
+fn is_occluded(key: usize, paint: u64, gpui: &NSView, placement: crate::slot_region::Placement) -> bool {
+    let overlays = OCCLUSIONS.with(|o| {
+        o.borrow()
+            .get(&key)
+            .filter(|(p, _)| *p == paint)
+            .map(|(_, rects)| rects.clone())
+    });
+    let Some(overlays) = overlays else {
+        return false;
+    };
+    if overlays.is_empty() {
+        return false;
+    }
+    let own = State::visible_rect(placement.bounds, placement.clip);
+    let window_bounds = match placement.region {
+        None => Some(own),
+        Some(region) => crate::slot_region::window_rect(gpui, region, own),
+    };
+    let Some(bounds) = window_bounds else {
+        return false;
+    };
+    overlays.into_iter().any(|overlay| {
+        let hit = crate::slot_region::intersect(bounds, overlay);
+        hit.size.width > 0. && hit.size.height > 0.
+    })
+}
+
+/// Hide any native control staged during the current paint whose visible window
+/// rectangle intersects `overlay` (top-down GPUI points), so floating GPUI
+/// popovers (such as the color picker) never let controls behind them bleed
+/// through or intercept pointer clicks regardless of panel paint order.
 pub fn occlude_below(gpui: &NSView, overlay: NSRect) {
     let key = gpui as *const NSView as usize;
     let paint = crate::composition::open_paint(key);
+    OCCLUSIONS.with(|o| {
+        let mut map = o.borrow_mut();
+        match map.get_mut(&key) {
+            Some((p, rects)) if *p == paint => rects.push(overlay),
+            _ => {
+                map.insert(key, (paint, vec![overlay]));
+            }
+        }
+    });
     let slots = SLOTS.with(|s| s.borrow().get(&key).cloned().unwrap_or_default());
     for state in slots.into_iter().filter_map(|s| s.upgrade()) {
         let Some((p, placement)) = state.geometry.get() else {

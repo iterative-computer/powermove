@@ -572,14 +572,11 @@ exports[`60k-extensions: six-op tree snapshot passes the real Rust wire and kit 
               text "Off 0"
             button segment radio P0-0:attention label="Needs attention 0"
               text "Needs attention 0"
-        div group label="Effects · 60000"
-          div
-            div
-              img
-              text heading
+        div group label="Effects"
+          div group label="Effects"
+            div form-group group label="Effects"
+              button push-button settings.extensions.toggle.Effects label="Effects, 60000 extensions"
                 text "Effects · 60000"
-          div group label="Effects · 60000"
-            div form-group group label="Effects · 60000"
               virtual-list list settings.extensions.Effects label="Effects" count=60000 range=29980,30040
                 div listitem settings.extension.fixture-29980 label="Fixture 29980"
                   button push-button label="Fixture 29980"
@@ -1077,7 +1074,7 @@ exports[`60k-extensions: six-op tree snapshot passes the real Rust wire and kit 
                 div
                   button push-button label="Open Store"
                     text "Open Store"
-Focus: ["Bring Sign-Ins…","Search extensions","Extension Type","P0-0:all","Details for Fixture 29980","Details for Fixture 29981","Details for Fixture 29982","Details for Fixture 29983","Details for Fixture 29984","Details for Fixture 29985","Details for Fixture 29986","Details for Fixture 29987","Details for Fixture 29988","Details for Fixture 29989","Details for Fixture 29990","Details for Fixture 29991","Details for Fixture 29992","Details for Fixture 29993","Details for Fixture 29994","Details for Fixture 29995","Details for Fixture 29996","Details for Fixture 29997","Details for Fixture 29998","Details for Fixture 29999","Details for Fixture 30000","Details for Fixture 30001","Details for Fixture 30002","Details for Fixture 30003","Details for Fixture 30004","Details for Fixture 30005","Details for Fixture 30006","Details for Fixture 30007","Details for Fixture 30008","Details for Fixture 30009","Details for Fixture 30010","Details for Fixture 30011","Details for Fixture 30012","Details for Fixture 30013","Details for Fixture 30014","Details for Fixture 30015","Details for Fixture 30016","Details for Fixture 30017","Details for Fixture 30018","Details for Fixture 30019","Details for Fixture 30020","Details for Fixture 30021","Details for Fixture 30022","Details for Fixture 30023","Details for Fixture 30024","Details for Fixture 30025","Details for Fixture 30026","Details for Fixture 30027","Details for Fixture 30028","Details for Fixture 30029","Details for Fixture 30030","Details for Fixture 30031","Details for Fixture 30032","Details for Fixture 30033","Details for Fixture 30034","Details for Fixture 30035","Details for Fixture 30036","Details for Fixture 30037","Details for Fixture 30038","Details for Fixture 30039","Open Store"]"
+Focus: ["Bring Sign-Ins…","Search extensions","Extension Type","P0-0:all","settings.extensions.toggle.Effects","Details for Fixture 29980","Details for Fixture 29981","Details for Fixture 29982","Details for Fixture 29983","Details for Fixture 29984","Details for Fixture 29985","Details for Fixture 29986","Details for Fixture 29987","Details for Fixture 29988","Details for Fixture 29989","Details for Fixture 29990","Details for Fixture 29991","Details for Fixture 29992","Details for Fixture 29993","Details for Fixture 29994","Details for Fixture 29995","Details for Fixture 29996","Details for Fixture 29997","Details for Fixture 29998","Details for Fixture 29999","Details for Fixture 30000","Details for Fixture 30001","Details for Fixture 30002","Details for Fixture 30003","Details for Fixture 30004","Details for Fixture 30005","Details for Fixture 30006","Details for Fixture 30007","Details for Fixture 30008","Details for Fixture 30009","Details for Fixture 30010","Details for Fixture 30011","Details for Fixture 30012","Details for Fixture 30013","Details for Fixture 30014","Details for Fixture 30015","Details for Fixture 30016","Details for Fixture 30017","Details for Fixture 30018","Details for Fixture 30019","Details for Fixture 30020","Details for Fixture 30021","Details for Fixture 30022","Details for Fixture 30023","Details for Fixture 30024","Details for Fixture 30025","Details for Fixture 30026","Details for Fixture 30027","Details for Fixture 30028","Details for Fixture 30029","Details for Fixture 30030","Details for Fixture 30031","Details for Fixture 30032","Details for Fixture 30033","Details for Fixture 30034","Details for Fixture 30035","Details for Fixture 30036","Details for Fixture 30037","Details for Fixture 30038","Details for Fixture 30039","Open Store"]"
 `;
 
 exports[`project-open: six-op tree snapshot passes the real Rust wire and kit validators 1`] = `

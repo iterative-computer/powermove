@@ -508,6 +508,10 @@ pub struct SurfaceView {
     natives: Natives,
     fields: BTreeMap<Id, Entity<TextField>>,
     colour: Option<(Id, Entity<crate::colour_picker::Picker>, Subscription)>,
+    /// Last painted window bounds of the open colour picker popover, re-asserted
+    /// in `keep_native_slots` so cached panel replays never let underlying
+    /// AppKit controls (like Timeline's `Layers | Tracks` switch) bleed through.
+    colour_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     controls: BTreeMap<Id, Entity<crate::v4_control::NativeControl>>,
     /// Rows of a long scroller left out of a frame (`v4_cull`).
     cull: cull::Cull,
@@ -752,6 +756,7 @@ impl SurfaceView {
             quote_selection: Default::default(),
             fields: BTreeMap::new(),
             colour: None,
+            colour_bounds: Rc::new(Cell::new(None)),
             controls: BTreeMap::new(),
             cull: Default::default(),
             row_sources: HashMap::new(),
@@ -1287,6 +1292,7 @@ impl SurfaceView {
     /// ids, so nothing bound to the old tree may carry over.
     fn restart(&mut self, cx:&mut Context<Self>) {
         if let Some((_,picker,_))=self.colour.take() {picker.update(cx,|p,_|p.cancel_pending());}
+        self.colour_bounds.set(None);
         self.quote_selection = Default::default();
         self.disclosures.clear();
         self.sent_ranges.clear();
@@ -1320,6 +1326,7 @@ impl SurfaceView {
         let live = |id: &Id| prepared.nodes.contains_key(id);
         if self.colour.as_ref().is_some_and(|(id,_,_)| !live(id) || self.leases.get(id) != prepared.node(*id).map(|n| &n.binding)) {
             if let Some((_,picker,_))=self.colour.take() {picker.update(cx,|p,_|p.cancel_pending());}
+        self.colour_bounds.set(None);
             if self.scrub_busy || self.scrub_gesture.is_some() || !self.scrub_ops.is_empty() {self.scrub_ops.push_back(ScrubOp::Finish(false));self.scrub_pump(cx);}
         }
 
@@ -2791,6 +2798,12 @@ impl SurfaceView {
         for field in self.fields.values() {
             field.read(cx).keep(window);
         }
+        if let Some((_, picker, _)) = &self.colour {
+            if let Some(bounds) = self.colour_bounds.get() {
+                pm_shell::native_control::occlude_native_overlay(bounds, window);
+            }
+            picker.read(cx).keep_native_slots(window, cx);
+        }
     }
     fn run(
         &mut self,
@@ -3116,6 +3129,7 @@ impl SurfaceView {
                     v.scrub_pump(cx);
                 }
                 v.colour = None;
+                v.colour_bounds.set(None);
                 let focus = v.focus.get(&id).cloned();
                 if let Some(focus) = focus {
                     let handle = v.window;
@@ -7318,11 +7332,24 @@ impl Render for SurfaceView {
                 let x=(bounds.origin.x+bounds.size.width-width).max(margin).min((viewport.width-width-margin).max(margin));
                 let below=bounds.origin.y+bounds.size.height+gap;
                 let y=if below+height<=viewport.height-margin {below}else{(bounds.origin.y-gap-height).max(margin)};
+                let recorded = self.colour_bounds.clone();
                 deferred(
                     anchored()
                         .position(point(x,y))
                         .snap_to_window()
-                        .child(picker.clone()),
+                        .child(
+                            div()
+                                .relative()
+                                .child(
+                                    canvas(
+                                        |_, _, _| (),
+                                        move |bounds, _, _, _| recorded.set(Some(bounds)),
+                                    )
+                                    .absolute()
+                                    .inset_0(),
+                                )
+                                .child(picker.clone()),
+                        ),
                 )
                 .priority(3)
             }))

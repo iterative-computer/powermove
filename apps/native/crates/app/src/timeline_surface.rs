@@ -3194,7 +3194,7 @@ impl TimelineSurface {
             }
             return;
         }
-        if x < column {
+        if x < column && !self.key_at(x, y) {
             return;
         }
         if self.model.edit_tool == pm_panel_timeline::EditTool::Split
@@ -5513,9 +5513,29 @@ impl TimelineSurface {
         self.graph_region()
             .is_some_and(|r| x >= r.x && y >= r.y && y <= r.y + r.height)
     }
+    /// Whether a visible keyframe diamond is within reach of `(x, y)` (so a
+    /// keyframe sitting at `t = 0` wins over the layer-column splitter).
+    fn key_at(&self, x: f64, y: f64) -> bool {
+        let m = self.tokens.metrics;
+        if y < m.ruler as f64
+            || self.covered(x, y)
+            || self
+                .graph_region()
+                .is_some_and(|r| y >= r.y && y <= r.y + r.height)
+        {
+            return false;
+        }
+        self.frame
+            .as_ref()
+            .is_some_and(|f| f.hit_layer_key_across(x, y, KEY_REACH, m.row as f64).is_some())
+    }
     /// The divider keeps its line and name side while a visible strip edge
-    /// owns its trim grip to the right.
+    /// owns its trim grip to the right, and a keyframe at `t = 0` owns its
+    /// diamond.
     fn column_splitter_at(&self, x: f64, y: f64) -> bool {
+        if self.key_at(x, y) {
+            return false;
+        }
         let m = self.tokens.metrics;
         let offset = x - self.view.layer_column;
         offset.abs() <= m.hit as f64 / 4.

@@ -778,12 +778,21 @@ impl Controller {
             });
         }
     }
-    /// Settings ▸ Accounts retry. The Keychain is touched only after this click,
+    /// Settings ▸ Extensions retry. The Keychain is touched only after this click,
     /// and the library stays attached: locators go through the kernel.
     fn bring_sign_ins(&mut self, cx: &mut Context<Self>) {
+        use crate::alert::{Alert, Button};
         use pm_first_launch::{Config, KeychainDenied, SecretRetryOutcome, secrets};
+        let window = self.account_window(cx);
         let Some(electron_profile) = self.electron.clone() else {
             self.message = "There’s no original app on this Mac.".into();
+            let rx = Alert::new(
+                "No Original App Found",
+                "There’s no original Powermove app profile on this Mac to copy sign-ins from.",
+                vec![Button::new("OK", ()).default()],
+            )
+            .sheet(&window);
+            drop(rx);
             cx.notify();
             return;
         };
@@ -791,7 +800,6 @@ impl Controller {
             electron_profile,
             native_profile: self.profile.clone(),
         };
-        use crate::alert::{Alert, Button};
         let rx = Alert::new(
             "Keep Your Sign-Ins",
             secrets::PROMPT,
@@ -800,7 +808,7 @@ impl Controller {
                 Button::new("Not Now", false).cancel(),
             ],
         )
-        .sheet(&self.host.borrow().window);
+        .sheet(&window);
         let kernel = self.kernel.clone();
         cx.spawn(async move |this, cx| {
             if rx.recv().await != Ok(Some(true)) {
@@ -818,17 +826,29 @@ impl Controller {
                 })
                 .await;
             let _ = this.update(cx, |v, cx| {
-                v.message = match result {
-                    Ok(SecretRetryOutcome::Complete) => "Your sign-ins came across.".into(),
-                    Ok(SecretRetryOutcome::WaitingForElectron) => {
-                        "Quit the original app, then try again.".into()
-                    }
-                    Err(error) if error.downcast_ref::<KeychainDenied>().is_some() => {
-                        "Keychain access wasn’t allowed. Your sign-ins stay in the original app."
-                            .into()
-                    }
-                    Err(_) => "Your sign-ins couldn’t be copied. Try again.".into(),
+                let (title, body) = match result {
+                    Ok(SecretRetryOutcome::Complete) => (
+                        "Sign-Ins Copied",
+                        "Your sign-ins came across.",
+                    ),
+                    Ok(SecretRetryOutcome::WaitingForElectron) => (
+                        "Quit the Original App",
+                        "Quit the original app, then try again.",
+                    ),
+                    Err(error) if error.downcast_ref::<KeychainDenied>().is_some() => (
+                        "Keychain Access Wasn’t Allowed",
+                        "Keychain access wasn’t allowed. Your sign-ins stay in the original app.",
+                    ),
+                    Err(_) => (
+                        "Couldn’t Copy Sign-Ins",
+                        "Your sign-ins couldn’t be copied. Try again.",
+                    ),
                 };
+                v.message = body.into();
+                let window = v.account_window(cx);
+                let done = Alert::new(title, body, vec![Button::new("OK", ()).default()])
+                    .sheet(&window);
+                drop(done);
                 cx.notify();
             });
         })

@@ -4835,6 +4835,9 @@ pub struct Host {
     viewer_transform: Option<([f64; 2], Option<f64>, [f64; 2])>,
     viewer_raster: Option<(SlotGeometry, f64, [f64; 2])>,
     viewer_cover: Option<(metal::MetalLayer, SlotGeometry, f64, [f64; 2])>,
+    /// Target geometry and view transform that the hidden staging layer is
+    /// rendering while `viewer_cover` slides at 120Hz.
+    viewer_staged: Option<(SlotGeometry, f64, [f64; 2])>,
     /// The drawable's window onto the zoomed canvas ([`viewer_window`]), set
     /// before the drawable size so its observers read the matching window.
     pub viewer_crop: Rc<Cell<Option<[u32; 4]>>>,
@@ -5078,6 +5081,7 @@ impl Host {
             viewer_transform: None,
             viewer_raster: None,
             viewer_cover: None,
+            viewer_staged: None,
             viewer_crop: Rc::new(Cell::new(None)),
             last_geometry: None,
             _toolbar: toolbar,
@@ -7371,85 +7375,67 @@ impl Host {
             self.last_geometry = None;
         }
     }
-    /// Update the live viewer Metal layer's frame, crop and drawable size
-    /// immediately (with KVO so the engine's output binding redraws at once).
-    fn apply_live_viewer_geometry(&mut self, g: SlotGeometry) {
-        self.layer.set_contents_scale(g.scale);
-        self.viewer_crop.set(g.crop);
-        let key = NSString::from_str("drawableSize");
-        let layer = self.layer.as_ptr() as *mut AnyObject;
-        unsafe {
-            CATransaction::begin();
-            CATransaction::setDisableActions(true);
-            let _: () = msg_send![layer, setFrame:g.layer];
-            let _: () = msg_send![layer, willChangeValueForKey: &*key];
-            self.layer
-                .set_drawable_size(core_graphics::geometry::CGSize::new(
-                    g.layer.size.width * g.scale,
-                    g.layer.size.height * g.scale,
-                ));
-            let _: () = msg_send![layer, didChangeValueForKey: &*key];
-            CATransaction::commit();
-        }
-        self.last_geometry = None;
-    }
     /// Apply cached placement in the input transaction, alongside the overlay.
-    pub fn place_cached_viewer(&mut self) {
+    /// Returns `true` when a cropped cached raster moved past its edges and no
+    /// background refresh is already in flight, so the caller can stage a
+    /// replacement layer behind the smoothly sliding cover without freezing or
+    /// snapping the visible pixels.
+    pub fn place_cached_viewer(&mut self) -> bool {
         let Some((_, Some(zoom), pan)) = self.viewer_transform else {
-            return;
+            return false;
         };
         let Some(r) = self.viewer_rect.get() else {
-            return;
+            return false;
         };
         let slot = [r.w as f64, r.h as f64];
         let target = self.viewer_geometry();
         if let Some((cover, cached, old_zoom, old_pan)) = &self.viewer_cover {
             let cached = *cached;
             let frame = cached_zoom_frame(cached.layer, slot, zoom / old_zoom, *old_pan, pan);
-            if let Some(g) = target
-                && !cached_raster_covers(cached, frame, g)
-            {
-                self.viewer_raster = None;
-                self.reveal_viewer_raster();
-                self.apply_live_viewer_geometry(g);
-                return;
-            }
             unsafe {
                 CATransaction::begin();
                 CATransaction::setDisableActions(true);
                 let _: () = msg_send![cover.as_ptr() as *mut AnyObject, setFrame:frame];
-                if let Some(g) = target {
-                    let _: () = msg_send![self.layer.as_ptr() as *mut AnyObject, setFrame:g.layer];
-                }
                 CATransaction::commit();
             }
-            return;
+            return false;
         }
         if let Some((cached, old_zoom, old_pan)) = self.viewer_raster {
             let frame = cached_zoom_frame(cached.layer, slot, zoom / old_zoom, old_pan, pan);
-            if let Some(g) = target
-                && !cached_raster_covers(cached, frame, g)
-            {
-                self.viewer_raster = None;
-                self.apply_live_viewer_geometry(g);
-                return;
-            }
             unsafe {
                 CATransaction::begin();
                 CATransaction::setDisableActions(true);
                 let _: () = msg_send![self.layer.as_ptr() as *mut AnyObject, setFrame:frame];
                 CATransaction::commit();
             }
+            return target.is_some_and(|g| !cached_raster_covers(cached, frame, g));
         }
+        false
     }
     /// Render the settled size below the cached composite. Reveal only a complete frame.
     pub fn stage_viewer_raster(&mut self, layer: metal::MetalLayer) -> bool {
-        let Some((g, zoom, pan)) = self.viewer_raster.take() else {
-            return false;
+        let target = self.viewer_geometry();
+        let staged = target.and_then(|t| {
+            let (_, Some(z), p) = self.viewer_transform? else {
+                return None;
+            };
+            Some((t, z, p))
+        });
+        let cached_for_cover = match self.viewer_raster.take() {
+            Some(cached) => Some(cached),
+            None => {
+                // Re-settling while a live cover is still waiting on an older
+                // background tile: replace the hidden staging layer for the
+                // final target while keeping the cover on top.
+                if self.viewer_cover.is_some() && self.viewer_staged != staged {
+                    None
+                } else {
+                    return false;
+                }
+            }
         };
         // Configure the target before the worker can acquire its first drawable.
         // A default-size first frame must never qualify for the atomic reveal.
-        let target = self.viewer_geometry();
         unsafe {
             CATransaction::begin();
             CATransaction::setDisableActions(true);
@@ -7489,29 +7475,53 @@ impl Host {
             }
             CATransaction::commit();
         }
-        if self.viewer_cover.is_none() {
+        if self.viewer_cover.is_none()
+            && let Some((g, zoom, pan)) = cached_for_cover
+        {
             self.viewer_cover = Some((self.layer.clone(), g, zoom, pan));
         }
+        self.viewer_staged = staged;
         self.layer = layer;
         self.last_geometry = None;
         true
     }
     pub fn reveal_viewer_raster(&mut self) {
-        if self.viewer_raster.is_some() {
+        let Some((cover, _, _, _)) = self.viewer_cover.take() else {
             return;
-        }
-        if let Some((cover, _, _, _)) = self.viewer_cover.take() {
-            unsafe {
-                CATransaction::begin();
-                CATransaction::setDisableActions(true);
-                let _: () = msg_send![self.layer.as_ptr() as *mut AnyObject, setHidden:false];
-                let _: () = msg_send![cover.as_ptr() as *mut AnyObject, removeFromSuperlayer];
-                // The replacement is now the sole primary layer. Release the
-                // retired layer's drawable pool even if a submitted frame still
-                // temporarily retains the layer itself.
-                let _: () = msg_send![cover.as_ptr() as *mut AnyObject, setDevice:std::ptr::null::<AnyObject>()];
-                CATransaction::commit();
+        };
+        let staged = self.viewer_staged.take();
+        let moved = staged.and_then(|(sg, sz, sp)| {
+            let (_, Some(zoom), pan) = self.viewer_transform? else {
+                return None;
+            };
+            let r = self.viewer_rect.get()?;
+            let delta = (zoom - sz).abs() > 1e-6
+                || (pan[0] - sp[0]).abs() > 0.25
+                || (pan[1] - sp[1]).abs() > 0.25;
+            delta.then(|| {
+                let frame =
+                    cached_zoom_frame(sg.layer, [r.w as f64, r.h as f64], zoom / sz, sp, pan);
+                (sg, sz, sp, frame)
+            })
+        });
+        unsafe {
+            CATransaction::begin();
+            CATransaction::setDisableActions(true);
+            if let Some((_, _, _, frame)) = moved {
+                let _: () = msg_send![self.layer.as_ptr() as *mut AnyObject, setFrame:frame];
             }
+            let _: () = msg_send![self.layer.as_ptr() as *mut AnyObject, setHidden:false];
+            let _: () = msg_send![cover.as_ptr() as *mut AnyObject, removeFromSuperlayer];
+            // The replacement is now the sole primary layer. Release the
+            // retired layer's drawable pool even if a submitted frame still
+            // temporarily retains the layer itself.
+            let _: () = msg_send![cover.as_ptr() as *mut AnyObject, setDevice:std::ptr::null::<AnyObject>()];
+            CATransaction::commit();
+        }
+        if let Some((sg, sz, sp, _)) = moved {
+            self.viewer_raster = Some((sg, sz, sp));
+        } else {
+            self.viewer_raster = None;
         }
         debug_assert!(self.viewer_cover.is_none(), "settled viewer retains a staging surface");
     }
@@ -7575,6 +7585,8 @@ impl Host {
         self.viewer_raster = None;
         self.reveal_viewer_raster();
         unsafe {
+            CATransaction::begin();
+            CATransaction::setDisableActions(true);
             let old = self.layer.as_ptr() as *mut AnyObject;
             let _: () = msg_send![old, removeFromSuperlayer];
             if self.viewer_transform.is_some() {
@@ -7584,6 +7596,7 @@ impl Host {
             } else {
                 let _: () = msg_send![&*self.viewer, setLayer:layer.as_ptr() as *mut AnyObject];
             }
+            CATransaction::commit();
         }
         self.layer = layer;
         self.last_geometry = None;
@@ -7676,32 +7689,8 @@ impl Host {
                 *old_pan,
                 pan,
             );
-            if geometry.is_some_and(|g| !cached_raster_covers(cached, frame, g)) {
-                self.viewer_raster = None;
-                self.reveal_viewer_raster();
-                self.last_geometry = None;
-            } else {
-                unsafe {
-                    let _: () = msg_send![cover.as_ptr() as *mut AnyObject, setFrame:frame];
-                }
-            }
-        }
-        if let (Some((cached, old_zoom, old_pan)), Some((_, Some(zoom), pan)), Some(r), Some(g)) = (
-            self.viewer_raster,
-            self.viewer_transform,
-            self.viewer_rect.get(),
-            geometry,
-        ) {
-            let frame = cached_zoom_frame(
-                cached.layer,
-                [r.w as f64, r.h as f64],
-                zoom / old_zoom,
-                old_pan,
-                pan,
-            );
-            if !cached_raster_covers(cached, frame, g) {
-                self.viewer_raster = None;
-                self.last_geometry = None;
+            unsafe {
+                let _: () = msg_send![cover.as_ptr() as *mut AnyObject, setFrame:frame];
             }
         }
         let moved = self.last_geometry != Some(geometry);
@@ -7709,54 +7698,57 @@ impl Host {
             if let Some(g) = geometry {
                 if self.viewer_cover.is_some() {
                     self.viewer.setHidden(false);
+                    self.viewer.setFrame(g.frame);
+                    viewer_slot::round(&self.viewer, g.corners);
                 } else {
                     viewer_slot::show(&self.viewer, &self.layer, true);
-                }
-                self.viewer.setFrame(g.frame);
-                viewer_slot::round(&self.viewer, g.corners);
-                // Without a transform the Metal layer is the view's own backing
-                // layer and AppKit sizes it; framing it here would move it to
-                // the content view's origin (the stray lower-left rectangle).
-                if self.viewer_transform.is_some() {
-                    let layer_frame = if self.viewer_cover.is_none()
-                        && let (Some((cached, old_zoom, old_pan)), Some((_, Some(zoom), pan)), Some(r)) = (
+                    self.viewer.setFrame(g.frame);
+                    viewer_slot::round(&self.viewer, g.corners);
+                    // Without a transform the Metal layer is the view's own backing
+                    // layer and AppKit sizes it; framing it here would move it to
+                    // the content view's origin (the stray lower-left rectangle).
+                    if self.viewer_transform.is_some() {
+                        let layer_frame = if let (
+                            Some((cached, old_zoom, old_pan)),
+                            Some((_, Some(zoom), pan)),
+                            Some(r),
+                        ) = (
                             self.viewer_raster,
                             self.viewer_transform,
                             self.viewer_rect.get(),
-                        )
-                    {
-                        cached_zoom_frame(
-                            cached.layer,
-                            [r.w as f64, r.h as f64],
-                            zoom / old_zoom,
-                            old_pan,
-                            pan,
-                        )
-                    } else {
-                        g.layer
-                    };
-                    unsafe {
-                        let _: () =
-                            msg_send![self.layer.as_ptr() as *mut AnyObject,setFrame:layer_frame];
+                        ) {
+                            cached_zoom_frame(
+                                cached.layer,
+                                [r.w as f64, r.h as f64],
+                                zoom / old_zoom,
+                                old_pan,
+                                pan,
+                            )
+                        } else {
+                            g.layer
+                        };
+                        unsafe {
+                            let _: () = msg_send![self.layer.as_ptr() as *mut AnyObject,setFrame:layer_frame];
+                        }
                     }
-                }
-                self.layer.set_contents_scale(g.scale);
-                self.viewer_crop.set(g.crop);
-                if self.viewer_raster.is_none() {
-                    // CAMetalLayer posts no KVO for drawableSize; the engine's
-                    // output binding observes it, so announce the change here.
-                    let key = NSString::from_str("drawableSize");
-                    let layer = self.layer.as_ptr() as *mut AnyObject;
-                    unsafe {
-                        let _: () = msg_send![layer, willChangeValueForKey: &*key];
-                    }
-                    self.layer
-                        .set_drawable_size(core_graphics::geometry::CGSize::new(
-                            g.layer.size.width * g.scale,
-                            g.layer.size.height * g.scale,
-                        ));
-                    unsafe {
-                        let _: () = msg_send![layer, didChangeValueForKey: &*key];
+                    self.layer.set_contents_scale(g.scale);
+                    self.viewer_crop.set(g.crop);
+                    if self.viewer_raster.is_none() {
+                        // CAMetalLayer posts no KVO for drawableSize; the engine's
+                        // output binding observes it, so announce the change here.
+                        let key = NSString::from_str("drawableSize");
+                        let layer = self.layer.as_ptr() as *mut AnyObject;
+                        unsafe {
+                            let _: () = msg_send![layer, willChangeValueForKey: &*key];
+                        }
+                        self.layer
+                            .set_drawable_size(core_graphics::geometry::CGSize::new(
+                                g.layer.size.width * g.scale,
+                                g.layer.size.height * g.scale,
+                            ));
+                        unsafe {
+                            let _: () = msg_send![layer, didChangeValueForKey: &*key];
+                        }
                     }
                 }
             } else {
@@ -13111,8 +13103,30 @@ pub mod viewer_slot {
         root.setMasksToBounds(true);
         root.setBackgroundColor(Some(&super::native_color(ground).CGColor()));
         unsafe {
+            let null: *const AnyObject = msg_send![objc2::class!(NSNull), null];
+            let null = &*null;
+            let keys = [
+                objc2_foundation::NSString::from_str("sublayers"),
+                objc2_foundation::NSString::from_str("hidden"),
+                objc2_foundation::NSString::from_str("bounds"),
+                objc2_foundation::NSString::from_str("position"),
+                objc2_foundation::NSString::from_str("frame"),
+                objc2_foundation::NSString::from_str("opacity"),
+                objc2_foundation::NSString::from_str("onOrderIn"),
+                objc2_foundation::NSString::from_str("onOrderOut"),
+            ];
+            let key_refs: Vec<&objc2_foundation::NSString> = keys.iter().map(|k| &**k).collect();
+            let vals = vec![null; keys.len()];
+            let actions = objc2_foundation::NSDictionary::<
+                objc2_foundation::NSString,
+                AnyObject,
+            >::from_slices(&key_refs, &vals);
+            let _: () = msg_send![&*root, setActions: &*actions];
+            objc2_quartz_core::CATransaction::begin();
+            objc2_quartz_core::CATransaction::setDisableActions(true);
             let _: () = msg_send![view, setLayer: &*root];
             let _: () = msg_send![&*root, addSublayer: foreign_types::ForeignTypeRef::as_ptr(content) as *mut AnyObject];
+            objc2_quartz_core::CATransaction::commit();
         }
     }
     /// Masks the slot's layer (the Metal layer, or the clipping root over it)
@@ -13710,6 +13724,39 @@ mod cached_zoom_tests {
             small_frame,
             geom(small_layer, small_crop)
         ));
+    }
+    #[test]
+    fn revealed_cropped_staging_layer_aligns_with_continued_pan_and_zoom() {
+        let slot = [940., 610.];
+        let dimensions = [1920., 1080.];
+        // Background staging layer rendered at 3.06× zoom and pan (20, -10).
+        let sz = 3.06;
+        let sp = [20., -10.];
+        let (sg_layer, sg_crop) = viewer_window(slot, dimensions.map(|d| d * sz), 2., sp);
+        let crop_origin = sg_crop.map_or([0., 0.], |c| [c[0] as f64 / 2., c[1] as f64 / 2.]);
+        let mut sg_frame = sg_layer;
+        if sg_crop.is_some() {
+            let top = (slot[1] - dimensions[1] * sz) / 2. + sp[1] + crop_origin[1];
+            sg_frame.origin.x = (slot[0] - dimensions[0] * sz) / 2. + sp[0] + crop_origin[0];
+            sg_frame.origin.y = slot[1] - top - sg_frame.size.height;
+        }
+        // User continued panning while the background layer was rendering.
+        let live_pan = [145., 62.];
+        let revealed = cached_zoom_frame(sg_frame, slot, 1., sp, live_pan);
+        // Every canvas point painted into the staging layer must land at the exact
+        // same viewport coordinate as the live gizmo overlay (no jump or snap-back).
+        for p in [[0., 0.], [960., 540.], [1280., 720.]] {
+            let content = [
+                revealed.origin.x + (p[0] * sz - crop_origin[0]),
+                slot[1] - revealed.origin.y - revealed.size.height + (p[1] * sz - crop_origin[1]),
+            ];
+            let overlay = [
+                (slot[0] - dimensions[0] * sz) / 2. + live_pan[0] + p[0] * sz,
+                (slot[1] - dimensions[1] * sz) / 2. + live_pan[1] + p[1] * sz,
+            ];
+            assert!((content[0] - overlay[0]).abs() < 1e-6);
+            assert!((content[1] - overlay[1]).abs() < 1e-6);
+        }
     }
 }
 

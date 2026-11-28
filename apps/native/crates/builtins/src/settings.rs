@@ -777,6 +777,12 @@ impl Backend {
         if action["type"] != "row" {
             return Ok(false);
         }
+        // Static catalogue actions (like "Bring Sign-Ins…") aren't re-emitted
+        // in `settings_snapshot()["rows"]`, so allow them even after another
+        // background fact bumps `settings_sequence`.
+        if action["action"] == "account.bring-sign-ins" {
+            return Ok(true);
+        }
         let latest = self.settings_snapshot()?;
         let offered = latest["rows"]
             .as_array()

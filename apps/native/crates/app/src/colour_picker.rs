@@ -688,6 +688,13 @@ impl Picker {
         self.generation += 1;
         self.sampling = false;
     }
+    /// Re-stage this picker's native text fields on frames where the enclosing
+    /// cached panel view replayed without repainting the picker.
+    pub fn keep_native_slots(&self, window: &Window, cx: &App) {
+        for field in &self.fields {
+            field.read(cx).keep(window);
+        }
+    }
     /// Close the transaction. True commits; false cancels all live preview.
     pub fn finish(&mut self, commit: bool, cx: &mut Context<Self>) {
         if commit {

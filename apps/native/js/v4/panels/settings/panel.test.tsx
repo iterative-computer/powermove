@@ -174,6 +174,7 @@ const stateCases: [string, (model: SettingsModel) => void | Promise<void>][] = [
         extensions: Array.from({ length: 60_000 }, (_, i) => extension(i)),
       });
       model.select("extensions");
+      model.setExtensionGroupOpen("Effects", true);
       model.viewport("Effects", 30_000, 20);
     },
   ],
@@ -394,10 +395,43 @@ test("leased native preference control writes through the model and v4 host, not
   root.dispose();
   f.model.dispose();
 });
+test("extension categories start collapsed as dropdowns and toggle on click", async () => {
+  const f = fixture({
+    extensions: [
+      { ...extension(0), type: "Effects" },
+      { ...extension(1), type: "Panels" },
+    ],
+  });
+  f.model.show();
+  f.model.select("extensions");
+  const { root, commits } = recorder();
+  const render = () =>
+    root.render(<SettingsPanel model={f.model} bindings={bindings} />);
+  await render();
+  // Both categories render collapsed dropdown headers with no rows mounted yet.
+  expect(root.inspect().nodes.some((n) => n.type === "virtual-list")).toBe(false);
+  const effectsToggle = find(root, "Effects, 1 extension", "push-button");
+  expect(effectsToggle.props.attr).toEqual({ "aria-expanded": false });
+  await event(root, effectsToggle.id, "click");
+  await render();
+  expect(f.model.extensionGroupOpen("Effects")).toBe(true);
+  expect(f.model.extensionGroupOpen("Panels")).toBe(false);
+  expect(find(root, "Effects, 1 extension", "push-button").props.attr).toEqual({
+    "aria-expanded": true,
+  });
+  expect(find(root, "Details for Fixture 0", "push-button")).toBeDefined();
+  await event(root, find(root, "Effects, 1 extension", "push-button").id, "click");
+  await render();
+  expect(root.inspect().nodes.some((n) => n.type === "virtual-list")).toBe(false);
+  replay(commits);
+  root.dispose();
+  f.model.dispose();
+});
 test("extension row enters details, back returns without clearing search, Delete routes archive", async () => {
   const f = fixture({ extensions: [extension()] });
   f.model.show();
   f.model.select("extensions");
+  f.model.setExtensionGroupOpen("Effects", true);
   f.model.viewport("Effects", 0, 10);
   const { root, commits } = recorder();
   const render = () =>
@@ -434,6 +468,7 @@ test("an extension's row turns it on or off with its own switch, without opening
   });
   f.model.show();
   f.model.select("extensions");
+  f.model.setExtensionGroupOpen("Effects", true);
   f.model.viewport("Effects", 0, 10);
   const { root } = recorder();
   await root.render(<SettingsPanel model={f.model} bindings={bindings} />);
@@ -582,6 +617,7 @@ test("AX help/count requirements remain declared for the native projection", asy
     expect(input.help).toBe("Base URL of the API, ending in /v1.");
   // Settings shows one section per page: the extension list is on its own.
   f.model.select("extensions");
+  f.model.setExtensionGroupOpen("Effects", true);
   await root.render(<SettingsPanel model={f.model} bindings={bindings} />);
   const extensionsAx = accessibility(commits).ax;
   const list = root.inspect().nodes.find((n) => n.type === "virtual-list")!;
@@ -695,6 +731,7 @@ test("the installed extensions take their rows' height (PM-386): every row up to
       extensions: Array.from({ length: count }, (_, i) => extension(i)),
     });
     f.model.show("extensions");
+    f.model.setExtensionGroupOpen("Effects", true);
     const { root } = recorder();
     await root.render(<SettingsPanel model={f.model} bindings={bindings} />);
     const list = root

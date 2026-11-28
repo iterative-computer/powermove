@@ -119,6 +119,20 @@ fn set_alpha_mode(session: &VTCompressionSession, alpha: AlphaOutput) -> Result<
     }
 }
 
+/// Resolves a VideoToolbox `CFStringRef` symbol dynamically so symbols added
+/// after the macOS 14 deployment target (such as `VariableBitRate` on macOS 26)
+/// do not become load-time dyld dependencies on macOS 14/15.
+fn optional_vt_key(name: &std::ffi::CStr) -> Option<&'static CFString> {
+    unsafe {
+        let sym = libc::dlsym(libc::RTLD_DEFAULT, name.as_ptr());
+        if sym.is_null() {
+            return None;
+        }
+        let key = *(sym as *const *const CFString);
+        key.as_ref()
+    }
+}
+
 /// Rate control and GOP of the long-GOP codecs: variable bit rate at today's
 /// quality tiers, B-frames, and a keyframe at least every two seconds so
 /// exports stay seekable.
@@ -127,9 +141,11 @@ fn set_alpha_mode(session: &VTCompressionSession, alpha: AlphaOutput) -> Result<
 /// undershoots badly on easy and grainy content (measured on this Mac, 1080p
 /// H.264: 0.72 Mbps for a 4 Mbps tier, VMAF 93.4 against x264's 95.1), while
 /// VBR lands on the tier and matches or beats x264 (VMAF 95.6 at 4.16 Mbps;
-/// `tests/measure_delivery.rs`). Encoders without VBR (before macOS 15) take
-/// the average target, and so does HEVC with alpha: its encoder accepts the
-/// VBR property and then fails every frame (-12912, macOS 27).
+/// `tests/measure_delivery.rs`). `kVTCompressionPropertyKey_VariableBitRate`
+/// is macOS 26+, so it is resolved with `dlsym`; systems or encoders without
+/// VBR (macOS 14/15) fall back to the average target, and so does HEVC with
+/// alpha: its encoder accepts the VBR property and then fails every frame
+/// (-12912, macOS 27).
 fn set_long_gop(
     session: &VTCompressionSession,
     bitrate_bps: u32,
@@ -137,10 +153,12 @@ fn set_long_gop(
 ) -> Result<(), Error> {
     unsafe {
         let rate = any_num_i64(bitrate_bps as i64);
-        let st = if alpha == AlphaOutput::None {
+        let st = if alpha == AlphaOutput::None
+            && let Some(key) = optional_vt_key(c"kVTCompressionPropertyKey_VariableBitRate")
+        {
             VTSessionSetProperty(
                 session,
-                kVTCompressionPropertyKey_VariableBitRate,
+                key,
                 Some(&*(&*rate as *const AnyObject as *const CFType)),
             )
         } else {
@@ -461,5 +479,26 @@ impl Encoder {
 impl Drop for Encoder {
     fn drop(&mut self) {
         self.invalidate();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn optional_vt_key_resolves_present_and_missing_symbols_dynamically() {
+        let avg = optional_vt_key(c"kVTCompressionPropertyKey_AverageBitRate")
+            .expect("AverageBitRate is exported on every supported macOS");
+        assert_eq!(cf::ns(avg), cf::ns(unsafe { kVTCompressionPropertyKey_AverageBitRate }));
+
+        assert!(
+            optional_vt_key(c"kVTCompressionPropertyKey_NonexistentPowermoveTestKey").is_none(),
+            "missing symbols must resolve to None instead of failing load-time dyld linking"
+        );
+
+        if let Some(vbr) = optional_vt_key(c"kVTCompressionPropertyKey_VariableBitRate") {
+            assert!(!cf::ns(vbr).is_empty());
+        }
     }
 }
