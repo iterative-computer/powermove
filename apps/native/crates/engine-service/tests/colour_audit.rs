@@ -835,6 +835,7 @@ fn invert(m: &[[f64; 3]; 3]) -> [[f64; 3]; 3] {
 
 const REC709: [[f64; 2]; 3] = [[0.64, 0.33], [0.30, 0.60], [0.15, 0.06]];
 const SMPTE_C: [[f64; 2]; 3] = [[0.630, 0.340], [0.310, 0.595], [0.155, 0.070]];
+const P3_D65: [[f64; 2]; 3] = [[0.680, 0.320], [0.265, 0.690], [0.150, 0.060]];
 const REC2020: [[f64; 2]; 3] = [[0.708, 0.292], [0.170, 0.797], [0.131, 0.046]];
 const S_GAMUT3_CINE: [[f64; 2]; 3] = [[0.766, 0.275], [0.225, 0.800], [0.089, -0.087]];
 const V_GAMUT: [[f64; 2]; 3] = [[0.730, 0.280], [0.165, 0.840], [0.100, -0.030]];
@@ -1120,6 +1121,16 @@ fn sdr_sources_read_the_codes_they_hold() {
             0.006,
         ),
     ];
+    let p3_video = Source {
+        name: "ffv1-10bit-444-p3-tagged.mkv",
+        codec: &ffv1,
+        chroma: "444",
+        ycc: Ycc::new(BT709, 10, false),
+        tags: Some(("smpte432", "bt709", "bt709")),
+        patches: &p,
+    };
+    let mut cases = cases;
+    cases.push((p3_video, 0.0006));
     for (source, tol) in &cases {
         let (path, expected) = source.write(dir.path());
         let info = probe(&path);
@@ -1143,8 +1154,15 @@ fn sdr_sources_read_the_codes_they_hold() {
         );
         // SMPTE 170M primaries are not Rec.709's: a colour-managed reading
         // converts them in linear light (as AVFoundation does).
-        let expected: Vec<[f64; 3]> = if source.name.contains("601") {
-            let m = mul(&invert(&to_xyz(REC709)), &to_xyz(SMPTE_C));
+        let gamut = if source.name.contains("601") {
+            Some(SMPTE_C)
+        } else if source.name.contains("p3") {
+            Some(P3_D65)
+        } else {
+            None
+        };
+        let expected: Vec<[f64; 3]> = if let Some(gamut) = gamut {
+            let m = mul(&invert(&to_xyz(REC709)), &to_xyz(gamut));
             expected
                 .iter()
                 .map(|p| apply(&m, p.map(srgb_decode)).map(|l| srgb_encode(l.clamp(0., 1.))))
@@ -1205,6 +1223,40 @@ fn sdr_sources_read_the_codes_they_hold() {
         let m = media(&[("still", &out)]);
         let got = patch_means(&png16(&doc, &m, dir.path(), name), W, H);
         audit.patches(&format!("still {name}"), &expected, &got, tol);
+    }
+    // Display P3 stills, as iPhone photos carry: the codes are P3, read
+    // through the profile into Rec.709 (linear-light conversion, clipped).
+    let profile = "/System/Library/ColorSync/Profiles/Display P3.icc";
+    let to709 = mul(&invert(&to_xyz(REC709)), &to_xyz(P3_D65));
+    let expected: Vec<[f64; 3]> = chart8()
+        .iter()
+        .map(|v| apply(&to709, v.map(srgb_decode)).map(|l| srgb_encode(l.clamp(0., 1.))))
+        .collect();
+    for (name, format, tol) in [("p3.png", "png", 0.0015), ("p3.heic", "heic", 0.012)] {
+        let plain = dir.path().join("still-8bit.png");
+        let out = dir.path().join(name);
+        let status = std::process::Command::new("sips")
+            .args(["-e", profile, "-s", "format", format])
+            .arg(&plain)
+            .arg("--out")
+            .arg(&out)
+            .output()
+            .unwrap();
+        assert!(status.status.success(), "sips wrote {name}");
+        let doc = document(
+            vec![image_layer("still")],
+            vec![],
+            json!({"still": image_asset("still", name)}),
+            json!({}),
+        );
+        let m = media(&[("still", &out)]);
+        let got = patch_means(&png16(&doc, &m, dir.path(), name), W, H);
+        audit.patches(
+            &format!("still {name} (Display P3 profile)"),
+            &expected,
+            &got,
+            tol,
+        );
     }
     audit.finish("sources");
 }
