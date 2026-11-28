@@ -167,6 +167,12 @@ impl ExportJobs {
         }
         Ok(first)
     }
+    pub fn has_running(&self) -> bool {
+        self.jobs.lock().is_ok_and(|jobs| {
+            jobs.values()
+                .any(|job| job.result.lock().is_ok_and(|r| r.is_none()))
+        })
+    }
     /// Worker-only drain. A deadline refusal never claims that a child stopped.
     pub fn drain(&self, timeout: Duration) -> Result<()> {
         let deadline = Instant::now() + timeout;

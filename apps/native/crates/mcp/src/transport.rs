@@ -11,11 +11,11 @@ use std::{
     net::{TcpListener, TcpStream},
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        Arc, Condvar, Mutex, OnceLock,
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     thread,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 pub(crate) const MAX_LINE: usize = 2 * 1024 * 1024;
 
@@ -75,6 +75,10 @@ impl Stream {
 
     fn set_read_timeout(&self, timeout: Option<Duration>) -> std::io::Result<()> {
         socket!(self, stream => stream.set_read_timeout(timeout))
+    }
+
+    fn set_write_timeout(&self, timeout: Option<Duration>) -> std::io::Result<()> {
+        socket!(self, stream => stream.set_write_timeout(timeout))
     }
 
     fn shutdown(&self, how: std::net::Shutdown) -> std::io::Result<()> {
@@ -379,7 +383,155 @@ fn constant_eq(a: &str, b: &str) -> bool {
         .fold(0u8, |diff, (a, b)| diff | (a ^ b))
         == 0
 }
-fn connection<T: ToolConnection>(mut stream: Stream, token: String, mut session: T) -> Result<()> {
+/// Role advertised in `mcp/connection.json`. Only a `HeadlessMcp` host
+/// accepts authenticated library-lock handoff requests from the GUI app.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HostRole {
+    App,
+    HeadlessMcp,
+}
+impl HostRole {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::App => "app",
+            Self::HeadlessMcp => "mcp-headless",
+        }
+    }
+}
+
+/// Callbacks run when the GUI app asks a headless MCP host to yield
+/// `store/library.lock` and its MCP descriptor.
+pub trait HandoffHandler: Send + Sync + 'static {
+    /// Checked before stopping the listener; returning `Err` refuses handoff
+    /// without disconnecting existing clients or removing `connection.json`.
+    fn check(&self) -> Result<()> {
+        Ok(())
+    }
+    /// Called after the listener has stopped accepting and all other client
+    /// connections have disconnected, to flush state and release `library.lock`.
+    fn release(&self) -> Result<()>;
+}
+
+/// Outcome of asking a headless MCP host to hand off ownership to the GUI app.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HandoffOutcome {
+    /// No live headless MCP host owns the descriptor (either none is running
+    /// or a full GUI app already owns it).
+    NoHeadlessHost,
+    /// A headless MCP host released `library.lock` and removed its descriptor.
+    HandedOff,
+}
+
+fn remove_own_descriptor(file: &Path, instance: &str) {
+    if let Ok(_publication) = descriptor_lock(file.parent().expect("descriptor directory"))
+        && std::fs::read(file)
+            .ok()
+            .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+            .is_some_and(|v| v["instanceId"] == instance)
+    {
+        let _ = std::fs::remove_file(file);
+    }
+}
+
+struct ServerHandoff {
+    handler: Arc<dyn HandoffHandler>,
+    gate: Mutex<bool>,
+    stop: Arc<AtomicBool>,
+    handoff_client: Arc<AtomicU64>,
+    accept_thread: Arc<OnceLock<thread::Thread>>,
+    accept_done: Arc<(Mutex<bool>, Condvar)>,
+    active_clients: Arc<(Mutex<usize>, Condvar)>,
+    file: PathBuf,
+    instance: String,
+    socket: Option<PathBuf>,
+}
+
+impl ServerHandoff {
+    fn check(&self) -> Result<()> {
+        self.handler.check()
+    }
+
+    fn perform(&self, client_id: u64) -> Result<()> {
+        let mut done = self.gate.lock().unwrap_or_else(|e| e.into_inner());
+        if *done {
+            return Ok(());
+        }
+        self.handler.check()?;
+        self.handoff_client.store(client_id, Ordering::Release);
+        self.stop.store(true, Ordering::Release);
+        if let Some(thread) = self.accept_thread.get() {
+            thread.unpark();
+        }
+        {
+            let (lock, condvar) = &*self.accept_done;
+            let mut stopped = lock.lock().unwrap_or_else(|e| e.into_inner());
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !*stopped {
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    break;
+                }
+                let (next, _) = condvar
+                    .wait_timeout(stopped, left)
+                    .unwrap_or_else(|e| e.into_inner());
+                stopped = next;
+            }
+        }
+        {
+            let (lock, condvar) = &*self.active_clients;
+            let mut active = lock.lock().unwrap_or_else(|e| e.into_inner());
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while *active > 1 {
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    break;
+                }
+                let (next, _) = condvar
+                    .wait_timeout(active, left)
+                    .unwrap_or_else(|e| e.into_inner());
+                active = next;
+            }
+        }
+        let release = self.handler.release();
+        if let Some(path) = &self.socket {
+            let _ = std::fs::remove_file(path);
+        }
+        remove_own_descriptor(&self.file, &self.instance);
+        *done = true;
+        release
+    }
+}
+
+struct ActiveClientGuard {
+    client_id: u64,
+    sockets: Arc<Mutex<std::collections::HashMap<u64, Stream>>>,
+    active_clients: Arc<(Mutex<usize>, Condvar)>,
+}
+impl Drop for ActiveClientGuard {
+    fn drop(&mut self) {
+        self.sockets
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.client_id);
+        let (lock, condvar) = &*self.active_clients;
+        let mut active = lock.lock().unwrap_or_else(|e| e.into_inner());
+        *active = active.saturating_sub(1);
+        condvar.notify_all();
+    }
+}
+
+#[cfg(test)]
+fn connection<T: ToolConnection>(stream: Stream, token: String, session: T) -> Result<()> {
+    connection_with_handoff(stream, token, Some(session), 0, None)
+}
+
+fn connection_with_handoff<T: ToolConnection>(
+    mut stream: Stream,
+    token: String,
+    mut session: Option<T>,
+    client_id: u64,
+    handoff: Option<Arc<ServerHandoff>>,
+) -> Result<()> {
     // macOS accepted sockets inherit the listener's nonblocking flag.
     stream.set_nonblocking(false)?;
     stream.set_read_timeout(Some(Duration::from_secs(10)))?;
@@ -412,18 +564,50 @@ fn connection<T: ToolConnection>(mut stream: Stream, token: String, mut session:
                     break;
                 }
                 authorized = true;
-                if let Some(run) = m["agentRun"].as_str() {
-                    session.bind_agent_run(run);
+                if let Some(run) = m["agentRun"].as_str()
+                    && let Some(active) = session.as_mut()
+                {
+                    active.bind_agent_run(run);
                 }
                 reader.get_ref().set_read_timeout(None)?;
                 write_json(&mut stream, &json!({"id":id,"result":{"connected":true}}))?;
                 continue;
             }
+            if m["method"].as_str() == Some("handoff") {
+                let Some(handoff) = &handoff else {
+                    write_json(
+                        &mut stream,
+                        &json!({"id":id,"error":"Host does not accept library handoff."}),
+                    )?;
+                    continue;
+                };
+                if let Err(error) = handoff.check() {
+                    write_json(&mut stream, &json!({"id":id,"error":error.message}))?;
+                    continue;
+                }
+                if let Some(mut active) = session.take() {
+                    let _ = active.disconnect();
+                }
+                let reply = match handoff.perform(client_id) {
+                    Ok(()) => json!({"id":id,"result":{"handedOff":true}}),
+                    Err(error) => json!({"id":id,"error":error.message}),
+                };
+                write_json(&mut stream, &reply)?;
+                break;
+            }
             let reply = match m["method"].as_str() {
-                Some("tools/list") => json!({"id":id,"result":session.list()?}),
+                Some("tools/list") => {
+                    let active = session
+                        .as_mut()
+                        .ok_or_else(|| Error::invalid("MCP session closed"))?;
+                    json!({"id":id,"result":active.list()?})
+                }
                 Some("tools/call") => {
+                    let active = session
+                        .as_mut()
+                        .ok_or_else(|| Error::invalid("MCP session closed"))?;
                     if let (Some(name), true) = (m["name"].as_str(), m["arguments"].is_object()) {
-                        json!({"id":id,"result":session.invoke(name,m["arguments"].clone())?})
+                        json!({"id":id,"result":active.invoke(name,m["arguments"].clone())?})
                     } else {
                         json!({"id":id,"error":"Invalid tool arguments."})
                     }
@@ -434,7 +618,10 @@ fn connection<T: ToolConnection>(mut stream: Stream, token: String, mut session:
         }
         Ok(())
     })();
-    let cleanup = session.disconnect();
+    let cleanup = match session.take() {
+        Some(mut active) => active.disconnect(),
+        None => Ok(()),
+    };
     match outcome {
         Err(primary) => Err(primary),
         Ok(()) => cleanup,
@@ -463,7 +650,7 @@ impl LoopbackServer {
         profile: &Path,
         factory: impl Fn() -> T + Send + Sync + 'static,
     ) -> Result<Self> {
-        Self::bind(profile, true, factory)
+        Self::bind(profile, true, HostRole::App, None, factory)
     }
     /// Bind an existing application actor without introducing another kernel.
     /// The factory and all connection operations run exclusively on workers.
@@ -471,12 +658,29 @@ impl LoopbackServer {
         profile: &Path,
         factory: impl Fn() -> T + Send + Sync + 'static,
     ) -> Result<Self> {
-        Self::bind(profile, false, factory)
+        Self::bind(profile, false, HostRole::App, None, factory)
+    }
+    /// Bind a headless `--powermove-mcp` host that advertises `"role": "mcp-headless"`
+    /// and yields `library.lock` cleanly when the GUI app requests handoff.
+    pub fn start_headless_with<T: ToolConnection + Send + 'static>(
+        profile: &Path,
+        factory: impl Fn() -> T + Send + Sync + 'static,
+        handoff: impl HandoffHandler,
+    ) -> Result<Self> {
+        Self::bind(
+            profile,
+            false,
+            HostRole::HeadlessMcp,
+            Some(Arc::new(handoff)),
+            factory,
+        )
     }
 
     fn bind<T: ToolConnection + Send + 'static>(
         profile: &Path,
         unix: bool,
+        role: HostRole,
+        handoff_handler: Option<Arc<dyn HandoffHandler>>,
         factory: impl Fn() -> T + Send + Sync + 'static,
     ) -> Result<Self> {
         let factory = Arc::new(factory);
@@ -490,8 +694,13 @@ impl LoopbackServer {
         let file = directory.join("connection.json");
         let _publication = descriptor_lock(&directory)?;
         recover_descriptor(&file)?;
-        let mut descriptor =
-            json!({"version":1,"instanceId":instance,"pid":std::process::id(),"token":token});
+        let mut descriptor = json!({
+            "version": 1,
+            "role": role.as_str(),
+            "instanceId": instance,
+            "pid": std::process::id(),
+            "token": token,
+        });
         let (listener, socket) = if unix {
             // A distinct name leaves a crashed instance's socket inert and
             // prevents shutdown from unlinking a replacement listener.
@@ -529,7 +738,30 @@ impl LoopbackServer {
         let stopping = stop.clone();
         let clients = Arc::new(Mutex::new(std::collections::HashMap::<u64, Stream>::new()));
         let sockets = clients.clone();
+        let handoff_client = Arc::new(AtomicU64::new(0));
+        let accept_thread = Arc::new(OnceLock::new());
+        let accept_done = Arc::new((Mutex::new(false), Condvar::new()));
+        let active_clients = Arc::new((Mutex::new(0usize), Condvar::new()));
+        let server_handoff = handoff_handler.map(|handler| {
+            Arc::new(ServerHandoff {
+                handler,
+                gate: Mutex::new(false),
+                stop: stop.clone(),
+                handoff_client: handoff_client.clone(),
+                accept_thread: accept_thread.clone(),
+                accept_done: accept_done.clone(),
+                active_clients: active_clients.clone(),
+                file: file.clone(),
+                instance: instance.clone(),
+                socket: socket.clone(),
+            })
+        });
+        let worker_handoff_client = handoff_client;
+        let worker_accept_thread = accept_thread;
+        let worker_accept_done = accept_done;
+        let worker_active_clients = active_clients;
         let worker = thread::spawn(move || {
+            let _ = worker_accept_thread.set(thread::current());
             let mut children: Vec<thread::JoinHandle<()>> = vec![];
             let mut next = 0u64;
             while !stopping.load(Ordering::Acquire) {
@@ -541,15 +773,30 @@ impl LoopbackServer {
                         next += 1;
                         let client_id = next;
                         sockets.lock().unwrap().insert(client_id, copy);
-                        let active_sockets = sockets.clone();
+                        {
+                            let mut active = worker_active_clients.0.lock().unwrap();
+                            *active += 1;
+                        }
+                        let guard = ActiveClientGuard {
+                            client_id,
+                            sockets: sockets.clone(),
+                            active_clients: worker_active_clients.clone(),
+                        };
                         children.retain(|child| !child.is_finished());
                         let token = token.clone();
                         let factory = factory.clone();
+                        let handoff = server_handoff.clone();
                         children.push(thread::spawn(move || {
-                            if let Err(e) = connection(stream, token, factory()) {
+                            let _guard = guard;
+                            if let Err(e) = connection_with_handoff(
+                                stream,
+                                token,
+                                Some(factory()),
+                                client_id,
+                                handoff,
+                            ) {
                                 eprintln!("MCP connection ended: {e}");
                             }
-                            active_sockets.lock().unwrap().remove(&client_id);
                         }));
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
@@ -561,8 +808,17 @@ impl LoopbackServer {
                     }
                 }
             }
-            for stream in sockets.lock().unwrap().values() {
-                let _ = stream.shutdown(std::net::Shutdown::Both);
+            let handoff_id = worker_handoff_client.load(Ordering::Acquire);
+            for (&id, stream) in sockets.lock().unwrap().iter() {
+                if id != handoff_id {
+                    let _ = stream.shutdown(std::net::Shutdown::Both);
+                }
+            }
+            drop(listener);
+            {
+                let (lock, condvar) = &*worker_accept_done;
+                *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
+                condvar.notify_all();
             }
             for child in children {
                 let _ = child.join();
@@ -590,19 +846,120 @@ impl LoopbackServer {
         if let Some(path) = self.socket.take() {
             let _ = std::fs::remove_file(path);
         }
-        if let Ok(_publication) = descriptor_lock(self.file.parent().expect("descriptor directory"))
-            && std::fs::read(&self.file)
-                .ok()
-                .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
-                .is_some_and(|v| v["instanceId"] == self.instance)
-        {
-            let _ = std::fs::remove_file(&self.file);
-        }
+        remove_own_descriptor(&self.file, &self.instance);
     }
 }
 impl Drop for LoopbackServer {
     fn drop(&mut self) {
         self.shutdown();
+    }
+}
+/// If a headless `--powermove-mcp` host currently owns this profile's MCP
+/// descriptor (`"role": "mcp-headless"`), ask it to flush, release
+/// `store/library.lock`, and remove its descriptor so the GUI app can attach.
+pub fn request_headless_handoff(profile: &Path, timeout: Duration) -> Result<HandoffOutcome> {
+    let directory = profile.join("mcp");
+    if !directory.try_exists()? {
+        return Ok(HandoffOutcome::NoHeadlessHost);
+    }
+    let descriptor: Value = {
+        let _publication = descriptor_lock(&directory)?;
+        let file = directory.join("connection.json");
+        let bytes = match std::fs::read(&file) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(HandoffOutcome::NoHeadlessHost);
+            }
+            Err(e) => return Err(e.into()),
+        };
+        if descriptor_is_stale(&bytes) {
+            recover_descriptor(&file)?;
+            return Ok(HandoffOutcome::NoHeadlessHost);
+        }
+        let Ok(value) = serde_json::from_slice::<Value>(&bytes) else {
+            return Ok(HandoffOutcome::NoHeadlessHost);
+        };
+        if value["role"].as_str() != Some(HostRole::HeadlessMcp.as_str()) {
+            return Ok(HandoffOutcome::NoHeadlessHost);
+        }
+        value
+    };
+    let token = descriptor["token"]
+        .as_str()
+        .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+        .ok_or_else(|| Error::invalid("Invalid MCP credential"))?;
+    if descriptor["version"] != 1 {
+        return Err(Error::invalid("Invalid MCP descriptor version"));
+    }
+    let mut stream = if let Some(socket) = descriptor["socket"].as_str() {
+        let valid = socket
+            .strip_suffix(".sock")
+            .is_some_and(|pid| !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit()));
+        if !valid {
+            return Err(Error::invalid("Invalid MCP socket name"));
+        }
+        match at_socket(&directory.join(socket), |path| UnixStream::connect(path)) {
+            Ok(stream) => Stream::Unix(stream),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+                ) =>
+            {
+                let _ = has_running_host(profile);
+                return Ok(HandoffOutcome::HandedOff);
+            }
+            Err(e) => return Err(e.into()),
+        }
+    } else {
+        let port = descriptor["port"]
+            .as_u64()
+            .filter(|n| *n > 0 && *n <= 65535)
+            .ok_or_else(|| Error::invalid("Invalid MCP port"))? as u16;
+        let addr = (std::net::Ipv4Addr::LOCALHOST, port).into();
+        match TcpStream::connect_timeout(&addr, timeout) {
+            Ok(stream) => Stream::Tcp(stream),
+            Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => {
+                let _ = has_running_host(profile);
+                return Ok(HandoffOutcome::HandedOff);
+            }
+            Err(e) => return Err(e.into()),
+        }
+    };
+    stream.set_read_timeout(Some(timeout))?;
+    stream.set_write_timeout(Some(timeout))?;
+    write_json(
+        &mut stream,
+        &json!({"id":0,"method":"connect","token":token}),
+    )?;
+    let mut reader = BufReader::new(stream.try_clone()?);
+    let connect_reply: Value = serde_json::from_slice(
+        &line(&mut reader)?.ok_or_else(|| Error::invalid("MCP host closed during handoff"))?,
+    )
+    .map_err(|_| Error::invalid("Invalid MCP response"))?;
+    if connect_reply["result"]["connected"] != true {
+        return Err(Error::invalid("MCP host rejected handoff connection"));
+    }
+    write_json(&mut stream, &json!({"id":1,"method":"handoff"}))?;
+    match line(&mut reader)? {
+        Some(bytes) => {
+            let reply: Value = serde_json::from_slice(&bytes)
+                .map_err(|_| Error::invalid("Invalid MCP handoff response"))?;
+            if reply["result"]["handedOff"] == true {
+                return Ok(HandoffOutcome::HandedOff);
+            }
+            let message = reply["error"]
+                .as_str()
+                .unwrap_or("Headless MCP host refused library handoff");
+            Err(Error::invalid(message))
+        }
+        None => {
+            if !has_running_host(profile)? {
+                Ok(HandoffOutcome::HandedOff)
+            } else {
+                Err(Error::invalid("MCP host closed before confirming handoff"))
+            }
+        }
     }
 }
 /// Client mode for --powermove-mcp, matching the shipped proxy. Native profiles
@@ -659,20 +1016,23 @@ fn bridge_channel(profile: &Path, agent_run: Option<&str>) -> Result<(Stream, Bu
     }
     Ok((stream, reader))
 }
-struct Bridge {
+pub struct Bridge {
     profile: PathBuf,
     agent_run: Option<String>,
     channel: Option<(Stream, BufReader<Stream>)>,
     next: u64,
 }
 impl Bridge {
-    fn open(profile: &Path, agent_run: Option<String>) -> Result<Self> {
+    pub fn open(profile: &Path, agent_run: Option<String>) -> Result<Self> {
         Ok(Self {
             profile: profile.to_path_buf(),
             channel: Some(bridge_channel(profile, agent_run.as_deref())?),
             agent_run,
             next: 1,
         })
+    }
+    pub fn is_connected(&self) -> bool {
+        self.channel.is_some()
     }
     fn request(&mut self, method: &str, name: Option<&str>, args: Value) -> Result<Value> {
         let id = self.next;

@@ -1039,3 +1039,172 @@ fn every_catalog_tool_has_a_body_or_a_documented_refusal() {
     }
     assert_eq!(refused, documented);
 }
+
+struct MockGuiTool {
+    tag: &'static str,
+}
+impl pm_mcp::transport::ToolConnection for MockGuiTool {
+    fn list(&mut self) -> pm_mcp::Result<Value> {
+        Ok(json!(pm_mcp::catalog::served_tools()))
+    }
+    fn invoke(&mut self, name: &str, _args: Value) -> pm_mcp::Result<Value> {
+        Ok(pm_mcp::success(json!({
+            "source": self.tag,
+            "tool": name,
+        })))
+    }
+    fn disconnect(&mut self) -> pm_mcp::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn idle_mcp_does_not_lock_library_and_proxies_when_app_starts() {
+    let root = tempfile::tempdir().unwrap();
+    let profile = root.path().join("profile");
+    std::fs::create_dir_all(&profile).unwrap();
+
+    let mut client = Client::new(&profile, None);
+    client.rpc(
+        "initialize",
+        json!({"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"test","version":"1"}}),
+    );
+    let tools = client.rpc("tools/list", json!({}));
+    assert_eq!(tools["tools"], json!(pm_mcp::catalog::served_tools()));
+
+    // Idle MCP must hold neither store/library.lock nor mcp/connection.json.
+    assert!(
+        !profile.join("store/library.lock").exists(),
+        "idle MCP created store/library.lock before any tool call"
+    );
+    assert!(
+        !profile.join("mcp/connection.json").exists(),
+        "idle MCP published mcp/connection.json before any tool call"
+    );
+
+    // GUI app launches later: attaches library.lock cleanly and starts its app-role bridge.
+    let actor = pm_kernel::KernelActor::spawn(pm_kernel::KernelConfig::default());
+    let attach = actor
+        .handle()
+        .shell(pm_kernel::session::ShellCall::AttachLibrary {
+            profile: profile.clone(),
+            format: pm_kernel::persistence::DiskFormat::V1_2,
+            electron_profile: None,
+        })
+        .wait();
+    assert!(
+        matches!(
+            attach,
+            Some(Ok(pm_kernel::session::ShellReply::Library(
+                pm_kernel::locks::OpenDecision::Writable
+            )))
+        ),
+        "GUI app failed to attach library while MCP was idle: {attach:?}"
+    );
+    let mut app_server =
+        pm_mcp::transport::LoopbackServer::start_with(&profile, || MockGuiTool { tag: "gui-app" })
+            .unwrap();
+
+    // First tool call on the already-running MCP process transparently proxies to the GUI app.
+    let reply = client.tool("list_projects", json!({}));
+    assert_eq!(reply["source"], "gui-app");
+    assert_eq!(reply["tool"], "list_projects");
+
+    client.finish();
+    assert!(profile.join("mcp/connection.json").exists());
+    app_server.shutdown();
+    let _ = actor
+        .handle()
+        .shell(pm_kernel::session::ShellCall::ReleaseLibrary)
+        .wait();
+    actor.shutdown();
+}
+
+#[test]
+fn active_headless_mcp_hands_off_library_lock_to_app_and_continues_as_proxy() {
+    let root = tempfile::tempdir().unwrap();
+    let profile = root.path().join("profile");
+    std::fs::create_dir_all(&profile).unwrap();
+
+    let mut client = Client::new(&profile, None);
+    client.rpc(
+        "initialize",
+        json!({"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"test","version":"1"}}),
+    );
+    let created = client.tool("create_project", json!({"name": "Before GUI handoff"}));
+    assert!(created["projectId"].is_string(), "{created}");
+
+    // Active headless MCP holds library.lock and advertises role = "mcp-headless".
+    assert!(profile.join("store/library.lock").exists());
+    let descriptor: Value =
+        serde_json::from_slice(&std::fs::read(profile.join("mcp/connection.json")).unwrap())
+            .unwrap();
+    assert_eq!(descriptor["role"], "mcp-headless", "{descriptor}");
+
+    // A raw attach without handoff sees the library as locked.
+    let probe = pm_kernel::KernelActor::spawn(pm_kernel::KernelConfig::default());
+    let locked = probe
+        .handle()
+        .shell(pm_kernel::session::ShellCall::AttachLibrary {
+            profile: profile.clone(),
+            format: pm_kernel::persistence::DiskFormat::V1_2,
+            electron_profile: None,
+        })
+        .wait();
+    assert!(
+        matches!(
+            locked,
+            Some(Ok(pm_kernel::session::ShellReply::Library(
+                pm_kernel::locks::OpenDecision::AsCopy(pm_kernel::locks::CopyReason::Locked)
+            )))
+        ),
+        "expected Locked before handoff: {locked:?}"
+    );
+
+    // GUI app requests handoff, attaches library.lock cleanly, and binds its app-role bridge.
+    let outcome =
+        pm_mcp::transport::request_headless_handoff(&profile, Duration::from_secs(5)).unwrap();
+    assert_eq!(outcome, pm_mcp::transport::HandoffOutcome::HandedOff);
+    assert!(
+        !profile.join("mcp/connection.json").exists(),
+        "headless descriptor should be removed on handoff"
+    );
+
+    let attached = probe
+        .handle()
+        .shell(pm_kernel::session::ShellCall::AttachLibrary {
+            profile: profile.clone(),
+            format: pm_kernel::persistence::DiskFormat::V1_2,
+            electron_profile: None,
+        })
+        .wait();
+    assert!(
+        matches!(
+            attached,
+            Some(Ok(pm_kernel::session::ShellReply::Library(
+                pm_kernel::locks::OpenDecision::Writable
+            )))
+        ),
+        "GUI app failed to attach after handoff: {attached:?}"
+    );
+
+    let mut app_server = pm_mcp::transport::LoopbackServer::start_with(&profile, || MockGuiTool {
+        tag: "gui-after-handoff",
+    })
+    .unwrap();
+
+    // The same MCP stdio session continues seamlessly by proxying to the GUI app.
+    let reply = client.tool("list_projects", json!({}));
+    assert_eq!(reply["source"], "gui-after-handoff");
+    assert_eq!(reply["tool"], "list_projects");
+
+    // Closing the handed-off MCP session exits cleanly without disturbing the GUI descriptor.
+    client.finish();
+    assert!(profile.join("mcp/connection.json").exists());
+    app_server.shutdown();
+    let _ = probe
+        .handle()
+        .shell(pm_kernel::session::ShellCall::ReleaseLibrary)
+        .wait();
+    probe.shutdown();
+}

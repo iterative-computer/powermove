@@ -498,7 +498,7 @@ fn main() -> Result<()> {
         let checked = first_run::Plan::resolve(Some(profile.clone()), None, std::env::var_os("HOME"))
             .context("Use an isolated native eval profile")?;
         anyhow::ensure!(checked.launch != pm_first_launch::Launch::Migrate, "Eval never migrates a profile");
-        return mcp_services::headless(profile, exports, launch, true);
+        return mcp_services::headless(profile, exports, launch, None, true);
     }
     // A person's app is never started with a profile or a lane flag.
     let development = args.iter().any(|a| a == "--profile")
@@ -546,7 +546,7 @@ fn main() -> Result<()> {
             plan.launch != pm_first_launch::Launch::Migrate,
             "Open Powermove once to finish copying your library"
         );
-        return mcp_services::headless(profile, exports, launch, false);
+        return mcp_services::headless(profile, exports, launch, agent_run, false);
     }
     std::fs::create_dir_all(&profile)?;
     transcription::install(&profile);

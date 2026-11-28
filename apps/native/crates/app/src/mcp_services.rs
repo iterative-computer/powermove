@@ -18,6 +18,7 @@ use pm_mcp::{
         ExportChild, FrozenProject, Image, ImportedMedia, MediaImport, MediaImporter, MediaRequest,
         ThreadArchive, VideoExportRequest,
     },
+    transport::ToolConnection,
 };
 use pm_model::json::to_canonical_string;
 use pm_protocol::{
@@ -268,65 +269,342 @@ impl pm_mcp::store::StoreRead for StoreHttp {
         })
     }
 }
-pub fn headless(
-    profile: PathBuf, exports: PathBuf, launch: Option<PathBuf>, eval: bool,
-) -> anyhow::Result<()> {
-    crate::mcp_extensions::run(move |fonts| -> anyhow::Result<()> {
+struct HeadlessRuntime {
+    actor: pm_kernel::KernelActor,
+    tools: Tools,
+    connection: crate::mcp::Connection,
+}
+impl HeadlessRuntime {
+    fn shutdown(mut self, drain_exports: bool) -> Result<()> {
+        let _ = self.connection.disconnect();
+        let drained = if drain_exports {
+            let export_jobs = self.tools.automation.lock().unwrap().export_jobs.clone();
+            export_jobs.drain(export_jobs.limit)
+        } else {
+            Ok(())
+        };
+        let closed = self.tools.automation.lock().unwrap().close_headless();
+        self.actor.shutdown();
+        drained.and(closed)
+    }
+}
+
+enum HeadlessMode {
+    Idle,
+    Proxy(pm_mcp::transport::Bridge),
+    Headless(HeadlessRuntime),
+    HandedOff,
+}
+
+struct HeadlessHandoff {
+    mode: Arc<Mutex<HeadlessMode>>,
+    export_jobs: Arc<pm_mcp::export_jobs::ExportJobs>,
+}
+impl pm_mcp::transport::HandoffHandler for HeadlessHandoff {
+    fn check(&self) -> Result<()> {
+        if self.export_jobs.has_running() {
+            return Err(Error::invalid(
+                "Powermove MCP is finishing a background export; try again once it completes.",
+            ));
+        }
+        Ok(())
+    }
+
+    fn release(&self) -> Result<()> {
+        let mut mode = self.mode.lock().unwrap_or_else(|e| e.into_inner());
+        match std::mem::replace(&mut *mode, HeadlessMode::HandedOff) {
+            HeadlessMode::Headless(runtime) => runtime.shutdown(false),
+            other => {
+                *mode = other;
+                Ok(())
+            }
+        }
+    }
+}
+
+fn wait_for_running_host(profile: &Path, timeout: Duration) -> Result<bool> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if pm_mcp::transport::has_running_host(profile)? {
+            return Ok(true);
+        }
+        if Instant::now() >= deadline {
+            return Ok(false);
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+struct AdaptiveSession {
+    profile: PathBuf,
+    exports: PathBuf,
+    agent_run: Option<String>,
+    fonts: pm_render::text::host::RenderFonts,
+    mode: Arc<Mutex<HeadlessMode>>,
+    /// Kept on the stdio thread (never dropped inside a LoopbackServer handoff
+    /// thread) so `LoopbackServer::shutdown()` can join cleanly on EOF.
+    owned_servers: Vec<pm_mcp::transport::LoopbackServer>,
+}
+
+impl AdaptiveSession {
+    fn new(
+        profile: PathBuf,
+        exports: PathBuf,
+        agent_run: Option<String>,
+        fonts: pm_render::text::host::RenderFonts,
+    ) -> Self {
+        Self {
+            profile,
+            exports,
+            agent_run,
+            fonts,
+            mode: Arc::new(Mutex::new(HeadlessMode::Idle)),
+            owned_servers: Vec::new(),
+        }
+    }
+
+    fn start_headless(
+        &self,
+        launch: Option<PathBuf>,
+    ) -> anyhow::Result<(HeadlessRuntime, pm_mcp::transport::LoopbackServer)> {
         let actor = pm_kernel::KernelActor::spawn(pm_kernel::KernelConfig {
-            journal_root: Some(profile.join("journals")),
-            backup_root: Some(profile.join("backups")),
+            journal_root: Some(self.profile.join("journals")),
+            backup_root: Some(self.profile.join("backups")),
             write_coordinator: Some(crate::file_coordination::system()),
             trash: Some(crate::file_coordination::trash()),
-            text: Some(crate::text_host::text_host(&fonts)),
+            text: Some(crate::text_host::text_host(&self.fonts)),
             ..Default::default()
         });
-        let host = crate::mcp::Host::new(actor.handle(), profile.clone());
-        crate::mcp::attach(&host.kernel, &profile)?;
-        if let Some(path) = launch {
-            host.open(
-                crate::session::stable_id(&path),
-                pm_kernel::session::SessionSource::File(path),
+        let init = (|| -> anyhow::Result<(Tools, pm_mcp::transport::LoopbackServer)> {
+            let host = crate::mcp::Host::new(actor.handle(), self.profile.clone());
+            crate::mcp::attach(&host.kernel, &self.profile)?;
+            if let Some(path) = launch {
+                host.open(
+                    crate::session::stable_id(&path),
+                    pm_kernel::session::SessionSource::File(path),
+                )?;
+            }
+            let tools = Tools::new(host, self.exports.clone());
+            let jobs = connect_engine(&tools, Default::default(), Default::default())?;
+            // Start the opened project's extensions now, but answer the agent at
+            // once: a slow or failing load is each job's to wait for or report,
+            // never a reason for the tool server not to start.
+            if let Some(session) = tools.host.current()
+                && let Some(published) = tools.host.kernel.published(&session.project)
+            {
+                std::thread::Builder::new()
+                    .name("mcp-extensions-start".into())
+                    .spawn(move || {
+                        if let Err(error) = jobs.resources(&published, true, &never) {
+                            eprintln!("Extensions of the opened project: {error}");
+                        }
+                    })?;
+            }
+            let export_jobs = tools.automation.lock().unwrap().export_jobs.clone();
+            let shared = tools.clone();
+            let handoff = HeadlessHandoff {
+                mode: self.mode.clone(),
+                export_jobs,
+            };
+            let server = pm_mcp::transport::LoopbackServer::start_headless_with(
+                &self.profile,
+                move || shared.connect(),
+                handoff,
             )?;
+            Ok((tools, server))
+        })();
+        match init {
+            Ok((tools, server)) => {
+                let mut connection = tools.connect();
+                if let Some(run) = self.agent_run.as_deref() {
+                    pm_mcp::transport::ToolConnection::bind_agent_run(&mut connection, run);
+                }
+                Ok((
+                    HeadlessRuntime {
+                        actor,
+                        tools,
+                        connection,
+                    },
+                    server,
+                ))
+            }
+            Err(error) => {
+                let _ = actor
+                    .handle()
+                    .shell(pm_kernel::session::ShellCall::ReleaseLibrary)
+                    .wait();
+                actor.shutdown();
+                Err(error)
+            }
         }
-        let tools = Tools::new(host, exports);
-        let jobs = connect_engine(&tools, Default::default(), Default::default())?;
-        // Start the opened project's extensions now, but answer the agent at
-        // once: a slow or failing load is each job's to wait for or report,
-        // never a reason for the tool server not to start.
-        if let Some(session) = tools.host.current()
-            && let Some(published) = tools.host.kernel.published(&session.project)
+    }
+
+    fn start_eager(&mut self, launch: Option<PathBuf>) -> anyhow::Result<()> {
+        let (runtime, server) = self.start_headless(launch)?;
+        self.owned_servers.push(server);
+        *self.mode.lock().unwrap() = HeadlessMode::Headless(runtime);
+        Ok(())
+    }
+
+    fn ensure_attached(&mut self, mode: &mut HeadlessMode) -> Result<()> {
+        match mode {
+            HeadlessMode::Headless(_) => return Ok(()),
+            HeadlessMode::Proxy(bridge) => {
+                if bridge.is_connected()
+                    || pm_mcp::transport::has_running_host(&self.profile)?
+                {
+                    return Ok(());
+                }
+                *mode = HeadlessMode::Idle;
+            }
+            HeadlessMode::HandedOff => {
+                let _ = wait_for_running_host(&self.profile, Duration::from_secs(3))?;
+                *mode = HeadlessMode::Idle;
+            }
+            HeadlessMode::Idle => {}
+        }
+        if pm_mcp::transport::has_running_host(&self.profile)? {
+            let bridge = pm_mcp::transport::Bridge::open(&self.profile, self.agent_run.clone())?;
+            *mode = HeadlessMode::Proxy(bridge);
+            return Ok(());
+        }
+        match self.start_headless(None) {
+            Ok((runtime, server)) => {
+                self.owned_servers.push(server);
+                *mode = HeadlessMode::Headless(runtime);
+                Ok(())
+            }
+            Err(error) => {
+                if wait_for_running_host(&self.profile, Duration::from_secs(1))? {
+                    let bridge =
+                        pm_mcp::transport::Bridge::open(&self.profile, self.agent_run.clone())?;
+                    *mode = HeadlessMode::Proxy(bridge);
+                    return Ok(());
+                }
+                Err(Error::unavailable(error.to_string()))
+            }
+        }
+    }
+}
+
+impl pm_mcp::transport::ToolConnection for AdaptiveSession {
+    fn bind_agent_run(&mut self, token: &str) {
+        self.agent_run = Some(token.to_owned());
+        if let HeadlessMode::Headless(runtime) =
+            &mut *self.mode.lock().unwrap_or_else(|e| e.into_inner())
         {
-            std::thread::Builder::new()
-                .name("mcp-extensions-start".into())
-                .spawn(move || {
-                    if let Err(error) = jobs.resources(&published, true, &never) {
-                        eprintln!("Extensions of the opened project: {error}");
-                    }
-                })?;
+            runtime.connection.bind_agent_run(token);
         }
-        let shared = tools.clone();
-        let server = if eval {
-            pm_mcp::transport::LoopbackServer::start_unix_with(&profile, move || shared.connect())?
-        } else {
-            pm_mcp::transport::LoopbackServer::start_with(&profile, move || shared.connect())?
+    }
+
+    fn list(&mut self) -> Result<Value> {
+        let mut mode = self.mode.lock().unwrap_or_else(|e| e.into_inner());
+        match &mut *mode {
+            HeadlessMode::Idle | HeadlessMode::HandedOff => {
+                Ok(json!(pm_mcp::catalog::served_tools()))
+            }
+            HeadlessMode::Proxy(bridge) => bridge.list(),
+            HeadlessMode::Headless(runtime) => runtime.connection.list(),
+        }
+    }
+
+    fn invoke(&mut self, name: &str, args: Value) -> Result<Value> {
+        let mode_arc = self.mode.clone();
+        let mut mode = mode_arc.lock().unwrap_or_else(|e| e.into_inner());
+        self.ensure_attached(&mut mode)?;
+        match &mut *mode {
+            HeadlessMode::Proxy(bridge) => bridge.invoke(name, args),
+            HeadlessMode::Headless(runtime) => runtime.connection.invoke(name, args),
+            HeadlessMode::Idle | HeadlessMode::HandedOff => {
+                Err(Error::unavailable("MCP host failed to attach"))
+            }
+        }
+    }
+
+    fn disconnect(&mut self) -> Result<()> {
+        for mut server in self.owned_servers.drain(..) {
+            server.shutdown();
+        }
+        let current = {
+            let mut mode = self.mode.lock().unwrap_or_else(|e| e.into_inner());
+            std::mem::replace(&mut *mode, HeadlessMode::Idle)
         };
-        let result = if eval {
-            pm_mcp::aero_rpc::serve(
-                std::io::BufReader::new(std::io::stdin()), std::io::stdout().lock(),
-                tools.automation.clone(), profile,
-            )
-        } else {
-            pm_mcp::transport::serve_stdio(
-                std::io::stdin().lock(), std::io::stdout().lock(), tools.connect(),
-            )
-        };
-        drop(server);
-        let exports = tools.automation.lock().unwrap().export_jobs.clone();
-        // In a windowless owner, stdin EOF closes the client, not its export.
-        let drained = exports.drain(exports.limit);
-        let closed = tools.automation.lock().unwrap().close_headless();
-        actor.shutdown();
-        result.and(drained).and(closed).map_err(Into::into)
+        match current {
+            HeadlessMode::Idle | HeadlessMode::HandedOff => Ok(()),
+            HeadlessMode::Proxy(mut bridge) => bridge.disconnect(),
+            // In a windowless owner, stdin EOF closes the client, not its export.
+            HeadlessMode::Headless(runtime) => runtime.shutdown(true),
+        }
+    }
+}
+
+impl Drop for AdaptiveSession {
+    fn drop(&mut self) {
+        let _ = pm_mcp::transport::ToolConnection::disconnect(self);
+    }
+}
+
+pub fn headless(
+    profile: PathBuf,
+    exports: PathBuf,
+    launch: Option<PathBuf>,
+    agent_run: Option<String>,
+    eval: bool,
+) -> anyhow::Result<()> {
+    crate::mcp_extensions::run(move |fonts| -> anyhow::Result<()> {
+        if eval {
+            let actor = pm_kernel::KernelActor::spawn(pm_kernel::KernelConfig {
+                journal_root: Some(profile.join("journals")),
+                backup_root: Some(profile.join("backups")),
+                write_coordinator: Some(crate::file_coordination::system()),
+                trash: Some(crate::file_coordination::trash()),
+                text: Some(crate::text_host::text_host(&fonts)),
+                ..Default::default()
+            });
+            let host = crate::mcp::Host::new(actor.handle(), profile.clone());
+            crate::mcp::attach(&host.kernel, &profile)?;
+            if let Some(path) = launch {
+                host.open(
+                    crate::session::stable_id(&path),
+                    pm_kernel::session::SessionSource::File(path),
+                )?;
+            }
+            let tools = Tools::new(host, exports);
+            let jobs = connect_engine(&tools, Default::default(), Default::default())?;
+            if let Some(session) = tools.host.current()
+                && let Some(published) = tools.host.kernel.published(&session.project)
+            {
+                std::thread::Builder::new()
+                    .name("mcp-extensions-start".into())
+                    .spawn(move || {
+                        if let Err(error) = jobs.resources(&published, true, &never) {
+                            eprintln!("Extensions of the opened project: {error}");
+                        }
+                    })?;
+            }
+            let shared = tools.clone();
+            let server = pm_mcp::transport::LoopbackServer::start_unix_with(&profile, move || {
+                shared.connect()
+            })?;
+            let result = pm_mcp::aero_rpc::serve(
+                std::io::BufReader::new(std::io::stdin()),
+                std::io::stdout().lock(),
+                tools.automation.clone(),
+                profile,
+            );
+            drop(server);
+            let exports = tools.automation.lock().unwrap().export_jobs.clone();
+            let drained = exports.drain(exports.limit);
+            let closed = tools.automation.lock().unwrap().close_headless();
+            actor.shutdown();
+            return result.and(drained).and(closed).map_err(Into::into);
+        }
+        let mut session = AdaptiveSession::new(profile, exports, agent_run, fonts);
+        if launch.is_some() {
+            session.start_eager(launch)?;
+        }
+        pm_mcp::transport::serve_stdio(std::io::stdin().lock(), std::io::stdout().lock(), session)
+            .map_err(Into::into)
     })
 }
 struct ProjectExtensions {

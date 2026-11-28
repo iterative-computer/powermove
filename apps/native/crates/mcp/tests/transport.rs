@@ -542,3 +542,131 @@ fn the_eval_host_and_proxy_work_under_the_runners_long_run_path() {
     assert!(!socket.exists(), "the host removes its socket");
     let _ = fs::remove_dir_all(&base);
 }
+
+#[test]
+fn headless_handoff_releases_descriptor_and_refuses_app_or_unauthenticated() {
+    use pm_mcp::transport::{HandoffHandler, HandoffOutcome, request_headless_handoff};
+    use std::{
+        io::{BufRead, BufReader, Write},
+        net::TcpStream,
+        sync::atomic::{AtomicUsize, Ordering},
+        time::Duration,
+    };
+
+    struct TestHandoff {
+        released: Arc<AtomicUsize>,
+    }
+    impl HandoffHandler for TestHandoff {
+        fn release(&self) -> Result<()> {
+            self.released.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    // 1. An app-role server advertises "app" and is ignored by request_headless_handoff.
+    let app_profile = Profile::new();
+    let mut app_server = app_profile.start().unwrap();
+    let app_desc: Value =
+        serde_json::from_slice(&fs::read(app_profile.descriptor()).unwrap()).unwrap();
+    assert_eq!(app_desc["role"], "app");
+    assert_eq!(
+        request_headless_handoff(&app_profile.0, Duration::from_secs(2)).unwrap(),
+        HandoffOutcome::NoHeadlessHost
+    );
+    assert!(app_profile.descriptor().exists());
+    // Direct handoff method sent to an app-role server is refused explicitly.
+    let port = app_desc["port"].as_u64().unwrap() as u16;
+    let token = app_desc["token"].as_str().unwrap();
+    let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+    stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    let mut reader = BufReader::new(stream.try_clone().unwrap());
+    writeln!(stream, "{}", json!({"id":0,"method":"connect","token":token})).unwrap();
+    let mut line = String::new();
+    assert!(reader.read_line(&mut line).unwrap() > 0);
+    line.clear();
+    writeln!(stream, "{}", json!({"id":1,"method":"handoff"})).unwrap();
+    assert!(reader.read_line(&mut line).unwrap() > 0);
+    let refused: Value = serde_json::from_str(&line).unwrap();
+    assert!(refused["error"].as_str().is_some(), "{refused}");
+    drop(reader);
+    drop(stream);
+    app_server.shutdown();
+
+    // 2. A headless server advertises "mcp-headless", rejects unauthenticated handoff,
+    //    and yields cleanly on authenticated handoff.
+    let profile = Profile::new();
+    let released = Arc::new(AtomicUsize::new(0));
+    let mut headless = LoopbackServer::start_headless_with(
+        &profile.0,
+        || Connection,
+        TestHandoff {
+            released: released.clone(),
+        },
+    )
+    .unwrap();
+    let desc: Value = serde_json::from_slice(&fs::read(profile.descriptor()).unwrap()).unwrap();
+    assert_eq!(desc["role"], "mcp-headless");
+
+    // Unauthenticated handoff is rejected without touching the server.
+    let port = desc["port"].as_u64().unwrap() as u16;
+    let mut unauth = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+    unauth.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    let mut reader = BufReader::new(unauth.try_clone().unwrap());
+    writeln!(unauth, "{}", json!({"id":1,"method":"handoff"})).unwrap();
+    let mut line = String::new();
+    assert!(reader.read_line(&mut line).unwrap() > 0);
+    let reply: Value = serde_json::from_str(&line).unwrap();
+    assert!(
+        reply["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("Unauthorized")),
+        "{reply}"
+    );
+    assert_eq!(released.load(Ordering::SeqCst), 0);
+    drop(reader);
+    drop(unauth);
+
+    // Authenticated handoff releases the lock and removes connection.json so
+    // an app-role server can bind immediately.
+    assert_eq!(
+        request_headless_handoff(&profile.0, Duration::from_secs(2)).unwrap(),
+        HandoffOutcome::HandedOff
+    );
+    assert_eq!(released.load(Ordering::SeqCst), 1);
+    assert!(!profile.descriptor().exists());
+    let mut replacement = profile.start().unwrap();
+    let replacement_desc: Value =
+        serde_json::from_slice(&fs::read(profile.descriptor()).unwrap()).unwrap();
+    assert_eq!(replacement_desc["role"], "app");
+    // Shutting down the old headless guard must not remove the replacement app's descriptor.
+    headless.shutdown();
+    assert!(profile.descriptor().exists());
+    replacement.shutdown();
+    assert!(!profile.descriptor().exists());
+}
+
+#[test]
+fn headless_handoff_refusal_keeps_server_alive() {
+    use pm_mcp::transport::{HandoffHandler, request_headless_handoff};
+    use std::time::Duration;
+
+    struct BusyHandoff;
+    impl HandoffHandler for BusyHandoff {
+        fn check(&self) -> Result<()> {
+            Err(pm_mcp::Error::invalid("busy exporting"))
+        }
+        fn release(&self) -> Result<()> {
+            panic!("release must not run when check refuses");
+        }
+    }
+
+    let profile = Profile::new();
+    let mut headless =
+        LoopbackServer::start_headless_with(&profile.0, || Connection, BusyHandoff).unwrap();
+    let err = request_headless_handoff(&profile.0, Duration::from_secs(2))
+        .expect_err("busy handoff must be refused");
+    assert!(err.message.contains("busy exporting"), "{err}");
+    assert!(profile.descriptor().exists());
+    assert!(pm_mcp::transport::has_running_host(&profile.0).unwrap());
+    headless.shutdown();
+}

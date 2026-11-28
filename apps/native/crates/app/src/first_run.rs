@@ -2267,12 +2267,20 @@ impl Driver {
 }
 impl Library {
     fn open(&self, choices: Option<serde_json::Value>) -> Result<Opened> {
+        if !self.attached.load(Ordering::Acquire) {
+            if let Err(error) = pm_mcp::transport::request_headless_handoff(
+                &self.plan.profile,
+                std::time::Duration::from_secs(5),
+            ) {
+                eprintln!("Headless MCP library handoff did not complete: {error}");
+            }
+        }
         let later = later_store(&self.plan, |_| Ok(()));
         if let Err(error) = &later {
             eprintln!("Bringing in later changes stopped: {error:#}");
         }
         if !self.attached.load(Ordering::Acquire) {
-            crate::mcp::attach(&self.kernel, &self.plan.profile)?;
+            attach_with_handoff(&self.kernel, &self.plan.profile)?;
             if let Err(error) =
                 gpui_macos::clear_incoming_drops(&self.plan.profile.join("media/received"))
             {
@@ -2348,6 +2356,37 @@ impl Library {
             }
         })
         .detach();
+    }
+}
+/// Attach the app's native library, requesting a clean handoff if a headless
+/// `--powermove-mcp` host currently holds `library.lock` (including a startup
+/// race where a headless MCP host acquires the lock right before attach).
+fn attach_with_handoff(kernel: &pm_kernel::KernelHandle, profile: &Path) -> Result<()> {
+    match crate::mcp::attach(kernel, profile) {
+        Ok(()) => Ok(()),
+        Err(first) => {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(250);
+            loop {
+                match pm_mcp::transport::request_headless_handoff(
+                    profile,
+                    std::time::Duration::from_secs(5),
+                ) {
+                    Ok(pm_mcp::transport::HandoffOutcome::HandedOff) => {
+                        return crate::mcp::attach(kernel, profile);
+                    }
+                    Ok(pm_mcp::transport::HandoffOutcome::NoHeadlessHost) => {
+                        if std::time::Instant::now() >= deadline {
+                            return Err(first);
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(25));
+                    }
+                    Err(error) => {
+                        eprintln!("Headless MCP library handoff did not complete: {error}");
+                        return Err(first);
+                    }
+                }
+            }
+        }
     }
 }
 /// The choices ask to bring the After Effects workspace (v1's
