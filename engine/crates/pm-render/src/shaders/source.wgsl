@@ -211,6 +211,8 @@ fn to_working(input: vec3<f32>) -> vec3<f32> {
             // Perceptual (the default) maps in Rec.709 from the source's light.
             let peak = select(P.hdr.x, 1000.0, P.a.y == 6u);
             l = pm_perceptual_sdr(to_709 * pm_hdr_to_working(signal, P.a.y == 6u), peak);
+        } else if (method == 7u) {
+            l = pm_e_decode3(pm_apple_log_sdr(to_709 * pm_hdr_to_working(signal, P.a.y == 6u)));
         } else if (method == 1u) {
             l = to_709 * pm_hdr_to_sdr(signal, P.a.y == 6u, P.hdr.x);
         } else {
@@ -224,6 +226,19 @@ fn to_working(input: vec3<f32>) -> vec3<f32> {
     var l = transfer_to_linear(c);
     if (P.c.w == 1u) {
         l = mat3x3<f32>(P.p0.xyz, P.p1.xyz, P.p2.xyz) * l;
+    }
+    if (P.tone.z == 1.0) {
+        // An Apple Log source in an SDR project: scene light in Rec.709 to
+        // its look (the default), perceptual, or another method on that
+        // light placed at SDR white; None keeps scene light.
+        let method = u32(P.tone.x + 0.5);
+        if (method == 7u) {
+            l = pm_e_decode3(pm_apple_log_sdr(l));
+        } else if (method == 6u) {
+            l = pm_perceptual_sdr(l, P.hdr.x);
+        } else if (method != 0u) {
+            l = pm_cst_tone_sdr(l * 203.0, method, P.hdr.x, P.tone.y);
+        }
     }
     if (P.a.z == 0u) {
         return pm_e_encode3(l);

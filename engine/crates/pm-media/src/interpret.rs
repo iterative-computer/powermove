@@ -24,7 +24,7 @@
 //!   "frameRate": 23.976, "frameRateRational": [24000, 1001],  (or "frameRate": [24000, 1001])
 //!   "fieldOrder": "topFirst" | "bottomFirst" | "progressive",
 //!   "toneMapping": "none" | "bt2390" | "bt2390Luminance" | "bt2390Saturation" | "bt2446a" | "bt2446c" |
-//!     "perceptual",
+//!     "perceptual" | "appleLogRec709",
 //!   "pixelAspect": [10, 11],
 //!   "cleanAperture": true,
 //!   "gainMap": "hdr" | "sdrBase"
@@ -373,8 +373,9 @@ impl Interpretation {
 
 /// The stored names of the tone mappings, in
 /// `pm_color::cst::SOURCE_TONE_MAPPING`'s order: `perceptual` is the default
-/// (owner decision HDR-2). A project that stored a choice keeps it.
-pub const TONE_MAPPING: [&str; 7] = [
+/// for PQ and HLG (owner decision HDR-2), `appleLogRec709` for Apple Log. A
+/// project that stored a choice keeps it.
+pub const TONE_MAPPING: [&str; 8] = [
     "none",
     "bt2390",
     "bt2390Luminance",
@@ -382,10 +383,24 @@ pub const TONE_MAPPING: [&str; 7] = [
     "bt2446a",
     "bt2446c",
     "perceptual",
+    "appleLogRec709",
 ];
 
 /// The tone mapping an HDR source takes when Interpret Footage chose none.
 pub const DEFAULT_TONE_MAPPING: u32 = 6;
+/// The look an Apple Log source takes in an SDR project when Interpret
+/// Footage chose none: Apple's Rec.709 conversion (`pm_color::apple_log`).
+pub const APPLE_LOG_TONE_MAPPING: u32 = 7;
+
+/// The tone mapping a source with `transfer` takes in an SDR project when
+/// Interpret Footage chose none; `None` when it draws as it reads.
+pub fn default_tone_mapping(transfer: Transfer) -> Option<u32> {
+    match transfer {
+        Transfer::Pq | Transfer::Hlg => Some(DEFAULT_TONE_MAPPING),
+        Transfer::AppleLog => Some(APPLE_LOG_TONE_MAPPING),
+        _ => None,
+    }
+}
 
 const KNOWN: [&str; 14] = [
     "toneMapping",
@@ -438,8 +453,8 @@ fn field<T: Clone>(automatic: T, origin: Origin, over: Option<T>) -> Field<T> {
     }
 }
 
-/// HDR input tone mapping for Standard projects (section 9): from the
-/// source's HDR signal to SDR white.
+/// Input tone mapping for Standard projects (section 9): from the source's
+/// HDR signal, or an Apple Log source's scene light, to SDR.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ToneMap {
@@ -544,6 +559,12 @@ fn hdr_tone_map(transfer: Transfer, mastering: Option<&MasteringDisplay>) -> Opt
                 .filter(|l| l.is_finite() && *l >= 100.0)
                 .map_or(1000.0, |l| l.min(10000.0)),
             method: DEFAULT_TONE_MAPPING,
+        }),
+        // Scene light to 12 (Apple Log's top code) over SDR white.
+        Transfer::AppleLog => Some(ToneMap {
+            transfer,
+            peak_nits: 12.0 * 203.0,
+            method: APPLE_LOG_TONE_MAPPING,
         }),
         _ => None,
     }

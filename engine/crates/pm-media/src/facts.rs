@@ -397,7 +397,20 @@ fn video_facts(
     if let Some(t) = &r.tone_map {
         facts.push(line(
             "Tone mapping",
-            format!("BT.2390 from {} cd/m²", t.peak_nits),
+            format!(
+                "{} from {} cd/m²",
+                match t.method {
+                    0 => "None",
+                    1 => "BT.2390 per channel",
+                    2 => "BT.2390 on luminance",
+                    3 => "BT.2390 saturation preserving",
+                    4 => "BT.2446 Method A",
+                    5 => "BT.2446 Method C",
+                    7 => "Apple Log to Rec.709",
+                    _ => "Perceptual",
+                },
+                t.peak_nits
+            ),
         ));
     }
     if let Some(icc) = &c.icc {

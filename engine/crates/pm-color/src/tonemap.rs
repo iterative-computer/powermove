@@ -289,7 +289,7 @@ fn pm_tone_map_output(c: vec4<f32>, source_peak: f32, target_peak: f32) -> vec4<
         kb = f(KB),
         to_2020 = matrix(conversion(Primaries::Bt709, Primaries::Bt2020).expect("known primaries")),
         to_709 = matrix(bt2020_to_709()),
-        perceptual = crate::perceptual::wgsl(),
+        perceptual = crate::perceptual::wgsl() + &crate::apple_log::wgsl(),
     )
 }
 

@@ -1809,6 +1809,50 @@ fn camera_log_interpretation_reads_real_video_through_the_vendor_curve() {
     assert!(worst < 5e-3, "worst {worst}");
 }
 
+/// An Apple Log source in an SDR project takes Apple's Rec.709 look by
+/// default (`pm_color::apple_log`), each pixel against the f64 model on the
+/// codes the file holds; Tone Mapping None keeps the scene light as the curve
+/// decodes it (for a log LUT applied after).
+#[test]
+fn apple_log_in_an_sdr_project_takes_apples_look_unless_none_is_chosen() {
+    use pm_reference::camera_log::Curve;
+    use pm_reference::color::{Primaries as P, Transfer as T, apply, invert, mul};
+    let Some(path) = formats("video/bars709-prores4444.mov") else {
+        return;
+    };
+    let src = MediaSource::open(&path).unwrap();
+    let v = src.probe.video.as_ref().unwrap();
+    let size = (v.width, v.height);
+    let mut r = Renderer::headless().unwrap();
+    let mut read = |interpret: Value| {
+        let (mut doc, res) = document(&path, size, 25.0, Some(interpret));
+        doc["colorDepth"] = json!(32);
+        render(&mut r, &doc, size, 0.0, &res)
+    };
+    let raw = read(json!({ "transfer": "linear", "primaries": "bt709" }));
+    let look = read(json!({ "transfer": "appleLog", "primaries": "bt2020" }));
+    let none = read(json!({
+        "transfer": "appleLog",
+        "primaries": "bt2020",
+        "toneMapping": "none"
+    }));
+    let gamut = mul(&invert(&P::BT709.to_xyz()), &P::BT2020.to_xyz());
+    let (mut worst_look, mut worst_none) = (0f64, 0f64);
+    for ((a, b), n) in raw.chunks_exact(4).zip(look.chunks_exact(4)).zip(none.chunks_exact(4)) {
+        let codes = [a[0], a[1], a[2]].map(|c| T::Srgb.to_linear(f64::from(c)));
+        let light = apply(&gamut, codes.map(|c| Curve::AppleLog.to_linear(c)));
+        let want = pm_color::apple_log::look(light);
+        for c in 0..3 {
+            worst_look = worst_look.max((f64::from(b[c]) - want[c]).abs());
+            worst_none = worst_none.max((f64::from(n[c]) - T::Srgb.from_linear(light[c])).abs());
+        }
+    }
+    eprintln!("Apple Log look: max |Δ| {worst_look:.2e}; None: {worst_none:.2e}");
+    assert!(worst_look < 2e-3, "look {worst_look}");
+    assert!(worst_none < 5e-3, "none {worst_none}");
+    assert_ne!(look, none);
+}
+
 /// Anamorphic video fills the quad the document authors: the coded frame is
 /// stretched to it, so pixel aspect moves no authored geometry.
 #[test]

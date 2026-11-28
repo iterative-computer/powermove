@@ -254,10 +254,17 @@ pub fn surface(
     );
     matrix.enabled = video;
     range.enabled = video;
-    // An HDR source drawn in an SDR project: perceptual unless chosen here.
+    // An HDR or Apple Log source drawn in an SDR project: perceptual (HDR)
+    // or Apple's Rec.709 look (Apple Log) unless chosen here.
     let choices = tones();
+    let tone_read = reading.and_then(|r| r.tone_map);
+    let apple_log = tone_read.is_some_and(|t| t.transfer == Transfer::AppleLog);
     let automatic = Origin::Default {
-        rule: "Perceptual, to SDR white".into(),
+        rule: if apple_log {
+            "Apple Log to Rec.709, as Apple's LUT".into()
+        } else {
+            "Perceptual, to SDR white".into()
+        },
     };
     let names = pm_media::interpret::TONE_MAPPING;
     let mut tone = popup(
@@ -265,11 +272,10 @@ pub fn surface(
         "Tone Mapping",
         &choices,
         chosen.tone_mapping.and_then(|i| names.get(i as usize)),
-        reading.and_then(|r| r.tone_map).map(|_| {
-            (
-                &names[pm_media::interpret::DEFAULT_TONE_MAPPING as usize],
-                &automatic,
-            )
+        tone_read.map(|t| {
+            let method = pm_media::interpret::default_tone_mapping(t.transfer)
+                .unwrap_or(pm_media::interpret::DEFAULT_TONE_MAPPING);
+            (&names[method as usize], &automatic)
         }),
     );
     tone.enabled = video && reading.is_some_and(|r| r.tone_map.is_some());
@@ -1038,6 +1044,7 @@ mod tests {
         assert_eq!(field.values[1], "None");
         assert_eq!(field.values[6], "BT.2446 Method C");
         assert_eq!(field.values[7], "Perceptual (hue preserving)");
+        assert_eq!(field.values[8], "Apple Log to Rec.709");
     }
 
     #[test]
