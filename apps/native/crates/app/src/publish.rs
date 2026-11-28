@@ -630,3 +630,112 @@ pub fn plan_problem(plan: &Plan) -> Option<String> {
     }
     None
 }
+
+/// Decodes a PNG or JPEG icon, center-crops to a square, scales to at most
+/// 256x256 (shrinking further if needed to fit the 256 KB Store limit), and
+/// returns base64-encoded PNG bytes validated by `publishing::check_icon`.
+pub fn prepare_icon_png(bytes: &[u8]) -> Result<String, String> {
+    use base64::Engine as _;
+    use image::{ImageFormat, imageops::FilterType};
+    use std::io::Cursor;
+
+    let decoded = image::load_from_memory(bytes)
+        .map_err(|_| "Choose a PNG or JPEG image for the icon.".to_owned())?;
+    let (w, h) = (decoded.width(), decoded.height());
+    if w == 0 || h == 0 {
+        return Err("That image is empty. Choose another icon.".to_owned());
+    }
+    let side = w.min(h);
+    let square = if w == h {
+        decoded
+    } else {
+        decoded.crop_imm((w - side) / 2, (h - side) / 2, side, side)
+    };
+    let mut png = Vec::new();
+    for target in [256u32, 192, 128, 96] {
+        let candidate = if square.width() > target {
+            square.resize_exact(target, target, FilterType::Lanczos3)
+        } else {
+            square.clone()
+        };
+        png.clear();
+        candidate
+            .write_to(&mut Cursor::new(&mut png), ImageFormat::Png)
+            .map_err(|_| "Powermove couldn’t encode that icon as PNG.".to_owned())?;
+        if pm_services::surfaces::publishing::check_icon(&png).is_ok() {
+            return Ok(base64::engine::general_purpose::STANDARD.encode(&png));
+        }
+    }
+    Err("That icon is too large (256 KB limit). Choose a simpler image.".to_owned())
+}
+
+/// Picks up an optional `icon.png` from a local extension's files for first publish.
+pub fn default_icon_png(prepared: &Prepared) -> Option<String> {
+    let input = prepared.inputs.iter().find(|i| i.path == "icon.png")?;
+    prepare_icon_png(&input.bytes).ok()
+}
+
+/// Updates the Store icon for an existing listing (`PATCH /v1/repos/:handle/:slug`).
+pub fn update_icon(
+    http: &mut Http,
+    coordinate: Option<&str>,
+    local_id: &str,
+    bytes: &[u8],
+) -> Result<String, String> {
+    let icon_png = prepare_icon_png(bytes)?;
+    let (handle, slug) = match coordinate.and_then(|c| c.split_once('/')) {
+        Some((h, s)) if !h.is_empty() && !s.is_empty() => (h.to_owned(), s.to_owned()),
+        _ => {
+            let me = http
+                .call("GET", "/v1/me", None, true)
+                .map_err(|_| SIGN_IN.to_owned())?;
+            let Some(handle) = me["publisher"]["handle"].as_str() else {
+                return Err("Choose a handle in Settings › Accounts before updating an icon.".into());
+            };
+            (handle.to_owned(), local_id.to_owned())
+        }
+    };
+    let path = format!("/v1/repos/{handle}/{slug}");
+    match http.call("PATCH", &path, Some(json!({ "iconPng": icon_png })), true) {
+        Ok(_) => Ok(format!("Updated icon for {handle}/{slug}.")),
+        Err(e) => Err(match e.to_string().as_str() {
+            "api:not_found" => "This extension isn’t on the Store yet.".into(),
+            "api:unauthorized" => SIGN_IN.to_owned(),
+            other => explain(other),
+        }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::prepare_icon_png;
+    use base64::Engine as _;
+    use image::{ImageFormat, Rgba, RgbaImage};
+    use std::io::Cursor;
+
+    fn png_bytes(w: u32, h: u32) -> Vec<u8> {
+        let img = RgbaImage::from_fn(w, h, |x, y| {
+            Rgba([(x % 256) as u8, (y % 256) as u8, 180, 255])
+        });
+        let mut out = Vec::new();
+        img.write_to(&mut Cursor::new(&mut out), ImageFormat::Png)
+            .unwrap();
+        out
+    }
+
+    #[test]
+    fn prepare_icon_crops_and_resizes_to_valid_square_png() {
+        let encoded = prepare_icon_png(&png_bytes(600, 400)).unwrap();
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(encoded)
+            .unwrap();
+        assert!(pm_services::surfaces::publishing::check_icon(&decoded).is_ok());
+        let img = image::load_from_memory(&decoded).unwrap();
+        assert_eq!((img.width(), img.height()), (256, 256));
+    }
+
+    #[test]
+    fn prepare_icon_rejects_non_image_bytes() {
+        assert!(prepare_icon_png(b"not an image").is_err());
+    }
+}

@@ -176,6 +176,8 @@ pub struct Yours {
     pub size_bytes: u64,
     /// The version this Mac last published.
     pub published: Option<String>,
+    /// The Store coordinate (`handle/slug`) this Mac last published to.
+    pub coordinate: Option<String>,
     /// Why its manifest can't be loaded (PM-505): the card says so instead of
     /// looking like a healthy extension.
     pub broken: Option<String>,
@@ -195,6 +197,7 @@ enum Reply {
             Result<crate::publish::Frozen, String>,
         )>,
     ),
+    IconUpdated(Result<String, String>),
     Done(String),
 }
 
@@ -255,6 +258,10 @@ pub(crate) struct CardMenu {
     repo: Option<String>,
     /// Made on this Mac (Library › Made by You).
     yours: bool,
+    /// Published to the Store from this Mac.
+    published: bool,
+    /// The Store coordinate (`handle/slug`) when known from provenance.
+    coordinate: Option<String>,
     /// The card's corner is not its switch (Update, Publish…): On and Off
     /// are in the menu.
     switch_in_menu: bool,
@@ -263,6 +270,7 @@ pub(crate) struct CardMenu {
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum CardAct {
     Turn(bool),
+    ChangeIcon,
     CheckForUpdates,
     ShowInFinder,
     Uninstall,
@@ -888,7 +896,10 @@ impl StoreWindow {
                     Ok(prepared) => match crate::publish::plan_problem(&prepared.plan) {
                         Some(problem) => self.message = Some(problem),
                         None => {
-                            let draft = Draft::for_plan(&prepared.plan);
+                            let mut draft = Draft::for_plan(&prepared.plan);
+                            if prepared.plan.first_publish {
+                                draft.icon_png = crate::publish::default_icon_png(&prepared);
+                            }
                             self.publishing = Some((prepared, None));
                             self.publish_sheet(draft, None, cx);
                         }
@@ -907,6 +918,15 @@ impl StoreWindow {
                     self.message = Some(message);
                 }
             },
+            Reply::IconUpdated(result) => {
+                let refreshed = result.is_ok();
+                self.message = Some(result.unwrap_or_else(|e| e));
+                self.busy = None;
+                if refreshed {
+                    self.load_shelves();
+                    self.load_library();
+                }
+            }
             Reply::Done(message) => {
                 self.message = Some(message);
                 if self.busy.take().is_some() {
@@ -1047,6 +1067,7 @@ impl StoreWindow {
             draft.visibility = VISIBILITY[sheet.popup("visibility").unwrap_or(0).min(1)]
                 .0
                 .into();
+            draft.icon_png = crate::publish::default_icon_png(prepared);
         }
         crate::publish::draft_reasons(prepared, &mut draft);
         match draft.form(plan) {
@@ -1107,6 +1128,69 @@ impl StoreWindow {
                 crate::publish::upload(&mut http, &profile, &prepared, frozen)
                     .unwrap_or_else(|message| message),
             )
+        });
+        cx.notify();
+    }
+    /// Library › Made by You › Change Icon…: pick a PNG/JPEG and update the
+    /// existing Store listing via `PATCH /v1/repos/:handle/:slug`.
+    pub fn change_icon(
+        &mut self,
+        id: String,
+        coordinate: Option<String>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.busy.is_some() || self.publishing.is_some() {
+            return;
+        }
+        let Some(owner) = crate::platform::ns_window(window) else {
+            return;
+        };
+        let rx = crate::platform::choose_paths(
+            &owner,
+            false,
+            false,
+            &["png", "jpg", "jpeg"],
+            "Choose Icon",
+        );
+        cx.spawn(async move |this, cx| {
+            if let Ok(mut paths) = rx.recv().await
+                && let Some(path) = paths.pop()
+            {
+                let _ = this.update(cx, |v, cx| v.upload_icon(id, coordinate, path, cx));
+            }
+        })
+        .detach();
+    }
+    fn upload_icon(
+        &mut self,
+        id: String,
+        coordinate: Option<String>,
+        path: PathBuf,
+        cx: &mut Context<Self>,
+    ) {
+        if self.busy.is_some() || self.publishing.is_some() {
+            return;
+        }
+        self.busy = Some(id.clone());
+        self.message = None;
+        let account = self.services.account.clone();
+        self.run(move |_| {
+            let bytes = match std::fs::read(&path) {
+                Ok(bytes) => bytes,
+                Err(_) => {
+                    return Reply::IconUpdated(Err(
+                        "Powermove couldn’t read that image file.".to_owned()
+                    ));
+                }
+            };
+            let mut http = account();
+            Reply::IconUpdated(crate::publish::update_icon(
+                &mut http,
+                coordinate.as_deref(),
+                &id,
+                &bytes,
+            ))
         });
         cx.notify();
     }
@@ -1271,6 +1355,7 @@ pub fn yours(profile: &std::path::Path) -> Vec<Yours> {
                 version: text(manifest.and_then(|m| m.get("version"))).unwrap_or_default(),
                 size_bytes,
                 published: text(provenance[&found.id]["published"].get("version")),
+                coordinate: text(provenance[&found.id]["published"].get("coordinate")),
                 broken: found.manifest.as_ref().err().cloned(),
                 id: found.id,
             }
@@ -2118,6 +2203,9 @@ impl StoreWindow {
                 CardAct::Turn(!on),
             ));
         }
+        if menu.yours && menu.published {
+            rows.push(("Change Icon…".to_owned(), CardAct::ChangeIcon));
+        }
         if !menu.yours {
             rows.push(("Check for Updates".to_owned(), CardAct::CheckForUpdates));
         }
@@ -2243,6 +2331,7 @@ impl StoreWindow {
     ) {
         match act {
             CardAct::Turn(on) => self.turn(&menu.id, on, cx),
+            CardAct::ChangeIcon => self.change_icon(menu.id, menu.coordinate, window, cx),
             CardAct::CheckForUpdates => {
                 if self.busy.is_none() {
                     self.message = None;
@@ -2310,6 +2399,8 @@ impl StoreWindow {
                     name: item.name.clone(),
                     repo: item.repo.clone(),
                     yours: false,
+                    published: false,
+                    coordinate: None,
                     switch_in_menu: update.is_some(),
                 },
                 update,
@@ -2439,6 +2530,8 @@ impl StoreWindow {
                             name: item.name.clone(),
                             repo: None,
                             yours: true,
+                            published: item.published.is_some(),
+                            coordinate: item.coordinate.clone(),
                             switch_in_menu: !unchanged,
                         },
                         (!unchanged).then_some(publish),
@@ -2510,6 +2603,8 @@ impl StoreWindow {
                 name: item.name.clone(),
                 repo: None,
                 yours: true,
+                published: false,
+                coordinate: None,
                 switch_in_menu: false,
             },
             Some(details.into_any_element()),

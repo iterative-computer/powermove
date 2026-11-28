@@ -1567,3 +1567,24 @@ fn store_window_populates_listing_detail_and_library_sizes() {
         assert!(yours.size_bytes > 0);
     });
 }
+
+#[::core::prelude::v1::test]
+fn yours_reads_published_coordinate_from_provenance() {
+    let profile = tempfile::tempdir().unwrap();
+    let folder = profile.path().join("extensions/my-ext");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(
+        folder.join("manifest.json"),
+        r#"{"id":"my-ext","name":"My Ext","version":"1.0.0","apiVersion":3,"author":"user"}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        profile.path().join("extensions-provenance.json"),
+        r#"{"my-ext":{"published":{"version":"1.0.0","coordinate":"zellzoi/my-ext"}}}"#,
+    )
+    .unwrap();
+    let made = crate::store_window::yours(profile.path());
+    assert_eq!(made.len(), 1);
+    assert_eq!(made[0].published.as_deref(), Some("1.0.0"));
+    assert_eq!(made[0].coordinate.as_deref(), Some("zellzoi/my-ext"));
+}
