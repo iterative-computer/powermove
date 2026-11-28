@@ -1871,6 +1871,74 @@ fn grades_match_their_published_formulas() {
             );
         }
     }
+    // The same grades in a linear-blending project: grading works on the
+    // display-encoded picture there too (pm-fx-defs grade.rs), so the
+    // formulas are the same.
+    let linear = |grade: Vec<Value>, assets: Value, m: &MediaCatalog, name: &str| {
+        let doc = document(
+            chart_layers(&p, 100.),
+            grade,
+            assets,
+            json!({"color": {"linearBlending": true}}),
+        );
+        patch_means(&png16(&doc, m, dir.path(), name), W, H)
+    };
+    let got = linear(vec![], json!({}), &none, "linear-plain");
+    audit.patches("linear blending: ungraded chart", &p, &got, 0.0006);
+    let got = linear(
+        vec![fx(
+            "w",
+            "colorWheels",
+            1,
+            &[
+                ("liftMaster", 0.1),
+                ("gammaMaster", 0.5),
+                ("saturation", 40.),
+            ],
+        )],
+        json!({}),
+        &none,
+        "linear-wheels",
+    );
+    let expected = held(
+        p.iter()
+            .map(|x| wheels(*x, [0.1; 3], [0.5; 3], one, zero, 0.4))
+            .collect(),
+    );
+    audit.patches(
+        "linear blending: Color Wheels lift 0.1, gamma 0.5, sat 40 %",
+        &expected,
+        &got,
+        0.0008,
+    );
+    let got = linear(
+        vec![curve_fx("c", 0., &s)],
+        json!({}),
+        &none,
+        "linear-curves",
+    );
+    let expected = held(p.iter().map(|x| x.map(|v| curve(&s, v))).collect());
+    audit.patches(
+        "linear blending: Color Curves master S",
+        &expected,
+        &got,
+        0.0008,
+    );
+    let m = media(&[("cube", &cube_path)]);
+    let got = linear(
+        vec![lut_fx("cube")],
+        json!({"cube": {"id": "cube", "name": "Look.cube", "kind": "lut", "format": "cube"}}),
+        &m,
+        "linear-lut",
+    );
+    let reference = dir.path().join("ffmpeg-cube.png");
+    let expected = patch_means(&decode(&reference, 0, Ycc::new(BT709, 8, true)).0, W, H);
+    audit.patches(
+        "linear blending: LUT .cube vs ffmpeg lut3d",
+        &expected,
+        &got,
+        0.001,
+    );
     audit.finish("grading");
 }
 
