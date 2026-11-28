@@ -37,11 +37,12 @@ departs from the standard, the standard wins. Cleanups against today are rows in
    SDR transfers are extended, so superwhites and sub-blacks survive for
    every reading; only 8-bit storage or display clips them. PQ and HLG
    are clipped to their 0..1 domain before the tone map.
-5. **HDR** (owner decision HDR-1). PQ and HLG are decoded per BT.2100
-   (HLG through the OOTF for a 1000 cd/m² display, BT.2408's route to PQ
-   light) and tone mapped with the BT.2390 EETF, per component in the PQ
-   domain, from the content peak (mastering display, else 1000 cd/m²) to
-   SDR white at 203 cd/m² (`pm_color::tonemap`). Unsupported HDR readings
+5. **HDR** (owner decision HDR-2, replacing HDR-1's BT.2390 per
+   component). PQ and HLG are decoded per BT.2100 (HLG through the OOTF for
+   a 1000 cd/m² display, BT.2408's route to PQ light) and tone mapped from
+   the content peak (mastering display, else 1000 cd/m²) to SDR white at
+   203 cd/m² by `pm_color::perceptual`: luminance shoulder with chromaticity
+   kept, then hue-preserving gamut compression into Rec.709. Unsupported HDR readings
    report a named capability failure; the native-engine setting never
    silently routes a frame to the legacy renderer.
 6. **Store.** The converted frame is stored at the project's working

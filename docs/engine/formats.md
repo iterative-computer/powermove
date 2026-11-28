@@ -219,10 +219,15 @@ duration it implies, as one Undo step.
 What the renderer does with each kind of source (see Routing below).
 
 - **HDR in Standard projects.** PQ and HLG sources decode per BT.2100 and
-  tone map with the BT.2390 EETF (`pm_color::tonemap`, the WGSL
-  `pm_hdr_to_sdr` in the source pass; owner decision HDR-1), then convert
-  to Rec.709 in linear light. Through the renderer the result equals the
-  f64 oracle applied to the same decode within 1e-3. Dolby Vision draws its base layer; profile 5
+  take the perceptual tone mapping by default (`pm_color::perceptual`, the
+  WGSL `pm_perceptual_sdr` in the source pass; owner decision HDR-2): a
+  luminance shoulder to BT.2408 white and hue-preserving gamut compression
+  into Rec.709. Interpret Footage › Tone Mapping chooses BT.2390 or BT.2446
+  instead. Through the renderer the result equals the f64 oracle applied to
+  the same decode within 1e-3.
+- **Apple Log in Standard projects** takes Apple's Rec.709 look by default
+  (`pm_color::apple_log`, an analytic model of Apple's AppleLogToRec709
+  LUT); Tone Mapping None keeps scene light for a log LUT applied after. Dolby Vision draws its base layer; profile 5
   (no base layer other decoders show) stays unsupported.
 - **Interlaced sources** deinterlace with bwdif on normalized Y′CbCr before
   chroma upsampling, from the neighboring fields: at field rate when the
