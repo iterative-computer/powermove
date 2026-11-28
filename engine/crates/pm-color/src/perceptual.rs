@@ -1,0 +1,510 @@
+//! Perceptual HDR to SDR, the default tone mapping for an HDR source in an
+//! SDR project and for an HDR project's SDR delivery (owner decision HDR-2,
+//! 2026-11-28, replacing HDR-1's BT.2390 per channel).
+//!
+//! On linear Rec.709-primaries light relative to SDR white (cd/m² / 203,
+//! BT.2408), in two steps:
+//!
+//! 1. Luminance: identity up to [`KNEE`] of SDR white, then a shoulder in the
+//!    PQ domain with slope 1 at the knee that reaches SDR white exactly at
+//!    the content's peak. Every component is scaled by the same factor, so
+//!    chromaticity (hue and saturation) is kept and in-gamut diffuse colours
+//!    come out unchanged.
+//! 2. Gamut: what still does not fit Rec.709 (a BT.2020 colour, or a colour
+//!    too bright for its saturation) is compressed in OKLab at constant hue,
+//!    along the line toward Ottosson's adaptive grey point `L0` (a nearly
+//!    neutral colour keeps its lightness, a strongly coloured one also moves
+//!    toward mid lightness, so very bright colours go toward white while
+//!    saturated ones keep their colour). The distance to the Rec.709 boundary
+//!    along that line is compressed: identity below [`THRESHOLD`] of it, then
+//!    a power curve with slope 1 that approaches the boundary and never
+//!    reaches it, so nothing clips and distinct colours stay distinct.
+//!
+//! [`map`] is the f64 reference; [`wgsl`] defines `pm_perceptual_sdr`, the
+//! same steps in f32.
+
+use crate::tonemap::{SDR_WHITE, pq_eotf, pq_inverse_eotf};
+
+/// The shoulder starts at 80 % of SDR white (162 cd/m²).
+pub const KNEE: f64 = 0.8;
+/// Colours closer to the grey point than 90 % of the boundary are untouched.
+pub const THRESHOLD: f64 = 0.9;
+/// The compression curve's power.
+pub const POWER: f64 = 1.2;
+/// How strongly a coloured value is pulled toward mid lightness (Ottosson's
+/// adaptive L0 α).
+pub const ALPHA: f64 = 2.0;
+/// The boundary search: equal steps along the line to 1 / THRESHOLD, then
+/// bisection of the step that leaves.
+pub const STEPS: u32 = 16;
+pub const BISECTIONS: u32 = 20;
+/// Tolerance of the Rec.709 cube test.
+const EPS: f64 = 1e-5;
+
+/// Rec.709 luminance.
+const Y709: [f64; 3] = [0.2126, 0.7152, 0.0722];
+
+/// Linear Rec.709 to LMS and LMS′ to OKLab (Ottosson, 2020).
+const M1: [[f64; 3]; 3] = [
+    [0.412_221_470_8, 0.536_332_536_3, 0.051_445_992_9],
+    [0.211_903_498_2, 0.680_699_545_1, 0.107_396_956_6],
+    [0.088_302_461_9, 0.281_718_837_6, 0.629_978_700_5],
+];
+const M2: [[f64; 3]; 3] = [
+    [0.210_454_255_3, 0.793_617_785_0, -0.004_072_046_8],
+    [1.977_998_495_1, -2.428_592_205_0, 0.450_593_709_9],
+    [0.025_904_037_1, 0.782_771_766_2, -0.808_675_766_0],
+];
+const M2_INV: [[f64; 3]; 3] = [
+    [1.0, 0.396_337_777_4, 0.215_803_757_3],
+    [1.0, -0.105_561_345_8, -0.063_854_172_8],
+    [1.0, -0.089_484_177_5, -1.291_485_548_0],
+];
+const M1_INV: [[f64; 3]; 3] = [
+    [4.076_741_662_1, -3.307_711_591_3, 0.230_969_929_2],
+    [-1.268_438_004_6, 2.609_757_401_1, -0.341_319_396_5],
+    [-0.004_196_086_3, -0.703_418_614_7, 1.707_614_701_0],
+];
+
+fn mul(m: &[[f64; 3]; 3], v: [f64; 3]) -> [f64; 3] {
+    m.map(|r| r[0] * v[0] + r[1] * v[1] + r[2] * v[2])
+}
+
+/// Linear Rec.709 to OKLab (any range: the cube root keeps the sign).
+pub fn oklab(c: [f64; 3]) -> [f64; 3] {
+    mul(&M2, mul(&M1, c).map(f64::cbrt))
+}
+
+/// OKLab to linear Rec.709.
+pub fn oklab_inverse(lab: [f64; 3]) -> [f64; 3] {
+    mul(&M1_INV, mul(&M2_INV, lab).map(|v| v * v * v))
+}
+
+/// The luminance curve: relative luminance `x` (1 = SDR white) of content
+/// whose peak is `peak` (in units of SDR white) to SDR.
+pub fn shoulder(x: f64, peak: f64) -> f64 {
+    if peak <= 1.0 {
+        return x.min(1.0);
+    }
+    if x <= KNEE {
+        return x;
+    }
+    let enc = |v: f64| pq_inverse_eotf(v * SDR_WHITE);
+    let (ek, ep, e1) = (enc(KNEE), enc(peak), enc(1.0));
+    let s = (ep - ek) / (e1 - ek);
+    let t = ((enc(x) - ek) / (ep - ek)).clamp(0.0, 1.0);
+    pq_eotf(ek + (e1 - ek) * s * t / (1.0 + (s - 1.0) * t)) / SDR_WHITE
+}
+
+fn inside(lab: [f64; 3]) -> bool {
+    oklab_inverse(lab)
+        .iter()
+        .all(|&v| (-EPS..=1.0 + EPS).contains(&v))
+}
+
+/// The first point at which the line from (L0, 0, 0) through `lab` leaves
+/// the Rec.709 cube, as a multiple of the colour's own distance; `None` when
+/// it stays inside up to 1 / THRESHOLD.
+fn first_exit(l0: f64, lab: [f64; 3]) -> Option<f64> {
+    let at = |s: f64| [l0 + s * (lab[0] - l0), s * lab[1], s * lab[2]];
+    let h = 1.0 / THRESHOLD / f64::from(STEPS);
+    let i = (1..=STEPS).find(|&i| !inside(at(f64::from(i) * h)))?;
+    let (mut lo, mut hi) = (f64::from(i - 1) * h, f64::from(i) * h);
+    for _ in 0..BISECTIONS {
+        let mid = (lo + hi) / 2.0;
+        if inside(at(mid)) {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    Some(lo)
+}
+
+/// The compression of a distance `r` relative to the boundary.
+pub fn compress(r: f64) -> f64 {
+    if r <= THRESHOLD {
+        return r;
+    }
+    let x = (r - THRESHOLD) / (1.0 - THRESHOLD);
+    THRESHOLD + (1.0 - THRESHOLD) * x / (1.0 + x.powf(POWER)).powf(1.0 / POWER)
+}
+
+/// Ottosson's adaptive grey point: L for a neutral, toward 0.5 with chroma.
+fn grey_point(l: f64, chroma: f64) -> f64 {
+    let ld = l - 0.5;
+    let e1 = 0.5 + ld.abs() + ALPHA * chroma;
+    0.5 * (1.0 + ld.signum() * (e1 - (e1 * e1 - 2.0 * ld.abs()).max(0.0).sqrt()))
+}
+
+/// Linear Rec.709 light relative to SDR white (any range) of content whose
+/// peak is `peak` cd/m², to SDR linear Rec.709 in 0..1.
+pub fn map(c: [f64; 3], peak: f64) -> [f64; 3] {
+    let y = Y709[0] * c[0] + Y709[1] * c[1] + Y709[2] * c[2];
+    if y <= 0.0 {
+        return [0.0; 3];
+    }
+    let k = shoulder(y, peak / SDR_WHITE) / y;
+    let c1 = c.map(|v| v * k);
+    let lab = oklab(c1);
+    let chroma = lab[1].hypot(lab[2]);
+    if chroma < 1e-7 {
+        return c1.map(|v| v.clamp(0.0, 1.0));
+    }
+    let l0 = grey_point(lab[0], chroma);
+    let Some(s) = first_exit(l0, lab) else {
+        return c1.map(|v| v.clamp(0.0, 1.0));
+    };
+    let r = 1.0 / s.max(1e-12);
+    let f = if r > THRESHOLD { compress(r) / r } else { 1.0 };
+    oklab_inverse([l0 + f * (lab[0] - l0), f * lab[1], f * lab[2]]).map(|v| v.clamp(0.0, 1.0))
+}
+
+/// WGSL defining `pm_perceptual_sdr(c: vec3<f32>, peak: f32) -> vec3<f32>`,
+/// [`map`] in f32. Needs `tonemap::wgsl()` before it.
+pub fn wgsl() -> String {
+    let m = |m: [[f64; 3]; 3]| {
+        // WGSL matrices are column-major.
+        (0..3)
+            .map(|j| format!("vec3<f32>({:e}, {:e}, {:e})", m[0][j], m[1][j], m[2][j]))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    format!(
+        r#"
+fn pm_ok_cbrt(v: vec3<f32>) -> vec3<f32> {{
+    return sign(v) * pow(abs(v), vec3<f32>(1.0 / 3.0));
+}}
+
+fn pm_oklab(c: vec3<f32>) -> vec3<f32> {{
+    return mat3x3<f32>({m2}) * pm_ok_cbrt(mat3x3<f32>({m1}) * c);
+}}
+
+fn pm_oklab_inverse(lab: vec3<f32>) -> vec3<f32> {{
+    let l = mat3x3<f32>({m2i}) * lab;
+    return mat3x3<f32>({m1i}) * (l * l * l);
+}}
+
+fn pm_perceptual_shoulder(x: f32, peak: f32) -> f32 {{
+    if (peak <= 1.0) {{ return min(x, 1.0); }}
+    if (x <= {knee}) {{ return x; }}
+    let e = pm_pq_inverse_eotf(vec3<f32>({knee}, peak, 1.0) * {white});
+    let ek = e.x;
+    let ep = e.y;
+    let e1 = e.z;
+    let s = (ep - ek) / (e1 - ek);
+    let t = clamp((pm_pq_inverse_eotf(vec3<f32>(x * {white})).x - ek) / (ep - ek), 0.0, 1.0);
+    return pm_pq_eotf(vec3<f32>(ek + (e1 - ek) * s * t / (1.0 + (s - 1.0) * t))).x / {white};
+}}
+
+fn pm_perceptual_inside(lab: vec3<f32>) -> bool {{
+    let c = pm_oklab_inverse(lab);
+    return all(c >= vec3<f32>(-{eps})) && all(c <= vec3<f32>(1.0 + {eps}));
+}}
+
+fn pm_perceptual_sdr(c: vec3<f32>, peak: f32) -> vec3<f32> {{
+    let y = dot(c, vec3<f32>({y0}, {y1}, {y2}));
+    if (!(y > 0.0)) {{ return vec3<f32>(0.0); }}
+    let c1 = c * (pm_perceptual_shoulder(y, peak / {white}) / y);
+    let lab = pm_oklab(c1);
+    let chroma = length(lab.yz);
+    if (chroma < 1e-7) {{ return clamp(c1, vec3<f32>(0.0), vec3<f32>(1.0)); }}
+    let ld = lab.x - 0.5;
+    let g = 0.5 + abs(ld) + {alpha} * chroma;
+    let l0 = 0.5 * (1.0 + sign(ld) * (g - sqrt(max(g * g - 2.0 * abs(ld), 0.0))));
+    let d = vec3<f32>(lab.x - l0, lab.yz);
+    let h = 1.0 / {threshold} / f32({steps}u);
+    var hi = 0.0;
+    for (var i = 1u; i <= {steps}u; i++) {{
+        let s = f32(i) * h;
+        if (!pm_perceptual_inside(vec3<f32>(l0, 0.0, 0.0) + s * d)) {{
+            hi = s;
+            break;
+        }}
+    }}
+    if (hi == 0.0) {{ return clamp(c1, vec3<f32>(0.0), vec3<f32>(1.0)); }}
+    var lo = hi - h;
+    for (var i = 0u; i < {bisections}u; i++) {{
+        let mid = (lo + hi) / 2.0;
+        if (pm_perceptual_inside(vec3<f32>(l0, 0.0, 0.0) + mid * d)) {{ lo = mid; }} else {{ hi = mid; }}
+    }}
+    let r = 1.0 / max(lo, 1e-12);
+    var f = 1.0;
+    if (r > {threshold}) {{
+        let x = (r - {threshold}) / (1.0 - {threshold});
+        f = ({threshold} + (1.0 - {threshold}) * x / pow(1.0 + pow(x, {power}), 1.0 / {power})) / r;
+    }}
+    let out = pm_oklab_inverse(vec3<f32>(l0, 0.0, 0.0) + f * d);
+    return clamp(out, vec3<f32>(0.0), vec3<f32>(1.0));
+}}
+"#,
+        m1 = m(M1),
+        m2 = m(M2),
+        m1i = m(M1_INV),
+        m2i = m(M2_INV),
+        knee = f(KNEE),
+        white = f(SDR_WHITE),
+        eps = f(EPS),
+        y0 = f(Y709[0]),
+        y1 = f(Y709[1]),
+        y2 = f(Y709[2]),
+        alpha = f(ALPHA),
+        threshold = f(THRESHOLD),
+        power = f(POWER),
+        steps = STEPS,
+        bisections = BISECTIONS,
+    )
+}
+
+fn f(v: f64) -> String {
+    format!("{v:.9e}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::primaries::{apply, conversion};
+    use crate::tonemap::{HLG_PEAK, HdrSignal, to_working_light};
+    use pm_protocol::color::Primaries;
+
+    fn srgb_decode(v: f64) -> f64 {
+        if v <= 0.04045 {
+            v / 12.92
+        } else {
+            ((v + 0.055) / 1.055).powf(2.4)
+        }
+    }
+
+    /// CIELAB (D65, white 1.0) of linear Rec.709.
+    fn lab(c: [f64; 3]) -> [f64; 3] {
+        let xyz = mul(
+            &[
+                [0.4124, 0.3576, 0.1805],
+                [0.2126, 0.7152, 0.0722],
+                [0.0193, 0.1192, 0.9505],
+            ],
+            c,
+        );
+        let w = [0.9505, 1.0, 1.089];
+        let f = |t: f64| {
+            if t > (6.0f64 / 29.0).powi(3) {
+                t.cbrt()
+            } else {
+                t / (3.0 * (6.0f64 / 29.0).powi(2)) + 4.0 / 29.0
+            }
+        };
+        let [fx, fy, fz] = [f(xyz[0] / w[0]), f(xyz[1] / w[1]), f(xyz[2] / w[2])];
+        [116.0 * fy - 16.0, 500.0 * (fx - fy), 200.0 * (fy - fz)]
+    }
+
+    /// CIEDE2000 (Sharma, Wu and Dalal's formulation).
+    fn de2000(p: [f64; 3], q: [f64; 3]) -> f64 {
+        let (l1, a1, b1, l2, a2, b2) = (p[0], p[1], p[2], q[0], q[1], q[2]);
+        let cb = (a1.hypot(b1) + a2.hypot(b2)) / 2.0;
+        let g = 0.5 * (1.0 - (cb.powi(7) / (cb.powi(7) + 25f64.powi(7))).sqrt());
+        let (a1, a2) = ((1.0 + g) * a1, (1.0 + g) * a2);
+        let (c1, c2) = (a1.hypot(b1), a2.hypot(b2));
+        let hp = |b: f64, a: f64| b.atan2(a).to_degrees().rem_euclid(360.0);
+        let (h1, h2) = (hp(b1, a1), hp(b2, a2));
+        let mut dh = h2 - h1;
+        if c1 * c2 == 0.0 {
+            dh = 0.0;
+        } else if dh > 180.0 {
+            dh -= 360.0;
+        } else if dh < -180.0 {
+            dh += 360.0;
+        }
+        let d_h = 2.0 * (c1 * c2).sqrt() * (dh.to_radians() / 2.0).sin();
+        let lb = (l1 + l2) / 2.0;
+        let cbp = (c1 + c2) / 2.0;
+        let hb = if c1 * c2 == 0.0 {
+            h1 + h2
+        } else if (h1 - h2).abs() <= 180.0 {
+            (h1 + h2) / 2.0
+        } else if h1 + h2 < 360.0 {
+            (h1 + h2 + 360.0) / 2.0
+        } else {
+            (h1 + h2 - 360.0) / 2.0
+        };
+        let cos = |d: f64| d.to_radians().cos();
+        let t = 1.0 - 0.17 * cos(hb - 30.0) + 0.24 * cos(2.0 * hb) + 0.32 * cos(3.0 * hb + 6.0)
+            - 0.2 * cos(4.0 * hb - 63.0);
+        let dth = 30.0 * (-((hb - 275.0) / 25.0).powi(2)).exp();
+        let rc = 2.0 * (cbp.powi(7) / (cbp.powi(7) + 25f64.powi(7))).sqrt();
+        let sl = 1.0 + 0.015 * (lb - 50.0).powi(2) / (20.0 + (lb - 50.0).powi(2)).sqrt();
+        let sc = 1.0 + 0.045 * cbp;
+        let sh = 1.0 + 0.015 * cbp * t;
+        let rt = -(2.0 * dth).to_radians().sin() * rc;
+        let (x, y, z) = ((l2 - l1) / sl, (c2 - c1) / sc, d_h / sh);
+        (x * x + y * y + z * z + rt * y * z).sqrt()
+    }
+
+    fn hue(lab: [f64; 3]) -> f64 {
+        lab[2].atan2(lab[1]).to_degrees()
+    }
+
+    fn hue_difference(a: f64, b: f64) -> f64 {
+        (a - b + 540.0).rem_euclid(360.0) - 180.0
+    }
+
+    /// The ColorChecker's sRGB values, the SDR intent of the chart w155
+    /// measured: placed at SDR white = 203 cd/m², they come back unchanged.
+    const CHECKER: [[u8; 3]; 24] = [
+        [115, 82, 68],
+        [194, 150, 130],
+        [98, 122, 157],
+        [87, 108, 67],
+        [133, 128, 177],
+        [103, 189, 170],
+        [214, 126, 44],
+        [80, 91, 166],
+        [193, 90, 99],
+        [94, 60, 108],
+        [157, 188, 64],
+        [224, 163, 46],
+        [56, 61, 150],
+        [70, 148, 73],
+        [175, 54, 60],
+        [231, 199, 31],
+        [187, 86, 149],
+        [8, 133, 161],
+        [243, 243, 242],
+        [200, 200, 200],
+        [160, 160, 160],
+        [122, 122, 121],
+        [85, 85, 85],
+        [52, 52, 52],
+    ];
+
+    #[test]
+    fn oklab_round_trips_and_holds_its_anchors() {
+        let white = oklab([1.0; 3]);
+        assert!(
+            (white[0] - 1.0).abs() < 1e-6 && white[1].abs() < 1e-6,
+            "{white:?}"
+        );
+        for c in [[0.2, 0.5, 0.9], [1.5, -0.1, 0.3], [0.0, 0.0, 1.0]] {
+            let back = oklab_inverse(oklab(c));
+            for (a, b) in c.iter().zip(back) {
+                assert!((a - b).abs() < 1e-6, "{c:?} {back:?}");
+            }
+        }
+    }
+
+    /// In-gamut diffuse colours at or below the knee are the identity; the
+    /// chart's white patch (182 cd/m²) and the saturated patches next to the
+    /// boundary stay within a CIEDE2000 of 1 (w155 measured 0.77 at most).
+    #[test]
+    fn diffuse_colours_below_the_knee_are_unchanged() {
+        for code in CHECKER {
+            let c = code.map(|v| srgb_decode(f64::from(v) / 255.0));
+            let out = map(c, HLG_PEAK);
+            let tight = c.iter().all(|&v| v <= KNEE) && c.iter().all(|&v| v > 0.02);
+            if tight {
+                for (a, b) in c.iter().zip(out) {
+                    assert!((a - b).abs() <= 1e-9, "{code:?}: {c:?} -> {out:?}");
+                }
+            }
+            let de = de2000(lab(c), lab(out));
+            assert!(de <= 0.8, "{code:?}: ΔE2000 {de}");
+        }
+    }
+
+    /// Reference white (203 cd/m², HLG 75 %) lands at 96 % of SDR white
+    /// (code 244), the chart's white patch at 239 of 243, and the content
+    /// peak exactly at SDR white; above the knee the curve is smooth,
+    /// increasing and below the identity.
+    #[test]
+    fn reference_white_and_the_peak() {
+        let white = map([1.0; 3], HLG_PEAK)[0];
+        assert!((0.90..0.92).contains(&white), "{white}");
+        assert_eq!(map([HLG_PEAK / SDR_WHITE; 3], HLG_PEAK), [1.0; 3]);
+        assert_eq!(map([0.0; 3], HLG_PEAK), [0.0; 3]);
+        let peak = HLG_PEAK / SDR_WHITE;
+        let mut last = 0.0;
+        for i in 1..=4000 {
+            let x = f64::from(i) / 4000.0 * peak;
+            let y = shoulder(x, peak);
+            assert!(y > last && y <= x.min(1.0) + 1e-12, "{x}: {y}");
+            last = y;
+        }
+        // Slope 1 at the knee: continuous first derivative.
+        let d = |x: f64| (shoulder(x + 1e-6, peak) - shoulder(x - 1e-6, peak)) / 2e-6;
+        assert!((d(KNEE + 1e-5) - 1.0).abs() < 1e-3, "{}", d(KNEE + 1e-5));
+        // Content no brighter than SDR white is clipped there, not compressed.
+        assert_eq!(shoulder(0.95, 1.0), 0.95);
+    }
+
+    /// Bright and BT.2020 colours keep their OKLab hue (the perceptual hue
+    /// the mapping holds) and come back inside Rec.709 without clipping:
+    /// a 600 cd/m² red goes toward white instead of turning orange (BT.2390
+    /// per channel gave 255, 94, 35).
+    #[test]
+    fn saturated_highlights_keep_their_hue() {
+        let to_709 = conversion(Primaries::Bt2020, Primaries::Bt709).unwrap();
+        for nits in [100.0, 300.0, 600.0, 1000.0] {
+            for primary in [
+                [1.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0],
+                [0.0, 0.0, 1.0],
+                [0.0, 1.0, 1.0],
+                [1.0, 0.0, 1.0],
+                [1.0, 1.0, 0.0],
+            ] {
+                for bt2020 in [false, true] {
+                    let c = if bt2020 {
+                        apply(&to_709, primary.map(|v| v * nits / SDR_WHITE))
+                    } else {
+                        primary.map(|v| v * nits / SDR_WHITE)
+                    };
+                    let out = map(c, HLG_PEAK);
+                    assert!(out.iter().all(|v| (0.0..=1.0).contains(v)), "{out:?}");
+                    let d = hue_difference(hue(oklab(out)), hue(oklab(c)));
+                    assert!(d.abs() < 0.05, "{nits} {primary:?} {bt2020}: {d}");
+                }
+            }
+        }
+        let red = map([600.0 / SDR_WHITE, 0.0, 0.0], HLG_PEAK);
+        assert!(red[0] > 0.99 && red[1] > 0.15 && red[1] < 0.3, "{red:?}");
+    }
+
+    /// Ramps from black to the peak stay monotonic in OKLab lightness for
+    /// neutrals, skin, and every primary and secondary of both gamuts.
+    #[test]
+    fn ramps_are_monotonic() {
+        let to_709 = conversion(Primaries::Bt2020, Primaries::Bt709).unwrap();
+        let colours: Vec<[f64; 3]> = [[1.0, 1.0, 1.0], [0.76, 0.59, 0.51]]
+            .into_iter()
+            .chain([
+                [1.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0],
+                [0.0, 0.0, 1.0],
+                [0.0, 1.0, 1.0],
+                [1.0, 0.0, 1.0],
+                [1.0, 1.0, 0.0],
+            ])
+            .chain([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]].map(|p| apply(&to_709, p)))
+            .collect();
+        for colour in colours {
+            let mut last = -1.0;
+            for i in 0..=2048 {
+                let signal = f64::from(i) / 2048.0 * pq_inverse_eotf(HLG_PEAK);
+                let nits = pq_eotf(signal);
+                let out = map(colour.map(|v| v * nits / SDR_WHITE), HLG_PEAK);
+                let l = oklab(out)[0];
+                assert!(l >= last - 1e-9, "{colour:?} at {nits}: {l} after {last}");
+                last = l;
+            }
+        }
+    }
+
+    /// HLG reference white through the BT.2100 OOTF is the same light as a
+    /// PQ 203 cd/m² signal, so both land on the same SDR white.
+    #[test]
+    fn hlg_and_pq_reference_white_agree() {
+        let hlg = to_working_light(HdrSignal::Hlg, [0.75; 3]);
+        let pq = to_working_light(HdrSignal::Pq, [pq_inverse_eotf(203.0); 3]);
+        let (a, b) = (map(hlg, HLG_PEAK), map(pq, HLG_PEAK));
+        assert!((a[0] - b[0]).abs() < 2e-3, "{a:?} {b:?}");
+    }
+}

@@ -213,7 +213,7 @@ fn matte_hex(matte: [f64; 3]) -> String {
 /// Tone Mapping's choices (an HDR source in an SDR project): the Color
 /// Space Transform's labels, stored by pm-media's names.
 fn tones() -> Vec<(&'static str, &'static str)> {
-    pm_color::cst::TONE_MAPPING
+    pm_color::cst::SOURCE_TONE_MAPPING
         .into_iter()
         .zip(pm_media::interpret::TONE_MAPPING)
         .collect()
@@ -254,11 +254,10 @@ pub fn surface(
     );
     matrix.enabled = video;
     range.enabled = video;
-    // An HDR source drawn in an SDR project: BT.2390 per channel unless
-    // chosen here.
+    // An HDR source drawn in an SDR project: perceptual unless chosen here.
     let choices = tones();
     let automatic = Origin::Default {
-        rule: "BT.2390 per channel, to SDR white".into(),
+        rule: "Perceptual, to SDR white".into(),
     };
     let names = pm_media::interpret::TONE_MAPPING;
     let mut tone = popup(
@@ -266,9 +265,12 @@ pub fn surface(
         "Tone Mapping",
         &choices,
         chosen.tone_mapping.and_then(|i| names.get(i as usize)),
-        reading
-            .and_then(|r| r.tone_map)
-            .map(|_| (&names[1], &automatic)),
+        reading.and_then(|r| r.tone_map).map(|_| {
+            (
+                &names[pm_media::interpret::DEFAULT_TONE_MAPPING as usize],
+                &automatic,
+            )
+        }),
     );
     tone.enabled = video && reading.is_some_and(|r| r.tone_map.is_some());
     // Time and shape: the file's reading, and what is chosen here.
@@ -1013,8 +1015,8 @@ mod tests {
         assert_eq!(interpret.get("cleanAperture"), Some(&Value::from(true)));
     }
 
-    /// Tone Mapping is written as pm-media reads it, and Automatic (BT.2390
-    /// per channel) removes it; it shows disabled with no HDR reading.
+    /// Tone Mapping is written as pm-media reads it, and Automatic
+    /// (perceptual) removes it; it shows disabled with no HDR reading.
     #[test]
     fn tone_mapping_is_chosen_per_clip() {
         let opened = Chosen::default();
@@ -1035,6 +1037,7 @@ mod tests {
         assert!(!field.enabled);
         assert_eq!(field.values[1], "None");
         assert_eq!(field.values[6], "BT.2446 Method C");
+        assert_eq!(field.values[7], "Perceptual (hue preserving)");
     }
 
     #[test]

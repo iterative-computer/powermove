@@ -108,14 +108,15 @@ fn hdr_stills_are_tone_mapped_in_a_standard_project_and_kept_in_an_hdr_one() {
         let hdr = drawn(&path, "hdr", None);
         eprintln!("MEASURE {name}: standard {standard:?}, hdr {hdr:?}");
         for (i, half) in ["left", "right"].into_iter().enumerate() {
-            // Standard: BT.2390 to SDR white, then BT.2020 to Rec.709 when
-            // the signal is BT.2020 (HEIC), display encoded.
-            let sdr = to_sdr(signal, codes[i], peak);
-            let sdr = if name.contains("gainmap") {
-                sdr
+            // Standard: the default tone mapping to SDR white in Rec.709
+            // from the signal's primaries (BT.2020 for HEIC), display encoded.
+            let identity = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+            let to_709 = if name.contains("gainmap") {
+                identity
             } else {
-                pm_color::primaries::apply(&pm_color::tonemap::bt2020_to_709(), sdr)
+                pm_color::tonemap::bt2020_to_709()
             };
+            let sdr = to_sdr(signal, codes[i], peak, &to_709);
             let want = sdr.map(pm_color::transfer::display_encode);
             assert!(
                 close(standard[i], want, 1e-3),

@@ -1,4 +1,5 @@
-//! BT.2100 light and the BT.2390 EETF (plan section 9; owner decision HDR-1).
+//! BT.2100 light, the BT.2390 EETF and the way to SDR (plan section 9;
+//! owner decisions HDR-1, and HDR-2 for the SDR default).
 //!
 //! In f64 here and in f32 in [`wgsl`]:
 //!
@@ -7,15 +8,13 @@
 //!    display (system gamma 1.2), BT.2408's route from HLG to PQ light.
 //! 2. HDR projects stop here and keep [`to_working_light`]: light / 203, with
 //!    SDR reference white (BT.2408) at 1.0 and highlights above it.
-//! 3. A target that cannot hold that light takes the BT.2390 EETF on each
-//!    component in the PQ domain, from the content's peak (the mastering
-//!    display's, else 1000 cd/m²) to the target's peak, with black at zero.
-//!    An SDR project does this at input ([`to_sdr`]); an HDR project's SDR
-//!    delivery does it at output (`pm_tone_map_output` in [`wgsl`]).
-//!
-//! The result stays in the source's primaries. The caller converts primaries
-//! in linear light and encodes for the working space; out-of-gamut values are
-//! not clipped.
+//! 3. An SDR target takes [`crate::perceptual`] by default, from the
+//!    content's peak (the mastering display's, else 1000 cd/m²): an SDR
+//!    project at input ([`to_sdr`]), an HDR project's SDR delivery at output
+//!    (`pm_tone_map_output` in [`wgsl`]); Interpret Footage can choose
+//!    another method (`crate::cst::tone_to_sdr`). An HDR target below the
+//!    content's peak takes the BT.2390 EETF on each component in the PQ
+//!    domain, with black at zero.
 
 use crate::primaries::{Mat3, conversion};
 use pm_protocol::color::Primaries;
@@ -144,11 +143,16 @@ fn display_light(signal: HdrSignal, rgb: [f64; 3], peak: f64) -> ([f64; 3], f64)
     }
 }
 
-/// HDR signal R′G′B′ (0..1) to tone-mapped linear light, SDR white 1.0, in
-/// the signal's primaries. `peak` is the content peak in cd/m² (PQ).
-pub fn to_sdr(signal: HdrSignal, rgb: [f64; 3], peak: f64) -> [f64; 3] {
+/// HDR signal R′G′B′ (0..1) through the default tone mapping
+/// ([`crate::perceptual`]) to SDR linear Rec.709, white 1.0. `to_709`
+/// converts the signal's primaries to Rec.709 in linear light; `peak` is the
+/// content peak in cd/m² (PQ; HLG's is its 1000 cd/m² display).
+pub fn to_sdr(signal: HdrSignal, rgb: [f64; 3], peak: f64, to_709: &Mat3) -> [f64; 3] {
     let (nits, peak) = display_light(signal, rgb, peak);
-    nits.map(|c| pq_eotf(eetf(pq_inverse_eotf(c), peak)) / SDR_WHITE)
+    crate::perceptual::map(
+        crate::primaries::apply(to_709, nits.map(|c| c / SDR_WHITE)),
+        peak,
+    )
 }
 
 /// HDR signal R′G′B′ (0..1) to HDR working light: SDR white 1.0, highlights
@@ -159,18 +163,24 @@ pub fn to_working_light(signal: HdrSignal, rgb: [f64; 3]) -> [f64; 3] {
         .map(|c| c / SDR_WHITE)
 }
 
-/// HDR working light in BT.2020 tone mapped from `source_peak` to
-/// `target_peak`; [`to_sdr`] of a working pixel when the target is SDR white.
-/// The f64 reference for `pm_tone_map_output`.
+/// HDR working light (Rec.709 primaries) tone mapped from `source_peak` to
+/// `target_peak`: [`crate::perceptual`] for an SDR target, which is [`to_sdr`]
+/// of a working pixel, else BT.2390 per component in BT.2020. The f64
+/// reference for `pm_tone_map_output`.
 #[cfg(test)]
 fn tone_map_working(light: [f64; 3], source_peak: f64, target_peak: f64) -> [f64; 3] {
-    light.map(|c| {
+    if target_peak <= SDR_WHITE {
+        return crate::perceptual::map(light, source_peak);
+    }
+    let to_2020 = conversion(Primaries::Bt709, Primaries::Bt2020).expect("known primaries");
+    let mapped = crate::primaries::apply(&to_2020, light).map(|c| {
         pq_eotf(eetf_to(
             pq_inverse_eotf(c * SDR_WHITE),
             source_peak,
             target_peak,
         )) / SDR_WHITE
-    })
+    });
+    crate::primaries::apply(&bt2020_to_709(), mapped)
 }
 
 /// The BT.2020 to Rec.709 matrix in linear light.
@@ -178,12 +188,14 @@ pub fn bt2020_to_709() -> Mat3 {
     conversion(Primaries::Bt2020, Primaries::Bt709).expect("known primaries")
 }
 
-/// WGSL defining `pm_hdr_to_sdr(signal: vec3<f32>, hlg: bool, peak: f32)
-/// -> vec3<f32>` and `pm_hdr_to_working(signal: vec3<f32>, hlg: bool)`, which
-/// are [`to_sdr`] and [`to_working_light`] in f32, and
-/// `pm_tone_map_output(c: vec4<f32>, source: f32, target: f32)`, which takes a
-/// premultiplied E pixel through the BT.2390 EETF in BT.2020. The module
-/// needs [`crate::wgsl::COLOR`] before it.
+/// WGSL defining `pm_hdr_nits(signal: vec3<f32>, hlg: bool)` (display
+/// light), `pm_hdr_to_sdr(signal: vec3<f32>, hlg: bool, peak: f32)` (BT.2390
+/// per channel, in the signal's primaries), `pm_hdr_to_working(signal:
+/// vec3<f32>, hlg: bool)` ([`to_working_light`]), `pm_perceptual_sdr`
+/// ([`crate::perceptual`]), and `pm_tone_map_output(c: vec4<f32>, source: f32,
+/// target: f32)`, which takes a premultiplied E pixel to an SDR target by
+/// `pm_perceptual_sdr` and to an HDR target through the BT.2390 EETF in
+/// BT.2020. The module needs [`crate::wgsl::COLOR`] before it.
 pub fn wgsl() -> String {
     let matrix = |m: Mat3| {
         (0..3)
@@ -260,12 +272,15 @@ fn pm_hdr_to_working(signal: vec3<f32>, hlg: bool) -> vec3<f32> {{
 
 fn pm_tone_map_output(c: vec4<f32>, source_peak: f32, target_peak: f32) -> vec4<f32> {{
     let a = select(1.0, c.a, c.a <= 1.0 && pm_may_unpremultiply(c.a));
+    if (target_peak <= {white}) {{
+        return vec4<f32>(pm_e_encode3(pm_perceptual_sdr(pm_e_decode3(c.rgb / a), source_peak)) * a, c.a);
+    }}
     let light = mat3x3<f32>({to_2020}) * pm_e_decode3(c.rgb / a);
     let nits = pm_pq_inverse_eotf(light * {white});
     let mapped = pm_pq_eotf(pm_eetf(nits, source_peak, target_peak)) / {white};
     return vec4<f32>(pm_e_encode3(mat3x3<f32>({to_709}) * mapped) * a, c.a);
 }}
-"#,
+{perceptual}"#,
         white = f(SDR_WHITE),
         hlg_peak = f(HLG_PEAK),
         gamma = f(HLG_GAMMA),
@@ -274,6 +289,7 @@ fn pm_tone_map_output(c: vec4<f32>, source_peak: f32, target_peak: f32) -> vec4<
         kb = f(KB),
         to_2020 = matrix(conversion(Primaries::Bt709, Primaries::Bt2020).expect("known primaries")),
         to_709 = matrix(bt2020_to_709()),
+        perceptual = crate::perceptual::wgsl(),
     )
 }
 
@@ -339,16 +355,21 @@ mod tests {
     fn sdr_white_peak_and_black() {
         // PQ 1000 cd/m² maps to SDR white; black to black; a low grey is
         // unchanged (below the knee), relative to 203 cd/m².
-        for c in to_sdr(HdrSignal::Pq, [pq_inverse_eotf(1000.0); 3], 1000.0) {
+        let m = bt2020_to_709();
+        for c in to_sdr(HdrSignal::Pq, [pq_inverse_eotf(1000.0); 3], 1000.0, &m) {
             assert!((c - 1.0).abs() < 1e-9, "{c}");
         }
-        assert_eq!(to_sdr(HdrSignal::Pq, [0.0; 3], 1000.0), [0.0; 3]);
-        let grey = to_sdr(HdrSignal::Pq, [pq_inverse_eotf(50.0); 3], 1000.0);
+        assert_eq!(to_sdr(HdrSignal::Pq, [0.0; 3], 1000.0, &m), [0.0; 3]);
+        let grey = to_sdr(HdrSignal::Pq, [pq_inverse_eotf(50.0); 3], 1000.0, &m);
         assert!((grey[0] - 50.0 / 203.0).abs() < 1e-9, "{grey:?}");
         // HLG peak white is the 1000 cd/m² display peak: SDR white.
-        for c in to_sdr(HdrSignal::Hlg, [1.0; 3], 1000.0) {
+        for c in to_sdr(HdrSignal::Hlg, [1.0; 3], 1000.0, &m) {
             assert!((c - 1.0).abs() < 1e-6, "{c}");
         }
+        // BT.2408 reference white (HLG 75 %, 203 cd/m²) stays near SDR
+        // white: 96 % (code 244), not BT.2390 per channel's 224.
+        let white = to_sdr(HdrSignal::Hlg, [0.75; 3], 1000.0, &m)[0];
+        assert!((0.90..0.92).contains(&white), "{white}");
     }
 
     #[test]
@@ -363,8 +384,10 @@ mod tests {
         // Input tone mapping equals working light tone mapped at output.
         for code in [0.1, 0.4, 0.58, 0.7, peak] {
             let rgb = [code, code * 0.8, code * 0.6];
-            let input = to_sdr(HdrSignal::Pq, rgb, 1000.0);
-            let output = tone_map_working(to_working_light(HdrSignal::Pq, rgb), 1000.0, SDR_WHITE);
+            let input = to_sdr(HdrSignal::Pq, rgb, 1000.0, &bt2020_to_709());
+            let working =
+                crate::primaries::apply(&bt2020_to_709(), to_working_light(HdrSignal::Pq, rgb));
+            let output = tone_map_working(working, 1000.0, SDR_WHITE);
             for (a, b) in input.iter().zip(output) {
                 assert!((a - b).abs() < 1e-9, "{code}: {a} {b}");
             }
@@ -381,12 +404,12 @@ mod tests {
     }
 
     #[test]
-    fn saturated_bt2020_colors_stay_out_of_gamut_unclipped() {
+    fn saturated_bt2020_colors_land_inside_rec_709() {
         let g = pq_inverse_eotf(100.0);
-        let sdr = crate::primaries::apply(
-            &bt2020_to_709(),
-            to_sdr(HdrSignal::Pq, [0.0, g, 0.0], 1000.0),
+        let sdr = to_sdr(HdrSignal::Pq, [0.0, g, 0.0], 1000.0, &bt2020_to_709());
+        assert!(
+            sdr.iter().all(|c| (0.0..=1.0).contains(c)) && sdr[1] > 0.3,
+            "{sdr:?}"
         );
-        assert!(sdr[0] < 0.0 && sdr[2] < 0.0 && sdr[1] > 0.0, "{sdr:?}");
     }
 }

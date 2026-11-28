@@ -186,8 +186,7 @@ fn max_diff(ours: &[f32], want: &[[f64; 3]]) -> f64 {
 
 /// Interpret Footage › Tone Mapping: an HDR source in an SDR project takes
 /// the method chosen for it, each against `pm_color::cst::tone_to_sdr` on
-/// the decoded frame; Automatic is BT.2390 per channel, the same bits as
-/// choosing it.
+/// the decoded frame; Automatic is perceptual, the same bits as choosing it.
 #[test]
 fn an_hdr_source_takes_the_tone_mapping_chosen_for_it() {
     for (file, transfer) in [("hdr/hdr10.mov", "pq"), ("hdr/hlg.mov", "hlg")] {
@@ -213,10 +212,11 @@ fn an_hdr_source_takes_the_tone_mapping_chosen_for_it() {
         };
         let automatic = draw(None);
         assert_eq!(
-            draw(Some("bt2390")),
+            draw(Some("perceptual")),
             automatic,
-            "{file}: Automatic is BT.2390"
+            "{file}: Automatic is perceptual"
         );
+        assert_ne!(draw(Some("bt2390")), automatic, "{file}");
         let n = src.select(ticks(0.13).get()).unwrap();
         let f = decode(&path, n);
         let rgb = frame_rgb(&f, reading.siting.value, reading.matrix.value);
@@ -402,9 +402,13 @@ fn hdr_sources_are_tone_mapped_with_bt2390() {
         let want: Vec<[f64; 3]> = frame_rgb(&f, reading.siting.value, reading.matrix.value)
             .into_iter()
             .map(|rgb| {
-                let sdr = to_sdr(signal, rgb.map(|v| v.clamp(0.0, 1.0)), tm.peak_nits);
-                pm_color::primaries::apply(&bt2020_to_709(), sdr)
-                    .map(pm_color::transfer::display_encode)
+                to_sdr(
+                    signal,
+                    rgb.map(|v| v.clamp(0.0, 1.0)),
+                    tm.peak_nits,
+                    &bt2020_to_709(),
+                )
+                .map(pm_color::transfer::display_encode)
             })
             .collect();
         let d = max_diff(&ours, &want);

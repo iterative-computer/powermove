@@ -1030,7 +1030,9 @@ fn video_color(
             reading.tone_map.unwrap_or(ToneMap {
                 transfer: desc.transfer,
                 peak_nits: 1000.0,
-                method: interp.tone_mapping.unwrap_or(1),
+                method: interp
+                    .tone_mapping
+                    .unwrap_or(pm_media::interpret::DEFAULT_TONE_MAPPING),
             })
         }),
         chromaticities: None,

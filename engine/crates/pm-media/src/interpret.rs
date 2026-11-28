@@ -23,7 +23,8 @@
 //!   "alphaMatte": "#RRGGBB",
 //!   "frameRate": 23.976, "frameRateRational": [24000, 1001],  (or "frameRate": [24000, 1001])
 //!   "fieldOrder": "topFirst" | "bottomFirst" | "progressive",
-//!   "toneMapping": "none" | "bt2390" | "bt2390Luminance" | "bt2390Saturation" | "bt2446a" | "bt2446c",
+//!   "toneMapping": "none" | "bt2390" | "bt2390Luminance" | "bt2390Saturation" | "bt2446a" | "bt2446c" |
+//!     "perceptual",
 //!   "pixelAspect": [10, 11],
 //!   "cleanAperture": true,
 //!   "gainMap": "hdr" | "sdrBase"
@@ -108,7 +109,7 @@ pub struct Interpretation {
     /// (the default) or its SDR base only.
     pub gain_map: Option<crate::image::Rendition>,
     /// How an HDR source is tone mapped into an SDR project
-    /// ([`TONE_MAPPING`], an index of `pm_color::cst::TONE_MAPPING`); `None`
+    /// ([`TONE_MAPPING`], an index of `pm_color::cst::SOURCE_TONE_MAPPING`); `None`
     /// is the default, BT.2390 per channel.
     pub tone_mapping: Option<u32>,
     /// Set when the frames come from a converted copy of the asset's
@@ -370,16 +371,21 @@ impl Interpretation {
     }
 }
 
-/// The stored names of the tone mappings, in `pm_color::cst::TONE_MAPPING`'s
-/// order: BT.2390 per channel (`bt2390`) is the default.
-pub const TONE_MAPPING: [&str; 6] = [
+/// The stored names of the tone mappings, in
+/// `pm_color::cst::SOURCE_TONE_MAPPING`'s order: `perceptual` is the default
+/// (owner decision HDR-2). A project that stored a choice keeps it.
+pub const TONE_MAPPING: [&str; 7] = [
     "none",
     "bt2390",
     "bt2390Luminance",
     "bt2390Saturation",
     "bt2446a",
     "bt2446c",
+    "perceptual",
 ];
+
+/// The tone mapping an HDR source takes when Interpret Footage chose none.
+pub const DEFAULT_TONE_MAPPING: u32 = 6;
 
 const KNOWN: [&str; 14] = [
     "toneMapping",
@@ -432,8 +438,8 @@ fn field<T: Clone>(automatic: T, origin: Origin, over: Option<T>) -> Field<T> {
     }
 }
 
-/// HDR input tone mapping for Standard projects (section 9): the BT.2390
-/// EETF from the source's HDR signal to SDR white.
+/// HDR input tone mapping for Standard projects (section 9): from the
+/// source's HDR signal to SDR white.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ToneMap {
@@ -442,8 +448,8 @@ pub struct ToneMap {
     /// Peak luminance of the HDR content in cd/m² (L_HDR): 1000 for HLG;
     /// for PQ the mastering display's maximum when tagged, else 1000.
     pub peak_nits: f64,
-    /// `pm_color::cst::TONE_MAPPING` index: 1 (BT.2390 per channel) unless
-    /// Interpret Footage chose another.
+    /// `pm_color::cst::SOURCE_TONE_MAPPING` index: [`DEFAULT_TONE_MAPPING`]
+    /// (perceptual) unless Interpret Footage chose another.
     pub method: u32,
 }
 
@@ -529,7 +535,7 @@ fn hdr_tone_map(transfer: Transfer, mastering: Option<&MasteringDisplay>) -> Opt
         Transfer::Hlg => Some(ToneMap {
             transfer,
             peak_nits: 1000.0,
-            method: 1,
+            method: DEFAULT_TONE_MAPPING,
         }),
         Transfer::Pq => Some(ToneMap {
             transfer,
@@ -537,7 +543,7 @@ fn hdr_tone_map(transfer: Transfer, mastering: Option<&MasteringDisplay>) -> Opt
                 .and_then(|m| m.max_luminance)
                 .filter(|l| l.is_finite() && *l >= 100.0)
                 .map_or(1000.0, |l| l.min(10000.0)),
-            method: 1,
+            method: DEFAULT_TONE_MAPPING,
         }),
         _ => None,
     }
