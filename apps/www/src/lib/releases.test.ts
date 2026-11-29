@@ -1,6 +1,6 @@
 import { describe, test } from 'node:test';
 import assert from 'node:assert/strict';
-import { fetchDownload, fetchStars, formatStars } from './releases';
+import { fetchDownload, fetchLiveDownload, fetchStars, formatStars, parseLatestMacManifest } from './releases';
 
 function mockFetch(body: unknown, status = 200) {
   return (async () => new Response(JSON.stringify(body), { status })) as typeof fetch;
@@ -26,6 +26,44 @@ describe('macOS download metadata', () => {
   test('rejects failed and empty lookups so a build cannot publish an empty label', async () => {
     await assert.rejects(fetchDownload(mockFetch({}, 403)), /403/);
     await assert.rejects(fetchDownload(mockFetch([])), /No macOS release/);
+  });
+
+  test('parses latest-mac.yml manifest into the latest DMG URL', () => {
+    const parsed = parseLatestMacManifest(
+      `version: 2.0.5\nfiles:\n  - url: Powermove-2.0.5-mac-arm64.zip\npath: Powermove-2.0.5-mac-arm64.zip\n`,
+    );
+    assert.deepEqual(parsed, {
+      href: 'https://github.com/iterative-computer/powermove/releases/download/v2.0.5/Powermove-2.0.5-mac-arm64.dmg',
+      version: '2.0.5',
+    });
+    assert.equal(parseLatestMacManifest('version: 2.0.5\n'), null);
+  });
+
+  test('prefers the unthrottled latest-mac.yml manifest and falls back to the REST API', async () => {
+    const manifestFetcher = (async (url: string | URL) => {
+      if (String(url).endsWith('latest-mac.yml')) {
+        return new Response('version: 2.0.6\npath: Powermove-2.0.6-mac-arm64.zip\n', { status: 200 });
+      }
+      return new Response('{}', { status: 403 });
+    }) as typeof fetch;
+    assert.deepEqual(await fetchLiveDownload(manifestFetcher), {
+      href: 'https://github.com/iterative-computer/powermove/releases/download/v2.0.6/Powermove-2.0.6-mac-arm64.dmg',
+      version: '2.0.6',
+    });
+
+    const apiFallbackFetcher = (async (url: string | URL) => {
+      if (String(url).endsWith('latest-mac.yml')) {
+        return new Response('not found', { status: 404 });
+      }
+      return new Response(
+        JSON.stringify([{ draft: false, tag_name: 'v2.0.7', assets: [asset('Powermove-2.0.7-mac-arm64.dmg')] }]),
+        { status: 200 },
+      );
+    }) as typeof fetch;
+    assert.deepEqual(await fetchLiveDownload(apiFallbackFetcher), {
+      href: 'https://example.com/Powermove-2.0.7-mac-arm64.dmg',
+      version: '2.0.7',
+    });
   });
 });
 

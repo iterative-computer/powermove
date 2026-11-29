@@ -121,7 +121,6 @@ const EXPLAINED = new Set([
   "memory.enabled",
   "share-usage-data",
   "notifications.agent",
-  "account.bring-sign-ins",
   "storage.native.library",
   "storage.native.media",
   "storage.native.migration",

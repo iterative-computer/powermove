@@ -353,17 +353,27 @@ impl Controller {
                     name,
                     file,
                     new_window: true,
+                    created,
                 } => {
                     crate::entry::open_in_new_window(
-                        crate::entry::Pending::Adopt { reply, name, file },
+                        crate::entry::Pending::Adopt {
+                            reply,
+                            name,
+                            file,
+                            created,
+                        },
                         cx,
                     );
                 }
                 Outbound::Opened {
-                    reply, name, file, ..
+                    reply,
+                    name,
+                    file,
+                    created,
+                    ..
                 } => {
                     v.home = false;
-                    v.adopt_reply(*reply, name, file, cx)
+                    v.adopt_reply(*reply, name, file, created, cx)
                 }
                 Outbound::FocusProject(id) => {
                     if v.session.as_ref().is_some_and(|s| s.project == id) {
@@ -552,7 +562,11 @@ impl Controller {
             return (Kept::NotYet, None);
         }
         let time = picture.time.get() as f64 / pm_protocol::common::TICKS_PER_SECOND as f64;
-        let mark = crate::poster::last_frame_mark(picture.stamp.revision, time);
+        let mark = crate::poster::last_frame_mark_for(
+            picture.stamp.revision,
+            time,
+            published.dirty,
+        );
         if crate::poster::last_frame_current(&self.profile, &project, &mark) {
             return (Kept::Current, None);
         }

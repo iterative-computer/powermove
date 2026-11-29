@@ -195,7 +195,7 @@
   </p>
 
   <div class="hero-cta">
-    <a class="pill light" href={download.href}>Download for Mac</a>
+    <a class="pill light" href={download.href} data-sveltekit-reload>Download for Mac</a>
     <a class="pill glass" href={GITHUB} target="_blank" rel="noopener">
       Star on GitHub{#if stars.label} <span class="pill-count tabular">{stars.label}</span>{/if}
     </a>

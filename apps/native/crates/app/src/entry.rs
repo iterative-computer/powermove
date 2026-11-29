@@ -27,6 +27,7 @@ pub enum Pending {
         reply: Box<ShellReply>,
         name: String,
         file: Option<PathBuf>,
+        created: bool,
     },
 }
 

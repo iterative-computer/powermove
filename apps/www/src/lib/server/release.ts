@@ -1,6 +1,6 @@
 import { building, dev } from '$app/environment';
 import { RELEASES } from '$lib/links';
-import { fetchDownload, fetchStars, type Download } from '$lib/releases';
+import { fetchLiveDownload, fetchStars, type Download } from '$lib/releases';
 
 /* Every prerendered page and text endpoint needs the latest release. During a
    build, look it up once and share the answer, so adding pages doesn't spend
@@ -13,7 +13,7 @@ let stars: Promise<number | null> | undefined;
 // In dev, a rate-limited GitHub falls back to the releases page so the site still renders.
 export function latestDownload(fetcher: typeof fetch): Promise<Download> {
   if (building && download) return download;
-  const lookup = fetchDownload(fetcher).catch((error) => {
+  const lookup = fetchLiveDownload(fetcher).catch((error) => {
     if (!dev) throw error;
     return { href: RELEASES, version: '' };
   });

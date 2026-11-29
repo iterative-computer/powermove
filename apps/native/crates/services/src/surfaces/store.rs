@@ -531,6 +531,8 @@ pub struct Listing {
     pub name: String,
     pub tagline: String,
     pub category: String,
+    /// Same-origin content-addressed PNG URL admitted by `StoreClient`, if any.
+    pub icon_url: Option<String>,
     /// The latest release: (release id, version, apiVersion, published).
     pub latest: Option<(String, String, Option<u32>, String)>,
     /// Archive size in bytes of the latest release, when the Store provides it.
@@ -564,6 +566,7 @@ impl Listing {
             name: text("name").unwrap_or_default(),
             tagline: text("tagline").unwrap_or_default(),
             category: text("category").unwrap_or_default(),
+            icon_url: text("iconUrl"),
             latest,
             size_bytes,
             permissions: strings(value.get("permissions")),

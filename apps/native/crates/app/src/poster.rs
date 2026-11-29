@@ -38,6 +38,9 @@ pub(crate) fn files(dir: &Path, id: &str) -> (PathBuf, PathBuf) {
 /// never taken. Blocking.
 pub(crate) fn adopt_last_frame(profile: &Path, dir: &Path, id: &str, stamp: i64) -> Option<Vec<u8>> {
     let (last, last_stamp) = last_frame_files(profile, id);
+    if !adoptable_last_frame(&last_stamp) {
+        return None;
+    }
     let png = std::fs::read(&last).ok().filter(|png| has_content(png))?;
     let time: f64 = std::fs::read_to_string(&last_stamp)
         .ok()
@@ -49,6 +52,23 @@ pub(crate) fn adopt_last_frame(profile: &Path, dir: &Path, id: &str, stamp: i64)
     std::fs::write(&stamp_file, format!("{stamp}\n{time}\n{}\n{LAYERS}", identity())).ok()?;
     let _ = std::fs::remove_file(missing_file(dir, id));
     Some(png)
+}
+/// A stored last frame is safe to promote to Home's saved project poster only
+/// when this poster format wrote it from a clean (saved) document state.
+fn adoptable_last_frame(stamp_file: &Path) -> bool {
+    let Ok(text) = std::fs::read_to_string(stamp_file) else {
+        return false;
+    };
+    let mut lines = text.lines();
+    let _rev = lines.next();
+    let _time = lines.next();
+    let Some(by) = lines.next() else {
+        return false;
+    };
+    if !by.trim().ends_with(FORMAT) {
+        return false;
+    }
+    !matches!(lines.next().map(str::trim), Some("dirty"))
 }
 /// A poster's fourth stamp line: whether the project has a layer that can
 /// show (`layers`) or none at all (`blank`). Only `blank` lets Home's card
@@ -99,6 +119,18 @@ pub(crate) fn forget(dir: &Path, id: &str) {
     let _ = std::fs::remove_file(image);
     let _ = std::fs::remove_file(stamp);
 }
+/// Removes the viewer's cached last frame for `id` (e.g. after Don't Save or
+/// discarding recovery, so rejected edits never stand in for the saved project).
+pub(crate) fn forget_last_frame(profile: &Path, id: &str) {
+    let (image, stamp) = last_frame_files(profile, id);
+    let _ = std::fs::remove_file(image);
+    let _ = std::fs::remove_file(stamp);
+}
+/// Removes both the Home card poster and the viewer's cached last frame for `id`.
+pub(crate) fn forget_all(profile: &Path, id: &str) {
+    forget(&profile.join("caches").join("thumbnails"), id);
+    forget_last_frame(profile, id);
+}
 pub(crate) fn now_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -148,9 +180,10 @@ fn identity() -> String {
     format!("{} ({build}) {FORMAT}", crate::updates::current_version())
 }
 /// The poster format this build draws: offline media left out, the
-/// viewer's last picture or the first frame with something in it, and
-/// whether the project has a layer that can show (PM-285).
-const FORMAT: &str = "posters 3";
+/// viewer's last picture (saved states only, never discarded/dirty frames) or
+/// the first frame with something in it, and whether the project has a layer
+/// that can show (PM-285).
+const FORMAT: &str = "posters 4";
 /// Whether a stored poster is in this build's format: one in an older
 /// format may show the Media Offline card, so it is never shown, only
 /// drawn again.
@@ -232,14 +265,16 @@ pub(crate) fn write(
     fn never() -> bool {
         false
     }
-    // What the person last saw of it, when the viewer kept a picture with
-    // something in it, before any frame is drawn.
-    if let Some(profile) = dir.parent().and_then(Path::parent)
+    let shows = published.as_deref().map(shows_layers);
+    // What the person last saw of it, when the viewer kept a clean saved
+    // picture with something in it, before any frame is drawn. A blank project
+    // (no visible layers) never adopts a non-blank cached last frame.
+    if shows != Some(false)
+        && let Some(profile) = dir.parent().and_then(Path::parent)
         && let Some(png) = adopt_last_frame(profile, dir, id, stamp)
     {
         return Some(png);
     }
-    let shows = published.as_deref().map(shows_layers);
     let duration = duration.or_else(|| published.as_deref().and_then(|p| frame_of(p).1));
     let height = (WIDTH as f64 * h as f64 / w.max(1) as f64).round() as u32;
     let (file, stamp_file) = files(dir, id);
@@ -298,10 +333,16 @@ const LAST_WIDTH: u32 = 1280;
 pub(crate) fn last_frame_files(profile: &Path, id: &str) -> (PathBuf, PathBuf) {
     files(&profile.join("caches").join("last-frame"), id)
 }
-/// What a last frame shows: the project's revision and the playhead's time,
-/// by this build.
+/// What a last frame shows: the project's revision, the playhead's time,
+/// this build, and whether the document had unsaved edits.
+pub(crate) fn last_frame_mark_for(revision: u64, time: f64, dirty: bool) -> String {
+    let state = if dirty { "dirty" } else { "saved" };
+    format!("{revision}\n{time:.4}\n{}\n{state}", identity())
+}
+/// What a clean (saved) last frame shows.
+#[cfg(test)]
 pub(crate) fn last_frame_mark(revision: u64, time: f64) -> String {
-    format!("{revision}\n{time:.4}\n{}", identity())
+    last_frame_mark_for(revision, time, false)
 }
 /// The picture that stands in for `id` while it opens: the frame its viewer
 /// last showed, else its Home card's poster; none when neither was ever
@@ -577,12 +618,49 @@ mod tests {
         // Older posters (no format, or the first) may hold Media Offline.
         assert!(!at("a.stamp", "12\n1"));
         assert!(!at("b.stamp", "12\n1\n0.1.0 (1)"));
-        // A poster from before the viewer's picture came first may be a
-        // flat frame of a project with layers (PM-285): drawn again.
+        // A poster from before the viewer's picture came first or before dirty
+        // last frames were guarded (posters 3) is drawn again.
         assert!(!at("c.stamp", "12\n1\n0.1.0 (1) posters 2"));
-        assert!(at("c3.stamp", "12\n1\n0.1.0 (1) posters 3\nlayers"));
-        assert!(at("d.stamp", "12\n1\n0.2.0 (7) posters 3"), "another build's, same format");
+        assert!(!at("c3.stamp", "12\n1\n0.1.0 (1) posters 3\nlayers"));
+        assert!(at("c4.stamp", "12\n1\n0.1.0 (1) posters 4\nlayers"));
+        assert!(at("d.stamp", "12\n1\n0.2.0 (7) posters 4"), "another build's, same format");
         assert!(!super::current_format(&dir.path().join("none.stamp")));
+    }
+
+    #[test]
+    fn dirty_or_blank_last_frames_are_never_adopted_and_forget_all_clears_both() {
+        let profile = tempfile::tempdir().unwrap();
+        let dir = profile.path().join("caches/thumbnails");
+        let picture = frame(|x, _| [x as u8 * 12, 0, 0, 255]);
+        let (last, last_stamp) = last_frame_files(profile.path(), "P1");
+        std::fs::create_dir_all(last.parent().unwrap()).unwrap();
+        std::fs::write(&last, &picture).unwrap();
+        // Dirty last frame must never be adopted as Home's saved poster.
+        std::fs::write(&last_stamp, last_frame_mark_for(3, 12., true)).unwrap();
+        assert!(adopt_last_frame(profile.path(), &dir, "P1", 10).is_none());
+
+        // Clean last frame for a blank project (no layers) must never be adopted by write().
+        std::fs::write(&last_stamp, last_frame_mark_for(3, 12., false)).unwrap();
+        let flat: FrameRenderer = Arc::new(|_| Ok(frame(|_, _| [35, 35, 35, 255])));
+        let blank_png = write(
+            &flat,
+            Some(Arc::new(published(serde_json::json!([])))),
+            &dir,
+            "P1",
+            11,
+            (1920, 1080),
+            None,
+        )
+        .unwrap();
+        assert!(!has_content(&blank_png));
+        assert_eq!(blank(&files(&dir, "P1").1), Some(true));
+
+        // forget_all clears both thumbnails and last-frame caches.
+        forget_all(profile.path(), "P1");
+        assert!(!files(&dir, "P1").0.exists());
+        assert!(!files(&dir, "P1").1.exists());
+        assert!(!last.exists());
+        assert!(!last_stamp.exists());
     }
     #[test]
     fn a_poster_is_looked_for_from_the_start_on() {

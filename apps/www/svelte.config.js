@@ -15,6 +15,13 @@ const config = {
       precompress: false,
       strict: true,
     }),
+    prerender: {
+      // `/download` is handled dynamically at the edge by `worker.ts` (302 to latest DMG).
+      handleHttpError({ path, message }) {
+        if (path === '/download') return;
+        throw new Error(message);
+      },
+    },
   },
 };
 

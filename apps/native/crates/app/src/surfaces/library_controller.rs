@@ -76,6 +76,8 @@ pub enum HostEffect {
         file: Option<std::path::PathBuf>,
         /// Open in New Window: the project gets a window of its own.
         new_window: bool,
+        /// Newly created from `+ New Project`, never explicitly saved yet.
+        created: bool,
     },
     /// Standard medium announcement; errors are high priority.
     Announce(String),
@@ -500,6 +502,7 @@ impl<P: LibraryPort> LibraryController<P> {
                                 name,
                                 file,
                                 new_window: std::mem::take(&mut self.open_new_window),
+                                created: matches!(request.command, Command::Create(_)),
                             });
                         }
                         Outcome::Focus(id) => self.effects.push_back(HostEffect::FocusProject(id)),

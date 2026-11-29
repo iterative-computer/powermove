@@ -1,9 +1,16 @@
 {
   "$schema": "node_modules/wrangler/config-schema.json",
   "name": "powermove-www",
+  "main": "./worker.ts",
   "compatibility_date": "2026-09-01",
   "account_id": "98dbb6e46f4901896327e5ff4035d637",
-  "assets": { "directory": "./build", "html_handling": "auto-trailing-slash", "not_found_handling": "404-page" },
+  "assets": {
+    "directory": "./build",
+    "binding": "ASSETS",
+    "html_handling": "auto-trailing-slash",
+    "not_found_handling": "404-page",
+    "run_worker_first": ["/download", "/api/release", "/", "/privacy", "/privacy/*", "/terms", "/terms/*"]
+  },
   "routes": [
     { "pattern": "trypowermove.com", "custom_domain": true },
     { "pattern": "www.trypowermove.com", "custom_domain": true }

@@ -226,6 +226,10 @@ pub struct Controller {
     /// Window ▸ Background Tasks, while open.
     pub tasks_window: Option<Entity<crate::tasks_window::TasksWindow>>,
     pub opening: bool,
+    /// True when the current project was created via `+ New Project` and has
+    /// never been explicitly saved by the user; closing untouched or choosing
+    /// Don't Save removes the empty stub from Recents.
+    pub(crate) unsaved_new: bool,
     /// Cancels only the unanswered recovery choice, never an in-flight save.
     pub(crate) recovery_cancel: Option<async_channel::Sender<()>>,
     /// Held while a project opens and its panels settle: no App Nap or
@@ -1648,6 +1652,7 @@ impl Controller {
             pro_media,
             tasks_window: None,
             opening: false,
+            unsaved_new: false,
             recovery_cancel: None,
             busy: None,
             opening_name: None,
@@ -1826,9 +1831,12 @@ impl Controller {
                     self.mcp.activate_window(self.window_key);
                 }
             }
-            crate::entry::Pending::Adopt { reply, name, file } => {
-                self.adopt_reply(*reply, name, file, cx)
-            }
+            crate::entry::Pending::Adopt {
+                reply,
+                name,
+                file,
+                created,
+            } => self.adopt_reply(*reply, name, file, created, cx),
         }
     }
     /// A project that was to open here and won't (its replacement was
@@ -1839,17 +1847,27 @@ impl Controller {
         pending: crate::entry::Pending,
         cx: &mut Context<Self>,
     ) {
-        let session = match pending {
-            crate::entry::Pending::Session(session) => Some(session),
-            crate::entry::Pending::Adopt { reply, .. } => match *reply {
-                ShellReply::Opened { session, .. } => Some(session),
-                _ => None,
+        let (session, trash_created) = match pending {
+            crate::entry::Pending::Session(session) => (Some(session), false),
+            crate::entry::Pending::Adopt { reply, created, .. } => match *reply {
+                ShellReply::Opened { session, .. } => (Some(session), created),
+                _ => (None, false),
             },
-            _ => None,
+            _ => (None, false),
         };
         if let Some(session) = session {
-            let closing = self.kernel.shell(ShellCall::Close(session));
-            cx.spawn(async move |_, _| drop(closing.await)).detach();
+            let project = session.project.clone();
+            let kernel = self.kernel.clone();
+            let profile = self.profile.clone();
+            let closing = kernel.shell(ShellCall::Close(session));
+            cx.spawn(async move |_, _| {
+                drop(closing.await);
+                if trash_created {
+                    crate::poster::forget_all(&profile, &project);
+                    let _ = kernel.shell(ShellCall::Trash(project)).await;
+                }
+            })
+            .detach();
         }
     }
     /// Ghost loading: the editor's ghost from now until each panel is ready
@@ -3030,6 +3048,7 @@ impl Controller {
             cx.notify();
             return;
         };
+        let created = matches!(source, SessionSource::New(_));
         let open_id = match &source {
             SessionSource::Library { project, .. } => project.clone(),
             SessionSource::File(p) => stable_id(p),
@@ -3090,7 +3109,7 @@ impl Controller {
             kernel.shell(call).await
         };
         let saved = path.as_ref().is_none_or(|p| p.exists());
-        self.settle_open(operation, name, path, saved, pending, received, cx);
+        self.settle_open(operation, name, path, saved, created, pending, received, cx);
     }
     /// The ghost's picture goes (its own frame is retired at the next draw).
     pub(crate) fn ghost_retire(&mut self) {
@@ -3136,13 +3155,22 @@ impl Controller {
         reply: ShellReply,
         name: String,
         file: Option<PathBuf>,
+        created: bool,
         cx: &mut Context<Self>,
     ) {
         // This window shows a project (or is opening one): the opened one
         // replaces it once it has closed (one project per window).
         if self.session.is_some() || self.opening {
             let reply = Box::new(reply);
-            self.replace_project(crate::entry::Pending::Adopt { reply, name, file }, cx);
+            self.replace_project(
+                crate::entry::Pending::Adopt {
+                    reply,
+                    name,
+                    file,
+                    created,
+                },
+                cx,
+            );
             return;
         }
         let Some(operation) = self.mcp.try_operation() else {
@@ -3154,26 +3182,28 @@ impl Controller {
             self.begin_ghost(&name, None, cx);
             cx.notify();
             let (mcp, kernel) = (self.mcp.clone(), self.kernel.clone());
-            let reply = std::rc::Rc::new(std::cell::RefCell::new(Some((reply, name, file))));
+            let reply =
+                std::rc::Rc::new(std::cell::RefCell::new(Some((reply, name, file, created))));
             cx.spawn(async move |this, cx| {
                 let operation = crate::mcp::take_fence(&mcp, cx.background_executor()).await;
                 let held = reply.clone();
                 let adopted = this.update(cx, move |v, cx| {
-                    let Some((reply, name, file)) = held.borrow_mut().take() else {
+                    let Some((reply, name, file, created)) = held.borrow_mut().take() else {
                         return;
                     };
                     // It took another project meanwhile: this one opens
                     // beside it as v1's tabs do.
                     if v.session.is_some() || v.opening {
                         drop(operation);
-                        v.adopt_reply(reply, name, file, cx);
+                        v.adopt_reply(reply, name, file, created, cx);
                     } else {
-                        v.adopt_with(operation, reply, name, file, cx);
+                        v.adopt_with(operation, reply, name, file, created, cx);
                     }
                 });
                 // The window went: nothing will adopt the session.
                 if adopted.is_err()
-                    && let Some((ShellReply::Opened { session, .. }, _, _)) = reply.borrow_mut().take()
+                    && let Some((ShellReply::Opened { session, .. }, _, _, _)) =
+                        reply.borrow_mut().take()
                 {
                     drop(kernel.shell(ShellCall::Close(session)).await);
                 }
@@ -3181,7 +3211,7 @@ impl Controller {
             .detach();
             return;
         };
-        self.adopt_with(operation, reply, name, file, cx);
+        self.adopt_with(operation, reply, name, file, created, cx);
     }
     fn adopt_with(
         &mut self,
@@ -3189,6 +3219,7 @@ impl Controller {
         reply: ShellReply,
         name: String,
         file: Option<PathBuf>,
+        created: bool,
         cx: &mut Context<Self>,
     ) {
         if let ShellReply::Opened { session, .. } = &reply {
@@ -3200,6 +3231,7 @@ impl Controller {
             name,
             file,
             true,
+            created,
             async move { Some(Ok(reply)) },
             None,
             cx,
@@ -3212,6 +3244,7 @@ impl Controller {
         name: String,
         path: Option<PathBuf>,
         saved: bool,
+        created: bool,
         pending: impl std::future::Future<Output = Option<Result<ShellReply, KernelFailure>>> + 'static,
         received: Option<gpui_macos::ReceivedDrop>,
         cx: &mut Context<Self>,
@@ -3314,10 +3347,32 @@ impl Controller {
                         v.mcp.awaiting_recovery(None);
                         v.host.borrow().set_attention(false);
                     });
+                    let mut discarded_recovery = false;
                     if let Some(call) = response.and_then(|action| recovery.decision(action)) {
+                        discarded_recovery = matches!(
+                            call,
+                            ShellCall::DecideRecovery {
+                                decision: pm_kernel::session::RecoveryDecision::Discard
+                                    | pm_kernel::session::RecoveryDecision::OpenSavedVersion,
+                                ..
+                            }
+                        );
                         result = kernel.shell(call).await;
                     } else if !cancelled {
                         let _ = kernel.shell(ShellCall::CancelRecovery { ticket }).await;
+                    }
+                    if discarded_recovery
+                        && let Some(Ok(ShellReply::Opened { session, .. })) = &result
+                    {
+                        let project = session.project.clone();
+                        let _ = this.update(cx, |v, cx| {
+                            crate::poster::forget_all(&v.profile, &project);
+                            v.viewer_poster = None;
+                            v.ghost_retire();
+                            if let Some(library) = v.library(cx) {
+                                library.update(cx, |home, cx| home.poster_forgotten(&project, cx));
+                            }
+                        });
                     }
                 }
             }
@@ -3410,6 +3465,7 @@ impl Controller {
                         decision,
                         info,
                     })) => {
+                        v.unsaved_new = created;
                         v.open_timer.mark("opened", serde_json::json!({}));
                         if let Some(opening) = &mut v.telemetry_open {
                             opening.settled = true;
@@ -4383,6 +4439,7 @@ impl Controller {
                         if chosen {
                             v.path = as_path;
                         }
+                        v.unsaved_new = false;
                         v.unprotected = false;
                         v.message = recovery_copy.map_or(String::new(), |_| {
                             "Its file couldn’t be written, so your changes were saved as a recovered copy in your projects.".into()

@@ -198,6 +198,7 @@ enum Reply {
         )>,
     ),
     IconUpdated(Result<String, String>),
+    IconLoaded(String, Option<Arc<Image>>),
     Done(String),
 }
 
@@ -249,6 +250,8 @@ pub struct StoreWindow {
     card_anchors: CardAnchors,
     /// Each installed card's real NSSwitch, by extension id.
     switches: HashMap<String, Entity<NativeControl>>,
+    /// Decoded Store listing icons keyed by icon URL (`None` while loading or unavailable).
+    pub(crate) icons: HashMap<String, Option<Arc<Image>>>,
 }
 /// The Library card whose "…" menu is open.
 #[derive(Clone, Debug, PartialEq)]
@@ -332,7 +335,16 @@ impl StoreWindow {
             card_menu: None,
             card_anchors: Default::default(),
             switches: Default::default(),
+            icons: Default::default(),
         };
+        if let Load::Ready(shelves) = &window.shelves {
+            let urls: Vec<String> = shelves
+                .iter()
+                .flat_map(|s| s.listings.iter())
+                .filter_map(|l| l.icon_url.clone())
+                .collect();
+            window.ensure_icons(urls);
+        }
         window.load_shelves();
         window.load_library();
         window
@@ -479,6 +491,77 @@ impl StoreWindow {
                 let _ = tx.send_blocking(work(client()));
             })
             .ok();
+    }
+    /// Fetches any unseen Store listing icon PNGs on a background worker,
+    /// caching content-addressed bytes under `profile/caches/store-icons/`.
+    fn ensure_icons(&mut self, urls: impl IntoIterator<Item = String>) {
+        let mut pending = Vec::new();
+        for url in urls {
+            if !url.is_empty() && !self.icons.contains_key(&url) {
+                self.icons.insert(url.clone(), None);
+                pending.push(url);
+            }
+        }
+        if pending.is_empty() {
+            return;
+        }
+        let profile = self.services.profile.clone();
+        let client_fn = self.services.client.clone();
+        let tx = self.tx.clone();
+        std::thread::Builder::new()
+            .name("pm-store-icons".into())
+            .spawn(move || {
+                let mut client = client_fn().ok();
+                for url in pending {
+                    let cache = icon_cache_file(&profile, &url);
+                    let cached = cache
+                        .as_ref()
+                        .and_then(|path| std::fs::read(path).ok())
+                        .filter(|bytes| !bytes.is_empty());
+                    let bytes = cached.or_else(|| {
+                        let fetched = client.as_mut()?.icon(&url).ok()?;
+                        if let Some(path) = &cache
+                            && path.parent().is_some_and(|dir| std::fs::create_dir_all(dir).is_ok())
+                        {
+                            let partial = path.with_extension("png.partial");
+                            if std::fs::write(&partial, &fetched).is_ok() {
+                                let _ = std::fs::rename(&partial, path);
+                            }
+                        }
+                        Some(fetched)
+                    });
+                    let image = bytes.map(|b| Arc::new(Image::from_bytes(image_format(&b), b)));
+                    let _ = tx.send_blocking(Reply::IconLoaded(url, image));
+                }
+            })
+            .ok();
+    }
+    fn icon_for_url(&self, url: Option<&str>) -> Option<Arc<Image>> {
+        self.icons.get(url?)?.clone()
+    }
+    fn shelf_icon_by_repo(&self, repo_id: Option<&str>) -> Option<Arc<Image>> {
+        let repo_id = repo_id?;
+        let Load::Ready(shelves) = &self.shelves else {
+            return None;
+        };
+        let url = shelves
+            .iter()
+            .flat_map(|s| s.listings.iter())
+            .find(|l| l.repo_id == repo_id)
+            .and_then(|l| l.icon_url.as_deref());
+        self.icon_for_url(url)
+    }
+    fn shelf_icon_by_coordinate(&self, coordinate: Option<&str>) -> Option<Arc<Image>> {
+        let coordinate = coordinate?;
+        let Load::Ready(shelves) = &self.shelves else {
+            return None;
+        };
+        let url = shelves
+            .iter()
+            .flat_map(|s| s.listings.iter())
+            .find(|l| l.coordinate() == coordinate)
+            .and_then(|l| l.icon_url.as_deref());
+        self.icon_for_url(url)
     }
     fn load_shelves(&mut self) {
         self.shelves_generation += 1;
@@ -914,7 +997,15 @@ impl StoreWindow {
         match reply {
             Reply::Shelves(generation, result) if generation == self.shelves_generation => {
                 self.shelves = match result {
-                    Ok(shelves) => Load::Ready(shelves),
+                    Ok(shelves) => {
+                        let urls: Vec<String> = shelves
+                            .iter()
+                            .flat_map(|s| s.listings.iter())
+                            .filter_map(|l| l.icon_url.clone())
+                            .collect();
+                        self.ensure_icons(urls);
+                        Load::Ready(shelves)
+                    }
                     // Offline, the storefront last seen stays up.
                     Err(_) if matches!(self.shelves, Load::Ready(_)) => return,
                     Err(error) => Load::Failed(error),
@@ -927,13 +1018,26 @@ impl StoreWindow {
                         .push("Store", &error.to_string());
                 }
                 self.catalog.receive(reply);
+                let urls: Vec<String> = self
+                    .catalog_items()
+                    .into_iter()
+                    .filter_map(|l| l.icon_url)
+                    .collect();
+                self.ensure_icons(urls);
             }
             Reply::Detail(generation, result) if generation == self.generation => {
+                let mut detail_icon = None;
                 if let Some((_, load)) = &mut self.detail {
                     *load = match *result {
-                        Ok(detail) => Load::Ready(detail),
+                        Ok(detail) => {
+                            detail_icon = detail.listing.icon_url.clone();
+                            Load::Ready(detail)
+                        }
                         Err(error) => Load::Failed(error),
                     };
+                }
+                if let Some(url) = detail_icon {
+                    self.ensure_icons([url]);
                 }
             }
             Reply::Library(generation, mut items, yours, note, checked)
@@ -992,9 +1096,13 @@ impl StoreWindow {
                 self.message = Some(result.unwrap_or_else(|e| e));
                 self.busy = None;
                 if refreshed {
+                    self.icons.clear();
                     self.load_shelves();
                     self.load_library();
                 }
+            }
+            Reply::IconLoaded(url, image) => {
+                self.icons.insert(url, image);
             }
             Reply::Done(message) => {
                 self.message = Some(message);
@@ -1651,7 +1759,12 @@ impl StoreWindow {
     ) -> Stateful<Div> {
         let t = &self.tokens;
         let c = &t.colors;
-        let Face { seed, name, line } = face;
+        let Face {
+            seed,
+            name,
+            line,
+            icon,
+        } = face;
         let (from, to) = art(seed);
         let anchors = self.art_anchors.clone();
         let tile_radius = t.radius.md + t.space.hair;
@@ -1674,7 +1787,28 @@ impl StoreWindow {
             .when(!t.accessibility.reduce_motion, |card| {
                 card.transitions(|style| style.bg(interaction).w(interaction).h(interaction))
             });
-        card.child(
+        let anchor = canvas(
+            move |bounds, _, _| {
+                anchors.borrow_mut().insert(art_id, bounds);
+            },
+            |_, _, _, _| (),
+        )
+        .size_full();
+        let tile = if let Some(image) = icon {
+            div()
+                .relative()
+                .flex_none()
+                .size(px(TILE))
+                .overflow_hidden()
+                .corner(t, tile_radius)
+                .bg(rgb(c.floating))
+                .child(
+                    img(ImageSource::Image(image))
+                        .size_full()
+                        .object_fit(ObjectFit::Cover),
+                )
+                .child(div().absolute().inset_0().child(anchor))
+        } else {
             div()
                 .flex_none()
                 .size(px(TILE))
@@ -1692,17 +1826,10 @@ impl StoreWindow {
                             linear_color_stop(rgb(from), 0.),
                             linear_color_stop(rgb(to), 1.),
                         ))
-                        .child(
-                            canvas(
-                                move |bounds, _, _| {
-                                    anchors.borrow_mut().insert(art_id, bounds);
-                                },
-                                |_, _, _, _| (),
-                            )
-                            .size_full(),
-                        ),
-                ),
-        )
+                        .child(anchor),
+                )
+        };
+        card.child(tile)
         .child(
             div()
                 .flex_1()
@@ -1835,6 +1962,7 @@ impl StoreWindow {
                 seed: &listing.repo_id,
                 name: &listing.name,
                 line: (!listing.tagline.is_empty()).then(|| (listing.tagline.clone(), c.muted)),
+                icon: self.icon_for_url(listing.icon_url.as_deref()),
             },
             facts,
             action,
@@ -2496,6 +2624,7 @@ impl StoreWindow {
                         seed: item.repo.as_deref().unwrap_or(&item.id),
                         name: &item.name,
                         line: Some((line, ink)),
+                        icon: self.shelf_icon_by_repo(item.repo.as_deref()),
                     },
                     facts,
                     action,
@@ -2619,6 +2748,7 @@ impl StoreWindow {
                                 seed: &format!("local:{id}"),
                                 name: &item.name,
                                 line: Some((format!("Version {}", item.version), c.muted)),
+                                icon: self.shelf_icon_by_coordinate(item.coordinate.as_deref()),
                             },
                             div().child(div().truncate().child(status_text)),
                             corner,
@@ -2686,6 +2816,7 @@ impl StoreWindow {
                 seed: &format!("local:{id}"),
                 name: &item.name,
                 line: Some(("Needs attention".to_owned(), c.warning)),
+                icon: None,
             },
             div()
                 .text_color(rgb(c.warning))
@@ -2734,41 +2865,58 @@ impl StoreWindow {
         let corner = t.radius.xl + t.space.xs;
         let small_corner = t.radius.md;
         let smoothing = t.radius.smoothing;
-        let hero = canvas(
-            |_, _, _| (),
-            move |bounds, _, window, _| {
-                let (bounds, radius) = if let Some(start) = origin.filter(|_| shown < 1.) {
-                    let mix = |a: Pixels, b: Pixels| a + (b - a) * shown;
-                    (
-                        Bounds::new(
-                            point(
-                                mix(start.origin.x, bounds.origin.x),
-                                mix(start.origin.y, bounds.origin.y),
+        let hero = if let Some(image) = self.icon_for_url(listing.icon_url.as_deref()) {
+            div()
+                .flex_none()
+                .size(px(HERO))
+                .overflow_hidden()
+                .corner(t, corner)
+                .bg(rgb(c.floating))
+                .opacity(shown)
+                .child(
+                    img(ImageSource::Image(image))
+                        .size_full()
+                        .object_fit(ObjectFit::Cover),
+                )
+                .into_any_element()
+        } else {
+            canvas(
+                |_, _, _| (),
+                move |bounds, _, window, _| {
+                    let (bounds, radius) = if let Some(start) = origin.filter(|_| shown < 1.) {
+                        let mix = |a: Pixels, b: Pixels| a + (b - a) * shown;
+                        (
+                            Bounds::new(
+                                point(
+                                    mix(start.origin.x, bounds.origin.x),
+                                    mix(start.origin.y, bounds.origin.y),
+                                ),
+                                size(
+                                    mix(start.size.width, bounds.size.width),
+                                    mix(start.size.height, bounds.size.height),
+                                ),
                             ),
-                            size(
-                                mix(start.size.width, bounds.size.width),
-                                mix(start.size.height, bounds.size.height),
-                            ),
-                        ),
-                        small_corner + (corner - small_corner) * shown,
-                    )
-                } else {
-                    (bounds, corner)
-                };
-                window.paint_quad(
-                    PaintQuad::new(bounds)
-                        .corner_radii(px(radius))
-                        .corner_smoothing(smoothing)
-                        .background(linear_gradient(
-                            135.,
-                            linear_color_stop(rgb(from), 0.),
-                            linear_color_stop(rgb(to), 1.),
-                        )),
-                );
-            },
-        )
-        .flex_none()
-        .size(px(HERO));
+                            small_corner + (corner - small_corner) * shown,
+                        )
+                    } else {
+                        (bounds, corner)
+                    };
+                    window.paint_quad(
+                        PaintQuad::new(bounds)
+                            .corner_radii(px(radius))
+                            .corner_smoothing(smoothing)
+                            .background(linear_gradient(
+                                135.,
+                                linear_color_stop(rgb(from), 0.),
+                                linear_color_stop(rgb(to), 1.),
+                            )),
+                    );
+                },
+            )
+            .flex_none()
+            .size(px(HERO))
+            .into_any_element()
+        };
         let seal = listing.verified.then(|| {
             div()
                 .id("store-detail-verified")
@@ -3290,11 +3438,12 @@ impl Render for StoreWindow {
             .on_key_down(cx.listener(Self::on_key))
     }
 }
-/// A card's art seed, name and the line under it (text and ink).
+/// A card's art seed, name, the line under it (text and ink), and optional icon.
 struct Face<'a> {
     seed: &'a str,
     name: &'a str,
     line: Option<(String, u32)>,
+    icon: Option<Arc<Image>>,
 }
 /// v1.2.0's search field: 280 pt, narrower in a narrow window.
 const SEARCH: f32 = 280.;
@@ -3338,9 +3487,26 @@ impl StoreWindow {
 fn shelves_file(profile: &std::path::Path) -> PathBuf {
     profile.join("caches").join("store-shelves.json")
 }
-/// Titled shelves of listings, empty shelves dropped.
+/// Content-addressed disk cache path for an admitted Store icon URL.
+fn icon_cache_file(profile: &std::path::Path, icon_url: &str) -> Option<PathBuf> {
+    let name = icon_url.rsplit('/').next()?;
+    let hash = name.strip_suffix(".png")?;
+    (hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
+        .then(|| profile.join("caches").join("store-icons").join(name))
+}
+fn image_format(bytes: &[u8]) -> ImageFormat {
+    if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        ImageFormat::Jpeg
+    } else if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        ImageFormat::Webp
+    } else {
+        ImageFormat::Png
+    }
+}
+/// Titled shelves of listings, dropping the redundant `new` shelf and empty shelves.
 fn shelves_of<'a>(shelves: impl Iterator<Item = (&'a str, &'a str, &'a Vec<Value>)>) -> Vec<Shelf> {
     shelves
+        .filter(|(id, _, _)| *id != "new")
         .map(|(id, title, items)| Shelf {
             id: id.to_owned(),
             title: title.to_owned(),

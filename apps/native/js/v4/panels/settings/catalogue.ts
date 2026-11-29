@@ -394,19 +394,6 @@ export function accountRows(): Row[] {
       ),
       section: "account",
     },
-    {
-      ...row(
-        "bring-sign-ins",
-        "Sign-Ins",
-        "Sign-Ins from the Original App",
-        "action",
-        "Copies your extension secrets and sign-ins, with one macOS Keychain request.",
-      ),
-      section: "extensions",
-      action: "account.bring-sign-ins",
-      actionLabel: "Bring Sign-Ins…",
-      disabled: false,
-    },
     // No status until the subscription service publishes one: a default
     // "Restart needed" would claim a state nobody observed (design review).
     ...["Aerolite", "ChatGPT", "Claude"].map((name) =>

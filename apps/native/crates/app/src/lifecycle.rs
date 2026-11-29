@@ -1503,6 +1503,9 @@ impl Controller {
             return;
         };
         let kernel = self.kernel.clone();
+        let profile = self.profile.clone();
+        let project = session.project.clone();
+        let trash_unsaved = self.unsaved_new;
         if intent == Intent::Quit {
             // Don't Save is answered: archiving the changes is bounded too,
             // and the windows go at once while it finishes behind (it took
@@ -1518,11 +1521,26 @@ impl Controller {
         self.closing_note = Some(closing(intent, "archiving changes"));
         cx.spawn(async move |this, cx| {
             let result = discard_close(&kernel, session).await;
+            if result.is_ok() {
+                // Discarded unsaved edits must never linger as the project's
+                // cached last frame or Recents thumbnail.
+                crate::poster::forget_all(&profile, &project);
+                if trash_unsaved {
+                    let _ = kernel.shell(ShellCall::Trash(project.clone())).await;
+                }
+            }
             let _ = this.update(cx, |v, cx| match result {
                 Ok(()) => {
+                    v.unsaved_new = false;
                     v.linked_sync = Default::default();
                     v.session = None;
                     v.mcp.bind_window(v.window_key, None);
+                    if let Some(library) = v.library(cx) {
+                        library.update(cx, |home, cx| {
+                            home.poster_forgotten(&project, cx);
+                            let _ = home.controller.refresh();
+                        });
+                    }
                     v.complete_close(intent, cx);
                 }
                 Err(e) => {
@@ -1571,7 +1589,9 @@ impl Controller {
             cx.defer(move |cx| g.update(cx, |g, cx| g.studio_fly_end(false, cx)));
         }
         let kernel = self.kernel.clone();
+        let profile = self.profile.clone();
         let session = self.session.clone();
+        let trash_unsaved = std::mem::take(&mut self.unsaved_new);
         if intent == Intent::Quit {
             // This window's questions are answered: its close is bounded.
             arm(cx, "windows", crate::quit_limit::WINDOWS);
@@ -1584,8 +1604,7 @@ impl Controller {
         let signal = cx.global::<QuitCoordinator>().terminating;
         // The quit this close belongs to (a later one does not adopt it).
         let generation = cx.global::<QuitCoordinator>().run.generation;
-        let last_frame = session
-            .is_some()
+        let last_frame = (!trash_unsaved && session.is_some())
             .then(|| last_frame_keep(intent, signal))
             .flatten()
             .and_then(|wait| {
@@ -1623,7 +1642,12 @@ impl Controller {
                         .await;
                 }
                 if let Some(session) = session {
+                    let project = session.project.clone();
                     expect_closed(kernel.shell(ShellCall::Close(session)).await)?;
+                    if trash_unsaved {
+                        crate::poster::forget_all(&profile, &project);
+                        let _ = kernel.shell(ShellCall::Trash(project)).await;
+                    }
                 }
                 crate::diag::line(serde_json::json!({"quit":"window_closed",
                     "last_frame_ms": framed.as_secs_f64() * 1000.,
@@ -1674,6 +1698,13 @@ impl Controller {
                         .set_document_metadata("Untitled", "", false, None);
                     v.mcp.bind_window(v.window_key, None);
                     v.close_operation.take();
+                    if trash_unsaved
+                        && let Some(library) = v.library(cx)
+                    {
+                        library.update(cx, |home, _| {
+                            let _ = home.controller.refresh();
+                        });
+                    }
                     // Panel owners dispose asynchronously, and GPUI keeps
                     // the previous frame until the next draw. Collect on the
                     // UI thread once those references have had time to go;

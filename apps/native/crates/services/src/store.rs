@@ -245,6 +245,45 @@ impl<T: StoreTransport> StoreClient<T> {
         }
         Ok(detail)
     }
+    /// Fetches a Store listing's admitted content-addressed PNG icon.
+    pub fn icon(&mut self, icon_url: &str) -> Result<Vec<u8>> {
+        let url = self
+            .origin
+            .join(icon_url)
+            .context("invalid icon URL")?;
+        ensure!(
+            url.origin() == self.origin.origin()
+                && url.username().is_empty()
+                && url.password().is_none()
+                && url.query().is_none()
+                && url.fragment().is_none(),
+            InvalidInput;
+            "icon URL must stay on the Store origin"
+        );
+        ensure!(
+            url.path()
+                .strip_prefix("/v1/store/icons/")
+                .and_then(|path| path.strip_suffix(".png"))
+                .is_some_and(|hash| validate_hash(hash).is_ok()),
+            InvalidInput;
+            "invalid Store icon path"
+        );
+        let response = self.transport.send(
+            Request {
+                method: Method::Get,
+                url,
+                body: None,
+            },
+            512 * 1024,
+        )?;
+        ensure!(
+            response.status == 200 && !response.body.is_empty(),
+            NotFound;
+            "Store icon unavailable (HTTP {})",
+            response.status
+        );
+        Ok(response.body)
+    }
     /// Required listing fields, and the tagged icon policy: only
     /// content-addressed same-origin PNGs keep their URL.
     fn admit_listing(&self, item: &mut Value) -> Result<()> {

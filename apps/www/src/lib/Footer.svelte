@@ -50,7 +50,7 @@
       </a>
       <p class="foot-line">Powermove is free and open source, for Macs with Apple silicon.</p>
       <div class="foot-cta">
-        <a class="pill light" href={download.href}>Download for Mac</a>
+        <a class="pill light" href={download.href} data-sveltekit-reload>Download for Mac</a>
         <a class="pill glass" href={GITHUB} target="_blank" rel="noopener">
           Star on GitHub{#if stars.label} <span class="pill-count tabular">{stars.label}</span>{/if}
         </a>
@@ -79,7 +79,7 @@
     <div class="foot-base">
       <span>© <span class="tabular">{year}</span> Iterative Computer</span>
       <span class="foot-meta">
-        {#if download.version}<a href={RELEASES} target="_blank" rel="noopener">Version <span class="tabular">{download.version}</span></a>{/if}
+        {#if download.version}<a href={RELEASES} target="_blank" rel="noopener">Version <span class="tabular" data-release-version>{download.version}</span></a>{/if}
         <a href="{GITHUB}/blob/main/LICENSE" target="_blank" rel="noopener">AGPL-3.0</a>
       </span>
     </div>

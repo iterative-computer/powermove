@@ -1,4 +1,4 @@
-import { DISCORD, GITHUB } from './links';
+import { DISCORD, DOWNLOAD_PATH, GITHUB } from './links';
 import type { Download } from './releases';
 
 /* One place for the words search engines and AI answer engines quote. The
@@ -62,8 +62,8 @@ export function softwareApplication(download: Download): Json {
     applicationSubCategory: 'Video editor',
     operatingSystem: 'macOS (Apple silicon)',
     ...(download.version ? { softwareVersion: download.version } : {}),
-    downloadUrl: download.href,
-    installUrl: download.href,
+    downloadUrl: absolute(DOWNLOAD_PATH),
+    installUrl: absolute(DOWNLOAD_PATH),
     isAccessibleForFree: true,
     license: 'https://www.gnu.org/licenses/agpl-3.0.html',
     offers: { '@type': 'Offer', price: '0', priceCurrency: 'USD' },

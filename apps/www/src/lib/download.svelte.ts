@@ -1,12 +1,19 @@
+import { dev } from '$app/environment';
 import { page } from '$app/state';
+import { DOWNLOAD_PATH } from './links';
 import { fetchDownload, fetchStars, formatStars, type Download } from './releases';
 
 let latest = $state<Download | undefined>();
 let latestStars = $state<number | null | undefined>();
 
-/** Use the prerendered release immediately, then refresh for newly published builds. */
+/**
+ * In production, download links always point to `/download`, which redirects at
+ * the edge to the newest `.dmg` regardless of when the site was last built.
+ * The displayed version refreshes from `/api/release` (edge-cached, unthrottled)
+ * with a fallback to the GitHub API for local dev/static previews.
+ */
 export const download = {
-  get href() { return (latest ?? page.data.download).href; },
+  get href() { return dev ? (latest ?? page.data.download).href : DOWNLOAD_PATH; },
   get version() { return (latest ?? page.data.download).version; },
 };
 
@@ -20,10 +27,29 @@ export const stars = {
 
 let started = false;
 
+async function fetchEdgeRelease(): Promise<Download | null> {
+  try {
+    const response = await fetch('/api/release', { signal: AbortSignal.timeout(10_000) });
+    if (!response.ok) return null;
+    const data = (await response.json()) as Partial<Download>;
+    if (typeof data.href === 'string' && typeof data.version === 'string' && data.version) {
+      return { href: data.href, version: data.version };
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
 export async function resolveDownload() {
   if (started || typeof fetch === 'undefined') return;
   started = true;
   void fetchStars(fetch).then((count) => { if (count !== null) latestStars = count; });
+  const edge = await fetchEdgeRelease();
+  if (edge) {
+    latest = edge;
+    return;
+  }
   try {
     latest = await fetchDownload(fetch);
   } catch {

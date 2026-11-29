@@ -28,6 +28,16 @@ pub const NOTES_ONE: &str = "5a1c0000-0000-4000-8000-0000000000b1";
 const PUBLISHER: &str = "fixture-publisher";
 const KEY_ID: &str = "fixture-key";
 const SEED: [u8; 32] = [9; 32];
+const GLOW_ICON_HASH: &str =
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+// Valid 1x1 transparent PNG.
+const TINY_PNG: &[u8] = &[
+    0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44,
+    0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F,
+    0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0x00,
+    0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00, 0x00, 0x00, 0x00, 0x49,
+    0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+];
 
 /// A release: (id, repo, extension id, name, version, published).
 type Release = (
@@ -139,8 +149,13 @@ fn listing(repo: &str) -> Value {
     } else {
         ("panels", "Notes beside every shot.", json!([]))
     };
+    let icon_url = if repo == GLOW_REPO {
+        json!(format!("/v1/store/icons/{GLOW_ICON_HASH}.png"))
+    } else {
+        Value::Null
+    };
     json!({"repoId":repo,"owner":{"id":"5a1c0000-0000-4000-8000-0000000000ff","handle":"fixture","tombstoned":false,"verified":true},
-        "slug":latest.2,"name":latest.3,"tagline":tagline,"category":category,"iconUrl":null,"visibility":"public",
+        "slug":latest.2,"name":latest.3,"tagline":tagline,"category":category,"iconUrl":icon_url,"visibility":"public",
         "latest":summary(latest),"permissions":permissions,"installCount":3,"forkCount":0,"licence":"MIT",
         "forkedFrom":null,"createdAt":"2026-09-01T00:00:00Z","updatedAt":latest.5})
 }
@@ -520,6 +535,9 @@ fn route(method: &str, path: &str, body: &[u8]) -> (u16, Vec<u8>) {
             json(json!({ "items": items }))
         }
         ("GET", path) => {
+            if path == format!("/v1/store/icons/{GLOW_ICON_HASH}.png") {
+                return (200, TINY_PNG.to_vec());
+            }
             if let Some(rest) = path.strip_prefix("/v1/store/x/fixture/") {
                 return match all.iter().find(|repo| listing(repo)["slug"] == rest) {
                     Some(repo) => json(detail(repo)),
@@ -1304,6 +1322,7 @@ fn the_storefront_last_seen_draws_at_once_and_stays_up_offline() {
     settle(&view, cx, "storefront", |v| ready(&v.shelves));
     let seen = view.read_with(cx, |v, _| shelf_titles(v)).unwrap();
     assert!(!seen.is_empty());
+    assert!(!seen.iter().any(|t| t == "New"));
 
     let mut offline = services(&f, true);
     offline.client = Arc::new(|| {
@@ -1713,4 +1732,52 @@ fn already_installed_store_extension_blocks_reinstall() {
         view.read_with(cx, |v, _| v.message.clone()).as_deref(),
         Some("Soft Glow is already installed.")
     );
+}
+
+#[::core::prelude::v1::test]
+fn store_window_fetches_and_caches_listing_icons_and_omits_new_shelf() {
+    let f = fixture();
+    let mut cx = TestAppContext::single();
+    let (view, cx) = open(&mut cx, services(&f, true));
+    settle(&view, cx, "shelves", |v| ready(&v.shelves));
+
+    let (titles, listing) = view.read_with(cx, |v, _| {
+        let titles = shelf_titles(v).unwrap();
+        let crate::store_window::Load::Ready(shelves) = &v.shelves else {
+            panic!("shelves not ready");
+        };
+        let listing = shelves[0]
+            .listings
+            .iter()
+            .find(|l| l.repo_id == GLOW_REPO)
+            .expect("soft glow listing")
+            .clone();
+        (titles, listing)
+    });
+    assert!(!titles.iter().any(|t| t == "New"));
+    let icon_url = listing
+        .icon_url
+        .as_deref()
+        .expect("glow listing should expose iconUrl")
+        .to_string();
+    assert!(icon_url.ends_with(&format!("/v1/store/icons/{GLOW_ICON_HASH}.png")));
+
+    settle(&view, cx, "listing icon loaded", |v| {
+        v.icons
+            .get(&icon_url)
+            .is_some_and(|image| image.is_some())
+    });
+
+    let cached = f
+        .profile
+        .path()
+        .join("caches")
+        .join("store-icons")
+        .join(format!("{GLOW_ICON_HASH}.png"));
+    assert_eq!(std::fs::read(&cached).unwrap(), TINY_PNG);
+
+    view.update(cx, |v, cx| v.open_detail(listing.clone(), cx));
+    settle(&view, cx, "detail with icon", |v| {
+        matches!(v.detail, Some((_, crate::store_window::Load::Ready(_))))
+    });
 }

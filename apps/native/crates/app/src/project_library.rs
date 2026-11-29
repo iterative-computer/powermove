@@ -75,6 +75,7 @@ pub enum Outbound {
         name: String,
         file: Option<std::path::PathBuf>,
         new_window: bool,
+        created: bool,
     },
     /// The project is open: show it (this window) or bring its window forward.
     FocusProject(String),
@@ -377,6 +378,7 @@ impl ProjectLibrary {
                 name,
                 file,
                 new_window,
+                created,
             } => {
                 if let Some(sheet) = self.sheet.borrow_mut().take() {
                     sheet.close();
@@ -387,6 +389,7 @@ impl ProjectLibrary {
                         name,
                         file,
                         new_window,
+                        created,
                     },
                     cx,
                 );
@@ -1103,6 +1106,19 @@ impl ProjectLibrary {
             .retain(|(started, stamp)| started != id || *stamp != i64::MIN);
         cx.notify();
     }
+    /// A project's poster and last-frame were cleared (e.g. after Don't Save):
+    /// drop any cached thumbnail so Home re-renders from the saved project.
+    pub fn poster_forgotten(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.thumbs.remove(id);
+        self.posters_read.remove(id);
+        self.posters_started.retain(|(project, _)| project != id);
+        self.idle_tried.remove(id);
+        self.idle_failed.remove(id);
+        self.missing_media.remove(id);
+        self.flat.remove(id);
+        self.blank.remove(id);
+        cx.notify();
+    }
     /// Home shows again: posters written since (a project saved or closed in
     /// any window) are read from the cache once more.
     pub fn show_posters(&mut self, source: ThumbnailSource) {
@@ -1152,30 +1168,22 @@ impl ProjectLibrary {
         let (file, stamp_file) = crate::poster::files(&source.dir, &id);
         // What a poster render needs, so drawing one at idle can borrow the view.
         let (renderer, dir) = (source.renderer.clone(), source.dir.clone());
-        let (published, profile) = (source.published.clone(), source.profile.clone());
-        let id_read = id.clone();
+        let published = source.published.clone();
         if !self.posters_read.contains(&id) {
             if self.posters_started.insert((id.clone(), i64::MIN)) {
-                let (profile, dir) = (profile.clone(), dir.clone());
                 cx.spawn(async move |this, cx| {
                     let read = cx
                         .background_executor()
                         .spawn(async move {
-                            // An older format may hold the Media Offline
-                            // card: none is shown, and one is drawn again.
+                            // An older format may hold the Media Offline card
+                            // or a discarded unsaved frame: none is shown, and
+                            // one is drawn again from the saved project.
                             let current = crate::poster::stamp(&stamp_file)
                                 .filter(|_| crate::poster::current_format(&stamp_file));
-                            if let Some((stamp, _)) = current {
-                                let missing = file.with_extension("missing").exists();
-                                let blank = crate::poster::blank(&stamp_file);
-                                return Some((stamp, std::fs::read(file).ok()?, missing, blank));
-                            }
-                            // None in this format: the picture the viewer
-                            // last kept of it, when it shows something, at
-                            // once (PM-285).
-                            let taken = crate::poster::now_ms();
-                            let png = crate::poster::adopt_last_frame(&profile, &dir, &id_read, taken)?;
-                            Some((taken, png, false, Some(false)))
+                            let (stamp, _) = current?;
+                            let missing = file.with_extension("missing").exists();
+                            let blank = crate::poster::blank(&stamp_file);
+                            Some((stamp, std::fs::read(file).ok()?, missing, blank))
                         })
                         .await;
                     let _ = this.update(cx, |v, cx| {
@@ -1308,10 +1316,6 @@ impl ProjectLibrary {
             let png = cx
                 .background_executor()
                 .spawn(async move {
-                    // What the person last saw of it, when it was open, first.
-                    if let Some(png) = crate::poster::adopt_last_frame(&profile, &dir, &poster, taken) {
-                        return Some((png, Some(false)));
-                    }
                     let stored = match pm_kernel::LibraryStore::open(&profile).load(&poster) {
                         Ok(Some(stored)) => stored,
                         other => {

@@ -159,98 +159,6 @@ exports[`selected: six-op tree snapshot passes the real Rust wire and kit valida
 Focus: []"
 `;
 
-exports[`hover-system-controls: six-op tree snapshot passes the real Rust wire and kit validators 1`] = `
-"root
-  div group settings label="Settings"
-    scroll group settings.detail label="General"
-      div group settings.section.general label="General"
-        div group label="Appearance"
-          div group label="Appearance"
-            div form-group group label="Appearance"
-              div group settings.row.appearance label="Appearance"
-                div
-                  text
-                    text "Appearance"
-                div
-        div group label="Playback"
-          div
-            text heading
-              text "Playback"
-          div group label="Playback"
-            div form-group group label="Playback"
-              div group settings.row.preview-memory label="Preview Memory Limit"
-                div
-                  text
-                    text "Preview Memory Limit"
-                  text
-                    text "Frames kept in memory so replays are instant."
-                div
-        div group label="Windows"
-          div
-            text heading
-              text "Windows"
-          div group label="Windows"
-            div form-group group label="Windows"
-              div group settings.row.open-projects-in label="Open Projects In"
-                div
-                  text
-                    text "Open Projects In"
-                div
-              div group settings.row.restore-windows label="Reopen Last Project on Launch"
-                div
-                  text
-                    text "Reopen Last Project on Launch"
-                div
-                  button switch switch label="Reopen Last Project on Launch" value=true disabled
-Focus: []"
-`;
-
-exports[`focus-system-rings: six-op tree snapshot passes the real Rust wire and kit validators 1`] = `
-"root
-  div group settings label="Settings"
-    scroll group settings.detail label="General"
-      div group settings.section.general label="General"
-        div group label="Appearance"
-          div group label="Appearance"
-            div form-group group label="Appearance"
-              div group settings.row.appearance label="Appearance"
-                div
-                  text
-                    text "Appearance"
-                div
-        div group label="Playback"
-          div
-            text heading
-              text "Playback"
-          div group label="Playback"
-            div form-group group label="Playback"
-              div group settings.row.preview-memory label="Preview Memory Limit"
-                div
-                  text
-                    text "Preview Memory Limit"
-                  text
-                    text "Frames kept in memory so replays are instant."
-                div
-        div group label="Windows"
-          div
-            text heading
-              text "Windows"
-          div group label="Windows"
-            div form-group group label="Windows"
-              div group settings.row.open-projects-in label="Open Projects In"
-                div
-                  text
-                    text "Open Projects In"
-                div
-              div group settings.row.restore-windows label="Reopen Last Project on Launch"
-                div
-                  text
-                    text "Reopen Last Project on Launch"
-                div
-                  button switch switch label="Reopen Last Project on Launch" value=true disabled
-Focus: []"
-`;
-
 exports[`disabled: six-op tree snapshot passes the real Rust wire and kit validators 1`] = `
 "root
   div group settings label="Settings"
@@ -447,118 +355,11 @@ exports[`extension-detail: six-op tree snapshot passes the real Rust wire and ki
 Focus: []"
 `;
 
-exports[`drag-drop-not-applicable: six-op tree snapshot passes the real Rust wire and kit validators 1`] = `
-"root
-  div group settings label="Settings"
-    scroll group settings.detail label="General"
-      div group settings.section.general label="General"
-        div group label="Appearance"
-          div group label="Appearance"
-            div form-group group label="Appearance"
-              div group settings.row.appearance label="Appearance"
-                div
-                  text
-                    text "Appearance"
-                div
-        div group label="Playback"
-          div
-            text heading
-              text "Playback"
-          div group label="Playback"
-            div form-group group label="Playback"
-              div group settings.row.preview-memory label="Preview Memory Limit"
-                div
-                  text
-                    text "Preview Memory Limit"
-                  text
-                    text "Frames kept in memory so replays are instant."
-                div
-        div group label="Windows"
-          div
-            text heading
-              text "Windows"
-          div group label="Windows"
-            div form-group group label="Windows"
-              div group settings.row.open-projects-in label="Open Projects In"
-                div
-                  text
-                    text "Open Projects In"
-                div
-              div group settings.row.restore-windows label="Reopen Last Project on Launch"
-                div
-                  text
-                    text "Reopen Last Project on Launch"
-                div
-                  button switch switch label="Reopen Last Project on Launch" value=true disabled
-Focus: []"
-`;
-
-exports[`multi-select-not-applicable: six-op tree snapshot passes the real Rust wire and kit validators 1`] = `
-"root
-  div group settings label="Settings"
-    scroll group settings.detail label="General"
-      div group settings.section.general label="General"
-        div group label="Appearance"
-          div group label="Appearance"
-            div form-group group label="Appearance"
-              div group settings.row.appearance label="Appearance"
-                div
-                  text
-                    text "Appearance"
-                div
-        div group label="Playback"
-          div
-            text heading
-              text "Playback"
-          div group label="Playback"
-            div form-group group label="Playback"
-              div group settings.row.preview-memory label="Preview Memory Limit"
-                div
-                  text
-                    text "Preview Memory Limit"
-                  text
-                    text "Frames kept in memory so replays are instant."
-                div
-        div group label="Windows"
-          div
-            text heading
-              text "Windows"
-          div group label="Windows"
-            div form-group group label="Windows"
-              div group settings.row.open-projects-in label="Open Projects In"
-                div
-                  text
-                    text "Open Projects In"
-                div
-              div group settings.row.restore-windows label="Reopen Last Project on Launch"
-                div
-                  text
-                    text "Reopen Last Project on Launch"
-                div
-                  button switch switch label="Reopen Last Project on Launch" value=true disabled
-Focus: []"
-`;
-
 exports[`60k-extensions: six-op tree snapshot passes the real Rust wire and kit validators 1`] = `
 "root
   div group settings label="Settings"
     scroll group settings.detail label="Extensions"
       div group settings.section.extensions label="Extensions"
-        div group label="Sign-Ins"
-          div
-            text heading
-              text "Sign-Ins"
-          div group label="Sign-Ins"
-            div form-group group label="Sign-Ins"
-              div group settings.row.account.bring-sign-ins label="Sign-Ins from the Original App"
-                div
-                  text
-                    text "Sign-Ins from the Original App"
-                  text
-                    text "Copies your extension secrets and sign-ins, with one macOS Keychain request."
-                div
-                  button push-button label="Bring Sign-Ins…"
-                    text "Bring Sign-Ins…"
         div
           input text-field label="Search extensions" value=""
           button pop-up-button label="Extension Type" value="All Types"
@@ -1074,7 +875,7 @@ exports[`60k-extensions: six-op tree snapshot passes the real Rust wire and kit 
                 div
                   button push-button label="Open Store"
                     text "Open Store"
-Focus: ["Bring Sign-Ins…","Search extensions","Extension Type","P0-0:all","settings.extensions.toggle.Effects","Details for Fixture 29980","Details for Fixture 29981","Details for Fixture 29982","Details for Fixture 29983","Details for Fixture 29984","Details for Fixture 29985","Details for Fixture 29986","Details for Fixture 29987","Details for Fixture 29988","Details for Fixture 29989","Details for Fixture 29990","Details for Fixture 29991","Details for Fixture 29992","Details for Fixture 29993","Details for Fixture 29994","Details for Fixture 29995","Details for Fixture 29996","Details for Fixture 29997","Details for Fixture 29998","Details for Fixture 29999","Details for Fixture 30000","Details for Fixture 30001","Details for Fixture 30002","Details for Fixture 30003","Details for Fixture 30004","Details for Fixture 30005","Details for Fixture 30006","Details for Fixture 30007","Details for Fixture 30008","Details for Fixture 30009","Details for Fixture 30010","Details for Fixture 30011","Details for Fixture 30012","Details for Fixture 30013","Details for Fixture 30014","Details for Fixture 30015","Details for Fixture 30016","Details for Fixture 30017","Details for Fixture 30018","Details for Fixture 30019","Details for Fixture 30020","Details for Fixture 30021","Details for Fixture 30022","Details for Fixture 30023","Details for Fixture 30024","Details for Fixture 30025","Details for Fixture 30026","Details for Fixture 30027","Details for Fixture 30028","Details for Fixture 30029","Details for Fixture 30030","Details for Fixture 30031","Details for Fixture 30032","Details for Fixture 30033","Details for Fixture 30034","Details for Fixture 30035","Details for Fixture 30036","Details for Fixture 30037","Details for Fixture 30038","Details for Fixture 30039","Open Store"]"
+Focus: ["Search extensions","Extension Type","P0-0:all","settings.extensions.toggle.Effects","Details for Fixture 29980","Details for Fixture 29981","Details for Fixture 29982","Details for Fixture 29983","Details for Fixture 29984","Details for Fixture 29985","Details for Fixture 29986","Details for Fixture 29987","Details for Fixture 29988","Details for Fixture 29989","Details for Fixture 29990","Details for Fixture 29991","Details for Fixture 29992","Details for Fixture 29993","Details for Fixture 29994","Details for Fixture 29995","Details for Fixture 29996","Details for Fixture 29997","Details for Fixture 29998","Details for Fixture 29999","Details for Fixture 30000","Details for Fixture 30001","Details for Fixture 30002","Details for Fixture 30003","Details for Fixture 30004","Details for Fixture 30005","Details for Fixture 30006","Details for Fixture 30007","Details for Fixture 30008","Details for Fixture 30009","Details for Fixture 30010","Details for Fixture 30011","Details for Fixture 30012","Details for Fixture 30013","Details for Fixture 30014","Details for Fixture 30015","Details for Fixture 30016","Details for Fixture 30017","Details for Fixture 30018","Details for Fixture 30019","Details for Fixture 30020","Details for Fixture 30021","Details for Fixture 30022","Details for Fixture 30023","Details for Fixture 30024","Details for Fixture 30025","Details for Fixture 30026","Details for Fixture 30027","Details for Fixture 30028","Details for Fixture 30029","Details for Fixture 30030","Details for Fixture 30031","Details for Fixture 30032","Details for Fixture 30033","Details for Fixture 30034","Details for Fixture 30035","Details for Fixture 30036","Details for Fixture 30037","Details for Fixture 30038","Details for Fixture 30039","Open Store"]"
 `;
 
 exports[`project-open: six-op tree snapshot passes the real Rust wire and kit validators 1`] = `

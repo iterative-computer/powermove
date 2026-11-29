@@ -1,10 +1,10 @@
+import { DOWNLOAD_PATH } from '$lib/links';
 import { llmsFullTxt } from '$lib/llms';
-import { latestDownload } from '$lib/server/release';
+import { absolute } from '$lib/site';
 import type { RequestHandler } from './$types';
 
 export const prerender = true;
 
-export const GET: RequestHandler = async ({ fetch }) => {
-  const download = await latestDownload(fetch);
-  return new Response(llmsFullTxt(download.href), { headers: { 'Content-Type': 'text/plain; charset=utf-8' } });
+export const GET: RequestHandler = () => {
+  return new Response(llmsFullTxt(absolute(DOWNLOAD_PATH)), { headers: { 'Content-Type': 'text/plain; charset=utf-8' } });
 };

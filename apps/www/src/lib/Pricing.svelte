@@ -242,7 +242,7 @@
           </div>
           <p class="plan-price"><span class="amount tabular">{plan.price}</span></p>
           <p class="plan-note">{plan.note}</p>
-          <div class="plan-cta"><a class="pill dark" href={download.href}>Download for Mac</a></div>
+          <div class="plan-cta"><a class="pill dark" href={download.href} data-sveltekit-reload>Download for Mac</a></div>
           <div class="plan-features">
             <p class="features-lead">{plan.lead}</p>
             <ul>
@@ -283,7 +283,7 @@
               {#if plan.period}<span class="period">{plan.period}</span>{/if}
             </p>
             <p class="plan-note">{plan.note}</p>
-            <div class="plan-cta"><a class="pill sky" href={download.href}>Get Aerolite</a></div>
+            <div class="plan-cta"><a class="pill sky" href={download.href} data-sveltekit-reload>Get Aerolite</a></div>
             <div class="plan-features">
               <p class="features-lead">{plan.lead}</p>
               <ul>
