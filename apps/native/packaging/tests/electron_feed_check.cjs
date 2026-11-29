@@ -61,7 +61,7 @@ function serve() {
       return send(200, `<?xml version="1.0" encoding="UTF-8"?>
 <feed xmlns="http://www.w3.org/2005/Atom"><entry><id>tag:github.com,2008:Repository/1/${tag}</id>
 <link rel="alternate" type="text/html" href="https://github.com${base}/tag/${tag}"/>
-<title>Powermove ${version}</title><content type="html">notes</content></entry></feed>`, "application/atom+xml");
+<title>Forge ${version}</title><content type="html">notes</content></entry></feed>`, "application/atom+xml");
     }
     if (url.pathname === `/api/v3/repos/${owner}/${repo}/releases/latest`) {
       return send(200, JSON.stringify({ tag_name: tag }), "application/json");
@@ -130,7 +130,7 @@ async function check(server, current, darwin) {
     failed ||= !ok;
   };
   try {
-    const zipName = `Powermove-${version}-mac-arm64.zip`;
+    const zipName = `Forge-${version}-mac-arm64.zip`;
     const size = fs.statSync(path.join(assets, zipName)).size;
     for (const current of ["1.3.2", "1.3.0-beta.2"]) {
       const result = await check(server, current, "25.0.0"); // macOS 26

@@ -242,6 +242,7 @@ impl<T: ToolConnection> Rpc<T> {
         }
     }
     pub fn handle(&mut self, m: Value) -> Option<Value> {
+        let mut m = m;
         let error = |id: Value, code: i32, message: &str| {
             Some(json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message}}))
         };
@@ -271,17 +272,20 @@ impl<T: ToolConnection> Rpc<T> {
             }
             "ping" => json!({}),
             _ if !self.initialized => {
-                return error(id, -32000, "Initialize Powermove before using tools");
+                return error(id, -32000, "Initialize Forge before using tools");
             }
             "tools/list" => match self.session.list() {
                 Ok(tools) => json!({"tools":tools}),
                 Err(e) => return error(id, -32603, &e.message),
             },
             "tools/call" => {
-                let args = m["params"]
-                    .get("arguments")
+                // The request is owned and consumed here. Move large command
+                // arguments instead of deep-copying them for every call.
+                let args = m
+                    .get_mut("params")
+                    .and_then(Value::as_object_mut)
+                    .and_then(|params| params.remove("arguments"))
                     .filter(|v| !v.is_null())
-                    .cloned()
                     .unwrap_or(json!({}));
                 if !args.is_object() || !m["params"]["name"].is_string() {
                     return error(id, -32602, "Invalid tool arguments");
@@ -309,13 +313,13 @@ impl<T: ToolConnection> Rpc<T> {
         self.session.disconnect()
     }
 }
-pub(crate) fn line(reader: &mut impl BufRead) -> std::io::Result<Option<Vec<u8>>> {
-    let mut bytes = vec![];
+pub(crate) fn line_into(reader: &mut impl BufRead, bytes: &mut Vec<u8>) -> std::io::Result<bool> {
+    bytes.clear();
     let n = reader
         .take((MAX_LINE + 1) as u64)
-        .read_until(b'\n', &mut bytes)?;
+        .read_until(b'\n', bytes)?;
     if n == 0 {
-        return Ok(None);
+        return Ok(false);
     }
     if bytes.len() > MAX_LINE {
         return Err(std::io::Error::new(
@@ -323,13 +327,32 @@ pub(crate) fn line(reader: &mut impl BufRead) -> std::io::Result<Option<Vec<u8>>
             "MCP request exceeds 2 MiB",
         ));
     }
-    Ok(Some(bytes))
+    Ok(true)
+}
+
+pub(crate) fn line(reader: &mut impl BufRead) -> std::io::Result<Option<Vec<u8>>> {
+    let mut bytes = vec![];
+    Ok(line_into(reader, &mut bytes)?.then_some(bytes))
 }
 pub(crate) fn write_json(writer: &mut impl Write, value: &Value) -> std::io::Result<()> {
-    let mut bytes = serde_json::to_vec(value)?;
-    bytes.push(b'\n');
-    writer.write_all(&bytes)?;
-    writer.flush()
+    // Keep response serialization contiguous (one socket write) without
+    // allocating a fresh vector for every reply. Very large replies are not
+    // retained indefinitely; ordinary control/message traffic reuses capacity.
+    thread_local! {
+        static JSON_OUT: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    JSON_OUT.with(|out| {
+        let mut out = out.borrow_mut();
+        out.clear();
+        serde_json::to_writer(&mut *out, value)?;
+        out.push(b'\n');
+        let written = writer.write_all(&out);
+        if out.capacity() > 8 * 1024 * 1024 {
+            *out = Vec::new();
+        }
+        written?;
+        writer.flush()
+    })
 }
 pub fn serve_stdio<T: ToolConnection>(
     reader: impl BufRead,
@@ -338,10 +361,11 @@ pub fn serve_stdio<T: ToolConnection>(
 ) -> Result<()> {
     let mut reader = reader;
     let mut rpc = Rpc::new(session);
+    let mut bytes = Vec::new();
     loop {
-        let bytes = match line(&mut reader) {
-            Ok(Some(bytes)) => bytes,
-            Ok(None) => break,
+        match line_into(&mut reader, &mut bytes) {
+            Ok(true) => {}
+            Ok(false) => break,
             Err(e) => {
                 write_json(
                     &mut writer,
@@ -349,7 +373,7 @@ pub fn serve_stdio<T: ToolConnection>(
                 )?;
                 return Err(e.into());
             }
-        };
+        }
         if bytes.iter().all(u8::is_ascii_whitespace) {
             continue;
         }
@@ -386,11 +410,12 @@ fn connection<T: ToolConnection>(mut stream: Stream, token: String, mut session:
     let mut reader = BufReader::new(stream.try_clone()?);
     let mut authorized = false;
     let outcome = (|| -> Result<()> {
-        while let Some(bytes) = line(&mut reader)? {
+        let mut bytes = Vec::new();
+        while line_into(&mut reader, &mut bytes)? {
             if bytes.iter().all(u8::is_ascii_whitespace) {
                 continue;
             }
-            let m: Value = match serde_json::from_slice(&bytes) {
+            let mut m: Value = match serde_json::from_slice(&bytes) {
                 Ok(m) => m,
                 Err(_) => {
                     write_json(&mut stream, &json!({"id":null,"error":"Parse error"}))?;
@@ -407,7 +432,7 @@ fn connection<T: ToolConnection>(mut stream: Stream, token: String, mut session:
                 {
                     write_json(
                         &mut stream,
-                        &json!({"id":id,"error":"Unauthorized Powermove MCP connection."}),
+                        &json!({"id":id,"error":"Unauthorized Forge MCP connection."}),
                     )?;
                     break;
                 }
@@ -419,16 +444,36 @@ fn connection<T: ToolConnection>(mut stream: Stream, token: String, mut session:
                 write_json(&mut stream, &json!({"id":id,"result":{"connected":true}}))?;
                 continue;
             }
-            let reply = match m["method"].as_str() {
-                Some("tools/list") => json!({"id":id,"result":session.list()?}),
-                Some("tools/call") => {
-                    if let (Some(name), true) = (m["name"].as_str(), m["arguments"].is_object()) {
-                        json!({"id":id,"result":session.invoke(name,m["arguments"].clone())?})
+            enum BridgeMethod {
+                List,
+                Call,
+                Other,
+            }
+            let method = match m["method"].as_str() {
+                Some("tools/list") => BridgeMethod::List,
+                Some("tools/call") => BridgeMethod::Call,
+                _ => BridgeMethod::Other,
+            };
+            let reply = match method {
+                BridgeMethod::List => json!({"id":id,"result":session.list()?}),
+                BridgeMethod::Call => {
+                    let (name, valid, arguments) = {
+                        let object = m.as_object_mut().expect("bridge request object");
+                        let name = object.remove("name").and_then(|name| match name {
+                            Value::String(name) => Some(name),
+                            _ => None,
+                        });
+                        let valid = object.get("arguments").is_some_and(Value::is_object);
+                        let arguments = object.remove("arguments").unwrap_or(Value::Null);
+                        (name, valid, arguments)
+                    };
+                    if let (Some(name), true) = (name, valid) {
+                        json!({"id":id,"result":session.invoke(&name,arguments)?})
                     } else {
                         json!({"id":id,"error":"Invalid tool arguments."})
                     }
                 }
-                _ => json!({"id":id,"error":"Unknown MCP bridge method."}),
+                BridgeMethod::Other => json!({"id":id,"error":"Unknown MCP bridge method."}),
             };
             write_json(&mut stream, &reply)?;
         }
@@ -749,6 +794,51 @@ mod teardown_tests {
             self.closed.fetch_add(1, Ordering::SeqCst);
             Err(Error::invalid("secondary teardown failure"))
         }
+    }
+
+    struct Echo;
+    impl ToolConnection for Echo {
+        fn list(&mut self) -> Result<Value> {
+            Ok(json!([]))
+        }
+        fn invoke(&mut self, _: &str, args: Value) -> Result<Value> {
+            Ok(args)
+        }
+        fn disconnect(&mut self) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn rpc_moves_tool_arguments_without_changing_the_reply_contract() {
+        let mut rpc = Rpc::new(Echo);
+        rpc.handle(json!({"jsonrpc":"2.0","id":0,"method":"initialize","params":{}}));
+        let arguments = json!({"commands":[{"type":"set_property","value":{"nested":[1,2,3]}}]});
+        let response = rpc
+            .handle(json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"apply_commands","arguments":arguments}}))
+            .unwrap();
+        assert_eq!(
+            response["result"],
+            json!({"commands":[{"type":"set_property","value":{"nested":[1,2,3]}}]})
+        );
+    }
+
+    #[test]
+    fn write_json_and_reused_lines_keep_the_wire_contract() {
+        let mut bytes = Vec::new();
+        write_json(&mut bytes, &json!({"ok":true,"n":1})).unwrap();
+        assert_eq!(
+            bytes,
+            br#"{"ok":true,"n":1}"#.to_vec().into_iter().chain([b'\n']).collect::<Vec<_>>()
+        );
+        let input = b"{\"one\":1}\n{\"two\":2}\n";
+        let mut reader = std::io::Cursor::new(input);
+        let mut reused = Vec::new();
+        assert!(line_into(&mut reader, &mut reused).unwrap());
+        assert_eq!(reused, b"{\"one\":1}\n");
+        assert!(line_into(&mut reader, &mut reused).unwrap());
+        assert_eq!(reused, b"{\"two\":2}\n");
+        assert!(!line_into(&mut reader, &mut reused).unwrap());
     }
     #[test]
     fn tool_failure_still_disconnects_and_preserves_primary_error() {

@@ -78,7 +78,7 @@ graph shows `Missing` at once, per the model; pins remain stored until freed. No
 ## Settings ▸ Storage
 
 New Settings section `Storage` (symbol `internaldrive`), after Extensions as main. Description:
-`Where Powermove keeps media and renders on this Mac.`
+`Where Forge keeps media and renders on this Mac.`
 
 **Space on This Mac** group, first. It ports main's report (P06). Summary row `{size} used`,
 detail `{size} can be freed from older backups and temporary caches.`, trailing `Free Up
@@ -98,7 +98,7 @@ truncation with tooltip; button `Change…` → `NSOpenPanel` directories.
 | Refusal | Error under the row |
 |---|---|
 | Overlaps another location | `This folder overlaps {class}. Choose a separate folder.` |
-| Not empty, not Powermove's | `This folder has other files in it. Choose an empty folder.` |
+| Not empty, not Forge's | `This folder has other files in it. Choose an empty folder.` |
 | Symlink or traversal | `Choose a regular folder.` |
 | No access | N007 |
 
@@ -125,7 +125,7 @@ native's moves (N4), so no copy here says `remove`.
 | Element | Spec |
 |---|---|
 | Title | `Free Up Space` |
-| Line | `Powermove moves media that nothing uses into your archive folder. It’s never deleted.` |
+| Line | `Forge moves media that nothing uses into your archive folder. It’s never deleted.` |
 | Rows | checkbox per class with `{n} items · {size}`, including `Older Backups`; `Originals` off by default. Last row `Temporary Caches`, detail `Rebuilt when needed, so these are removed, not archived.` The two newest backups per project and recovery snapshots in each group never appear here |
 | Scanning | `Checking what’s still in use…`, spinner; rows wait |
 | Note | when the archive shares a volume: `The archive is on the same disk, so this won’t free disk space. Choose another location for the archive to free it.` (`c.warning`) |

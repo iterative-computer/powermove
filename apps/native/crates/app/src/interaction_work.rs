@@ -129,7 +129,8 @@ macro_rules! timeline {
         $crate::interaction_work::spawn!($cx, start_when [matches!(
             &$job,
             $kind::SelectLayer(..) | $kind::SelectKey { .. } | $kind::Begin(..)
-                | $kind::Sample(..) | $kind::Finish(..)
+                | $kind::Sample(..) | $kind::Finish(..) | $kind::FinishMarquee { .. }
+                | $kind::SwitchBegin { .. } | $kind::SwitchStep(..) | $kind::SwitchFinish(..)
         )], $($body)*)
     };
 }

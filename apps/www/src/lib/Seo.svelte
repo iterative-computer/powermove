@@ -23,7 +23,7 @@
   <meta name="description" content={description} />
   <link rel="canonical" href={url} />
   <meta property="og:type" content={type} />
-  <meta property="og:site_name" content="Powermove" />
+  <meta property="og:site_name" content="Forge" />
   <meta property="og:url" content={url} />
   <meta property="og:title" content={title} />
   <meta property="og:description" content={description} />

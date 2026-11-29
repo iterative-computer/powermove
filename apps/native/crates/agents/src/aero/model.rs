@@ -366,7 +366,7 @@ fn deliver_live(
             } else if (200..300).contains(&code) {
                 "The connection to the model dropped before its reply finished. Try again.".into()
             } else {
-                format!("Aero couldn't reach Powermove inference ({error}). Try again.")
+                format!("Aero couldn't reach Forge inference ({error}). Try again.")
             });
         }
         if retry {
@@ -381,7 +381,8 @@ fn deliver_live(
             // Aero's backend: the plan's credits are spent (the contract's 402).
             if code == 402 {
                 *failed.lock().unwrap() = Some(
-                    "You’re out of Aerolite credits. They come back when your plan resets.".into(),
+                    "You’re out of Forge Aerolite credits. They come back when your plan resets."
+                        .into(),
                 );
             }
             return status(remote, fetch, code).and_then(|_| push(remote, fetch, &safe));
@@ -429,7 +430,7 @@ pub(crate) fn safe_failure(code: u16, body: &[u8], sent: &[&str]) -> Vec<u8> {
 }
 
 /// A provider error's category, kept only when it is one of these, and the
-/// words Powermove shows for it. Nothing else of the provider's error is kept.
+/// words Forge shows for it. Nothing else of the provider's error is kept.
 fn error_words(kind: &str) -> (&'static str, &'static str) {
     let kind = kind.to_ascii_lowercase();
     if kind.contains("overload") {
@@ -449,7 +450,7 @@ fn error_words(kind: &str) -> (&'static str, &'static str) {
     {
         (
             "authentication_error",
-            "Powermove refused the session. Sign in to Powermove again in Settings › Providers.",
+            "Forge refused the session. Sign in to Forge again in Settings › Providers.",
         )
     } else if kind.contains("invalid_request") {
         (
@@ -468,11 +469,11 @@ fn error_words(kind: &str) -> (&'static str, &'static str) {
 /// before the core reads them: the provider's own message can quote the
 /// prompt, a header or a key, and the core would show it as the reply
 /// (P1-6). The event keeps its place and an allowlisted category; its words
-/// are Powermove's. Other events pass through whole, each as soon as it ends.
+/// are Forge's. Other events pass through whole, each as soon as it ends.
 #[derive(Default)]
 pub(crate) struct SseGuard {
     pending: Vec<u8>,
-    /// Powermove's words for the error the stream carried.
+    /// Forge's words for the error the stream carried.
     pub(crate) failure: Option<String>,
 }
 impl SseGuard {

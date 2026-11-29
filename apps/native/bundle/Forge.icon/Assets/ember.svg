@@ -1,0 +1,11 @@
+<svg width="1024" height="1024" viewBox="0 0 1024 1024" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <linearGradient id="ember" x1="512" y1="104" x2="512" y2="558" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#FFD36A"/>
+      <stop offset="0.48" stop-color="#FF7A1A"/>
+      <stop offset="1" stop-color="#E8480B"/>
+    </linearGradient>
+  </defs>
+  <path d="M512 104C576 200 648 264 648 382C648 490 592 558 512 558C432 558 376 490 376 382C376 278 440 200 512 104Z" fill="url(#ember)"/>
+  <path d="M512 288C550 340 584 386 584 446C584 500 554 532 512 532C470 532 440 500 440 446C440 392 474 340 512 288Z" fill="#FFD98A" opacity="0.9"/>
+</svg>

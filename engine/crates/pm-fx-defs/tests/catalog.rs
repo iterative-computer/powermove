@@ -103,7 +103,11 @@ fn older_art_keeps_its_shader_and_parameter_schema() {
         }
         // Main's newest is 2; Levels has a revision 3 made here (its clip
         // switches start off).
-        let newest = if matches!(id, "levels" | "gradient") { 3 } else { 2 };
+        let newest = if matches!(id, "levels" | "gradient") {
+            3
+        } else {
+            2
+        };
         assert_eq!(main_catalog().current(id), main_catalog().get(id, newest));
         assert!(main_catalog().get(id, newest + 1).is_none());
         assert!(
@@ -352,24 +356,41 @@ fn unclipped_revisions_keep_the_pinned_shaders_as_history() {
 fn fill_noise_and_grain_effects_are_registered_without_film_grain_label() {
     let cat = main_catalog();
     assert!(
-        cat.current_definitions()
-            .all(|d| d.label != "Film Grain"),
+        cat.current_definitions().all(|d| d.label != "Film Grain"),
         "Film Grain should be replaced by separate Noise and Grain effects"
     );
 
     let fill = cat.current("fill").expect("fill effect");
     assert_eq!(fill.label, "Fill");
     assert_eq!(fill.group.as_deref(), Some("Generate"));
-    assert!(fill.params.iter().any(|p| p.k == "color" && p.kind.as_deref() == Some("color")));
-    assert!(fill.params.iter().any(|p| p.k == "invert" && p.kind.as_deref() == Some("toggle")));
+    assert!(
+        fill.params
+            .iter()
+            .any(|p| p.k == "color" && p.kind.as_deref() == Some("color"))
+    );
+    assert!(
+        fill.params
+            .iter()
+            .any(|p| p.k == "invert" && p.kind.as_deref() == Some("toggle"))
+    );
     assert!(fill.params.iter().any(|p| p.k == "opacity"));
 
     let noise = cat.current("noise").expect("noise effect");
     assert_eq!(noise.label, "Noise");
     assert_eq!(noise.group.as_deref(), Some("Stylize"));
     assert!(noise.params.iter().any(|p| p.k == "amount"));
-    assert!(noise.params.iter().any(|p| p.k == "colorNoise" && p.kind.as_deref() == Some("toggle")));
-    assert!(noise.params.iter().any(|p| p.k == "clipResult" && p.kind.as_deref() == Some("toggle")));
+    assert!(
+        noise
+            .params
+            .iter()
+            .any(|p| p.k == "colorNoise" && p.kind.as_deref() == Some("toggle"))
+    );
+    assert!(
+        noise
+            .params
+            .iter()
+            .any(|p| p.k == "clipResult" && p.kind.as_deref() == Some("toggle"))
+    );
 
     let grain = cat.current("grain").expect("grain effect");
     assert_eq!(grain.label, "Grain");
@@ -385,12 +406,20 @@ fn fill_noise_and_grain_effects_are_registered_without_film_grain_label() {
 
 #[test]
 fn gradient_stop_revision_retains_two_colour_history() {
- let current=main_catalog().current("gradient").unwrap();
- assert_eq!(current.metadata["version"],json!(3));
- assert!(current.params.iter().any(|p|p.k=="stops" && p.kind.as_deref()==Some("gradientStops")));
- assert_eq!(current.metadata["viewerHandles"][0]["stops"],json!("stops"));
- assert!(current.frag.contains("pm_stops(t)"));
- let old=main_catalog().get("gradient",2).unwrap();
- assert!(old.params.iter().any(|p|p.k=="startColor"));
- assert!(!old.frag.contains("pm_stops(t)"));
+    let current = main_catalog().current("gradient").unwrap();
+    assert_eq!(current.metadata["version"], json!(3));
+    assert!(
+        current
+            .params
+            .iter()
+            .any(|p| p.k == "stops" && p.kind.as_deref() == Some("gradientStops"))
+    );
+    assert_eq!(
+        current.metadata["viewerHandles"][0]["stops"],
+        json!("stops")
+    );
+    assert!(current.frag.contains("pm_stops(t)"));
+    let old = main_catalog().get("gradient", 2).unwrap();
+    assert!(old.params.iter().any(|p| p.k == "startColor"));
+    assert!(!old.frag.contains("pm_stops(t)"));
 }

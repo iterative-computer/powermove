@@ -14,7 +14,7 @@ export function apiOrigin(event: RequestEvent): string {
   return origin;
 }
 
-/** Calls the Powermove API as the signed-in admin. The browser never talks to the API directly. */
+/** Calls the Forge API as the signed-in admin. The browser never talks to the API directly. */
 export async function cloud<S extends z.ZodType>(
   event: RequestEvent,
   path: string,

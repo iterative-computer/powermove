@@ -171,7 +171,10 @@ impl StageWindow {
 /// Removes `handle`, retrying once via `cx.defer` if the window is currently
 /// borrowed on GPUI's update stack.
 fn remove_window_reliably(handle: AnyWindowHandle, cx: &mut gpui::App) {
-    if handle.update(cx, |_, window, _| window.remove_window()).is_err() {
+    if handle
+        .update(cx, |_, window, _| window.remove_window())
+        .is_err()
+    {
         cx.defer(move |cx| {
             let _ = handle.update(cx, |_, window, _| window.remove_window());
         });
@@ -258,7 +261,7 @@ pub fn replay(cx: &mut gpui::App) {
         surface: "S107-replay".into(),
         animate: true,
         preview: Some("welcome".into()),
-        title: "Welcome to Powermove".into(),
+        title: "Welcome to Forge".into(),
         centred: true,
         buttons: vec![Button::new("done", "Done")],
         default: Some("done".into()),

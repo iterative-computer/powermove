@@ -1953,21 +1953,29 @@ impl TextGpu {
         pm_perf::bump(pm_perf::Counter::TextCacheMisses);
         let _span = pm_perf::Span::new(pm_perf::Counter::TextRenderMicros);
         let scene = &plan.scene;
-        let region = Rect::new(plan.crop[0] as f64, plan.crop[1] as f64,
-            plan.crop[2] as f64, plan.crop[3] as f64);
+        let region = Rect::new(
+            plan.crop[0] as f64,
+            plan.crop[1] as f64,
+            plan.crop[2] as f64,
+            plan.crop[3] as f64,
+        );
         let needed = |item: &pm_text::render::scene::Item| {
             let reach = f64::from(blur_radius(item.blur)) + 1.;
-            let r = item.bounds.inflate(reach,reach).intersect(region);
-            r.width()>0. && r.height()>0.
+            let r = item.bounds.inflate(reach, reach).intersect(region);
+            r.width() > 0. && r.height() > 0.
         };
         // Glyphs, sizes, or transforms the cache has not met (a layer first
         // drawn, or animated) get their geometry on several threads at once.
         let coverage = pm_perf::Span::new(pm_perf::Counter::TextCoverageMicros);
         self.cpu.coverage_cache().prepare(
-            scene.items.iter().filter(|item| needed(item)).flat_map(|item| match &item.content {
-                ItemContent::Coverage { paths } => paths.as_slice(),
-                _ => &[],
-            }),
+            scene
+                .items
+                .iter()
+                .filter(|item| needed(item))
+                .flat_map(|item| match &item.content {
+                    ItemContent::Coverage { paths } => paths.as_slice(),
+                    _ => &[],
+                }),
             |n, make| crate::parallel::map(n, make),
         );
         drop(coverage);
@@ -1993,7 +2001,9 @@ impl TextGpu {
             let mut planned_at: HashMap<(usize, [u64; 4]), usize> = HashMap::new();
             let mut staged_items = Vec::new();
             for (i, item) in scene.items.iter().enumerate() {
-                if !needed(item) { continue; }
+                if !needed(item) {
+                    continue;
+                }
                 let ItemContent::Coverage { paths } = &item.content else {
                     continue;
                 };
@@ -2281,7 +2291,10 @@ impl TextGpu {
         let mut out = Vec::new();
         for i in range {
             let item = &scene.items[i];
-            if matches!(item.content, ItemContent::Image { .. }) && !sources.images.contains_key(&i) { continue; }
+            if matches!(item.content, ItemContent::Image { .. }) && !sources.images.contains_key(&i)
+            {
+                continue;
+            }
             match &item.content {
                 ItemContent::Coverage { .. } => {
                     let a = item.color[3] * item.opacity;

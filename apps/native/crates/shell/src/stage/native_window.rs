@@ -132,7 +132,7 @@ pub fn open(
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             titlebar: Some(TitlebarOptions {
-                title: Some("Welcome to Powermove".into()),
+                title: Some("Welcome to Forge".into()),
                 appears_transparent: true,
                 traffic_light_position: None,
             }),
@@ -277,7 +277,10 @@ pub fn ease_out(handle: AnyWindowHandle, cx: &mut App) {
             .timer(Duration::from_secs_f64(OUT_SECONDS + 0.04))
             .await;
         cx.update(|cx| {
-            if handle.update(cx, |_, window, _| window.remove_window()).is_err() {
+            if handle
+                .update(cx, |_, window, _| window.remove_window())
+                .is_err()
+            {
                 cx.defer(move |cx| {
                     let _ = handle.update(cx, |_, window, _| window.remove_window());
                 });

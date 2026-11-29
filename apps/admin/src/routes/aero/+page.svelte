@@ -21,7 +21,7 @@
   };
 </script>
 
-<svelte:head><title>Aero & Billing · Powermove Admin</title></svelte:head>
+<svelte:head><title>Aero & Billing · Forge Admin</title></svelte:head>
 
 <header class="heading">
   <h1>Aero & Billing</h1>

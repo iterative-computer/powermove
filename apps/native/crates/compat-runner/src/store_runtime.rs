@@ -125,7 +125,10 @@ impl StoreRuntimeHost {
             if args.as_array().is_none_or(|args| !args.is_empty()) {
                 return Err(Error::Invalid("Store reload arguments"));
             }
-            self.views.as_ref().ok_or(Error::Invalid("Store views are not attached"))?.reload();
+            self.views
+                .as_ref()
+                .ok_or(Error::Invalid("Store views are not attached"))?
+                .reload();
             return Ok(Some(json!({})));
         }
         if ["runtime-error", "sandbox-report", "log"].contains(&method) {

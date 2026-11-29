@@ -96,7 +96,11 @@ fn publication_promotes_exactly_the_declared_changes_and_undo_restores_them() {
 
     let error = publish(&f.host, &stage, &[change("panel-a", "created")]).unwrap_err();
     assert!(error.message.starts_with("The agent change report did not match its staged files. Nothing was applied. Actual staged extension changes: [{\"id\":\"kept\",\"action\":\"updated\"},{\"id\":\"panel-a\",\"action\":\"created\"}]"), "{}", error.message);
-    assert!(error.message.contains("publish_extensions"), "{}", error.message);
+    assert!(
+        error.message.contains("publish_extensions"),
+        "{}",
+        error.message
+    );
     let error = publish(
         &f.host,
         &stage,
@@ -332,6 +336,161 @@ fn forks_copy_a_pristine_base_and_rebases_merge_upstream_changes() {
             .unwrap_err()
             .message,
         "Only user extensions can be rebased: timeline"
+    );
+}
+
+struct SessionFixture {
+    _dir: Dir,
+    live: PathBuf,
+    extensions: std::sync::Arc<Host>,
+    session: crate::McpSession,
+}
+impl SessionFixture {
+    fn new() -> Self {
+        let dir = Dir(std::env::temp_dir().join(pm_kernel::new_id("pm-mcp-lazy-stage")));
+        let root = dir.path();
+        let extensions = std::sync::Arc::new(Host {
+            roots: vec![root.join("shipped-app"), root.join("live")],
+            history: root.join("history"),
+            builtins: root.join("builtins"),
+            reloads: StdMutex::default(),
+        });
+        let live = extensions.roots[1].clone();
+        extension(&live, "installed", "export const installed = true;");
+        let mut host = crate::Automation::new(root.join("profile"), root.join("exports")).unwrap();
+        host.create_project(&json!({"name":"Synthetic"})).unwrap();
+        host.extensions = Some(extensions.clone());
+        let session = crate::McpSession::new(std::sync::Arc::new(StdMutex::new(host)));
+        Self {
+            _dir: dir,
+            live,
+            extensions,
+            session,
+        }
+    }
+}
+
+#[test]
+fn ordinary_sessions_do_not_copy_or_hash_extension_trees() {
+    let mut fixture = SessionFixture::new();
+    fs::write(fixture.live.join("outside.txt"), "outside").unwrap();
+    std::os::unix::fs::symlink(
+        fixture.live.join("outside.txt"),
+        fixture.live.join("installed/link.tsx"),
+    )
+    .unwrap();
+    for args in [
+        json!({"prompt":"Trim a clip"}),
+        json!({"prompt":"Trim a clip","includeExtensionStaging":false}),
+    ] {
+        tree_instrumentation::reset();
+        let started = fixture.session.dispatch("start_session", &args).unwrap();
+        assert_eq!(tree_instrumentation::counts(), (0, 0, 0));
+        assert!(started.get("stagingDirectory").is_none());
+        let workspace = PathBuf::from(started["workspace"].as_str().unwrap());
+        assert!(
+            fs::read_dir(workspace.join("extensions"))
+                .unwrap()
+                .next()
+                .is_none()
+        );
+        fixture
+            .session
+            .dispatch("finish_session", &json!({"commit":false}))
+            .unwrap();
+        assert_eq!(tree_instrumentation::counts(), (0, 0, 0));
+    }
+}
+
+#[test]
+fn requested_staging_materializes_installed_extensions_and_hashes_during_copy() {
+    let mut fixture = SessionFixture::new();
+    fs::create_dir_all(fixture.live.join("installed/nested/empty")).unwrap();
+    fs::write(
+        fixture.live.join("installed/nested/source.tsx"),
+        "export const nested = true;",
+    )
+    .unwrap();
+
+    tree_instrumentation::reset();
+    let started = fixture
+        .session
+        .dispatch(
+            "start_session",
+            &json!({"prompt":"Reuse an installed extension","includeExtensionStaging":true}),
+        )
+        .unwrap();
+
+    assert_eq!(tree_instrumentation::counts(), (1, 1, 1));
+    let staging = PathBuf::from(started["stagingDirectory"].as_str().unwrap());
+    let staged = staging.join("installed");
+    assert_eq!(
+        fs::read_to_string(staged.join("index.tsx")).unwrap(),
+        "export const installed = true;"
+    );
+    assert_eq!(
+        fs::read_to_string(staged.join("nested/source.tsx")).unwrap(),
+        "export const nested = true;"
+    );
+    assert!(staged.join("nested/empty").is_dir());
+}
+
+#[test]
+fn lazy_publish_preserves_a_draft_written_before_materialization() {
+    let mut fixture = SessionFixture::new();
+    let started = fixture
+        .session
+        .dispatch("start_session", &json!({"prompt":"Write a panel"}))
+        .unwrap();
+    let workspace = PathBuf::from(started["workspace"].as_str().unwrap());
+    extension(
+        &workspace.join("extensions"),
+        "draft-panel",
+        "export const draft = true;",
+    );
+
+    let published = fixture
+        .session
+        .dispatch(
+            "publish_extensions",
+            &json!({"extensions":[change("draft-panel", "created")]}),
+        )
+        .unwrap();
+
+    assert!(published["changeSetId"].is_string(), "{published}");
+    assert_eq!(
+        fs::read_to_string(fixture.live.join("draft-panel/index.tsx")).unwrap(),
+        "export const draft = true;"
+    );
+    assert!(
+        workspace
+            .join("extensions/installed/manifest.json")
+            .is_file(),
+        "the first extension operation materializes the installed baseline"
+    );
+}
+
+#[test]
+fn lazy_publish_can_remove_an_installed_extension() {
+    let mut fixture = SessionFixture::new();
+    fixture
+        .session
+        .dispatch("start_session", &json!({"prompt":"Remove an extension"}))
+        .unwrap();
+
+    let published = fixture
+        .session
+        .dispatch(
+            "publish_extensions",
+            &json!({"extensions":[change("installed", "removed")]}),
+        )
+        .unwrap();
+
+    assert!(published["changeSetId"].is_string(), "{published}");
+    assert!(!fixture.live.join("installed").exists());
+    assert_eq!(
+        *fixture.extensions.reloads.lock().unwrap(),
+        [vec!["installed".to_owned()]]
     );
 }
 

@@ -14,7 +14,8 @@ pub use pm_studio3d_engine::service::{
 };
 pub use pm_studio3d_engine::status::{Failure, LightKind, Progress, RefineProgress, RefineStage};
 /// Called on the engine worker; must not perform UI work or wait for the worker.
-pub type RefineObserver = std::sync::Arc<dyn Fn(&SceneRequest, RefineProgress) -> bool + Send + Sync>;
+pub type RefineObserver =
+    std::sync::Arc<dyn Fn(&SceneRequest, RefineProgress) -> bool + Send + Sync>;
 
 mod views;
 pub use views::{Axis, Pane, ViewCamera, ViewCommand, Views};
@@ -434,17 +435,27 @@ pub fn attach_with_quality(
     attach_with_export_options_fonts(renderer, doc, media, composition, Some(quality), 1., None)
 }
 /// Frozen export options; neither quality nor scale writes the document.
-#[cfg(feature="kernel")]
+#[cfg(feature = "kernel")]
 pub fn attach_with_export_options_fonts(
-    renderer:&mut pm_render::Renderer, doc:std::sync::Arc<pm_model::Document>,
-    media:&pm_export::render::MediaPaths, composition:&str,
-    quality:Option<serde_json::Value>, scale:f32,
-    fonts:Option<&pm_render::text::host::RenderFonts>,
-)->Result<(),String>{
-    if keep_electron_renderer(renderer, &doc) { return Ok(()); }
-    let mut source=DocumentSource::new(doc,media.clone()).with_native_fonts(fonts).with_export_render_scale(scale)?;
-    if let Some(quality)=quality {source=source.with_quality_override(composition,quality)?;}
-    attach_source(renderer,source,Tier::QualityLive);Ok(())
+    renderer: &mut pm_render::Renderer,
+    doc: std::sync::Arc<pm_model::Document>,
+    media: &pm_export::render::MediaPaths,
+    composition: &str,
+    quality: Option<serde_json::Value>,
+    scale: f32,
+    fonts: Option<&pm_render::text::host::RenderFonts>,
+) -> Result<(), String> {
+    if keep_electron_renderer(renderer, &doc) {
+        return Ok(());
+    }
+    let mut source = DocumentSource::new(doc, media.clone())
+        .with_native_fonts(fonts)
+        .with_export_render_scale(scale)?;
+    if let Some(quality) = quality {
+        source = source.with_quality_override(composition, quality)?;
+    }
+    attach_source(renderer, source, Tier::QualityLive);
+    Ok(())
 }
 #[cfg(feature = "kernel")]
 fn attach_source(renderer: &mut pm_render::Renderer, source: DocumentSource, preview: Tier) {
@@ -519,7 +530,10 @@ mod plane_camera_tests {
         let background = scope.plane_matrix(&layers[3], 0., false).unwrap();
         scope.view_camera = Some(camera);
         assert_ne!(scope.plane_matrix(&layers[1], 0., false).unwrap(), shot);
-        assert_eq!(scope.plane_matrix(&layers[3], 0., false).unwrap(), background);
+        assert_eq!(
+            scope.plane_matrix(&layers[3], 0., false).unwrap(),
+            background
+        );
     }
 }
 
@@ -528,9 +542,9 @@ mod preview_tests {
     use super::Preview;
     #[test]
     fn fast_is_a_transient_preview_choice() {
-        assert_eq!(Preview::parse("fast").unwrap(),Preview::Fast);
-        assert_eq!(Preview::parse("live").unwrap(),Preview::Live);
-        assert_eq!(Preview::parse("refine").unwrap(),Preview::Refine);
-        assert_eq!(Preview::parse("final").unwrap(),Preview::Final);
+        assert_eq!(Preview::parse("fast").unwrap(), Preview::Fast);
+        assert_eq!(Preview::parse("live").unwrap(), Preview::Live);
+        assert_eq!(Preview::parse("refine").unwrap(), Preview::Refine);
+        assert_eq!(Preview::parse("final").unwrap(), Preview::Final);
     }
 }

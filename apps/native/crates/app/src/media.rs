@@ -14,7 +14,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
 };
 
@@ -342,7 +342,8 @@ fn for_session_within(
                                         m.is_file() && m.len() == model.bytes.len() as u64
                                     }) {
                                         use std::io::Write;
-                                        let mut partial = tempfile::NamedTempFile::new_in(&objects)?;
+                                        let mut partial =
+                                            tempfile::NamedTempFile::new_in(&objects)?;
                                         partial.write_all(&model.bytes)?;
                                         partial.persist(&cached)?;
                                     }
@@ -796,111 +797,156 @@ fn image_signature_extension(bytes: &[u8]) -> Option<&'static str> {
         [0x89, b'P', b'N', b'G', ..] => Some("png"),
         [0xff, 0xd8, 0xff, ..] => Some("jpg"),
         [b'G', b'I', b'F', b'8', ..] => Some("gif"),
-        [b'R', b'I', b'F', b'F', _, _, _, _, b'W', b'E', b'B', b'P', ..] => Some("webp"),
+        [
+            b'R',
+            b'I',
+            b'F',
+            b'F',
+            _,
+            _,
+            _,
+            _,
+            b'W',
+            b'E',
+            b'B',
+            b'P',
+            ..,
+        ] => Some("webp"),
         _ => None,
     }
 }
 
-/// The Agent panel's attachment records for chosen files, as main keeps them:
-/// images as data URLs, text as content, anything else as base64. Files over
-/// 20 MB are refused by name.
-pub fn attachment_records(paths: &[std::path::PathBuf]) -> Result<Vec<serde_json::Value>, String> {
+fn attachment_record(path: &std::path::PathBuf) -> Result<serde_json::Value, String> {
     use base64::Engine;
     const LIMIT: u64 = 20 * 1024 * 1024;
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "Attachment".into());
+    let size = std::fs::metadata(path)
+        .map_err(|e| format!("“{name}” can’t be read: {e}"))?
+        .len();
+    if size > LIMIT {
+        return Err(format!(
+            "“{name}” is larger than 20 MB, too large to attach."
+        ));
+    }
+    let bytes = std::fs::read(path).map_err(|e| format!("“{name}” can’t be read: {e}"))?;
+    let extension = path
+        .extension()
+        .map(|e| e.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    let image = match extension.as_str() {
+        "png" => Some("image/png"),
+        "jpg" | "jpeg" => Some("image/jpeg"),
+        "gif" => Some("image/gif"),
+        "webp" => Some("image/webp"),
+        "heic" => Some("image/heic"),
+        "svg" => Some("image/svg+xml"),
+        _ => None,
+    };
+    let mut record =
+        serde_json::json!({"id":pm_kernel::new_id("attachment"),"name":name,"size":size});
+    let encoded = || base64::engine::general_purpose::STANDARD.encode(&bytes);
+    match (image, std::str::from_utf8(&bytes)) {
+        (Some(mime), _) => {
+            record["type"] = mime.into();
+            record["dataUrl"] = format!("data:{mime};base64,{}", encoded()).into();
+        }
+        (None, Ok(text)) => {
+            record["type"] = "text/plain".into();
+            record["content"] = text.into();
+        }
+        (None, Err(_)) => {
+            record["type"] = "application/octet-stream".into();
+            record["dataBase64"] = encoded().into();
+        }
+    }
+    let kind = if image.is_some() {
+        "image"
+    } else if matches!(extension.as_str(), "mov" | "mp4" | "webm" | "m4v") {
+        "video"
+    } else if matches!(extension.as_str(), "wav" | "mp3" | "m4a" | "aiff" | "flac") {
+        "audio"
+    } else {
+        "document"
+    };
+    let mime = match extension.as_str() {
+        "mov" => Some("video/quicktime"),
+        "mp4" | "m4v" => Some("video/mp4"),
+        "webm" => Some("video/webm"),
+        "mp3" => Some("audio/mpeg"),
+        "wav" => Some("audio/wav"),
+        "m4a" => Some("audio/mp4"),
+        "aiff" => Some("audio/aiff"),
+        "flac" => Some("audio/flac"),
+        "pdf" => Some("application/pdf"),
+        _ => None,
+    };
+    if let Some(mime) = mime {
+        record["type"] = mime.into();
+    }
+    if kind == "audio" || kind == "video" {
+        if let Some(us) = pm_media::probe::probe(path)
+            .ok()
+            .and_then(|p| p.probe.duration_us)
+        {
+            let seconds = us.max(0) / 1_000_000;
+            record["duration"] = format!("{}:{:02}", seconds / 60, seconds % 60).into();
+        }
+    }
+    if kind == "image" || kind == "video" {
+        if let Some((key, file)) = crate::media_thumbs::make_attachment(
+            path,
+            kind == "video",
+            crate::pro_media::ffmpeg()
+                .as_ref()
+                .map(|(p, _)| p.as_path()),
+        ) {
+            crate::media_thumbs::register(&key, file);
+            record["thumbnail"] = key.into();
+        }
+    }
+    Ok(record)
+}
+
+/// The Agent panel's attachment records for chosen files, as main keeps them:
+/// images as data URLs, text as content, anything else as base64. Files over
+/// 20 MB are refused by name. Independent reads, encodes and probes overlap;
+/// results and the first refusal keep selection order.
+pub fn attachment_records(paths: &[std::path::PathBuf]) -> Result<Vec<serde_json::Value>, String> {
     if paths.len() > 6 {
         return Err("A message can carry six attachments.".into());
     }
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(2)
+        .min(3)
+        .min(paths.len());
+    if workers <= 1 {
+        return paths.iter().map(attachment_record).collect();
+    }
+    let next = AtomicUsize::new(0);
+    let results = Mutex::new(
+        std::iter::repeat_with(|| None)
+            .take(paths.len())
+            .collect::<Vec<Option<Result<serde_json::Value, String>>>>(),
+    );
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            let (next, results) = (&next, &results);
+            scope.spawn(move || {
+                loop {
+                    let index = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(path) = paths.get(index) else { break };
+                    results.lock().unwrap()[index] = Some(attachment_record(path));
+                }
+            });
+        }
+    });
     let mut records = vec![];
-    for path in paths {
-        let name = path
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "Attachment".into());
-        let size = std::fs::metadata(path)
-            .map_err(|e| format!("“{name}” can’t be read: {e}"))?
-            .len();
-        if size > LIMIT {
-            return Err(format!(
-                "“{name}” is larger than 20 MB, too large to attach."
-            ));
-        }
-        let bytes = std::fs::read(path).map_err(|e| format!("“{name}” can’t be read: {e}"))?;
-        let extension = path
-            .extension()
-            .map(|e| e.to_string_lossy().to_ascii_lowercase())
-            .unwrap_or_default();
-        let image = match extension.as_str() {
-            "png" => Some("image/png"),
-            "jpg" | "jpeg" => Some("image/jpeg"),
-            "gif" => Some("image/gif"),
-            "webp" => Some("image/webp"),
-            "heic" => Some("image/heic"),
-            "svg" => Some("image/svg+xml"),
-            _ => None,
-        };
-        let mut record =
-            serde_json::json!({"id":pm_kernel::new_id("attachment"),"name":name,"size":size});
-        let encoded = || base64::engine::general_purpose::STANDARD.encode(&bytes);
-        match (image, std::str::from_utf8(&bytes)) {
-            (Some(mime), _) => {
-                record["type"] = mime.into();
-                record["dataUrl"] = format!("data:{mime};base64,{}", encoded()).into();
-            }
-            (None, Ok(text)) => {
-                record["type"] = "text/plain".into();
-                record["content"] = text.into();
-            }
-            (None, Err(_)) => {
-                record["type"] = "application/octet-stream".into();
-                record["dataBase64"] = encoded().into();
-            }
-        }
-        let kind = if image.is_some() {
-            "image"
-        } else if matches!(extension.as_str(), "mov" | "mp4" | "webm" | "m4v") {
-            "video"
-        } else if matches!(extension.as_str(), "wav" | "mp3" | "m4a" | "aiff" | "flac") {
-            "audio"
-        } else {
-            "document"
-        };
-        let mime = match extension.as_str() {
-            "mov" => Some("video/quicktime"),
-            "mp4" | "m4v" => Some("video/mp4"),
-            "webm" => Some("video/webm"),
-            "mp3" => Some("audio/mpeg"),
-            "wav" => Some("audio/wav"),
-            "m4a" => Some("audio/mp4"),
-            "aiff" => Some("audio/aiff"),
-            "flac" => Some("audio/flac"),
-            "pdf" => Some("application/pdf"),
-            _ => None,
-        };
-        if let Some(mime) = mime {
-            record["type"] = mime.into();
-        }
-        if kind == "audio" || kind == "video" {
-            if let Some(us) = pm_media::probe::probe(path)
-                .ok()
-                .and_then(|p| p.probe.duration_us)
-            {
-                let seconds = us.max(0) / 1_000_000;
-                record["duration"] = format!("{}:{:02}", seconds / 60, seconds % 60).into();
-            }
-        }
-        if kind == "image" || kind == "video" {
-            if let Some((key, file)) = crate::media_thumbs::make_attachment(
-                path,
-                kind == "video",
-                crate::pro_media::ffmpeg()
-                    .as_ref()
-                    .map(|(p, _)| p.as_path()),
-            ) {
-                crate::media_thumbs::register(&key, file);
-                record["thumbnail"] = key.into();
-            }
-        }
-        records.push(record);
+    for result in results.into_inner().unwrap() {
+        records.push(result.expect("every attachment read")?);
     }
     Ok(records)
 }
@@ -937,6 +983,16 @@ mod attachment_tests {
     }
 
     #[test]
+    fn parallel_attachment_reads_keep_the_first_refusal_in_selection_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing.png");
+        let large = dir.path().join("large.bin");
+        std::fs::write(&large, vec![0; 20 * 1024 * 1024 + 1]).unwrap();
+        let error = attachment_records(&[missing, large]).unwrap_err();
+        assert!(error.contains("missing.png"), "{error}");
+    }
+
+    #[test]
     fn attachment_previews_keep_original_bytes_and_report_missing_payloads() {
         let record = serde_json::json!({"id":"preview","name":"Notes.txt","content":"hello"});
         let file = super::attachment_preview_path(&record).unwrap();
@@ -964,7 +1020,7 @@ mod attachment_tests {
         let base64 = |bytes: &[u8]| base64::engine::general_purpose::STANDARD.encode(bytes);
         for (record, extension, bytes) in [
             (
-                json!({"name":"Powermove","screenPick":true,"type":"image/png","dataBase64":base64(png)}),
+                json!({"name":"Forge","screenPick":true,"type":"image/png","dataBase64":base64(png)}),
                 "png",
                 png.as_slice(),
             ),

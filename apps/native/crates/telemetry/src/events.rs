@@ -1,4 +1,4 @@
-//! Everything Powermove's telemetry sends, in one file.
+//! Everything Forge's telemetry sends, in one file.
 //!
 //! A reviewer reads this module to see every event and property that leaves
 //! the machine. Nothing else is sent: the telemetry thread serializes only
@@ -10,7 +10,7 @@
 //! e-mail. Strings are `&'static str` from the app's own tables (command,
 //! panel, tool and effect ids of built-ins), Store extension ids (public
 //! catalogue ids), or values cleaned by [`clean_id`]. The distinct id is a
-//! random install id kept in the profile; a Powermove Account sign-in sends
+//! random install id kept in the profile; a Forge Account sign-in sends
 //! one `$identify` with the account's opaque id (never its e-mail).
 use serde::Serialize;
 
@@ -311,7 +311,8 @@ pub struct Export {
 #[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum Harness {
-    /// Powermove's own harness (Aero); Aerolite and Aero are plan names.
+    /// Forge's own harness (Aero). The serialized `powermove` value is the v1
+    /// telemetry schema token and intentionally stays unchanged.
     Powermove,
     Codex,
     ClaudeCode,

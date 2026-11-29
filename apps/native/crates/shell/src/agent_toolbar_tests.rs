@@ -66,7 +66,10 @@ fn pm546_done_keeps_the_compact_undo_next_to_the_label() {
     use super::{Accessibility, Scheme, Tokens, coedit_presence};
 
     let tokens = Tokens::new(Scheme::Dark, Accessibility::default());
-    let status = AgentStatus { undo_available: true, ..Default::default() };
+    let status = AgentStatus {
+        undo_available: true,
+        ..Default::default()
+    };
     let done = coedit_presence::layout(&status, &tokens, true);
     assert_eq!(done.title.string().to_string(), "Done");
     assert!(done.actions.is_none());
@@ -107,7 +110,10 @@ fn undo_feedback_hides_the_action_until_it_can_be_retried() {
         ..Default::default()
     };
     let pill = coedit_presence::layout(&retry, &tokens, true);
-    assert_eq!(pill.title.string().to_string(), "Finish the active edit first");
+    assert_eq!(
+        pill.title.string().to_string(),
+        "Finish the active edit first"
+    );
     assert!(pill.undo.is_some());
     assert!(pill.actions.is_none());
 }
@@ -140,7 +146,10 @@ fn pm546_capture_coedit_chip_without_windows() {
                 progress: Some("I’ll find the wavy dither effect in the library and check how the composition uses it.".into()),
                 ..Default::default()
             };
-            let undo = AgentStatus { undo_available: true, ..Default::default() };
+            let undo = AgentStatus {
+                undo_available: true,
+                ..Default::default()
+            };
             for (state, status, hover, undo_hot) in [
                 ("idle", None, false, false),
                 ("running", Some(running.clone()), false, false),

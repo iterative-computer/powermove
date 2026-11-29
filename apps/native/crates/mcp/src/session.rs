@@ -10,9 +10,9 @@ use std::{
     },
 };
 
-mod hold;
 #[path = "aero_tools.rs"]
 pub mod aero_tools;
+mod hold;
 use hold::PendingHold;
 
 /// Tools the running app answers on its main thread (`SurfaceHook`).
@@ -110,7 +110,9 @@ struct Active {
 impl Active {
     fn editor_permits(&self, name: &str) -> bool {
         if self.internal {
-            catalog::composition_names().iter().any(|tool| tool == name)
+            catalog::composition_names_shared()
+                .iter()
+                .any(|tool| tool == name)
         } else {
             catalog::permits("inspection", name)
         }
@@ -215,7 +217,7 @@ impl McpSession {
         std::mem::take(&mut self.rolled_back)
     }
     pub fn tools(&self) -> Value {
-        json!(catalog::served_tools())
+        json!(catalog::served_tools_shared())
     }
     pub(crate) fn note_eval_playhead(&mut self, time: f64) {
         if let Some(active) = &mut self.active {
@@ -291,7 +293,7 @@ impl McpSession {
         let session = self
             .active
             .as_ref()
-            .ok_or_else(|| Error::invalid("Call start_session before using Powermove tools."))?;
+            .ok_or_else(|| Error::invalid("Call start_session before using Forge tools."))?;
         if session.access == "editor" && !session.editor_permits("project_memory") {
             return Err(Error::invalid(
                 "This connection can only inspect the project.",
@@ -437,7 +439,7 @@ impl McpSession {
         let session = self
             .active
             .as_mut()
-            .ok_or_else(|| Error::invalid("Call start_session before using Powermove tools."))?;
+            .ok_or_else(|| Error::invalid("Call start_session before using Forge tools."))?;
         // External-session gates run before the bridge and body parsers in the tag.
         if name == "publish_extensions" && session.access == "editor" && !session.internal {
             return Err(Error::invalid(
@@ -461,7 +463,7 @@ impl McpSession {
             ));
         }
         if catalog::spec(name).is_none() {
-            return Err(Error::invalid(format!("Unknown Powermove tool: {name}")));
+            return Err(Error::invalid(format!("Unknown Forge tool: {name}")));
         }
         if session.access == "editor" && !session.editor_permits(name) {
             return Err(Error::invalid(
@@ -474,16 +476,28 @@ impl McpSession {
             ));
         }
         let cancel_export = name == "task_cancel"
-            && args["taskId"].as_str().is_some_and(|id| id.starts_with("export"));
+            && args["taskId"]
+                .as_str()
+                .is_some_and(|id| id.starts_with("export"));
         if name == "export_status" || cancel_export {
             catalog::validate(name, args)?;
-            let id = session.project.as_deref()
+            let id = session
+                .project
+                .as_deref()
                 .ok_or_else(|| Error::invalid("This tool requires an attached project."))?;
             assert_project(session, &host, id)?;
-            let job = args[if cancel_export { "taskId" } else { "jobId" }].as_str().unwrap();
-            let pending = host.export_jobs.find(id, session.document.unwrap(), job, false)?;
+            let job = args[if cancel_export { "taskId" } else { "jobId" }]
+                .as_str()
+                .unwrap();
+            let pending = host
+                .export_jobs
+                .find(id, session.document.unwrap(), job, false)?;
             drop(host);
-            return if cancel_export { pending.cancel() } else { pending.status() };
+            return if cancel_export {
+                pending.cancel()
+            } else {
+                pending.status()
+            };
         }
         if name == "manage_project" {
             catalog::validate(name, args)?;
@@ -544,19 +558,35 @@ impl McpSession {
                 .engine
                 .clone()
                 .ok_or_else(|| Error::unavailable("native effect lab renderer"))?;
-            let context = Context {
-                project,
-                workspace: session.workspace.clone(),
-                agent_workspace: self
-                    .agent_token
-                    .as_deref()
-                    .zip(host.agent_workspace.as_ref())
-                    .and_then(|(token, workspace)| workspace(token)),
-                stage: session.stage.clone(),
+            let workspace = session.workspace.clone();
+            let implicit_draft = request.extension_id.is_none()
+                && crate::extensions::extension_id(&request.effect_id)
+                && workspace.as_ref().is_some_and(|root| {
+                    std::fs::symlink_metadata(root.join("extensions").join(&request.effect_id))
+                        .is_ok_and(|meta| meta.is_dir())
+                });
+            let extensions = if request.extension_id.is_some() || implicit_draft {
+                host.extensions.clone()
+            } else {
+                None
             };
+            let agent_workspace = self
+                .agent_token
+                .as_deref()
+                .zip(host.agent_workspace.as_ref())
+                .and_then(|(token, workspace)| workspace(token));
             let grants = host.agent_grants.clone();
             let token = self.agent_token.clone();
             drop(host);
+            if let Some(extensions) = extensions {
+                ensure_stage(session, extensions.as_ref(), &[])?;
+            }
+            let context = Context {
+                project,
+                workspace,
+                agent_workspace,
+                stage: session.stage.clone(),
+            };
             let stop = || {
                 token
                     .as_deref()
@@ -565,7 +595,9 @@ impl McpSession {
                         grants(token).is_none_or(|(_, access)| !permits(&access))
                     })
             };
-            return engine.render_effect_lab(&request, &context, &stop)?.content();
+            return engine
+                .render_effect_lab(&request, &context, &stop)?
+                .content();
         }
         if name == "validate_effect" {
             if let Some(id) = &session.project {
@@ -582,12 +614,14 @@ impl McpSession {
                 .extensions
                 .clone()
                 .ok_or_else(|| Error::unavailable(catalog::backing(name)))?;
+            drop(host);
+            ensure_stage(session, extensions.as_ref(), &[])?;
             let staging = session
                 .stage
                 .as_ref()
-                .map(|stage| stage.staging.clone())
-                .ok_or_else(|| Error::invalid("Extension staging requires project access"))?;
-            drop(host);
+                .expect("extension staging was materialized")
+                .staging
+                .clone();
             let id = args["id"].as_str().unwrap_or_default();
             return if name == "stage_fork_rebase" {
                 crate::extensions::rebase(extensions.as_ref(), id, &staging)
@@ -763,7 +797,7 @@ impl McpSession {
                 .map(|(run, _)| run)
                 .ok_or_else(|| {
                     Error::invalid(
-                        "Subagents and thread watches belong to a Powermove agent run. Ask in Powermove's Agent panel, or use thread_launch and thread_read.",
+                        "Subagents and thread watches belong to a Forge agent run. Ask in Forge's Agent panel, or use thread_launch and thread_read.",
                     )
                 })?;
             let project = session.project.clone();
@@ -889,17 +923,24 @@ impl McpSession {
             assert_project(session, &host, &id)?;
             let jobs = host.export_jobs.clone();
             let pending = if let Some(job) = args.get("jobId") {
-                let job = job.as_str()
+                let job = job
+                    .as_str()
                     .filter(|_| args.as_object().is_some_and(|o| o.len() == 1))
-                    .ok_or_else(|| Error::invalid("export_video with a jobId takes no other arguments."))?;
+                    .ok_or_else(|| {
+                        Error::invalid("export_video with a jobId takes no other arguments.")
+                    })?;
                 jobs.find(&id, session.document.unwrap(), job, true)?
             } else {
                 catalog::validate(name, args)?;
                 let background = args["background"] == true || args["wait"] == false;
-                if args["background"].as_bool().zip(args["wait"].as_bool())
+                if args["background"]
+                    .as_bool()
+                    .zip(args["wait"].as_bool())
                     .is_some_and(|(background, wait)| background == wait)
                 {
-                    return Err(Error::invalid("background and wait request opposite export modes."));
+                    return Err(Error::invalid(
+                        "background and wait request opposite export modes.",
+                    ));
                 }
                 let request = host.video_request(&id, args)?;
                 let child = host.export_child.clone();
@@ -963,12 +1004,15 @@ impl McpSession {
         // not have a live realm yet, and reloads register asynchronously. Use
         // the same loader as captures before reading the kernel's providers.
         let needs_definitions = command_edits.as_ref().is_some_and(|(_, commands)| {
-            commands.iter().filter_map(|command| command.as_ref().ok()).any(|command| {
-                matches!(
-                    command["type"].as_str(),
-                    Some("add_effect" | "set_transition")
-                )
-            })
+            commands
+                .iter()
+                .filter_map(|command| command.as_ref().ok())
+                .any(|command| {
+                    matches!(
+                        command["type"].as_str(),
+                        Some("add_effect" | "set_transition")
+                    )
+                })
         });
         if needs_definitions && let Some(engine) = host.engine.clone() {
             let view = host.view(&id)?;
@@ -1194,7 +1238,9 @@ impl McpSession {
                 if let Some(expected) = self.aero_revision
                     && host.revision(&id)? != expected
                 {
-                    return Err(Error::conflict("Project revision changed. Read project state and retry."));
+                    return Err(Error::conflict(
+                        "Project revision changed. Read project state and retry.",
+                    ));
                 }
                 let ids = prepared_selection.unwrap();
                 if self.agent_token.is_none() && self.aero_project.is_none() {
@@ -1225,7 +1271,10 @@ impl McpSession {
             "export_project" => host.export_project(&id),
             "apply_commands" | "edit_layer_strips" | "edit_video" | "edit_3d" => {
                 let expected = self.aero_revision.unwrap_or_else(|| {
-                    session.transaction.as_ref().map_or(session.baseline, |t| t.revision)
+                    session
+                        .transaction
+                        .as_ref()
+                        .map_or(session.baseline, |t| t.revision)
                 });
                 let revision = host.revision(&id)?;
                 if expected != revision {
@@ -1394,11 +1443,21 @@ impl McpSession {
                     session.focus = batch.selection;
                     let activity: Box<dyn Iterator<Item = (&Value, Option<&str>)>> =
                         if let Some(activity) = &compact_activity {
-                            Box::new(activity.iter().map(|(command, id)| (command, id.as_deref())))
+                            Box::new(
+                                activity
+                                    .iter()
+                                    .map(|(command, id)| (command, id.as_deref())),
+                            )
                         } else {
-                            Box::new(batch.results.iter()
-                                .filter(|result| result["ok"] != false)
-                                .map(|result| (&result["command"], result["data"]["id"].as_str())))
+                            Box::new(
+                                batch
+                                    .results
+                                    .iter()
+                                    .filter(|result| result["ok"] != false)
+                                    .map(|result| {
+                                        (&result["command"], result["data"]["id"].as_str())
+                                    }),
+                            )
                         };
                     for (command, target) in activity {
                         if let Some(target) = target {
@@ -1438,10 +1497,7 @@ impl McpSession {
                                 .collect();
                             if kind == crate::presence::Kind::Key && times.is_empty() {
                                 times.push(
-                                    command["time"]
-                                        .as_f64()
-                                        .unwrap_or(session.time)
-                                        .max(offset),
+                                    command["time"].as_f64().unwrap_or(session.time).max(offset),
                                 );
                             }
                             host.presence_detail(
@@ -1476,7 +1532,10 @@ impl McpSession {
                 tx.interleaved |= ack.folded.is_some();
                 observe_foreign(session, &host, &id);
                 if let Some(owner) = &session.owner {
-                    let interleaved = session.transaction.as_ref().is_some_and(|tx| tx.interleaved);
+                    let interleaved = session
+                        .transaction
+                        .as_ref()
+                        .is_some_and(|tx| tx.interleaved);
                     host.completion_edit(owner, revision, ack.revision, interleaved);
                 }
                 let message = if name == "edit_video" && ack.revision == revision {
@@ -1601,10 +1660,7 @@ impl McpSession {
             })?),
             _ => None,
         };
-        let view = project
-            .as_ref()
-            .map(|id| host.view(id))
-            .transpose()?;
+        let view = project.as_ref().map(|id| host.view(id)).transpose()?;
         let baseline = view.as_ref().map_or(0, |view| view.revision);
         let document = view.as_ref().map(|view| view.document);
         let run_id = format!("mcp-{}", pm_kernel::new_id("run"));
@@ -1614,10 +1670,14 @@ impl McpSession {
         }
         let full = args["detail"] == "full";
         let include_extension_staging = args["includeExtensionStaging"] == true;
-        let has_workspace =
-            access != "editor" || context == "app" || granted.is_some() || include_extension_staging;
+        let has_workspace = access != "editor"
+            || context == "app"
+            || granted.is_some()
+            || include_extension_staging;
         let has_workspace = has_workspace && self.aero_project.is_none();
-        let input = if (has_workspace || full) && let Some(id) = &project {
+        let input = if (has_workspace || full)
+            && let Some(id) = &project
+        {
             crate::memory::agent_snapshot_model(&host.read_document_model(id)?)
         } else {
             pm_model::Value::Object(pm_model::Map::new())
@@ -1625,7 +1685,9 @@ impl McpSession {
         if full && view.is_some() {
             result["project"] = json_value(&input);
         }
-        result["instructions"] = json!("Use get_project_state for detailed or paged reads, and tools/list for API docs.");
+        result["instructions"] = json!(
+            "Use get_project_state for detailed or paged reads, and tools/list for API docs."
+        );
         let workspace = if !has_workspace {
             None
         } else {
@@ -1640,7 +1702,7 @@ impl McpSession {
             static TOOL_DOCS: std::sync::OnceLock<String> = std::sync::OnceLock::new();
             std::fs::write(
                 root.join("api/mcp-tools.json"),
-                TOOL_DOCS.get_or_init(|| json!(catalog::served_tools()).to_string()),
+                TOOL_DOCS.get_or_init(|| json!(catalog::served_tools_shared()).to_string()),
             )?;
             result["workspace"] = json!(root);
             result["artifactsDirectory"] = json!(root.join("artifacts"));
@@ -1688,13 +1750,17 @@ impl McpSession {
                         std::fs::set_permissions(&path, permissions)?;
                     }
                 }
-                let project = project.as_deref().unwrap_or("powermove-global");
-                Some(crate::extensions::prepare(
-                    extensions.as_ref(),
-                    &root.join("extensions"),
-                    project,
-                    &format!("{run_id}-1"),
-                )?)
+                if include_extension_staging {
+                    let project = project.as_deref().unwrap_or("powermove-global");
+                    Some(crate::extensions::prepare(
+                        extensions.as_ref(),
+                        &root.join("extensions"),
+                        project,
+                        &format!("{run_id}-1"),
+                    )?)
+                } else {
+                    None
+                }
             }
             _ => None,
         };
@@ -1704,7 +1770,9 @@ impl McpSession {
             .flat_map(|v| v.snapshot.layers(None))
             .map(|layer| layer.id)
             .collect();
-        let focus = view.as_ref().map_or_else(Vec::new, |v| v.selection.layers().to_vec());
+        let focus = view
+            .as_ref()
+            .map_or_else(Vec::new, |v| v.selection.layers().to_vec());
         let default_comp = view.as_ref().and_then(|v| v.snapshot.open_comp());
         self.writer = next_writer();
         if self.agent_token.is_some()
@@ -2186,6 +2254,40 @@ fn rollback(session: &mut Active, host: &mut Automation, id: &str, writer: u32) 
     Ok(())
 }
 
+/// Materialize extension staging only when an extension operation needs it.
+/// Startup leaves ordinary sessions empty; drafts an agent nevertheless wrote
+/// there are preserved by the first materialization.
+fn ensure_stage(
+    session: &mut Active,
+    extensions: &dyn crate::extensions::ExtensionHost,
+    leave_absent: &[String],
+) -> Result<()> {
+    if session.stage.is_some() {
+        return Ok(());
+    }
+    let root = session
+        .workspace
+        .clone()
+        .ok_or_else(|| Error::invalid("Extension staging requires project access"))?;
+    let project = project_or_global(session);
+    let run = format!("{}-{}", session.run, session.publications);
+    session.stage = Some(crate::extensions::prepare_preserving(
+        extensions,
+        &root.join("extensions"),
+        &project,
+        &run,
+        leave_absent,
+    )?);
+    Ok(())
+}
+fn project_or_global(session: &Active) -> String {
+    session
+        .project
+        .as_deref()
+        .unwrap_or("powermove-global")
+        .into()
+}
+
 /// Main's publish_extensions: validate and promote, reload the app, then
 /// continue from the promoted baseline with a new run-private stage.
 fn publish(
@@ -2194,11 +2296,17 @@ fn publish(
     args: &Value,
     receipts: &Arc<Mutex<Automation>>,
 ) -> Result<Value> {
+    let declared = args["extensions"].as_array().cloned().unwrap_or_default();
+    let removals = declared
+        .iter()
+        .filter(|change| change["action"] == "removed")
+        .filter_map(|change| change["id"].as_str().map(str::to_owned))
+        .collect::<Vec<_>>();
+    ensure_stage(session, extensions, &removals)?;
     let stage = session
         .stage
         .as_ref()
-        .ok_or_else(|| Error::invalid("Extension staging requires project access"))?;
-    let declared = args["extensions"].as_array().cloned().unwrap_or_default();
+        .expect("extension staging was materialized");
     let record = crate::extensions::publish(extensions, stage, &declared)?;
     // Promotion is committed now. Record it before renewing staging: a
     // subsequent staging/disk failure must not lose result recovery.

@@ -156,13 +156,10 @@ mod macos {
             if !primary_h.is_finite() || primary_h <= 0. {
                 return None;
             }
-            let (vx, vy) = window_point.unwrap_or((
-                screen_rect.size.width * 0.5,
-                screen_rect.size.height * 0.5,
-            ));
+            let (vx, vy) = window_point
+                .unwrap_or((screen_rect.size.width * 0.5, screen_rect.size.height * 0.5));
             let cg_x = screen_rect.origin.x + vx.clamp(8., (screen_rect.size.width - 8.).max(8.));
-            let cg_y = primary_h
-                - (screen_rect.origin.y + screen_rect.size.height)
+            let cg_y = primary_h - (screen_rect.origin.y + screen_rect.size.height)
                 + vy.clamp(8., (screen_rect.size.height - 8.).max(8.));
             (cg_x.is_finite() && cg_y.is_finite()).then_some(CGPoint { x: cg_x, y: cg_y })
         });
@@ -350,25 +347,49 @@ mod tests {
     fn dedup_delta_ignores_repeated_current_event_when_mouse_stops() {
         let last = Cell::new(Some(stamp(1.0, 10, 0x1000)));
         // Triggering event already consumed when engaging.
-        assert_eq!(dedup_delta(&last, Some((stamp(1.0, 10, 0x1000), 4.0)), 0.0), 0.0);
+        assert_eq!(
+            dedup_delta(&last, Some((stamp(1.0, 10, 0x1000), 4.0)), 0.0),
+            0.0
+        );
         // New hardware drag event applies once.
-        assert_eq!(dedup_delta(&last, Some((stamp(1.016, 11, 0x2000), 3.0)), 0.0), 3.0);
+        assert_eq!(
+            dedup_delta(&last, Some((stamp(1.016, 11, 0x2000), 3.0)), 0.0),
+            3.0
+        );
         // Subsequent synthetic GPUI MouseMoveEvents see the same stale NSEvent -> 0.0.
-        assert_eq!(dedup_delta(&last, Some((stamp(1.016, 11, 0x2000), 3.0)), 0.0), 0.0);
-        assert_eq!(dedup_delta(&last, Some((stamp(1.016, 11, 0x2000), 3.0)), 0.0), 0.0);
+        assert_eq!(
+            dedup_delta(&last, Some((stamp(1.016, 11, 0x2000), 3.0)), 0.0),
+            0.0
+        );
+        assert_eq!(
+            dedup_delta(&last, Some((stamp(1.016, 11, 0x2000), 3.0)), 0.0),
+            0.0
+        );
         // Non-drag currentEvent while still locked -> 0.0 (stays locked, no screen jump).
         assert_eq!(dedup_delta(&last, None, 0.0), 0.0);
         // Next genuine motion applies cleanly.
-        assert_eq!(dedup_delta(&last, Some((stamp(1.032, 12, 0x2000), -2.5)), 0.0), -2.5);
+        assert_eq!(
+            dedup_delta(&last, Some((stamp(1.032, 12, 0x2000), -2.5)), 0.0),
+            -2.5
+        );
     }
 
     #[test]
     fn dedup_delta_tracks_xy_pairs_for_pointer_lock() {
         let last = Cell::new(None);
         let s1 = stamp(2.0, 20, 0x3000);
-        assert_eq!(dedup_delta(&last, Some((s1, (5.0, -3.0))), (0.0, 0.0)), (5.0, -3.0));
-        assert_eq!(dedup_delta(&last, Some((s1, (5.0, -3.0))), (0.0, 0.0)), (0.0, 0.0));
+        assert_eq!(
+            dedup_delta(&last, Some((s1, (5.0, -3.0))), (0.0, 0.0)),
+            (5.0, -3.0)
+        );
+        assert_eq!(
+            dedup_delta(&last, Some((s1, (5.0, -3.0))), (0.0, 0.0)),
+            (0.0, 0.0)
+        );
         let s2 = stamp(2.016, 21, 0x3000);
-        assert_eq!(dedup_delta(&last, Some((s2, (0.0, 1.5))), (0.0, 0.0)), (0.0, 1.5));
+        assert_eq!(
+            dedup_delta(&last, Some((s2, (0.0, 1.5))), (0.0, 0.0)),
+            (0.0, 1.5)
+        );
     }
 }

@@ -737,7 +737,12 @@ fn a_videotoolbox_session_opens_no_ffmpeg_demuxer() {
     });
     for instance in 1..=3 {
         let mut s = svc
-            .session_with(&src, instance, DecodePurpose::Display, Some(Backend::VideoToolbox))
+            .session_with(
+                &src,
+                instance,
+                DecodePurpose::Display,
+                Some(Backend::VideoToolbox),
+            )
             .unwrap();
         assert_eq!(s.info().backend, Backend::VideoToolbox);
         s.frame(3).unwrap();
@@ -749,7 +754,11 @@ fn a_videotoolbox_session_opens_no_ffmpeg_demuxer() {
             .unwrap();
         s.frame(40).unwrap();
     }
-    assert_eq!(svc.input_opens(), 0, "VideoToolbox sessions need no demuxer");
+    assert_eq!(
+        svc.input_opens(),
+        0,
+        "VideoToolbox sessions need no demuxer"
+    );
     let mut s = svc
         .session_with(&src, 9, DecodePurpose::Display, Some(Backend::Ffmpeg))
         .unwrap();

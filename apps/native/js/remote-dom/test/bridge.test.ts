@@ -1,12 +1,28 @@
 import { describe, test, expect } from 'bun:test';
 import { harness } from './harness';
-import { RemoteDOM } from '../src/shim';
+import { RemoteDOM, utf8JsonBytes } from '../src/shim';
 import { RemoteEvent } from '../src/events';
 import { PageApplier } from '../src/applier';
 import { JSDOM } from 'jsdom';
 import type { Batch, PageMessage } from '../src/protocol';
 
 describe('remote DOM mirror and real-document applier', () => {
+  test('batch admission sizes JSON as exact UTF-8 bytes', () => {
+    const encoder = new TextEncoder();
+    for (const value of [
+      'plain ascii',
+      'élan',
+      '',
+      'emoji 😀 pair',
+      'controls\u0000\n\t\r',
+      'quotes " and slash \\',
+      '\ud800\udfff'
+    ]) {
+      const encoded = JSON.stringify({ op: 'attribute', id: 1, name: 'data-value', value });
+      expect(utf8JsonBytes(encoded)).toBe(encoder.encode(encoded).length);
+    }
+  });
+
   test('innerHTML applies browser DOMString coercion before parsing', () => {
     const h = harness();
     const reference = new JSDOM();

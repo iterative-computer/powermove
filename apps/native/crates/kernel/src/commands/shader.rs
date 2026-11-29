@@ -3,7 +3,7 @@
 use super::values;
 use pm_model::{JsString, Map, Value};
 
-pub const TEMPLATE: &str = r#"// Powermove shader layer — GLSL ES 3.0
+pub const TEMPLATE: &str = r#"// Forge shader layer — GLSL ES 3.0
 // uv is 0..1 across the layer. Declare uniforms with @param to get inspector controls.
 uniform float uSpeed;   // @param 0.35 0 3
 uniform float uScale;   // @param 3.0 0.5 12

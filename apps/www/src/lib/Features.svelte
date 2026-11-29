@@ -18,7 +18,7 @@
       text: 'Connect a coding agent and do basically anything. Make extensions, restyle the interface, or even generate effects and shaders.',
       image: {
         src: '/agent-lens-flare.jpg',
-        alt: 'Custom Lens Flare effect generated in Powermove',
+        alt: 'Custom Lens Flare effect generated in Forge',
         width: 1920,
         height: 1080,
       },

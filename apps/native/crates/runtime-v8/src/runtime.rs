@@ -87,6 +87,24 @@ pub(crate) fn complete<T>(shared: SharedCompletion<T>, value: Result<T>) {
         waker.wake();
     }
 }
+/// Counts bytes as serde_json writes them, without holding them: sizing a
+/// commit's ops must not copy them again only to measure the copy.
+struct CountingWriter(usize);
+impl std::io::Write for CountingWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 += buf.len();
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+/// What `serde_json::to_vec(value).len()` would be, without the vector.
+pub(crate) fn serialized_len(value: &Value) -> std::result::Result<usize, serde_json::Error> {
+    let mut counting = CountingWriter(0);
+    serde_json::to_writer(&mut counting, value)?;
+    Ok(counting.0)
+}
 #[derive(Debug, Clone)]
 pub struct Evaluation {
     pub generation: Generation,
@@ -1544,10 +1562,10 @@ impl Live {
         let ops = effects["ops"]
             .as_array()
             .ok_or(Error::Invalid("Invalid staged operations"))?;
+        // The ops Value serializes exactly as the slice it lends: measure it
+        // by counting, not by copying the bytes a second time.
         if ops.len() > config.limits.max_ops
-            || serde_json::to_vec(ops)
-                .map_err(|e| Error::JavaScript(e.to_string()))?
-                .len()
+            || serialized_len(&effects["ops"]).map_err(|e| Error::JavaScript(e.to_string()))?
                 > config.limits.max_op_bytes
         {
             return Err(Error::Quota("staged operation bytes/count"));

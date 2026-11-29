@@ -1,6 +1,6 @@
 [package]
 name = "pm-kernel"
-description = "Powermove Native kernel: the single-writer actor (document, transactions, history, journal, library store)"
+description = "Forge kernel: the single-writer actor (document, transactions, history, journal, library store)"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

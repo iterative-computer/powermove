@@ -1484,8 +1484,7 @@ impl AudioDecoder {
     /// lies at or after the target to `pending`.
     fn take_frame(&mut self) -> Result<()> {
         let f = self.frame;
-        let (mut n, pts) =
-            unsafe { ((*f).nb_samples.max(0) as usize, (*f).best_effort_timestamp) };
+        let (mut n, pts) = unsafe { ((*f).nb_samples.max(0) as usize, (*f).best_effort_timestamp) };
         if n == 0 {
             return Ok(());
         }

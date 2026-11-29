@@ -440,14 +440,16 @@ impl LibraryStore {
         if let Ok(Some(workspace)) = self.read(&format!("projectWorkspace.{id}")) {
             return Some(workspace);
         }
-        ["projectMeta", "projectState"].into_iter().find_map(|family| {
-            self.read(&format!("{family}.{id}"))
-                .ok()
-                .flatten()?
-                .get("workspace")
-                .filter(|w| w.as_object().is_some())
-                .cloned()
-        })
+        ["projectMeta", "projectState"]
+            .into_iter()
+            .find_map(|family| {
+                self.read(&format!("{family}.{id}"))
+                    .ok()
+                    .flatten()?
+                    .get("workspace")
+                    .filter(|w| w.as_object().is_some())
+                    .cloned()
+            })
     }
 
     /// Counts per family, index reconciliation (no values).

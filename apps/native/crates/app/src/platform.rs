@@ -240,8 +240,11 @@ impl Drop for Busy {
 pub fn open_url(url: &str) -> bool {
     // A development or lane build never opens anything in the person's
     // browser (or another app): it says what it would have opened.
-    if !opens_urls(cfg!(debug_assertions), pm_compat_runner::store_install::lane_launch()) {
-        eprintln!("Powermove (development build) would open: {url}");
+    if !opens_urls(
+        cfg!(debug_assertions),
+        pm_compat_runner::store_install::lane_launch(),
+    ) {
+        eprintln!("Forge (development build) would open: {url}");
         // The fake URL opener: reviews read what would have opened here.
         if let Some(log) = std::env::var_os("PM_FAKE_URL_LOG") {
             use std::io::Write;
@@ -982,7 +985,7 @@ pub fn quit_guard() -> (Retained<QuitDelegate>, async_channel::Receiver<()>) {
     (guard, rx)
 }
 impl QuitDelegate {
-    /// Quit Powermove or Cmd-Q (`pm_shell::native::set_quit_hook`): to the
+    /// Quit Forge or Cmd-Q (`pm_shell::native::set_quit_hook`): to the
     /// quit coordinator like the Quit Apple Event, with or without a sheet;
     /// once the quit is allowed, the app terminates.
     pub fn chosen(&self) {
@@ -1068,7 +1071,9 @@ pub fn exported_to(destination: &std::path::Path) {
 }
 fn start_in(panel: &NSSavePanel, folder: Option<&std::path::Path>) {
     if let Some(folder) = folder {
-        let url = objc2_foundation::NSURL::fileURLWithPath(&NSString::from_str(&folder.to_string_lossy()));
+        let url = objc2_foundation::NSURL::fileURLWithPath(&NSString::from_str(
+            &folder.to_string_lossy(),
+        ));
         panel.setDirectoryURL(Some(&url));
     }
 }
@@ -1236,7 +1241,9 @@ mod paste_tests {
             change_count: shot.changeCount(),
         };
         assert_eq!(
-            std::thread::spawn(move || image.into_media()).join().unwrap(),
+            std::thread::spawn(move || image.into_media())
+                .join()
+                .unwrap(),
             Ok(PastedMedia::Image {
                 data: png.clone(),
                 png: true
@@ -1337,7 +1344,7 @@ mod media_tests {
     }
 }
 
-/// Bounces the Dock icon once when Powermove isn't the active app (a long
+/// Bounces the Dock icon once when Forge isn't the active app (a long
 /// export finishing in the background); nothing when it is.
 pub fn request_attention() {
     let Some(mtm) = MainThreadMarker::new() else {

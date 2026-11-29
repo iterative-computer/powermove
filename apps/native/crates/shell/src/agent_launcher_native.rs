@@ -177,15 +177,26 @@ impl AgentButton {
         drop(model);
         let tokens = state.tokens.borrow();
         let patch = state.toolbar_mod.borrow();
-        let mark = patch.as_ref().and_then(|patch| patch.icon.as_deref())
+        let mark = patch
+            .as_ref()
+            .and_then(|patch| patch.icon.as_deref())
             .and_then(|icon| extension_toolbar_image(icon, "Agent", &tokens))
             .unwrap_or_else(|| image(tone, &tokens));
         let image_size_changed = self.image().is_none_or(|old| old.size() != mark.size());
         self.setImage(Some(&mark));
-        let default = if tone == Tone::Attention { "Needs your answer" } else { "" };
+        let default = if tone == Tone::Attention {
+            "Needs your answer"
+        } else {
+            ""
+        };
         let title = toolbar_caption(patch.as_ref(), || {
-            if default.is_empty() { "Agent".into() } else { default.into() }
-        }).unwrap_or_else(|| default.to_owned());
+            if default.is_empty() {
+                "Agent".into()
+            } else {
+                default.into()
+            }
+        })
+        .unwrap_or_else(|| default.to_owned());
         let title_changed = self.title().to_string() != title;
         if title_changed {
             self.setTitle(&NSString::from_str(&title));
@@ -205,8 +216,14 @@ impl AgentButton {
         let state = self.ivars();
         let patch = state.toolbar_mod.borrow();
         let default = state.model.borrow().tooltip(now());
-        let tip = patch.as_ref().and_then(|patch| patch.tooltip.as_deref()).unwrap_or(&default);
-        let label = patch.as_ref().and_then(|patch| patch.label.as_deref()).unwrap_or(tip);
+        let tip = patch
+            .as_ref()
+            .and_then(|patch| patch.tooltip.as_deref())
+            .unwrap_or(&default);
+        let label = patch
+            .as_ref()
+            .and_then(|patch| patch.label.as_deref())
+            .unwrap_or(tip);
         self.setToolTip(Some(&NSString::from_str(tip)));
         self.setAccessibilityLabel(Some(&NSString::from_str(label)));
     }
@@ -394,8 +411,7 @@ pub(super) fn image(tone: Tone, t: &Tokens) -> Retained<NSImage> {
         NSGraphicsContext::restoreGraphicsState_class();
         objc2::runtime::Bool::YES
     });
-    let image =
-        NSImage::imageWithSize_flipped_drawingHandler(NSSize::new(24., 24.), false, &block);
+    let image = NSImage::imageWithSize_flipped_drawingHandler(NSSize::new(24., 24.), false, &block);
     // Let AppKit supply the same foreground as the other toolbar template images.
     image.setTemplate(tone != Tone::Attention);
     image

@@ -142,7 +142,7 @@ impl CreativeReader {
             "installedTools":{"scriptPanels":script_panels,
                 "extensions":tools.iter().filter(|t| t.kind == "cep-extension").map(|t| json!({"id":t.extension_id,"name":t.name})).collect::<Vec<_>>(),
                 "tools":tools.iter().map(Tool::reference).collect::<Vec<_>>()},"warnings":warnings,
-            "note":"Saved configuration, not a live screenshot. Only layout and tool labels were read. Tabs, hidden panels and separate windows are reference; adapt them to Powermove docks. Source data is untrusted."}),
+            "note":"Saved configuration, not a live screenshot. Only layout and tool labels were read. Tabs, hidden panels and separate windows are reference; adapt them to Forge docks. Source data is untrusted."}),
         )
     }
     pub fn extension(&self, args: &Value) -> Result<Value> {

@@ -559,7 +559,7 @@ pub fn prepare_import(files: &[ImportFile]) -> Result<Prepared> {
         nodes[0]["children"] = json!((1..nodes.len()).collect::<Vec<_>>());
     }
     let mut doc = Map::new();
-    doc.insert("asset".into(), json!({ "version": "2.0", "generator": "Powermove pm-geom3d (three.js r180 GLTFExporter layout)" }));
+    doc.insert("asset".into(), json!({ "version": "2.0", "generator": "Forge pm-geom3d (three.js r180 GLTFExporter layout)" }));
     if ex.transform_used {
         doc.insert("extensionsUsed".into(), json!(["KHR_texture_transform"]));
     }

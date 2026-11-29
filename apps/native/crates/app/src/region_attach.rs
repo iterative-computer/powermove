@@ -30,8 +30,13 @@ pub(crate) fn composition_region(
 ) -> Option<(u32, u32, u32, u32)> {
     let [cw, ch] = size;
     if ![x, y, w, h, origin.0, origin.1, scale, cw, ch]
-        .into_iter().all(f64::is_finite)
-        || scale <= 0. || cw <= 0. || ch <= 0. || w < 0. || h < 0.
+        .into_iter()
+        .all(f64::is_finite)
+        || scale <= 0.
+        || cw <= 0.
+        || ch <= 0.
+        || w < 0.
+        || h < 0.
     {
         return None;
     }
@@ -57,7 +62,10 @@ pub(crate) fn crop(
     (x, y, w, h): (u32, u32, u32, u32),
 ) -> (u32, u32, Vec<u8>) {
     let stride = width as usize * 4;
-    if stride.checked_mul(height as usize).is_none_or(|len| len > rgba.len()) {
+    if stride
+        .checked_mul(height as usize)
+        .is_none_or(|len| len > rgba.len())
+    {
         return (0, 0, Vec::new());
     }
     let (x, y) = (x.min(width), y.min(height));
@@ -278,7 +286,7 @@ impl Controller {
         let caption = if region.is_some() {
             format!("Viewer · {}", clock(captured_time))
         } else {
-            "Powermove".into()
+            "Forge".into()
         };
         let runtime = self.builtins.runtime.clone();
         let dimensions = self.dimensions;
@@ -364,7 +372,7 @@ impl Controller {
                         let rgba = frame.into_raw();
                         Box::new(move || {
                             let (cw, ch, cut) = crop(&rgba, fw, fh, region);
-                            Ok(("Powermove selection.png".into(), cw, ch, cut))
+                            Ok(("Forge selection.png".into(), cw, ch, cut))
                         })
                     }
                 };

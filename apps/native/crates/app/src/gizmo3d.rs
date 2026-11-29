@@ -293,11 +293,7 @@ fn world_basis(item: &Item) -> [Vec3; 3] {
         return object_basis(item.rotation);
     }
     let m = &item.world;
-    let cols = [
-        [m[0], m[1], m[2]],
-        [m[4], m[5], m[6]],
-        [m[8], m[9], m[10]],
-    ];
+    let cols = [[m[0], m[1], m[2]], [m[4], m[5], m[6]], [m[8], m[9], m[10]]];
     if cols.iter().all(|c| length(*c) > 1e-6) {
         cols.map(normalize)
     } else {
@@ -370,6 +366,23 @@ impl State {
         }
         Some(eye)
     }
+    /// Whether the current tool can move this item: unlocked, selected, and
+    /// within the tool's reach (the `movable` filter, taken by reference so
+    /// a mousemove hit-test never clones the scene).
+    fn movable_pred(&self, i: &Item) -> bool {
+        self.selected.contains(&i.id)
+            && !i.locked
+            && (self.free_look || !i.is_plane)
+            && match (i.role, i.light.as_deref(), self.tool) {
+                // Blender-style lights: Point moves; Sun moves & rotates;
+                // Area & Spot move, rotate, and scale (width/height or cone spread).
+                (Role::Light, Some("sun"), Tool::Scale) => false,
+                (Role::Light, Some("point"), Tool::Rotate | Tool::Scale) => false,
+                (Role::Light, Some("area" | "spot"), Tool::Scale) => true,
+                (Role::Light, _, Tool::Scale) => false,
+                _ => true,
+            }
+    }
     /// Unlocked selected items the current tool can move.
     fn movable(&self) -> Vec<Item> {
         let Some(scene) = &self.scene else {
@@ -378,18 +391,7 @@ impl State {
         scene
             .items
             .iter()
-            .filter(|i| {
-                self.selected.contains(&i.id) && !i.locked && (self.free_look || !i.is_plane)
-            })
-            .filter(|i| match (i.role, i.light.as_deref(), self.tool) {
-                // Blender-style lights: Point moves; Sun moves & rotates;
-                // Area & Spot move, rotate, and scale (width/height or cone spread).
-                (Role::Light, Some("sun"), Tool::Scale) => false,
-                (Role::Light, Some("point"), Tool::Rotate | Tool::Scale) => false,
-                (Role::Light, Some("area" | "spot"), Tool::Scale) => true,
-                (Role::Light, _, Tool::Scale) => false,
-                _ => true,
-            })
+            .filter(|i| self.movable_pred(i))
             .cloned()
             .map(|mut item| {
                 if let Some(part) = &self.part {
@@ -415,7 +417,11 @@ impl State {
                 normalize([m[8], m[9], m[10]]),
             ];
         }
-        match self.movable().first() {
+        let first = self
+            .scene
+            .as_ref()
+            .and_then(|scene| scene.items.iter().find(|i| self.movable_pred(i)));
+        match first {
             Some(item) if self.object_axes => world_basis(item),
             _ => AXES,
         }
@@ -426,6 +432,20 @@ impl State {
         }
         let sum = items.iter().fold([0.; 3], |a, i| add(a, i.pivot));
         Some(mul(sum, 1. / items.len() as f64))
+    }
+    /// The movable set's pivot — a picked part's pivot standing in for every
+    /// item — taken by reference: hit-testing and drawing run here for every
+    /// pointer move, where cloning the scene's items showed in the frame time.
+    fn movable_pivot(&self) -> Option<Vec3> {
+        let scene = self.scene.as_ref()?;
+        let part = self.part.as_ref();
+        let mut sum = [0.; 3];
+        let mut count = 0usize;
+        for item in scene.items.iter().filter(|i| self.movable_pred(i)) {
+            sum = add(sum, part.map_or(item.pivot, |p| p.pivot));
+            count += 1;
+        }
+        (count > 0).then(|| mul(sum, 1. / count as f64))
     }
 }
 
@@ -631,7 +651,12 @@ impl GizmoSurface {
     /// Tests: adjust speed by `notches` and move forward for `seconds` without
     /// the frame clock.
     #[cfg(test)]
-    pub(crate) fn studio_fly_advance(&mut self, notches: f64, seconds: f64, cx: &mut Context<Self>) {
+    pub(crate) fn studio_fly_advance(
+        &mut self,
+        notches: f64,
+        seconds: f64,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(run) = self.studio.fly.as_mut() {
             if notches >= 0. {
                 run.fly.adjust_speed(notches);
@@ -865,7 +890,8 @@ impl GizmoSurface {
                     self.studio.free = Some(end);
                     self.studio.camera_commit_return = Some((run.was_free, run.prev_free));
                     hold_commit = true;
-                    self.queue.push_back(Job::Transact("Fly Camera", commands, None));
+                    self.queue
+                        .push_back(Job::Transact("Fly Camera", commands, None));
                     self.pump(cx);
                 }
                 Err(e) => self.host.report(e, cx),
@@ -1001,7 +1027,8 @@ impl GizmoSurface {
                     self.studio.free = Some(end);
                     self.studio.camera_commit_return = Some((false, run.prev_free));
                     hold_commit = true;
-                    self.queue.push_back(Job::Transact("Move Camera", commands, None));
+                    self.queue
+                        .push_back(Job::Transact("Move Camera", commands, None));
                     self.pump(cx);
                 }
                 // No camera to carry it: the move stays, in the editor view.
@@ -1330,7 +1357,8 @@ impl GizmoSurface {
                     for s in [-1., 1.] {
                         let start = add(item.pivot, mul(side, s * spread));
                         let end = add(start, mul(dir, ray_len));
-                        if let (Some((a, _)), Some((b, _))) = (eye.project(start), eye.project(end)) {
+                        if let (Some((a, _)), Some((b, _))) = (eye.project(start), eye.project(end))
+                        {
                             let mut c = accent;
                             c[3] = 0.65;
                             selected.push(line(a, b, c));
@@ -1585,8 +1613,7 @@ impl GizmoSurface {
                 }
             }
         }
-        let items = self.studio.movable();
-        let Some(pivot) = State::pivot(&items) else {
+        let Some(pivot) = self.studio.movable_pivot() else {
             return (lines, marks);
         };
         let pivot = drag.map_or(pivot, |d| add(d.pivot, d.offset));
@@ -1614,7 +1641,11 @@ impl GizmoSurface {
         let tint = |h: Handle, c: [f32; 4]| if hover == Some(h) { ink } else { c };
         // Each axis carries its letter beyond the tip, so colour isn't the
         // only cue (§5), drawn as strokes at the minimum type size.
-        let letter = |i: usize, tip: [f64; 2], from: [f64; 2], color, push: &mut dyn FnMut([f64; 2], [f64; 2], [f32; 4])| {
+        let letter = |i: usize,
+                      tip: [f64; 2],
+                      from: [f64; 2],
+                      color,
+                      push: &mut dyn FnMut([f64; 2], [f64; 2], [f32; 4])| {
             let (dx, dy) = (tip[0] - from[0], tip[1] - from[1]);
             let l = dx.hypot(dy).max(1e-6);
             let g = t.typography.minimum as f64 / frame.scale;
@@ -1788,13 +1819,14 @@ impl GizmoSurface {
         best.map(|(_, h)| h)
     }
     /// Which handle is under a composition point.
-    fn studio_handle(&self, at: [f64; 2], frame: ViewFrame) -> Option<Handle> {
+    pub(super) fn studio_handle(&self, at: [f64; 2], frame: ViewFrame) -> Option<Handle> {
         if let Some(h) = self.studio_light_handle(at, frame) {
             return Some(h);
         }
         let eye = self.studio.eye()?;
-        let items = self.studio.movable();
-        let pivot = State::pivot(&items)?;
+        let scene = self.studio.scene.as_ref()?;
+        let part = self.studio.part.as_ref();
+        let pivot = self.studio.movable_pivot()?;
         let (c, _) = eye.project(pivot)?;
         let reach = self.tokens.metrics.hit as f64 / 2. / frame.scale;
         let axis_px = self.tokens.metrics.rotation_stem as f64 * 4. / frame.scale;
@@ -1844,16 +1876,49 @@ impl GizmoSurface {
         }
         best.map(|(_, h)| h).or_else(|| {
             // Inside a selected object's projected box: move in the view plane.
-            (self.studio.tool == Tool::Move
-                && items.iter().any(|i| {
-                    let ray = eye.ray(at);
-                    let only = Scene {
-                        items: vec![i.clone()],
-                        ..(**self.studio.scene.as_ref().unwrap()).clone()
-                    };
-                    only.pick(&ray).is_some()
-                }))
-            .then_some(Handle::Plane)
+            // One pick over the movable set answers the same "any hit" the
+            // per-item probes did, without cloning the scene for each.
+            if self.studio.tool != Tool::Move {
+                return None;
+            }
+            let ray = eye.ray(at);
+            let hit = if part.is_none() {
+                scene
+                    .pick_where(&ray, |i| self.studio.movable_pred(i))
+                    .is_some()
+            } else {
+                // A picked part overrides every movable item's bounds (and
+                // pivot, which picking never reads): probe one small scene
+                // of just those items, copying only the scalar fields.
+                let items = scene
+                    .items
+                    .iter()
+                    .filter(|i| self.studio.movable_pred(i))
+                    .cloned()
+                    .map(|mut item| {
+                        if let Some(part) = &self.studio.part {
+                            item.pivot = part.pivot;
+                            if let Some(bounds) = part.bounds {
+                                item.bounds = bounds;
+                            }
+                        }
+                        item
+                    })
+                    .collect();
+                let probe = Scene {
+                    items,
+                    shot: scene.shot,
+                    has_camera: scene.has_camera,
+                    lens: scene.lens,
+                    editor_lens: scene.editor_lens,
+                    width: scene.width,
+                    height: scene.height,
+                    revision: scene.revision,
+                    time: scene.time,
+                };
+                probe.pick(&ray).is_some()
+            };
+            hit.then_some(Handle::Plane)
         })
     }
     /// A press in the viewer while the composition has 3D layers. `true`
@@ -2646,13 +2711,14 @@ impl GizmoSurface {
             ) {
                 Ok(mut commands) => {
                     if drag.part_initialized {
-                        commands.retain(|command| !matches!(command,
-                            Command::Scene3d(Scene3dCommand::SetData { .. })
-                        ));
+                        commands.retain(|command| {
+                            !matches!(command, Command::Scene3d(Scene3dCommand::SetData { .. }))
+                        });
                     }
                     // The first step may install channels. Keep that step even
                     // when later pointer samples are coalesced.
-                    self.queue.push_back(Job::Step(commands, drag.part_initialized));
+                    self.queue
+                        .push_back(Job::Step(commands, drag.part_initialized));
                     drag.part_initialized = true;
                 }
                 Err(error) => self.host.report(error.to_string(), cx),
@@ -2941,7 +3007,11 @@ impl GizmoSurface {
                 if self.studio.free_look != nav.was_free {
                     self.studio.free_look = nav.was_free;
                     self.studio.look_pending = Some(nav.was_free);
-                    self.studio_ui("studioLook", if nav.was_free { "free" } else { "camera" }, cx);
+                    self.studio_ui(
+                        "studioLook",
+                        if nav.was_free { "free" } else { "camera" },
+                        cx,
+                    );
                 }
                 self.studio_push_view(cx);
             }
@@ -3067,11 +3137,12 @@ impl GizmoSurface {
         true
     }
     /// Tracks the handle under the pointer; `true` when it changed, so the
-    /// overlay redraws with that handle in text colour.
-    pub(super) fn studio_hover(&mut self, at: [f64; 2], frame: ViewFrame) -> bool {
+    /// overlay redraws with that handle in text colour. `probe` is the
+    /// handle hit-test for the same point, already computed for this move
+    /// (the cursor logic needs it too, and it must not run twice).
+    pub(super) fn studio_hover(&mut self, probe: Option<Handle>) -> bool {
         let next = if self.studio.active() && !self.studio.busy() {
-            self.studio_handle(at, frame)
-                .filter(|h| *h != Handle::Plane)
+            probe.filter(|h| *h != Handle::Plane)
         } else {
             None
         };
@@ -3185,8 +3256,14 @@ impl GizmoSurface {
         self.redraw(cx);
         active
     }
-    /// The cursor promises what a press does over the 3D view.
-    pub(super) fn studio_cursor(&self, at: [f64; 2], frame: ViewFrame) -> Option<CursorStyle> {
+    /// The cursor promises what a press does over the 3D view. `probe` is
+    /// the handle hit-test for the same point, already computed for this
+    /// move (the hover tracking needed it too, and it must not run twice).
+    pub(super) fn studio_cursor(
+        &self,
+        at: [f64; 2],
+        probe: Option<Handle>,
+    ) -> Option<CursorStyle> {
         if !self.studio.active() {
             return None;
         }
@@ -3211,7 +3288,7 @@ impl GizmoSurface {
                     CursorStyle::Arrow
                 }
             }
-            _ => match self.studio_handle(at, frame) {
+            _ => match probe {
                 Some(Handle::Plane | Handle::Marker(_, false)) => CursorStyle::OpenHand,
                 Some(Handle::Target(_)) => CursorStyle::Crosshair,
                 // A handle shows the arrow, as a native control: never the
@@ -3283,14 +3360,14 @@ mod light_marker_tests {
         // local X -> (0, 0, -1), local Y -> (0, 1, 0), local Z -> (1, 0, 0)
         // translated by (10, 2, -5) and scaled by 2.
         let parent_world = [
-            0., 0., -2., 0.,
-            0., 2., 0., 0.,
-            2., 0., 0., 0.,
-            10., 2., -5., 1.,
+            0., 0., -2., 0., 0., 2., 0., 0., 2., 0., 0., 0., 10., 2., -5., 1.,
         ];
         // A world +X move of +4 maps to +2 along parent's local +Z axis.
         let local = super::parent_vector(parent_world, [4., 0., 0.]);
-        assert!(local[0].abs() < 1e-9 && local[1].abs() < 1e-9 && (local[2] - 2.).abs() < 1e-9, "{local:?}");
+        assert!(
+            local[0].abs() < 1e-9 && local[1].abs() < 1e-9 && (local[2] - 2.).abs() < 1e-9,
+            "{local:?}"
+        );
         // World basis extracts unit world axes from `item.world`.
         let item = super::Item {
             id: "child".into(),
@@ -3299,7 +3376,10 @@ mod light_marker_tests {
             is_plane: false,
             name: "Child".into(),
             locked: false,
-            bounds: pm_scene3d::navigation::Bounds { min: [-1.; 3], max: [1.; 3] },
+            bounds: pm_scene3d::navigation::Bounds {
+                min: [-1.; 3],
+                max: [1.; 3],
+            },
             box_corners: None,
             pivot: [10., 2., -5.],
             target: None,

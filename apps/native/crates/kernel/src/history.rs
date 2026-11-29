@@ -22,7 +22,7 @@
 //! | Nested `begin`/`commit` depth | The kernel's open entry (`crate::tx`); [`transact`](crate::DocumentStore::transact) takes the whole command list |
 //! | `packHistory` (`projectHistory.<id>` dictionary) | [`HistorySnapshot::to_saved_packed`] (content-interned records) |
 
-use std::{collections::BTreeMap, sync::Arc};
+use std::{borrow::Cow, collections::BTreeMap, sync::Arc};
 
 use pm_model::canonical::canonicalize_patches;
 use pm_model::json::JsonSlice;
@@ -163,6 +163,26 @@ impl CompactJson {
         }
         value
     }
+
+    /// The canonical JSON bytes this stores, without parsing or serializing
+    /// the value again. `None` for a partially materialized envelope, whose
+    /// base text is not the whole value.
+    pub(crate) fn canonical_text(&self) -> Option<Cow<'_, str>> {
+        if self.parts.is_some() {
+            return None;
+        }
+        if self.compressed {
+            let bytes =
+                zstd::bulk::decompress(&self.data, self.len).expect("internal history bytes");
+            Some(Cow::Owned(
+                String::from_utf8(bytes).expect("canonical history text"),
+            ))
+        } else {
+            Some(Cow::Borrowed(
+                std::str::from_utf8(self.data.as_ref()).expect("canonical history text"),
+            ))
+        }
+    }
 }
 
 fn needs_exact(value: &Value) -> bool {
@@ -195,6 +215,13 @@ impl StoredOps {
     /// their text names neither `storageKey` nor `fingerprint`.
     pub(crate) fn may_name_media(&self) -> bool {
         self.0.media
+    }
+    /// Canonical JSON for exactly `ops_to_value(self.to_vec())`, reused by
+    /// the journal instead of decoding and serializing the list again.
+    pub(crate) fn canonical_text(&self) -> Cow<'_, str> {
+        self.0
+            .canonical_text()
+            .expect("operation lists are never partial")
     }
     pub fn to_vec(&self) -> Vec<Op> {
         pm_model::ops::ops_from_value(&self.value()).expect("validated history operations")
@@ -559,15 +586,6 @@ fn packed_form(forward: &Value, backward: &Value) -> PackedText {
     }
 }
 
-pub(crate) fn ops_bytes(ops: &[Op]) -> usize {
-    pm_model::json::to_canonical_string(&ops_to_value(ops)).len()
-}
-
-fn patches_bytes(patches: &[Patch]) -> usize {
-    let value = Value::Array(patches.iter().map(Patch::to_value).collect());
-    pm_model::json::to_canonical_string(&value).len()
-}
-
 /// Process-unique ids for records and document states.
 pub(crate) fn next_token() -> u64 {
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -817,25 +835,30 @@ impl History {
         revision: u64,
     ) -> u64 {
         self.discard_redo();
-        let bytes = match &saved {
-            Some((f, b)) => {
-                patches_bytes(f) + patches_bytes(b) + ops_bytes(&forward) + ops_bytes(&inverse)
-            }
-            None => ops_bytes(&forward) + ops_bytes(&inverse),
-        };
+        // Compact each operation list once. Its uncompressed length is the
+        // canonical byte cost the legacy budget measures; measuring first and
+        // compacting afterwards used to serialize every list twice.
+        let forward = StoredOps::from(forward);
+        let inverse = StoredOps::from(inverse);
+        let saved = saved.map(|(f, b)| {
+            CompactJson::new(&Value::Array(vec![
+                Value::Array(f.iter().map(Patch::to_value).collect()),
+                Value::Array(b.iter().map(Patch::to_value).collect()),
+            ]))
+        });
+        // The retained saved form is the two patch lists wrapped in one array.
+        // The budget counts the lists themselves, without that wrapper's
+        // three bytes (`[`, `,`, `]`).
+        let saved_bytes = saved.as_ref().map_or(0, |saved| saved.len - 3);
+        let bytes = forward.0.len + inverse.0.len + saved_bytes;
         let id = next_token();
         self.entries.push(HistoryRecord {
             id,
             label,
             origin,
-            forward: forward.into(),
-            inverse: inverse.into(),
-            saved: saved.map(|(f, b)| {
-                CompactJson::new(&Value::Array(vec![
-                    Value::Array(f.iter().map(Patch::to_value).collect()),
-                    Value::Array(b.iter().map(Patch::to_value).collect()),
-                ]))
-            }),
+            forward,
+            inverse,
+            saved,
             revision,
             bytes,
             external: None,
@@ -2110,6 +2133,63 @@ mod tests {
             None,
             1,
         )
+    }
+
+    /// The byte budget is still the old canonical size of the operation
+    /// lists plus the unwrapped leaf-patch lists, even though those sizes are
+    /// now measured from the same bytes the record retains.
+    #[test]
+    fn pushed_record_bytes_are_the_legacy_canonical_sizes() {
+        let path = vec![PathPart::Key("layers".into())];
+        let layer = parse(r#"{"id":"l","name":"Layer é"}"#).unwrap();
+        let forward = vec![Op::Insert {
+            path: path.clone(),
+            index: 0,
+            value: layer.clone(),
+        }];
+        let inverse = vec![Op::Delete {
+            path,
+            id: "l".into(),
+        }];
+        let saved_forward = vec![Patch::set(
+            vec![PathPart::Key("layers".into())],
+            Value::Array(vec![layer]),
+        )];
+        let saved_backward = vec![Patch::set(
+            vec![PathPart::Key("layers".into())],
+            Value::Array(vec![]),
+        )];
+        let canonical_ops =
+            |ops: &[Op]| pm_model::json::to_canonical_string(&ops_to_value(ops)).len();
+        let canonical_patches = |patches: &[Patch]| {
+            pm_model::json::to_canonical_string(&Value::Array(
+                patches.iter().map(Patch::to_value).collect(),
+            ))
+            .len()
+        };
+        let expected = canonical_ops(&forward)
+            + canonical_ops(&inverse)
+            + canonical_patches(&saved_forward)
+            + canonical_patches(&saved_backward);
+        let mut history = History::new();
+        history.push(
+            "Insert layer".into(),
+            Origin::Interface,
+            forward.clone(),
+            inverse.clone(),
+            Some((saved_forward, saved_backward)),
+            1,
+        );
+        let record = history.records().last().unwrap();
+        assert_eq!(record.bytes, expected);
+        assert_eq!(
+            record.forward.canonical_text(),
+            pm_model::json::to_canonical_string(&ops_to_value(&forward))
+        );
+        assert_eq!(
+            record.inverse.canonical_text(),
+            pm_model::json::to_canonical_string(&ops_to_value(&inverse))
+        );
     }
 
     #[test]

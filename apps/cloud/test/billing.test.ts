@@ -25,7 +25,7 @@ test('a new account is Free: no plan, no credits, and the plans it can buy', asy
     try {
       expect(await billing(s)).toEqual({
         plan: null, status: null, cancelAtPeriodEnd: false, credits: { included: 0, used: 0, remaining: 0 }, period: null, daily: [],
-        plans: [{ id: 'aerolite', name: 'Aerolite', priceCents: 999, credits: 1000 }],
+        plans: [{ id: 'aerolite', name: 'Forge Aerolite', priceCents: 999, credits: 1000 }],
       });
       // Aero isn't for sale yet: checkout refuses it.
       const aero = await s.request('/v2/billing/checkout', { json: { plan: 'aero' } });
@@ -54,7 +54,7 @@ test('checkout to active: the webhooks grant the period’s 1,000 credits; a sec
       expect(success).toBe(session.success_url);
       expect(s.stripe.deliveries.map(d => [d.type, d.status])).toEqual([['customer.subscription.created', 200], ['invoice.paid', 200], ['checkout.session.completed', 200]]);
       const state = await billing(s);
-      expect(state.plan).toEqual({ id: 'aerolite', name: 'Aerolite', priceCents: 999, interval: 'month' });
+      expect(state.plan).toEqual({ id: 'aerolite', name: 'Forge Aerolite', priceCents: 999, interval: 'month' });
       expect(state.status).toBe('active');
       expect(state.cancelAtPeriodEnd).toBe(false);
       expect(state.credits).toEqual({ included: 1000, used: 0, remaining: 1000 });
@@ -80,7 +80,7 @@ test('the return page hands back to the app', async () =>
         const r = await s.request(`/v2/billing/return?status=${status}`, {}, {});
         expect(r.status).toBe(200);
         const html = await r.text();
-        expect(html).toContain('You can return to Powermove');
+        expect(html).toContain('You can return to Forge');
         expect(html).toContain(`powermove://billing/return?status=${status}`);
         expect(r.headers.get('content-security-policy')).toContain("default-src 'none'");
       }

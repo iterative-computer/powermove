@@ -66,7 +66,7 @@ fn size_text(bytes: usize) -> String {
     }
 }
 
-const UNREADABLE: &str = "Powermove couldn’t read this extension’s folder.";
+const UNREADABLE: &str = "Forge couldn’t read this extension’s folder.";
 fn name(text: &str) -> std::io::Result<CString> {
     CString::new(text).map_err(|_| std::io::ErrorKind::InvalidInput.into())
 }
@@ -605,8 +605,7 @@ pub fn explain(code: &str) -> String {
         }
         "api:rate_limited" => "Too many requests. Wait a moment and try again.".into(),
         "api:client_too_old" => {
-            "This version of Powermove is too old for the Store. Update Powermove and try again."
-                .into()
+            "This version of Forge is too old for the Store. Update Forge and try again.".into()
         }
         "network" => "Can’t reach the Store. Check your connection and try again.".into(),
         _ => "The Store didn’t take the release. Try again.".into(),

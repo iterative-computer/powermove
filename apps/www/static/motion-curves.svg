@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="510" height="287" viewBox="266 28 510 287">
-<title>Powermove scale curves</title>
-<desc>Actual Scale X and Scale Y animation curves with selected keyframes and a playhead, captured from Powermove.</desc>
+<title>Forge scale curves</title>
+<desc>Actual Scale X and Scale Y animation curves with selected keyframes and a playhead, captured from Forge.</desc>
 <rect x="266" y="28" width="510" height="287" fill="#141310"/>
 <rect x="266" y="28" width="510" height="29" fill="#1b1917"/>
 <path d="M266.0 57V315" stroke="#ffffff" stroke-opacity=".07"/>

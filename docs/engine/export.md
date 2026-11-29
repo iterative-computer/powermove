@@ -246,7 +246,7 @@ With Use New Engine on and the job engine running:
   width, scaled for portrait compositions) on the window's `job` session,
   which is resynced at a new revision only when the canonical hash changed.
   The media tools' contact sheets take the same path.
-- **Exports folder**: `~/Powermove`; background tests set
+- **Exports folder**: `~/Forge` for a new install (an existing `~/Powermove` is kept for migrated automation); background tests set
   `POWERMOVE_AGENT_EXPORTS`.
 
 `apps/desktop/docs/MCP.md` documents `mode` and `get_render_status`; the

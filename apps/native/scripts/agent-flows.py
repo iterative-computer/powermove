@@ -13,7 +13,7 @@ PURPLE = (0x5A, 0x1F, 0x8C)
 
 class Mcp:
     def __init__(self, binary, profile):
-        self.p = subprocess.Popen([binary, "--powermove-mcp", "--profile", profile],
+        self.p = subprocess.Popen([binary, "--forge-mcp", "--profile", profile],
                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
         self.n = 0
         self.rpc("initialize", {"protocolVersion": "2025-11-25", "capabilities": {},

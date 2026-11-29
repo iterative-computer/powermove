@@ -736,11 +736,17 @@ fn timeline_tools_menu_and_shortcuts_switch_tools_in_both_modes(cx: &mut TestApp
         let origin = s.origin();
         let at = s.surface.read_with(&s.vcx, |t, _| {
             let frame = t.frame().unwrap();
-            let clip = frame.ops.iter().find(|op| op.id == "clip:a").unwrap().bounds;
-            origin + gpui::point(
-                gpui::px((clip.x + clip.width / 2.) as f32),
-                gpui::px((clip.y + clip.height / 2.) as f32),
-            )
+            let clip = frame
+                .ops
+                .iter()
+                .find(|op| op.id == "clip:a")
+                .unwrap()
+                .bounds;
+            origin
+                + gpui::point(
+                    gpui::px((clip.x + clip.width / 2.) as f32),
+                    gpui::px((clip.y + clip.height / 2.) as f32),
+                )
         });
         s.vcx.simulate_mouse_move(at, None, gpui::Modifiers::none());
         s.idle(cx);
@@ -1018,7 +1024,10 @@ fn slip_on_a_layer_with_no_media_says_why(cx: &mut TestAppContext) {
     select(&mut s, cx, &["l0"]);
     let p = published(&s.rig.kernel);
     assert!(!disabled(Some(&p), &layers(&s)).contains("slipLayers"));
-    assert!(crate::layer_commands::command_plan("slipLayers", &[serde_json::json!(1)], &p, 0.).is_none());
+    assert!(
+        crate::layer_commands::command_plan("slipLayers", &[serde_json::json!(1)], &p, 0.)
+            .is_none()
+    );
     assert_eq!(
         crate::layer_commands::nothing_reason("slipLayers", &p),
         Some("Slip moves a clip's video or audio; the selected layers have none")

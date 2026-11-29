@@ -27,6 +27,39 @@ const SNAPSHOT: &str = ".snapshot-";
 const PENDING: &str = ".pending-";
 pub const FORK_BASE: &str = ".forked-from";
 
+#[cfg(test)]
+mod tree_instrumentation {
+    use std::cell::Cell;
+
+    std::thread_local! {
+        static READS: Cell<usize> = Cell::new(0);
+        static COPIES: Cell<usize> = Cell::new(0);
+        static HASHES: Cell<usize> = Cell::new(0);
+    }
+
+    pub(crate) fn reset() {
+        READS.with(|count| count.set(0));
+        COPIES.with(|count| count.set(0));
+        HASHES.with(|count| count.set(0));
+    }
+    pub(crate) fn counts() -> (usize, usize, usize) {
+        (
+            READS.with(Cell::get),
+            COPIES.with(Cell::get),
+            HASHES.with(Cell::get),
+        )
+    }
+    pub(crate) fn read() {
+        READS.with(|count| count.set(count.get() + 1));
+    }
+    pub(crate) fn copy() {
+        COPIES.with(|count| count.set(count.get() + 1));
+    }
+    pub(crate) fn hash() {
+        HASHES.with(|count| count.set(count.get() + 1));
+    }
+}
+
 /// What the application supplies. Everything here runs on an MCP worker.
 pub trait ExtensionHost: Send + Sync {
     /// Folders the app loads extensions from, later ones winning. The last is
@@ -44,7 +77,9 @@ pub trait ExtensionHost: Send + Sync {
     fn reload(&self, ids: &[String]);
     /// Activation records for installed extensions in each settled owner.
     fn health(&self) -> Result<Vec<Value>> {
-        Err(Error::unavailable("per-window extension activation records"))
+        Err(Error::unavailable(
+            "per-window extension activation records",
+        ))
     }
     /// The authoring pack written into each agent workspace (`api/`).
     fn api_pack(&self) -> Vec<(String, String)>;
@@ -132,6 +167,8 @@ pub struct Tree {
     pub files: BTreeMap<String, Vec<u8>>,
 }
 fn read_tree(root: &Path, skip_top: Option<&str>, budget: &mut Budget) -> Result<Tree> {
+    #[cfg(test)]
+    tree_instrumentation::read();
     fn walk(
         dir: &Path,
         prefix: &str,
@@ -212,10 +249,22 @@ pub(crate) fn project_tree(source: &Path) -> Result<BTreeMap<String, Vec<u8>>> {
 }
 fn copy_tree(source: &Path, dest: &Path) -> Result<()> {
     let tree = read_tree(source, None, &mut Budget { files: 0, bytes: 0 })?;
-    write_tree(dest, &tree)
+    write_tree(dest, &tree)?;
+    #[cfg(test)]
+    tree_instrumentation::copy();
+    Ok(())
 }
-fn tree_hash(root: &Path) -> Result<String> {
-    let tree = read_tree(root, None, &mut Budget { files: 0, bytes: 0 })?;
+/// Copy once and hash the bytes written, instead of rereading the copy.
+fn copy_tree_hashed(source: &Path, dest: &Path) -> Result<String> {
+    let tree = read_tree(source, None, &mut Budget { files: 0, bytes: 0 })?;
+    write_tree(dest, &tree)?;
+    #[cfg(test)]
+    tree_instrumentation::copy();
+    Ok(hash_tree(&tree))
+}
+fn hash_tree(tree: &Tree) -> String {
+    #[cfg(test)]
+    tree_instrumentation::hash();
     let mut entries: Vec<(&str, Option<&[u8]>)> = tree
         .directories
         .iter()
@@ -237,7 +286,11 @@ fn tree_hash(root: &Path) -> Result<String> {
             }
         }
     }
-    Ok(format!("{:x}", hash.finalize()))
+    format!("{:x}", hash.finalize())
+}
+fn tree_hash(root: &Path) -> Result<String> {
+    let tree = read_tree(root, None, &mut Budget { files: 0, bytes: 0 })?;
+    Ok(hash_tree(&tree))
 }
 /// Extension folders by id across `roots`, later roots winning.
 fn folders(roots: &[PathBuf]) -> BTreeMap<String, PathBuf> {
@@ -374,6 +427,32 @@ pub fn prepare(
     project: &str,
     run: &str,
 ) -> Result<Stage> {
+    prepare_with(host, staging, project, run, true, &[])
+}
+
+/// Materialize a stage whose session startup deliberately stayed empty. Any
+/// folders already present are the agent's drafts, so installed copies are
+/// added around them rather than replacing them. `leave_absent` names installed
+/// extensions whose absence is itself the staged change (a reported removal);
+/// their live trees still supply the baseline hash.
+pub(crate) fn prepare_preserving(
+    host: &dyn ExtensionHost,
+    staging: &Path,
+    project: &str,
+    run: &str,
+    leave_absent: &[String],
+) -> Result<Stage> {
+    prepare_with(host, staging, project, run, false, leave_absent)
+}
+
+fn prepare_with(
+    host: &dyn ExtensionHost,
+    staging: &Path,
+    project: &str,
+    run: &str,
+    reset: bool,
+    leave_absent: &[String],
+) -> Result<Stage> {
     let roots = host.roots();
     let live = roots
         .last()
@@ -382,15 +461,24 @@ pub fn prepare(
     locked(|| {
         recover_locked(&history, live)?;
         fs::create_dir_all(live)?;
-        if staging.exists() {
+        if reset && staging.exists() {
             fs::remove_dir_all(staging)?;
         }
         fs::create_dir_all(staging)?;
+        let mut baseline = BTreeMap::new();
         for (id, dir) in folders(&roots) {
-            copy_tree(&dir, &staging.join(id))?;
+            let target = staging.join(&id);
+            let keep_absent = leave_absent.iter().any(|omitted| omitted == &id);
+            let already_staged = !reset && fs::symlink_metadata(&target).is_ok();
+            let hash = if keep_absent || already_staged {
+                tree_hash(&dir)?
+            } else {
+                copy_tree_hashed(&dir, &target)?
+            };
+            baseline.insert(id, hash);
         }
         Ok(Stage {
-            baseline: hashes(&[staging.to_owned()])?,
+            baseline,
             roots: roots.clone(),
             staging: staging.to_owned(),
             history: history.clone(),
@@ -443,8 +531,8 @@ pub fn refresh(stage: &mut Stage, ids: &[String]) -> Result<()> {
         }
         match installed.get(id) {
             Some(dir) => {
-                copy_tree(dir, &staged)?;
-                stage.baseline.insert(id.clone(), tree_hash(&staged)?);
+                let hash = copy_tree_hashed(dir, &staged)?;
+                stage.baseline.insert(id.clone(), hash);
             }
             None => {
                 stage.baseline.remove(id);

@@ -1,10 +1,10 @@
-//! Native macOS What's New sheet (`Powermove ▸ What’s New…` and post-update).
+//! Native macOS What's New sheet (`Forge ▸ What’s New…` and post-update).
 //!
 //! Two layouts from the same sheet recipe:
 //! - **With cover image**: full-bleed hero cover at the top with a smooth
 //!   multi-stop gradient melting directly into the sheet surface, a floating
 //!   version pill at top-right, and the title block pulled gently into the fade.
-//! - **Without cover image**: compact header with the Powermove App Icon tile,
+//! - **Without cover image**: compact header with the Forge App Icon tile,
 //!   title + subtitle, and a subtle version pill on the right.
 //!
 //! Both share the grouped highlights card (monochrome SF Symbol tiles, title +
@@ -18,17 +18,14 @@ use objc2::{
 };
 use objc2_app_kit::{
     NSAppearance, NSAppearanceCustomization, NSAppearanceNameAqua, NSAppearanceNameDarkAqua,
-    NSBackingStoreType,
-    NSBezelStyle, NSBezierPath, NSButton, NSColor, NSColorSpace, NSControlSize, NSFont,
-    NSFontAttributeName, NSFontWeightMedium, NSFontWeightRegular, NSFontWeightSemibold,
+    NSBackingStoreType, NSBezelStyle, NSBezierPath, NSButton, NSColor, NSColorSpace, NSControlSize,
+    NSFont, NSFontAttributeName, NSFontWeightMedium, NSFontWeightRegular, NSFontWeightSemibold,
     NSForegroundColorAttributeName, NSGradient, NSGraphicsContext, NSImage, NSImageScaling,
     NSImageSymbolConfiguration, NSImageSymbolScale, NSImageView, NSModalResponse,
     NSModalResponseOK, NSStringDrawing, NSStringDrawingOptions, NSStringNSExtendedStringDrawing,
     NSView, NSWindow, NSWindowStyleMask,
 };
-use objc2_foundation::{
-    NSArray, NSData, NSDictionary, NSPoint, NSRect, NSSize, NSString,
-};
+use objc2_foundation::{NSArray, NSData, NSDictionary, NSPoint, NSRect, NSSize, NSString};
 use pm_design::{Colors, Ink, Scheme, Tokens};
 use pm_services::surface_backing::maintenance::Release;
 use std::cell::RefCell;
@@ -66,14 +63,14 @@ pub struct WhatsNewContent {
 }
 
 impl WhatsNewContent {
-    /// Built-in Powermove 2.0 release log (used when opened from the menu
+    /// Built-in Forge 2.0 release log (used when opened from the menu
     /// without a local release feed fixture, or when a v2.0 release has no
     /// structured highlights).
     pub fn v2_default(version: &str, releases_url: &str) -> Self {
         let badge = format_version_badge(version, true);
         Self {
             version_badge: badge,
-            title: "Powermove, rewritten in Rust".into(),
+            title: "Forge, rewritten in Rust".into(),
             summary: "Rebuilt natively on Rust, Metal, and GPUI — without Electron.".into(),
             cover_image: Some(V2_HERO_JPEG.to_vec()),
             highlights: vec![
@@ -84,7 +81,7 @@ impl WhatsNewContent {
                 },
                 Highlight {
                     symbol: "sparkles".into(),
-                    title: "Introducing Powermove Aerolite".into(),
+                    title: "Introducing Forge Aerolite".into(),
                     subtitle: "Built-in agent with inference included".into(),
                 },
                 Highlight {
@@ -125,7 +122,7 @@ impl WhatsNewContent {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_owned)
-            .unwrap_or_else(|| "What’s New in Powermove".into());
+            .unwrap_or_else(|| "What’s New in Forge".into());
 
         let (parsed_summary, parsed_highlights) = parse_release_body(body);
         let summary = meta["summary"]
@@ -173,7 +170,7 @@ impl WhatsNewContent {
                     vec![Highlight {
                         symbol: "checkmark.circle".into(),
                         title: "Fixes and improvements".into(),
-                        subtitle: "Updated to the latest release of Powermove".into(),
+                        subtitle: "Updated to the latest release of Forge".into(),
                     }]
                 }
             });
@@ -253,10 +250,7 @@ fn split_highlight(item: &str) -> (String, String) {
         && let Some((bold, tail)) = rest.split_once("**")
     {
         let title = bold.trim().to_owned();
-        let subtitle = tail
-            .trim()
-            .trim_start_matches([':', '—', '–', '-'])
-            .trim();
+        let subtitle = tail.trim().trim_start_matches([':', '—', '–', '-']).trim();
         return (title, strip_markdown_inline(subtitle));
     }
     for sep in [" — ", " – ", ": ", " - "] {
@@ -308,10 +302,7 @@ fn srgb(rgb: u32, alpha: f64) -> Retained<NSColor> {
     NSColor::colorWithSRGBRed_green_blue_alpha(r, g, b, alpha)
 }
 
-fn attributes(
-    font: &NSFont,
-    ink: &NSColor,
-) -> Retained<NSDictionary<NSString, AnyObject>> {
+fn attributes(font: &NSFont, ink: &NSColor) -> Retained<NSDictionary<NSString, AnyObject>> {
     NSDictionary::<NSString, AnyObject>::from_slices(
         &[unsafe { NSFontAttributeName }, unsafe {
             NSForegroundColorAttributeName
@@ -412,9 +403,7 @@ impl Fonts {
             badge: NSFont::monospacedDigitSystemFontOfSize_weight(ts.xs as f64, unsafe {
                 NSFontWeightMedium
             }),
-            row_title: NSFont::systemFontOfSize_weight(ts.sm as f64, unsafe {
-                NSFontWeightMedium
-            }),
+            row_title: NSFont::systemFontOfSize_weight(ts.sm as f64, unsafe { NSFontWeightMedium }),
             row_sub: NSFont::systemFontOfSize_weight(ts.xs as f64, unsafe { NSFontWeightRegular }),
         }
     }
@@ -597,7 +586,7 @@ define_class!(
                     NSRect::new(NSPoint::new(tx, y), NSSize::new(tw, layout.summary_h)),
                 );
             } else {
-                // Variant B: Compact header with Powermove App Icon tile + version pill.
+                // Variant B: Compact header with Forge App Icon tile + version pill.
                 let hx = card_x + TITLE_INSET;
                 let hy = layout.header_y;
                 let icon_rect = NSRect::new(NSPoint::new(hx, hy), NSSize::new(APP_TILE, APP_TILE));
@@ -947,7 +936,7 @@ mod tests {
     fn parses_markdown_bullets_and_summary_into_highlights() {
         let body = "Rebuilt natively on Rust, Metal, and GPUI.\n\n\
             - **Significantly better performance** — Native Rust & Metal playback\n\
-            - **Introducing Powermove Aerolite**: Aero, our built-in agent, with inference included\n\
+            - **Introducing Forge Aerolite**: Aero, our built-in agent, with inference included\n\
             - Live export progress - Toolbar ring while rendering";
         let (summary, highlights) = parse_release_body(body);
         assert_eq!(
@@ -970,7 +959,7 @@ mod tests {
             prerelease: false,
             metadata: json!({
                 "tag_name": "v2.1.0",
-                "name": "What’s New in Powermove",
+                "name": "What’s New in Forge",
                 "body": "Fixes and performance improvements\n- **Live export progress** — Toolbar ring and percentage"
             }),
         };

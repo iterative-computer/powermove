@@ -58,9 +58,7 @@ pub struct Open {
 /// Whether a panel shows its ghost: from the moment a project is chosen
 /// until that panel is ready (or the whole open has settled).
 pub fn shows(open: Open) -> bool {
-    open.chosen
-        && !open.native
-        && (!open.landed || (open.settling && !open.ready) || open.waiting)
+    open.chosen && !open.native && (!open.landed || (open.settling && !open.ready) || open.waiting)
 }
 /// The ghost's box: the panel's rect under its header, exactly the box its
 /// real body takes, so nothing moves when the content arrives.
@@ -98,7 +96,9 @@ pub fn body(
         Shape::Viewer => {
             // The composition's frame at its aspect (16:9 when unknown),
             // inside the body's inset, centred.
-            let aspect = aspect.filter(|a| a.is_finite() && *a > 0.).unwrap_or(16. / 9.);
+            let aspect = aspect
+                .filter(|a| a.is_finite() && *a > 0.)
+                .unwrap_or(16. / 9.);
             let (room_w, room_h) = ((w - inset * 2.).max(0.), (h - inset * 2.).max(0.));
             let (fw, fh) = if room_w / aspect <= room_h {
                 (room_w, room_w / aspect)
@@ -152,7 +152,12 @@ pub fn body(
                         .flex()
                         .items_center()
                         .px(px(inset))
-                        .child(div().w(px(name_column)).flex_none().child(bar(name_column * 0.55, text)))
+                        .child(
+                            div()
+                                .w(px(name_column))
+                                .flex_none()
+                                .child(bar(name_column * 0.55, text)),
+                        )
                         .child(div().w(px(track * start)).flex_none())
                         .child(bar(track * span, m.track_row * 0.6))
                 }))
@@ -163,7 +168,14 @@ pub fn body(
             .flex_col()
             .px(px(inset))
             .pt(px(m.gap))
-            .child(div().h(px(m.row)).flex_none().flex().items_center().child(bar(inner * 0.35, text)))
+            .child(
+                div()
+                    .h(px(m.row))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .child(bar(inner * 0.35, text)),
+            )
             .children((0..rows(m.row, m.gap + m.row)).map(|i| {
                 let label = [0.42, 0.3, 0.36, 0.26][i % 4];
                 div()
@@ -182,7 +194,12 @@ pub fn body(
             .flex_col()
             .px(px(inset))
             .pt(px(m.gap))
-            .child(div().h(px(m.control)).flex_none().child(bar(inner, m.control)))
+            .child(
+                div()
+                    .h(px(m.control))
+                    .flex_none()
+                    .child(bar(inner, m.control)),
+            )
             .children((0..rows(m.row, m.gap + m.control)).map(|i| {
                 let label = [0.5, 0.38, 0.62, 0.44, 0.3][i % 5];
                 div()
@@ -285,8 +302,20 @@ mod tests {
             ..chosen
         };
         assert!(shows(landed), "read, but this panel hasn't drawn it");
-        assert!(!shows(Open { ready: true, ..landed }), "this panel is ready");
-        assert!(!shows(Open { settling: false, ..landed }), "the open settled");
+        assert!(
+            !shows(Open {
+                ready: true,
+                ..landed
+            }),
+            "this panel is ready"
+        );
+        assert!(
+            !shows(Open {
+                settling: false,
+                ..landed
+            }),
+            "the open settled"
+        );
         assert!(
             shows(Open {
                 settling: false,
@@ -295,8 +324,17 @@ mod tests {
             }),
             "the viewer waits for an extension's effects"
         );
-        assert!(!shows(Open { native: true, ..chosen }), "an extension's own page");
-        assert!(!shows(Open::default()), "failed or cancelled: nothing chosen");
+        assert!(
+            !shows(Open {
+                native: true,
+                ..chosen
+            }),
+            "an extension's own page"
+        );
+        assert!(
+            !shows(Open::default()),
+            "failed or cancelled: nothing chosen"
+        );
     }
 
     /// The ghost takes exactly the box the panel's body takes (within 1 pt).

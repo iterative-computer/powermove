@@ -66,15 +66,8 @@ fn complete(
 }
 fn load(controller: &mut LibraryController<Port>, snapshot: Snapshot) {
     let request = controller.port.sent.last().unwrap().clone();
-    let Command::Load(query) = request.command else {
-        panic!("expected load");
-    };
-    let rows = query.apply(&snapshot);
-    complete(
-        controller,
-        request.serial,
-        Ok(Outcome::Loaded { snapshot, rows }),
-    );
+    assert!(matches!(request.command, Command::Load(_)));
+    complete(controller, request.serial, Ok(Outcome::Loaded { snapshot }));
 }
 fn ready() -> LibraryController<Port> {
     let mut c = LibraryController::new(Port::default());
@@ -173,29 +166,49 @@ fn loading_then_storage_retry_is_available() {
 }
 
 #[test]
-fn worker_search_retains_previous_rows_and_discards_out_of_order_completions() {
+fn search_filters_immediately_and_coalesces_scans_behind_one_in_flight() {
     let mut c = ready();
+    let sent = c.port.sent.len();
     c.set_query(Query {
         text: "Launch".into(),
         ..Default::default()
     })
     .unwrap();
-    let stale = c.port.sent.last().unwrap().serial;
+    assert_eq!(
+        c.rows.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+        ["a"]
+    );
+    assert_eq!(c.port.sent.len(), sent + 1);
+    let first = c.port.sent.last().unwrap().serial;
     c.set_query(Query {
         text: "Trailer".into(),
         ..Default::default()
     })
     .unwrap();
-    assert_eq!(c.rows.len(), 2);
-    complete(
-        &mut c,
-        stale,
-        Ok(Outcome::Loaded {
-            snapshot: Snapshot::default(),
-            rows: vec![],
-        }),
+    assert_eq!(
+        c.rows.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+        ["b"]
     );
-    assert_eq!(c.rows.len(), 2);
+    assert_eq!(
+        c.port.sent.len(),
+        sent + 1,
+        "the newer search waits for the scan already running instead of queueing behind it"
+    );
+    complete(&mut c, first, Ok(Outcome::Loaded { snapshot: sample() }));
+    assert_eq!(
+        c.rows.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+        ["b"],
+        "even an older filesystem answer is presented under the query now current"
+    );
+    assert_eq!(
+        c.port.sent.len(),
+        sent + 2,
+        "exactly one follow-up scan is sent"
+    );
+    assert_eq!(
+        c.port.sent.last().unwrap().command,
+        Command::Load(c.query.clone())
+    );
     load(&mut c, sample());
     assert_eq!(c.rows[0].id, "b");
 }
@@ -285,7 +298,7 @@ fn delete_is_critical_archival_copy_and_cancel_is_default() {
     assert_eq!(prompt.message, "Delete “Unused” forever?");
     assert_eq!(
         prompt.informative,
-        "The project is archived in Powermove’s storage and can’t be opened from Home again."
+        "The project is archived in Forge’s storage and can’t be opened from Home again."
     );
     assert_eq!(prompt.labels(), ["Cancel", "Delete Forever"]);
     assert!(prompt.buttons[0].default);
@@ -480,7 +493,7 @@ fn service_errors_use_spec_sentences_and_never_show_diagnostics() {
     let cases = [
         (
             ServiceErrorCode::Offline,
-            "Powermove can’t connect.",
+            "Forge can’t connect.",
             "Check your internet connection and try again.",
         ),
         (
@@ -495,7 +508,7 @@ fn service_errors_use_spec_sentences_and_never_show_diagnostics() {
         ),
         (
             ServiceErrorCode::InvalidProject,
-            "“Launch Film” can’t be opened because it isn’t a Powermove project.",
+            "“Launch Film” can’t be opened because it isn’t a Forge project.",
             "",
         ),
         (
@@ -570,16 +583,27 @@ fn kernel_failure_keeps_a_diagnostic_behind_the_existing_error_alert() {
     c.menu("a", MenuAction::Open).unwrap();
     let serial = c.port.sent.last().unwrap().serial;
     let diagnostic = "The recovery journal could not be started: synthetic failure";
-    complete(&mut c, serial, Err(Failure::Kernel {
-        code: ServiceErrorCode::Unavailable,
-        detail: diagnostic.into(),
-    }));
+    complete(
+        &mut c,
+        serial,
+        Err(Failure::Kernel {
+            code: ServiceErrorCode::Unavailable,
+            detail: diagnostic.into(),
+        }),
+    );
     let effects = effects(&mut c);
-    assert!(effects.iter().any(|e| matches!(e, HostEffect::Diagnostic(s) if s == diagnostic)));
-    let alert = effects.iter().find_map(|e| match e {
-        HostEffect::Alert { alert, .. } => Some(alert),
-        _ => None,
-    }).unwrap();
+    assert!(
+        effects
+            .iter()
+            .any(|e| matches!(e, HostEffect::Diagnostic(s) if s == diagnostic))
+    );
+    let alert = effects
+        .iter()
+        .find_map(|e| match e {
+            HostEffect::Alert { alert, .. } => Some(alert),
+            _ => None,
+        })
+        .unwrap();
     assert!(!alert.message.contains("synthetic failure"));
     assert!(alert.informative.contains("Error Log"));
 }
@@ -742,6 +766,143 @@ fn real_kernel_renames_a_closed_project_and_a_fresh_duplicate_without_opening_th
         .collect();
     assert!(names.contains(&"Run6 Dup".to_owned()), "{names:?}");
     assert!(names.contains(&"Other".to_owned()), "{names:?}");
+    actor.shutdown();
+}
+
+#[test]
+fn session_file_cache_notices_atomic_replacement_and_in_place_edits() {
+    let (_dir, actor, mut service) = service();
+    let session = create_real(&mut service);
+    service
+        .kernel
+        .shell(pm_kernel::session::ShellCall::Close(session.clone()))
+        .wait()
+        .unwrap()
+        .unwrap();
+    assert_eq!(service.snapshot().unwrap().rows[0].file, None);
+    let meta = service
+        .profile
+        .join("store")
+        .join(format!("projectMeta.{}.json", session.project));
+    let first = _dir.path().join("First.pmv");
+    let second = _dir.path().join("Second.pmv");
+    let write_meta = |path: &std::path::Path| {
+        format!(
+            "{{\"file\":{{\"path\":{}}}}}",
+            serde_json::Value::String(path.to_string_lossy().into_owned())
+        )
+    };
+    // Library writes are atomic replacements: the cached answer must not
+    // survive a new inode with the same length and millisecond.
+    let tmp = meta.with_extension("tmp");
+    std::fs::write(&tmp, write_meta(&first)).unwrap();
+    std::fs::rename(&tmp, &meta).unwrap();
+    assert_eq!(
+        service.snapshot().unwrap().rows[0].file.as_deref(),
+        Some(first.as_path())
+    );
+    // A foreign editor writing in place is unusual for this store, but the
+    // witness includes change time so compatibility does not depend on inode.
+    std::fs::write(&meta, write_meta(&second)).unwrap();
+    assert_eq!(
+        service.snapshot().unwrap().rows[0].file.as_deref(),
+        Some(second.as_path())
+    );
+    actor.shutdown();
+}
+
+#[test]
+fn repeated_snapshot_cost_is_reported_at_library_scale() {
+    let (_dir, actor, service) = service();
+    let store = service.profile.join("store");
+    std::fs::create_dir_all(&store).unwrap();
+    let count = 120;
+    let rows: Vec<_> = (0..count)
+        .map(|i| {
+            serde_json::json!({
+                "id": format!("Pbench{i}"),
+                "name": format!("Bench Film {i}"),
+                "at": 1_700_000_000_000_i64 + i as i64,
+                "w": 1920,
+                "h": 1080,
+                "fps": 30,
+                "dur": 20
+            })
+        })
+        .collect();
+    std::fs::write(
+        store.join("projects.json"),
+        serde_json::Value::Array(rows).to_string(),
+    )
+    .unwrap();
+    for i in 0..count {
+        std::fs::write(
+            store.join(format!("projectMeta.Pbench{i}.json")),
+            format!(
+                "{{\"file\":{{\"path\":\"{}/Bench {i}.pmv\"}},\"view\":{{\"zoom\":1,\"scroll\":[0,0],\"selection\":\"\"}}}}",
+                _dir.path().display()
+            ),
+        )
+        .unwrap();
+    }
+    assert_eq!(service.snapshot().unwrap().rows.len(), count);
+    let start = std::time::Instant::now();
+    for _ in 0..12 {
+        assert_eq!(service.snapshot().unwrap().rows.len(), count);
+    }
+    let cached = start.elapsed();
+    let store_reader = pm_kernel::LibraryStore::open(&service.profile);
+    let start = std::time::Instant::now();
+    for _ in 0..12 {
+        for i in 0..count {
+            std::hint::black_box(
+                store_reader
+                    .read(&format!("projectMeta.Pbench{i}"))
+                    .unwrap(),
+            );
+        }
+    }
+    let reparsed = start.elapsed();
+    eprintln!(
+        "library snapshot cache measurement: 12 snapshots of {count} projects took {cached:?}; the metadata reads alone without the cache took {reparsed:?}"
+    );
+    actor.shutdown();
+}
+
+#[test]
+fn trash_deletes_a_poster_once_per_transition_and_again_after_restore() {
+    let (_dir, actor, mut service) = service();
+    let session = create_real(&mut service);
+    service
+        .kernel
+        .shell(pm_kernel::session::ShellCall::Close(session.clone()))
+        .wait()
+        .unwrap()
+        .unwrap();
+    let posters = service.profile.join("caches/thumbnails");
+    let (image, stamp) = crate::poster::files(&posters, &session.project);
+    let write_poster = || {
+        std::fs::create_dir_all(&posters).unwrap();
+        std::fs::write(&image, b"png").unwrap();
+        std::fs::write(&stamp, b"1\n0\n").unwrap();
+    };
+    write_poster();
+    service
+        .execute(Command::Trash(session.project.clone()))
+        .unwrap();
+    assert!(!image.exists() && !stamp.exists());
+    service
+        .execute(Command::PutBack(session.project.clone()))
+        .unwrap();
+    assert!(!service.snapshot().unwrap().rows[0].trashed);
+    write_poster();
+    service
+        .execute(Command::Trash(session.project.clone()))
+        .unwrap();
+    assert!(
+        !image.exists() && !stamp.exists(),
+        "restoring and trashing again is a new transition"
+    );
     actor.shutdown();
 }
 
@@ -931,7 +1092,6 @@ fn reviewed_duplicate_clears_only_nonmatching_search_before_select_and_rename() 
         serial,
         Ok(Outcome::Loaded {
             snapshot: snapshot.clone(),
-            rows: vec![],
         }),
     );
     assert!(c.query.text.is_empty());
@@ -940,17 +1100,51 @@ fn reviewed_duplicate_clears_only_nonmatching_search_before_select_and_rename() 
         Command::Load(c.query.clone())
     );
     let serial = c.port.sent.last().unwrap().serial;
-    complete(
-        &mut c,
-        serial,
-        Ok(Outcome::Loaded {
-            snapshot,
-            rows: vec![row("copy", "Other copy", false)],
-        }),
-    );
+    complete(&mut c, serial, Ok(Outcome::Loaded { snapshot }));
     assert_eq!(c.selected.as_deref(), Some("copy"));
     assert_eq!(c.rename.as_ref().unwrap().id, "copy");
 }
+#[test]
+fn applying_search_locally_filters_without_a_filesystem_request() {
+    let mut c = ready();
+    let sent = c.port.sent.len();
+    c.apply_query(Query {
+        text: "Launch".into(),
+        ..Default::default()
+    });
+    assert_eq!(
+        c.rows.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+        ["a"]
+    );
+    assert_eq!(c.port.sent.len(), sent);
+}
+
+#[test]
+fn search_matches_the_file_name_an_untitled_card_shows() {
+    let mut snapshot = sample();
+    snapshot.rows[0].name = "Untitled".into();
+    snapshot.rows[0].file = Some(std::path::PathBuf::from("/Movies/RC Edit.pmv"));
+    let found = Query {
+        text: "rc edit".into(),
+        ..Default::default()
+    }
+    .apply(&snapshot);
+    assert_eq!(
+        found.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+        ["a"]
+    );
+    snapshot.rows[0].name = "Launch Film".into();
+    assert!(
+        Query {
+            text: "rc edit".into(),
+            ..Default::default()
+        }
+        .apply(&snapshot)
+        .is_empty(),
+        "once the project has a name of its own the file does not title the card"
+    );
+}
+
 #[test]
 fn filter_uses_service_recents_and_does_not_mix_trash() {
     let snapshot = sample();
@@ -1143,16 +1337,33 @@ fn delete_toast_follows_successful_home_trash_and_undo_uses_put_back() {
     c.menu("a", MenuAction::Trash).unwrap();
     let (serial, _) = alert(&mut c);
     c.answer(serial, Some(true)).unwrap();
-    assert!(!effects(&mut c).iter().any(|e| matches!(e, HostEffect::Deleted { .. })));
+    assert!(
+        !effects(&mut c)
+            .iter()
+            .any(|e| matches!(e, HostEffect::Deleted { .. }))
+    );
     let serial = c.port.sent.last().unwrap().serial;
     complete(&mut c, serial, Ok(Outcome::Changed));
-    let toast = effects(&mut c).into_iter().find_map(|e| match e { HostEffect::Deleted { id, message } => Some((id, message)), _ => None }).unwrap();
+    let toast = effects(&mut c)
+        .into_iter()
+        .find_map(|e| match e {
+            HostEffect::Deleted { id, message } => Some((id, message)),
+            _ => None,
+        })
+        .unwrap();
     assert_eq!(toast, ("a".into(), "Deleted Launch Film".into()));
     c.restore_deleted(toast.0).unwrap();
-    assert_eq!(c.port.sent.last().unwrap().command, Command::PutBack("a".into()));
+    assert_eq!(
+        c.port.sent.last().unwrap().command,
+        Command::PutBack("a".into())
+    );
     let serial = c.port.sent.last().unwrap().serial;
     complete(&mut c, serial, Ok(Outcome::Changed));
-    assert!(!effects(&mut c).iter().any(|e| matches!(e, HostEffect::Deleted { .. })));
+    assert!(
+        !effects(&mut c)
+            .iter()
+            .any(|e| matches!(e, HostEffect::Deleted { .. }))
+    );
 }
 
 #[test]
@@ -1162,8 +1373,16 @@ fn failed_home_trash_never_shows_delete_toast() {
     let (serial, _) = alert(&mut c);
     c.answer(serial, Some(true)).unwrap();
     let serial = c.port.sent.last().unwrap().serial;
-    complete(&mut c, serial, Err(Failure::Service(ServiceErrorCode::Unavailable)));
-    assert!(!effects(&mut c).iter().any(|e| matches!(e, HostEffect::Deleted { .. })));
+    complete(
+        &mut c,
+        serial,
+        Err(Failure::Service(ServiceErrorCode::Unavailable)),
+    );
+    assert!(
+        !effects(&mut c)
+            .iter()
+            .any(|e| matches!(e, HostEffect::Deleted { .. }))
+    );
 }
 
 #[test]
@@ -1178,7 +1397,10 @@ fn an_untitled_project_in_a_file_is_titled_by_the_file() {
     // The file is in the title, so the facts do not repeat it.
     assert_eq!(r.facts(now), "Edited 3 min ago · 1920×1080");
     r.edited = true;
-    assert_eq!(r.facts(now), "Edited 3 min ago · Unsaved changes · 1920×1080");
+    assert_eq!(
+        r.facts(now),
+        "Edited 3 min ago · Unsaved changes · 1920×1080"
+    );
     // A project with a name of its own keeps it.
     r.name = "Untitled film".into();
     assert_eq!(r.title(), "Untitled film");

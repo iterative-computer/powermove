@@ -129,7 +129,10 @@ pub enum Kit {
         keyline: u32,
     },
     Progress(Option<f32>),
-    QueueProgress { value: f32, ring: bool },
+    QueueProgress {
+        value: f32,
+        ring: bool,
+    },
     Anchored {
         anchor: Option<Id>,
         point: Option<(f32, f32)>,
@@ -576,7 +579,11 @@ fn compile(
     let t = &table.tokens;
     let component = Component::of(node);
     let inline_rename = component == Some(Component::TextField)
-        && node.props.get("metadata").and_then(|m| m.get("inlineRename")) == Some(&Value::Bool(true));
+        && node
+            .props
+            .get("metadata")
+            .and_then(|m| m.get("inlineRename"))
+            == Some(&Value::Bool(true));
     let mut style = surface.computed_style(node.id).unwrap_or_default();
     native_panel_root(&mut style, node.id == 0 || node.parent == Some(0));
     let hidden = style.get("display").and_then(Value::as_str) == Some("none");
@@ -932,7 +939,13 @@ fn compile(
     }
     let selected = node.props.get("aria-selected") == Some(&Value::Bool(true))
         || node.props.get("state").and_then(|s| s.get("selected")) == Some(&Value::Bool(true));
-    if selected && node.props.get("metadata").and_then(|m| m.get("selectionRingOnly")) != Some(&Value::Bool(true)) {
+    if selected
+        && node
+            .props
+            .get("metadata")
+            .and_then(|m| m.get("selectionRingOnly"))
+            != Some(&Value::Bool(true))
+    {
         compiled.sheet = compiled.sheet.bg(rgb(t.colors.selected_fill));
     }
     let header_id = node.props.get("id").and_then(Value::as_str);
@@ -1060,7 +1073,10 @@ fn compile(
             .and_then(|m| m.get("cancelChange"))
             .and_then(Value::as_bool)
             .unwrap_or(false),
-        opens_field: match meta.and_then(|m| m.get("opensField")).and_then(Value::as_str) {
+        opens_field: match meta
+            .and_then(|m| m.get("opensField"))
+            .and_then(Value::as_str)
+        {
             Some("click") => Some(1),
             Some("doubleClick") => Some(2),
             _ => None,
@@ -1079,7 +1095,10 @@ fn compile(
         timeline_switch: header_id.and_then(|semantic| {
             let (switch, rest) = [
                 ("timeline:threeD:", pm_panel_timeline::LayerSwitch::ThreeD),
-                ("timeline:visibility:", pm_panel_timeline::LayerSwitch::Visible),
+                (
+                    "timeline:visibility:",
+                    pm_panel_timeline::LayerSwitch::Visible,
+                ),
                 ("timeline:lock:", pm_panel_timeline::LayerSwitch::Locked),
                 ("timeline:solo:", pm_panel_timeline::LayerSwitch::Solo),
                 ("timeline:shy:", pm_panel_timeline::LayerSwitch::Shy),
@@ -1108,7 +1127,10 @@ fn compile(
             Some(SharedString::from(layer))
         }),
         outline_column: meta.and_then(|m| m.get("nativeColumn")).is_some(),
-        outline_retained: meta.and_then(|m| m.get("nativeRetained")).and_then(Value::as_bool).unwrap_or(false),
+        outline_retained: meta
+            .and_then(|m| m.get("nativeRetained"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
         outline_first: meta
             .and_then(|m| m.get("nativeFirstRow"))
             .and_then(Value::as_str)
@@ -1128,7 +1150,8 @@ fn compile(
         // sits in a scroller of its own panel: Properties' Effects, PM-732).
         scroll_y: meta.and_then(|m| m.get("nativeFirstRow")).is_none()
             && !matches!(
-                meta.and_then(|m| m.get("scrollOwner")).and_then(Value::as_str),
+                meta.and_then(|m| m.get("scrollOwner"))
+                    .and_then(Value::as_str),
                 Some("child" | "parent")
             )
             && (compiled.scroll_y
@@ -1271,10 +1294,24 @@ fn kit(node: &Node, component: Option<Component>, panel: &Panel, table: &TokenTa
             color: value.and_then(Value::as_str).and_then(parse_hex),
             keyline: t.colors.separator,
         },
-        Some(Component::ProgressRow) if node.props.get("metadata").and_then(|m|m.get("pmKit")).and_then(|m|m.get("queueProgress")).is_some() => Kit::QueueProgress {
-            value: node.props.get("aria-valuenow").and_then(Value::as_f64).unwrap_or(0.).clamp(0.,1.) as f32,
-            ring: node.props["metadata"]["pmKit"]["queueProgress"] == "ring",
-        },
+        Some(Component::ProgressRow)
+            if node
+                .props
+                .get("metadata")
+                .and_then(|m| m.get("pmKit"))
+                .and_then(|m| m.get("queueProgress"))
+                .is_some() =>
+        {
+            Kit::QueueProgress {
+                value: node
+                    .props
+                    .get("aria-valuenow")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(0.)
+                    .clamp(0., 1.) as f32,
+                ring: node.props["metadata"]["pmKit"]["queueProgress"] == "ring",
+            }
+        }
         Some(Component::ProgressRow) => Kit::Progress(
             node.props
                 .get("aria-valuenow")

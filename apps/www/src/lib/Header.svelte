@@ -6,8 +6,8 @@
 
 <header class="site-header" data-on-dark={onDark ? '' : undefined}>
   <nav class="bar" aria-label="Main navigation">
-    <a class="brand-link" href="/#top" aria-label="Powermove home">
-      <BrandMark variant="powermove" idPrefix="hdr" height={34} />
+    <a class="brand-link" href="/#top" aria-label="Forge home">
+      <BrandMark variant="forge" idPrefix="hdr" height={34} />
     </a>
   </nav>
 </header>

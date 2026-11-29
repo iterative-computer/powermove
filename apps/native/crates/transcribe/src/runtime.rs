@@ -151,7 +151,7 @@ pub struct Runtime {
 }
 fn reinstall(problem: impl std::fmt::Display) -> Error {
     Error::Runtime(format!(
-        "Transcription can’t start: {problem}. Reinstall Powermove."
+        "Transcription can’t start: {problem}. Reinstall Forge."
     ))
 }
 /// '0.3.1' from '0.3.1.post2' or '0.3.1-beta' (the binding's own rule).
@@ -176,9 +176,7 @@ impl Runtime {
             .ok()
             .and_then(|bytes| serde_json::from_slice(&bytes).ok())
             .ok_or_else(|| {
-                Error::Runtime(
-                    "The transcription runtime is incomplete. Reinstall Powermove.".into(),
-                )
+                Error::Runtime("The transcription runtime is incomplete. Reinstall Forge.".into())
             })?;
         let hash = contract["header_hash"].as_str().unwrap_or("unknown");
         if hash != HEADER_HASH {
@@ -498,7 +496,7 @@ mod tests {
         let err = Runtime::load(&dir).err().unwrap().to_string();
         assert_eq!(
             err,
-            "The transcription runtime is incomplete. Reinstall Powermove."
+            "The transcription runtime is incomplete. Reinstall Forge."
         );
         std::fs::write(
             dir.join("contract.json"),

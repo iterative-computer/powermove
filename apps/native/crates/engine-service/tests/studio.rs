@@ -481,18 +481,45 @@ fn viewer_tiers_reach_the_retained_native_backend_without_document_edits() {
         original
     );
     // Export bypasses the viewer's transient tier even on the same renderer.
-    let mut export = request.clone(); export.export = true; export.viewer = false;
+    let mut export = request.clone();
+    export.export = true;
+    export.viewer = false;
     export.output_kind = OutputKind::Final;
     let mut frames = Vec::new();
     for tier in [studio::Preview::Fast, studio::Preview::Final] {
-        studio::attach_with_preview(&mut renderer, doc.clone(), &Default::default(), &scene, tier).unwrap();
-        let frame = renderer.render(&doc, "test", Ticks::ZERO, &export, &pm_render::MapResolver::default()).unwrap();
+        studio::attach_with_preview(
+            &mut renderer,
+            doc.clone(),
+            &Default::default(),
+            &scene,
+            tier,
+        )
+        .unwrap();
+        let frame = renderer
+            .render(
+                &doc,
+                "test",
+                Ticks::ZERO,
+                &export,
+                &pm_render::MapResolver::default(),
+            )
+            .unwrap();
         assert!(frame.failures.is_empty(), "{:?}", frame.failures);
         frames.push(renderer.read_rgba(&frame).unwrap());
     }
-    assert_eq!(frames[0].iter().map(|x|x.to_bits()).collect::<Vec<_>>(), frames[1].iter().map(|x|x.to_bits()).collect::<Vec<_>>(), "export bytes must ignore viewer tier");
-    assert_eq!(pm_model::json::to_canonical_string(&doc.to_value().unwrap()), original);
-    assert_eq!(studio::Preview::parse("fast").unwrap(),studio::Preview::Fast);
+    assert_eq!(
+        frames[0].iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+        frames[1].iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+        "export bytes must ignore viewer tier"
+    );
+    assert_eq!(
+        pm_model::json::to_canonical_string(&doc.to_value().unwrap()),
+        original
+    );
+    assert_eq!(
+        studio::Preview::parse("fast").unwrap(),
+        studio::Preview::Fast
+    );
 }
 #[test]
 fn metal_native_document_reflection_final_repeat_and_service_export() {
@@ -2487,7 +2514,10 @@ fn absent_saved_quality_uses_source_production_defaults_without_mutating_legacy_
     );
     assert_eq!(quality.noise_threshold, 0.12);
     assert!(quality.denoise && quality.caustics);
-    assert_eq!(quality.sampling, pm_studio3d_engine::sampling::SamplingPolicy::PRODUCTION);
+    assert_eq!(
+        quality.sampling,
+        pm_studio3d_engine::sampling::SamplingPolicy::PRODUCTION
+    );
     assert_eq!(doc.to_value(), before);
 }
 
@@ -3062,19 +3092,51 @@ fn material_capture_screen_clock_uses_each_receiver_and_static_source_edges() {
 
 #[test]
 fn material_capture_preserves_source_masks_effects_and_child_visibility() {
-    for root in ["paint","art"] {
-        let mut project=captured_project(json!({"layerId":"art"}));
-        let layers=project["comps"]["test"]["layers"].as_array_mut().unwrap();
-        let layer=layers.iter_mut().find(|l|l["id"]==root).unwrap();
-        layer["on"]=json!(false);layer["p"]["opacity"]["v"]=json!(0);layer["p"]["position.x"]["v"]=json!(5000);
+    for root in ["paint", "art"] {
+        let mut project = captured_project(json!({"layerId":"art"}));
+        let layers = project["comps"]["test"]["layers"].as_array_mut().unwrap();
+        let layer = layers.iter_mut().find(|l| l["id"] == root).unwrap();
+        layer["on"] = json!(false);
+        layer["p"]["opacity"]["v"] = json!(0);
+        layer["p"]["position.x"]["v"] = json!(5000);
         // A child stays inside the source group's local canvas.
-        if root=="art"{layer["p"]["position.x"]["v"]=json!(9000);}
-        layer["masks"]=json!([{"id":"cut","shape":"rect","mode":"add","on":true,"p":{"x":{"v":8,"kf":[]},"y":{"v":16,"kf":[]},"w":{"v":16,"kf":[]},"h":{"v":32,"kf":[]},"rotation":{"v":0,"kf":[]},"feather":{"v":0,"kf":[]}}}]);
-        layer["fx"]=json!([{"id":"invert","type":"invert","version":2,"on":true,"p":{}}]);
-        if root=="art"{let mut hidden=source_art("hidden","solid",Some("art"),"#FFFFFF");hidden["on"]=json!(false);layers.insert(0,hidden);}
-        let doc=project_document(&project);let mut renderer=Renderer::headless().unwrap();renderer.set_main_effects_for_document(&doc).unwrap();
-        let frame=renderer.capture_material(&doc,&pm_render::MaterialCaptureRequest{composition:"test".into(),layer:Some(root.into()),time:Ticks::ZERO,width:32,height:32,source_key:root.into(),frame_key:"still".into(),cache_bytes:0,final_output:true},&pm_render::MapResolver::default()).unwrap();
-        let left=&frame.pixels[(16*32+8)*4..][..4];let right=&frame.pixels[(16*32+24)*4..][..4];assert!(left[0]<10 && left[1]>240 && left[2]>240 && left[3]>240,"{root}: {left:?}");assert!(right[3]<10,"{root}: {right:?}");
+        if root == "art" {
+            layer["p"]["position.x"]["v"] = json!(9000);
+        }
+        layer["masks"] = json!([{"id":"cut","shape":"rect","mode":"add","on":true,"p":{"x":{"v":8,"kf":[]},"y":{"v":16,"kf":[]},"w":{"v":16,"kf":[]},"h":{"v":32,"kf":[]},"rotation":{"v":0,"kf":[]},"feather":{"v":0,"kf":[]}}}]);
+        layer["fx"] = json!([{"id":"invert","type":"invert","version":2,"on":true,"p":{}}]);
+        if root == "art" {
+            let mut hidden = source_art("hidden", "solid", Some("art"), "#FFFFFF");
+            hidden["on"] = json!(false);
+            layers.insert(0, hidden);
+        }
+        let doc = project_document(&project);
+        let mut renderer = Renderer::headless().unwrap();
+        renderer.set_main_effects_for_document(&doc).unwrap();
+        let frame = renderer
+            .capture_material(
+                &doc,
+                &pm_render::MaterialCaptureRequest {
+                    composition: "test".into(),
+                    layer: Some(root.into()),
+                    time: Ticks::ZERO,
+                    width: 32,
+                    height: 32,
+                    source_key: root.into(),
+                    frame_key: "still".into(),
+                    cache_bytes: 0,
+                    final_output: true,
+                },
+                &pm_render::MapResolver::default(),
+            )
+            .unwrap();
+        let left = &frame.pixels[(16 * 32 + 8) * 4..][..4];
+        let right = &frame.pixels[(16 * 32 + 24) * 4..][..4];
+        assert!(
+            left[0] < 10 && left[1] > 240 && left[2] > 240 && left[3] > 240,
+            "{root}: {left:?}"
+        );
+        assert!(right[3] < 10, "{root}: {right:?}");
     }
 }
 
@@ -3248,7 +3310,8 @@ fn four_worker_views_keep_their_camera_tier_and_pick_state_independent() {
     assert!(
         viewers[0]
             .studio_view(Some(studio::FreeView {
-                ortho: false, roll: 0.,
+                ortho: false,
+                roll: 0.,
                 eye: [f64::NAN, 0., 1.],
                 target: [0.; 3],
                 zoom: 1.
@@ -3270,7 +3333,8 @@ fn studio_view_override_does_not_change_a_supplying_compositions_camera() {
         "test",
         ViewCamera::Custom {
             view: FreeView {
-                ortho: false, roll: 0.,
+                ortho: false,
+                roll: 0.,
                 eye: [5., 2., 1.],
                 target: [0.; 3],
                 zoom: 1.,
@@ -3551,60 +3615,108 @@ fn viewer_export_estimates_measure_the_shot_and_publish_four_presets_without_edi
     let original = doc.to_value();
     let snapshot = pm_kernel::DocumentStore::new_untitled(doc.to_value().unwrap()).snapshot();
     let service = EngineService::start(pm_gpu::Gpu::new("export estimates").unwrap()).unwrap();
-    let viewer = service.viewer(ViewerConfig {
-        snapshot, composition: "test".into(), media: Default::default(),
-        output: Output { width: 64, height: 64, display: 1, headroom: 1., crop: None },
-        layer: None, rate: pm_time::Rate::FPS_30, end: None, audio: false,
-    }).unwrap();
+    let viewer = service
+        .viewer(ViewerConfig {
+            snapshot,
+            composition: "test".into(),
+            media: Default::default(),
+            output: Output {
+                width: 64,
+                height: 64,
+                display: 1,
+                headroom: 1.,
+                crop: None,
+            },
+            layer: None,
+            rate: pm_time::Rate::FPS_30,
+            end: None,
+            audio: false,
+        })
+        .unwrap();
     let stamp = viewer.stamp().unwrap();
-    let response = viewer.estimate_studio_export(stamp, Ticks::ZERO, Size::new(1920,1080), 12).unwrap();
+    let response = viewer
+        .estimate_studio_export(stamp, Ticks::ZERO, Size::new(1920, 1080), 12)
+        .unwrap();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
     let estimate = loop {
         match response.try_recv() {
             Ok(result) => break result.unwrap(),
             Err(async_channel::TryRecvError::Empty) => {
-                assert!(std::time::Instant::now() < deadline, "estimate never settled: {:?}", viewer.status());
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "estimate never settled: {:?}",
+                    viewer.status()
+                );
                 std::thread::sleep(std::time::Duration::from_millis(1));
             }
             Err(e) => panic!("estimate worker closed: {e}"),
         }
     };
-    assert_eq!(estimate.presets.iter().map(|p|p.preset.as_str()).collect::<Vec<_>>(), ["draft","preview","production","final"]);
-    assert_eq!((estimate.width, estimate.height, estimate.frames), (1920,1080,12));
-    assert_eq!((estimate.calibration_width, estimate.calibration_height), (480,270));
+    assert_eq!(
+        estimate
+            .presets
+            .iter()
+            .map(|p| p.preset.as_str())
+            .collect::<Vec<_>>(),
+        ["draft", "preview", "production", "final"]
+    );
+    assert_eq!(
+        (estimate.width, estimate.height, estimate.frames),
+        (1920, 1080, 12)
+    );
+    assert_eq!(
+        (estimate.calibration_width, estimate.calibration_height),
+        (480, 270)
+    );
     assert!(estimate.extrapolated);
     for p in &estimate.presets {
-        assert!(p.frame_ms.min > 0. && p.frame_ms.max >= p.frame_ms.min, "{p:?}");
-        assert!((p.total_ms.max-p.frame_ms.max*12.).abs() <= p.total_ms.max.max(1.)*1e-9);
-        let policy=pm_scene3d::quality::preset(&p.preset).unwrap();
-        assert_eq!(p.min_samples,policy["minSamples"].as_u64().unwrap() as u32);
-        assert_eq!(p.max_samples,policy["maxSamples"].as_u64().unwrap() as u32);
+        assert!(
+            p.frame_ms.min > 0. && p.frame_ms.max >= p.frame_ms.min,
+            "{p:?}"
+        );
+        assert!((p.total_ms.max - p.frame_ms.max * 12.).abs() <= p.total_ms.max.max(1.) * 1e-9);
+        let policy = pm_scene3d::quality::preset(&p.preset).unwrap();
+        assert_eq!(p.min_samples, policy["minSamples"].as_u64().unwrap() as u32);
+        assert_eq!(p.max_samples, policy["maxSamples"].as_u64().unwrap() as u32);
         // Calibration now follows each real preset until convergence or its
         // ceiling, yielding in four-sample chunks; it no longer forces 8/16.
-        for done in [p.calibration.cold_samples,p.calibration.warm_samples] {
-            assert!(done>0 && done<=p.max_samples && done%4==0,"{p:?}");
-            if done<p.max_samples {assert_eq!(done%32,0,"early stop must use a convergence check");}
+        for done in [p.calibration.cold_samples, p.calibration.warm_samples] {
+            assert!(done > 0 && done <= p.max_samples && done % 4 == 0, "{p:?}");
+            if done < p.max_samples {
+                assert_eq!(done % 32, 0, "early stop must use a convergence check");
+            }
         }
-        assert!(p.calibration.average_samples>=f64::from(p.min_samples));
-        assert!(p.calibration.average_samples<=f64::from(p.max_samples));
+        assert!(p.calibration.average_samples >= f64::from(p.min_samples));
+        assert!(p.calibration.average_samples <= f64::from(p.max_samples));
         assert!((0. ..=1.).contains(&p.calibration.cap_fraction));
-        if p.preset=="draft" {
-            assert_eq!(p.calibration.denoise_backend,"none");
-            assert_eq!(p.calibration.oidn_ms,0.);assert_eq!(p.oidn_ms,0.);
+        if p.preset == "draft" {
+            assert_eq!(p.calibration.denoise_backend, "none");
+            assert_eq!(p.calibration.oidn_ms, 0.);
+            assert_eq!(p.oidn_ms, 0.);
         } else if !studio::OIDN {
             // OIDN-free builds retain the guided-filter fallback without
             // charging an OIDN calibration or per-frame denoise cost.
             assert_eq!((p.calibration.oidn_ms, p.oidn_ms), (0., 0.), "{p:?}");
-        } else if matches!(p.calibration.denoise_backend.as_str(),"cpu"|"metal") {
-            assert!(p.calibration.oidn_ms>0. && p.oidn_ms>0.);
+        } else if matches!(p.calibration.denoise_backend.as_str(), "cpu" | "metal") {
+            assert!(p.calibration.oidn_ms > 0. && p.oidn_ms > 0.);
         }
     }
-    assert!(matches!(viewer.status().export_estimate, ExportEstimateState::Ready { .. }));
+    assert!(matches!(
+        viewer.status().export_estimate,
+        ExportEstimateState::Ready { .. }
+    ));
     assert_eq!(viewer.stamp(), Some(stamp));
     assert_eq!(doc.to_value(), original);
     viewer.quality(pm_engine_service::Quality::Half).unwrap();
-    assert!(matches!(viewer.status().export_estimate, ExportEstimateState::Idle));
-    assert!(viewer.estimate_studio_export(stamp,Ticks::ZERO,Size::new(64,64),1).is_err());
+    assert!(matches!(
+        viewer.status().export_estimate,
+        ExportEstimateState::Idle
+    ));
+    assert!(
+        viewer
+            .estimate_studio_export(stamp, Ticks::ZERO, Size::new(64, 64), 1)
+            .is_err()
+    );
     viewer.retire();
 }
 
@@ -3978,56 +4090,139 @@ fn orthographic_live_text_keeps_bright_bevel_edges_free_of_dark_outliers() {
 
 #[test]
 fn native_studio_export_scale_reduces_only_transport_and_preserves_document_and_output() {
-    use pm_studio3d_engine::{compositor,extract};
-    struct Source { inner:studio::DocumentSource, scale:f32, seen:Arc<std::sync::Mutex<Vec<(u32,u32)>>> }
+    use pm_studio3d_engine::{compositor, extract};
+    struct Source {
+        inner: studio::DocumentSource,
+        scale: f32,
+        seen: Arc<std::sync::Mutex<Vec<(u32, u32)>>>,
+    }
     impl studio::SceneSource for Source {
-        fn scene(&self,r:&studio::SceneRequest)->Result<studio::SceneInput,String> {
-            self.seen.lock().unwrap().push((r.width,r.height));self.inner.scene(r)
+        fn scene(&self, r: &studio::SceneRequest) -> Result<studio::SceneInput, String> {
+            self.seen.lock().unwrap().push((r.width, r.height));
+            self.inner.scene(r)
         }
-        fn final_quality(&self,r:&studio::SceneRequest)->Result<Option<extract::FinalQuality>,String> {self.inner.final_quality(r)}
+        fn final_quality(
+            &self,
+            r: &studio::SceneRequest,
+        ) -> Result<Option<extract::FinalQuality>, String> {
+            self.inner.final_quality(r)
+        }
     }
     impl compositor::Source for Source {
-        fn final_samples(&self,r:&studio::SceneRequest)->Result<u32,String>{compositor::Source::final_samples(&self.inner,r)}
-        fn final_render_scale(&self,_:&studio::SceneRequest)->Result<f32,String>{Ok(self.scale)}
+        fn final_samples(&self, r: &studio::SceneRequest) -> Result<u32, String> {
+            compositor::Source::final_samples(&self.inner, r)
+        }
+        fn final_render_scale(&self, _: &studio::SceneRequest) -> Result<f32, String> {
+            Ok(self.scale)
+        }
     }
-    let doc=document(true,100.);let before=doc.to_value();let mut renderer=Renderer::headless().unwrap();
-    for scale in [1.,0.75] {
-        let seen=Arc::new(std::sync::Mutex::new(vec![]));
-        let source=Source{inner:studio::DocumentSource::new(doc.clone(),Default::default()),scale,seen:seen.clone()};
-        renderer.set_studio_source(Some(Arc::new(compositor::Adapter(Arc::new(source)))),compositor::Settings{revision:doc.revision(),..Default::default()});
-        let frame=renderer.render(&doc,"test",Ticks::ZERO,&request(),&pm_render::MapResolver::default()).unwrap();
-        assert!(frame.failures.is_empty(),"{:?}",frame.failures);
-        let pixels=renderer.read_rgba(&frame).unwrap();assert_eq!(pixels.len(),64*64*4);
-        assert!(pixels.iter().any(|v|*v>0.1));
-        let expected=if scale==1. {(64,64)}else{(48,48)};
+    let doc = document(true, 100.);
+    let before = doc.to_value();
+    let mut renderer = Renderer::headless().unwrap();
+    for scale in [1., 0.75] {
+        let seen = Arc::new(std::sync::Mutex::new(vec![]));
+        let source = Source {
+            inner: studio::DocumentSource::new(doc.clone(), Default::default()),
+            scale,
+            seen: seen.clone(),
+        };
+        renderer.set_studio_source(
+            Some(Arc::new(compositor::Adapter(Arc::new(source)))),
+            compositor::Settings {
+                revision: doc.revision(),
+                ..Default::default()
+            },
+        );
+        let frame = renderer
+            .render(
+                &doc,
+                "test",
+                Ticks::ZERO,
+                &request(),
+                &pm_render::MapResolver::default(),
+            )
+            .unwrap();
+        assert!(frame.failures.is_empty(), "{:?}", frame.failures);
+        let pixels = renderer.read_rgba(&frame).unwrap();
+        assert_eq!(pixels.len(), 64 * 64 * 4);
+        assert!(pixels.iter().any(|v| *v > 0.1));
+        let expected = if scale == 1. { (64, 64) } else { (48, 48) };
         assert!(!seen.lock().unwrap().is_empty());
-        let actual=seen.lock().unwrap().clone();
-        assert!(actual.iter().all(|dims|*dims==expected),"{actual:?}");
-        assert_eq!(doc.to_value(),before);
+        let actual = seen.lock().unwrap().clone();
+        assert!(actual.iter().all(|dims| *dims == expected), "{actual:?}");
+        assert_eq!(doc.to_value(), before);
     }
 }
 
 #[test]
 fn native_studio_fog_activation_keeps_foreground_visible_in_fast_and_quality() {
-    let mut store=pm_kernel::DocumentStore::new_untitled(document(false,100.).to_value().unwrap());
-    store.execute(pm_kernel::Scene3dCommand::Apply {
-        comp:Some("test".into()),args:pm_scene3d::to_model(&json!({"operation":"set_world","id":"world","world":{"p":{"sunIntensity":0}}})),
-        selection:vec![],time:0.,autokey:false,
-    }.into(),pm_kernel::Origin::Interface).unwrap();
-    store.execute(pm_kernel::PropertyCommand::Set(pm_kernel::commands::properties::SetProperty::new("world","world.fogDensity",0.004,0.)).into(),pm_kernel::Origin::Interface).unwrap();
-    let doc=store.snapshot().document;
-    let before=doc.to_value();let mut renderer=Renderer::headless().unwrap();
-    let req=studio::SceneRequest{composition:"test".into(),revision:doc.revision(),ticks:0,width:64,height:64};
-    for tier in [studio::Preview::Live,studio::Preview::Refine] {
-        studio::attach_with_preview(&mut renderer,doc.clone(),&Default::default(),&req,tier).unwrap();
-        let mut r=request();r.export=false;r.output_kind=OutputKind::Preview;
-        let frame=renderer.render(&doc,"test",Ticks::ZERO,&r,&pm_render::MapResolver::default()).unwrap();
-        assert!(frame.failures.is_empty(),"{:?}",frame.failures);
-        let pixels=renderer.read_rgba(&frame).unwrap();
-        let rgb=(20..44).flat_map(|y|(20..44).map(move|x|(y*64+x)*4)).map(|i|pixels[i]+pixels[i+1]+pixels[i+2]).sum::<f32>()/(24.*24.*3.);
+    let mut store =
+        pm_kernel::DocumentStore::new_untitled(document(false, 100.).to_value().unwrap());
+    store
+        .execute(
+            pm_kernel::Scene3dCommand::Apply {
+                comp: Some("test".into()),
+                args: pm_scene3d::to_model(
+                    &json!({"operation":"set_world","id":"world","world":{"p":{"sunIntensity":0}}}),
+                ),
+                selection: vec![],
+                time: 0.,
+                autokey: false,
+            }
+            .into(),
+            pm_kernel::Origin::Interface,
+        )
+        .unwrap();
+    store
+        .execute(
+            pm_kernel::PropertyCommand::Set(pm_kernel::commands::properties::SetProperty::new(
+                "world",
+                "world.fogDensity",
+                0.004,
+                0.,
+            ))
+            .into(),
+            pm_kernel::Origin::Interface,
+        )
+        .unwrap();
+    let doc = store.snapshot().document;
+    let before = doc.to_value();
+    let mut renderer = Renderer::headless().unwrap();
+    let req = studio::SceneRequest {
+        composition: "test".into(),
+        revision: doc.revision(),
+        ticks: 0,
+        width: 64,
+        height: 64,
+    };
+    for tier in [studio::Preview::Live, studio::Preview::Refine] {
+        studio::attach_with_preview(&mut renderer, doc.clone(), &Default::default(), &req, tier)
+            .unwrap();
+        let mut r = request();
+        r.export = false;
+        r.output_kind = OutputKind::Preview;
+        let frame = renderer
+            .render(
+                &doc,
+                "test",
+                Ticks::ZERO,
+                &r,
+                &pm_render::MapResolver::default(),
+            )
+            .unwrap();
+        assert!(frame.failures.is_empty(), "{:?}", frame.failures);
+        let pixels = renderer.read_rgba(&frame).unwrap();
+        let rgb = (20..44)
+            .flat_map(|y| (20..44).map(move |x| (y * 64 + x) * 4))
+            .map(|i| pixels[i] + pixels[i + 1] + pixels[i + 2])
+            .sum::<f32>()
+            / (24. * 24. * 3.);
         eprintln!("STUDIO_FOG tier={tier:?} center_mean_rgb={rgb:.6}");
-        assert!(rgb>0.02,"studio fog must retain lit foreground in {tier:?}: {rgb}");
-        assert_eq!(doc.to_value(),before);
+        assert!(
+            rgb > 0.02,
+            "studio fog must retain lit foreground in {tier:?}: {rgb}"
+        );
+        assert_eq!(doc.to_value(), before);
     }
 }
 
@@ -4119,10 +4314,18 @@ fn studio_asset_maps_load_deduplicate_and_draw_in_windowless_frames() {
     );
     let missing = studio::DocumentSource::new(doc.clone(), Default::default());
     let scene_request = studio::SceneRequest {
-        composition: "test".into(), revision: doc.revision(), ticks: 0, width: 64, height: 64,
+        composition: "test".into(),
+        revision: doc.revision(),
+        ticks: 0,
+        width: 64,
+        height: 64,
     };
     missing.scene(&scene_request).unwrap();
-    assert!(missing.layer_failures(&scene_request).unwrap()[0].message.contains("Material image is not loaded"));
+    assert!(
+        missing.layer_failures(&scene_request).unwrap()[0]
+            .message
+            .contains("Material image is not loaded")
+    );
 }
 
 #[test]
@@ -4169,41 +4372,59 @@ fn imported_electron_scene_keeps_raster_materials_and_native_scene_keeps_tracing
     assert!(flags.iter().all(|studio| !*studio));
 }
 
-
 // Test-only transport probe for a saved intrinsic project. No AppKit window,
 // source-project writes or preset changes; the same native export source/compositor is
 // retained for every frame. Media is extracted into an owned canonical tempdir.
 #[test]
 #[ignore = "explicit saved-project GPU diagnostic; hold the shared build lock"]
 fn native_saved_project_transport_probe() {
-    let path=std::env::var_os("PM_STUDIO_PERF_PROJECT").expect("set PM_STUDIO_PERF_PROJECT");
-    let opened=pm_kernel::project_io::open_project(std::path::Path::new(&path),Default::default()).unwrap();
-    let media_dir=tempfile::tempdir().unwrap();
-    let media_root=media_dir.path().canonicalize().unwrap();
-    let mut media=pm_export::render::MediaPaths::default();
-    for (index,entry) in opened.file.media.iter().enumerate() {
-        let extension=match entry.media_type.to_string().as_str() {
-            "model/obj"|"text/plain"=>"obj","model/gltf+json"=>"gltf","model/gltf-binary"=>"glb","model/fbx"=>"fbx",
-            "image/png"=>"png","image/jpeg"=>"jpg","image/vnd.radiance"=>"hdr",_=>"bin",
+    let path = std::env::var_os("PM_STUDIO_PERF_PROJECT").expect("set PM_STUDIO_PERF_PROJECT");
+    let opened =
+        pm_kernel::project_io::open_project(std::path::Path::new(&path), Default::default())
+            .unwrap();
+    let media_dir = tempfile::tempdir().unwrap();
+    let media_root = media_dir.path().canonicalize().unwrap();
+    let mut media = pm_export::render::MediaPaths::default();
+    for (index, entry) in opened.file.media.iter().enumerate() {
+        let extension = match entry.media_type.to_string().as_str() {
+            "model/obj" | "text/plain" => "obj",
+            "model/gltf+json" => "gltf",
+            "model/gltf-binary" => "glb",
+            "model/fbx" => "fbx",
+            "image/png" => "png",
+            "image/jpeg" => "jpg",
+            "image/vnd.radiance" => "hdr",
+            _ => "bin",
         };
-        let path=media_root.join(format!("media-{index}.{extension}"));entry.copy_to(&path).unwrap();
-        media.insert(entry.id.to_string(),path);
+        let path = media_root.join(format!("media-{index}.{extension}"));
+        entry.copy_to(&path).unwrap();
+        media.insert(entry.id.to_string(), path);
     }
-    let comp=opened.open_comp.clone().expect("open composition");
-    let doc=pm_kernel::DocumentStore::open(opened).snapshot().document;
-    let original=doc.to_value();
-    let mut renderer=Renderer::headless().unwrap();
-    studio::attach_with_quality(&mut renderer,doc.clone(),&media,&comp,json!("production")).unwrap();
-    let mut r=RenderRequest::sized(Size::new(1920,1080),Precision::Float16);
-    r.export=true;r.output_kind=OutputKind::Final;
+    let comp = opened.open_comp.clone().expect("open composition");
+    let doc = pm_kernel::DocumentStore::open(opened).snapshot().document;
+    let original = doc.to_value();
+    let mut renderer = Renderer::headless().unwrap();
+    studio::attach_with_quality(
+        &mut renderer,
+        doc.clone(),
+        &media,
+        &comp,
+        json!("production"),
+    )
+    .unwrap();
+    let mut r = RenderRequest::sized(Size::new(1920, 1080), Precision::Float16);
+    r.export = true;
+    r.output_kind = OutputKind::Final;
     for frame in 0..4 {
-        let time=Ticks::new(317_520_000+frame*23_520_000).unwrap();
-        eprintln!("NATIVE_FIXTURE_FRAME {frame} ticks={}",time.get());
-        let rendered=renderer.render(&doc,&comp,time,&r,&pm_render::MapResolver::default()).unwrap();
-        assert!(rendered.failures.is_empty(),"{:?}",rendered.failures);
+        let time = Ticks::new(317_520_000 + frame * 23_520_000).unwrap();
+        eprintln!("NATIVE_FIXTURE_FRAME {frame} ticks={}", time.get());
+        let rendered = renderer
+            .render(&doc, &comp, time, &r, &pm_render::MapResolver::default())
+            .unwrap();
+        assert!(rendered.failures.is_empty(), "{:?}", rendered.failures);
         assert!(!renderer.read_rgba(&rendered).unwrap().is_empty());
     }
-    assert_eq!(doc.to_value(),original);
+    assert_eq!(doc.to_value(), original);
 }
 
 #[test]

@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="310" height="128" viewBox="0 0 310 128" role="img" aria-labelledby="forge-wordmark-light-title forge-wordmark-light-desc">
+  <title id="forge-wordmark-light-title">Forge</title>
+  <desc id="forge-wordmark-light-desc">The Forge wordmark for light surfaces: an ember over an anvil beside the word Forge.</desc>
+  <defs>
+    <linearGradient id="forge-word-light-ember" x1="64" y1="8" x2="64" y2="61" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#FFD36A"/>
+      <stop offset="0.48" stop-color="#FF7A1A"/>
+      <stop offset="1" stop-color="#E8480B"/>
+    </linearGradient>
+    <linearGradient id="forge-word-light-metal" x1="64" y1="62" x2="64" y2="111" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#3E3835"/>
+      <stop offset="1" stop-color="#12100E"/>
+    </linearGradient>
+  </defs>
+  <g transform="translate(5 5) scale(0.92)">
+    <path d="M64 8C72 20 81 28 81 41C81 53 74 61 64 61C54 61 47 53 47 41C47 30 55 20 64 8Z" fill="url(#forge-word-light-ember)"/>
+    <path d="M64 31C68.7 37.5 73 42 73 49C73 55.5 69.2 59 64 59C58.8 59 55 55.5 55 49C55 43 59.2 37.5 64 31Z" fill="#FFD98A" opacity="0.9"/>
+    <path d="M36 31L38 36L43 38L38 40L36 45L34 40L29 38L34 36Z" fill="#FF8A24" opacity="0.78"/>
+    <circle cx="91" cy="29" r="3" fill="#FF9A36" opacity="0.72"/>
+    <path d="M12 74C24 66 37 62 52 62H98C105 62 110 66 110 72C110 78 105 82 98 82H78L74 91H88C95 91 100 96 100 102V106C100 109 98 111 95 111H33C30 111 28 109 28 106V102C28 96 33 91 40 91H54L50 82H43C32 82 22 79 12 74Z" fill="url(#forge-word-light-metal)"/>
+    <path d="M24 70C33 66 42 65 52 65H96" fill="none" stroke="#817770" stroke-width="2" stroke-linecap="round" opacity="0.38"/>
+  </g>
+  <text x="128" y="84" fill="#171310" font-family="SF Pro Display, Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="56" font-weight="650" letter-spacing="-1.4">Forge</text>
+</svg>

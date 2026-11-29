@@ -1,11 +1,11 @@
-# Powermove Admin
+# Forge Admin
 
 The admin panel at `admin.trypowermove.com`: SvelteKit on Cloudflare Workers
 (`@sveltejs/adapter-cloudflare`), styled like the desktop's Settings screen
 from `@powermove/tokens`.
 
 Only users with an `admins` row can use it (see `apps/cloud/README.md` › Admins).
-The server keeps the Powermove session token in an httpOnly cookie on this
+The server keeps the Forge session token in an httpOnly cookie on this
 origin and calls the API server-to-server: the `CLOUD` service binding in
 production, a plain fetch to `API_ORIGIN` locally. The browser only visits the
 API for Google sign-in (`/v1/auth/web`) and the email-code verification page.

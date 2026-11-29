@@ -507,10 +507,14 @@ fn provider_turns_that_complete_without_text_are_successful() {
     );
     let exited = exec.exited(Some(0), None);
     for effect in [codex, claude, exited] {
-        assert!(matches!(
-            effect.events.as_slice(),
-            [Event::Completed { result: RunResult::Success { text, .. }, .. }] if text.is_empty()
-        ), "{:?}", effect.events);
+        assert!(
+            matches!(
+                effect.events.as_slice(),
+                [Event::Completed { result: RunResult::Success { text, .. }, .. }] if text.is_empty()
+            ),
+            "{:?}",
+            effect.events
+        );
     }
 }
 
@@ -523,7 +527,13 @@ fn nonzero_exec_exit_stays_a_failure() {
     );
     assert!(matches!(
         exec.exited(Some(1), None).events.as_slice(),
-        [Event::Completed { result: RunResult::Failure { cancelled: false, .. }, .. }]
+        [Event::Completed {
+            result: RunResult::Failure {
+                cancelled: false,
+                ..
+            },
+            ..
+        }]
     ));
 }
 

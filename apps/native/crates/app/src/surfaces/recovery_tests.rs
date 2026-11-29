@@ -20,7 +20,7 @@ fn ask_exact_copy_and_safe_keyboard() {
         let a = ask_recovery("Launch Film", truncated, true, false);
         assert_eq!(
             a.message,
-            "Powermove quit unexpectedly while “Launch Film” had unsaved changes."
+            "Forge quit unexpectedly while “Launch Film” had unsaved changes."
         );
         assert_eq!(
             a.informative,
@@ -33,7 +33,10 @@ fn ask_exact_copy_and_safe_keyboard() {
                 }
             )
         );
-        assert_eq!(labels(&a), ["Recover", "Open as Copy", "Discard Edits", "Cancel"]);
+        assert_eq!(
+            labels(&a),
+            ["Recover", "Open as Copy", "Discard Edits", "Cancel"]
+        );
         // Escape cancels the open; it never answers Open as Copy (run 22).
         assert_eq!(on_escape(&a), Some(Action::Cancel));
         assert_eq!(on_return(&a), Some(Action::Recover));
@@ -81,7 +84,9 @@ fn kernel_reply_uses_ticket_and_exact_decisions() {
     }
     // Cancel decides nothing: the open it prepared is forgotten instead.
     assert!(p.decision(Action::Cancel).is_none());
-    assert!(matches!(p.forget(), ShellCall::ForgetRecovery { ticket } if ticket == "synthetic-ticket"));
+    assert!(
+        matches!(p.forget(), ShellCall::ForgetRecovery { ticket } if ticket == "synthetic-ticket")
+    );
     assert!(p.decision(Action::Discard).is_none());
     let p = PreparedRecovery::from_reply(&reply, "Synthetic", true, true).unwrap();
     assert!(matches!(
@@ -161,7 +166,10 @@ fn unrecoverable_reply_never_leaks_diagnostics_or_discards() {
 }
 #[test]
 fn reopening_after_a_stop_says_so_and_keeps_the_choices() {
-    let a = after_stop(ask_recovery("Launch Film", false, false, false), "Launch Film");
+    let a = after_stop(
+        ask_recovery("Launch Film", false, false, false),
+        "Launch Film",
+    );
     assert_eq!(
         a.message,
         "“Launch Film” stopped after an internal error with unsaved changes."
@@ -194,7 +202,7 @@ fn unrecoverable_says_what_could_not_be_recovered() {
     );
     assert!(
         a.informative
-            .contains("They’re kept with Powermove’s recovery data."),
+            .contains("They’re kept with Forge’s recovery data."),
         "{}",
         a.informative
     );
@@ -208,7 +216,10 @@ fn after_a_quit_signal_the_offer_is_plain() {
     let a = ask_recovery("Launch Film", false, true, true);
     assert_eq!(
         a.message,
-        "Powermove quit before the changes to “Launch Film” were saved."
+        "Forge quit before the changes to “Launch Film” were saved."
     );
-    assert_eq!(labels(&a), ["Recover", "Open as Copy", "Discard Edits", "Cancel"]);
+    assert_eq!(
+        labels(&a),
+        ["Recover", "Open as Copy", "Discard Edits", "Cancel"]
+    );
 }

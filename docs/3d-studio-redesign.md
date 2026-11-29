@@ -1,4 +1,4 @@
-# 3D, redesigned: Powermove Studio
+# 3D, redesigned: Forge Studio
 
 Status: proposal, 2026-10-29. Nothing here is built yet.
 
@@ -34,7 +34,7 @@ What still fails the brief (powerful, extremely fast, intuitive, realistic):
    set light positions with xyz numbers and keep two shading modes in their
    heads. Professional material work means editing a node graph.
 4. **The engine has no specialty.** three.js, EEVEE and Cycles are built for
-   any scene. Powermove's 3D is almost always *a few hero objects in a
+   any scene. Forge's 3D is almost always *a few hero objects in a
    studio with a moving camera*, and nothing takes advantage of that.
 
 ## 2. The idea in one sentence
@@ -60,7 +60,7 @@ open worlds, crowds or terrain.
 
 The benchmark is Apple's "The new iPad mini: Thinner. Lighter.
 Ultraportable." (youtube.com/watch?v=3pQYJ_Um7YI, published 2026-10-26).
-The goal is that a film like it can be made **entirely in Powermove**.
+The goal is that a film like it can be made **entirely in Forge**.
 
 ### What the film actually is
 
@@ -79,7 +79,7 @@ Rough share of screen time:
 | ~35% | **Kinetic type** on the flat background | Word-by-word reveals with blur and fade; key words in a blue-to-purple gradient; a handwritten wordmark that writes on; a hand-drawn underline that writes on; a line that shrinks and settles; legal fine print |
 | ~17% | **Graphic effects** | A radial light-streak burst out of the wallpaper; animated rainbow-gradient type on black; embossed metal chip lettering under a moving light; a chip with an iridescent glow that blurs away; a light-leak flash; a glowing orb, and a glowing pill where text types in with a caret |
 
-### What that means for Powermove
+### What that means for Forge
 
 1. **The 3D is exactly the narrow product case.** It is one device on a clean
    background with soft studio light and a faint contact shadow, plus the
@@ -110,7 +110,7 @@ Rough share of screen time:
    composite a hand plate (footage or a still with a matte) and parent the
    3D device to it, with a shadow and contact pass. A CG hand is out of
    scope.
-5. **Kinetic type is a third of the film**, and it is 2D. Powermove's text
+5. **Kinetic type is a third of the film**, and it is 2D. Forge's text
    animators (stagger, blur, opacity, offset) and stroke trim cover most of
    it. Check and fill these gaps:
    - gradient fill on single words;
@@ -130,12 +130,12 @@ Rough share of screen time:
 
 ### Acceptance test
 
-Rebuild this 59-second film in Powermove, shot for shot:
+Rebuild this 59-second film in Forge, shot for shot:
 
 - a CAD-quality tablet model and a Pencil;
 - screen recordings and videos for the screen;
 - one hand plate;
-- type and effects made in Powermove.
+- type and effects made in Forge.
 
 Include it in the corpus (4.6) and make it the Phase 3 gate. Judge the
 rebuild side by side with the reference.
@@ -313,7 +313,7 @@ The 3D system on `main` and the Blender branch never shipped, so Studio
 
 ### 4.1a Platforms and the GPUI rewrite
 
-Powermove ships on macOS only. Studio is built for the Mac first, but in a
+Forge ships on macOS only. Studio is built for the Mac first, but in a
 way that keeps a Windows port cheap and lets it move from today's Electron
 shell to the planned GPUI interface without changes.
 
@@ -353,7 +353,7 @@ shell to the planned GPUI interface without changes.
 
 ### 4.1b No web build
 
-Web animation export was removed from Powermove (2026-10-29), so Studio needs
+Web animation export was removed from the original Powermove app (2026-10-29), so Studio needs
 no browser or WebAssembly build. Every output (viewer, video, image
 sequence, agent frames) goes through the native engine.
 
@@ -404,7 +404,7 @@ Each item below is aimed at product photography:
   - Hero-wavelength spectral sampling in Refine and Final handles dispersion
     and colored glass.
   - Output goes through **Khronos PBR Neutral** (true product color) or
-    **AgX** (filmic) into Powermove's existing color and HDR pipeline.
+    **AgX** (filmic) into Forge's existing color and HDR pipeline.
 
 ### 4.3a Reflections
 
@@ -548,7 +548,7 @@ not.
 | **0. Spike** | Standalone Rust binary: the bottle, headphones and Chrome room scenes, Studio rig, Live + Refine on a base M1 Air | 60 fps Live at 1080p with ray-traced reflections; Refine clean ≤ 2 s; side-by-side with the PBRT reference that a designer can't reliably tell apart |
 | **1. Engine core** | `pm-render/src/studio/`: OpenPBR materials, area lights, reflections, set, camera, color; recipes and modifiers in Rust; Blender code deleted; viewer via the existing bridge | Corpus within the quality bar against the PBRT reference; base-machine gates hold inside the app |
 | **2. Studio UX** | Auto-studio on import, highlight painting, material shelf, Shots, no Draft/Rendered switch, agent ops | Usability: a first-time user gets a publishable shot in < 5 minutes unaided |
-| **3. Final output** | Export through Final tier, motion blur, DOF, denoise, temporal stability; live screen compositions; instances and variants | Export parity with viewer when paused; no flicker in the corpus turntables; the 2a reference film rebuilt shot for shot in Powermove |
+| **3. Final output** | Export through Final tier, motion blur, DOF, denoise, temporal stability; live screen compositions; instances and variants | Export parity with viewer when paused; no flicker in the corpus turntables; the 2a reference film rebuilt shot for shot in Forge |
 | **4. Hard materials** | Glass dispersion, caustics on the floor, subsurface, exploded views, CAD (STEP) import, Gaussian-splat products | Per-feature gates |
 
 ## 6. Risks and open questions

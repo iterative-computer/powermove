@@ -1,4 +1,4 @@
-# Powermove Cloud
+# Forge Cloud
 
 The hosted backend for the desktop app: a Hono Worker on Cloudflare that runs
 identity, the extension Store, billing (Stripe) and Aero inference. Postgres on Neon through Drizzle, R2 for
@@ -119,7 +119,7 @@ AI simulator stream slowly, for trying a client abort.
 The pieces run on their own too: `bun run dev:stripe` (fake Stripe on :12111,
 webhooks to :8787), `bun run dev:ai` (simulator on :4010) and `bun run
 dev:local`; `.dev.vars.example` has the matching values. `bun run
-stripe:setup` creates the two products ("Powermove Aerolite", "Powermove
+stripe:setup` creates the two products ("Forge Aerolite", "Forge
 Aero") and monthly prices by lookup key, once, against whatever
 `STRIPE_SECRET_KEY` (and `STRIPE_API_BASE`, loopback only) name; it refuses a
 live key without `--live`.
@@ -176,7 +176,7 @@ For Google sign-in instead, run `bun run dev:emulate` from `apps/cloud` in
 another terminal, uncomment the three Google variables in `.dev.vars`, then
 restart `dev:local`. The emulator offers Jude and Mara accounts. The OAuth
 callback uses `powermove://`. `dev:local` sets `POWERMOVE_DEV_PROTOCOL=1` to
-request registration of the development app. Verify that Return to Powermove
+request registration of the development app. Verify that Return to Forge
 actually reaches that app: macOS may route to another installed copy or fail
 to recognize an unbundled development runtime. A successful browser callback
 alone does not prove desktop sign-in; verify the packaged app handoff before launch.
@@ -380,7 +380,7 @@ Never set that in production.
 ## Local sign-in with the Google emulator
 
 Run `bun run dev:emulate` alongside `bun run dev`. The emulator seeds the
-OAuth client `powermove-local` and two users, `jude@example.com` and
+OAuth client `forge-local` and two users, `jude@example.com` and
 `mara@example.com`. Its consent page offers a button for each seeded user;
 clicking one posts the user's email and OAuth request fields to
 `/o/oauth2/v2/auth/callback`.
@@ -388,8 +388,8 @@ clicking one posts the user's email and OAuth request fields to
 Put these values in local `.dev.vars`:
 
 ```dotenv
-GOOGLE_CLIENT_ID=powermove-local
-GOOGLE_CLIENT_SECRET=powermove-local-secret
+GOOGLE_CLIENT_ID=forge-local
+GOOGLE_CLIENT_SECRET=forge-local-secret
 GOOGLE_DISCOVERY_URL=http://localhost:4002/.well-known/openid-configuration
 APP_ORIGIN=http://localhost:8787
 DEV_LOG_OTP=1

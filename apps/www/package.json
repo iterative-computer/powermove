@@ -1,9 +1,9 @@
 {
-  "name": "@powermove/www",
+  "name": "@forge/www",
   "license": "AGPL-3.0-or-later",
   "version": "0.0.0",
   "private": true,
-  "description": "Powermove marketing website (SvelteKit, prerendered static output).",
+  "description": "Forge marketing website (SvelteKit, prerendered static output).",
   "type": "module",
   "scripts": {
     "predev": "bun run --cwd ../../packages/player build",

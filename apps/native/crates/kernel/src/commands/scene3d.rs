@@ -9,7 +9,7 @@ use super::{
     values,
 };
 use crate::error::CommandError;
-#[path="scene3d_import.rs"]
+#[path = "scene3d_import.rs"]
 mod import_placement;
 use pm_model::Value;
 use pm_scene3d::{
@@ -79,9 +79,16 @@ impl Scene3dCommand {
                     .lookup(&["assets".into(), asset_id.as_str().into()])
                     .ok_or_else(|| invalid("3D import metadata is missing"))?
                     .to_value();
-                let mut expected=import_metadata(asset_id,receipt);
-                if current.get("native3dBounds").is_none(){expected.as_object_mut().unwrap().remove("native3dBounds");}
-                if current.get("native3dMaterials").is_none(){expected.as_object_mut().unwrap().remove("native3dMaterials");}
+                let mut expected = import_metadata(asset_id, receipt);
+                if current.get("native3dBounds").is_none() {
+                    expected.as_object_mut().unwrap().remove("native3dBounds");
+                }
+                if current.get("native3dMaterials").is_none() {
+                    expected
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("native3dMaterials");
+                }
                 if current != pm_scene3d::to_model(&expected) {
                     return Err(invalid("3D import source changed; recover again"));
                 }
@@ -309,7 +316,10 @@ fn apply(
     // Content structural updates precede channel writes so a material-map edit
     // cannot restore the previous material channels later in the same plan.
     actions.sort_by_key(|a| {
-        if matches!(a, Action::Data { .. } | Action::StagedData { .. } | Action::Extrusion { .. }) {
+        if matches!(
+            a,
+            Action::Data { .. } | Action::StagedData { .. } | Action::Extrusion { .. }
+        ) {
             0
         } else {
             1
@@ -317,21 +327,42 @@ fn apply(
     });
     for action in actions {
         match action {
-            Action::Extrusion { id, data, enable_three_d } => {
+            Action::Extrusion {
+                id,
+                data,
+                enable_three_d,
+            } => {
                 guard(cx, &id, "3d")?;
-                let (loc, mut layer)=cx.layer_mut_checked(&id)?;
-                let before=layer.clone();
-                let content=values::obj(&mut layer).get_mut("d").ok_or_else(||invalid("Missing layer content"))?;
-                values::obj(content).insert("extrusion",pm_scene3d::to_model(&data));
+                let (loc, mut layer) = cx.layer_mut_checked(&id)?;
+                let before = layer.clone();
+                let content = values::obj(&mut layer)
+                    .get_mut("d")
+                    .ok_or_else(|| invalid("Missing layer content"))?;
+                values::obj(content).insert("extrusion", pm_scene3d::to_model(&data));
                 if cx.origin().is_generated() {
-                    for (name,path) in all(&before) {
-                        if properties::locked_intent(&before,&name) && channels::get(&before,&path)!=channels::get(&layer,&path) {
-                            return Err(CommandError::PreservedHandEdit {layer_id:id.clone(),channel:name});
+                    for (name, path) in all(&before) {
+                        if properties::locked_intent(&before, &name)
+                            && channels::get(&before, &path) != channels::get(&layer, &path)
+                        {
+                            return Err(CommandError::PreservedHandEdit {
+                                layer_id: id.clone(),
+                                channel: name,
+                            });
                         }
                     }
                 }
-                normalize_key_ids(&mut layer);cx.put_layer(&loc,layer)?;
-                if enable_three_d { LayerCommand::Set {layer_id:id,patch:LayerPatch{three_d:Some(true),..Default::default()}}.plan(cx)?; }
+                normalize_key_ids(&mut layer);
+                cx.put_layer(&loc, layer)?;
+                if enable_three_d {
+                    LayerCommand::Set {
+                        layer_id: id,
+                        patch: LayerPatch {
+                            three_d: Some(true),
+                            ..Default::default()
+                        },
+                    }
+                    .plan(cx)?;
+                }
             }
             Action::RenderQuality { quality } => {
                 let quality = pm_scene3d::quality::validate(quality).map_err(invalid)?;
@@ -520,13 +551,22 @@ fn fresh_keys(v: &mut Value, replace: bool) {
     }
 }
 pub(crate) fn path(layer: &Value, channel: &str) -> Option<Vec<Step>> {
-    let parts:Vec<_>=channel.split('.').collect();
-    let extrusion=match parts.as_slice() {
-        ["geo",field]=>Some(vec![key("d"),key("extrusion"),key("p"),key(field)]),
-        ["ms",surface,field] if pm_scene3d::extrusion::SURFACES.contains(surface)=>Some(vec![key("d"),key("extrusion"),key("surfaces"),key(surface),key("properties"),key(field)]),
-        _=>None,
+    let parts: Vec<_> = channel.split('.').collect();
+    let extrusion = match parts.as_slice() {
+        ["geo", field] => Some(vec![key("d"), key("extrusion"), key("p"), key(field)]),
+        ["ms", surface, field] if pm_scene3d::extrusion::SURFACES.contains(surface) => Some(vec![
+            key("d"),
+            key("extrusion"),
+            key("surfaces"),
+            key(surface),
+            key("properties"),
+            key(field),
+        ]),
+        _ => None,
     };
-    if let Some(path)=extrusion {return channels::get(layer,&path).is_some().then_some(path);}
+    if let Some(path) = extrusion {
+        return channels::get(layer, &path).is_some().then_some(path);
+    }
     let def = layer.get("d")?.get("definition")?.as_str()?;
     let (prefix, key_name) = channel.split_once('.')?;
     let parts: Vec<_> = channel.split('.').collect();
@@ -602,9 +642,13 @@ pub(crate) fn path(layer: &Value, channel: &str) -> Option<Vec<Step>> {
 }
 pub(crate) fn all(layer: &Value) -> Vec<(String, Vec<Step>)> {
     let mut out = vec![];
-    if layer.get("d").and_then(|d|d.get("extrusion")).is_some() && let Ok(json)=pm_scene3d::from_model(layer) {
-        for (name,_) in pm_scene3d::extrusion::channels(&json) {
-            if let Some(p)=path(layer,&name){out.push((name,p));}
+    if layer.get("d").and_then(|d| d.get("extrusion")).is_some()
+        && let Ok(json) = pm_scene3d::from_model(layer)
+    {
+        for (name, _) in pm_scene3d::extrusion::channels(&json) {
+            if let Some(p) = path(layer, &name) {
+                out.push((name, p));
+            }
         }
     }
     for prefix in ["m", "light", "camera", "environment"] {
@@ -1570,7 +1614,9 @@ pub fn resolve_scene_with_camera(
                 if has_ancestor(node) {
                     scope.world3d(node, t, false)
                 } else {
-                    scope.local3d(node, t).map(|local| multiply(&IDENTITY4, &local))
+                    scope
+                        .local3d(node, t)
+                        .map(|local| multiply(&IDENTITY4, &local))
                 }
             }) {
                 return result;
@@ -1594,7 +1640,9 @@ pub fn resolve_scene_with_camera(
                 if pm_eval::node::truthy(node.get("group")) {
                     scope.world_opacity(node, t)
                 } else {
-                    scope.num(node, "opacity", t).map(|n| (n / 100.).clamp(0., 1.))
+                    scope
+                        .num(node, "opacity", t)
+                        .map(|n| (n / 100.).clamp(0., 1.))
                 }
             }) {
                 return result.and_then(|opacity| {

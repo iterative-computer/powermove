@@ -552,11 +552,25 @@ fn paste_keeps_a_matte_in_the_target_and_clears_an_absent_one() {
         ("foreign", "without-matte", None),
     ] {
         let mut copied = layer(&s, "box");
-        copied.as_object_mut().unwrap().insert("matteSource", Value::from(matte));
-        run(&mut s, LayerCommand::Paste {
-            comp: None, layers: vec![copied], new_ids: vec![id.into()], index: None, time: None, foreign: false,
-        });
-        assert_eq!(layer(&s, id).get("matteSource").and_then(Value::as_str), expected);
+        copied
+            .as_object_mut()
+            .unwrap()
+            .insert("matteSource", Value::from(matte));
+        run(
+            &mut s,
+            LayerCommand::Paste {
+                comp: None,
+                layers: vec![copied],
+                new_ids: vec![id.into()],
+                index: None,
+                time: None,
+                foreign: false,
+            },
+        );
+        assert_eq!(
+            layer(&s, id).get("matteSource").and_then(Value::as_str),
+            expected
+        );
     }
 }
 
@@ -567,8 +581,17 @@ fn paste_keeps_a_matte_in_the_target_and_clears_an_absent_one() {
 fn a_foreign_paste_clears_bindings_outside_the_pasted_set() {
     // The target has a group "g" as well as the layer "top".
     let mut s = store_with(|p| {
-        let layers = p.as_object_mut().unwrap().get_mut("layers").unwrap().as_array_mut().unwrap();
-        layers.insert(0, parse(r#"{"id":"g","type":"group","name":"G","from":0,"dur":10,"p":{}}"#).unwrap());
+        let layers = p
+            .as_object_mut()
+            .unwrap()
+            .get_mut("layers")
+            .unwrap()
+            .as_array_mut()
+            .unwrap();
+        layers.insert(
+            0,
+            parse(r#"{"id":"g","type":"group","name":"G","from":0,"dur":10,"p":{}}"#).unwrap(),
+        );
     });
     let source = layer(&s, "box");
     let bound = |id: &str, to: &str| {
@@ -588,30 +611,67 @@ fn a_foreign_paste_clears_bindings_outside_the_pasted_set() {
         );
         l
     };
-    let input = |l: &Value| get(l, &["fx"]).as_array().unwrap()[0].get("inputs").unwrap()
-        .get("map").unwrap().get("layerId").cloned().unwrap();
-    for (foreign, id, kept) in [(true, "foreign-child", None), (false, "local-child", Some("top"))] {
-        run(&mut s, LayerCommand::Paste {
-            comp: None, layers: vec![bound("child", "top")], new_ids: vec![id.into()], index: None, time: None, foreign,
-        });
+    let input = |l: &Value| {
+        get(l, &["fx"]).as_array().unwrap()[0]
+            .get("inputs")
+            .unwrap()
+            .get("map")
+            .unwrap()
+            .get("layerId")
+            .cloned()
+            .unwrap()
+    };
+    for (foreign, id, kept) in [
+        (true, "foreign-child", None),
+        (false, "local-child", Some("top")),
+    ] {
+        run(
+            &mut s,
+            LayerCommand::Paste {
+                comp: None,
+                layers: vec![bound("child", "top")],
+                new_ids: vec![id.into()],
+                index: None,
+                time: None,
+                foreign,
+            },
+        );
         let pasted = layer(&s, id);
         for key in ["parent", "matteSource"] {
-            assert_eq!(pasted.get(key).and_then(Value::as_str), kept, "{key}, foreign {foreign}");
+            assert_eq!(
+                pasted.get(key).and_then(Value::as_str),
+                kept,
+                "{key}, foreign {foreign}"
+            );
         }
         assert_eq!(
             pasted.get("group").and_then(Value::as_str),
             kept.map(|_| "g"),
             "group, foreign {foreign}"
         );
-        assert_eq!(input(&pasted).as_str(), kept, "effect input, foreign {foreign}");
+        assert_eq!(
+            input(&pasted).as_str(),
+            kept,
+            "effect input, foreign {foreign}"
+        );
     }
     // A parent pasted with its child still binds it.
     let mut parent = source.clone();
-    parent.as_object_mut().unwrap().insert("id", Value::from("p"));
-    run(&mut s, LayerCommand::Paste {
-        comp: None, layers: vec![parent, bound("c", "p")], new_ids: vec!["np".into(), "nc".into()],
-        index: None, time: None, foreign: true,
-    });
+    parent
+        .as_object_mut()
+        .unwrap()
+        .insert("id", Value::from("p"));
+    run(
+        &mut s,
+        LayerCommand::Paste {
+            comp: None,
+            layers: vec![parent, bound("c", "p")],
+            new_ids: vec!["np".into(), "nc".into()],
+            index: None,
+            time: None,
+            foreign: true,
+        },
+    );
     let child = layer(&s, "nc");
     assert_eq!(child.get("parent").and_then(Value::as_str), Some("np"));
     assert_eq!(child.get("matteSource").and_then(Value::as_str), Some("np"));
@@ -637,25 +697,71 @@ fn pasted_embedded_media_is_admitted_atomically_with_the_layer() {
         originals: vec![],
     };
     let mut clipboard = layer(&s, "clip");
-    clipboard.as_object_mut().unwrap().get_mut("d").unwrap().as_object_mut().unwrap()
+    clipboard
+        .as_object_mut()
+        .unwrap()
+        .get_mut("d")
+        .unwrap()
+        .as_object_mut()
+        .unwrap()
         .insert("asset", Value::from("pasted-image"));
     let paste = |id: &str| LayerCommand::Paste {
-        comp: None, layers: vec![clipboard.clone()], new_ids: vec![id.into()], index: None, time: None, foreign: false,
+        comp: None,
+        layers: vec![clipboard.clone()],
+        new_ids: vec![id.into()],
+        index: None,
+        time: None,
+        foreign: false,
     };
-    assert!(s.transact("Paste", Origin::Interface, &[asset.clone().into(), paste("top").into()]).is_err());
+    assert!(
+        s.transact(
+            "Paste",
+            Origin::Interface,
+            &[asset.clone().into(), paste("top").into()]
+        )
+        .is_err()
+    );
     assert!(s.media().get("pasted-image").is_none());
-    assert!(s.root().unwrap().get("assets").unwrap().get("pasted-image").is_none());
+    assert!(
+        s.root()
+            .unwrap()
+            .get("assets")
+            .unwrap()
+            .get("pasted-image")
+            .is_none()
+    );
 
-    s.transact("Paste", Origin::Interface, &[asset.into(), paste("pasted-layer").into()]).unwrap().unwrap();
-    assert_eq!(get(&layer(&s, "pasted-layer"), &["d", "asset"]).as_str(), Some("pasted-image"));
+    s.transact(
+        "Paste",
+        Origin::Interface,
+        &[asset.into(), paste("pasted-layer").into()],
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        get(&layer(&s, "pasted-layer"), &["d", "asset"]).as_str(),
+        Some("pasted-image")
+    );
     let copied = s.media().get("pasted-image").unwrap();
-    let MediaSource::Memory(bytes) = &copied.source else { panic!("clipboard bytes were lost") };
+    let MediaSource::Memory(bytes) = &copied.source else {
+        panic!("clipboard bytes were lost")
+    };
     assert_eq!(bytes.as_ref(), b"synthetic image bytes");
     s.undo().unwrap();
     assert!(!ids(&s).contains(&"pasted-layer".into()));
-    assert!(s.root().unwrap().get("assets").unwrap().get("pasted-image").is_none());
+    assert!(
+        s.root()
+            .unwrap()
+            .get("assets")
+            .unwrap()
+            .get("pasted-image")
+            .is_none()
+    );
     s.redo().unwrap();
-    assert_eq!(get(&layer(&s, "pasted-layer"), &["d", "asset"]).as_str(), Some("pasted-image"));
+    assert_eq!(
+        get(&layer(&s, "pasted-layer"), &["d", "asset"]).as_str(),
+        Some("pasted-image")
+    );
     assert!(s.media().get("pasted-image").is_some());
 }
 
@@ -2120,8 +2226,22 @@ fn g3_speed_ripples_only_its_track_and_undo_restores_everything() {
                 },
             },
         );
-        run(&mut s, LayerCommand::Set { layer_id: "bottom".into(), patch: LayerPatch { from: Some(6.), ..Default::default() } });
-        run(&mut s, TimingCommand::PinTracks { lanes: vec![("clip".into(), 0), ("top".into(), 0), ("bottom".into(), 1)] });
+        run(
+            &mut s,
+            LayerCommand::Set {
+                layer_id: "bottom".into(),
+                patch: LayerPatch {
+                    from: Some(6.),
+                    ..Default::default()
+                },
+            },
+        );
+        run(
+            &mut s,
+            TimingCommand::PinTracks {
+                lanes: vec![("clip".into(), 0), ("top".into(), 0), ("bottom".into(), 1)],
+            },
+        );
         let mut state = pm_kernel::state::StateSnapshot::default();
         let mut ui = pm_kernel::state::UiState::default();
         ui.timeline = parse(if tracks {
@@ -2134,9 +2254,17 @@ fn g3_speed_ripples_only_its_track_and_undo_restores_everything() {
         s.set_runtime_state_for_project("P", state, None);
         let before = s.root().unwrap().to_value();
         let speed: Command = if property {
-            pm_kernel::PropertyCommand::Set(pm_kernel::commands::properties::SetProperty::new("clip", "c.speed", 2.0, 0.0)).into()
+            pm_kernel::PropertyCommand::Set(pm_kernel::commands::properties::SetProperty::new(
+                "clip", "c.speed", 2.0, 0.0,
+            ))
+            .into()
         } else {
-            pm_kernel::ContentCommand::Set { layer_id: "clip".into(), patch: [("speed".into(), Value::from(2.0))].into_iter().collect(), time: 0.0 }.into()
+            pm_kernel::ContentCommand::Set {
+                layer_id: "clip".into(),
+                patch: [("speed".into(), Value::from(2.0))].into_iter().collect(),
+                time: 0.0,
+            }
+            .into()
         };
         run(&mut s, speed);
         assert_eq!(num(&layer(&s, "clip"), &["from"]), 2.);
@@ -2145,7 +2273,11 @@ fn g3_speed_ripples_only_its_track_and_undo_restores_everything() {
             num(&layer(&s, "top"), &["from"]),
             if tracks { 4. } else { 6. }
         );
-        assert_eq!(num(&layer(&s, "bottom"), &["from"]), 6., "another track stays put");
+        assert_eq!(
+            num(&layer(&s, "bottom"), &["from"]),
+            6.,
+            "another track stays put"
+        );
         s.undo().unwrap();
         assert_eq!(s.root().unwrap().to_value(), before);
     }
@@ -2154,8 +2286,23 @@ fn g3_speed_ripples_only_its_track_and_undo_restores_everything() {
 #[test]
 fn g3_intentional_time_remaps_keep_their_authored_length() {
     let mut s = store();
-    run(&mut s, pm_kernel::ContentCommand::Set { layer_id: "clip".into(), patch: [("timeRemap".into(), Value::from(true))].into_iter().collect(), time: 0.0 });
-    run(&mut s, TimingCommand::TrimOut { layer_ids: vec!["clip".into()], time: 20.0 });
+    run(
+        &mut s,
+        pm_kernel::ContentCommand::Set {
+            layer_id: "clip".into(),
+            patch: [("timeRemap".into(), Value::from(true))]
+                .into_iter()
+                .collect(),
+            time: 0.0,
+        },
+    );
+    run(
+        &mut s,
+        TimingCommand::TrimOut {
+            layer_ids: vec!["clip".into()],
+            time: 20.0,
+        },
+    );
     assert_eq!(num(&layer(&s, "clip"), &["dur"]), 18.0);
 }
 
@@ -2221,7 +2368,10 @@ fn duplicate_group_duplicates_all_children_and_nested_subgroups_with_remapped_li
     assert_eq!(arr.len(), 8, "original 4 + duplicated 4");
 
     // Originals stay intact.
-    assert!(arr.iter().any(|l| l.get("id").and_then(Value::as_str) == Some("g1")));
+    assert!(
+        arr.iter()
+            .any(|l| l.get("id").and_then(Value::as_str) == Some("g1"))
+    );
     assert_eq!(
         layer(&s, "c1").get("group").and_then(Value::as_str),
         Some("g1")
@@ -2236,7 +2386,11 @@ fn duplicate_group_duplicates_all_children_and_nested_subgroups_with_remapped_li
         .iter()
         .filter(|l| l.get("group").and_then(Value::as_str) == Some("g1_copy"))
         .collect();
-    assert_eq!(copy_children.len(), 2, "copied BG and copied Inner subgroup");
+    assert_eq!(
+        copy_children.len(),
+        2,
+        "copied BG and copied Inner subgroup"
+    );
 
     let c1_copy = copy_children
         .iter()
@@ -2306,7 +2460,11 @@ fn duplicate_group_and_explicit_child_preserves_caller_ids_without_double_copy()
     );
 
     let arr: Vec<Value> = ids(&s).into_iter().map(|id| layer(&s, &id)).collect();
-    assert_eq!(arr.len(), 6, "3 originals + 3 copies (no double copy of c1)");
+    assert_eq!(
+        arr.len(),
+        6,
+        "3 originals + 3 copies (no double copy of c1)"
+    );
     assert_eq!(
         layer(&s, "c1_new").get("group").and_then(Value::as_str),
         Some("g1_new")

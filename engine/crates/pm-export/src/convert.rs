@@ -162,6 +162,66 @@ pub fn plane_layout(format: InputFormat, width: u32, height: u32) -> Vec<(usize,
     }
 }
 
+fn fresh_plane(samples: usize, rows: usize, wide: bool) -> Plane {
+    Plane {
+        data: if wide {
+            PlaneData::U16(vec![0; samples * rows])
+        } else {
+            PlaneData::U8(vec![0; samples * rows])
+        },
+        row_samples: samples,
+        rows,
+    }
+}
+
+/// Planes ready to be written for `format` at `width` × `height`, keeping
+/// the allocation of every plane of `reused` that already has the right
+/// element type. Reused contents are not read: every conversion path below
+/// writes every sample before the planes are returned.
+fn prepare_planes(format: InputFormat, width: u32, height: u32, reused: Vec<Plane>) -> Vec<Plane> {
+    let layout = plane_layout(format, width, height);
+    if reused.len() != layout.len() {
+        return layout
+            .into_iter()
+            .map(|(samples, rows, wide)| fresh_plane(samples, rows, wide))
+            .collect();
+    }
+    reused
+        .into_iter()
+        .zip(layout)
+        .map(|(mut plane, (samples, rows, wide))| {
+            let matches = match &plane.data {
+                PlaneData::U16(_) => wide,
+                PlaneData::U8(_) => !wide,
+            };
+            if !matches {
+                return fresh_plane(samples, rows, wide);
+            }
+            match &mut plane.data {
+                PlaneData::U16(v) => v.resize(samples * rows, 0),
+                PlaneData::U8(v) => v.resize(samples * rows, 0),
+            }
+            plane.row_samples = samples;
+            plane.rows = rows;
+            plane
+        })
+        .collect()
+}
+
+fn u16_mut(plane: &mut Plane) -> &mut Vec<u16> {
+    match &mut plane.data {
+        PlaneData::U16(v) => v,
+        PlaneData::U8(_) => unreachable!("prepare_planes keeps each plane's element type"),
+    }
+}
+
+fn u8_mut(plane: &mut Plane) -> &mut Vec<u8> {
+    match &mut plane.data {
+        PlaneData::U8(v) => v,
+        PlaneData::U16(_) => unreachable!("prepare_planes keeps each plane's element type"),
+    }
+}
+
 impl EncoderInput {
     /// Checks the planes match the format's layout.
     pub fn validate(&self) -> Result<(), Error> {
@@ -458,8 +518,9 @@ fn decimate(
     }
 }
 
-/// The planes of a 4:2:0 output in one pass over the frame: luma rows
+/// Writes the planes of a 4:2:0 output in one pass over the frame: luma rows
 /// `2y` and `2y + 1`, interleaved CbCr row `y`, and alpha when asked for.
+/// Same-length plane allocations are kept; every sample is written below.
 #[allow(clippy::too_many_arguments)]
 fn planes_420<T: Send + Clone + Default>(
     w: usize,
@@ -470,18 +531,23 @@ fn planes_420<T: Send + Clone + Default>(
     down: Taps,
     luma_code: impl Fn(f64, usize, usize) -> T + Sync,
     chroma_code: impl Fn(f64, usize, usize, u32) -> T + Sync,
-) -> (Vec<T>, Vec<T>, Vec<u8>) {
-    let mut luma = vec![T::default(); w * h];
-    let mut cbcr = vec![T::default(); w * h / 2];
-    let (mut alpha, alpha_len) = if with_alpha {
-        (vec![0u8; w * h], 2 * w)
+    luma: &mut Vec<T>,
+    cbcr: &mut Vec<T>,
+    alpha: &mut Vec<u8>,
+) {
+    luma.resize(w * h, T::default());
+    cbcr.resize(w * h / 2, T::default());
+    let alpha_len = if with_alpha {
+        alpha.resize(w * h, 0);
+        2 * w
     } else {
-        (Vec::new(), 0)
+        alpha.clear();
+        0
     };
     crate::par::planes_with(
-        (&mut luma, 2 * w),
-        (&mut cbcr, w),
-        (&mut alpha, alpha_len),
+        (luma, 2 * w),
+        (cbcr, w),
+        (alpha, alpha_len),
         || RowCache::new(w),
         |cache, cy, l, c, a| {
             for r in 0..2 {
@@ -504,23 +570,6 @@ fn planes_420<T: Send + Clone + Default>(
             }
         },
     );
-    (luma, cbcr, alpha)
-}
-
-fn u16_plane(data: Vec<u16>, row_samples: usize, rows: usize) -> Plane {
-    Plane {
-        data: PlaneData::U16(data),
-        row_samples,
-        rows,
-    }
-}
-
-fn u8_plane(data: Vec<u8>, row_samples: usize, rows: usize) -> Plane {
-    Plane {
-        data: PlaneData::U8(data),
-        row_samples,
-        rows,
-    }
 }
 
 fn working_dimensions(frame: &WorkingFrame) -> Result<(usize, usize), Error> {
@@ -625,6 +674,21 @@ pub fn convert_tagged(
     params: &ConvertParams,
     tags: crate::settings::ColorTags,
     chroma: Chroma,
+) -> Result<EncoderInput, Error> {
+    convert_tagged_reusing(frame, format, params, tags, chroma, Vec::new())
+}
+
+/// [`convert_tagged`], writing into the allocations of `reused` planes when
+/// they match the output layout. Only their memory is reused: every returned
+/// sample is written from `frame`, so the result is bit-for-bit the same as
+/// [`convert_tagged`].
+pub(crate) fn convert_tagged_reusing(
+    frame: &WorkingFrame,
+    format: InputFormat,
+    params: &ConvertParams,
+    tags: crate::settings::ColorTags,
+    chroma: Chroma,
+    reused: Vec<Plane>,
 ) -> Result<EncoderInput, Error> {
     if tags.is_hdr() {
         crate::hdr::validate(tags)?;
@@ -788,109 +852,201 @@ pub fn convert_tagged(
         (code(c * 896.0 + 512.0 + d(x, y, ch), 4.0, 1019.0) as u16) << 6
     };
     // 8-bit 4:2:0: luma, interleaved CbCr (`420v`, `v0a8`) or planar Cb and
-    // Cr (`yuv420p`), and alpha.
-    let planes8 = |with_alpha: bool, planar: bool| {
-        let (luma, cbcr, alpha) = planes_420(w, h, with_alpha, &fill, across, down, luma8, chroma8);
-        let mut planes = vec![u8_plane(luma, w, h)];
+    // Cr (`yuv420p`), and alpha. Planar chroma is split in parallel rows;
+    // the bytes are exactly the interleaved plane's every other sample.
+    let planes8 = |with_alpha: bool, planar: bool, planes: Vec<Plane>| {
+        let mut planes = planes;
+        let mut luma_plane = planes.remove(0);
         if planar {
-            let (cb, cr): (Vec<u8>, Vec<u8>) = cbcr.chunks_exact(2).map(|p| (p[0], p[1])).unzip();
-            planes.push(u8_plane(cb, w / 2, h / 2));
-            planes.push(u8_plane(cr, w / 2, h / 2));
+            let mut cb_plane = planes.remove(0);
+            let mut cr_plane = planes.remove(0);
+            let mut alpha_plane = with_alpha.then(|| planes.remove(0));
+            // The conversion's chroma accumulator is interleaved. The planar
+            // outputs are separate allocations, so split after the frame's
+            // single conversion pass rather than converting anything twice.
+            let mut interleaved = vec![0u8; w * h / 2];
+            {
+                let luma = u8_mut(&mut luma_plane);
+                let mut no_alpha = Vec::new();
+                let alpha = match alpha_plane.as_mut() {
+                    Some(plane) => u8_mut(plane),
+                    None => &mut no_alpha,
+                };
+                planes_420(
+                    w,
+                    h,
+                    with_alpha,
+                    &fill,
+                    across,
+                    down,
+                    luma8,
+                    chroma8,
+                    luma,
+                    &mut interleaved,
+                    alpha,
+                );
+            }
+            {
+                let cb = u8_mut(&mut cb_plane);
+                let cr = u8_mut(&mut cr_plane);
+                crate::par::planes_with(
+                    (cb, w / 2),
+                    (cr, w / 2),
+                    (&mut [] as &mut [u8], 0),
+                    || (),
+                    |_, y, cb_row, cr_row, _| {
+                        let packed = &interleaved[y * w..(y + 1) * w];
+                        for x in 0..w / 2 {
+                            cb_row[x] = packed[x * 2];
+                            cr_row[x] = packed[x * 2 + 1];
+                        }
+                    },
+                );
+            }
+            let mut out = vec![luma_plane, cb_plane, cr_plane];
+            if let Some(plane) = alpha_plane {
+                out.push(plane);
+            }
+            out
         } else {
-            planes.push(u8_plane(cbcr, w, h / 2));
+            let mut chroma_plane = planes.remove(0);
+            let mut alpha_plane = with_alpha.then(|| planes.remove(0));
+            {
+                let luma = u8_mut(&mut luma_plane);
+                let cbcr = u8_mut(&mut chroma_plane);
+                let mut no_alpha = Vec::new();
+                let alpha = match alpha_plane.as_mut() {
+                    Some(plane) => u8_mut(plane),
+                    None => &mut no_alpha,
+                };
+                planes_420(
+                    w, h, with_alpha, &fill, across, down, luma8, chroma8, luma, cbcr, alpha,
+                );
+            }
+            let mut out = vec![luma_plane, chroma_plane];
+            if let Some(plane) = alpha_plane {
+                out.push(plane);
+            }
+            out
         }
-        if with_alpha {
-            planes.push(u8_plane(alpha, w, h));
-        }
-        planes
     };
+    let planes = prepare_planes(format, frame.width, frame.height, reused);
     let planes = match format {
         InputFormat::Y416 => {
-            let mut out = vec![0u16; w * h * 4];
-            crate::par::rows_with(
-                &mut out,
-                w * 4,
-                || (crate::hdr::RowScratch::default(), Vec::new()),
-                |(scratch, hdr_row), y, row| {
-                    // An HDR row's transform, over the whole row at once.
-                    if tags.is_hdr() {
-                        hdr_row.resize(w, ([0.0; 3], 0.0));
-                        light.put(
-                            y,
-                            crate::hdr::output_row(
-                                &frame.rgba[y * w * 4..(y + 1) * w * 4],
-                                params.working,
-                                params.alpha,
-                                tags,
-                                scratch,
-                                hdr_row,
-                            ),
-                        );
-                    }
-                    for x in 0..w {
-                        let (v, a) = if tags.is_hdr() { hdr_row[x] } else { ycc(x, y) };
-                        let o = &mut row[x * 4..x * 4 + 4];
-                        o[0] = code(a * 65535.0, 0.0, 65535.0) as u16;
-                        o[1] = code(v[0] * 56064.0 + 4096.0 + 16.0 * d(x, y, 0), 256.0, 65264.0)
-                            as u16;
-                        o[2] = code(v[1] * 57344.0 + 32768.0 + 16.0 * d(x, y, 1), 256.0, 65264.0)
-                            as u16;
-                        o[3] = code(v[2] * 57344.0 + 32768.0 + 16.0 * d(x, y, 2), 256.0, 65264.0)
-                            as u16;
-                    }
-                },
-            );
-            vec![u16_plane(out, w * 4, h)]
+            let mut plane = planes.into_iter().next().expect("y416 has one plane");
+            {
+                let out = u16_mut(&mut plane);
+                crate::par::rows_with(
+                    out,
+                    w * 4,
+                    || (crate::hdr::RowScratch::default(), Vec::new()),
+                    |(scratch, hdr_row), y, row| {
+                        // An HDR row's transform, over the whole row at once.
+                        if tags.is_hdr() {
+                            hdr_row.resize(w, ([0.0; 3], 0.0));
+                            light.put(
+                                y,
+                                crate::hdr::output_row(
+                                    &frame.rgba[y * w * 4..(y + 1) * w * 4],
+                                    params.working,
+                                    params.alpha,
+                                    tags,
+                                    scratch,
+                                    hdr_row,
+                                ),
+                            );
+                        }
+                        for x in 0..w {
+                            let (v, a) = if tags.is_hdr() { hdr_row[x] } else { ycc(x, y) };
+                            let o = &mut row[x * 4..x * 4 + 4];
+                            o[0] = code(a * 65535.0, 0.0, 65535.0) as u16;
+                            o[1] = code(v[0] * 56064.0 + 4096.0 + 16.0 * d(x, y, 0), 256.0, 65264.0)
+                                as u16;
+                            o[2] =
+                                code(v[1] * 57344.0 + 32768.0 + 16.0 * d(x, y, 1), 256.0, 65264.0)
+                                    as u16;
+                            o[3] =
+                                code(v[2] * 57344.0 + 32768.0 + 16.0 * d(x, y, 2), 256.0, 65264.0)
+                                    as u16;
+                        }
+                    },
+                );
+            }
+            vec![plane]
         }
         InputFormat::V216 => {
-            let mut out = vec![0u16; w * h * 2];
-            crate::par::rows_with(
-                &mut out,
-                w * 2,
-                || RowCache::new(w),
-                |cache, y, row| {
-                    decimate(cache, &fill, y, &[(0, 1.0)], across, w, h);
-                    let line = &cache.rows[y & 3];
-                    for (t, [cb, cr]) in cache.acc.iter().copied().enumerate() {
-                        let (x0, x1) = (2 * t, 2 * t + 1);
-                        let o = &mut row[t * 4..t * 4 + 4];
-                        o[0] =
-                            code(cb * 57344.0 + 32768.0 + 64.0 * d(t, y, 1), 256.0, 65216.0) as u16;
-                        o[1] = code(
-                            line.luma[x0] * 56064.0 + 4096.0 + 64.0 * d(x0, y, 0),
-                            256.0,
-                            65216.0,
-                        ) as u16;
-                        o[2] =
-                            code(cr * 57344.0 + 32768.0 + 64.0 * d(t, y, 2), 256.0, 65216.0) as u16;
-                        o[3] = code(
-                            line.luma[x1] * 56064.0 + 4096.0 + 64.0 * d(x1, y, 0),
-                            256.0,
-                            65216.0,
-                        ) as u16;
-                    }
-                },
-            );
-            vec![u16_plane(out, w * 2, h)]
+            let mut plane = planes.into_iter().next().expect("v216 has one plane");
+            {
+                let out = u16_mut(&mut plane);
+                crate::par::rows_with(
+                    out,
+                    w * 2,
+                    || RowCache::new(w),
+                    |cache, y, row| {
+                        decimate(cache, &fill, y, &[(0, 1.0)], across, w, h);
+                        let line = &cache.rows[y & 3];
+                        for (t, [cb, cr]) in cache.acc.iter().copied().enumerate() {
+                            let (x0, x1) = (2 * t, 2 * t + 1);
+                            let o = &mut row[t * 4..t * 4 + 4];
+                            o[0] = code(cb * 57344.0 + 32768.0 + 64.0 * d(t, y, 1), 256.0, 65216.0)
+                                as u16;
+                            o[1] = code(
+                                line.luma[x0] * 56064.0 + 4096.0 + 64.0 * d(x0, y, 0),
+                                256.0,
+                                65216.0,
+                            ) as u16;
+                            o[2] = code(cr * 57344.0 + 32768.0 + 64.0 * d(t, y, 2), 256.0, 65216.0)
+                                as u16;
+                            o[3] = code(
+                                line.luma[x1] * 56064.0 + 4096.0 + 64.0 * d(x1, y, 0),
+                                256.0,
+                                65216.0,
+                            ) as u16;
+                        }
+                    },
+                );
+            }
+            vec![plane]
         }
-        InputFormat::V420 => planes8(false, false),
-        InputFormat::V0a8 => planes8(true, false),
-        InputFormat::I420 => planes8(false, true),
-        InputFormat::I420a => planes8(true, true),
+        InputFormat::V420 => planes8(false, false, planes),
+        InputFormat::V0a8 => planes8(true, false, planes),
+        InputFormat::I420 => planes8(false, true, planes),
+        InputFormat::I420a => planes8(true, true, planes),
         InputFormat::X420 => {
-            let (luma, cbcr, _) = planes_420(w, h, false, &fill, across, down, luma10, chroma10);
-            vec![u16_plane(luma, w, h), u16_plane(cbcr, w, h / 2)]
+            let mut planes = planes.into_iter();
+            let mut luma_plane = planes.next().expect("x420 has a luma plane");
+            let mut chroma_plane = planes.next().expect("x420 has a chroma plane");
+            {
+                let luma = u16_mut(&mut luma_plane);
+                let cbcr = u16_mut(&mut chroma_plane);
+                let mut no_alpha = Vec::new();
+                planes_420(
+                    w,
+                    h,
+                    false,
+                    &fill,
+                    across,
+                    down,
+                    luma10,
+                    chroma10,
+                    luma,
+                    cbcr,
+                    &mut no_alpha,
+                );
+            }
+            vec![luma_plane, chroma_plane]
         }
         InputFormat::Rgba8 | InputFormat::Rgba16 => {
             // Full-range RGB in the output encoding, straight alpha (PNG), never
             // dithered alpha. Opaque outputs are over black with alpha at full.
+            let mut plane = planes.into_iter().next().expect("RGBA has one plane");
             let (scale, wide) = match format {
                 InputFormat::Rgba8 => (255.0, false),
                 _ => (65535.0, true),
             };
             if wide {
-                let mut out = vec![0u16; w * h * 4];
-                crate::par::rows(&mut out, w * 4, |y, row| {
+                let out = u16_mut(&mut plane);
+                crate::par::rows(out, w * 4, |y, row| {
                     for x in 0..w {
                         let q = rgba_quant(frame, params, x, y, scale);
                         for k in 0..4 {
@@ -898,12 +1054,10 @@ pub fn convert_tagged(
                         }
                     }
                 });
-                vec![u16_plane(out, w * 4, h)]
             } else {
-                let mut out = Vec::new();
-                convert_rgba8_into(frame, params, &mut out)?;
-                vec![u8_plane(out, w * 4, h)]
+                convert_rgba8_into(frame, params, u8_mut(&mut plane))?;
             }
+            vec![plane]
         }
     };
     Ok(EncoderInput {
@@ -1184,6 +1338,99 @@ mod tests {
             tags: ColorTags::Rec709QuickTime,
             dither,
             frame: 0,
+        }
+    }
+
+    #[test]
+    fn reused_planes_write_every_sample_bit_exactly() {
+        let f = frame(34, 18, |x, y| {
+            let n = ((x * 17 + y * 31) % 97) as f32 / 96.0;
+            [
+                n * 1.2 - 0.1,
+                (x as f32 / 33.0) * 0.9,
+                (y as f32 / 17.0) * 1.1 - 0.05,
+                if (x + y) % 5 == 0 { 0.5 } else { 1.0 },
+            ]
+        });
+        let wf = WorkingFrame {
+            width: 34,
+            height: 18,
+            rgba: &f,
+        };
+        for format in [
+            InputFormat::Y416,
+            InputFormat::V216,
+            InputFormat::V420,
+            InputFormat::V0a8,
+            InputFormat::I420,
+            InputFormat::I420a,
+            InputFormat::X420,
+            InputFormat::Rgba8,
+            InputFormat::Rgba16,
+        ] {
+            let alpha = if matches!(
+                format,
+                InputFormat::V0a8 | InputFormat::I420a | InputFormat::Rgba8 | InputFormat::Rgba16
+            ) {
+                AlphaOutput::Straight
+            } else {
+                AlphaOutput::None
+            };
+            for dither in [false, true] {
+                let params = params(alpha, dither);
+                let fresh =
+                    convert_tagged(&wf, format, &params, params.tags, Chroma::Filtered).unwrap();
+                let mut poisoned = fresh.planes.clone();
+                for plane in &mut poisoned {
+                    match &mut plane.data {
+                        PlaneData::U8(v) => v.iter_mut().for_each(|b| *b ^= 0xa5),
+                        PlaneData::U16(v) => v.iter_mut().for_each(|b| *b ^= 0x5aa5),
+                    }
+                }
+                let reused = convert_tagged_reusing(
+                    &wf,
+                    format,
+                    &params,
+                    params.tags,
+                    Chroma::Filtered,
+                    poisoned,
+                )
+                .unwrap();
+                assert_eq!(reused, fresh, "{format:?} dither {dither}");
+            }
+        }
+
+        // Independently of the reuse path, planar chroma is the interleaved
+        // chroma plane's even and odd samples on every row.
+        let params = params(AlphaOutput::Straight, false);
+        let interleaved = convert_tagged(
+            &wf,
+            InputFormat::V0a8,
+            &params,
+            params.tags,
+            Chroma::Filtered,
+        )
+        .unwrap();
+        let planar = convert_tagged(
+            &wf,
+            InputFormat::I420a,
+            &params,
+            params.tags,
+            Chroma::Filtered,
+        )
+        .unwrap();
+        assert_eq!(planar.planes[0], interleaved.planes[0], "luma");
+        assert_eq!(planar.planes[3], interleaved.planes[2], "alpha");
+        let packed = interleaved.planes[1].u8().unwrap();
+        let cb = planar.planes[1].u8().unwrap();
+        let cr = planar.planes[2].u8().unwrap();
+        assert_eq!(cb.len() * 2, packed.len());
+        for i in 0..cb.len() {
+            assert_eq!(
+                (cb[i], cr[i]),
+                (packed[2 * i], packed[2 * i + 1]),
+                "chroma {i}"
+            );
         }
     }
 

@@ -11,7 +11,7 @@ import { DEADLINES, MAX_DRAIN_MS, Meter } from '../src/aero/meter';
 import type { Data } from '../src/db/client';
 
 const chat = (s: Stack, body: Record<string, unknown>, id = `req-h-${crypto.randomUUID().slice(0, 8)}`) =>
-  s.request('/v2/aero/chat/completions', { json: { stream: true, ...body } }, { ...s.user.headers, 'X-Powermove-Request-Id': id });
+  s.request('/v2/aero/chat/completions', { json: { stream: true, ...body } }, { ...s.user.headers, 'X-Forge-Request-Id': id });
 const rowFor = async (data: Data, s: Stack, id: string) => (await data.db.select().from(creditLedger).where(eq(creditLedger.idempotencyKey, `request:${s.user.id}:${id}`)))[0];
 const until = async (check: () => Promise<boolean>, ms = 8000) => { for (let i = 0; i < ms / 20 && !await check(); i++) await new Promise(resolve => setTimeout(resolve, 20)); };
 /** A PNG header for any size (the rest of the file needn't be real: only the header is read). */

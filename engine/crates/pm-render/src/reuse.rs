@@ -537,14 +537,22 @@ impl DrawReuse {
         all: &[&Node],
     ) -> std::sync::Arc<crate::pass_facts::PassFacts> {
         if self.geometry_active {
-            return self.geometry.facts.entry(address(comp.node()))
+            return self
+                .geometry
+                .facts
+                .entry(address(comp.node()))
                 .or_insert_with(|| self.facts.get(comp, all, self.revision))
                 .clone();
         }
         self.facts.get(comp, all, self.revision)
     }
 
-    fn layer_traits(&mut self, comp: &pm_eval::Comp<'_>, id: &JsString, node: &Node) -> &LayerTraits {
+    fn layer_traits(
+        &mut self,
+        comp: &pm_eval::Comp<'_>,
+        id: &JsString,
+        node: &Node,
+    ) -> &LayerTraits {
         const MAX_LAYERS: usize = 65_536;
         let key = (comp.id().clone(), comp.at_root(), id.clone());
         if self.layer_traits.len() >= MAX_LAYERS && !self.layer_traits.contains_key(&key) {
@@ -982,7 +990,12 @@ pub(crate) fn draw<'d>(
     let simple = simple_layer(layer);
     if !simple
         || (b.read_ahead
-            && !b.reuse.as_mut().expect("eligible").layer_traits(scope.comp, &id, layer).static_time)
+            && !b
+                .reuse
+                .as_mut()
+                .expect("eligible")
+                .layer_traits(scope.comp, &id, layer)
+                .static_time)
     {
         b.reuse.as_mut().expect("eligible").stats.planned += 1;
         pm_perf::bump(pm_perf::Counter::DrawReuseMisses);

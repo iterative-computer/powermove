@@ -40,7 +40,7 @@ pub struct Services {
     /// Where releases come from and the keys they must be signed with;
     /// `None` while this build pins no Store key (installs are refused).
     pub source: Option<Arc<store_install::Source>>,
-    /// The Powermove account's registry client, for publishing.
+    /// The Forge account's registry client, for publishing.
     pub account: Arc<dyn Fn() -> crate::cloud::Http + Send + Sync>,
 }
 impl Services {
@@ -781,7 +781,7 @@ impl StoreWindow {
         };
         let rx = Alert::new(
             format!("Uninstall {name}?"),
-            "Its files move to the archive in your Powermove profile, and its settings are kept if you install it again.",
+            "Its files move to the archive in your Forge profile, and its settings are kept if you install it again.",
             vec![
                 Button::new("Cancel", false).default().cancel(),
                 Button::new("Uninstall", true).destructive(),
@@ -1158,7 +1158,7 @@ fn now_seconds() -> u64 {
 fn refusal(error: pm_runtime_v8::Error) -> String {
     match error {
         pm_runtime_v8::Error::Host(message) => message,
-        _ => "Powermove couldn’t change this extension. Try again.".into(),
+        _ => "Forge couldn’t change this extension. Try again.".into(),
     }
 }
 /// A publish form's first problem, as one sentence.
@@ -1187,7 +1187,7 @@ fn problem_text(
 pub(crate) fn publish_sign_in_message(service: bool, window: bool) -> (&'static str, bool) {
     if !service {
         (
-            "Publishing needs a Powermove account, which isn't available in this build yet.",
+            "Publishing needs a Forge account, which isn't available in this build yet.",
             false,
         )
     } else if !window {
@@ -1516,7 +1516,9 @@ impl StoreWindow {
             .p(px(CARD_PAD))
             .corner(t, t.radius.lg)
             .bg(rgb(c.panel))
-            .hover_style(|style| style.bg(rgb(pm_design::mix(c.panel, c.text, t.translucency.hover))))
+            .hover_style(|style| {
+                style.bg(rgb(pm_design::mix(c.panel, c.text, t.translucency.hover)))
+            })
             .when(!t.accessibility.reduce_motion, |card| {
                 card.transitions(|style| style.bg(interaction).w(interaction).h(interaction))
             });
@@ -1857,10 +1859,8 @@ impl StoreWindow {
                                 "Show All",
                                 Some("arrow.right"),
                             )
-                                .on_click(
-                                    cx.listener(move |v, _, _, cx| v.set_page(Page::Kind(i), cx)),
-                                )
-                                .into_any_element()
+                            .on_click(cx.listener(move |v, _, _, cx| v.set_page(Page::Kind(i), cx)))
+                            .into_any_element()
                         });
                         let cards = self.cards(&shelf.id, &shelf.listings, window, cx);
                         out.push(self.section(self.heading(title, all), cards));
@@ -2057,7 +2057,8 @@ impl StoreWindow {
                     .map(|y| (y.id.clone(), y.name.clone())),
             )
             .collect();
-        self.switches.retain(|id, _| wanted.iter().any(|(w, _)| w == id));
+        self.switches
+            .retain(|id, _| wanted.iter().any(|(w, _)| w == id));
         for (id, name) in wanted {
             if self.switches.contains_key(&id) {
                 continue;
@@ -2291,14 +2292,15 @@ impl StoreWindow {
                         name: item.name.clone(),
                     };
                     let busy = self.busy.as_deref() == Some(repo.as_str());
-                    let button = self.button(
-                        format!("store-update-{id}"),
-                        if busy { "Updating…" } else { "Update" },
-                        self.busy.is_none() && self.services.source.is_some(),
-                        true,
-                    )
-                    .on_click(cx.listener(move |v, _, _, cx| v.install(pick.clone(), cx)))
-                    .into_any_element();
+                    let button = self
+                        .button(
+                            format!("store-update-{id}"),
+                            if busy { "Updating…" } else { "Update" },
+                            self.busy.is_none() && self.services.source.is_some(),
+                            true,
+                        )
+                        .on_click(cx.listener(move |v, _, _, cx| v.install(pick.clone(), cx)))
+                        .into_any_element();
                     Some(button)
                 }
                 _ => None,
@@ -2470,7 +2472,10 @@ impl StoreWindow {
         let create = self
             .head_action("store-new-extension", "New Extension…", None)
             .on_click(cx.listener(|v, _, window, cx| v.new_extension(window, cx)));
-        out.push(self.section(self.heading("Made by You", Some(create.into_any_element())), made));
+        out.push(self.section(
+            self.heading("Made by You", Some(create.into_any_element())),
+            made,
+        ));
         out
     }
     /// A made-here extension whose manifest can't be loaded: the card says

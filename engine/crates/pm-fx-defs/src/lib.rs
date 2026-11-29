@@ -8,10 +8,10 @@
 pub mod catalog;
 pub mod grade;
 pub mod graph;
+pub mod handles;
 pub mod inputs;
 pub mod native_effects;
 pub mod spatial;
-pub mod handles;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};

@@ -60,7 +60,9 @@ impl StudioResourceCache {
             inner.warming.clear();
         }
     }
-    fn file_stamp(path: &std::path::Path) -> Option<(std::path::PathBuf, u64, Option<std::time::SystemTime>)> {
+    fn file_stamp(
+        path: &std::path::Path,
+    ) -> Option<(std::path::PathBuf, u64, Option<std::time::SystemTime>)> {
         let meta = std::fs::metadata(path).ok()?;
         Some((path.to_path_buf(), meta.len(), meta.modified().ok()))
     }
@@ -134,7 +136,7 @@ pub struct DocumentSource {
     resources: Mutex<HashMap<String, Arc<pm_scene3d::render::Resource>>>,
     resolved: Mutex<Option<(SceneRequest, Arc<pm_scene3d::service::ResolvedScene>)>>,
     quality_override: Option<(String, Value)>,
-    export_render_scale:f32,
+    export_render_scale: f32,
     camera: super::ViewCamera,
     view_composition: Option<String>,
     environment_maps: Mutex<Vec<(String, Arc<pm_studio3d_engine::environment::EnvironmentMap>)>>,
@@ -198,7 +200,7 @@ impl DocumentSource {
             resources: Mutex::default(),
             resolved: Mutex::default(),
             quality_override: None,
-            export_render_scale:1.,
+            export_render_scale: 1.,
             camera: super::ViewCamera::Active,
             view_composition: None,
             environment_maps: Mutex::default(),
@@ -210,9 +212,12 @@ impl DocumentSource {
             backdrop_owner: Mutex::default(),
         }
     }
-    pub fn with_export_render_scale(mut self, scale:f32)->Result<Self,String> {
-        if !scale.is_finite() || scale<=0. || scale>1. {return Err("Studio render scale must be greater than zero and at most one".into());}
-        self.export_render_scale=scale;Ok(self)
+    pub fn with_export_render_scale(mut self, scale: f32) -> Result<Self, String> {
+        if !scale.is_finite() || scale <= 0. || scale > 1. {
+            return Err("Studio render scale must be greater than zero and at most one".into());
+        }
+        self.export_render_scale = scale;
+        Ok(self)
     }
     pub fn with_refine_observer(mut self, observer: Option<super::RefineObserver>) -> Self {
         self.refine_observer = observer;
@@ -531,15 +536,25 @@ impl DocumentSource {
             ))
         })
     }
-    fn imported_mesh(&self, geometry: &Arc<pm_scene3d::render::Geometry>) -> Result<Arc<Mesh>, String> {
+    fn imported_mesh(
+        &self,
+        geometry: &Arc<pm_scene3d::render::Geometry>,
+    ) -> Result<Arc<Mesh>, String> {
         let key = Arc::as_ptr(geometry) as usize;
-        let mut cache = self.imported_meshes.lock().map_err(|_| "Studio imported mesh cache poisoned")?;
-        if let Some((_, mesh)) = cache.get(&key) { return Ok(mesh.clone()); }
+        let mut cache = self
+            .imported_meshes
+            .lock()
+            .map_err(|_| "Studio imported mesh cache poisoned")?;
+        if let Some((_, mesh)) = cache.get(&key) {
+            return Ok(mesh.clone());
+        }
         let mesh = self.cached_mesh(
             format!("asset:{}", pm_scene3d::render::geometry_key(geometry)),
             || Ok(convert_mesh(geometry)),
         )?;
-        if cache.len() >= 512 { cache.clear(); }
+        if cache.len() >= 512 {
+            cache.clear();
+        }
         cache.insert(key, (geometry.clone(), mesh.clone()));
         Ok(mesh)
     }
@@ -585,7 +600,9 @@ impl DocumentSource {
     }
 }
 impl pm_studio3d_engine::compositor::Source for DocumentSource {
-    fn final_render_scale(&self,_request:&SceneRequest)->Result<f32,String>{Ok(self.export_render_scale)}
+    fn final_render_scale(&self, _request: &SceneRequest) -> Result<f32, String> {
+        Ok(self.export_render_scale)
+    }
     fn needs_materials(&self, request: &SceneRequest) -> Result<bool, String> {
         Ok(!self.material_references(request)?.is_empty())
     }
@@ -680,7 +697,9 @@ impl pm_studio3d_engine::compositor::Source for DocumentSource {
 }
 impl SceneSource for DocumentSource {
     fn refine_progress(&self, request: &SceneRequest, progress: super::RefineProgress) -> bool {
-        self.refine_observer.as_ref().is_none_or(|f| f(request,progress))
+        self.refine_observer
+            .as_ref()
+            .is_none_or(|f| f(request, progress))
     }
     fn layer_failures(
         &self,
@@ -789,11 +808,11 @@ impl SceneSource for DocumentSource {
         Ok(Some(
             pm_studio3d_engine::extract::FinalQuality {
                 sampling: pm_studio3d_engine::sampling::SamplingPolicy {
-                    perceptual_noise:q["perceptualNoise"].as_bool().unwrap_or(false),
-                    edge_multiplier:q["edgeSamplesMultiplier"].as_u64().unwrap_or(4) as u32,
-                    diffuse_bounces:q["diffuseBounces"].as_u64().unwrap_or(0) as u32,
-                    glossy_bounces:q["glossyBounces"].as_u64().unwrap_or(0) as u32,
-                    transmission_bounces:q["transmissionBounces"].as_u64().unwrap_or(0) as u32,
+                    perceptual_noise: q["perceptualNoise"].as_bool().unwrap_or(false),
+                    edge_multiplier: q["edgeSamplesMultiplier"].as_u64().unwrap_or(4) as u32,
+                    diffuse_bounces: q["diffuseBounces"].as_u64().unwrap_or(0) as u32,
+                    glossy_bounces: q["glossyBounces"].as_u64().unwrap_or(0) as u32,
+                    transmission_bounces: q["transmissionBounces"].as_u64().unwrap_or(0) as u32,
                 },
                 min_samples: q["minSamples"].as_u64().unwrap() as u32,
                 max_samples: q["maxSamples"].as_u64().unwrap() as u32,
@@ -1035,7 +1054,9 @@ impl SceneSource for DocumentSource {
                         let basic = source_material.is_some_and(|m| {
                             m.kind == pm_scene3d::render::gltf::MaterialType::Basic
                         });
-                        let index = part.source_material.or((source_material.is_none()).then_some(0));
+                        let index = part
+                            .source_material
+                            .or((source_material.is_none()).then_some(0));
                         let overrides = maps::overrides(object, index, basic);
                         let bound = self.bind_material_maps(
                             request,
@@ -1493,11 +1514,19 @@ mod immutable_mesh_cache_tests {
 
         let mut comp = json!({"id":"test","w":64,"h":64,"fps":30,"dur":1,"layers":[]});
         let object = pm_scene3d::service::new_layer(
-            &comp, "object", "Object", pm_scene3d::schema::Role::Object,
+            &comp,
+            "object",
+            "Object",
+            pm_scene3d::schema::Role::Object,
             json!({"object":{"source":{"primitive":"box"},"material":{"maps":{
                 "color":{"layerId":"video"}, "emissive":{"layerId":"video"}
-            }}}}), json!({}), true, None, 0.,
-        ).unwrap();
+            }}}}),
+            json!({}),
+            true,
+            None,
+            0.,
+        )
+        .unwrap();
         let video = json!({
             "id":"video","name":"Hidden video","type":"video","on":false,"from":0,"dur":1,
             "d":{"asset":"clip","w":6048,"h":3928,"trim":0,"speed":1}
@@ -1508,9 +1537,14 @@ mod immutable_mesh_cache_tests {
             "assets":{"clip":{"id":"clip","kind":"video","w":6048,"h":3928,"fps":60,"dur":1}}
         });
         let doc = pm_kernel::DocumentStore::new_untitled(pm_scene3d::to_model(&project))
-            .snapshot().document;
+            .snapshot()
+            .document;
         let request = SceneRequest {
-            composition: "test".into(), revision: doc.revision(), ticks: 0, width: 64, height: 64,
+            composition: "test".into(),
+            revision: doc.revision(),
+            ticks: 0,
+            width: 64,
+            height: 64,
         };
 
         let mut pending = pm_export::render::MediaPaths::default();
@@ -1524,8 +1558,15 @@ mod immutable_mesh_cache_tests {
         let mut renderer = pm_render::Renderer::headless().unwrap();
         for media in [pending, broken] {
             let source = DocumentSource::new(doc.clone(), media);
-            source.prepare_materials(&mut renderer, &request, Tier::Fast).unwrap();
-            assert!(source.captured_material(&request, "object", &json!({"layerId":"video"})).unwrap().is_none());
+            source
+                .prepare_materials(&mut renderer, &request, Tier::Fast)
+                .unwrap();
+            assert!(
+                source
+                    .captured_material(&request, "object", &json!({"layerId":"video"}))
+                    .unwrap()
+                    .is_none()
+            );
             let scene = source.scene(&request).unwrap();
             assert_eq!(scene.instances.len(), 1);
             assert!(scene.maps.is_none());
@@ -1534,12 +1575,17 @@ mod immutable_mesh_cache_tests {
 
     #[test]
     fn retained_mesh_reuses_storage_and_detects_copy_on_write_edits() {
-        let source = DocumentSource::new(Arc::new(pm_model::Document::new(None, 0)), Default::default());
+        let source = DocumentSource::new(
+            Arc::new(pm_model::Document::new(None, 0)),
+            Default::default(),
+        );
         let mut geometry = Arc::new(pm_scene3d::render::Geometry {
             positions: vec![0., 0., 0., 1., 0., 0., 0., 1., 0.],
             normals: vec![0., 0., 1., 0., 0., 1., 0., 0., 1.],
             uvs: vec![0., 0., 1., 0., 0., 1.],
-            indices: vec![0, 1, 2], indexed: true, groups: vec![],
+            indices: vec![0, 1, 2],
+            indexed: true,
+            groups: vec![],
         });
         let first = source.imported_mesh(&geometry).unwrap();
         let again = source.imported_mesh(&geometry).unwrap();

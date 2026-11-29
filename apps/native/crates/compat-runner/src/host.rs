@@ -148,9 +148,10 @@ pub fn rescan_all() {
 
 /// Settings uses the same per-extension recovery as the panel's Reload.
 pub fn reload_all(id: &str) {
-    HOSTS.lock().unwrap().retain(|inbox| {
-        inbox.send(Input::ReloadExtension(id.to_owned())).is_ok()
-    });
+    HOSTS
+        .lock()
+        .unwrap()
+        .retain(|inbox| inbox.send(Input::ReloadExtension(id.to_owned())).is_ok());
 }
 
 // Weak handles fence a window's owner without retaining or replacing its realm.
@@ -180,7 +181,10 @@ pub fn settle_document(
     for (kernel, project, shared, inbox) in barriers {
         // Windows can start their host before the project finishes opening.
         // Resolve its document now, rather than losing that owner at startup.
-        if kernel.published(&project).is_some_and(|p| p.snapshot.doc_id == document) {
+        if kernel
+            .published(&project)
+            .is_some_and(|p| p.snapshot.doc_id == document)
+        {
             publication = Some(wait_definitions(&inbox, &shared, timeout, stop)?);
         }
     }
@@ -192,26 +196,37 @@ pub fn extension_health(roots: &[PathBuf], timeout: Duration) -> Result<Vec<Valu
     let owners = {
         let mut all = DEFINITION_BARRIERS.lock().unwrap();
         all.retain(|(_, _, shared, _)| shared.strong_count() > 0);
-        all.iter().filter_map(|(_, project, shared, inbox)| {
-            let shared = shared.upgrade()?;
-            (shared.roots == roots && !shared.closing.load(Ordering::Acquire))
-                .then(|| (project.clone(), shared, inbox.clone()))
-        }).collect::<Vec<_>>()
+        all.iter()
+            .filter_map(|(_, project, shared, inbox)| {
+                let shared = shared.upgrade()?;
+                (shared.roots == roots && !shared.closing.load(Ordering::Acquire))
+                    .then(|| (project.clone(), shared, inbox.clone()))
+            })
+            .collect::<Vec<_>>()
     };
     if owners.is_empty() {
-        return Err(Error::Host("There are no live extension owners for this profile.".into()));
+        return Err(Error::Host(
+            "There are no live extension owners for this profile.".into(),
+        ));
     }
     let mut rows = BTreeMap::<String, Value>::new();
     let deadline = std::time::Instant::now() + timeout;
     for (ordinal, (project, owner, inbox)) in owners.into_iter().enumerate() {
         let window = format!("{project}/{ordinal}");
-        wait_definitions(&inbox, &owner, deadline.saturating_duration_since(std::time::Instant::now()), &|| false)?;
+        wait_definitions(
+            &inbox,
+            &owner,
+            deadline.saturating_duration_since(std::time::Instant::now()),
+            &|| false,
+        )?;
         let published = owner.published.lock().unwrap();
         for (id, record) in &published.records {
-            let row = rows.entry(id.clone()).or_insert_with(|| json!({
-                "id":id, "version":record["manifest"]["version"], "enabled":record["enabled"],
-                "health":{}
-            }));
+            let row = rows.entry(id.clone()).or_insert_with(|| {
+                json!({
+                    "id":id, "version":record["manifest"]["version"], "enabled":record["enabled"],
+                    "health":{}
+                })
+            });
             row["health"][&window] = record["health"].clone();
         }
         for row in rows.values_mut() {
@@ -222,8 +237,14 @@ pub fn extension_health(roots: &[PathBuf], timeout: Duration) -> Result<Vec<Valu
     }
     // Extensions first seen in a later owner must still have a record for
     // the earlier owners.
-    let windows: std::collections::BTreeSet<_> = rows.values()
-        .flat_map(|row| row["health"].as_object().into_iter().flat_map(|health| health.keys().cloned()))
+    let windows: std::collections::BTreeSet<_> = rows
+        .values()
+        .flat_map(|row| {
+            row["health"]
+                .as_object()
+                .into_iter()
+                .flat_map(|health| health.keys().cloned())
+        })
         .collect();
     for row in rows.values_mut() {
         for window in &windows {
@@ -448,7 +469,7 @@ fn unavailable(record: &Value) -> Option<(String, String, String)> {
     let why = match health["state"].as_str().unwrap_or("ok") {
         // A D11 Stop: off for this run, whatever the saved preference.
         _ if record["enabled"] == false && health["error"] == "Stopped responding" => {
-            "is off until Powermove restarts"
+            "is off until Forge restarts"
         }
         _ if record["enabled"] == false => "is turned off",
         "disabled" => "is turned off",
@@ -855,7 +876,9 @@ impl StoreViews for ViewEvents {
         true
     }
     fn reload(&self) {
-        let _ = self.inbox.send(Input::ReloadStore(self.id.clone(), self.owner));
+        let _ = self
+            .inbox
+            .send(Input::ReloadStore(self.id.clone(), self.owner));
     }
     fn panel(&self, id: &str, open: bool) {
         let request = json!({"kind":"panel","id":id,"open":open});
@@ -1234,7 +1257,10 @@ impl ExtensionHost {
     pub fn unresponsive_execution(&self) -> Option<u64> {
         let report = self.shared.watchdog.lock().unwrap();
         let (id, realm) = report.as_ref()?;
-        realm.active_execution().filter(|active| active.execution == *id).map(|_| *id)
+        realm
+            .active_execution()
+            .filter(|active| active.execution == *id)
+            .map(|_| *id)
     }
     /// The answer to an `unresponsive` request: stop that task (the realm is
     /// rebuilt without the extension that was activating), or keep waiting.
@@ -1574,8 +1600,8 @@ impl Owner {
             self.send_moved();
             self.send_presented();
             // A notification held for the realm goes as soon as it is free.
-            let held = self.moved.load(Ordering::Acquire) != 0
-                || self.presented.lock().unwrap().is_some();
+            let held =
+                self.moved.load(Ordering::Acquire) != 0 || self.presented.lock().unwrap().is_some();
             let wait = if self.deferred.is_empty() && !held {
                 DISK_POLL
             } else {
@@ -1898,7 +1924,8 @@ impl Owner {
                 self.restart(culprit)
             }
             Input::Unresponsive(generation, execution)
-                if generation == self.writer.generation && watchdog_can_ask(execution, self.asking) =>
+                if generation == self.writer.generation
+                    && watchdog_can_ask(execution, self.asking) =>
             {
                 self.ask_unresponsive(execution)
             }
@@ -2317,7 +2344,7 @@ impl Owner {
                 p.activations += 1;
                 p.ready = false;
             });
-            self.load(&records, "update", &format!(",{},\"enable\"", json!([id])));
+            self.load(records, "update", &format!(",{},\"enable\"", json!([id])));
         } else if let Some(clock) = self.retire_for_rebuild() {
             // Off ends everything it started (its timers, listeners and
             // pending work), not only what it registered: the realm the
@@ -2935,19 +2962,25 @@ impl Owner {
         self.publish_store();
         let records = self.realm_plan();
         self.replay_window();
-        self.load(&records, "boot", "");
+        self.load(records, "boot", "");
         trace(json!({"extensions": "load-asked"}));
     }
     /// Asks the realm for a load pass (`boot`, or `update` with its
     /// arguments) of `records`, with the values their manifests declare
-    /// staged for that pass alone.
-    fn load(&mut self, records: &Value, entry: &str, arguments: &str) {
+    /// staged for that pass alone. The records cross as a staged token too:
+    /// the realm parses them as JSON once rather than compiling every module
+    /// graph into its load's source on every boot and rescan.
+    fn load(&mut self, records: Value, entry: &str, arguments: &str) {
         let Some(live) = &self.realm else { return };
-        let staged = staged_vars(self.config.vars.as_ref(), records);
+        let staged = staged_vars(self.config.vars.as_ref(), &records);
         self.shared.handed(&staged);
         let token = live.host.stage_vars(staged);
+        // The plan's owner gives the one deep copy it made for this realm to
+        // the single-use staging slot rather than cloning every module graph
+        // again only to drop the original immediately afterwards.
+        let plan = live.host.stage_records(records);
         self.eval(&format!(
-            "__compatHost.{entry}({records}{arguments},\"{token}\")"
+            "__compatHost.{entry}(\"{plan}\"{arguments},\"{token}\")"
         ));
     }
     /// A new realm learns the window it lives in before anything activates.
@@ -2990,11 +3023,7 @@ impl Owner {
             .filter(|record| record["confined"] != true && record["surface"] != true)
             .cloned()
             .collect();
-        records.sort_by_key(|record| {
-            !record["id"]
-                .as_str()
-                .is_some_and(|id| used.contains(id))
-        });
+        records.sort_by_key(|record| !record["id"].as_str().is_some_and(|id| used.contains(id)));
         Value::Array(records)
     }
     fn rescan(&mut self) {
@@ -3027,7 +3056,7 @@ impl Owner {
             p.ready = false;
         });
         self.load(
-            &records,
+            records,
             "update",
             &format!(",{},\"rescan\"", Value::Array(changed)),
         );
@@ -3040,7 +3069,11 @@ impl Owner {
     /// rebuilt realm doesn't run into the same hang again.
     fn ask_unresponsive(&mut self, execution: u64) {
         let Some(live) = &self.realm else { return };
-        let Some(active) = live.realm.active_execution().filter(|active| active.execution == execution) else {
+        let Some(active) = live
+            .realm
+            .active_execution()
+            .filter(|active| active.execution == execution)
+        else {
             return;
         };
         let activating = live.events.activating.lock().unwrap().clone();
@@ -3120,7 +3153,7 @@ impl Owner {
             }
             self.shared.update(|p| {
                 p.toasts.push(format!(
-                    "“{name}” is off until Powermove restarts. Turn it on in Settings ▸ Extensions."
+                    "“{name}” is off until Forge restarts. Turn it on in Settings ▸ Extensions."
                 ))
             });
         }
@@ -3153,7 +3186,7 @@ impl Owner {
                 self.publish_records();
                 let records = self.realm_plan();
                 self.replay_window();
-                self.load(&records, "boot", "");
+                self.load(records, "boot", "");
             }
             // No realm will finish this load: it has failed, by name, and
             // nothing waits for it (held frames, exports, stills).
@@ -4136,6 +4169,23 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(publication.settled);
+        // The publication fence is the host's own; the registry entry lands
+        // when the kernel actor commits the registrations transaction, which
+        // no ordering with that fence promises — read it once it is there.
+        fixture.until("the rewrite registered", |_| {
+            fixture
+                .kernel
+                .state()
+                .provider("effects", "fence.fx")
+                .and_then(|p| {
+                    p.definition
+                        .get("label")
+                        .and_then(|l| l.as_str())
+                        .map(str::to_owned)
+                })
+                .as_deref()
+                == Some("After")
+        });
         assert_eq!(
             fixture
                 .kernel
@@ -4152,6 +4202,56 @@ mod tests {
             publication.contributions.unwrap()["effects"][0]["label"],
             "After"
         );
+    }
+    /// A rescan that changed nothing does not reread or recompile the tree:
+    /// the compile memo answers it (each hit is one reuse). A rewrite — even
+    /// one the scan's own stamp could miss between polls — recompiles, and
+    /// the rescan after it reuses the new graph.
+    #[test]
+    fn a_noop_rescan_reuses_compiled_graphs_and_a_rewrite_recompiles() {
+        let root = tempfile::tempdir().unwrap();
+        let extensions = root.path().join("extensions");
+        let source = |label: &str| {
+            format!(
+                "export default function(api){{api.effects.register({{id:'memo.fx',label:'{label}',group:'Test',params:[],frag:'o=src(v_uv);'}})}}"
+            )
+        };
+        extension(&extensions, "memo-mod", &[("index.ts", &source("Before"))]);
+        let fixture = Fixture::start(root);
+        fixture.until("activation", |host| host.is_ready());
+        let directory = extensions.join("memo-mod");
+        let hits = || compile::memo_hits(&directory, "index.ts", 3);
+        let label = || {
+            fixture
+                .kernel
+                .state()
+                .provider("effects", "memo.fx")
+                .and_then(|p| {
+                    p.definition
+                        .get("label")
+                        .and_then(|l| l.as_str())
+                        .map(str::to_owned)
+                })
+        };
+        assert_eq!(label().as_deref(), Some("Before"));
+        // The no-op rescan: the memo serves its compile, nothing reread.
+        let before = hits();
+        fixture.host.inbox.send(Input::Rescan).unwrap();
+        fixture.until("the no-op rescan's reuse", |_| hits() > before);
+        fixture.until("settled again", |host| host.is_ready());
+        assert_eq!(label().as_deref(), Some("Before"), "nothing changed");
+        // The rewrite recompiles: the changed source, not the memoized one.
+        fs::write(directory.join("index.ts"), source("After")).unwrap();
+        fixture.host.inbox.send(Input::Rescan).unwrap();
+        fixture.until("the rewrite is live", |_| {
+            label().as_deref() == Some("After")
+        });
+        fixture.until("settled once more", |host| host.is_ready());
+        // And a rescan after it reuses the new graph, exactly as before.
+        let before = hits();
+        fixture.host.inbox.send(Input::Rescan).unwrap();
+        fixture.until("the second no-op rescan's reuse", |_| hits() > before);
+        assert_eq!(label().as_deref(), Some("After"));
     }
     #[test]
     fn contributed_effects_reach_kernel_registries_and_engine_definitions() {
@@ -4331,6 +4431,8 @@ mod tests {
                    attempt('ask', () => runtime.engine('extension.vars',{id:'needs-key',keys:['API_KEY']}));
                    attempt('token', () => runtime.engine('extension.vars',{token:''}));
                    attempt('bare', () => runtime.engine('extension.vars',{}));
+                   attempt('staged', () => runtime.engine('extension.records',{token:''}));
+                   attempt('planless', () => runtime.engine('extension.records',{}));
                    attempt('records', () => JSON.stringify(api.host.pm.Kernel.loader.records()));
                    attempt('list', () => JSON.stringify(api.extensions.list()));
                    attempt('taker', () => typeof globalThis.__compatVars === 'function' ? String(globalThis.__compatVars()('needs-key')?.API_KEY) : 'gone');
@@ -4380,6 +4482,10 @@ mod tests {
             "the other extension's value: {loot}"
         );
         assert_eq!(loot["own"], json!([]));
+        // A load's records are the host's to hand out, by a token nothing in
+        // the realm can guess: asking with none or an empty one answers null.
+        assert_eq!(loot["staged"], Value::Null);
+        assert_eq!(loot["planless"], Value::Null);
         drop(host);
         drop(actor);
     }
@@ -4392,7 +4498,9 @@ mod tests {
     fn closing_a_window_withdraws_its_start_from_the_admission_queue() {
         let cage = pm_runtime_v8::Admission::cage();
         // Less than a window realm's slice left.
-        let held = cage.hold(cage.budget() - cage.used() - 16 * 1024 * 1024).unwrap();
+        let held = cage
+            .hold(cage.budget() - cage.used() - 16 * 1024 * 1024)
+            .unwrap();
         let waiting = cage.waiting();
         let root = tempfile::tempdir().unwrap();
         extension(
@@ -5144,7 +5252,7 @@ mod tests {
             vec![(
                 "synthetic-hangs".to_owned(),
                 "synthetic-hangs".to_owned(),
-                "is off until Powermove restarts".to_owned()
+                "is off until Forge restarts".to_owned()
             )]
         );
         // D11 Stop is for this run: the saved preference stays on, and the
@@ -5196,13 +5304,21 @@ mod tests {
         let asked = fixture.answer_unresponsive(Some("synthetic-stuck"));
         fixture.host.answer_unresponsive(asked, false);
         assert_eq!(fixture.host.view(), view);
-        fixture.host.inbox.send(Input::Unresponsive(view as u32, asked)).unwrap();
+        fixture
+            .host
+            .inbox
+            .send(Input::Unresponsive(view as u32, asked))
+            .unwrap();
         // The same inbox delivers Wait, the watchdog's repeated tick, then
         // Stop, so the stopped publication proves all three were handled.
         fixture.host.answer_unresponsive(asked, true);
         fixture.until("third rebuild", |host| host.view() == 4 && host.is_ready());
         assert!(
-            !fixture.host.take_requests().iter().any(|r| r["kind"] == "unresponsive"),
+            !fixture
+                .host
+                .take_requests()
+                .iter()
+                .any(|r| r["kind"] == "unresponsive"),
             "Wait must not prompt again for the same task"
         );
         let published = fixture.kernel.published("window").unwrap();
@@ -5279,7 +5395,10 @@ mod tests {
         assert_eq!(request["name"], "synthetic-anonymous", "{request}");
         let place = request["where"].as_str().unwrap_or_default();
         assert!(place.contains(" < "), "its innermost frames: {request}");
-        assert!(request["seconds"].as_f64().is_some_and(|s| s > 0.), "{request}");
+        assert!(
+            request["seconds"].as_f64().is_some_and(|s| s > 0.),
+            "{request}"
+        );
         fixture
             .host
             .answer_unresponsive(request["execution"].as_u64().unwrap(), true);
@@ -5485,7 +5604,8 @@ mod tests {
             thread::sleep(Duration::from_millis(20));
         }
         assert!(
-            seen.iter().any(|(_, note)| note == "waiting for slowstart to start"),
+            seen.iter()
+                .any(|(_, note)| note == "waiting for slowstart to start"),
             "named while it starts: {seen:?}"
         );
         assert_eq!(answer_of(&answered, 1, Duration::from_secs(5)), json!(3));
@@ -6652,7 +6772,9 @@ mod tests {
         );
         let fixture = Fixture::start(root);
         fixture.until("the extension's panel is registered", |host| {
-            host.records().iter().any(|r| r["id"] == "anchor" && r["health"]["state"] == "ok")
+            host.records()
+                .iter()
+                .any(|r| r["id"] == "anchor" && r["health"]["state"] == "ok")
         });
         fixture.host.set_panel("anchor.panel", true);
         let view = fixture.host.view();
@@ -6740,7 +6862,11 @@ mod tests {
     }
     /// The extension's timer: still counting, or not.
     fn ticking(kernel: &KernelHandle) -> bool {
-        let ticks = || stored(kernel, "ticks").and_then(|t| t.as_u64()).unwrap_or(0);
+        let ticks = || {
+            stored(kernel, "ticks")
+                .and_then(|t| t.as_u64())
+                .unwrap_or(0)
+        };
         let before = ticks();
         thread::sleep(Duration::from_millis(300));
         ticks() > before
@@ -6762,8 +6888,15 @@ mod tests {
         });
         assert!(ticking(&fixture.kernel), "its timer runs");
         let off = pm_kernel::state::switch_extension(&fixture.kernel.state(), "toggled", false);
-        fixture.kernel.state_transaction(off.unwrap()).wait().unwrap().unwrap();
-        fixture.until("off: nothing of it is left", |host| toggled_gone(&host.publication()));
+        fixture
+            .kernel
+            .state_transaction(off.unwrap())
+            .wait()
+            .unwrap()
+            .unwrap();
+        fixture.until("off: nothing of it is left", |host| {
+            toggled_gone(&host.publication())
+        });
         assert!(!ticking(&fixture.kernel), "its timer stopped with it");
         // What it would provide stays known, to name it beside a project's
         // effect that needs it.
@@ -6771,7 +6904,10 @@ mod tests {
             fixture.host.publication().provides.get("toggled"),
             Some(&vec!["toggled.tint".to_owned()])
         );
-        assert!(!fixture.kernel.state().extensions["toggled"].enabled, "the saved choice");
+        assert!(
+            !fixture.kernel.state().extensions["toggled"].enabled,
+            "the saved choice"
+        );
         fixture.host.run_command("switcher.on", json!([]));
         fixture.until("on again, without a relaunch", |host| {
             let now = host.publication();
@@ -6782,7 +6918,9 @@ mod tests {
         assert!(fixture.kernel.state().extensions["toggled"].enabled);
         assert!(ticking(&fixture.kernel), "its timer runs again");
         fixture.host.run_command("switcher.off", json!([]));
-        fixture.until("off through the API too", |host| toggled_gone(&host.publication()));
+        fixture.until("off through the API too", |host| {
+            toggled_gone(&host.publication())
+        });
     }
     /// PM-435: the choice survives a relaunch. A host started again on the
     /// saved state leaves the extension off: nothing of it activates.
@@ -6822,15 +6960,19 @@ mod tests {
             }
         };
         let first = start();
-        wait(&first, "first launch", &|now| now.settled && toggled_contributes(now));
+        wait(&first, "first launch", &|now| {
+            now.settled && toggled_contributes(now)
+        });
         let off = pm_kernel::state::switch_extension(&kernel.state(), "toggled", false).unwrap();
         kernel.state_transaction(off).wait().unwrap().unwrap();
         wait(&first, "turned off", &toggled_gone);
         drop(first);
         let again = start();
-        wait(&again, "the next launch leaves it off, the others run", &|now| {
-            toggled_gone(now) && contributes(now, "commands", "switcher.on")
-        });
+        wait(
+            &again,
+            "the next launch leaves it off, the others run",
+            &|now| toggled_gone(now) && contributes(now, "commands", "switcher.on"),
+        );
         assert_eq!(
             again.publication().provides.get("toggled"),
             Some(&vec!["toggled.tint".to_owned()]),
@@ -6841,5 +6983,4 @@ mod tests {
         drop(actor);
     }
     include!("library_panel_tests.rs");
-
 }

@@ -445,10 +445,23 @@ pub fn layer3d_properties(layer: &Node) -> JsResult<Vec<PropEntry<'_>>> {
     let data = node::member(d, "data");
     let modeling = node::member(d, "modeling");
     let mut out = Vec::new();
-    let extrusion=node::member(d,"extrusion");
-    collect_kf(&mut out,node::member(extrusion,"p"),&s("geo"),&js("Geometry Options"));
-    for surface in ["front","bevel","side","back"] {
-        collect_kf(&mut out,node::member(node::member(node::member(extrusion,"surfaces"),surface),"properties"),&s(&format!("ms.{surface}")),&js("Surface Material"));
+    let extrusion = node::member(d, "extrusion");
+    collect_kf(
+        &mut out,
+        node::member(extrusion, "p"),
+        &s("geo"),
+        &js("Geometry Options"),
+    );
+    for surface in ["front", "bevel", "side", "back"] {
+        collect_kf(
+            &mut out,
+            node::member(
+                node::member(node::member(extrusion, "surfaces"), surface),
+                "properties",
+            ),
+            &s(&format!("ms.{surface}")),
+            &js("Surface Material"),
+        );
     }
     if role.is_none() && !node::truthy(modeling) {
         return Ok(out);
@@ -530,7 +543,8 @@ pub fn layer3d_properties(layer: &Node) -> JsResult<Vec<PropEntry<'_>>> {
                 &s("mi"),
                 &js("Part Materials"),
             );
-            for (index, part) in entries_or_empty(node::member(object, "sourceMaterialProperties")) {
+            for (index, part) in entries_or_empty(node::member(object, "sourceMaterialProperties"))
+            {
                 collect_kf(
                     &mut out,
                     part.node(),
@@ -1032,9 +1046,11 @@ mod tests {
 
     #[test]
     fn finds_an_imported_models_part_material_overrides() {
-        let layer = n(r#"{"type":"3d","d":{"definition":"powermove.3d.object","data":{"object":{
+        let layer = n(
+            r#"{"type":"3d","d":{"definition":"powermove.3d.object","data":{"object":{
             "materialProperties":{"opacity":{"v":80,"kf":[]}},
-            "sourceMaterialProperties":{"8":{"roughness":{"v":0.06,"kf":[]}}}}}}}"#);
+            "sourceMaterialProperties":{"8":{"roughness":{"v":0.06,"kf":[]}}}}}}}"#,
+        );
         let get = |k: &str| find_prop(&layer, &JsString::from(k)).unwrap();
         assert!(get("mi.8.roughness").node().is_some());
         assert!(get("mi.opacity").node().is_some());

@@ -155,12 +155,15 @@ impl Host for Recording {
             let _ = lease.read(cx);
         }
         // The view moves with the pans asked for, as the app's does.
-        let pan = self.0.navigation.borrow().iter().fold(point(px(0.), px(0.)), |sum, n| {
-            match n {
+        let pan = self
+            .0
+            .navigation
+            .borrow()
+            .iter()
+            .fold(point(px(0.), px(0.)), |sum, n| match n {
                 Navigate::Pan(by) => sum + *by,
                 _ => sum,
-            }
-        });
+            });
         Some(ViewFrame {
             origin: bounds.origin + point(px(20.), px(20.)) + pan,
             scale: self.0.scale.get().unwrap_or(1.),
@@ -346,7 +349,11 @@ impl Stage {
     fn point_of(&mut self, comp: [f64; 2]) -> Point<Pixels> {
         let origin = bounds(&mut self.vcx, "viewer.gizmos").origin;
         let scale = self.recorder.scale.get().unwrap_or(1.) as f32;
-        origin + point(px(20. + comp[0] as f32 * scale), px(20. + comp[1] as f32 * scale))
+        origin
+            + point(
+                px(20. + comp[0] as f32 * scale),
+                px(20. + comp[1] as f32 * scale),
+            )
     }
     fn drag(
         &mut self,
@@ -408,18 +415,40 @@ fn the_engine_receives_a_box_and_handles_for_the_selection(cx: &mut TestAppConte
     let t = tokens();
     let accent = {
         let c = t.colors.accent;
-        [((c >> 16) & 255) as f32 / 255., ((c >> 8) & 255) as f32 / 255., (c & 255) as f32 / 255., 1.]
+        [
+            ((c >> 16) & 255) as f32 / 255.,
+            ((c >> 8) & 255) as f32 / 255.,
+            (c & 255) as f32 / 255.,
+            1.,
+        ]
     };
     let squares: Vec<_> = marks.iter().filter(|m| m.shape == Shape::Square).collect();
     assert_eq!(squares.len(), 8);
-    assert!(squares.iter().all(|m| m.fill == Some(accent) && m.stroke.is_some() && !m.under));
+    assert!(
+        squares
+            .iter()
+            .all(|m| m.fill == Some(accent) && m.stroke.is_some() && !m.under)
+    );
     assert!(squares.iter().all(|m| m.size == t.metrics.gizmo_handle));
     let circles: Vec<_> = marks.iter().filter(|m| m.shape == Shape::Circle).collect();
     assert_eq!(circles.len(), 3, "the knob and the anchor's two rings");
-    assert!(circles.iter().any(|m| m.fill.is_some() && m.stroke == Some(accent)), "the knob");
-    let keylines = marks.iter().filter(|m| matches!(m.shape, Shape::To(_))).count();
+    assert!(
+        circles
+            .iter()
+            .any(|m| m.fill.is_some() && m.stroke == Some(accent)),
+        "the knob"
+    );
+    let keylines = marks
+        .iter()
+        .filter(|m| matches!(m.shape, Shape::To(_)))
+        .count();
     assert_eq!(keylines, 4);
-    assert!(marks.iter().filter(|m| matches!(m.shape, Shape::To(_))).all(|m| m.under));
+    assert!(
+        marks
+            .iter()
+            .filter(|m| matches!(m.shape, Shape::To(_)))
+            .all(|m| m.under)
+    );
 }
 #[gpui::test]
 fn dragging_the_body_moves_the_layer_and_undo_restores_it(cx: &mut TestAppContext) {
@@ -503,7 +532,9 @@ fn a_drag_whose_release_the_viewer_never_hears_still_ends(cx: &mut TestAppContex
     let surface = s.surface.clone();
     settle(cx, move |cx| surface.read_with(cx, |g, _| g.idle()));
     let kernel = s.rig.kernel.clone();
-    settle(cx, move |_| kernel.published(PROJECT).unwrap().entry.is_none());
+    settle(cx, move |_| {
+        kernel.published(PROJECT).unwrap().entry.is_none()
+    });
     s.refresh(cx);
     assert!(s.pose().scale[0] > before.scale[0], "the scale is kept");
     // A second report (the viewer did hear it) changes nothing.
@@ -554,7 +585,10 @@ fn a_turn_then_a_move_undo_one_step_each(cx: &mut TestAppContext) {
     assert_ne!(moved.position, turned.position);
     s.undo(cx);
     let once = s.pose();
-    assert_eq!(once.position, turned.position, "the first undo undoes the move");
+    assert_eq!(
+        once.position, turned.position,
+        "the first undo undoes the move"
+    );
     assert_eq!(once.rotation, turned.rotation, "and only the move");
     s.undo(cx);
     let twice = s.pose();
@@ -921,7 +955,11 @@ struct Owner {
     overlays: usize,
 }
 impl gpui::Render for Owner {
-    fn render(&mut self, _: &mut gpui::Window, _: &mut gpui::Context<Self>) -> impl gpui::IntoElement {
+    fn render(
+        &mut self,
+        _: &mut gpui::Window,
+        _: &mut gpui::Context<Self>,
+    ) -> impl gpui::IntoElement {
         gpui::div()
     }
 }
@@ -987,9 +1025,8 @@ fn return_on_a_selected_text_during_the_owners_update_never_reads_it_while_lease
         overlays: 0,
     });
     let weak = owner.downgrade();
-    let surface = vcx.new(|_| {
-        GizmoSurface::new(kernel, PROJECT.into(), tokens(), Rc::new(OwnerHost(weak)))
-    });
+    let surface =
+        vcx.new(|_| GizmoSurface::new(kernel, PROJECT.into(), tokens(), Rc::new(OwnerHost(weak))));
     owner.update(vcx, |o, _| o.surface = Some(surface.clone()));
     // Controller::command("text.editSelected"), under the owner's lease.
     let edits = owner.update_in(vcx, |o, window, cx| {
@@ -999,7 +1036,9 @@ fn return_on_a_selected_text_during_the_owners_update_never_reads_it_while_lease
     assert!(edits, "one unlocked text layer is selected");
     vcx.run_until_parked();
     let open = surface.clone();
-    settle(cx, move |cx| open.read_with(cx, |g, _| g.text_open().is_some()));
+    settle(cx, move |cx| {
+        open.read_with(cx, |g, _| g.text_open().is_some())
+    });
 }
 /// Acceptance run 26 (PM-480): digits typed for a number field that did not
 /// take the click turned the view 3D (0) and orbited it. View ▸ 3D's keys
@@ -1008,8 +1047,14 @@ fn return_on_a_selected_text_during_the_owners_update_never_reads_it_while_lease
 #[test]
 fn digits_reach_the_3d_view_only_while_it_has_the_keyboard_in_free_view() {
     assert!(!crate::gizmo::studio_key("nav", true, true, false));
-    assert!(!crate::gizmo::studio_key("look", true, true, false), "0 never turns 3D on by key");
-    assert!(!crate::gizmo::studio_key("nav", false, true, true), "the 3D view has no keyboard");
+    assert!(
+        !crate::gizmo::studio_key("look", true, true, false),
+        "0 never turns 3D on by key"
+    );
+    assert!(
+        !crate::gizmo::studio_key("nav", false, true, true),
+        "the 3D view has no keyboard"
+    );
     assert!(crate::gizmo::studio_key("nav", true, true, true));
     assert!(
         crate::gizmo::studio_key("look", true, true, true),
@@ -1178,7 +1223,10 @@ fn right_click_cancels_a_viewer_gizmo_drag_and_then_opens_menus_normally(cx: &mu
     let surface = s.surface.clone();
     settle(cx, move |cx| surface.read_with(cx, |g, _| g.idle()));
     assert!(s.rig.kernel.published(PROJECT).unwrap().entry.is_none());
-    assert_eq!(s.rig.kernel.published(PROJECT).unwrap().history.entries, history);
+    assert_eq!(
+        s.rig.kernel.published(PROJECT).unwrap().history.entries,
+        history
+    );
     s.refresh(cx);
     assert_eq!(s.pose().scale, before.scale);
     assert_eq!(s.recorder.menus.get(), 0);
@@ -1306,7 +1354,12 @@ fn the_shape_tool_draws_a_shape_layer_from_a_drag(cx: &mut TestAppContext) {
         .simulate_mouse_up(at + point(px(60.), px(40.)), MouseButton::Left, m);
     let kernel = s.rig.kernel.clone();
     settle(cx, move |_| {
-        !kernel.published(PROJECT).unwrap().selection.layers().is_empty()
+        !kernel
+            .published(PROJECT)
+            .unwrap()
+            .selection
+            .layers()
+            .is_empty()
     });
     let p = s.rig.kernel.published(PROJECT).unwrap();
     let id = p.selection.layers()[0].clone();
@@ -1323,7 +1376,11 @@ fn the_shape_tool_draws_a_shape_layer_from_a_drag(cx: &mut TestAppContext) {
     assert_eq!((content("w"), content("h")), (Some(60.), Some(40.)));
     s.refresh(cx);
     let corners = s.pose().corners;
-    assert_eq!((corners[0], corners[2]), ([300., 200.], [360., 240.]), "where it was drawn");
+    assert_eq!(
+        (corners[0], corners[2]),
+        ([300., 200.], [360., 240.]),
+        "where it was drawn"
+    );
     let undo = Request::new(Caller::native(), Call::History(HistoryCall::Undo));
     s.rig.kernel.call(PROJECT, undo).wait().unwrap().unwrap();
     assert!(layer_value(&s.rig.kernel, &id).is_none(), "one undo step");
@@ -1355,7 +1412,10 @@ fn a_shape_v1_drew_stands_where_it_did(cx: &mut TestAppContext) {
     let s = stage_on(cx, &v1);
     let pose = s.pose();
     assert_eq!(pose.scale, [60., 40.]);
-    assert_eq!((pose.corners[0], pose.corners[2]), ([300., 200.], [360., 240.]));
+    assert_eq!(
+        (pose.corners[0], pose.corners[2]),
+        ([300., 200.], [360., 240.])
+    );
 }
 /// With a maskable layer selected the drawn box becomes a mask on it.
 #[gpui::test]
@@ -1415,7 +1475,10 @@ fn the_text_tool_keeps_the_key_typed_until_its_text_has_the_keyboard(cx: &mut Te
     let input = s.recorder.input.borrow().clone().unwrap();
     cx.run_until_parked();
     assert!(!input.focused());
-    assert!(pm_shell::typing::expecting(), "still waiting: the editor has no keyboard yet");
+    assert!(
+        pm_shell::typing::expecting(),
+        "still waiting: the editor has no keyboard yet"
+    );
     input.focused.set(true);
     settle(cx, |_| !pm_shell::typing::expecting());
 }
@@ -1516,15 +1579,23 @@ fn fast_typing_then(cx: &mut TestAppContext, ending: Ending) -> Option<String> {
         }
     }
     let surface = s.surface.clone();
-    settle(cx, move |cx| surface.read_with(cx, |g, _| g.text_open().is_none()));
-    assert!(input.pending.borrow().is_empty(), "{ending:?}: a key was left over");
+    settle(cx, move |cx| {
+        surface.read_with(cx, |g, _| g.text_open().is_none())
+    });
+    assert!(
+        input.pending.borrow().is_empty(),
+        "{ending:?}: a key was left over"
+    );
     layer_value(&s.rig.kernel, &id).and_then(|l| text_of(&l))
 }
 // PM-459: typing fast and ending the edit at once keeps every key typed before the
 // end, however it ends; none is left to land on the canvas as a shortcut.
 #[gpui::test]
 fn fast_typing_then_escape_keeps_every_key(cx: &mut TestAppContext) {
-    assert_eq!(fast_typing_then(cx, Ending::Escape).as_deref(), Some("Hello there"));
+    assert_eq!(
+        fast_typing_then(cx, Ending::Escape).as_deref(),
+        Some("Hello there")
+    );
 }
 #[gpui::test]
 fn fast_typing_then_command_return_keeps_every_key(cx: &mut TestAppContext) {
@@ -2228,7 +2299,11 @@ fn a_read_during_a_held_pen_click_keeps_the_open_path(cx: &mut TestAppContext) {
         Some(
             paths
                 .iter()
-                .map(|path| path.get("vertices").and_then(|v| v.as_array()).map(Vec::len))
+                .map(|path| {
+                    path.get("vertices")
+                        .and_then(|v| v.as_array())
+                        .map(Vec::len)
+                })
                 .collect::<Option<Vec<_>>>()?,
         )
     };
@@ -2237,7 +2312,11 @@ fn a_read_during_a_held_pen_click_keeps_the_open_path(cx: &mut TestAppContext) {
         surface.read_with(cx, |g, _| g.idle())
             && paths(&kernel).is_some_and(|p| p.iter().sum::<usize>() == 2)
     });
-    assert_eq!(paths(&s.rig.kernel), Some(vec![2]), "one path, both vertices");
+    assert_eq!(
+        paths(&s.rig.kernel),
+        Some(vec![2]),
+        "one path, both vertices"
+    );
 }
 /// A new path layer's path closes on a click on its first vertex, as a
 /// mask path does.
@@ -2821,7 +2900,8 @@ fn a_double_click_on_an_imported_model_focuses_the_part_under_the_pointer(cx: &m
     let kernel = s.rig.kernel.clone();
     settle(cx, move |_| {
         let p = kernel.published(PROJECT).unwrap();
-        p.selection.layers() == ["model".to_string()] && p.selection.channel() == Some("studioPart:0_0:model")
+        p.selection.layers() == ["model".to_string()]
+            && p.selection.channel() == Some("studioPart:0_0:model")
     });
     // Further right along the middle, the lens answers with its own slot.
     for x in (330..640).step_by(10) {
@@ -3287,6 +3367,80 @@ fn lights_handles_and_the_camera_fit_the_overlay_budget(cx: &mut TestAppContext)
     );
 }
 
+/// Hovering over a full 3D scene hit-tests within a small fraction of a
+/// frame: the probe walks the scene's items by reference, where it once
+/// cloned the whole scene for every movable item, three times a move (the
+/// hover highlight, then twice for the cursor).
+#[gpui::test]
+fn hover_over_a_full_3d_scene_hit_tests_within_a_frame(cx: &mut TestAppContext) {
+    let mut s = studio_stage(cx);
+    let objects = 60;
+    let ids: Vec<String> = (0..objects).map(|i| format!("obj{i}")).collect();
+    let commands: Vec<pm_kernel::Command> = ids
+        .iter()
+        .map(|id| {
+            pm_kernel::Scene3dCommand::Apply {
+                comp: None,
+                args: pm_scene3d::to_model(&serde_json::json!({
+                    "operation":"add_object","id":id,
+                    "object":{"source":{"primitive":"box"}}
+                })),
+                selection: vec![],
+                time: 0.,
+                autokey: false,
+            }
+            .into()
+        })
+        .collect();
+    s.rig
+        .kernel
+        .call(
+            PROJECT,
+            Request::new(
+                Caller::native(),
+                Call::Transact {
+                    label: None,
+                    expected_revision: None,
+                    body: pm_kernel::WriteBody::Commands(commands),
+                },
+            ),
+        )
+        .wait()
+        .unwrap()
+        .unwrap();
+    // Everything movable selected: the probe's worst case.
+    let mut all = ids.clone();
+    all.push("box".into());
+    s.rig
+        .kernel
+        .call(
+            PROJECT,
+            Request::new(Caller::native(), SelectionCall::Layers { ids: all, add: false }),
+        )
+        .wait()
+        .unwrap()
+        .unwrap();
+    refresh_3d(&mut s, cx);
+    let moves: Vec<Point<Pixels>> = (0..20)
+        .map(|i| s.point_of([120. + f64::from(i) * 20., 180.]))
+        .collect();
+    let m = Modifiers::none();
+    // Warm up: the first hover settles its state and reads.
+    s.vcx.simulate_mouse_move(moves[0], None, m);
+    let surface = s.surface.clone();
+    settle(cx, move |cx| surface.read_with(cx, |s, _| s.idle()));
+    let started = std::time::Instant::now();
+    for at in &moves {
+        s.vcx.simulate_mouse_move(*at, None, m);
+    }
+    let elapsed = started.elapsed().as_secs_f64() * 1000. / moves.len() as f64;
+    eprintln!("3D hover probe: {elapsed:.3} ms/move over {objects} selected objects");
+    assert!(
+        elapsed < 2.,
+        "{elapsed} ms a move over {objects} selected objects"
+    );
+}
+
 /// Files dragged from Finder and released over the viewer are its: the
 /// host gets them (to import and place at the playhead), and the drop goes
 /// no further (the window's own drop would import them a second time).
@@ -3322,7 +3476,11 @@ fn studio_view_commands_run_after_the_controller_update(cx: &mut TestAppContext)
                 group.into(),
                 value.into(),
                 capture.clone(),
-                move || recorder.canvas_focuses.set(recorder.canvas_focuses.get() + 1),
+                move || {
+                    recorder
+                        .canvas_focuses
+                        .set(recorder.canvas_focuses.get() + 1)
+                },
                 window,
                 cx,
             );
@@ -3334,7 +3492,8 @@ fn studio_view_commands_run_after_the_controller_update(cx: &mut TestAppContext)
     assert!(capture.get());
     assert_eq!(s.recorder.canvas_focuses.get(), 1);
 
-    s.surface.update(&mut s.vcx, |g, cx| g.studio_fly_end(false, cx));
+    s.surface
+        .update(&mut s.vcx, |g, cx| g.studio_fly_end(false, cx));
     assert!(!s.surface.read_with(&s.vcx, |g, _| g.studio_flying()));
     assert!(!capture.get());
 
@@ -3367,7 +3526,12 @@ fn fly_from_2d_in_a_grouped_composition_without_a_camera(cx: &mut TestAppContext
     );
     let active_scene = pm_panel_studio3d::viewport::scene(&published, 0.5).unwrap();
     assert!(!active_scene.has_camera);
-    assert!(active_scene.items.iter().any(|item| item.id == "light-control"));
+    assert!(
+        active_scene
+            .items
+            .iter()
+            .any(|item| item.id == "light-control")
+    );
     let empty_scene = pm_panel_studio3d::viewport::scene(&published, 3.).unwrap();
     assert!(!empty_scene.has_camera);
     assert!(empty_scene.items.is_empty());
@@ -3428,18 +3592,27 @@ fn fly_from_2d_in_a_grouped_composition_without_a_camera(cx: &mut TestAppContext
         assert_eq!(pushed.target, end.target);
 
         let keep = time == 0.5;
-        s.vcx.simulate_keystrokes(if keep { "enter" } else { "escape" });
+        s.vcx
+            .simulate_keystrokes(if keep { "enter" } else { "escape" });
         assert!(!capture.get());
-        settle(cx, |_| ui_is("off", if keep { "free" } else { "camera" }, &s));
+        settle(cx, |_| {
+            ui_is("off", if keep { "free" } else { "camera" }, &s)
+        });
         if keep {
-            assert_eq!(s.surface.read_with(&s.vcx, |g, _| g.studio_free_pose()), Some(end));
+            assert_eq!(
+                s.surface.read_with(&s.vcx, |g, _| g.studio_free_pose()),
+                Some(end)
+            );
             assert_eq!(s.recorder.studio_view.get(), Some(pushed));
         } else {
             assert!(!s.surface.read_with(&s.vcx, |g, _| g.studio_free()));
             assert!(s.recorder.studio_view.get().is_none());
         }
     }
-    assert_eq!(s.rig.kernel.published(PROJECT).unwrap().revision(), published.revision());
+    assert_eq!(
+        s.rig.kernel.published(PROJECT).unwrap().revision(),
+        published.revision()
+    );
     assert!(s.recorder.reports.borrow().is_empty());
 }
 
@@ -3498,11 +3671,13 @@ fn flat_3d_layers_keep_shot_gizmos_and_support_navigation_and_fly(cx: &mut TestA
 fn flying_through_the_camera_stores_the_flight_as_one_undo(cx: &mut TestAppContext) {
     let mut s = studio_stage(cx);
     let before = stored(&s, "cam");
-    s.surface.update(&mut s.vcx, |g, cx| g.studio_setting("fly", "", cx));
+    s.surface
+        .update(&mut s.vcx, |g, cx| g.studio_setting("fly", "", cx));
     assert!(s.surface.read_with(&s.vcx, |g, _| g.studio_flying()));
     s.surface
         .update(&mut s.vcx, |g, cx| g.studio_fly_advance(3., 1., cx));
-    s.surface.update(&mut s.vcx, |g, cx| g.studio_fly_end(true, cx));
+    s.surface
+        .update(&mut s.vcx, |g, cx| g.studio_fly_end(true, cx));
     let kernel = s.rig.kernel.clone();
     let z0 = before["p"]["position.z"].clone();
     settle(cx, move |_| {
@@ -3511,7 +3686,12 @@ fn flying_through_the_camera_stores_the_flight_as_one_undo(cx: &mut TestAppConte
         root.to_string().contains("\"cam\"") && {
             fn find(v: &serde_json::Value) -> Option<serde_json::Value> {
                 match v {
-                    serde_json::Value::Object(o) if o.get("id").and_then(|i| i.as_str()) == Some("cam") && o.contains_key("p") => Some(v.clone()),
+                    serde_json::Value::Object(o)
+                        if o.get("id").and_then(|i| i.as_str()) == Some("cam")
+                            && o.contains_key("p") =>
+                    {
+                        Some(v.clone())
+                    }
                     serde_json::Value::Object(o) => o.values().find_map(find),
                     serde_json::Value::Array(a) => a.iter().find_map(find),
                     _ => None,
@@ -3523,7 +3703,10 @@ fn flying_through_the_camera_stores_the_flight_as_one_undo(cx: &mut TestAppConte
     let after = stored(&s, "cam");
     let num = |v: &serde_json::Value| v.as_f64().or(v["v"].as_f64()).unwrap();
     // It flew forward, toward what it looked at (−Z from z = 6).
-    assert!(num(&after["p"]["position.z"]) < num(&before["p"]["position.z"]), "{after}");
+    assert!(
+        num(&after["p"]["position.z"]) < num(&before["p"]["position.z"]),
+        "{after}"
+    );
     // Rotation-only camera: flying forward moves position.z while keeping
     // rotation unchanged (no Point of Interest dependency).
     assert_eq!(after["d"]["data"]["camera"]["autoOrient"], "off");
@@ -3535,23 +3718,43 @@ fn flying_through_the_camera_stores_the_flight_as_one_undo(cx: &mut TestAppConte
         (num(&after["p"]["rotation.y"]) - num(&before["p"]["rotation.y"])).abs() < 1e-6,
         "{after}"
     );
-    assert!(!s.surface.read_with(&s.vcx, |g, _| g.studio_free()), "back to the shot");
+    assert!(
+        !s.surface.read_with(&s.vcx, |g, _| g.studio_free()),
+        "back to the shot"
+    );
     undo_3d(&mut s, cx);
-    assert_eq!(stored(&s, "cam")["p"]["position.z"], before["p"]["position.z"]);
+    assert_eq!(
+        stored(&s, "cam")["p"]["position.z"],
+        before["p"]["position.z"]
+    );
 }
 /// Cancel returns exactly to where the flight began and writes nothing.
 #[gpui::test]
 fn cancelling_a_flight_restores_the_view_and_writes_nothing(cx: &mut TestAppContext) {
     let mut s = studio_stage(cx);
-    let doc = |s: &Stage| s.rig.kernel.published(PROJECT).unwrap().snapshot.root().unwrap().to_value();
+    let doc = |s: &Stage| {
+        s.rig
+            .kernel
+            .published(PROJECT)
+            .unwrap()
+            .snapshot
+            .root()
+            .unwrap()
+            .to_value()
+    };
     let before = doc(&s);
-    s.surface.update(&mut s.vcx, |g, cx| g.studio_setting("fly", "", cx));
+    s.surface
+        .update(&mut s.vcx, |g, cx| g.studio_setting("fly", "", cx));
     s.surface
         .update(&mut s.vcx, |g, cx| g.studio_fly_advance(4., 1., cx));
-    s.surface.update(&mut s.vcx, |g, cx| g.studio_fly_end(false, cx));
+    s.surface
+        .update(&mut s.vcx, |g, cx| g.studio_fly_end(false, cx));
     cx.run_until_parked();
     assert!(!s.surface.read_with(&s.vcx, |g, _| g.studio_flying()));
-    assert!(!s.surface.read_with(&s.vcx, |g, _| g.studio_free()), "back to the shot");
+    assert!(
+        !s.surface.read_with(&s.vcx, |g, _| g.studio_free()),
+        "back to the shot"
+    );
     assert_eq!(doc(&s), before);
 }
 /// In the editor view, a kept flight moves only the view.
@@ -3561,15 +3764,32 @@ fn flying_the_editor_view_never_writes_the_project(cx: &mut TestAppContext) {
     s.surface
         .update(&mut s.vcx, |g, cx| g.studio_setting("look", "free", cx));
     cx.run_until_parked();
-    let doc = |s: &Stage| s.rig.kernel.published(PROJECT).unwrap().snapshot.root().unwrap().to_value();
+    let doc = |s: &Stage| {
+        s.rig
+            .kernel
+            .published(PROJECT)
+            .unwrap()
+            .snapshot
+            .root()
+            .unwrap()
+            .to_value()
+    };
     let before = doc(&s);
-    let start = s.surface.read_with(&s.vcx, |g, _| g.studio_free_pose()).unwrap();
-    s.surface.update(&mut s.vcx, |g, cx| g.studio_setting("fly", "", cx));
+    let start = s
+        .surface
+        .read_with(&s.vcx, |g, _| g.studio_free_pose())
+        .unwrap();
+    s.surface
+        .update(&mut s.vcx, |g, cx| g.studio_setting("fly", "", cx));
     s.surface
         .update(&mut s.vcx, |g, cx| g.studio_fly_advance(2., 1., cx));
-    s.surface.update(&mut s.vcx, |g, cx| g.studio_fly_end(true, cx));
+    s.surface
+        .update(&mut s.vcx, |g, cx| g.studio_fly_end(true, cx));
     cx.run_until_parked();
-    let end = s.surface.read_with(&s.vcx, |g, _| g.studio_free_pose()).unwrap();
+    let end = s
+        .surface
+        .read_with(&s.vcx, |g, _| g.studio_free_pose())
+        .unwrap();
     assert_ne!(end.position, start.position, "the view flew");
     assert!(s.surface.read_with(&s.vcx, |g, _| g.studio_free()));
     assert_eq!(doc(&s), before);
@@ -3578,7 +3798,8 @@ fn flying_the_editor_view_never_writes_the_project(cx: &mut TestAppContext) {
 #[gpui::test]
 fn fly_needs_a_3d_composition(cx: &mut TestAppContext) {
     let mut s = stage(cx);
-    s.surface.update(&mut s.vcx, |g, cx| g.studio_setting("fly", "", cx));
+    s.surface
+        .update(&mut s.vcx, |g, cx| g.studio_setting("fly", "", cx));
     assert!(!s.surface.read_with(&s.vcx, |g, _| g.studio_flying()));
 }
 
@@ -3624,15 +3845,30 @@ fn the_mouse_wheel_zooms_in_blenders_steps_and_pans_with_ctrl_or_shift(cx: &mut 
     in_3d(&mut s, cx);
     let h = applied(&s);
     let a = view(&s);
-    scroll(&mut s, cx, gpui::ScrollDelta::Lines(point(0., 1.)), Modifiers::none());
+    scroll(
+        &mut s,
+        cx,
+        gpui::ScrollDelta::Lines(point(0., 1.)),
+        Modifiers::none(),
+    );
     let b = view(&s);
-    assert!((reach(a) / reach(b) - 1.2).abs() < 1e-6, "{} {}", reach(a), reach(b));
+    assert!(
+        (reach(a) / reach(b) - 1.2).abs() < 1e-6,
+        "{} {}",
+        reach(a),
+        reach(b)
+    );
     assert_eq!(b.target, a.target, "toward the view centre");
     scroll(&mut s, cx, gpui::ScrollDelta::Lines(point(0., 1.)), ctrl());
     let c = view(&s);
     assert!((reach(c) - reach(b)).abs() < 1e-6 && c.target != b.target);
     assert!((c.target[1] - b.target[1]).abs() < 1e-6, "⌃: sideways only");
-    scroll(&mut s, cx, gpui::ScrollDelta::Lines(point(0., 1.)), Modifiers::shift());
+    scroll(
+        &mut s,
+        cx,
+        gpui::ScrollDelta::Lines(point(0., 1.)),
+        Modifiers::shift(),
+    );
     let d = view(&s);
     assert!(d.target[1] != c.target[1], "⇧: up and down");
     // The shot never moved.
@@ -3644,13 +3880,34 @@ fn the_trackpad_orbits_pans_with_shift_and_zooms_with_ctrl_or_a_pinch(cx: &mut T
     let mut s = studio_stage(cx);
     in_3d(&mut s, cx);
     let a = view(&s);
-    scroll(&mut s, cx, gpui::ScrollDelta::Pixels(point(px(40.), px(0.))), Modifiers::none());
+    scroll(
+        &mut s,
+        cx,
+        gpui::ScrollDelta::Pixels(point(px(40.), px(0.))),
+        Modifiers::none(),
+    );
     let b = view(&s);
-    assert!(b.target == a.target && (reach(b) - reach(a)).abs() < 1e-6 && b.position != a.position, "orbit");
-    scroll(&mut s, cx, gpui::ScrollDelta::Pixels(point(px(20.), px(10.))), Modifiers::shift());
+    assert!(
+        b.target == a.target && (reach(b) - reach(a)).abs() < 1e-6 && b.position != a.position,
+        "orbit"
+    );
+    scroll(
+        &mut s,
+        cx,
+        gpui::ScrollDelta::Pixels(point(px(20.), px(10.))),
+        Modifiers::shift(),
+    );
     let c = view(&s);
-    assert!(c.target != b.target && (reach(c) - reach(b)).abs() < 1e-6, "pan");
-    scroll(&mut s, cx, gpui::ScrollDelta::Pixels(point(px(0.), px(30.))), ctrl());
+    assert!(
+        c.target != b.target && (reach(c) - reach(b)).abs() < 1e-6,
+        "pan"
+    );
+    scroll(
+        &mut s,
+        cx,
+        gpui::ScrollDelta::Pixels(point(px(0.), px(30.))),
+        ctrl(),
+    );
     let d = view(&s);
     assert!(d.target == c.target && reach(d) < reach(c), "zoom in");
     s.surface.update(&mut s.vcx, |g, cx| {
@@ -3678,8 +3935,14 @@ fn the_middle_button_orbits_pans_and_zooms(cx: &mut TestAppContext) {
     let c = drag(&mut s, Modifiers::shift());
     assert!(c.target != b.target, "pan");
     let d = drag(&mut s, ctrl());
-    assert!(d.target == c.target && (reach(d) - reach(c)).abs() > 1e-6, "zoom");
-    assert!(s.recorder.navigation.borrow().is_empty(), "the 2D view never panned");
+    assert!(
+        d.target == c.target && (reach(d) - reach(c)).abs() > 1e-6,
+        "zoom"
+    );
+    assert!(
+        s.recorder.navigation.borrow().is_empty(),
+        "the 2D view never panned"
+    );
 }
 #[gpui::test]
 fn right_click_restores_the_3d_view_after_orbit_pan_or_dolly(cx: &mut TestAppContext) {
@@ -3699,8 +3962,21 @@ fn right_click_restores_the_3d_view_after_orbit_pan_or_dolly(cx: &mut TestAppCon
 
     in_3d(&mut s, cx);
     let before = view(&s);
-    for modifiers in [Modifiers::alt(), Modifiers { alt: true, shift: true, ..none }, Modifiers { alt: true, control: true, ..none }] {
-        s.vcx.simulate_mouse_down(from, MouseButton::Left, modifiers);
+    for modifiers in [
+        Modifiers::alt(),
+        Modifiers {
+            alt: true,
+            shift: true,
+            ..none
+        },
+        Modifiers {
+            alt: true,
+            control: true,
+            ..none
+        },
+    ] {
+        s.vcx
+            .simulate_mouse_down(from, MouseButton::Left, modifiers);
         s.vcx.simulate_mouse_move(to, MouseButton::Left, modifiers);
         assert_ne!(view(&s), before);
         s.vcx.simulate_mouse_down(to, MouseButton::Right, none);
@@ -3722,22 +3998,46 @@ fn navigating_in_camera_view_never_moves_the_authored_camera(cx: &mut TestAppCon
     let mut s = studio_stage(cx);
     let h = applied(&s);
     let before = stored(&s, "cam");
-    scroll(&mut s, cx, gpui::ScrollDelta::Lines(point(0., 1.)), Modifiers::none());
-    scroll(&mut s, cx, gpui::ScrollDelta::Lines(point(0., 1.)), Modifiers::none());
-    assert!(!s.surface.read_with(&s.vcx, |g, _| g.studio_free()), "still the camera's framing");
-    assert!(!s.recorder.navigation.borrow().is_empty(), "the viewer zoomed");
-    cx.executor().advance_clock(std::time::Duration::from_millis(500));
+    scroll(
+        &mut s,
+        cx,
+        gpui::ScrollDelta::Lines(point(0., 1.)),
+        Modifiers::none(),
+    );
+    scroll(
+        &mut s,
+        cx,
+        gpui::ScrollDelta::Lines(point(0., 1.)),
+        Modifiers::none(),
+    );
+    assert!(
+        !s.surface.read_with(&s.vcx, |g, _| g.studio_free()),
+        "still the camera's framing"
+    );
+    assert!(
+        !s.recorder.navigation.borrow().is_empty(),
+        "the viewer zoomed"
+    );
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(500));
     cx.run_until_parked();
     assert_eq!(applied(&s), h, "no undo step");
     assert_eq!(stored(&s, "cam"), before, "the camera is as authored");
     let from = s.point_of([300., 180.]);
     let to = from + point(px(30.), px(40.));
-    s.vcx.simulate_mouse_down(from, MouseButton::Middle, Modifiers::none());
-    s.vcx.simulate_mouse_move(to, MouseButton::Middle, Modifiers::none());
-    s.vcx.simulate_mouse_up(to, MouseButton::Middle, Modifiers::none());
-    cx.executor().advance_clock(std::time::Duration::from_millis(500));
+    s.vcx
+        .simulate_mouse_down(from, MouseButton::Middle, Modifiers::none());
+    s.vcx
+        .simulate_mouse_move(to, MouseButton::Middle, Modifiers::none());
+    s.vcx
+        .simulate_mouse_up(to, MouseButton::Middle, Modifiers::none());
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(500));
     cx.run_until_parked();
-    assert!(s.surface.read_with(&s.vcx, |g, _| g.studio_free()), "the editor view orbits");
+    assert!(
+        s.surface.read_with(&s.vcx, |g, _| g.studio_free()),
+        "the editor view orbits"
+    );
     assert_eq!(applied(&s), h, "no undo step");
     assert_eq!(stored(&s, "cam"), before, "the camera is as authored");
 }
@@ -3823,13 +4123,18 @@ fn ortho_and_roll_from_camera_view_leave_the_shot_untouched(cx: &mut TestAppCont
 #[gpui::test]
 fn two_d_three_d_returns_to_camera_after_the_last_layer_is_removed(cx: &mut TestAppContext) {
     let mut s = studio_stage(cx);
-    s.surface.update(&mut s.vcx, |g, cx| g.studio_setting("look", "toggle", cx));
-    for _ in 0..3 { undo_3d(&mut s, cx); }
+    s.surface
+        .update(&mut s.vcx, |g, cx| g.studio_setting("look", "toggle", cx));
+    for _ in 0..3 {
+        undo_3d(&mut s, cx);
+    }
     let surface = s.surface.clone();
-    settle(cx, move |cx| surface.update(cx, |g, cx| {
-        g.refresh(cx);
-        !g.studio_active() && !g.studio_free()
-    }));
+    settle(cx, move |cx| {
+        surface.update(cx, |g, cx| {
+            g.refresh(cx);
+            !g.studio_active() && !g.studio_free()
+        })
+    });
     s.surface.update(&mut s.vcx, |g, cx| {
         g.studio_setting("look", "toggle", cx);
         assert!(!g.studio_free());
@@ -3839,9 +4144,11 @@ fn two_d_three_d_returns_to_camera_after_the_last_layer_is_removed(cx: &mut Test
 #[gpui::test]
 fn switching_to_2d_ends_fly_and_releases_its_shortcut_capture(cx: &mut TestAppContext) {
     let mut s = studio_stage(cx);
-    s.surface.update(&mut s.vcx, |g, cx| g.studio_setting("fly", "", cx));
+    s.surface
+        .update(&mut s.vcx, |g, cx| g.studio_setting("fly", "", cx));
     assert!(s.surface.read_with(&s.vcx, |g, _| g.studio_flying()));
-    s.surface.update(&mut s.vcx, |g, cx| g.studio_setting("look", "camera", cx));
+    s.surface
+        .update(&mut s.vcx, |g, cx| g.studio_setting("look", "camera", cx));
     assert!(!s.surface.read_with(&s.vcx, |g, _| g.studio_flying()));
     assert!(!s.surface.read_with(&s.vcx, |g, _| g.studio_free()));
 }
@@ -3849,8 +4156,10 @@ fn switching_to_2d_ends_fly_and_releases_its_shortcut_capture(cx: &mut TestAppCo
 #[gpui::test]
 fn toggling_to_2d_during_fly_uses_the_view_on_screen(cx: &mut TestAppContext) {
     let mut s = studio_stage(cx);
-    s.surface.update(&mut s.vcx, |g, cx| g.studio_setting("fly", "", cx));
-    s.surface.update(&mut s.vcx, |g, cx| g.studio_setting("look", "toggle", cx));
+    s.surface
+        .update(&mut s.vcx, |g, cx| g.studio_setting("fly", "", cx));
+    s.surface
+        .update(&mut s.vcx, |g, cx| g.studio_setting("look", "toggle", cx));
     assert!(!s.surface.read_with(&s.vcx, |g, _| g.studio_flying()));
     assert!(!s.surface.read_with(&s.vcx, |g, _| g.studio_free()));
 }
@@ -3934,10 +4243,17 @@ fn viewer_zoom_synthetic_sequences(_: &mut TestAppContext) {
     assert_eq!(view.scale.get(), 0.05);
     let clamped_pan = view.pan;
     view.navigate(input.wheel(&wheel).unwrap(), center, 0.8);
-    assert_eq!(view.pan, clamped_pan, "the limit cannot accumulate anchor drift");
+    assert_eq!(
+        view.pan, clamped_pan,
+        "the limit cannot accumulate anchor drift"
+    );
     wheel.delta = ScrollDelta::Pixels(point(px(0.), px(10000.)));
     view.navigate(input.wheel(&wheel).unwrap(), center, 0.8);
-    assert_eq!(view.scale.get(), 0.1, "reversal starts at the clamped value");
+    assert_eq!(
+        view.scale.get(),
+        0.1,
+        "reversal starts at the clamped value"
+    );
     assert_anchor(&view);
 }
 
@@ -3987,11 +4303,7 @@ fn gradient_handle_drag_is_one_undo_and_keys_animated_params(cx: &mut TestAppCon
         Some(35.)
     );
     let layer = gradient_test_layer(&p);
-    let keys = layer
-        .get("fx")
-        .unwrap()
-        .as_array()
-        .unwrap()[0]
+    let keys = layer.get("fx").unwrap().as_array().unwrap()[0]
         .get("p")
         .unwrap()
         .get("startX")
@@ -4095,7 +4407,10 @@ fn stop_values(s: &Stage) -> Vec<pm_fx_defs::handles::Stop> {
         .unwrap();
     let value = serde_json::from_str(&pm_model::json::to_canonical_string(&value)).unwrap();
     let stored = pm_fx_defs::handles::validate_stops(&value).unwrap();
-    assert_eq!(s.surface.read_with(&s.vcx, |g, _| g.effect_stop_values()), stored);
+    assert_eq!(
+        s.surface.read_with(&s.vcx, |g, _| g.effect_stop_values()),
+        stored
+    );
     stored
 }
 fn add_middle_stop(s: &mut Stage, cx: &mut TestAppContext) {
@@ -4130,11 +4445,7 @@ fn gradient_stop_drag_moves_along_line_and_is_one_keyframed_undo(cx: &mut TestAp
     assert!((stop_values(&s)[1].position - 0.75).abs() < 1e-6);
     let p = s.rig.kernel.published(PROJECT).unwrap();
     let layer = gradient_test_layer(&p);
-    let keys = layer
-        .get("fx")
-        .unwrap()
-        .as_array()
-        .unwrap()[0]
+    let keys = layer.get("fx").unwrap().as_array().unwrap()[0]
         .get("p")
         .unwrap()
         .get("stops")
@@ -4200,33 +4511,53 @@ fn gradient_stop_double_click_opens_anchored_picker_and_edits_rgba(cx: &mut Test
         .expect("anchored picker");
     let anchor = s.point_of(at);
     assert!(f32::from(b.origin.y - anchor.y).abs() < 170.);
-    let picker = s.surface.read_with(&s.vcx, |g,_|g.effect_colour_entity()).expect("shared picker");
-    picker.update(&mut s.vcx, |p,cx| p.edit_rgba([1.,0.,0.5,1.],cx));
-    let g=s.surface.clone(); settle(cx,move|cx|g.read_with(cx,|g,_|g.idle()));
-    assert_eq!(stop_values(&s)[1].color,[1.,0.,0.5,1.]);
+    let picker = s
+        .surface
+        .read_with(&s.vcx, |g, _| g.effect_colour_entity())
+        .expect("shared picker");
+    picker.update(&mut s.vcx, |p, cx| p.edit_rgba([1., 0., 0.5, 1.], cx));
+    let g = s.surface.clone();
+    settle(cx, move |cx| g.read_with(cx, |g, _| g.idle()));
+    assert_eq!(stop_values(&s)[1].color, [1., 0., 0.5, 1.]);
     // A playhead publication cannot retarget the ongoing colour gesture.
     s.recorder.time.set(Some(1.));
-    picker.update(&mut s.vcx, |p,cx|p.edit_rgba([1.,0.,0.5,0.25],cx));
-    let g=s.surface.clone(); settle(cx,move|cx|g.read_with(cx,|g,_|g.idle()));
-    assert_eq!(stop_values(&s)[1].color,[1.,0.,0.5,0.25]);
+    picker.update(&mut s.vcx, |p, cx| p.edit_rgba([1., 0., 0.5, 0.25], cx));
+    let g = s.surface.clone();
+    settle(cx, move |cx| g.read_with(cx, |g, _| g.idle()));
+    assert_eq!(stop_values(&s)[1].color, [1., 0., 0.5, 0.25]);
     s.recorder.time.set(None);
-    picker.update(&mut s.vcx, |p,cx|p.finish(true,cx));
-    let g=s.surface.clone(); settle(cx,move|cx|g.read_with(cx,|g,_|g.idle()));
+    picker.update(&mut s.vcx, |p, cx| p.finish(true, cx));
+    let g = s.surface.clone();
+    settle(cx, move |cx| g.read_with(cx, |g, _| g.idle()));
     s.refresh(cx);
-    assert!(s.surface.read_with(&s.vcx,|g,_|g.effect_colour_entity()).is_none());
+    assert!(
+        s.surface
+            .read_with(&s.vcx, |g, _| g.effect_colour_entity())
+            .is_none()
+    );
     // Closing the picker returns keyboard editing to its selected stop.
     s.vcx.simulate_keystrokes("backspace");
-    let g=s.surface.clone();settle(cx,move|cx|g.read_with(cx,|g,_|g.idle()));s.refresh(cx);
-    assert_eq!(stop_values(&s).len(),2);
+    let g = s.surface.clone();
+    settle(cx, move |cx| g.read_with(cx, |g, _| g.idle()));
+    s.refresh(cx);
+    assert_eq!(stop_values(&s).len(), 2);
     s.undo(cx);
-    assert_eq!(stop_values(&s)[1].color,[1.,0.,0.5,0.25]);
+    assert_eq!(stop_values(&s)[1].color, [1., 0., 0.5, 0.25]);
     s.undo(cx);
-    assert_eq!(stop_values(&s)[1].color,[0.5,0.,0.5,1.]);
-    click(&mut s,cx,at,Modifiers::none(),2);
-    let picker=s.surface.read_with(&s.vcx,|g,_|g.effect_colour_entity()).unwrap();
-    picker.update(&mut s.vcx,|p,cx|{p.edit_rgba([0.,1.,0.,1.],cx);p.finish(false,cx);});
-    let g=s.surface.clone();settle(cx,move|cx|g.read_with(cx,|g,_|g.idle()));s.refresh(cx);
-    assert_eq!(stop_values(&s)[1].color,[0.5,0.,0.5,1.]);
+    assert_eq!(stop_values(&s)[1].color, [0.5, 0., 0.5, 1.]);
+    click(&mut s, cx, at, Modifiers::none(), 2);
+    let picker = s
+        .surface
+        .read_with(&s.vcx, |g, _| g.effect_colour_entity())
+        .unwrap();
+    picker.update(&mut s.vcx, |p, cx| {
+        p.edit_rgba([0., 1., 0., 1.], cx);
+        p.finish(false, cx);
+    });
+    let g = s.surface.clone();
+    settle(cx, move |cx| g.read_with(cx, |g, _| g.idle()));
+    s.refresh(cx);
+    assert_eq!(stop_values(&s)[1].color, [0.5, 0., 0.5, 1.]);
 }
 
 #[gpui::test]
@@ -4379,20 +4710,34 @@ fn gradient_handles_read_stops_before_editing_and_map_drag_through_comp_zoom(
 #[gpui::test]
 fn gradient_handle_unheard_release_closes_the_kernel_gesture(cx: &mut TestAppContext) {
     let mut s = stage_on(cx, &gradient_handle_project(false));
-    let before = s.surface.read_with(&s.vcx, |g,_| g.effect_points());
+    let before = s.surface.read_with(&s.vcx, |g, _| g.effect_points());
     let at = s.point_of(before[0]);
-    s.vcx.simulate_mouse_down(at,MouseButton::Left,Modifiers::none());
-    s.vcx.simulate_mouse_move(at+point(px(10.),px(5.)),MouseButton::Left,Modifiers::none());
-    let surface=s.surface.clone();settle(cx,move|cx|surface.read_with(cx,|g,_|g.idle()));
+    s.vcx
+        .simulate_mouse_down(at, MouseButton::Left, Modifiers::none());
+    s.vcx.simulate_mouse_move(
+        at + point(px(10.), px(5.)),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    let surface = s.surface.clone();
+    settle(cx, move |cx| surface.read_with(cx, |g, _| g.idle()));
     assert!(s.rig.kernel.published(PROJECT).unwrap().entry.is_some());
-    let surface=s.surface.clone();
-    s.vcx.update(|window,cx|surface.update(cx,|g,cx|assert!(g.release_unheard(window,cx))));
-    let surface=s.surface.clone();settle(cx,move|cx|surface.read_with(cx,|g,_|g.idle()));
+    let surface = s.surface.clone();
+    s.vcx
+        .update(|window, cx| surface.update(cx, |g, cx| assert!(g.release_unheard(window, cx))));
+    let surface = s.surface.clone();
+    settle(cx, move |cx| surface.read_with(cx, |g, _| g.idle()));
     assert!(s.rig.kernel.published(PROJECT).unwrap().entry.is_none());
     s.refresh(cx);
-    assert_eq!(s.surface.read_with(&s.vcx,|g,_|g.effect_points())[0],[before[0][0]+10.,before[0][1]+5.]);
+    assert_eq!(
+        s.surface.read_with(&s.vcx, |g, _| g.effect_points())[0],
+        [before[0][0] + 10., before[0][1] + 5.]
+    );
     s.undo(cx);
-    assert_eq!(s.surface.read_with(&s.vcx,|g,_|g.effect_points()),before);
+    assert_eq!(
+        s.surface.read_with(&s.vcx, |g, _| g.effect_points()),
+        before
+    );
 }
 
 #[gpui::test]
@@ -4472,10 +4817,7 @@ fn selection_box_projects_through_plane_matrix_for_3d_layers_and_3d_groups(
         let pose = &poses[0];
         let p = s.rig.kernel.published(PROJECT).unwrap();
         let mut mirror = pm_kernel::QueryMirror::new(&p);
-        let plane = mirror
-            .queries()
-            .plane_matrix(None, id, 0.5, false)
-            .unwrap();
+        let plane = mirror.queries().plane_matrix(None, id, 0.5, false).unwrap();
         let b = crate::text_host::query(&p, |q| q.bounds(None, id, 0.5))
             .unwrap()
             .unwrap();
@@ -4493,12 +4835,10 @@ fn selection_box_projects_through_plane_matrix_for_3d_layers_and_3d_groups(
         }
         // Perspective foreshortening makes the tilted box non-rectangular (trapezoid),
         // proving it is not a flat 2D world_matrix projection.
-        let left_h = (pose.corners[3][1] - pose.corners[0][1]).hypot(
-            pose.corners[3][0] - pose.corners[0][0],
-        );
-        let right_h = (pose.corners[2][1] - pose.corners[1][1]).hypot(
-            pose.corners[2][0] - pose.corners[1][0],
-        );
+        let left_h = (pose.corners[3][1] - pose.corners[0][1])
+            .hypot(pose.corners[3][0] - pose.corners[0][0]);
+        let right_h = (pose.corners[2][1] - pose.corners[1][1])
+            .hypot(pose.corners[2][0] - pose.corners[1][0]);
         assert!(
             (left_h - right_h).abs() > 1.0,
             "{id} should show perspective foreshortening: left={left_h}, right={right_h}"
@@ -4564,7 +4904,11 @@ fn three_d_group_with_3d_children_keeps_box_at_90_deg_and_drags_children_in_3d(
     // camera still gives the group a valid, finite selection box enclosing it.
     select_ids(&mut s, cx, &["g3d"]);
     let poses = s.surface.read_with(&s.vcx, |g, _| g.poses());
-    assert_eq!(poses.len(), 1, "edge-on 3D group with 3D child must keep its selection box");
+    assert_eq!(
+        poses.len(),
+        1,
+        "edge-on 3D group with 3D child must keep its selection box"
+    );
     let w = (poses[0].corners[1][0] - poses[0].corners[0][0]).abs();
     let h = (poses[0].corners[3][1] - poses[0].corners[0][1]).abs();
     assert!(w > 50.0 && h > 50.0, "box should enclose 3D child: {w}x{h}");

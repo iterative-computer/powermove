@@ -2,7 +2,35 @@
 //! Tagged data stays available as compatibility evidence.
 use crate::{Error, Result};
 use serde_json::Value;
-use std::sync::OnceLock;
+use std::{
+    collections::{HashMap, HashSet},
+    sync::OnceLock,
+};
+
+/// The pinned catalog is compatibility evidence from Powermove main. Forge
+/// rebrands only model-facing prose after applying that contract; tool names,
+/// schemas, enum values and other wire fields remain byte-compatible.
+fn brand_catalog_copy(value: &mut Value) {
+    match value {
+        Value::Object(map) => {
+            for (key, child) in map.iter_mut() {
+                if matches!(key.as_str(), "description" | "instructions") {
+                    if let Some(text) = child.as_str() {
+                        *child = Value::String(text.replace("Powermove", "Forge"));
+                    }
+                } else {
+                    brand_catalog_copy(child);
+                }
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                brand_catalog_copy(item);
+            }
+        }
+        _ => {}
+    }
+}
 
 pub fn catalog() -> &'static Value {
     static VALUE: OnceLock<Value> = OnceLock::new();
@@ -96,6 +124,7 @@ pub fn catalog() -> &'static Value {
             Value::String("panel_build".into()),
             Value::String("export_project".into()),
         ]);
+        brand_catalog_copy(&mut value);
         value
     })
 }
@@ -121,44 +150,84 @@ pub fn legacy_catalog() -> &'static Value {
 pub fn tools() -> &'static Vec<Value> {
     catalog()["tools"].as_array().unwrap()
 }
+fn specs() -> &'static HashMap<&'static str, &'static Value> {
+    static SPECS: OnceLock<HashMap<&'static str, &'static Value>> = OnceLock::new();
+    SPECS.get_or_init(|| {
+        let mut specs = HashMap::new();
+        for tool in tools().iter().chain(native_tools()) {
+            if let Some(name) = tool["name"].as_str() {
+                // The linear contract uses the first tool of a name. There are
+                // no duplicates today, but keep that tie rule if one appears.
+                specs.entry(name).or_insert(tool);
+            }
+        }
+        specs
+    })
+}
 pub fn spec(name: &str) -> Option<&'static Value> {
-    tools()
-        .iter()
-        .chain(native_tools())
-        .find(|t| t["name"] == name)
+    specs().get(name).copied()
 }
 /// What a session lists: the pinned main catalog, then the native tools.
+/// The immutable shared form avoids rebuilding this large tree for every
+/// connection; the public owned form remains for compatibility callers.
+pub(crate) fn served_tools_shared() -> &'static Vec<Value> {
+    static SERVED: OnceLock<Vec<Value>> = OnceLock::new();
+    SERVED.get_or_init(|| tools().iter().chain(native_tools()).cloned().collect())
+}
 pub fn served_tools() -> Vec<Value> {
-    tools().iter().chain(native_tools()).cloned().collect()
+    served_tools_shared().clone()
 }
 /// Tools the native app serves beside the pinned main catalog (which they
 /// are not part of): the window's commands, by id.
 pub fn native_tools() -> &'static Vec<Value> {
     static NATIVE: OnceLock<Vec<Value>> = OnceLock::new();
     NATIVE.get_or_init(|| {
-        let mut tools: Vec<Value> = serde_json::from_str(include_str!("../fixtures/native-tools.json"))
-            .expect("native tools");
+        let mut tools: Vec<Value> =
+            serde_json::from_str(include_str!("../fixtures/native-tools.json"))
+                .expect("native tools");
         tools.extend(speed_catalog()["tools"].as_array().unwrap().iter().cloned());
-        tools.push(serde_json::from_str(include_str!("../fixtures/effect-lab-native-tool.json"))
-            .expect("native effect lab tool"));
+        tools.push(
+            serde_json::from_str(include_str!("../fixtures/effect-lab-native-tool.json"))
+                .expect("native effect lab tool"),
+        );
         tools
     })
 }
 fn speed_catalog() -> &'static Value {
     static SPEED: OnceLock<Value> = OnceLock::new();
-    SPEED.get_or_init(|| serde_json::from_str(include_str!("../fixtures/mcp-speed-catalog.json"))
-        .expect("MCP speed catalog"))
+    SPEED.get_or_init(|| {
+        serde_json::from_str(include_str!("../fixtures/mcp-speed-catalog.json"))
+            .expect("MCP speed catalog")
+    })
+}
+fn permit_sets() -> &'static HashMap<&'static str, HashSet<&'static str>> {
+    static PERMITS: OnceLock<HashMap<&'static str, HashSet<&'static str>>> = OnceLock::new();
+    PERMITS.get_or_init(|| {
+        catalog()
+            .as_object()
+            .expect("catalog root")
+            .iter()
+            .filter_map(|(subset, values)| {
+                let values = values.as_array()?;
+                Some((
+                    subset.as_str(),
+                    values.iter().filter_map(Value::as_str).collect(),
+                ))
+            })
+            .collect()
+    })
 }
 pub fn permits(subset: &str, name: &str) -> bool {
     if name == "render_effect_lab" {
         return matches!(subset, "app" | "inspection");
     }
-    if subset == "app" && ["panel_begin", "panel_build"].contains(&name) { return true; }
-    catalog()[subset]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|n| n == name)
+    if subset == "app" && ["panel_begin", "panel_build"].contains(&name) {
+        return true;
+    }
+    permit_sets()
+        .get(subset)
+        .expect("catalog permission subset")
+        .contains(name)
 }
 /// Every public tool name.
 pub fn names() -> Vec<String> {
@@ -170,27 +239,33 @@ pub fn names() -> Vec<String> {
 }
 /// What an internal Editor run may call: inspection, plus edits that go through
 /// its own session, so the provider's shell and files stay out of reach.
+pub(crate) fn composition_names_shared() -> &'static Vec<String> {
+    static COMPOSITION_NAMES: OnceLock<Vec<String>> = OnceLock::new();
+    COMPOSITION_NAMES.get_or_init(|| {
+        const EDITS: &[&str] = &[
+            "start_session",
+            "finish_session",
+            "rollback_changes",
+            "project_memory",
+            "select_layers",
+            "apply_commands",
+            "edit_layer_strips",
+            "edit_video",
+            "edit_3d",
+            "fork_builtin_extension",
+            "stage_fork_rebase",
+            "publish_extensions",
+            "panel_begin",
+            "panel_build",
+        ];
+        names()
+            .into_iter()
+            .filter(|name| permits("inspection", name) || EDITS.contains(&name.as_str()))
+            .collect()
+    })
+}
 pub fn composition_names() -> Vec<String> {
-    const EDITS: &[&str] = &[
-        "start_session",
-        "finish_session",
-        "rollback_changes",
-        "project_memory",
-        "select_layers",
-        "apply_commands",
-        "edit_layer_strips",
-        "edit_video",
-        "edit_3d",
-        "fork_builtin_extension",
-        "stage_fork_rebase",
-        "publish_extensions",
-        "panel_begin",
-        "panel_build",
-    ];
-    names()
-        .into_iter()
-        .filter(|name| permits("inspection", name) || EDITS.contains(&name.as_str()))
-        .collect()
+    composition_names_shared().clone()
 }
 pub fn validate(name: &str, args: &Value) -> Result<()> {
     let schema =
@@ -198,15 +273,24 @@ pub fn validate(name: &str, args: &Value) -> Result<()> {
     validate_value(schema, args, "arguments")
 }
 fn validate_value(s: &Value, v: &Value, path: &str) -> Result<()> {
-    let bad = || Error::invalid(format!("Invalid {path}"));
+    // Validation walks most arguments without producing an error. Keep one
+    // path buffer and only format it into a message when validation fails.
+    validate_nested(s, v, &mut path.to_owned())
+}
+
+fn invalid_path(path: &str) -> Error {
+    Error::invalid(format!("Invalid {path}"))
+}
+
+fn validate_nested(s: &Value, v: &Value, path: &mut String) -> Result<()> {
     if let Some(variants) = s["oneOf"].as_array()
         && variants
             .iter()
-            .filter(|s| validate_value(s, v, path).is_ok())
+            .filter(|s| validate_nested(s, v, path).is_ok())
             .count()
             != 1
     {
-        return Err(bad());
+        return Err(invalid_path(path));
     }
     let matches = |t: &str| match t {
         "object" => v.is_object(),
@@ -220,17 +304,17 @@ fn validate_value(s: &Value, v: &Value, path: &str) -> Result<()> {
     };
     if let Some(t) = s["type"].as_str() {
         if !matches(t) {
-            return Err(bad());
+            return Err(invalid_path(path));
         }
     } else if let Some(ts) = s["type"].as_array()
         && !ts.iter().any(|t| t.as_str().is_some_and(matches))
     {
-        return Err(bad());
+        return Err(invalid_path(path));
     }
     if let Some(values) = s["enum"].as_array()
         && !values.contains(v)
     {
-        return Err(bad());
+        return Err(invalid_path(path));
     }
     if let Some(o) = v.as_object() {
         if let Some(required) = s["required"].as_array() {
@@ -245,7 +329,12 @@ fn validate_value(s: &Value, v: &Value, path: &str) -> Result<()> {
         }
         for (k, value) in o {
             if let Some(child) = s["properties"].get(k) {
-                validate_value(child, value, &format!("{path}.{k}"))?;
+                let base = path.len();
+                path.push('.');
+                path.push_str(k);
+                let result = validate_nested(child, value, path);
+                path.truncate(base);
+                result?;
             } else if s["additionalProperties"] == false {
                 return Err(Error::invalid(format!("Unknown {path}.{k}")));
             }
@@ -255,14 +344,19 @@ fn validate_value(s: &Value, v: &Value, path: &str) -> Result<()> {
         if s["minItems"].as_u64().is_some_and(|n| a.len() < n as usize)
             || s["maxItems"].as_u64().is_some_and(|n| a.len() > n as usize)
         {
-            return Err(bad());
+            return Err(invalid_path(path));
         }
         if s["uniqueItems"] == true && a.iter().enumerate().any(|(i, v)| a[..i].contains(v)) {
-            return Err(bad());
+            return Err(invalid_path(path));
         }
         for (i, value) in a.iter().enumerate() {
             if s.get("items").is_some() {
-                validate_value(&s["items"], value, &format!("{path}[{i}]"))?;
+                let base = path.len();
+                use std::fmt::Write;
+                write!(path, "[{i}]").expect("writing to a string cannot fail");
+                let result = validate_nested(&s["items"], value, path);
+                path.truncate(base);
+                result?;
             }
         }
     }
@@ -271,12 +365,12 @@ fn validate_value(s: &Value, v: &Value, path: &str) -> Result<()> {
         if s["minLength"].as_u64().is_some_and(|n| len < n as usize)
             || s["maxLength"].as_u64().is_some_and(|n| len > n as usize)
         {
-            return Err(bad());
+            return Err(invalid_path(path));
         }
         if let Some(p) = s["pattern"].as_str()
-            && !regex::Regex::new(p).map_err(|_| bad())?.is_match(t)
+            && !cached_regex(p, path)?.is_match(t)
         {
-            return Err(bad());
+            return Err(invalid_path(path));
         }
     }
     if let Some(n) = v.as_f64()
@@ -284,9 +378,28 @@ fn validate_value(s: &Value, v: &Value, path: &str) -> Result<()> {
             || s["maximum"].as_f64().is_some_and(|b| n > b)
             || s["exclusiveMinimum"].as_f64().is_some_and(|b| n <= b))
     {
-        return Err(bad());
+        return Err(invalid_path(path));
     }
     Ok(())
+}
+
+fn cached_regex(pattern: &str, path: &str) -> Result<regex::Regex> {
+    static PATTERNS: OnceLock<std::sync::Mutex<HashMap<String, regex::Regex>>> = OnceLock::new();
+    let cache = PATTERNS.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+    if let Some(regex) = cache
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .get(pattern)
+        .cloned()
+    {
+        return Ok(regex);
+    }
+    let regex = regex::Regex::new(pattern).map_err(|_| invalid_path(path))?;
+    cache
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .insert(pattern.into(), regex.clone());
+    Ok(regex)
 }
 
 /// Tools with concrete bodies/adapters. HOST_BACKED tools need an injected
@@ -475,6 +588,29 @@ pub const COMPOSITION_TOOLS: &[&str] = &[
 mod panel_build_tools_tests {
     use super::*;
     use serde_json::json;
+    #[test]
+    fn indexed_catalog_access_matches_the_linear_contract() {
+        for tool in tools().iter().chain(native_tools()) {
+            let name = tool["name"].as_str().unwrap();
+            assert_eq!(spec(name), Some(tool), "{name}");
+        }
+        assert!(spec("definitely-not-a-tool").is_none());
+        assert_eq!(served_tools(), served_tools_shared().clone());
+        assert_eq!(composition_names(), composition_names_shared().clone());
+    }
+
+    #[test]
+    fn nested_validation_paths_are_exact_and_reused() {
+        let schema = json!({"type":"object","properties":{"items":{"type":"array","items":{"type":"object","properties":{"id":{"type":"string","pattern":"^[A-Za-z0-9_-]+$"}},"required":["id"],"additionalProperties":false}}}});
+        let value = json!({"items":[{"id":"good"},{"id":"also-good"},{"id":"bad id"}]});
+        for _ in 0..3 {
+            let error = validate_nested(&schema, &value, &mut "arguments".into()).unwrap_err();
+            assert_eq!(error.message, "Invalid arguments.items[2].id");
+        }
+        let missing = json!({"items":[{}]});
+        let error = validate_nested(&schema, &missing, &mut "arguments".into()).unwrap_err();
+        assert_eq!(error.message, "Missing arguments.items[0].id");
+    }
     #[test]
     fn panel_build_is_discoverable_and_validates_progress() {
         assert!(names().iter().any(|n| n == "panel_begin"));

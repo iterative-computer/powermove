@@ -6,7 +6,13 @@ use serde_json::{Value, json};
 pub(crate) fn session(name: &str, args: &Value) -> Result<()> {
     let mut issues = Vec::new();
     let fields: &[&str] = if name == "start_session" {
-        &["prompt", "access", "context", "detail", "includeExtensionStaging"]
+        &[
+            "prompt",
+            "access",
+            "context",
+            "detail",
+            "includeExtensionStaging",
+        ]
     } else {
         &["commit"]
     };

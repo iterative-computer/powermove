@@ -17,8 +17,8 @@ alert, **critical**, sheet on the editor window (the popover closes first):
 
 | Part | Copy |
 |---|---|
-| Message | `Give Powermove agents full access to your Mac?` |
-| Informative | `Agents will run commands and change files anywhere on this Mac without asking, until you choose another access level or quit Powermove.` |
+| Message | `Give Forge agents full access to your Mac?` |
+| Informative | `Agents will run commands and change files anywhere on this Mac without asking, until you choose another access level or quit Forge.` |
 | Buttons | `Cancel` (default, Esc) · `Allow Full Access` |
 
 **Per-project computer access** (an agent run needs access outside the

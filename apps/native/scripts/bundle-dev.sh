@@ -1,12 +1,12 @@
 #!/bin/bash
-# Wraps a built powermove-native binary in a dev Powermove.app so AppKit reads
-# the bundle's name and AccentColor (Powermove orange) the way a release does.
-#   apps/native/scripts/bundle-dev.sh <binary> <out-dir>   → <out-dir>/Powermove.app
+# Wraps a built powermove-native binary in a dev Forge.app so AppKit reads
+# the bundle's name and AccentColor (Forge orange) the way a release does.
+#   apps/native/scripts/bundle-dev.sh <binary> <out-dir>   → <out-dir>/Forge.app
 set -euo pipefail
 binary=$1
 out=$2
 here=$(cd "$(dirname "$0")/../bundle" && pwd)
-app="$out/Powermove.app"
+app="$out/Forge.app"
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp "$here/Info.plist" "$app/Contents/Info.plist"
@@ -73,7 +73,7 @@ if otool -L "$binary" | grep -Fq libOpenImageDenoise; then
   : "${OIDN_DIR:?Set OIDN_DIR to a Metal-enabled OIDN install with CPU fallback}"
   python3 "$(dirname "$0")/bundle-oidn.py" "$app" --oidn-dir "$OIDN_DIR"
 fi
-xcrun actool "$here/Assets.xcassets" "$here/Powermove.icon" --compile "$app/Contents/Resources" \
+xcrun actool "$here/Assets.xcassets" "$here/Forge.icon" --compile "$app/Contents/Resources" \
   --platform macosx --minimum-deployment-target 14.0 --accent-color AccentColor \
-  --app-icon Powermove --output-partial-info-plist "$out/assets-info.plist" >/dev/null
+  --app-icon Forge --output-partial-info-plist "$out/assets-info.plist" >/dev/null
 echo "$app"

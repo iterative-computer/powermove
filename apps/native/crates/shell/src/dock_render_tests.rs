@@ -77,7 +77,12 @@ impl crate::integration::Integration for DockFixture {
         let controls: &[(&str, f32)] = match id {
             "agent" => &[("Threads", 94.), ("+", 26.)],
             "scopes" => &[("Waveform", 80.), ("More", 24.)],
-            "assets" => &[("List", 26.), ("Grid", 26.), ("Search Media", 24.), ("Add", 24.)],
+            "assets" => &[
+                ("List", 26.),
+                ("Grid", 26.),
+                ("Search Media", 24.),
+                ("Add", 24.),
+            ],
             _ => return None,
         };
         let probes = self.0.clone();
@@ -156,7 +161,12 @@ fn solo_scopes_header_shows_the_shell_title_and_custom_controls(cx: &mut gpui::T
         let (dock, group, _) = editor.layout.find("scopes").unwrap();
         assert_eq!(editor.rendered_tab_labels[&(dock, group)].len(), 1);
     });
-    assert!(probes.borrow().iter().any(|(label, _, _)| label == "Waveform"));
+    assert!(
+        probes
+            .borrow()
+            .iter()
+            .any(|(label, _, _)| label == "Waveform")
+    );
 }
 
 #[gpui::test]
@@ -169,7 +179,12 @@ fn tabbed_project_header_keeps_all_four_controls_visible(cx: &mut gpui::TestAppC
     assert_tabbed_header_fits(cx, 1, "assets", &["List", "Grid", "Search Media", "Add"]);
 }
 
-fn assert_tabbed_header_fits(cx: &mut gpui::TestAppContext, active: usize, id: &str, labels: &[&str]) {
+fn assert_tabbed_header_fits(
+    cx: &mut gpui::TestAppContext,
+    active: usize,
+    id: &str,
+    labels: &[&str],
+) {
     let probes = Rc::new(RefCell::new(Vec::new()));
     let recorded = probes.clone();
     let (view, cx) = cx.add_window_view(|_, cx| {

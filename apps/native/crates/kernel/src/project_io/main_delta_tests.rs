@@ -804,9 +804,17 @@ fn an_invalid_container_stops_the_hash_and_keeps_its_error() {
     bytes.resize(16 << 20, 0);
     std::fs::write(&path, &bytes).unwrap();
     let file = File::open(&path).unwrap();
-    let expected = read_container(&file, ReadOptions { verify_media: false }).unwrap_err();
+    let expected = read_container(
+        &file,
+        ReadOptions {
+            verify_media: false,
+        },
+    )
+    .unwrap_err();
     match open_project(&path, OpenOptions::default()) {
-        Err(ProjectIoError::Container(error)) => assert_eq!(error.to_string(), expected.to_string()),
+        Err(ProjectIoError::Container(error)) => {
+            assert_eq!(error.to_string(), expected.to_string())
+        }
         other => panic!("the container's error, not {other:?}"),
     }
     // Stopped, the hash reads one chunk and gives up.

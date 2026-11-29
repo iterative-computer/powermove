@@ -89,7 +89,7 @@ impl Content {
             undo: (!status.working
                 && status.undo_available
                 && status.undo_feedback != Some(AgentStatus::UNDOING))
-                .then(|| title("Undo", 13., &native_color(t.colors.accent_text))),
+            .then(|| title("Undo", 13., &native_color(t.colors.accent_text))),
         }
     }
 
@@ -425,11 +425,17 @@ impl Undo {
                 0.
             };
             let color = native_color(state.accent.get()).colorWithAlphaComponent(alpha);
-            let scale = if state.pressed.get() && !state.reduce_motion.get() { 0.96 } else { 1. };
+            let scale = if state.pressed.get() && !state.reduce_motion.get() {
+                0.96
+            } else {
+                1.
+            };
             CATransaction::begin();
             CATransaction::setDisableActions(true);
             layer.setBackgroundColor(Some(&color.CGColor()));
-            layer.setTransform(objc2_quartz_core::CATransform3D::new_scale(scale, scale, 1.));
+            layer.setTransform(objc2_quartz_core::CATransform3D::new_scale(
+                scale, scale, 1.,
+            ));
             CATransaction::commit();
         }
     }
@@ -590,7 +596,10 @@ impl CoeditPresence {
         if force {
             *v.tokens.borrow_mut() = t.clone();
             v.undo.ivars().accent.set(t.colors.accent);
-            v.undo.ivars().reduce_motion.set(t.accessibility.reduce_motion);
+            v.undo
+                .ivars()
+                .reduce_motion
+                .set(t.accessibility.reduce_motion);
             v.undo.update_fill();
         }
         let content = Content::new(status, t);

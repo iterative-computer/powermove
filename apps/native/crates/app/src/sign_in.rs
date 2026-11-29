@@ -1,4 +1,4 @@
-//! The Powermove account's sign-in, one experience everywhere: the email,
+//! The Forge account's sign-in, one experience everywhere: the email,
 //! the 6-digit code sent to it (paste, the sixth digit sends it, a wrong
 //! code shakes and clears, Resend after a cooldown, Change), then "You’re
 //! in". The first run's account step and the sign-in sheet (Settings, Home,
@@ -294,7 +294,7 @@ fn sheet_frame(flow: &SignInFlow) -> Frame {
     }
     let (title, line) = match flow.stage {
         SignInStage::Email => (
-            "Sign in to Powermove".to_owned(),
+            "Sign in to Forge".to_owned(),
             "Use your email or Google account.".to_owned(),
         ),
         SignInStage::Code => (
@@ -304,7 +304,7 @@ fn sheet_frame(flow: &SignInFlow) -> Frame {
         ),
         SignInStage::Handle => (
             "Choose your handle".to_owned(),
-            "Your name on the Powermove Store.".to_owned(),
+            "Your name on the Forge Store.".to_owned(),
         ),
         SignInStage::Browser => (
             "Continue in your browser".to_owned(),
@@ -663,7 +663,7 @@ mod tests {
     fn the_sheet_names_each_step_and_its_actions() {
         let mut f = flow();
         let frame = sheet_frame(&f);
-        assert_eq!(frame.title, "Sign in to Powermove");
+        assert_eq!(frame.title, "Sign in to Forge");
         let ids: Vec<_> = frame.buttons.iter().map(|b| b.id.as_str()).collect();
         assert_eq!(ids, ["continue", "google", "cancel"]);
         assert!(!frame.buttons[0].enabled, "Continue waits for an address");

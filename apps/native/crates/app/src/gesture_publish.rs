@@ -170,7 +170,8 @@ mod tests {
         let mut legacy = Vec::new();
         drag_fixture::drag(&kernel, |_| {
             let start = Instant::now();
-            let (tickets, _) = panels.publish_live(|id| matches!(id, "inspector" | "layer-effects"));
+            let (tickets, _) =
+                panels.publish_live(|id| matches!(id, "inspector" | "layer-effects"));
             let dispatched = start.elapsed().as_secs_f64() * 1000.;
             let after_dispatch = Instant::now();
             if let Some(anchor) = &anchor {
@@ -184,7 +185,10 @@ mod tests {
         });
         drag_fixture::report(["V8 dispatch", "V8 panel worker round trip"], &builtins);
         if anchor.is_some() {
-            drag_fixture::report(["Anchor Point compatibility worker, concurrent with V8"], &legacy);
+            drag_fixture::report(
+                ["Anchor Point compatibility worker, concurrent with V8"],
+                &legacy,
+            );
         }
         drag_fixture::assert_budget(&builtins, [0]);
         panels.close();
@@ -200,11 +204,17 @@ mod tests {
             let storage = pm_compat_runner::adapter::storage_of(kernel);
             if storage.as_object().unwrap().iter().any(|(key, value)| {
                 key.ends_with(".dragProbe") && value.as_u64().is_some_and(|value| value >= turn)
-                    || value["dragProbe"].as_u64().is_some_and(|value| value >= turn)
+                    || value["dragProbe"]
+                        .as_u64()
+                        .is_some_and(|value| value >= turn)
             }) {
                 break;
             }
-            assert!(Instant::now() < deadline, "Anchor Point missed turn {turn}: {:?}", host.records());
+            assert!(
+                Instant::now() < deadline,
+                "Anchor Point missed turn {turn}: {:?}",
+                host.records()
+            );
             std::thread::sleep(Duration::from_millis(1));
         }
     }

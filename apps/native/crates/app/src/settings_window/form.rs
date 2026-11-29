@@ -462,7 +462,7 @@ fn capture_row_titles(
     pass: &str,
 ) -> usize {
     let mut unusable = 0;
-    for expected in ["Sign-Ins from the Original App", "Powermove Store"] {
+    for expected in ["Sign-Ins from the Original App", "Forge Store"] {
         let field = form.widgets.iter().find_map(|(id, widget)| match widget {
             Widget::Label(field)
                 if surface

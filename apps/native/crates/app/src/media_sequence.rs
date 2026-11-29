@@ -3,7 +3,7 @@
 //! frames into one clip on the import worker (`pm_builtins::media_import`).
 use crate::{platform, session::Controller, sheets::OpenSheet};
 use gpui::Context;
-use pm_builtins::media_import::{ImportRequest, SequenceImport, order_sequence};
+use pm_builtins::media_import::{ImportRequest, SequenceImport, image_sequence};
 use std::{path::PathBuf, rc::Rc};
 
 /// The picker's filter: `IMAGE_SEQUENCE_ACCEPT`, and the film scan and
@@ -76,13 +76,18 @@ pub enum Answer {
 }
 impl Choice {
     pub fn new(selected: Vec<PathBuf>, required: bool) -> Self {
-        let ordered = order_sequence(&selected);
-        let gaps = ordered
+        let parsed = image_sequence(&selected);
+        let ordered = parsed
             .as_ref()
-            .ok()
-            .and_then(|_| pm_media::image::sequence::ImageSequence::from_paths(&selected).ok())
-            .map(|s| s.gaps)
-            .unwrap_or_default();
+            .map(|sequence| {
+                sequence
+                    .frames
+                    .iter()
+                    .map(|(_, path)| path.clone())
+                    .collect()
+            })
+            .map_err(Clone::clone);
+        let gaps = parsed.map(|sequence| sequence.gaps).unwrap_or_default();
         Self {
             individual: selected.clone(),
             selected,

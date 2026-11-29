@@ -72,21 +72,55 @@ pub struct Resolver {
     bypass_lane: bool,
     waiting_replay: Option<u64>,
 }
-fn parts(chord: &str) -> (BTreeSet<&str>, &str) {
+fn split_chord(chord: &str) -> (&str, &str) {
     // A literal plus is represented by a trailing + (cmd+shift++).
     let split = if chord.ends_with("++") {
         chord.len() - 1
     } else {
         chord.rfind('+').map_or(0, |i| i + 1)
     };
-    let key = &chord[split..];
-    let mods = chord[..split]
-        .split('+')
-        .filter(|m| !m.is_empty())
-        .collect();
-    (mods, key)
+    (&chord[..split], &chord[split..])
 }
-fn matches(binding: &Binding, key: &Key) -> bool {
+
+fn parts(chord: &str) -> (BTreeSet<&str>, &str) {
+    let (mods, key) = split_chord(chord);
+    (mods.split('+').filter(|m| !m.is_empty()).collect(), key)
+}
+
+const PRIMARY: u8 = 1;
+const ALT: u8 = 1 << 1;
+const SHIFT: u8 = 1 << 2;
+const CMD: u8 = 1 << 3;
+const CTRL: u8 = 1 << 4;
+
+/// The ordinary modifier chords, as bitsets. Command and Control stay distinct
+/// in `raw` (for the resolver's specificity tie-break) and share `PRIMARY` in
+/// `semantic` (for a loose alias). `None` is the compatibility fallback for a
+/// hand-written chord using a modifier outside the shell's vocabulary.
+fn fast_parts(chord: &str) -> Option<(u8, u8, &str)> {
+    let (mods, key) = split_chord(chord);
+    let mut raw = 0u8;
+    for modifier in mods.split('+').filter(|m| !m.is_empty()) {
+        raw |= match modifier {
+            "cmd" => CMD,
+            "ctrl" => CTRL,
+            "alt" => ALT,
+            "shift" => SHIFT,
+            _ => return None,
+        };
+    }
+    let semantic = (raw & (ALT | SHIFT)) | if raw & (CMD | CTRL) != 0 { PRIMARY } else { 0 };
+    Some((raw, semantic, key))
+}
+
+fn modifier_count(chord: &str) -> usize {
+    fast_parts(chord).map_or_else(
+        || parts(chord).0.len(),
+        |(raw, ..)| raw.count_ones() as usize,
+    )
+}
+
+fn matches_with_key_parts(binding: &Binding, key: &Key, key_parts: Option<(u8, u8, &str)>) -> bool {
     if key.field && !binding.in_fields || key.repeat && !binding.repeat {
         return false;
     }
@@ -95,6 +129,9 @@ fn matches(binding: &Binding, key: &Key) -> bool {
     }
     if !binding.loose {
         return false;
+    }
+    if let (Some((_, bm, bk)), Some((_, km, kk))) = (fast_parts(&binding.chord), key_parts) {
+        return bk == kk && (bm & !km) == 0;
     }
     let (bm, bk) = parts(&binding.chord);
     let (km, kk) = parts(&key.chord);
@@ -113,6 +150,11 @@ fn matches(binding: &Binding, key: &Key) -> bool {
     let (bm, km) = (semantic(bm), semantic(km));
     bk == kk && bm.is_subset(&km)
 }
+
+fn matches(binding: &Binding, key: &Key) -> bool {
+    matches_with_key_parts(binding, key, fast_parts(&key.chord))
+}
+
 impl Resolver {
     pub fn new() -> Self {
         Self::with(shipped())
@@ -147,8 +189,20 @@ impl Resolver {
                     class: Class::NeverDeclines,
                 }];
             }
+            // The lane is only ever asked to resolve this one key. Keep just
+            // its matching rows (in table order) rather than cloning the
+            // whole keymap, arguments included, for every Escape or Cmd+.
+            // Once `submit` runs, the candidates themselves are frozen in the
+            // lane's pending decision exactly as they are after a full-table
+            // scan, so a later keymap edit cannot reach it either way.
+            let key_parts = fast_parts(&key.chord);
             let mut lane = Self {
-                bindings: self.bindings.clone(),
+                bindings: self
+                    .bindings
+                    .iter()
+                    .filter(|b| matches_with_key_parts(b, &key, key_parts))
+                    .cloned()
+                    .collect(),
                 bypass_lane: true,
                 ..Default::default()
             };
@@ -185,18 +239,19 @@ impl Resolver {
                 out.push(Effect::Replay(key.token));
                 break;
             }
+            let key_parts = fast_parts(&key.chord);
             let mut bindings: Vec<_> = self
                 .bindings
                 .iter()
                 .enumerate()
-                .filter(|(_, b)| matches(b, &key))
+                .filter(|(_, b)| matches_with_key_parts(b, &key, key_parts))
                 .map(|(i, b)| (i, b.clone()))
                 .collect();
             bindings.sort_by_key(|(i, b)| {
                 (
                     b.priority,
                     b.chord != key.chord,
-                    std::cmp::Reverse(parts(&b.chord).0.len()),
+                    std::cmp::Reverse(modifier_count(&b.chord)),
                     *i,
                 )
             });
@@ -351,4 +406,163 @@ pub fn physical_fallback(key: String, code: u16, shift: bool) -> String {
         }
     }
     key
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn loose(chord: &str) -> Binding {
+        Binding {
+            id: format!("test.{chord}"),
+            chord: chord.into(),
+            command: "test".into(),
+            args: vec![],
+            priority: 0,
+            in_fields: true,
+            repeat: true,
+            loose: true,
+        }
+    }
+
+    fn press(chord: &str) -> Key {
+        Key {
+            token: 1,
+            chord: chord.into(),
+            field: false,
+            repeat: false,
+            up: false,
+            compat: false,
+        }
+    }
+
+    #[test]
+    fn loose_modifier_matching_is_exactly_the_legacy_semantics() {
+        // Command and Control are interchangeable only as a loose chord's
+        // primary modifier, and every modifier in the binding must be down.
+        assert!(matches(&loose("ctrl+shift+z"), &press("cmd+shift+z")));
+        assert!(matches(&loose("cmd+z"), &press("ctrl+z")));
+        assert!(!matches(&loose("ctrl+shift+z"), &press("cmd+z")));
+        assert!(
+            matches(&loose("ctrl+z"), &press("ctrl+shift+z")),
+            "loose permits extra modifiers"
+        );
+        assert!(!matches(&loose("ctrl+z"), &press("ctrl+x")));
+        // The literal-plus spelling still splits at its final plus.
+        assert!(matches(&loose("ctrl+shift++"), &press("cmd+shift++")));
+        // Unknown hand-written modifiers use the legacy set path rather than
+        // being silently discarded.
+        assert!(matches(&loose("hyper+cmd+a"), &press("hyper+ctrl+a")));
+        assert!(!matches(&loose("hyper+cmd+a"), &press("ctrl+a")));
+        // Specificity counts unique raw modifiers, as the resolver ordering has.
+        assert_eq!(modifier_count("cmd+ctrl+alt+shift+a"), 4);
+        assert_eq!(modifier_count("cmd+cmd+shift+a"), 2);
+    }
+
+    /// The allocating implementation this file used before the input-path
+    /// optimization, retained inside the benchmark so before/after numbers are
+    /// measured by the same build on the same host.
+    fn legacy_matches(binding: &Binding, key: &Key) -> bool {
+        use std::collections::BTreeSet;
+
+        if key.field && !binding.in_fields || key.repeat && !binding.repeat {
+            return false;
+        }
+        if binding.chord == key.chord {
+            return true;
+        }
+        if !binding.loose {
+            return false;
+        }
+        let (bm, bk) = parts(&binding.chord);
+        let (km, kk) = parts(&key.chord);
+        let semantic = |s: BTreeSet<&str>| {
+            s.into_iter()
+                .map(|m| {
+                    if m == "cmd" || m == "ctrl" {
+                        "primary"
+                    } else {
+                        m
+                    }
+                })
+                .map(str::to_string)
+                .collect::<BTreeSet<_>>()
+        };
+        let (bm, km) = (semantic(bm), semantic(km));
+        bk == kk && bm.is_subset(&km)
+    }
+
+    /// Explicit microbenchmark for the per-key candidate scan. It is ignored
+    /// in ordinary runs because wall time is host dependent; run it with
+    /// `cargo test -p pm-shell keyboard_match_scan -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn keyboard_match_scan() {
+        let bindings = shipped();
+        let key = press("ctrl+shift+z");
+        fn scan_legacy(bindings: &[Binding], key: &Key) -> (std::time::Duration, usize) {
+            for binding in bindings {
+                std::hint::black_box(legacy_matches(binding, key));
+            }
+            let started = std::time::Instant::now();
+            let mut matched = 0usize;
+            for _ in 0..2_000 {
+                for binding in bindings {
+                    matched += usize::from(legacy_matches(
+                        std::hint::black_box(binding),
+                        std::hint::black_box(key),
+                    ));
+                }
+            }
+            (started.elapsed(), matched)
+        }
+        fn scan_current(bindings: &[Binding], key: &Key) -> (std::time::Duration, usize) {
+            for binding in bindings {
+                std::hint::black_box(matches(binding, key));
+            }
+            let started = std::time::Instant::now();
+            let key_parts = fast_parts(&key.chord);
+            let mut matched = 0usize;
+            for _ in 0..2_000 {
+                for binding in bindings {
+                    matched += usize::from(matches_with_key_parts(
+                        std::hint::black_box(binding),
+                        std::hint::black_box(key),
+                        key_parts,
+                    ));
+                }
+            }
+            (started.elapsed(), matched)
+        }
+        let mut legacy = Vec::new();
+        let mut current = Vec::new();
+        let mut matched = [0, 0];
+        for round in 0..4 {
+            let first_legacy = round % 2 == 0;
+            for is_legacy in [first_legacy, !first_legacy] {
+                let (time, count) = if is_legacy {
+                    scan_legacy(&bindings, &key)
+                } else {
+                    scan_current(&bindings, &key)
+                };
+                matched[usize::from(is_legacy)] = count;
+                if is_legacy {
+                    legacy.push(time);
+                } else {
+                    current.push(time);
+                }
+            }
+        }
+        assert_eq!(
+            matched[0], matched[1],
+            "same candidates as the legacy matcher"
+        );
+        let legacy = legacy.into_iter().min().unwrap();
+        let current = current.into_iter().min().unwrap();
+        eprintln!(
+            "keyboard_match_scan: legacy {legacy:?}, current {current:?} ({}x) for 2,000 scans of {} bindings",
+            legacy.as_secs_f64() / current.as_secs_f64(),
+            bindings.len()
+        );
+    }
 }

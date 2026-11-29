@@ -159,7 +159,7 @@ def main():
     signal.signal(signal.SIGTERM, interrupted)
     started = time.monotonic()
     with (out / "native.log").open("wb") as log:
-        process = subprocess.Popen([str(executable), "--powermove-mcp", "--profile", str(profile), str(cloned)],
+        process = subprocess.Popen([str(executable), "--forge-mcp", "--profile", str(profile), str(cloned)],
                                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log, env=env, start_new_session=True)
         # Read-only footprint samplers attach to this private instance, never
         # to another lane's process or the owner's running editor.

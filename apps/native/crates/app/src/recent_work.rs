@@ -3,7 +3,7 @@
 //! the original app: once the library is open, a background check (metadata
 //! only) looks for newer work there, and Home shows one quiet line when there
 //! is some. Bringing it in is the person's choice, from that line or from
-//! Settings › Storage: Powermove quits, brings it in before the library opens
+//! Settings › Storage: Forge quits, brings it in before the library opens
 //! with its progress on screen, and opens again.
 use pm_first_launch::{Config, later};
 use std::{
@@ -14,7 +14,7 @@ use std::{
 /// The background check found work the library hasn't brought in.
 static NEWER: AtomicBool = AtomicBool::new(false);
 /// The person chose Restart and Bring In for this profile: a clean quit opens
-/// Powermove again.
+/// Forge again.
 static RELAUNCH: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
 
 /// Home's line: the original app has work this library hasn't brought in.
@@ -58,9 +58,9 @@ fn redraw_home(cx: &mut gpui::App) {
 /// The question before the restart. True: Restart and Bring In.
 fn confirm_alert(original_running: bool) -> crate::alert::Alert<bool> {
     use crate::alert::{Alert, Button};
-    let mut informative = "Powermove quits, brings in what changed in the original app since it last came in, and opens again. The original app stays unchanged.".to_owned();
+    let mut informative = "Forge quits, brings in what changed in the original app since it last came in, and opens again. The original app stays unchanged.".to_owned();
     if original_running {
-        informative.push_str(" Quit the original app first; Powermove waits for it.");
+        informative.push_str(" Quit the original app first; Forge waits for it.");
     }
     Alert::new(
         "Bring in your recent work?",
@@ -71,7 +71,7 @@ fn confirm_alert(original_running: bool) -> crate::alert::Alert<bool> {
         ],
     )
 }
-/// A clean quit after Restart and Bring In: opens this same Powermove again
+/// A clean quit after Restart and Bring In: opens this same Forge again
 /// (same executable, arguments and environment, so a test profile stays a
 /// test profile) once this process has ended.
 pub fn relaunch_if_requested() {
@@ -94,7 +94,7 @@ pub fn relaunch_if_requested() {
         .process_group(0)
         .spawn();
     if let Err(error) = spawned {
-        eprintln!("Powermove couldn’t open again after quitting: {error}");
+        eprintln!("Forge couldn’t open again after quitting: {error}");
     }
 }
 /// The quit stopped (a Save question answered Cancel): no restart, and the

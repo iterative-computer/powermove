@@ -116,8 +116,8 @@ impl Fly {
     /// Scroll wheel or +/- adjusts movement speed multiplier cleanly without
     /// imparting any persistent velocity or glide.
     pub fn adjust_speed(&mut self, notches: f64) {
-        self.speed_scale = (self.speed_scale * 1.2f64.powf(notches))
-            .clamp(MIN_SPEED_SCALE, MAX_SPEED_SCALE);
+        self.speed_scale =
+            (self.speed_scale * 1.2f64.powf(notches)).clamp(MIN_SPEED_SCALE, MAX_SPEED_SCALE);
     }
     /// Direct mouse-look from pointer movement in pixels: stops turning the
     /// moment the pointer stops moving.

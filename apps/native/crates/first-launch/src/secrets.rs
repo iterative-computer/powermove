@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use std::path::Path;
 use zeroize::Zeroizing;
 
+// Exact v1 Keychain lookup strings: rebranding them would strand existing sign-ins.
 pub const LEGACY_SERVICE: &str = "Powermove Safe Storage";
 // Electron's OSCrypt appends " Key" to the product name.
 pub const LEGACY_ACCOUNT: &str = "Powermove Key";
@@ -40,7 +41,7 @@ impl std::fmt::Display for KeychainError {
 }
 impl std::error::Error for KeychainError {}
 
-pub const PROMPT: &str = "Powermove can keep your extension secrets and sign-ins. Continue to allow one macOS Keychain request for Powermove Safe Storage. Your original app stays unchanged.";
+pub const PROMPT: &str = "Forge can keep your extension secrets and sign-ins. Continue to allow one macOS Keychain request for Powermove Safe Storage. Your original app stays unchanged.";
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
 pub enum SecretStep {

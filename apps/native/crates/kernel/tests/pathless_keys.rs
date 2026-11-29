@@ -589,7 +589,10 @@ fn recovery_after_a_save_of_moved_keys_lands_every_edit_on_its_key() {
     // Stored order: the key once second (20 at 2 s), the first (0 at 2.2 s),
     // the one once middle (edited to 77 at 2.5 s).
     assert_eq!(times(&x), [2.0, 2.2, 2.5]);
-    let values: Vec<f64> = x.iter().map(|k| k.get("v").unwrap().as_f64().unwrap()).collect();
+    let values: Vec<f64> = x
+        .iter()
+        .map(|k| k.get("v").unwrap().as_f64().unwrap())
+        .collect();
     assert_eq!(values, [20.0, 0.0, 77.0], "every edit found its key");
     let named = ids(&x);
     let unique: std::collections::HashSet<_> = named.iter().collect();

@@ -100,7 +100,9 @@ impl Evaluation {
     }
 }
 fn role(l: &Value) -> Option<&'static str> {
-    if pm_scene3d::extrusion::eligible(l) && l["d"].get("extrusion").is_some(){return Some("extrusion");}
+    if pm_scene3d::extrusion::eligible(l) && l["d"].get("extrusion").is_some() {
+        return Some("extrusion");
+    }
     match l["d"]["definition"].as_str() {
         Some("powermove.3d.object") => Some("object"),
         Some("powermove.3d.light") => Some("light"),

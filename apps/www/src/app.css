@@ -1,5 +1,5 @@
-/* Powermove website — All-black design with live Panel-Generation Dot-Matrix Aurora,
-   native macOS app previews, Apple silicon benchmarks, and Powermove Aerolite pricing. */
+/* Forge website — All-black ember design with live Panel-Generation Dot-Matrix Aurora,
+   native macOS app previews, Apple silicon benchmarks, and Forge Aerolite pricing. */
 
 /* ---- base ---- */
 html {
@@ -290,21 +290,21 @@ main { overflow: clip; }
 
 /* ---- native app previews ---- */
 :is(#agent, #extensions, #performance, #export) .app-preview {
-  --pm-window: #0c0a09;
-  --pm-panel: #1c1917;
-  --pm-floating: #292524;
-  --pm-raised: #373433;
-  --pm-field: #282523;
-  --pm-fill: #292624;
-  --pm-text: #f5f5f4;
-  --pm-secondary: #b4b3b2;
-  --pm-muted: #9c9b99;
-  --pm-faint: #6a6867;
-  --pm-hairline: #2b2826;
-  --pm-separator: #363332;
-  --pm-accent: #fa6310;
-  color: var(--pm-text);
-  background: var(--pm-window);
+  --fg-window: #0c0a09;
+  --fg-panel: #1c1917;
+  --fg-floating: #292524;
+  --fg-raised: #373433;
+  --fg-field: #282523;
+  --fg-fill: #292624;
+  --fg-text: #f5f5f4;
+  --fg-secondary: #b4b3b2;
+  --fg-muted: #9c9b99;
+  --fg-faint: #6a6867;
+  --fg-hairline: #2b2826;
+  --fg-separator: #363332;
+  --fg-accent: #fa6310;
+  color: var(--fg-text);
+  background: var(--fg-window);
   color-scheme: dark;
   font: 400 12px/1.3 -apple-system, BlinkMacSystemFont, "SF Pro Text", system-ui, sans-serif;
   text-align: left;
@@ -333,7 +333,7 @@ main { overflow: clip; }
   min-height: 24px;
   padding: 2px 10px;
   border-radius: 6px;
-  background: var(--pm-raised);
+  background: var(--fg-raised);
   box-shadow: inset 0 1px rgb(255 255 255 / 0.07);
   white-space: nowrap;
 }
@@ -349,8 +349,8 @@ main { overflow: clip; }
   min-height: 26px;
   padding: 2px;
   border-radius: 999px;
-  background: var(--pm-field);
-  color: var(--pm-secondary);
+  background: var(--fg-field);
+  color: var(--fg-secondary);
   font-variant-numeric: tabular-nums;
 }
 :is(#extensions, #export) .preview-segments span {
@@ -361,9 +361,9 @@ main { overflow: clip; }
 }
 :is(#extensions, #export) .preview-segments .selected {
   border-radius: 999px;
-  background: var(--pm-raised);
+  background: var(--fg-raised);
   box-shadow: inset 0 1px rgb(255 255 255 / 0.08), 0 1px 2px rgb(0 0 0 / 0.24);
-  color: var(--pm-text);
+  color: var(--fg-text);
 }
 
 /* Settings › Extensions preview */
@@ -373,7 +373,7 @@ main { overflow: clip; }
   padding-block: 4px;
 }
 #extensions .extensions-heading { font-size: 15px; font-weight: 700; }
-#extensions .extensions-description { margin-top: 4px; color: var(--pm-secondary); }
+#extensions .extensions-description { margin-top: 4px; color: var(--fg-secondary); }
 #extensions .extensions-filters {
   display: flex;
   align-items: center;
@@ -390,8 +390,8 @@ main { overflow: clip; }
   box-sizing: border-box;
   padding: 2px 8px;
   border-radius: 999px;
-  background: var(--pm-field);
-  color: var(--pm-muted);
+  background: var(--fg-field);
+  color: var(--fg-muted);
 }
 #extensions .extensions-search span {
   white-space: nowrap;
@@ -403,13 +403,13 @@ main { overflow: clip; }
   align-items: center;
   gap: 6px;
   margin: 14px 12px 6px;
-  color: var(--pm-secondary);
+  color: var(--fg-secondary);
   font-weight: 600;
 }
 #extensions .extensions-list {
   border-radius: 10px;
-  background: var(--pm-panel);
-  box-shadow: inset 0 0 0 0.5px var(--pm-separator);
+  background: var(--fg-panel);
+  box-shadow: inset 0 0 0 0.5px var(--fg-separator);
 }
 #extensions .extension-row {
   display: flex;
@@ -425,10 +425,10 @@ main { overflow: clip; }
   position: absolute;
   inset: 0 12px auto;
   height: 1px;
-  background: var(--pm-separator);
+  background: var(--fg-separator);
 }
 #extensions .extension-name { flex: 1; min-width: 0; }
-#extensions .extension-source { color: var(--pm-secondary); }
+#extensions .extension-source { color: var(--fg-secondary); }
 #extensions .extension-toggle {
   display: flex;
   align-items: center;
@@ -437,7 +437,7 @@ main { overflow: clip; }
   height: 24px;
   padding: 2px;
   border-radius: 999px;
-  background: var(--pm-raised);
+  background: var(--fg-raised);
   box-shadow: inset 0 0 0 1px rgb(255 255 255 / 0.08);
 }
 #extensions .extension-toggle.on {
@@ -453,7 +453,7 @@ main { overflow: clip; }
 }
 #extensions .extensions-summary {
   margin: 14px 12px 0;
-  color: var(--pm-secondary);
+  color: var(--fg-secondary);
 }
 @container (max-width: 400px) {
   #extensions .extension-row {
@@ -577,7 +577,7 @@ main { overflow: clip; }
   flex-shrink: 0;
   display: block;
 }
-.perf-bar-row.pm .perf-app {
+.perf-bar-row.fg .perf-app {
   color: #FFFFFF;
   font-weight: 500;
 }
@@ -593,7 +593,7 @@ main { overflow: clip; }
   border-radius: 999px;
   background: rgba(255, 255, 255, 0.2);
 }
-.perf-bar-row.pm .perf-fill {
+.perf-bar-row.fg .perf-fill {
   background: linear-gradient(90deg, #FA6310 0%, #FF9642 100%);
   box-shadow: 0 0 12px rgba(250, 99, 16, 0.45);
 }
@@ -604,7 +604,7 @@ main { overflow: clip; }
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
 }
-.perf-bar-row.pm .perf-val {
+.perf-bar-row.fg .perf-val {
   color: #FFFFFF;
   font-weight: 500;
 }
@@ -642,8 +642,8 @@ main { overflow: clip; }
   zoom: clamp(0.64, calc((100cqw - 36px) / 520px), 1);
   padding: 16px 20px;
   border-radius: 16px;
-  background: var(--pm-panel);
-  box-shadow: inset 0 0 0 1px var(--pm-hairline), 0 14px 32px rgb(0 0 0 / 0.32);
+  background: var(--fg-panel);
+  box-shadow: inset 0 0 0 1px var(--fg-hairline), 0 14px 32px rgb(0 0 0 / 0.32);
 }
 #export .export-heading {
   display: flex;
@@ -659,7 +659,7 @@ main { overflow: clip; }
   width: 24px;
   height: 24px;
   place-items: center;
-  color: var(--pm-secondary);
+  color: var(--fg-secondary);
 }
 #export .export-heading,
 #export .export-hint,
@@ -672,15 +672,15 @@ main { overflow: clip; }
 #export .export-tabs span { flex: 1 1 0; }
 #export .export-hint {
   margin: 12px 0;
-  color: var(--pm-secondary);
+  color: var(--fg-secondary);
   font-size: 11px;
 }
 #export .export-section {
   margin-bottom: 6px;
-  color: var(--pm-secondary);
+  color: var(--fg-secondary);
   font-weight: 500;
 }
-#export .export-rows { border-radius: 12px; background: var(--pm-fill); }
+#export .export-rows { border-radius: 12px; background: var(--fg-fill); }
 #export .export-row {
   display: flex;
   align-items: center;
@@ -697,9 +697,9 @@ main { overflow: clip; }
   position: absolute;
   inset: -1px 12px auto;
   height: 1px;
-  background: var(--pm-separator);
+  background: var(--fg-separator);
 }
-#export .export-row p { margin-top: 1px; color: var(--pm-muted); font-size: 12px; }
+#export .export-row p { margin-top: 1px; color: var(--fg-muted); font-size: 12px; }
 #export .export-row .preview-popup,
 #export .export-destination {
   flex-shrink: 0;
@@ -707,14 +707,14 @@ main { overflow: clip; }
   font-variant-numeric: tabular-nums;
 }
 #export .export-destination { display: flex; align-items: center; gap: 8px; }
-#export .export-destination > span:first-child { color: var(--pm-muted); }
+#export .export-destination > span:first-child { color: var(--fg-muted); }
 #export .export-footer {
   display: flex;
   justify-content: flex-end;
   gap: 8px;
   padding-top: 12px;
 }
-#export .export-action { background: var(--pm-accent); color: #ffffff; }
+#export .export-action { background: var(--fg-accent); color: #ffffff; }
 @container (max-width: 330px) {
   #export .export-dialog { padding-inline: 12px; }
   #export .export-row { gap: 8px; }

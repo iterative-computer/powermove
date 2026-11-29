@@ -1,4 +1,4 @@
-//! # `pm-kernel`: the kernel of Powermove Native (grown from `pm-mac-core`)
+//! # `pm-kernel`: the kernel of Forge (grown from `pm-mac-core`)
 //!
 //! Pure Rust, no GPUI. Every panel, the MCP server and extensions read and
 //! change the project through this crate; nothing else mutates the

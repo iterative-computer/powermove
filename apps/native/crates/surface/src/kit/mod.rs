@@ -21,7 +21,10 @@ pub use visibility::*;
 pub use wheel::*;
 
 use crate::{Id, Surface};
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 
 /// The shell supplies final logical-point hit rectangles after native layout.
 pub type Layout = BTreeMap<Id, accesskit::Rect>;
@@ -87,51 +90,42 @@ impl Panel {
         focus: Option<Id>,
         glass_available: bool,
     ) -> Self {
-        // Controls nested in an InspectorRow sit in its `field`-high value well.
-        let mut in_row = std::collections::BTreeSet::new();
-        for node in surface.nodes().values() {
-            if Component::of(node) == Some(Component::InspectorRow) {
-                let mut pending: Vec<Id> = node.children.clone();
-                while let Some(id) = pending.pop() {
-                    if in_row.insert(id)
-                        && let Some(child) = surface.node(id)
-                    {
-                        pending.extend(child.children.iter().copied());
-                    }
+        // Controls nested in an InspectorRow sit in its `field`-high value
+        // well; overlay descendants use the dark image palette. Accepted
+        // surfaces are fully attached to root 0, so one child walk reaches
+        // every node exactly once while carrying both scope bits down.
+        let mut over_image = BTreeSet::new();
+        let mut components = BTreeMap::new();
+        let mut decorations: Decorations = BTreeMap::new();
+        let mut pending = vec![(0, false, false)];
+        while let Some((id, in_row, parent_over_image)) = pending.pop() {
+            let Some(node) = surface.node(id) else {
+                continue;
+            };
+            let component = Component::of(node);
+            let over = parent_over_image || additions::is_over_image_source(node, component);
+            if over {
+                over_image.insert(id);
+            }
+            if let Some(kind) = component {
+                let local = if over { image_tokens } else { tokens };
+                let mut recipe = Recipe::new(kind, local, glass_available);
+                additions::customize(&mut recipe, node, local, table);
+                if kind == Component::PopUpButton && in_row {
+                    recipe.visual_height = Some(tokens.metrics.field);
+                }
+                components.insert(node.id, recipe);
+                if let Some(decoration) = additions::decorate(node, kind, local, table) {
+                    decorations.insert(node.id, decoration);
                 }
             }
+            let child_in_row = in_row || component == Some(Component::InspectorRow);
+            pending.extend(
+                node.children
+                    .iter()
+                    .map(|child| (*child, child_in_row, over)),
+            );
         }
-        let components = surface
-            .nodes()
-            .values()
-            .filter_map(|node| {
-                Component::of(node).map(|kind| {
-                    let local = if additions::over_image(&surface, node) {
-                        image_tokens
-                    } else {
-                        tokens
-                    };
-                    let mut recipe = Recipe::new(kind, local, glass_available);
-                    additions::customize(&mut recipe, node, local, table);
-                    if kind == Component::PopUpButton && in_row.contains(&node.id) {
-                        recipe.visual_height = Some(tokens.metrics.field);
-                    }
-                    (node.id, recipe)
-                })
-            })
-            .collect();
-        let decorations: Decorations = surface
-            .nodes()
-            .values()
-            .filter_map(|node| {
-                let local = if additions::over_image(&surface, node) {
-                    image_tokens
-                } else {
-                    tokens
-                };
-                additions::decorate(node, local, table).map(|d| (node.id, d))
-            })
-            .collect();
         let mut diagnostics = validate_panel_with_table(&surface, tokens, table, layout);
         for (&id, decoration) in &decorations {
             if surface
@@ -149,12 +143,7 @@ impl Panel {
             }
         }
         Self {
-            over_image: surface
-                .nodes()
-                .values()
-                .filter(|n| additions::over_image(&surface, n))
-                .map(|n| n.id)
-                .collect(),
+            over_image,
             decorations,
             revision: surface.revision(),
             accessibility: accessibility_tree(&surface, layout, focus),

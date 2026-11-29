@@ -196,7 +196,7 @@ impl Backend {
         }
     }
     pub(crate) fn sync(&mut self) -> Result<(), String> {
-        // A sign-in or sign-out of the Powermove account: Aero reads its plan again.
+        // A sign-in or sign-out of the Forge account: Aero reads its plan again.
         self.native
             .agent_link
             .follow_account(self.native.facts["cloud"]["revision"].as_u64().unwrap_or(0));
@@ -449,7 +449,11 @@ impl Backend {
         let mut items = BTreeMap::new();
         let mut groups: Vec<String> = Vec::new();
         for (registry, kind) in [("effects", "effect"), ("transitions", "transition")] {
-            for entry in state.registries.get(registry).into_iter().flatten()
+            for entry in state
+                .registries
+                .get(registry)
+                .into_iter()
+                .flatten()
                 .filter(|entry| entry.visible_to(&self.identity.project))
             {
                 let text = |key: &str| entry.definition.get(key).and_then(pm_model::Value::as_str);
@@ -821,7 +825,10 @@ impl KernelData for Data {
     }
     fn enqueue(&mut self, request: HostRequest, reply: SyncSender<HostAck>) -> Result<(), String> {
         let mut b = self.0.shared();
-        if matches!(&request.operation, HostOperation::Command { .. } | HostOperation::Edit { .. }) {
+        if matches!(
+            &request.operation,
+            HostOperation::Command { .. } | HostOperation::Edit { .. }
+        ) {
             b.last_publication = None;
         }
         if b.retired {
@@ -974,7 +981,8 @@ impl KernelData for Data {
                         for layer in targets {
                             if !model.editable(&layer)
                                 || model.layer(&layer).ok().is_none_or(|node| {
-                                    node.get("type").and_then(pm_model::Value::as_str) == Some("audio")
+                                    node.get("type").and_then(pm_model::Value::as_str)
+                                        == Some("audio")
                                 })
                             {
                                 continue;
@@ -1062,9 +1070,17 @@ impl KernelData for Data {
                 *expected_revision = Some(request.expected_revision);
             }
             let pending = b.kernel.call(&b.identity.project, next);
-            let delete_message = if matches!(&request.operation, HostOperation::Command { command, .. } if command == "panel.project") {
-                b.native.project_reply.as_mut().and_then(|v| v.as_object_mut()).and_then(|v| v.remove("delete_message")).and_then(|v| v.as_str().map(str::to_owned))
-            } else { None };
+            let delete_message = if matches!(&request.operation, HostOperation::Command { command, .. } if command == "panel.project")
+            {
+                b.native
+                    .project_reply
+                    .as_mut()
+                    .and_then(|v| v.as_object_mut())
+                    .and_then(|v| v.remove("delete_message"))
+                    .and_then(|v| v.as_str().map(str::to_owned))
+            } else {
+                None
+            };
             b.pending.push(Inflight {
                 delete_message,
                 request,

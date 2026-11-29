@@ -51,8 +51,8 @@ in full, and lists the rest by name only.
 | | |
 |---|---|
 | Title | `Bring in your extensions` |
-| Line | `The original app has {n} extensions that aren’t in Powermove yet. Only extensions are copied. Your projects, settings and sign-ins stay as they are.` |
-| Counts | `New`, `Updated`, `Already in Powermove`, `Skipped` (non-zero only) |
+| Line | `The original app has {n} extensions that aren’t in Forge yet. Only extensions are copied. Your projects, settings and sign-ins stay as they are.` |
+| Counts | `New`, `Updated`, `Already in Forge`, `Skipped` (non-zero only) |
 | Exceptions | `Not brought in`: each skipped extension and why (`info.circle`) |
 | Names | `To bring in` |
 | Note | Startup: `Choose Not Now to open your library as it is. You can bring them in later from Settings › Storage.` |
@@ -75,26 +75,26 @@ buttons: it is quick, and quitting is safe.
 | Result | Title | Line starts |
 |---|---|---|
 | Something brought in | `Your extensions are in` | `Each one was checked and loads.` / `One couldn’t load. The reason is below.` / `{n} couldn’t load. The reasons are below.` |
-| Nothing new | `Nothing new to bring in` | `They were already in Powermove.` |
+| Nothing new | `Nothing new to bring in` | `They were already in Forge.` |
 | Only failures | `Your extensions couldn’t load` | as above |
 | Stopped (folder unreadable, locked) | `Your extensions couldn’t be brought in` | `Nothing in your library changed.` |
 
 Every line ends `Your original app stays unchanged.` Counts: `Brought in`, `Couldn’t
-load`, `Already in Powermove`, `Skipped`. Exceptions in order: couldn't load
+load`, `Already in Forge`, `Skipped`. Exceptions in order: couldn't load
 (`exclamationmark.triangle.fill`, `c.warning`), skipped, already here (`info.circle`).
 Names: `Brought in`, with no reason repeated.
 
-Buttons: Startup `Open Powermove` (default). Settings `Done`. Stopped: Startup `Try
-Again`, `Open Powermove` (default), with Details; Settings `Close`, `Try Again`.
+Buttons: Startup `Open Forge` (default). Settings `Done`. Stopped: Startup `Try
+Again`, `Open Forge` (default), with Details; Settings `Close`, `Try Again`.
 
 ## Settings › Storage
 
 In the `Original App` group, after `Space Used`:
 
-- New or changed extensions: `Extensions`, value `{n} not in Powermove`, detail
+- New or changed extensions: `Extensions`, value `{n} not in Forge`, detail
   `Extensions you made or installed in the original app. Bringing them in copies only
   the extensions. Your projects, settings and sign-ins stay as they are.`, button
   `Bring In Extensions…`. Pressing it opens N004–N006 in their own window, titled
   `Bring In Extensions`, which closes (never quits). Afterwards every window rescans
   its extensions and Storage measures again.
-- All brought in: `Extensions`, `All in Powermove`, no button.
+- All brought in: `Extensions`, `All in Forge`, no button.

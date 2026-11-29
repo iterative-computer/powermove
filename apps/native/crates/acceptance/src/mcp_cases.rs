@@ -182,7 +182,8 @@ pub fn validate_effect() -> Check {
     let before = f.document()?;
     let revision = f.revision();
     let definition = json!({"id":"Synthetic.effect","label":"Synthetic","group":"Synthetic","params":[{"k":"amount","def":1}],"frag":"o=vec4(1.);"});
-    let expected = json!({"valid":true,"id":"Synthetic.effect","parameterCount":1,"compiledPasses":1});
+    let expected =
+        json!({"valid":true,"id":"Synthetic.effect","parameterCount":1,"compiledPasses":1});
     assert_eq!(
         f.call("validate_effect", json!({"definition":definition}))?,
         expected
@@ -250,7 +251,10 @@ pub fn validate_effect() -> Check {
     )?;
     assert_eq!(error["code"], "invalid_arguments");
     let diagnostic = error["message"].as_str().unwrap();
-    assert!(diagnostic.contains("GLSL compilation failed"), "{diagnostic}");
+    assert!(
+        diagnostic.contains("GLSL compilation failed"),
+        "{diagnostic}"
+    );
     assert!(diagnostic.contains("line 1: 'outColor'"), "{diagnostic}");
 
     // A legal comment exercises the exact legacy UTF-16 limit and still compiles.

@@ -441,7 +441,12 @@ impl DocumentStore {
         let token = history.state_token();
         let saved_steps = history.saved_steps();
         let saved_workspace = file.envelope.workspace.clone();
-        let open_trail = vec![current.root().and_then(model::open_comp_id).unwrap_or_default()];
+        let open_trail = vec![
+            current
+                .root()
+                .and_then(model::open_comp_id)
+                .unwrap_or_default(),
+        ];
         DocumentStore {
             open_trail,
             runtime_state: None,
@@ -755,13 +760,13 @@ impl DocumentStore {
         };
         let keys = ((check_keys || self.unchecked_key_selection)
             && !self.selection.keys().is_empty())
-            .then(|| {
-                let mut keys = HashSet::new();
-                if let Some(comp) = model::comp_node(root, model::open_comp_id(root).as_deref()) {
-                    model::keyframe_ids(comp, &mut keys);
-                }
-                keys
-            });
+        .then(|| {
+            let mut keys = HashSet::new();
+            if let Some(comp) = model::comp_node(root, model::open_comp_id(root).as_deref()) {
+                model::keyframe_ids(comp, &mut keys);
+            }
+            keys
+        });
         self.unchecked_key_selection = false;
         self.selection
             .prune(|id| self.layer_index.contains_open(id), keys.as_ref())
@@ -894,7 +899,10 @@ impl DocumentStore {
             for (layer_index, layer) in layers.iter().enumerate() {
                 if let Some(NodeKind::Array(fxs)) = layer.get("fx").map(Node::kind) {
                     for (fx_index, fx) in fxs.iter().enumerate() {
-                        if !matches!(fx.get("missing").map(Node::kind), Some(NodeKind::Bool(true))) {
+                        if !matches!(
+                            fx.get("missing").map(Node::kind),
+                            Some(NodeKind::Bool(true))
+                        ) {
                             continue;
                         }
                         let Some(ty) = fx.get("type").and_then(model::str_of) else {
@@ -933,7 +941,10 @@ impl DocumentStore {
                     let Some(tr) = layer.get(field) else {
                         continue;
                     };
-                    if !matches!(tr.get("missing").map(Node::kind), Some(NodeKind::Bool(true))) {
+                    if !matches!(
+                        tr.get("missing").map(Node::kind),
+                        Some(NodeKind::Bool(true))
+                    ) {
                         continue;
                     }
                     let Some(ty) = tr.get("type").and_then(model::str_of) else {
@@ -1666,7 +1677,10 @@ impl DocumentStore {
             ops = diff_node_ops(self.root(), document.root()).into();
         }
         let base_revision = self.revision();
-        let open = document.root().and_then(model::open_comp_id).unwrap_or_default();
+        let open = document
+            .root()
+            .and_then(model::open_comp_id)
+            .unwrap_or_default();
         if self.open_trail.last() != Some(&open) {
             self.open_trail.retain(|id| *id != open);
             self.open_trail.push(open);
@@ -2899,12 +2913,30 @@ pub(crate) fn saved_form(
 pub(crate) fn scopes_changed(
     before: Option<&Node>,
     after: Option<&Node>,
-    scopes: Vec<Vec<PathPart>>,
+    scopes: &[&[PathPart]],
 ) -> bool {
-    kept_scopes(scopes).iter().any(|path| {
+    kept_scope_refs(scopes).into_iter().any(|path| {
         let at = |root: Option<&Node>| root.and_then(|r| r.lookup(path)).cloned();
         !diff_node_ops(at(before).as_ref(), at(after).as_ref()).is_empty()
     })
+}
+
+/// [`kept_scopes`] without copying the paths when the caller only inspects
+/// them. Open-entry commits keep their scopes for the history record, so a
+/// net-change check need not clone every path first.
+fn kept_scope_refs<'a>(scopes: &[&'a [PathPart]]) -> Vec<&'a [PathPart]> {
+    let mut sorted: Vec<&[PathPart]> = scopes.to_vec();
+    sorted.sort_by_key(|path| path.len());
+    let mut kept: Vec<&[PathPart]> = Vec::new();
+    for path in sorted {
+        let covered = kept
+            .iter()
+            .any(|k| k.len() <= path.len() && k.iter().zip(path).all(|(a, b)| same_part(a, b)));
+        if !covered {
+            kept.push(path);
+        }
+    }
+    kept
 }
 
 fn kept_scopes(mut scopes: Vec<Vec<PathPart>>) -> Vec<Vec<PathPart>> {
@@ -3059,7 +3091,10 @@ pub(crate) fn validate(document: &Document, ops: &[Op]) -> Result<(), Transactio
             match id {
                 Some(id) if !id.is_empty() => {
                     if !ids.insert(id) {
-                        let name = layer.get("name").and_then(model::str_of).unwrap_or("A layer");
+                        let name = layer
+                            .get("name")
+                            .and_then(model::str_of)
+                            .unwrap_or("A layer");
                         return invalid(format!("“{name}” would be in the composition twice"));
                     }
                 }
@@ -3144,7 +3179,8 @@ mod reconcile_missing_tests {
             .into_iter()
             .map(str::to_owned)
             .collect();
-        let builtins: BTreeSet<String> = ["blur", "invert"].into_iter().map(str::to_owned).collect();
+        let builtins: BTreeSet<String> =
+            ["blur", "invert"].into_iter().map(str::to_owned).collect();
         let transitions: BTreeSet<String> = ["crossfade"].into_iter().map(str::to_owned).collect();
 
         assert!(
@@ -3153,9 +3189,18 @@ mod reconcile_missing_tests {
                 .unwrap()
         );
         assert_eq!(store.revision(), rev0 + 1);
-        assert!(!store.is_dirty(), "reconciliation must not mark clean files dirty");
-        assert!(!store.as_saved(), "save should persist cleaned missing flags");
-        assert!(!store.can_undo(), "reconciliation must not push an undo step");
+        assert!(
+            !store.is_dirty(),
+            "reconciliation must not mark clean files dirty"
+        );
+        assert!(
+            !store.as_saved(),
+            "save should persist cleaned missing flags"
+        );
+        assert!(
+            !store.can_undo(),
+            "reconciliation must not push an undo step"
+        );
 
         // Second call with same definitions is a no-op.
         assert!(
@@ -3174,8 +3219,14 @@ mod reconcile_missing_tests {
             NodeKind::Array(a) => a,
             _ => panic!("fx array"),
         };
-        assert!(fxs[0].get("missing").is_none(), "registered extension effect cleared");
-        assert!(fxs[1].get("missing").is_none(), "supported builtin effect cleared");
+        assert!(
+            fxs[0].get("missing").is_none(),
+            "registered extension effect cleared"
+        );
+        assert!(
+            fxs[1].get("missing").is_none(),
+            "supported builtin effect cleared"
+        );
         assert_eq!(
             fxs[2].get("missing").map(Node::to_value),
             Some(Value::Bool(true)),
@@ -3188,7 +3239,11 @@ mod reconcile_missing_tests {
         );
         assert!(layer0.get("transitionIn").unwrap().get("missing").is_none());
         assert_eq!(
-            layer0.get("transitionOut").unwrap().get("missing").map(Node::to_value),
+            layer0
+                .get("transitionOut")
+                .unwrap()
+                .get("missing")
+                .map(Node::to_value),
             Some(Value::Bool(true))
         );
         let main_layers = match root
@@ -3207,6 +3262,9 @@ mod reconcile_missing_tests {
             NodeKind::Array(a) => a,
             _ => panic!("main fx"),
         };
-        assert!(main_fxs[0].get("missing").is_none(), "nested comp effect cleared");
+        assert!(
+            main_fxs[0].get("missing").is_none(),
+            "nested comp effect cleared"
+        );
     }
 }

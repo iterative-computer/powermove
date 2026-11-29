@@ -1,9 +1,9 @@
 //! Every first-launch path on synthetic profiles, through the real coordinator.
 use super::*;
 use crate::sign_in::SIGNED_IN_PAUSE;
-use std::time::Instant;
 use pm_shell::welcome::Frame;
 use serde_json::json;
+use std::time::Instant;
 use std::{fs, sync::Arc};
 
 fn write(path: &Path, value: &serde_json::Value) {
@@ -117,7 +117,7 @@ fn a_new_user_gets_onboarding_and_no_migration() {
     assert!(flow.visible());
     let welcome = flow.frame();
     assert!(welcome.animate);
-    titled(&welcome, "Welcome to Powermove");
+    titled(&welcome, "Welcome to Forge");
     // Begin is enabled from the first frame, and skips the animation.
     assert_eq!(welcome.default_action(), Some("begin"));
     flow.action("begin");
@@ -125,7 +125,7 @@ fn a_new_user_gets_onboarding_and_no_migration() {
     flow.action("choose:tracks");
     assert_eq!(flow.frame().chosen.as_deref(), Some("tracks"));
     flow.action("continue");
-    // The Powermove account, before the agents: an email first, Continue
+    // The Forge account, before the agents: an email first, Continue
     // waiting for one that could be an address, and Not now.
     let account = flow.frame();
     titled(&account, "Create your account");
@@ -138,7 +138,7 @@ fn a_new_user_gets_onboarding_and_no_migration() {
     // Signed in: the step says who, and carries on.
     flow.message(Message::Powermove(Some("ana@example.com".into())));
     let signed = flow.frame();
-    titled(&signed, "Your Powermove account");
+    titled(&signed, "Your Forge account");
     assert!(signed.line.contains("ana@example.com"));
     assert_eq!(signed.default_action(), Some("continue"));
     assert!(signed.buttons.iter().any(|b| b.id == "use_other"));
@@ -176,14 +176,21 @@ fn once_the_app_has_opened_no_first_run_window_shows_again() {
     let (_temp, home) = home();
     let mut flow = Flow::new(plan(&home));
     start(&mut flow);
-    for id in ["begin", "continue", "not_now", "choose:claude", "continue", "continue"] {
+    for id in [
+        "begin",
+        "continue",
+        "not_now",
+        "choose:claude",
+        "continue",
+        "continue",
+    ] {
         flow.action(id);
     }
     assert!(
         flow.visible(),
         "the last step shows while the library opens"
     );
-    titled(&flow.frame(), "Opening Powermove");
+    titled(&flow.frame(), "Opening Forge");
     flow.entered();
     assert!(!flow.visible());
     for message in [
@@ -206,7 +213,7 @@ fn bringing_a_workspace_records_the_opt_in_and_back_reaches_welcome() {
     start(&mut flow);
     flow.action("begin");
     flow.action("back");
-    titled(&flow.frame(), "Welcome to Powermove");
+    titled(&flow.frame(), "Welcome to Forge");
     for action in ["begin", "continue", "not_now", "continue"] {
         flow.action(action);
     }
@@ -254,7 +261,7 @@ fn an_existing_user_gets_the_copy_then_the_intro_and_every_step_then_home() {
     // …then the Welcome and the steps, then Home.
     let welcome = flow.frame();
     assert!(welcome.animate);
-    titled(&welcome, "Welcome to Powermove");
+    titled(&welcome, "Welcome to Forge");
     flow.action("begin");
     titled(&flow.frame(), "Choose your timeline");
     flow.action("continue");
@@ -281,7 +288,7 @@ fn a_quit_in_the_steps_after_the_copy_brings_them_back_until_they_finish() {
     );
     let mut flow = Flow::new(plan(&home));
     assert!(start(&mut flow).is_empty());
-    titled(&flow.frame(), "Welcome to Powermove");
+    titled(&flow.frame(), "Welcome to Forge");
     flow.action("begin");
     titled(&flow.frame(), "Choose your timeline");
     // Quit here. The copy is done and the original app's marker came
@@ -293,7 +300,7 @@ fn a_quit_in_the_steps_after_the_copy_brings_them_back_until_they_finish() {
     let profile = again.profile.clone();
     let mut flow = Flow::new(again);
     assert!(flow.start().is_empty());
-    titled(&flow.frame(), "Welcome to Powermove");
+    titled(&flow.frame(), "Welcome to Forge");
     flow.action("begin");
     flow.action("continue");
     flow.action("not_now");
@@ -313,7 +320,7 @@ fn a_migrated_user_who_never_finished_onboarding_sees_it_after_the_copy() {
     source(&home.join(APPLICATION_SUPPORT));
     let mut flow = Flow::new(plan(&home));
     assert!(start(&mut flow).is_empty());
-    titled(&flow.frame(), "Welcome to Powermove");
+    titled(&flow.frame(), "Welcome to Forge");
 }
 #[test]
 fn outcomes_that_need_review_stop_on_the_summary() {
@@ -344,7 +351,7 @@ fn outcomes_that_need_review_stop_on_the_summary() {
     assert_eq!(flow.action("show_report"), vec![Effect::ShowReport]);
     // A first run here: the steps follow the summary.
     assert!(flow.action("open_native").is_empty());
-    titled(&flow.frame(), "Welcome to Powermove");
+    titled(&flow.frame(), "Welcome to Forge");
 }
 #[test]
 fn keychain_consent_is_asked_once_and_not_now_finishes_without_touching_it() {
@@ -480,7 +487,7 @@ fn pausing_stops_at_a_durable_boundary_and_resume_picks_up() {
         Some("Picking up where it stopped…")
     );
     assert!(drive(&mut flow, effects).is_empty());
-    titled(&flow.frame(), "Welcome to Powermove");
+    titled(&flow.frame(), "Welcome to Forge");
 }
 #[test]
 fn low_disk_and_refused_profiles_say_so_with_real_numbers() {
@@ -509,7 +516,7 @@ fn a_foreign_destination_is_refused_without_touching_either_side() {
     let mut flow = Flow::new(plan);
     assert!(start(&mut flow).is_empty());
     let frame = flow.frame();
-    titled(&frame, "Powermove can’t start");
+    titled(&frame, "Forge can’t start");
     assert!(frame.details.is_some());
 }
 #[test]
@@ -1233,7 +1240,7 @@ fn capture_recent_work_frames() {
         line: "Your original app stays unchanged.".into(),
         status: Some("Bringing in your recent work…".into()),
         spinner: true,
-        buttons: vec![pm_shell::welcome::Button::new("quit", "Quit Powermove").leading()],
+        buttons: vec![pm_shell::welcome::Button::new("quit", "Quit Forge").leading()],
         ..Frame::default()
     };
     let frames = [
@@ -1314,7 +1321,7 @@ fn pm348_refused_worker_updates_without_a_window() {
     assert_eq!(plan.launch, Launch::Migrate);
     let mut flow = Flow::new(plan);
     assert!(start(&mut flow).is_empty());
-    titled(&flow.frame(), "Powermove can’t start");
+    titled(&flow.frame(), "Forge can’t start");
     assert!(!flow.frame().spinner);
     assert!(flow.frame().details.is_some());
     assert!(!isolated.exists());
@@ -1451,13 +1458,13 @@ fn the_sixth_digit_checks_the_code_and_the_check_moves_on() {
     // Back on the step: who is signed in, and another account on offer.
     flow.action("back");
     let signed = flow.frame();
-    titled(&signed, "Your Powermove account");
+    titled(&signed, "Your Forge account");
     assert_eq!(signed.line, "Signed in as ana@example.com.");
     flow.action("use_other");
     titled(&flow.frame(), "Create your account");
     assert_eq!(sign_in(&flow.frame()).email, "");
     flow.action("escape");
-    titled(&flow.frame(), "Your Powermove account");
+    titled(&flow.frame(), "Your Forge account");
 }
 #[test]
 fn a_wrong_or_expired_code_shakes_clears_and_says_so() {
@@ -1508,7 +1515,7 @@ fn network_errors_stay_inline_with_try_again() {
     titled(&offline, "Create your account");
     assert_eq!(
         offline.error.as_deref(),
-        Some("Can’t reach Powermove. Try again in a moment.")
+        Some("Can’t reach Forge. Try again in a moment.")
     );
     assert!(sign_in(&offline).retry);
     assert!(!offline.busy);
@@ -1632,7 +1639,7 @@ fn chosen_speech_models_download_in_the_order_asked() {
     };
     assert_eq!(choices["speechModels"], json!([ids[6], ids[0]]));
 }
-/// Aero runs on the Powermove account: its Connect on the agent step goes
+/// Aero runs on the Forge account: its Connect on the agent step goes
 /// back to the account step's sign-in, never to a ChatGPT sign-in.
 #[test]
 fn aeros_connect_on_the_agent_step_is_the_powermove_account_sign_in() {
@@ -1795,7 +1802,7 @@ fn google_waits_on_the_browser_then_signs_in() {
     titled(&flow.frame(), "Choose your agent");
     flow.action("back");
     let signed = flow.frame();
-    titled(&signed, "Your Powermove account");
+    titled(&signed, "Your Forge account");
     assert_eq!(signed.line, "Signed in as ana@gmail.com.");
     assert!(!signed.buttons.iter().any(|b| b.id == "google"));
 }

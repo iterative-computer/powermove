@@ -40,7 +40,7 @@ pub mod media_jobs;
 pub mod save;
 mod transaction;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -214,6 +214,9 @@ impl MediaEntry {
 #[derive(Clone, Debug, Default)]
 pub struct MediaTable {
     entries: Arc<Vec<MediaEntry>>,
+    /// Positions in `entries` by id. Shared behind an Arc like the entries;
+    /// copy-on-write preserves cheap snapshots while lookups stay O(1).
+    index: Arc<HashMap<JsString, usize>>,
     /// Explicit provenance, independent of File vs Memory. Generated/imported
     /// owned files must never be mistaken for source links.
     linked: Arc<HashSet<JsString>>,
@@ -241,7 +244,8 @@ impl MediaTable {
     }
 
     pub fn get(&self, id: &str) -> Option<&MediaEntry> {
-        self.entries.iter().find(|e| e.id == *id)
+        let position = self.index.get(id.as_bytes()).copied()?;
+        self.entries.get(position)
     }
 
     /// Adds or replaces an entry by id; an existing id keeps its position.
@@ -249,9 +253,15 @@ impl MediaTable {
         Arc::make_mut(&mut self.linked).remove(&entry.id);
         Arc::make_mut(&mut self.proxy_only).remove(&entry.id);
         let entries = Arc::make_mut(&mut self.entries);
-        match entries.iter_mut().find(|e| e.id == entry.id) {
-            Some(slot) => *slot = entry,
-            None => entries.push(entry),
+        let index = Arc::make_mut(&mut self.index);
+        match index.get(entry.id.as_bytes()).copied() {
+            Some(position) => {
+                *entries.get_mut(position).expect("media index") = entry;
+            }
+            None => {
+                index.insert(entry.id.clone(), entries.len());
+                entries.push(entry);
+            }
         }
     }
 
@@ -289,8 +299,17 @@ impl MediaTable {
     }
 
     pub fn remove(&mut self, id: &str) -> Option<MediaEntry> {
-        let pos = self.entries.iter().position(|e| e.id == *id)?;
-        let entry = Arc::make_mut(&mut self.entries).remove(pos);
+        let pos = self.index.get(id.as_bytes()).copied()?;
+        let entries = Arc::make_mut(&mut self.entries);
+        let index = Arc::make_mut(&mut self.index);
+        let entry = entries.remove(pos);
+        index.remove(entry.id.as_bytes());
+        // Entries after the removed one shifted; file order is observable,
+        // so their positions must follow it.
+        for position in pos..entries.len() {
+            let id = entries[position].id.clone();
+            index.insert(id, position);
+        }
         Arc::make_mut(&mut self.linked).remove(&entry.id);
         Arc::make_mut(&mut self.proxy_only).remove(&entry.id);
         Some(entry)
@@ -993,4 +1012,66 @@ pub fn spawn_open(
         .name("pm-open-project".into())
         .spawn(move || open_project(&path, options))
         .expect("spawn the open thread")
+}
+
+#[cfg(test)]
+mod media_table_tests {
+    use super::*;
+
+    fn entry(id: &str, revision: &str) -> MediaEntry {
+        MediaEntry {
+            id: id.into(),
+            media_type: "application/octet-stream".into(),
+            revision: revision.into(),
+            source: MediaSource::Memory(Arc::from(&b"media"[..])),
+        }
+    }
+
+    /// Lookup indexing preserves file order, replacement position and the
+    /// copy-on-write snapshots saving depends on.
+    #[test]
+    fn indexed_media_lookup_preserves_order_and_snapshots() {
+        let mut table = MediaTable::default();
+        for id in ["a", "b", "c"] {
+            table.insert(entry(id, "r1"));
+        }
+        let snapshot = table.clone();
+        table.insert(entry("b", "r2"));
+        assert_eq!(
+            table
+                .iter()
+                .map(|e| e.id.as_str().unwrap())
+                .collect::<Vec<_>>(),
+            ["a", "b", "c"]
+        );
+        assert_eq!(table.get("b").unwrap().revision.as_str(), Some("r2"));
+        assert_eq!(table.remove("a").unwrap().id.as_str(), Some("a"));
+        assert_eq!(
+            table
+                .iter()
+                .map(|e| e.id.as_str().unwrap())
+                .collect::<Vec<_>>(),
+            ["b", "c"]
+        );
+        assert!(table.get("a").is_none());
+        assert_eq!(snapshot.get("a").unwrap().revision.as_str(), Some("r1"));
+        assert_eq!(snapshot.get("b").unwrap().revision.as_str(), Some("r1"));
+    }
+
+    /// Building and reading a large catalog exercises the indexed path used
+    /// by PMV4 opens and save receipts rather than repeated whole-table scans.
+    #[test]
+    fn large_media_catalogs_stay_ordered_and_addressable() {
+        let mut table = MediaTable::default();
+        for i in 0..512 {
+            table.insert(entry(&format!("asset{i}"), "r1"));
+        }
+        for i in 0..512 {
+            let id = format!("asset{i}");
+            assert_eq!(table.get(&id).unwrap().id.as_str(), Some(id.as_str()));
+        }
+        assert_eq!(table.len(), 512);
+        assert_eq!(table.iter().next().unwrap().id.as_str(), Some("asset0"));
+        assert_eq!(table.iter().last().unwrap().id.as_str(), Some("asset511"));
+    }
 }

@@ -1,5 +1,5 @@
-//! Settings › Accounts › Other Agent Apps (A02/S070): add Powermove to an
-//! agent app on this Mac so it can drive Powermove's tools on its own plan,
+//! Settings › Accounts › Other Agent Apps (A02/S070): add Forge to an
+//! agent app on this Mac so it can drive Forge's tools on its own plan,
 //! or take it out again; Copy Setup for any other MCP app. Registration is
 //! `pm-mcp`'s (`registration.rs`): reviewed, never at launch, never replacing
 //! an entry set up by hand. Adding to Claude asks first with a native alert,
@@ -54,7 +54,7 @@ pub fn registration(
     Ok(registration)
 }
 fn system(profile: &Path) -> Result<Registration, String> {
-    let home = home().ok_or("Powermove’s home folder is unknown.")?;
+    let home = home().ok_or("Forge’s home folder is unknown.")?;
     let applications = if std::env::var_os("PM_DEV_AGENT_HOME").is_some() && cfg!(debug_assertions)
     {
         home.join("Applications")
@@ -94,7 +94,7 @@ impl ConsentStore for ProfileConsent {
         })
     }
 }
-/// Adds or removes Powermove in one app; the sentence for its row.
+/// Adds or removes Forge in one app; the sentence for its row.
 pub fn change(registration: &Registration, id: &str, add: bool) -> Result<String, String> {
     let action = if add {
         Action::Connect
@@ -131,7 +131,7 @@ pub fn init(profile: PathBuf, cx: &mut App) {
     });
     refresh(cx);
 }
-/// Which agent apps are on this Mac and whether Powermove is in each (off main).
+/// Which agent apps are on this Mac and whether Forge is in each (off main).
 pub fn refresh(cx: &mut App) {
     let profile = cx.global::<Clients>().profile.clone();
     let task = cx
@@ -170,7 +170,7 @@ pub fn fact(cx: &App) -> Value {
     };
     json!({"revision":c.revision,"clients":c.info["clients"],"notes":c.notes,"busy":c.busy})
 }
-/// A row's Add Powermove / Remove. Adding to Claude asks first.
+/// A row's Add Forge / Remove. Adding to Claude asks first.
 pub fn request(id: String, add: bool, window: Retained<NSWindow>, cx: &mut App) {
     if !cx.has_global::<Clients>() || cx.global::<Clients>().busy.is_some() {
         return;
@@ -178,9 +178,9 @@ pub fn request(id: String, add: bool, window: Retained<NSWindow>, cx: &mut App) 
     if add && id == "claude-desktop" {
         use crate::alert::{Alert, Button};
         let rx = Alert::new(
-            "Add Powermove to Claude?",
-            "Claude can then use Powermove’s tools on your Claude plan. Powermove changes only its own entry in Claude’s settings.",
-            vec![Button::new("Add Powermove", true).default(), Button::new("Cancel", false).cancel()],
+            "Add Forge to Claude?",
+            "Claude can then use Forge’s tools on your Claude plan. Forge changes only its own entry in Claude’s settings.",
+            vec![Button::new("Add Forge", true).default(), Button::new("Cancel", false).cancel()],
         )
         .sheet(&window);
         cx.spawn(async move |cx: &mut AsyncApp| {

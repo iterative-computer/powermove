@@ -32,7 +32,10 @@ fn wait_export_publication(ticket: pm_runtime_v8::Ticket<pm_runtime_v8::Evaluati
             result.unwrap();
             return;
         }
-        assert!(std::time::Instant::now() < deadline, "export publication stalled");
+        assert!(
+            std::time::Instant::now() < deadline,
+            "export publication stalled"
+        );
         std::thread::sleep(std::time::Duration::from_millis(1));
     }
 }
@@ -45,7 +48,18 @@ fn capture_builtin_panels() {
     let only = std::env::var("PM_PANEL_CAPTURE_ONLY").ok();
     let export_view = std::env::var("PM_PANEL_CAPTURE_EXPORT_VIEW").ok();
     if let Some(view) = &export_view {
-        assert!(["settings", "settings-bottom", "project", "rendering", "queue", "empty"].contains(&view.as_str()), "unknown export capture view");
+        assert!(
+            [
+                "settings",
+                "settings-bottom",
+                "project",
+                "rendering",
+                "queue",
+                "empty"
+            ]
+            .contains(&view.as_str()),
+            "unknown export capture view"
+        );
     }
     for (panel, w, h) in [
         ("timeline", 1100., 360.),
@@ -140,7 +154,10 @@ fn capture_builtin_panels() {
                     )
                     .unwrap();
                 }
-                if panel == "export" && (std::env::var_os("PM_PANEL_CAPTURE_QUEUE").is_some() || export_view.as_deref().is_some_and(|v|v != "empty")) {
+                if panel == "export"
+                    && (std::env::var_os("PM_PANEL_CAPTURE_QUEUE").is_some()
+                        || export_view.as_deref().is_some_and(|v| v != "empty"))
+                {
                     let ticket = r.runtime.observe_render_queue(serde_json::json!([
                         {"id":1,"name":"Opening","format":"mp4","path":"/Exports/Opening.mp4","status":"Rendering","progress":0.42,"error":""},
                         {"id":2,"name":"Logo","format":"prores","profile":"422","path":"/Exports/Logo.mov","status":"Pending","progress":0.,"error":""},
@@ -148,12 +165,17 @@ fn capture_builtin_panels() {
                         {"id":4,"name":"Credits","format":"mp4","path":"/Exports/Credits.mp4","status":"Failed","progress":0.,"error":"Missing media","finishedAt":1794686460},
                         {"id":5,"name":"Lower third","format":"mp4","path":"/Exports/Lower-third.mp4","status":"Cancelled","progress":0.,"error":"","finishedAt":1794686280}
                     ])).unwrap();
-                    while ticket.try_take().is_none() { std::thread::sleep(std::time::Duration::from_millis(1)); }
+                    while ticket.try_take().is_none() {
+                        std::thread::sleep(std::time::Duration::from_millis(1));
+                    }
                 }
                 let preview = tempfile::tempdir().unwrap();
                 let preview_key = "export-preview/capture-fixture";
                 if panel == "export" {
-                    if matches!(export_view.as_deref(), Some("settings" | "settings-bottom" | "project")) {
+                    if matches!(
+                        export_view.as_deref(),
+                        Some("settings" | "settings-bottom" | "project")
+                    ) {
                         // An idle sheet has a pending item and a finished export.
                         wait_export_publication(r.runtime.observe_render_queue(serde_json::json!([
                             {"id":2,"name":"Logo","format":"prores","path":"/Exports/Logo.mov","status":"Pending","progress":0.,"error":""},
@@ -167,11 +189,18 @@ fn capture_builtin_panels() {
                             {"id":4,"name":"Teaser","format":"mp4","path":"/Exports/Teaser.mp4","status":"Pending","progress":0.,"error":""}
                         ])).unwrap());
                     } else if export_view.as_deref() == Some("empty") {
-                        wait_export_publication(r.runtime.observe_render_queue(serde_json::json!([])).unwrap());
+                        wait_export_publication(
+                            r.runtime
+                                .observe_render_queue(serde_json::json!([]))
+                                .unwrap(),
+                        );
                     }
                     wait_export_publication(r.runtime.observe_export_destination(serde_json::json!({"path":"/Exports/Launch Film.mp4","format":"mp4"})).unwrap());
                     if std::env::var_os("PM_PANEL_CAPTURE_QUEUE").is_some()
-                        || export_view.as_deref().is_some_and(|v|v == "rendering" || v == "queue") {
+                        || export_view
+                            .as_deref()
+                            .is_some_and(|v| v == "rendering" || v == "queue")
+                    {
                         let image = preview.path().join("frame.png");
                         image::RgbImage::from_fn(640, 360, |x, y| {
                             if (x as i64 - 320).pow(2) + (y as i64 - 180).pow(2) < 7000 {
@@ -179,15 +208,24 @@ fn capture_builtin_panels() {
                             } else {
                                 image::Rgb([26, 48 + (y / 10) as u8, 85 + (x / 12) as u8])
                             }
-                        }).save(&image).unwrap();
+                        })
+                        .save(&image)
+                        .unwrap();
                         crate::media_thumbs::register(preview_key, image);
-                        wait_export_publication(r.runtime.observe_export(serde_json::json!({
-                            "phase":"rendering","frame":126,"total":300,
-                            "elapsed":12.,"eta":17.,"preview":preview_key,
-                        })).unwrap());
+                        wait_export_publication(
+                            r.runtime
+                                .observe_export(serde_json::json!({
+                                    "phase":"rendering","frame":126,"total":300,
+                                    "elapsed":12.,"eta":17.,"preview":preview_key,
+                                }))
+                                .unwrap(),
+                        );
                     }
                     if std::env::var_os("PM_PANEL_CAPTURE_QUEUE").is_some()
-                        || export_view.as_deref().is_some_and(|v|v == "queue" || v == "empty") {
+                        || export_view
+                            .as_deref()
+                            .is_some_and(|v| v == "queue" || v == "empty")
+                    {
                         wait_export_publication(r.runtime.show_section("export", "queue").unwrap());
                     } else {
                         wait_export_publication(r.runtime.show("export").unwrap());
@@ -220,41 +258,94 @@ fn capture_builtin_panels() {
                         }
                     }
                 }
-                let capture_timeline = panel == "timeline"
-                    && std::env::var_os("PM_TIMELINE_HEADER_CAPTURE").is_some();
+                let capture_timeline =
+                    panel == "timeline" && std::env::var_os("PM_TIMELINE_HEADER_CAPTURE").is_some();
                 if capture_timeline && let Ok(mode) = std::env::var("PM_TIMELINE_CAPTURE_MODE") {
                     assert!(matches!(mode.as_str(), "Layers" | "Tracks"));
-                    wait_export_publication(r.runtime.timeline_action(
-                        serde_json::json!({"type": "mode", "mode": mode}),
-                    ).unwrap());
+                    wait_export_publication(
+                        r.runtime
+                            .timeline_action(serde_json::json!({"type": "mode", "mode": mode}))
+                            .unwrap(),
+                    );
                 }
                 let mut first = publication(&r);
                 let hovered_job = match export_view.as_deref() {
                     Some("rendering") => Some("queue.job.3"),
                     Some("queue") => Some("queue.job.4"),
-                    _ if std::env::var_os("PM_PANEL_CAPTURE_QUEUE").is_some() => Some("queue.job.4"),
+                    _ if std::env::var_os("PM_PANEL_CAPTURE_QUEUE").is_some() => {
+                        Some("queue.job.4")
+                    }
                     _ => None,
                 };
-                if panel == "export" && let Some(hovered_job) = hovered_job {
-                    let target = first.surface.nodes().values().find(|n| n.props.get("id").and_then(serde_json::Value::as_str) == Some(hovered_job)).unwrap().id;
-                    let ticket = r.runtime.event("export", first.generation, first.surface.revision(), target, "pointerenter", Default::default()).unwrap();
-                    while ticket.try_take().is_none() { std::thread::sleep(std::time::Duration::from_millis(1)); }
+                if panel == "export"
+                    && let Some(hovered_job) = hovered_job
+                {
+                    let target = first
+                        .surface
+                        .nodes()
+                        .values()
+                        .find(|n| {
+                            n.props.get("id").and_then(serde_json::Value::as_str)
+                                == Some(hovered_job)
+                        })
+                        .unwrap()
+                        .id;
+                    let ticket = r
+                        .runtime
+                        .event(
+                            "export",
+                            first.generation,
+                            first.surface.revision(),
+                            target,
+                            "pointerenter",
+                            Default::default(),
+                        )
+                        .unwrap();
+                    while ticket.try_take().is_none() {
+                        std::thread::sleep(std::time::Duration::from_millis(1));
+                    }
                     first = r.runtime.take_publications().pop().unwrap_or(first);
                 }
                 if panel == "export" && export_view.as_deref() == Some("project") {
-                    let target = first.surface.nodes().values().find(|n|
-                        n.props.get("role").and_then(serde_json::Value::as_str) == Some("radio")
-                            && n.props.get("label").and_then(serde_json::Value::as_str) == Some("Project")
-                    ).unwrap().id;
-                    let ticket = r.runtime.event("export", first.generation, first.surface.revision(), target, "click", Default::default()).unwrap();
+                    let target = first
+                        .surface
+                        .nodes()
+                        .values()
+                        .find(|n| {
+                            n.props.get("role").and_then(serde_json::Value::as_str) == Some("radio")
+                                && n.props.get("label").and_then(serde_json::Value::as_str)
+                                    == Some("Project")
+                        })
+                        .unwrap()
+                        .id;
+                    let ticket = r
+                        .runtime
+                        .event(
+                            "export",
+                            first.generation,
+                            first.surface.revision(),
+                            target,
+                            "click",
+                            Default::default(),
+                        )
+                        .unwrap();
                     while ticket.try_take().is_none() {
                         std::thread::sleep(std::time::Duration::from_millis(1));
                     }
                     first = r.runtime.take_publications().pop().unwrap();
-                    assert!(first.surface.nodes().values().any(|n| n.props.get("id").and_then(serde_json::Value::as_str) == Some("export.project.editable")));
+                    assert!(
+                        first.surface.nodes().values().any(|n| n
+                            .props
+                            .get("id")
+                            .and_then(serde_json::Value::as_str)
+                            == Some("export.project.editable"))
+                    );
                 }
                 if panel == "export"
-                    && matches!(export_view.as_deref(), Some("settings" | "settings-bottom" | "project"))
+                    && matches!(
+                        export_view.as_deref(),
+                        Some("settings" | "settings-bottom" | "project")
+                    )
                 {
                     // Drive the same host wake that republishes completed encoder checks.
                     let summary = if export_view.as_deref() == Some("project") {
@@ -264,24 +355,36 @@ fn capture_builtin_panels() {
                     };
                     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
                     while !first.surface.nodes().values().any(|node| {
-                        node.props.get("id").and_then(serde_json::Value::as_str) == Some("export.summary")
+                        node.props.get("id").and_then(serde_json::Value::as_str)
+                            == Some("export.summary")
                             && node.props.get("label").and_then(serde_json::Value::as_str)
                                 == Some(summary)
                     }) {
-                        if let Some(ticket) = r.runtime.publish_finished_checks().transpose().unwrap() {
+                        if let Some(ticket) =
+                            r.runtime.publish_finished_checks().transpose().unwrap()
+                        {
                             wait_export_publication(ticket);
                         }
                         if let Some(next) = r.runtime.take_publications().pop() {
                             first = next;
                         }
-                        assert!(std::time::Instant::now() < deadline, "export plan and encoder checks did not settle");
+                        assert!(
+                            std::time::Instant::now() < deadline,
+                            "export plan and encoder checks did not settle"
+                        );
                         std::thread::sleep(std::time::Duration::from_millis(20));
                     }
                 }
                 if panel == "export" && export_view.as_deref() == Some("rendering") {
-                    assert!(first.surface.nodes().values().any(|node| {
-                        node.props.get("resource").and_then(serde_json::Value::as_str) == Some(preview_key)
-                    }), "the Export sheet must publish the last encoded frame");
+                    assert!(
+                        first.surface.nodes().values().any(|node| {
+                            node.props
+                                .get("resource")
+                                .and_then(serde_json::Value::as_str)
+                                == Some(preview_key)
+                        }),
+                        "the Export sheet must publish the last encoded frame"
+                    );
                 }
                 let runtime = r.runtime.clone();
                 let mut cx = HeadlessAppContext::with_platform(
@@ -299,35 +402,48 @@ fn capture_builtin_panels() {
                 let panel_fill = tokens.colors.panel;
                 let timeline_tokens = tokens.clone();
                 let window = cx
-                    .open_window({ let (w, h) = capture_size(w, h); size(px(w), px(h)) }, |window, cx| {
-                        let natives = Natives::default();
-                        let outline = natives.outline.clone();
-                        if capture_timeline {
-                            use crate::timeline_tests::{Recorder, Recording};
-                            let delegate = std::rc::Rc::new(Recording(std::rc::Rc::new(Recorder::default())));
-                            let timeline = cx.new(|cx| crate::timeline_surface::TimelineSurface::new(
-                                r.kernel.clone(),
-                                PROJECT.into(),
-                                timeline_tokens.clone(),
-                                delegate,
-                                outline.clone(),
-                                Default::default(),
-                                cx,
-                            ));
-                            natives.views.borrow_mut().insert("timeline".into(), timeline.into());
-                        }
-                        let view = cx.new(|cx| {
-                            SurfaceView::new(runtime, first, tokens, natives, window, cx)
-                        });
-                        if capture_timeline {
-                            outline.bind(view.downgrade());
-                        }
-                        cx.new(|_| Frame {
-                            view,
-                            fill: panel_fill,
-                            timecode: None,
-                        })
-                    })
+                    .open_window(
+                        {
+                            let (w, h) = capture_size(w, h);
+                            size(px(w), px(h))
+                        },
+                        |window, cx| {
+                            let natives = Natives::default();
+                            let outline = natives.outline.clone();
+                            if capture_timeline {
+                                use crate::timeline_tests::{Recorder, Recording};
+                                let delegate = std::rc::Rc::new(Recording(std::rc::Rc::new(
+                                    Recorder::default(),
+                                )));
+                                let timeline = cx.new(|cx| {
+                                    crate::timeline_surface::TimelineSurface::new(
+                                        r.kernel.clone(),
+                                        PROJECT.into(),
+                                        timeline_tokens.clone(),
+                                        delegate,
+                                        outline.clone(),
+                                        Default::default(),
+                                        cx,
+                                    )
+                                });
+                                natives
+                                    .views
+                                    .borrow_mut()
+                                    .insert("timeline".into(), timeline.into());
+                            }
+                            let view = cx.new(|cx| {
+                                SurfaceView::new(runtime, first, tokens, natives, window, cx)
+                            });
+                            if capture_timeline {
+                                outline.bind(view.downgrade());
+                            }
+                            cx.new(|_| Frame {
+                                view,
+                                fill: panel_fill,
+                                timecode: None,
+                            })
+                        },
+                    )
                     .unwrap();
                 if let Some(scale) = capture_scale() {
                     cx.simulate_scale_change(window.into(), scale);
@@ -340,17 +456,21 @@ fn capture_builtin_panels() {
                     // The live AppKit layer has no window in this harness.
                     // Paint its first-frame text at the same origin.
                     let slot = crate::playback::timecode_slot(&timeline_tokens);
-                    window.update(&mut cx, |frame, _, cx| {
-                        let bounds = frame.view.read(cx)
-                            .timeline_timecode_bounds(px(w), px(slot.w))
-                            .expect("timeline timecode should fit the capture");
-                        frame.timecode = Some((
-                            bounds.left(),
-                            bounds.center().y - px(timeline_tokens.metrics.ruler / 2.),
-                            timeline_tokens,
-                        ));
-                        cx.notify();
-                    }).unwrap();
+                    window
+                        .update(&mut cx, |frame, _, cx| {
+                            let bounds = frame
+                                .view
+                                .read(cx)
+                                .timeline_timecode_bounds(px(w), px(slot.w))
+                                .expect("timeline timecode should fit the capture");
+                            frame.timecode = Some((
+                                bounds.left(),
+                                bounds.center().y - px(timeline_tokens.metrics.ruler / 2.),
+                                timeline_tokens,
+                            ));
+                            cx.notify();
+                        })
+                        .unwrap();
                     cx.run_until_parked();
                 }
                 if std::env::var_os("PM_PANEL_CAPTURE_BOTTOM").is_some()
@@ -371,20 +491,27 @@ fn capture_builtin_panels() {
                         cx.update_window(window.into(), |_, window, cx| {
                             window.refresh();
                             window.draw(cx).clear(cx);
-                        }).unwrap();
+                        })
+                        .unwrap();
                         cx.run_until_parked();
                     }
                 }
                 let image = cx.capture_screenshot(window.into()).unwrap();
                 if panel == "export" && export_view.as_deref() == Some("rendering") {
-                    assert!(image.pixels().any(|pixel|
-                        u16::from(pixel[0]) > 215 && pixel[1] > 145
-                            && pixel[1] < 205 && pixel[2] > 70 && pixel[2] < 145
-                    ), "the synthetic preview should paint its amber disc");
+                    assert!(
+                        image.pixels().any(|pixel| u16::from(pixel[0]) > 215
+                            && pixel[1] > 145
+                            && pixel[1] < 205
+                            && pixel[2] > 70
+                            && pixel[2] < 145),
+                        "the synthetic preview should paint its amber disc"
+                    );
                 }
                 let picture = if panel == "export" {
                     export_view.as_deref().unwrap_or(panel)
-                } else { panel };
+                } else {
+                    panel
+                };
                 image.save(format!("{dir}/{picture}-{name}.png")).unwrap();
                 if panel == "export" {
                     crate::media_thumbs::forget(preview_key);
@@ -424,10 +551,12 @@ fn capture_track_disclosure() {
         .unwrap_or_else(|_| "/tmp/pm-shots/track-disclosure".into());
     std::fs::create_dir_all(&dir).unwrap();
     let clip = |id: &str, name: &str, from: f64| {
-        let animated = |channel: &str, value: i32| json!({
-            "v": value,
-            "kf": [{"i": format!("{id}-{channel}"), "t": 3, "v": value, "ei": [1, 1], "eo": [0, 0]}],
-        });
+        let animated = |channel: &str, value: i32| {
+            json!({
+                "v": value,
+                "kf": [{"i": format!("{id}-{channel}"), "t": 3, "v": value, "ei": [1, 1], "eo": [0, 0]}],
+            })
+        };
         json!({
             "id": id, "name": name, "type": "shape", "from": from, "dur": 6, "on": true,
             "p": {
@@ -620,8 +749,13 @@ impl gpui::Render for Frame {
             .font_family(pm_design::TEXT_FONT)
             .child(self.view.clone())
             .children(self.timecode.as_ref().map(|(x, y, tokens)| {
-                gpui::div().absolute().left(*x).top(*y)
-                    .h(px(tokens.metrics.ruler)).flex().items_center()
+                gpui::div()
+                    .absolute()
+                    .left(*x)
+                    .top(*y)
+                    .h(px(tokens.metrics.ruler))
+                    .flex()
+                    .items_center()
                     .text_color(gpui::rgb(tokens.colors.text))
                     .text_size(px(tokens.typography.timecode))
                     .font_weight(gpui::FontWeight::MEDIUM)
@@ -690,7 +824,9 @@ fn capture_agent_states() {
     if let Ok(path) = std::env::var("PM_AGENT_CAPTURE_THUMBNAIL") {
         crate::media_thumbs::register("agent-capture", path.into());
     }
-    let panel = std::env::var("PM_CAPTURE_STATE_PANEL").or_else(|_| std::env::var("PM_CAPTURE_PANEL")).unwrap_or_else(|_| "agent".into());
+    let panel = std::env::var("PM_CAPTURE_STATE_PANEL")
+        .or_else(|_| std::env::var("PM_CAPTURE_PANEL"))
+        .unwrap_or_else(|_| "agent".into());
     let r = rig(&panel, 1);
     let mut files: Vec<_> = std::fs::read_dir(&states)
         .unwrap()
@@ -713,7 +849,8 @@ fn capture_agent_states() {
                 let (w, h) = if panel == "settings" {
                     (
                         (pm_shell::settings_window::min_size().0
-                            - pm_shell::settings_window::sidebar_width()) as f32,
+                            - pm_shell::settings_window::sidebar_width())
+                            as f32,
                         pm_shell::settings_window::min_size().1 as f32,
                     )
                 } else if timeline {
@@ -752,50 +889,85 @@ fn capture_agent_states() {
                     tokens.colors.floating
                 };
                 let window = cx
-                    .open_window({ let (w, h) = capture_size(w, h); size(px(w), px(h)) }, |window, cx| {
-                        let view = cx.new(|cx| {
-                            let mut view = SurfaceView::new(
-                                runtime,
-                                first,
-                                tokens,
-                                Natives::default(),
-                                window,
-                                cx,
-                            );
-                            if timeline {
-                                view.capture_composition_tab_hover(name.contains("-hover"));
-                            }
-                            view
-                        });
-                        cx.new(|_| Frame { view, fill, timecode: None })
-                    })
+                    .open_window(
+                        {
+                            let (w, h) = capture_size(w, h);
+                            size(px(w), px(h))
+                        },
+                        |window, cx| {
+                            let view = cx.new(|cx| {
+                                let mut view = SurfaceView::new(
+                                    runtime,
+                                    first,
+                                    tokens,
+                                    Natives::default(),
+                                    window,
+                                    cx,
+                                );
+                                if timeline {
+                                    view.capture_composition_tab_hover(name.contains("-hover"));
+                                }
+                                view
+                            });
+                            cx.new(|_| Frame {
+                                view,
+                                fill,
+                                timecode: None,
+                            })
+                        },
+                    )
                     .unwrap();
                 if let Some(scale) = capture_scale() {
                     cx.simulate_scale_change(window.into(), scale);
                 }
                 for _ in 0..30 {
-                    window.update(&mut cx, |_, window, _| window.refresh()).unwrap();
+                    window
+                        .update(&mut cx, |_, window, _| window.refresh())
+                        .unwrap();
                     cx.run_until_parked();
                     std::thread::sleep(std::time::Duration::from_millis(20));
                 }
                 if std::env::var_os("PM_AGENT_CAPTURE_THUMBNAIL").is_some()
-                    && surface.nodes().values().any(|n| n.props.get("resource").and_then(serde_json::Value::as_str) == Some("agent-capture"))
+                    && surface.nodes().values().any(|n| {
+                        n.props.get("resource").and_then(serde_json::Value::as_str)
+                            == Some("agent-capture")
+                    })
                 {
-                    let pictures = window.update(&mut cx, |_, window, _| window.rendered_primitive_counts().3).unwrap();
-                    assert!(pictures > 0, "{name}/{scheme_name}: attachment image was not painted");
+                    let pictures = window
+                        .update(&mut cx, |_, window, _| window.rendered_primitive_counts().3)
+                        .unwrap();
+                    assert!(
+                        pictures > 0,
+                        "{name}/{scheme_name}: attachment image was not painted"
+                    );
                 }
-                let request = file.parent().unwrap().join("requests").join(file.file_name().unwrap());
+                let request = file
+                    .parent()
+                    .unwrap()
+                    .join("requests")
+                    .join(file.file_name().unwrap());
                 if request.is_file() {
-                    let input: serde_json::Value = serde_json::from_slice(&std::fs::read(request).unwrap()).unwrap();
+                    let input: serde_json::Value =
+                        serde_json::from_slice(&std::fs::read(request).unwrap()).unwrap();
                     if !input["picker"].is_null() {
                         let id = input["anchor"].as_u64().unwrap();
-                        let frame = window.update(&mut cx, |frame, _, cx| frame.view.read(cx).anchor_bounds(id)).unwrap()
+                        let frame = window
+                            .update(&mut cx, |frame, _, cx| {
+                                frame.view.read(cx).anchor_bounds(id)
+                            })
+                            .unwrap()
                             .expect("composer picker anchored to a measured control");
                         let rect = pm_shell::layout::Rect {
-                            x: f32::from(frame.origin.x), y: f32::from(frame.origin.y),
-                            w: f32::from(frame.size.width), h: f32::from(frame.size.height),
+                            x: f32::from(frame.origin.x),
+                            y: f32::from(frame.origin.y),
+                            w: f32::from(frame.size.width),
+                            h: f32::from(frame.size.height),
                         };
-                        std::fs::write(format!("{dir}/{panel}-{name}-{scheme_name}-anchor.json"), serde_json::to_vec(&rect).unwrap()).unwrap();
+                        std::fs::write(
+                            format!("{dir}/{panel}-{name}-{scheme_name}-anchor.json"),
+                            serde_json::to_vec(&rect).unwrap(),
+                        )
+                        .unwrap();
                     }
                 }
                 let image = cx.capture_screenshot(window.into()).unwrap();
@@ -861,26 +1033,32 @@ fn capture_colour_stack_states() {
                     );
                     let fill = tokens.colors.panel;
                     let window = cx
-                        .open_window({ let (w, h) = capture_size(w, h); size(px(w), px(h)) }, |window, cx| {
-                            let view = cx.new(|cx| {
-                                let mut view = SurfaceView::new(
-                                    runtime,
-                                    first,
-                                    tokens,
-                                    Natives::default(),
-                                    window,
-                                    cx,
-                                );
-                                view.grows = true;
-                                view
-                            });
-                            cx.new(|_| ColourCaptureFrame {
-                                view,
-                                fill,
-                                height: h,
-                                scroll: gpui::ScrollHandle::new(),
-                            })
-                        })
+                        .open_window(
+                            {
+                                let (w, h) = capture_size(w, h);
+                                size(px(w), px(h))
+                            },
+                            |window, cx| {
+                                let view = cx.new(|cx| {
+                                    let mut view = SurfaceView::new(
+                                        runtime,
+                                        first,
+                                        tokens,
+                                        Natives::default(),
+                                        window,
+                                        cx,
+                                    );
+                                    view.grows = true;
+                                    view
+                                });
+                                cx.new(|_| ColourCaptureFrame {
+                                    view,
+                                    fill,
+                                    height: h,
+                                    scroll: gpui::ScrollHandle::new(),
+                                })
+                            },
+                        )
                         .unwrap();
                     for _ in 0..20 {
                         cx.run_until_parked();
@@ -1008,7 +1186,11 @@ fn capture_keyframe_reveal_from_properties() {
     // Properties publication was emitted in the same batch.
     let first = first.expect("timeline publication");
     let scheme_name = std::env::var("PM_NATIVE_APPEARANCE").unwrap_or_else(|_| "dark".into());
-    let scheme = if scheme_name == "light" { Scheme::Light } else { Scheme::Dark };
+    let scheme = if scheme_name == "light" {
+        Scheme::Light
+    } else {
+        Scheme::Dark
+    };
     let tokens = Tokens::new(scheme, Accessibility::default());
     let mut cx = HeadlessAppContext::with_platform(
         Arc::new(gpui_parley::ParleyTextSystem::new(
@@ -1060,10 +1242,16 @@ fn capture_keyframe_reveal_from_properties() {
                 for request in r.runtime.take_platform_requests() {
                     assert_eq!(request.operation, "command");
                     assert_eq!(request.input["name"], "timeline.focusGraph");
-                    surface.update(&mut cx, |t, cx| t.focus_graph("l0".into(), "opacity".into(), cx));
-                    r.runtime.platform_reply(request.id, Ok(serde_json::Value::Null));
+                    surface.update(&mut cx, |t, cx| {
+                        t.focus_graph("l0".into(), "opacity".into(), cx)
+                    });
+                    r.runtime
+                        .platform_reply(request.id, Ok(serde_json::Value::Null));
                 }
-                if let Some(result) = ticket.try_take() { result.unwrap(); break; }
+                if let Some(result) = ticket.try_take() {
+                    result.unwrap();
+                    break;
+                }
                 cx.run_until_parked();
                 assert!(std::time::Instant::now() < deadline);
                 std::thread::sleep(std::time::Duration::from_millis(1));
@@ -1190,30 +1378,36 @@ fn capture_threads_layout() {
                         surface,
                     };
                     let window = cx
-                        .open_window({ let (w, h) = capture_size(w, h); size(px(w), px(h)) }, |window, cx| {
-                            let view = cx.new(|cx| {
-                                let mut view = SurfaceView::new(
-                                    rig.runtime.clone(),
-                                    publication(initial.clone()),
-                                    tokens.clone(),
-                                    Natives::default(),
-                                    window,
-                                    cx,
-                                );
-                                view.grows = before;
-                                view
-                            });
-                            let header =
-                                cx.new(|cx| crate::v4_view::HeaderView::new(view.clone(), cx));
-                            cx.new(|_| ThreadsCaptureFrame {
-                                view,
-                                header,
-                                fill,
-                                height: h,
-                                header_height,
-                                before,
-                            })
-                        })
+                        .open_window(
+                            {
+                                let (w, h) = capture_size(w, h);
+                                size(px(w), px(h))
+                            },
+                            |window, cx| {
+                                let view = cx.new(|cx| {
+                                    let mut view = SurfaceView::new(
+                                        rig.runtime.clone(),
+                                        publication(initial.clone()),
+                                        tokens.clone(),
+                                        Natives::default(),
+                                        window,
+                                        cx,
+                                    );
+                                    view.grows = before;
+                                    view
+                                });
+                                let header =
+                                    cx.new(|cx| crate::v4_view::HeaderView::new(view.clone(), cx));
+                                cx.new(|_| ThreadsCaptureFrame {
+                                    view,
+                                    header,
+                                    fill,
+                                    height: h,
+                                    header_height,
+                                    before,
+                                })
+                            },
+                        )
                         .unwrap();
                     let view = window
                         .update(&mut cx, |frame, _, _| frame.view.clone())
@@ -1257,16 +1451,23 @@ fn capture_threads_layout() {
                     let pinned = composer.is_some_and(|composer| {
                         composer.top() >= header.bottom() - px(0.5)
                             && (f32::from(composer.bottom()) - (h - 8.)).abs() <= 0.5
-                            && ["agent-composer-text", "agent-options", "agent-add", "agent-model", "agent-effort", "agent-access"]
-                                .into_iter()
-                                .all(|id| {
-                                    bounds(id).is_some_and(|part| {
-                                        part.top() >= composer.top()
-                                            && part.bottom() <= composer.bottom()
-                                            && part.left() >= composer.left()
-                                            && part.right() <= composer.right()
-                                    })
+                            && [
+                                "agent-composer-text",
+                                "agent-options",
+                                "agent-add",
+                                "agent-model",
+                                "agent-effort",
+                                "agent-access",
+                            ]
+                            .into_iter()
+                            .all(|id| {
+                                bounds(id).is_some_and(|part| {
+                                    part.top() >= composer.top()
+                                        && part.bottom() <= composer.bottom()
+                                        && part.left() >= composer.left()
+                                        && part.right() <= composer.right()
                                 })
+                            })
                             && scroll
                                 .is_none_or(|scroll| scroll.bottom() <= composer.top() + px(0.5))
                     });

@@ -4,7 +4,7 @@
   const pageLink = (offset: number) => `/users?${new URLSearchParams({ q: data.q, filter: data.filter, offset: String(offset), limit: String(data.limit) })}`;
 </script>
 
-<svelte:head><title>Users · Powermove Admin</title></svelte:head>
+<svelte:head><title>Users · Forge Admin</title></svelte:head>
 <header class="heading"><h1>Users</h1><p>Every account, including admins and people who haven’t published yet.</p></header>
 <div class="stats" aria-label="Account totals">
   <a href="/users"><b>{data.counts.users}</b><span>Users</span></a>

@@ -25,16 +25,25 @@ for (const [key, value] of [
     for (const id of keys(staged)) held[id] = freeze(staged[id]);
   };
   // The host's entries for a load: an extension cannot replace them to see a
-  // token before it is spent.
+  // token before it is spent. A load's records cross as a token of their own,
+  // parsed here as JSON instead of compiled into the load's source; a token
+  // newer loads displaced answers nothing, and the load it was for is
+  // superseded — each load carries the whole plan — so it does nothing.
+  const planned = (token) => {
+    const records = engine("extension.records", { token });
+    return Array.isArray(records) ? records : null;
+  };
   Object.defineProperty(globalThis, "__compatHost", {
     value: freeze({
-      boot(records, token) {
+      boot(plan, token) {
         take(token);
-        __compat.boot(records);
+        const records = planned(plan);
+        if (records) __compat.boot(records);
       },
-      update(records, ids, reason, token) {
+      update(plan, ids, reason, token) {
         take(token);
-        __compat.update(records, ids, reason);
+        const records = planned(plan);
+        if (records) __compat.update(records, ids, reason);
       },
     }),
   });
@@ -913,7 +922,7 @@ globalThis.__compat = {
     // (composition editing, file import and save, takes, scripting are the
     // editor's own work in main).
     const missing = (member) => () => {
-      throw new Error(`${member} is not available in this version of Powermove`);
+      throw new Error(`${member} is not available in this version of Forge`);
     };
     {
       // More of v1's model that an extension can call raw. Pure model work

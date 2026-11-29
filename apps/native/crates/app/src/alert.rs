@@ -116,9 +116,12 @@ impl<A: Clone + 'static> Alert<A> {
                     break;
                 }
                 drop(window);
-                cx.background_executor().timer(std::time::Duration::from_millis(250)).await;
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(250))
+                    .await;
             }
-        }).detach();
+        })
+        .detach();
         rx
     }
     /// As `sheet`, after `configure` adds to the alert (an accessory view).
@@ -192,9 +195,8 @@ impl<A: Clone + 'static> Alert<A> {
 /// AppKit orders the sheet's parent forward. The editor must already be
 /// key, visible and the selected project tab before a background sheet starts.
 pub fn can_attach_background_sheet(window: &NSWindow) -> bool {
-    let app_active = MainThreadMarker::new().is_some_and(|mtm| {
-        objc2_app_kit::NSApplication::sharedApplication(mtm).isActive()
-    });
+    let app_active = MainThreadMarker::new()
+        .is_some_and(|mtm| objc2_app_kit::NSApplication::sharedApplication(mtm).isActive());
     background_sheet_allowed(
         app_active,
         window.isKeyWindow(),
@@ -303,16 +305,28 @@ mod tests {
         let ok = [Button::new("OK", "ok")];
         assert_eq!((default(&ok), escape(&ok)), (vec!["ok"], vec!["ok"]));
         // A Cancel nobody marked still answers Escape, as NSAlert's would.
-        let pair = [Button::new("Quit Anyway", "quit"), Button::new("Cancel", "cancel")];
-        assert_eq!((default(&pair), escape(&pair)), (vec!["quit"], vec!["cancel"]));
+        let pair = [
+            Button::new("Quit Anyway", "quit"),
+            Button::new("Cancel", "cancel"),
+        ];
+        assert_eq!(
+            (default(&pair), escape(&pair)),
+            (vec!["quit"], vec!["cancel"])
+        );
         // What an alert marks wins; a Cancel that is the default keeps both.
         let marked = [
             Button::new("Cancel", "cancel").default().cancel(),
             Button::new("Delete", "delete").destructive(),
         ];
-        assert_eq!((default(&marked), escape(&marked)), (vec!["cancel"], vec!["cancel"]));
+        assert_eq!(
+            (default(&marked), escape(&marked)),
+            (vec!["cancel"], vec!["cancel"])
+        );
         // Never two Escapes or two defaults.
-        let both = [Button::new("Later", "later").cancel(), Button::new("Cancel", "c")];
+        let both = [
+            Button::new("Later", "later").cancel(),
+            Button::new("Cancel", "c"),
+        ];
         assert_eq!(escape(&both), vec!["later"]);
     }
 

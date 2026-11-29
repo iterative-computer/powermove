@@ -297,11 +297,16 @@ fn a_click_survives_a_burst_of_panel_publications(cx: &mut TestAppContext) {
     let _ = publication(&rig);
     let tree = |label: &str| {
         let mut ops = node_ops(
-            1, 0, "button",
+            1,
+            0,
+            "button",
             json!({"id":"target","style":{"width":100,"height":40}}),
             &["click"],
         );
-        ops.push(Op::SetText { id: 1, text: label.into() });
+        ops.push(Op::SetText {
+            id: 1,
+            text: label.into(),
+        });
         synthetic(&rig, ops)
     };
     let (view, mut vcx) = window(cx, &rig, tree("Choose Folder"), Default::default());
@@ -414,25 +419,36 @@ fn the_kit_popover_consumes_dismissal_clicks_and_escape_refocuses_its_trigger(
     let rig = rig("viewer", 1);
     let _ = publication(&rig);
     let mut ops = node_ops(
-        1, 0, "div",
+        1,
+        0,
+        "div",
         json!({"style":{"width":560,"height":240,"flexDirection":"row","gap":20}}),
         &["keydown"],
     );
-    for (id, name, popup) in [(2, "trigger", true), (3, "other-menu", true), (4, "outside", false)] {
-        let mut props = json!({"id":name,"role":"button","tabIndex":0,"style":{"width":100,"height":24}});
+    for (id, name, popup) in [
+        (2, "trigger", true),
+        (3, "other-menu", true),
+        (4, "outside", false),
+    ] {
+        let mut props =
+            json!({"id":name,"role":"button","tabIndex":0,"style":{"width":100,"height":24}});
         if popup {
             props["aria-haspopup"] = json!("menu");
         }
         ops.extend(node_ops(id, 1, "button", props, &["click"]));
     }
     ops.extend(node_ops(
-        5, 1, "anchored",
+        5,
+        1,
+        "anchored",
         json!({"id":"popover","data-pm-component":"popover-anchor","anchor":2,
                "data-pm-dismiss-outside":true,"style":{"width":160,"height":40}}),
         &["keydown"],
     ));
     ops.extend(node_ops(
-        6, 5, "button",
+        6,
+        5,
+        "button",
         json!({"id":"inside","role":"button","tabIndex":0,"style":{"width":100,"height":24}}),
         &["click"],
     ));
@@ -516,12 +532,14 @@ fn every_kit_component_renders_a_real_element(cx: &mut TestAppContext) {
             "point-pad" => {
                 props["value"] = json!([10., -20.]);
                 props["binding"] = json!("x+y");
-                props["metadata"] = json!({"pmKit":{"minX":-100.,"maxX":100.,"minY":-100.,"maxY":100.}});
+                props["metadata"] =
+                    json!({"pmKit":{"minX":-100.,"maxX":100.,"minY":-100.,"maxY":100.}});
             }
             "gradient-bar" => {
                 props["value"] = json!(40.);
                 props["binding"] = json!("midpoint");
-                props["metadata"] = json!({"pmKit":{"start":"#000000","end":"#ffffff","min":1.,"max":99.}});
+                props["metadata"] =
+                    json!({"pmKit":{"start":"#000000","end":"#ffffff","min":1.,"max":99.}});
             }
             _ => {}
         }
@@ -637,12 +655,14 @@ fn wheel_steps(cx: &mut TestAppContext, panel: &str, layer: bool) {
     assert_eq!(events(&view, &mut vcx), vec![(6, "pointerdown".to_owned())]);
     // Another step, then the steps stop: the panel renders once, its rows
     // where they were shown.
-    vcx.executor().advance_clock(std::time::Duration::from_millis(400));
+    vcx.executor()
+        .advance_clock(std::time::Duration::from_millis(400));
     vcx.run_until_parked();
     let rendered = view.read_with(&vcx, |v, _| v.renders);
     wheel(&mut vcx, -20.);
     assert_eq!(view.read_with(&vcx, |v, _| v.renders), rendered);
-    vcx.executor().advance_clock(std::time::Duration::from_millis(400));
+    vcx.executor()
+        .advance_clock(std::time::Duration::from_millis(400));
     vcx.run_until_parked();
     assert_eq!(view.read_with(&vcx, |v, _| v.renders), rendered + 1);
     assert_eq!(row(&mut vcx, 4), top + px(30.));
@@ -864,11 +884,16 @@ struct Tall {
 }
 impl Render for Tall {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        div().w(px(100.)).h(px(self.height)).flex().flex_col().child(
-            self.child
-                .clone()
-                .cached(StyleRefinement::default().w(px(100.)).h(px(self.height))),
-        )
+        div()
+            .w(px(100.))
+            .h(px(self.height))
+            .flex()
+            .flex_col()
+            .child(
+                self.child
+                    .clone()
+                    .cached(StyleRefinement::default().w(px(100.)).h(px(self.height))),
+            )
     }
 }
 struct Slot {
@@ -1031,7 +1056,14 @@ fn right_click_cancels_a_number_scrub_without_undo_or_a_click(cx: &mut TestAppCo
     let field = bounds(&mut vcx, &name);
     let at = field.center();
     let far = at + point(px(-80.), field.size.height + px(25.));
-    let before = rig.kernel.published(PROJECT).unwrap().snapshot.root().unwrap().to_value();
+    let before = rig
+        .kernel
+        .published(PROJECT)
+        .unwrap()
+        .snapshot
+        .root()
+        .unwrap()
+        .to_value();
     let none = Modifiers::none();
     vcx.simulate_mouse_down(at, MouseButton::Left, none);
     vcx.simulate_mouse_move(far, MouseButton::Left, none);
@@ -1048,7 +1080,9 @@ fn right_click_cancels_a_number_scrub_without_undo_or_a_click(cx: &mut TestAppCo
     vcx.simulate_mouse_move(at, MouseButton::Left, none);
     vcx.simulate_mouse_up(at, MouseButton::Left, none);
     let kernel = rig.kernel.clone();
-    settle(cx, move |_| kernel.published(PROJECT).unwrap().entry.is_none());
+    settle(cx, move |_| {
+        kernel.published(PROJECT).unwrap().entry.is_none()
+    });
     let after = rig.kernel.published(PROJECT).unwrap();
     assert_eq!(after.snapshot.root().unwrap().to_value(), before);
     assert!(after.entry.is_none());
@@ -1056,7 +1090,11 @@ fn right_click_cancels_a_number_scrub_without_undo_or_a_click(cx: &mut TestAppCo
     view.read_with(&vcx, |v, _| {
         assert!(!v.scrubbing());
         assert!(!v.number_edit_requested(&name));
-        assert!(!v.log.iter().any(|(_, event, _)| event == "contextmenu" || event == "click"));
+        assert!(
+            !v.log
+                .iter()
+                .any(|(_, event, _)| event == "contextmenu" || event == "click")
+        );
     });
 }
 
@@ -1236,7 +1274,14 @@ fn a_cancelled_wheel_scrub_shows_the_number_it_started_from(cx: &mut TestAppCont
     view.update(&mut vcx, |v, cx| assert!(v.cancel_gesture(cx)));
     let check = rig.kernel.clone();
     settle(cx, move |_| {
-        check.published(PROJECT).unwrap().snapshot.root().unwrap().to_value() == before
+        check
+            .published(PROJECT)
+            .unwrap()
+            .snapshot
+            .root()
+            .unwrap()
+            .to_value()
+            == before
     });
     // The view takes what the panel publishes from here (as the app does).
     let until = Instant::now() + Duration::from_millis(500);
@@ -1285,15 +1330,47 @@ fn timeline_value_drag_is_one_undo_and_click_opens_text(cx: &mut TestAppContext)
         .unwrap()
         .to_value();
     vcx.simulate_mouse_down(at, MouseButton::Left, Modifiers::none());
-    vcx.simulate_mouse_move(at + point(px(-1.), px(8.)), MouseButton::Left, Modifiers::none());
+    vcx.simulate_mouse_move(
+        at + point(px(-1.), px(8.)),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
     assert_eq!(view.read_with(&vcx, |v, _| v.wheel_reading()), None);
     let mut last = 100.;
     for (x, y, modifiers) in [
         (-8., 10., Modifiers::none()),
-        (-8., -4., Modifiers { shift: true, ..Modifiers::none() }),
-        (-12., 2., Modifiers { shift: true, ..Modifiers::none() }),
-        (-12., 9., Modifiers { alt: true, ..Modifiers::none() }),
-        (-32., 0., Modifiers { alt: true, ..Modifiers::none() }),
+        (
+            -8.,
+            -4.,
+            Modifiers {
+                shift: true,
+                ..Modifiers::none()
+            },
+        ),
+        (
+            -12.,
+            2.,
+            Modifiers {
+                shift: true,
+                ..Modifiers::none()
+            },
+        ),
+        (
+            -12.,
+            9.,
+            Modifiers {
+                alt: true,
+                ..Modifiers::none()
+            },
+        ),
+        (
+            -32.,
+            0.,
+            Modifiers {
+                alt: true,
+                ..Modifiers::none()
+            },
+        ),
     ] {
         vcx.simulate_mouse_move(at + point(px(x), px(y)), MouseButton::Left, modifiers);
         let shown = view.read_with(&vcx, |v, _| v.wheel_reading()).unwrap();
@@ -1307,13 +1384,19 @@ fn timeline_value_drag_is_one_undo_and_click_opens_text(cx: &mut TestAppContext)
     vcx.simulate_keystrokes("escape");
     assert!(!view.read_with(&vcx, |v, _| v.scrubbing()));
     vcx.simulate_mouse_up(at, MouseButton::Left, Modifiers::none());
-    settle(cx, |_| view.read_with(&vcx, |v, _| v.wheel_reading()).is_none());
+    settle(cx, |_| {
+        view.read_with(&vcx, |v, _| v.wheel_reading()).is_none()
+    });
     let restored = rig.kernel.published(PROJECT).unwrap();
     assert_eq!(restored.snapshot.root().unwrap().to_value(), before);
     assert!(!restored.history.can_undo);
 
     vcx.simulate_mouse_down(at, MouseButton::Left, Modifiers::none());
-    vcx.simulate_mouse_move(at + point(px(-32.), px(0.)), MouseButton::Left, Modifiers::none());
+    vcx.simulate_mouse_move(
+        at + point(px(-32.), px(0.)),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
     vcx.simulate_mouse_up(
         at + point(px(-32.), px(0.)),
         MouseButton::Left,
@@ -1349,7 +1432,11 @@ fn timeline_value_drag_is_one_undo_and_click_opens_text(cx: &mut TestAppContext)
     assert_eq!(p.snapshot.root().unwrap().to_value(), before);
     assert!(!p.history.can_undo);
     vcx.simulate_mouse_down(at, MouseButton::Left, Modifiers::none());
-    vcx.simulate_mouse_up(at + point(px(2.), px(0.)), MouseButton::Left, Modifiers::none());
+    vcx.simulate_mouse_up(
+        at + point(px(2.), px(0.)),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
     vcx.run_until_parked();
     assert!(
         view.read_with(&vcx, |v, _| v.number_edit_requested(&name)),
@@ -1800,8 +1887,13 @@ fn a_reopened_sheet_shows_what_was_published_while_it_was_closed(cx: &mut TestAp
     wait(rig.runtime.show("export").unwrap());
     let (view, mut first) = window(cx, &rig, publication(&rig), Default::default());
     let shown = |cx: &mut TestAppContext, id: &str| {
-        view.read_with(cx, |v, _| v.publication.surface.nodes().values()
-            .any(|node| node.props.get("id").and_then(Value::as_str) == Some(id)))
+        view.read_with(cx, |v, _| {
+            v.publication
+                .surface
+                .nodes()
+                .values()
+                .any(|node| node.props.get("id").and_then(Value::as_str) == Some(id))
+        })
     };
     let deliver = |cx: &mut TestAppContext| {
         for p in rig.runtime.take_publications() {
@@ -1815,9 +1907,7 @@ fn a_reopened_sheet_shows_what_was_published_while_it_was_closed(cx: &mut TestAp
             .unwrap(),
     );
     deliver(cx);
-    settle(cx, |cx| {
-        shown(cx, "export.current")
-    });
+    settle(cx, |cx| shown(cx, "export.current"));
     // It finishes: the app closes the sheet's window, then the realm
     // publishes the finished run; the person opens Export again and the
     // realm publishes a fresh sheet before the new window exists.
@@ -1835,12 +1925,13 @@ fn a_reopened_sheet_shows_what_was_published_while_it_was_closed(cx: &mut TestAp
     let kept = view.clone();
     cx.add_window(|_, _| SheetWindow(kept));
     settle(cx, |cx| {
-        !shown(cx, "export.current") && view.read_with(cx, |v, _| {
-            v.publication.surface.nodes().values().any(|node| {
-                node.props.get("id").and_then(Value::as_str) == Some("export.sheet")
-                    && node.props.get("label").and_then(Value::as_str) == Some("Export")
+        !shown(cx, "export.current")
+            && view.read_with(cx, |v, _| {
+                v.publication.surface.nodes().values().any(|node| {
+                    node.props.get("id").and_then(Value::as_str) == Some("export.sheet")
+                        && node.props.get("label").and_then(Value::as_str) == Some("Export")
+                })
             })
-        })
     });
 }
 
@@ -1920,7 +2011,10 @@ fn cancel_reaches_the_app_after_export_without_them(cx: &mut TestAppContext) {
             wait(ticket);
             break;
         }
-        assert!(Instant::now() < checked, "the encoder checks never finished");
+        assert!(
+            Instant::now() < checked,
+            "the encoder checks never finished"
+        );
         std::thread::sleep(Duration::from_millis(5));
     }
     click(&mut vcx, "export.start");
@@ -2094,9 +2188,18 @@ fn a_long_export_notice_wraps_and_never_squeezes_the_buttons(cx: &mut TestAppCon
         (add_alone.size.width, start_alone.size.width),
         "buttons squeezed by the notice"
     );
-    assert!(summary.bottom() <= footer.top(), "the notice sits above the actions");
-    assert!(add.left() >= footer.left() && start.right() <= footer.right(), "actions stay inside the footer");
-    assert!(footer.bottom() <= sheet.bottom() && start.bottom() <= footer.bottom(), "footer stays inside the sheet");
+    assert!(
+        summary.bottom() <= footer.top(),
+        "the notice sits above the actions"
+    );
+    assert!(
+        add.left() >= footer.left() && start.right() <= footer.right(),
+        "actions stay inside the footer"
+    );
+    assert!(
+        footer.bottom() <= sheet.bottom() && start.bottom() <= footer.bottom(),
+        "footer stays inside the sheet"
+    );
 }
 
 /// Full Keyboard Access: Tab reaches kit controls in order; `tabIndex` -1
@@ -2106,7 +2209,10 @@ fn tab_reaches_kit_controls_and_skips_roving_segments(cx: &mut TestAppContext) {
     let rig = rig("viewer", 1);
     let _ = publication(&rig);
     let mut ops = node_ops(1, 0, "div", json!({"style":{"width":200,"height":40}}), &[]);
-    for (i, (name, tab)) in [("first", 0), ("roving", -1), ("last", 0)].iter().enumerate() {
+    for (i, (name, tab)) in [("first", 0), ("roving", -1), ("last", 0)]
+        .iter()
+        .enumerate()
+    {
         ops.extend(node_ops(
             2 + i as u64,
             1,
@@ -2266,7 +2372,13 @@ fn a_shown_tooltip_follows_its_nodes_title(cx: &mut TestAppContext) {
     let rig = rig("viewer", 1);
     let _ = publication(&rig);
     let tree = |title: &str| {
-        let mut ops = node_ops(1, 0, "div", json!({"style":{"width":200,"height":200}}), &[]);
+        let mut ops = node_ops(
+            1,
+            0,
+            "div",
+            json!({"style":{"width":200,"height":200}}),
+            &[],
+        );
         ops.extend(node_ops(
             2,
             1,
@@ -2277,7 +2389,12 @@ fn a_shown_tooltip_follows_its_nodes_title(cx: &mut TestAppContext) {
         ));
         ops
     };
-    let (view, mut vcx) = window(cx, &rig, synthetic(&rig, tree("Expand Layer")), Default::default());
+    let (view, mut vcx) = window(
+        cx,
+        &rig,
+        synthetic(&rig, tree("Expand Layer")),
+        Default::default(),
+    );
     vcx.run_until_parked();
     let tokens = view.read_with(&vcx, |v, _| v.tokens().clone());
     let tip = vcx.update(|_, cx| {
@@ -2285,7 +2402,9 @@ fn a_shown_tooltip_follows_its_nodes_title(cx: &mut TestAppContext) {
             crate::v4_view::Tooltip::following(view.downgrade(), 2, "Expand Layer".into(), tokens)
         })
     });
-    view.update(&mut vcx, |v, cx| v.publish(synthetic(&rig, tree("Collapse Layer")), cx));
+    view.update(&mut vcx, |v, cx| {
+        v.publish(synthetic(&rig, tree("Collapse Layer")), cx)
+    });
     settle(cx, |_| true);
     vcx.run_until_parked();
     let shown = vcx.update(|_, cx| tip.update(cx, |t, cx| t.current_title(cx)));
@@ -2420,21 +2539,24 @@ fn viewer_repaints_through_reveal_without_a_new_panel_publication(cx: &mut TestA
     }
     impl Render for RevealingPanel {
         fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-            div().size_full().opacity(self.opacity)
+            div()
+                .size_full()
+                .opacity(self.opacity)
                 .child(crate::builtins::fixed_body_view(self.panel, &self.child))
         }
     }
     let rig = rig("viewer", 1);
     let _ = publication(&rig);
     for panel in ["viewer", "agent", "timeline"] {
-        let surface = synthetic(&rig, node_ops(
-            1, 0, "div", json!({"style":{"width":60,"height":60}}), &[],
-        ));
+        let surface = synthetic(
+            &rig,
+            node_ops(1, 0, "div", json!({"style":{"width":60,"height":60}}), &[]),
+        );
         let runtime = rig.runtime.clone();
         let (root, vcx) = cx.add_window_view(|window, cx| RevealingPanel {
-            child: cx.new(|cx| SurfaceView::new(
-                runtime, surface, tokens(), Default::default(), window, cx,
-            )),
+            child: cx.new(|cx| {
+                SurfaceView::new(runtime, surface, tokens(), Default::default(), window, cx)
+            }),
             panel,
             opacity: 0.25,
         });
@@ -2443,7 +2565,10 @@ fn viewer_repaints_through_reveal_without_a_new_panel_publication(cx: &mut TestA
         let child = root.read_with(&vcx, |v, _| v.child.clone());
         let first = child.read_with(&vcx, |v, _| v.renders);
         for opacity in [0.5, 1.0] {
-            root.update(&mut vcx, |v, cx| { v.opacity = opacity; cx.notify(); });
+            root.update(&mut vcx, |v, cx| {
+                v.opacity = opacity;
+                cx.notify();
+            });
             vcx.run_until_parked();
         }
         let after = child.read_with(&vcx, |v, _| v.renders);
@@ -2454,7 +2579,6 @@ fn viewer_repaints_through_reveal_without_a_new_panel_publication(cx: &mut TestA
         }
     }
 }
-
 
 #[gpui::test]
 fn render_queue_keyboard_focus_reveals_inline_actions(cx: &mut TestAppContext) {
@@ -2469,20 +2593,39 @@ fn render_queue_keyboard_focus_reveals_inline_actions(cx: &mut TestAppContext) {
     wait(rig.runtime.observe_render_queue(json!([
         {"id":4,"name":"Credits","format":"mp4","path":"/Exports/Credits.mp4","status":"Failed","progress":0.,"error":"Missing media","finishedAt":1794686460}
     ])).unwrap());
-    wait(rig.runtime.observe_export(json!({"phase":"rendering","frame":42,"total":100,"elapsed":2.})).unwrap());
+    wait(
+        rig.runtime
+            .observe_export(json!({"phase":"rendering","frame":42,"total":100,"elapsed":2.}))
+            .unwrap(),
+    );
     wait(rig.runtime.show_section("export", "queue").unwrap());
     let (view, mut vcx) = window(cx, &rig, publication(&rig), Default::default());
     vcx.run_until_parked();
     vcx.update(|window, _| window.activate());
-    vcx.update(|window, cx| view.update(cx, |v, cx| v.focus_semantic("queue.remove.4", window, cx)));
+    vcx.update(|window, cx| {
+        view.update(cx, |v, cx| v.focus_semantic("queue.remove.4", window, cx))
+    });
     let revealed = std::cell::Cell::new(false);
     settle(&mut vcx, |cx| {
         for publication in rig.runtime.take_publications() {
             let surface = &publication.surface;
-            if let Some(button) = surface.nodes().values().find(|n|n.props.get("id").and_then(Value::as_str) == Some("queue.remove.4")) {
-                if button.parent.and_then(|id|surface.node(id)).and_then(|n|n.props.get("style")).and_then(|s|s.get("opacity")).and_then(Value::as_f64) == Some(1.0) { revealed.set(true); }
+            if let Some(button) = surface
+                .nodes()
+                .values()
+                .find(|n| n.props.get("id").and_then(Value::as_str) == Some("queue.remove.4"))
+            {
+                if button
+                    .parent
+                    .and_then(|id| surface.node(id))
+                    .and_then(|n| n.props.get("style"))
+                    .and_then(|s| s.get("opacity"))
+                    .and_then(Value::as_f64)
+                    == Some(1.0)
+                {
+                    revealed.set(true);
+                }
             }
-            view.update(cx, |v,cx|v.publish(publication,cx));
+            view.update(cx, |v, cx| v.publish(publication, cx));
         }
         revealed.get()
     });
@@ -2568,24 +2711,29 @@ fn a_rail_is_as_wide_as_its_widest_name_in_a_narrow_dock(cx: &mut TestAppContext
 /// leading group is drawn over it (PM-463).
 #[gpui::test]
 fn a_header_alone_in_its_row_takes_the_rows_width(cx: &mut TestAppContext) {
-    struct Row(Entity<crate::v4_view::HeaderView>, #[allow(dead_code)] Entity<SurfaceView>);
+    struct Row(
+        Entity<crate::v4_view::HeaderView>,
+        #[allow(dead_code)] Entity<SurfaceView>,
+    );
     impl Render for Row {
         fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-            div()
-                .w(px(600.))
-                .h(px(40.))
-                .flex()
-                .child(
-                    div()
-                        .flex_1()
-                        .h_full()
-                        .child(self.0.clone().cached(StyleRefinement::default().w_full())),
-                )
+            div().w(px(600.)).h(px(40.)).flex().child(
+                div()
+                    .flex_1()
+                    .h_full()
+                    .child(self.0.clone().cached(StyleRefinement::default().w_full())),
+            )
         }
     }
     let rig = rig("viewer", 1);
     let _ = publication(&rig);
-    let mut ops = node_ops(1, 0, "div", json!({"style":{"display":"flex","flexDirection":"column"}}), &[]);
+    let mut ops = node_ops(
+        1,
+        0,
+        "div",
+        json!({"style":{"display":"flex","flexDirection":"column"}}),
+        &[],
+    );
     let group = |id: &str, end: bool| {
         json!({"id": id, "style": {"display":"flex","flexDirection":"row","flexGrow":1,
             "flexBasis":{"token":"metrics.value_column"},
@@ -2600,19 +2748,29 @@ fn a_header_alone_in_its_row_takes_the_rows_width(cx: &mut TestAppContext) {
     ));
     ops.extend(node_ops(3, 2, "div", group("lead", false), &[]));
     ops.extend(node_ops(4, 2, "div", group("trail", true), &[]));
-    ops.extend(node_ops(5, 4, "div", json!({"id":"pop","style":{"width":40,"height":16}}), &[]));
+    ops.extend(node_ops(
+        5,
+        4,
+        "div",
+        json!({"id":"pop","style":{"width":40,"height":16}}),
+        &[],
+    ));
     let first = synthetic(&rig, ops);
     cx.executor().allow_parking();
     let runtime = rig.runtime.clone();
     let (_row, mut vcx) = cx.add_window_view(|window, cx| {
-        let view = cx.new(|cx| SurfaceView::new(runtime, first, tokens(), Default::default(), window, cx));
+        let view =
+            cx.new(|cx| SurfaceView::new(runtime, first, tokens(), Default::default(), window, cx));
         let header = cx.new(|cx| crate::v4_view::HeaderView::new(view.clone(), cx));
         Row(header, view)
     });
     vcx.simulate_resize(size(px(800.), px(200.)));
     vcx.run_until_parked();
     let pop = bounds(&mut vcx, "pop");
-    assert!(pop.right() > px(590.), "the trailing pop-up stands at the row's end: {pop:?}");
+    assert!(
+        pop.right() > px(590.),
+        "the trailing pop-up stands at the row's end: {pop:?}"
+    );
 }
 /// A side panel whose content grows or shrinks after it is shown (a grade
 /// block added in the Colour panel, a section expanded or collapsed): what a
@@ -2627,7 +2785,13 @@ fn a_side_panels_reach_follows_its_content_as_it_grows_and_shrinks(cx: &mut Test
     let _ = publication(&rig);
     let column = json!({"display":"flex","flexDirection":"column","flexGrow":1});
     let block = |id: u64, parent: u64, height: f64| {
-        node_ops(id, parent, "div", json!({"style":{"height":height,"flexShrink":0}}), &[])
+        node_ops(
+            id,
+            parent,
+            "div",
+            json!({"style":{"height":height,"flexShrink":0}}),
+            &[],
+        )
     };
     // Its content as a plain column (the empty state's layout) ...
     let plain = |height: f64| {
@@ -2720,10 +2884,22 @@ fn a_side_panels_reach_follows_its_content_as_it_grows_and_shrinks(cx: &mut Test
     assert_eq!(edges(&mut vcx).1, 60., "the grown page's end is reachable");
     // Folded while scrolled to the end: the page is back at the top.
     publish(paged(30.), &mut vcx);
-    assert_eq!(asks(&mut vcx), 30., "the dock is asked for the shrunk page only");
-    assert_eq!(edges(&mut vcx), (0., 30.), "the shrunk page shows from its top");
+    assert_eq!(
+        asks(&mut vcx),
+        30.,
+        "the dock is asked for the shrunk page only"
+    );
+    assert_eq!(
+        edges(&mut vcx),
+        (0., 30.),
+        "the shrunk page shows from its top"
+    );
     wheel(-1000., &mut vcx);
-    assert_eq!(edges(&mut vcx), (0., 30.), "the shrunk page does not scroll");
+    assert_eq!(
+        edges(&mut vcx),
+        (0., 30.),
+        "the shrunk page does not scroll"
+    );
     let _ = scroll;
 }
 
@@ -2818,10 +2994,17 @@ fn easing_selection_and_preset_preserve_height_and_body_offset(cx: &mut TestAppC
             .unwrap()
             .unwrap();
         receive(&rig, &view, &mut current, &mut vcx);
-        let editor = current.surface.nodes().values().find(|n|
-            n.props.get("id").and_then(Value::as_str) == Some("easing:curve")
-        ).unwrap();
-        assert_ne!(editor.props.get("disabled"), Some(&json!(true)), "key-only selection enables Easing");
+        let editor = current
+            .surface
+            .nodes()
+            .values()
+            .find(|n| n.props.get("id").and_then(Value::as_str) == Some("easing:curve"))
+            .unwrap();
+        assert_ne!(
+            editor.props.get("disabled"),
+            Some(&json!(true)),
+            "key-only selection enables Easing"
+        );
         assert_eq!(bounds(&mut vcx, "easing").size.height, height);
         assert_eq!(scroll.offset(), offset);
     }
@@ -2972,7 +3155,11 @@ fn easing_local_scrub_commits_or_reverts_on_right_click(cx: &mut TestAppContext)
                 }
             );
             vcx.simulate_mouse_down(menu, MouseButton::Right, Modifiers::none());
-            assert!(events(&view, &mut vcx).iter().any(|(_, event)| event == "contextmenu"));
+            assert!(
+                events(&view, &mut vcx)
+                    .iter()
+                    .any(|(_, event)| event == "contextmenu")
+            );
         }
     }
 }
@@ -3128,7 +3315,13 @@ fn project_virtual_page_keeps_rows_and_offset_after_refresh(cx: &mut TestAppCont
     let rig = rig("viewer", 1);
     let _ = publication(&rig);
     let page = || {
-        let mut ops = node_ops(1, 0, "virtual-list", json!({"id":"virtual-viewport","count":30,"range":[10,20],"itemSize":160,"metadata":{"fixedItems":true},"style":{"width":240,"height":400,"lineHeight":20}}), &[]);
+        let mut ops = node_ops(
+            1,
+            0,
+            "virtual-list",
+            json!({"id":"virtual-viewport","count":30,"range":[10,20],"itemSize":160,"metadata":{"fixedItems":true},"style":{"width":240,"height":400,"lineHeight":20}}),
+            &[],
+        );
         let mut next = 2;
         for i in 10..20 {
             let row = next;
@@ -3142,7 +3335,10 @@ fn project_virtual_page_keeps_rows_and_offset_after_refresh(cx: &mut TestAppCont
                 let text = next;
                 next += 1;
                 ops.extend(node_ops(text, card, "text", json!({}), &[]));
-                ops.push(Op::SetText { id: text, text: format!("Item {item}") });
+                ops.push(Op::SetText {
+                    id: text,
+                    text: format!("Item {item}"),
+                });
             }
         }
         let mut p = synthetic(&rig, ops);
@@ -3153,7 +3349,8 @@ fn project_virtual_page_keeps_rows_and_offset_after_refresh(cx: &mut TestAppCont
     let runtime = rig.runtime.clone();
     cx.executor().allow_parking();
     let (root, vcx) = cx.add_window_view(|window, cx| Slot {
-        child: cx.new(|cx| SurfaceView::new(runtime, surface, tokens(), Default::default(), window, cx)),
+        child: cx
+            .new(|cx| SurfaceView::new(runtime, surface, tokens(), Default::default(), window, cx)),
     });
     let mut vcx = vcx.clone();
     vcx.run_until_parked();
@@ -3177,7 +3374,11 @@ fn project_virtual_page_keeps_rows_and_offset_after_refresh(cx: &mut TestAppCont
                 }
             }
         }
-        painted.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap().then(a.1.partial_cmp(&b.1).unwrap()));
+        painted.sort_by(|a, b| {
+            a.0.partial_cmp(&b.0)
+                .unwrap()
+                .then(a.1.partial_cmp(&b.1).unwrap())
+        });
         let painted: Vec<_> = painted.into_iter().map(|(_, _, id)| id).collect();
         let first = (offset / 160.).floor() as usize * 2;
         let last = ((offset + f32::from(viewport.size.height)) / 160.).ceil() as usize * 2;
@@ -3197,8 +3398,14 @@ fn project_virtual_page_keeps_rows_and_offset_after_refresh(cx: &mut TestAppCont
     vcx.simulate_mouse_move(point(px(50.), px(50.)), None, Modifiers::none());
     vcx.run_until_parked();
     let mut expected = 0_f32;
-    for (delta, phase) in [(-1.25, gpui::TouchPhase::Started), (-32., gpui::TouchPhase::Moved),
-        (-18.5, gpui::TouchPhase::Moved), (-7.25, gpui::TouchPhase::Moved), (-0.5, gpui::TouchPhase::Moved), (0., gpui::TouchPhase::Ended)] {
+    for (delta, phase) in [
+        (-1.25, gpui::TouchPhase::Started),
+        (-32., gpui::TouchPhase::Moved),
+        (-18.5, gpui::TouchPhase::Moved),
+        (-7.25, gpui::TouchPhase::Moved),
+        (-0.5, gpui::TouchPhase::Moved),
+        (0., gpui::TouchPhase::Ended),
+    ] {
         vcx.simulate_event(ScrollWheelEvent {
             position: point(px(50.), px(50.)),
             delta: ScrollDelta::Pixels(point(px(0.), px(delta))),
@@ -3213,10 +3420,17 @@ fn project_virtual_page_keeps_rows_and_offset_after_refresh(cx: &mut TestAppCont
         assert_sequence(&mut vcx);
         let actual = f32::from(bounds(&mut vcx, "card-row-10").origin.y - viewport.origin.y);
         let offset = view.read_with(&vcx, |v, _| f32::from(v.test_scroll_offset(1).unwrap().y));
-        assert!((offset + 1600. - expected).abs() < 0.01, "delta={delta}, phase={phase:?}: offset={offset}, expected {}", expected - 1600.);
+        assert!(
+            (offset + 1600. - expected).abs() < 0.01,
+            "delta={delta}, phase={phase:?}: offset={offset}, expected {}",
+            expected - 1600.
+        );
         // Layout aligns painted rows to pixels, while the handle retains
         // every fractional delta for the next event.
-        assert!((actual - expected).abs() <= 1., "painted row={actual}, expected {expected} within one pixel");
+        assert!(
+            (actual - expected).abs() <= 1.,
+            "painted row={actual}, expected {expected} within one pixel"
+        );
     }
     let line = 20.; // The scroller's authored line height.
     vcx.simulate_event(ScrollWheelEvent {
@@ -3229,8 +3443,16 @@ fn project_virtual_page_keeps_rows_and_offset_after_refresh(cx: &mut TestAppCont
     assert_sequence(&mut vcx);
     let actual = f32::from(bounds(&mut vcx, "card-row-10").origin.y - viewport.origin.y);
     let offset = view.read_with(&vcx, |v, _| f32::from(v.test_scroll_offset(1).unwrap().y));
-    assert!((offset + 1600. - (expected - line)).abs() < 0.01, "line delta: offset={offset}, expected {}", expected - line - 1600.);
-    assert!((actual - (expected - line)).abs() <= 1., "painted row={actual}, expected {} within one pixel", expected - line);
+    assert!(
+        (offset + 1600. - (expected - line)).abs() < 0.01,
+        "line delta: offset={offset}, expected {}",
+        expected - line - 1600.
+    );
+    assert!(
+        (actual - (expected - line)).abs() <= 1.,
+        "painted row={actual}, expected {} within one pixel",
+        expected - line
+    );
 }
 
 #[gpui::test]
@@ -3239,13 +3461,25 @@ fn project_text_tooltip_follows_measured_truncation_after_resize(cx: &mut TestAp
     let _ = publication(&rig);
     let title = "Composition with a long name";
     let tree = |width| {
-        let mut ops = node_ops(1, 0, "text", json!({"title":title,"metadata":{"tooltipWhenTruncated":true},"style":{"width":width,"height":24,"fontSize":13,"whiteSpace":"nowrap","overflow":"hidden","textOverflow":"ellipsis"}}), &[]);
-        ops.push(Op::SetText { id: 1, text: title.into() });
+        let mut ops = node_ops(
+            1,
+            0,
+            "text",
+            json!({"title":title,"metadata":{"tooltipWhenTruncated":true},"style":{"width":width,"height":24,"fontSize":13,"whiteSpace":"nowrap","overflow":"hidden","textOverflow":"ellipsis"}}),
+            &[],
+        );
+        ops.push(Op::SetText {
+            id: 1,
+            text: title.into(),
+        });
         synthetic(&rig, ops)
     };
     let (view, mut vcx) = window(cx, &rig, tree(40), Default::default());
     vcx.run_until_parked();
-    assert_eq!(view.read_with(&vcx, |v, _| v.tooltip_title(1).map(|t| t.to_string())), Some(title.into()));
+    assert_eq!(
+        view.read_with(&vcx, |v, _| v.tooltip_title(1).map(|t| t.to_string())),
+        Some(title.into())
+    );
     view.update(&mut vcx, |v, cx| v.publish(tree(500), cx));
     settle(cx, |cx| !view.read_with(cx, |v, _| v.compiling()));
     vcx.run_until_parked();
@@ -3467,7 +3701,10 @@ fn user_transcript_ring_requires_keyboard_focus(cx: &mut TestAppContext) {
     );
     assert!(!has_ring(&mut vcx), "pointer focused transcript");
     vcx.simulate_keystrokes("a");
-    assert!(!has_ring(&mut vcx), "typing after a click leaves the ring hidden");
+    assert!(
+        !has_ring(&mut vcx),
+        "typing after a click leaves the ring hidden"
+    );
     vcx.update(|window, cx| window.blur(cx));
     vcx.run_until_parked();
     vcx.simulate_click(inside_text, Modifiers::default());
@@ -3475,7 +3712,10 @@ fn user_transcript_ring_requires_keyboard_focus(cx: &mut TestAppContext) {
         view.update_in(&mut vcx, |v, window, _| v.focused_node(window)),
         Some(1)
     );
-    assert!(!has_ring(&mut vcx), "clicking into the transcript leaves the ring hidden");
+    assert!(
+        !has_ring(&mut vcx),
+        "clicking into the transcript leaves the ring hidden"
+    );
 }
 
 /// A running conversation republishes with the same surface generation.
@@ -3676,10 +3916,10 @@ struct Pair {
 impl Render for Pair {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         let column = |v: &Entity<SurfaceView>| {
-            div()
-                .w(px(100.))
-                .h(px(400.))
-                .child(v.clone().cached(StyleRefinement::default().w(px(100.)).h(px(400.))))
+            div().w(px(100.)).h(px(400.)).child(
+                v.clone()
+                    .cached(StyleRefinement::default().w(px(100.)).h(px(400.))),
+            )
         };
         div().flex().child(column(&self.a)).child(column(&self.b))
     }
@@ -3690,9 +3930,21 @@ fn a_panel_whose_height_changes_draws_no_other_panel_again(cx: &mut TestAppConte
     let _ = publication(&rig);
     // A column with a block of `height`, as a side panel's content.
     let page = |height: f64, generation: u64| {
-        let mut ops = node_ops(1, 0, "div", json!({"style":{"display":"flex","flexDirection":"column","flexGrow":1}}), &[]);
+        let mut ops = node_ops(
+            1,
+            0,
+            "div",
+            json!({"style":{"display":"flex","flexDirection":"column","flexGrow":1}}),
+            &[],
+        );
         ops.extend(node_ops(2, 1, "div", json!({}), &[]));
-        ops.extend(node_ops(3, 2, "div", json!({"style":{"height":height,"flexShrink":0}}), &[]));
+        ops.extend(node_ops(
+            3,
+            2,
+            "div",
+            json!({"style":{"height":height,"flexShrink":0}}),
+            &[],
+        ));
         let mut p = synthetic(&rig, ops);
         p.generation = generation;
         p
@@ -3702,7 +3954,8 @@ fn a_panel_whose_height_changes_draws_no_other_panel_again(cx: &mut TestAppConte
     let (root, vcx) = cx.add_window_view(|window, cx| {
         let mut panel = |p| {
             cx.new(|cx| {
-                let mut v = SurfaceView::new(runtime.clone(), p, tokens(), Default::default(), window, cx);
+                let mut v =
+                    SurfaceView::new(runtime.clone(), p, tokens(), Default::default(), window, cx);
                 v.grows = true;
                 v
             })
@@ -3723,8 +3976,15 @@ fn a_panel_whose_height_changes_draws_no_other_panel_again(cx: &mut TestAppConte
         vcx.run_until_parked();
         vcx.simulate_frame();
     }
-    assert!(a.read_with(&vcx, |v, _| v.natural_body_height()) >= 300., "the panel measured its new height");
-    assert_eq!(b.read_with(&vcx, |v, _| v.renders), before, "the other panel kept its drawing");
+    assert!(
+        a.read_with(&vcx, |v, _| v.natural_body_height()) >= 300.,
+        "the panel measured its new height"
+    );
+    assert_eq!(
+        b.read_with(&vcx, |v, _| v.renders),
+        before,
+        "the other panel kept its drawing"
+    );
 }
 
 /// PM-698: a selection change re-renders the Effects browser and the

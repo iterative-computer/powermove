@@ -148,6 +148,28 @@ fn mcp(fixture: &Value) -> (Observations, Observations) {
 /// The live MCP catalog is pinned main plus the native Studio, project, media
 /// and command contracts. Keep the tagged transcript immutable and its full
 /// delta visible, requiring that delta to match these exact source inputs.
+fn brand_catalog_copy(value: &mut Value) {
+    match value {
+        Value::Object(map) => {
+            for (key, child) in map.iter_mut() {
+                if matches!(key.as_str(), "description" | "instructions") {
+                    if let Some(text) = child.as_str() {
+                        *child = Value::String(text.replace("Powermove", "Forge"));
+                    }
+                } else {
+                    brand_catalog_copy(child);
+                }
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                brand_catalog_copy(item);
+            }
+        }
+        _ => {}
+    }
+}
+
 fn current_mcp_catalog(reference: &Observations) -> Observations {
     let main = include_bytes!("../../mcp/fixtures/catalog-main-c7f46a056.json");
     assert_eq!(
@@ -160,7 +182,7 @@ fn current_mcp_catalog(reference: &Observations) -> Observations {
     let source = include_bytes!("../../mcp/fixtures/studio3d-native-catalog.json");
     assert_eq!(
         replay::sha256(source),
-        "179da9003bafb4ed6741e2d1e4282026db871f3a9dfbef64e024e3c5aa93732e"
+        "832cb68bb71286fc0f97e01ee0b62ae25ce11eb13c44ed6c6837c99cb4192350"
     );
     let source: Value = serde_json::from_slice(source).unwrap();
     for replacement in source["tools"].as_array().unwrap() {
@@ -190,7 +212,7 @@ fn current_mcp_catalog(reference: &Observations) -> Observations {
     let source = include_bytes!("../../mcp/fixtures/media-native-catalog.json");
     assert_eq!(
         replay::sha256(source),
-        "efcb76e37c4072ecf7a28971dc1b901fa9d7b021da64bab632ccab65fa40dd22"
+        "fa5b4ed613ff2deccf823fa01c2ecee0078edffdf91eadcfc0ef15e426361d4a"
     );
     let source: Value = serde_json::from_slice(source).unwrap();
     for replacement in source["tools"].as_array().unwrap() {
@@ -261,10 +283,20 @@ fn current_mcp_catalog(reference: &Observations) -> Observations {
     let speed: Value = serde_json::from_slice(source).unwrap();
     let tools = catalog["tools"].as_array_mut().unwrap();
     let composition_tools = [
-        "apply_commands", "check_project", "edit_3d", "edit_layer_strips", "edit_video",
-        "export_captions", "export_video", "generate_captions", "get_3d_scene",
-        "get_project_state", "get_timeline", "import_media_to_timeline",
-        "render_frames", "select_layers",
+        "apply_commands",
+        "check_project",
+        "edit_3d",
+        "edit_layer_strips",
+        "edit_video",
+        "export_captions",
+        "export_video",
+        "generate_captions",
+        "get_3d_scene",
+        "get_project_state",
+        "get_timeline",
+        "import_media_to_timeline",
+        "render_frames",
+        "select_layers",
     ];
     for tool in tools.iter_mut() {
         let name = tool["name"].as_str().unwrap();
@@ -285,10 +317,16 @@ fn current_mcp_catalog(reference: &Observations) -> Observations {
             tool["inputSchema"]["properties"]["width"]["maximum"] = json!(8192);
         }
         if let Some(note) = overlay["note"].as_str() {
-            tool["description"] = json!(format!("{note}\n\n{}", tool["description"].as_str().unwrap()));
+            tool["description"] = json!(format!(
+                "{note}\n\n{}",
+                tool["description"].as_str().unwrap()
+            ));
         }
         if let Some(properties) = overlay["properties"].as_object() {
-            tool["inputSchema"]["properties"].as_object_mut().unwrap().extend(properties.clone());
+            tool["inputSchema"]["properties"]
+                .as_object_mut()
+                .unwrap()
+                .extend(properties.clone());
         }
     }
     tools.extend(speed["tools"].as_array().unwrap().iter().cloned());
@@ -298,6 +336,7 @@ fn current_mcp_catalog(reference: &Observations) -> Observations {
         "bc75fec554c8a82d0ba598cd76cfe997b039bc50facd0b22251075c042829802"
     );
     tools.push(serde_json::from_slice(lab).unwrap());
+    brand_catalog_copy(&mut catalog);
     let mut expected = Observations {
         wire: reference.wire.clone(),
         events: reference.events.clone(),

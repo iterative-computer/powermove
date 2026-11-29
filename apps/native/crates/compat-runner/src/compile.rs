@@ -346,6 +346,132 @@ pub fn fingerprint(root: &Path) -> Result<Vec<(PathBuf, u64, std::time::SystemTi
         })
         .collect()
 }
+
+/// Compiled graphs of trees that have not changed, by `(directory, entry, api
+/// version)`. A rescan whose fingerprint still matches reuses the graph instead
+/// of rereading every file for the content digest (the disk cache's key); one
+/// whose does not falls through to exactly the compile it always ran. The
+/// transforms' identity (COMPILER, the Svelte version, the runtime modules) is
+/// a constant of this binary, so a process-local memo needs no key for it; the
+/// disk cache remains the cross-launch store keyed by content. Only successful
+/// compiles are memoized: an error's reasons (a missing import appearing) must
+/// be read again.
+static MEMO: std::sync::Mutex<Memo> = std::sync::Mutex::new(Memo {
+    entries: BTreeMap::new(),
+    bytes: 0,
+    seq: 0,
+});
+/// The most compiled source the memo holds. A window's records already keep
+/// every graph in memory; this is one copy more, bounded across windows.
+const MEMO_BYTES: usize = 64 * 1024 * 1024;
+
+type MemoKey = (PathBuf, String, u64);
+struct Memo {
+    entries: BTreeMap<MemoKey, MemoEntry>,
+    bytes: usize,
+    seq: u64,
+}
+struct MemoEntry {
+    print: Vec<(PathBuf, u64, std::time::SystemTime)>,
+    graph: ModuleGraph,
+    bytes: usize,
+    seq: u64,
+    #[cfg(test)]
+    hits: usize,
+}
+fn memo_bytes(graph: &ModuleGraph) -> usize {
+    graph.sources.keys().map(String::len).sum::<usize>()
+        + graph.sources.values().map(String::len).sum::<usize>()
+        + graph
+            .edges
+            .iter()
+            .map(|(id, edges)| {
+                id.len()
+                    + edges.keys().map(String::len).sum::<usize>()
+                    + edges.values().map(String::len).sum::<usize>()
+            })
+            .sum::<usize>()
+}
+/// The memoized graph for exactly this tree, nothing read from disk again.
+fn memo_lookup(
+    root: &Path,
+    entry: &str,
+    api_version: u64,
+    print: &[(PathBuf, u64, std::time::SystemTime)],
+) -> Option<ModuleGraph> {
+    let mut memo = MEMO.lock().unwrap();
+    memo.seq += 1;
+    let seq = memo.seq;
+    let key = (root.to_path_buf(), entry.to_owned(), api_version);
+    let held = memo.entries.get_mut(&key)?;
+    if held.print != print {
+        return None;
+    }
+    held.seq = seq;
+    #[cfg(test)]
+    {
+        held.hits += 1;
+    }
+    Some(held.graph.clone())
+}
+fn memo_store(
+    root: &Path,
+    entry: &str,
+    api_version: u64,
+    print: &[(PathBuf, u64, std::time::SystemTime)],
+    graph: &ModuleGraph,
+) {
+    let bytes = memo_bytes(graph);
+    if bytes > MEMO_BYTES {
+        return;
+    }
+    let mut memo = MEMO.lock().unwrap();
+    let key = (root.to_path_buf(), entry.to_owned(), api_version);
+    if let Some(old) = memo.entries.remove(&key) {
+        memo.bytes -= old.bytes;
+    }
+    // The least recently used go first; a scan touches every extension it
+    // compiles, so what it uses stays.
+    while memo.bytes + bytes > MEMO_BYTES && !memo.entries.is_empty() {
+        let Some(oldest) = memo
+            .entries
+            .iter()
+            .min_by_key(|(_, held)| held.seq)
+            .map(|(key, _)| key.clone())
+        else {
+            break;
+        };
+        if let Some(evicted) = memo.entries.remove(&oldest) {
+            memo.bytes -= evicted.bytes;
+        }
+    }
+    memo.seq += 1;
+    let seq = memo.seq;
+    memo.entries.insert(
+        key,
+        MemoEntry {
+            print: print.to_vec(),
+            graph: graph.clone(),
+            bytes,
+            seq,
+            #[cfg(test)]
+            hits: 0,
+        },
+    );
+    memo.bytes += bytes;
+}
+/// Test witness of memoized reuse, per compiled extension: unique directories
+/// keep it exact however tests interleave.
+#[cfg(test)]
+pub(crate) fn memo_hits(root: &Path, entry: &str, api_version: u64) -> usize {
+    let root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    MEMO.lock()
+        .unwrap()
+        .entries
+        .get(&(root, entry.to_owned(), api_version))
+        .map(|held| held.hits)
+        .unwrap_or(0)
+}
 /// Identity of everything a compile reads: the tree, the transforms and the
 /// API surface it targets.
 fn digest_tree(root: &Path, surface: bool) -> Result<String, String> {
@@ -382,6 +508,14 @@ pub fn compile(
         return Err("Entry must be a relative .ts, .js, or .mjs source path".into());
     }
     let surface = api_version >= 4;
+    // Names, sizes and mtimes only: a no-op rescan never reopens a file.
+    let print = fingerprint(&root).ok();
+    if let Some(graph) = print
+        .as_deref()
+        .and_then(|print| memo_lookup(&root, entry, api_version, print))
+    {
+        return Ok(graph);
+    }
     let hash = digest_tree(&root, surface)?;
     let cached = cache.map(|c| c.join(format!("{}-{entry}.json", &hash[..32]).replace('/', "_")));
     if let Some(graph) = cached
@@ -391,6 +525,9 @@ pub fn compile(
         .and_then(|v| ModuleGraph::from_json(&v))
         .filter(|graph| graph.hash == hash)
     {
+        if let Some(print) = print.as_deref() {
+            memo_store(&root, entry, api_version, print, &graph);
+        }
         return Ok(graph);
     }
     let mut sources = Sources {
@@ -433,8 +570,206 @@ pub fn compile(
             let _ = fs::rename(&temporary, &path);
         }
     }
+    if let Some(print) = print.as_deref() {
+        memo_store(&root, entry, api_version, print, &sources.graph);
+    }
     Ok(sources.graph)
 }
 fn truncate(error: String) -> String {
     error.chars().take(manifest::ERROR_CHARS).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    /// A pool no realm ever starts in: compiling TypeScript is native, and
+    /// the Svelte compiler stays lazy unless a `.svelte` file appears.
+    fn pool() -> (RuntimePool, pm_kernel::KernelActor) {
+        let actor = pm_kernel::KernelActor::spawn(pm_kernel::KernelConfig::default());
+        let host = std::sync::Arc::new(crate::recorder::NativeHost::new(
+            crate::adapter::KernelAdapter::new(
+                actor.handle(),
+                "project",
+                "scope",
+                pm_kernel::Writer {
+                    realm: 1,
+                    generation: 1,
+                },
+            ),
+            crate::transport::Transport::default(),
+            Box::new(crate::NoEvents),
+        ));
+        (crate::pool("compile-test", host).unwrap(), actor)
+    }
+    fn write(root: &Path, files: &[(&str, &str)]) {
+        fs::create_dir_all(root).unwrap();
+        for (name, source) in files {
+            fs::write(root.join(name), source).unwrap();
+        }
+    }
+    fn compile_with(pool: &RuntimePool, directory: &Path) -> Result<ModuleGraph, String> {
+        compile(directory, "index.ts", 3, &LazySvelte::new(pool), None)
+    }
+    fn eval_result(pool: &RuntimePool, source: &str) -> pm_runtime_v8::Evaluation {
+        let realm = pool.realm(pm_runtime_v8::RealmKind::Compat).unwrap();
+        let mut ticket = realm.eval(source).unwrap();
+        let result = wait_until(&mut ticket, Instant::now() + Duration::from_secs(10))
+            .expect("probe evaluation timed out")
+            .unwrap();
+        realm.close();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !realm.is_disposed() {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        result
+    }
+    /// The embedded runtime's bytecode cache crosses compat pools without
+    /// crossing their isolates: one pool's compiled script is accepted in the
+    /// next pool while each realm still executes in its own isolate.
+    #[test]
+    fn the_compat_bytecode_cache_is_shared_across_pools() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let source = format!(
+            "function sharedCacheProbe{nonce}(x){{return x*7+1}} sharedCacheProbe{nonce}(6)"
+        );
+        let (first_pool, _first_actor) = pool();
+        let first = eval_result(&first_pool, &source);
+        assert_eq!(first.value, "43");
+        assert_eq!(first.cache_hits, 0, "the first pool compiles the probe");
+        let (second_pool, _second_actor) = pool();
+        let second = eval_result(&second_pool, &source);
+        assert_eq!(second.value, "43");
+        assert!(
+            second.cache_hits > 0,
+            "the second pool accepts the shared cached bytecode"
+        );
+    }
+    /// A no-op rescan: the same tree compiles to the same graph without
+    /// rereading a file or recompiling a module — the memo answers it.
+    #[test]
+    fn an_unchanged_tree_is_memoized_not_reread() {
+        let (pool, _actor) = pool();
+        let root = tempfile::tempdir().unwrap();
+        let directory = root.path().join("memoized");
+        write(
+            &directory,
+            &[
+                (
+                    "index.ts",
+                    "import { helper } from './helper'; export default function(api: any): void { helper(); }",
+                ),
+                ("helper.ts", "export function helper(): void {}"),
+            ],
+        );
+        let first = compile_with(&pool, &directory).unwrap();
+        assert_eq!(memo_hits(&directory, "index.ts", 3), 0);
+        for round in 1..=3 {
+            let again = compile_with(&pool, &directory).unwrap();
+            assert_eq!(again, first, "the memoized graph is the compile's own");
+            assert_eq!(memo_hits(&directory, "index.ts", 3), round);
+        }
+    }
+    /// A rewrite — even one the same length, which only the mtime sees —
+    /// falls through to the content digest and compiles again, and the next
+    /// no-op rescan reuses that.
+    #[test]
+    fn a_changed_file_invalidates_the_memo() {
+        let (pool, _actor) = pool();
+        let root = tempfile::tempdir().unwrap();
+        let directory = root.path().join("edited");
+        write(
+            &directory,
+            &[(
+                "index.ts",
+                "export const value = 'before'; export default value;",
+            )],
+        );
+        let before = compile_with(&pool, &directory).unwrap();
+        assert!(before.sources.values().any(|s| s.contains("before")));
+        // A longer rewrite invalidates by size.
+        fs::write(
+            directory.join("index.ts"),
+            "export const value = 'after'; export default value; // and then some",
+        )
+        .unwrap();
+        let after = compile_with(&pool, &directory).unwrap();
+        assert_ne!(after.hash, before.hash);
+        assert!(after.sources.values().any(|s| s.contains("after")));
+        assert_eq!(
+            memo_hits(&directory, "index.ts", 3),
+            0,
+            "no reuse of stale code"
+        );
+        // A same-length rewrite invalidates by mtime; give the clock a tick
+        // past any filesystem timestamp granularity first.
+        std::thread::sleep(Duration::from_millis(20));
+        fs::write(
+            directory.join("index.ts"),
+            "export const value = 'AFTER'; export default value; // and then some",
+        )
+        .unwrap();
+        let upper = compile_with(&pool, &directory).unwrap();
+        assert_ne!(upper.hash, after.hash);
+        assert!(upper.sources.values().any(|s| s.contains("AFTER")));
+        assert_eq!(memo_hits(&directory, "index.ts", 3), 0);
+        // And the new graph is what a no-op rescan reuses now.
+        let again = compile_with(&pool, &directory).unwrap();
+        assert_eq!(again, upper);
+        assert_eq!(memo_hits(&directory, "index.ts", 3), 1);
+    }
+    /// What a compile reads keys its memo: the same tree under another entry
+    /// or API version is another compile, never the memoized one.
+    #[test]
+    fn the_memo_key_distinguishes_entry_and_api_version() {
+        let (pool, _actor) = pool();
+        let root = tempfile::tempdir().unwrap();
+        let directory = root.path().join("keyed");
+        write(
+            &directory,
+            &[
+                ("index.ts", "export default function(api: any): void {}"),
+                ("other.ts", "export default function(api: any): void {}"),
+            ],
+        );
+        compile_with(&pool, &directory).unwrap();
+        for round in 1..=2 {
+            compile_with(&pool, &directory).unwrap();
+            assert_eq!(memo_hits(&directory, "index.ts", 3), round);
+        }
+        compile(&directory, "index.ts", 1, &LazySvelte::new(&pool), None).unwrap();
+        compile(&directory, "other.ts", 3, &LazySvelte::new(&pool), None).unwrap();
+        assert_eq!(memo_hits(&directory, "index.ts", 3), 2, "neither reused it");
+        // Their own entries memoize independently.
+        compile(&directory, "index.ts", 1, &LazySvelte::new(&pool), None).unwrap();
+        assert_eq!(memo_hits(&directory, "index.ts", 1), 1);
+    }
+    /// Errors are not memoized: a build error's tree, fixed and broken again,
+    /// is read as it stands every time.
+    #[test]
+    fn a_failed_compile_is_never_memoized() {
+        let (pool, _actor) = pool();
+        let root = tempfile::tempdir().unwrap();
+        let directory = root.path().join("broken");
+        write(
+            &directory,
+            &[("index.ts", "import './missing'; export default 1;")],
+        );
+        assert!(compile_with(&pool, &directory).is_err());
+        fs::write(directory.join("missing.ts"), "export default 0;").unwrap();
+        assert!(compile_with(&pool, &directory).is_ok());
+        assert_eq!(memo_hits(&directory, "index.ts", 3), 0);
+        fs::remove_file(directory.join("missing.ts")).unwrap();
+        assert!(compile_with(&pool, &directory).is_err());
+        write(&directory, &[("missing.ts", "export default 0;")]);
+        assert!(compile_with(&pool, &directory).is_ok());
+        assert_eq!(
+            memo_hits(&directory, "index.ts", 3),
+            0,
+            "the failure was not replayed"
+        );
+    }
 }

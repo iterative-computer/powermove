@@ -166,12 +166,24 @@ fn capture_project_panel() {
     let dir = std::env::var("PM_PANEL_CAPTURE").expect("PM_PANEL_CAPTURE");
     let tag = std::env::var("PM_CAPTURE_TAG").unwrap_or_else(|_| "capture".into());
     std::fs::create_dir_all(&dir).unwrap();
-    let source = std::env::var("PM_PROJECT_CAPTURE_JSON").ok()
-        .map(|p| std::fs::read_to_string(p).unwrap()).unwrap_or_else(|| project(&media));
+    let source = std::env::var("PM_PROJECT_CAPTURE_JSON")
+        .ok()
+        .map(|p| std::fs::read_to_string(p).unwrap())
+        .unwrap_or_else(|| project(&media));
     let data: serde_json::Value = serde_json::from_str(&source).unwrap();
-    let assets: Vec<(String, String, std::path::PathBuf, f64)> = data["assets"].as_object().unwrap()
-        .iter().map(|(id, a)| (id.clone(), a["kind"].as_str().unwrap().to_owned(),
-            a["sourcePath"].as_str().unwrap().into(), a["dur"].as_f64().unwrap_or(0.))).collect();
+    let assets: Vec<(String, String, std::path::PathBuf, f64)> = data["assets"]
+        .as_object()
+        .unwrap()
+        .iter()
+        .map(|(id, a)| {
+            (
+                id.clone(),
+                a["kind"].as_str().unwrap().to_owned(),
+                a["sourcePath"].as_str().unwrap().into(),
+                a["dur"].as_f64().unwrap_or(0.),
+            )
+        })
+        .collect();
     let loading = std::env::var_os("PM_CAPTURE_LOADING").is_some();
     // Thumbnails as the app makes them, registered for the view to draw.
     let mut thumbs = crate::media_thumbs::Thumbs::default();
@@ -196,12 +208,22 @@ fn capture_project_panel() {
         thumbs.done(thumbs.generation(), id.clone(), made);
     }
     if media.join("moving-color.mp4").is_file() {
-        let key = posters.get("a2").expect("the real video fixture must generate a poster");
-        assert!(crate::media_thumbs::resolve(key).is_some(), "the native renderer can resolve the video poster");
+        let key = posters
+            .get("a2")
+            .expect("the real video fixture must generate a poster");
+        assert!(
+            crate::media_thumbs::resolve(key).is_some(),
+            "the native renderer can resolve the video poster"
+        );
     }
     for (view, w, h) in [("grid", 300., 640.), ("list", 300., 640.)] {
         for (name, scheme) in [("dark", Scheme::Dark), ("light", Scheme::Light)] {
-            if std::env::var("PM_CAPTURE_ONLY").ok().is_some_and(|v| v != format!("{view}-{name}")) { continue; }
+            if std::env::var("PM_CAPTURE_ONLY")
+                .ok()
+                .is_some_and(|v| v != format!("{view}-{name}"))
+            {
+                continue;
+            }
             objc2::rc::autoreleasepool(|_| {
                 let tokens = Tokens::new(scheme, Accessibility::default());
                 let r = rig_project("assets", &source);
@@ -210,26 +232,49 @@ fn capture_project_panel() {
                     .unwrap()
                     .stamp;
                 let states = |ready: bool| -> BTreeMap<String, RuntimeState> {
-                    assets.iter().map(|(id, _, path, _)| {
-                        let availability = if path.is_file() {
-                            if ready { Availability::Ready } else { Availability::Loading }
-                        } else if path.extension().is_some_and(|v| v == "svg") {
-                            Availability::Failed("The picture could not be read".into())
-                        } else { Availability::Offline };
-                        (id.clone(), RuntimeState { availability,
-                            poster: ready.then(|| posters.get(id).cloned()).flatten(),
-                            ..Default::default() })
-                    }).collect()
+                    assets
+                        .iter()
+                        .map(|(id, _, path, _)| {
+                            let availability = if path.is_file() {
+                                if ready {
+                                    Availability::Ready
+                                } else {
+                                    Availability::Loading
+                                }
+                            } else if path.extension().is_some_and(|v| v == "svg") {
+                                Availability::Failed("The picture could not be read".into())
+                            } else {
+                                Availability::Offline
+                            };
+                            (
+                                id.clone(),
+                                RuntimeState {
+                                    availability,
+                                    poster: ready.then(|| posters.get(id).cloned()).flatten(),
+                                    ..Default::default()
+                                },
+                            )
+                        })
+                        .collect()
                 };
-                r.runtime.update_media(Default::default(),
-                    pm_panel_media::readiness::ObservedRuntime::new(stamp.clone(), states(!loading)));
+                r.runtime.update_media(
+                    Default::default(),
+                    pm_panel_media::readiness::ObservedRuntime::new(
+                        stamp.clone(),
+                        states(!loading),
+                    ),
+                );
                 if std::env::var("PM_PROJECT_LINKED").is_ok() {
                     let state = match std::env::var("PM_PROJECT_SYNC").as_deref() {
                         Ok("missing") => pm_panel_media::FolderSync::NotFound,
                         Ok("syncing") => pm_panel_media::FolderSync::Syncing,
                         _ => pm_panel_media::FolderSync::Synced,
                     };
-                    r.runtime.update_folder_sync(std::collections::BTreeMap::from([("fFootage".into(), state.clone()), ("fBroll".into(), state)]));
+                    r.runtime
+                        .update_folder_sync(std::collections::BTreeMap::from([
+                            ("fFootage".into(), state.clone()),
+                            ("fBroll".into(), state),
+                        ]));
                 }
                 publish_runtime(&r.runtime);
                 let first = publication(&r);
@@ -259,45 +304,79 @@ fn capture_project_panel() {
                     })
                     .unwrap();
                 if let Ok(scale) = std::env::var("PM_CAPTURE_SCALE") {
-                    cx.simulate_scale_change(window.into(), scale.parse().expect("PM_CAPTURE_SCALE"));
+                    cx.simulate_scale_change(
+                        window.into(),
+                        scale.parse().expect("PM_CAPTURE_SCALE"),
+                    );
                 }
                 let surface = surface.borrow().clone().unwrap();
                 for i in 0..240 {
                     if i == 80 {
                         if let Ok(delta) = std::env::var("PM_CAPTURE_WHEEL") {
                             let position = gpui::point(px(100.), px(100.));
-                            cx.simulate_event(window.into(), gpui::MouseMoveEvent { position, ..Default::default() });
-                            cx.simulate_event(window.into(), gpui::ScrollWheelEvent { position,
-                                delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(delta.parse::<f32>().unwrap()))),
-                                ..Default::default() });
+                            cx.simulate_event(
+                                window.into(),
+                                gpui::MouseMoveEvent {
+                                    position,
+                                    ..Default::default()
+                                },
+                            );
+                            cx.simulate_event(
+                                window.into(),
+                                gpui::ScrollWheelEvent {
+                                    position,
+                                    delta: gpui::ScrollDelta::Pixels(gpui::point(
+                                        px(0.),
+                                        px(delta.parse::<f32>().unwrap()),
+                                    )),
+                                    ..Default::default()
+                                },
+                            );
                         }
                     }
                     if i == 144 && loading {
-                        r.runtime.update_media(Default::default(),
-                            pm_panel_media::readiness::ObservedRuntime::new(stamp.clone(), states(true)));
+                        r.runtime.update_media(
+                            Default::default(),
+                            pm_panel_media::readiness::ObservedRuntime::new(
+                                stamp.clone(),
+                                states(true),
+                            ),
+                        );
                         publish_runtime(&r.runtime);
                     }
                     // Synthetic pointer delivery in the headless renderer only.
                     // No operating-system window, focus or cursor is involved.
                     if i == 120 {
                         if let Ok(target) = std::env::var("PM_PROJECT_CAPTURE_SELECT") {
-                            cx.update(|cx| surface.update(cx, |v, cx| v.review_send(&target, "pointerdown", cx)));
+                            cx.update(|cx| {
+                                surface
+                                    .update(cx, |v, cx| v.review_send(&target, "pointerdown", cx))
+                            });
                         }
                     }
                     if i == 160 {
                         if let Ok(target) = std::env::var("PM_CAPTURE_HOVER") {
-                            cx.update(|cx| surface.update(cx, |v, cx| v.review_send(&target, "pointermove", cx)));
+                            cx.update(|cx| {
+                                surface
+                                    .update(cx, |v, cx| v.review_send(&target, "pointermove", cx))
+                            });
                         }
                         if let Ok(name) = std::env::var("PM_CAPTURE_RENAME_NAME") {
-                            cx.update(|cx| surface.update(cx, |v, cx| {
-                                let id = v.id_of_text(&name).expect("rename capture name is visible");
-                                v.send(id, "doubleclick", Default::default(), cx);
-                            }));
+                            cx.update(|cx| {
+                                surface.update(cx, |v, cx| {
+                                    let id = v
+                                        .id_of_text(&name)
+                                        .expect("rename capture name is visible");
+                                    v.send(id, "doubleclick", Default::default(), cx);
+                                })
+                            });
                         }
                     }
                     if i == 200 {
                         if let Ok(target) = std::env::var("PM_CAPTURE_RENAME_COMMIT") {
-                            cx.update(|cx| surface.update(cx, |v, cx| v.review_send(&target, "change", cx)));
+                            cx.update(|cx| {
+                                surface.update(cx, |v, cx| v.review_send(&target, "change", cx))
+                            });
                         }
                     }
                     if i == 210 && std::env::var_os("PM_CAPTURE_RENAME_COMMIT").is_some() {
@@ -305,8 +384,10 @@ fn capture_project_panel() {
                         // next observation publication so its posters remain ready.
                         let next = r.kernel.published(crate::v4_view_tests::PROJECT).unwrap();
                         let stamp = pm_panel_media::Catalog::published(&next).unwrap().stamp;
-                        r.runtime.update_media(Default::default(),
-                            pm_panel_media::readiness::ObservedRuntime::new(stamp, states(true)));
+                        r.runtime.update_media(
+                            Default::default(),
+                            pm_panel_media::readiness::ObservedRuntime::new(stamp, states(true)),
+                        );
                         publish_runtime(&r.runtime);
                     }
                     // The panel asks for its saved list/grid choice.
@@ -328,32 +409,56 @@ fn capture_project_panel() {
                     if i % 8 == 7 {
                         let frame = cx.capture_screenshot(window.into()).unwrap();
                         if std::env::var_os("PM_CAPTURE_FRAMES").is_some() {
-                            frame.save(format!("{dir}/{tag}-{view}-{name}-frame-{i:03}.png")).unwrap();
+                            frame
+                                .save(format!("{dir}/{tag}-{view}-{name}-frame-{i:03}.png"))
+                                .unwrap();
                         }
                     }
                     if std::env::var_os("PM_CAPTURE_RENAME_NAME").is_some() {
-                        let stage = match i { 151 => Some("before"), 191 => Some("during"), 239 => Some("after"), _ => None };
+                        let stage = match i {
+                            151 => Some("before"),
+                            191 => Some("during"),
+                            239 => Some("after"),
+                            _ => None,
+                        };
                         if let Some(stage) = stage {
                             if let Ok(commit) = std::env::var("PM_CAPTURE_RENAME_COMMIT") {
-                                let (field, value) = commit.split_once('=').expect("rename field=value");
+                                let (field, value) =
+                                    commit.split_once('=').expect("rename field=value");
                                 if stage == "during" {
-                                    assert!(cx.update(|cx| surface.read(cx).semantic_ids().iter().any(|id| id == field)),
-                                        "name double-click must publish the inline field before capturing");
+                                    assert!(
+                                        cx.update(|cx| surface
+                                            .read(cx)
+                                            .semantic_ids()
+                                            .iter()
+                                            .any(|id| id == field)),
+                                        "name double-click must publish the inline field before capturing"
+                                    );
                                 } else if stage == "after" {
-                                    let value: String = serde_json::from_str(value).expect("rename JSON string");
-                                    assert!(cx.update(|cx| surface.read(cx).id_of_text(&value).is_some()),
-                                        "committing the field must publish the renamed text before capturing");
+                                    let value: String =
+                                        serde_json::from_str(value).expect("rename JSON string");
+                                    assert!(
+                                        cx.update(|cx| surface
+                                            .read(cx)
+                                            .id_of_text(&value)
+                                            .is_some()),
+                                        "committing the field must publish the renamed text before capturing"
+                                    );
                                 }
                             }
                             let image = cx.capture_screenshot(window.into()).unwrap();
-                            image.save(format!("{dir}/{tag}-{stage}-{view}-{name}.png")).unwrap();
+                            image
+                                .save(format!("{dir}/{tag}-{stage}-{view}-{name}.png"))
+                                .unwrap();
                         }
                     }
                     std::thread::sleep(std::time::Duration::from_millis(25));
                 }
                 // The headless harness has no display-link invalidation loop.
                 // Redraw after asynchronous image decoding has settled.
-                window.update(&mut cx, |_, window, _| window.refresh()).unwrap();
+                window
+                    .update(&mut cx, |_, window, _| window.refresh())
+                    .unwrap();
                 cx.run_until_parked();
                 let image = cx.capture_screenshot(window.into()).unwrap();
                 image
@@ -363,22 +468,41 @@ fn capture_project_panel() {
                     assert_eq!(view, "grid");
                     let published = r.kernel.published(crate::v4_view_tests::PROJECT).unwrap();
                     let catalog = pm_panel_media::Catalog::published(&published).unwrap();
-                    let observed = pm_panel_media::readiness::ObservedRuntime::new(catalog.stamp.clone(), states(true));
+                    let observed = pm_panel_media::readiness::ObservedRuntime::new(
+                        catalog.stamp.clone(),
+                        states(true),
+                    );
                     let mut model = pm_panel_media::MediaPanel::default();
                     model.refresh(&catalog, &observed);
                     let page = model.page(&catalog, &observed, 0, 4096).unwrap();
-                    assert_eq!(page.rows.len(), page.total, "audit needs the complete synthetic model");
-                    let order: Vec<_> = page.rows.iter().enumerate().map(|(index, row)| {
-                        let name = match &row.data {
-                            pm_panel_media::RowData::Asset(a, _) => &a.name,
-                            pm_panel_media::RowData::Composition(c) => &c.name,
-                            pm_panel_media::RowData::Folder(f) => &f.name,
-                        };
-                        (serde_json::to_string(&row.id).unwrap(), name.to_string(), index)
-                    }).collect();
+                    assert_eq!(
+                        page.rows.len(),
+                        page.total,
+                        "audit needs the complete synthetic model"
+                    );
+                    let order: Vec<_> = page
+                        .rows
+                        .iter()
+                        .enumerate()
+                        .map(|(index, row)| {
+                            let name = match &row.data {
+                                pm_panel_media::RowData::Asset(a, _) => &a.name,
+                                pm_panel_media::RowData::Composition(c) => &c.name,
+                                pm_panel_media::RowData::Folder(f) => &f.name,
+                            };
+                            (
+                                serde_json::to_string(&row.id).unwrap(),
+                                name.to_string(),
+                                index,
+                            )
+                        })
+                        .collect();
                     let report = audit_project_grid(&mut cx, window.into(), &surface, &order);
-                    std::fs::write(format!("{dir}/{tag}-{view}-{name}-grid-order.json"),
-                        serde_json::to_string_pretty(&report).unwrap()).unwrap();
+                    std::fs::write(
+                        format!("{dir}/{tag}-{view}-{name}-grid-order.json"),
+                        serde_json::to_string_pretty(&report).unwrap(),
+                    )
+                    .unwrap();
                     println!("PROJECT_GRID_ORDER {}", report);
                 }
                 drop(r);
@@ -387,21 +511,43 @@ fn capture_project_panel() {
     }
 }
 
-pub(crate) fn assert_project_grid_contiguous(model: &[String], first: usize, end: usize, painted: &[String]) {
-    assert!(first <= end && end <= model.len(), "painted range outside model");
-    assert_eq!(painted, &model[first..end], "painted cards must be the contiguous model slice at this scroll offset");
+pub(crate) fn assert_project_grid_contiguous(
+    model: &[String],
+    first: usize,
+    end: usize,
+    painted: &[String],
+) {
+    assert!(
+        first <= end && end <= model.len(),
+        "painted range outside model"
+    );
+    assert_eq!(
+        painted,
+        &model[first..end],
+        "painted cards must be the contiguous model slice at this scroll offset"
+    );
 }
 
 #[test]
 #[should_panic(expected = "painted cards must be the contiguous model slice")]
 fn project_grid_contiguity_rejects_a_skipped_card() {
-    assert_project_grid_contiguous(&["a".into(), "b".into(), "c".into()], 0, 3, &["a".into(), "c".into()]);
+    assert_project_grid_contiguous(
+        &["a".into(), "b".into(), "c".into()],
+        0,
+        3,
+        &["a".into(), "c".into()],
+    );
 }
 
 #[test]
 #[should_panic(expected = "painted cards must be the contiguous model slice")]
 fn project_grid_contiguity_rejects_a_card_at_the_wrong_position() {
-    assert_project_grid_contiguous(&["a".into(), "b".into(), "c".into()], 1, 3, &["c".into(), "b".into()]);
+    assert_project_grid_contiguous(
+        &["a".into(), "b".into(), "c".into()],
+        1,
+        3,
+        &["c".into(), "b".into()],
+    );
 }
 
 fn audit_project_grid(
@@ -411,38 +557,65 @@ fn audit_project_grid(
     model: &[(String, String, usize)],
 ) -> serde_json::Value {
     let prepared = cx.update(|cx| surface.read(cx).prepared.clone());
-    let lists: Vec<_> = prepared.nodes.values().filter(|n| n.virtual_window.is_some()).collect();
+    let lists: Vec<_> = prepared
+        .nodes
+        .values()
+        .filter(|n| n.virtual_window.is_some())
+        .collect();
     assert_eq!(lists.len(), 1);
     let list = lists[0];
     let geometry = list.virtual_window.unwrap();
-    let (offset, viewport, max_offset) = cx.update(|cx| surface.read(cx).test_scroll_state(list.id).unwrap());
+    let (offset, viewport, max_offset) =
+        cx.update(|cx| surface.read(cx).test_scroll_state(list.id).unwrap());
     let columns = model.len().div_ceil(geometry.count);
     assert_eq!(columns, 2, "this audit reproduces the two-column fixture");
     let scroll = -f32::from(offset.y);
     let first = ((f64::from(scroll) / geometry.item_size).floor() as usize).min(geometry.count);
-    let end = (((f64::from(scroll) + f64::from(f32::from(viewport.size.height))) / geometry.item_size).ceil() as usize).min(geometry.count);
+    let end = (((f64::from(scroll) + f64::from(f32::from(viewport.size.height)))
+        / geometry.item_size)
+        .ceil() as usize)
+        .min(geometry.count);
     let mut rows = Vec::new();
     for (index, id) in list.children.iter().enumerate() {
         let row = &prepared.nodes[id];
-        let Some(bounds) = cx.debug_bounds(window, &format!("n{id}")).unwrap() else { continue };
-        if bounds.bottom() <= viewport.top() || bounds.top() >= viewport.bottom() { continue; }
+        let Some(bounds) = cx.debug_bounds(window, &format!("n{id}")).unwrap() else {
+            continue;
+        };
+        if bounds.bottom() <= viewport.top() || bounds.top() >= viewport.bottom() {
+            continue;
+        }
         let logical = geometry.range.0 + index;
         let mut cards = Vec::new();
         for child in &row.children {
             let card = &prepared.nodes[child];
-            let Some(semantic) = card.semantic.as_deref() else { continue };
-            let Some(item) = semantic.strip_prefix("media:") else { continue };
-            let bounds = cx.debug_bounds(window, semantic).unwrap().expect("published card must be painted");
+            let Some(semantic) = card.semantic.as_deref() else {
+                continue;
+            };
+            let Some(item) = semantic.strip_prefix("media:") else {
+                continue;
+            };
+            let bounds = cx
+                .debug_bounds(window, semantic)
+                .unwrap()
+                .expect("published card must be painted");
             assert!(bounds.bottom() > viewport.top() && bounds.top() < viewport.bottom());
-            let expected = model.iter().find(|(id, _, _)| id == item).expect("painted card must belong to the model");
+            let expected = model
+                .iter()
+                .find(|(id, _, _)| id == item)
+                .expect("painted card must belong to the model");
             let mut pending = vec![*child];
             let mut text = Vec::new();
             while let Some(id) = pending.pop() {
                 let n = &prepared.nodes[&id];
-                if let Some(t) = &n.text { text.push(t.to_string()); }
+                if let Some(t) = &n.text {
+                    text.push(t.to_string());
+                }
                 pending.extend(n.children.iter().copied());
             }
-            assert!(text.contains(&expected.1), "card {item} paints the wrong name: {text:?}");
+            assert!(
+                text.contains(&expected.1),
+                "card {item} paints the wrong name: {text:?}"
+            );
             cards.push((f32::from(bounds.left()), serde_json::json!({
                 "id": item, "name": expected.1, "model_index": expected.2,
                 "bounds": [f32::from(bounds.left()), f32::from(bounds.top()), f32::from(bounds.size.width), f32::from(bounds.size.height)],
@@ -450,17 +623,41 @@ fn audit_project_grid(
             })));
         }
         cards.sort_by(|a, b| a.0.total_cmp(&b.0));
-        assert_eq!(cards.len(), (model.len() - logical * columns).min(columns), "painted row must have every expected column");
+        assert_eq!(
+            cards.len(),
+            (model.len() - logical * columns).min(columns),
+            "painted row must have every expected column"
+        );
         for (column, (_, card)) in cards.iter().enumerate() {
-            assert_eq!(card["model_index"].as_u64().unwrap() as usize, logical * columns + column, "card must occupy its model row and column");
+            assert_eq!(
+                card["model_index"].as_u64().unwrap() as usize,
+                logical * columns + column,
+                "card must occupy its model row and column"
+            );
         }
-        rows.push((f32::from(bounds.top()), logical, cards.into_iter().map(|(_, c)| c).collect::<Vec<_>>()));
+        rows.push((
+            f32::from(bounds.top()),
+            logical,
+            cards.into_iter().map(|(_, c)| c).collect::<Vec<_>>(),
+        ));
     }
     rows.sort_by(|a, b| a.0.total_cmp(&b.0));
-    assert_eq!(rows.iter().map(|(_, index, _)| *index).collect::<Vec<_>>(), (first..end).collect::<Vec<_>>(), "painted row indices must cover the viewport without gaps");
-    let painted: Vec<_> = rows.iter().flat_map(|(_, _, cards)| cards.iter().map(|c| c["id"].as_str().unwrap().to_owned())).collect();
+    assert_eq!(
+        rows.iter().map(|(_, index, _)| *index).collect::<Vec<_>>(),
+        (first..end).collect::<Vec<_>>(),
+        "painted row indices must cover the viewport without gaps"
+    );
+    let painted: Vec<_> = rows
+        .iter()
+        .flat_map(|(_, _, cards)| cards.iter().map(|c| c["id"].as_str().unwrap().to_owned()))
+        .collect();
     let ids: Vec<_> = model.iter().map(|(id, _, _)| id.clone()).collect();
-    assert_project_grid_contiguous(&ids, first * columns, (end * columns).min(model.len()), &painted);
+    assert_project_grid_contiguous(
+        &ids,
+        first * columns,
+        (end * columns).min(model.len()),
+        &painted,
+    );
     serde_json::json!({
         "gpui_offset": [f32::from(offset.x), f32::from(offset.y)], "scroll_offset": scroll,
         "max_offset": [f32::from(max_offset.x), f32::from(max_offset.y)],
@@ -483,7 +680,10 @@ fn publish_runtime(runtime: &Builtins) {
                 result.expect("capture publication evaluated");
                 break;
             }
-            assert!(std::time::Instant::now() < deadline, "capture publication timed out");
+            assert!(
+                std::time::Instant::now() < deadline,
+                "capture publication timed out"
+            );
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
     }

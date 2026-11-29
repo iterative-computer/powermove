@@ -13,7 +13,7 @@
   };
 </script>
 
-<svelte:head><title>Admins · Powermove Admin</title></svelte:head>
+<svelte:head><title>Admins · Forge Admin</title></svelte:head>
 
 <header class="heading">
   <h1>Admins</h1>
@@ -41,7 +41,7 @@
   <h2 class="section-title">Grant</h2>
   <form class="group" method="POST" action="?/grant" use:enhance={submit}>
     <div class="row">
-      <div class="copy"><b>Grant admin</b><span>The account must have signed in to Powermove once.</span></div>
+      <div class="copy"><b>Grant admin</b><span>The account must have signed in to Forge once.</span></div>
       <div class="controls">
         <input class="input" type="email" name="email" value={form?.grant ? form.email : ''} placeholder="Email" aria-label="Email" autocomplete="off" required />
         <button class="btn" type="submit" disabled={busy}>Grant</button>

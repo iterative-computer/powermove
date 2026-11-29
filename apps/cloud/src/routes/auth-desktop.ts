@@ -9,6 +9,7 @@ import { rateAuth } from './session';
 import { constantTimeEqual } from '../constant-time';
 import { clientIp, enforce } from '../abuse';
 import { icons, page } from '../page';
+import { BRAND, DESKTOP_SCHEME } from '../brand';
 function decode(value: string): Uint8Array | null {
   try {
     if (!/^[A-Za-z0-9_-]+$/.test(value)) {
@@ -113,8 +114,8 @@ async function inBrowser(c: Context<Env>, run: () => Promise<Response>): Promise
       nonce,
       body: `<div class="badge" data-tone="danger">${icons.alert}</div><h1>Sign-in didn’t finish</h1><p>${
         limited
-          ? 'Too many sign-in attempts. Wait a minute, then try again in Powermove.'
-          : 'This sign-in link has expired or was already used. Go back to Powermove and choose Continue with Google again.'
+          ? `Too many sign-in attempts. Wait a minute, then try again in ${BRAND}.`
+          : `This sign-in link has expired or was already used. Go back to ${BRAND} and choose Continue with Google again.`
       }</p>`,
       foot: 'You can close this tab.',
     }), error.status as 400);
@@ -218,7 +219,10 @@ export const desktop = new Hono<Env>()
     (c) => inBrowser(c, async () => {
       const { state } = c.req.valid('query');
       const token = await mint(c, state);
-      const link = `powermove://auth?state=${encodeURIComponent(state)}&token=${encodeURIComponent(token)}`;
+      // DESKTOP_SCHEME stays the legacy `powermove` on purpose: shipped clients
+      // registered only that scheme with the OS, and this hand-off can target one
+      // scheme. Rebrand it only with a client-side migration (see src/brand.ts).
+      const link = `${DESKTOP_SCHEME}://auth?state=${encodeURIComponent(state)}&token=${encodeURIComponent(token)}`;
       const nonce = crypto.randomUUID();
       c.header('Content-Security-Policy', `default-src 'none'; style-src 'nonce-${nonce}'`);
       c.header('Content-Type', 'text/html; charset=utf-8');
@@ -228,8 +232,8 @@ export const desktop = new Hono<Env>()
         title: 'Signed in',
         nonce,
         head: `<meta http-equiv="refresh" content="0;url=${escapeHtml(link)}">`,
-        body: `<div class="badge" data-tone="success">${icons.check}</div><h1>You’re signed in</h1><p>Powermove should open on its own. If it doesn’t, open it below.</p><a class="button" href="${escapeHtml(link)}">Open Powermove</a>`,
-        foot: 'You can close this tab once Powermove opens.',
+        body: `<div class="badge" data-tone="success">${icons.check}</div><h1>You’re signed in</h1><p>${BRAND} should open on its own. If it doesn’t, open it below.</p><a class="button" href="${escapeHtml(link)}">Open ${BRAND}</a>`,
+        foot: `You can close this tab once ${BRAND} opens.`,
       }));
     }),
   )

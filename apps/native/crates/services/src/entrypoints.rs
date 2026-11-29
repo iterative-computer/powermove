@@ -28,7 +28,7 @@ impl AuthLink {
             )
         })?;
         ensure!(
-            url.scheme() == "powermove"
+            matches!(url.scheme(), "forge" | "powermove")
                 && url.host_str() == Some("auth")
                 && url.username().is_empty()
                 && url.password().is_none()
@@ -163,7 +163,10 @@ impl EntryQueue {
         if !packaged_macos && !explicit_dev_override {
             return Ok(false);
         }
-        hook.register_associations("pmv", "powermove")?;
+        // Forge is the new public scheme; powermove remains the v1 callback/deep-link alias.
+        for scheme in ["forge", "powermove"] {
+            hook.register_associations("pmv", scheme)?;
+        }
         Ok(true)
     }
 }

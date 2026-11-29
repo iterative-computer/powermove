@@ -1,5 +1,27 @@
 use pm_mcp::{Automation, McpSession, catalog, transport::Rpc};
 use serde_json::{Value, json};
+
+fn brand_catalog_copy(value: &mut Value) {
+    match value {
+        Value::Object(map) => {
+            for (key, child) in map.iter_mut() {
+                if matches!(key.as_str(), "description" | "instructions") {
+                    if let Some(text) = child.as_str() {
+                        *child = Value::String(text.replace("Powermove", "Forge"));
+                    }
+                } else {
+                    brand_catalog_copy(child);
+                }
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                brand_catalog_copy(item);
+            }
+        }
+        _ => {}
+    }
+}
 use std::{
     io::Write,
     path::PathBuf,
@@ -212,6 +234,46 @@ fn all_schemas_equal_executed_tag_source() {
     }
 }
 #[test]
+fn live_catalog_prose_is_forge_while_the_pinned_contract_stays_evidence() {
+    fn prose(value: &Value, out: &mut Vec<String>) {
+        match value {
+            Value::Object(map) => {
+                for (key, child) in map {
+                    if matches!(key.as_str(), "description" | "instructions") {
+                        if let Some(text) = child.as_str() {
+                            out.push(text.to_owned());
+                        }
+                    } else {
+                        prose(child, out);
+                    }
+                }
+            }
+            Value::Array(items) => {
+                for item in items {
+                    prose(item, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut copy = vec![];
+    prose(&Value::Array(catalog::served_tools()), &mut copy);
+    let instructions = catalog::catalog()["instructions"].as_str().unwrap();
+    assert!(instructions.contains("Forge harness"));
+    assert!(!instructions.contains("Powermove"));
+    assert!(copy.iter().any(|text| text.contains("Forge host")));
+    assert!(
+        copy.iter().all(|text| !text.contains("Powermove")),
+        "unrebranded catalog prose: {:?}",
+        copy.iter()
+            .filter(|text| text.contains("Powermove"))
+            .collect::<Vec<_>>()
+    );
+    assert!(include_str!("../fixtures/catalog-main-c7f46a056.json").contains("Powermove host"));
+    assert!(include_str!("../fixtures/catalog-v1.2.0.json").contains("Powermove host"));
+}
+
+#[test]
 fn captured_installed_stdio_pairs_replay_with_owner_3d_contract() {
     let f = Fixture::new();
     let mut rpc = Rpc::new(f.session());
@@ -219,12 +281,21 @@ fn captured_installed_stdio_pairs_replay_with_owner_3d_contract() {
         serde_json::from_str(include_str!("../fixtures/transport-installed.json")).unwrap();
     assert_eq!(fixture["projectToolsCaptured"], false);
     for pair in fixture["pairs"].as_array().unwrap() {
+        let mut response = pair["response"].clone();
+        // The transcript is pinned evidence; live initialization prose uses
+        // the Forge name. Tools in the transcript itself remain pinned below.
+        if response["error"]["message"] == "Initialize Powermove before using tools" {
+            response["error"]["message"] = json!("Initialize Forge before using tools");
+        }
+        if let Some(instructions) = response["result"]["instructions"].as_str() {
+            response["result"]["instructions"] = json!(instructions.replace("Powermove", "Forge"));
+        }
         assert_eq!(
             rpc.handle(pair["request"].clone()).unwrap(),
             if pair["request"]["method"] == "tools/list"
                 && pair["response"]["result"]["tools"].is_array()
             {
-                let mut expected = pair["response"].clone();
+                let mut expected = response.clone();
                 let main: Value =
                     serde_json::from_str(include_str!("../fixtures/catalog-main-c7f46a056.json"))
                         .unwrap();
@@ -292,10 +363,12 @@ fn captured_installed_stdio_pairs_replay_with_owner_3d_contract() {
                 }
                 // The native window tools follow the pinned catalog.
                 tools.extend(catalog::native_tools().iter().cloned());
-                expected["result"]["tools"] = Value::Array(tools);
+                let mut branded = Value::Array(tools);
+                brand_catalog_copy(&mut branded);
+                expected["result"]["tools"] = branded;
                 expected
             } else {
-                pair["response"].clone()
+                response
             }
         );
     }

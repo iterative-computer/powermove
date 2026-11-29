@@ -258,7 +258,10 @@ unsafe extern "C" fn capture_stack(mut raw: v8::UnsafeRawIsolatePtr, data: *mut 
                     .map(|name| name.to_rust_string_lossy(s))
                     .filter(|name| !name.is_empty())
                     .unwrap_or_else(|| "anonymous".into());
-                let script = script.as_deref().filter(|s| !s.is_empty()).unwrap_or("host");
+                let script = script
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("host");
                 place.push(format!("{function} ({script}:{})", frame.get_line_number()));
             }
             if owner.is_none()
@@ -272,7 +275,9 @@ unsafe extern "C" fn capture_stack(mut raw: v8::UnsafeRawIsolatePtr, data: *mut 
         }
     }
     let place = (!place.is_empty()).then(|| place.join(" < "));
-    capture.slot.found(capture.execution, owner.or(started_by), place);
+    capture
+        .slot
+        .found(capture.execution, owner.or(started_by), place);
 }
 /// `pmext://<id>/<generation>/<file>`: the extension a module belongs to.
 pub(crate) fn extension_of_module(url: &str) -> Option<&str> {
@@ -512,7 +517,12 @@ fn task(s: &mut v8::PinScope, a: v8::FunctionCallbackArguments, _: v8::ReturnVal
     let state = s.get_slot::<Native>().unwrap().0.clone();
     let mut n = state.lock().unwrap();
     n.task.clear();
-    n.task.extend(tags.lines().filter(|t| !t.is_empty()).take(8).map(str::to_owned));
+    n.task.extend(
+        tags.lines()
+            .filter(|t| !t.is_empty())
+            .take(8)
+            .map(str::to_owned),
+    );
 }
 fn now(s: &mut v8::PinScope, _: v8::FunctionCallbackArguments, mut rv: v8::ReturnValue) {
     let elapsed = s
@@ -535,13 +545,19 @@ fn native(s: &mut v8::PinScope, a: v8::FunctionCallbackArguments, mut rv: v8::Re
     let state = s.get_slot::<Native>().unwrap().0.clone();
     // Refresh at the allocation boundary, not only at the next microtask or
     // watchdog interrupt. JS may have retained buffers earlier in this stack.
-    state.lock().unwrap().sampled_external = s.get_heap_statistics().external_memory();
-    if text.length() > state.lock().unwrap().limits.max_op_bytes {
+    // One acquisition covers the sample and both quota reads: an isolate's
+    // limits never change over its life, and nothing blocks in between.
+    let max_op_bytes = {
+        let mut n = state.lock().unwrap();
+        n.sampled_external = s.get_heap_statistics().external_memory();
+        n.limits.max_op_bytes
+    };
+    if text.length() > max_op_bytes {
         throw(s, "Host argument quota");
         return;
     }
     let arg = text.to_rust_string_lossy(s);
-    if arg.len() > state.lock().unwrap().limits.max_op_bytes {
+    if arg.len() > max_op_bytes {
         throw(s, "Host argument quota");
         return;
     }
@@ -622,13 +638,19 @@ fn fetch_op(s: &mut v8::PinScope, a: v8::FunctionCallbackArguments, mut rv: v8::
     };
     let request = a.get(1).to_rust_string_lossy(s);
     let state = s.get_slot::<Native>().unwrap().0.clone();
-    state.lock().unwrap().sampled_external = s.get_heap_statistics().external_memory();
-    let limits = state.lock().unwrap().limits.clone();
-    if len > limits.max_response_bytes || request.len() > limits.max_op_bytes {
-        throw(s, "Host argument quota");
-        return;
-    }
-    if let Err(error) = fetch_room(&state.lock().unwrap(), len) {
+    // One acquisition: refresh the external sample, then measure and admit
+    // the body before it is copied out of V8. Nothing between them blocks,
+    // and the isolate's limits never change over its life.
+    let admitted = {
+        let mut n = state.lock().unwrap();
+        n.sampled_external = s.get_heap_statistics().external_memory();
+        if len > n.limits.max_response_bytes || request.len() > n.limits.max_op_bytes {
+            Err("Host argument quota".to_owned())
+        } else {
+            fetch_room(&n, len).map(|_| ())
+        }
+    };
+    if let Err(error) = admitted {
         throw(s, &error);
         return;
     }
@@ -649,8 +671,11 @@ fn bytes_op(s: &mut v8::PinScope, a: v8::FunctionCallbackArguments, mut rv: v8::
     };
     let input = a.get(2).to_rust_string_lossy(s);
     let state = s.get_slot::<Native>().unwrap().0.clone();
-    let limits = state.lock().unwrap().limits.clone();
-    if bytes.len() > limits.max_response_bytes || input.len() > limits.max_op_bytes {
+    let (max_response_bytes, max_op_bytes) = {
+        let n = state.lock().unwrap();
+        (n.limits.max_response_bytes, n.limits.max_op_bytes)
+    };
+    if bytes.len() > max_response_bytes || input.len() > max_op_bytes {
         throw(s, "Host argument quota");
         return;
     }
@@ -749,7 +774,7 @@ fn engine_call(
     operation: &str,
     call: impl FnOnce(&dyn EngineProxy, &Generation, HostBudget) -> crate::Result<String>,
 ) -> std::result::Result<String, String> {
-    let (engine, generation, budget, _reservation) = {
+    let (engine, generation, budget, blocked, _reservation) = {
         let mut n = state.lock().unwrap();
         let engine = n.engine.clone().ok_or("Engine service is not attached")?;
         if engine.metered(&n.generation, operation) {
@@ -774,6 +799,7 @@ fn engine_call(
                 deadline: Instant::now() + n.limits.host_timeout,
                 max_response_bytes: reserve,
             },
+            n.blocked.clone(),
             EngineReservation {
                 state: state.clone(),
                 bytes: reserve,
@@ -781,7 +807,6 @@ fn engine_call(
         )
     };
     budget.check().map_err(|e| e.to_string())?;
-    let blocked = state.lock().unwrap().blocked.clone();
     blocked.enter();
     let text = call(&*engine, &generation, budget.clone());
     blocked.exit();
@@ -1293,10 +1318,18 @@ impl Vm {
             v8::script_compiler::NoCacheReason::NoReason,
         );
         if let Some(script) = compiled {
-            if source.get_cached_data().is_some_and(|c| !c.rejected()) {
+            let cache_hit = source.get_cached_data().is_some_and(|c| !c.rejected());
+            if cache_hit {
                 self.cache_hits += 1;
             }
-            if cached && let Some(cache) = script.create_code_cache() {
+            // An accepted cache entry is already shared byte-for-byte in the
+            // cache. Regenerating it after every hit would repeat the costly
+            // bytecode serialization whose cost the hit was meant to avoid.
+            // Misses and rejected entries still produce a fresh replacement.
+            if cached
+                && !cache_hit
+                && let Some(cache) = script.create_code_cache()
+            {
                 self.cache.insert(key.unwrap(), cache.to_vec());
             }
             if let Some(value) = script.bind_to_current_context(s).run(s) {

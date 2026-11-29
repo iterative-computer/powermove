@@ -165,6 +165,12 @@ pub struct GizmoLayer {
     parent: Retained<CALayer>,
     root: Retained<CALayer>,
     shapes: Vec<Retained<CAShapeLayer>>,
+    /// What the shapes already show, exactly as `set` received it. Rebuilds
+    /// are the costliest part of a redraw (one CG path per group), so a
+    /// publish that changes nothing — playback's empty overlays, a reread
+    /// that landed with identical poses — skips Core Animation entirely.
+    /// `None` means cleared (or never set): the shapes are hidden.
+    applied: Option<(Vec<OverlayLine>, Vec<Mark>, Placement, f64)>,
 }
 impl GizmoLayer {
     pub fn new(parent: Retained<CALayer>) -> Self {
@@ -176,6 +182,7 @@ impl GizmoLayer {
             parent,
             root,
             shapes: vec![],
+            applied: None,
         }
     }
     /// Still attached to `parent` (the viewer's layer can be replaced).
@@ -183,6 +190,11 @@ impl GizmoLayer {
         std::ptr::eq(&*self.parent, parent)
     }
     pub fn set(&mut self, lines: &[OverlayLine], marks: &[Mark], at: Placement, scale: f64) {
+        if self.applied.as_ref().is_some_and(|(l, m, p, s)| {
+            l.as_slice() == lines && m.as_slice() == marks && *p == at && *s == scale
+        }) {
+            return;
+        }
         let groups = drawing(lines, marks, at);
         CATransaction::begin();
         CATransaction::setDisableActions(true);
@@ -215,7 +227,9 @@ impl GizmoLayer {
                 unsafe {
                     match *draw {
                         Draw::Rect(r) => CGMutablePath::add_rect(Some(&path), null, r),
-                        Draw::Ellipse(r) => CGMutablePath::add_ellipse_in_rect(Some(&path), null, r),
+                        Draw::Ellipse(r) => {
+                            CGMutablePath::add_ellipse_in_rect(Some(&path), null, r)
+                        }
                         Draw::Line([x0, y0, x1, y1]) => {
                             CGMutablePath::move_to_point(Some(&path), null, x0, y0);
                             CGMutablePath::add_line_to_point(Some(&path), null, x1, y1);
@@ -237,14 +251,19 @@ impl GizmoLayer {
             shape.setPath(Some(&path));
         }
         CATransaction::commit();
+        self.applied = Some((lines.to_vec(), marks.to_vec(), at, scale));
     }
     pub fn clear(&mut self) {
+        if self.applied.is_none() {
+            return;
+        }
         CATransaction::begin();
         CATransaction::setDisableActions(true);
         for shape in &self.shapes {
             shape.setHidden(true);
         }
         CATransaction::commit();
+        self.applied = None;
     }
 }
 impl Drop for GizmoLayer {
@@ -321,7 +340,10 @@ mod tests {
         ];
         let groups = drawing(&lines, &marks, at);
         assert_eq!(groups.len(), 3);
-        assert!(matches!(groups[0].1[0], Draw::Line([300., 237.5, 500., 237.5])), "keyline first");
+        assert!(
+            matches!(groups[0].1[0], Draw::Line([300., 237.5, 500., 237.5])),
+            "keyline first"
+        );
         assert_eq!(groups[1].0.stroke, Some(accent), "then the lines");
         let Draw::Rect(r) = groups[2].1[0] else {
             panic!("the handle last");

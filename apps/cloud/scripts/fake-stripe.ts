@@ -11,9 +11,10 @@
 
    bun scripts/fake-stripe.ts [--port 12111] [--webhook http://localhost:8787/v2/stripe/webhook]
    Worker env: STRIPE_API_BASE=http://localhost:12111 STRIPE_SECRET_KEY=sk_test_fake STRIPE_WEBHOOK_SECRET=whsec_fake */
+import { PLANS } from '../src/billing/plans';
 
-export const FAKE_SECRET_KEY = 'sk_test_powermove_local_fake';
-export const FAKE_WEBHOOK_SECRET = 'whsec_powermove_local_fake';
+export const FAKE_SECRET_KEY = 'sk_test_forge_local_fake';
+export const FAKE_WEBHOOK_SECRET = 'whsec_forge_local_fake';
 
 type Obj = Record<string, any>;
 export interface FakeStripe {
@@ -49,7 +50,7 @@ export interface FakeStripeOptions {
   webhookSecret?: string;
   /** Delivers a signed webhook somewhere other than a URL (tests hand it to the app directly). */
   deliver?: (payload: string, signature: string) => Promise<number>;
-  /** Creates the two Powermove prices at start (otherwise `bun run stripe:setup` does). */
+  /** Creates the two Forge prices at start (otherwise `bun run stripe:setup` does). */
   seedPrices?: boolean;
 }
 
@@ -113,9 +114,9 @@ export function startFakeStripe(options: FakeStripeOptions = {}): FakeStripe {
     return price;
   }
   if (options.seedPrices) {
-    for (const [name, lookup_key, plan, amount] of [['Powermove Aerolite', 'powermove_aerolite_monthly', 'aerolite', 999], ['Powermove Aero', 'powermove_aero_monthly', 'aero', 1999]] as const) {
-      const product = createProduct(name, { plan });
-      createPrice({ product: product.id, unit_amount: amount, lookup_key, metadata: { plan }, recurring: { interval: 'month' }, tax_behavior: 'exclusive' });
+    for (const plan of PLANS) {
+      const product = createProduct(plan.name, { plan: plan.id });
+      createPrice({ product: product.id, unit_amount: plan.priceCents, lookup_key: plan.lookupKey, metadata: { plan: plan.id }, recurring: { interval: 'month' }, tax_behavior: 'exclusive' });
     }
   }
   const priceByLookup = (key: string) => [...state.prices.values()].find(price => price.lookup_key === key && price.active);
@@ -283,12 +284,12 @@ export function startFakeStripe(options: FakeStripeOptions = {}): FakeStripe {
         const subs = [...state.subscriptions.values()].filter(sub => sub.customer === portal.customer && sub.status !== 'canceled');
         const rows = subs.map(sub => {
           const price = sub.items.data[0].price;
-          const other = price.lookup_key === 'powermove_aero_monthly' ? 'powermove_aerolite_monthly' : 'powermove_aero_monthly';
+          const other = PLANS.find(plan => plan.lookupKey !== price.lookup_key)?.lookupKey ?? '';
           return `<div class="card"><p><strong>${escape(state.products.get(price.product)?.name ?? price.id)}</strong> · ${escape(sub.status)}${sub.cancel_at_period_end ? ' · cancels at period end' : ''}</p>
             <form method="post" action="/portal/${portal.id}/action?sub=${sub.id}&do=${sub.cancel_at_period_end ? 'resume' : 'cancel'}"><button class="secondary">${sub.cancel_at_period_end ? 'Resume' : 'Cancel plan'}</button></form>
             <form method="post" action="/portal/${portal.id}/action?sub=${sub.id}&do=switch&to=${other}"><button class="secondary">Switch plan</button></form></div>`;
         }).join('');
-        return html('Billing', `<h1>Billing</h1>${rows || '<p>No active plan.</p>'}<a class="button" href="${escape(portal.return_url)}">Return to Powermove</a>`);
+        return html('Billing', `<h1>Billing</h1>${rows || '<p>No active plan.</p>'}<a class="button" href="${escape(portal.return_url)}">Return to Forge</a>`);
       }
       if ((match = path.match(/^\/portal\/(bps_\w+)\/action$/)) && method === 'POST') {
         const portal = state.sessions.get(match[1]!);

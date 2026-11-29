@@ -195,19 +195,32 @@ impl Surface {
         }
         let commit = serde_json::from_str(wire)
             .map_err(|e| reject(None, &format!("invalid commit: {e}")))?;
-        self.apply(commit)
+        self.check_revision_and_ops(&commit)?;
+        self.apply_with_checked_envelope(commit)
     }
     /// Worker-side validation. Publish only the accepted immutable tree to the UI thread.
     pub fn apply(&mut self, commit: Commit) -> Result<Vec<Diagnostic>, Rejected> {
+        self.check_revision_and_ops(&commit)?;
+        let encoded_bytes =
+            encoded_len(&commit).ok_or_else(|| reject(None, "commit byte limit"))?;
+        if encoded_bytes > self.limits.bytes {
+            return Err(reject(None, "commit byte limit"));
+        }
+        self.apply_with_checked_envelope(commit)
+    }
+    fn check_revision_and_ops(&self, commit: &Commit) -> Result<(), Rejected> {
         if commit.base_revision != self.revision {
             return Err(reject(None, "stale revision"));
         }
         if commit.ops.len() > self.limits.ops {
             return Err(reject(None, "commit operation limit"));
         }
-        if serde_json::to_vec(&commit).map_or(true, |b| b.len() > self.limits.bytes) {
-            return Err(reject(None, "commit byte limit"));
-        }
+        Ok(())
+    }
+    fn apply_with_checked_envelope(
+        &mut self,
+        commit: Commit,
+    ) -> Result<Vec<Diagnostic>, Rejected> {
         let mut next = self.clone();
         let mut diagnostics = vec![];
         let revision = self
@@ -524,6 +537,36 @@ impl Surface {
         input.composing = composing;
         Ok(())
     }
+}
+#[derive(Default)]
+struct ByteCount(usize);
+impl ByteCount {
+    fn add(&mut self, len: usize) -> std::io::Result<()> {
+        self.0 = self.0.checked_add(len).ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "serialized byte count overflow",
+            )
+        })?;
+        Ok(())
+    }
+}
+impl std::io::Write for ByteCount {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.add(bytes.len())?;
+        Ok(bytes.len())
+    }
+    fn write_all(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+        self.add(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+fn encoded_len(commit: &Commit) -> Option<usize> {
+    let mut count = ByteCount::default();
+    serde_json::to_writer(&mut count, commit).ok()?;
+    Some(count.0)
 }
 fn reject(op: Option<usize>, reason: &str) -> Rejected {
     Rejected {

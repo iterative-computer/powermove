@@ -24,6 +24,87 @@ function owner(node: N): RemoteDOM | undefined {
   return owners.get(node?.ownerDocument ?? node);
 }
 let patched = false;
+
+// Exact UTF-8 length of a JSON encoding. JSON.stringify escapes ASCII controls
+// and lone surrogates, so the only non-ASCII output is well-formed Unicode
+// inside strings; a surrogate pair is one four-byte scalar, not two three-byte
+// code units. Transport admission is byte-bounded: the old `.length * 3`
+// overestimate split mostly-ASCII batches about three times as often as needed.
+export function utf8JsonBytes(encoded: string): number {
+  let bytes = 0;
+  for (let index = 0; index < encoded.length; index++) {
+    const unit = encoded.charCodeAt(index);
+    if (unit < 0x80) bytes += 1;
+    else if (unit < 0x800) bytes += 2;
+    else if (unit >= 0xd800 && unit <= 0xdbff) {
+      const next = encoded.charCodeAt(index + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        bytes += 4;
+        index++;
+      } else bytes += 3;
+    } else bytes += 3;
+  }
+  return bytes;
+}
+
+// Exact UTF-8 length of JSON.stringify(value) for a string, without building
+// it: quotes and backslashes double, controls use the short or long escape,
+// lone surrogates escape as six ASCII bytes, pairs are one four-byte scalar.
+function jsonStringBytes(value: string): number {
+  let bytes = 2;
+  for (let index = 0; index < value.length; index++) {
+    const unit = value.charCodeAt(index);
+    if (unit < 0x20)
+      bytes += unit === 8 || unit === 9 || unit === 10 || unit === 12 || unit === 13 ? 2 : 6;
+    else if (unit === 0x22 || unit === 0x5c) bytes += 2;
+    else if (unit < 0x80) bytes += 1;
+    else if (unit < 0x800) bytes += 2;
+    else if (unit >= 0xd800 && unit <= 0xdbff) {
+      const next = value.charCodeAt(index + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        bytes += 4;
+        index++;
+      } else bytes += 6;
+    } else if (unit >= 0xdc00 && unit <= 0xdfff) bytes += 6;
+    else bytes += 3;
+  }
+  return bytes;
+}
+function jsonValueBytes(value: unknown): number {
+  if (value === null) return 4;
+  switch (typeof value) {
+    case 'string':
+      return jsonStringBytes(value as string);
+    case 'number':
+      // Finite numbers encode exactly like String(); the rest are null in JSON.
+      return Number.isFinite(value as number) ? String(value).length : 4;
+    case 'boolean':
+      return value ? 4 : 5;
+    default: {
+      if (Array.isArray(value)) {
+        let bytes = 2;
+        for (let index = 0; index < value.length; index++)
+          bytes += jsonValueBytes(value[index]) + (index ? 1 : 0);
+        return bytes;
+      }
+      let bytes = 2,
+        count = 0;
+      for (const key in value as object) {
+        const entry = (value as Record<string, unknown>)[key];
+        if (entry === undefined) continue;
+        // Operation/event keys are plain ASCII, so length is byte length.
+        bytes += (count++ ? 1 : 0) + key.length + 3 + jsonValueBytes(entry);
+      }
+      return bytes;
+    }
+  }
+}
+/** Exact UTF-8 length of the JSON encoding of an operation, computed over its
+ * fixed shape instead of stringifying every operation just to measure it. */
+export function opJsonBytes(op: Op): number {
+  return jsonValueBytes(op);
+}
+
 function patchDOM() {
   if (patched) return;
   patched = true;
@@ -465,6 +546,19 @@ type Snapshot = {
   children: number[];
   props: Map<string, unknown>;
   listeners: Map<string, Policy>;
+  /** Attributes may differ from the mirror: they are only re-scanned then.
+   * LinkeDOM reports every attribute write (even in detached subtrees) and
+   * CSSOM writes are hooked, so an untouched attribute set is exact. */
+  attrsDirty: boolean;
+  /** The child list may differ from the mirror. Insertions are always
+   * reported, removals only when their parent is connected; a deep pass
+   * re-scans regardless, so this gate is exact for shallow syncs. */
+  childrenDirty: boolean;
+  /** Flush stamps of the latest shallow/deep sync: a repeat sync in one pass
+   * (a fresh node is serialized inside `ensure`, then reached by the loop
+   * that caused it) cannot produce further operations. */
+  shallowStamp: number;
+  deepStamp: number;
 };
 export type ShimOptions = {
   session: Session;
@@ -502,11 +596,20 @@ export class RemoteDOM {
   private ids = new WeakMap<object, number>();
   private nodes = new Map<number, N>();
   private snapshots = new Map<number, Snapshot>();
-  private parent = new Map<number, number>();
-  private next = new Map<number, number | null>();
-  private previous = new Map<number, number | null>();
-  private last = new Map<number, number>();
+  /** Mirror child/parent/sibling links, one record per node: `last` is the
+   * mirror's last child of that node used as insertion anchor. */
+  private links = new Map<
+    number,
+    { parent?: number; prev: number | null; next: number | null; last?: number }
+  >();
   private dirty = new Set<N>();
+  /** Nodes an insertion was reported for since their last deep sync. Only a
+   * detached subtree can hide removals/text edits from the observer, and only
+   * an insertion can bring one back into the document, so exactly these
+   * nodes (and deep-pass descendants) need their whole subtree re-diffed. */
+  private tainted = new Set<N>();
+  /** Increments once per mutation pass; repeat syncs within it are no-ops. */
+  private stamp = 0;
   private policies = new WeakMap<object, Map<string, Policy>>();
   private observer: N;
   private queued = false;
@@ -631,12 +734,7 @@ export class RemoteDOM {
       this.nodes.set(id, node);
       this.snapshots.set(id, this.empty());
     }
-    this.parent.set(ROOT.document, ROOT.window);
-    this.parent.set(ROOT.html, ROOT.document);
-    this.parent.set(ROOT.head, ROOT.html);
-    this.parent.set(ROOT.body, ROOT.html);
-    this.snapshots.get(ROOT.document)!.children = [ROOT.html];
-    this.snapshots.get(ROOT.html)!.children = [ROOT.head, ROOT.body];
+    this.seedLinks();
     this.observer = new Observer((records: N[]) => {
       this.collect(records);
       this.flush();
@@ -662,7 +760,11 @@ export class RemoteDOM {
       text: '',
       children: [],
       props: new Map(),
-      listeners: new Map()
+      listeners: new Map(),
+      attrsDirty: true,
+      childrenDirty: true,
+      shallowStamp: 0,
+      deepStamp: 0
     };
   }
   id(node: N): number {
@@ -695,18 +797,79 @@ export class RemoteDOM {
       if (!this.disposed) this.flush();
     });
   }
+  private linkRecord(id: number) {
+    let record = this.links.get(id);
+    if (!record) this.links.set(id, (record = { prev: null, next: null }));
+    return record;
+  }
+  /** The pre-mounted roots keep their page parents without insert operations. */
+  private seedLinks() {
+    for (const [id, parent] of [
+      [ROOT.document, ROOT.window],
+      [ROOT.html, ROOT.document],
+      [ROOT.head, ROOT.html],
+      [ROOT.body, ROOT.html]
+    ] as const)
+      this.linkRecord(id).parent = parent;
+    this.snapshots.get(ROOT.document)!.children = [ROOT.html];
+    this.snapshots.get(ROOT.html)!.children = [ROOT.head, ROOT.body];
+  }
+  /** The mirror child list of both parents an added/removed node touches:
+   * the parent it is in now, and the parent the page still reflects. */
+  private structureChanged(node: N) {
+    const current = node.parentNode;
+    if (current) {
+      this.dirty.add(current);
+      const id = this.ids.get(current);
+      if (id !== undefined) {
+        const snapshot = this.snapshots.get(id);
+        if (snapshot) snapshot.childrenDirty = true;
+      }
+    }
+    const nodeId = this.ids.get(node);
+    const mirrored = nodeId === undefined ? undefined : this.links.get(nodeId)?.parent;
+    if (mirrored !== undefined) {
+      const parent = this.node(mirrored);
+      if (parent) this.dirty.add(parent);
+      const snapshot = this.snapshots.get(mirrored);
+      if (snapshot) snapshot.childrenDirty = true;
+    }
+  }
+  private staleAttributes(node: N) {
+    const id = this.ids.get(node);
+    if (id !== undefined) {
+      const snapshot = this.snapshots.get(id);
+      if (snapshot) snapshot.attrsDirty = true;
+    }
+  }
   private collect(records: N[]) {
     for (const record of records) {
       this.dirty.add(record.target);
-      for (const node of [...(record.addedNodes ?? []), ...(record.removedNodes ?? [])]) {
+      if (record.type === 'attributes') this.staleAttributes(record.target);
+      else if (record.type === 'childList') {
+        // LinkeDOM reports these with the observed root as target, so the
+        // parents are found through the involved nodes below. Marking the
+        // target too keeps a target that is the true parent exact.
+        const id = this.ids.get(record.target);
+        if (id !== undefined) {
+          const snapshot = this.snapshots.get(id);
+          if (snapshot) snapshot.childrenDirty = true;
+        }
+      }
+      for (const node of record.addedNodes ?? []) {
         this.dirty.add(node);
-        if (node.parentNode) this.dirty.add(node.parentNode);
-        const oldParent = this.parent.get(this.ids.get(node)!);
-        if (oldParent) this.dirty.add(this.node(oldParent));
+        this.tainted.add(node);
+        this.structureChanged(node);
+      }
+      for (const node of record.removedNodes ?? []) {
+        this.dirty.add(node);
+        this.structureChanged(node);
       }
     }
   }
   inlineStyleChanged(node: N) {
+    // CSSOM writes update the style attribute without an observer record.
+    this.staleAttributes(node);
     this.mark(node);
   }
   listenerChanged(node: N, _type: string) {
@@ -746,6 +909,25 @@ export class RemoteDOM {
   private sync(node: N, ops: Op[], deep = false) {
     const id = this.ensure(node, ops),
       old = this.snapshots.get(id)!;
+    // Only a detached subtree can hide removals and text edits (inserts and
+    // attribute writes are always reported), and only an insertion brings one
+    // back: a node reported as inserted is re-diffed deeply once. Everything
+    // else stays shallow — an unmoved child of a changed parent cannot have
+    // unseen mutations, however large its subtree.
+    const deeply = deep || this.tainted.has(node);
+    // A node already mirrored at this depth in this pass (a fresh subtree is
+    // serialized inside `ensure`, a deep pass reaches children before the
+    // dirty loop does) cannot produce further operations.
+    if (
+      deeply
+        ? old.deepStamp === this.stamp
+        : old.deepStamp === this.stamp || old.shallowStamp === this.stamp
+    )
+      return;
+    if (deeply) {
+      old.deepStamp = this.stamp;
+      this.tainted.delete(node);
+    } else old.shallowStamp = this.stamp;
     if (node.nodeType === 3 || node.nodeType === 8) {
       if (node.data !== old.text) {
         old.text = node.data;
@@ -754,22 +936,28 @@ export class RemoteDOM {
       return;
     }
     if (node.nodeType === 1) {
-      const attrs = new Map<string, { value: string; namespace: string | null }>();
-      const page = this.options.pageAttribute;
-      for (const attr of node.attributes) {
-        const value = page ? page(node, attr.name, attr.value) : attr.value;
-        if (value !== null) attrs.set(attr.name, { value, namespace: attr.namespaceURI ?? null });
+      if (old.attrsDirty) {
+        const attrs = new Map<string, { value: string; namespace: string | null }>();
+        const page = this.options.pageAttribute;
+        // getAttributeNames/getAttributeNode share linkedom's attribute list
+        // without the NamedNodeMap proxy allocation of `node.attributes`.
+        for (const name of node.getAttributeNames()) {
+          const attr = node.getAttributeNode(name);
+          const value = page ? page(node, attr.name, attr.value) : attr.value;
+          if (value !== null) attrs.set(attr.name, { value, namespace: attr.namespaceURI ?? null });
+        }
+        for (const [name, attr] of attrs)
+          if (
+            old.attributes.get(name)?.value !== attr.value ||
+            old.attributes.get(name)?.namespace !== attr.namespace
+          )
+            ops.push({ op: 'attribute', id, name, namespace: attr.namespace, value: attr.value });
+        for (const [name, attr] of old.attributes)
+          if (!attrs.has(name))
+            ops.push({ op: 'attribute', id, name, namespace: attr.namespace, value: null });
+        old.attributes = attrs;
+        old.attrsDirty = false;
       }
-      for (const [name, attr] of attrs)
-        if (
-          old.attributes.get(name)?.value !== attr.value ||
-          old.attributes.get(name)?.namespace !== attr.namespace
-        )
-          ops.push({ op: 'attribute', id, name, namespace: attr.namespace, value: attr.value });
-      for (const [name, attr] of old.attributes)
-        if (!attrs.has(name))
-          ops.push({ op: 'attribute', id, name, namespace: attr.namespace, value: null });
-      old.attributes = attrs;
       for (const [name, value] of this.values.get(node) ?? []) {
         if (name in properties && old.props.get(name) !== value) {
           ops.push({ op: 'property', id, name, value });
@@ -783,39 +971,60 @@ export class RemoteDOM {
         .filter((key) => /^on[a-z]/.test(key) && typeof node[key] === 'function')
         .map((key) => key.slice(2))
     ]);
-    for (const type of new Set([...types, ...old.listeners.keys()])) {
-      const enabled = types.has(type),
-        policy = this.policies.get(node)?.get(type) ?? 'observe';
-      if ((enabled && old.listeners.get(type) !== policy) || (!enabled && old.listeners.has(type)))
-        ops.push({ op: 'listen', id, event: type, enabled, policy });
-      if (enabled) old.listeners.set(type, policy);
-      else old.listeners.delete(type);
+    if (types.size || old.listeners.size) {
+      for (const type of types) {
+        const policy = this.policies.get(node)?.get(type) ?? 'observe';
+        if (old.listeners.get(type) !== policy)
+          ops.push({ op: 'listen', id, event: type, enabled: true, policy });
+        old.listeners.set(type, policy);
+      }
+      for (const type of [...old.listeners.keys()]) {
+        if (!types.has(type)) {
+          ops.push({
+            op: 'listen',
+            id,
+            event: type,
+            enabled: false,
+            policy: this.policies.get(node)?.get(type) ?? 'observe'
+          });
+          old.listeners.delete(type);
+        }
+      }
     }
     // The window and document roots are pre-mounted by the page host.
     if (id === ROOT.window || id === ROOT.document || id === ROOT.html) return;
+    // Shallow syncs owe nothing when no child list mutation touched this node:
+    // every visible one marks it, and invisible ones only exist inside
+    // detached subtrees, which a deep pass always re-scans.
+    if (!deeply && !old.childrenDirty) return;
     const children = [...(node.childNodes ?? [])] as N[];
     const ids = children.map((child) => this.ensure(child, ops));
     const desired = new Set(ids);
     for (const child of old.children)
-      if (!desired.has(child) && this.parent.get(child) === id) {
+      if (!desired.has(child) && this.links.get(child)?.parent === id) {
         ops.push({ op: 'remove', parent: id, id: child });
         this.unlink(child);
       }
+    old.childrenDirty = false;
     if (ids.length !== old.children.length || ids.some((child, i) => child !== old.children[i])) {
       // Reverse insertion preserves anchors for keyed reorder and moves; identity
       // and all form state/listeners stay attached to the same native element.
       let before: number | null = null;
       for (let i = ids.length - 1; i >= 0; i--) {
         const child = ids[i];
-        if (this.parent.get(child) !== id || (this.next.get(child) ?? null) !== before) {
+        const link = this.links.get(child);
+        if (link?.parent !== id || (link?.next ?? null) !== before) {
           ops.push({ op: 'insert', parent: id, id: child, before });
           this.link(child, id, before);
         }
         before = child;
-        this.sync(children[i], ops, true);
+        // Deep passes are exhaustive; otherwise exactly the children an
+        // insertion was reported for can carry unseen detached mutations.
+        // Unmoved children are already mirrored in this pass or need nothing.
+        if (deeply || this.tainted.has(children[i])) this.sync(children[i], ops, true);
       }
       old.children = ids;
-    } else if (deep) for (const child of children) this.sync(child, ops, true);
+    } else if (deeply) for (const child of children) this.sync(child, ops, true);
   }
   /** Immediate queue admission; no frame timer, await, or synchronous page call. */
   flush(): Batch | null {
@@ -842,6 +1051,7 @@ export class RemoteDOM {
     }
     this.collect(this.observer.takeRecords());
     const ops: Op[] = [];
+    this.stamp++;
     for (const node of this.dirty) this.sync(node, ops);
     this.dirty.clear();
     for (const command of this.commands) {
@@ -865,7 +1075,10 @@ export class RemoteDOM {
     const maxOps = this.options.maxBatchOperations ?? 2048;
     const maxBytes = this.options.maxBatchBytes ?? 128 * 1024;
     for (const op of ops) {
-      const size = JSON.stringify(op).length * 3; // conservative UTF-8 bound, header separate
+      // Exact encoded op bytes plus its array separator; the batch header is
+      // accounted separately by the transport. The size is computed over the
+      // fixed op shape rather than by stringifying twice.
+      const size = opJsonBytes(op) + 1;
       if (chunk.length && (chunk.length >= maxOps || bytes + size > maxBytes)) {
         this.backlog.push({ ops: chunk, caused_by: this.causedBy });
         chunk = [];
@@ -1186,29 +1399,47 @@ export class RemoteDOM {
     return true;
   }
   private unlink(id: number) {
-    const parent = this.parent.get(id),
-      previous = this.previous.get(id) ?? null,
-      next = this.next.get(id) ?? null;
-    if (previous !== null) this.next.set(previous, next);
-    if (next !== null) this.previous.set(next, previous);
-    if (parent !== undefined && this.last.get(parent) === id) {
-      if (previous !== null) this.last.set(parent, previous);
-      else this.last.delete(parent);
+    const record = this.links.get(id);
+    if (!record) return;
+    const parent = record.parent,
+      previous = record.prev ?? null,
+      next = record.next ?? null;
+    if (previous !== null) {
+      const neighbor = this.links.get(previous);
+      if (neighbor) neighbor.next = next;
     }
-    this.parent.delete(id);
-    this.next.delete(id);
-    this.previous.delete(id);
+    if (next !== null) {
+      const neighbor = this.links.get(next);
+      if (neighbor) neighbor.prev = previous;
+    }
+    if (parent !== undefined) {
+      const owner = this.links.get(parent);
+      if (owner?.last === id) {
+        if (previous !== null) owner.last = previous;
+        else delete owner.last;
+      }
+    }
+    // A node's own record survives when it is itself a parent with an anchor.
+    if (record.last === undefined) this.links.delete(id);
+    else {
+      delete record.parent;
+      record.prev = null;
+      record.next = null;
+    }
   }
   private link(id: number, parent: number, before: number | null) {
     this.unlink(id);
     const previous =
-      before === null ? (this.last.get(parent) ?? null) : (this.previous.get(before) ?? null);
-    this.parent.set(id, parent);
-    this.previous.set(id, previous);
-    this.next.set(id, before);
-    if (previous !== null) this.next.set(previous, id);
-    if (before !== null) this.previous.set(before, id);
-    else this.last.set(parent, id);
+      before === null
+        ? (this.links.get(parent)?.last ?? null)
+        : (this.links.get(before)?.prev ?? null);
+    const record = this.linkRecord(id);
+    record.parent = parent;
+    record.prev = previous;
+    record.next = before;
+    if (previous !== null) this.linkRecord(previous).next = id;
+    if (before !== null) this.linkRecord(before).prev = id;
+    else this.linkRecord(parent).last = id;
   }
   listenersSettled(node: N) {
     for (const target of [node, ...this.ancestors(node)]) {
@@ -1284,16 +1515,12 @@ export class RemoteDOM {
     this.backlog = [];
     this.layouts = new WeakMap();
     this.syncSuspended = false;
-    for (const map of [this.snapshots, this.parent, this.next, this.previous, this.last])
-      map.clear();
+    this.tainted.clear();
+    this.snapshots.clear();
+    this.links.clear();
     for (const id of [ROOT.document, ROOT.html, ROOT.head, ROOT.body, ROOT.window])
       this.snapshots.set(id, this.empty());
-    this.parent.set(ROOT.document, ROOT.window);
-    this.parent.set(ROOT.html, ROOT.document);
-    this.parent.set(ROOT.head, ROOT.html);
-    this.parent.set(ROOT.body, ROOT.html);
-    this.snapshots.get(ROOT.document)!.children = [ROOT.html];
-    this.snapshots.get(ROOT.html)!.children = [ROOT.head, ROOT.body];
+    this.seedLinks();
     const later = this.commands;
     this.commands = [];
     for (const [node, observers] of this.resizeTargets)
@@ -1339,11 +1566,9 @@ export class RemoteDOM {
     this.waits.clear();
     this.nodes.clear();
     this.snapshots.clear();
-    this.next.clear();
-    this.previous.clear();
-    this.last.clear();
-    this.parent.clear();
+    this.links.clear();
     this.dirty.clear();
+    this.tainted.clear();
     this.commands = [];
     this.pending = null;
     this.backlog = [];

@@ -318,11 +318,11 @@ person; raw engine text goes to the Error Log (S053).
 | Too many triangles | banner | `This model has more than 10 million triangles, so it wasn’t imported.` |
 | Too many parts | banner | `This model has more than 65,536 parts, so it wasn’t imported.` |
 | Too many splats | banner | `This file has more than 16 million splats, so it wasn’t imported.` |
-| No usable geometry | banner | `This model has no geometry Powermove can use.` |
+| No usable geometry | banner | `This model has no geometry Forge can use.` |
 | CAD unreadable | banner | `This CAD file couldn’t be read. Export it again as STEP and try again.` |
 | CAD conversion failed | banner | `This CAD model couldn’t be converted.` |
 | Bad texture | banner | `A selected texture couldn’t be read, so the model wasn’t imported.` |
-| Bad splat or PLY | banner | `This file isn’t a splat or point cloud Powermove can read.` |
+| Bad splat or PLY | banner | `This file isn’t a splat or point cloud Forge can read.` |
 | Failure in Background Tasks | row Failed | same copy, `Retry` |
 | Model too large for Studio | banner, info, once per project | `This model is too large for Quality, so it draws in Fast.` |
 | Quality stops (GPU lost, out of memory) | banner, warning, with `Try Again` | `Quality preview stopped, so the viewer is showing Fast.` |

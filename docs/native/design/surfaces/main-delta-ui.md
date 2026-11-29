@@ -55,7 +55,7 @@ the panel's header. With a single panel, the header is its title.
 | Between panels, or a window edge | Edge | Docks there, as the shell does today |
 | The panel's own place | Self | No highlight; drop does nothing |
 
-There are no left and right zones on a panel: Powermove's columns stack vertically.
+There are no left and right zones on a panel: Forge's columns stack vertically.
 
 Feedback uses panels/README *Drop target*: the target panel gets an `m.drop_stroke` `c.accent`
 inner stroke at `m.panel_radius`, and the zone it would occupy fills `c.accent_wash`. For
@@ -164,7 +164,7 @@ The Panel Library button main restored to the titlebar stays in `Window ▸ Pane
 | U13 Precision, audio, captions | Carried: colour.md, mixer-3d.md, captions.md |
 | U14 Anchor Point | Pointer press selects or narrows to the hit layer, and the same drag moves its anchor; a plain click only selects. [viewer-chrome.md](../panels/viewer-chrome.md) *Interactions* |
 | U15 Loading | panels/README Loading and viewer-chrome *Loading* stand. The last good frame stays; rows draw from the model as they arrive |
-| U16 Identity | Native uses the current Powermove mark and app icon. No new assets; type stays SF Pro |
+| U16 Identity | Native uses the Forge mark. App-icon migration remains a packaging decision; type stays SF Pro |
 
 ## 6. Tooltips (U09)
 
@@ -193,7 +193,7 @@ from the system. What ports is the content:
 | Effect categories as submenus | Yes, as effect-controls.md §4 |
 | Unavailable items | Dimmed, never hidden; shortcuts stay visible |
 | Icons in menus | None, except what the system adds |
-| Menu bar | `Powermove ▸ Show All`, `Edit ▸ Delete`, `Help`, as `main/menu.ts`. No duplicate `New Window` |
+| Menu bar | `Forge ▸ Show All`, `Edit ▸ Delete`, `Help`, as `main/menu.ts`. No duplicate `New Window` |
 | Text fields | AppKit's own menu, with Writing Tools, Services, Look Up and spelling |
 
 ## 8. Project rows

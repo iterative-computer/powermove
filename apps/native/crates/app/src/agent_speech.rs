@@ -310,7 +310,7 @@ impl pm_mcp::services::Speech for AgentSpeech {
         match job.wait(TRANSCRIBE_WAIT) {
             None => Ok(
                 json!({"status":"transcribing","asset":{"id":asset},"progress":job.progress(),
-                "note":"Transcription is still running in Powermove. Call transcribe_media again with the same arguments to get the transcript; it keeps going in the meantime."}),
+                "note":"Transcription is still running in Forge. Call transcribe_media again with the same arguments to get the transcript; it keeps going in the meantime."}),
             ),
             Some(Ok(transcript)) => Ok(page(&transcript, clip.as_ref(), args, header)),
             Some(Err(failure)) => {

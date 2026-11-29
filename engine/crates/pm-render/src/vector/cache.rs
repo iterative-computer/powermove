@@ -1218,7 +1218,11 @@ impl VectorCache {
         if self.bytes > bytes_room || self.entries.len() > entries_room {
             // Animated content inserts every frame: evicting a sixteenth
             // below the bound lets one LRU pass serve the next inserts.
-            let bytes = if recording { bytes_room } else { bytes_room - bytes_room / 16 };
+            let bytes = if recording {
+                bytes_room
+            } else {
+                bytes_room - bytes_room / 16
+            };
             self.evict(bytes, entries_room - entries_room / 16, false);
         }
         self.bytes += bytes;

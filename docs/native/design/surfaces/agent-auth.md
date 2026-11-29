@@ -74,11 +74,11 @@ Top: `SegmentedControl` `Codex` · `Claude` · `API / Local` (AX group
 | Status | Heading (`t.heading`) | Line (`t.reading` `c.secondary`) | Button |
 |---|---|---|---|
 | Checking | `Checking Connection…` | `Checking your {provider} connection.` | `Checking…` disabled, small spinner leading |
-| Not connected | `Connect {provider}` | `Use your {provider} subscription to power the Powermove agent.` | `Connect {provider}` (default) |
+| Not connected | `Connect {provider}` | `Use your {provider} subscription to power the Forge agent.` | `Connect {provider}` (default) |
 | Connecting | `Finish Connecting {provider}` | status detail, else `Finish signing in in your browser.` | `Waiting for Sign-In…` disabled, spinner |
 | Reconnecting | `Finish Connecting {provider}` | `Connection interrupted. Reconnecting…` | `Waiting for Sign-In…` disabled, spinner |
 | API / Local not set up | `Bring Your Own Model` | `Use an API, Ollama, or LM Studio. Set up your model in Settings.` | `Open Settings` (default) |
-| Unavailable | error item (S064 *Error notice*); fallback title `{provider} Couldn’t Start`, fallback text `Powermove couldn’t start its {provider} service.` | | `Try Again` |
+| Unavailable | error item (S064 *Error notice*); fallback title `{provider} Couldn’t Start`, fallback text `Forge couldn’t start its {provider} service.` | | `Try Again` |
 
 Below, except for API / Local not set up: borderless `Connection Settings…`
 (opens Settings ▸ Accounts). The heading and line are one polite live region.
@@ -105,8 +105,8 @@ it):
 | Part | Copy |
 |---|---|
 | Message | `Delete “{title}”?` |
-| Informative (idle) | `The thread leaves this list. Powermove keeps an archived copy on this Mac.` |
-| Informative (running) | `This stops its run. The thread leaves this list, and Powermove keeps an archived copy on this Mac.` |
+| Informative (idle) | `The thread leaves this list. Forge keeps an archived copy on this Mac.` |
+| Informative (running) | `This stops its run. The thread leaves this list, and Forge keeps an archived copy on this Mac.` |
 | Buttons | `Cancel` (default) · `Delete Thread` (destructive) |
 
 v1.2.0 said “This cannot be undone.” Native archives removed threads (N4,
@@ -170,7 +170,7 @@ text reports it. `Open` reveals the panel in the Panel Library (S101). AX for
 | Case | Spec |
 |---|---|
 | Layout/panel run | eyebrow `Reversible agent change`, line `This is also in the normal ⌘Z Undo history.`, buttons `Undo Change` · `Keep Change` (default) |
-| Supervised run | eyebrow `Rendered result`, title `Review the Actual Result`, the review text, line `Powermove source changes from this run are one ⌘Z Undo step.` when reversible, then the frames strip |
+| Supervised run | eyebrow `Rendered result`, title `Review the Actual Result`, the review text, line `Forge source changes from this run are one ⌘Z Undo step.` when reversible, then the frames strip |
 | Autonomous run | no eyebrow; frames behind disclosure `View Rendered Frames`; borderless `Undo Change`, tooltip `Restore this run’s project and app-extension changes` |
 | Review failed | warning line (Error state, `c.warning`) with the review error; frames still shown |
 | Artifact row | name (click: image = preview S065, other = Show in Finder), `Add to Timeline` (disabled while importing; AX when added `{name} is already on the timeline`), `folder` button `Show in Finder` |
@@ -201,22 +201,22 @@ messages port the `presentError` table with Title Case titles and Mac wording:
 
 | Title | Message |
 |---|---|
-| `Update {runtime} to Use This Model` | `This model needs a newer version than the one Powermove has. Install the update, then try again.` Rows `Installed` · `{version}`, `Required` · `{version} or newer` when known |
+| `Update {runtime} to Use This Model` | `This model needs a newer version than the one Forge has. Install the update, then try again.` Rows `Installed` · `{version}`, `Required` · `{version} or newer` when known |
 | `Codex Needs Node.js to Start` | v1.2.0 text verbatim |
-| `Agent Session Couldn’t Reopen` | `Try sending your request again. If it repeats, restart Powermove to reconnect the agent.` |
+| `Agent Session Couldn’t Reopen` | `Try sending your request again. If it repeats, restart Forge to reconnect the agent.` |
 | `Conversation Is Busy` | `Wait for the current run to finish, or stop it before sending your request again.` |
 | `Couldn’t Reopen the Conversation` | `Send your request again. If this continues, start a new conversation.` |
 | `Agent Is Temporarily Unavailable` | `Wait a moment, then send your request again. Check your account if you’ve reached a usage limit.` |
 | `Sign-In Needs Attention` | `Reconnect your agent account in Settings, then send your request again.` |
 | `The Request Timed Out` | `Check the current result before trying again; the agent may have completed part of the work.` |
 | `Your Disk Is Full` | `Free up some storage, then try the operation again.` |
-| `File Access Was Denied` | `Choose a location you can access, or check Powermove’s file permissions in System Settings.` |
+| `File Access Was Denied` | `Choose a location you can access, or check Forge’s file permissions in System Settings.` |
 | `Connection Interrupted` | `Check your internet connection, then try again.` |
 | `The Agent Couldn’t Finish the Result` | `Review any changes already made, then send your request again.` |
 | `Something Needs Attention` | the readable error when short, else `Try again. If it keeps happening, choose Window ▸ Error Log for details.` |
 
 **Fix action** (`ErrorFix`) appears only when the notice names a runtime
-Powermove can install. It is the card's default button:
+Forge can install. It is the card's default button:
 
 | Phase | Button / line |
 |---|---|
@@ -285,14 +285,14 @@ the editor window.
 | Dragging | rectangle cut out of the dim, `m.gizmo_keyline` `c.accent` edge. The Electron ink stroke and ripple canvas are not ported; under Reduce Motion nothing changes because nothing animates |
 | Too small or a click | a plain click cancels. A drag under `m.hit` either way keeps the overlay and changes the hint to `Drag across a larger interface area` |
 | Composing | `NSPopover` anchored to the region, `m.agent_width` wide: target line, text view, footer |
-| Target line | `t.minimum` `c.muted`: `Selected · {panel}`; without a region, `Powermove agent · full composition` |
+| Target line | `t.minimum` `c.muted`: `Selected · {panel}`; without a region, `Forge agent · full composition` |
 | Text view | placeholder `How should this area change?`, or `Full composition` with no region |
 | Footer | leading status `t.minimum` `c.muted` `Return to send`; trailing `Cancel`, then accent `arrow.up.circle.fill` (AX `Send`) |
 | Disclosure | under the text view, `t.minimum` `c.muted`: `Your agent gets a screenshot of this area.` |
 | Capture failed | Error state, `c.warning`: `Couldn’t capture this area. Your agent gets the panel’s details instead.` Sending stays available |
 | Sent | overlay closes; the message appears in the normal conversation with the screenshot as an attachment |
 
-Capture reads Powermove's own window only, so no Screen Recording permission is
+Capture reads Forge's own window only, so no Screen Recording permission is
 involved and nothing outside the window can be sent. Esc steps back one phase:
 Composing → Selecting → closed. Keyboard alternative: in Selecting, Tab moves a
 highlight across panels and Return selects the highlighted panel; VoiceOver
@@ -307,15 +307,15 @@ settings.md *Subscriptions*. One row per service, `{name}` = `ChatGPT` or
 | State | Detail line | Status | Button |
 |---|---|---|---|
 | Checking | `Checking your {runtime} sign-in…` | spinner | `Connect` disabled |
-| Not connected | `Use your {name} subscription with Powermove.` | none | `Connect` |
+| Not connected | `Use your {name} subscription with Forge.` | none | `Connect` |
 | Opening browser | `Opening {name} sign-in…` | spinner, `Waiting…` | `Connect` disabled |
 | Waiting | status detail, else `Finish signing in in your browser.` | spinner, `Waiting…` | `Cancel` |
 | Device code offered | detail `Enter this code in your browser:` then the code in `t.title` tabular, selectable, with borderless `Copy` | spinner, `Waiting…` | `Cancel` |
 | Connected | identity (email, plan), else `Your {name} subscription is ready to use.` | `checkmark.circle.fill` `c.success` `Connected` | `Disconnect` |
 | Connected, not removable | same | same | none; v1.2.0 showed a disabled `Connected` |
-| Disconnecting | `Disconnecting {name} from Powermove…` | spinner | disabled |
+| Disconnecting | `Disconnecting {name} from Forge…` | spinner | disabled |
 | Unavailable | the failure | `exclamationmark.triangle.fill` `c.danger` `Unavailable` | `Retry` |
-| Restart needed | `Restart Powermove once to finish installing {name} connection.` | `exclamationmark.triangle.fill` `c.warning` `Restart needed` | none |
+| Restart needed | `Restart Forge once to finish installing {name} connection.` | `exclamationmark.triangle.fill` `c.warning` `Restart needed` | none |
 
 `Disconnect` asks nothing; it is reconnectable. Status text is a polite live
 region. Never show the browser-delivered token or a raw URL.
@@ -327,7 +327,7 @@ button in *Other Agent Apps*. The launch path has no registration call at all.
 
 ### Consent alert
 
-Asked at most once per Powermove Native profile, and only when the Claude desktop
+Asked at most once per Forge profile, and only when the Claude desktop
 app is installed. It's an alert sheet, not an onboarding step, because a migrated
 profile skips onboarding (S107) and still needs the question.
 
@@ -335,15 +335,15 @@ profile skips onboarding (S107) and still needs the question.
 |---|---|
 | When | The first time an editor window is key after the first-launch gate (N001–N003) and onboarding (S107–S110) have finished, with no sheet or alert open, playback stopped and no text field being edited. If those aren't true yet, it waits; it never interrupts |
 | Present | Same check as v1.2.0's `claudeInstalled`. If Claude isn't installed the question isn't used up: it's asked on a later launch that finds Claude |
-| Never shown | While Powermove runs as a hidden MCP host (no editor window), or when the table below says skip |
+| Never shown | While Forge runs as a hidden MCP host (no editor window), or when the table below says skip |
 | Recorded | The answer is written before any change to Claude's settings, so a crash can't repeat the question. Quitting with the alert open records nothing, and it's asked next launch. Key `externalClients.claudeDesktop` = `added` \| `declined` \| `skipped`; absent means not asked |
 
-Standard case, no Powermove entry in Claude's settings:
+Standard case, no `powermove` entry in Claude's settings:
 
 | Part | Copy |
 |---|---|
-| Message | `Add Powermove to the Claude app?` |
-| Informative | `Claude could then use Powermove’s tools on this Mac, including working in your open projects. You can change this anytime in Settings ▸ Accounts.` |
+| Message | `Add Forge to the Claude app?` |
+| Informative | `Claude could then use Forge’s tools on this Mac, including working in your open projects. You can change this anytime in Settings ▸ Accounts.` |
 | Buttons | `Don’t Add` (default, Esc) · `Add to Claude` |
 
 `Don’t Add` is the default on purpose: this writes to another app's settings with no
@@ -367,9 +367,9 @@ Variant alert, for an entry the original app added:
 
 | Part | Copy |
 |---|---|
-| Message | `Use Powermove Native with the Claude app?` |
+| Message | `Use Forge with the Claude app?` |
 | Informative | `Claude is set up to use the original Powermove app. Switching changes that one entry in Claude’s settings, and you can change it anytime in Settings ▸ Accounts.` |
-| Buttons | `Keep Original` (default, Esc) · `Switch to Powermove Native` |
+| Buttons | `Keep Original` (default, Esc) · `Switch to Forge` |
 
 ### Other Agent Apps
 
@@ -394,18 +394,18 @@ Row grammar matches Subscriptions: name, detail, status, one trailing button.
 
 | State | Status | Button | Detail |
 |---|---|---|---|
-| Not added | none | `Add Powermove` | The client's line |
+| Not added | none | `Add Forge` | The client's line |
 | Adding, Removing | spinner | `Adding…`, `Removing…` disabled; other rows' buttons disabled too | unchanged |
 | Added | `checkmark.circle.fill` `c.success` `Added` | `Remove` | The client's line |
 | Added, app open (`Claude`) | same | `Remove` | `Quit and reopen Claude to finish.` until Claude relaunches |
-| Uses the original app (`Claude`) | none | `Add Powermove` | `Claude is using the original Powermove app.` |
-| Set up by hand | `checkmark.circle.fill` `c.success` `Added` | none | `Powermove is set up in this app.` |
+| Uses the original app (`Claude`) | none | `Add Forge` | `Claude is using the original Powermove app.` |
+| Set up by hand | `checkmark.circle.fill` `c.success` `Added` | none | `Forge is set up in this app.` |
 | Settings unreadable | `exclamationmark.triangle.fill` `c.warning` | none | `Its settings can’t be edited automatically. Use Copy Setup below.` |
 | Failed | Error state | the same button again | `Couldn’t change this app’s settings. Try again.` For `Claude`: `Couldn’t update Claude’s settings. Check that Claude is installed, then try again.` |
 
 The button is the only way to change the answer later, and it acts at once with no second
 alert: pressing it is the consent. That's why the eight other clients need no alert, since
-nothing happens to them without a click. For `Claude`, `Add Powermove` on `Uses the original
+nothing happens to them without a click. For `Claude`, `Add Forge` on `Uses the original
 app` switches the entry to this app, `Remove` removes only the `powermove` entry and writes
 `declined`, so the alert can't return. A failed write from the alert shows the Failed row;
 the alert isn't repeated, and `Don’t Add` writes nothing at all.
@@ -416,7 +416,7 @@ registration receipt work as in v1.2.0. The migrated profile doesn't carry a con
 answer across: the question is new in native, so the entry found at ask time decides.
 
 Each client's existing settings survive a write, including hand-written and commented
-ones; a file Powermove can't safely edit is the unreadable state, never a partial write.
+ones; a file Forge can't safely edit is the unreadable state, never a partial write.
 
 VoiceOver: the alert is system-owned. Rows read `{name}, {status}, {detail}`, and the detail
 line is a polite live region.
@@ -446,7 +446,7 @@ shows `c.warning` with the provider's warning line under `Status`, and connectin
 | Testing | spinner, `Testing the connection…` | `Testing…` disabled, fields disabled |
 | Connected | `checkmark.circle.fill` `c.success` `Connected model: {model}` | `Disconnect` |
 | Failed | Error state `Couldn’t connect. Check the address and model.` | `Test and Connect` |
-| Needs restart | `c.warning` `Restart Powermove to enable API and local connections.` | disabled |
+| Needs restart | `c.warning` `Restart Forge to enable API and local connections.` | disabled |
 
 `API Key` detail follows the three strings in settings.md: saved key, local URL,
 remote URL. A saved key never appears; the field stays empty with placeholder
@@ -459,12 +459,12 @@ URL, key, model, images, button. Status is a polite live region.
 ## S072 Agent runtime install and update
 
 Ports `M/runtime-updates.ts`, `M/codex/connection-status.ts`. Runtimes install
-into Powermove's own storage. No separate window: state appears in the S059 gate,
+into Forge's own storage. No separate window: state appears in the S059 gate,
 the S070 row and the S064 fix action.
 
 | State | Gate / Settings copy | Control |
 |---|---|---|
-| Needed, first connect | `Powermove needs to install {runtime} first.` | `Install {runtime}` |
+| Needed, first connect | `Forge needs to install {runtime} first.` | `Install {runtime}` |
 | Downloading | `Downloading {runtime}…` | determinate `ProgressRow` when size is known, else spinner; `Cancel` |
 | Verifying and activating | `Installing {runtime}…` | spinner, no Cancel |
 | Checksum mismatch | Error `The download didn’t match its published checksum, so it wasn’t installed.` | `Try Again` |
@@ -488,18 +488,18 @@ action needs an account. Default mode is sign in.
 
 | Element | Copy |
 |---|---|
-| Title | `Sign In to Powermove` / `Create Your Powermove Account` |
+| Title | `Sign In to Forge` / `Create Your Forge Account` |
 | Line | `Publish and manage your extensions on the Store.` / `Everything you publish to the Store lives under your handle.` |
 | Provider buttons | full-width push buttons, provider mark leading: `Continue with {provider}` |
 | Separator | hairline with `or` `t.minimum` `c.muted` centred |
 | Email | `NSTextField`, placeholder `Email address`, full width |
 | Email button | `Continue with Email`, disabled until the address has a valid shape; `Sending Code…` while sending. This is the accent default |
 | Legal | `t.minimum` `c.muted`, sentence with links `Terms` and `Privacy Policy` (`c.accent_text`), opening the browser |
-| Switch | `New to Powermove?` + link `Create an Account` / `Already have an account?` + link `Sign In` |
+| Switch | `New to Forge?` + link `Create an Account` / `Already have an account?` + link `Sign In` |
 | Footer | `Cancel`, leading |
 
 **Browser step**: `Back` (borderless, `chevron.left`) leading in the footer.
-Title `Finish Signing In in Your Browser`, line `Powermove opened {provider} in
+Title `Finish Signing In in Your Browser`, line `Forge opened {provider} in
 your browser. When you’re done there, you’ll come straight back here.`
 Centre: spinner + `Waiting for {provider}…`. Footer trailing `Cancel`.
 
@@ -511,7 +511,7 @@ Errors, Error state under the control that failed:
 | Email rejected | `Couldn’t send a code to this address. Check it and try again.` |
 | Offline | `Couldn’t send a code. Check your connection and try again.` |
 | Rate limited | `Too many attempts. Wait a minute, then try again.` |
-| Old client | `This version of Powermove is too old to sign in. Update Powermove, then try again.` |
+| Old client | `This version of Forge is too old to sign in. Update Forge, then try again.` |
 | Return link failed | `Couldn’t finish signing in. Try again.` |
 
 Success: the sheet closes and a banner (viewer) or inline notice (Library,
@@ -585,7 +585,7 @@ Both are system alerts in v1.2.0 and stay so.
 
 | Part | Copy |
 |---|---|
-| Message | `Delete your Powermove account?` |
+| Message | `Delete your Forge account?` |
 | Informative | `Your published extensions stay on the Store under your handle. This can’t be undone.` |
 | Buttons | `Cancel` (default) · `Delete Account` (destructive) |
 
@@ -593,13 +593,13 @@ While deleting the row shows a spinner and `Deleting…`. Failure: alert
 `Couldn’t delete your account.`, `ServiceErrorCode` informative, `OK`. Success:
 signed-out state plus the inline notice `Your account was deleted.`
 
-**Registry switch** — critical when moving away from Powermove Cloud:
+**Registry switch** — critical when moving away from Forge Cloud:
 
-| Part | To a custom registry | Back to Powermove Cloud |
+| Part | To a custom registry | Back to Forge Cloud |
 |---|---|---|
-| Message | `Use the registry at {origin}?` | `Use Powermove Cloud again?` |
-| Informative | `You’ll be signed out. The Store will show extensions from this registry, and signing in sends your account details to it. Only use a registry you trust.` | `You’ll be signed out, and the Store will show extensions from Powermove Cloud.` |
-| Buttons | `Cancel` (default) · `Use This Registry` | `Use Powermove Cloud` (default) · `Cancel` |
+| Message | `Use the registry at {origin}?` | `Use Forge Cloud again?` |
+| Informative | `You’ll be signed out. The Store will show extensions from this registry, and signing in sends your account details to it. Only use a registry you trust.` | `You’ll be signed out, and the Store will show extensions from Forge Cloud.` |
+| Buttons | `Cancel` (default) · `Use This Registry` | `Use Forge Cloud` (default) · `Cancel` |
 
 Going back is safe, so its action is the default; the move away is not. An
 invalid origin never reaches the alert: `pm-services` validation shows the Error

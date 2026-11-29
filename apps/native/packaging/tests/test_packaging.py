@@ -46,7 +46,7 @@ class PackagingTests(unittest.TestCase):
         (self.ffmpeg_dir / "lib/libavformat.63.dylib").symlink_to("libavformat.63.1.102.dylib")
         (self.ffmpeg_dir / "lib/libavformat.dylib").symlink_to("libavformat.63.1.102.dylib")
         patch.dict(os.environ, {"PM_FFMPEG_DIR": str(self.ffmpeg_dir)}).start()
-        self.app = self.root / "Powermove.app"
+        self.app = self.root / "Forge.app"
 
     def test_media_tools_are_bundled_and_relocated(self):
         with patch.object(package, "macos"), patch.object(package, "run") as run:
@@ -85,7 +85,7 @@ class PackagingTests(unittest.TestCase):
         self.bundle()
         info = plistlib.loads((self.app / "Contents/Info.plist").read_bytes())
         self.assertEqual(info["CFBundleIdentifier"], "com.zellzoi.powermove")
-        self.assertEqual(info["CFBundleURLTypes"][0]["CFBundleURLSchemes"], ["powermove"])
+        self.assertEqual(info["CFBundleURLTypes"][0]["CFBundleURLSchemes"], ["forge", "powermove"])
         document = info["CFBundleDocumentTypes"][0]
         self.assertFalse(document["LSTypeIsPackage"])
         self.assertEqual(document["CFBundleTypeRole"], "Editor")
@@ -263,12 +263,12 @@ class PackagingTests(unittest.TestCase):
 
     def test_dmg_is_create_dmgs_window_signed_and_keeps_existing_output(self):
         self.bundle()
-        destination = self.root / "Powermove.dmg"
+        destination = self.root / "Forge.dmg"
 
         def fake_run(command, *_, **__):
             command = [str(x) for x in command]
             if any(c.startswith("create-dmg@") for c in command):
-                (Path(command[-1]) / "Powermove.dmg").write_bytes(b"dmg")
+                (Path(command[-1]) / "Forge.dmg").write_bytes(b"dmg")
 
         with patch.object(package, "macos"), patch.object(package, "run", side_effect=fake_run) as run, \
                 patch.dict(package.os.environ, {"PM_CODESIGN_IDENTITY": "Developer ID Application: Test (TEAM)"}):
@@ -291,14 +291,14 @@ class PackagingTests(unittest.TestCase):
     def test_transition_zip_is_full_keep_parent_archive_after_signature_verification(self):
         self.bundle()
         with patch.object(package, "macos"), patch.object(package, "run") as run:
-            package.transition_zip(self.app, self.root / "Powermove.zip")
+            package.transition_zip(self.app, self.root / "Forge.zip")
         calls = [[str(x) for x in c.args[0]] for c in run.call_args_list]
         self.assertEqual(calls[0][0], "codesign")
         self.assertEqual(calls[1][:4], ["ditto", "-c", "-k", "--sequesterRsrc"])
         self.assertIn("--keepParent", calls[1])
 
     def test_notarization_uses_existing_keychain_profile_only_and_is_explicit(self):
-        artifact = self.root / "Powermove.dmg"
+        artifact = self.root / "Forge.dmg"
         artifact.write_bytes(b"synthetic DMG")
         with patch.object(package, "macos"), patch.dict(os.environ, {}, clear=True), patch.object(package, "run") as run:
             with self.assertRaises(ValueError):
@@ -396,7 +396,7 @@ class ReleaseFeedTests(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name).resolve()
-        self.zip = self.root / "Powermove-2.0.0-mac-arm64.zip"
+        self.zip = self.root / "Forge-2.0.0-mac-arm64.zip"
         self.zip.write_bytes(b"synthetic signed app archive")
         self.signed = []
 
@@ -419,11 +419,11 @@ class ReleaseFeedTests(unittest.TestCase):
         self.assertEqual(latest, (out / "beta-mac.yml").read_text())
         self.assertEqual(latest, f"""version: 2.0.0
 files:
-  - url: Powermove-2.0.0-mac-arm64.zip
+  - url: Forge-2.0.0-mac-arm64.zip
     sha512: {digest}
     size: {self.zip.stat().st_size}
 minimumSystemVersion: 23.0.0
-path: Powermove-2.0.0-mac-arm64.zip
+path: Forge-2.0.0-mac-arm64.zip
 sha512: {digest}
 releaseDate: '2026-11-27T09:30:00.000Z'
 """)
@@ -434,7 +434,7 @@ releaseDate: '2026-11-27T09:30:00.000Z'
         out = self.feeds()
         appcast = (out / "appcast.xml").read_text()
         self.assertIn('url="https://github.com/iterative-computer/powermove/releases/download/v2.0.0/'
-                      'Powermove-2.0.0-mac-arm64.zip"', appcast)
+                      'Forge-2.0.0-mac-arm64.zip"', appcast)
         self.assertIn('sparkle:edSignature="c2ln"', appcast)
         self.assertIn(f'length="{self.zip.stat().st_size}"', appcast)
         self.assertIn("<sparkle:version>2.0.0</sparkle:version>", appcast)
@@ -460,7 +460,7 @@ releaseDate: '2026-11-27T09:30:00.000Z'
         self.assertEqual(package.info("cutover", "2.0.0", "2.0.0")["CFBundleIdentifier"], "com.zellzoi.powermove")
 
     def test_continuity_checks_v1_requirement_identifier_and_arm64(self):
-        app = self.root / "Powermove.app"
+        app = self.root / "Forge.app"
         (app / "Contents/MacOS").mkdir(parents=True)
         info = {"CFBundleIdentifier": "com.zellzoi.powermove", "CFBundleExecutable": "Powermove"}
         (app / "Contents/Info.plist").write_bytes(plistlib.dumps(info))

@@ -1,8 +1,8 @@
 <div align="center">
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="assets/brand/powermove-wordmark-dark.svg">
-  <img src="assets/brand/powermove-wordmark-light.svg" alt="Powermove" width="260">
+  <source media="(prefers-color-scheme: dark)" srcset="assets/brand/forge-wordmark-dark.svg">
+  <img src="assets/brand/forge-wordmark-light.svg" alt="Forge" width="260">
 </picture>
 
 <br>
@@ -12,9 +12,11 @@
 Make it yours while you edit. A free, open-source motion and video editor for Apple silicon Macs —<br>
 ask an agent to build any effect, tool, or panel right inside the app.
 
-[Website](https://trypowermove.com) · [Download for Mac](https://github.com/iterative-computer/powermove/releases/latest) · [Discord](https://discord.gg/6ebptZF3Ch)
+Forge is derived from the open-source [Powermove](https://github.com/iterative-computer/powermove) project.
 
-[![macOS on Apple silicon](https://img.shields.io/badge/macOS-Apple%20silicon-111111?style=flat-square&logo=apple)](https://trypowermove.com)
+Website `https://forge.example.com` *(placeholder)* · Download for Mac *(placeholder — no Forge release yet)* · [Discord](https://discord.gg/6ebptZF3Ch)
+
+![macOS on Apple silicon](https://img.shields.io/badge/macOS-Apple%20silicon-111111?style=flat-square&logo=apple)
 [![Rust 1.96.1](https://img.shields.io/badge/Rust-1.96.1-111111?style=flat-square&logo=rust)](apps/native/rust-toolchain.toml)
 [![License: AGPL-3.0-or-later](https://img.shields.io/badge/license-AGPL--3.0--or--later-111111?style=flat-square)](LICENSE)
 
@@ -23,18 +25,18 @@ ask an agent to build any effect, tool, or panel right inside the app.
 <br>
 
 <p align="center">
-  <img src="assets/readme/editor.jpg" alt="The Powermove editor with a project called Summer in Lisbon: a graded sunset over Lisbon with the title in the viewer, a Layers timeline with captions, title keyframes, lower thirds and shots, a Grade layer's effects, and an Aerolite agent turn that warmed the sunset and added a glow to the title." width="100%">
+  <img src="assets/readme/editor.jpg" alt="The Forge editor with a project called Summer in Lisbon: a graded sunset over Lisbon with the title in the viewer, a Layers timeline with captions, title keyframes, lower thirds and shots, a Grade layer's effects, and an Aerolite agent turn that warmed the sunset and added a glow to the title." width="100%">
 </p>
 
 <br>
 
 ## Welcome to malleable software
 
-Most video editors ship a fixed feature set and a plugin SDK for the brave. Powermove flips that around: it's a native motion and video editor with an AI agent that builds what's missing while you edit.
+Most video editors ship a fixed feature set and a plugin SDK for the brave. Forge flips that around: it's a native motion and video editor with an AI agent that builds what's missing while you edit.
 
 - **Customize anything with AI.** Ask an agent to generate effects and shaders, build custom panels, or restyle the workspace — changes land live inside the running app.
 - **A deliberately tiny kernel.** Panels, effects, transitions, themes, and keymaps are all extensions built on a small core. New extensions use the exact same API as the built-in ones.
-- **Blazing fast, native all the way down.** Written in Rust with a GPUI interface and Metal GPU engine (no Electron, no Chromium). On identical 1080p timelines, Powermove uses over 6× less RAM than After Effects (`660 MB` vs `4.10 GB`), scrubs smoothly without waiting on RAM previews (`65 fps` vs `18 fps`), and exports MP4 over 3× faster (`2.8 s` vs `10.2 s`).
+- **Blazing fast, native all the way down.** Written in Rust with a GPUI interface and Metal GPU engine (no Electron, no Chromium), with playback, caching, and export designed to stay responsive on Apple silicon.
 - **Every change is reversible.** Agent edits go through the same undo history as your own, and **Undo Extension Change** rolls back any extension edit in one step.
 
 ```text
@@ -64,23 +66,23 @@ Most video editors ship a fixed feature set and a plugin SDK for the brave. Powe
 | **Export** | MP4, WebM, and ProRes video with audio, still frames, PNG sequences, or a self-contained project — rendered out-of-process so the editor stays responsive. |
 | **Only what you need** | Toggle any extension off in Settings when you don't need it, and back on whenever you do. |
 
-Coming from Powermove 1? On first launch, Powermove copies your library and extensions over automatically while leaving your original profile untouched.
+Coming from Powermove 1? On first launch, Forge copies your library and extensions over automatically while leaving your original profile untouched.
 
 ## Agents and plans
 
-Powermove works with its built-in **Aerolite** agent as well as your own **Claude Code** or **Codex** subscription. Every agent edits through the same undoable tool layer and renders frames to inspect its own work.
+Forge works with its built-in **Aerolite** agent as well as your own **Claude Code** or **Codex** subscription. Every agent edits through the same undoable tool layer and renders frames to inspect its own work.
 
 | Agent | What it is | Sign-in |
 | --- | --- | --- |
-| **Aerolite** | Powermove's built-in AI agent. Pick a model and effort level per thread. | Powermove account (Aerolite plan) |
+| **Aerolite** | Forge's built-in AI agent. Pick a model and effort level per thread. | Forge account (Aerolite plan) |
 | **Claude Code** | Anthropic's coding agent, bundled with the app. | Your own Claude Code subscription |
 | **Codex** | OpenAI's coding agent, bundled with the app. | Your own Codex subscription |
 
-Claude Code and Codex use your own credentials and never proxy through Powermove.
+Claude Code and Codex use your own credentials and never proxy through Forge.
 
 ### Plans
 
-| | Free | Powermove Aerolite |
+| | Free | Forge Aerolite |
 | --- | --- | --- |
 | **Price** | $0 | $9.99 / month |
 | **Best for** | The full editor, with your own agent | Built-in intelligence |
@@ -103,7 +105,7 @@ An extension is a folder containing a manifest and a TSX entry point:
 }
 ```
 
-Panels are written in JSX against the `powermove-v4` API, run inside isolated V8 sandboxes, and draw natively. Before an agent's extension goes live, Powermove validates its files, scans for credentials, compiles its TypeScript and shaders, and runs a smoke test in a throwaway runtime — then hot-reloads every open window in under a second.
+Panels are written in JSX against the `powermove-v4` API, run inside isolated V8 sandboxes, and draw natively. Before an agent's extension goes live, Forge validates its files, scans for credentials, compiles its TypeScript and shaders, and runs a smoke test in a throwaway runtime — then hot-reloads every open window in under a second.
 
 The **Store** lets editors share extensions. Store extensions run in separate, sandboxed helper processes with isolated storage, apart from the editor and from each other. Powermove 1 extensions continue to run in a compatibility realm.
 
@@ -115,7 +117,7 @@ The **Store** lets editors share extensions. Store extensions run in separate, s
 
 ```mermaid
 flowchart TB
-  subgraph app["Powermove.app"]
+  subgraph app["Forge app"]
     direction TB
     shell["<b>Shell</b><br/>GPUI views in native macOS windows"]
     panels["<b>Built-in panels</b><br/>timeline · viewer · inspector · effects<br/>export · agent · color · easing · project"]
@@ -127,7 +129,7 @@ flowchart TB
     engine["<b>Engine</b><br/>Metal renderer · media · audio · text · 3D · export"]
   end
   store["<b>Store helper</b><br/>sandboxed process per Store extension"]
-  cloud["<b>Powermove Cloud</b><br/>accounts · Store registry · billing · Aerolite"]
+  cloud["<b>Forge Cloud</b><br/>accounts · Store registry · billing · Aerolite"]
 
   shell --> panels
   panels --> v8
@@ -153,9 +155,9 @@ Further reading: [native engine design](docs/rust-engine.md) ·
 apps/
   native/        The macOS app: Rust workspace (crates/), in-app JS (js/), vendored GPUI,
                  taffy, and Aerolite's core (vendor/), plus bundle and packaging scripts
-  cloud/         Powermove Cloud: Hono Worker on Cloudflare for accounts, Store, billing
+  cloud/         Forge Cloud: Hono Worker on Cloudflare for accounts, Store, billing
                  (Stripe), and Aerolite
-  www/           trypowermove.com, a prerendered SvelteKit site on Cloudflare Workers
+  www/           Forge website with a placeholder origin, a prerendered SvelteKit site on Cloudflare Workers
   admin/         Admin panel, SvelteKit on Cloudflare Workers
 engine/          The native engine (second Rust workspace): Metal render, media, audio,
                  text, color, export, 3D, and a pinned LGPL FFmpeg build (third_party/)
@@ -185,11 +187,11 @@ docs/            Design language, engine and native architecture notes, telemetr
 
 ## Build from source
 
-Powermove builds on **macOS 14 or later on Apple silicon**. Prerequisites:
+Forge builds on **macOS 14 or later on Apple silicon**. Prerequisites:
 
 - Xcode Command Line Tools: `xcode-select --install`
 - [rustup](https://rustup.rs) — each Rust workspace pins **Rust 1.96.1** in `rust-toolchain.toml`, installed automatically on first use.
-- [bun](https://bun.sh) **1.3.14** — the only package manager in the repo (also invoked by the Rust build to bundle built-in panels).
+- [bun](https://bun.sh) **1.4.4** — the only package manager in the repo (also invoked by the Rust build to bundle built-in panels).
 - Build tools for pinned media libraries: `brew install cmake ninja pkg-config autoconf automake libtool xz python`
 
 ### 1. Environment and JavaScript dependencies
@@ -200,12 +202,13 @@ export CARGO_TARGET_DIR="$PWD/target"   # shared target folder so helpers land b
 
 bun install --frozen-lockfile
 for d in v4 compat remote-dom; do (cd "apps/native/js/$d" && bun install); done
+bun run doctor    # checks toolchains, pinned dependencies, and local setup
 ```
 
 ### 2. Pinned native dependencies (one-time)
 
 ```sh
-# Powermove's LGPL-only FFmpeg, built reproducibly from checksummed sources
+# Forge's LGPL-only FFmpeg, built reproducibly from checksummed sources
 PM_FFMPEG_OUT="$PM_FFMPEG_DIR" engine/third_party/ffmpeg/build.sh
 
 # Pinned Zig for Aerolite's core (without it, Aerolite builds as an unavailable stub)
@@ -235,10 +238,10 @@ The first build compiles pinned `dav1d`, OpenEXR, and JPEG libraries into `~/Lib
 
 ```sh
 apps/native/scripts/bundle-dev.sh "$CARGO_TARGET_DIR/debug/powermove-native" build/dev
-build/dev/Powermove.app/Contents/MacOS/powermove-native --profile "$HOME/Powermove Dev"
+build/dev/Forge.app/Contents/MacOS/powermove-native --profile "$HOME/Forge Dev"
 ```
 
-`bundle-dev.sh` assembles a development `Powermove.app` with helpers, bundle resources, and your installed `claude` and `codex` CLIs. Development builds require an explicit `--profile` directory so they never touch your real library.
+`bundle-dev.sh` assembles a development `Forge.app` with helpers, bundle resources, and your installed `claude` and `codex` CLIs. Development builds require an explicit `--profile` directory so they never touch your real library. `powermove-native`, `powermove-v4`, and `powermove://` remain implementation and compatibility names while the rebrand lands.
 
 ### Tests and other workspaces
 
@@ -279,14 +282,14 @@ The hook runs [gitleaks](https://github.com/gitleaks/gitleaks) on every commit (
 
 ## Privacy
 
-Powermove collects anonymous usage, crash, hang, and performance diagnostics so we can fix what breaks. You can disable this anytime in **Settings › Privacy**. Every event and property is documented in [docs/telemetry.md](docs/telemetry.md).
+Forge collects anonymous usage, crash, hang, and performance diagnostics so we can fix what breaks. You can disable this anytime in **Settings › Privacy**. Every event and property is documented in [docs/telemetry.md](docs/telemetry.md).
 
 ## License
 
-Powermove is free software: the app, engine, cloud, website, and packages are licensed under the [GNU Affero General Public License v3.0 or later](LICENSE). Vendored third-party code keeps its own license in the `LICENSE` and `POWERMOVE.md` files alongside it.
+Forge is free software: the app, engine, cloud, website, and packages are licensed under the [GNU Affero General Public License v3.0 or later](LICENSE). Vendored third-party code keeps its own license in the `LICENSE` and `POWERMOVE.md` files alongside it.
 
 <br>
 
 <div align="center">
-<sub>Made by <a href="https://iterative.computer">Iterative Computer</a> · <a href="https://trypowermove.com">trypowermove.com</a></sub>
+<sub>Forge · free software under AGPL-3.0-or-later</sub>
 </div>

@@ -402,7 +402,7 @@ fn admit(queue: &mut EntryQueue, raw: &str) -> Option<&'static str> {
             Ok(path) => queue
                 .push_file(path)
                 .err()
-                .map(|_| "Powermove opens Powermove projects (.pmv files)."),
+                .map(|_| "Forge opens Forge projects (.pmv files)."),
             Err(()) => Some("That file couldn’t be opened."),
         },
         // Never log the link itself: a sign-in link carries a token.
@@ -423,8 +423,8 @@ pub fn register(controller: &Entity<Controller>, window: AnyWindowHandle, cx: &m
     if !entries.ready {
         entries.ready = true;
         cx.defer(|cx| {
-            let packaged = crate::platform::bundle_id().as_deref()
-                == Some(crate::updates::PRODUCTION_ID);
+            let packaged =
+                crate::platform::bundle_id().as_deref() == Some(crate::updates::PRODUCTION_ID);
             let _ = EntryQueue::register(packaged, false, &mut Hook { cx });
             drain(cx);
         });
@@ -496,7 +496,7 @@ struct Hook<'a> {
     cx: &'a mut App,
 }
 impl EntryHook for Hook<'_> {
-    /// The Powermove Cloud sign-in waiting in its browser step takes it; a
+    /// The Forge Cloud sign-in waiting in its browser step takes it; a
     /// link nothing waits for is ignored, as v1.2.0 does, with a log line.
     fn auth(&mut self, link: &AuthLink) -> pm_services::Result<()> {
         if !crate::cloud::receive_link(link.state(), link.token(), self.cx) {
@@ -688,7 +688,7 @@ mod tests {
         assert_eq!(queue.pending(), (1, 2));
         assert_eq!(
             admit(&mut queue, "file:///tmp/notes.txt"),
-            Some("Powermove opens Powermove projects (.pmv files).")
+            Some("Forge opens Forge projects (.pmv files).")
         );
         for link in [
             "powermove://store/x",
@@ -703,4 +703,3 @@ mod tests {
         assert_eq!(queue.pending(), (1, 2));
     }
 }
-

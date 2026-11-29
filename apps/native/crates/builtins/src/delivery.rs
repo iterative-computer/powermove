@@ -78,8 +78,21 @@ pub fn studio_estimate(
     let comp = summary;
     let choice = options.opaque.get("studioQuality").and_then(Value::as_str);
     let (policy, label) = pm_panel_studio3d::properties::export_quality(&comp, choice)?;
-    let scale=if options.opaque.get("studioReducedSize").and_then(Value::as_bool)==Some(true){0.75}else{1.};
-    let per = pm_panel_studio3d::properties::estimate_seconds_per_frame(&policy, width*scale, height*scale);
+    let scale = if options
+        .opaque
+        .get("studioReducedSize")
+        .and_then(Value::as_bool)
+        == Some(true)
+    {
+        0.75
+    } else {
+        1.
+    };
+    let per = pm_panel_studio3d::properties::estimate_seconds_per_frame(
+        &policy,
+        width * scale,
+        height * scale,
+    );
     Some(format!(
         "3D {label}, {}",
         pm_panel_studio3d::properties::about(per * frames as f64)
@@ -98,7 +111,7 @@ pub fn measured_estimate(
     height: u32,
     frames: u64,
 ) -> Option<String> {
-    measured_estimate_scaled(state,preset,label,width,height,frames,1.)
+    measured_estimate_scaled(state, preset, label, width, height, frames, 1.)
 }
 pub fn measured_estimate_scaled(
     state: &Value,
@@ -107,7 +120,7 @@ pub fn measured_estimate_scaled(
     width: u32,
     height: u32,
     frames: u64,
-    render_scale:f64,
+    render_scale: f64,
 ) -> Option<String> {
     match state["status"].as_str()? {
         "queued" | "measuring" => Some(format!("3D {label}, measuring…")),
@@ -117,11 +130,14 @@ pub fn measured_estimate_scaled(
             if e["width"].as_u64() != Some(width as u64)
                 || e["height"].as_u64() != Some(height as u64)
                 || e["frames"].as_u64() != Some(frames)
-                || (e["renderScale"].as_f64().unwrap_or(1.)-render_scale).abs()>1e-6
+                || (e["renderScale"].as_f64().unwrap_or(1.) - render_scale).abs() > 1e-6
             {
                 return Some(format!("3D {label}, measuring…"));
             }
-            let row = e["presets"].as_array()?.iter().find(|r| r["preset"] == preset)?;
+            let row = e["presets"]
+                .as_array()?
+                .iter()
+                .find(|r| r["preset"] == preset)?;
             let lo = row["totalMs"]["min"].as_f64()? / 1000.;
             let hi = row["totalMs"]["max"].as_f64()? / 1000.;
             let about = |s: f64| pm_panel_studio3d::properties::about(s);
@@ -134,7 +150,10 @@ pub fn measured_estimate_scaled(
             } else {
                 // A range already says "about": "11–63 min", "38 min–3.2 h".
                 let (a, b) = (about(lo), about(hi));
-                let (a, b) = (a.trim_start_matches("about "), b.trim_start_matches("about "));
+                let (a, b) = (
+                    a.trim_start_matches("about "),
+                    b.trim_start_matches("about "),
+                );
                 let unit = |t: &str| t.rsplit(' ').next().unwrap_or("").to_owned();
                 let n = |t: &str| t.split(' ').next().unwrap_or("").to_owned();
                 if unit(a) == unit(b) {
@@ -411,7 +430,14 @@ pub fn portable(
     replace: bool,
     cancel: &AtomicBool,
 ) -> Result<PathBuf, String> {
-    portable_with_extensions(snapshot, originals, destination, replace, cancel, |_| Ok(()))
+    portable_with_extensions(
+        snapshot,
+        originals,
+        destination,
+        replace,
+        cancel,
+        |_| Ok(()),
+    )
 }
 
 /// The portable media export with extension records added to its save plan.
@@ -818,7 +844,10 @@ mod tests {
         let p = plan(&fixture(",\"work\":[2,3.05]"), &o, 0.).unwrap();
         assert_eq!(p.note, "31 PNG files · transparent");
         o.format = Format::Still;
-        assert_eq!(plan(&fixture(""), &o, 1.).unwrap().note, "Single PNG · transparent");
+        assert_eq!(
+            plan(&fixture(""), &o, 1.).unwrap().note,
+            "Single PNG · transparent"
+        );
         o.format = Format::Json;
         assert_eq!(
             plan(&fixture(""), &o, 0.).unwrap().note,
@@ -1142,7 +1171,10 @@ mod probe_tests {
         let originals = BTreeMap::from([
             ("dv".to_owned(), write("dv.mov", hlg(true))),
             ("hlg".to_owned(), write("hlg.mov", hlg(false))),
-            ("sdr".to_owned(), write("sdr.mov", ColorTags::Rec709QuickTime)),
+            (
+                "sdr".to_owned(),
+                write("sdr.mov", ColorTags::Rec709QuickTime),
+            ),
         ]);
         let project = pm_model::json::parse(
             r##"{"id":"p","name":"Synthetic","compId":"c","w":64,"h":36,"fps":30,"dur":1,"bg":"#000000","assets":{"dv":{"name":"dv.mov","kind":"video"},"hlg":{"name":"hlg.mov","kind":"video"},"sdr":{"name":"sdr.mov","kind":"video"}},"comps":{},"layers":[]}"##,
@@ -1152,9 +1184,14 @@ mod probe_tests {
         let stamp = pm_panel_media::Catalog::new("p".into(), snapshot.clone())
             .unwrap()
             .stamp;
-        let observed =
-            observe_media("p", &snapshot, &originals, &BTreeMap::new(), &MediaProbes::default())
-                .unwrap();
+        let observed = observe_media(
+            "p",
+            &snapshot,
+            &originals,
+            &BTreeMap::new(),
+            &MediaProbes::default(),
+        )
+        .unwrap();
         use pm_panel_media::MediaRuntime;
         let hdr = |id: &str| observed.state(&stamp, id).hdr;
         assert_eq!(hdr("dv").as_deref(), Some("Dolby Vision 8.4"));
@@ -1336,14 +1373,34 @@ mod estimate_tests {
     }
     #[test]
     fn the_sheet_says_measuring_then_the_measured_range() {
-        let say = |s: &serde_json::Value, w| measured_estimate(s, "production", "Production", w, 1080, 120);
-        assert_eq!(say(&json!({"status":"queued"}), 1920).unwrap(), "3D Production, measuring…");
-        assert_eq!(say(&json!({"status":"measuring","completed":3,"total":8}), 1920).unwrap(), "3D Production, measuring…");
-        assert_eq!(say(&ready(660_000., 3_780_000.), 1920).unwrap(), "3D Production, 11–63\u{a0}min");
-        assert_eq!(say(&ready(2_280_000., 11_520_000.), 1920).unwrap(), "3D Production, 38\u{a0}min–3.2\u{a0}h");
-        assert_eq!(say(&ready(400_000., 440_000.), 1920).unwrap(), "3D Production, about 7\u{a0}min");
+        let say = |s: &serde_json::Value, w| {
+            measured_estimate(s, "production", "Production", w, 1080, 120)
+        };
+        assert_eq!(
+            say(&json!({"status":"queued"}), 1920).unwrap(),
+            "3D Production, measuring…"
+        );
+        assert_eq!(
+            say(&json!({"status":"measuring","completed":3,"total":8}), 1920).unwrap(),
+            "3D Production, measuring…"
+        );
+        assert_eq!(
+            say(&ready(660_000., 3_780_000.), 1920).unwrap(),
+            "3D Production, 11–63\u{a0}min"
+        );
+        assert_eq!(
+            say(&ready(2_280_000., 11_520_000.), 1920).unwrap(),
+            "3D Production, 38\u{a0}min–3.2\u{a0}h"
+        );
+        assert_eq!(
+            say(&ready(400_000., 440_000.), 1920).unwrap(),
+            "3D Production, about 7\u{a0}min"
+        );
         // Another size's measurement: the new one is on its way.
-        assert_eq!(say(&ready(660_000., 3_780_000.), 960).unwrap(), "3D Production, measuring…");
+        assert_eq!(
+            say(&ready(660_000., 3_780_000.), 960).unwrap(),
+            "3D Production, measuring…"
+        );
         // Nothing measured, or a failure: the static guess stays.
         assert_eq!(say(&json!({"status":"idle"}), 1920), None);
         assert_eq!(say(&json!({"status":"failed","message":"x"}), 1920), None);
@@ -1354,13 +1411,19 @@ mod estimate_tests {
 mod scale_estimate_tests {
     #[test]
     fn changing_scale_invalidates_the_previous_estimate() {
-        let mut state=serde_json::json!({"status":"ready","estimate":{"width":1920,"height":1080,"frames":30,
+        let mut state = serde_json::json!({"status":"ready","estimate":{"width":1920,"height":1080,"frames":30,
             "renderScale":0.75,"presets":[{"preset":"production","totalMs":{"min":30000,"max":32000}}]}});
-        let say=|s:&serde_json::Value,scale|super::measured_estimate_scaled(s,"production","Production",1920,1080,30,scale).unwrap();
-        assert!(say(&state,0.75).contains("about"));
-        assert!(say(&state,1.).contains("measuring"));
-        state["estimate"].as_object_mut().unwrap().remove("renderScale");
-        assert!(say(&state,1.).contains("about"));
-        assert!(say(&state,0.75).contains("measuring"));
+        let say = |s: &serde_json::Value, scale| {
+            super::measured_estimate_scaled(s, "production", "Production", 1920, 1080, 30, scale)
+                .unwrap()
+        };
+        assert!(say(&state, 0.75).contains("about"));
+        assert!(say(&state, 1.).contains("measuring"));
+        state["estimate"]
+            .as_object_mut()
+            .unwrap()
+            .remove("renderScale");
+        assert!(say(&state, 1.).contains("about"));
+        assert!(say(&state, 0.75).contains("measuring"));
     }
 }

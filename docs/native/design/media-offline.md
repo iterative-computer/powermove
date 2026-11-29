@@ -1,6 +1,6 @@
 # Media Offline
 
-Powermove's sign for missing media: one look in the viewer, agent stills,
+Forge's sign for missing media: one look in the viewer, agent stills,
 the timeline and the Project panel, readable from a thumbnail to full screen.
 Taste reference only: Premiere's red card. Ours is built from our tokens.
 

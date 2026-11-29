@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 use crate::Delivered;
 use crate::Error;
 use crate::atomic::AtomicOutput;
-use crate::convert::{EncoderInput, PlaneData};
+use crate::convert::{EncoderInput, Plane, PlaneData};
 use crate::pipeline::Sink;
 use crate::settings::{AlphaOutput, ColorTags, Container, ExportSpec, InputFormat, Overwrite};
 use crate::verify::{self, PixelCheck, VerifyReport};
@@ -40,6 +40,8 @@ pub struct PngSink {
     /// The encoder input of the sampled frames, compared exactly after writing.
     kept: Vec<(u64, EncoderInput)>,
     written: u64,
+    /// Encoder-plane memory handed back to the conversion of a later frame.
+    reused: Vec<Plane>,
 }
 
 impl PngSink {
@@ -72,6 +74,7 @@ impl PngSink {
             sampled: verify::sampled_frames(spec.frames),
             kept: vec![],
             written: 0,
+            reused: Vec::new(),
         })
     }
 
@@ -285,6 +288,16 @@ impl Sink for PngSink {
         }
         self.written += 1;
         Ok(())
+    }
+
+    fn video_owned(&mut self, index: u64, input: EncoderInput) -> Result<(), Error> {
+        self.video(index, &input)?;
+        self.reused = input.planes;
+        Ok(())
+    }
+
+    fn take_video_planes(&mut self) -> Vec<Plane> {
+        std::mem::take(&mut self.reused)
     }
 
     fn audio(&mut self, _: &[f32]) -> Result<(), Error> {

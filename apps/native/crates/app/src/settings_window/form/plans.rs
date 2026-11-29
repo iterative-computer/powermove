@@ -339,7 +339,7 @@ fn draw_card(plan: &Plan, card: NSRect, r: f64, dark: bool, pixel: f64) {
     let here = Colors::of(if dark { Scheme::Dark } else { Scheme::Light });
     let shape = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(card, r, r);
     if plan.offered() {
-        // Paper Powermove Aerolite: Night Zenith (#061322) with Sky-Blue
+        // Paper Forge Aerolite: Night Zenith (#061322) with Sky-Blue
         // aurora glow (#0284C7 / #38BDF8) and crisp sky-blue rim.
         let night = srgb(pm_shell::brand::AEROLITE_NIGHT, 1.);
         let deep = srgb(pm_shell::brand::AEROLITE_DEEP, 1.);
@@ -415,13 +415,14 @@ fn draw_card(plan: &Plan, card: NSRect, r: f64, dark: bool, pixel: f64) {
     let (x, width) = (card.origin.x + p, card.size.width - 2. * p);
     let at = layout(&ty, plan, width);
     let top = card.origin.y;
-    if white
-        && let Some((wm, wm_w)) = pm_shell::brand::aerolite_wordmark_ns(20.)
-    {
+    if white && let Some((wm, wm_w)) = pm_shell::brand::aerolite_wordmark_ns(20.) {
         let fit_w = wm_w.min(width);
         let fit_h = 20. * (fit_w / wm_w.max(1.));
         wm.drawInRect(NSRect::new(
-            NSPoint::new(x, top + p - top_trim(&ty) - (fit_h - line_height(&ty.name)) * 0.45),
+            NSPoint::new(
+                x,
+                top + p - top_trim(&ty) - (fit_h - line_height(&ty.name)) * 0.45,
+            ),
             NSSize::new(fit_w, fit_h),
         ));
     } else {
@@ -586,7 +587,7 @@ impl Plans {
             card.setAccessibilityElement(false);
             card.setAccessibilityLabel(Some(&NSString::from_str(&spoken)));
             if let Some(title) = button_title {
-                // A real push button, Paper Powermove Aerolite Sky CTA pill
+                // A real push button, Paper Forge Aerolite Sky CTA pill
                 // with high-contrast Night Zenith label, full width in the card.
                 let button = unsafe {
                     NSButton::buttonWithTitle_target_action(
@@ -646,7 +647,7 @@ mod tests {
     #[test]
     fn a_plan_reads_its_lines_in_order() {
         let plan = Plan::parse(
-            "Aerolite\n$9.99\nper month\nYour editing agent, with inference included.\nGet Aerolite\n1,000 credits a month\tInference for Aero, run by Powermove",
+            "Aerolite\n$9.99\nper month\nYour editing agent, with inference included.\nGet Aerolite\n1,000 credits a month\tInference for Aero, run by Forge",
         );
         assert_eq!(plan.action, Action::Button("Get Aerolite".into()));
         assert!(plan.offered());
@@ -654,7 +655,7 @@ mod tests {
             plan.features,
             [(
                 "1,000 credits a month".to_owned(),
-                "Inference for Aero, run by Powermove".to_owned()
+                "Inference for Aero, run by Forge".to_owned()
             )]
         );
         let free = Plan::parse(

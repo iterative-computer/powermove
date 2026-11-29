@@ -195,12 +195,7 @@ impl Router {
         if self.sent - self.applied >= self.limits.in_flight {
             return Err(Error::Backpressure);
         }
-        if batch.ops.len() > self.limits.operations
-            || serde_json::to_vec(&batch)
-                .map_err(|_| Error::Invalid("non-JSON batch"))?
-                .len()
-                > self.limits.bytes
-        {
+        if batch.ops.len() > self.limits.operations || json_bytes(&batch)? > self.limits.bytes {
             return Err(Error::TooLarge);
         }
         let mut staged = self.clone();
@@ -393,11 +388,7 @@ impl Router {
         realm: &mut impl TrySink<PageMessage>,
     ) -> Result<(), Error> {
         self.session(message.session())?;
-        if serde_json::to_vec(&message)
-            .map_err(|_| Error::Invalid("non-JSON page message"))?
-            .len()
-            > self.limits.bytes
-        {
+        if json_bytes(&message)? > self.limits.bytes {
             return Err(Error::TooLarge);
         }
         let mut staged = self.clone();
@@ -503,6 +494,24 @@ impl Router {
     }
 }
 
+/// Exact serialized JSON length without materializing the bytes: the same
+/// serializer writes into a sink that only counts.
+struct ByteCounter(usize);
+impl std::io::Write for ByteCounter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 += buf.len();
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+fn json_bytes<T: serde::Serialize>(value: &T) -> Result<usize, Error> {
+    let mut counter = ByteCounter(0);
+    serde_json::to_writer(&mut counter, value).map_err(|_| Error::Invalid("non-JSON batch"))?;
+    Ok(counter.0)
+}
+
 fn valid_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 256
@@ -522,24 +531,43 @@ fn valid_property(name: &str, value: &serde_json::Value) -> bool {
     }
 }
 
+/// ASCII-case-insensitive prefix match of the whitespace/control-stripped
+/// value against a dangerous scheme, mirroring the browser URL sanitization
+/// without allocating a filtered lowercase copy per attribute.
+fn dangerous_scheme(value: &str) -> bool {
+    'schemes: for scheme in ["javascript:", "vbscript:", "data:text/html"] {
+        let mut chars = value
+            .chars()
+            .filter(|c| !c.is_ascii_whitespace() && !c.is_control());
+        for expected in scheme.bytes() {
+            match chars.next() {
+                Some(c) if c.to_ascii_lowercase() == expected as char => {}
+                _ => continue 'schemes,
+            }
+        }
+        return true;
+    }
+    false
+}
+
 fn valid_attribute(name: &str, value: Option<&str>) -> bool {
-    let lower = name.to_ascii_lowercase();
-    if !valid_name(name) || lower.starts_with("on") || lower == "srcdoc" {
+    if !valid_name(name) {
         return false;
     }
-    if ["href", "src", "xlink:href", "action", "formaction"].contains(&lower.as_str()) {
-        let value: String = value
-            .unwrap_or_default()
-            .chars()
-            .filter(|c| !c.is_ascii_whitespace() && !c.is_control())
-            .collect::<String>()
-            .to_ascii_lowercase();
-        if value.starts_with("javascript:")
-            || value.starts_with("vbscript:")
-            || value.starts_with("data:text/html")
-        {
-            return false;
-        }
+    let bytes = name.as_bytes();
+    if bytes.len() >= 2 && bytes[0].eq_ignore_ascii_case(&b'o') && bytes[1].eq_ignore_ascii_case(&b'n')
+    {
+        return false;
+    }
+    if name.eq_ignore_ascii_case("srcdoc") {
+        return false;
+    }
+    if ["href", "src", "xlink:href", "action", "formaction"]
+        .iter()
+        .any(|attribute| name.eq_ignore_ascii_case(attribute))
+        && dangerous_scheme(value.unwrap_or_default())
+    {
+        return false;
     }
     true
 }

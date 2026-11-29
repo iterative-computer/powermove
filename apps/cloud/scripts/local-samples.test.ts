@@ -25,7 +25,7 @@ test.skipIf(v1 !== null)('all sample trees compile for the desktop sandbox and d
   const { compileExtension } = await import(join(v1Desktop, 'src/main/extensions/compiler')) as {
     compileExtension(options: { dir: string; entry: string; outDir: string }): Promise<{ ok: true; bundlePath: string } | { ok: false; error: string }>;
   };
-  const temporary = await mkdtemp(join(tmpdir(), 'powermove-samples-'));
+  const temporary = await mkdtemp(join(tmpdir(), 'forge-samples-'));
   try {
     for (const dir of sampleDirs(true)) {
       const files = await walkDir(dir);

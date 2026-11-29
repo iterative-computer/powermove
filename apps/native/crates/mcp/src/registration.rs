@@ -12,7 +12,13 @@ use std::{
     path::{Path, PathBuf},
     sync::Arc,
 };
-const FLAG: &str = "--powermove-mcp";
+/// The Forge integration written for new registrations.
+const FLAG: &str = "--forge-mcp";
+/// v1 registrations and bundled-agent configs already use these names. They
+/// stay accepted so an update never strands a working client setup.
+const LEGACY_FLAG: &str = "--powermove-mcp";
+const SERVER_KEY: &str = "forge";
+const LEGACY_SERVER_KEY: &str = "powermove";
 const LIMIT: u64 = 16 * 1024 * 1024;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
@@ -114,7 +120,7 @@ const SPECS: &[Spec] = &[
         config: ".lmstudio/mcp.json",
         format: Format::Servers,
         installed: &["/Applications/LM Studio.app", ".lmstudio"],
-        restart: "Turn Powermove on under Integrations in LM Studio’s chat.",
+        restart: "Turn Forge on under Integrations in LM Studio’s chat.",
     },
     Spec {
         id: "opencode",
@@ -182,7 +188,7 @@ impl Registration {
             .iter()
             .any(|p| !p.is_absolute())
         {
-            return Err(Error::invalid("Powermove’s location is unknown."));
+            return Err(Error::invalid("Forge’s location is unknown."));
         }
         Ok(Self {
             home: home.canonicalize()?,
@@ -321,30 +327,37 @@ impl Registration {
                 .as_deref()
                 .ok_or_else(|| Error::unavailable("native Claude Code CLI registration adapter"))?;
             let archive = archive_copy(&self.profile, &plan.before)?;
+            let existing = object(read(&plan.review.path)?.as_deref())?;
+            let existing_servers = &existing["mcpServers"];
             if plan.review.action == Action::Disconnect || plan.connected {
-                cli.run_mcp(&["remove", "--scope", "user", "powermove"].map(str::to_owned))?;
+                for key in [SERVER_KEY, LEGACY_SERVER_KEY] {
+                    if existing_servers.get(key).is_some() {
+                        cli.run_mcp(&["remove", "--scope", "user", key].map(str::to_owned))?;
+                    }
+                }
             }
             if plan.review.action == Action::Connect {
                 cli.run_mcp(&[
                     "add".into(),
                     "--scope".into(),
                     "user".into(),
-                    "powermove".into(),
+                    SERVER_KEY.into(),
                     "--".into(),
                     self.executable.to_string_lossy().into_owned(),
                     FLAG.into(),
                 ])?;
             }
             let observed = object(read(&plan.review.path)?.as_deref())?;
-            let entry = &observed["mcpServers"]["powermove"];
+            let entry = &observed["mcpServers"][SERVER_KEY];
             let matches = if plan.review.action == Action::Disconnect {
-                observed["mcpServers"].get("powermove").is_none()
+                observed["mcpServers"].get(SERVER_KEY).is_none()
+                    && observed["mcpServers"].get(LEGACY_SERVER_KEY).is_none()
             } else {
                 own(spec.format, entry) && entry["command"].as_str() == self.executable.to_str()
             };
             if !matches {
                 return Err(conflict(
-                    "Claude Code did not publish the requested Powermove connection.",
+                    "Claude Code did not publish the requested Forge connection.",
                 ));
             }
             return Ok(Applied {
@@ -370,7 +383,7 @@ impl Registration {
 }
 fn unreadable(spec: &Spec, file: &Path) -> Error {
     Error::invalid(format!(
-        "Powermove can’t safely edit {}’s settings ({}), for example because they contain comments. Use Copy setup and add it there yourself.",
+        "Forge can’t safely edit {}’s settings ({}), for example because they contain comments. Use Copy setup and add it there yourself.",
         spec.name,
         file.display()
     ))
@@ -416,7 +429,7 @@ fn key(format: Format) -> &'static str {
 fn command_owned(value: &Value) -> bool {
     value.as_str().is_some_and(|s| {
         regex::Regex::new(
-            r"/Powermove(?: [^/]*)?\.app/Contents/MacOS/(?:Powermove|powermove-native)$",
+            r"/(?:Forge|Powermove)(?: [^/]*)?\.app/Contents/MacOS/(?:Forge|Powermove|powermove-native)$",
         )
         .unwrap()
         .is_match(s)
@@ -427,9 +440,9 @@ fn own(format: Format, entry: &Value) -> bool {
         return false;
     };
     if format == Format::Opencode {
-        return entry["command"]
-            .as_array()
-            .is_some_and(|a| a.len() == 2 && command_owned(&a[0]) && a[1] == FLAG);
+        return entry["command"].as_array().is_some_and(|a| {
+            a.len() == 2 && command_owned(&a[0]) && (a[1] == FLAG || a[1] == LEGACY_FLAG)
+        });
     }
     let allowed = if matches!(format, Format::Vscode | Format::ClaudeCode) {
         &["type", "command", "args", "env"][..]
@@ -437,7 +450,7 @@ fn own(format: Format, entry: &Value) -> bool {
         &["command", "args"][..]
     };
     command_owned(&entry["command"])
-        && entry["args"] == json!([FLAG])
+        && (entry["args"] == json!([FLAG]) || entry["args"] == json!([LEGACY_FLAG]))
         && map.keys().all(|k| allowed.contains(&k.as_str()))
         && entry
             .get("env")
@@ -462,22 +475,24 @@ fn state(spec: &Spec, bytes: Option<&[u8]>) -> Result<(bool, bool)> {
         .as_object()
         .ok_or_else(|| Error::invalid("Invalid configuration"))?;
     Ok(servers
-        .get("powermove")
+        .get(SERVER_KEY)
+        .or_else(|| servers.get(LEGACY_SERVER_KEY))
         .map_or((false, false), |entry| (true, !own(spec.format, entry))))
 }
 fn transform(spec: &Spec, before: Option<&[u8]>, exe: &Path, action: Action) -> Result<Vec<u8>> {
     if spec.format == Format::Codex {
         let text = std::str::from_utf8(before.unwrap_or_default())
             .map_err(|_| Error::invalid("Unsupported configuration"))?;
-        let without = if let Some((start, end, _)) = codex_table(text) {
-            format!("{}{}", &text[..start], &text[end..])
-        } else {
-            text.into()
-        };
+        // Remove every Forge/legacy managed table. Normally there is only one;
+        // a hand-merged config may contain both across the v1 rename.
+        let mut without = text.to_owned();
+        while let Some((start, end, _)) = codex_table(&without) {
+            without.replace_range(start..end, "");
+        }
         let result = if action == Action::Connect {
             let base = without.trim_end();
             format!(
-                "{base}{}[mcp_servers.powermove]\ncommand = {}\nargs = [\"{FLAG}\"]\n# The hidden editor takes a while to start the first time.\nstartup_timeout_sec = 60\n",
+                "{base}{}[mcp_servers.forge]\ncommand = {}\nargs = [\"{FLAG}\"]\n# The hidden editor takes a while to start the first time.\nstartup_timeout_sec = 60\n",
                 if base.is_empty() { "" } else { "\n\n" },
                 serde_json::to_string(&exe.to_string_lossy()).unwrap()
             )
@@ -500,11 +515,11 @@ fn transform(spec: &Spec, before: Option<&[u8]>, exe: &Path, action: Action) -> 
     let servers = config[name]
         .as_object_mut()
         .ok_or_else(|| Error::invalid("Invalid configuration"))?;
-    if action == Action::Disconnect {
-        servers.remove("powermove");
-    } else {
+    servers.remove(SERVER_KEY);
+    servers.remove(LEGACY_SERVER_KEY);
+    if action == Action::Connect {
         servers.insert(
-            "powermove".into(),
+            SERVER_KEY.into(),
             match spec.format {
                 Format::Vscode => json!({"type":"stdio","command":exe,"args":[FLAG]}),
                 Format::Opencode => json!({"type":"local","command":[exe,FLAG],"enabled":true}),
@@ -518,7 +533,7 @@ fn transform(spec: &Spec, before: Option<&[u8]>, exe: &Path, action: Action) -> 
 }
 fn codex_header() -> regex::Regex {
     regex::Regex::new(
-        r#"(?m)^[ \t]*\[mcp_servers\.(?:powermove|"powermove"|'powermove')\][ \t]*(?:#.*)?$"#,
+        r#"(?m)^[ \t]*\[mcp_servers\.(?:(?:forge|powermove)|"(?:forge|powermove)"|'(?:forge|powermove)')\][ \t]*(?:#.*)?$"#,
     )
     .unwrap()
 }
@@ -532,10 +547,10 @@ fn codex_table(text: &str) -> Option<(usize, usize, &str)> {
 }
 fn codex_mentioned(text: &str) -> bool {
     codex_header().is_match(text)
-        || regex::Regex::new(r#"mcp_servers\.["']?powermove["']?\."#)
+        || regex::Regex::new(r#"mcp_servers\.["']?(?:forge|powermove)["']?\."#)
             .unwrap()
             .is_match(text)
-        || regex::Regex::new(r#"(?ms)^\s*\[mcp_servers\].*?^\s*["']?powermove["']?\s*="#)
+        || regex::Regex::new(r#"(?ms)^\s*\[mcp_servers\].*?^\s*["']?(?:forge|powermove)["']?\s*="#)
             .unwrap()
             .is_match(text)
 }
@@ -551,9 +566,11 @@ fn codex_own(body: &str) -> bool {
         return false;
     };
     command_owned(&command)
-        && regex::Regex::new(r#"(?m)^\s*args\s*=\s*\[\s*"--powermove-mcp"\s*,?\s*\]\s*$"#)
-            .unwrap()
-            .is_match(body)
+        && regex::Regex::new(
+            r#"(?m)^\s*args\s*=\s*\[\s*"(?:--forge-mcp|--powermove-mcp)"\s*,?\s*\]\s*$"#,
+        )
+        .unwrap()
+        .is_match(body)
         && body
             .lines()
             .skip(1)

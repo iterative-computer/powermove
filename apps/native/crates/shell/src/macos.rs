@@ -31,9 +31,17 @@ pub fn run_integrated(device: metal::Device, factory: integration::Factory) -> a
 /// Opens the editor windows. Whoever holds the gate calls it exactly once.
 pub type Finish = Rc<dyn Fn(&mut App)>;
 pub type Gate = Box<dyn FnOnce(Finish, &mut App)>;
-/// Files and `powermove://` links LaunchServices hands the app (Finder, the
-/// Dock icon, `open`), as absolute URL strings, in arrival order.
+/// Files and `forge://`/`powermove://` links LaunchServices hands the app
+/// (Finder, the Dock icon, `open`), as absolute URL strings, in arrival order.
 pub type OpenUrls = Rc<dyn Fn(Vec<String>, &mut App)>;
+/// The editor's v1 deep-link dispatcher still speaks `powermove://`. Translate
+/// only the public scheme at the shell boundary so Forge links take exactly the
+/// same audited paths while the legacy scheme remains accepted unchanged.
+fn deep_link_scheme_alias(url: String) -> String {
+    url.strip_prefix("forge://")
+        .map(|rest| format!("powermove://{rest}"))
+        .unwrap_or(url)
+}
 /// As `run_integrated`, with no editor window until `gate` calls its `Finish`.
 pub fn run_gated(
     device: metal::Device,
@@ -79,7 +87,11 @@ fn launch(
     // first, hand them over once the app exists.
     let (urls_tx, urls_rx) = async_channel::unbounded::<Vec<String>>();
     app.on_open_urls(move |urls| {
-        let _ = urls_tx.try_send(urls);
+        let _ = urls_tx.try_send(
+            urls.into_iter()
+                .map(deep_link_scheme_alias)
+                .collect::<Vec<_>>(),
+        );
     });
     let ready = Rc::new(std::cell::Cell::new(false));
     if !smoke {
@@ -208,7 +220,8 @@ fn restore_session(cx: &mut App) {
         })
         .map(|s| {
             let plan = s.launch_plan(crate::tabs_mode(), keeps_windows());
-            front = s.key
+            front = s
+                .key
                 .filter(|k| plan.iter().any(|w| w.id == *k))
                 .or_else(|| plan.first().map(|w| w.id));
             plan
@@ -734,5 +747,8 @@ fn startup_restore_does_not_reselect_a_window_after_a_timer() {
         .split_once("fn keeps_windows(")
         .unwrap()
         .0;
-    assert!(!restore.contains(".timer("), "startup must not steal a later selection");
+    assert!(
+        !restore.contains(".timer("),
+        "startup must not steal a later selection"
+    );
 }

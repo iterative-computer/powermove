@@ -269,7 +269,10 @@ impl pm_mcp::store::StoreRead for StoreHttp {
     }
 }
 pub fn headless(
-    profile: PathBuf, exports: PathBuf, launch: Option<PathBuf>, eval: bool,
+    profile: PathBuf,
+    exports: PathBuf,
+    launch: Option<PathBuf>,
+    eval: bool,
 ) -> anyhow::Result<()> {
     crate::mcp_extensions::run(move |fonts| -> anyhow::Result<()> {
         let actor = pm_kernel::KernelActor::spawn(pm_kernel::KernelConfig {
@@ -312,12 +315,16 @@ pub fn headless(
         };
         let result = if eval {
             pm_mcp::aero_rpc::serve(
-                std::io::BufReader::new(std::io::stdin()), std::io::stdout().lock(),
-                tools.automation.clone(), profile,
+                std::io::BufReader::new(std::io::stdin()),
+                std::io::stdout().lock(),
+                tools.automation.clone(),
+                profile,
             )
         } else {
             pm_mcp::transport::serve_stdio(
-                std::io::stdin().lock(), std::io::stdout().lock(), tools.connect(),
+                std::io::stdin().lock(),
+                std::io::stdout().lock(),
+                tools.connect(),
             )
         };
         drop(server);
@@ -621,7 +628,8 @@ impl EngineJobs {
         }))
     }
     fn published(&self, frozen: &FrozenProject) -> Result<Arc<Published>> {
-        let published = self.published_at(&frozen.project_id, frozen.document_id, frozen.revision)?;
+        let published =
+            self.published_at(&frozen.project_id, frozen.document_id, frozen.revision)?;
         if let Some(comp) = frozen.project["compId"].as_str()
             && published.snapshot.open_comp().as_deref() != Some(comp)
         {
@@ -744,7 +752,7 @@ fn finished(handle: ExportHandle) -> Result<(PathBuf, Vec<String>)> {
             .map(|path| (PathBuf::from(path), notes))
             .ok_or_else(|| failed("Export completed without an output path")),
         _ => Err(failed(status.error.map(|e| e.message).unwrap_or_else(
-            || "Powermove lost contact with the export engine. Try again.".into(),
+            || "Forge lost contact with the export engine. Try again.".into(),
         ))),
     }
 }
@@ -834,7 +842,10 @@ impl ExportChild for EngineJobs {
         // Listed in Background Tasks beside the person's exports, where it can
         // be watched and cancelled.
         let task = crate::export_coordinator::AgentExport::start_with_cancel(
-            &name, &frozen.project_id, plan.frames, request.cancel.clone(),
+            &name,
+            &frozen.project_id,
+            plan.frames,
+            request.cancel.clone(),
         )
         .map_err(failed)?;
         // Cancel in Background Tasks ends the wait for extensions too.
@@ -914,11 +925,7 @@ impl ExportChild for EngineJobs {
         result
     }
     fn video_progress(&self, document: u64) -> Option<Progress> {
-        self.progress
-            .lock()
-            .unwrap()
-            .get(&document)
-            .cloned()
+        self.progress.lock().unwrap().get(&document).cloned()
     }
 }
 /// One composition frame as PNG bytes, through the production export renderer.
@@ -2398,7 +2405,8 @@ impl EngineJobs {
 
         let resources = match &context.project {
             Some(project) => {
-                let published = self.published_at(&project.id, project.document, project.revision)?;
+                let published =
+                    self.published_at(&project.id, project.document, project.revision)?;
                 Some(self.resources(&published, true, stop).map_err(failed)?)
             }
             None => self.settled_installed_resources(),

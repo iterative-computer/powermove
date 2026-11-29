@@ -67,7 +67,7 @@ pub(super) const CATEGORIES: &[Category] = &[
     Category {
         id: "cache",
         title: "Media Cache",
-        detail: "Powermove can rebuild these media copies and previews.",
+        detail: "Forge can rebuild these media copies and previews.",
         paths: &[
             "media-cache",
             "caches/thumbnails",
@@ -100,7 +100,7 @@ pub(super) const CATEGORIES: &[Category] = &[
     Category {
         id: "migration",
         title: "Migration Snapshots",
-        detail: "Finished imports can leave old snapshots. Powermove keeps the ones it still needs.",
+        detail: "Finished imports can leave old snapshots. Forge keeps the ones it still needs.",
         paths: &["first-launch-checkpoint", "first-launch-deltas"],
         bucket: Bucket::Migration,
     },
@@ -183,7 +183,10 @@ fn clean_cache(
     }
     // Sweep orphaned `NamedTempFile` proxy/optimized staging files left behind
     // by interrupted transcodes (always safe after 5 min of inactivity).
-    for store in ["Media Storage/Proxies/store", "Media Storage/Optimized/store"] {
+    for store in [
+        "Media Storage/Proxies/store",
+        "Media Storage/Optimized/store",
+    ] {
         if let Some(root) = owned_dir(profile, store) {
             for entry in children(&root) {
                 if !idle() {
@@ -471,7 +474,10 @@ mod tests {
             "1\n0\nfixture (1) posters 3\n",
         )
         .unwrap();
-        clean_cache(root.path(), 0, &BTreeSet::new(), SystemTime::now(), &|| true).unwrap();
+        clean_cache(root.path(), 0, &BTreeSet::new(), SystemTime::now(), &|| {
+            true
+        })
+        .unwrap();
         assert!(authored.is_file());
         assert!(!generated.exists());
     }

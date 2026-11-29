@@ -1308,14 +1308,21 @@ fn words_effect_browser_adds_to_selected_layers_in_one_named_undo_step() {
         if let Ok(ack) = rx.try_recv() {
             assert!(ack.accepted, "{:?}", ack.error);
         }
-        assert!(std::time::Instant::now() < deadline, "the Effects edit did not reach the kernel");
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the Effects edit did not reach the kernel"
+        );
         std::thread::sleep(std::time::Duration::from_millis(2));
     };
     assert_eq!(after.history.undo_label.as_deref(), Some("Add Gradient"));
     let root = after.snapshot.root().unwrap();
     for id in ["a", "b"] {
         let layer = pm_kernel::model::find_layer(root, id).unwrap();
-        let fx = pm_kernel::model::layer_at(root, &layer).unwrap().get("fx").unwrap().to_value();
+        let fx = pm_kernel::model::layer_at(root, &layer)
+            .unwrap()
+            .get("fx")
+            .unwrap()
+            .to_value();
         assert_eq!(data::wire(&fx)[0]["type"], "gradient", "effect on {id}");
     }
 }

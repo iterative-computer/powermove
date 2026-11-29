@@ -677,7 +677,7 @@ fn the_viewer_names_the_installed_extension_that_provides_nothing_now() {
         unavailable: vec![pm_engine_service::resources::Unavailable {
             id: "ext".into(),
             name: "Acme Effects".into(),
-            why: "is off until Powermove restarts".into(),
+            why: "is off until Forge restarts".into(),
             provides: vec![],
         }],
         ..Default::default()
@@ -688,7 +688,7 @@ fn the_viewer_names_the_installed_extension_that_provides_nothing_now() {
     });
     assert_eq!(
         drawn.notice().as_deref(),
-        Some("Acme Effects is off until Powermove restarts: ext.invert is bypassed on 1 layer")
+        Some("Acme Effects is off until Forge restarts: ext.invert is bypassed on 1 layer")
     );
 }
 

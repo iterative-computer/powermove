@@ -268,7 +268,8 @@ fn drag_pass(
         .collect();
     gaps.sort_by(f64::total_cmp);
     let stand = during.iter().filter(|s| s.2).count();
-    Ok(json!({"fps":fps,"seconds":total,"positions_asked":asked.len(),
+    Ok(
+        json!({"fps":fps,"seconds":total,"positions_asked":asked.len(),
         "distinct_shown_during":during.len(),"distinct_per_s":during.len() as f64 / total,
         "exact_per_s":(during.len() - stand) as f64 / total,
         "stand_ins_shown":stand,
@@ -276,7 +277,8 @@ fn drag_pass(
         "position_to_picture_ms":{"n":lat.len(),"p50":percentile(&lat,0.5),"p95":percentile(&lat,0.95)},
         "longest_gap_ms":gaps.last(),
         "scrub_call_ms":{"p50":percentile(&calls,0.5),"p99":percentile(&calls,0.99),"max":calls.last()},
-        "trace_window":[window_start, pm_engine_service::trace::now()]}))
+        "trace_window":[window_start, pm_engine_service::trace::now()]}),
+    )
 }
 
 /// Closes the font broker when the bench returns, before the engine service
@@ -384,10 +386,22 @@ pub fn run() -> anyhow::Result<()> {
             .unwrap_or(pm_protocol::common::TICKS_PER_SECOND / 30);
         let fps: f64 = arg("drag-fps", "120").parse()?;
         let span = ((2. * fps) as i64).min(comp_frames(duration, rate).max(1) - 1);
-        let scrub_from = (from * pm_protocol::common::TICKS_PER_SECOND as f64) as i64 / frame * frame;
+        let scrub_from =
+            (from * pm_protocol::common::TICKS_PER_SECOND as f64) as i64 / frame * frame;
         diag_mark("drag_first", &service);
         println!("PHASE drag_first");
-        drag_pass(&viewer, &mut font_service, &fonts, scrub_from, frame, span, fps, 2., false, hz)?
+        drag_pass(
+            &viewer,
+            &mut font_service,
+            &fonts,
+            scrub_from,
+            frame,
+            span,
+            fps,
+            2.,
+            false,
+            hz,
+        )?
     } else {
         serde_json::Value::Null
     };
@@ -725,7 +739,18 @@ pub fn run() -> anyhow::Result<()> {
             let name = if back { "drag_back" } else { "drag" };
             diag_mark(name, &service);
             println!("PHASE {name}");
-            let pass = drag_pass(&viewer, &mut font_service, &fonts, scrub_from, frame, span, fps, total, back, hz)?;
+            let pass = drag_pass(
+                &viewer,
+                &mut font_service,
+                &fonts,
+                scrub_from,
+                frame,
+                span,
+                fps,
+                total,
+                back,
+                hz,
+            )?;
             out.insert(name.into(), pass);
         }
         // The allowance returns after a drag: footprint and cache bytes 3 s on.

@@ -632,7 +632,13 @@ fn host_rows_list_the_layers_a_layer_can_follow() {
 /// These are the production plans shared by menus, chords, toolbar and palette.
 #[test]
 fn document_command_results_restore_with_the_edit_without_selection_entries() {
-    for command in ["newSolid", "newShape", "newCamera", "duplicate", "groupLayers"] {
+    for command in [
+        "newSolid",
+        "newShape",
+        "newCamera",
+        "duplicate",
+        "groupLayers",
+    ] {
         let (_actor, kernel) = open(&[
             layer("a", "solid", 40., 20., 0., "#FF0000", ""),
             layer("b", "solid", 60., 30., 0., "#00FF00", ""),

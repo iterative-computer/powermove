@@ -107,6 +107,17 @@ pub(crate) fn limits() -> Limits {
         ..Limits::default()
     }
 }
+fn compat_code_cache() -> CodeCache {
+    // Compat realms remain isolated, but this cache holds only inert bytecode
+    // derived from the exact immutable embedded source, V8 version and flags.
+    // Sharing it carries no realm state while avoiding a fresh compile of the
+    // large compat prelude for exports and rebuilt windows. The shared cache
+    // is still bounded and LRU-evicted.
+    static CACHE: std::sync::OnceLock<CodeCache> = std::sync::OnceLock::new();
+    CACHE
+        .get_or_init(|| CodeCache::new(32 * 1024 * 1024))
+        .clone()
+}
 pub(crate) fn pool(scope: &str, host: Arc<NativeHost>) -> Result<RuntimePool> {
     RuntimePool::new(
         scope,
@@ -117,7 +128,7 @@ pub(crate) fn pool(scope: &str, host: Arc<NativeHost>) -> Result<RuntimePool> {
             host: host.clone(),
             watchdog_hooks: host.clone(),
             engine: Some(host),
-            cache: CodeCache::new(32 * 1024 * 1024),
+            cache: compat_code_cache(),
             admission: Admission::cage(),
         },
     )
@@ -612,12 +623,17 @@ mod tests {
             .unwrap();
         // The page faults: nothing more goes to it, and the document stays.
         runner
-            .receive_dom(&json!({"kind":"fault","session":session,"seq":seq,"message":"page fault"}))
+            .receive_dom(
+                &json!({"kind":"fault","session":session,"seq":seq,"message":"page fault"}),
+            )
             .unwrap();
         runner
             .eval("panelTitle.textContent='changed meanwhile';__compat.dom.flush()")
             .unwrap();
-        assert!(runner.take_dom_batches().is_empty(), "a faulted page takes nothing");
+        assert!(
+            runner.take_dom_batches().is_empty(),
+            "a faulted page takes nothing"
+        );
         // A fresh page: everything again, from batch 1.
         runner.eval("__compat.replayDom()").unwrap();
         let replay = runner.take_dom_batches();
@@ -643,7 +659,11 @@ mod tests {
             .unwrap();
         let next = runner.take_dom_batches();
         assert_eq!(next[0]["seq"].as_u64(), Some(last + 1));
-        assert!(serde_json::to_string(&next).unwrap().contains("after the replay"));
+        assert!(
+            serde_json::to_string(&next)
+                .unwrap()
+                .contains("after the replay")
+        );
     }
     fn decode(bytes: &[u8]) -> (png::OutputInfo, Vec<u8>) {
         let decoder = png::Decoder::new(std::io::Cursor::new(bytes));
@@ -674,18 +694,29 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(300));
         assert_eq!(ticks(), 0., "no panel of it shows");
         runner
-            .eval("__compat.openPanel('anim.panel');__compat.placePanel('anim.panel',[0,0,100,100])")
+            .eval(
+                "__compat.openPanel('anim.panel');__compat.placePanel('anim.panel',[0,0,100,100])",
+            )
             .unwrap();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while ticks() < 3. {
-            assert!(std::time::Instant::now() < deadline, "a showing panel's frames run");
+            assert!(
+                std::time::Instant::now() < deadline,
+                "a showing panel's frames run"
+            );
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
-        runner.eval("__compat.placePanel('anim.panel',null)").unwrap();
+        runner
+            .eval("__compat.placePanel('anim.panel',null)")
+            .unwrap();
         std::thread::sleep(std::time::Duration::from_millis(100));
         let held = ticks();
         std::thread::sleep(std::time::Duration::from_millis(300));
-        assert!(ticks() <= held + 1., "behind another tab: {} after {held}", ticks());
+        assert!(
+            ticks() <= held + 1.,
+            "behind another tab: {} after {held}",
+            ticks()
+        );
     }
     /// A runner with one extension `id` whose activation runs `setup` and
     /// then loops on animation frames, counting them in `globalThis.ticks`.
@@ -733,7 +764,9 @@ mod tests {
             .unwrap();
         ticking(&runner, "a restored, not yet placed panel gets frames");
         // Placed behind another tab: now it is known not to show.
-        runner.eval("__compat.placePanel('restored.panel',null)").unwrap();
+        runner
+            .eval("__compat.placePanel('restored.panel',null)")
+            .unwrap();
         std::thread::sleep(std::time::Duration::from_millis(100));
         let held = ticks(&runner);
         std::thread::sleep(std::time::Duration::from_millis(300));
@@ -803,7 +836,10 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(100));
         let held = ticks(&runner);
         std::thread::sleep(std::time::Duration::from_millis(300));
-        assert!(ticks(&runner) <= held + 1., "a hidden window's panel kept its frames");
+        assert!(
+            ticks(&runner) <= held + 1.,
+            "a hidden window's panel kept its frames"
+        );
         runner.eval("__compat.windowShown(true)").unwrap();
         ticking(&runner, "selected again, its frames run");
     }
@@ -1099,7 +1135,9 @@ mod tests {
         std::fs::write(panel.join("Panel.svelte"), "<p>panel</p>").unwrap();
         // The account is full but for a sliver; it is given back in 12 s.
         let cage = Admission::cage();
-        let held = cage.hold(cage.budget() - cage.used() - 8 * 1024 * 1024).unwrap();
+        let held = cage
+            .hold(cage.budget() - cage.used() - 8 * 1024 * 1024)
+            .unwrap();
         let release = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_secs(12));
             drop(held);
@@ -1392,7 +1430,11 @@ mod tests {
             .unwrap();
         let answered = answered.lock().unwrap().clone();
         assert_eq!(answered[0], json!([1, "native"]));
-        assert_eq!(answered[1], json!([1, "native"]), "a measured base is untouched");
+        assert_eq!(
+            answered[1],
+            json!([1, "native"]),
+            "a measured base is untouched"
+        );
         assert_eq!(answered[2][1], 2, "a read canvas is the override's");
         assert_eq!(answered[3], json!([1, "native"]));
         assert_eq!(answered[4], json!([1, "native"]));
@@ -1448,7 +1490,9 @@ mod tests {
         let (p, a) = (painted.clone(), answered.clone());
         runner.host.set_rasters(Some(crate::RasterHooks {
             base: Arc::new(move |request: crate::BaseRasterRequest| {
-                p.lock().unwrap().push(json!([request.layer, request.document.revision()]));
+                p.lock()
+                    .unwrap()
+                    .push(json!([request.layer, request.document.revision()]));
                 Ok(Some(crate::BaseRasterReply {
                     width: 2,
                     height: 2,

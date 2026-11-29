@@ -59,7 +59,7 @@ fn n001_low_disk_says_how_much_and_a_stranger_asks_for_a_check() {
     model.gate = m::Gate::LowDisk;
     assert_eq!(
         model.low_disk_view("8 GB", "4 GB").line,
-        "Powermove needs 8 GB free to copy your library, and this Mac has 4 GB. Nothing was deleted."
+        "Forge needs 8 GB free to copy your library, and this Mac has 4 GB. Nothing was deleted."
     );
 }
 #[test]
@@ -183,7 +183,7 @@ fn n001_folder_access_is_explained_before_macos_asks_and_waiting_can_be_skipped(
     assert_eq!(
         ids,
         [
-            ("quit", "Quit Powermove"),
+            ("quit", "Quit Forge"),
             ("skip_folders", "Skip These Files"),
             ("allow_folders", "Continue")
         ]

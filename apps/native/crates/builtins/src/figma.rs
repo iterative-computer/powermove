@@ -1113,7 +1113,7 @@ impl Planner<'_> {
             ordered.sort_by(|&a, &b| {
                 position(self.entries[a].node).cmp(position(self.entries[b].node))
             });
-            // Figma siblings paint bottom to top; Powermove's stack is top to bottom.
+            // Figma siblings paint bottom to top; Forge's stack is top to bottom.
             for &child in ordered.iter().rev() {
                 self.build(child, Some(&id), depth + 1)?;
             }
@@ -1375,7 +1375,7 @@ impl Planner<'_> {
                 .ok_or(())?;
             let contours = geometry(blob).map_err(|_| ())?;
             self.vertices += contours.iter().map(|c| c.0.len()).sum::<usize>();
-            // Powermove fills each editable path separately: compound contours
+            // Forge fills each editable path separately: compound contours
             // could hold holes, so never fill those in silently.
             if self.vertices > 50_000
                 || (!fills.is_empty() && (contours.len() > 1 || contours.iter().any(|c| !c.1)))

@@ -574,7 +574,10 @@ mod tests {
         assert!(media.wait_for_preparation().is_empty());
         assert!(media.sources.contains_key(&path), "the cold index is ready");
         let usage = media.service.usage();
-        assert_eq!(usage.sessions, 0, "a future clip must not compete: {usage:?}");
+        assert_eq!(
+            usage.sessions, 0,
+            "a future clip must not compete: {usage:?}"
+        );
         assert_eq!(usage.frame_cache + usage.decoders, 0);
         assert!(
             !media
@@ -607,7 +610,9 @@ mod tests {
         let mut media = MediaCache::new(&gpu.device);
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/vp9-opus.webm");
         media.source(&path).unwrap();
-        media.video_seen.insert((path.clone(), 7), media.frame_epoch);
+        media
+            .video_seen
+            .insert((path.clone(), 7), media.frame_epoch);
         assert!(
             !media
                 .prepare_video(&path, 7, 1., false, false, None, pm_time::Rate::FPS_30)
@@ -632,7 +637,9 @@ mod tests {
         );
         assert!(media.wait_for_preparation().is_empty());
         // Export's explicit preparation remains independent of display.
-        media.video_seen.insert((path.clone(), 7), media.frame_epoch);
+        media
+            .video_seen
+            .insert((path.clone(), 7), media.frame_epoch);
         assert!(
             media
                 .prepare_video(&path, 7, 1., true, false, None, pm_time::Rate::FPS_30)

@@ -3,7 +3,7 @@
   "license": "AGPL-3.0-or-later",
   "version": "0.0.0",
   "private": true,
-  "description": "Powermove Cloud: the hosted backend (extension registry first). Hono on Cloudflare Workers.",
+  "description": "Forge Cloud: the hosted backend (extension registry first). Hono on Cloudflare Workers.",
   "type": "module",
   "scripts": {
     "dev": "wrangler dev",

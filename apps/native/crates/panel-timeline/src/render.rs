@@ -82,6 +82,110 @@ impl Op {
         json!({"id":self.id,"shape":self.shape,"bounds":self.bounds.wire(),"color":self.color,"opacity":self.opacity,"radius":self.radius,"stroke":self.stroke,"text":self.text,"fontSize":self.font_size,"detail":self.detail,"clip":self.clip.map(Rect::wire)})
     }
 }
+
+/// Text that reads over the work-area veils when those veils are present.
+fn over_work_area_veil(op: &Op) -> bool {
+    op.shape == "text" && (op.id.starts_with("clip-content:") || op.id.starts_with("cue-text:"))
+}
+
+/// Paint operations in the order they are generated, with the two small
+/// families whose final z-order differs held aside. Appending those families
+/// once at the end replaces the old whole-vector repartitioning on every
+/// frame while keeping the published paint order unchanged.
+struct PaintOps {
+    ops: Vec<Op>,
+    names: Vec<Op>,
+    transitions: Vec<Op>,
+    lift_names: bool,
+}
+#[derive(Clone, Copy)]
+struct PaintOpsMark {
+    ops: usize,
+    names: usize,
+    transitions: usize,
+}
+impl PaintOps {
+    fn new(lift_names: bool) -> Self {
+        Self {
+            ops: vec![],
+            names: vec![],
+            transitions: vec![],
+            lift_names,
+        }
+    }
+    fn len(&self) -> usize {
+        self.ops.len() + self.names.len() + self.transitions.len()
+    }
+    fn push(&mut self, op: Op) {
+        if op.id.starts_with("transition") {
+            self.transitions.push(op);
+        } else if self.lift_names && over_work_area_veil(&op) {
+            self.names.push(op);
+        } else {
+            self.ops.push(op);
+        }
+    }
+    fn mark(&self) -> PaintOpsMark {
+        PaintOpsMark {
+            ops: self.ops.len(),
+            names: self.names.len(),
+            transitions: self.transitions.len(),
+        }
+    }
+    fn for_each_since_mut(&mut self, mark: PaintOpsMark, mut each: impl FnMut(&mut Op)) {
+        for op in self.ops[mark.ops..]
+            .iter_mut()
+            .chain(&mut self.names[mark.names..])
+            .chain(&mut self.transitions[mark.transitions..])
+        {
+            each(op);
+        }
+    }
+    /// Trim or move clip names so a transition never paints across them.
+    fn keep_names_clear(&mut self, bounds: Rect) {
+        let ops = if self.lift_names {
+            &mut self.names
+        } else {
+            &mut self.ops
+        };
+        for name in ops.iter_mut().filter(|op| {
+            op.id.starts_with("clip-content:")
+                && op.shape == "text"
+                && op.bounds.y < bounds.y + bounds.height
+                && op.bounds.y + op.bounds.height > bounds.y
+                && op.bounds.x < bounds.x + bounds.width
+                && op.bounds.x + op.bounds.width > bounds.x
+        }) {
+            if name.bounds.x < bounds.x {
+                name.bounds.width = name
+                    .bounds
+                    .width
+                    .min((bounds.x - 4. - name.bounds.x).max(0.));
+            } else {
+                let right = name.bounds.x + name.bounds.width;
+                name.bounds.x = bounds.x + bounds.width + 4.;
+                name.bounds.width = (right - name.bounds.x).max(0.);
+            }
+        }
+    }
+    /// Place the names held aside above the work-area veils. With no names
+    /// this is a no-op; with no veils they were never held aside.
+    fn raise_names(&mut self) {
+        if self.lift_names {
+            if !self.names.is_empty() {
+                self.ops.append(&mut self.names);
+            }
+            self.lift_names = false;
+        }
+    }
+    /// Place transition capsules after everything else, in generation order.
+    fn finish(mut self) -> Vec<Op> {
+        if !self.transitions.is_empty() {
+            self.ops.append(&mut self.transitions);
+        }
+        self.ops
+    }
+}
 /// GPUI/macOS implements this; Linux's recorder is an exact inspectable double.
 /// DESIGN-TODO(opus): supply native marker/keyframe.hold paths and Rendering
 /// stripe pitch/period. Named requests below do not invent art or cadence.
@@ -1514,9 +1618,24 @@ impl Scene {
         {
             return Err(Error::InvalidTime);
         }
-        let mut ops = vec![];
         let m = t.metrics;
         let c = &t.colors;
+        // Whether either veil is present decides the names' z-order before row
+        // painting begins: the side buffer is used only when the veils exist.
+        let veil_rect = |a, b| {
+            span(
+                a,
+                b,
+                m.ruler as f64 - reach,
+                v.height - m.ruler as f64 + reach * 2.,
+                v,
+            )
+        };
+        let veil_spans = [
+            (0, veil_rect(v.layer_column, v.x(self.work_area.0))),
+            (1, veil_rect(v.x(self.work_area.1), v.width)),
+        ];
+        let mut ops = PaintOps::new(veil_spans.iter().any(|(_, r)| r.is_some()));
         // The track ground is the panel material (a theme's panel colour at
         // the material alpha; opaque under Reduce Transparency). The shell
         // leaves this panel's body to it.
@@ -1544,7 +1663,7 @@ impl Scene {
         let mut ax = vec![];
         let mut controls = vec![];
         for i in range.clone() {
-            let op_start = ops.len();
+            let op_mark = ops.mark();
             let row = &self.rows[i];
             let row_controls = visible.contains(&i).then_some(&mut controls);
             self.row_ops(
@@ -1557,7 +1676,7 @@ impl Scene {
                 waveforms.as_deref_mut(),
                 keys,
             );
-            for op in &mut ops[op_start..] {
+            ops.for_each_since_mut(op_mark, |op| {
                 let track = op.id.starts_with("clip")
                     || op.id.starts_with("transition")
                     || op.id.starts_with("lane:")
@@ -1584,7 +1703,7 @@ impl Scene {
                         }
                     },
                 };
-            }
+            });
             if waveforms.is_none() && visible.contains(&i) {
                 ax.push(json!({"id":row.id,"role":"row","label":row.accessibility_label,"rowIndex":i,"rowCount":self.total(),"selected":self.row_selected(row),"depth":row.depth,"focusable":false}));
             }
@@ -1594,36 +1713,17 @@ impl Scene {
         // and a name has to read there as well as inside the work area (on
         // the palest strips of the light canvas a veiled name did not).
         let (veil, veil_alpha) = t.work_area_veil();
-        let names = ops.len();
-        for (side, (a, b)) in [
-            (v.layer_column, v.x(self.work_area.0)),
-            (v.x(self.work_area.1), v.width),
-        ]
-        .into_iter()
-        .enumerate()
+        for (side, r) in veil_spans
+            .into_iter()
+            .filter_map(|(side, r)| r.map(|r| (side, r)))
         {
-            if let Some(r) = span(
-                a,
-                b,
-                m.ruler as f64 - reach,
-                v.height - m.ruler as f64 + reach * 2.,
-                v,
-            ) {
-                let mut o = Op::new(format!("work-area-veil:{side}"), "rect", r, veil);
-                o.opacity = veil_alpha as f64;
-                ops.push(o);
-            }
+            let mut o = Op::new(format!("work-area-veil:{side}"), "rect", r, veil);
+            o.opacity = veil_alpha as f64;
+            ops.push(o);
         }
-        if ops.len() > names {
-            let named = |o: &Op| {
-                o.shape == "text"
-                    && (o.id.starts_with("clip-content:") || o.id.starts_with("cue-text:"))
-            };
-            let (over, mut under): (Vec<Op>, Vec<Op>) =
-                std::mem::take(&mut ops).into_iter().partition(named);
-            under.extend(over);
-            ops = under;
-        }
+        // Held-aside names land here, after the veils and before the column
+        // edge, without disturbing the row operations around them.
+        ops.raise_names();
         // The layer column's edge, over row fills and clips: a hairline (the
         // resize handle's mark).
         let (edge, edge_alpha) = t.line();
@@ -1641,11 +1741,10 @@ impl Scene {
         o.opacity = edge_alpha as f64;
         ops.push(o);
         // Capsules are the top layer at a cut, after every clip's body,
-        // edge, selected ring, keys and work-area veil.
-        let (capsules, mut below): (Vec<_>, Vec<_>) = ops.into_iter()
-            .partition(|op| op.id.starts_with("transition"));
-        below.extend(capsules);
-        let ops = below;
+        // edge, selected ring, keys and work-area veil. The side buffer is
+        // empty when no transition is visible, so the common frame adds no
+        // reordering pass at all.
+        let ops = ops.finish();
         Ok(Frame {
             viewport: v,
             fixed,
@@ -1766,36 +1865,13 @@ impl Scene {
         }
         self.select_transition(Some((layer, edge)));
     }
-    /// Trim or move clip names so a transition never paints across them.
-    fn keep_names_clear(ops: &mut [Op], bounds: Rect) {
-        for name in ops.iter_mut().filter(|op| {
-            op.id.starts_with("clip-content:")
-                && op.shape == "text"
-                && op.bounds.y < bounds.y + bounds.height
-                && op.bounds.y + op.bounds.height > bounds.y
-                && op.bounds.x < bounds.x + bounds.width
-                && op.bounds.x + op.bounds.width > bounds.x
-        }) {
-            if name.bounds.x < bounds.x {
-                name.bounds.width = name
-                    .bounds
-                    .width
-                    .min((bounds.x - 4. - name.bounds.x).max(0.));
-            } else {
-                let right = name.bounds.x + name.bounds.width;
-                name.bounds.x = bounds.x + bounds.width + 4.;
-                name.bounds.width = (right - name.bounds.x).max(0.);
-            }
-        }
-    }
-
     fn paint_transitions(
         &self,
         clip: &Clip,
         strip: Rect,
         v: Viewport,
         t: &Tokens,
-        ops: &mut Vec<Op>,
+        ops: &mut PaintOps,
     ) {
         for capsule in self.transitions.get(&clip.id).into_iter().flatten() {
             let selected = self.transition_selection.as_ref().map_or(capsule.selected, |target| {
@@ -1817,7 +1893,7 @@ impl Scene {
                 let gap = t.strip_gap() as f64 / 2.;
                 let x = v.x(capsule.from) + if capsule.edge == "in" { gap } else { -gap };
                 let bounds = Rect::new(x, strip.y, width, strip.height);
-                Self::keep_names_clear(ops, bounds);
+                ops.keep_names_clear(bounds);
                 let edge = if capsule.edge == "in" { Edge::In } else { Edge::Out };
                 let tooltip = format!("{} · {:.2} s", capsule.label, capsule.duration);
                 let detail = json!({"layer":clip.id,"edge":capsule.edge,
@@ -1844,7 +1920,7 @@ impl Scene {
                 }
                 continue;
             }
-            Self::keep_names_clear(ops, bounds);
+            ops.keep_names_clear(bounds);
             // The tint remains translucent, over an opaque capsule ground.
             // Clip edges and selection rings must never cross its label.
             let mut ground = Op::new(
@@ -1896,7 +1972,7 @@ impl Scene {
             }
         }
     }
-    fn paint_stagger(&self, clip: &Clip, strip: Rect, v: Viewport, t: &Tokens, ops: &mut Vec<Op>) {
+    fn paint_stagger(&self, clip: &Clip, strip: Rect, v: Viewport, t: &Tokens, ops: &mut PaintOps) {
         let Some(bands) = self.stagger.get(&clip.id) else {
             return;
         };
@@ -1923,7 +1999,7 @@ impl Scene {
         i: usize,
         v: Viewport,
         t: &Tokens,
-        ops: &mut Vec<Op>,
+        ops: &mut PaintOps,
         controls: Option<&mut Vec<Control>>,
         seen: Seen,
         mut waveforms: Option<&mut WaveformCache>,
@@ -2143,7 +2219,7 @@ impl Scene {
         };
         (step, frames)
     }
-    fn ruler(&self, v: Viewport, t: &Tokens, ops: &mut Vec<Op>, seen: Seen) {
+    fn ruler(&self, v: Viewport, t: &Tokens, ops: &mut PaintOps, seen: Seen) {
         let (m, c) = (t.metrics, &t.colors);
         let h = m.ruler as f64;
         // The ruler and the band over the layer column are one piece: its
@@ -2516,7 +2592,7 @@ fn paint_clip(
     seen: Seen,
     layers: bool,
     t: &Tokens,
-    ops: &mut Vec<Op>,
+    ops: &mut PaintOps,
     waveforms: Option<&mut WaveformCache>,
 ) -> Option<Rect> {
     let m = t.metrics;
@@ -2859,7 +2935,7 @@ fn paint_keys(
     y: f64,
     v: Viewport,
     t: &Tokens,
-    ops: &mut Vec<Op>,
+    ops: &mut PaintOps,
 ) {
     let size = t.metrics.keyframe as f64
         - if summary.is_some() {
@@ -3735,6 +3811,82 @@ mod drop_tests {
 }
 
 #[cfg(test)]
+mod paint_order_tests {
+    use super::*;
+
+    fn op(id: &str, shape: &'static str) -> Op {
+        Op::new(id, shape, Rect::new(0., 0., 1., 1.), 0)
+    }
+    fn stream() -> Vec<Op> {
+        [
+            ("clip:a", "clip"),
+            ("clip-content:a", "text"),
+            ("trim:a", "rect"),
+            ("transition-ground:a:in", "rect"),
+            ("cue-text:a", "text"),
+            ("key:a", "diamond"),
+            ("transition:a:in", "rect"),
+            ("clip-content:wave", "waveform"),
+            ("transition-name:a:in", "text"),
+        ]
+        .into_iter()
+        .map(|(id, shape)| op(id, shape))
+        .collect()
+    }
+    fn legacy_order(stream: Vec<Op>, veiled: bool) -> Vec<String> {
+        let mut ops = stream;
+        if veiled {
+            ops.push(op("work-area-veil:0", "rect"));
+            let (over, mut under): (Vec<Op>, Vec<Op>) =
+                ops.into_iter().partition(over_work_area_veil);
+            under.extend(over);
+            ops = under;
+        }
+        ops.push(op("column-edge", "rect"));
+        let (capsules, mut below): (Vec<Op>, Vec<Op>) = ops
+            .into_iter()
+            .partition(|op| op.id.starts_with("transition"));
+        below.extend(capsules);
+        below.into_iter().map(|op| op.id).collect()
+    }
+    fn lane_order(stream: Vec<Op>, veiled: bool) -> Vec<String> {
+        let mut paint = PaintOps::new(veiled);
+        for op in stream {
+            paint.push(op);
+        }
+        if veiled {
+            paint.push(op("work-area-veil:0", "rect"));
+        }
+        paint.raise_names();
+        paint.push(op("column-edge", "rect"));
+        paint.finish().into_iter().map(|op| op.id).collect()
+    }
+
+    #[test]
+    fn side_buffers_match_the_legacy_stable_reordering_exactly() {
+        for veiled in [false, true] {
+            assert_eq!(lane_order(stream(), veiled), legacy_order(stream(), veiled));
+        }
+        assert_eq!(
+            lane_order(stream(), true),
+            [
+                "clip:a",
+                "trim:a",
+                "key:a",
+                "clip-content:wave",
+                "work-area-veil:0",
+                "clip-content:a",
+                "cue-text:a",
+                "column-edge",
+                "transition-ground:a:in",
+                "transition:a:in",
+                "transition-name:a:in",
+            ]
+        );
+    }
+}
+
+#[cfg(test)]
 mod key_cover_tests {
     use super::*;
 
@@ -3852,8 +4004,9 @@ mod key_cover_tests {
             key("f", 1.21, false),
             key("end", 9., false),
         ];
-        let mut ops = vec![];
-        paint_keys("L1", &keys, None, None, 50., v, &t, &mut ops);
+        let mut paint = PaintOps::new(false);
+        paint_keys("L1", &keys, None, None, 50., v, &t, &mut paint);
+        let ops = paint.finish();
         let covered: Vec<bool> = ops.iter().map(|o| o.covered).collect();
         // b repeats a on its half-pixel; c is selected (another glyph) and d
         // is on top of it again; f repeats e.

@@ -7,8 +7,7 @@ use crate::session::Controller;
 use crate::viewer2::Popout;
 use gpui::Context;
 use objc2::{
-    DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, rc::Retained,
-    sel,
+    DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, rc::Retained, sel,
 };
 use objc2_app_kit::{NSAccessibility, NSFont, NSMenuItem, NSPopUpButton};
 use objc2_foundation::{NSObject, NSObjectProtocol, NSRect, NSString};
@@ -104,19 +103,28 @@ define_class!(
 );
 
 /// The pull-down: a title row naming the look, the looks, then the previews.
-fn menu(pane: usize, sender: async_channel::Sender<(usize, isize)>) -> (Retained<NSPopUpButton>, Retained<PaneTarget>) {
+fn menu(
+    pane: usize,
+    sender: async_channel::Sender<(usize, isize)>,
+) -> (Retained<NSPopUpButton>, Retained<PaneTarget>) {
     let mtm = MainThreadMarker::new().unwrap();
-    let button = NSPopUpButton::initWithFrame_pullsDown(NSPopUpButton::alloc(mtm), NSRect::ZERO, true);
+    let button =
+        NSPopUpButton::initWithFrame_pullsDown(NSPopUpButton::alloc(mtm), NSRect::ZERO, true);
     button.addItemWithTitle(&NSString::from_str(""));
     for (_, label) in LOOKS {
         button.addItemWithTitle(&NSString::from_str(label));
     }
-    button.menu().map(|m| m.addItem(&NSMenuItem::separatorItem(mtm)));
+    button
+        .menu()
+        .map(|m| m.addItem(&NSMenuItem::separatorItem(mtm)));
     for label in ["Fast", "Quality"] {
         button.addItemWithTitle(&NSString::from_str(label));
     }
     let target: Retained<PaneTarget> = unsafe {
-        msg_send![super(PaneTarget::alloc(mtm).set_ivars(TargetIvars { pane, sender })), init]
+        msg_send![
+            super(PaneTarget::alloc(mtm).set_ivars(TargetIvars { pane, sender })),
+            init
+        ]
     };
     unsafe {
         button.setTarget(Some(&target));
@@ -130,8 +138,15 @@ fn menu(pane: usize, sender: async_channel::Sender<(usize, isize)>) -> (Retained
     (button, target)
 }
 fn title(button: &NSPopUpButton, look: Look, tier: Preview) {
-    let name = LOOKS.iter().find(|(l, _)| *l == look).map_or("", |(_, n)| n);
-    let speed = if tier == Preview::Live { "Fast" } else { "Quality" };
+    let name = LOOKS
+        .iter()
+        .find(|(l, _)| *l == look)
+        .map_or("", |(_, n)| n);
+    let speed = if tier == Preview::Live {
+        "Fast"
+    } else {
+        "Quality"
+    };
     if let Some(item) = button.itemAtIndex(0) {
         item.setTitle(&NSString::from_str(&format!("{name} · {speed}")));
     }
@@ -143,7 +158,11 @@ fn title(button: &NSPopUpButton, look: Look, tier: Preview) {
     let n = button.numberOfItems();
     for (k, t) in [(n - 2, Preview::Live), (n - 1, Preview::Refine)] {
         if let Some(item) = button.itemAtIndex(k) {
-            item.setState(if (t == Preview::Live) == (tier == Preview::Live) { 1 } else { 0 });
+            item.setState(if (t == Preview::Live) == (tier == Preview::Live) {
+                1
+            } else {
+                0
+            });
         }
     }
     button.sizeToFit();
@@ -187,7 +206,6 @@ fn ortho(axis: Axis, [lo, hi]: [Vec3; 2]) -> ViewCamera {
     ViewCamera::Orthographic { axis, center, span }
 }
 
-
 impl Controller {
     /// Per display tick: panes follow `studioViews`, the shell's tiles, the
     /// document and their own choices.
@@ -200,7 +218,11 @@ impl Controller {
         // Only walk the macOS menu bar when one of the 5 values actually changes
         // (avoids 120 Hz NSMenu traversal on the main thread during playback).
         let ui = |key: &str, default: &'static str| {
-            p.ui_state.viewer.get(key).and_then(pm_model::Value::as_str).unwrap_or(default)
+            p.ui_state
+                .viewer
+                .get(key)
+                .and_then(pm_model::Value::as_str)
+                .unwrap_or(default)
         };
         let views = ui("studioViews", "1");
         let current = [
@@ -217,7 +239,10 @@ impl Controller {
         let values = current.map(|(_, value)| value);
         let changed = LAST_VIEW3D.with(|slot| {
             let mut slot = slot.borrow_mut();
-            if slot.as_ref().is_some_and(|key| key.each_ref().map(String::as_str) == values) {
+            if slot
+                .as_ref()
+                .is_some_and(|key| key.each_ref().map(String::as_str) == values)
+            {
                 false
             } else {
                 *slot = Some(values.map(str::to_owned));
@@ -314,12 +339,7 @@ impl Controller {
                     (tw, tw / aspect)
                 };
                 pane.popout.place(
-                    [
-                        t.x as f64 + (tw - w) / 2.,
-                        t.y as f64 + (th - h) / 2.,
-                        w,
-                        h,
-                    ],
+                    [t.x as f64 + (tw - w) / 2., t.y as f64 + (th - h) / 2., w, h],
                     [tile.x as f64, tile.y as f64, tile.w as f64, tile.h as f64],
                 );
             } else {
@@ -339,7 +359,11 @@ impl Controller {
                     output: pane.popout.initial_output(),
                     layer: Some(pane.popout.layer.clone()),
                     rate: self.rate,
-                    end: Some((crate::session::composition_duration(&p) * pm_protocol::common::TICKS_PER_SECOND as f64) as i64),
+                    end: Some(
+                        (crate::session::composition_duration(&p)
+                            * pm_protocol::common::TICKS_PER_SECOND as f64)
+                            as i64,
+                    ),
                     audio: false,
                 });
                 match viewer {
@@ -568,7 +592,10 @@ impl Controller {
         }
     }
     /// One channel per window for the panes' pull-downs.
-    fn studio_pane_events(&mut self, cx: &mut Context<Self>) -> async_channel::Sender<(usize, isize)> {
+    fn studio_pane_events(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> async_channel::Sender<(usize, isize)> {
         if let Some(tx) = &self.studio_pane_sender {
             return tx.clone();
         }
@@ -610,7 +637,7 @@ impl Controller {
 /// layer or group a 3D layer wears as a material stays, so the material
 /// still shows; groups stay so 3D layers inside them do.
 pub(crate) fn flat_view_snapshot(p: &pm_kernel::Published) -> pm_kernel::document::Snapshot {
-    use pm_model::{PathPart, Patch};
+    use pm_model::{Patch, PathPart};
     let snapshot = p.snapshot.clone();
     let Some(root) = snapshot.root() else {
         return snapshot;

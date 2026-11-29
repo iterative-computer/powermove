@@ -80,10 +80,10 @@ pub fn os_text(text: &str) -> bool {
 
 /// The sentence for a refused read of `name`, for an alert's title.
 pub fn refused_title(name: &str) -> String {
-    format!("Powermove isn’t allowed to open “{name}”.")
+    format!("Forge isn’t allowed to open “{name}”.")
 }
 /// What the person can do about it.
-pub const REFUSED_DETAIL: &str = "macOS refused access to the folder it’s in. To allow it, choose Apple menu ▸ System Settings ▸ Privacy & Security ▸ Files & Folders, turn on that folder for Powermove, then try again.";
+pub const REFUSED_DETAIL: &str = "macOS refused access to the folder it’s in. To allow it, choose Apple menu ▸ System Settings ▸ Privacy & Security ▸ Files & Folders, turn on that folder for Forge, then try again.";
 
 #[cfg(test)]
 mod tests {

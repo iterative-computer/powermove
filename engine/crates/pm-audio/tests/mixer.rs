@@ -92,12 +92,21 @@ fn a_negative_start_plays_from_the_matching_source_time() {
     // Clicks at source 1.5 s and 2.5 s.
     let at = [SR as usize * 3 / 2, SR as usize * 5 / 2];
     write_wav(&file, SR, &[clicks(len, &at, 0.9), clicks(len, &at, 0.9)]);
-    let doc = project(30.0, 3.0, &[audio("A", "click", -1.0, 4.0, "", "")], &[], "");
+    let doc = project(
+        30.0,
+        3.0,
+        &[audio("A", "click", -1.0, 4.0, "", "")],
+        &[],
+        "",
+    );
     let rig = Rig::new(&[("click", &file)]);
     let mut m = rig.mixer(doc, "C", MixFormat::stereo(SR));
     let out = rig.render(&mut m, 0, SR as i64 * 3, 4096);
     // Film time = source time - 1 s: 0.5 s and 1.5 s.
-    assert_eq!(peaks(&out[0], 0.3), vec![SR as usize / 2, SR as usize * 3 / 2]);
+    assert_eq!(
+        peaks(&out[0], 0.3),
+        vec![SR as usize / 2, SR as usize * 3 / 2]
+    );
 }
 
 #[test]

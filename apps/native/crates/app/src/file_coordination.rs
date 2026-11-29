@@ -88,43 +88,45 @@ impl WriteCoordinator for System {
         let (theirs, file) = (shared.clone(), path.to_owned());
         let asked = std::thread::Builder::new()
             .name("pm-file-coordination".into())
-            .spawn(move || objc2::rc::autoreleasepool(|_| {
-                let asking = asking;
-                let url = NSURL::fileURLWithPath(&NSString::from_str(&file.to_string_lossy()));
-                let held = theirs.clone();
-                let accessor = RcBlock::new(move |_: NonNull<NSURL>| {
-                    let (turn, changed) = &*held;
+            .spawn(move || {
+                objc2::rc::autoreleasepool(|_| {
+                    let asking = asking;
+                    let url = NSURL::fileURLWithPath(&NSString::from_str(&file.to_string_lossy()));
+                    let held = theirs.clone();
+                    let accessor = RcBlock::new(move |_: NonNull<NSURL>| {
+                        let (turn, changed) = &*held;
+                        let mut turn = turn.lock().unwrap_or_else(|e| e.into_inner());
+                        // Granted after the save stopped waiting: not taken.
+                        if *turn != Turn::Asking {
+                            return;
+                        }
+                        *turn = Turn::Granted;
+                        changed.notify_all();
+                        // The write is held until the work is over.
+                        while *turn != Turn::Done {
+                            turn = changed.wait(turn).unwrap_or_else(|e| e.into_inner());
+                        }
+                    });
+                    let mut error: Option<Retained<NSError>> = None;
+                    // Merging: a program that presents the file and holds
+                    // unsaved changes to it is asked to write them first.
+                    asking
+                        .0
+                        .coordinateWritingItemAtURL_options_error_byAccessor(
+                            &url,
+                            NSFileCoordinatorWritingOptions::ForMerging,
+                            Some(&mut error),
+                            &accessor,
+                        );
+                    // Back without the accessor having run: refused or cancelled.
+                    let (turn, changed) = &*theirs;
                     let mut turn = turn.lock().unwrap_or_else(|e| e.into_inner());
-                    // Granted after the save stopped waiting: not taken.
-                    if *turn != Turn::Asking {
-                        return;
+                    if *turn == Turn::Asking {
+                        *turn = Turn::GaveUp;
+                        changed.notify_all();
                     }
-                    *turn = Turn::Granted;
-                    changed.notify_all();
-                    // The write is held until the work is over.
-                    while *turn != Turn::Done {
-                        turn = changed.wait(turn).unwrap_or_else(|e| e.into_inner());
-                    }
-                });
-                let mut error: Option<Retained<NSError>> = None;
-                // Merging: a program that presents the file and holds
-                // unsaved changes to it is asked to write them first.
-                asking
-                    .0
-                    .coordinateWritingItemAtURL_options_error_byAccessor(
-                        &url,
-                        NSFileCoordinatorWritingOptions::ForMerging,
-                        Some(&mut error),
-                        &accessor,
-                    );
-                // Back without the accessor having run: refused or cancelled.
-                let (turn, changed) = &*theirs;
-                let mut turn = turn.lock().unwrap_or_else(|e| e.into_inner());
-                if *turn == Turn::Asking {
-                    *turn = Turn::GaveUp;
-                    changed.notify_all();
-                }
-            }));
+                })
+            });
         let (turn, changed) = &*shared;
         let granted = asked.is_ok() && {
             let (mut now, _) = changed
@@ -179,20 +181,22 @@ mod tests {
         let (has_it, wait_for_it) = mpsc::channel();
         let (let_go, released) = mpsc::channel();
         let file = file.to_owned();
-        std::thread::spawn(move || objc2::rc::autoreleasepool(|_| {
-            let url = NSURL::fileURLWithPath(&NSString::from_str(&file.to_string_lossy()));
-            let accessor = RcBlock::new(move |_: NonNull<NSURL>| {
-                has_it.send(()).unwrap();
-                std::thread::sleep(hold);
-                let_go.send(Instant::now()).unwrap();
-            });
-            NSFileCoordinator::new().coordinateWritingItemAtURL_options_error_byAccessor(
-                &url,
-                NSFileCoordinatorWritingOptions::ForMerging,
-                None,
-                &accessor,
-            );
-        }));
+        std::thread::spawn(move || {
+            objc2::rc::autoreleasepool(|_| {
+                let url = NSURL::fileURLWithPath(&NSString::from_str(&file.to_string_lossy()));
+                let accessor = RcBlock::new(move |_: NonNull<NSURL>| {
+                    has_it.send(()).unwrap();
+                    std::thread::sleep(hold);
+                    let_go.send(Instant::now()).unwrap();
+                });
+                NSFileCoordinator::new().coordinateWritingItemAtURL_options_error_byAccessor(
+                    &url,
+                    NSFileCoordinatorWritingOptions::ForMerging,
+                    None,
+                    &accessor,
+                );
+            })
+        });
         wait_for_it.recv().unwrap();
         released
     }

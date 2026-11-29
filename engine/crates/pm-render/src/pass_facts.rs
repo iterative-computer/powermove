@@ -85,8 +85,7 @@ fn can_draw_empty(layer: &Node) -> bool {
         })
     });
     let non_normal_blend = layer.get("blend").is_some_and(|blend| {
-        !matches!(blend.kind(), pm_model::NodeKind::Null)
-            && !node::is_str(Some(blend), "normal")
+        !matches!(blend.kind(), pm_model::NodeKind::Null) && !node::is_str(Some(blend), "normal")
     });
     has_stages
         || non_normal_blend

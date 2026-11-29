@@ -101,8 +101,8 @@ fn thread_tools_page_the_durable_archive() {
         "lastRunId":"r1","conversation":[{"role":"user","text":long},
         {"role":"assistant","text":"Done."}]}]});
     use pm_agents::persistence::Store;
-    let mut store = pm_panel_agentpanel::store::KernelStore::bind(fixture.host.kernel.clone())
-        .unwrap();
+    let mut store =
+        pm_panel_agentpanel::store::KernelStore::bind(fixture.host.kernel.clone()).unwrap();
     assert!(store.get("agentThreads.test").unwrap().is_none());
     store.set("agentThreads.test", &archive).unwrap();
     let mut c = fixture.connection();
@@ -251,7 +251,7 @@ fn reopened_identity_and_editor_permissions_are_fenced() {
         c.dispatch("get_project_state", &json!({"indexOnly":true}))
             .unwrap_err()
             .message,
-        "Call start_session before using Powermove tools."
+        "Call start_session before using Forge tools."
     );
     let mut c = f.connection();
     c.dispatch(
@@ -830,11 +830,20 @@ fn window_jumps_import_completion_keeps_the_key_windows_project() {
     );
     // A real import finishes in window 1 after window 2 took focus.
     let still = host.profile.join("focus-test.png");
-    std::fs::write(&still, crate::mcp_services::png(&[20, 40, 60, 255], 1, 1).unwrap()).unwrap();
+    std::fs::write(
+        &still,
+        crate::mcp_services::png(&[20, 40, 60, 255], 1, 1).unwrap(),
+    )
+    .unwrap();
     let panels = pm_builtins::Builtins::new(actor.handle(), &alpha.project, || {}).unwrap();
     let outcome = panels
         .import_media(
-            actor.handle().published(&alpha.project).unwrap().snapshot.doc_id,
+            actor
+                .handle()
+                .published(&alpha.project)
+                .unwrap()
+                .snapshot
+                .doc_id,
             &host.profile,
             pm_builtins::media_import::ImportRequest {
                 paths: vec![still],
@@ -935,7 +944,7 @@ fn a_connection_acts_as_the_run_that_launched_it() {
         .dispatch("orchestrator_capabilities", &json!({}))
         .unwrap_err();
     assert!(
-        refused.message.contains("Powermove agent run"),
+        refused.message.contains("Forge agent run"),
         "{}",
         refused.message
     );
@@ -1213,7 +1222,10 @@ async fn a_new_tabs_project_waits_for_the_fence_instead_of_being_dropped(
     assert!(!host.operation_in_progress(), "released for a moment");
     executor.advance_clock(std::time::Duration::from_millis(100));
     let taken = waiting.await;
-    assert!(host.operation_in_progress(), "now the new tab's open holds it");
+    assert!(
+        host.operation_in_progress(),
+        "now the new tab's open holds it"
+    );
     drop(taken);
     assert!(!host.operation_in_progress());
 }
@@ -1987,7 +1999,11 @@ fn eval_host_seeks_times_an_effect_and_reports_registrations() {
     assert!(!failed, "{text}");
     let state: Value = serde_json::from_str(&text).unwrap();
     // Built-ins are the engine's; registrations list extension definitions.
-    for key in ["registeredEffects", "registeredTransitions", "registeredPanels"] {
+    for key in [
+        "registeredEffects",
+        "registeredTransitions",
+        "registeredPanels",
+    ] {
         assert!(state[key].is_array(), "{key}: {state}");
     }
     assert!(state["extensions"].is_array());
@@ -2124,7 +2140,7 @@ fn human_rename(kernel: &KernelHandle, name: &str) -> u64 {
         .revision
 }
 
-/// PM-737: the editor's commit is visible to Powermove's reads before the
+/// PM-737: the editor's commit is visible to Forge's reads before the
 /// editor's own thread hears its ack. A read in that window is stamped with
 /// the new revision and carries the new name; the old race test compared it
 /// with an edit log that did not have the commit yet and failed.
@@ -2174,7 +2190,10 @@ fn reopening_the_project_during_a_run_never_edits_the_new_document() {
     let mut tools = aero_tools(&fixture, "reopen");
     let revision = fixture.host.kernel.published("test").unwrap().revision();
     // Reopen the saved project: a new document under the same id.
-    fixture.host.save(fixture.host.current().unwrap(), None).unwrap();
+    fixture
+        .host
+        .save(fixture.host.current().unwrap(), None)
+        .unwrap();
     fixture
         .host
         .shell(ShellCall::Close(fixture.host.current().unwrap()))

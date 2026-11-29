@@ -1,11 +1,15 @@
 {
   "$schema": "node_modules/wrangler/config-schema.json",
-  "name": "powermove-www",
+  "name": "forge-www",
   "compatibility_date": "2026-09-01",
   "account_id": "98dbb6e46f4901896327e5ff4035d637",
-  "assets": { "directory": "./build", "html_handling": "auto-trailing-slash", "not_found_handling": "404-page" },
-  "routes": [
-    { "pattern": "trypowermove.com", "custom_domain": true },
-    { "pattern": "www.trypowermove.com", "custom_domain": true }
-  ]
+  "assets": { "directory": "./build", "html_handling": "auto-trailing-slash", "not_found_handling": "404-page" }
+  // Custom-domain routes are intentionally not committed: Forge has no
+  // production domain yet (see the placeholder SITE_URL in src/lib/site.ts).
+  // When the domain is chosen, add it here, e.g.:
+  // , "routes": [
+  //   { "pattern": "forge.example.com", "custom_domain": true },
+  //   { "pattern": "www.forge.example.com", "custom_domain": true }
+  // ]
+  // The upstream Powermove site keeps its own domains; never claim them here.
 }

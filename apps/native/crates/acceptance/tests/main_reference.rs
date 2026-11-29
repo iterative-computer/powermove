@@ -4,6 +4,29 @@ use pm_acceptance::{
     runner::{Filter, Status},
 };
 use std::collections::BTreeSet;
+
+// Peel the live Forge prose overlay before comparing pinned upstream structure.
+fn unbrand_catalog_copy(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::Object(map) => {
+            for (key, child) in map.iter_mut() {
+                if matches!(key.as_str(), "description" | "instructions") {
+                    if let Some(text) = child.as_str() {
+                        *child = serde_json::Value::String(text.replace("Forge", "Powermove"));
+                    }
+                } else {
+                    unbrand_catalog_copy(child);
+                }
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                unbrand_catalog_copy(item);
+            }
+        }
+        _ => {}
+    }
+}
 #[test]
 fn source_snapshots_pin_main_without_discarding_legacy_rosters() {
     assert_eq!(main_reference::snapshot()["reference"], REFERENCE);
@@ -312,9 +335,8 @@ fn studio_overlays_preserve_all_main_operations_and_unrelated_contracts() {
         "generate_captions",
         "import_media_to_timeline",
     ];
-    let speed: serde_json::Value = serde_json::from_str(include_str!(
-        "../../mcp/fixtures/mcp-speed-catalog.json"
-    )).unwrap();
+    let speed: serde_json::Value =
+        serde_json::from_str(include_str!("../../mcp/fixtures/mcp-speed-catalog.json")).unwrap();
     for tool in bare["tools"].as_array().unwrap() {
         let mut actual = expected["tools"]
             .as_array()
@@ -323,6 +345,7 @@ fn studio_overlays_preserve_all_main_operations_and_unrelated_contracts() {
             .find(|t| t["name"] == tool["name"])
             .unwrap()
             .clone();
+        unbrand_catalog_copy(&mut actual);
         let target = actual["inputSchema"]["properties"]
             .as_object_mut()
             .unwrap()
@@ -335,19 +358,30 @@ fn studio_overlays_preserve_all_main_operations_and_unrelated_contracts() {
                 .as_array()
                 .cloned()
                 .unwrap_or_default();
-            assert!(!required.contains(&serde_json::json!("compositionId")), "{name}");
+            assert!(
+                !required.contains(&serde_json::json!("compositionId")),
+                "{name}"
+            );
         }
         let overlay = &speed["overlays"][name];
         if let Some(note) = overlay["note"].as_str() {
-            let base = actual["description"].as_str().unwrap()
-                .strip_prefix(&format!("{note}\n\n")).unwrap();
+            let base = actual["description"]
+                .as_str()
+                .unwrap()
+                .strip_prefix(&format!("{note}\n\n"))
+                .unwrap();
             actual["description"] = serde_json::json!(base);
         }
         if let Some(properties) = overlay["properties"].as_object() {
             for (key, schema) in properties {
                 assert_eq!(
-                    actual["inputSchema"]["properties"].as_object_mut().unwrap().remove(key).as_ref(),
-                    Some(schema), "{name}.{key}"
+                    actual["inputSchema"]["properties"]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove(key)
+                        .as_ref(),
+                    Some(schema),
+                    "{name}.{key}"
                 );
             }
         }
@@ -493,16 +527,38 @@ fn studio_overlays_preserve_all_main_operations_and_unrelated_contracts() {
                 "7d2bca96086ef06bc0807fb55e0fddfe79d295e66cd2f6f9772686d4519b1b06"
             );
             let overlay: serde_json::Value = serde_json::from_slice(source).unwrap();
-            let pinned = overlay["tools"].as_array().unwrap().iter()
-                .find(|candidate| candidate["name"] == tool["name"]).unwrap();
+            let pinned = overlay["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|candidate| candidate["name"] == tool["name"])
+                .unwrap();
             assert_eq!(actual, pinned);
             let mut schema = actual["inputSchema"].clone();
             if tool["name"] == "start_session" {
-                let staging = schema["properties"].as_object_mut().unwrap()
-                    .remove("includeExtensionStaging").unwrap();
+                let staging = schema["properties"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("includeExtensionStaging")
+                    .unwrap();
                 assert_eq!(staging["type"], "boolean");
             }
             assert_eq!(schema, tool["inputSchema"]);
+        } else if tool["name"] == "apply_commands" {
+            // Native MCP adds marker-usage guidance while the pinned main
+            // description remains frozen as evidence.
+            let mut pinned = tool.clone();
+            let description = pinned["description"].as_str().unwrap();
+            pinned["description"] = serde_json::json!(format!(
+                "{description} Use add_marker only when requested or when a few sparse structural cues would help."
+            ));
+            assert_eq!(actual, &pinned);
+        } else if tool["name"] == "render_frames" {
+            // Native rendering widens the documented render width while the
+            // pinned main schema remains frozen as evidence.
+            let mut pinned = tool.clone();
+            pinned["inputSchema"]["properties"]["width"]["maximum"] = serde_json::json!(8192);
+            assert_eq!(actual, &pinned);
         } else if tool["name"] == "validate_effect" {
             let viewer = include_bytes!("../../mcp/fixtures/viewer-handles-native-catalog.json");
             assert_eq!(
@@ -516,9 +572,16 @@ fn studio_overlays_preserve_all_main_operations_and_unrelated_contracts() {
             assert_eq!(tool, actual);
         }
     }
-    for field in ["inspection", "instructions", "easePresets"] {
+    for field in ["inspection", "easePresets"] {
         assert_eq!(bare[field], expected[field]);
     }
+    assert_eq!(
+        bare["instructions"]
+            .as_str()
+            .unwrap()
+            .replace("Powermove", "Forge"),
+        expected["instructions"].as_str().unwrap()
+    );
     // The native transition overlay adds exactly the pair and offset fields.
     let mut command_fields = bare["commandFields"].clone();
     command_fields["set_transition"]

@@ -162,7 +162,8 @@ impl Placeholder {
             let _: () = msg_send![objc2::class!(CATransaction), setDisableActions: true];
             // A layer on macOS takes an NSImage as its contents.
             let _: () = msg_send![&*layer, setContents: &*image];
-            let _: () = msg_send![&*layer, setContentsGravity: objc2_quartz_core::kCAGravityResizeAspect];
+            let _: () =
+                msg_send![&*layer, setContentsGravity: objc2_quartz_core::kCAGravityResizeAspect];
             let _: () = msg_send![&*layer, setFrame: bounds];
             // Width and height follow the viewer (kCALayerWidthSizable | kCALayerHeightSizable).
             let _: () = msg_send![&*layer, setAutoresizingMask: 0x2u32 | 0x10u32];
@@ -716,8 +717,14 @@ mod placeholder_tests {
     #[test]
     fn a_viewer_bound_again_keeps_its_placeholder() {
         assert!(super::placeholder_kept(Some(7), false, Some(7)));
-        assert!(!super::placeholder_kept(Some(7), true, Some(7)), "a new open's poster");
-        assert!(!super::placeholder_kept(Some(7), false, Some(8)), "another document");
+        assert!(
+            !super::placeholder_kept(Some(7), true, Some(7)),
+            "a new open's poster"
+        );
+        assert!(
+            !super::placeholder_kept(Some(7), false, Some(8)),
+            "another document"
+        );
         assert!(!super::placeholder_kept(None, false, Some(7)), "none shown");
     }
 }
@@ -735,24 +742,39 @@ struct ExtensionNotice {
 
 impl ExtensionNotice {
     fn line(&mut self, status: &pm_engine_service::ViewerStatus) -> Option<String> {
-        let disabled = || status.unavailable.iter().filter(|ext| ext.why == "is turned off");
+        let disabled = || {
+            status
+                .unavailable
+                .iter()
+                .filter(|ext| ext.why == "is turned off")
+        };
         if self.previous.as_ref().is_none_or(|previous| {
-            !disabled().map(|ext| ext.id.as_str()).eq(previous.iter().map(String::as_str))
+            !disabled()
+                .map(|ext| ext.id.as_str())
+                .eq(previous.iter().map(String::as_str))
         }) {
             self.newest = self.previous.as_ref().and_then(|previous| {
-                disabled().find(|ext| !previous.contains(&ext.id)).map(|ext| ext.id.clone())
+                disabled()
+                    .find(|ext| !previous.contains(&ext.id))
+                    .map(|ext| ext.id.clone())
             });
             self.previous = Some(disabled().map(|ext| ext.id.clone()).collect());
         }
         let id = self.newest.as_deref()?;
         let owner = disabled().find(|ext| ext.id == id)?;
         let line = format!("{} {}", owner.name, owner.why);
-        let Some(missing) = status.missing_effects.iter().find(|missing| {
-            missing.revision.is_none() && owner.would_provide(&missing.effect)
-        }) else {
+        let Some(missing) = status
+            .missing_effects
+            .iter()
+            .find(|missing| missing.revision.is_none() && owner.would_provide(&missing.effect))
+        else {
             return Some(line);
         };
-        let layers = if missing.layers == 1 { "layer" } else { "layers" };
+        let layers = if missing.layers == 1 {
+            "layer"
+        } else {
+            "layers"
+        };
         Some(format!(
             "{line}: {} is bypassed on {} {layers}",
             missing.effect, missing.layers
@@ -777,23 +799,36 @@ mod extension_notice_tests {
     #[test]
     fn words_status_names_the_extension_that_just_turned_off() {
         let mut status = ViewerStatus {
-            missing_effects: ["old.effect", "tint.effect"].into_iter().map(|effect| {
-                pm_render::effects::versions::MissingEffect {
-                    effect: effect.into(), revision: None, layers: 1,
-                }
-            }).collect(),
+            missing_effects: ["old.effect", "tint.effect"]
+                .into_iter()
+                .map(|effect| pm_render::effects::versions::MissingEffect {
+                    effect: effect.into(),
+                    revision: None,
+                    layers: 1,
+                })
+                .collect(),
             unavailable: vec![turned_off("old", "Earlier Effects")],
             ..ViewerStatus::default()
         };
         let mut notice = ExtensionNotice::default();
         assert!(notice.line(&status).is_none());
-        assert!(status.notice().unwrap().starts_with("Earlier Effects is turned off"));
-        status.unavailable.push(turned_off("tint", "Acceptance Tint"));
+        assert!(
+            status
+                .notice()
+                .unwrap()
+                .starts_with("Earlier Effects is turned off")
+        );
+        status
+            .unavailable
+            .push(turned_off("tint", "Acceptance Tint"));
         let expected = Some("Acceptance Tint is turned off: tint.effect is bypassed on 1 layer");
         assert_eq!(notice.line(&status).as_deref(), expected);
         assert_eq!(notice.line(&status).as_deref(), expected);
         status.missing_effects.pop();
-        assert_eq!(notice.line(&status).as_deref(), Some("Acceptance Tint is turned off"));
+        assert_eq!(
+            notice.line(&status).as_deref(),
+            Some("Acceptance Tint is turned off")
+        );
         status.unavailable.pop();
         assert!(notice.line(&status).is_none());
     }

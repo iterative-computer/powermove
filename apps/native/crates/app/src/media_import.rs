@@ -58,26 +58,38 @@ impl Controller {
         } else {
             platform::import_media_paths(&window, &extensions())
         };
+        let document = self.published.as_ref().map(|p| p.snapshot.doc_id);
         cx.spawn(async move |this, cx| {
             if let Ok(paths) = rx.recv().await
                 && !paths.is_empty()
             {
-                let _ = this.update(cx, |v, cx| {
-                    let place_at = (place && replace.is_none() && v.places_imports()).then(|| v.time());
-                    if replace.is_none() {
-                        let plan = plan_import(paths, false);
-                        return v.bring(plan, place_at.map(|at| (at, None)), None, cx);
-                    }
-                    v.import(
-                        ImportRequest {
-                            paths,
-                            replace,
-                            place_at,
-                            ..Default::default()
-                        },
-                        cx,
-                    );
-                });
+                if replace.is_none() {
+                    // Sequence and folder detection enumerate directories;
+                    // never hold the picker continuation's UI turn for that.
+                    let plan = cx
+                        .background_executor()
+                        .spawn(async move { plan_import(paths, false) })
+                        .await;
+                    let _ = this.update(cx, |v, cx| {
+                        if v.published.as_ref().map(|p| p.snapshot.doc_id) == document {
+                            let place_at = (place && v.places_imports()).then(|| v.time());
+                            v.bring(plan, place_at.map(|at| (at, None)), None, cx);
+                        }
+                    });
+                } else {
+                    let _ = this.update(cx, |v, cx| {
+                        let place_at = (place && v.places_imports()).then(|| v.time());
+                        v.import(
+                            ImportRequest {
+                                paths,
+                                replace,
+                                place_at,
+                                ..Default::default()
+                            },
+                            cx,
+                        );
+                    });
+                }
             }
         })
         .detach();
@@ -255,7 +267,14 @@ impl Controller {
             .items
             .iter()
             .filter(|i| i.area != Area::Captions)
-            .map(|i| (i.area == Area::Audio, i.lane as u32, i.from, i.from + i.duration))
+            .map(|i| {
+                (
+                    i.area == Area::Audio,
+                    i.lane as u32,
+                    i.from,
+                    i.from + i.duration,
+                )
+            })
             .collect();
         Some(pm_builtins::media_import::TrackRun { occupied })
     }
@@ -545,12 +564,15 @@ impl Controller {
                     unreachable!("add_transition returns a single-edge transition");
                 };
                 return Ok(crate::transitions::Placed {
-                    commands: vec![EffectCommand::SetPairedTransition {
-                        left: outgoing.to_owned(),
-                        right: incoming.to_owned(),
-                        transition,
-                        offset: None,
-                    }.into()],
+                    commands: vec![
+                        EffectCommand::SetPairedTransition {
+                            left: outgoing.to_owned(),
+                            right: incoming.to_owned(),
+                            transition,
+                            offset: None,
+                        }
+                        .into(),
+                    ],
                     notice: None,
                 });
             }
@@ -568,11 +590,21 @@ impl Controller {
         }
         let kind = published.snapshot.root().and_then(|root| {
             let at = pm_kernel::model::find_layer(root, layer)?;
-            Some(pm_kernel::model::layer_at(root, &at)?.get("type")?.to_value().as_str()?.to_owned())
+            Some(
+                pm_kernel::model::layer_at(root, &at)?
+                    .get("type")?
+                    .to_value()
+                    .as_str()?
+                    .to_owned(),
+            )
         });
         let command: pm_kernel::Command = if kind.as_deref() == Some("audio") {
             let mut patch = pm_model::Map::new();
-            let field = if edge == Edge::In { "fadeIn" } else { "fadeOut" };
+            let field = if edge == Edge::In {
+                "fadeIn"
+            } else {
+                "fadeOut"
+            };
             patch.insert(field, pm_model::Value::Number(0.5));
             pm_kernel::ContentCommand::Set {
                 layer_id: layer.to_owned(),
@@ -612,8 +644,14 @@ impl Controller {
             _ => (drag.assets.clone(), vec![]),
         };
         let still = self.pro_media.preferences().still();
-        match pm_builtins::media_import::place_items(&published, &assets, &compositions, at, index, still)
-        {
+        match pm_builtins::media_import::place_items(
+            &published,
+            &assets,
+            &compositions,
+            at,
+            index,
+            still,
+        ) {
             Ok((layers, commands)) => {
                 let label = format!("Add {}", drag.name);
                 let plan = crate::layer_commands::Plan {
@@ -662,7 +700,25 @@ impl Controller {
                 self.import_captions(path, at, cx);
             }
         }
-        self.bring(plan_import(media, alt), place, folder, cx);
+        if media.is_empty() {
+            return;
+        }
+        // Directory enumeration belongs off the drop's UI turn. The document
+        // guard keeps a project switch during that scan from admitting the
+        // drop into the next project.
+        let document = self.published.as_ref().map(|p| p.snapshot.doc_id);
+        let scan = cx
+            .background_executor()
+            .spawn(async move { plan_import(media, alt) });
+        cx.spawn(async move |this, cx| {
+            let plan = scan.await;
+            let _ = this.update(cx, |v, cx| {
+                if v.published.as_ref().map(|p| p.snapshot.doc_id) == document {
+                    v.bring(plan, place, folder, cx);
+                }
+            });
+        })
+        .detach();
     }
     /// Imports what `plan` brings: kept folders into the Project panel, files
     /// placed at `place` (a time and a place in the stack), and the sequence
@@ -1090,8 +1146,7 @@ pub(crate) fn import_task(
     if queued > 0 {
         title.push_str(&format!(" · {queued} more waiting"));
     }
-    let progress =
-        (sequence.is_none() && total > 0).then(|| done.min(total) as f32 / total as f32);
+    let progress = (sequence.is_none() && total > 0).then(|| done.min(total) as f32 / total as f32);
     pm_shell::TaskStatus {
         title,
         detail: sequence.filter(|s| !s.is_empty()).unwrap_or(file),
@@ -1110,7 +1165,10 @@ mod task_tests {
         assert_eq!(t.detail, "clip.mov");
         assert_eq!(t.progress, Some(0.25));
         assert_eq!(t.pill(), "25%");
-        assert_eq!(t.cancel.as_ref().map(|c| c.1.as_str()), Some("cancelImport"));
+        assert_eq!(
+            t.cancel.as_ref().map(|c| c.1.as_str()),
+            Some("cancelImport")
+        );
         // Every file read: full, before the project takes them.
         assert_eq!(import_task((8, 8, String::new()), None, 0).pill(), "100%");
     }
@@ -1120,9 +1178,19 @@ mod task_tests {
         assert_eq!(starting.progress, None);
         assert_eq!(starting.pill(), "");
         assert_eq!(starting.title, "Importing… · 2 more waiting");
-        let encode = import_task((0, 1, "a_0001.png".into()), Some("Frame 40 of 300".into()), 0);
-        assert_eq!((encode.progress, encode.detail.as_str()), (None, "Frame 40 of 300"));
-        assert_eq!(import_task((0, 1, "a.mov".into()), None, 0).title, "Importing 1 file");
+        let encode = import_task(
+            (0, 1, "a_0001.png".into()),
+            Some("Frame 40 of 300".into()),
+            0,
+        );
+        assert_eq!(
+            (encode.progress, encode.detail.as_str()),
+            (None, "Frame 40 of 300")
+        );
+        assert_eq!(
+            import_task((0, 1, "a.mov".into()), None, 0).title,
+            "Importing 1 file"
+        );
     }
 }
 /// Whether copied files give the importer anything: a media file, or a

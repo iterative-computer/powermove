@@ -166,8 +166,10 @@ export async function publishExtensions(options: PublishExtensionsOptions): Prom
 export function publishBuiltins(options: PublishBuiltinsOptions): Promise<BuiltinPlan[]> {
   return publishExtensions({
     ...options,
+    // The built-ins publisher keeps its shipped `powermove` handle: existing databases and the
+    // reserved-id rule in src/routes/publish.ts know it, and renaming a publisher is a data migration.
     handle: 'powermove',
-    notes: options.notes ?? `Powermove ${options.appVersion}`,
+    notes: options.notes ?? `Forge ${options.appVersion}`,
     listing: (manifest) => ({
       name: manifest.name,
       tagline: manifest.description ?? manifest.name,

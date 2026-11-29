@@ -170,8 +170,12 @@ pub(crate) async fn recovery_answer<A>(
         if cancellation.as_mut().poll(cx).is_ready() {
             return std::task::Poll::Ready(Err(()));
         }
-        answer.as_mut().poll(cx).map(|answer| Ok(answer.ok().flatten()))
-    }).await
+        answer
+            .as_mut()
+            .poll(cx)
+            .map(|answer| Ok(answer.ok().flatten()))
+    })
+    .await
 }
 
 #[derive(Clone)]
@@ -515,7 +519,11 @@ fn restore_step(now: RestoreNow) -> RestoreStep {
     let open = !now.quitting
         && !now.busy
         && (now.shown || (now.spaced && (now.quiet || now.waited >= RESTORE_POSTPONE)));
-    if open { RestoreStep::Open } else { RestoreStep::Wait }
+    if open {
+        RestoreStep::Open
+    } else {
+        RestoreStep::Wait
+    }
 }
 
 /// Why a project opened as a copy, in user language (never the enum name):
@@ -540,7 +548,7 @@ pub fn copy_notice(decision: &pm_kernel::locks::OpenDecision) -> Option<&'static
             "This is a copy: the file is open somewhere else, so changes are kept in your projects. Use Save As to write a file."
         }
         UncertainLock => {
-            "This is a copy: Powermove couldn’t confirm the file isn’t open elsewhere, so changes are kept in your projects. Use Save As to write a file."
+            "This is a copy: Forge couldn’t confirm the file isn’t open elsewhere, so changes are kept in your projects. Use Save As to write a file."
         }
     })
 }
@@ -593,7 +601,7 @@ fn stranded_copies_alert(file: &str, copies: &[String]) -> crate::alert::Alert<b
     Alert::new(
         message,
         format!(
-            "Powermove opened this file as a copy before and kept your changes there instead of in the file: {which}. The file now opens and saves in place. The copy stays in your projects either way."
+            "Forge opened this file as a copy before and kept your changes there instead of in the file: {which}. The file now opens and saves in place. The copy stays in your projects either way."
         ),
         vec![
             Button::new("Open the Copy", true).default(),
@@ -816,9 +824,21 @@ impl pm_shell::integration::Integration for Bridge {
         );
         // Titles are profile registry metadata, available even while this
         // recovered window's own callbacks and panel runtime are loading.
-        for entry in v.kernel.state().registries.get("panels").into_iter().flatten().rev() {
+        for entry in v
+            .kernel
+            .state()
+            .registries
+            .get("panels")
+            .into_iter()
+            .flatten()
+            .rev()
+        {
             if !panels.iter().any(|(id, _)| id == &entry.id) {
-                if let Some(title) = entry.definition.get("title").and_then(pm_model::Value::as_str) {
+                if let Some(title) = entry
+                    .definition
+                    .get("title")
+                    .and_then(pm_model::Value::as_str)
+                {
                     panels.push((entry.id.clone(), title.to_owned()));
                 }
             }
@@ -846,7 +866,10 @@ impl pm_shell::integration::Integration for Bridge {
     }
     fn panels_loading(&self, cx: &App) -> bool {
         let v = self.0.read(cx);
-        v.extensions.host.as_ref().is_some_and(|host| !host.publication().settled)
+        v.extensions
+            .host
+            .as_ref()
+            .is_some_and(|host| !host.publication().settled)
     }
     fn remembered_panel_titles(&self, cx: &App) -> Vec<(String, String)> {
         crate::extensions::remembered_titles(&self.0.read(cx).profile)
@@ -906,7 +929,8 @@ impl pm_shell::integration::Integration for Bridge {
                 v.builtins.agent_shown = agent_shown;
                 cx.spawn(async move |this, cx| {
                     let _ = this.update(cx, |v, cx| v.update_builtins(cx));
-                }).detach();
+                })
+                .detach();
             }
             v.sync_agent_button(cx);
             let mut effective: Vec<String> = shown.iter().map(|id| (*id).to_owned()).collect();
@@ -980,7 +1004,8 @@ impl pm_shell::integration::Integration for Bridge {
         self.0.read(cx).extensions_listen()
     }
     fn surface_context_menu(&self, location: &'static str, at: (f32, f32), cx: &mut App) {
-        self.0.update(cx, |v, cx| v.open_surface_context_menu(location, at, cx));
+        self.0
+            .update(cx, |v, cx| v.open_surface_context_menu(location, at, cx));
     }
     fn extension_slot(
         &self,
@@ -1184,7 +1209,10 @@ mod first_save_tests {
     #[test]
     fn a_save_to_a_chosen_place_says_where() {
         let note = super::saved_where(std::path::Path::new("/Users/someone/Movies/Paper.pmv"));
-        assert_eq!(note, "Saved “Paper.pmv” in Movies. File ▸ Show in Finder shows it.");
+        assert_eq!(
+            note,
+            "Saved “Paper.pmv” in Movies. File ▸ Show in Finder shows it."
+        );
     }
 }
 /// A background project has a question: the editor in front says so once.
@@ -1205,7 +1233,10 @@ fn waiting_note(name: &str) -> String {
 /// `Closed { id: 3 }` print.
 fn raw_error(text: &str) -> bool {
     let text = text.trim();
-    let name: String = text.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
+    let name: String = text
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+        .collect();
     let rest = &text[name.len()..];
     name.chars().next().is_some_and(|c| c.is_ascii_uppercase())
         && !name.contains(' ')
@@ -1269,12 +1300,17 @@ mod raw_error_tests {
     }
     #[test]
     fn a_program_error_value_never_reads_as_status() {
-        for raw in [r#"Storage("Kernel state changed")"#, "GestureActive()", "Closed { id: 3 }", r#"Kernel("x")"#] {
+        for raw in [
+            r#"Storage("Kernel state changed")"#,
+            "GestureActive()",
+            "Closed { id: 3 }",
+            r#"Kernel("x")"#,
+        ] {
             assert!(super::raw_error(raw), "{raw}");
         }
         for plain in [
             "Saved · 868 layers · 26878 keyframes",
-            "Powermove didn’t quit: the Export sheet is open. Answer or close it, then quit again.",
+            "Forge didn’t quit: the Export sheet is open. Answer or close it, then quit again.",
             "Viewer: the effect (Deep Glow) is missing",
             "No project",
             "Couldn’t write the caption file.",
@@ -1344,9 +1380,10 @@ impl Controller {
             }
         }
         if unique.is_empty() {
-            self.action_toast = Some(cx.new(|cx| {
-                crate::action_toast::ToastView::notice(Some("lock.fill"), message, cx)
-            }));
+            self.action_toast =
+                Some(cx.new(|cx| {
+                    crate::action_toast::ToastView::notice(Some("lock.fill"), message, cx)
+                }));
         } else {
             let label = if unique.len() > 1 {
                 "Unlock All"
@@ -1423,7 +1460,10 @@ impl Controller {
                 layer.name.to_string_lossy(),
                 group.name.to_string_lossy()
             ),
-            (Some(layer), _) => format!("“{}” is locked — can't {action}", layer.name.to_string_lossy()),
+            (Some(layer), _) => format!(
+                "“{}” is locked — can't {action}",
+                layer.name.to_string_lossy()
+            ),
             _ => format!("That layer is locked — can't {action}"),
         };
         self.show_locked_toast(
@@ -1465,7 +1505,12 @@ impl Controller {
         if let Some(note) = &self.closing_note {
             return note.clone();
         }
-        if let Some(progress) = self.builtins.export_job.as_ref().and_then(|run| run.status()) {
+        if let Some(progress) = self
+            .builtins
+            .export_job
+            .as_ref()
+            .and_then(|run| run.status())
+        {
             return progress;
         }
         let preview_pause = self
@@ -1797,9 +1842,12 @@ impl Controller {
                 });
                 let Ok(current) = current else { break };
                 sequence = Some(current);
-                cx.background_executor().timer(std::time::Duration::from_millis(150)).await;
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(150))
+                    .await;
             }
-        }).detach();
+        })
+        .detach();
         self.load_recent(cx);
         match opening {
             Some(pending) => self.apply_pending(pending, cx),
@@ -2272,10 +2320,11 @@ impl Controller {
                 viewer_changed = true;
             }
         }
-        let focus_group = if document_changed || previous.as_ref().is_some_and(|old| {
-            pm_panel_timeline::focused_group_from_ui(&old.ui_state)
-                != pm_panel_timeline::focused_group_from_ui(&p.ui_state)
-        }) {
+        let focus_group = if document_changed
+            || previous.as_ref().is_some_and(|old| {
+                pm_panel_timeline::focused_group_from_ui(&old.ui_state)
+                    != pm_panel_timeline::focused_group_from_ui(&p.ui_state)
+            }) {
             crate::gizmo::focused_group(&p)
         } else {
             self.focus_group.clone()
@@ -2379,7 +2428,9 @@ impl Controller {
         if timeline_changed && let Some(timeline) = &self.builtins.timeline {
             timeline.update(cx, |t, cx| t.published(cx));
         }
-        if (gizmos_changed || viewer_changed) && let Some(gizmos) = &self.builtins.gizmos {
+        if (gizmos_changed || viewer_changed)
+            && let Some(gizmos) = &self.builtins.gizmos
+        {
             gizmos.update(cx, |g, cx| g.refresh(cx));
         }
         if !view_only {
@@ -2598,12 +2649,14 @@ impl Controller {
             .map(|t| t.read(cx).copied_keys())
             .unwrap_or_default();
         let (clipboard, text, cut_layers) = if keys.is_empty() {
-            let Some((copied, ids)) = layer_commands::copy_layers(
-                &published, pressed, cut, &self.media.originals,
-            ) else {
+            let Some((copied, ids)) =
+                layer_commands::copy_layers(&published, pressed, cut, &self.media.originals)
+            else {
                 return false;
             };
-            let text = copied.layers.iter()
+            let text = copied
+                .layers
+                .iter()
                 .filter_map(|layer| layer.get("name").and_then(pm_model::Value::as_str))
                 .collect::<Vec<_>>()
                 .join("\n");
@@ -2612,19 +2665,24 @@ impl Controller {
             if cut && self.disabled.contains("cutLayers") {
                 return false;
             }
-            (Clipboard::Keys(keys), "Powermove keyframes".to_owned(), None)
+            (Clipboard::Keys(keys), "Forge keyframes".to_owned(), None)
         };
         layer_commands::set_clipboard(clipboard);
         cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
         if cut {
             if let Some(layer_ids) = cut_layers {
                 let time = self.time();
-                self.run_layer_plan(layer_commands::Plan {
-                    label: "Cut".into(),
-                    commands: vec![pm_kernel::LayerCommand::DeleteAt { layer_ids, time }.into()],
-                    select: Some(Vec::new()),
-                    count_keys: None,
-                }, cx);
+                self.run_layer_plan(
+                    layer_commands::Plan {
+                        label: "Cut".into(),
+                        commands: vec![
+                            pm_kernel::LayerCommand::DeleteAt { layer_ids, time }.into(),
+                        ],
+                        select: Some(Vec::new()),
+                        count_keys: None,
+                    },
+                    cx,
+                );
             } else if let Some(timeline) = self.builtins.timeline.clone() {
                 let time = self.time();
                 timeline.update(cx, |t, cx| t.command("delete", time, None, false, cx));
@@ -2697,7 +2755,14 @@ impl Controller {
             return;
         };
         let still = self.pro_media.preferences().still();
-        match pm_builtins::media_import::place_items(published, assets, comps, self.time(), None, still) {
+        match pm_builtins::media_import::place_items(
+            published,
+            assets,
+            comps,
+            self.time(),
+            None,
+            still,
+        ) {
             Ok((layers, commands)) if !commands.is_empty() => self.run_layer_plan(
                 crate::layer_commands::Plan {
                     label: "Add to Timeline".into(),
@@ -2799,7 +2864,14 @@ impl Controller {
                         return;
                     }
                     v.call(Call::OpenComposition { comp_id, document }, cx);
-                    v.call(SelectionCall::Layers { ids: layers, add: false }.into(), cx);
+                    v.call(
+                        SelectionCall::Layers {
+                            ids: layers,
+                            add: false,
+                        }
+                        .into(),
+                        cx,
+                    );
                 }
                 Some(Err(e)) => {
                     v.message = format!("{e:?}");
@@ -3173,7 +3245,8 @@ impl Controller {
                 });
                 // The window went: nothing will adopt the session.
                 if adopted.is_err()
-                    && let Some((ShellReply::Opened { session, .. }, _, _)) = reply.borrow_mut().take()
+                    && let Some((ShellReply::Opened { session, .. }, _, _)) =
+                        reply.borrow_mut().take()
                 {
                     drop(kernel.shell(ShellCall::Close(session)).await);
                 }
@@ -3273,20 +3346,36 @@ impl Controller {
                         v.recovery_pending = true;
                         v.recovery_cancel = Some(cancel);
                         let kind = match reply {
-                            ShellReply::RecoveryRequired { recovery: RecoveryResult::Recovered { .. }, .. } => "recover",
-                            ShellReply::RecoveryRequired { recovery: RecoveryResult::OfferCopy { .. }, .. } => "offer_copy",
-                            ShellReply::RecoveryRequired { recovery: RecoveryResult::Unrecoverable { .. }, .. } => "unrecoverable",
-                            ShellReply::RecoveryRequired { recovery: RecoveryResult::FromOtherFile { .. }, .. } => "other_file",
+                            ShellReply::RecoveryRequired {
+                                recovery: RecoveryResult::Recovered { .. },
+                                ..
+                            } => "recover",
+                            ShellReply::RecoveryRequired {
+                                recovery: RecoveryResult::OfferCopy { .. },
+                                ..
+                            } => "offer_copy",
+                            ShellReply::RecoveryRequired {
+                                recovery: RecoveryResult::Unrecoverable { .. },
+                                ..
+                            } => "unrecoverable",
+                            ShellReply::RecoveryRequired {
+                                recovery: RecoveryResult::FromOtherFile { .. },
+                                ..
+                            } => "other_file",
                             _ => "none",
                         };
-                        v.open_timer.mark("recovery_question", serde_json::json!({"kind":kind}));
+                        v.open_timer
+                            .mark("recovery_question", serde_json::json!({"kind":kind}));
                         v.mcp.awaiting_recovery(Some(name.clone()));
                         // Mark the project while its question waits for the front.
                         let hidden = !v.host.borrow().window.isKeyWindow();
                         if hidden {
                             v.host.borrow().set_attention(true);
                         }
-                        let answer = recovery.alert.clone().background_sheet(&v.host.borrow().window, cx);
+                        let answer = recovery
+                            .alert
+                            .clone()
+                            .background_sheet(&v.host.borrow().window, cx);
                         (answer, hidden)
                     });
                     // ... and the window in front says so, once.
@@ -3301,14 +3390,22 @@ impl Controller {
                                 cancelled = true;
                                 // Await acknowledgement before releasing the fence:
                                 // no prepared file lock can outlive this open.
-                                let _ = kernel.shell(ShellCall::CancelRecovery { ticket: ticket.clone() }).await;
+                                let _ = kernel
+                                    .shell(ShellCall::CancelRecovery {
+                                        ticket: ticket.clone(),
+                                    })
+                                    .await;
                                 None
                             }
                         },
                         Err(_) => {
-                            let _ = kernel.shell(ShellCall::CancelRecovery { ticket: ticket.clone() }).await;
+                            let _ = kernel
+                                .shell(ShellCall::CancelRecovery {
+                                    ticket: ticket.clone(),
+                                })
+                                .await;
                             None
-                        },
+                        }
                     };
                     let _ = this.update(cx, |v, _| {
                         v.mcp.awaiting_recovery(None);
@@ -3627,7 +3724,11 @@ impl Controller {
                     .iter()
                     .find_map(|(why, path)| path.clone().filter(|_| why != "trashed"))
                     .or(v.path.clone());
-                Some((alert.background_sheet(&v.host.borrow().window, cx), reveal, told))
+                Some((
+                    alert.background_sheet(&v.host.borrow().window, cx),
+                    reveal,
+                    told,
+                ))
             }) else {
                 return;
             };
@@ -4582,7 +4683,7 @@ impl Controller {
                     ),
                 );
                 self.message =
-                    format!("Powermove couldn’t protect your latest change to “{name}”. Save now.");
+                    format!("Forge couldn’t protect your latest change to “{name}”. Save now.");
                 if std::mem::replace(&mut self.unprotected, true) {
                     // Already said, and still showing in the subtitle.
                     return;
@@ -4665,12 +4766,9 @@ impl Controller {
                 })
                 .await;
             let rx = this
-                .update(cx, |v, _| platform::paths_named_in(
-                    &v.host.borrow().window,
-                    true,
-                    &name,
-                    Some(&folder),
-                ))
+                .update(cx, |v, _| {
+                    platform::paths_named_in(&v.host.borrow().window, true, &name, Some(&folder))
+                })
                 .ok();
             let Some(rx) = rx else {
                 let _ = this.update(cx, |v, cx| {
@@ -4753,9 +4851,13 @@ impl Controller {
                 .is_some_and(|view| view.update(cx, |v, cx| v.cite_selection(window, cx)));
         }
         if matches!(cmd.name.as_str(), "copyLayers" | "contextCopy") && cmd.args.is_empty() {
-            if self.builtins.views.get("agent").cloned().is_some_and(|view| {
-                view.update(cx, |v, cx| v.copy_selection(window, cx))
-            }) {
+            if self
+                .builtins
+                .views
+                .get("agent")
+                .cloned()
+                .is_some_and(|view| view.update(cx, |v, cx| v.copy_selection(window, cx)))
+            {
                 return true;
             }
         }
@@ -4796,11 +4898,19 @@ impl Controller {
             self.dismiss_part_picker(id, cx);
             return true;
         }
-        if let Some(id) = cmd.name.strip_prefix("dismissAgentPicker:").and_then(|id| id.parse().ok()) {
+        if let Some(id) = cmd
+            .name
+            .strip_prefix("dismissAgentPicker:")
+            .and_then(|id| id.parse().ok())
+        {
             self.dismiss_agent_picker(id);
             return true;
         }
-        if let Some(id) = cmd.name.strip_prefix("dismissFontPicker:").and_then(|id| id.parse().ok()) {
+        if let Some(id) = cmd
+            .name
+            .strip_prefix("dismissFontPicker:")
+            .and_then(|id| id.parse().ok())
+        {
             self.dismiss_font_picker(id);
             return true;
         }
@@ -4853,7 +4963,12 @@ impl Controller {
                 let Some(published) = self.published.as_ref() else {
                     return false;
                 };
-                let rows = crate::layer_commands::layer_menu(published, id, self.time(), crate::layer_commands::can_paste());
+                let rows = crate::layer_commands::layer_menu(
+                    published,
+                    id,
+                    self.time(),
+                    crate::layer_commands::can_paste(),
+                );
                 let items = rows
                     .iter()
                     .find(|row| row["label"] == "Parent")
@@ -5137,7 +5252,11 @@ impl Controller {
         match crate::layer_commands::route(&cmd.name, &cmd.args) {
             Some(Route::Plan(name)) => return self.run_plan(name, &cmd.args, cx),
             Some(Route::Copy { cut }) => {
-                return self.copy_selection(cut, cmd.args.first().and_then(serde_json::Value::as_str), cx);
+                return self.copy_selection(
+                    cut,
+                    cmd.args.first().and_then(serde_json::Value::as_str),
+                    cx,
+                );
             }
             Some(Route::Paste) => return self.paste_clipboard(cx),
             Some(Route::Timeline { frames, shift }) => {
@@ -6160,7 +6279,7 @@ mod save_note_tests {
             OpenFailure::Service(ServiceErrorCode::InvalidData)
         );
         let alert = crate::surfaces::documents::open_error("p", OpenFailure::AccessRefused, true);
-        assert_eq!(alert.message, "Powermove isn’t allowed to open “p”.");
+        assert_eq!(alert.message, "Forge isn’t allowed to open “p”.");
     }
     // `gpui::*` above exports a `test` macro; name the built-in explicitly.
     #[::core::prelude::v1::test]
@@ -6408,17 +6527,33 @@ mod restore_tests {
     #[test]
     fn a_deferred_tab_opens_when_quiet_or_after_its_postponement() {
         assert_eq!(restore_step(now()), RestoreStep::Wait);
-        assert_eq!(restore_step(RestoreNow { quiet: true, ..now() }), RestoreStep::Open);
-        let late = RestoreNow { waited: RESTORE_POSTPONE, ..now() };
+        assert_eq!(
+            restore_step(RestoreNow {
+                quiet: true,
+                ..now()
+            }),
+            RestoreStep::Open
+        );
+        let late = RestoreNow {
+            waited: RESTORE_POSTPONE,
+            ..now()
+        };
         assert_eq!(restore_step(late), RestoreStep::Open, "quiet never came");
         assert_eq!(
-            restore_step(RestoreNow { spaced: false, ..late }),
+            restore_step(RestoreNow {
+                spaced: false,
+                ..late
+            }),
             RestoreStep::Wait,
             "inside another's spacing"
         );
         // Selected, it opens at once, quiet or not, spaced or not.
         assert_eq!(
-            restore_step(RestoreNow { shown: true, spaced: false, ..now() }),
+            restore_step(RestoreNow {
+                shown: true,
+                spaced: false,
+                ..now()
+            }),
             RestoreStep::Open
         );
     }
@@ -6427,16 +6562,38 @@ mod restore_tests {
     /// another open) defers them until it is answered (PM-453 review).
     #[test]
     fn a_quit_or_a_recover_question_holds_deferred_opens() {
-        let ready = RestoreNow { quiet: true, waited: RESTORE_POSTPONE, ..now() };
+        let ready = RestoreNow {
+            quiet: true,
+            waited: RESTORE_POSTPONE,
+            ..now()
+        };
         for held in [
-            RestoreNow { quitting: true, ..ready },
-            RestoreNow { quitting: true, shown: true, ..ready },
-            RestoreNow { busy: true, ..ready },
-            RestoreNow { busy: true, shown: true, ..ready },
+            RestoreNow {
+                quitting: true,
+                ..ready
+            },
+            RestoreNow {
+                quitting: true,
+                shown: true,
+                ..ready
+            },
+            RestoreNow {
+                busy: true,
+                ..ready
+            },
+            RestoreNow {
+                busy: true,
+                shown: true,
+                ..ready
+            },
         ] {
             assert_eq!(restore_step(held), RestoreStep::Wait);
         }
-        assert_eq!(restore_step(ready), RestoreStep::Open, "the quit was cancelled");
+        assert_eq!(
+            restore_step(ready),
+            RestoreStep::Open,
+            "the quit was cancelled"
+        );
     }
 }
 
@@ -6475,7 +6632,11 @@ fn delete_media_question(name: Option<&str>, count: usize, references: usize) ->
             format!("Delete “{name}”?"),
             format!(
                 "This also removes {references} {} this media. You can undo this.",
-                if references == 1 { "layer that uses" } else { "layers that use" }
+                if references == 1 {
+                    "layer that uses"
+                } else {
+                    "layers that use"
+                }
             ),
         ),
         None => (
@@ -6516,6 +6677,9 @@ mod delete_media_question_tests {
             super::delete_media_question(Some("Sky.png"), 1, 3).1,
             "This also removes 3 layers that use this media. You can undo this."
         );
-        assert_eq!(super::delete_media_question(None, 4, 2).0, "Delete 4 media files?");
+        assert_eq!(
+            super::delete_media_question(None, 4, 2).0,
+            "Delete 4 media files?"
+        );
     }
 }

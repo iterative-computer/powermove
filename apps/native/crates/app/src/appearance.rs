@@ -20,7 +20,11 @@ impl Mode {
     /// The profile's choice; anything else (unset, unknown) follows the Mac,
     /// as v1 did.
     pub fn of(state: &StateSnapshot) -> Mode {
-        match state.settings.get("themeMode").and_then(pm_model::Value::as_str) {
+        match state
+            .settings
+            .get("themeMode")
+            .and_then(pm_model::Value::as_str)
+        {
             Some("light") => Mode::Light,
             Some("dark") => Mode::Dark,
             _ => Mode::System,
@@ -81,7 +85,12 @@ mod tests {
     fn the_profiles_choice_and_match_system_otherwise() {
         let mut state = pm_kernel::state::StateSnapshot::default();
         assert_eq!(Mode::of(&state), Mode::System);
-        for (value, mode) in [("light", Mode::Light), ("dark", Mode::Dark), ("system", Mode::System), ("sepia", Mode::System)] {
+        for (value, mode) in [
+            ("light", Mode::Light),
+            ("dark", Mode::Dark),
+            ("system", Mode::System),
+            ("sepia", Mode::System),
+        ] {
             std::sync::Arc::make_mut(&mut state.settings)
                 .insert("themeMode".into(), pm_model::Value::from(value));
             assert_eq!(Mode::of(&state), mode, "{value}");

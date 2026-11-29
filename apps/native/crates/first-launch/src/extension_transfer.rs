@@ -204,10 +204,10 @@ pub fn scan(config: &Config) -> Result<Scan> {
                     }
                     return Ok((
                         ScanStatus::Skipped,
-                        "You changed it in Powermove, so your copy is kept.".into(),
+                        "You changed it in Forge, so your copy is kept.".into(),
                     ));
                 }
-                return Ok((ScanStatus::AlreadyPresent, "Already in Powermove.".into()));
+                return Ok((ScanStatus::AlreadyPresent, "Already in Forge.".into()));
             }
             let receipt = state
                 .extension_receipts
@@ -220,7 +220,7 @@ pub fn scan(config: &Config) -> Result<Scan> {
             {
                 return Ok((
                     ScanStatus::Skipped,
-                    "Powermove already has a different extension with this name, so yours is kept."
+                    "Forge already has a different extension with this name, so yours is kept."
                         .into(),
                 ));
             }
@@ -228,7 +228,7 @@ pub fn scan(config: &Config) -> Result<Scan> {
                 if current != receipt.hash {
                     return Ok((
                         ScanStatus::Skipped,
-                        "You changed it in Powermove, so your copy is kept.".into(),
+                        "You changed it in Forge, so your copy is kept.".into(),
                     ));
                 }
                 Ok((

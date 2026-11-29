@@ -40,6 +40,8 @@ try {
 } finally {
   await pool.end();
 }
+// POWERMOVE_REGISTRY_* keep their legacy names: the v1 desktop's publish script (the consumer
+// of the environment below, and of this line when a developer pastes it) reads exactly those.
 console.log(`POWERMOVE_REGISTRY_TOKEN=${judeToken}`);
 console.log(`MARA_REGISTRY_TOKEN=${maraToken}`);
 

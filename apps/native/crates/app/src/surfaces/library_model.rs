@@ -227,7 +227,14 @@ impl Query {
                     Section::Deleted => row.trashed,
                     Section::All => !row.trashed,
                     Section::Recents => !row.trashed && snapshot.recents.contains(&row.id),
-                }) && row.name.to_lowercase().contains(&text)
+                }) && {
+                    // Cards may show the backing file's name for projects
+                    // still called Untitled. Searching has to find what the
+                    // person can read, not only the hidden library name.
+                    text.is_empty()
+                        || row.name.to_lowercase().contains(&text)
+                        || row.title().to_lowercase().contains(&text)
+                }
             })
             .cloned()
             .collect();
@@ -351,7 +358,7 @@ pub fn trash_alert(name: &str) -> Alert<bool> {
 pub fn delete_alert(name: &str) -> Alert<bool> {
     Alert::new(
         format!("Delete “{name}” forever?"),
-        "The project is archived in Powermove’s storage and can’t be opened from Home again.",
+        "The project is archived in Forge’s storage and can’t be opened from Home again.",
         vec![
             Button::new("Cancel", false).default().cancel(),
             Button::new("Delete Forever", true).destructive(),
@@ -395,7 +402,10 @@ pub fn error_alert(code: ServiceErrorCode, name: &str) -> Alert<bool> {
 pub enum Failure {
     Service(ServiceErrorCode),
     /// Preserve the kernel's diagnostic locally while retaining typed copy.
-    Kernel { code: ServiceErrorCode, detail: String },
+    Kernel {
+        code: ServiceErrorCode,
+        detail: String,
+    },
     /// Inspectable technical reason, never used as product copy.
     Unsupported(&'static str),
     Stale,
@@ -451,8 +461,15 @@ mod original_name_tests {
         assert_eq!(super::shown_name("Untitled", Some(file)), "RC Edit");
         assert_eq!(super::shown_name("Untitled 3", Some(file)), "RC Edit");
         assert_eq!(super::shown_name("Untitled", None), "Untitled");
-        assert_eq!(super::shown_name("Launch", Some(file)), "Launch", "a name of its own stays");
-        assert_eq!(super::shown_name("Run6 — Native — Native", None), "Run6 — Native");
+        assert_eq!(
+            super::shown_name("Launch", Some(file)),
+            "Launch",
+            "a name of its own stays"
+        );
+        assert_eq!(
+            super::shown_name("Run6 — Native — Native", None),
+            "Run6 — Native"
+        );
     }
     #[test]
     fn words_editor_title_keeps_only_one_shipped_copy_suffix() {

@@ -17,15 +17,11 @@
 use super::SurfaceView;
 use crate::v4_control::Kind;
 use gpui::{
-    AnyElement, Display, FlexDirection, IntoElement, ParentElement, Position, ScrollHandle,
-    Styled, Window, canvas, div, px,
+    AnyElement, Display, FlexDirection, IntoElement, ParentElement, Position, ScrollHandle, Styled,
+    Window, canvas, div, px,
 };
 use pm_surface::Id;
-use std::{
-    cell::RefCell,
-    collections::HashMap,
-    rc::Rc,
-};
+use std::{cell::RefCell, collections::HashMap, rc::Rc};
 
 /// Panels with more nodes than this make a row's native controls when the
 /// row is first built (Settings › Shortcuts has about 2,600; other pages
@@ -75,12 +71,9 @@ impl Cull {
     pub(super) fn outer_mark(&self) -> Option<AnyElement> {
         let (handle, then) = self.outer.clone()?;
         Some(
-            canvas(
-                move |_, _, _| then.set(clamped(&handle)),
-                |_, _, _, _| {},
-            )
-            .absolute()
-            .into_any_element(),
+            canvas(move |_, _, _| then.set(clamped(&handle)), |_, _, _, _| {})
+                .absolute()
+                .into_any_element(),
         )
     }
     /// Forgets nodes that are gone.
@@ -171,7 +164,8 @@ impl SurfaceView {
             let window_height = f32::from(window.viewport_size().height);
             for (scroller, handle) in scrollers {
                 let bounds = handle.bounds();
-                if bounds.size.height <= px(0.) || focused.is_some_and(|f| self.inside(f, scroller)) {
+                if bounds.size.height <= px(0.) || focused.is_some_and(|f| self.inside(f, scroller))
+                {
                     continue;
                 }
                 // What shows of the scroller's content: its part inside the
@@ -181,9 +175,11 @@ impl SurfaceView {
                 // moved by the steps of a body around the panel since.
                 // Offsets as the layout will clamp them: a step can leave one
                 // past its end (or above the top) until the next layout.
-                let moved = self.cull.outer.as_ref().map_or(0., |(outer, then)| {
-                    clamped(outer) - then.get()
-                });
+                let moved = self
+                    .cull
+                    .outer
+                    .as_ref()
+                    .map_or(0., |(outer, then)| clamped(outer) - then.get());
                 let (top, offset) = (f32::from(bounds.origin.y) + moved, clamped(&handle));
                 let from = top.max(0.) - top - offset;
                 let to = (top + f32::from(bounds.size.height)).min(window_height) - top - offset;
@@ -196,7 +192,14 @@ impl SurfaceView {
                 let near = (from - margin, to + margin);
                 let mut budget = MEASURE_PER_FRAME;
                 let before = self.cull.culled.len();
-                self.flow(scroller, (scroller, &handle), 0., near, &extents, &mut budget);
+                self.flow(
+                    scroller,
+                    (scroller, &handle),
+                    0.,
+                    near,
+                    &extents,
+                    &mut budget,
+                );
                 if self.cull.culled.len() > before {
                     self.cull.culled_in.insert(scroller);
                 }
@@ -221,11 +224,13 @@ impl SurfaceView {
                     )
                 })
                 .collect();
-            crate::diag::line(serde_json::json!({"ui": "cull", "nodes": self.prepared.nodes.len(),
+            crate::diag::line(
+                serde_json::json!({"ui": "cull", "nodes": self.prepared.nodes.len(),
                 "culled": self.cull.culled.len(), "measured": self.cull.measured.len(),
                 "known": self.cull.extents.borrow().len(), "pending": self.cull.pending,
                 "scrollers": format!("{scrollers:?}"), "grows": self.grows,
-                "window": f32::from(window.viewport_size().height), "panel": self.publication.panel.as_str()}));
+                "window": f32::from(window.viewport_size().height), "panel": self.publication.panel.as_str()}),
+            );
         }
         // The controls of rows built now that were never built before.
         let due: Vec<(Id, Kind)> = self
@@ -282,7 +287,10 @@ impl SurfaceView {
             let mut tallest = 0f32;
             for &child in &node.children {
                 if prepared.node(child).is_some_and(|c| {
-                    !c.hidden && !c.is_plain_text && c.virtual_window.is_none() && c.native.is_none()
+                    !c.hidden
+                        && !c.is_plain_text
+                        && c.virtual_window.is_none()
+                        && c.native.is_none()
                 }) {
                     tallest = tallest.max(self.flow(child, scroller, top, near, extents, budget));
                 }
@@ -480,10 +488,7 @@ impl SurfaceView {
 /// column).
 fn stacks(style: &gpui::StyleRefinement) -> bool {
     match style.display {
-        Some(Display::Flex) => matches!(
-            style.flex_direction,
-            Some(FlexDirection::Column)
-        ),
+        Some(Display::Flex) => matches!(style.flex_direction, Some(FlexDirection::Column)),
         Some(Display::Block) | None => true,
         _ => false,
     }

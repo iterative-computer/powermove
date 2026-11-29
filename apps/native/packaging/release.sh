@@ -1,14 +1,14 @@
 #!/bin/bash
-# Builds, bundles, signs, archives and writes the feeds of a Powermove V2
+# Builds, bundles, signs, archives and writes the feeds of a Forge V2
 # release. The release workflow and a local dry run use the same steps.
 # Nothing here notarizes, tags, uploads or publishes (package.py notarize and
 # the workflow's publish job do, after approval).
 #
 #   release.sh build                 release binaries (app with telemetry and the real Aero core,
 #                                    Store helper, shader compiler) in $CARGO_TARGET_DIR/release
-#   release.sh app <new-folder>      <folder>/Powermove.app with Sparkle, signed; on a Developer ID
+#   release.sh app <new-folder>      <folder>/Forge.app with Sparkle, signed; on a Developer ID
 #                                    signature it must pass V1's Squirrel.Mac requirement
-#   release.sh archive <app> <new-folder>   Powermove-<v>-mac-arm64.zip (both updaters) and .dmg
+#   release.sh archive <app> <new-folder>   Forge-<v>-mac-arm64.zip (both updaters) and .dmg
 #   release.sh feeds <zip> <new-folder>     latest-mac.yml, beta-mac.yml (V1) and appcast.xml (V2)
 #
 # Inputs (environment):
@@ -22,7 +22,7 @@
 #                        PM_RELEASE_EPHEMERAL_KEY=1 (dry runs): a throwaway key signs feeds that
 #                        are never published, since the real key lives only in the release environment
 #   PM_FFMPEG_DIR PM_TRANSCRIBE_RUNTIME PM_CODEX_VENDOR PM_CLAUDE_RUNTIME   bundled runtimes
-#   PM_RELEASE_REPO (default iterative-computer/powermove), PM_RELEASE_NOTES (Markdown file)
+#   PM_RELEASE_REPO (default iterative-computer/powermove, the existing release location), PM_RELEASE_NOTES (Markdown file)
 #   PM_CARGO             the cargo command (default cargo; a shared Mac passes its slot wrapper)
 #   Local proofs only: PM_RELEASE_BUNDLE_ID (a dev bundle's own com.powermove.native.dev.<name>)
 #   and PM_RELEASE_PROFILE=debug (bundle debug binaries; the lane fakes need debug assertions)
@@ -60,7 +60,7 @@ app)
   out=${2:?new folder}
   [ -e "$out" ] && { echo "release: $out exists" >&2; exit 1; }
   mkdir -p "$out"
-  app="$out/Powermove.app"
+  app="$out/Forge.app"
   package bundle --executable "$release/powermove-native" --destination "$app" \
     --channel "$channel" --version "$PM_RELEASE_VERSION" --build "$PM_RELEASE_VERSION" \
     --sparkle-framework "$SPARKLE_DIR/Sparkle.framework" \
@@ -86,8 +86,8 @@ archive)
   app=${2:?app}; out=${3:?new folder}
   [ -e "$out" ] && { echo "release: $out exists" >&2; exit 1; }
   mkdir -p "$out"
-  package transition-zip "$app" "$out/Powermove-$PM_RELEASE_VERSION-mac-arm64.zip"
-  package dmg "$app" "$out/Powermove-$PM_RELEASE_VERSION-mac-arm64.dmg"
+  package transition-zip "$app" "$out/Forge-$PM_RELEASE_VERSION-mac-arm64.zip"
+  package dmg "$app" "$out/Forge-$PM_RELEASE_VERSION-mac-arm64.dmg"
   ;;
 feeds)
   version
@@ -95,7 +95,7 @@ feeds)
   zip=${2:?zip}; out=${3:?new folder}
   scratch=$(mktemp -d)
   trap 'rm -rf "$scratch"' EXIT
-  unzip -p "$zip" Powermove.app/Contents/Info.plist > "$scratch/Info.plist"
+  unzip -p "$zip" Forge.app/Contents/Info.plist > "$scratch/Info.plist"
   baked=$(/usr/libexec/PlistBuddy -c "Print :SUPublicEDKey" "$scratch/Info.plist")
   if [ "${PM_RELEASE_EPHEMERAL_KEY:-}" = 1 ]; then
     openssl=$(python3 -c "import importlib.util as u,sys; s=u.spec_from_file_location('p',sys.argv[1]); m=u.module_from_spec(s); s.loader.exec_module(m); print(m.openssl())" "$here/package.py")

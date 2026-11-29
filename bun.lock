@@ -3,7 +3,7 @@
   "configVersion": 1,
   "workspaces": {
     "": {
-      "name": "powermove-monorepo",
+      "name": "forge-monorepo",
     },
     "apps/admin": {
       "name": "@powermove/admin",
@@ -52,7 +52,7 @@
       },
     },
     "apps/www": {
-      "name": "@powermove/www",
+      "name": "@forge/www",
       "version": "0.0.0",
       "dependencies": {
         "@lucide/svelte": "1.45.0",
@@ -215,6 +215,8 @@
 
     "@esbuild/win32-x64": ["@esbuild/win32-x64@0.25.12", "", { "os": "win32", "cpu": "x64" }, "sha512-alJC0uCZpTFrSL0CCDjcgleBXPnCrEAhTBILpeAp7M/OFgoqtAetfBzX0xM00MUsVVPpVjlPuMbREqnZCXaTnA=="],
 
+    "@forge/www": ["@forge/www@workspace:apps/www"],
+
     "@hono/zod-validator": ["@hono/zod-validator@0.9.1", "", { "peerDependencies": { "hono": ">=4.11.2", "zod": "^3.25.0 || ^4.0.0" } }, "sha512-iiv6w0qrIc0arfvCtUqBWsvl4fXjzaTcQcCJTTtCnkawF9HHGE+KjEl0ox3gQJ6rKZEgE3mLExlQCF72M+mNuw=="],
 
     "@img/colour": ["@img/colour@1.1.0", "", {}, "sha512-Td76q7j57o/tLVdgS746cYARfSyxk8iEfRxewL9h4OMzYhbW4TAcppl0mT4eyqXddh6L/jwoM75mo7ixa/pCeQ=="],
@@ -314,8 +316,6 @@
     "@powermove/registry": ["@powermove/registry@workspace:packages/registry"],
 
     "@powermove/tokens": ["@powermove/tokens@workspace:packages/tokens"],
-
-    "@powermove/www": ["@powermove/www@workspace:apps/www"],
 
     "@rollup/rollup-android-arm-eabi": ["@rollup/rollup-android-arm-eabi@4.63.2", "", { "os": "android", "cpu": "arm" }, "sha512-Xa6RDoWa+hNiX6PgsljlH6W75RaONx3y6PVlbLhkEWW+GaPQ3dP5gwbL/erAzQHWwkvW5UxdD5l87Qx2FAQ/4A=="],
 

@@ -35,17 +35,19 @@ fn cut(text: &str, max: usize) -> String {
         .collect()
 }
 pub fn index(raw: &Value) -> Value {
-    let entries = raw.as_array().cloned().unwrap_or_default();
+    // The index is a read model over the document's entries. Sort references
+    // and let serialization copy only the rows the response actually exposes;
+    // cloning every entry first doubles the work for a full memory store.
+    let entries = raw.as_array().map(Vec::as_slice).unwrap_or(&[]);
     let mut recent = entries
         .iter()
         .filter(|e| !standing(e) && e["kind"] != "open")
-        .cloned()
         .collect::<Vec<_>>();
     sort_recent(&mut recent);
     recent.truncate(8);
     json!({"total":entries.len(),"goal":entries.iter().find(|e|e["kind"]=="goal"),"constraints":entries.iter().filter(|e|e["kind"]=="constraint").collect::<Vec<_>>(),"open":entries.iter().filter(|e|e["kind"]=="open"&&e["resolved"]!=true).collect::<Vec<_>>(),"recent":recent})
 }
-fn sort_recent(entries: &mut [Value]) {
+fn sort_recent(entries: &mut [&Value]) {
     entries.sort_by(|a, b| {
         b["updatedAt"]
             .as_f64()
@@ -259,4 +261,50 @@ pub fn agent_snapshot_model(project: &pm_model::Value) -> pm_model::Value {
     redact(&mut snapshot, false);
     strip_retired_captions(&mut snapshot);
     snapshot
+}
+
+#[cfg(test)]
+mod index_tests {
+    #[test]
+    fn index_reads_without_cloning_semantics() {
+        let entries = serde_json::json!([
+            {"id":"g","kind":"goal","text":"Goal","updatedAt":1},
+            {"id":"c","kind":"constraint","text":"Constraint","updatedAt":2},
+            {"id":"o","kind":"open","text":"Open","updatedAt":3},
+            {"id":"closed","kind":"open","text":"Closed","resolved":true,"updatedAt":4},
+            {"id":"old","kind":"feedback","text":"Old","updatedAt":5},
+            {"id":"new","kind":"decision","text":"New","updatedAt":7},
+            {"id":"middle","kind":"rejected","text":"Middle","updatedAt":6}
+        ]);
+        let index = super::index(&entries);
+        assert_eq!(index["total"], 7);
+        assert_eq!(index["goal"]["id"], "g");
+        assert_eq!(
+            index["constraints"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|e| e["id"].as_str())
+                .collect::<Vec<_>>(),
+            vec![Some("c")]
+        );
+        assert_eq!(
+            index["open"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|e| e["id"].as_str())
+                .collect::<Vec<_>>(),
+            vec![Some("o")]
+        );
+        assert_eq!(
+            index["recent"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|e| e["id"].as_str())
+                .collect::<Vec<_>>(),
+            vec![Some("new"), Some("middle"), Some("old")]
+        );
+    }
 }

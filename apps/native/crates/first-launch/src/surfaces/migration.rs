@@ -216,24 +216,24 @@ impl Model {
             .as_ref()
             .filter(|_| matches!(self.gate, Gate::Copying | Gate::Resuming | Gate::Pausing));
         let (title, line, status, buttons, default): (String, String, Option<String>, Vec<Button>, Option<&'static str>) = match self.gate {
-            _ if let Some(folder) = waiting_folder => ("Waiting for macOS".into(), format!("macOS is asking whether Powermove can open your files in {folder}. Choose Allow in its dialog. If you don’t see it, it may be behind this window."), Some("Waiting for your answer…".into()), vec![Button::new("skip_folder", "Skip These Files")], None),
-            Gate::WaitingLocal => ("Quit the original app to continue".into(), "Powermove copies your library while the original app is closed. Save your work there and quit it.".into(), Some("Waiting for the original app to quit…".into()), vec![], None),
+            _ if let Some(folder) = waiting_folder => ("Waiting for macOS".into(), format!("macOS is asking whether Forge can open your files in {folder}. Choose Allow in its dialog. If you don’t see it, it may be behind this window."), Some("Waiting for your answer…".into()), vec![Button::new("skip_folder", "Skip These Files")], None),
+            Gate::WaitingLocal => ("Quit the original app to continue".into(), "Forge copies your library while the original app is closed. Save your work there and quit it.".into(), Some("Waiting for the original app to quit…".into()), vec![], None),
             Gate::WaitingUnknown => ("The original app might still be open".into(), "It looks like the original app is using this library, possibly on another Mac. Close it there, then check again.".into(), None, vec![Button::new("check_again", "Check Again")], Some("check_again")),
             Gate::Copying | Gate::Resuming => ("Copying your library".into(), UNCHANGED.into(), if self.gate == Gate::Resuming { Some("Picking up where it stopped…".into()) } else { self.progress.as_ref().map(Progress::status) }, vec![Button::new("pause", "Pause")], None),
             Gate::Pausing => ("Copying your library".into(), UNCHANGED.into(), Some("Pausing…".into()), vec![Button { id: "pause", label: "Pause", enabled: false }], None),
             Gate::Paused => ("Copying is paused".into(), "It picks up where it stopped. You can quit and come back.".into(), self.progress.as_ref().map(Progress::status), vec![Button::new("resume", "Resume")], Some("resume")),
-            Gate::FolderAccess => ("Allow access to your media".into(), format!("Some of your original media is in {}, which macOS protects. When you continue, macOS asks whether Powermove can open {}. Choose Allow.", folder_names(&self.folders), if self.folders.len() == 1 { "it" } else { "them" }), None, vec![Button::new("skip_folders", "Skip These Files"), Button::new("allow_folders", "Continue")], Some("allow_folders")),
+            Gate::FolderAccess => ("Allow access to your media".into(), format!("Some of your original media is in {}, which macOS protects. When you continue, macOS asks whether Forge can open {}. Choose Allow.", folder_names(&self.folders), if self.folders.len() == 1 { "it" } else { "them" }), None, vec![Button::new("skip_folders", "Skip These Files"), Button::new("allow_folders", "Continue")], Some("allow_folders")),
             Gate::LowDisk => ("Not enough space".into(), String::new(), None, vec![Button::new("check_again", "Check Again")], Some("check_again")),
             Gate::Failed => ("Copying stopped".into(), format!("Your original app and library weren’t changed. {}", self.failure.informative()), None, vec![Button::new("try_again", "Try Again")], Some("try_again")),
-            Gate::ProfileRefused => ("Powermove can’t start".into(), "Its library folder isn’t usable. Your original app wasn’t changed.".into(), None, vec![], Some("quit")),
-            Gate::Consent | Gate::InterruptedConsent => (if self.gate == Gate::Consent { "Keep your sign-ins".into() } else { "The Keychain request didn’t finish".into() }, if self.gate == Gate::Consent { crate::secrets::PROMPT.into() } else { "Powermove stopped before macOS answered. Continuing asks macOS one more time. Your original app stays unchanged.".into() }, None, vec![Button::new("skip_secret_consent", "Not Now"), Button::new("resume_with_secret_consent", "Continue")], Some("resume_with_secret_consent")),
+            Gate::ProfileRefused => ("Forge can’t start".into(), "Its library folder isn’t usable. Your original app wasn’t changed.".into(), None, vec![], Some("quit")),
+            Gate::Consent | Gate::InterruptedConsent => (if self.gate == Gate::Consent { "Keep your sign-ins".into() } else { "The Keychain request didn’t finish".into() }, if self.gate == Gate::Consent { crate::secrets::PROMPT.into() } else { "Forge stopped before macOS answered. Continuing asks macOS one more time. Your original app stays unchanged.".into() }, None, vec![Button::new("skip_secret_consent", "Not Now"), Button::new("resume_with_secret_consent", "Continue")], Some("resume_with_secret_consent")),
             Gate::WaitingForMacos => ("Keep your sign-ins".into(), crate::secrets::PROMPT.into(), Some("Waiting for macOS…".into()), vec![Button { id: "skip_secret_consent", label: "Not Now", enabled: false }, Button { id: "resume_with_secret_consent", label: "Continue", enabled: false }], None),
             Gate::Denied => ("Keychain access wasn’t allowed".into(), format!("{} Your sign-ins and extension values stay in the original app. You can continue and sign in here.", self.keychain_error.as_deref().unwrap_or("macOS didn’t allow access to the sign-in key.")), None, vec![Button::new("skip_secret_consent", "Continue Without Them"), Button::new("resume_with_secret_consent", "Try Again")], Some("skip_secret_consent")),
-            Gate::Complete => (LIBRARY_READY.into(), format!("{} Your original app stays unchanged.", copied(self.summary.as_ref().map_or(0, |s| s.projects))), None, if self.report_needs_review || self.summary.as_ref().is_some_and(|s| !s.rows().is_empty()) { vec![Button::new("show_report", "Show Report…"), Button::new("open_native", "Open Powermove")] } else { vec![Button::new("open_native", "Open Powermove")] }, Some("open_native")),
+            Gate::Complete => (LIBRARY_READY.into(), format!("{} Your original app stays unchanged.", copied(self.summary.as_ref().map_or(0, |s| s.projects))), None, if self.report_needs_review || self.summary.as_ref().is_some_and(|s| !s.rows().is_empty()) { vec![Button::new("show_report", "Show Report…"), Button::new("open_native", "Open Forge")] } else { vec![Button::new("open_native", "Open Forge")] }, Some("open_native")),
         };
         let mut buttons = buttons;
         if !matches!(self.gate, Gate::Complete | Gate::WaitingForMacos) {
-            buttons.insert(0, Button::new("quit", "Quit Powermove"));
+            buttons.insert(0, Button::new("quit", "Quit Forge"));
         }
         View {
             surface: if matches!(
@@ -268,7 +268,7 @@ impl Model {
         let mut view = self.view();
         if self.gate == Gate::LowDisk {
             view.line = format!(
-                "Powermove needs {needed} free to copy your library, and this Mac has {available}. Nothing was deleted."
+                "Forge needs {needed} free to copy your library, and this Mac has {available}. Nothing was deleted."
             );
         }
         view
@@ -562,10 +562,10 @@ impl Report {
     }
 }
 pub fn about_native_files() -> View {
-    View{surface:"N003",title:"Your original app still has everything from before.".into(),line:"Work you do in Powermove doesn’t move back to it. It can open a .pmv saved here only if it can read everything in the file. If it can’t, it refuses the file, and the file isn’t changed.".into(),status:None,buttons:vec![Button::new("ok","OK")],default:Some("ok")}
+    View{surface:"N003",title:"Your original app still has everything from before.".into(),line:"Work you do in Forge doesn’t move back to it. It can open a .pmv saved here only if it can read everything in the file. If it can’t, it refuses the file, and the file isn’t changed.".into(),status:None,buttons:vec![Button::new("ok","OK")],default:Some("ok")}
 }
 pub fn blocked_project_view(project: &str) -> View {
-    View{surface:"N003",title:format!("Media for “{project}” is missing."),line:"Powermove can’t open this copy until the media is found. The original project wasn’t changed.".into(),status:None,buttons:vec![Button::new("relink","Relink…"),Button::new("cancel","Cancel")],default:Some("relink")}
+    View{surface:"N003",title:format!("Media for “{project}” is missing."),line:"Forge can’t open this copy until the media is found. The original project wasn’t changed.".into(),status:None,buttons:vec![Button::new("relink","Relink…"),Button::new("cancel","Cancel")],default:Some("relink")}
 }
 /// Offline and proxy-only inputs remain openable; only a blocked owner is gated.
 pub fn project_open_allowed(blocked_owner: bool) -> bool {

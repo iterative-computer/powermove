@@ -28,7 +28,7 @@ pub fn open(journal_root: std::path::PathBuf) -> (KernelActor, KernelHandle) {
             "from":from,"dur":6
         }));
         layers.push(json!({
-            "id":id,"name":format!("Powermove UI {}", group+1),"type":"group",
+            "id":id,"name":format!("Forge UI {}", group+1),"type":"group",
             "threeD":true,"from":from,"dur":6
         }));
         for i in 0..count {

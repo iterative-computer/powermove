@@ -8,9 +8,12 @@
 use crate::session::Controller;
 use gpui::Context;
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, OnceLock},
+    sync::{
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicUsize, Ordering},
+    },
 };
 
 /// v1's checkbox and Settings label.
@@ -163,6 +166,80 @@ pub struct State {
     downloading: BTreeSet<PathBuf>,
 }
 
+/// Independent File Provider downloads overlap, bounded so one batch does
+/// not crowd out the rest of the app.
+const DOWNLOADS_AT_ONCE: usize = 3;
+
+#[derive(Debug)]
+enum CloudEvent {
+    Progress(PathBuf, u64, u64),
+    Finished(PathBuf, Result<(), String>),
+}
+
+fn download_one(
+    file: &Cloud,
+    cloud: &Arc<dyn CloudFiles>,
+    events: &async_channel::Sender<CloudEvent>,
+) {
+    let result = cloud.download(&file.path, &|done, total| {
+        let _ = events.try_send(CloudEvent::Progress(file.path.clone(), done, total));
+    });
+    let _ = events.try_send(CloudEvent::Finished(file.path.clone(), result));
+}
+
+/// Downloads `files` with a small ordered worker pool. Completion events can
+/// be in completion order rather than selection order: each file joins the
+/// project as soon as it lands.
+fn download_batch(
+    files: &[Cloud],
+    cloud: Arc<dyn CloudFiles>,
+    events: async_channel::Sender<CloudEvent>,
+) {
+    if files.len() == 1 {
+        download_one(&files[0], &cloud, &events);
+        return;
+    }
+    let workers = files.len().min(DOWNLOADS_AT_ONCE);
+    let next = AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            let (cloud, events) = (cloud.clone(), events.clone());
+            let next = &next;
+            scope.spawn(move || {
+                loop {
+                    let index = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(file) = files.get(index) else { break };
+                    download_one(file, &cloud, &events);
+                }
+            });
+        }
+    });
+}
+
+fn progress_line(
+    total_files: usize,
+    finished: usize,
+    active: &BTreeMap<PathBuf, (u64, u64)>,
+    noun: &str,
+    provider: &str,
+) -> Option<String> {
+    let (done, total): (u64, u64) = active
+        .values()
+        .fold((0, 0), |(done, total), (a, b)| (done + a, total + b));
+    if total == 0 {
+        return None;
+    }
+    let pct = (done as f64 / total as f64 * 100.).round();
+    let count = if total_files > 1 {
+        format!("{finished} of {total_files} finished, ")
+    } else {
+        String::new()
+    };
+    Some(format!(
+        "Downloading {noun} from {provider}… {count}{pct:.0}%"
+    ))
+}
+
 /// v1's prompt copy.
 pub fn prompt(files: &[Cloud]) -> (String, String) {
     let n = files.len();
@@ -282,47 +359,57 @@ impl Controller {
         };
         self.note(format!("Downloading {noun} from {provider}…"), cx);
         cx.spawn(async move |this, cx| {
+            let names: BTreeMap<PathBuf, String> = files
+                .iter()
+                .map(|f| {
+                    (
+                        f.path.clone(),
+                        f.path
+                            .file_name()
+                            .map_or_else(|| f.id.clone(), |n| n.to_string_lossy().into_owned()),
+                    )
+                })
+                .collect();
+            let batch = files.clone();
+            let (events, rx) = async_channel::unbounded();
+            let job = cx
+                .background_executor()
+                .spawn(async move { download_batch(&batch, cloud, events) });
             let mut done = 0;
-            for f in files {
-                let (tx, rx) = async_channel::unbounded::<(u64, u64)>();
-                let (path, files) = (f.path.clone(), cloud.clone());
-                let job = cx.background_executor().spawn(async move {
-                    files.download(&path, &|a, b| {
-                        let _ = tx.try_send((a, b));
-                    })
-                });
-                let mut shown = std::time::Instant::now();
-                while let Ok((a, b)) = rx.recv().await {
-                    if shown.elapsed().as_millis() >= 250 && b > 0 {
-                        shown = std::time::Instant::now();
-                        let pct = (a as f64 / b as f64 * 100.).round();
-                        let line = format!(
-                            "Downloading {noun} from {provider}… {}{pct:.0}%",
-                            if total > 1 {
-                                format!("{} of {total}, ", done + 1)
-                            } else {
-                                String::new()
+            let mut active = BTreeMap::new();
+            let mut shown = std::time::Instant::now();
+            while let Ok(event) = rx.recv().await {
+                match event {
+                    CloudEvent::Progress(path, a, b) => {
+                        active.insert(path, (a, b));
+                        if shown.elapsed().as_millis() >= 250
+                            && let Some(line) =
+                                progress_line(total, done, &active, &noun, &provider)
+                        {
+                            shown = std::time::Instant::now();
+                            let _ = this.update(cx, |v, cx| v.note(line, cx));
+                        }
+                    }
+                    CloudEvent::Finished(path, result) => {
+                        active.remove(&path);
+                        let name = names
+                            .get(&path)
+                            .cloned()
+                            .unwrap_or_else(|| path.display().to_string());
+                        let _ = this.update(cx, |v, cx| {
+                            v.cloud.downloading.remove(&path);
+                            match result {
+                                Ok(()) => {
+                                    done += 1;
+                                    v.resolve_media_again(cx);
+                                }
+                                Err(e) => v.note(format!("Could not restore “{name}” · {e}"), cx),
                             }
-                        );
-                        let _ = this.update(cx, |v, cx| v.note(line, cx));
+                        });
                     }
                 }
-                let result = job.await;
-                let name = f
-                    .path
-                    .file_name()
-                    .map_or_else(|| f.id.clone(), |n| n.to_string_lossy().into_owned());
-                let _ = this.update(cx, |v, cx| {
-                    v.cloud.downloading.remove(&f.path);
-                    match result {
-                        Ok(()) => {
-                            done += 1;
-                            v.resolve_media_again(cx);
-                        }
-                        Err(e) => v.note(format!("Could not restore “{name}” · {e}"), cx),
-                    }
-                });
             }
+            job.await;
             let _ = this.update(cx, |v, cx| {
                 if done == total {
                     v.note(format!("{done} of {total} downloaded"), cx);
@@ -340,8 +427,14 @@ impl Controller {
 }
 #[cfg(test)]
 mod tests {
-    use super::{Cloud, CloudFiles, Fixture, prompt, target_flags};
-    use std::path::PathBuf;
+    use super::{
+        Cloud, CloudEvent, CloudFiles, Fixture, download_batch, progress_line, prompt, target_flags,
+    };
+    use std::{
+        collections::BTreeMap,
+        path::PathBuf,
+        sync::{Arc, Condvar, Mutex},
+    };
 
     #[test]
     fn a_symlinked_original_is_judged_by_the_file_it_points_to() {
@@ -382,6 +475,78 @@ mod tests {
         assert_eq!(cloud.provider(&a), None);
         assert!(cloud.download(&b, &|_, _| {}).is_err());
         assert!(cloud.provider(&b).is_some());
+    }
+
+    struct PairCloud {
+        state: Mutex<(usize, bool)>,
+        ready: Condvar,
+    }
+    impl CloudFiles for PairCloud {
+        fn provider(&self, _: &std::path::Path) -> Option<String> {
+            None
+        }
+        fn download(&self, _: &std::path::Path, progress: &dyn Fn(u64, u64)) -> Result<(), String> {
+            let mut state = self.state.lock().unwrap();
+            state.0 += 1;
+            if state.0 == 2 {
+                state.1 = true;
+                self.ready.notify_all();
+            }
+            let started = std::time::Instant::now();
+            while !state.1 {
+                let left = std::time::Duration::from_secs(1).saturating_sub(started.elapsed());
+                if left.is_zero() {
+                    return Err("the downloads never overlapped".into());
+                }
+                let (next, _) = self.ready.wait_timeout(state, left).unwrap();
+                state = next;
+            }
+            progress(1, 1);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn independent_cloud_downloads_overlap_and_all_report_completion() {
+        let cloud = Arc::new(PairCloud {
+            state: Mutex::new((0, false)),
+            ready: Condvar::new(),
+        });
+        let files: Vec<Cloud> = ["a.mov", "b.mov"]
+            .into_iter()
+            .map(|name| Cloud {
+                id: name.into(),
+                path: PathBuf::from(format!("/x/{name}")),
+                provider: "iCloud".into(),
+            })
+            .collect();
+        let (events, rx) = async_channel::unbounded();
+        download_batch(&files, cloud, events);
+        let mut finished = vec![];
+        while let Ok(event) = rx.try_recv() {
+            if let CloudEvent::Finished(_, result) = event {
+                finished.push(result);
+            }
+        }
+        assert_eq!(finished.len(), 2);
+        assert!(finished.into_iter().all(|result| result.is_ok()));
+    }
+
+    #[test]
+    fn parallel_progress_counts_finished_files_and_active_bytes() {
+        let active = BTreeMap::from([
+            (PathBuf::from("/x/a.mov"), (50, 100)),
+            (PathBuf::from("/x/b.mov"), (25, 100)),
+        ]);
+        assert_eq!(
+            progress_line(4, 1, &active, "4 files", "iCloud").as_deref(),
+            Some("Downloading 4 files from iCloud… 1 of 4 finished, 38%")
+        );
+        assert_eq!(
+            progress_line(1, 0, &active, "1 file", "iCloud").as_deref(),
+            Some("Downloading 1 file from iCloud… 38%")
+        );
+        assert!(progress_line(2, 0, &BTreeMap::new(), "2 files", "iCloud").is_none());
     }
 
     #[test]

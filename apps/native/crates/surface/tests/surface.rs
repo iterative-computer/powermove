@@ -156,7 +156,10 @@ fn node_op_depth_byte_and_safe_integer_limits() {
     assert!(apply(&mut s, json!([])).is_err());
     let mut s = surface();
     s.limits.bytes = 2;
-    assert!(s.apply_json("{} ").is_err());
+    assert_eq!(
+        s.apply_json("{} ").unwrap_err().reason,
+        "commit byte limit"
+    );
     assert!(
         apply(
             &mut surface(),
@@ -164,6 +167,69 @@ fn node_op_depth_byte_and_safe_integer_limits() {
         )
         .is_err()
     );
+}
+#[test]
+fn byte_limits_count_wire_and_direct_encodings_at_exact_boundaries() {
+    let wire = r#"{"baseRevision":0,"ops":[]}"#;
+    let mut exact = Surface::default();
+    exact.limits.bytes = wire.len();
+    exact.apply_json(wire).unwrap();
+    assert_eq!(exact.revision(), 1);
+
+    let mut short = Surface::default();
+    short.limits.bytes = wire.len() - 1;
+    let error = short.apply_json(wire).unwrap_err();
+    assert_eq!(error.reason, "commit byte limit");
+    assert_eq!(short.revision(), 0);
+
+    let commit = Commit {
+        base_revision: 0,
+        ops: vec![
+            Op::Create {
+                id: 1,
+                r#type: "div".into(),
+            },
+            Op::InsertBefore {
+                parent: 0,
+                id: 1,
+                before: None,
+            },
+        ],
+    };
+    let encoded_bytes = serde_json::to_vec(&commit).unwrap().len();
+    let mut exact = Surface::default();
+    exact.limits.bytes = encoded_bytes;
+    exact.apply(commit.clone()).unwrap();
+    assert_eq!(exact.revision(), 1);
+
+    let mut short = Surface::default();
+    short.limits.bytes = encoded_bytes - 1;
+    let error = short.apply(commit).unwrap_err();
+    assert_eq!(error.reason, "commit byte limit");
+    assert_eq!(short.revision(), 0);
+
+    let mut stale = Surface::default();
+    stale.limits.bytes = 0;
+    let error = stale
+        .apply(Commit {
+            base_revision: 1,
+            ops: vec![],
+        })
+        .unwrap_err();
+    assert_eq!(error.reason, "stale revision");
+}
+#[test]
+fn json_byte_limit_counts_wire_bytes_without_reserializing() {
+    // Exponent input can encode to a longer canonical float. JSON admission is
+    // bounded by the bytes actually received; only direct Rust commits need a
+    // canonical encoding measurement.
+    let wire = r#"{"baseRevision":0,"ops":[{"op":"create","id":1,"type":"div"},{"op":"setProps","id":1,"patch":{"data-x":1e5}},{"op":"insertBefore","parent":0,"id":1,"before":null}]}"#;
+    let commit: Commit = serde_json::from_str(wire).unwrap();
+    assert!(serde_json::to_vec(&commit).unwrap().len() > wire.len());
+    let mut surface = Surface::default();
+    surface.limits.bytes = wire.len();
+    surface.apply_json(wire).unwrap();
+    assert_eq!(surface.node(1).unwrap().props["data-x"], json!(100000.0));
 }
 #[test]
 fn webview_is_explicitly_host_opt_in() {

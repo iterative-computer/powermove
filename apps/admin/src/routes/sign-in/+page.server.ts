@@ -15,8 +15,9 @@ export const actions: Actions = {
     if (!email) return fail(400, { step: 'email' as const, email, message: 'Enter your email.' });
     const clearance = event.cookies.get(HUMAN_COOKIE);
     try {
+      // X-Forge-Human is the rebrand's name; the API accepts it and the legacy X-Powermove-Human.
       await cloud(event, '/v1/auth/email/send', {
-        method: 'POST', body: { email }, headers: clearance ? { 'X-Powermove-Human': clearance } : {}, schema: Auth.EmailSend.Res,
+        method: 'POST', body: { email }, headers: clearance ? { 'X-Forge-Human': clearance } : {}, schema: Auth.EmailSend.Res,
       });
       return { step: 'code' as const, email };
     } catch (error) {

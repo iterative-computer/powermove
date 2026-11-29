@@ -446,7 +446,15 @@ pub(crate) fn extension_layer<'d>(
         }
         // `definition` undefined: the header and the checkerboard.
         return missing_placeholder(
-            scope, layer, d, time, output, scale, fallback_runner, origin, playback,
+            scope,
+            layer,
+            d,
+            time,
+            output,
+            scale,
+            fallback_runner,
+            origin,
+            playback,
         )
         .map(Some);
     };
@@ -463,14 +471,21 @@ pub(crate) fn extension_layer<'d>(
         let value = match property {
             Some(p) => scope.channel_p(layer, Some(p), time, k)?,
             None => match spec {
-                ParamSpec::GradientStops { default, .. } => JsValue::from(&pm_model::json::parse(&serde_json::to_string(default).expect("stops JSON")).expect("stops model")),
+                ParamSpec::GradientStops { default, .. } => JsValue::from(
+                    &pm_model::json::parse(&serde_json::to_string(default).expect("stops JSON"))
+                        .expect("stops model"),
+                ),
                 ParamSpec::Number { default, .. } => JsValue::Number(*default),
                 ParamSpec::Color { default, .. } => JsValue::from(default.as_str()),
                 ParamSpec::Toggle { default, .. } => JsValue::Bool(*default),
             },
         };
-        if matches!(spec, ParamSpec::GradientStops{..}) {
-            if let crate::effects::plan::Binding::Stops(stops)=crate::effects::plan::binding(spec,&value) { calls.extend(crate::effects::exec::stop_calls(k,&stops)); }
+        if matches!(spec, ParamSpec::GradientStops { .. }) {
+            if let crate::effects::plan::Binding::Stops(stops) =
+                crate::effects::plan::binding(spec, &value)
+            {
+                calls.extend(crate::effects::exec::stop_calls(k, &stops));
+            }
             continue;
         }
         let call = match spec {

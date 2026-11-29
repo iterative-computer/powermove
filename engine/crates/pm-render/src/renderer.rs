@@ -11,9 +11,9 @@ mod footage;
 #[cfg(test)]
 mod image_budget_tests;
 mod layer_raster;
-pub(crate) mod media_prepare;
 mod material_capture;
-pub use material_capture::{MaterialCaptureRequest,MaterialPixels,MaterialCaptureStats};
+pub(crate) mod media_prepare;
+pub use material_capture::{MaterialCaptureRequest, MaterialCaptureStats, MaterialPixels};
 mod source;
 mod source_video;
 pub use footage::FrameFootage;
@@ -312,7 +312,9 @@ fn build_options(
         read_ahead: request.read_ahead && !request.export,
         keep_empty_groups: request.depth_id,
         compat_probe_only: false,
-        focus_group: (!request.export).then(|| request.focus_group.clone()).flatten(),
+        focus_group: (!request.export)
+            .then(|| request.focus_group.clone())
+            .flatten(),
     }
 }
 
@@ -1493,7 +1495,6 @@ impl Renderer {
         self.media.image_bytes()
     }
 
-
     /// Explicit viewer opt-in, for stills and for video: a copy at the
     /// view's resolution instead of the source's. CLI exact/reference and
     /// export paths keep native source resolution and precision by default.
@@ -1573,7 +1574,11 @@ impl Renderer {
     /// Bytes the pooled targets, kept pyramids and kept bindings hold now
     /// (bindings with their compatibility uploads).
     pub fn target_store_bytes(&self) -> (u64, u64, u64) {
-        (self.target_pool_bytes(), self.pyramids.bytes(), self.binding_cache_bytes())
+        (
+            self.target_pool_bytes(),
+            self.pyramids.bytes(),
+            self.binding_cache_bytes(),
+        )
     }
 
     /// Visible play shares a 128 MiB ceiling across both kinds of retention.
@@ -1859,9 +1864,8 @@ impl Renderer {
             self.prefix.clear(&mut self.pool);
             self.groups.clear();
         }
-        let bytes = bytes.saturating_sub(
-            self.source_reuse.bytes() + self.prefix.bytes() + self.groups.bytes(),
-        );
+        let bytes = bytes
+            .saturating_sub(self.source_reuse.bytes() + self.prefix.bytes() + self.groups.bytes());
         // Playback's pool/cache grant was funded separately by the governor.
         let pool_bytes = if self.pool.playback_retention() {
             0
@@ -2047,7 +2051,13 @@ impl Renderer {
             width: 1,
             height: 1,
         };
-        pass.prewarm(&self.device, &self.queue, document, &request, settings.preview);
+        pass.prewarm(
+            &self.device,
+            &self.queue,
+            document,
+            &request,
+            settings.preview,
+        );
     }
 
     /// Asks the font registry for the faces `document`'s text layers lay out
@@ -2445,7 +2455,10 @@ impl Renderer {
             .unwrap_or_else(|| comp.clone());
         let seconds = comp.seconds_at(time.get());
         let (w, h) = (request.output_size.width, request.output_size.height);
-        let scale = self.material.scale.or(request.scale)
+        let scale = self
+            .material
+            .scale
+            .or(request.scale)
             .unwrap_or_else(|| plan::derived_scale(&comp, w, h));
         // Overruns measured on earlier frames disable their programs now.
         self.effects
@@ -2660,22 +2673,40 @@ impl Renderer {
             let (resolved, kept_legend) = if let Some(key) = prefix_key {
                 if crate::composite::has_nodes(&plan) {
                     exec.render_comp_nodes(
-                        &mut encoder, &plan, region, gl_rows, Some((&mut self.prefix, key)),
+                        &mut encoder,
+                        &plan,
+                        region,
+                        gl_rows,
+                        Some((&mut self.prefix, key)),
                     )
                 } else {
                     let (start, mut resolved, legend) = crate::frame_prefix::seed(
-                        &mut exec, &mut encoder, &plan, region, gl_rows, &mut self.prefix, key,
+                        &mut exec,
+                        &mut encoder,
+                        &plan,
+                        region,
+                        gl_rows,
+                        &mut self.prefix,
+                        key,
                     );
                     if start == 0 || start < plan.draws.len() {
                         resolved.extend(exec.render_draws(
-                            &mut encoder, &plan, &plan.draws[start..], region, gl_rows,
-                            crate::pipelines::PassBlend::Over, start == 0,
+                            &mut encoder,
+                            &plan,
+                            &plan.draws[start..],
+                            region,
+                            gl_rows,
+                            crate::pipelines::PassBlend::Over,
+                            start == 0,
                         ));
                     }
                     (resolved, legend)
                 }
             } else {
-                (exec.render_comp(&mut encoder, &plan, region, gl_rows), Vec::new())
+                (
+                    exec.render_comp(&mut encoder, &plan, region, gl_rows),
+                    Vec::new(),
+                )
             };
             // Something met at exec time is unsupported (media facts the
             // plan could not see): the frame fails, and the caller's
@@ -2806,10 +2837,15 @@ impl Renderer {
         self.media.flush();
         self.media.scrub = scrub;
         failures.extend(exec_failures);
-        if let Some(provider)=&self.scene3d.provider {
-            let mut seen:std::collections::HashSet<_>=failures.iter().map(|f|(f.composition.clone(),f.layer.clone())).collect();
+        if let Some(provider) = &self.scene3d.provider {
+            let mut seen: std::collections::HashSet<_> = failures
+                .iter()
+                .map(|f| (f.composition.clone(), f.layer.clone()))
+                .collect();
             for failure in provider.layer_failures() {
-                if seen.insert((failure.composition.clone(),failure.layer.clone())) {failures.push(failure.clone());}
+                if seen.insert((failure.composition.clone(), failure.layer.clone())) {
+                    failures.push(failure.clone());
+                }
             }
         }
         crate::scene3d::metadata::failures(document, &failures, &mut scene3d_meta);
@@ -3307,25 +3343,45 @@ mod vector_trim_tests {
         let gpu = pm_gpu::Gpu::new("cropped vector trim differential").unwrap();
         let (w, h) = (384, 216);
         let shape = |id, x, y, color| {
-            layer(id, "shape", json!({
-                "shape": "star", "color": color, "w": 144, "h": 132,
-                "points": 5, "stroke": 1, "strokeColor": "#bd461e",
-            }), x, y, 2.)
+            layer(
+                id,
+                "shape",
+                json!({
+                    "shape": "star", "color": color, "w": 144, "h": 132,
+                    "points": 5, "stroke": 1, "strokeColor": "#bd461e",
+                }),
+                x,
+                y,
+                2.,
+            )
         };
-        let mut effect = layer("wide", "solid", json!({
-            "color": "#2077c0c0", "w": 122, "h": 130,
-        }), 32., 20., 2.);
+        let mut effect = layer(
+            "wide",
+            "solid",
+            json!({
+                "color": "#2077c0c0", "w": 122, "h": 130,
+            }),
+            32.,
+            20.,
+            2.,
+        );
         effect["fx"] = json!([{
             "id": "soften", "type": "blur", "version": 1, "on": true,
             "p": { "amount": ch(json!(18.)) },
         }]);
-        let mut p = project(w, h, 2., solid_fill("#434c54"), vec![
-            shape("front-a", 45., 56., "#407db5a0"),
-            shape("front-b", 105., 23., "#991d5ad0"),
-            effect,
-            shape("back-a", 45., 56., "#407db5a0"),
-            shape("back-b", 76., 52., "#de8832a0"),
-        ]);
+        let mut p = project(
+            w,
+            h,
+            2.,
+            solid_fill("#434c54"),
+            vec![
+                shape("front-a", 45., 56., "#407db5a0"),
+                shape("front-b", 105., 23., "#991d5ad0"),
+                effect,
+                shape("back-a", 45., 56., "#407db5a0"),
+                shape("back-b", 76., 52., "#de8832a0"),
+            ],
+        );
         p["colorDepth"] = json!(16);
         let mut doc = load(&p);
         doc.set_saving_app_version(Some("1.3.0".into()));
@@ -3337,10 +3393,23 @@ mod vector_trim_tests {
             renderer.vector_trim_limits = limits;
             renderer.set_main_effects_for_document(&doc).unwrap();
             let before = snapshot();
-            let frame = renderer.render(&doc, "Ptest-root", Ticks::ZERO, &request, &crate::MapResolver::default()).unwrap();
+            let frame = renderer
+                .render(
+                    &doc,
+                    "Ptest-root",
+                    Ticks::ZERO,
+                    &request,
+                    &crate::MapResolver::default(),
+                )
+                .unwrap();
             assert!(frame.failures.is_empty(), "{:?}", frame.failures);
             let counters = snapshot().since(&before);
-            let pixels = pm_gpu::readback::read_raw(renderer.device(), renderer.queue(), &frame.color.texture).unwrap();
+            let pixels = pm_gpu::readback::read_raw(
+                renderer.device(),
+                renderer.queue(),
+                &frame.color.texture,
+            )
+            .unwrap();
             (pixels, counters)
         };
         let (reference, before) = draw(None);
@@ -3348,7 +3417,10 @@ mod vector_trim_tests {
         assert_eq!(reference, trimmed);
         assert!(after.get(Counter::VectorScratchClears) > before.get(Counter::VectorScratchClears));
         assert!(before.get(Counter::VectorBatchedScenes) >= 2);
-        assert_eq!(before.get(Counter::VectorCacheMisses), after.get(Counter::VectorCacheMisses));
+        assert_eq!(
+            before.get(Counter::VectorCacheMisses),
+            after.get(Counter::VectorCacheMisses)
+        );
     }
 }
 

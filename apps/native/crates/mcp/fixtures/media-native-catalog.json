@@ -2,7 +2,7 @@
   "tools": [
     {
       "name": "import_media_to_timeline",
-      "description": "Import a host-local video, audio, image or model file through Powermove's media importer. Requires project access. Returns asset/layer IDs; optional at places it in the timeline. Hidden hosts support this without any file picker.",
+      "description": "Import a host-local video, audio, image or model file through Forge's media importer. Requires project access. Returns asset/layer IDs; optional at places it in the timeline. Hidden hosts support this without any file picker.",
       "inputSchema": {
         "type": "object",
         "additionalProperties": false,

@@ -252,10 +252,10 @@ impl CueSheet {
     /// What VoiceOver reads for a phase.
     pub fn title(&self, phase: Phase) -> &'static str {
         match phase {
-            Phase::Dim => "Powermove",
+            Phase::Dim => "Forge",
             Phase::Credit => "Iterative Computer presents",
-            Phase::Mark | Phase::Rest => "Powermove",
-            Phase::Wave | Phase::Window => "Welcome to Powermove",
+            Phase::Mark | Phase::Rest => "Forge",
+            Phase::Wave | Phase::Window => "Welcome to Forge",
         }
     }
     /// The same intro at another tempo: every time scales by the ratio.

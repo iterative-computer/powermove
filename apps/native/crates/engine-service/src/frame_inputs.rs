@@ -519,28 +519,35 @@ impl StudioActivity {
         for layer in layers {
             let d = member(Some(layer), "d");
             let on = layer.get("on");
-            let matte = pm_eval::node::string(layer.get("id"))
-                .is_some_and(|id| matte_ids.contains(&id));
+            let matte =
+                pm_eval::node::string(layer.get("id")).is_some_and(|id| matte_ids.contains(&id));
             if !truthy(on) && !matte {
                 continue;
             }
             let studio_precomp = is_str(layer.get("type"), "precomp")
                 && member(d, "comp").and_then(string).is_some_and(|id| {
-                    *nested.entry(id.clone()).or_insert_with(|| draws_studio(doc, &id))
+                    *nested
+                        .entry(id.clone())
+                        .or_insert_with(|| draws_studio(doc, &id))
                 });
-            let extrusion = (is_str(layer.get("type"), "text") || is_str(layer.get("type"), "shape"))
+            let extrusion = (is_str(layer.get("type"), "text")
+                || is_str(layer.get("type"), "shape"))
                 && truthy(layer.get("threeD"))
                 && truthy(member(member(d, "extrusion"), "enabled"));
             if !studio_precomp && Role3d::of(layer) != Some(Role3d::Object) && !extrusion {
                 continue;
             }
             if ["transitionIn", "transitionOut"].iter().any(|edge| {
-                layer.get(edge).and_then(|edge| edge.get("paired")).is_some()
+                layer
+                    .get(edge)
+                    .and_then(|edge| edge.get("paired"))
+                    .is_some()
             }) {
                 activity.dynamic = true;
                 continue;
             }
-            let (Some(from), Some(dur)) = (number(layer.get("from")), number(layer.get("dur"))) else {
+            let (Some(from), Some(dur)) = (number(layer.get("from")), number(layer.get("dur")))
+            else {
                 activity.dynamic = true;
                 continue;
             };
@@ -552,7 +559,9 @@ impl StudioActivity {
                     0.
                 };
                 // Allow the evaluator's endpoint tolerance and all shutter taps.
-                activity.spans.push((from - shutter - 1e-6, from + dur + shutter + 2e-6));
+                activity
+                    .spans
+                    .push((from - shutter - 1e-6, from + dur + shutter + 2e-6));
             }
         }
         activity
@@ -566,7 +575,9 @@ impl StudioActivity {
             || pm_time::seconds_from_ticks(ticks),
             |rate| rate.seconds_of(ticks),
         );
-        self.spans.iter().any(|&(from, to)| from <= time && time <= to)
+        self.spans
+            .iter()
+            .any(|&(from, to)| from <= time && time <= to)
     }
 }
 
@@ -654,13 +665,7 @@ pub(crate) struct VisualMediaCache {
     /// The document (held weakly: its allocation, never its tree, so no other
     /// document can take its address while this is kept), its revision, the
     /// scene's content identity, the composition, and the answer.
-    known: Option<(
-        std::sync::Weak<pm_model::Document>,
-        u64,
-        u64,
-        String,
-        bool,
-    )>,
+    known: Option<(std::sync::Weak<pm_model::Document>, u64, u64, String, bool)>,
     /// Walks made (tests).
     #[cfg(test)]
     pub(crate) walks: u32,
@@ -1071,7 +1076,10 @@ mod visual_media_tests {
 
     #[test]
     fn a_type_it_does_not_know_or_a_composition_that_does_not_resolve_counts_as_media() {
-        assert!(visual(&project(json!([layer("Lnew", "hologram")]), &[]), ROOT));
+        assert!(visual(
+            &project(json!([layer("Lnew", "hologram")]), &[]),
+            ROOT
+        ));
         let mut untyped = layer("Lnone", "text");
         untyped.as_object_mut().unwrap().remove("type");
         assert!(visual(&project(json!([untyped]), &[]), ROOT));
@@ -1103,7 +1111,10 @@ mod visual_media_tests {
         let p = project(json!([precomp("La", "Ca")]), &[("Ca", a), ("Cb", b)]);
         assert!(visual(&p, ROOT));
         // A precomp of a composition that does not exist draws nothing.
-        assert!(!visual(&project(json!([precomp("Lx", "Cgone")]), &[]), ROOT));
+        assert!(!visual(
+            &project(json!([precomp("Lx", "Cgone")]), &[]),
+            ROOT
+        ));
     }
 
     #[test]

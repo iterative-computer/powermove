@@ -1604,20 +1604,26 @@ impl Project {
         if ops.is_empty() {
             return false;
         }
-        let scopes: Vec<Vec<PathPart>> = ops.iter().flat_map(|o| o.scopes.clone()).collect();
-        if !crate::document::scopes_changed(
-            before.root(),
-            self.store.current().root(),
-            scopes.clone(),
-        ) {
+        let scope_refs: Vec<&[PathPart]> = ops
+            .iter()
+            .flat_map(|o| o.scopes.iter().map(Vec::as_slice))
+            .collect();
+        if !crate::document::scopes_changed(before.root(), self.store.current().root(), &scope_refs)
+        {
             return false; // net unchanged: today's commit compares snapshots
         }
-        let forward: Vec<Op> = ops.iter().flat_map(|o| o.forward.iter().cloned()).collect();
-        let inverse: Vec<Op> = ops
-            .iter()
-            .rev()
-            .flat_map(|o| o.inverse.iter().cloned())
-            .collect();
+        // The entry is consumed here. Move its scope and operation lists
+        // instead of cloning every path and value, preserving forward order
+        // and inverse reverse-entry order exactly.
+        let mut scopes = Vec::new();
+        let mut forward = Vec::new();
+        let mut inverse_parts = Vec::new();
+        for op in ops {
+            scopes.extend(op.scopes);
+            forward.extend(op.forward);
+            inverse_parts.push(op.inverse);
+        }
+        let inverse: Vec<Op> = inverse_parts.into_iter().rev().flatten().collect();
         self.store
             .kernel_record(label, origin, forward, inverse, before, scopes);
         true
@@ -2079,7 +2085,8 @@ impl Project {
                 if let Some(id) = only_entry {
                     self.record_writers.remove(&id);
                 } else {
-                    self.record_writers.retain(|_, owner| !targets.contains(owner));
+                    self.record_writers
+                        .retain(|_, owner| !targets.contains(owner));
                 }
                 Reply::Applied {
                     revision: self.revision(),

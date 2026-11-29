@@ -1,8 +1,8 @@
 {
-  "name": "powermove-monorepo",
+  "name": "forge-monorepo",
   "license": "AGPL-3.0-or-later",
   "private": true,
-  "description": "Powermove: an AI-native motion editor for macOS, its website, and shared packages.",
+  "description": "Forge: an AI-native motion editor for macOS, its website, and shared packages.",
   "workspaces": [
     "apps/*",
     "packages/*"
@@ -11,7 +11,9 @@
     "dev:www": "bun run --cwd apps/www dev",
     "build": "bun run --filter '*' build",
     "test": "bun run --filter '*' test",
-    "typecheck": "bun run --filter '*' typecheck"
+    "typecheck": "bun run --filter '*' typecheck",
+    "doctor": "python3 tools/doctor.py",
+    "test:js:native": "(cd apps/native/js/v4 && bun test) && (cd apps/native/js/compat && bun test) && (cd apps/native/js/remote-dom && bun test)"
   },
   "trustedDependencies": [
     "@anthropic-ai/claude-code",
@@ -19,7 +21,7 @@
     "esbuild"
   ],
   "engines": {
-    "bun": ">=1.3"
+    "bun": ">=1.4"
   },
-  "packageManager": "bun@1.3.14"
+  "packageManager": "bun@1.4.4"
 }

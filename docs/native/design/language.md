@@ -1,4 +1,4 @@
-# Powermove Native design system
+# Forge design system
 
 One system, in `apps/native/crates/design` (values) and
 `apps/native/crates/shell/src/kit.rs` (controls). A view never writes a colour,

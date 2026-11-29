@@ -136,6 +136,90 @@ component_test!(progress_row, ProgressRow, ProgressIndicator, Progress);
 component_test!(empty_state, EmptyState, Group, EmptyState);
 
 #[test]
+fn panel_scopes_include_descendants_and_stop_at_siblings() {
+    let t = tokens();
+    let component_patch = |kind: Component, extra: Value| {
+        let mut patch = props(
+            json!({"data-pm-component": serde_json::to_value(kind).unwrap(), "label":"Authored label",
+            "style":{"minWidth":{"token":"metrics.hit"},"minHeight":{"token":"metrics.hit"}}}),
+        );
+        patch.extend(props(extra));
+        patch
+    };
+    let child = |id, primitive: &'static str, parent| {
+        vec![
+            Op::Create {
+                id,
+                r#type: primitive.into(),
+            },
+            Op::InsertBefore {
+                parent,
+                id,
+                before: None,
+            },
+        ]
+    };
+    let component = |id, parent, kind, extra| {
+        vec![
+            Op::Create {
+                id,
+                r#type: "div".into(),
+            },
+            Op::SetProps {
+                id,
+                patch: component_patch(kind, extra),
+            },
+            Op::InsertBefore {
+                parent,
+                id,
+                before: None,
+            },
+        ]
+    };
+    let mut ops = component(1, 0, Component::ViewerOverlay, json!({}));
+    ops.extend(child(2, "text", 1));
+    ops.extend(child(3, "div", 0));
+    ops.extend(component(
+        4,
+        3,
+        Component::Banner,
+        json!({"metadata":{"pmKit":{"placement":"inline"}}}),
+    ));
+    ops.extend(child(5, "text", 4));
+    ops.extend(component(6, 0, Component::InspectorRow, json!({})));
+    ops.extend(child(7, "div", 6));
+    ops.extend(component(8, 7, Component::PopUpButton, json!({})));
+    ops.extend(component(9, 0, Component::PopUpButton, json!({})));
+    ops.extend(component(10, 3, Component::Banner, json!({})));
+    ops.extend(child(11, "text", 10));
+    ops.extend(component(12, 7, Component::InspectorRow, json!({})));
+    ops.extend(component(13, 12, Component::PopUpButton, json!({})));
+    let mut s = Surface::default();
+    s.apply(Commit {
+        base_revision: 0,
+        ops,
+    })
+    .unwrap();
+    let panel = Panel::prepare(Arc::new(s), &t, &Layout::new(), None, false);
+    assert_eq!(
+        panel.over_image.iter().copied().collect::<Vec<_>>(),
+        vec![1, 2, 10, 11]
+    );
+    for id in [8, 13] {
+        assert_eq!(
+            panel.components[&id].visual_height,
+            Some(t.metrics.field),
+            "a popup nested anywhere below an InspectorRow uses field height"
+        );
+    }
+    assert_eq!(
+        panel.components[&9].visual_height,
+        Some(t.metrics.control),
+        "a sibling outside the row keeps control height"
+    );
+}
+
+#[test]
 fn all_accessibility_variants_resolve_from_tokens() {
     for scheme in [Scheme::Light, Scheme::Dark] {
         for contrast in [false, true] {

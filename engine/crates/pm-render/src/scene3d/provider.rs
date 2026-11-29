@@ -1,7 +1,7 @@
 //! Worker-owned GPU backend seam. Native document evaluation and Studio
 //! integration live outside the renderer; the compositor owns ordinary blending.
-pub use pm_model::Document;
 use pm_gpu::TargetPool;
+pub use pm_model::Document;
 use std::sync::Arc;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -51,8 +51,16 @@ pub trait Source: Send + Sync + std::any::Any {
     ) -> Result<Box<dyn Backend>, String>;
 }
 pub trait Backend: Send {
-    fn layer_failures(&self) -> &[crate::LayerFailure] { &[] }
-    fn pick_surface(&mut self, _request: &SceneRequest, _tier: Tier, _x: f32, _y: f32) -> Result<Option<SurfaceHit>, String> {
+    fn layer_failures(&self) -> &[crate::LayerFailure] {
+        &[]
+    }
+    fn pick_surface(
+        &mut self,
+        _request: &SceneRequest,
+        _tier: Tier,
+        _x: f32,
+        _y: f32,
+    ) -> Result<Option<SurfaceHit>, String> {
         Ok(None)
     }
     /// Retain GPU resources when a new immutable document source replaces one.
@@ -102,13 +110,31 @@ pub(crate) struct Pass {
 }
 impl Pass {
     pub fn layer_failures(&self) -> &[crate::LayerFailure] {
-        self.backend.as_ref().map_or(&[],|backend|backend.layer_failures())
+        self.backend
+            .as_ref()
+            .map_or(&[], |backend| backend.layer_failures())
     }
-    pub fn pick_surface(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, request: &SceneRequest, tier: Tier, x:f32, y:f32) -> Result<Option<SurfaceHit>, String> {
+    pub fn pick_surface(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        request: &SceneRequest,
+        tier: Tier,
+        x: f32,
+        y: f32,
+    ) -> Result<Option<SurfaceHit>, String> {
         if self.backend.is_none() {
-            self.backend = Some(self.source.create(device.clone(), queue.clone(), request.width, request.height)?);
+            self.backend = Some(self.source.create(
+                device.clone(),
+                queue.clone(),
+                request.width,
+                request.height,
+            )?);
         }
-        self.backend.as_mut().unwrap().pick_surface(request,tier,x,y)
+        self.backend
+            .as_mut()
+            .unwrap()
+            .pick_surface(request, tier, x, y)
     }
     pub fn new(source: Arc<dyn Source>) -> Self {
         Self {

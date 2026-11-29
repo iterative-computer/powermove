@@ -73,7 +73,9 @@ pub(super) fn apply(
                 absolute_error: n(p, "absoluteError", 0.001),
             };
         }
-        if !meters_per_unit.is_finite() || meters_per_unit<=0. {return Err("World scale must be finite and positive".into());}
+        if !meters_per_unit.is_finite() || meters_per_unit <= 0. {
+            return Err("World scale must be finite and positive".into());
+        }
         candidate.validate()?;
         Ok(())
     })();

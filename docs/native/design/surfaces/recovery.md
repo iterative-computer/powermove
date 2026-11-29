@@ -14,7 +14,7 @@ of the renderer crash) — alert, sheet on that window:
 
 | Part | Copy |
 |---|---|
-| Message | `Powermove needs to reload this window.` |
+| Message | `Forge needs to reload this window.` |
 | Informative | `The editor ran out of memory.` *or* `The editor stopped unexpectedly.` + ` Reload restores the latest local recovery. The most recent edits may be missing.` |
 | Buttons | `Reload` (default) · `Close Window`. No Esc action. |
 
@@ -23,8 +23,8 @@ the windows are restored:
 
 | `RecoveryResult` | Surface | Copy |
 |---|---|---|
-| `Recovered { truncated: false }` | viewer banner (info) | `Powermove recovered “{name}” after an unexpected quit.` |
-| `Recovered { truncated: true }` | viewer banner (warning, persists, close button) | `Powermove recovered “{name}” after an unexpected quit. The last few seconds of edits may be missing.` |
+| `Recovered { truncated: false }` | viewer banner (info) | `Forge recovered “{name}” after an unexpected quit.` |
+| `Recovered { truncated: true }` | viewer banner (warning, persists, close button) | `Forge recovered “{name}” after an unexpected quit. The last few seconds of edits may be missing.` |
 | `OfferCopy` / `RecoveryRequired` (mode Ask) | alert, sheet on the project's window | below |
 | `Unrecoverable` | alert | below |
 
@@ -32,7 +32,7 @@ Ask alert:
 
 | Part | Copy |
 |---|---|
-| Message | `Powermove quit unexpectedly while “{name}” had unsaved changes.` |
+| Message | `Forge quit unexpectedly while “{name}” had unsaved changes.` |
 | Informative | `Recover opens your latest edits. Open as Copy keeps the saved project unchanged and opens the edits beside it.` (+ ` The last few seconds of edits may be missing.` when `truncated`) |
 | Buttons | `Recover` (default → `Recover`) · `Open as Copy` (Esc → `OpenAsCopy`, the choice that changes nothing) · `Discard Edits` (destructive → `Discard`) |
 
@@ -60,10 +60,10 @@ content becomes the shared `EmptyState` (panels/README §3) with symbol
 | `Starting` + `ReadyTimeout` | `{Panel} Didn’t Start` | `{Extension} took too long to start.` | `Try Again` |
 | `WaitingToRestart` after `Crash` | `{Panel} Stopped` | `It will restart in a moment.` | `Restart Now` |
 | `WaitingToRestart` with no recorded `Failure` | as after `Crash` | | |
-| `WaitingToRestart` after `Hang` | `{Panel} Stopped Responding` | `Powermove stopped it and will restart it in a moment.` | `Restart Now` |
+| `WaitingToRestart` after `Hang` | `{Panel} Stopped Responding` | `Forge stopped it and will restart it in a moment.` | `Restart Now` |
 | `Disabled` (restart policy exhausted) | `{Panel} Is Turned Off` | `{Extension} stopped working several times.` | `Turn On` |
 | `Stopping`, `Sealing` | — (Loading state) | `Stopping {extension}…` | — |
-| `StopFailed` | `{Panel} Couldn’t Be Stopped` | `Quit and reopen Powermove to stop it.` | — |
+| `StopFailed` | `{Panel} Couldn’t Be Stopped` | `Quit and reopen Forge to stop it.` | — |
 | `Failure::PlatformFailure` | `{Panel} Can’t Run` | `This Mac couldn’t start {extension}.` | `Try Again` |
 | `Failure::UserStop` | `{Panel} Is Stopped` | — | `Restart` |
 
@@ -102,7 +102,7 @@ Log); blank the panel; add a red fill; close the panel.
     `t.body` text with the diagnostic (developer) text for the selected row.
   - Footer: `Copy` (copies the selected rows with details) · `Clear Log`
     (asks nothing; log is diagnostic, not user work).
-  - Empty: `EmptyState` `No Errors`, line `Problems Powermove notices appear here.`
+  - Empty: `EmptyState` `No Errors`, line `Problems Forge notices appear here.`
 - **Message catalog** = the `ServiceErrorCode` table + every Copy table in
   these surface specs. A developer string never appears outside `Details`.
 - **Repair with the agent** (`R/errors/ErrorFix.svelte`) is S064 (P2) and out

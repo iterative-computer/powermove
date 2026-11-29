@@ -714,9 +714,11 @@ impl Kernel {
             .slots
             .get_mut(id)
             .ok_or_else(|| KernelFailure::NoProject(id.to_owned()))?;
-        slot.project
-            .store_mut()
-            .set_project_runtime_state(&self.state, id, self.config.text.clone());
+        slot.project.store_mut().set_project_runtime_state(
+            &self.state,
+            id,
+            self.config.text.clone(),
+        );
         slot.project.set_wait_limit(
             self.config
                 .undo_wait_limit
@@ -1181,7 +1183,11 @@ mod share_usage_tests {
         assert!(super::share_usage(None));
         assert!(super::share_usage(Some(&Value::Bool(true))));
         assert!(!super::share_usage(Some(&Value::Bool(false))));
-        assert!(!super::share_usage(Some(&pm_model::json::parse("\"yes\"").unwrap())));
-        assert!(!super::share_usage(Some(&pm_model::json::parse("1").unwrap())));
+        assert!(!super::share_usage(Some(
+            &pm_model::json::parse("\"yes\"").unwrap()
+        )));
+        assert!(!super::share_usage(Some(
+            &pm_model::json::parse("1").unwrap()
+        )));
     }
 }

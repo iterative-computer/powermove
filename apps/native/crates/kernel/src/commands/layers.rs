@@ -281,7 +281,15 @@ impl LayerCommand {
                 index,
                 time,
                 foreign,
-            } => paste(cx, comp.as_deref(), layers, new_ids, *index, *time, *foreign),
+            } => paste(
+                cx,
+                comp.as_deref(),
+                layers,
+                new_ids,
+                *index,
+                *time,
+                *foreign,
+            ),
             LayerCommand::InsertBlock { layers, .. } => insert_block(cx, layers),
             LayerCommand::Reorder {
                 layer_id,
@@ -474,7 +482,7 @@ pub(crate) fn make_layer(
             ("points", n(5.0)),
         ]),
         "text" => obj(&[
-            ("text", values::s("Powermove")),
+            ("text", values::s("Forge")),
             ("boxWidth", property(n(0.0))),
             ("boxHeight", property(n(0.0))),
             ("font", values::s("SF Pro Display")),
@@ -1243,7 +1251,8 @@ fn set_parent(cx: &mut Cx<'_>, layer_id: &str, change: &ParentChange) -> Result<
             }
         }
         let (w, h) = comp_dimensions(cx, comp.as_deref());
-        if !values::flag(parent_layer, "threeD") && is_untouched_2d_null(parent_layer, &layers, w, h)
+        if !values::flag(parent_layer, "threeD")
+            && is_untouched_2d_null(parent_layer, &layers, w, h)
         {
             set_channel_number(&mut transform, "position.x", 0.0);
             set_channel_number(&mut transform, "position.y", 0.0);
@@ -1403,9 +1412,10 @@ fn add_layer(cx: &mut Cx<'_>, c: &AddLayer) -> Result<(), CommandError> {
             let mid = cx.kernel(loc.comp_id.as_deref(), |edit| {
                 edit.read(|s| {
                     let l = &s.layers()[idx];
-                    Ok(s
-                        .bounds(l, c.time, &mut *measure, &mut pm_eval::bounds::NoHost)?
-                        .map(|b| (b.y0 + b.y1) / 2.0))
+                    Ok(
+                        s.bounds(l, c.time, &mut *measure, &mut pm_eval::bounds::NoHost)?
+                            .map(|b| (b.y0 + b.y1) / 2.0),
+                    )
                 })
             })?;
             mid.filter(|v| v.is_finite())
@@ -1742,10 +1752,7 @@ pub(crate) fn clone_layer(layer: &Value, id: &str, siblings: &[Value]) -> Value 
 pub(crate) fn clone_layer_with_names(layer: &Value, id: &str, sibling_names: &[String]) -> Value {
     let name = values::text(layer, "name").unwrap_or_default();
     let base = strip_number(name, false);
-    let count = sibling_names
-        .iter()
-        .filter(|n| n.starts_with(base))
-        .count();
+    let count = sibling_names.iter().filter(|n| n.starts_with(base)).count();
     clone_layer_numbered(layer, id, count + 1)
 }
 

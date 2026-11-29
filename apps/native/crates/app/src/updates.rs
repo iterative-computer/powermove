@@ -1,4 +1,4 @@
-//! Powermove ▸ Check for Updates… through Sparkle 2, and What's New (S112).
+//! Forge ▸ Check for Updates… through Sparkle 2, and What's New (S112).
 //!
 //! A release bundle carries `Contents/Frameworks/Sparkle.framework` and, in its
 //! Info.plist, the appcast (`SUFeedURL`) and the EdDSA key that signs every
@@ -114,9 +114,13 @@ pub(crate) fn feed_allowed(feed: &str, has_key: bool, bundle: &str, shipping: bo
 fn development_launch() -> bool {
     cfg!(debug_assertions)
         || std::env::args().any(|a| a == "--profile")
-        || ["PM_NATIVE_PROFILE", "PM_NATIVE_REQUIRE_PROFILE", "PM_NATIVE_NO_ORIGINAL"]
-            .iter()
-            .any(|name| std::env::var_os(name).is_some())
+        || [
+            "PM_NATIVE_PROFILE",
+            "PM_NATIVE_REQUIRE_PROFILE",
+            "PM_NATIVE_NO_ORIGINAL",
+        ]
+        .iter()
+        .any(|name| std::env::var_os(name).is_some())
 }
 
 /// Sparkle's standard controller, once loaded; main thread only.
@@ -169,7 +173,7 @@ fn say(window: &NSWindow, message: &str, informative: &str) {
     let _ = alert.sheet(window);
 }
 
-/// Powermove ▸ Check for Updates…: Sparkle's own check, window and notes.
+/// Forge ▸ Check for Updates…: Sparkle's own check, window and notes.
 pub fn check_now(_profile: PathBuf, window: Retained<NSWindow>, cx: &mut App) {
     start_sparkle(cx);
     match cx.try_global::<Sparkle>().and_then(|s| s.0.clone()) {
@@ -180,7 +184,7 @@ pub fn check_now(_profile: PathBuf, window: Retained<NSWindow>, cx: &mut App) {
         None => say(
             &window,
             "Couldn’t check for updates.",
-            "This build of Powermove doesn’t update itself.",
+            "This build of Forge doesn’t update itself.",
         ),
     }
 }
@@ -264,7 +268,7 @@ fn present_when_free(
     })
     .detach();
 }
-/// Powermove ▸ What’s New…: opens the native What's New sheet on demand,
+/// Forge ▸ What’s New…: opens the native What's New sheet on demand,
 /// using the local release fixture if present or Powermove 2.0's built-in notes.
 pub fn show_whats_new(profile: PathBuf, window: Retained<NSWindow>, cx: &mut App) {
     let source = fixture(&profile);
@@ -358,24 +362,60 @@ mod tests {
     fn only_a_shipping_build_on_a_shipping_id_may_use_a_public_feed() {
         use super::{PRODUCTION_ID, feed_allowed};
         let beta = pm_first_launch::BETA_BUNDLE_ID;
-        let public = "https://github.com/iterative-computer/powermove/releases/latest/download/appcast.xml";
+        let public =
+            "https://github.com/iterative-computer/powermove/releases/latest/download/appcast.xml";
         assert!(feed_allowed(public, true, PRODUCTION_ID, true));
         assert!(feed_allowed(public, true, beta, true));
         // Development, lane and profile launches never contact the real feed.
         assert!(!feed_allowed(public, true, PRODUCTION_ID, false));
-        assert!(!feed_allowed(public, true, "com.powermove.native.dev", true));
-        assert!(!feed_allowed(public, true, "com.powermove.native.dev.w122-release", false));
+        assert!(!feed_allowed(
+            public,
+            true,
+            "com.powermove.native.dev",
+            true
+        ));
+        assert!(!feed_allowed(
+            public,
+            true,
+            "com.powermove.native.dev.w122-release",
+            false
+        ));
         // No key, plain HTTP, credentials or nonsense: never.
         assert!(!feed_allowed(public, false, PRODUCTION_ID, true));
-        assert!(!feed_allowed("http://example.com/appcast.xml", true, PRODUCTION_ID, true));
-        assert!(!feed_allowed("https://u:p@example.com/appcast.xml", true, PRODUCTION_ID, true));
+        assert!(!feed_allowed(
+            "http://example.com/appcast.xml",
+            true,
+            PRODUCTION_ID,
+            true
+        ));
+        assert!(!feed_allowed(
+            "https://u:p@example.com/appcast.xml",
+            true,
+            PRODUCTION_ID,
+            true
+        ));
         assert!(!feed_allowed("appcast.xml", true, PRODUCTION_ID, true));
         // A loopback feed is a local proof: development ids only.
         let local = "http://127.0.0.1:8765/appcast.xml";
-        assert!(feed_allowed(local, true, "com.powermove.native.dev.w122-release", false));
-        assert!(feed_allowed("http://[::1]:8765/appcast.xml", true, "com.powermove.native.dev", false));
+        assert!(feed_allowed(
+            local,
+            true,
+            "com.powermove.native.dev.w122-release",
+            false
+        ));
+        assert!(feed_allowed(
+            "http://[::1]:8765/appcast.xml",
+            true,
+            "com.powermove.native.dev",
+            false
+        ));
         assert!(!feed_allowed(local, true, PRODUCTION_ID, true));
-        assert!(!feed_allowed("http://localhost.example.com/appcast.xml", true, "com.powermove.native.dev", false));
+        assert!(!feed_allowed(
+            "http://localhost.example.com/appcast.xml",
+            true,
+            "com.powermove.native.dev",
+            false
+        ));
     }
     #[test]
     fn whats_new_waits_for_notes_and_marks_a_fresh_install_seen() {

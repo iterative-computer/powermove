@@ -383,37 +383,60 @@ pub(crate) fn selected_ease<'a>(
     selected
 }
 
+/// Numbers and arrays in the document tree, read where they already are.
+/// Converting a key through `to_value` and the JSON wire cost most of the
+/// easing panel's selection work on dense keyframes.
+fn number(node: Option<&pm_model::Node>) -> Option<f64> {
+    match node?.kind() {
+        pm_model::NodeKind::Number(value) => Some(*value),
+        _ => None,
+    }
+}
+fn array(node: Option<&pm_model::Node>) -> Option<&[pm_model::Node]> {
+    match node?.kind() {
+        pm_model::NodeKind::Array(items) => Some(items.as_slice()),
+        _ => None,
+    }
+}
+fn is_object(node: Option<&pm_model::Node>) -> bool {
+    matches!(
+        node.map(pm_model::Node::kind),
+        Some(pm_model::NodeKind::Object(_))
+    )
+}
+
 /// Read the cubic easing curve of a single consecutive segment `(from -> to)`.
 fn segment_curve(keys: &[pm_model::Node], from: usize, to: usize) -> Option<[f64; 4]> {
     use pm_eval::temporal::{Side, make_ease, unit_handle_from_ease};
-    let a = wire(&keys.get(from)?.to_value());
-    let b = wire(&keys.get(to)?.to_value());
-    let dt = b["t"].as_f64()? - a["t"].as_f64()?;
-    let dv = b["v"].as_f64()? - a["v"].as_f64()?;
+    let a = keys.get(from)?;
+    let b = keys.get(to)?;
+    let dt = number(b.get("t"))? - number(a.get("t"))?;
+    let dv = number(b.get("v"))? - number(a.get("v"))?;
     let span = (dt.abs(), dv * dt.signum());
-    let handle = |key: &Value, field: &str, interp: &str, legacy: &str, side| {
+    let handle = |key: &pm_model::Node, field: &str, interp: &str, legacy: &str, side| {
         let linear = if legacy == "eo" { [0., 0.] } else { [1., 1.] };
-        if key[field].is_object() {
-            if key[interp] != "bezier" {
+        let ease = key.get(field);
+        if is_object(ease) {
+            if string(key.get(interp)) != Some("bezier") {
                 return Some(linear);
             }
             unit_handle_from_ease(
                 make_ease(
-                    key[field]["speed"].as_f64()?,
-                    key[field]["influence"].as_f64()?,
+                    number(ease.and_then(|ease| ease.get("speed")))?,
+                    number(ease.and_then(|ease| ease.get("influence")))?,
                 ),
                 span.0,
                 span.1,
                 side,
             )
-        } else if let Some(h) = key[legacy].as_array() {
-            Some([h.first()?.as_f64()?, h.get(1)?.as_f64()?])
+        } else if let Some(h) = array(key.get(legacy)) {
+            Some([number(h.first())?, number(h.get(1))?])
         } else {
             Some(linear)
         }
     };
-    let out = handle(&a, "outEase", "outInterp", "eo", Side::Out)?;
-    let incoming = handle(&b, "inEase", "inInterp", "ei", Side::In)?;
+    let out = handle(a, "outEase", "outInterp", "eo", Side::Out)?;
+    let incoming = handle(b, "inEase", "inInterp", "ei", Side::In)?;
     Some([out[0], out[1], incoming[0], incoming[1]])
 }
 
@@ -428,40 +451,38 @@ fn selected_curve(root: &pm_model::Node, ids: &[String]) -> (Option<[f64; 4]>, b
 // the selected preset when just one key is selected.
 fn key_curve(keys: &[pm_model::Node], index: usize) -> Option<[f64; 4]> {
     use pm_eval::temporal::{Side, make_ease, unit_handle_from_ease};
-    let key = wire(&keys.get(index)?.to_value());
-    let next = keys.get(index + 1).map(|n| wire(&n.to_value()));
-    let previous = index
-        .checked_sub(1)
-        .and_then(|i| keys.get(i))
-        .map(|n| wire(&n.to_value()));
-    let span = |other: Option<&Value>| -> Option<(f64, f64)> {
+    let key = keys.get(index)?;
+    let next = keys.get(index + 1);
+    let previous = index.checked_sub(1).and_then(|i| keys.get(i));
+    let span = |other: Option<&pm_model::Node>| -> Option<(f64, f64)> {
         let Some(other) = other else {
             return Some((1., 1.));
         };
-        let dt = other["t"].as_f64()? - key["t"].as_f64()?;
+        let dt = number(other.get("t"))? - number(key.get("t"))?;
         Some((
             dt.abs(),
-            (other["v"].as_f64()? - key["v"].as_f64()?) * dt.signum(),
+            (number(other.get("v"))? - number(key.get("v"))?) * dt.signum(),
         ))
     };
     let handle = |field: &str, interp: &str, legacy: &str, side, span: Option<(f64, f64)>| {
         let linear = if legacy == "eo" { [0., 0.] } else { [1., 1.] };
-        if key[field].is_object() {
-            if key[interp] != "bezier" {
+        let ease = key.get(field);
+        if is_object(ease) {
+            if string(key.get(interp)) != Some("bezier") {
                 return Some(linear);
             }
             let (dt, dv) = span?;
             unit_handle_from_ease(
                 make_ease(
-                    key[field]["speed"].as_f64()?,
-                    key[field]["influence"].as_f64()?,
+                    number(ease.and_then(|ease| ease.get("speed")))?,
+                    number(ease.and_then(|ease| ease.get("influence")))?,
                 ),
                 dt,
                 dv,
                 side,
             )
-        } else if let Some(h) = key[legacy].as_array() {
-            Some([h.first()?.as_f64()?, h.get(1)?.as_f64()?])
+        } else if let Some(h) = array(key.get(legacy)) {
+            Some([number(h.first())?, number(h.get(1))?])
         } else {
             Some(linear)
         }
@@ -471,14 +492,14 @@ fn key_curve(keys: &[pm_model::Node], index: usize) -> Option<[f64; 4]> {
         "outInterp",
         "eo",
         Side::Out,
-        span(next.as_ref().or(previous.as_ref())),
+        span(next.or(previous)),
     )?;
     let incoming = handle(
         "inEase",
         "inInterp",
         "ei",
         Side::In,
-        span(previous.as_ref().or(next.as_ref())),
+        span(previous.or(next)),
     )?;
     Some([out[0], out[1], incoming[0], incoming[1]])
 }
@@ -504,21 +525,22 @@ mod panel_tests {
             vec!["selected".into()],
             None,
         );
-        let time = |selection: &pm_kernel::selection::Selection, expected: Option<&str>, cold: bool| {
-            let mut samples = Vec::new();
-            for _ in 0..21 {
-                if cold {
-                    LAYER_LOOKUP.with_borrow_mut(|index| *index = LayerLookup::default());
+        let time =
+            |selection: &pm_kernel::selection::Selection, expected: Option<&str>, cold: bool| {
+                let mut samples = Vec::new();
+                for _ in 0..21 {
+                    if cold {
+                        LAYER_LOOKUP.with_borrow_mut(|index| *index = LayerLookup::default());
+                    }
+                    let start = std::time::Instant::now();
+                    let state = selected_ease(&root, selection);
+                    samples.push(start.elapsed());
+                    assert_eq!(state.interpolation, expected);
+                    assert_eq!(state.curve, expected.map(|_| [0.25, 0., 0.75, 1.]));
                 }
-                let start = std::time::Instant::now();
-                let state = selected_ease(&root, selection);
-                samples.push(start.elapsed());
-                assert_eq!(state.interpolation, expected);
-                assert_eq!(state.curve, expected.map(|_| [0.25, 0., 0.75, 1.]));
-            }
-            samples.sort_unstable();
-            samples[samples.len() / 2]
-        };
+                samples.sort_unstable();
+                samples[samples.len() / 2]
+            };
         let empty = time(&empty, None, false);
         let cold = time(&owner, Some("linear"), true);
         let cached = time(&owner, Some("linear"), false);

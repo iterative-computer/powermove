@@ -1,4 +1,4 @@
-# Powermove Native design tokens
+# Forge design tokens
 
 `apps/native/crates/design` (pm-design) is the single source of every colour,
 size, type value and motion value. The system they encode is
@@ -44,7 +44,7 @@ Every token needs a role sentence in `crates/design/tests/spec.rs`.
 <!-- tokens:begin -->
 | Token | Role | Light | Dark | Light, Increase Contrast | Dark, Increase Contrast |
 |---|---|---|---|---|---|
-| `colors.accent` | Powermove orange: primary button, playhead, selection marks | `#F0580C` | `#FA6310` | `#F0580C` | `#FA6310` |
+| `colors.accent` | Forge ember orange: primary button, playhead, selection marks | `#F0580C` | `#FA6310` | `#F0580C` | `#FA6310` |
 | `colors.accent_text` | Accent as text or a thin mark on panels (4.5:1) | `#B93800` | `#FF8B4D` | `#9A2F00` | `#FFA073` |
 | `colors.accent_wash` | Opaque accent tint: drop targets, active guide bed | `#FCEDE6` | `#402617` | `#FCEDE6` | `#402617` |
 | `colors.black` | Pure black: veils, a clear window's backing | `#000000` | `#000000` | `#000000` | `#000000` |
@@ -208,7 +208,7 @@ Every token needs a role sentence in `crates/design/tests/spec.rs`.
 | `metrics.pill_inset` | Track-to-segment padding and segment gap | 2 | 2 | 2 | 2 |
 | `metrics.pill_radius` | Segmented track and tab-strip corner | 8 | 8 | 8 | 8 |
 | `metrics.playhead` | Playhead line width | 1 | 1 | 1 | 1 |
-| `metrics.popover_radius` | Corner of popovers Powermove frames itself (agent popover) | 16 | 16 | 16 | 16 |
+| `metrics.popover_radius` | Corner of popovers Forge frames itself (agent popover) | 16 | 16 | 16 | 16 |
 | `metrics.popover_width` | Default popover width | 260 | 260 | 260 | 260 |
 | `metrics.property_row` | Timeline property sub-row | 28 | 28 | 28 | 28 |
 | `metrics.rotation_stem` | Rotation handle stem length | 18 | 18 | 18 | 18 |

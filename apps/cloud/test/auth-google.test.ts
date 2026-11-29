@@ -46,8 +46,8 @@ test('Google emulator completes desktop OAuth, handoff, and one-use exchange', a
           { email: 'mara@example.com', name: 'Mara', email_verified: true },
         ],
         oauth_clients: [{
-          client_id: 'powermove-local', client_secret: 'powermove-local-secret',
-          name: 'Powermove Local',
+          client_id: 'forge-local', client_secret: 'forge-local-secret',
+          name: 'Forge Local',
           redirect_uris: [`${origin}/v1/auth/oauth2/callback/google`],
         }],
       } },
@@ -55,8 +55,8 @@ test('Google emulator completes desktop OAuth, handoff, and one-use exchange', a
     await waitForDiscovery(`${emulator.url}/.well-known/openid-configuration`);
     const env = makeEnv(data);
     env.APP_ORIGIN = origin as typeof env.APP_ORIGIN;
-    env.GOOGLE_CLIENT_ID = 'powermove-local';
-    env.GOOGLE_CLIENT_SECRET = 'powermove-local-secret';
+    env.GOOGLE_CLIENT_ID = 'forge-local';
+    env.GOOGLE_CLIENT_SECRET = 'forge-local-secret';
     env.GOOGLE_DISCOVERY_URL = `${emulator.url}/.well-known/openid-configuration`;
     const app = createApp({ data: () => data });
     const verifier = b64(crypto.getRandomValues(new Uint8Array(32)));

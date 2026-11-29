@@ -99,11 +99,17 @@ mod build_repaint_tests {
         let now = state.changed;
         for stage in [Stage::Wake, Stage::Sketch, Stage::Rest] {
             state.stage = stage;
-            assert_eq!(build_repaint(&state, now, false), Some(BuildRepaint::Aurora));
+            assert_eq!(
+                build_repaint(&state, now, false),
+                Some(BuildRepaint::Aurora)
+            );
         }
         for stage in [Stage::Ink, Stage::Ready, Stage::Erase] {
             state.stage = stage;
-            assert_eq!(build_repaint(&state, now, false), Some(BuildRepaint::Reveal));
+            assert_eq!(
+                build_repaint(&state, now, false),
+                Some(BuildRepaint::Reveal)
+            );
             assert_eq!(build_repaint(&state, now, true), None);
         }
         for stage in [Stage::Ready, Stage::Erase] {
@@ -351,7 +357,8 @@ impl Render for BuildAuroraView {
             self.rect,
             &self.tokens,
             self.playing,
-            now.saturating_duration_since(self.state.started).as_secs_f32(),
+            now.saturating_duration_since(self.state.started)
+                .as_secs_f32(),
             now.saturating_duration_since(self.state.changed)
                 .as_secs_f32(),
         )
@@ -370,8 +377,11 @@ fn build_surface(
     window: &Window,
     cx: &mut Context<Controller>,
 ) -> AnyElement {
-    if build_repaint(&state, std::time::Instant::now(), t.accessibility.reduce_motion)
-        == Some(BuildRepaint::Reveal)
+    if build_repaint(
+        &state,
+        std::time::Instant::now(),
+        t.accessibility.reduce_motion,
+    ) == Some(BuildRepaint::Reveal)
     {
         window.request_animation_frame();
     }
@@ -396,11 +406,7 @@ fn build_surface(
         v.panel_build_views.insert(id.to_owned(), created.clone());
         created
     };
-    div()
-        .absolute()
-        .inset_0()
-        .child(view)
-        .into_any_element()
+    div().absolute().inset_0().child(view).into_any_element()
 }
 
 /// Fixed event-relative times let headless captures exercise the live painter.
@@ -422,11 +428,7 @@ fn build_frame(
     let dim = panel_build::playback(playing).0;
     let alpha = (fade * dim).clamp(0., 1.);
     if reduced || alpha <= 0. {
-        return div()
-            .absolute()
-            .inset_0()
-            .h(px(height))
-            .into_any_element();
+        return div().absolute().inset_0().h(px(height)).into_any_element();
     }
     let opening = panel_build::fade(age, 0.48);
     div()
@@ -439,7 +441,11 @@ fn build_frame(
             age,
             opening,
             fade: alpha,
-            palette: pm_design::dots::aurora_palette(t.colors.accent, t.colors.text, t.colors.muted),
+            palette: pm_design::dots::aurora_palette(
+                t.colors.accent,
+                t.colors.text,
+                t.colors.muted,
+            ),
         }])
         .into_any_element()
 }
@@ -1035,7 +1041,7 @@ impl Controller {
             }
             Ok(ButtonEffect::Command(cmd)) => self.host.borrow().send_command(&cmd, vec![]),
             Ok(ButtonEffect::AgentPrompt(_)) => {
-                self.note("Ask the Powermove agent to change this section".into(), cx)
+                self.note("Ask the Forge agent to change this section".into(), cx)
             }
             Ok(ButtonEffect::None) => {}
             Ok(ButtonEffect::Tool { .. } | ButtonEffect::Commands(_)) | Err(_) => {
@@ -2162,14 +2168,7 @@ pub(crate) fn agent_slot(
                                 .relative()
                                 .size_full()
                                 .child(build_surface(
-                                    v,
-                                    id,
-                                    state,
-                                    rect,
-                                    &tokens,
-                                    running,
-                                    window,
-                                    cx,
+                                    v, id, state, rect, &tokens, running, window, cx,
                                 ))
                                 .into_any_element(),
                         );

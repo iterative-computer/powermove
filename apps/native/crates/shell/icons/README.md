@@ -26,7 +26,7 @@ marks are not included. The app's About window carries the notice
 
 ## `powermove/`
 
-Glyphs drawn for Powermove where the Pierre set has none (transport, audio and solo
+Glyphs drawn for Forge where the Pierre set has none (transport, audio and solo
 switches, tools, layer kinds, keyframe marks), on the same 16 px grid and in the same
 grammar: filled shapes with 1.5 px corner radii, 1.5 px lines with round ends, 5 px
 bars, knockouts by mask, no thinner strokes or outlines.
@@ -50,7 +50,7 @@ bars, knockouts by mask, no thinner strokes or outlines.
 - `plus-thin.svg`: the Agent composer's "+", the same plus in Pierre's 1.5 px line, drawn
   large and light beside the draft.
 - `stop.svg`: the composer's Stop inside its circle, a 10 px square with 1.5 px corners.
-- `powermove.svg`: the Powermove harness's mark in the Agent model menu, the brand mark
+- `powermove.svg`: the Forge harness's mark in the Agent model menu, the brand mark
   (`assets/brand`) filled in one ink, on its own 141 × 116 box.
 
 Product marks for the Agent chooser come from `apps/native/crates/app/assets/settings-agent-icons`

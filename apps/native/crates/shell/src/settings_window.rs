@@ -224,7 +224,7 @@ pub enum Event {
 pub fn group_of(id: &str) -> Option<&'static str> {
     match id {
         "providers" | "agents" | "transcription" => Some("Agents & Providers"),
-        "extensions" | "privacy" | "about" => Some("Powermove"),
+        "extensions" | "privacy" | "about" => Some("Forge"),
         _ => None,
     }
 }
@@ -1601,7 +1601,7 @@ fn section_look(id: &str, dark: bool) -> pm_design::TilePalette {
     pm_design::TilePalette::for_section(id, dark)
 }
 
-/// The real Powermove app icon (the sign-in sheet's tile), on the tile's
+/// The real Forge app icon (the sign-in sheet's tile), on the tile's
 /// canvas with its drop shadow.
 fn app_icon_svg(dark: bool) -> String {
     let source = if dark {
@@ -1657,7 +1657,7 @@ fn tile_svg(id: &str, dark: bool) -> Option<String> {
     let m = MARGIN_UNITS;
     let full = s + 2. * m;
     // The glyph: 14 of the tile's 22 units across its longer side, centred
-    // (Pierre's are 16 units; the Powermove mark has its own box).
+    // (Pierre's are 16 units; the Forge mark has its own box).
     let (gw, gh) = view_box(source).unwrap_or((16., 16.));
     let k = 14. / gw.max(gh);
     let (ax, ay) = ((s - gw * k) / 2., (s - gh * k) / 2.);
@@ -1749,7 +1749,7 @@ fn avatar_image(signed_in: bool, dark: bool) -> Option<Retained<NSImage>> {
 }
 
 /// A section's tile as PNG bytes at `side` points drawn at `scale` (for a
-/// GPUI view: the sign-in sheet's Powermove tile), its shadow margin around it.
+/// GPUI view: the sign-in sheet's Forge tile), its shadow margin around it.
 pub fn tile_png(id: &str, dark: bool, side: f64, scale: f64) -> Option<Vec<u8>> {
     use resvg::{tiny_skia, usvg};
     let svg = tile_svg(id, dark)?;
@@ -1884,7 +1884,11 @@ mod tile_tests {
             let la = section_look(a, false);
             for b in &ids[i + 1..] {
                 let lb = section_look(b, false);
-                assert_ne!((la.body_top, la.body_bottom), (lb.body_top, lb.body_bottom), "{a} {b}");
+                assert_ne!(
+                    (la.body_top, la.body_bottom),
+                    (lb.body_top, lb.body_bottom),
+                    "{a} {b}"
+                );
             }
         }
     }

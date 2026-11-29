@@ -1,4 +1,4 @@
-use crate::{Automation, Error, Result, json_value, model};
+use crate::{Automation, Error, Result, json_node, json_value, model};
 use pm_kernel::DocumentStore;
 use serde_json::{Value, json};
 fn count(a: &Value, k: &str, default: usize) -> usize {
@@ -68,7 +68,11 @@ pub(crate) fn session_summary(view: &crate::automation::ProjectView) -> Result<V
         true
     }
     fn name(node: Option<&Node>) -> String {
-        node.and_then(str_of).unwrap_or("").chars().take(100).collect()
+        node.and_then(str_of)
+            .unwrap_or("")
+            .chars()
+            .take(100)
+            .collect()
     }
     fn str_of(node: &Node) -> Option<&str> {
         match node.kind() {
@@ -77,23 +81,35 @@ pub(crate) fn session_summary(view: &crate::automation::ProjectView) -> Result<V
         }
     }
     fn ids(ids: &[String], budget: &mut usize) -> Vec<Value> {
-        ids.iter().take(100).map(|id| json!(id))
-            .take_while(|id| fits(budget, id)).collect()
+        ids.iter()
+            .take(100)
+            .map(|id| json!(id))
+            .take_while(|id| fits(budget, id))
+            .collect()
     }
-    let root = view.snapshot.root().ok_or_else(|| Error::invalid("Missing document"))?;
+    let root = view
+        .snapshot
+        .root()
+        .ok_or_else(|| Error::invalid("Missing document"))?;
     let open = view.snapshot.render_comp();
     let comps = match root.get("comps").map(Node::kind) {
         Some(NodeKind::Object(comps)) if !comps.is_empty() => Some(comps),
         _ => None,
     };
     let composition_count = comps.map_or(1, |c| c.len());
-    let rows: Box<dyn Iterator<Item = (&str, &Node)>> = match comps {
-        Some(comps) => Box::new(comps.get(open.as_bytes()).map(|c| (open.as_str(), c))
-            .into_iter().chain(comps.iter().filter_map(|(id, c)| {
-                id.as_str().filter(|id| *id != open).map(|id| (id, c))
-            }))),
-        None => Box::new(std::iter::once((open.as_str(), root))),
-    };
+    let rows: Box<dyn Iterator<Item = (&str, &Node)>> =
+        match comps {
+            Some(comps) => Box::new(
+                comps
+                    .get(open.as_bytes())
+                    .map(|c| (open.as_str(), c))
+                    .into_iter()
+                    .chain(comps.iter().filter_map(|(id, c)| {
+                        id.as_str().filter(|id| *id != open).map(|id| (id, c))
+                    })),
+            ),
+            None => Box::new(std::iter::once((open.as_str(), root))),
+        };
     let mut selection_budget = 3_000;
     let selection_layers = ids(view.selection.layers(), &mut selection_budget);
     let selection_keys = ids(view.selection.keys(), &mut selection_budget);
@@ -127,7 +143,11 @@ pub(crate) fn session_summary(view: &crate::automation::ProjectView) -> Result<V
         row["layers"] = json!(layers);
         compositions.push(row);
     }
-    let channel = view.selection.channel().map(|c| json!(c)).filter(|c| fits(&mut selection_budget, c));
+    let channel = view
+        .selection
+        .channel()
+        .map(|c| json!(c))
+        .filter(|c| fits(&mut selection_budget, c));
     let media_count = match root.get("assets").map(Node::kind) {
         Some(NodeKind::Object(assets)) => assets.len(),
         _ => 0,
@@ -138,6 +158,87 @@ pub(crate) fn session_summary(view: &crate::automation::ProjectView) -> Result<V
             "layerCount":view.selection.layers().len(),"keyCount":view.selection.keys().len()},
         "mediaCount":media_count
     }))
+}
+
+fn node_json(node: Option<&pm_model::Node>) -> Value {
+    node.map_or(Value::Null, json_node)
+}
+
+fn node_string_lossy(node: Option<&pm_model::Node>) -> Option<String> {
+    match node?.kind() {
+        pm_model::NodeKind::String(text) => Some(match text.as_str() {
+            Some(text) => text.into(),
+            None => text.to_string_lossy(),
+        }),
+        _ => None,
+    }
+}
+
+/// The composition index of a canonical document. This walks only the handful
+/// of top-level composition metadata nodes the response exposes instead of
+/// cloning and Unicode-projecting every layer/property in the whole document.
+fn composition_rows(document: &pm_model::Document) -> Result<Vec<Value>> {
+    fn legacy(document: &pm_model::Document) -> Result<Vec<Value>> {
+        let original = json_value(
+            &document
+                .to_value()
+                .ok_or_else(|| Error::invalid("Missing document"))?,
+        );
+        let open = original["compId"].as_str();
+        let mut compositions = original["comps"]
+            .as_object()
+            .map(|comps| {
+                comps
+                    .iter()
+                    .map(|(id, c)| {
+                        json!({"id":id,"name":c["name"],"width":c["w"],"height":c["h"],"fps":c["fps"],
+                            "duration":c["dur"],"layerCount":c["layers"].as_array().map_or(0, Vec::len),"open":Some(id.as_str()) == open})
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        if compositions.is_empty() {
+            compositions.push(json!({"id":original["id"],"name":original["name"],"width":original["w"],"height":original["h"],"fps":original["fps"],"duration":original["dur"],"layerCount":original["layers"].as_array().map_or(0, Vec::len),"open":true}));
+        }
+        Ok(compositions)
+    }
+
+    let root = document
+        .root()
+        .ok_or_else(|| Error::invalid("Missing document"))?;
+    let object = match root.get("comps").map(pm_model::Node::kind) {
+        Some(pm_model::NodeKind::Object(comps)) => Some(comps),
+        _ => None,
+    };
+    // Distinct WTF-8 keys can collapse to the same lossy serde key. That is
+    // vanishingly rare but structural, so only those documents pay for the old
+    // whole-document compatibility projection.
+    if object.is_some_and(|comps| comps.keys().any(|id| id.as_str().is_none())) {
+        return legacy(document);
+    }
+    let open = node_string_lossy(root.get("compId"));
+    let mut compositions = object
+        .map(|comps| {
+            comps
+                .iter()
+                .map(|(id, c)| {
+                    let id = id.as_str().expect("checked lossless composition key");
+                    json!({"id":id,"name":node_json(c.get("name")),"width":node_json(c.get("w")),"height":node_json(c.get("h")),"fps":node_json(c.get("fps")),
+                        "duration":node_json(c.get("dur")),"layerCount":match c.get("layers").map(pm_model::Node::kind) {
+                            Some(pm_model::NodeKind::Array(layers)) => layers.len(),
+                            _ => 0,
+                        },"open":Some(id) == open.as_deref()})
+                })
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    if compositions.is_empty() {
+        compositions.push(json!({"id":node_json(root.get("id")),"name":node_json(root.get("name")),"width":node_json(root.get("w")),"height":node_json(root.get("h")),"fps":node_json(root.get("fps")),"duration":node_json(root.get("dur")),"layerCount":match root.get("layers").map(pm_model::Node::kind) {
+            Some(pm_model::NodeKind::Array(layers)) => layers.len(),
+            _ => 0,
+        },"open":true}));
+    }
+    Ok(compositions)
 }
 
 pub fn project_state(host: &Automation, id: &str, a: &Value) -> Result<Value> {
@@ -152,21 +253,7 @@ pub fn project_state_at(
 ) -> Result<Value> {
     let p = host.read_document(id)?;
     let original = host.original_view(id)?;
-    let original = json_value(
-        &original
-            .snapshot
-            .document
-            .to_value()
-            .ok_or_else(|| Error::invalid("Missing document"))?,
-    );
-    let open = original["compId"].as_str();
-    let mut compositions = original["comps"].as_object().map(|comps| comps.iter().map(|(id, c)|
-        json!({"id":id,"name":c["name"],"width":c["w"],"height":c["h"],"fps":c["fps"],
-            "duration":c["dur"],"layerCount":c["layers"].as_array().map_or(0, Vec::len),"open":Some(id.as_str()) == open})
-    ).collect::<Vec<_>>()).unwrap_or_default();
-    if compositions.is_empty() {
-        compositions.push(json!({"id":original["id"],"name":original["name"],"width":original["w"],"height":original["h"],"fps":original["fps"],"duration":original["dur"],"layerCount":original["layers"].as_array().map_or(0, Vec::len),"open":true}));
-    }
+    let compositions = composition_rows(&original.snapshot.document)?;
     let view = host.view(id)?;
     let mut result = project_state_with_document(
         p,
@@ -177,8 +264,7 @@ pub fn project_state_at(
         &view.snapshot.document,
     )?;
 
-
-    let target = host.view(id)?.snapshot.render_comp();
+    let target = view.snapshot.render_comp();
     if a.get("compositionId").is_some() {
         result["composition"]["id"] = json!(target);
     }
@@ -415,4 +501,54 @@ pub fn timeline_data(
     Ok(
         json!({"projectId":p["id"],"revision":revision,"fps":p["fps"],"duration":p["dur"],"playhead":time,"workArea":p["work"],"selection":selection["layers"],"total":layers.len(),"offset":offset,"nextOffset":if offset.saturating_add(limit)<layers.len(){Some(offset+limit)}else{None},"stackOrder":"Topmost first. Each layer has its own strip; overlaps are composited in stack order.","strips":strips}),
     )
+}
+
+#[cfg(test)]
+mod composition_rows_tests {
+    fn document(text: &str) -> pm_model::Document {
+        pm_model::Document::new(Some(pm_model::json::parse(text).unwrap()), 0)
+    }
+
+    #[test]
+    fn composition_rows_expose_the_same_canonical_metadata() {
+        let document = document(
+            r#"{"id":"P","compId":"c1","comps":{"c1":{"name":"Main","w":1920,"h":1080,"fps":30,"dur":4,"layers":[{},{}]},"c2":{"name":"Other","w":640,"h":360,"fps":24,"dur":2,"layers":[{}]}}}"#,
+        );
+        assert_eq!(
+            super::composition_rows(&document).unwrap(),
+            serde_json::json!([
+                {"id":"c1","name":"Main","width":1920,"height":1080,"fps":30,"duration":4,"layerCount":2,"open":true},
+                {"id":"c2","name":"Other","width":640,"height":360,"fps":24,"duration":2,"layerCount":1,"open":false}
+            ])
+            .as_array()
+            .unwrap()
+            .clone()
+        );
+    }
+
+    #[test]
+    fn composition_rows_keep_the_legacy_document_fallback() {
+        let document = document(
+            r#"{"id":"P","name":"Project","w":1280,"h":720,"fps":25,"dur":3,"layers":[{},{}]}"#,
+        );
+        assert_eq!(
+            super::composition_rows(&document).unwrap(),
+            serde_json::json!([
+                {"id":"P","name":"Project","width":1280,"height":720,"fps":25,"duration":3,"layerCount":2,"open":true}
+            ])
+            .as_array()
+            .unwrap()
+            .clone()
+        );
+    }
+
+    #[test]
+    fn composition_rows_tolerate_lossy_composition_keys() {
+        let document = document(
+            r#"{"id":"P","compId":"a\ud800","comps":{"a\ud800":{"name":"Main","w":1,"h":1,"fps":1,"dur":1,"layers":[]}}}"#,
+        );
+        let rows = super::composition_rows(&document).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["name"], "Main");
+    }
 }

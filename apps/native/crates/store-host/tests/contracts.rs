@@ -1130,7 +1130,7 @@ fn permission_copy_follows_the_permission_order_and_shipped_store_labels() {
     assert_eq!(
         PERMISSION_COPY.map(|row| row.store_label),
         [
-            "Needs full access to Powermove",
+            "Needs full access to Forge",
             "Edits your project",
             "Imports files",
             "Uses the network",
@@ -1184,7 +1184,7 @@ fn full_access_specifies_a_warning_nsalert_with_exact_copy_and_cancel_default() 
     assert!(prompt.requires_trusted_realm);
     let alert = prompt.presentation();
     assert_eq!(alert.surface, PermissionSurface::NsAlertWarning);
-    assert_eq!(alert.title, "Give Glass Blur full access to Powermove?");
+    assert_eq!(alert.title, "Give Glass Blur full access to Forge?");
     assert_eq!(
         alert.informative_text,
         Some(

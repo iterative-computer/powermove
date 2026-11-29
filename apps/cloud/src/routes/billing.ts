@@ -10,6 +10,7 @@ import { stripeClient } from '../billing/stripe';
 import { creditUnit } from '../aero/pricing';
 import { consume } from '../abuse';
 import { icons, page } from '../page';
+import { BRAND, DESKTOP_SCHEME } from '../brand';
 import { V2Error } from '../v2-error';
 
 function signedIn(c: Context<Env>): string {
@@ -107,21 +108,24 @@ export const billing = new Hono<Env>()
   .get('/return', (c) => {
     const raw = c.req.query('status');
     const status = raw === 'success' || raw === 'cancel' ? raw : 'portal';
-    const link = `powermove://billing/return?status=${status}`;
+    // DESKTOP_SCHEME stays the legacy `powermove` on purpose: shipped clients
+    // registered only that scheme with the OS, and this hand-off can target one
+    // scheme. Rebrand it only with a client-side migration (see src/brand.ts).
+    const link = `${DESKTOP_SCHEME}://billing/return?status=${status}`;
     const nonce = crypto.randomUUID();
     c.header('Content-Security-Policy', `default-src 'none'; style-src 'nonce-${nonce}'`);
     c.header('Cache-Control', 'no-store');
     c.header('Referrer-Policy', 'no-referrer');
     const [badge, title, text] = status === 'success'
-      ? [`<div class="badge" data-tone="success">${icons.check}</div>`, 'You’re subscribed', 'Your plan is ready. You can return to Powermove.']
+      ? [`<div class="badge" data-tone="success">${icons.check}</div>`, 'You’re subscribed', `Your plan is ready. You can return to ${BRAND}.`]
       : status === 'cancel'
-        ? [`<div class="badge">${icons.alert}</div>`, 'Checkout canceled', 'Nothing was charged. You can return to Powermove.']
-        : [`<div class="badge" data-tone="success">${icons.check}</div>`, 'Billing updated', 'You can return to Powermove.'];
+        ? [`<div class="badge">${icons.alert}</div>`, 'Checkout canceled', `Nothing was charged. You can return to ${BRAND}.`]
+        : [`<div class="badge" data-tone="success">${icons.check}</div>`, 'Billing updated', `You can return to ${BRAND}.`];
     return c.html(page({
       title,
       nonce,
       head: `<meta http-equiv="refresh" content="0;url=${link}">`,
-      body: `${badge}<h1>${title}</h1><p>${text}</p><a class="button" href="${link}">Open Powermove</a>`,
-      foot: 'You can close this tab once Powermove opens.',
+      body: `${badge}<h1>${title}</h1><p>${text}</p><a class="button" href="${link}">Open ${BRAND}</a>`,
+      foot: `You can close this tab once ${BRAND} opens.`,
     }));
   });

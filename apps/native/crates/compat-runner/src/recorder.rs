@@ -10,7 +10,6 @@ use std::{
     sync::Mutex,
 };
 
-
 #[derive(Clone)]
 struct PendingBase {
     request: crate::BaseRasterRequest,
@@ -102,6 +101,10 @@ pub struct NativeHost {
     /// Values for extensions' declared `vars`, staged by the owner for a
     /// load it is about to ask of the realm, by single-use token.
     vars: Mutex<Vec<(String, Value)>>,
+    /// The records of a load the owner is about to ask for, by single-use
+    /// token: the realm parses them as JSON once instead of compiling every
+    /// module graph as script source again on every boot and rescan.
+    records: Mutex<Vec<(String, Value)>>,
     /// The capture (`renderFrameTo`, `PM.Export.snapshot`) the realm waits for.
     capture: Mutex<Option<Capture>>,
     /// While a capture runs, override asks for this realm come here: the
@@ -194,6 +197,29 @@ pub(crate) fn encode_png(image: &ImageData) -> Result<Vec<u8>> {
     }
     Ok(bytes)
 }
+/// One single-use token's worth of a load's staging, as `stage_vars` and
+/// `stage_records` share it: a random token nothing in the realm can guess,
+/// behind a bounded first-in-first-out queue (a load the realm never ran —
+/// it was stopped first — leaves its own).
+fn stage(staged: &Mutex<Vec<(String, Value)>>, value: Value) -> String {
+    use std::hash::BuildHasher;
+    let half = || std::collections::hash_map::RandomState::new().hash_one(0u8);
+    let token = format!("{:016x}{:016x}", half(), half());
+    let mut staged = staged.lock().unwrap();
+    if staged.len() >= 8 {
+        staged.remove(0);
+    }
+    staged.push((token.clone(), value));
+    token
+}
+/// The value staged under `token`, once; `missing` when there is none.
+fn take_staged(staged: &Mutex<Vec<(String, Value)>>, input: &Value, missing: Value) -> Value {
+    let mut staged = staged.lock().unwrap();
+    let held = input["token"]
+        .as_str()
+        .and_then(|token| staged.iter().position(|(t, _)| t == token));
+    held.map_or(missing, |index| staged.remove(index).1)
+}
 impl NativeHost {
     pub fn new(
         kernel: crate::adapter::KernelAdapter,
@@ -212,6 +238,7 @@ impl NativeHost {
             clipboard: Mutex::new(None),
             code: std::sync::atomic::AtomicU64::new(0),
             vars: Mutex::default(),
+            records: Mutex::default(),
             capture: Mutex::new(None),
             page_messages: Mutex::default(),
             page_asked: std::sync::atomic::AtomicBool::new(false),
@@ -253,16 +280,14 @@ impl NativeHost {
     /// other way to values: it cannot name an extension or a key, and a
     /// token it has not been handed by the owner's own call answers nothing.
     pub fn stage_vars(&self, values: Value) -> String {
-        use std::hash::BuildHasher;
-        let half = || std::collections::hash_map::RandomState::new().hash_one(0u8);
-        let token = format!("{:016x}{:016x}", half(), half());
-        let mut staged = self.vars.lock().unwrap();
-        // Loads the realm never ran (it was stopped first) leave theirs.
-        if staged.len() >= 8 {
-            staged.remove(0);
-        }
-        staged.push((token.clone(), values));
-        token
+        stage(&self.vars, values)
+    }
+    /// Stages a load's records as the vars above are staged. Records are no
+    /// secret here — the realm is about to run them — but they are large, so
+    /// they cross as a token's JSON answer rather than inside the source the
+    /// realm compiles for the load.
+    pub fn stage_records(&self, records: Value) -> String {
+        stage(&self.records, records)
     }
     /// The records this realm boots with or updates to, before it evaluates
     /// them: what its `producing` calls report as the wrappers' code.
@@ -1721,11 +1746,14 @@ impl EngineProxy for NativeHost {
             // The staged values, to whoever holds their token, once. Nothing
             // the caller says selects an extension or a key.
             "extension.vars" => {
-                let mut staged = self.vars.lock().unwrap();
-                let held = input["token"]
-                    .as_str()
-                    .and_then(|token| staged.iter().position(|(t, _)| t == token));
-                return Ok(held.map_or_else(|| json!({}), |index| staged.remove(index).1));
+                return Ok(take_staged(&self.vars, input, json!({})));
+            }
+            // A load's records, the same way. A token nothing staged answers
+            // null: newer loads displace older ones, and a displaced load
+            // carries nothing the newer one does not (each carries the whole
+            // plan), so the realm's load with it is a no-op.
+            "extension.records" => {
+                return Ok(take_staged(&self.records, input, Value::Null));
             }
             "extension.health" => {
                 self.events
@@ -1901,5 +1929,50 @@ impl WatchdogHooks for NativeHost {
     fn prompt(&self, _: &Generation, execution: u64) -> WatchdogDecision {
         self.events.unresponsive(execution);
         WatchdogDecision::Wait
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    /// The staging a load's vars and records share: whoever holds the token
+    /// takes the value once, a token nothing staged answers the missing
+    /// value, and the ninth staged load displaces the first.
+    #[test]
+    fn staged_values_are_taken_once_and_displaced_in_order() {
+        let staged = Mutex::new(Vec::new());
+        let missing = Value::Null;
+        assert_eq!(
+            take_staged(&staged, &json!({"token":"nothing"}), missing),
+            Value::Null
+        );
+        let one = stage(&staged, json!({"load":1}));
+        let two = stage(&staged, json!({"load":2}));
+        assert_ne!(one, two);
+        assert_eq!(
+            take_staged(&staged, &json!({"token":one}), Value::Null),
+            json!({"load":1})
+        );
+        assert_eq!(
+            take_staged(&staged, &json!({"token":one}), Value::Null),
+            Value::Null,
+            "spent"
+        );
+        let tokens: Vec<String> = (0..8).map(|load| stage(&staged, json!(load))).collect();
+        assert_eq!(
+            staged.lock().unwrap().len(),
+            8,
+            "bounded, first in first out"
+        );
+        assert_eq!(
+            take_staged(&staged, &json!({"token":two}), Value::Null),
+            Value::Null,
+            "the oldest was displaced before it ran"
+        );
+        assert_eq!(
+            take_staged(&staged, &json!({"token":tokens[7]}), Value::Null),
+            json!(7),
+            "the newest is still there"
+        );
     }
 }

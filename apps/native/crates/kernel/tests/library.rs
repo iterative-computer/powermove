@@ -320,9 +320,12 @@ fn a_projects_saved_workspace_is_read_as_its_open_takes_it() {
     let root = std::env::temp_dir().join(format!("pm-saved-workspace-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(root.join("store")).unwrap();
-    let write = |key: &str, text: &str| std::fs::write(root.join(format!("store/{key}.json")), text).unwrap();
+    let write = |key: &str, text: &str| {
+        std::fs::write(root.join(format!("store/{key}.json")), text).unwrap()
+    };
     let store = LibraryStore::open(&root);
-    let id = |w: Option<Value>| w.and_then(|w| w.get("id").and_then(Value::as_str).map(str::to_owned));
+    let id =
+        |w: Option<Value>| w.and_then(|w| w.get("id").and_then(Value::as_str).map(str::to_owned));
     assert_eq!(store.saved_workspace("P"), None, "none saved");
     write("projectState.P", r#"{"workspace":{"id":"state"}}"#);
     assert_eq!(id(store.saved_workspace("P")).as_deref(), Some("state"));
@@ -330,6 +333,10 @@ fn a_projects_saved_workspace_is_read_as_its_open_takes_it() {
     assert_eq!(id(store.saved_workspace("P")).as_deref(), Some("meta"));
     write("projectWorkspace.P", r#"{"id":"own"}"#);
     assert_eq!(id(store.saved_workspace("P")).as_deref(), Some("own"));
-    assert_eq!(store.saved_workspace("Q"), None, "another project's is not its");
+    assert_eq!(
+        store.saved_workspace("Q"),
+        None,
+        "another project's is not its"
+    );
     std::fs::remove_dir_all(&root).unwrap();
 }

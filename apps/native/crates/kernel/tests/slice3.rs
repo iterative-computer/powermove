@@ -555,7 +555,10 @@ fn defer_close_does_not_save_and_quit_leaves_its_work_for_the_recover_question()
             electron_profile: None,
         })
         .unwrap();
-    assert!(matches!(reply, ShellReply::RecoveryRequired { .. }), "{reply:?}");
+    assert!(
+        matches!(reply, ShellReply::RecoveryRequired { .. }),
+        "{reply:?}"
+    );
 }
 #[test]
 fn local_storage_exact_strings_origin_isolation_delete_and_restart() {

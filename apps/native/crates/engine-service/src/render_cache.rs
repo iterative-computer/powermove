@@ -2068,7 +2068,7 @@ fn fill_request(
         preview: false,
         cache: Some(fill),
         studio_quality: None,
-        studio_render_scale:None,
+        studio_render_scale: None,
         fonts: source.fonts.as_deref().cloned(),
     })
 }
@@ -3952,16 +3952,19 @@ mod tests {
             file.set_modified(std::time::SystemTime::now() + Duration::from_secs(5))
                 .unwrap();
         });
-        changed("frame 2 rewritten in place, same length, its time put back", &|| {
-            use std::io::Write;
-            let modified = std::fs::metadata(frame(2)).unwrap().modified().unwrap();
-            let mut file = std::fs::OpenOptions::new()
-                .write(true)
-                .open(frame(2))
-                .unwrap();
-            file.write_all(&[5u8; 64]).unwrap();
-            file.set_modified(modified).unwrap();
-        });
+        changed(
+            "frame 2 rewritten in place, same length, its time put back",
+            &|| {
+                use std::io::Write;
+                let modified = std::fs::metadata(frame(2)).unwrap().modified().unwrap();
+                let mut file = std::fs::OpenOptions::new()
+                    .write(true)
+                    .open(frame(2))
+                    .unwrap();
+                file.write_all(&[5u8; 64]).unwrap();
+                file.set_modified(modified).unwrap();
+            },
+        );
         changed("frame 1 removed", &|| {
             std::fs::remove_file(frame(1)).unwrap()
         });

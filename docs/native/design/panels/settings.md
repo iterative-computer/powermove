@@ -1,6 +1,6 @@
 # Settings
 
-The Settings window (`Powermove ▸ Settings…`, ⌘,). Shared rules:
+The Settings window (`Forge ▸ Settings…`, ⌘,). Shared rules:
 [README.md](README.md). Values: `m.settings_width` × `m.settings_height`,
 sidebar `m.settings_sidebar`.
 
@@ -44,7 +44,7 @@ Native keeps the behaviour in a Mac Settings window:
 ┌ ● ● ●                     General ───────────────────────────────────────┐
 │ ┌ sidebar ──────────┐ ┌ detail (c.panel) ──────────────────────────────┐ │
 │ │ [⌕ Search       ] │ │ General                                         │ │ pane heading t.heading
-│ │ ▣ Project         │ │ How Powermove looks and works on this Mac.     │ │ t.reading c.secondary
+│ │ ▣ Project         │ │ How Forge looks and works on this Mac.     │ │ t.reading c.secondary
 │ │ ▣ General   (sel) │ │ ┌ Appearance ─────────────────────────────────┐│ │ group box (card)
 │ │ ▣ Accounts        │ │ │ Appearance          [Match System ⌄]        ││ │
 │ │ ▣ Transcription   │ │ │ Follow your system setting, or pick a light…││ │
@@ -92,24 +92,24 @@ Group `Project Memory` and the note sections: [main-delta-ui.md §9](../surfaces
 
 ### General
 
-Description: `How Powermove looks and works on this Mac.`
+Description: `How Forge looks and works on this Mac.`
 
 | Group | Row | Control / options | Detail | Scope |
 |---|---|---|---|---|
 | Appearance | `Appearance` | pop-up `Match System` (default), `Light`, `Dark` | `Follow your system setting, or pick a light or dark theme.` | profile |
 | | `Density` | pop-up `Compact`, `Normal` (default), `Comfortable` | `Spacing of panels, rows and controls.` | profile |
-| Workspace | `After Effects Workspace` | button `Bring My Workspace…` | `Bring your saved panels and tools into Powermove with your agent.` | — |
+| Workspace | `After Effects Workspace` | button `Bring My Workspace…` | `Bring your saved panels and tools into Forge with your agent.` | — |
 | Playback | `Preview Memory Limit` | pop-up `Off`, `128 MB`, `256 MB` (default), `512 MB`, `1 GB`, `2 GB` | `Frames kept in memory so replays are instant.` | profile |
 | Media | `Automatically Download Cloud Media` | switch (off) | `Download offloaded files when opening a project.` | profile |
 | Windows | `Reopen Last Project on Launch` | switch (on) | `Open only the project you were last working on.` | profile; row only with multi-window support (A276) |
 
 ### Accounts
 
-Description: `Your Powermove account, and the models your agent works with.`
+Description: `Your Forge account, and the models your agent works with.`
 
 | Group | Row | Control | Detail |
 |---|---|---|---|
-| Powermove Account | signed out: `Powermove Account` | button `Sign In…` | `Remember installs and publish to the Store.` |
+| Forge Account | signed out: `Forge Account` | button `Sign In…` | `Remember installs and publish to the Store.` |
 | | signed in: `{name}` + `@{handle}` (`t.minimum` `c.muted`) | buttons `Choose Handle…` (when none), `Sign Out` | — |
 | | `Remember Installs on This Account` | switch | — |
 | | `Delete Account` | button `Delete Account…` (`c.danger` text; NSAlert confirm, destructive default Cancel) | `Your published extensions stay on the Store under your handle.` |
@@ -119,7 +119,7 @@ Description: `Your Powermove account, and the models your agent works with.`
 | | `API Key` | secure field | `Key saved securely. Leave blank to keep it.` / `Optional for local models.` / `Required by this provider.` |
 | | `Model Name` | combo box once models are discovered, else text field | `The exact model name your provider expects.` |
 | | `This Model Supports Images` | switch | `The model can read pictures you attach to a message.` |
-| | `Status` | status text + button `Test and Connect` (`Testing…` while running) | errors: `Couldn’t connect. Check the address and model.` / `Not connected. Start your local server, or enter your provider’s details.` / `Restart Powermove to enable API and local connections.` |
+| | `Status` | status text + button `Test and Connect` (`Testing…` while running) | errors: `Couldn’t connect. Check the address and model.` / `Not connected. Start your local server, or enter your provider’s details.` / `Restart Forge to enable API and local connections.` |
 
 After API or Local Model comes the group `Other Agent Apps`: [S070](../surfaces/agent-auth.md#other-agent-apps).
 

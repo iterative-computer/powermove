@@ -1,58 +1,60 @@
 //! The intro's picture at a time:
-//! 1. Starts zoomed right into the top crown of the sculpted Powermove playhead
-//!    and zooms smoothly out while rotating +36° into a live Powermove agent cursor.
+//! 1. Starts zoomed right into the tip of the Forge ember and zooms smoothly
+//!    out while rotating +36° into a live Forge agent cursor.
 //! 2. Roams organically across the user's dimmed desktop like an agent cursor,
 //!    with subtle luminous tap ripples and a soft trailing glow.
-//! 3. Docks cleanly onto the wordmark's horizontal playhead rail, rotates -36°
-//!    back to upright 0°, drops the orange vertical stem, and scrubs STRICTLY
-//!    HORIZONTALLY left-to-right across the wordmark to reveal "Powermove" and
+//! 3. Docks cleanly onto the wordmark's horizontal reveal rail, rotates -36°
+//!    back to upright 0°, drops the orange reveal stem, and scrubs STRICTLY
+//!    HORIZONTALLY left-to-right across the wordmark to reveal "Forge" and
 //!    lock into the official wordmark (wordmark only — no app icon, and
-//!    `Light.mark` fades to 0 as the crisp vector head settles so there is no
-//!    white fringe around the playhead).
+//!    `Light.mark` fades to 0 as the crisp vector ember settles so there is no
+//!    white fringe around it).
 use super::cue::{CueSheet, smooth};
 use super::light::Light;
-use crate::brand::{PLAYHEAD_HEAD_CX, PLAYHEAD_HEAD_CY, PLAYHEAD_HEAD_H, WORDMARK_VB_H, WORDMARK_VB_W};
+use crate::brand::{
+    PLAYHEAD_HEAD_CX, PLAYHEAD_HEAD_CY, PLAYHEAD_HEAD_H, WORDMARK_VB_H, WORDMARK_VB_W,
+};
 use gpui::{prelude::*, *};
 use pm_design::Tokens;
 use pm_wave::bezier_ease;
 
 /// The resting wordmark's viewBox height as a fraction of the stage's height.
 pub const WORDMARK_HEIGHT: f64 = 0.21;
-/// Optical vertical centre of the "Powermove" letterforms on the stage.
+/// Optical vertical centre of the "Forge" letterforms on the stage.
 const WORDMARK_OPTICAL_Y: f64 = 0.52;
 /// Optical vertical centre of the letters inside `wordmark.svg`'s 115.20 viewBox.
 const LETTERS_CY_VB: f64 = 68.5;
 /// Resting playhead-head height as a fraction of stage height (exact ratio of
-/// the playhead head inside `wordmark.svg`).
+/// the ember inside `wordmark.svg`).
 pub const REST_HEIGHT: f64 = WORDMARK_HEIGHT * (PLAYHEAD_HEAD_H as f64 / WORDMARK_VB_H as f64);
 /// Light reach for the ambient studio pool & halo around the wordmark.
 const LIGHT_REACH: f64 = 0.20;
-/// Starting zoom multiplier on the top of the playhead head: fills the screen
+/// Starting zoom multiplier on the top of the ember: fills the screen
 /// with the sculpted crown before exponentially zooming out into the cursor.
 const LAUNCH_SCALE: f64 = 32.0;
-/// Cursor scale multiplier relative to the resting playhead head while roaming
+/// Cursor scale multiplier relative to the resting ember while roaming
 /// across the desktop (slightly bolder so it reads heroically on a dark stage).
 const CURSOR_SCALE: f64 = 1.06;
-/// Clockwise rotation (radians) that turns the sculpted playhead head into an
+/// Clockwise rotation (radians) that turns the sculpted ember into an
 /// up-left pointing agent cursor (+36° aligns its left spine dead vertical,
 /// points the sculpted apex at ~11 o'clock, and places the concave notch at the
 /// bottom-right tail).
 const CURSOR_ANGLE: f64 = 36.0_f64.to_radians();
-/// Top edge of the zoomed-in playhead head before creep and at launch
+/// Top edge of the zoomed-in ember before creep and at launch
 /// (stays clear below the credit while "Iterative Computer presents" holds).
 const CREEP_TOP: f64 = 1.04;
 const LAUNCH_TOP: f64 = 0.62;
 /// While white-hot the outline is softened in mark units so the bloom leads
-/// the silhouette before resolving cleanly to the playhead head.
+/// the silhouette before resolving cleanly to the ember.
 const HOT_SOFTNESS: f64 = 4.0;
-/// Top and bottom of the playhead head in mark units from its origin.
+/// Top and bottom of the ember in mark units from its origin.
 const TOP: f64 = -56.0;
 const BOTTOM: f64 = 56.0;
-/// Pointed cursor apex in mark units (from SVG upper-left corner `(302, 166)`
-/// centred on `(495, 334)` — becomes the 11 o'clock pointer tip at +36°).
-const TIP_LX: f64 = (302.0 - 495.0) * (112.0 / 368.0);
-const TIP_LY: f64 = (166.0 - 334.0) * (112.0 / 368.0);
-/// Starting viewBox X of the playhead head on the horizontal rail (just left of 'P').
+/// Pointed cursor apex in mark units: the ember's top tip `(512, 104)`,
+/// centred on `(512, 331)` and normalised like `Light::mark_field`.
+const TIP_LX: f64 = 0.0;
+const TIP_LY: f64 = -56.0;
+/// Starting viewBox X of the ember on the horizontal rail (just left of 'F').
 const RAIL_START_VB: f64 = 4.0;
 /// Horizontal offset from `PLAYHEAD_HEAD_CX` to the vertical stem's centre in `wordmark.svg`.
 const STEM_OFFSET_VB: f64 = 1.83;
@@ -74,16 +76,16 @@ const T_LEG3_START: f64 = 4.42;
 const T_DOCK: f64 = 4.88;
 const T_UNROTATE_START: f64 = 4.82;
 const T_UNROTATE_END: f64 = 5.08;
-/// Moment the vertical orange playhead stem begins dropping; from here onward
-/// the full playhead is strictly upright, 1× scale, and moves ONLY horizontally.
+/// Moment the vertical orange reveal stem begins dropping; from here onward
+/// the full ember is strictly upright, 1× scale, and moves ONLY horizontally.
 pub const T_STEM_START: f64 = 5.08;
 const T_STEM_END: f64 = 5.28;
 const T_SCRUB_START: f64 = 5.28;
 const T_SCRUB_END: f64 = 6.08;
 
-/// The playhead / agent cursor at `t`: its origin (fractions of the stage),
+/// The ember / agent cursor at `t`: its origin (fractions of the stage),
 /// its scale (fraction of the stage's height per mark unit), and clockwise
-/// rotation in radians (`0` = upright playhead; `CURSOR_ANGLE` = agent cursor).
+/// rotation in radians (`0` = upright ember; `CURSOR_ANGLE` = agent cursor).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MarkAt {
     pub x: f64,
@@ -127,7 +129,7 @@ pub fn wordmark_rect(area: Size<Pixels>) -> (f32, f32, f32, f32) {
     (left, top, wm_w, wm_h)
 }
 
-/// Resting playhead head pose for a stage with `aspect = width / height`.
+/// Resting ember pose for a stage with `aspect = width / height`.
 pub fn rest_for_aspect(aspect: f64) -> MarkAt {
     let aspect = aspect.max(0.5);
     let dx_vb = PLAYHEAD_HEAD_CX as f64 - WORDMARK_VB_W as f64 / 2.;
@@ -167,14 +169,8 @@ fn rail_vb_x(t: f64) -> f64 {
 /// Cubic Bezier evaluation for 2D cursor trajectories.
 fn cubic2(p0: (f64, f64), p1: (f64, f64), p2: (f64, f64), p3: (f64, f64), t: f64) -> (f64, f64) {
     let n = 1. - t;
-    let x = n * n * n * p0.0
-        + 3. * n * n * t * p1.0
-        + 3. * n * t * t * p2.0
-        + t * t * t * p3.0;
-    let y = n * n * n * p0.1
-        + 3. * n * n * t * p1.1
-        + 3. * n * t * t * p2.1
-        + t * t * t * p3.1;
+    let x = n * n * n * p0.0 + 3. * n * n * t * p1.0 + 3. * n * t * t * p2.0 + t * t * t * p3.0;
+    let y = n * n * n * p0.1 + 3. * n * n * t * p1.1 + 3. * n * t * t * p2.1 + t * t * t * p3.1;
     (x, y)
 }
 
@@ -247,14 +243,15 @@ pub fn mark_at_aspect(t: f64, _s: &CueSheet, motion: bool, aspect: f64) -> MarkA
     } else if t < T_UNROTATE_START {
         CURSOR_SCALE * tap_dip(t, T_TAP1) * tap_dip(t, T_TAP2)
     } else if t < T_UNROTATE_END {
-        let u = smooth(((t - T_UNROTATE_START) / (T_UNROTATE_END - T_UNROTATE_START)).clamp(0., 1.));
+        let u =
+            smooth(((t - T_UNROTATE_START) / (T_UNROTATE_END - T_UNROTATE_START)).clamp(0., 1.));
         CURSOR_SCALE + (1.0 - CURSOR_SCALE) * u
     } else {
         1.0
     };
 
     // Angle: upright (0) while zoomed into top crown -> +36° agent cursor while
-    // roaming (with subtle velocity banking) -> back to exact 0° upright playhead
+    // roaming (with subtle velocity banking) -> back to exact 0° upright ember
     // before the stem drops and horizontal scrubbing begins.
     let angle = if t < 2.82 {
         0.0
@@ -268,7 +265,8 @@ pub fn mark_at_aspect(t: f64, _s: &CueSheet, motion: bool, aspect: f64) -> MarkA
         let bank = (vx * 0.14).clamp(-0.12, 0.12);
         CURSOR_ANGLE + bank
     } else if t < T_UNROTATE_END {
-        let u = smooth(((t - T_UNROTATE_START) / (T_UNROTATE_END - T_UNROTATE_START)).clamp(0., 1.));
+        let u =
+            smooth(((t - T_UNROTATE_START) / (T_UNROTATE_END - T_UNROTATE_START)).clamp(0., 1.));
         CURSOR_ANGLE * (1. - u)
     } else {
         0.0
@@ -286,7 +284,7 @@ pub fn mark_at(t: f64, s: &CueSheet, motion: bool) -> MarkAt {
     mark_at_aspect(t, s, motion, 16. / 10.)
 }
 
-/// Alpha of the crisp `#F0580A` vector playhead head (`wordmark_head`).
+/// Alpha of the crisp `#F0580A` vector ember (`wordmark_head`).
 fn vector_head_alpha(t: f64, s: &CueSheet, motion: bool) -> f64 {
     if motion {
         smooth(((t - T_STEM_START) / 0.20).clamp(0., 1.))
@@ -456,8 +454,8 @@ fn credit_image(svg: Credit, h: u32, w: u32) -> Option<std::sync::Arc<RenderImag
 
 /// Subtle agent-cursor visual cues (delicate luminous waypoint ripples at the
 /// cursor tip and a faint trailing glow) while the cursor roams across the
-/// dimmed desktop, plus the official Powermove wordmark reveal as the upright
-/// full playhead scrubs strictly horizontally into lockup.
+/// dimmed desktop, plus the official Forge wordmark reveal as the upright
+/// full ember scrubs strictly horizontally into lockup.
 pub fn words(
     t: f64,
     s: &CueSheet,
@@ -538,7 +536,7 @@ pub fn words(
     }
 
     // 2. Full playhead (upright `#F0580A` vector head + dropping vertical stem)
-    //    scrubbing STRICTLY HORIZONTALLY to reveal "Powermove" (`t >= T_STEM_START`).
+    //    scrubbing STRICTLY HORIZONTALLY to reveal "Forge" (`t >= T_STEM_START`).
     let head_a = vector_head_alpha(t, s, motion);
     let (stem_p, playhead_x_vb, right_text_a) = if motion {
         let stem = smooth(((t - T_STEM_START) / (T_STEM_END - T_STEM_START)).clamp(0., 1.));
@@ -558,8 +556,8 @@ pub fn words(
     // Horizontal translation of the playhead relative to its resting wordmark lockup
     // (`0.0` once docked at `PLAYHEAD_HEAD_CX`; strictly horizontal, zero Y offset!).
     let dx_px = ((playhead_x_vb - PLAYHEAD_HEAD_CX as f64) / WORDMARK_VB_H as f64) as f32 * wm_h;
-    let stem_x_px = (((playhead_x_vb + STEM_OFFSET_VB) / WORDMARK_VB_H as f64) as f32 * wm_h)
-        .clamp(0., wm_w);
+    let stem_x_px =
+        (((playhead_x_vb + STEM_OFFSET_VB) / WORDMARK_VB_H as f64) as f32 * wm_h).clamp(0., wm_w);
     let stem_top = (40.5 / WORDMARK_VB_H) * wm_h;
     let stem_full = ((93.0 - 40.5) / WORDMARK_VB_H) * wm_h;
     let stem_clip_h = stem_top + stem_full * stem_p as f32;
@@ -597,8 +595,8 @@ pub fn words(
                     ),
             )
         })
-        // Remaining right half of "Powermove" (`stem_x_px .. wm_w`) illuminating cleanly
-        // as the playhead glides into its lockup on 'm' — disjoint clip avoids double alpha.
+        // Remaining right half of "Forge" (`stem_x_px .. wm_w`) illuminating cleanly
+        // as the ember glides into its lockup on 'm' — disjoint clip avoids double alpha.
         .when(right_text_a > 0. && wm_w - stem_x_px > 0.5, |d| {
             d.child(
                 div()
@@ -620,7 +618,7 @@ pub fn words(
                     ),
             )
         })
-        // Orange vertical playhead stem + motion trail (strictly horizontal `dx_px`, `top = 0`).
+        // Orange vertical reveal stem + motion trail (strictly horizontal `dx_px`, `top = 0`).
         .when(stem_p > 0., |d| {
             d.child(
                 div()
@@ -634,7 +632,7 @@ pub fn words(
                     .child(crate::brand::wordmark_stem(wm_h, scale)),
             )
         })
-        // Crisp `#F0580A` vector playhead head riding strictly horizontally (`dx_px`, `top = 0`).
+        // Crisp `#F0580A` vector ember riding strictly horizontally (`dx_px`, `top = 0`).
         // With `Light.mark == 0` once settled, there is zero white rim around the head.
         .when(head_a > 0., |d| {
             d.child(
@@ -654,7 +652,7 @@ pub fn words(
 
 #[cfg(test)]
 mod tests {
-    /// Once the playhead stem begins dropping (`T_STEM_START`), the full
+    /// Once the reveal stem begins dropping (`T_STEM_START`), the full
     /// playhead stays strictly upright at 1× scale and moves ONLY horizontally,
     /// and `Light.mark` fades to 0 once settled so no white fringe peeks out.
     #[test]
@@ -668,24 +666,24 @@ mod tests {
             let m = super::mark_at_aspect(t, &s, true, aspect);
             assert!(
                 (m.y - rest.y).abs() < 1e-9,
-                "t={t:.3}: full playhead moved vertically: y={} != {}",
+                "t={t:.3}: full ember moved vertically: y={} != {}",
                 m.y,
                 rest.y
             );
             assert!(
                 m.angle.abs() < 1e-9,
-                "t={t:.3}: full playhead rotated: angle={}",
+                "t={t:.3}: full ember rotated: angle={}",
                 m.angle
             );
             assert!(
                 (m.unit - rest.unit).abs() < 1e-9,
-                "t={t:.3}: full playhead scaled: unit={} != {}",
+                "t={t:.3}: full ember scaled: unit={} != {}",
                 m.unit,
                 rest.unit
             );
             assert!(
                 m.x >= prev_x - 1e-9,
-                "t={t:.3}: full playhead went backwards: {} < {}",
+                "t={t:.3}: full ember went backwards: {} < {}",
                 m.x,
                 prev_x
             );
@@ -763,7 +761,7 @@ mod tests {
                 top[..3].iter().all(|v| *v < 90),
                 "{motion}: only light around the mark: {top:?}"
             );
-            // The mark: lit vibrant Powermove orange and opaque.
+            // The mark: lit vibrant Forge orange and opaque.
             assert_eq!(centre[3], 255, "{motion}: the mark covers: {centre:?}");
             assert!(
                 centre[0] > 200 && centre[1] > 110 && centre[2] > 40,

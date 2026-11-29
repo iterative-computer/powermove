@@ -27,13 +27,13 @@ impl Failure {
             }
             Self::Parts => "This model has more than 65,536 parts, so it wasn’t imported.",
             Self::Splats => "This file has more than 16 million splats, so it wasn’t imported.",
-            Self::NoGeometry => "This model has no geometry Powermove can use.",
+            Self::NoGeometry => "This model has no geometry Forge can use.",
             Self::CadUnreadable => {
                 "This CAD file couldn’t be read. Export it again as STEP and try again."
             }
             Self::CadConversion => "This CAD model couldn’t be converted.",
             Self::Texture => "A selected texture couldn’t be read, so the model wasn’t imported.",
-            Self::Splat => "This file isn’t a splat or point cloud Powermove can read.",
+            Self::Splat => "This file isn’t a splat or point cloud Forge can read.",
             Self::Scene => "This 3D layer couldn’t be loaded.",
             Self::QualityStopped => "Quality preview stopped, so the viewer is showing Fast.",
             Self::QualityTooLarge => "This model is too large for Quality, so it draws in Fast.",

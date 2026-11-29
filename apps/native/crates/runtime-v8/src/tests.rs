@@ -360,9 +360,9 @@ fn code_cache_key_and_budget() {
     }
     let cache = CodeCache::new(4);
     cache.insert(base, vec![1, 2]);
-    assert_eq!(cache.get(base), Some(vec![1, 2]));
+    assert_eq!(cache.get(base).as_deref(), Some([1u8, 2].as_slice()));
     cache.insert(base, vec![3]);
-    assert_eq!(cache.get(base), Some(vec![3]));
+    assert_eq!(cache.get(base).as_deref(), Some([3u8].as_slice()));
     let other = CacheKey::new("other", b"", b"", "");
     cache.insert(other, vec![0; 4]);
     assert_eq!(cache.get(base), None);
@@ -370,18 +370,103 @@ fn code_cache_key_and_budget() {
     assert_eq!(cache.get(base), None);
 }
 #[test]
+fn code_cache_hit_shares_bytes_without_copying() {
+    let cache = CodeCache::new(1024);
+    let key = CacheKey::new("v8", b"snap", b"bundle", "flags");
+    cache.insert(key, vec![7; 100]);
+    let first = cache.get(key).unwrap();
+    let second = cache.get(key).unwrap();
+    // One allocation backs every hit: the hit does not copy the entry.
+    assert!(Arc::ptr_eq(&first, &second));
+    assert_eq!(&*first, &[7u8; 100]);
+}
+#[test]
+fn code_cache_evicts_least_recently_used_not_everything() {
+    let cache = CodeCache::new(6);
+    let key = |name: &str| CacheKey::new(name, b"", b"", "");
+    let (a, b, c, d) = (key("a"), key("b"), key("c"), key("d"));
+    cache.insert(a, vec![1; 2]);
+    cache.insert(b, vec![2; 2]);
+    cache.insert(c, vec![3; 2]);
+    assert_eq!(cache.stats(), (3, 6));
+    // A hit makes `a` the most recent. Inserting 2 more bytes needs exactly
+    // one eviction: `b`, the least recently used. A full clear would have
+    // dropped the hot `a` and the surviving `c` too.
+    assert!(cache.get(a).is_some());
+    cache.insert(d, vec![4; 2]);
+    assert_eq!(cache.get(b), None, "least recently used evicted first");
+    assert_eq!(cache.get(a).as_deref(), Some([1u8; 2].as_slice()));
+    assert_eq!(cache.get(c).as_deref(), Some([3u8; 2].as_slice()));
+    assert_eq!(cache.get(d).as_deref(), Some([4u8; 2].as_slice()));
+    assert_eq!(cache.stats(), (3, 6));
+}
+#[test]
+fn code_cache_large_insert_evicts_only_what_it_needs() {
+    let cache = CodeCache::new(6);
+    let key = |name: &str| CacheKey::new(name, b"", b"", "");
+    let (a, b, c, big) = (key("a"), key("b"), key("c"), key("big"));
+    cache.insert(a, vec![1; 2]);
+    cache.insert(b, vec![2; 2]);
+    cache.insert(c, vec![3; 2]);
+    // Refresh `c` so `a` and `b` are the oldest. A 4-byte entry fits beside
+    // exactly one small entry: both older ones go, the hot one stays.
+    assert!(cache.get(c).is_some());
+    cache.insert(big, vec![9; 4]);
+    assert_eq!(cache.get(a), None);
+    assert_eq!(cache.get(b), None);
+    assert_eq!(cache.get(c).as_deref(), Some([3u8; 2].as_slice()));
+    assert_eq!(cache.get(big).as_deref(), Some([9u8; 4].as_slice()));
+    assert_eq!(cache.stats(), (2, 6));
+}
+#[test]
+fn code_cache_replacement_releases_the_old_bytes() {
+    let cache = CodeCache::new(4);
+    let key = CacheKey::new("v8", b"snap", b"bundle", "flags");
+    cache.insert(key, vec![1; 3]);
+    cache.insert(key, vec![2; 2]);
+    assert_eq!(cache.stats(), (1, 2));
+    // Replacing with an entry over the budget inserts nothing, leaving the old.
+    cache.insert(key, vec![3; 5]);
+    assert_eq!(cache.get(key).as_deref(), Some([2u8; 2].as_slice()));
+    assert_eq!(cache.stats(), (1, 2));
+}
+#[test]
+fn serialized_len_matches_a_real_serialization() {
+    for value in [
+        json!([]),
+        json!({}),
+        json!("plain"),
+        json!(null),
+        json!([{"id":1,"blob":"é😀","when":1.5},[1,2,3],{"nested":{"x":null,"y":true}}]),
+        json!(["multi\nline\tescapes", "😀"]),
+    ] {
+        assert_eq!(
+            crate::runtime::serialized_len(&value).unwrap(),
+            serde_json::to_vec(&value).unwrap().len(),
+            "counting writer must count the exact serialized bytes of {value}"
+        );
+    }
+}
+#[test]
 fn real_code_cache_accepted_after_restore() {
-    let f = fixture();
+    let cache = CodeCache::new(4 * 1024 * 1024);
+    let f = fixture_with(|c| c.cache = cache.clone());
     let r = f.pool.realm(RealmKind::Compat).unwrap();
     let code = "function cacheScore(x){return x*7+1}; cacheScore(6)";
     assert_eq!(eval(&r, code), "43");
     let result = wait(r.eval(code).unwrap()).unwrap();
     assert!(result.cache_hits > 0);
+    let inserts_after_misses = cache.insertions();
     close(&r);
     let next = f.pool.realm(RealmKind::Compat).unwrap();
     let result = wait(next.eval(code).unwrap()).unwrap();
     assert_eq!(result.value, "43");
     assert!(result.cache_hits > 0);
+    assert_eq!(
+        cache.insertions(),
+        inserts_after_misses,
+        "accepted cached bytecode is reused, not serialized again"
+    );
     close(&next);
 }
 #[test]
@@ -1108,7 +1193,10 @@ fn a_trim_that_frees_nothing_never_keeps_a_stuck_wait_going() {
     }
     let (took, refused) = waiter.join().unwrap();
     assert!(refused, "the stuck account refuses");
-    assert!(took < Duration::from_millis(1000), "refused after its patience, not {took:?}");
+    assert!(
+        took < Duration::from_millis(1000),
+        "refused after its patience, not {took:?}"
+    );
     drop(held);
 }
 #[test]
@@ -1335,23 +1423,36 @@ fn a_heap_at_rest_beside_a_large_mirror_does_not_mark_over_and_over() {
         c.limits.initial_heap_bytes = 128 * 1024 * 1024;
         c.admission = Admission::new(2 * 1024 * 1024 * 1024);
     });
-    let r = f.pool.realm(RealmKind::V4Extension("mirror".into())).unwrap();
+    let r = f
+        .pool
+        .realm(RealmKind::V4Extension("mirror".into()))
+        .unwrap();
     // The mirror, then enough garbage that V8 sets its limit from it.
     eval(
         &r,
         "globalThis.kept=[];for(let i=0;i<40;i++)kept.push(new Array(131072).fill(i));\
          let n=0;for(let i=0;i<200;i++){const g=new Array(131072).fill(i);n+=g.length}n",
     );
-    let majors = |r: &Realm| wait(r.measure().unwrap()).unwrap()[0].memory.major_collections;
+    let majors = |r: &Realm| {
+        wait(r.measure().unwrap()).unwrap()[0]
+            .memory
+            .major_collections
+    };
     let settled = majors(&r);
     for i in 0..400 {
-        eval(&r, &format!("globalThis.t=[];for(let j=0;j<64;j++)t.push({{i:{i},j}});t.length"));
+        eval(
+            &r,
+            &format!("globalThis.t=[];for(let j=0;j<64;j++)t.push({{i:{i},j}});t.length"),
+        );
         thread::sleep(Duration::from_millis(2));
     }
     let at_rest = majors(&r) - settled;
     close(&r);
     eprintln!("full collections in 400 small turns: {at_rest}");
-    assert!(at_rest <= 2, "{at_rest} full collections in 400 small turns");
+    assert!(
+        at_rest <= 2,
+        "{at_rest} full collections in 400 small turns"
+    );
 }
 const IDLE_WAIT: Duration = Duration::from_secs(20);
 #[test]
@@ -1550,6 +1651,93 @@ fn engine_hook_runs_on_owner_and_preserves_arguments() {
         "bounds:layer-1:1.25:pm-v8-owner"
     );
     assert_eq!(engine.calls.load(Ordering::Relaxed), 1);
+    close(&r);
+}
+#[derive(Default)]
+struct ByteEngine {
+    payloads: Mutex<Vec<(String, Vec<u8>, Value)>>,
+}
+impl EngineProxy for ByteEngine {
+    fn call(&self, _: &Generation, operation: &str, _: &Value, _: HostBudget) -> Result<Value> {
+        Err(Error::Host(format!("{operation} is not a text operation")))
+    }
+    fn call_bytes(
+        &self,
+        _: &Generation,
+        operation: &str,
+        bytes: &[u8],
+        input: &Value,
+        _: HostBudget,
+    ) -> Result<Value> {
+        self.payloads
+            .lock()
+            .unwrap()
+            .push((operation.into(), bytes.to_vec(), input.clone()));
+        Ok(json!({
+            "operation": operation,
+            "len": bytes.len(),
+            "sum": bytes.iter().map(|b| *b as u64).sum::<u64>() % 251,
+        }))
+    }
+}
+/// `runtime.bytes` copies its payload out of V8 exactly once, whatever its
+/// size within budget: the byte path admits, meters and replies like a text
+/// engine call, without the payload ever becoming JSON.
+#[test]
+fn engine_byte_payloads_cross_intact_and_reply() {
+    let engine = Arc::new(ByteEngine::default());
+    let f = fixture_with(|c| c.engine = Some(engine.clone()));
+    let r = f.pool.realm(RealmKind::Compat).unwrap();
+    assert_eq!(
+        eval(
+            &r,
+            "(()=>{const r=runtime.bytes('image.encode',new Uint8Array([9,8,7]),{id:5});return r.operation+':'+r.len+':'+r.sum})()"
+        ),
+        "image.encode:3:24"
+    );
+    let n = 1024 * 1024 - 3;
+    assert_eq!(
+        eval(
+            &r,
+            "(()=>{const b=new Uint8Array(1024*1024);for(let i=0;i<b.length;i++)b[i]=i%251;return runtime.bytes('image.encode',b.subarray(3)).len})()"
+        ),
+        n.to_string()
+    );
+    let payloads = engine.payloads.lock().unwrap();
+    assert_eq!(payloads.len(), 2);
+    assert_eq!(payloads[0].0, "image.encode");
+    assert_eq!(payloads[0].1, vec![9, 8, 7]);
+    assert_eq!(payloads[0].2, json!({"id": 5}));
+    // Every byte of the view arrived exactly: position j of a subarray(3) of
+    // the i%251 pattern holds (j+3)%251.
+    assert_eq!(payloads[1].1.len(), n);
+    assert!(
+        payloads[1]
+            .1
+            .iter()
+            .enumerate()
+            .all(|(i, b)| *b as usize == (i + 3) % 251)
+    );
+    drop(payloads);
+    close(&r);
+}
+/// Byte payloads past the response budget are refused before the engine runs.
+#[test]
+fn engine_byte_payloads_are_bounded() {
+    let engine = Arc::new(ByteEngine::default());
+    let f = fixture_with(|c| {
+        c.engine = Some(engine.clone());
+        c.limits.max_response_bytes = 64;
+    });
+    let r = f.pool.realm(RealmKind::Compat).unwrap();
+    assert_eq!(
+        eval(
+            &r,
+            "(()=>{try{runtime.bytes('image.encode',new Uint8Array(65));return 'no'}catch(e){return String(e).includes('quota')}})()"
+        ),
+        "true"
+    );
+    assert!(engine.payloads.lock().unwrap().is_empty());
     close(&r);
 }
 #[test]

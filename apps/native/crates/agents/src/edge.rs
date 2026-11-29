@@ -209,7 +209,7 @@ pub fn fetch(net: &dyn Net, request: &NetRequest<'_>) -> Result<(u16, Vec<u8>), 
     Ok((status, body))
 }
 
-/// How long a model's stream may go without a byte before Powermove gives up
+/// How long a model's stream may go without a byte before Forge gives up
 /// on it: Codex's stream idle timeout. A provider that hangs mid-reply ends
 /// the turn with a clear error instead of leaving it working for an hour.
 pub const STREAM_IDLE: std::time::Duration = std::time::Duration::from_secs(300);

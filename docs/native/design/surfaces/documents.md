@@ -45,7 +45,7 @@ order, each tab selected before its alert so the user sees what they decide.
 close/quit): `applicationShouldTerminate` returns `.terminateLater`; the
 toolbar subtitle shows `Saving…` (existing shell string). If still waiting
 after 1 s, a sheet on that window: title `Finishing Up…`, `t.reading` line
-`Powermove is saving “{name}”.` (or `…is importing media into “{name}”.`),
+`Forge is saving “{name}”.` (or `…is importing media into “{name}”.`),
 system indeterminate bar, `Cancel` (cancels the *quit/close*, never the
 save). No progress percentages.
 
@@ -120,14 +120,14 @@ touch the original. Two signals, no alert:
 
 | `CopyReason` | Reason line |
 |---|---|
-| `Locked` | `“{name}” is open in Powermove on another Mac, so this is a copy.` |
+| `Locked` | `“{name}” is open in Forge on another Mac, so this is a copy.` |
 | `UncertainLock` | `“{name}” may be open elsewhere, so this is a copy.` |
 | `ReadOnly` | `“{name}” is read-only, so this is a copy.` |
 | `CloudFolder` | `“{name}” is in a cloud folder that’s still syncing, so this is a copy.` |
 | `OfflineFile` | `“{name}” isn’t downloaded, so this is a copy of the last local version.` |
 | `ChangedOnDisk` | `“{name}” changed while it was opening, so this is a copy.` |
 | `OlderElectron` | `“{name}” is open in an older Powermove, so this is a copy.` |
-| `ForeignLibrary` | `“{name}” belongs to another Powermove library, so this is a copy.` |
+| `ForeignLibrary` | `“{name}” belongs to another Forge library, so this is a copy.` |
 
 The first ⌘S on a copy runs Save As (S020) with name `{name} copy`.
 
@@ -147,7 +147,7 @@ need design:
 
 ## S016 Popped-out panel window
 
-Ports `R/layout/popout.ts`: title `{Panel} — Powermove`, `Return to layout`,
+Ports `R/layout/popout.ts`: title `{Panel} — Forge`, `Return to layout`,
 closing returns the panel.
 
 | Element | Spec |

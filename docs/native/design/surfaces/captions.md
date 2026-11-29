@@ -182,7 +182,7 @@ sentence, verbatim.
 | | downloading row | `ProgressRow`, `Cancel` |
 | | nothing left | `Every model for {language} is downloaded.` |
 | `Language` | `Spoken Language` | pop-up `Detect Automatically` then languages; detail `Detected automatically. Choose one to label transcripts for captions and subtitles.`, or for a model without detection `{model} can’t detect the language, so it hears English until you choose another.` |
-| `Storage` | `Downloaded Models` | `{size} in Powermove’s data folder.` / `No models on this Mac yet.`; `Show in Finder` |
+| `Storage` | `Downloaded Models` | `{size} in Forge’s data folder.` / `No models on this Mac yet.`; `Show in Finder` |
 
 Row error: Error state with the model's message or `The download failed.` Busy rows
 disable their buttons. Failures use Error at the top of the section: `Couldn’t read

@@ -241,8 +241,16 @@ fn center_anchor_axes(
                 };
                 let cur_ax = s.channel(l, "anchor.x", time)?.to_number();
                 let cur_ay = s.channel(l, "anchor.y", time)?.to_number();
-                let next_x = if center_x { (b.x0 + b.x1) / 2.0 } else { cur_ax };
-                let next_y = if center_y { (b.y0 + b.y1) / 2.0 } else { cur_ay };
+                let next_x = if center_x {
+                    (b.x0 + b.x1) / 2.0
+                } else {
+                    cur_ax
+                };
+                let next_y = if center_y {
+                    (b.y0 + b.y1) / 2.0
+                } else {
+                    cur_ay
+                };
                 let dx = next_x - cur_ax;
                 let dy = next_y - cur_ay;
                 let x = s.channel(l, "position.x", time)?.to_number();

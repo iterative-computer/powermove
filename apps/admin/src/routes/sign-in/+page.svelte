@@ -44,18 +44,18 @@
   };
 </script>
 
-<svelte:head><title>Sign in · Powermove Admin</title></svelte:head>
+<svelte:head><title>Sign in · Forge Admin</title></svelte:head>
 
 <header class="heading">
   <h1>Sign in</h1>
-  <p>Use your Powermove account.</p>
+  <p>Use your Forge account.</p>
 </header>
 
 <section class="section">
   <h2 class="section-title">Google</h2>
   <div class="group">
     <div class="row">
-      <div class="copy"><b>Continue with Google</b><span>The Google account you use in Powermove.</span></div>
+      <div class="copy"><b>Continue with Google</b><span>The Google account you use in Forge.</span></div>
       <a class="btn" href="/auth/google" data-sveltekit-reload>Continue</a>
     </div>
   </div>
@@ -78,7 +78,7 @@
       <div class="row">
         <div class="copy">
           <b>Verification</b>
-          <span class="wrap">{waiting ? 'Waiting for the check to finish in the other tab…' : 'Powermove asks for a quick check before it emails a code.'}</span>
+          <span class="wrap">{waiting ? 'Waiting for the check to finish in the other tab…' : 'Forge asks for a quick check before it emails a code.'}</span>
         </div>
         <a class="btn" href={form.verifyUrl} target="_blank" rel="noopener noreferrer" onclick={() => form.ticket && watch(form.ticket)}>Verify</a>
       </div>

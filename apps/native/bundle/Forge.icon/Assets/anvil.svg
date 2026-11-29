@@ -1,0 +1,16 @@
+<svg width="1024" height="1024" viewBox="0 0 1024 1024" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <linearGradient id="metal" x1="512" y1="548" x2="512" y2="920" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#55504C"/>
+      <stop offset="1" stop-color="#171310"/>
+    </linearGradient>
+    <linearGradient id="edge" x1="250" y1="568" x2="810" y2="568" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#9A918A" stop-opacity="0.18"/>
+      <stop offset="0.55" stop-color="#D2C9C0" stop-opacity="0.5"/>
+      <stop offset="1" stop-color="#9A918A" stop-opacity="0.2"/>
+    </linearGradient>
+  </defs>
+  <path d="M126 628C222 570 314 548 430 548H784C840 548 880 584 880 632C880 680 840 716 784 716H624L592 796H704C760 796 800 836 800 884V900C800 912 792 920 780 920H244C232 920 224 912 224 900V884C224 836 264 796 320 796H432L400 716H354C276 716 202 684 126 628Z" fill="url(#metal)"/>
+  <path d="M222 612C286 580 358 568 430 568H778" fill="none" stroke="url(#edge)" stroke-width="18" stroke-linecap="round" opacity="0.72"/>
+  <path d="M438 716H586" stroke="#0D0B09" stroke-width="16" stroke-linecap="round" opacity="0.26"/>
+</svg>

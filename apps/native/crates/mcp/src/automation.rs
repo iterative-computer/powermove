@@ -34,14 +34,24 @@ pub trait EngineHook: Send + Sync {
     }
     fn capture(&self, request: &CaptureRequest) -> Result<Value>;
     fn extension_probe(
-        &self, _project: &str, _document: u64, _revision: u64, _ids: &[String],
+        &self,
+        _project: &str,
+        _document: u64,
+        _revision: u64,
+        _ids: &[String],
     ) -> Result<Value> {
         Err(Error::unavailable("native extension probe renderer"))
     }
     fn eval_registrations(&self, _project: &str, _document: u64, _revision: u64) -> Result<Value> {
         Err(Error::unavailable("native registration evidence"))
     }
-    fn measure_frame_time(&self, _project: &str, _document: u64, _revision: u64, _args: &Value) -> Result<Value> {
+    fn measure_frame_time(
+        &self,
+        _project: &str,
+        _document: u64,
+        _revision: u64,
+        _args: &Value,
+    ) -> Result<Value> {
         Err(Error::unavailable("paired native frame timing"))
     }
     fn render_effect_lab(
@@ -351,8 +361,13 @@ impl Automation {
     ) -> Result<crate::services::VideoExportRequest> {
         let options = crate::services::VideoOptions::parse(args)?;
         let snapshot = self.freeze(id)?;
-        if self.document_fence.is_some_and(|document| document != snapshot.document_id) {
-            return Err(Error::conflict("The attached project changed before export started"));
+        if self
+            .document_fence
+            .is_some_and(|document| document != snapshot.document_id)
+        {
+            return Err(Error::conflict(
+                "The attached project changed before export started",
+            ));
         }
         let publication = if let Some(host) = self.app() {
             let mut published = host
@@ -818,13 +833,23 @@ impl Automation {
         Ok(())
     }
     pub(crate) fn begin_checked_edit(
-        &mut self, project: &str, writer: u32, label: &str, revision: u64,
+        &mut self,
+        project: &str,
+        writer: u32,
+        label: &str,
+        revision: u64,
     ) -> Result<u64> {
         use pm_kernel::EditCall;
-        let ack = self.call(project, Request::new(
-            Caller::realm(writer, 1, Origin::Mcp),
-            EditCall::MutateBegin { label: label.to_owned() },
-        ).outside_revision(revision))?;
+        let ack = self.call(
+            project,
+            Request::new(
+                Caller::realm(writer, 1, Origin::Mcp),
+                EditCall::MutateBegin {
+                    label: label.to_owned(),
+                },
+            )
+            .outside_revision(revision),
+        )?;
         match ack.reply {
             Reply::Mutation(lease) => Ok(lease),
             _ => Err(Error::kernel(ack.reply)),
@@ -835,16 +860,25 @@ impl Automation {
     /// back (another writer changed the same values) keeps the work and
     /// returns the kernel's reason with the revision.
     pub(crate) fn finish_checked_edit(
-        &mut self, project: &str, writer: u32, lease: u64, commit: bool,
+        &mut self,
+        project: &str,
+        writer: u32,
+        lease: u64,
+        commit: bool,
     ) -> Result<(u64, Option<String>)> {
         use pm_kernel::EditCall;
         let call = if commit {
-            EditCall::MutateFinish { lease, ops: Vec::new(), label: None }
+            EditCall::MutateFinish {
+                lease,
+                ops: Vec::new(),
+                label: None,
+            }
         } else {
             EditCall::MutateAbort { lease }
         };
         let ack = self.call(
-            project, Request::new(Caller::realm(writer, 1, Origin::Mcp), call),
+            project,
+            Request::new(Caller::realm(writer, 1, Origin::Mcp), call),
         )?;
         let kept = match &ack.notice {
             Some(pm_kernel::Notice::CommitWithNotice { reason, .. }) => Some(reason.clone()),

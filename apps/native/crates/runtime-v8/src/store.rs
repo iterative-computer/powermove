@@ -510,7 +510,8 @@ fn dispatch(
             };
             let ops = args["ops"].as_array().ok_or(Error::Invalid("Store ops"))?;
             if ops.len() > config.limits.max_ops
-                || args["ops"].to_string().len() > config.limits.max_op_bytes
+                || crate::runtime::serialized_len(&args["ops"]).map_err(io_error)?
+                    > config.limits.max_op_bytes
             {
                 return Err(Error::Quota("Store ops"));
             }

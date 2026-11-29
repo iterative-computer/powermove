@@ -430,7 +430,10 @@ fn settings_cannot_be_declared_as_a_replacement() {
         "entry": "index.ts",
         "replaces": ["viewer"],
     });
-    assert_eq!(replaced_panel(&parse_manifest(&raw).unwrap()), Some("viewer"));
+    assert_eq!(
+        replaced_panel(&parse_manifest(&raw).unwrap()),
+        Some("viewer")
+    );
     raw["replaces"] = serde_json::json!(["viewer", "SeTtInGs"]);
     assert_eq!(
         parse_manifest(&raw).unwrap_err(),

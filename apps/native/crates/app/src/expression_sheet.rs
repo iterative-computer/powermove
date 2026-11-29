@@ -101,6 +101,31 @@ pub fn problem_at(typed: &str) -> Option<usize> {
     let e = pm_expr::Expression::parse(typed, pm_expr::Dialect::Native).err()?;
     e.location().map(|l| l.offset)
 }
+/// One parse feeding the footer text, its tone and the problem marker: the
+/// keystroke handler parsed the same source twice per key. The messages are
+/// position-independent (`SyntaxError` formats without its offset), so the
+/// untrimmed parse also speaks for the trimmed `status`.
+fn check(typed: &str) -> (String, bool, Option<usize>) {
+    use pm_kernel::commands::properties::MAX_EXPRESSION_CHARS;
+    let source = typed.trim();
+    // An empty editor removes the expression: nothing to say about it.
+    if source.is_empty() {
+        return (String::new(), false, None);
+    }
+    let parsed = pm_expr::Expression::parse(typed, pm_expr::Dialect::Native);
+    if source.encode_utf16().count() > MAX_EXPRESSION_CHARS {
+        // Over-long drafts still mark a syntax problem when there is one.
+        return (
+            format!("Use an expression of at most {MAX_EXPRESSION_CHARS} characters."),
+            true,
+            parsed.err().and_then(|e| e.location().map(|l| l.offset)),
+        );
+    }
+    match parsed {
+        Ok(_) => (VALID.into(), false, None),
+        Err(e) => (e.to_string(), true, e.location().map(|l| l.offset)),
+    }
+}
 /// The line under the field while typing: the problem, or that it is valid.
 pub fn status(typed: &str) -> (String, bool) {
     let source = typed.trim();
@@ -143,14 +168,10 @@ impl Controller {
                     "cancel" => break,
                     "changed:expression" => {
                         let typed = open.text("expression");
-                        let (text, bad) = status(&typed);
+                        let (text, bad, at) = check(&typed);
                         open.describe("expression", &text, if bad { danger } else { muted });
                         // The place the parser stopped, underlined in the editor.
-                        open.mark(
-                            "expression",
-                            bad.then(|| problem_at(&typed)).flatten(),
-                            danger,
-                        );
+                        open.mark("expression", at, danger);
                         open.enable("apply", !bad);
                     }
                     "apply" => {

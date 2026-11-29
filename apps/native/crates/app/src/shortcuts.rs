@@ -50,7 +50,18 @@ fn key_only_label(command: &str, args: &[Value]) -> Option<String> {
             match action {
                 "fly" => "Fly Navigation".into(),
                 "look" => "Toggle 2D / 3D View".into(),
-                _ => format!("3D View: {}", view.split('-').map(|word| { let mut c=word.chars(); c.next().map(|first| first.to_uppercase().collect::<String>()+c.as_str()).unwrap_or_default() }).collect::<Vec<_>>().join(" ")),
+                _ => format!(
+                    "3D View: {}",
+                    view.split('-')
+                        .map(|word| {
+                            let mut c = word.chars();
+                            c.next()
+                                .map(|first| first.to_uppercase().collect::<String>() + c.as_str())
+                                .unwrap_or_default()
+                        })
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                ),
             }
         }
         "nudgeKeyframes" if number(0) < 0. => {
@@ -279,7 +290,9 @@ pub enum Recorded {
     Store(Keymap),
     /// Another command has the key: the row asks first ("press it again to
     /// move it here"), still recording. `chord` is the key asked about.
-    Ask { chord: String },
+    Ask {
+        chord: String,
+    },
     /// Escape: the row keeps its keys.
     Cancel,
     Error(String),
@@ -419,7 +432,7 @@ pub fn export(map: &Keymap) -> String {
 /// An imported file, checked as a stored keymap is.
 pub fn import(text: &str) -> Result<Keymap, String> {
     let value: Value = serde_json::from_str(text)
-        .map_err(|_| "This is not a Powermove keyboard shortcuts file.".to_owned())?;
+        .map_err(|_| "This is not a Forge keyboard shortcuts file.".to_owned())?;
     keymap::parse(&value)
 }
 
@@ -528,7 +541,7 @@ impl crate::session::Controller {
                 let rx = crate::platform::paths_named(
                     &self.host.borrow().window,
                     true,
-                    "Powermove Shortcuts.json",
+                    "Forge Shortcuts.json",
                 );
                 let text = export(&map);
                 cx.spawn_in(window, async move |this, cx| {
@@ -651,7 +664,10 @@ mod tests {
     #[test]
     fn a_recorded_key_assigns_escape_cancels_and_reset_returns_to_the_preset() {
         let map = Keymap::default();
-        assert_eq!(recorded(map.clone(), "rippleTrimIn", "escape", None), Recorded::Cancel);
+        assert_eq!(
+            recorded(map.clone(), "rippleTrimIn", "escape", None),
+            Recorded::Cancel
+        );
         // Q is the Shape tool's: it asks, and pressed again it moves here.
         assert!(matches!(
             recorded(map.clone(), "rippleTrimIn", "q", None),
@@ -694,7 +710,9 @@ mod tests {
         // The first press asks; the row still records and says who has it.
         assert_eq!(
             recorded(map.clone(), "rippleTrimIn", &taken, None),
-            Recorded::Ask { chord: taken.clone() }
+            Recorded::Ask {
+                chord: taken.clone()
+            }
         );
         let page = fact(&map, Some("rippleTrimIn"), Some(&taken));
         assert_eq!(row(&page, "rippleTrimIn")["asked"]["other"], play);
@@ -712,7 +730,12 @@ mod tests {
         };
         let page = fact(&next, None, None);
         assert_eq!(row(&page, "rippleTrimIn")["chords"], json!([taken]));
-        assert!(!row(&page, "play")["chords"].as_array().unwrap().contains(&json!(taken)));
+        assert!(
+            !row(&page, "play")["chords"]
+                .as_array()
+                .unwrap()
+                .contains(&json!(taken))
+        );
         // A menu item's key asks the same way, and moves the same way.
         let page = fact(&map, Some("rippleTrimIn"), Some("cmd+s"));
         assert_eq!(row(&page, "rippleTrimIn")["asked"]["menu"], json!(false));
@@ -732,7 +755,10 @@ mod tests {
         let Recorded::Store(cleared) = recorded(map, "play", "backspace", None) else {
             panic!()
         };
-        assert_eq!(row(&fact(&cleared, None, None), "play")["chords"], json!([]));
+        assert_eq!(
+            row(&fact(&cleared, None, None), "play")["chords"],
+            json!([])
+        );
     }
 
     /// A menu-bar command (New Window, Save) records a key, which the menu

@@ -212,7 +212,8 @@ fn run(args: &[String]) -> Result<i32, String> {
             Ok(0)
         }
         Some("credits") => {
-            let pricing = load_pricing(&a)?.ok_or_else(|| format!("--pricing is required\n{USAGE}"))?;
+            let pricing =
+                load_pricing(&a)?.ok_or_else(|| format!("--pricing is required\n{USAGE}"))?;
             if let Some(runs_dir) = a.value("--runs") {
                 let suite = Suite::load(&a.data())?;
                 let records = runner::load_runs(&PathBuf::from(runs_dir))?;
@@ -225,7 +226,10 @@ fn run(args: &[String]) -> Result<i32, String> {
                     "recording {} ({} / {} / {})",
                     rec.task, rec.harness, rec.model, rec.effort
                 );
-                print!("{}", credits::render_exchanges_table(&title, &exchanges, &pricing));
+                print!(
+                    "{}",
+                    credits::render_exchanges_table(&title, &exchanges, &pricing)
+                );
             } else {
                 print!("{}", credits::render_profiles(&pricing));
             }

@@ -48,9 +48,8 @@ pub fn load(provider: Provider, access: Access, vars: &BTreeMap<String, String>)
         Ok(s) => s,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return out,
         Err(_) => {
-            out.warnings.push(
-                "Cannot read user MCP configuration. Continuing with Powermove tools.".into(),
-            );
+            out.warnings
+                .push("Cannot read user MCP configuration. Continuing with Forge tools.".into());
             return out;
         }
     };
@@ -58,7 +57,7 @@ pub fn load(provider: Provider, access: Access, vars: &BTreeMap<String, String>)
         Some(c) => c,
         None => {
             out.warnings
-                .push("Invalid user MCP configuration. Continuing with Powermove tools.".into());
+                .push("Invalid user MCP configuration. Continuing with Forge tools.".into());
             return out;
         }
     };
@@ -72,11 +71,12 @@ pub fn load(provider: Provider, access: Access, vars: &BTreeMap<String, String>)
     };
     let Some(servers) = servers.as_object() else {
         out.warnings
-            .push("Invalid user MCP server list. Continuing with Powermove tools.".into());
+            .push("Invalid user MCP server list. Continuing with Forge tools.".into());
         return out;
     };
     for (name, server) in servers {
         if name == "powermove"
+            || name == "forge"
             || server["enabled"] == false
             || config["disabledMcpServers"]
                 .as_array()

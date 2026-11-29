@@ -113,7 +113,7 @@ fn a_session_without_its_runs_token_acts_as_no_run() {
         .dispatch("delegate_task", &json!({"task":"Child brief"}))
         .unwrap_err();
     assert!(
-        refused.message.contains("belong to a Powermove agent run"),
+        refused.message.contains("belong to a Forge agent run"),
         "{}",
         refused.message
     );

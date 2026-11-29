@@ -27,7 +27,7 @@
     preload="auto"
     width="1920"
     height="1080"
-    aria-label="Powermove launch video"
+    aria-label="Forge launch video"
   ></video>
   <button class="sound" type="button" onclick={toggle} aria-pressed={!muted} aria-label={muted ? 'Unmute' : 'Mute'}>
     {#if muted}<VolumeX size={15} strokeWidth={1.75} />{:else}<Volume2 size={15} strokeWidth={1.75} />{/if}

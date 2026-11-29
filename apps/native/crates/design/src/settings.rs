@@ -70,17 +70,17 @@ impl TilePalette {
         let scheme = if dark { Scheme::Dark } else { Scheme::Light };
         let mut t = Settings::of(scheme).tile;
         let tint = match id {
-            "general" => Some((0x9a9aa4, 0x5a5a64)),       // slate graphite
-            "project" => Some((0x7a82f7, 0x4a3fd6)),       // royal indigo
-            "media" => Some((0x52b8ff, 0x1673ec)),         // azure
-            "shortcuts" => Some((0x30cfd0, 0x0a8794)),     // teal cyan
-            "storage" => Some((0xbaa68c, 0x7d6b52)),       // warm stone
-            "providers" => Some((0xf7c63f, 0xd9930a)),     // gold
-            "agents" => Some((0xff8438, 0xe2460a)),        // Powermove orange
+            "general" => Some((0x9a9aa4, 0x5a5a64)),   // slate graphite
+            "project" => Some((0x7a82f7, 0x4a3fd6)),   // royal indigo
+            "media" => Some((0x52b8ff, 0x1673ec)),     // azure
+            "shortcuts" => Some((0x30cfd0, 0x0a8794)), // teal cyan
+            "storage" => Some((0xbaa68c, 0x7d6b52)),   // warm stone
+            "providers" => Some((0xf7c63f, 0xd9930a)), // gold
+            "agents" => Some((0xff8438, 0xe2460a)),    // Powermove orange
             "transcription" => Some((0xff6f7e, 0xdc2f55)), // coral rose
-            "extensions" => Some((0xc47af4, 0x8a3ed8)),    // vivid purple
-            "privacy" => Some((0x3fd88c, 0x12a05a)),       // emerald
-            "about" => Some((0x86a3c4, 0x4d6c93)),         // steel blue
+            "extensions" => Some((0xc47af4, 0x8a3ed8)), // vivid purple
+            "privacy" => Some((0x3fd88c, 0x12a05a)),   // emerald
+            "about" => Some((0x86a3c4, 0x4d6c93)),     // steel blue
             _ => None,
         };
         let deepen = |colour: u32, by: f32| {

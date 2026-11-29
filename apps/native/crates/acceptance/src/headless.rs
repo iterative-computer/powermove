@@ -85,7 +85,7 @@ fn lifecycle(name: &str) -> Check {
             &mut f,
             name,
             json!(null),
-            "Call start_session before using Powermove tools.",
+            "Call start_session before using Forge tools.",
         )?;
         f.call(
             "start_session",

@@ -143,16 +143,17 @@ pub fn parse(raw: &Value) -> Result<Value, String> {
         .ok()
         .flatten()
         .filter(|version| extension_version(version));
-    let invalid_author = m.get("author").is_some_and(|author| {
-        !matches!(author.as_str(), Some("powermove" | "user" | "agent"))
-    });
+    let invalid_author = m
+        .get("author")
+        .is_some_and(|author| !matches!(author.as_str(), Some("powermove" | "user" | "agent")));
     let (name, version) = match (name, version, invalid_author) {
         (Some(name), Some(version), false) => (name, version),
         (name, version, invalid_author) => {
             let issues: Vec<_> = [
                 name.is_none().then_some("invalid \"name\""),
                 version.is_none().then_some("invalid \"version\" (x.y.z)"),
-                invalid_author.then_some("invalid \"author\" (use \"user\", \"agent\" or \"powermove\")"),
+                invalid_author
+                    .then_some("invalid \"author\" (use \"user\", \"agent\" or \"powermove\")"),
             ]
             .into_iter()
             .flatten()
@@ -170,7 +171,9 @@ pub fn parse(raw: &Value) -> Result<Value, String> {
             "apiVersion {api} is newer than this app ({API_VERSION})"
         ));
     }
-    if m.get("nativeStyle").is_some_and(|v| !matches!(v.as_str(), Some("full" | "tokens-only" | "none"))) {
+    if m.get("nativeStyle")
+        .is_some_and(|v| !matches!(v.as_str(), Some("full" | "tokens-only" | "none")))
+    {
         return Err("invalid \"nativeStyle\"".into());
     }
     let description =
@@ -267,7 +270,14 @@ pub fn parse(raw: &Value) -> Result<Value, String> {
     if let Some(v) = entry {
         out.insert("entry".into(), json!(v));
     }
-    for key in ["contributes", "vars", "permissions", "links", "author", "nativeStyle"] {
+    for key in [
+        "contributes",
+        "vars",
+        "permissions",
+        "links",
+        "author",
+        "nativeStyle",
+    ] {
         if let Some(v) = m.get(key) {
             out.insert(key.into(), v.clone());
         }
@@ -304,11 +314,13 @@ mod tests {
     #[test]
     fn native_style_modes_survive_normalization() {
         for mode in ["full", "tokens-only", "none"] {
-            let mut value = base(); value["nativeStyle"] = json!(mode);
+            let mut value = base();
+            value["nativeStyle"] = json!(mode);
             assert_eq!(parse(&value).unwrap()["nativeStyle"], mode);
         }
         for mode in [json!("invalid"), json!(false), json!(null)] {
-            let mut value = base(); value["nativeStyle"] = mode;
+            let mut value = base();
+            value["nativeStyle"] = mode;
             assert!(parse(&value).is_err());
         }
     }

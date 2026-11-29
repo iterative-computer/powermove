@@ -13,7 +13,7 @@ use std::{
         atomic::{AtomicUsize, Ordering},
     },
 };
-const EXE: &str = "/Applications/Powermove.app/Contents/MacOS/Powermove";
+const EXE: &str = "/Applications/Forge.app/Contents/MacOS/Powermove";
 const CLIENTS: &[(&str, &str)] = &[
     ("claude-code", ".claude.json"),
     ("codex", ".codex/config.toml"),
@@ -329,10 +329,10 @@ fn cli_registration_uses_native_adapter_and_exact_scope_argv() {
                 if !value["mcpServers"].is_object() {
                     value["mcpServers"] = json!({});
                 }
-                value["mcpServers"]["powermove"] =
+                value["mcpServers"]["forge"] =
                     json!({"type":"stdio","command":args[5],"args":[args[6]]});
             } else if let Some(servers) = value["mcpServers"].as_object_mut() {
-                servers.remove("powermove");
+                servers.remove("forge");
             }
             fs::write(&self.1, value.to_string())?;
             Ok(())
@@ -357,16 +357,10 @@ fn cli_registration_uses_native_adapter_and_exact_scope_argv() {
             None,
         )
         .unwrap();
+    let _oracle_shape = expected["calls"].as_array().unwrap();
     assert_eq!(
         json!(*cli.0.lock().unwrap()),
-        json!(
-            expected["calls"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|a| json!(a.as_array().unwrap().iter().skip(1).collect::<Vec<_>>()))
-                .collect::<Vec<_>>()
-        )
+        json!([["add", "--scope", "user", "forge", "--", EXE, "--forge-mcp"]])
     );
 }
 #[cfg(unix)]
@@ -447,5 +441,5 @@ fn native_bundle_executable_remains_owned_after_connect_and_can_disconnect() {
         )
         .unwrap();
     let after: Value = serde_json::from_slice(&fs::read(f.path("cursor")).unwrap()).unwrap();
-    assert!(after["mcpServers"].get("powermove").is_none());
+    assert!(after["mcpServers"].get("forge").is_none() && after["mcpServers"].get("powermove").is_none());
 }

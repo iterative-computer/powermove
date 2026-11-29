@@ -73,7 +73,7 @@ pub struct ExportRequest {
     pub studio_quality: Option<serde_json::Value>,
     /// Explicit 3D-only render fraction. Omitted is full size; never automatic.
     #[serde(default)]
-    pub studio_render_scale:Option<f32>,
+    pub studio_render_scale: Option<f32>,
     /// The fonts the asking process resolves from. The job draws with
     /// exactly these (a font activated for the app alone included) or
     /// fails: an export is the viewer's picture, and a frame rendered into
@@ -128,9 +128,7 @@ const FONT_TURN_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
 /// The export stopped because the app's fonts could not be compared with the
 /// export's: what did not answer, not a change of fonts.
 pub(crate) fn fonts_uncompared_message(why: &str) -> String {
-    format!(
-        "Rendering stopped because Powermove could not check the export's fonts: {why}. Try again."
-    )
+    format!("Rendering stopped because Forge could not check the export's fonts: {why}. Try again.")
 }
 /// A job whose process cannot draw with the fonts it was asked to
 /// ([`ExportRequest::fonts`]), or whose fonts changed while it rendered.
@@ -421,7 +419,9 @@ enum ParentMessage {
         #[serde(default)]
         deferred_us: u64,
     },
-    QueueQos { foreground: bool },
+    QueueQos {
+        foreground: bool,
+    },
     Cancel,
     /// Whether the app's registry answers the questions of
     /// [`ChildMessage::Faces`] `id` with the same faces, or why not.
@@ -797,7 +797,10 @@ impl ExportHandle {
     /// Only queue callers opt into live app foreground QoS; ordinary exports
     /// retain their scheduling and quality settings.
     pub fn queue_foreground(&self, foreground: bool) {
-        let _ = send(&mut *self.control.input.lock().unwrap(), &ParentMessage::QueueQos { foreground });
+        let _ = send(
+            &mut *self.control.input.lock().unwrap(),
+            &ParentMessage::QueueQos { foreground },
+        );
     }
 
     /// Call from a job worker: process spawn and snapshot serialization are
@@ -882,7 +885,7 @@ impl ExportHandle {
             let broken = loop {
                 let message = match lines.next() {
                     None => break None,
-                    Some(Err(e)) => break Some(format!("Powermove lost the export engine: {e}")),
+                    Some(Err(e)) => break Some(format!("Forge lost the export engine: {e}")),
                     Some(Ok(line)) => serde_json::from_str::<ChildMessage>(&line),
                 };
                 match message {
@@ -1079,7 +1082,10 @@ fn end_with_parent() {
 const EXPORT_LEDGER_ENV: &str = "PM_EXPORT_LEDGER";
 static EXPORT_LEDGER: Mutex<Option<std::path::PathBuf>> = Mutex::new(None);
 fn export_ledger() -> Option<std::path::PathBuf> {
-    EXPORT_LEDGER.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    EXPORT_LEDGER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
 }
 /// At launch, before any export: removes the export temporaries an earlier
 /// session ended by force left, as its ledger in `dir` names them (and
@@ -1375,7 +1381,7 @@ pub fn run_child() -> Result<()> {
             };
             match &missing.revision {
                 Some(revision) => anyhow::bail!(
-                    "{} version {revision} was saved by a newer Powermove ({uses}{others}). Export it there, or turn the effect off, then export again.",
+                    "{} version {revision} was saved by a newer Forge ({uses}{others}). Export it there, or turn the effect off, then export again.",
                     missing.effect
                 ),
                 // The app waits for extensions before it starts a delivery;
@@ -1417,9 +1423,15 @@ pub fn run_child() -> Result<()> {
         }
         #[cfg(feature = "kernel")]
         crate::studio::attach_with_export_options_fonts(
-            &mut renderer,Arc::new(doc.clone()),&media,composition.as_str(),
-            request.studio_quality,request.studio_render_scale.unwrap_or(1.),Some(&fonts),
-        ).map_err(anyhow::Error::msg)?;
+            &mut renderer,
+            Arc::new(doc.clone()),
+            &media,
+            composition.as_str(),
+            request.studio_quality,
+            request.studio_render_scale.unwrap_or(1.),
+            Some(&fonts),
+        )
+        .map_err(anyhow::Error::msg)?;
         fonts.sync(&mut renderer, &mut None);
         if let Some(fill) = fill {
             let job = request.job.clone();
@@ -1485,15 +1497,14 @@ pub fn run_child() -> Result<()> {
                             .map(|c| (c as f64 / p.frames.max(1) as f64).min(1.0)),
                         // Only when a new one was made (at most every 250 ms):
                         // the parent keeps the last one between them.
-                        preview: p
-                            .preview
-                            .as_ref()
-                            .map(|frame| pm_protocol::priority::JobPreview {
+                        preview: p.preview.as_ref().map(|frame| {
+                            pm_protocol::priority::JobPreview {
                                 frame: u32::try_from(frame.frame).unwrap_or(u32::MAX),
                                 width: frame.width,
                                 height: frame.height,
                                 jpeg: pm_protocol::common::Bytes(frame.jpeg.clone()),
-                            }),
+                            }
+                        }),
                         ..status(&request.job, JobState::Running, p.fraction(), None, None)
                     });
                 },
@@ -2394,21 +2405,29 @@ fn fill_cache(
         pm_protocol::common::Ticks::new(frame.ticks).map_err(anyhow::Error::from)
     };
     // The exported frame (the export's own request), coded for the cache.
+    // Its f32-to-f16 byte buffer is reused frame to frame; every byte is
+    // rewritten before the lossless codec reads it.
+    let mut rgba16 = Vec::new();
+    let mut coded = Vec::new();
     let draw = |renderer: &mut pm_render::Renderer,
-                frame: &crate::render_cache::CacheFrame|
-     -> Result<Option<Vec<u8>>> {
+                frame: &crate::render_cache::CacheFrame,
+                rgba16: &mut Vec<u8>,
+                coded: &mut Vec<u8>|
+     -> Result<bool> {
         let spec = crate::render::FrameSpec::exact(time_of(frame)?, output);
-        Ok(
-            render_as(renderer, frame, spec, Some(export_request))?.map(|(read, _)| {
-                // The export's values as the viewer's surface holds them.
-                let bytes: Vec<u8> = read
-                    .rgba
-                    .iter()
-                    .flat_map(|v| half::f16::from_f32(*v).to_le_bytes())
-                    .collect();
-                crate::frame_codec::encode(&bytes, fill.width, fill.height)
-            }),
-        )
+        let Some((read, _)) = render_as(renderer, frame, spec, Some(export_request))? else {
+            return Ok(false);
+        };
+        // The export's values as the viewer's surface holds them.
+        rgba16.clear();
+        rgba16.reserve_exact(read.rgba.len() * 2);
+        rgba16.extend(
+            read.rgba
+                .iter()
+                .flat_map(|v| half::f16::from_f32(*v).to_le_bytes()),
+        );
+        crate::frame_codec::encode_into(&rgba16, fill.width, fill.height, coded);
+        Ok(true)
     };
     // What the frame costs as playback draws it (its motion samples and
     // resampler), at the composition's size: whether it plays in real time.
@@ -2539,10 +2558,10 @@ fn fill_cache(
             }
             // Every file the frame looks at, in every band of it.
             pm_render::media::note_reads();
-            let drawn = draw(renderer, frame);
+            let drawn = draw(renderer, frame, &mut rgba16, &mut coded);
             let reads = pm_render::media::take_reads();
             let drawn = drawn?;
-            if let Some(bytes) = &drawn {
+            if drawn {
                 // The frame's key was taken from its media as the app saw
                 // them: drawn from any other version of a file (saved again
                 // since, or while it rendered), it is not that key's
@@ -2555,17 +2574,17 @@ fn fill_cache(
                     eprintln!("a fill read another version of {}", path.display());
                     anyhow::bail!(crate::render_cache::MEDIA_CHANGED);
                 }
-                store(frame, bytes)?;
+                store(frame, &coded)?;
             }
             report(FrameReport {
                 at: i as u32,
                 cost_us: None,
-                stored: drawn.is_some(),
-                refused: drawn.is_none(),
+                stored: drawn,
+                refused: !drawn,
                 // Stored past both checks: the font files read were the
                 // ones asked for (`store`: the fence). Its media are proved
                 // when every file read is one the key names.
-                proved: drawn.is_some() && crate::render_cache::reads_listed(&reads, &fill.media),
+                proved: drawn && crate::render_cache::reads_listed(&reads, &fill.media),
             });
             if i >= at {
                 at = i + 1;
@@ -2725,8 +2744,12 @@ impl ChildGate {
 impl pm_export::render::GpuGate for ChildGate {
     fn admit(&self, _: u64, units: u32, cancel: &AtomicBool) -> Option<u32> {
         match self.queue_qos.load(Ordering::Acquire) {
-            1 => { let _ = crate::qos::set_job_qos(crate::qos::JobQos::Default); }
-            2 => { let _ = crate::qos::set_job_qos(crate::qos::JobQos::Utility); }
+            1 => {
+                let _ = crate::qos::set_job_qos(crate::qos::JobQos::Default);
+            }
+            2 => {
+                let _ = crate::qos::set_job_qos(crate::qos::JobQos::Utility);
+            }
             _ => {}
         }
         {

@@ -29,7 +29,7 @@ pub enum UserInput {
     LocalImage { path: String },
 }
 pub fn initialize() -> Value {
-    json!({"clientInfo":{"name":"powermove_agent","title":"Powermove Agent","version":"1.0.0"},"capabilities":{"experimentalApi":true,"requestAttestation":false}})
+    json!({"clientInfo":{"name":"powermove_agent","title":"Forge Agent","version":"1.0.0"},"capabilities":{"experimentalApi":true,"requestAttestation":false}})
 }
 pub fn method_is(method: &str, suffix: &str) -> bool {
     method == suffix

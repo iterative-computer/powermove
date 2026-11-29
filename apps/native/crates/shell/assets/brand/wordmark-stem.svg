@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="155.52" height="115.2" viewBox="0 0 155.52 115.2" fill="none">
+  <defs>
+    <linearGradient id="pmTrailX" x1="80.98" y1="0" x2="96.98" y2="0" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#F0580A" stop-opacity="0"/>
+      <stop offset="0.38" stop-color="#F0580A" stop-opacity="0.16"/>
+      <stop offset="0.78" stop-color="#F0580A" stop-opacity="0.48"/>
+      <stop offset="1" stop-color="#F0580A" stop-opacity="0.72"/>
+    </linearGradient>
+    <linearGradient id="pmTrailMaskG" x1="0" y1="41.92" x2="0" y2="91.52" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#FFFFFF" stop-opacity="0.95"/>
+      <stop offset="0.62" stop-color="#FFFFFF" stop-opacity="0.85"/>
+      <stop offset="1" stop-color="#FFFFFF" stop-opacity="0.06"/>
+    </linearGradient>
+    <mask id="pmTrailMask">
+      <rect x="80.98" y="41.92" width="16.00" height="49.60" fill="url(#pmTrailMaskG)"/>
+    </mask>
+  </defs>
+  <rect x="80.98" y="41.92" width="16.00" height="49.60" fill="url(#pmTrailX)" mask="url(#pmTrailMask)"/>
+  <rect x="95.57" y="41.92" width="2.82" height="49.60" rx="0.99" fill="#F0580A"/>
+</svg>

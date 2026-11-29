@@ -76,7 +76,7 @@ pub const BUILTIN_SLOTS: [&str; 44] = [
     "store.bottom",
 ];
 
-/// Settings and its descendants are reserved for Powermove.
+/// Settings and its descendants are reserved for Forge.
 pub fn is_protected_surface(id: &str) -> bool {
     id.eq_ignore_ascii_case("settings")
         || ["settings.", "settings:", "panel:settings"]

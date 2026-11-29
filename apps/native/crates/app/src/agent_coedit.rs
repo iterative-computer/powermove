@@ -359,7 +359,9 @@ impl Controller {
 
 #[cfg(test)]
 mod tests {
-    use super::{Caller, KernelError, Reply, Request, UndoResult, Writer, undo_request, undo_result};
+    use super::{
+        Caller, KernelError, Reply, Request, UndoResult, Writer, undo_request, undo_result,
+    };
     use crate::{
         mcp::{Host, Tools},
         parity_tests::{Desk, project},

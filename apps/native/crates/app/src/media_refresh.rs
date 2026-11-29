@@ -47,13 +47,14 @@ impl Inputs {
             table
                 .iter()
                 .map(|item| {
+                    let (hash, revision, length) = content_identity(item);
                     (
                         item.id.to_string(),
                         (
                             item.media_type.to_string(),
-                            content_identity(item).0.map(str::to_owned),
-                            content_identity(item).1,
-                            content_identity(item).2,
+                            hash.map(str::to_owned),
+                            revision,
+                            length,
                         ),
                     )
                 })

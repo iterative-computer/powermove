@@ -1339,9 +1339,13 @@ mod tests {
     #[test]
     fn a_string_stops_at_its_first_quote_or_backslash() {
         let naive = |bytes: &[u8], i: usize| {
-            (i..bytes.len()).find(|&k| bytes[k] == b'"' || bytes[k] == b'\\').unwrap_or(bytes.len())
+            (i..bytes.len())
+                .find(|&k| bytes[k] == b'"' || bytes[k] == b'\\')
+                .unwrap_or(bytes.len())
         };
-        let fill = [b'a', 0x00, 0x7f, 0x80, 0xff, b'!', b'#', b'[', 0xe9, b'\x01'];
+        let fill = [
+            b'a', 0x00, 0x7f, 0x80, 0xff, b'!', b'#', b'[', 0xe9, b'\x01',
+        ];
         for len in 0..40 {
             for at in 0..=len {
                 for stop in [b'"', b'\\'] {
@@ -1354,7 +1358,11 @@ mod tests {
                         }
                     }
                     for from in 0..=len.min(at) {
-                        assert_eq!(super::string_stop(&bytes, from), naive(&bytes, from), "{bytes:?} from {from}");
+                        assert_eq!(
+                            super::string_stop(&bytes, from),
+                            naive(&bytes, from),
+                            "{bytes:?} from {from}"
+                        );
                     }
                 }
             }

@@ -24,7 +24,7 @@ pub fn ask_other_files_work(name: &str, from: &str, truncated: bool) -> Alert<Ac
     Alert::new(
         format!("Recover unsaved changes from “{from}” into “{name}”?"),
         format!(
-            "Powermove has unsaved changes for “{from}”, a file with exactly the content of this one that is no longer where it was. If this is that file (moved, renamed or restored from a backup), Recover opens those changes here. If it is a different file, leave them: they stay with “{from}”.{}",
+            "Forge has unsaved changes for “{from}”, a file with exactly the content of this one that is no longer where it was. If this is that file (moved, renamed or restored from a backup), Recover opens those changes here. If it is a different file, leave them: they stay with “{from}”.{}",
             if truncated {
                 " The last few seconds of edits may be missing."
             } else {
@@ -56,9 +56,9 @@ pub fn ask_recovery(
     buttons.push(Button::new("Cancel", Action::Cancel).cancel());
     Alert::new(
         if signal {
-            format!("Powermove quit before the changes to “{name}” were saved.")
+            format!("Forge quit before the changes to “{name}” were saved.")
         } else {
-            format!("Powermove quit unexpectedly while “{name}” had unsaved changes.")
+            format!("Forge quit unexpectedly while “{name}” had unsaved changes.")
         },
         format!(
             "Recover opens your latest edits. Open as Copy keeps the saved project unchanged and opens the edits beside it.{}",
@@ -125,7 +125,7 @@ pub fn unrecoverable(
     let informative = match lost_in_words(lost) {
         Some(what) => format!(
             "{what} couldn’t be added to the saved project, which is unchanged. They’re kept \
-             with Powermove’s recovery data. Details are in Window ▸ Error Log."
+             with Forge’s recovery data. Details are in Window ▸ Error Log."
         ),
         None => "The saved project is unchanged. Details are in Window ▸ Error Log.".into(),
     };
@@ -159,14 +159,12 @@ impl PreparedRecovery {
         let alert = match recovery {
             RecoveryResult::None => return None,
             RecoveryResult::Recovered { truncated }
-            | RecoveryResult::OfferCopy { truncated, .. } => {
-                ask_recovery(
-                    name,
-                    *truncated,
-                    archive_recently_deleted,
-                    crate::error_log::last_quit_by_signal(),
-                )
-            }
+            | RecoveryResult::OfferCopy { truncated, .. } => ask_recovery(
+                name,
+                *truncated,
+                archive_recently_deleted,
+                crate::error_log::last_quit_by_signal(),
+            ),
             RecoveryResult::Unrecoverable { lost, .. } => unrecoverable(name, saved_exists, lost),
             RecoveryResult::FromOtherFile {
                 name: from,

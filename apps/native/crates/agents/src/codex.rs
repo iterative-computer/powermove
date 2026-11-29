@@ -83,7 +83,10 @@ enum ReplyStream {
 
 impl Default for ReplyStream {
     fn default() -> Self {
-        Self::Prefix { raw: String::new(), matched: 0 }
+        Self::Prefix {
+            raw: String::new(),
+            matched: 0,
+        }
     }
 }
 
@@ -100,7 +103,9 @@ impl ReplyStream {
                         raw.push(ch);
                         *matched += 1;
                         if *matched == PREFIX.len() {
-                            *self = Self::Reply { escape: String::new() };
+                            *self = Self::Reply {
+                                escape: String::new(),
+                            };
                         }
                     } else {
                         output.push_str(raw);
@@ -622,7 +627,7 @@ impl Client {
             e.outgoing
                 .push(json!({"id":rpc,"result":{"action":"decline","content":null,"_meta":null}}));
         } else {
-            e.outgoing.push(json!({"id":rpc,"error":{"code":-32601,"message":format!("Powermove does not handle {m}.")}}));
+            e.outgoing.push(json!({"id":rpc,"error":{"code":-32601,"message":format!("Forge does not handle {m}.")}}));
         }
     }
     /// Sandbox escapes ask the user (project runs only); everything else is denied.
@@ -1057,14 +1062,16 @@ fn approval_response(a: &Approval, allowed: bool) -> Value {
     json!({"id":a.rpc,"result":result})
 }
 
-
 #[cfg(test)]
 #[test]
 fn reply_stream_hides_the_envelope_and_decodes_escapes_at_every_chunk_boundary() {
     let encoded = r#" { "reply" : "Hello\n\n\"PM\"\u2014\uD83D\uDE80\\\/\b\f\r\t日本" }"#;
     let expected = "Hello\n\n\"PM\"—🚀\\/\u{8}\u{c}\r\t日本";
     let mut stream = ReplyStream::default();
-    let output: String = encoded.chars().map(|ch| stream.push(ch.encode_utf8(&mut [0; 4]))).collect();
+    let output: String = encoded
+        .chars()
+        .map(|ch| stream.push(ch.encode_utf8(&mut [0; 4])))
+        .collect();
     assert_eq!(output, expected);
 
     let mut stream = ReplyStream::default();

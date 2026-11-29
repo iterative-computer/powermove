@@ -224,7 +224,7 @@ fn copy_matches_approved_failure_and_archive_states() {
     );
     assert_eq!(
         copy::notification_detail(Authorization::Denied),
-        "Notifications are off for Powermove in System Settings."
+        "Notifications are off for Forge in System Settings."
     );
     assert_eq!(copy::PERFORMANCE_LABELS[2], ("draw_calls", "Draw Calls"));
     assert_eq!(

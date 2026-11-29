@@ -154,8 +154,14 @@ fn cache_key_includes_every_content_coordinate() {
             ..k
         },
         policy::CacheKey { content: 2, ..k },
-        policy::CacheKey { studio_view: 1, ..k },
-        policy::CacheKey { focus_group: 1, ..k },
+        policy::CacheKey {
+            studio_view: 1,
+            ..k
+        },
+        policy::CacheKey {
+            focus_group: 1,
+            ..k
+        },
         // A media file saved again by another app.
         policy::CacheKey { inputs: 6, ..k },
         // The view's tone, the fonts or the contributed definitions moved.
@@ -1108,7 +1114,11 @@ fn a_rendered_range_played_or_scrubbed_copies_no_picture() {
         std::thread::sleep(Duration::from_millis(20));
     }
     while disk.bars().running || disk.bars().done == 0 {
-        assert!(start.elapsed() < Duration::from_secs(120), "{:?}", disk.bars());
+        assert!(
+            start.elapsed() < Duration::from_secs(120),
+            "{:?}",
+            disk.bars()
+        );
         std::thread::sleep(Duration::from_millis(20));
     }
     assert_eq!(disk.bars().error, None);
@@ -1120,7 +1130,10 @@ fn a_rendered_range_played_or_scrubbed_copies_no_picture() {
             if ok(&status) {
                 return status;
             }
-            assert!(start.elapsed() < Duration::from_secs(30), "{what}: {status:?}");
+            assert!(
+                start.elapsed() < Duration::from_secs(30),
+                "{what}: {status:?}"
+            );
             std::thread::sleep(Duration::from_millis(5));
         }
     };
@@ -1155,7 +1168,10 @@ fn a_rendered_range_played_or_scrubbed_copies_no_picture() {
         assert_eq!(s.settled_copies, rested, "copied while playing");
         std::thread::sleep(Duration::from_millis(2));
     }
-    assert!(settled_playing > 0, "no frame was read from disk while playing");
+    assert!(
+        settled_playing > 0,
+        "no frame was read from disk while playing"
+    );
     viewer.command(C::Pause).unwrap();
     let rested = wait("stopped and rested", &|s| {
         s.clock
@@ -1172,7 +1188,10 @@ fn a_rendered_range_played_or_scrubbed_copies_no_picture() {
                 .as_ref()
                 .is_some_and(|f| f.time == time && f.gpu_ok && f.moment == Moment::Scrub)
         });
-        assert_eq!(s.settled_copies, rested, "copied while scrubbing (step {step})");
+        assert_eq!(
+            s.settled_copies, rested,
+            "copied while scrubbing (step {step})"
+        );
     }
     viewer.retire();
 }

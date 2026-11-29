@@ -1,5 +1,5 @@
 //! Settings › Providers, the app's part: the Keychain and the system HTTP
-//! stack for `pm-agents` (the Anthropic key, Powermove's model requests;
+//! stack for `pm-agents` (the Anthropic key, Forge's model requests;
 //! never Codex's or Claude Code's own sign-in items), and the native sheet that takes an OpenAI
 //! or Anthropic API key in a secure field. The key goes from the field to
 //! the Keychain (Anthropic) or to Codex, which saves it in the shared item

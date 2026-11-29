@@ -53,7 +53,7 @@ pub struct CrashRecord {
     pub reason: String,
     pub recovered: bool,
     /// Local-only display name for the next-launch recovery notice (review item 6).
-    /// Shell substitutes it in: Powermove recovered “Launch Film” after an unexpected quit.
+    /// Shell substitutes it in: Forge recovered “Launch Film” after an unexpected quit.
     /// Render with pm-design's reading style and one Show button, as specified.
     /// Never export this user-authored name in diagnostics bundles or logs.
     #[serde(default, skip_serializing_if = "Option::is_none")]

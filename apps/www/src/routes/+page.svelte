@@ -45,7 +45,7 @@
         <source srcset="/editor-window.webp" type="image/webp" />
         <img
           src="/editor-window.png"
-          alt="The Powermove editor with a project called Summer in Lisbon: a graded sunset over Lisbon with the title in the viewer, a Layers timeline with captions, title keyframes, lower thirds and shots, a Grade layer’s Color Wheels, Vignette and Film Grain, and an Aerolite agent turn that warmed the sunset and added a glow to the title."
+          alt="The Forge editor with a project called Summer in Lisbon: a graded sunset over Lisbon with the title in the viewer, a Layers timeline with captions, title keyframes, lower thirds and shots, a Grade layer’s Color Wheels, Vignette and Film Grain, and an Aerolite agent turn that warmed the sunset and added a glow to the title."
           width="1598"
           height="1030"
           fetchpriority="high"

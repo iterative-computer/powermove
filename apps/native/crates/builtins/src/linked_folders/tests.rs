@@ -165,7 +165,7 @@ fn renamed_and_moved_files_are_followed_by_identity() {
     wav(&root.join("a.wav"));
     wav(&root.join("Sub/b.wav"));
     let mut project = linked_project(&root);
-    // The person renamed b in Powermove: its name is theirs to keep.
+    // The person renamed b in Forge: its name is theirs to keep.
     let (b, _) = asset(&project, "b.wav");
     let b = b.clone();
     project["assets"][&b]["name"] = json!("Hero take");

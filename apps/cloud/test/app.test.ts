@@ -15,8 +15,11 @@ test('authorization, client hint and health errors', async () =>
     }, env);
     expect(r.status).toBe(400);
     expect((await r.json() as any).error).toBe('bad_request');
-    r = await app.request('/health', { headers: { 'X-Powermove-Client': 'desktop/0.0.0' } }, env);
+    r = await app.request('/health', { headers: { 'X-Forge-Client': 'desktop/0.0.0' } }, env);
     expect(r.status).toBe(200);
+    r = await app.request('/health', { headers: { 'X-Forge-Client': 'desktop/broken' } }, env);
+    expect(r.status).toBe(200);
+    // The legacy pre-rebrand header is still read (emit-new, accept-both).
     r = await app.request('/health', { headers: { 'X-Powermove-Client': 'desktop/broken' } }, env);
     expect(r.status).toBe(200);
     const failing = createApp({

@@ -46,7 +46,7 @@ fn service_copy_table_is_exact() {
         (
             Offline,
             (
-                "Powermove can’t connect.",
+                "Forge can’t connect.",
                 "Check your internet connection and try again.",
             ),
         ),
@@ -61,7 +61,7 @@ fn service_copy_table_is_exact() {
         (
             InvalidProject,
             (
-                "“Film” can’t be opened because it isn’t a Powermove project.",
+                "“Film” can’t be opened because it isn’t a Forge project.",
                 "",
             ),
         ),

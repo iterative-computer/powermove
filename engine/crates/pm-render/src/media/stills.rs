@@ -808,9 +808,11 @@ mod tests {
         // The whole still, asked for as such, still does not fit.
         prefetch.request(&path, (stamp.0, stamp.1 + 1), StillAsk::default(), &pool);
         settle(&mut prefetch);
-        assert!(prefetch
-            .take(&path, (stamp.0, stamp.1 + 1), StillAsk::default(), None)
-            .is_none());
+        assert!(
+            prefetch
+                .take(&path, (stamp.0, stamp.1 + 1), StillAsk::default(), None)
+                .is_none()
+        );
     }
 
     /// A still no frame takes leaves after the TTL, with its bytes, and

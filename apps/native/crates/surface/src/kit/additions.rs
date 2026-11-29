@@ -182,20 +182,12 @@ pub(crate) fn bool_option(node: &Node, name: &str) -> bool {
 pub(crate) fn str_option<'a>(node: &'a Node, name: &str) -> Option<&'a str> {
     options(node)?.get(name)?.as_str()
 }
-pub(crate) fn over_image(surface: &Surface, node: &Node) -> bool {
-    let mut current = Some(node);
-    while let Some(n) = current {
-        if matches!(
-            Component::of(n),
-            Some(Component::ViewerOverlay | Component::ViewerGizmo)
-        ) || (Component::of(n) == Some(Component::Banner)
-            && str_option(n, "placement") != Some("inline"))
-        {
-            return true;
-        }
-        current = n.parent.and_then(|id| surface.node(id));
-    }
-    false
+/// Whether this component itself roots the dark over-image palette scope.
+pub(crate) fn is_over_image_source(node: &Node, kind: Option<Component>) -> bool {
+    matches!(
+        kind,
+        Some(Component::ViewerOverlay | Component::ViewerGizmo)
+    ) || (kind == Some(Component::Banner) && str_option(node, "placement") != Some("inline"))
 }
 /// A sheet is the Settings anatomy in a dialog: its rows take the same
 /// controls a Settings page does.
@@ -227,9 +219,14 @@ pub(crate) fn settings_host(surface: &Surface, node: &Node) -> bool {
     false
 }
 
-pub(crate) fn decorate(node: &Node, t: &Tokens, table: &DesignTokenTable) -> Option<Decoration> {
+pub(crate) fn decorate(
+    node: &Node,
+    kind: Component,
+    t: &Tokens,
+    table: &DesignTokenTable,
+) -> Option<Decoration> {
     let metric = |name| TokenMetric::new(name, table);
-    Some(match Component::of(node)? {
+    Some(match kind {
         Component::EmptyState => Decoration::EmptyState {
             symbol_size: t.metrics.symbol_panel + t.metrics.symbol_panel,
             symbol_color: if str_option(node, "severity") == Some("warning") {

@@ -33,7 +33,30 @@ impl AfterOpen {
     /// brought. Returns the commands to run now, and the note for any
     /// dropped instead.
     pub(crate) fn settle(&mut self, open: u64, shown: bool) -> (Vec<Command>, Option<String>) {
-        if open != self.open || !shown {
+        if open != self.open {
+            // An earlier open finishing late must not discard commands queued
+            // for the open now under way. `begin` already dropped (and
+            // reported) the earlier open's own queue, so normally nothing is
+            // stale here; the partition is the invariant made explicit.
+            let queued = std::mem::take(&mut self.queued);
+            let current = self.open;
+            let (keep, stale): (Vec<_>, Vec<_>) = queued
+                .into_iter()
+                .partition(|(generation, _)| *generation == current);
+            self.queued = keep;
+            let note = (!stale.is_empty()).then(|| {
+                let what = if stale.len() == 1 {
+                    "A command".to_owned()
+                } else {
+                    format!("{} commands", stale.len())
+                };
+                format!(
+                    "{what} asked for while an earlier project opened didn’t run: another project took its place."
+                )
+            });
+            return (Vec::new(), note);
+        }
+        if !shown {
             return (Vec::new(), self.drop_all());
         }
         let run = std::mem::take(&mut self.queued)
@@ -86,10 +109,10 @@ mod tests {
         q.defer("compositionSettings".into(), vec![]);
         let (run, note) = q.settle(a, true);
         assert!(run.is_empty(), "A settling late runs nothing of B's");
-        assert!(note.unwrap().contains("“Teaser”"));
+        assert_eq!(note, None, "nor does it throw B's queue away");
         q.defer("undo".into(), vec![]);
         let (run, note) = q.settle(b, true);
-        assert_eq!(names(&run), ["undo"]);
+        assert_eq!(names(&run), ["compositionSettings", "undo"]);
         assert_eq!(note, None);
     }
 

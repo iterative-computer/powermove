@@ -883,11 +883,11 @@ mod save_points {
         (file, journals)
     }
 
-    /// A journal a newer Powermove wrote (a newer version, with a record
+    /// A journal a newer Forge wrote (a newer version, with a record
     /// this build does not know) is refused as such, and its files are
     /// kept; it does not fail as a broken journal.
     #[test]
-    fn a_newer_journal_is_refused_as_made_by_a_newer_powermove() {
+    fn a_newer_journal_is_refused_as_made_by_a_newer_forge() {
         let dir = TempDir::new("journal-newer");
         let (file, journals) = crashed_session(&dir, 1_000);
         let session = session_dir(&journals);

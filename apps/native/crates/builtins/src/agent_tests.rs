@@ -100,9 +100,24 @@ impl Agent {
         // These protocol fixtures exercise the Editor/app-server transport.
         // Fresh-chat Auto defaults are covered by the panel model tests.
         panel.text();
-        if panel.surface().surface.nodes().values().any(|node|
-            node.props.get("id").and_then(Value::as_str) == Some("agent-access"))
-            && { let agent = panel.agent(); let state = agent.lock().unwrap(); state.panel.session(state.panel.active_id()).unwrap().settings.access != pm_agents::Access::Editor } {
+        if panel
+            .surface()
+            .surface
+            .nodes()
+            .values()
+            .any(|node| node.props.get("id").and_then(Value::as_str) == Some("agent-access"))
+            && {
+                let agent = panel.agent();
+                let state = agent.lock().unwrap();
+                state
+                    .panel
+                    .session(state.panel.active_id())
+                    .unwrap()
+                    .settings
+                    .access
+                    != pm_agents::Access::Editor
+            }
+        {
             panel.choose("agent-access", "editor");
         }
         panel
@@ -137,17 +152,34 @@ impl Agent {
         // These protocol fixtures exercise the Editor/app-server transport.
         // Fresh-chat Auto defaults are covered by the panel model tests.
         panel.text();
-        if panel.surface().surface.nodes().values().any(|node|
-            node.props.get("id").and_then(Value::as_str) == Some("agent-access"))
-            && { let agent = panel.agent(); let state = agent.lock().unwrap(); state.panel.session(state.panel.active_id()).unwrap().settings.access != pm_agents::Access::Editor } {
+        if panel
+            .surface()
+            .surface
+            .nodes()
+            .values()
+            .any(|node| node.props.get("id").and_then(Value::as_str) == Some("agent-access"))
+            && {
+                let agent = panel.agent();
+                let state = agent.lock().unwrap();
+                state
+                    .panel
+                    .session(state.panel.active_id())
+                    .unwrap()
+                    .settings
+                    .access
+                    != pm_agents::Access::Editor
+            }
+        {
             panel.choose("agent-access", "editor");
         }
         panel
     }
     fn account_checks_finished(&self) {
         let deadline = Instant::now() + Duration::from_secs(10);
-        while [Provider::Chatgpt, Provider::Claude].into_iter().any(|provider|
-            self.panels.broker.agent.connection(provider).0 == "checking") {
+        while [Provider::Chatgpt, Provider::Claude]
+            .into_iter()
+            .any(|provider| self.panels.broker.agent.connection(provider).0 == "checking")
+        {
             assert!(Instant::now() < deadline, "account status check timed out");
             thread::sleep(Duration::from_millis(5));
         }
@@ -453,14 +485,23 @@ fn steering_a_held_run_reaches_the_provider_and_the_conversation() {
             })
     });
     let deadline = Instant::now() + Duration::from_secs(10);
-    while !std::fs::read_to_string(&log).unwrap_or_default().contains("steer Steer: use blue instead") {
-        assert!(Instant::now() < deadline, "the provider never received the steer");
+    while !std::fs::read_to_string(&log)
+        .unwrap_or_default()
+        .contains("steer Steer: use blue instead")
+    {
+        assert!(
+            Instant::now() < deadline,
+            "the provider never received the steer"
+        );
         thread::sleep(Duration::from_millis(20));
     }
     let state = agent.lock().unwrap();
     let session = state.panel.session(&thread).unwrap();
     assert!(session.run.is_some(), "the run goes on");
-    assert!(session.draft.legacy().0.is_empty(), "the composer is empty after the send");
+    assert!(
+        session.draft.legacy().0.is_empty(),
+        "the composer is empty after the send"
+    );
     drop(state);
     panel.wait(|state| {
         state
@@ -1025,12 +1066,7 @@ fn the_model_access_and_slash_menus_change_the_run_settings() {
     assert_eq!(menu.input["picker"], "access");
     assert_eq!(
         Agent::labels(&menu),
-        [
-            "Composition only",
-            "Supervised",
-            "Auto",
-            "Full access"
-        ]
+        ["Composition only", "Supervised", "Auto", "Full access"]
     );
     let a = agent.clone();
     panel.pick(&menu, "auto", move |_| {
@@ -1657,7 +1693,10 @@ fn a_delegated_task_runs_and_its_result_resumes_the_calling_run() {
     let actor = actor();
     let release = root.path().join("child-release");
     let mut environment = slow_environment(root.path(), "1.0");
-    environment.vars.insert("PM_FAKE_CHILD_RELEASE".into(), release.to_string_lossy().into_owned());
+    environment.vars.insert(
+        "PM_FAKE_CHILD_RELEASE".into(),
+        release.to_string_lossy().into_owned(),
+    );
     let mut panel = Agent::mount(&actor, environment);
     panel.connected(Provider::Chatgpt);
     // This fixture exercises the Editor tool set / App Server protocol.
@@ -2140,8 +2179,7 @@ fn a_result_that_cant_be_saved_is_kept_until_it_is() {
     std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o500)).unwrap();
     panel.wait(|state| {
         task_row(state, &thread).is_some_and(|r| {
-            r["task"]["progress"]
-                == "The task result could not be saved yet. Powermove keeps trying."
+            r["task"]["progress"] == "The task result could not be saved yet. Forge keeps trying."
         })
     });
     thread::sleep(Duration::from_millis(1500));

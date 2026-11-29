@@ -45,7 +45,10 @@ pub fn encode_disk_value(value: &Value, format: DiskFormat) -> io::Result<Vec<u8
 pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
     atomic_write_with(path, |file| file.write_all(bytes))
 }
-fn atomic_write_with(path: &Path, write: impl FnOnce(&mut File) -> io::Result<()>) -> io::Result<()> {
+fn atomic_write_with(
+    path: &Path,
+    write: impl FnOnce(&mut File) -> io::Result<()>,
+) -> io::Result<()> {
     let temp = path.with_file_name(format!(
         "{}.tmp-{}",
         path.file_name().unwrap().to_string_lossy(),
@@ -730,10 +733,15 @@ mod atomic_lock_tests {
         let error = atomic_write_with(&path, |file| {
             file.write_all(br#"{"pid":"#)?;
             Err(io::Error::from_raw_os_error(libc::ENOSPC))
-        }).unwrap_err();
+        })
+        .unwrap_err();
         assert_eq!(error.raw_os_error(), Some(libc::ENOSPC));
         assert_eq!(fs::read(&path).unwrap(), previous);
-        assert_eq!(fs::read_dir(&root).unwrap().count(), 1, "failed temp is removed");
+        assert_eq!(
+            fs::read_dir(&root).unwrap().count(),
+            1,
+            "failed temp is removed"
+        );
         atomic_write(&path, br#"{"pid":0,"heartbeat":2}"#).unwrap();
         fs::remove_dir_all(root).unwrap();
     }

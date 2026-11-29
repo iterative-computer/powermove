@@ -44,8 +44,8 @@ pub mod offline_card;
 pub mod parity;
 mod pipelines;
 pub mod plan;
-mod renderer;
 mod raster_roi;
+mod renderer;
 mod request;
 pub mod retime;
 pub mod reuse;
@@ -70,8 +70,8 @@ pub use effects::{Effects, builtin_definitions};
 pub use error::{LayerFailure, ReadCause, RenderError, SvgFallback, UnreadFrame};
 pub use renderer::{
     CommandBracket, Frame, FrameFootage, HOST_COMPILE_WAITS, LayerPixels, LayerQuad, LayerRaster,
-    MediaPreparation, PassThrough, Rendered, Renderer, SnapshotRows, TextRaster,
-    MaterialCaptureRequest, MaterialPixels, MaterialCaptureStats, target_shares,
+    MaterialCaptureRequest, MaterialCaptureStats, MaterialPixels, MediaPreparation, PassThrough,
+    Rendered, Renderer, SnapshotRows, TextRaster, target_shares,
 };
 pub use request::{OutputKind, OutputTone, RenderRequest};
 pub use shader_layers::all_builtin_definitions;

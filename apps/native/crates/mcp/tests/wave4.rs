@@ -59,7 +59,7 @@ fn external_session_gates_replay_captured_cases_with_app_editor_admission() {
             // replay every session gate and every other legacy body unchanged.
             if tag == "v1.2.0"
                 && test["tool"] == "project_memory"
-                && test["error"] == "Unknown Powermove tool: project_memory"
+                && test["error"] == "Unknown Forge tool: project_memory"
             {
                 superseded_memory_cases += 1;
                 continue;
@@ -133,11 +133,11 @@ fn rpc_preserves_plain_error_content_and_transport_argument_precedence() {
     for (args, expected) in [
         (
             json!({}),
-            json!({"isError":true,"content":[{"type":"text","text":"Call start_session before using Powermove tools."}]}),
+            json!({"isError":true,"content":[{"type":"text","text":"Call start_session before using Forge tools."}]}),
         ),
         (
             Value::Null,
-            json!({"isError":true,"content":[{"type":"text","text":"Call start_session before using Powermove tools."}]}),
+            json!({"isError":true,"content":[{"type":"text","text":"Call start_session before using Forge tools."}]}),
         ),
     ] {
         assert_eq!(rpc.handle(json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"apply_commands","arguments":args}})).unwrap()["result"],expected);
@@ -549,7 +549,7 @@ fn replaced_document_retires_run_archives_authored_stage_and_allows_new_session(
         .unwrap();
     assert_eq!(
         s.call("get_project_state", json!({}))["content"][0]["text"],
-        "Call start_session before using Powermove tools."
+        "Call start_session before using Forge tools."
     );
     let archive = f
         .root

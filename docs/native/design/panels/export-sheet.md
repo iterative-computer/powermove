@@ -69,7 +69,7 @@ Width `m.sheet_width_wide`, inset `m.sheet_inset`, content on `c.panel`
 | Section card | settings group recipe (settings.md §3 *Group*): title `t.title` outside, card `c.field` (light) / `c.floating` (dark), radius `m.control_radius + m.inner_radius`, rows separated by inset hairlines. A section with no visible rows is hidden. |
 | Row | min height `m.row + m.inset`; label `t.body` `c.text`; detail `t.minimum` `c.muted` under it; control trailing in a column `m.sheet_value_column` wide (pop-ups fill it; checkboxes sit at its **trailing** edge, matching Settings switch placement — the sheet is a form, not an inspector). |
 | Custom size row | appears under Resolution when `Custom size…` is chosen: two number fields (`px`) with `×` between and a `link` glyph (aspect kept, not toggleable), 16…8192. |
-| Project kind body | instead of sections: a card with title `Keep Every Layer Editable` `t.title`, text `Save a portable Powermove project with its media, effects, keyframes and composition settings.` `t.reading` `c.secondary`, and three capsule labels (`c.panel_secondary`, `t.minimum`): `Editable layers`, `Original media`, `Animation & effects`. |
+| Project kind body | instead of sections: a card with title `Keep Every Layer Editable` `t.title`, text `Save a portable Forge project with its media, effects, keyframes and composition settings.` `t.reading` `c.secondary`, and three capsule labels (`c.panel_secondary`, `t.minimum`): `Editable layers`, `Original media`, `Animation & effects`. |
 | Colour note | `t.minimum` `c.muted` at the bottom of Presets: `Color: sRGB. ProRes uses tagged BT.709 primaries and sRGB transfer. Transparent output uses straight alpha.` |
 | Footer | hairline `c.separator` above; height `m.control + 2 × m.inset`; leading summary `t.body` tabular `c.secondary`; trailing buttons `Cancel` then the default (accent) button. |
 | Summary | Video/PNG sequence: `{frames} frames · {seconds} s · {W}×{H}`; Still: `{W}×{H} · frame at {timecode}`; Project: `{name}.pmv`. Second line (when the planner has a note) `t.minimum` `c.muted`. |
@@ -142,7 +142,7 @@ Rows (label · detail), shown per `FieldSupport`:
    destination; when the reason concerns the destination (not writable,
    disk full, folder missing) it reopens the save/choose-folder panel on the
    progress sheet, pre-filled. A lost job (no acknowledgement, then reported
-   lost) fails with `Powermove lost contact with the export engine. Try again.`
+   lost) fails with `Forge lost contact with the export engine. Try again.`
    **Cancelled** → sheet closes, no banner.
 
 ## 4. States

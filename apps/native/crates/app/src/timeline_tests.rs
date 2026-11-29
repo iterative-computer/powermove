@@ -49,7 +49,9 @@ impl Delegate for Recording {
     fn audio_gain_preview(&self, message: pm_engine_service::audio::GainPreview, _: &mut App) {
         self.0.audio_gain_previews.borrow_mut().push(message);
     }
-    fn audio_peaks(&self, _: &App) -> Option<([f64; 2], i64, bool)> { *self.0.audio.borrow() }
+    fn audio_peaks(&self, _: &App) -> Option<([f64; 2], i64, bool)> {
+        *self.0.audio.borrow()
+    }
     // G3_VIEW_SNAPSHOT_BEGIN
     fn tracks_view(&self, view: std::sync::Arc<pm_panel_timeline::TimelineModel>, _: &mut App) {
         if let Some(runtime) = self.0.runtime.borrow().as_ref() {
@@ -590,20 +592,26 @@ fn marquee_on_600_layers_previews_locally_and_shares_rows_on_commit(cx: &mut Tes
     assert_eq!(model.index.layers.len(), 600);
     let selected_on_screen = |s: &Stage| {
         s.surface.read_with(&s.vcx, |t, _| {
-            t.frame().unwrap().ops.iter().filter(|op| {
-                op.id.starts_with("key:") && !op.detail["keyline"].is_null()
-            }).count()
+            t.frame()
+                .unwrap()
+                .ops
+                .iter()
+                .filter(|op| op.id.starts_with("key:") && !op.detail["keyline"].is_null())
+                .count()
         })
     };
-    s.vcx.simulate_mouse_down(start, MouseButton::Left, Modifiers::none());
-    s.vcx.simulate_mouse_move(through, MouseButton::Left, Modifiers::none());
+    s.vcx
+        .simulate_mouse_down(start, MouseButton::Left, Modifiers::none());
+    s.vcx
+        .simulate_mouse_move(through, MouseButton::Left, Modifiers::none());
     s.idle(cx);
     assert_eq!(selected_on_screen(&s), 4);
     let painted = s.surface.read_with(&s.vcx, |t, _| t.frame().unwrap());
     for i in 1..5 {
         let at = through - point(px(i as f32), px(0.));
         assert!(at.x > origin.x + px(painted.viewport.layer_column as f32));
-        s.vcx.simulate_mouse_move(at, MouseButton::Left, Modifiers::none());
+        s.vcx
+            .simulate_mouse_move(at, MouseButton::Left, Modifiers::none());
         s.vcx.run_until_parked();
         assert!(s.surface.read_with(&s.vcx, |t, _| {
             std::sync::Arc::ptr_eq(&painted, &t.frame().unwrap())
@@ -612,7 +620,8 @@ fn marquee_on_600_layers_previews_locally_and_shares_rows_on_commit(cx: &mut Tes
     let during = s.rig.kernel.published(PROJECT).unwrap();
     assert_eq!(during.selection, before.selection);
     assert_eq!(during.history.entries, before.history.entries);
-    s.vcx.simulate_mouse_up(through, MouseButton::Left, Modifiers::none());
+    s.vcx
+        .simulate_mouse_up(through, MouseButton::Left, Modifiers::none());
     s.idle(cx);
     let after = s.rig.kernel.published(PROJECT).unwrap();
     assert_eq!(after.revision(), before.revision());
@@ -622,7 +631,10 @@ fn marquee_on_600_layers_previews_locally_and_shares_rows_on_commit(cx: &mut Tes
     s.surface.read_with(&s.vcx, |t, _| {
         assert!(std::ptr::eq(model.rows(), t.model().rows()));
         let updated = t.scene().unwrap();
-        assert!(std::ptr::eq(scene.span(599).unwrap().0, updated.span(599).unwrap().0));
+        assert!(std::ptr::eq(
+            scene.span(599).unwrap().0,
+            updated.span(599).unwrap().0
+        ));
     });
 }
 
@@ -635,16 +647,28 @@ fn timeline_right_click_cancels_a_key_or_clip_drag(cx: &mut TestAppContext) {
     let before = s.rig.kernel.published(PROJECT).unwrap();
     for from in [key, clip] {
         let to = from + point(px(44.), px(0.));
-        s.vcx.simulate_mouse_down(from, MouseButton::Left, Modifiers::none());
+        s.vcx
+            .simulate_mouse_down(from, MouseButton::Left, Modifiers::none());
         s.idle(cx);
-        s.vcx.simulate_mouse_move(to, MouseButton::Left, Modifiers::none());
+        s.vcx
+            .simulate_mouse_move(to, MouseButton::Left, Modifiers::none());
         s.idle(cx);
-        assert!(s.surface.read_with(&s.vcx, |t, _| t.gesture_state() == "dragging"));
+        assert!(
+            s.surface
+                .read_with(&s.vcx, |t, _| t.gesture_state() == "dragging")
+        );
         // The right-up occurs while the original button is still held.
-        s.vcx.simulate_mouse_down(to, MouseButton::Right, Modifiers::none());
-        s.vcx.simulate_mouse_up(to, MouseButton::Right, Modifiers::none());
-        s.vcx.simulate_mouse_move(to + point(px(20.), px(0.)), MouseButton::Left, Modifiers::none());
-        s.vcx.simulate_mouse_up(to, MouseButton::Left, Modifiers::none());
+        s.vcx
+            .simulate_mouse_down(to, MouseButton::Right, Modifiers::none());
+        s.vcx
+            .simulate_mouse_up(to, MouseButton::Right, Modifiers::none());
+        s.vcx.simulate_mouse_move(
+            to + point(px(20.), px(0.)),
+            MouseButton::Left,
+            Modifiers::none(),
+        );
+        s.vcx
+            .simulate_mouse_up(to, MouseButton::Left, Modifiers::none());
         s.idle(cx);
         assert_eq!(key_time(&s, &ids[0]), 0.5);
         assert_eq!(s.start_of("l0"), 0.);
@@ -654,7 +678,8 @@ fn timeline_right_click_cancels_a_key_or_clip_drag(cx: &mut TestAppContext) {
         assert!(s.recorder.menus.borrow().is_empty());
         assert!(s.recorder.reports.borrow().is_empty());
     }
-    s.vcx.simulate_mouse_down(clip, MouseButton::Right, Modifiers::none());
+    s.vcx
+        .simulate_mouse_down(clip, MouseButton::Right, Modifiers::none());
     s.idle(cx);
     assert_eq!(s.recorder.menus.borrow().len(), 1);
 }
@@ -686,19 +711,28 @@ fn timeline_right_click_cancels_marquee_and_ignores_the_left_release(cx: &mut Te
     let to = key - point(px(12.), px(0.));
     let highlights = |s: &Stage| {
         s.surface.read_with(&s.vcx, |t, _| {
-            t.frame().unwrap().ops.iter().filter(|op| {
-                op.id.starts_with("key:") && !op.detail["keyline"].is_null()
-            }).count()
+            t.frame()
+                .unwrap()
+                .ops
+                .iter()
+                .filter(|op| op.id.starts_with("key:") && !op.detail["keyline"].is_null())
+                .count()
         })
     };
-    s.vcx.simulate_mouse_down(start, MouseButton::Left, Modifiers::none());
-    s.vcx.simulate_mouse_move(to, MouseButton::Left, Modifiers::none());
+    s.vcx
+        .simulate_mouse_down(start, MouseButton::Left, Modifiers::none());
+    s.vcx
+        .simulate_mouse_move(to, MouseButton::Left, Modifiers::none());
     s.idle(cx);
     assert_eq!(highlights(&s), 2);
-    s.vcx.simulate_mouse_down(key, MouseButton::Right, Modifiers::none());
-    s.vcx.simulate_mouse_up(key, MouseButton::Right, Modifiers::none());
-    s.vcx.simulate_mouse_move(start, MouseButton::Left, Modifiers::none());
-    s.vcx.simulate_mouse_up(key, MouseButton::Left, Modifiers::none());
+    s.vcx
+        .simulate_mouse_down(key, MouseButton::Right, Modifiers::none());
+    s.vcx
+        .simulate_mouse_up(key, MouseButton::Right, Modifiers::none());
+    s.vcx
+        .simulate_mouse_move(start, MouseButton::Left, Modifiers::none());
+    s.vcx
+        .simulate_mouse_up(key, MouseButton::Left, Modifiers::none());
     s.idle(cx);
     let after = s.rig.kernel.published(PROJECT).unwrap();
     assert_eq!(after.selection, before.selection);
@@ -707,7 +741,14 @@ fn timeline_right_click_cancels_marquee_and_ignores_the_left_release(cx: &mut Te
     assert!(s.recorder.menus.borrow().is_empty());
     s.vcx.simulate_click(start, Modifiers::none());
     s.idle(cx);
-    assert!(s.rig.kernel.published(PROJECT).unwrap().selection.is_empty());
+    assert!(
+        s.rig
+            .kernel
+            .published(PROJECT)
+            .unwrap()
+            .selection
+            .is_empty()
+    );
 }
 
 /// v1: a marquee from empty track space over layer bars (no keys inside)
@@ -906,7 +947,11 @@ fn a_property_rows_name_offers_its_lane_menu(cx: &mut TestAppContext) {
                 .collect()
         })
         .unwrap_or_default();
-    for label in ["Add Keyframe Here", "Paste Keyframes Here", "Separate Dimensions"] {
+    for label in [
+        "Add Keyframe Here",
+        "Paste Keyframes Here",
+        "Separate Dimensions",
+    ] {
         assert!(labels.iter().any(|l| l == label), "{labels:?}");
     }
 }
@@ -1020,7 +1065,8 @@ fn row_drag_index_and_empty_space_reorder_with_one_undo(cx: &mut TestAppContext)
         let mut s = stage(cx, 3);
         let row = bounds(&mut s.vcx, r#"timeline:row:["layer","l2"]"#);
         // Jude's quiet switches are painted after the pointer enters the row.
-        s.vcx.simulate_mouse_move(row.center(), None, Modifiers::none());
+        s.vcx
+            .simulate_mouse_move(row.center(), None, Modifiers::none());
         s.idle(cx);
         let name = bounds(&mut s.vcx, r#"timeline:name:["layer","l2"]"#);
         // The first switch column after the name (Shy left the row, PM-293).
@@ -2262,13 +2308,7 @@ fn a_marquee_dragged_past_the_panel_selects_the_rows_it_covers_off_screen(cx: &m
         "{:?}",
         s.recorder.reports.borrow()
     );
-    let selected = s
-        .rig
-        .kernel
-        .published(PROJECT)
-        .unwrap()
-        .selection
-        .clone();
+    let selected = s.rig.kernel.published(PROJECT).unwrap().selection.clone();
     assert_eq!(selected.layers().len(), 61, "{selected:?}");
     assert!(selected.contains("l60"), "{selected:?}");
     assert!(!selected.contains("l61"), "{selected:?}");
@@ -2349,11 +2389,16 @@ fn a_sideways_wheel_step_moves_the_tracks_and_ruler_without_rendering_the_panel(
     wheel(&mut s, point(px(0.), px(300.)), Modifiers::control());
     settle(&mut s);
     s.idle(cx);
-    let pps = s.surface.read_with(&s.vcx, |t, _| t.frame().unwrap().viewport.pps);
+    let pps = s
+        .surface
+        .read_with(&s.vcx, |t, _| t.frame().unwrap().viewport.pps);
     let before = time(&s);
     let rendered = renders(&s);
     wheel(&mut s, point(px(-30.), px(0.)), Modifiers::none());
-    assert!(renders(&s) > rendered, "the first sideways step draws past each side");
+    assert!(
+        renders(&s) > rendered,
+        "the first sideways step draws past each side"
+    );
     let rendered = renders(&s);
     wheel(&mut s, point(px(-30.), px(0.)), Modifiers::none());
     assert_eq!(renders(&s), rendered);
@@ -2404,7 +2449,10 @@ fn a_sideways_wheel_step_moves_the_tracks_and_ruler_without_rendering_the_panel(
     s.vcx.simulate_mouse_move(over, None, Modifiers::none());
     settle(&mut s);
     let skimmed = s.surface.read_with(&s.vcx, |t, _| t.skimmer()).unwrap();
-    let (x, _) = s.surface.read_with(&s.vcx, |t, _| t.skimmer_mark()).unwrap();
+    let (x, _) = s
+        .surface
+        .read_with(&s.vcx, |t, _| t.skimmer_mark())
+        .unwrap();
     let skims = s.recorder.skims.borrow().len();
     let rendered = renders(&s);
     s.vcx.simulate_event(ScrollWheelEvent {
@@ -2416,9 +2464,15 @@ fn a_sideways_wheel_step_moves_the_tracks_and_ruler_without_rendering_the_panel(
     assert_eq!(renders(&s), rendered);
     assert!(s.recorder.skims.borrow().len() > skims);
     let now = s.surface.read_with(&s.vcx, |t, _| t.skimmer()).unwrap();
-    assert!(now > skimmed, "the time under the pointer: later after a scroll on");
+    assert!(
+        now > skimmed,
+        "the time under the pointer: later after a scroll on"
+    );
     // Still under the pointer (within the frame it snaps to).
-    let (moved, _) = s.surface.read_with(&s.vcx, |t, _| t.skimmer_mark()).unwrap();
+    let (moved, _) = s
+        .surface
+        .read_with(&s.vcx, |t, _| t.skimmer_mark())
+        .unwrap();
     assert!((moved - x).abs() <= pps / 30. + 1., "{x} -> {moved}");
     // Once the steps stop, the panel draws again.
     settle(&mut s);
@@ -2440,15 +2494,26 @@ fn timeline_navigation_repaints_the_footer_with_every_wheel_step(cx: &mut TestAp
         s.vcx.run_until_parked();
         let thumb_x = s.vcx.update(|window, _| {
             let scale = window.scale_factor();
-            window.painted_quads().iter().find(|quad| {
-                quad.bounds.size.height.0 == 6. * scale
-                    && quad.bounds.origin.x.0 > (f32::from(origin.x) + 200.) * scale
-                    && quad.bounds.origin.y.0 > (f32::from(origin.y) + 500.) * scale
-                    && quad.corner_radii.top_left.0 == 3. * scale
-            }).expect("the horizontal scrollbar thumb is painted").bounds.origin.x.0
+            window
+                .painted_quads()
+                .iter()
+                .find(|quad| {
+                    quad.bounds.size.height.0 == 6. * scale
+                        && quad.bounds.origin.x.0 > (f32::from(origin.x) + 200.) * scale
+                        && quad.bounds.origin.y.0 > (f32::from(origin.y) + 500.) * scale
+                        && quad.corner_radii.top_left.0 == 3. * scale
+                })
+                .expect("the horizontal scrollbar thumb is painted")
+                .bounds
+                .origin
+                .x
+                .0
         });
         if let Some(previous) = last_thumb_x {
-            assert!(thumb_x > previous, "the painted thumb stayed at {previous} after time scrolled");
+            assert!(
+                thumb_x > previous,
+                "the painted thumb stayed at {previous} after time scrolled"
+            );
         }
         last_thumb_x = Some(thumb_x);
     }
@@ -2460,13 +2525,25 @@ fn assert_navigation_painted(s: &mut Stage, origin: Point<Pixels>, time: f64) {
     let (frame, scene, bar, (pps, scroll_time, column)) = s.surface.read_with(&s.vcx, |t, _| {
         let frame = t.frame().unwrap();
         assert!(t.painted_rows_for_test().is_some());
-        (frame, t.scene().unwrap(), t.bar().unwrap(), t.time_mapping())
+        (
+            frame,
+            t.scene().unwrap(),
+            t.bar().unwrap(),
+            t.time_mapping(),
+        )
     });
     let v = frame.viewport;
-    assert_eq!((v.pps, v.scroll_time, v.layer_column), (pps, scroll_time, column));
+    assert_eq!(
+        (v.pps, v.scroll_time, v.layer_column),
+        (pps, scroll_time, column)
+    );
     assert_eq!(bar.scroll_y, v.scroll_y);
     assert_eq!(bar.scroll_time, scroll_time);
-    assert_eq!(s.view.read_with(&s.vcx, |view, _| view.outline_scroll_for_test()), v.scroll_y as f32);
+    assert_eq!(
+        s.view
+            .read_with(&s.vcx, |view, _| view.outline_scroll_for_test()),
+        v.scroll_y as f32
+    );
 
     let x = column + (time - scroll_time) * pps;
     let height = v.height - f64::from(tokens().metrics.ruler);
@@ -2476,9 +2553,9 @@ fn assert_navigation_painted(s: &mut Stage, origin: Point<Pixels>, time: f64) {
     // Full renders record debug_bounds for every mounted outline row; driven
     // scroll-layer replays shift the recorded outline layer without prepainting.
     if let Some(name) = s.vcx.debug_bounds(selector) {
-        let outline_shift = s.view.read_with(&s.vcx, |view, _| {
-            view.outline_scroll_shift_for_test()
-        });
+        let outline_shift = s
+            .view
+            .read_with(&s.vcx, |view, _| view.outline_scroll_shift_for_test());
         assert!(
             (f64::from(f32::from(name.origin.y - origin.y) + outline_shift)
                 - (v.height - height + top - v.scroll_y))
@@ -2486,15 +2563,28 @@ fn assert_navigation_painted(s: &mut Stage, origin: Point<Pixels>, time: f64) {
                 < 1.
         );
     }
-    let clip = frame.ops.iter().find(|op| {
-        op.id.starts_with("clip:") && (op.bounds.y - (v.height - height + top - v.scroll_y)).abs() < 5.
-    }).expect("the same row's clip is present");
+    let clip = frame
+        .ops
+        .iter()
+        .find(|op| {
+            op.id.starts_with("clip:")
+                && (op.bounds.y - (v.height - height + top - v.scroll_y)).abs() < 5.
+        })
+        .expect("the same row's clip is present");
     assert!((clip.detail["sourceEdges"][0].as_f64().unwrap() - x).abs() < 1e-6);
 
-    let ruler = frame.ops.iter().find(|op| op.id.starts_with("major:")
-        && (op.bounds.x + op.bounds.width / 2. - x).abs() < 1e-6).expect("a major ruler tick at the playhead time");
-    let grid = frame.ops.iter().find(|op| op.id.starts_with("grid:")
-        && (op.bounds.x - x).abs() < 1e-6).expect("a grid line at the playhead time");
+    let ruler = frame
+        .ops
+        .iter()
+        .find(|op| {
+            op.id.starts_with("major:") && (op.bounds.x + op.bounds.width / 2. - x).abs() < 1e-6
+        })
+        .expect("a major ruler tick at the playhead time");
+    let grid = frame
+        .ops
+        .iter()
+        .find(|op| op.id.starts_with("grid:") && (op.bounds.x - x).abs() < 1e-6)
+        .expect("a grid line at the playhead time");
     let footer = bar.ops(None, &tokens());
     s.vcx.update(|window, _| {
         let scale = window.scale_factor();
@@ -2507,7 +2597,10 @@ fn assert_navigation_painted(s: &mut Stage, origin: Point<Pixels>, time: f64) {
             )
             .scale(scale),
         );
-        for op in [clip, ruler, grid].into_iter().chain(footer.iter().filter(|op| op.id.ends_with("-thumb"))) {
+        for op in [clip, ruler, grid]
+            .into_iter()
+            .chain(footer.iter().filter(|op| op.id.ends_with("-thumb")))
+        {
             let b = op.bounds;
             let expected = gpui::Bounds::new(
                 (origin + point(px(b.x as f32), px(b.y as f32))).scale(scale),
@@ -2519,13 +2612,18 @@ fn assert_navigation_painted(s: &mut Stage, origin: Point<Pixels>, time: f64) {
                 expected
             };
             let close = |actual: f32, expected: f32| (actual - expected).abs() <= 1.;
-            assert!(quads.iter().any(|quad| {
-                let drawn = quad.bounds.intersect(&quad.content_mask.bounds);
-                close(drawn.origin.x.0, expected.origin.x.0)
-                    && close(drawn.origin.y.0, expected.origin.y.0)
-                    && close(drawn.size.width.0, expected.size.width.0)
-                    && close(drawn.size.height.0, expected.size.height.0)
-            }), "{} did not paint at {:?}", op.id, b);
+            assert!(
+                quads.iter().any(|quad| {
+                    let drawn = quad.bounds.intersect(&quad.content_mask.bounds);
+                    close(drawn.origin.x.0, expected.origin.x.0)
+                        && close(drawn.origin.y.0, expected.origin.y.0)
+                        && close(drawn.size.width.0, expected.size.width.0)
+                        && close(drawn.size.height.0, expected.size.height.0)
+                }),
+                "{} did not paint at {:?}",
+                op.id,
+                b
+            );
         }
     });
 }
@@ -2535,13 +2633,20 @@ fn timeline_navigation_keeps_all_geometry_together_on_mixed_input(cx: &mut TestA
     let mut project: serde_json::Value =
         serde_json::from_str(&crate::v4_view_tests::project_json(931)).unwrap();
     project["dur"] = 120.into();
-    for (i, row) in project["layers"].as_array_mut().unwrap().iter_mut().enumerate() {
+    for (i, row) in project["layers"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .enumerate()
+    {
         row["from"] = if i == 0 { -20 } else { 5 }.into();
         row["dur"] = 40.into();
     }
     let mut s = stage_with(cx, project.to_string(), true);
     *s.recorder.time.borrow_mut() = 5.;
-    s.surface.update(&mut s.vcx, |t, cx| t.set_view(Some(90.), Some(2.), Some(0.), cx));
+    s.surface.update(&mut s.vcx, |t, cx| {
+        t.set_view(Some(90.), Some(2.), Some(0.), cx)
+    });
     s.idle(cx);
     let at = s.at(2, 5.);
     let wheel = |s: &mut Stage, dx, dy, modifiers| {
@@ -2579,12 +2684,19 @@ fn timeline_navigation_keeps_all_geometry_together_on_mixed_input(cx: &mut TestA
         });
         assert_navigation_painted(&mut s, origin, 5.);
     }
-    assert!(s.recorder.moved.get() > start_moved, "the paused native playhead was notified");
+    assert!(
+        s.recorder.moved.get() > start_moved,
+        "the paused native playhead was notified"
+    );
 
     wheel(&mut s, 0., 18., Modifiers::control());
     assert_navigation_painted(&mut s, origin, 5.);
     let before_pinch = s.surface.read_with(&s.vcx, |t, _| t.time_mapping());
-    s.vcx.simulate_event(gpui::PinchEvent { position: at, delta: 0.12, ..Default::default() });
+    s.vcx.simulate_event(gpui::PinchEvent {
+        position: at,
+        delta: 0.12,
+        ..Default::default()
+    });
     s.vcx.run_until_parked();
     let after_pinch = s.surface.read_with(&s.vcx, |t, _| t.time_mapping());
     assert!(after_pinch.0 > before_pinch.0);
@@ -2599,31 +2711,56 @@ fn timeline_navigation_keeps_all_geometry_together_on_mixed_input(cx: &mut TestA
     assert_eq!(s.surface.read_with(&s.vcx, |t, _| t.scroll_y()), y + 1240.);
     assert_navigation_painted(&mut s, origin, 5.);
     let before_idle = s.surface.read_with(&s.vcx, |t, _| t.time_mapping());
-    s.vcx.executor().advance_clock(crate::gizmo::NAVIGATION_IDLE * 2);
+    s.vcx
+        .executor()
+        .advance_clock(crate::gizmo::NAVIGATION_IDLE * 2);
     s.idle(cx);
-    assert_eq!(s.surface.read_with(&s.vcx, |t, _| t.time_mapping()), before_idle);
+    assert_eq!(
+        s.surface.read_with(&s.vcx, |t, _| t.time_mapping()),
+        before_idle
+    );
     assert_navigation_painted(&mut s, origin, 5.);
 
     let before_pan = s.surface.read_with(&s.vcx, |t, _| t.time_mapping());
     let to = at - point(px(24.), px(0.));
-    s.vcx.simulate_mouse_down(at, MouseButton::Middle, Modifiers::none());
-    s.vcx.simulate_mouse_move(to, MouseButton::Middle, Modifiers::none());
+    s.vcx
+        .simulate_mouse_down(at, MouseButton::Middle, Modifiers::none());
+    s.vcx
+        .simulate_mouse_move(to, MouseButton::Middle, Modifiers::none());
     s.vcx.run_until_parked();
     let after_pan = s.surface.read_with(&s.vcx, |t, _| t.time_mapping());
     assert!((after_pan.1 - before_pan.1 - 24. / before_pan.0).abs() < 1e-9);
     assert_navigation_painted(&mut s, origin, 5.);
-    s.vcx.simulate_mouse_up(to, MouseButton::Middle, Modifiers::none());
+    s.vcx
+        .simulate_mouse_up(to, MouseButton::Middle, Modifiers::none());
     s.vcx.run_until_parked();
 
     // Both scrollbar drags use the same clamped viewport as wheel navigation.
     for horizontal in [true, false] {
         let bar = s.surface.read_with(&s.vcx, |t, _| t.bar().unwrap());
-        let op = bar.ops(None, &tokens()).into_iter()
-            .find(|op| op.id == if horizontal { "time-thumb" } else { "rows-thumb" })
+        let op = bar
+            .ops(None, &tokens())
+            .into_iter()
+            .find(|op| {
+                op.id
+                    == if horizontal {
+                        "time-thumb"
+                    } else {
+                        "rows-thumb"
+                    }
+            })
             .unwrap();
         let b = op.bounds;
-        let from = origin + point(px((b.x + b.width / 2.) as f32), px((b.y + b.height / 2.) as f32));
-        let delta = if horizontal { point(px(3.), px(0.)) } else { point(px(0.), px(10.)) };
+        let from = origin
+            + point(
+                px((b.x + b.width / 2.) as f32),
+                px((b.y + b.height / 2.) as f32),
+            );
+        let delta = if horizontal {
+            point(px(3.), px(0.))
+        } else {
+            point(px(0.), px(10.))
+        };
         s.drag(cx, from, from + delta, Modifiers::none());
         let moved = s.surface.read_with(&s.vcx, |t, _| t.bar().unwrap());
         if horizontal {
@@ -2683,7 +2820,8 @@ fn a_render_cache_report_that_moves_no_bar_draws_nothing(cx: &mut TestAppContext
     let renders = |s: &Stage| s.view.read_with(&s.vcx, |v, _| v.renders);
     let rendered = renders(&s);
     for _ in 0..5 {
-        s.surface.update(&mut s.vcx, |t, cx| t.render_bars_changed(cx));
+        s.surface
+            .update(&mut s.vcx, |t, cx| t.render_bars_changed(cx));
         s.vcx.run_until_parked();
     }
     assert_eq!(renders(&s), rendered);
@@ -2695,7 +2833,8 @@ fn names_stay_on_their_own_bars_until_the_rows_publication_lands(cx: &mut TestAp
     let mut s = stage(cx, 4);
     let row = |id: &str| format!("[\"layer\",\"{id}\"]");
     let name_y = |s: &mut Stage, id: &str| {
-        let selector: &'static str = Box::leak(format!("timeline:row:{}", row(id)).into_boxed_str());
+        let selector: &'static str =
+            Box::leak(format!("timeline:row:{}", row(id)).into_boxed_str());
         s.vcx.debug_bounds(selector).map(|b| f32::from(b.origin.y))
     };
     let bar_top = |s: &Stage, id: &str| {
@@ -2731,7 +2870,11 @@ fn names_stay_on_their_own_bars_until_the_rows_publication_lands(cx: &mut TestAp
     s.vcx.run_until_parked();
     // The rows' publication has not been applied yet.
     for id in ["l1", "l2", "l3"] {
-        assert_eq!(name_y(&mut s, id).unwrap(), bar_top(&s, id) + offset, "{id}");
+        assert_eq!(
+            name_y(&mut s, id).unwrap(),
+            bar_top(&s, id) + offset,
+            "{id}"
+        );
     }
     s.idle(cx);
     s.settle_outline(cx);
@@ -2822,7 +2965,8 @@ fn rapid_timeline_strip_clicks_select_the_second_layer(cx: &mut TestAppContext) 
         click_count: 2,
         first_mouse: false,
     });
-    s.vcx.simulate_mouse_up(second, MouseButton::Left, Modifiers::none());
+    s.vcx
+        .simulate_mouse_up(second, MouseButton::Left, Modifiers::none());
     s.idle(cx);
     assert_selected_strips(&s, &["l1"]);
 }
@@ -2833,7 +2977,11 @@ fn timeline_strip_seams_belong_to_their_rows(cx: &mut TestAppContext) {
     let first = s.at(0, 1.25);
     let seam = first.y + px(tokens().metrics.track_row / 2.);
     let half_gap = px(tokens().strip_gap() / 2.);
-    for (y, layer) in [(seam - half_gap, "l0"), (seam, "l1"), (seam + half_gap, "l1")] {
+    for (y, layer) in [
+        (seam - half_gap, "l0"),
+        (seam, "l1"),
+        (seam + half_gap, "l1"),
+    ] {
         s.vcx.simulate_click(point(first.x, y), Modifiers::none());
         s.idle(cx);
         assert_selected_strips(&s, &[layer]);
@@ -3454,7 +3602,10 @@ fn a_hovered_row_scrolled_out_and_back_is_not_hovered_away_from_the_pointer(
     let row = bounds(&mut s.vcx, r#"timeline:row:["layer","l1"]"#).center();
     s.vcx.simulate_mouse_move(row, None, Modifiers::none());
     settle(&mut s);
-    assert!(s.vcx.debug_bounds(lock).is_some(), "hovered: its lock shows");
+    assert!(
+        s.vcx.debug_bounds(lock).is_some(),
+        "hovered: its lock shows"
+    );
     // Far down the rows (l1 leaves the rows drawn), the pointer over the tracks.
     let tracks = s.at(3, 0.2);
     for _ in 0..4 {
@@ -3466,7 +3617,8 @@ fn a_hovered_row_scrolled_out_and_back_is_not_hovered_away_from_the_pointer(
         settle(&mut s);
     }
     // Off the rows, then back to the top with the pointer on another row's track.
-    s.vcx.simulate_mouse_move(point(px(2.), px(2.)), None, Modifiers::none());
+    s.vcx
+        .simulate_mouse_move(point(px(2.), px(2.)), None, Modifiers::none());
     settle(&mut s);
     for _ in 0..4 {
         s.vcx.simulate_event(ScrollWheelEvent {
@@ -3477,7 +3629,11 @@ fn a_hovered_row_scrolled_out_and_back_is_not_hovered_away_from_the_pointer(
         settle(&mut s);
     }
     assert_eq!(s.surface.read_with(&s.vcx, |t, _| t.scroll_y()), 0.);
-    assert!(s.vcx.debug_bounds(r#"timeline:row:["layer","l1"]"#).is_some());
+    assert!(
+        s.vcx
+            .debug_bounds(r#"timeline:row:["layer","l1"]"#)
+            .is_some()
+    );
     assert!(
         s.vcx.debug_bounds(lock).is_none(),
         "l1 is not under the pointer: no lock"
@@ -3815,7 +3971,10 @@ fn a_ruler_press_with_the_skimmer_showing_seeks_only_within_the_scrub(cx: &mut T
     let ruler = s.origin() + point(px(column + 100.), px(tokens().metrics.ruler / 2.));
     s.vcx.simulate_mouse_move(ruler, None, Modifiers::none());
     s.idle(cx);
-    assert!(s.surface.read_with(&s.vcx, |t, _| t.skimmer()).is_some(), "the skimmer shows");
+    assert!(
+        s.surface.read_with(&s.vcx, |t, _| t.skimmer()).is_some(),
+        "the skimmer shows"
+    );
     s.drag(cx, ruler, ruler + point(px(40.), px(0.)), Modifiers::none());
     let seeks = s.recorder.seeks.borrow().clone();
     assert!(seeks.len() >= 2, "{seeks:?}");
@@ -3850,10 +4009,17 @@ fn a_scroll_under_a_resting_pointer_never_starts_a_skim(cx: &mut TestAppContext)
     wheel(&mut s, cx, point(px(-60.), px(0.)), Modifiers::none());
     assert!(s.surface.read_with(&s.vcx, |t, _| t.scroll_y()) > 0.);
     assert_eq!(skimmer(&s), None);
-    assert!(s.recorder.skims.borrow().is_empty(), "the viewer keeps the playhead's picture");
+    assert!(
+        s.recorder.skims.borrow().is_empty(),
+        "the viewer keeps the playhead's picture"
+    );
     s.vcx.simulate_mouse_move(at, None, Modifiers::none());
     s.idle(cx);
-    assert_eq!(skimmer(&s), None, "a move event that did not move the pointer");
+    assert_eq!(
+        skimmer(&s),
+        None,
+        "a move event that did not move the pointer"
+    );
     s.vcx
         .simulate_mouse_move(at + point(px(4.), px(0.)), None, Modifiers::none());
     s.idle(cx);
@@ -3911,18 +4077,28 @@ fn a_zoomed_time_scroll_under_a_resting_pointer_skims_nothing_once_the_playhead_
     // While the skim shows, a time scroll keeps it under the pointer.
     wheel(&mut s, cx, point(px(-40.), px(0.)), Modifiers::none());
     let skims = s.recorder.skims.borrow().len();
-    assert!(skims >= 2, "a showing skim follows the time under the pointer");
+    assert!(
+        skims >= 2,
+        "a showing skim follows the time under the pointer"
+    );
     // The playhead moves: the viewer shows its frame again.
     *s.recorder.time.borrow_mut() = 0.5;
     wheel(&mut s, cx, point(px(-40.), px(0.)), Modifiers::none());
     wheel(&mut s, cx, point(px(40.), px(0.)), Modifiers::none());
     s.vcx.simulate_mouse_move(at, None, Modifiers::none());
     s.idle(cx);
-    assert_eq!(s.recorder.skims.borrow().len(), skims, "nothing skims without the pointer moving");
+    assert_eq!(
+        s.recorder.skims.borrow().len(),
+        skims,
+        "nothing skims without the pointer moving"
+    );
     s.vcx
         .simulate_mouse_move(at + point(px(9.), px(0.)), None, Modifiers::none());
     s.idle(cx);
-    assert!(s.recorder.skims.borrow().len() > skims, "moving the pointer skims");
+    assert!(
+        s.recorder.skims.borrow().len() > skims,
+        "moving the pointer skims"
+    );
 }
 /// Finder files dropped on the tracks land on the timeline (v1.2.0): the
 /// drag reaches the timeline through the window's file drop (the rows'
@@ -4226,7 +4402,10 @@ fn clicking_an_axis_value_opens_its_editor_without_an_edit(cx: &mut TestAppConte
     assert!(s.recorder.reports.borrow().is_empty());
     // What is typed from the click on (⌘A, digits, Return) waits for the
     // field it opens, never selecting every layer on the way.
-    assert!(pm_shell::typing::expecting(), "the click arms the typing hold");
+    assert!(
+        pm_shell::typing::expecting(),
+        "the click arms the typing hold"
+    );
     assert!(pm_shell::typing::for_field("a", true, "cmd+a"));
 }
 
@@ -4311,10 +4490,19 @@ fn the_first_unfocused_word_reaches_the_rows(cx: &mut TestAppContext) {
             .read_with(&s.vcx, |t, _| t.scene().map(|scene| scene.focused))
     };
     assert_eq!(focused(&s), Some(true));
-    assert!(s.surface.update(&mut s.vcx, |t, cx| t.set_focused(false, cx)));
+    assert!(
+        s.surface
+            .update(&mut s.vcx, |t, cx| t.set_focused(false, cx))
+    );
     assert_eq!(focused(&s), Some(false));
-    assert!(!s.surface.update(&mut s.vcx, |t, cx| t.set_focused(false, cx)));
-    assert!(s.surface.update(&mut s.vcx, |t, cx| t.set_focused(true, cx)));
+    assert!(
+        !s.surface
+            .update(&mut s.vcx, |t, cx| t.set_focused(false, cx))
+    );
+    assert!(
+        s.surface
+            .update(&mut s.vcx, |t, cx| t.set_focused(true, cx))
+    );
     assert_eq!(focused(&s), Some(true));
 }
 
@@ -4356,14 +4544,20 @@ fn bar_drag_previews_without_kernel_writes_and_commits_once(cx: &mut TestAppCont
             .unwrap()
             .is_none()
     );
-    assert_eq!(s.rig.kernel.published(PROJECT).unwrap().history.entries, before.history.entries);
+    assert_eq!(
+        s.rig.kernel.published(PROJECT).unwrap().history.entries,
+        before.history.entries
+    );
     s.vcx
         .simulate_mouse_up(to, MouseButton::Left, Modifiers::none());
     s.idle(cx);
     let from = s.at(0, 1.);
     s.drag(cx, from, from + point(px(60.), px(0.)), Modifiers::none());
     assert!(s.start_of("l0") > 0.);
-    assert_eq!(s.rig.kernel.published(PROJECT).unwrap().history.entries, before.history.entries + 1);
+    assert_eq!(
+        s.rig.kernel.published(PROJECT).unwrap().history.entries,
+        before.history.entries + 1
+    );
     assert!(
         s.recorder
             .timing_previews
@@ -4664,21 +4858,34 @@ fn timeline_scroll_empty_composition_keeps_empty_state(cx: &mut TestAppContext) 
 
 /// GPUI mock platform only: exercise the real pointer/preview/release path.
 #[gpui::test]
-fn agent_coedit_preview_hold_releases_on_commit_and_escape(cx:&mut TestAppContext) {
-    let mut s=stage(cx,2);
-    for cancel in [true,false] {
-        let from=s.at(0,1.);
-        let to=from+point(px(60.),px(0.));
-        s.vcx.simulate_mouse_down(from,MouseButton::Left,Modifiers::none());s.idle(cx);
-        s.vcx.simulate_mouse_move(to,MouseButton::Left,Modifiers::none());s.idle(cx);
-        assert!(pm_mcp::coedit::typing(PROJECT),"local preview must hold bound writes even without a kernel lease");
-        assert!(s.surface.read_with(&s.vcx,|t,_|t.agent_drag_holding()));
+fn agent_coedit_preview_hold_releases_on_commit_and_escape(cx: &mut TestAppContext) {
+    let mut s = stage(cx, 2);
+    for cancel in [true, false] {
+        let from = s.at(0, 1.);
+        let to = from + point(px(60.), px(0.));
+        s.vcx
+            .simulate_mouse_down(from, MouseButton::Left, Modifiers::none());
+        s.idle(cx);
+        s.vcx
+            .simulate_mouse_move(to, MouseButton::Left, Modifiers::none());
+        s.idle(cx);
+        assert!(
+            pm_mcp::coedit::typing(PROJECT),
+            "local preview must hold bound writes even without a kernel lease"
+        );
+        assert!(s.surface.read_with(&s.vcx, |t, _| t.agent_drag_holding()));
         assert!(s.rig.kernel.published(PROJECT).unwrap().entry.is_none());
-        if cancel {s.surface.update(&mut s.vcx,|s,cx|assert!(s.cancel(cx)));}
-        s.vcx.simulate_mouse_up(to,MouseButton::Left,Modifiers::none());s.idle(cx);
+        if cancel {
+            s.surface.update(&mut s.vcx, |s, cx| assert!(s.cancel(cx)));
+        }
+        s.vcx
+            .simulate_mouse_up(to, MouseButton::Left, Modifiers::none());
+        s.idle(cx);
         // Other mock projects share PROJECT; check this surface's own guard.
-        assert!(!s.surface.read_with(&s.vcx,|t,_|t.agent_drag_holding()));
-        if !cancel {s.undo(cx);}
+        assert!(!s.surface.read_with(&s.vcx, |t, _| t.agent_drag_holding()));
+        if !cancel {
+            s.undo(cx);
+        }
     }
 }
 
@@ -4689,10 +4896,14 @@ fn agent_coedit_preview_hold_releases_on_commit_and_escape(cx:&mut TestAppContex
 fn retained_names_stay_beside_tracks_after_a_large_wheel_jump(cx: &mut TestAppContext) {
     let mut s = stage(cx, 200);
     let first = "[\"layer\",\"l0\"]";
-    let before = s.vcx.debug_bounds("timeline:row:[\"layer\",\"l0\"]").unwrap();
-    let origin = f32::from(before.origin.y) - s.surface.read_with(&s.vcx, |t, _| {
-        t.scene().unwrap().scroll_for(first).unwrap() as f32
-    });
+    let before = s
+        .vcx
+        .debug_bounds("timeline:row:[\"layer\",\"l0\"]")
+        .unwrap();
+    let origin = f32::from(before.origin.y)
+        - s.surface.read_with(&s.vcx, |t, _| {
+            t.scene().unwrap().scroll_for(first).unwrap() as f32
+        });
     let at = s.at(2, 0.2);
     s.vcx.simulate_event(ScrollWheelEvent {
         position: at,
@@ -4711,10 +4922,16 @@ fn retained_names_stay_beside_tracks_after_a_large_wheel_jump(cx: &mut TestAppCo
         (row.id.clone(), top, scroll)
     });
     let selector: &'static str = Box::leak(format!("timeline:row:{id}").into_boxed_str());
-    let header = s.vcx.debug_bounds(selector).expect("visible retained row name");
+    let header = s
+        .vcx
+        .debug_bounds(selector)
+        .expect("visible retained row name");
     let expected = origin + (top - scroll) as f32;
-    assert!((f32::from(header.origin.y) - expected).abs() < 0.75,
-        "name {id} at {:?}, its track at {expected}", header.origin.y);
+    assert!(
+        (f32::from(header.origin.y) - expected).abs() < 0.75,
+        "name {id} at {:?}, its track at {expected}",
+        header.origin.y
+    );
 }
 
 #[gpui::test]
@@ -4736,8 +4953,14 @@ fn the_ruler_menu_offers_v1s_creation_items(cx: &mut TestAppContext) {
     s.idle(cx);
     assert_eq!(*s.recorder.commands.borrow(), ["newComposition"]);
     let menus = s.recorder.menus.borrow();
-    let labels: Vec<&str> = menus[0].iter().filter_map(|r| r["label"].as_str()).collect();
-    assert!(labels.ends_with(&["New Composition…", "Import Captions…", "Add 3D Layer"]), "{labels:?}");
+    let labels: Vec<&str> = menus[0]
+        .iter()
+        .filter_map(|r| r["label"].as_str())
+        .collect();
+    assert!(
+        labels.ends_with(&["New Composition…", "Import Captions…", "Add 3D Layer"]),
+        "{labels:?}"
+    );
 }
 /// A clip's menu is headed by its layer's name (v1's layer menu) and ends
 /// with the creation items; the layer's own rows still run their commands.
@@ -4768,16 +4991,21 @@ fn a_clips_menu_names_its_layer_and_offers_the_creation_items(cx: &mut TestAppCo
         first_mouse: false,
     });
     s.idle(cx);
-    assert_eq!(*s.recorder.commands.borrow(), ["importCaptions", "duplicate"]);
+    assert_eq!(
+        *s.recorder.commands.borrow(),
+        ["importCaptions", "duplicate"]
+    );
 }
 /// The first key on a property row (opacity revealed), in window space.
 fn property_key(s: &mut Stage, cx: &mut TestAppContext) -> Point<Pixels> {
     s.surface.update(&mut s.vcx, |t, cx| {
         // Keying already reveals opacity. The shortcut toggles it, so use
         // it only when the fixture has not revealed the row yet.
-        let revealed = t.model().rows().iter().any(|row| matches!(&row.id,
+        let revealed = t.model().rows().iter().any(|row| {
+            matches!(&row.id,
             pm_panel_timeline::RowId::Property { layer_id, channel }
-                if layer_id == "l0" && channel == "opacity"));
+                if layer_id == "l0" && channel == "opacity")
+        });
         if !revealed {
             t.command("timeline.revealProperty:t", 0., None, false, cx);
         }
@@ -4804,10 +5032,20 @@ fn a_press_beside_a_key_starts_a_marquee_and_moves_no_key(cx: &mut TestAppContex
     let ids = keyed(&mut s, cx, &[0.5, 3.]);
     let key = property_key(&mut s, cx);
     let before: Vec<f64> = ids.iter().map(|id| key_time(&s, id)).collect();
-    s.drag(cx, key + point(px(9.), px(0.)), key + point(px(49.), px(0.)), Modifiers::none());
+    s.drag(
+        cx,
+        key + point(px(9.), px(0.)),
+        key + point(px(49.), px(0.)),
+        Modifiers::none(),
+    );
     let after: Vec<f64> = ids.iter().map(|id| key_time(&s, id)).collect();
     assert_eq!(after, before, "a marquee beside a key moved it");
-    s.drag(cx, key + point(px(4.), px(0.)), key + point(px(44.), px(0.)), Modifiers::none());
+    s.drag(
+        cx,
+        key + point(px(4.), px(0.)),
+        key + point(px(44.), px(0.)),
+        Modifiers::none(),
+    );
     let moved: Vec<f64> = ids.iter().map(|id| key_time(&s, id)).collect();
     assert_ne!(moved, before, "a press within reach takes the key");
 }
@@ -4836,7 +5074,10 @@ fn a_hold_key_draws_as_a_square(cx: &mut TestAppContext) {
                 Call::Transact {
                     label: None,
                     body: pm_kernel::WriteBody::Commands(vec![pm_kernel::Command::Keyframe(
-                        pm_kernel::KeyframeCommand::SetHold { key_ids: vec![ids[0].clone()], hold: true },
+                        pm_kernel::KeyframeCommand::SetHold {
+                            key_ids: vec![ids[0].clone()],
+                            hold: true,
+                        },
                     )]),
                     expected_revision: None,
                 },
@@ -4867,9 +5108,14 @@ fn a_marker_shows_its_name_and_time_in_a_tooltip(cx: &mut TestAppContext) {
     let marker = op_center(&mut s, "marker:");
     s.vcx.simulate_mouse_move(marker, None, Modifiers::none());
     s.idle(cx);
-    let tip = s.surface.read_with(&s.vcx, |t, _| t.marker_tip_for_test(marker));
+    let tip = s
+        .surface
+        .read_with(&s.vcx, |t, _| t.marker_tip_for_test(marker));
     let tip = tip.expect("a tooltip over the marker");
-    assert!(tip.contains(" · 00:00:00:") && tip.ends_with(" · Right-click to remove"), "{tip}");
+    assert!(
+        tip.contains(" · 00:00:00:") && tip.ends_with(" · Right-click to remove"),
+        "{tip}"
+    );
 }
 
 /// The ruler menu's "Switch to Track Timeline" and the Layers | Tracks
@@ -4888,11 +5134,7 @@ fn the_ruler_menus_mode_switch_reaches_the_published_view(cx: &mut TestAppContex
     };
     for (action, want) in [("mode.tracks", "tracks"), ("mode.layers", "layers")] {
         s.surface.update(&mut s.vcx, |t, cx| {
-            t.choose_menu(
-                pm_panel_timeline::Context::Ruler { time: 0. },
-                action,
-                cx,
-            )
+            t.choose_menu(pm_panel_timeline::Context::Ruler { time: 0. }, action, cx)
         });
         s.idle(cx);
         assert_eq!(mode(&s).as_deref(), Some(want), "{action}");
@@ -4928,7 +5170,11 @@ fn a_press_moves_the_playhead_to_the_skimmer_only_in_tracks_mode(cx: &mut TestAp
     });
     s.idle(cx);
     press(&mut s, cx);
-    assert_eq!(s.recorder.seeks.borrow().len(), 1, "Tracks: the press seeks");
+    assert_eq!(
+        s.recorder.seeks.borrow().len(),
+        1,
+        "Tracks: the press seeks"
+    );
 }
 
 #[gpui::test]
@@ -4939,8 +5185,14 @@ fn palette_select_layer_expands_nested_groups_and_reveals_the_row(cx: &mut TestA
     let mut project: Value = serde_json::from_str(&crate::v4_view_tests::project_json(80)).unwrap();
     let layers = project["layers"].as_array_mut().unwrap();
     layers[79]["group"] = json!("inner");
-    layers.insert(79, json!({"id":"outer","type":"group","name":"Outer","dur":10}));
-    layers.insert(80, json!({"id":"inner","type":"group","name":"Inner","group":"outer","dur":10}));
+    layers.insert(
+        79,
+        json!({"id":"outer","type":"group","name":"Outer","dur":10}),
+    );
+    layers.insert(
+        80,
+        json!({"id":"inner","type":"group","name":"Inner","group":"outer","dur":10}),
+    );
     let mut s = stage_project(cx, project.to_string());
     let target = row_id(&RowId::Layer("l79".into()));
     s.surface.read_with(&s.vcx, |t, _| {
@@ -5031,10 +5283,28 @@ fn g3_ruler_click_seeks_without_horizontal_scroll(cx: &mut TestAppContext) {
     let origin = s.origin();
     let at = point(at.x, origin.y + px(20.));
     s.recorder.seeks.borrow_mut().clear();
-    s.vcx.simulate_event(MouseDownEvent { button: MouseButton::Left, position: at, ..Default::default() });
-    s.vcx.simulate_event(MouseUpEvent { button: MouseButton::Left, position: at, ..Default::default() });
+    s.vcx.simulate_event(MouseDownEvent {
+        button: MouseButton::Left,
+        position: at,
+        ..Default::default()
+    });
+    s.vcx.simulate_event(MouseUpEvent {
+        button: MouseButton::Left,
+        position: at,
+        ..Default::default()
+    });
     s.idle(cx);
-    assert!((s.recorder.seeks.borrow().last().copied().expect("ruler seek") - 3.).abs() <= 1. / 30.);
+    assert!(
+        (s.recorder
+            .seeks
+            .borrow()
+            .last()
+            .copied()
+            .expect("ruler seek")
+            - 3.)
+            .abs()
+            <= 1. / 30.
+    );
     assert_eq!(s.surface.read_with(&s.vcx, |t, _| t.scroll_time()), before);
 }
 
@@ -5045,31 +5315,58 @@ fn g3_ruler_click_seeks_without_horizontal_scroll(cx: &mut TestAppContext) {
 fn g3_capture_trim_review() {
     use gpui::{HeadlessAppContext, size};
     use std::sync::Arc;
-    let Ok(dir) = std::env::var("PM_G3_CAPTURE") else { return };
+    let Ok(dir) = std::env::var("PM_G3_CAPTURE") else {
+        return;
+    };
     std::fs::create_dir_all(&dir).unwrap();
-    for (name, scheme) in [("light", pm_design::Scheme::Light), ("dark", pm_design::Scheme::Dark)] {
+    for (name, scheme) in [
+        ("light", pm_design::Scheme::Light),
+        ("dark", pm_design::Scheme::Dark),
+    ] {
         let fixture = crate::v4_view_tests::strips_json().replace("\"dur\":100", "\"dur\":12");
         let rig = crate::v4_view_tests::rig_project("timeline", &fixture);
         let first = publication(&rig);
         let tokens = pm_design::Tokens::new(scheme, Default::default());
         let tooltip_delay = tokens.motion.tooltip_delay;
         let mut cx = HeadlessAppContext::with_platform(
-            Arc::new(gpui_parley::ParleyTextSystem::new(gpui_parley::SystemFonts::Load).with_automatic_optical_sizing()),
+            Arc::new(
+                gpui_parley::ParleyTextSystem::new(gpui_parley::SystemFonts::Load)
+                    .with_automatic_optical_sizing(),
+            ),
             Arc::new(()),
-            || Some(Box::new(gpui_apple::metal_renderer::MetalHeadlessRenderer::new())),
+            || {
+                Some(Box::new(
+                    gpui_apple::metal_renderer::MetalHeadlessRenderer::new(),
+                ))
+            },
         );
         cx.allow_parking();
         let natives = Natives::default();
         let recorder = Rc::new(Recorder::default());
-        let surface = cx.update(|cx| cx.new(|cx| TimelineSurface::new(
-            rig.kernel.clone(), PROJECT.into(), tokens.clone(), Rc::new(Recording(recorder)), natives.outline.clone(), Default::default(), cx,
-        )));
-        natives.views.borrow_mut().insert("timeline".into(), surface.clone().into());
+        let surface = cx.update(|cx| {
+            cx.new(|cx| {
+                TimelineSurface::new(
+                    rig.kernel.clone(),
+                    PROJECT.into(),
+                    tokens.clone(),
+                    Rc::new(Recording(recorder)),
+                    natives.outline.clone(),
+                    Default::default(),
+                    cx,
+                )
+            })
+        });
+        natives
+            .views
+            .borrow_mut()
+            .insert("timeline".into(), surface.clone().into());
         let outline = natives.outline.clone();
         let runtime = rig.runtime.clone();
-        let window = cx.open_window(size(px(1000.), px(320.)), |window, cx| {
-            cx.new(|cx| SurfaceView::new(runtime, first, tokens, natives, window, cx))
-        }).unwrap();
+        let window = cx
+            .open_window(size(px(1000.), px(320.)), |window, cx| {
+                cx.new(|cx| SurfaceView::new(runtime, first, tokens, natives, window, cx))
+            })
+            .unwrap();
         cx.update(|cx| outline.bind(window.root(cx).unwrap().downgrade()));
         let pump = |cx: &mut HeadlessAppContext| {
             let deadline = std::time::Instant::now() + Duration::from_secs(20);
@@ -5080,82 +5377,237 @@ fn g3_capture_trim_review() {
                     for (_, ticket) in rig.runtime.publish() {
                         let ticket = ticket.unwrap();
                         while ticket.try_take().is_none() {
-                            assert!(std::time::Instant::now() < deadline, "outline capture timed out");
+                            assert!(
+                                std::time::Instant::now() < deadline,
+                                "outline capture timed out"
+                            );
                             std::thread::sleep(Duration::from_millis(5));
                         }
                     }
                     let publications = rig.runtime.take_publications();
                     cx.update(|cx| {
                         let view = window.root(cx).unwrap();
-                        for p in publications { view.update(cx, |v, cx| v.publish(p, cx)); }
+                        for p in publications {
+                            view.update(cx, |v, cx| v.publish(p, cx));
+                        }
                     });
                     cx.run_until_parked();
                     break;
                 }
-                assert!(std::time::Instant::now() < deadline, "timeline capture timed out");
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "timeline capture timed out"
+                );
                 std::thread::sleep(Duration::from_millis(5));
             }
             cx.run_until_parked();
         };
         pump(&mut cx);
-        cx.update(|cx| surface.update(cx, |s, cx| s.command("timeline.mode:tracks", 0., None, false, cx)));
+        cx.update(|cx| {
+            surface.update(cx, |s, cx| {
+                s.command("timeline.mode:tracks", 0., None, false, cx)
+            })
+        });
         pump(&mut cx);
-        cx.capture_screenshot(window.into()).unwrap().save(format!("{dir}/roll-before-{name}.png")).unwrap();
-        cx.update(|cx| surface.update(cx, |s, cx| s.command("timeline.tool:roll", 0., None, false, cx)));
+        cx.capture_screenshot(window.into())
+            .unwrap()
+            .save(format!("{dir}/roll-before-{name}.png"))
+            .unwrap();
+        cx.update(|cx| {
+            surface.update(cx, |s, cx| {
+                s.command("timeline.tool:roll", 0., None, false, cx)
+            })
+        });
         pump(&mut cx);
-        let origin = cx.debug_bounds(window.into(), "timeline:surface").unwrap().unwrap().origin;
+        let origin = cx
+            .debug_bounds(window.into(), "timeline:surface")
+            .unwrap()
+            .unwrap()
+            .origin;
         let position = cx.update(|cx| {
             let s = surface.read(cx);
             let f = s.frame().unwrap();
             let v = f.viewport;
             let clip = f.ops.iter().find(|o| o.id == "clip:a").unwrap();
-            origin + point(px((v.layer_column + (2. - v.scroll_time) * v.pps - 2.) as f32), px((clip.bounds.y + clip.bounds.height / 2.) as f32))
+            origin
+                + point(
+                    px((v.layer_column + (2. - v.scroll_time) * v.pps - 2.) as f32),
+                    px((clip.bounds.y + clip.bounds.height / 2.) as f32),
+                )
         });
         cx.update_window(window.into(), |_, w, cx| {
-            w.dispatch_event(gpui::PlatformInput::MouseMove(gpui::MouseMoveEvent { position, ..Default::default() }), cx);
-        }).unwrap();
+            w.dispatch_event(
+                gpui::PlatformInput::MouseMove(gpui::MouseMoveEvent {
+                    position,
+                    ..Default::default()
+                }),
+                cx,
+            );
+        })
+        .unwrap();
         pump(&mut cx);
         let cursor = cx.update(|cx| surface.read(cx).cursor_style());
         assert_eq!(cursor, gpui::CursorStyle::ResizeLeftRight);
-        std::fs::write(format!("{dir}/roll-cursor-{name}.txt"), format!("{cursor:?}\n")).unwrap();
-        cx.capture_screenshot(window.into()).unwrap().save(format!("{dir}/roll-cursor-{name}.png")).unwrap();
+        std::fs::write(
+            format!("{dir}/roll-cursor-{name}.txt"),
+            format!("{cursor:?}\n"),
+        )
+        .unwrap();
+        cx.capture_screenshot(window.into())
+            .unwrap()
+            .save(format!("{dir}/roll-cursor-{name}.png"))
+            .unwrap();
         cx.update_window(window.into(), |_, w, cx| {
-            w.dispatch_event(gpui::PlatformInput::MouseDown(MouseDownEvent { button: MouseButton::Left, position, ..Default::default() }), cx);
-            w.dispatch_event(gpui::PlatformInput::MouseMove(gpui::MouseMoveEvent { position: position + point(px(35.), px(0.)), pressed_button: Some(MouseButton::Left), ..Default::default() }), cx);
-        }).unwrap();
+            w.dispatch_event(
+                gpui::PlatformInput::MouseDown(MouseDownEvent {
+                    button: MouseButton::Left,
+                    position,
+                    ..Default::default()
+                }),
+                cx,
+            );
+            w.dispatch_event(
+                gpui::PlatformInput::MouseMove(gpui::MouseMoveEvent {
+                    position: position + point(px(35.), px(0.)),
+                    pressed_button: Some(MouseButton::Left),
+                    ..Default::default()
+                }),
+                cx,
+            );
+        })
+        .unwrap();
         pump(&mut cx);
-        cx.capture_screenshot(window.into()).unwrap().save(format!("{dir}/roll-progress-{name}.png")).unwrap();
+        cx.capture_screenshot(window.into())
+            .unwrap()
+            .save(format!("{dir}/roll-progress-{name}.png"))
+            .unwrap();
         cx.update_window(window.into(), |_, w, cx| {
-            w.dispatch_event(gpui::PlatformInput::MouseUp(MouseUpEvent { button: MouseButton::Left, position: position + point(px(35.), px(0.)), ..Default::default() }), cx);
-        }).unwrap();
+            w.dispatch_event(
+                gpui::PlatformInput::MouseUp(MouseUpEvent {
+                    button: MouseButton::Left,
+                    position: position + point(px(35.), px(0.)),
+                    ..Default::default()
+                }),
+                cx,
+            );
+        })
+        .unwrap();
         pump(&mut cx);
         // Isolate the source-clamped edge after the roll comparison.
         // A media-clamped out edge: 12 s source, trim 2 s, rate 2.
-        rig.kernel.call(PROJECT, Request::new(Caller::native(), Call::Transact {
-            body: pm_kernel::WriteBody::Commands(vec![pm_kernel::LayerCommand::Delete { layer_ids: vec!["b".into(), "c".into()] }.into(), pm_kernel::ContentCommand::Set { layer_id: "a".into(), patch: [("speed".into(), pm_model::Value::from(2.))].into_iter().collect(), time: 0. }.into(), pm_kernel::TimingCommand::TrimOut { layer_ids: vec!["a".into()], time: 200. }.into()]),
-            label: None, expected_revision: None,
-        })).wait().unwrap().unwrap();
-        cx.update(|cx| surface.update(cx, |s, cx| { s.published(cx); s.fit_time(cx); }));
+        rig.kernel
+            .call(
+                PROJECT,
+                Request::new(
+                    Caller::native(),
+                    Call::Transact {
+                        body: pm_kernel::WriteBody::Commands(vec![
+                            pm_kernel::LayerCommand::Delete {
+                                layer_ids: vec!["b".into(), "c".into()],
+                            }
+                            .into(),
+                            pm_kernel::ContentCommand::Set {
+                                layer_id: "a".into(),
+                                patch: [("speed".into(), pm_model::Value::from(2.))]
+                                    .into_iter()
+                                    .collect(),
+                                time: 0.,
+                            }
+                            .into(),
+                            pm_kernel::TimingCommand::TrimOut {
+                                layer_ids: vec!["a".into()],
+                                time: 200.,
+                            }
+                            .into(),
+                        ]),
+                        label: None,
+                        expected_revision: None,
+                    },
+                ),
+            )
+            .wait()
+            .unwrap()
+            .unwrap();
+        cx.update(|cx| {
+            surface.update(cx, |s, cx| {
+                s.published(cx);
+                s.fit_time(cx);
+            })
+        });
         pump(&mut cx);
-        cx.capture_screenshot(window.into()).unwrap().save(format!("{dir}/trim-clamped-{name}.png")).unwrap();
-        cx.update(|cx| surface.update(cx, |s, cx| s.command("timeline.mode:layers", 0., None, false, cx)));
+        cx.capture_screenshot(window.into())
+            .unwrap()
+            .save(format!("{dir}/trim-clamped-{name}.png"))
+            .unwrap();
+        cx.update(|cx| {
+            surface.update(cx, |s, cx| {
+                s.command("timeline.mode:layers", 0., None, false, cx)
+            })
+        });
         pump(&mut cx);
-        rig.kernel.call(PROJECT, Request::new(Caller::native(), Call::Transact {
-            label: None, expected_revision: None,
-            body: pm_kernel::WriteBody::Commands(vec![pm_kernel::LayerCommand::Set { layer_id: "a".into(), patch: pm_kernel::commands::layers::LayerPatch { from: Some(-1.), ..Default::default() } }.into()]),
-        })).wait().unwrap().unwrap();
+        rig.kernel
+            .call(
+                PROJECT,
+                Request::new(
+                    Caller::native(),
+                    Call::Transact {
+                        label: None,
+                        expected_revision: None,
+                        body: pm_kernel::WriteBody::Commands(vec![
+                            pm_kernel::LayerCommand::Set {
+                                layer_id: "a".into(),
+                                patch: pm_kernel::commands::layers::LayerPatch {
+                                    from: Some(-1.),
+                                    ..Default::default()
+                                },
+                            }
+                            .into(),
+                        ]),
+                    },
+                ),
+            )
+            .wait()
+            .unwrap()
+            .unwrap();
         cx.update(|cx| surface.update(cx, |s, cx| s.published(cx)));
         pump(&mut cx);
-        cx.capture_screenshot(window.into()).unwrap().save(format!("{dir}/negative-start-{name}.png")).unwrap();
-        let marker = cx.update(|cx| surface.read(cx).frame().unwrap().ops.iter().find(|o| o.id == "clip-negative:a").unwrap().bounds);
-        let position = origin + point(px((marker.x + 4.) as f32), px((marker.y + marker.height / 2.) as f32));
+        cx.capture_screenshot(window.into())
+            .unwrap()
+            .save(format!("{dir}/negative-start-{name}.png"))
+            .unwrap();
+        let marker = cx.update(|cx| {
+            surface
+                .read(cx)
+                .frame()
+                .unwrap()
+                .ops
+                .iter()
+                .find(|o| o.id == "clip-negative:a")
+                .unwrap()
+                .bounds
+        });
+        let position = origin
+            + point(
+                px((marker.x + 4.) as f32),
+                px((marker.y + marker.height / 2.) as f32),
+            );
         cx.update_window(window.into(), |_, w, cx| {
-            w.dispatch_event(gpui::PlatformInput::MouseMove(gpui::MouseMoveEvent { position, ..Default::default() }), cx);
-        }).unwrap();
+            w.dispatch_event(
+                gpui::PlatformInput::MouseMove(gpui::MouseMoveEvent {
+                    position,
+                    ..Default::default()
+                }),
+                cx,
+            );
+        })
+        .unwrap();
         pump(&mut cx);
         cx.advance_clock(Duration::from_secs_f64(tooltip_delay + 0.1));
         pump(&mut cx);
-        cx.capture_screenshot(window.into()).unwrap().save(format!("{dir}/negative-hover-{name}.png")).unwrap();
+        cx.capture_screenshot(window.into())
+            .unwrap()
+            .save(format!("{dir}/negative-hover-{name}.png"))
+            .unwrap();
     }
 }
 
@@ -5319,13 +5771,24 @@ fn g3_speed_keeps_automatically_packed_track_and_ripples_only_its_suffix(cx: &mu
 #[::core::prelude::v1::test]
 #[ignore = "writes headless G6 review crops"]
 fn g6_capture_split_review() {
-    objc2::rc::autoreleasepool(|_| assert!(gpui_macos::split_cursor_is_custom(), "AppKit must construct the scissors cursor"));
+    objc2::rc::autoreleasepool(|_| {
+        assert!(
+            gpui_macos::split_cursor_is_custom(),
+            "AppKit must construct the scissors cursor"
+        )
+    });
     use gpui::{HeadlessAppContext, size};
     use std::sync::Arc;
-    let Ok(dir) = std::env::var("PM_G6_CAPTURE") else { return };
+    let Ok(dir) = std::env::var("PM_G6_CAPTURE") else {
+        return;
+    };
     std::fs::create_dir_all(&dir).unwrap();
-    for (name, scheme) in [("light", pm_design::Scheme::Light), ("dark", pm_design::Scheme::Dark)] {
-        let mut project: serde_json::Value = serde_json::from_str(&crate::v4_view_tests::strips_json()).unwrap();
+    for (name, scheme) in [
+        ("light", pm_design::Scheme::Light),
+        ("dark", pm_design::Scheme::Dark),
+    ] {
+        let mut project: serde_json::Value =
+            serde_json::from_str(&crate::v4_view_tests::strips_json()).unwrap();
         project["layers"][1]["from"] = serde_json::json!(0.);
         project["layers"][1]["track"] = serde_json::json!(1);
         let fixture = project.to_string();
@@ -5333,22 +5796,44 @@ fn g6_capture_split_review() {
         let first = publication(&rig);
         let tokens = pm_design::Tokens::new(scheme, Default::default());
         let mut cx = HeadlessAppContext::with_platform(
-            Arc::new(gpui_parley::ParleyTextSystem::new(gpui_parley::SystemFonts::Load).with_automatic_optical_sizing()),
+            Arc::new(
+                gpui_parley::ParleyTextSystem::new(gpui_parley::SystemFonts::Load)
+                    .with_automatic_optical_sizing(),
+            ),
             Arc::new(()),
-            || Some(Box::new(gpui_apple::metal_renderer::MetalHeadlessRenderer::new())),
+            || {
+                Some(Box::new(
+                    gpui_apple::metal_renderer::MetalHeadlessRenderer::new(),
+                ))
+            },
         );
         cx.allow_parking();
         let natives = Natives::default();
         let recorder = Rc::new(Recorder::default());
-        let surface = cx.update(|cx| cx.new(|cx| TimelineSurface::new(
-            rig.kernel.clone(), PROJECT.into(), tokens.clone(), Rc::new(Recording(recorder)), natives.outline.clone(), Default::default(), cx,
-        )));
-        natives.views.borrow_mut().insert("timeline".into(), surface.clone().into());
+        let surface = cx.update(|cx| {
+            cx.new(|cx| {
+                TimelineSurface::new(
+                    rig.kernel.clone(),
+                    PROJECT.into(),
+                    tokens.clone(),
+                    Rc::new(Recording(recorder)),
+                    natives.outline.clone(),
+                    Default::default(),
+                    cx,
+                )
+            })
+        });
+        natives
+            .views
+            .borrow_mut()
+            .insert("timeline".into(), surface.clone().into());
         let outline = natives.outline.clone();
         let runtime = rig.runtime.clone();
-        let window = cx.open_window(size(px(1000.), px(320.)), |window, cx| {
-            cx.new(|cx| SurfaceView::new(runtime, first, tokens, natives, window, cx))
-        }).unwrap();
+        let window = cx
+            .open_window(size(px(1000.), px(320.)), |window, cx| {
+                cx.new(|cx| SurfaceView::new(runtime, first, tokens, natives, window, cx))
+            })
+            .unwrap();
         cx.update(|cx| outline.bind(window.root(cx).unwrap().downgrade()));
         let pump = |cx: &mut HeadlessAppContext| {
             let deadline = std::time::Instant::now() + Duration::from_secs(20);
@@ -5359,69 +5844,147 @@ fn g6_capture_split_review() {
                     for (_, ticket) in rig.runtime.publish() {
                         let ticket = ticket.unwrap();
                         while ticket.try_take().is_none() {
-                            assert!(std::time::Instant::now() < deadline, "outline capture timed out");
+                            assert!(
+                                std::time::Instant::now() < deadline,
+                                "outline capture timed out"
+                            );
                             std::thread::sleep(Duration::from_millis(5));
                         }
                     }
                     let publications = rig.runtime.take_publications();
                     cx.update(|cx| {
                         let view = window.root(cx).unwrap();
-                        for p in publications { view.update(cx, |v, cx| v.publish(p, cx)); }
+                        for p in publications {
+                            view.update(cx, |v, cx| v.publish(p, cx));
+                        }
                     });
                     cx.run_until_parked();
                     break;
                 }
-                assert!(std::time::Instant::now() < deadline, "timeline capture timed out");
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "timeline capture timed out"
+                );
                 std::thread::sleep(Duration::from_millis(5));
             }
             cx.run_until_parked();
         };
         pump(&mut cx);
-        cx.update(|cx| surface.update(cx, |s, cx| s.command("timeline.mode:tracks", 0., None, false, cx)));
+        cx.update(|cx| {
+            surface.update(cx, |s, cx| {
+                s.command("timeline.mode:tracks", 0., None, false, cx)
+            })
+        });
         pump(&mut cx);
-        cx.update(|cx| surface.update(cx, |s, cx| s.command("timeline.tool:split", 0., None, false, cx)));
+        cx.update(|cx| {
+            surface.update(cx, |s, cx| {
+                s.command("timeline.tool:split", 0., None, false, cx)
+            })
+        });
         pump(&mut cx);
         let baseline = cx.capture_screenshot(window.into()).unwrap();
         baseline.save(format!("{dir}/tool-{name}.png")).unwrap();
-        let origin = cx.debug_bounds(window.into(), "timeline:surface").unwrap().unwrap().origin;
+        let origin = cx
+            .debug_bounds(window.into(), "timeline:surface")
+            .unwrap()
+            .unwrap()
+            .origin;
         let position = cx.update(|cx| {
             let s = surface.read(cx);
             let f = s.frame().unwrap();
             let v = f.viewport;
             let clip = f.ops.iter().find(|o| o.id == "clip:a").unwrap();
-            origin + point(px((v.layer_column + (1. - v.scroll_time) * v.pps) as f32), px((clip.bounds.y + clip.bounds.height / 2.) as f32))
+            origin
+                + point(
+                    px((v.layer_column + (1. - v.scroll_time) * v.pps) as f32),
+                    px((clip.bounds.y + clip.bounds.height / 2.) as f32),
+                )
         });
         for (label, shift) in [("hover", false), ("all-layers", true)] {
             cx.update_window(window.into(), |_, w, cx| {
                 if shift {
-                    w.dispatch_event(gpui::PlatformInput::ModifiersChanged(gpui::ModifiersChangedEvent { modifiers: Modifiers::shift(), ..Default::default() }), cx);
+                    w.dispatch_event(
+                        gpui::PlatformInput::ModifiersChanged(gpui::ModifiersChangedEvent {
+                            modifiers: Modifiers::shift(),
+                            ..Default::default()
+                        }),
+                        cx,
+                    );
                 } else {
-                    w.dispatch_event(gpui::PlatformInput::MouseMove(gpui::MouseMoveEvent { position, ..Default::default() }), cx);
+                    w.dispatch_event(
+                        gpui::PlatformInput::MouseMove(gpui::MouseMoveEvent {
+                            position,
+                            ..Default::default()
+                        }),
+                        cx,
+                    );
                 }
-            }).unwrap();
+            })
+            .unwrap();
             pump(&mut cx);
             let image = cx.capture_screenshot(window.into()).unwrap();
             let (accent, samples) = cx.update(|cx| {
                 let s = surface.read(cx);
                 let f = s.frame().unwrap();
-                let samples: Vec<_> = ["a", "b", "c"].into_iter().map(|id| {
-                    let op = f.ops.iter().find(|o| o.id == format!("clip:{id}")).unwrap();
-                    (id, origin + point(px((f.viewport.layer_column + (1. - f.viewport.scroll_time) * f.viewport.pps).floor() as f32), px((op.bounds.y + op.bounds.height / 2.) as f32)))
-                }).collect();
-                (pm_design::Tokens::new(scheme, Default::default()).colors.accent, samples)
+                let samples: Vec<_> = ["a", "b", "c"]
+                    .into_iter()
+                    .map(|id| {
+                        let op = f.ops.iter().find(|o| o.id == format!("clip:{id}")).unwrap();
+                        (
+                            id,
+                            origin
+                                + point(
+                                    px((f.viewport.layer_column
+                                        + (1. - f.viewport.scroll_time) * f.viewport.pps)
+                                        .floor() as f32),
+                                    px((op.bounds.y + op.bounds.height / 2.) as f32),
+                                ),
+                        )
+                    })
+                    .collect();
+                (
+                    pm_design::Tokens::new(scheme, Default::default())
+                        .colors
+                        .accent,
+                    samples,
+                )
             });
             let scale = image.width() as f32 / 1000.;
             for (id, at) in samples {
-                let pixel = image.get_pixel((f32::from(at.x) * scale) as u32, (f32::from(at.y) * scale) as u32);
-                let orange = pixel[0].abs_diff((accent >> 16) as u8) <= 2 && pixel[1].abs_diff((accent >> 8) as u8) <= 2 && pixel[2].abs_diff(accent as u8) <= 2;
-                assert_eq!(orange, id == "a" || (shift && id == "b"), "{name} {label}: orange preview scope on {id}");
+                let pixel = image.get_pixel(
+                    (f32::from(at.x) * scale) as u32,
+                    (f32::from(at.y) * scale) as u32,
+                );
+                let orange = pixel[0].abs_diff((accent >> 16) as u8) <= 2
+                    && pixel[1].abs_diff((accent >> 8) as u8) <= 2
+                    && pixel[2].abs_diff(accent as u8) <= 2;
+                assert_eq!(
+                    orange,
+                    id == "a" || (shift && id == "b"),
+                    "{name} {label}: orange preview scope on {id}"
+                );
             }
             image.save(format!("{dir}/{label}-{name}.png")).unwrap();
         }
         cx.update_window(window.into(), |_, w, cx| {
-            w.dispatch_event(gpui::PlatformInput::MouseDown(MouseDownEvent { button: MouseButton::Left, position, ..Default::default() }), cx);
-            w.dispatch_event(gpui::PlatformInput::MouseUp(MouseUpEvent { button: MouseButton::Left, position, ..Default::default() }), cx);
-        }).unwrap();
+            w.dispatch_event(
+                gpui::PlatformInput::MouseDown(MouseDownEvent {
+                    button: MouseButton::Left,
+                    position,
+                    ..Default::default()
+                }),
+                cx,
+            );
+            w.dispatch_event(
+                gpui::PlatformInput::MouseUp(MouseUpEvent {
+                    button: MouseButton::Left,
+                    position,
+                    ..Default::default()
+                }),
+                cx,
+            );
+        })
+        .unwrap();
         pump(&mut cx);
         let image = cx.capture_screenshot(window.into()).unwrap();
         // The readout is in the ruler, and a click must restore that region
@@ -5429,24 +5992,50 @@ fn g6_capture_split_review() {
         let scale = image.width() / 1000;
         for y in 0..24 * scale {
             for x in 390 * scale..490 * scale {
-                assert_eq!(image.get_pixel(x, y), baseline.get_pixel(x, y), "{name}: no lingering readout after click");
+                assert_eq!(
+                    image.get_pixel(x, y),
+                    baseline.get_pixel(x, y),
+                    "{name}: no lingering readout after click"
+                );
             }
         }
         image.save(format!("{dir}/result-{name}.png")).unwrap();
         cx.update_window(window.into(), |_, w, cx| {
-            w.dispatch_event(gpui::PlatformInput::MouseMove(gpui::MouseMoveEvent { position: position + point(px(4.), px(0.)), ..Default::default() }), cx);
-        }).unwrap();
+            w.dispatch_event(
+                gpui::PlatformInput::MouseMove(gpui::MouseMoveEvent {
+                    position: position + point(px(4.), px(0.)),
+                    ..Default::default()
+                }),
+                cx,
+            );
+        })
+        .unwrap();
         pump(&mut cx);
         let moved = cx.capture_screenshot(window.into()).unwrap();
-        assert!((0..24 * scale).any(|y| (390 * scale..490 * scale).any(|x| moved.get_pixel(x, y) != baseline.get_pixel(x, y))), "{name}: readout resumes after pointer motion");
+        assert!(
+            (0..24 * scale).any(|y| (390 * scale..490 * scale)
+                .any(|x| moved.get_pixel(x, y) != baseline.get_pixel(x, y))),
+            "{name}: readout resumes after pointer motion"
+        );
         cx.update_window(window.into(), |_, w, cx| {
-            w.dispatch_event(gpui::PlatformInput::MouseMove(gpui::MouseMoveEvent { position: origin + point(px(500.), px(250.)), ..Default::default() }), cx);
-        }).unwrap();
+            w.dispatch_event(
+                gpui::PlatformInput::MouseMove(gpui::MouseMoveEvent {
+                    position: origin + point(px(500.), px(250.)),
+                    ..Default::default()
+                }),
+                cx,
+            );
+        })
+        .unwrap();
         pump(&mut cx);
         let empty = cx.capture_screenshot(window.into()).unwrap();
         for y in 0..24 * scale {
             for x in 390 * scale..490 * scale {
-                assert_eq!(empty.get_pixel(x, y), baseline.get_pixel(x, y), "{name}: no readout outside a bar");
+                assert_eq!(
+                    empty.get_pixel(x, y),
+                    baseline.get_pixel(x, y),
+                    "{name}: no readout outside a bar"
+                );
             }
         }
     }
@@ -5454,8 +6043,14 @@ fn g6_capture_split_review() {
 
 #[gpui::test]
 fn g6_pointer_split_in_both_modes_is_one_undo_and_stays_selected(cx: &mut TestAppContext) {
-    for (mode, all) in [("layers", false), ("tracks", false), ("layers", true), ("tracks", true)] {
-        let mut project: serde_json::Value = serde_json::from_str(&crate::v4_view_tests::strips_json()).unwrap();
+    for (mode, all) in [
+        ("layers", false),
+        ("tracks", false),
+        ("layers", true),
+        ("tracks", true),
+    ] {
+        let mut project: serde_json::Value =
+            serde_json::from_str(&crate::v4_view_tests::strips_json()).unwrap();
         project["layers"][1]["from"] = serde_json::json!(0.);
         project["layers"][1]["track"] = serde_json::json!(1);
         project["layers"][2]["from"] = serde_json::json!(0.);
@@ -5471,35 +6066,86 @@ fn g6_pointer_split_in_both_modes_is_one_undo_and_stays_selected(cx: &mut TestAp
         let at = s.surface.read_with(&s.vcx, |t, _| {
             let f = t.frame().unwrap();
             let op = f.ops.iter().find(|o| o.id == "clip:a").unwrap();
-            origin + point(px((f.viewport.layer_column + (1. - f.viewport.scroll_time) * f.viewport.pps) as f32), px((op.bounds.y + op.bounds.height / 2.) as f32))
+            origin
+                + point(
+                    px(
+                        (f.viewport.layer_column + (1. - f.viewport.scroll_time) * f.viewport.pps)
+                            as f32,
+                    ),
+                    px((op.bounds.y + op.bounds.height / 2.) as f32),
+                )
         });
         let before = s.surface.read_with(&s.vcx, |t, _| {
-            pm_panel_timeline::tracks::relative_lanes(&t.model().index, &t.model().reveal).into_iter().map(|(id, lane)| {
-                let row = t.frame().unwrap().ops.iter().find(|o| o.id == format!("clip:{id}")).unwrap().bounds.y;
-                let name = t.model().index.layer(&id).unwrap().name.to_string_lossy();
-                (id, name, lane as usize, row)
-            }).collect::<Vec<_>>()
+            pm_panel_timeline::tracks::relative_lanes(&t.model().index, &t.model().reveal)
+                .into_iter()
+                .map(|(id, lane)| {
+                    let row = t
+                        .frame()
+                        .unwrap()
+                        .ops
+                        .iter()
+                        .find(|o| o.id == format!("clip:{id}"))
+                        .unwrap()
+                        .bounds
+                        .y;
+                    let name = t.model().index.layer(&id).unwrap().name.to_string_lossy();
+                    (id, name, lane as usize, row)
+                })
+                .collect::<Vec<_>>()
         });
-        let modifiers = Modifiers { shift: all, ..Default::default() };
+        let modifiers = Modifiers {
+            shift: all,
+            ..Default::default()
+        };
         s.vcx.simulate_mouse_down(at, MouseButton::Left, modifiers);
         s.vcx.simulate_mouse_up(at, MouseButton::Left, modifiers);
         s.idle(cx);
         assert_eq!(s.out_of("a"), 1., "{mode}");
-        assert_eq!(s.surface.read_with(&s.vcx, |t, _| t.edit_tool()), pm_panel_timeline::EditTool::Split);
-        assert_eq!(s.surface.read_with(&s.vcx, |t, _| t.model().index.layers.len()), if all { 5 } else { 4 });
+        assert_eq!(
+            s.surface.read_with(&s.vcx, |t, _| t.edit_tool()),
+            pm_panel_timeline::EditTool::Split
+        );
+        assert_eq!(
+            s.surface
+                .read_with(&s.vcx, |t, _| t.model().index.layers.len()),
+            if all { 5 } else { 4 }
+        );
         assert_eq!(s.out_of("b"), if all { 1. } else { 2. });
         assert_eq!(s.out_of("c"), 2., "locked layer stays intact");
-        if all { assert!(s.recorder.reports.borrow().iter().any(|r| r.contains("Locked"))); }
+        if all {
+            assert!(
+                s.recorder
+                    .reports
+                    .borrow()
+                    .iter()
+                    .any(|r| r.contains("Locked"))
+            );
+        }
         if mode == "tracks" {
             s.surface.read_with(&s.vcx, |t, _| {
                 let model = t.model();
                 let frame = t.frame().unwrap();
                 for (id, name, lane, row) in &before {
                     let original = model.index.layer(id).unwrap();
-                    assert_eq!(original.preferred_track, *lane, "original {id} keeps its track");
-                    for layer in model.index.layers.iter().filter(|l| l.id == *id || l.name.to_string_lossy() == format!("{name} 2")) {
-                        assert_eq!(layer.preferred_track, *lane, "{} stays on the source track", layer.id);
-                        let op = frame.ops.iter().find(|o| o.id == format!("clip:{}", layer.id)).unwrap();
+                    assert_eq!(
+                        original.preferred_track, *lane,
+                        "original {id} keeps its track"
+                    );
+                    for layer in
+                        model.index.layers.iter().filter(|l| {
+                            l.id == *id || l.name.to_string_lossy() == format!("{name} 2")
+                        })
+                    {
+                        assert_eq!(
+                            layer.preferred_track, *lane,
+                            "{} stays on the source track",
+                            layer.id
+                        );
+                        let op = frame
+                            .ops
+                            .iter()
+                            .find(|o| o.id == format!("clip:{}", layer.id))
+                            .unwrap();
                         assert_eq!(op.bounds.y, *row, "{} stays in its displayed row", layer.id);
                     }
                 }
@@ -5546,8 +6192,15 @@ fn timeline_header_has_no_edit_tool_buttons(cx: &mut TestAppContext) {
             stage.surface.read_with(&stage.vcx, |t, _| t.toggles().0),
             mode == "tracks",
         );
-        for id in ["timeline.tool:selection", "timeline.tool:roll", "timeline.tool:split"] {
-            assert!(stage.vcx.debug_bounds(id).is_none(), "{mode}: {id} is still visible");
+        for id in [
+            "timeline.tool:selection",
+            "timeline.tool:roll",
+            "timeline.tool:split",
+        ] {
+            assert!(
+                stage.vcx.debug_bounds(id).is_none(),
+                "{mode}: {id} is still visible"
+            );
         }
     }
 }
@@ -5746,7 +6399,6 @@ fn g2_transition_resizing_uses_the_visible_shortened_span(cx: &mut TestAppContex
     assert!((runs[0].1[3].as_f64().unwrap() + 0.075).abs() < 1e-6);
 }
 
-
 #[gpui::test]
 fn g2_g6_split_tool_keeps_the_pair_on_the_pieces_adjacent_to_the_cut(cx: &mut TestAppContext) {
     use pm_kernel::commands::{effects::Edge, transition_edges};
@@ -5771,7 +6423,12 @@ fn g2_g6_split_tool_keeps_the_pair_on_the_pieces_adjacent_to_the_cut(cx: &mut Te
                     .filter_map(|clip| {
                         let loc = pm_kernel::model::find_layer(root, &clip.id)?;
                         let row = pm_kernel::model::layer_at(root, &loc)?;
-                        let peer = row.get(field)?.get("paired")?.to_value().as_str()?.to_owned();
+                        let peer = row
+                            .get(field)?
+                            .get("paired")?
+                            .to_value()
+                            .as_str()?
+                            .to_owned();
                         Some((clip.id, peer))
                     })
                     .collect::<Vec<_>>()
@@ -5782,7 +6439,9 @@ fn g2_g6_split_tool_keeps_the_pair_on_the_pieces_adjacent_to_the_cut(cx: &mut Te
             assert_eq!((&outs[0].0, &outs[0].1), (&ins[0].1, &ins[0].0));
             let left = pm_kernel::model::find_layer(root, &outs[0].0).unwrap();
             let left = pm_kernel::model::layer_at(root, &left).unwrap();
-            let duration = transition_edges::fitted_edge(root, left, Edge::Out).unwrap().duration;
+            let duration = transition_edges::fitted_edge(root, left, Edge::Out)
+                .unwrap()
+                .duration;
             (outs[0].clone(), duration)
         };
         let before = pair(&s);
@@ -5796,17 +6455,25 @@ fn g2_g6_split_tool_keeps_the_pair_on_the_pieces_adjacent_to_the_cut(cx: &mut Te
         let origin = s.origin();
         let at = s.surface.read_with(&s.vcx, |t, _| {
             let frame = t.frame().unwrap();
-            let op = frame.ops.iter().find(|o| o.id == format!("clip:{clip}")).unwrap();
-            let x = frame.viewport.layer_column + (time - frame.viewport.scroll_time) * frame.viewport.pps;
+            let op = frame
+                .ops
+                .iter()
+                .find(|o| o.id == format!("clip:{clip}"))
+                .unwrap();
+            let x = frame.viewport.layer_column
+                + (time - frame.viewport.scroll_time) * frame.viewport.pps;
             let y = op.bounds.y + op.bounds.height / 2.;
             assert_eq!(frame.hit_clip(x, y).map(|(id, _)| id), Some(clip));
             origin + point(px(x as f32), px(y as f32))
         });
-        s.vcx.simulate_mouse_down(at, MouseButton::Left, Modifiers::none());
-        s.vcx.simulate_mouse_up(at, MouseButton::Left, Modifiers::none());
+        s.vcx
+            .simulate_mouse_down(at, MouseButton::Left, Modifiers::none());
+        s.vcx
+            .simulate_mouse_up(at, MouseButton::Left, Modifiers::none());
         s.idle(cx);
         assert_eq!(
-            s.surface.read_with(&s.vcx, |t, _| t.model().index.layers.len()),
+            s.surface
+                .read_with(&s.vcx, |t, _| t.model().index.layers.len()),
             3,
             "split {clip} at {time}; reports: {:?}",
             s.recorder.reports.borrow()
@@ -5829,7 +6496,10 @@ fn overlap_timeline_time_follows_the_transport(cx: &mut TestAppContext) {
         stage.idle(cx);
         let play = bounds(&mut stage.vcx, "timeline:play");
         let time = bounds(&mut stage.vcx, "timeline:time");
-        assert!(play.right() <= time.left(), "{width}: {play:?} and {time:?}");
+        assert!(
+            play.right() <= time.left(),
+            "{width}: {play:?} and {time:?}"
+        );
         let clock = stage.view.read_with(&stage.vcx, |view, _| {
             let slot = crate::playback::timecode_slot(view.tokens());
             view.timeline_timecode_bounds(px(width), px(slot.w))
@@ -5863,12 +6533,15 @@ fn three_d_switch_toggles_all_selected_layers_and_supports_vertical_drag_paint(
         vec!["l0", "l1", "l2"]
     );
     let btn0 = bounds(&mut s.vcx, r#"timeline:threeD:["layer","l0"]"#).center();
-    s.vcx.simulate_mouse_down(btn0, MouseButton::Left, Modifiers::none());
-    s.vcx.simulate_mouse_up(btn0, MouseButton::Left, Modifiers::none());
+    s.vcx
+        .simulate_mouse_down(btn0, MouseButton::Left, Modifiers::none());
+    s.vcx
+        .simulate_mouse_up(btn0, MouseButton::Left, Modifiers::none());
     s.idle(cx);
     for id in ["l0", "l1", "l2"] {
         assert!(
-            s.surface.read_with(&s.vcx, |t, _| t.model().index.layer(id).unwrap().three_d),
+            s.surface
+                .read_with(&s.vcx, |t, _| t.model().index.layer(id).unwrap().three_d),
             "{id} should be 3D after clicking 3D on multi-selection"
         );
     }
@@ -5878,17 +6551,22 @@ fn three_d_switch_toggles_all_selected_layers_and_supports_vertical_drag_paint(
     let b0 = bounds(&mut s.vcx, r#"timeline:threeD:["layer","l0"]"#).center();
     let b1 = bounds(&mut s.vcx, r#"timeline:threeD:["layer","l1"]"#).center();
     let b2 = bounds(&mut s.vcx, r#"timeline:threeD:["layer","l2"]"#).center();
-    s.vcx.simulate_mouse_down(b0, MouseButton::Left, Modifiers::none());
+    s.vcx
+        .simulate_mouse_down(b0, MouseButton::Left, Modifiers::none());
     s.idle(cx);
-    s.vcx.simulate_mouse_move(b1, MouseButton::Left, Modifiers::none());
+    s.vcx
+        .simulate_mouse_move(b1, MouseButton::Left, Modifiers::none());
     s.idle(cx);
-    s.vcx.simulate_mouse_move(b2, MouseButton::Left, Modifiers::none());
+    s.vcx
+        .simulate_mouse_move(b2, MouseButton::Left, Modifiers::none());
     s.idle(cx);
-    s.vcx.simulate_mouse_up(b2, MouseButton::Left, Modifiers::none());
+    s.vcx
+        .simulate_mouse_up(b2, MouseButton::Left, Modifiers::none());
     s.idle(cx);
     for id in ["l0", "l1", "l2"] {
         assert!(
-            !s.surface.read_with(&s.vcx, |t, _| t.model().index.layer(id).unwrap().three_d),
+            !s.surface
+                .read_with(&s.vcx, |t, _| t.model().index.layer(id).unwrap().three_d),
             "{id} should be 2D after dragging down across 3D switches"
         );
     }
@@ -5896,7 +6574,8 @@ fn three_d_switch_toggles_all_selected_layers_and_supports_vertical_drag_paint(
     s.undo(cx);
     for id in ["l0", "l1", "l2"] {
         assert!(
-            s.surface.read_with(&s.vcx, |t, _| t.model().index.layer(id).unwrap().three_d),
+            s.surface
+                .read_with(&s.vcx, |t, _| t.model().index.layer(id).unwrap().three_d),
             "{id} should return to 3D on a single undo of drag-paint"
         );
     }
@@ -5943,7 +6622,9 @@ fn double_clicking_precomp_and_group_in_timeline_focuses_like_a_composition(
         s.recorder
             .effects
             .borrow()
-            .contains(&pm_panel_timeline::HostEffect::OpenComposition("sub".into())),
+            .contains(&pm_panel_timeline::HostEffect::OpenComposition(
+                "sub".into()
+            )),
         "double-clicking a precomp bar should open its composition"
     );
 
@@ -5969,8 +6650,10 @@ fn double_clicking_precomp_and_group_in_timeline_focuses_like_a_composition(
     s.surface.update(&mut s.vcx, |t, cx| t.published(cx));
     s.idle(cx);
     assert_eq!(
-        s.surface
-            .read_with(&s.vcx, |t, _| t.model().active_focused_group().map(str::to_owned)),
+        s.surface.read_with(&s.vcx, |t, _| t
+            .model()
+            .active_focused_group()
+            .map(str::to_owned)),
         Some("g1".to_owned()),
         "double-clicking a group in the timeline outline should focus it"
     );
@@ -5997,7 +6680,10 @@ fn double_clicking_precomp_and_group_in_timeline_focuses_like_a_composition(
             .find(|n| n.props.get("id").and_then(|v| v.as_str()) == Some("timeline:tab:main"))
             .expect("root composition tab should be published in timeline:tabs");
         (
-            group_tab.props.get("aria-selected").and_then(|v| v.as_bool()),
+            group_tab
+                .props
+                .get("aria-selected")
+                .and_then(|v| v.as_bool()),
             root_tab.id,
         )
     });
@@ -6011,8 +6697,10 @@ fn double_clicking_precomp_and_group_in_timeline_focuses_like_a_composition(
     s.surface.update(&mut s.vcx, |t, cx| t.published(cx));
     s.idle(cx);
     assert_eq!(
-        s.surface
-            .read_with(&s.vcx, |t, _| t.model().active_focused_group().map(str::to_owned)),
+        s.surface.read_with(&s.vcx, |t, _| t
+            .model()
+            .active_focused_group()
+            .map(str::to_owned)),
         None,
         "clicking parent composition tab should exit group focus"
     );

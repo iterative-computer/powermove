@@ -1651,10 +1651,7 @@ fn shared_cases(out: &mut Vec<Case>) {
                 ..Default::default()
             });
             let t = Instant::now();
-            let _ = crate::layer_commands::disabled(
-                Some(&*p),
-                &list,
-            );
+            let _ = crate::layer_commands::disabled(Some(&*p), &list);
             let ms = t.elapsed().as_secs_f64() * 1e3;
             disabled.samples.push(Sample {
                 input_to_frame_ms: ms,
@@ -1974,7 +1971,11 @@ fn telemetry_for_the_bench() {
         displays: (1, 2.),
         metal_bytes: None,
     });
-    assert_eq!(mode, pm_telemetry::Mode::Internal, "build the bench with --features telemetry");
+    assert_eq!(
+        mode,
+        pm_telemetry::Mode::Internal,
+        "build the bench with --features telemetry"
+    );
     assert!(pm_telemetry::enabled() && !pm_telemetry::sharing());
     pm_telemetry::main_thread::install();
     gpui_macos::feel::observe(pm_telemetry::frame, pm_telemetry::note_input);

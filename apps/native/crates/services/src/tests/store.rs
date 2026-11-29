@@ -286,7 +286,7 @@ fn browse_and_detail_use_their_routes_and_admit_every_listing() {
     assert_eq!(
         crate::surfaces::store::permission_lines(&detail.listing.permissions),
         [
-            ("Needs full access to Powermove", true),
+            ("Needs full access to Forge", true),
             ("Uses the network", false)
         ]
     );

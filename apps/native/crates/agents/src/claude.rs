@@ -165,10 +165,14 @@ impl Client {
                 // Telemetry counts: the turns and tokens this result reports.
                 crate::stats::turns(&self.run, v["num_turns"].as_u64().unwrap_or(1) as u32);
                 let usage = &v["usage"];
-                let input = ["input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"]
-                    .iter()
-                    .filter_map(|k| usage[*k].as_u64())
-                    .reduce(|a, b| a + b);
+                let input = [
+                    "input_tokens",
+                    "cache_read_input_tokens",
+                    "cache_creation_input_tokens",
+                ]
+                .iter()
+                .filter_map(|k| usage[*k].as_u64())
+                .reduce(|a, b| a + b);
                 crate::stats::tokens(&self.run, input, usage["output_tokens"].as_u64());
                 let failed = v["is_error"] == true
                     || v["subtype"] == "error"
@@ -236,7 +240,7 @@ impl Client {
             .cloned()
             .unwrap_or(json!({}));
         if r["subtype"] != "can_use_tool" {
-            e.outgoing.push(json!({"type":"control_response","response":{"subtype":"error","request_id":id,"error":"Unsupported by Powermove."}}));
+            e.outgoing.push(json!({"type":"control_response","response":{"subtype":"error","request_id":id,"error":"Unsupported by Forge."}}));
             return;
         }
         let item = text(r, "tool_use_id");
@@ -318,7 +322,7 @@ impl Client {
         }
         respond(
             id,
-            json!({"behavior":"deny","message":format!("Powermove does not allow {} in this run.",r["tool_name"].as_str().unwrap_or("this tool"))}),
+            json!({"behavior":"deny","message":format!("Forge does not allow {} in this run.",r["tool_name"].as_str().unwrap_or("this tool"))}),
             e,
         );
     }

@@ -292,7 +292,7 @@ fn running_stdio_proxy_reconnects_new_descriptor_without_replaying_or_inheriting
             }
             if !self.active {
                 return Ok(pm_mcp::failure(pm_mcp::Error::invalid(
-                    "Call start_session before using Powermove tools.",
+                    "Call start_session before using Forge tools.",
                 )));
             }
             self.calls.fetch_add(1, Ordering::SeqCst);
@@ -356,7 +356,7 @@ fn running_stdio_proxy_reconnects_new_descriptor_without_replaying_or_inheriting
     let fresh = call(5, "tools/call", "mutate");
     assert_eq!(
         fresh["result"]["content"][0]["text"],
-        "Call start_session before using Powermove tools."
+        "Call start_session before using Forge tools."
     );
     assert_eq!(second.load(Ordering::SeqCst), 0);
     call(6, "tools/call", "start_session");

@@ -18,8 +18,8 @@ pub const PERMISSION_COPY: [PermissionCopy; 5] = [
         permission: Permission::FullAccess,
         symbol: "exclamationmark.shield",
         name: "Full Access",
-        detail: "Runs with the same access as Powermove.",
-        store_label: "Needs full access to Powermove",
+        detail: "Runs with the same access as Forge.",
+        store_label: "Needs full access to Forge",
     },
     PermissionCopy {
         permission: Permission::ProjectWrite,
@@ -58,7 +58,7 @@ pub const SETTINGS_ALLOW_LABEL: &str = "Allow";
 /// can lack a signed display name, host publisher name or icon; these stand in.
 /// Never substitute an extension ID, bundle hash or publisher ID.
 pub const NAMELESS_SHEET_TITLE: &str = "Allow This Extension To:";
-pub const NAMELESS_ALERT_TITLE: &str = "Give this extension full access to Powermove?";
+pub const NAMELESS_ALERT_TITLE: &str = "Give this extension full access to Forge?";
 pub const UNIDENTIFIED_PUBLISHER_LINE: &str = "From an unidentified developer";
 /// SF Symbol drawn in place of a missing bundle icon (`symbol_panel` size,
 /// `secondary` colour, centred in the icon well).
@@ -133,7 +133,7 @@ impl PermissionRequest {
                 surface: PermissionSurface::NsAlertWarning,
                 title: name.map_or_else(
                     || NAMELESS_ALERT_TITLE.to_owned(),
-                    |name| format!("Give {name} full access to Powermove?"),
+                    |name| format!("Give {name} full access to Forge?"),
                 ),
                 publisher_line,
                 publisher_badge,

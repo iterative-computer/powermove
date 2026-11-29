@@ -27,34 +27,92 @@ pub struct Plan {
     /// line says both (Simplify Keyframes).
     pub count_keys: Option<Vec<String>>,
 }
-/// The keyframes on `ids`, however deep their channels sit.
+/// The keyframes on `ids`, however deep their channels sit. Count them in
+/// the document tree: cloning a baked layer into `Value` merely to count its
+/// `kf` arrays can cost milliseconds on the UI thread.
 pub fn key_count(published: &Published, ids: &[String]) -> usize {
-    fn keys(value: &Value) -> usize {
-        match value {
-            Value::Object(map) => map
-                .iter()
-                .map(|(key, value)| match value {
-                    Value::Array(keys) if key == "kf" => keys.len(),
-                    other => keys(other),
-                })
-                .sum(),
-            Value::Array(items) => items.iter().map(keys).sum(),
-            _ => 0,
-        }
-    }
     ids.iter()
-        .filter_map(|id| layer(published, id))
-        .map(|l| keys(&l))
+        .filter_map(|id| layer_node(published, id))
+        .map(crate::rows::keyframe_count_in)
         .sum()
 }
 
-fn layer(published: &Published, id: &str) -> Option<Value> {
+fn layer_node<'a>(published: &'a Published, id: &str) -> Option<&'a pm_model::Node> {
     let root = published.snapshot.root()?;
     let loc = pm_kernel::model::find_layer(root, id)?;
-    Some(pm_kernel::model::layer_at(root, &loc)?.to_value())
+    pm_kernel::model::layer_at(root, &loc)
 }
+fn node_string(node: &pm_model::Node) -> Option<&str> {
+    match node.kind() {
+        pm_model::NodeKind::String(value) => value.as_str(),
+        _ => None,
+    }
+}
+fn node_bool(node: Option<&pm_model::Node>) -> Option<bool> {
+    match node?.kind() {
+        pm_model::NodeKind::Bool(value) => Some(*value),
+        _ => None,
+    }
+}
+fn node_number(node: Option<&pm_model::Node>) -> Option<f64> {
+    match node?.kind() {
+        pm_model::NodeKind::Number(value) => Some(*value),
+        _ => None,
+    }
+}
+fn node_number_or_value(node: Option<&pm_model::Node>) -> Option<f64> {
+    node_number(node).or_else(|| node_number(node.and_then(|node| node.get("v"))))
+}
+fn layer_bool(published: &Published, id: &str, field: &str) -> Option<bool> {
+    node_bool(layer_node(published, id)?.get(field))
+}
+#[cfg(test)]
 fn kind(layer: &Value) -> Option<&str> {
     layer.get("type").and_then(Value::as_str)
+}
+/// Layer rows read from an immutable publication. Menu opening, command
+/// planning and command explanations often ask for the same rows in turn;
+/// scalar property-value revisions cannot change any field `LayerInfo`
+/// carries. One row set per thread is enough: a document switch replaces it.
+struct CachedLayers {
+    key: (u64, u64),
+    rows: Arc<Vec<LayerInfo>>,
+}
+thread_local! {
+    static PUBLISHED_LAYERS: std::cell::RefCell<Option<CachedLayers>> =
+        const { std::cell::RefCell::new(None) };
+}
+fn published_layers(published: &Published) -> Option<Arc<Vec<LayerInfo>>> {
+    let root = published.snapshot.root()?;
+    let latest = (published.snapshot.doc_id, published.revision());
+    PUBLISHED_LAYERS.with_borrow_mut(|cache| {
+        if let Some(cached) = cache.as_mut() {
+            let exact = cached.key == latest;
+            let row_neutral = cached.key.0 == latest.0
+                && cached.key.1 < latest.1
+                && crate::rows::only_row_neutral_values_since(
+                    published,
+                    cached.key.0,
+                    cached.key.1,
+                );
+            if exact || row_neutral {
+                // Advancing the key across row-neutral revisions shortens
+                // the next validation walk without changing what rows mean.
+                cached.key = latest;
+                return Some(cached.rows.clone());
+            }
+        }
+        let rows = Arc::new(list_layers(root, None));
+        *cache = Some(CachedLayers {
+            key: latest,
+            rows: rows.clone(),
+        });
+        Some(rows)
+    })
+}
+#[cfg(test)]
+fn clear_published_layers() {
+    PUBLISHED_LAYERS.with_borrow_mut(|cache| *cache = None);
 }
 /// A ripple, roll or slide made while the timeline shows tracks keeps every
 /// clip on the track it shows on (`TimingCommand::InTracks`); in the Layers
@@ -120,7 +178,12 @@ pub fn plan(name: &str, published: &Published, time: f64) -> Option<Plan> {
     let of_type = |wanted: &str| -> Vec<String> {
         selected
             .iter()
-            .filter(|id| layer(published, id).is_some_and(|l| kind(&l) == Some(wanted)))
+            .filter(|id| {
+                layer_node(published, id)
+                    .and_then(|layer| layer.get("type"))
+                    .and_then(node_string)
+                    == Some(wanted)
+            })
             .cloned()
             .collect()
     };
@@ -140,11 +203,9 @@ pub fn plan(name: &str, published: &Published, time: f64) -> Option<Plan> {
             if precomps.is_empty() {
                 return None;
             }
-            let all_on = precomps.iter().all(|id| {
-                layer(published, id)
-                    .and_then(|l| l.get("continuousRaster").and_then(Value::as_bool))
-                    == Some(true)
-            });
+            let all_on = precomps
+                .iter()
+                .all(|id| layer_bool(published, id, "continuousRaster") == Some(true));
             let commands = precomps
                 .into_iter()
                 .map(|layer_id| {
@@ -262,7 +323,9 @@ enum Source {
 /// map sources (an asset id, or `{compositionId}`), and world and terrain
 /// sources.
 fn visit_sources(layer: &mut Value, visit: &mut dyn FnMut(Source, &mut Value)) {
-    let Some(fields) = layer.as_object_mut() else { return };
+    let Some(fields) = layer.as_object_mut() else {
+        return;
+    };
     for (key, value) in fields.iter_mut() {
         match key.as_str() {
             Some("asset" | "assetId") => visit(Source::Asset, value),
@@ -324,7 +387,9 @@ fn references(layer: &Value, kind: Source) -> Vec<String> {
 }
 
 fn remap_fields(node: &mut Value, fields: &[&str], ids: &HashMap<String, String>) {
-    let Some(node) = node.as_object_mut() else { return };
+    let Some(node) = node.as_object_mut() else {
+        return;
+    };
     for field in fields {
         if let Some(value) = node.get_mut(*field)
             && let Some(id) = value.as_str().and_then(|id| ids.get(id))
@@ -334,7 +399,11 @@ fn remap_fields(node: &mut Value, fields: &[&str], ids: &HashMap<String, String>
     }
 }
 
-fn remap_sources(layer: &mut Value, assets: &HashMap<String, String>, comps: &HashMap<String, String>) {
+fn remap_sources(
+    layer: &mut Value,
+    assets: &HashMap<String, String>,
+    comps: &HashMap<String, String>,
+) {
     visit_sources(layer, &mut |kind, value| {
         let ids = if kind == Source::Asset { assets } else { comps };
         if let Some(id) = value.as_str().and_then(|id| ids.get(id)) {
@@ -372,7 +441,9 @@ fn copied_asset(
             .or_else(|| fields.get("path"))
             .and_then(Value::as_str)
             .map(Path::new);
-        let absolute = path.filter(|path| path.is_absolute()).map(Path::to_owned)
+        let absolute = path
+            .filter(|path| path.is_absolute())
+            .map(Path::to_owned)
             .or_else(|| resolved.map(Path::to_owned))
             .or_else(|| Some(published.path.as_deref()?.parent()?.join(path?)));
         if let Some(path) = absolute {
@@ -410,7 +481,12 @@ pub fn copy_layers(
     let open = published.snapshot.open_comp();
     let source_comp = pm_kernel::model::comp_node(root, open.as_deref())?;
     let layers: Vec<_> = pm_kernel::model::layers_of(source_comp)
-        .filter(|layer| layer.get("id").and_then(crate::node_string).is_some_and(|id| expanded.contains(id)))
+        .filter(|layer| {
+            layer
+                .get("id")
+                .and_then(crate::node_string)
+                .is_some_and(|id| expanded.contains(id))
+        })
         .map(pm_model::Node::to_value)
         .collect();
     if layers.is_empty() {
@@ -437,7 +513,10 @@ pub fn copy_layers(
         if !seen.insert(id.clone()) {
             continue;
         }
-        let Some(comp) = comps.and_then(|comps| comps.get(&id)).map(pm_model::Node::to_value) else {
+        let Some(comp) = comps
+            .and_then(|comps| comps.get(&id))
+            .map(pm_model::Node::to_value)
+        else {
             continue;
         };
         if let Some(layers) = comp.get("layers").and_then(Value::as_array) {
@@ -448,7 +527,12 @@ pub fn copy_layers(
     if let Some(records) = root.get("assets") {
         for id in assets {
             if let Some(asset) = records.get(&id).and_then(|node| {
-                copied_asset(published, &id, node.to_value(), originals.get(&id).map(PathBuf::as_path))
+                copied_asset(
+                    published,
+                    &id,
+                    node.to_value(),
+                    originals.get(&id).map(PathBuf::as_path),
+                )
             }) {
                 clipboard.assets.insert(id, asset);
             }
@@ -465,18 +549,31 @@ impl CopiedLayers {
             return Some(plan);
         }
         let root = target.snapshot.root()?;
-        let asset_ids = self.assets.keys().map(|id| {
-            let taken = root.get("assets").is_some_and(|assets| assets.get(id).is_some())
-                || target.media.get(id).is_some();
-            (id.clone(), if taken { new_id("A") } else { id.clone() })
-        }).collect::<HashMap<_, _>>();
-        let comp_ids = self.comps.keys().map(|id| {
-            let taken = root.get("comps").is_some_and(|comps| comps.get(id).is_some())
-                || root.get("id").and_then(crate::node_string) == Some(id);
-            (id.clone(), if taken { new_id("C") } else { id.clone() })
-        }).collect::<HashMap<_, _>>();
+        let asset_ids = self
+            .assets
+            .keys()
+            .map(|id| {
+                let taken = root
+                    .get("assets")
+                    .is_some_and(|assets| assets.get(id).is_some())
+                    || target.media.get(id).is_some();
+                (id.clone(), if taken { new_id("A") } else { id.clone() })
+            })
+            .collect::<HashMap<_, _>>();
+        let comp_ids = self
+            .comps
+            .keys()
+            .map(|id| {
+                let taken = root
+                    .get("comps")
+                    .is_some_and(|comps| comps.get(id).is_some())
+                    || root.get("id").and_then(crate::node_string) == Some(id);
+                (id.clone(), if taken { new_id("C") } else { id.clone() })
+            })
+            .collect::<HashMap<_, _>>();
         let taken = |id: &str| {
-            root.get("assets").is_some_and(|assets| assets.get(id).is_some())
+            root.get("assets")
+                .is_some_and(|assets| assets.get(id).is_some())
                 || target.media.get(id).is_some()
         };
         let mut commands = Vec::new();
@@ -507,16 +604,19 @@ impl CopiedLayers {
                     remap_fields(source, &["id"], &source_ids);
                 }
             }
-            commands.push(MediaCommand::AddCopy {
-                asset_id,
-                asset: record,
-                media: copied.media.clone(),
-                originals: copied
-                    .originals
-                    .iter()
-                    .map(|(source, media)| (source_ids[source].clone(), media.clone()))
-                    .collect(),
-            }.into());
+            commands.push(
+                MediaCommand::AddCopy {
+                    asset_id,
+                    asset: record,
+                    media: copied.media.clone(),
+                    originals: copied
+                        .originals
+                        .iter()
+                        .map(|(source, media)| (source_ids[source].clone(), media.clone()))
+                        .collect(),
+                }
+                .into(),
+            );
         }
         let mut layer_ids = HashMap::new();
         for comp in self.comps.values() {
@@ -525,14 +625,18 @@ impl CopiedLayers {
                     if let Some(id) = layer.get("id").and_then(Value::as_str)
                         && pm_kernel::model::find_layer(root, id).is_some()
                     {
-                        layer_ids.entry(id.to_owned()).or_insert_with(|| new_id("L"));
+                        layer_ids
+                            .entry(id.to_owned())
+                            .or_insert_with(|| new_id("L"));
                     }
                 }
             }
         }
         for (id, comp) in &self.comps {
             let mut comp = comp.clone();
-            let Some(fields) = comp.as_object_mut() else { continue };
+            let Some(fields) = comp.as_object_mut() else {
+                continue;
+            };
             let comp_id = comp_ids[id].clone();
             fields.insert("id", Value::from(comp_id.as_str()));
             fields.remove("folder");
@@ -540,9 +644,17 @@ impl CopiedLayers {
                 for layer in layers {
                     remap_sources(layer, &asset_ids, &comp_ids);
                     remap_fields(layer, &["id", "group", "parent", "matteSource"], &layer_ids);
-                    if let Some(effects) = layer.as_object_mut().and_then(|layer| layer.get_mut("fx")).and_then(Value::as_array_mut) {
+                    if let Some(effects) = layer
+                        .as_object_mut()
+                        .and_then(|layer| layer.get_mut("fx"))
+                        .and_then(Value::as_array_mut)
+                    {
                         for effect in effects {
-                            if let Some(inputs) = effect.as_object_mut().and_then(|effect| effect.get_mut("inputs")).and_then(Value::as_object_mut) {
+                            if let Some(inputs) = effect
+                                .as_object_mut()
+                                .and_then(|effect| effect.get_mut("inputs"))
+                                .and_then(Value::as_object_mut)
+                            {
                                 for (_, input) in inputs.iter_mut() {
                                     remap_fields(input, &["layerId"], &layer_ids);
                                 }
@@ -551,9 +663,16 @@ impl CopiedLayers {
                     }
                 }
             }
-            commands.push(CompCommand::AddCopy { comp_id, composition: comp }.into());
+            commands.push(
+                CompCommand::AddCopy {
+                    comp_id,
+                    composition: comp,
+                }
+                .into(),
+            );
         }
-        if let Some(Command::Layer(LayerCommand::Paste { layers, .. })) = plan.commands.first_mut() {
+        if let Some(Command::Layer(LayerCommand::Paste { layers, .. })) = plan.commands.first_mut()
+        {
             for layer in layers {
                 remap_sources(layer, &asset_ids, &comp_ids);
             }
@@ -672,14 +791,14 @@ fn timeline_owned(name: &str) -> bool {
 }
 /// What a layer of the open composition is to the layer menu.
 struct Facts {
-    layers: Vec<LayerInfo>,
+    layers: Arc<Vec<LayerInfo>>,
     /// The menu's layers, top of the stack first: the selection when the
     /// pressed layer is in it, else that layer alone.
     selected: Vec<LayerInfo>,
 }
 impl Facts {
     fn read(published: &Published, pressed: Option<&str>) -> Option<Self> {
-        let layers = list_layers(published.snapshot.root()?, None);
+        let layers = published_layers(published)?;
         let mut chosen: HashSet<&str> = published
             .selection
             .layers()
@@ -707,7 +826,9 @@ impl Facts {
     }
     fn cuttable(&self) -> bool {
         let expanded = self.expanded();
-        self.layers.iter().all(|l| !expanded.contains(l.id.as_str()) || !l.effectively_locked)
+        self.layers
+            .iter()
+            .all(|l| !expanded.contains(l.id.as_str()) || !l.effectively_locked)
     }
     fn info(&self, id: &str) -> Option<&LayerInfo> {
         self.layers.iter().find(|l| l.id == id)
@@ -715,7 +836,7 @@ impl Facts {
     /// The selection with everything inside its groups (`PM.expandGroups`).
     fn expanded(&self) -> HashSet<&str> {
         let mut members: HashMap<&str, Vec<&str>> = HashMap::new();
-        for layer in &self.layers {
+        for layer in self.layers.iter() {
             if let Some(group) = layer.group.as_deref() {
                 members.entry(group).or_default().push(&layer.id);
             }
@@ -788,7 +909,7 @@ pub fn host_rows(
         "layer-mattes" => {
             let loc = pm_kernel::model::find_layer(root, layer)?;
             let mut mirror = pm_kernel::QueryMirror::new(published);
-            for candidate in &list_layers(root, None) {
+            for candidate in published_layers(published)?.iter() {
                 if relation_at(&mut mirror, &loc, "validMatteSource", ("id", &candidate.id)) {
                     rows.push(json!({"v": candidate.id, "label": label(candidate)}));
                 }
@@ -980,11 +1101,11 @@ fn matte_pair(published: &Published, facts: &Facts) -> Option<(String, String)> 
     .then(|| (top.id.clone(), bottom.id.clone()))
 }
 /// A video layer's embedded soundtrack: `Some(muted)` while it has one.
-fn embedded_audio(layer: &Value) -> Option<bool> {
+fn embedded_audio(layer: &pm_model::Node) -> Option<bool> {
     let content = layer.get("d")?;
-    (kind(layer) == Some("video")
-        && content.get("embeddedAudio").and_then(Value::as_bool) == Some(true))
-    .then(|| content.get("audioMuted").and_then(Value::as_bool) == Some(true))
+    (layer.get("type").and_then(node_string) == Some("video")
+        && node_bool(content.get("embeddedAudio")) == Some(true))
+    .then(|| node_bool(content.get("audioMuted")) == Some(true))
 }
 /// The `on` switch as the viewer shows it at `time` (it can be animated).
 fn shown(published: &Published, info: &LayerInfo, time: f64) -> bool {
@@ -999,7 +1120,12 @@ fn shown(published: &Published, info: &LayerInfo, time: f64) -> bool {
 /// (`layer-menu.ts`): the same rows in the same order, shown and enabled by
 /// the same rules. Each row is a command with its arguments; `null` is a
 /// separator and `children` a submenu. Preorder positions identify rows.
-pub fn layer_menu(published: &Published, pressed: &str, time: f64, can_paste: bool) -> Vec<serde_json::Value> {
+pub fn layer_menu(
+    published: &Published,
+    pressed: &str,
+    time: f64,
+    can_paste: bool,
+) -> Vec<serde_json::Value> {
     use serde_json::json;
     let Some(facts) = Facts::read(published, Some(pressed)) else {
         return vec![];
@@ -1117,7 +1243,7 @@ pub fn layer_menu(published: &Published, pressed: &str, time: f64, can_paste: bo
         ));
     }
     if let [only] = facts.selected.as_slice()
-        && let Some(muted) = layer(published, &only.id).as_ref().and_then(embedded_audio)
+        && let Some(muted) = layer_node(published, &only.id).and_then(embedded_audio)
     {
         let label = if muted { "Unmute Audio" } else { "Mute Audio" };
         rows.push(plain(label, "toggleAudioMute"));
@@ -1138,8 +1264,7 @@ pub fn layer_menu(published: &Published, pressed: &str, time: f64, can_paste: bo
         editable,
     ));
     // Shy has no row button: the row menu and the Layer menu keep it.
-    let shy = layer(published, &target.id).and_then(|l| l.get("shy").and_then(Value::as_bool))
-        == Some(true);
+    let shy = layer_bool(published, &target.id, "shy") == Some(true);
     rows.push(row(
         if shy { "Unshy" } else { "Shy" },
         "toggleShy",
@@ -1155,20 +1280,19 @@ pub fn layer_menu(published: &Published, pressed: &str, time: f64, can_paste: bo
     // v1's 3D Layer: the same switch as the timeline row's; audio and
     // adjustment layers have no depth.
     if every(&|l| !matches!(l.kind.as_str(), "audio" | "adjustment")) {
-        let on = facts.selected.iter().all(|l| {
-            layer(published, &l.id).and_then(|v| v.get("threeD").and_then(Value::as_bool))
-                == Some(true)
-        });
+        let on = facts
+            .selected
+            .iter()
+            .all(|l| layer_bool(published, &l.id, "threeD") == Some(true));
         let mut depth = row("3D Layer", "toggleThreeD", json!([!on]), editable);
         depth["checked"] = json!(on);
         rows.push(depth);
     }
     if every(&|l| l.kind == "precomp") {
-        let on = facts.selected.iter().all(|l| {
-            layer(published, &l.id)
-                .and_then(|v| v.get("continuousRaster").and_then(Value::as_bool))
-                == Some(true)
-        });
+        let on = facts
+            .selected
+            .iter()
+            .all(|l| layer_bool(published, &l.id, "continuousRaster") == Some(true));
         let mut raster = plain("Continuously Rasterize", "toggleContinuousRaster");
         raster["checked"] = json!(on);
         rows.push(raster);
@@ -1267,11 +1391,11 @@ fn selection_plan(ids: Vec<String>) -> Plan {
 fn comp_number(published: &Published, key: &str) -> Option<f64> {
     let root = published.snapshot.root()?;
     let open = pm_kernel::model::open_comp_id(root);
-    pm_kernel::model::comp_node(root, open.as_deref())
-        .or_else(|| pm_kernel::model::comp_node(root, None))?
-        .get(key)?
-        .to_value()
-        .as_f64()
+    node_number(
+        pm_kernel::model::comp_node(root, open.as_deref())
+            .or_else(|| pm_kernel::model::comp_node(root, None))?
+            .get(key),
+    )
 }
 /// The Text tool follows v1 in Layers; Tracks titles use five seconds.
 /// New Text also uses this in Tracks, keeping its v1 menu rule in Layers.
@@ -1279,7 +1403,19 @@ pub(crate) fn text_layer_duration(published: &Published, time: f64) -> Option<f6
     let fps = comp_number(published, "fps").unwrap_or(30.).max(1.);
     let from = (time * fps).round() / fps;
     let remaining = (comp_number(published, "dur")? - from).max(1. / fps);
-    Some(if published.ui_state.timeline.get("mode").and_then(Value::as_str) == Some("tracks") { remaining.min(5.) } else { remaining })
+    Some(
+        if published
+            .ui_state
+            .timeline
+            .get("mode")
+            .and_then(Value::as_str)
+            == Some("tracks")
+        {
+            remaining.min(5.)
+        } else {
+            remaining
+        },
+    )
 }
 fn new_layer(published: &Published, kind: &str, name: &str, centred: bool, time: f64) -> Plan {
     let label = match kind {
@@ -1304,7 +1440,18 @@ fn new_layer(published: &Published, kind: &str, name: &str, centred: bool, time:
             (Some(from), Some((dur - from).max(1.)))
         })
         .unwrap_or((None, None));
-    let duration = if kind == "text" && published.ui_state.timeline.get("mode").and_then(Value::as_str) == Some("tracks") { text_layer_duration(published, time).or(duration) } else { duration };
+    let duration = if kind == "text"
+        && published
+            .ui_state
+            .timeline
+            .get("mode")
+            .and_then(Value::as_str)
+            == Some("tracks")
+    {
+        text_layer_duration(published, time).or(duration)
+    } else {
+        duration
+    };
     let add = AddLayer {
         id: id.clone(),
         layer_type: kind.into(),
@@ -1551,11 +1698,13 @@ fn work_area(published: &Published) -> Option<(f64, f64)> {
     let root = published.snapshot.root()?;
     let open = pm_kernel::model::open_comp_id(root);
     let comp = pm_kernel::model::comp_node(root, open.as_deref())
-        .or_else(|| pm_kernel::model::comp_node(root, None))?
-        .to_value();
-    let work = comp.get("work").and_then(Value::as_array);
-    let at = |i: usize| work.and_then(|w| w.get(i)).and_then(Value::as_f64);
-    Some((at(0).unwrap_or(0.), at(1).or(comp.get("dur")?.as_f64())?))
+        .or_else(|| pm_kernel::model::comp_node(root, None))?;
+    let work = comp.get("work");
+    let at = |i: usize| node_number(work.and_then(|w| w.at(i)));
+    // As before, a malformed composition without a numeric duration has no
+    // work area, even when its explicit work-end value is present.
+    let duration = node_number(comp.get("dur"))?;
+    Some((at(0).unwrap_or(0.), at(1).unwrap_or(duration)))
 }
 /// Cmd+V layers: the block keeps its timing and starts at the playhead.
 pub fn paste_plan(layers: Vec<Value>, time: f64, foreign: bool) -> Plan {
@@ -1586,8 +1735,7 @@ pub fn paste_plan(layers: Vec<Value>, time: f64, foreign: bool) -> Plan {
 pub fn nothing_reason(name: &str, published: &Published) -> Option<&'static str> {
     match name {
         "slipLayers" => {
-            let root = published.snapshot.root()?;
-            let layers = list_layers(root, None);
+            let layers = published_layers(published)?;
             let selected = published.selection.layers();
             let media = layers
                 .iter()
@@ -1605,7 +1753,7 @@ pub fn command_plan(
     published: &Published,
     time: f64,
 ) -> Option<Plan> {
-    let layers = list_layers(published.snapshot.root()?, None);
+    let layers = published_layers(published)?;
     let selected = published.selection.layers().to_vec();
     if name == "palette.selectLayer" {
         let id = args.first()?.as_str()?;
@@ -1637,7 +1785,7 @@ pub fn command_plan(
             };
             let target = args.first()?.as_str()?;
             let side = args.get(1)?.as_str()?;
-            let clip = layer(published, target)?;
+            let clip = layer_node(published, target)?;
             let edge = if side == "in" {
                 Edge::In
             } else if side == "out" {
@@ -1651,9 +1799,10 @@ pub fn command_plan(
                 "transitionOut"
             };
             let transition = clip.get(field)?;
-            let mut spec = transition_edges::builtin_spec(transition.get("type")?.as_str()?)?;
+            let mut spec =
+                transition_edges::builtin_spec(transition.get("type").and_then(node_string)?)?;
             spec.duration = Some(args.get(2)?.as_f64()?);
-            let command = if let Some(peer) = transition.get("paired").and_then(Value::as_str) {
+            let command = if let Some(peer) = transition.get("paired").and_then(node_string) {
                 let (left, right) = if edge == Edge::In {
                     (peer.into(), target.into())
                 } else {
@@ -2006,14 +2155,11 @@ pub fn command_plan(
             })
             .into_iter()
             .filter_map(|layer_id| {
-                let l = layer(published, &layer_id)?;
+                let l = layer_node(published, &layer_id)?;
                 let content = |key: &str, fallback: f64| {
-                    l.get("d")
-                        .and_then(|d| d.get(key))
-                        .and_then(|v| v.as_f64().or_else(|| v.get("v")?.as_f64()))
-                        .unwrap_or(fallback)
+                    node_number_or_value(l.get("d").and_then(|d| d.get(key))).unwrap_or(fallback)
                 };
-                let rate = if l.get("type").and_then(Value::as_str) == Some("video") {
+                let rate = if l.get("type").and_then(node_string) == Some("video") {
                     content("speed", 1.).max(0.0001)
                 } else {
                     1.
@@ -2258,9 +2404,9 @@ fn layer_menu_plan(
             if facts.selected.len() != 1 {
                 return None;
             }
-            let video = layer(published, &first.id)?;
-            let muted = embedded_audio(&video)?;
-            let content = video.get("d")?;
+            let video = layer_node(published, &first.id)?;
+            let muted = embedded_audio(video)?;
+            let content = video.get("d")?.to_value();
             let patch = |key: &str, on: bool| -> Command {
                 let mut patch = Map::new();
                 patch.insert(key, Value::Bool(on));
@@ -2354,10 +2500,10 @@ fn layer_menu_plan(
         }
         "toggleThreeD" => {
             // On for every selected layer unless all are 3D already.
-            let all = facts.selected.iter().all(|l| {
-                layer(published, &l.id).and_then(|v| v.get("threeD").and_then(Value::as_bool))
-                    == Some(true)
-            });
+            let all = facts
+                .selected
+                .iter()
+                .all(|l| layer_bool(published, &l.id, "threeD") == Some(true));
             let depth = asked.unwrap_or(!all);
             Some(plain(
                 "3D Layer",
@@ -2471,7 +2617,10 @@ pub(crate) fn disabled_indexed(
     for name in ["copyLayers", "delete"] {
         set(name, chosen || keys);
     }
-    set("cutLayers", (chosen || keys) && selected.iter().all(|l| !l.effectively_locked));
+    set(
+        "cutLayers",
+        (chosen || keys) && selected.iter().all(|l| !l.effectively_locked),
+    );
     for name in [
         "nudgeKeyframes",
         "easyEase",
@@ -2533,7 +2682,9 @@ pub(crate) fn disabled_indexed(
     // command's key was silent).
     set(
         "slipLayers",
-        selected.iter().any(|l| !l.effectively_locked && l.kind != "group"),
+        selected
+            .iter()
+            .any(|l| !l.effectively_locked && l.kind != "group"),
     );
     set("speedDuration", free(&["video", "audio"]));
     for name in ["timeRemapLayers", "freezeFrame", "reverseLayers"] {
@@ -2670,11 +2821,15 @@ pub fn waits_for_project(name: &str) -> bool {
 /// The sheet's starting state; Leave All Attributes needs one layer with a source.
 pub fn precompose_draft(published: &Published) -> Option<PrecomposeDraft> {
     let selected = published.selection.layers();
-    let first = layer(published, selected.first()?)?;
-    let can_leave = selected.len() == 1 && kind(&first).is_some_and(can_leave_attributes);
+    let first = layer_node(published, selected.first()?)?;
+    let can_leave = selected.len() == 1
+        && first
+            .get("type")
+            .and_then(node_string)
+            .is_some_and(can_leave_attributes);
     Some(PrecomposeDraft {
         name: next_name(published.snapshot.root()?, "Pre-comp"),
-        layer_name: first.get("name").and_then(Value::as_str).map(str::to_owned),
+        layer_name: first.get("name").and_then(node_string).map(str::to_owned),
         can_leave,
         leave: false,
         adjust_duration: false,
@@ -2734,6 +2889,150 @@ pub(crate) mod commands_tests;
 #[cfg(test)]
 #[path = "layer_commands_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod publication_layer_cache_tests {
+    use super::*;
+    use pm_kernel::{Change, ChangeCause, OpenEntryInfo, Origin};
+    use pm_model::{Op, Patch, PathPart, Value};
+
+    fn publication() -> Published {
+        let stored = pm_model::json::parse(
+            r##"{"id":"commands","name":"Commands","w":100,"h":100,"fps":30,"dur":2,
+               "assets":{},"comps":{},"layers":[{"id":"a","name":"A","type":"shape",
+               "from":0,"dur":1,"p":{"position.x":{"v":0,"kf":[{"t":0,"v":0}]}},"d":{}}]}"##,
+        )
+        .unwrap();
+        let mut published = pm_kernel::detached_publication("commands", stored);
+        published.entry = Some(OpenEntryInfo {
+            id: 1,
+            label: "Drag".into(),
+            depth: 1,
+            source_edit_live: false,
+        });
+        published
+    }
+
+    fn rewritten(base: &Published, path: Vec<PathPart>, value: Value) -> Published {
+        let mut next = base.clone();
+        let revision = base.revision() + 1;
+        next.snapshot.revision = revision;
+        let op: Op = Patch::set(path, value).into();
+        next.changes = vec![Arc::new(Change {
+            doc_id: base.snapshot.doc_id,
+            base_revision: base.revision(),
+            revision,
+            ops: vec![op].into(),
+            cause: ChangeCause::Edit {
+                label: "Edit".into(),
+                origin: Origin::Interface,
+            },
+        })]
+        .into();
+        next
+    }
+
+    #[test]
+    fn transform_revisions_reuse_command_rows_and_structure_rebuilds_them() {
+        clear_published_layers();
+        let base = publication();
+        let first = published_layers(&base).unwrap();
+        assert_eq!(first.len(), 1);
+        assert_eq!(key_count(&base, &["a".into()]), 1);
+        let dragged = rewritten(
+            &base,
+            vec![
+                "layers".into(),
+                0_usize.into(),
+                "p".into(),
+                "position.x".into(),
+                "v".into(),
+            ],
+            Value::Number(24.),
+        );
+        let reused = published_layers(&dragged).unwrap();
+        assert!(Arc::ptr_eq(&first, &reused));
+        assert_eq!(reused[0].id, "a");
+
+        let opacity = rewritten(
+            &dragged,
+            vec![
+                "layers".into(),
+                0_usize.into(),
+                "p".into(),
+                "opacity".into(),
+                "v".into(),
+            ],
+            Value::Number(42.),
+        );
+        let reused = published_layers(&opacity).unwrap();
+        assert!(Arc::ptr_eq(&first, &reused));
+
+        let renamed = rewritten(
+            &opacity,
+            vec!["layers".into(), 0_usize.into(), "name".into()],
+            Value::String("renamed".into()),
+        );
+        let rebuilt = published_layers(&renamed).unwrap();
+        assert!(!Arc::ptr_eq(&first, &rebuilt));
+        assert_eq!(rebuilt.len(), 1);
+        clear_published_layers();
+    }
+}
+
+#[cfg(test)]
+mod key_count_tests {
+    use super::*;
+
+    fn legacy_keys(value: &Value) -> usize {
+        match value {
+            Value::Object(map) => map
+                .iter()
+                .map(|(key, value)| match value {
+                    Value::Array(keys) if key == "kf" => keys.len(),
+                    other => legacy_keys(other),
+                })
+                .sum(),
+            Value::Array(items) => items.iter().map(legacy_keys).sum(),
+            _ => 0,
+        }
+    }
+
+    #[test]
+    fn baked_layers_are_counted_in_place_not_cloned() {
+        let keys: Vec<_> = (0..1_000)
+            .map(|i| {
+                serde_json::json!({"i":format!("k{i}"),"t":i as f64 / 30.,"v":i,"eo":[0,0],"ei":[1,1]})
+            })
+            .collect();
+        let project = serde_json::json!({
+            "id":"key-count","assets":{},"comps":{},
+            "layers":[{"id":"baked","type":"shape","from":0,"dur":5,
+                "p":{"position.x":{"v":0,"kf":keys}},"d":{}}]
+        });
+        let stored = pm_model::json::parse(&project.to_string()).unwrap();
+        let published = pm_kernel::detached_publication("key-count", stored);
+        let layer = layer_node(&published, "baked").unwrap();
+        fn median(mut count: impl FnMut() -> usize) -> std::time::Duration {
+            let mut samples = Vec::new();
+            for _ in 0..11 {
+                let start = std::time::Instant::now();
+                assert_eq!(count(), 1_000);
+                samples.push(start.elapsed());
+            }
+            samples.sort_unstable();
+            samples[samples.len() / 2]
+        }
+        let before = median(|| legacy_keys(&layer.to_value()));
+        let ids = vec!["baked".to_owned()];
+        let after = median(|| key_count(&published, &ids));
+        eprintln!(
+            "1,000-key layer count median: clone+walk {:.6} ms, in-place {:.6} ms",
+            before.as_secs_f64() * 1e3,
+            after.as_secs_f64() * 1e3
+        );
+    }
+}
 
 #[cfg(test)]
 mod parent_filter_tests {
@@ -2899,14 +3198,11 @@ pub fn transition_requests(plan: &Plan) -> Vec<(String, f64)> {
 }
 pub fn transition_notice(published: &Published, requests: &[(String, f64)]) -> Option<String> {
     for (id, requested) in requests {
-        let clip = layer(published, id)?;
+        let clip = layer_node(published, id)?;
         let transition = clip.get("transitionOut")?;
-        let root = published.snapshot.root()?;
-        let loc = pm_kernel::model::find_layer(root, id)?;
-        let node = pm_kernel::model::layer_at(root, &loc)?;
         let fitted = pm_kernel::commands::transition_edges::fitted_edge(
-            root,
-            node,
+            published.snapshot.root()?,
+            clip,
             pm_kernel::commands::effects::Edge::Out,
         )?;
         let duration = fitted.duration;
@@ -2914,8 +3210,8 @@ pub fn transition_notice(published: &Published, requests: &[(String, f64)]) -> O
         // Shortening scales both span and offset. Only a change in cut
         // alignment (such as a zero handle forcing the span to one side)
         // is a shift; a zero-width plain cut has no alignment to report.
-        let intended_duration = transition.get("dur")?.as_f64()?;
-        let intended_offset = transition.get("offset")?.as_f64()?;
+        let intended_duration = node_number(transition.get("dur"))?;
+        let intended_offset = node_number(transition.get("offset"))?;
         let shifted =
             duration > 0. && (offset / duration - intended_offset / intended_duration).abs() > 1e-6;
         let shortened = duration < *requested - 1e-6;

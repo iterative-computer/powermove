@@ -162,7 +162,13 @@ pub fn clip_levels(
                         (((at + i as i64) as f64 * exact / rate) as usize).min(peak.len() - 1);
                     for (c, samples) in scratch.iter().enumerate() {
                         let v = samples[i];
-                        let slots: &[usize] = if mono { &[0, 1] } else if c == 0 { &[0] } else { &[1] };
+                        let slots: &[usize] = if mono {
+                            &[0, 1]
+                        } else if c == 0 {
+                            &[0]
+                        } else {
+                            &[1]
+                        };
                         for &slot in slots {
                             let p = &mut peak[bucket][slot];
                             *p = p.max(v.abs().min(1.0));
@@ -179,7 +185,11 @@ pub fn clip_levels(
             .zip(&counts)
             .map(|(s, n)| {
                 let r = |k: usize| {
-                    if n[k] == 0 { 0.0 } else { ((s[k] / f64::from(n[k])).sqrt() as f32).min(1.0) }
+                    if n[k] == 0 {
+                        0.0
+                    } else {
+                        ((s[k] / f64::from(n[k])).sqrt() as f32).min(1.0)
+                    }
                 };
                 [r(0), r(1)]
             })

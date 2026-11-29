@@ -616,9 +616,8 @@ impl Tasks {
                 child.ended = None;
                 if child.result.replace(result.clone()).is_none()
                     && let Some(task) = state.scope.note(&run, |task| {
-                        task["progress"] = json!(
-                            "The task result could not be saved yet. Powermove keeps trying."
-                        );
+                        task["progress"] =
+                            json!("The task result could not be saved yet. Forge keeps trying.");
                     })
                 {
                     Self::emit(runs, &root, task);

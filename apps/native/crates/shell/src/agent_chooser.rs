@@ -1706,7 +1706,7 @@ mod tests {
                 Row {
                     disabled: true,
                     detail: "Coming later".into(),
-                    ..row(Part::Heading, "Aerolite")
+                    ..row(Part::Heading, "Forge Aerolite")
                 },
                 row(Part::Effort, "High"),
             ],
@@ -1835,7 +1835,7 @@ mod tests {
     fn a_request_becomes_rows_and_the_usage_monitor() {
         let spec = Spec::from_request(&serde_json::json!({
             "placeholder": "Search models…",
-            "usage": [["Credits", "812 of 1,000 left"], ["Plan", "Aerolite"]],
+            "usage": [["Credits", "812 of 1,000 left"], ["Plan", "Forge Aerolite"]],
             "options": [
                 {"kind": "harness", "label": "Codex", "icon": "provider.chatgpt", "checked": true, "stays": true},
                 {"kind": "model", "label": "GPT Sol", "checked": true},
@@ -1848,7 +1848,7 @@ mod tests {
             spec.usage,
             vec![
                 ("Credits".to_owned(), "812 of 1,000 left".to_owned()),
-                ("Plan".to_owned(), "Aerolite".to_owned())
+                ("Plan".to_owned(), "Forge Aerolite".to_owned())
             ]
         );
         assert_eq!(spec.rows[0].part, Some(Part::Harness));

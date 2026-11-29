@@ -245,7 +245,7 @@ archives or decisions.
 | `requires_trusted_realm` | Surface | Title/message | Buttons (in order) | Default / cancel |
 |---|---|---|---|---|
 | false | Window-modal sheet, attached below the toolbar | `Allow “Glass Blur” To:` (substitute signed display name) | `Don’t Allow`, `Allow` | Allow / Don’t Allow |
-| true | System `NSAlert`, warning style and warning symbol | `Give Glass Blur full access to Powermove?` (substitute signed display name) | `Trust`, `Cancel` | Cancel / Cancel |
+| true | System `NSAlert`, warning style and warning symbol | `Give Glass Blur full access to Forge?` (substitute signed display name) | `Trust`, `Cancel` | Cancel / Cancel |
 
 The isolated sheet has one row per requested permission: SF Symbol, name and
 detail from `PERMISSION_COPY` in `permission/presentation.rs`. This is the
@@ -270,7 +270,7 @@ omit an icon. `presentation()` always returns a title and publisher line:
 
 | Missing | Shown |
 |---|---|
-| Extension name | Sheet `Allow This Extension To:`; alert `Give this extension full access to Powermove?` |
+| Extension name | Sheet `Allow This Extension To:`; alert `Give this extension full access to Forge?` |
 | Publisher name | `From an unidentified developer` (no badge) |
 | Icon | SF Symbol `puzzlepiece.extension` (`icon_symbol`), `secondary` colour |
 

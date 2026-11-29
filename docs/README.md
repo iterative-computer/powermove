@@ -1,8 +1,11 @@
-# Powermove docs
+# Forge docs
 
-Design and architecture notes for Powermove V2, the native Rust app. Start with
+Design and architecture notes for Forge V2, the native Rust app. Start with
 the [repository README](../README.md) for building and contributing. Paths in
-these docs are relative to the repository root unless they are links.
+these docs are relative to the repository root unless they are links. Product copy uses
+Forge. Historical and parity documents keep Powermove when referring to Powermove 1
+or frozen v1.2.0 behavior; compatibility identifiers such as `powermove-v4`,
+`powermove://`, and `POWERMOVE_*` are unchanged.
 
 ## Architecture
 
@@ -81,4 +84,4 @@ these docs are relative to the repository root unless they are links.
 
 ## Release
 
-- [Releasing Powermove V2](native/release.md).
+- [Releasing Forge V2](native/release.md).

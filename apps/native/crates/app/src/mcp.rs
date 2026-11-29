@@ -34,9 +34,15 @@ pub fn still(project: &str, time: f64, width: u32) -> std::result::Result<Vec<u8
     let out = automation
         .lock()
         .map_err(|_| "Frame capture is unavailable.".to_owned())?
-        .render(project, &serde_json::json!({"times": [time], "width": width}))
+        .render(
+            project,
+            &serde_json::json!({"times": [time], "width": width}),
+        )
         .map_err(|e| e.to_string())?;
-    let image = out.images.first().ok_or("The frame couldn't be rendered.")?;
+    let image = out
+        .images
+        .first()
+        .ok_or("The frame couldn't be rendered.")?;
     base64::engine::general_purpose::STANDARD
         .decode(&image.data)
         .map_err(|e| e.to_string())
@@ -44,10 +50,18 @@ pub fn still(project: &str, time: f64, width: u32) -> std::result::Result<Vec<u8
 
 pub(crate) fn aero_launcher() -> pm_agents::aero::Launcher {
     pm_agents::aero::Launcher(Arc::new(|request, scope, token| {
-        let host = STILLS.get().ok_or("Powermove's tool host is still starting.")?;
-        let project = request.project.as_deref().ok_or("Open a project to use Aero.")?;
+        let host = STILLS.get().ok_or("Forge's tool host is still starting.")?;
+        let project = request
+            .project
+            .as_deref()
+            .ok_or("Open a project to use Aero.")?;
         pm_mcp::session::aero_tools::Tools::open(
-            host.clone(), project, None, scope, request.access, Some(token),
+            host.clone(),
+            project,
+            None,
+            scope,
+            request.access,
+            Some(token),
         )
         .map(|tools| Box::new(tools) as Box<dyn pm_agents::aero::Session>)
         .map_err(|e| e.to_string())

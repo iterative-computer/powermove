@@ -1,6 +1,6 @@
 # Panel specs — shared rules
 
-Status: **build specs** for the Powermove Native panels. Owner: design lead.
+Status: **build specs** for the Forge panels. Owner: design lead.
 Governing documents: [language.md](../language.md) (look),
 [tokens.md](../tokens.md) (values), review-checklist.md
 (gate), [w1-keymap.md](../../w1-keymap.md) and
@@ -25,7 +25,7 @@ string or a behaviour.
 | [export-sheet.md](export-sheet.md) | Export sheet | Export |
 
 Precedence when sources disagree: **v1.2.0 wins on behaviour and shortcuts;
-HIG wins on placement and look; language.md wins over both on Powermove's own
+HIG wins on placement and look; language.md wins over both on Forge's own
 look** (accent, density, neutral grey). Every spec cites the v1.2.0 file it
 ports.
 

@@ -276,7 +276,10 @@ pub fn install(
         app_version: app_version.into(),
         integrity: Some(pin.integrity.clone()),
     };
-    atomic_write(&target.join("installed.json"), &serde_json::to_vec(&installed)?)?;
+    atomic_write(
+        &target.join("installed.json"),
+        &serde_json::to_vec(&installed)?,
+    )?;
     sync_tree(&target)?;
     #[cfg(unix)]
     {
@@ -355,7 +358,10 @@ pub fn prune_inactive(root: &Path, provider: Runtime) -> io::Result<usize> {
             continue;
         }
         let path = entry.path();
-        if active.as_ref().is_some_and(|a| fs::canonicalize(&path).ok().as_ref() == Some(a)) {
+        if active
+            .as_ref()
+            .is_some_and(|a| fs::canonicalize(&path).ok().as_ref() == Some(a))
+        {
             continue;
         }
         if entry.file_type()?.is_dir() && fs::remove_dir_all(&path).is_ok() {
@@ -370,9 +376,9 @@ fn exclude_from_backup(path: &Path) {
     use std::os::unix::ffi::OsStrExt;
     // Standard macOS `NSURLIsExcludedFromBackupKey` binary plist ("com.apple.backupd").
     const EXCLUDE_PLIST: [u8; 61] = [
-        98, 112, 108, 105, 115, 116, 48, 48, 95, 16, 17, 99, 111, 109, 46, 97, 112, 112, 108,
-        101, 46, 98, 97, 99, 107, 117, 112, 100, 8, 0, 0, 0, 0, 0, 0, 1, 1, 0, 0, 0, 0, 0, 0, 0,
-        1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 28,
+        98, 112, 108, 105, 115, 116, 48, 48, 95, 16, 17, 99, 111, 109, 46, 97, 112, 112, 108, 101,
+        46, 98, 97, 99, 107, 117, 112, 100, 8, 0, 0, 0, 0, 0, 0, 1, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 28,
     ];
     let Ok(c_path) = CString::new(path.as_os_str().as_bytes()) else {
         return;

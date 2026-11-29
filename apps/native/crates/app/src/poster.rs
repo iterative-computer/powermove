@@ -36,7 +36,12 @@ pub(crate) fn files(dir: &Path, id: &str) -> (PathBuf, PathBuf) {
 /// `stamp`): Home shows what the person last saw rather than drawing it
 /// again. A flat one (the viewer's ground while the project loaded) is
 /// never taken. Blocking.
-pub(crate) fn adopt_last_frame(profile: &Path, dir: &Path, id: &str, stamp: i64) -> Option<Vec<u8>> {
+pub(crate) fn adopt_last_frame(
+    profile: &Path,
+    dir: &Path,
+    id: &str,
+    stamp: i64,
+) -> Option<Vec<u8>> {
     let (last, last_stamp) = last_frame_files(profile, id);
     let png = std::fs::read(&last).ok().filter(|png| has_content(png))?;
     let time: f64 = std::fs::read_to_string(&last_stamp)
@@ -46,7 +51,11 @@ pub(crate) fn adopt_last_frame(profile: &Path, dir: &Path, id: &str, stamp: i64)
     let (file, stamp_file) = files(dir, id);
     std::fs::create_dir_all(dir).ok()?;
     std::fs::write(&file, &png).ok()?;
-    std::fs::write(&stamp_file, format!("{stamp}\n{time}\n{}\n{LAYERS}", identity())).ok()?;
+    std::fs::write(
+        &stamp_file,
+        format!("{stamp}\n{time}\n{}\n{LAYERS}", identity()),
+    )
+    .ok()?;
     let _ = std::fs::remove_file(missing_file(dir, id));
     Some(png)
 }
@@ -63,12 +72,18 @@ pub(crate) fn shows_layers(published: &pm_kernel::Published) -> bool {
         return false;
     };
     let shows = |layer: &pm_model::Node| {
-        let on = !matches!(layer.get("on").map(pm_model::Node::kind), Some(pm_model::NodeKind::Bool(false)));
+        let on = !matches!(
+            layer.get("on").map(pm_model::Node::kind),
+            Some(pm_model::NodeKind::Bool(false))
+        );
         let kind = match layer.get("type").map(pm_model::Node::kind) {
             Some(pm_model::NodeKind::String(s)) => s.as_str(),
             _ => None,
         };
-        on && !matches!(kind, Some("audio" | "null" | "camera" | "light" | "adjustment"))
+        on && !matches!(
+            kind,
+            Some("audio" | "null" | "camera" | "light" | "adjustment")
+        )
     };
     let comps: Vec<&pm_model::Node> = match root.get("comps").map(pm_model::Node::kind) {
         Some(pm_model::NodeKind::Object(comps)) => comps.iter().map(|(_, comp)| comp).collect(),
@@ -155,8 +170,11 @@ const FORMAT: &str = "posters 3";
 /// format may show the Media Offline card, so it is never shown, only
 /// drawn again.
 pub(crate) fn current_format(stamp_file: &Path) -> bool {
-    std::fs::read_to_string(stamp_file)
-        .is_ok_and(|text| text.lines().nth(2).is_some_and(|by| by.trim().ends_with(FORMAT)))
+    std::fs::read_to_string(stamp_file).is_ok_and(|text| {
+        text.lines()
+            .nth(2)
+            .is_some_and(|by| by.trim().ends_with(FORMAT))
+    })
 }
 /// A stored poster's stamp and the time in the composition it shows. The
 /// stamp is [`STALE`] when another build drew it.
@@ -183,8 +201,14 @@ pub(crate) fn decode(path: &Path) -> Option<(u32, u32, Vec<u8>)> {
     pixels.truncate(info.buffer_size());
     let rgba = match info.color_type {
         png::ColorType::Rgba => pixels,
-        png::ColorType::Rgb => pixels.chunks_exact(3).flat_map(|p| [p[0], p[1], p[2], 255]).collect(),
-        png::ColorType::GrayscaleAlpha => pixels.chunks_exact(2).flat_map(|p| [p[0], p[0], p[0], p[1]]).collect(),
+        png::ColorType::Rgb => pixels
+            .chunks_exact(3)
+            .flat_map(|p| [p[0], p[1], p[2], 255])
+            .collect(),
+        png::ColorType::GrayscaleAlpha => pixels
+            .chunks_exact(2)
+            .flat_map(|p| [p[0], p[0], p[0], p[1]])
+            .collect(),
         png::ColorType::Grayscale => pixels.iter().flat_map(|&g| [g, g, g, 255]).collect(),
         png::ColorType::Indexed => return None,
     };
@@ -257,7 +281,9 @@ pub(crate) fn write(
         }) {
             Ok(png) => png,
             Err(error) => {
-                crate::diag::line(serde_json::json!({"poster": id, "time": time, "render": error.to_string()}));
+                crate::diag::line(
+                    serde_json::json!({"poster": id, "time": time, "render": error.to_string()}),
+                );
                 continue;
             }
         };
@@ -277,7 +303,11 @@ pub(crate) fn write(
         Some(true) => LAYERS,
         None => "",
     };
-    std::fs::write(&stamp_file, format!("{stamp}\n{time}\n{}\n{what}", identity())).ok()?;
+    std::fs::write(
+        &stamp_file,
+        format!("{stamp}\n{time}\n{}\n{what}", identity()),
+    )
+    .ok()?;
     let missing = missing_file(dir, id);
     if crate::mcp_services::poster_missed_media(id) {
         let _ = std::fs::write(&missing, "");
@@ -505,15 +535,26 @@ mod tests {
         let profile = std::env::temp_dir().join(format!("pm-last-frame-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&profile);
         let mark = last_frame_mark(7, 12.04);
-        assert!(!last_frame_current(&profile, "file-1", &mark), "none stored yet");
+        assert!(
+            !last_frame_current(&profile, "file-1", &mark),
+            "none stored yet"
+        );
         let (image, stamp) = last_frame_files(&profile, "file-1");
         std::fs::create_dir_all(image.parent().unwrap()).unwrap();
         std::fs::write(&image, b"png").unwrap();
         std::fs::write(&stamp, &mark).unwrap();
         assert!(image.ends_with("caches/last-frame/file_1.png"));
         assert!(last_frame_current(&profile, "file-1", &mark));
-        assert!(!last_frame_current(&profile, "file-1", &last_frame_mark(8, 12.04)));
-        assert!(!last_frame_current(&profile, "file-1", &last_frame_mark(7, 3.)));
+        assert!(!last_frame_current(
+            &profile,
+            "file-1",
+            &last_frame_mark(8, 12.04)
+        ));
+        assert!(!last_frame_current(
+            &profile,
+            "file-1",
+            &last_frame_mark(7, 3.)
+        ));
         std::fs::remove_dir_all(&profile).unwrap();
     }
 
@@ -532,7 +573,11 @@ mod tests {
         std::fs::create_dir_all(last.parent().unwrap()).unwrap();
         std::fs::write(&last, b"png").unwrap();
         assert_eq!(opening_poster(profile, "file-1"), Some(last));
-        assert_eq!(opening_poster(profile, "file-2"), None, "another project's is not its");
+        assert_eq!(
+            opening_poster(profile, "file-2"),
+            None,
+            "another project's is not its"
+        );
     }
 
     /// A picture that held still is kept, so a launch after a kill or a
@@ -546,8 +591,14 @@ mod tests {
         assert_eq!(still(s(4), None, false, false), Still::Store);
         assert_eq!(still(s(9), Some(s(60)), false, false), Still::Store);
         // Playing, settling or waiting on its effects: looked at again.
-        assert_eq!(still(s(9), None, false, true), Still::Wait(LAST_FRAME_STILL));
-        assert_eq!(still(s(9), None, true, false), Still::Wait(LAST_FRAME_STILL));
+        assert_eq!(
+            still(s(9), None, false, true),
+            Still::Wait(LAST_FRAME_STILL)
+        );
+        assert_eq!(
+            still(s(9), None, true, false),
+            Still::Wait(LAST_FRAME_STILL)
+        );
         assert_eq!(still(s(9), Some(s(4)), false, false), Still::Wait(s(6)));
     }
 
@@ -581,7 +632,10 @@ mod tests {
         // flat frame of a project with layers (PM-285): drawn again.
         assert!(!at("c.stamp", "12\n1\n0.1.0 (1) posters 2"));
         assert!(at("c3.stamp", "12\n1\n0.1.0 (1) posters 3\nlayers"));
-        assert!(at("d.stamp", "12\n1\n0.2.0 (7) posters 3"), "another build's, same format");
+        assert!(
+            at("d.stamp", "12\n1\n0.2.0 (7) posters 3"),
+            "another build's, same format"
+        );
         assert!(!super::current_format(&dir.path().join("none.stamp")));
     }
     #[test]
@@ -610,11 +664,26 @@ mod tests {
             serde_json::json!({"id": format!("L{kind}"), "name": kind, "type": kind, "on": on,
                 "from": 0, "dur": 10, "parent": null})
         };
-        assert!(!shows_layers(&published(serde_json::json!([]))), "no layers");
-        assert!(!shows_layers(&published(serde_json::json!([layer("audio", true)]))), "sound only");
-        assert!(!shows_layers(&published(serde_json::json!([layer("text", false)]))), "switched off");
-        assert!(shows_layers(&published(serde_json::json!([layer("audio", true), layer("text", true)]))));
-        assert!(shows_layers(&published(serde_json::json!([layer("video", true)]))), "even offline media shows");
+        assert!(
+            !shows_layers(&published(serde_json::json!([]))),
+            "no layers"
+        );
+        assert!(
+            !shows_layers(&published(serde_json::json!([layer("audio", true)]))),
+            "sound only"
+        );
+        assert!(
+            !shows_layers(&published(serde_json::json!([layer("text", false)]))),
+            "switched off"
+        );
+        assert!(shows_layers(&published(serde_json::json!([
+            layer("audio", true),
+            layer("text", true)
+        ]))));
+        assert!(
+            shows_layers(&published(serde_json::json!([layer("video", true)]))),
+            "even offline media shows"
+        );
     }
 
     /// The viewer's last picture is the poster when it shows something; a
@@ -639,20 +708,51 @@ mod tests {
         std::fs::write(&last_stamp, last_frame_mark(3, 12.)).unwrap();
         let text = serde_json::json!([{"id": "L1", "name": "Twenty", "type": "text", "on": true,
             "from": 0, "dur": 10, "parent": null}]);
-        let png = write(&renderer, Some(Arc::new(published(text.clone()))), &dir, "P1", 9, (1920, 1080), None);
+        let png = write(
+            &renderer,
+            Some(Arc::new(published(text.clone()))),
+            &dir,
+            "P1",
+            9,
+            (1920, 1080),
+            None,
+        );
         assert!(has_content(&png.unwrap()));
-        assert_eq!(*drawn.lock().unwrap(), 1, "the start, from the project's own length");
+        assert_eq!(
+            *drawn.lock().unwrap(),
+            1,
+            "the start, from the project's own length"
+        );
         assert_eq!(blank(&files(&dir, "P1").1), Some(false));
         // A picture: taken as it is, nothing drawn.
         std::fs::write(&last, &picture).unwrap();
-        let png = write(&renderer, Some(Arc::new(published(text))), &dir, "P1", 10, (1920, 1080), None);
+        let png = write(
+            &renderer,
+            Some(Arc::new(published(text))),
+            &dir,
+            "P1",
+            10,
+            (1920, 1080),
+            None,
+        );
         assert_eq!(png.unwrap(), picture);
         assert_eq!(*drawn.lock().unwrap(), 1);
         assert_eq!(self::stamp(&files(&dir, "P1").1), Some((10, Some(12.))));
         // An empty project's flat frame is its poster, and it is blank.
         std::fs::remove_file(&last).unwrap();
         let flat: FrameRenderer = Arc::new(|_| Ok(frame(|_, _| [35, 35, 35, 255])));
-        assert!(write(&flat, Some(Arc::new(published(serde_json::json!([])))), &dir, "P2", 1, (1920, 1080), None).is_some());
+        assert!(
+            write(
+                &flat,
+                Some(Arc::new(published(serde_json::json!([])))),
+                &dir,
+                "P2",
+                1,
+                (1920, 1080),
+                None
+            )
+            .is_some()
+        );
         assert_eq!(blank(&files(&dir, "P2").1), Some(true));
     }
 

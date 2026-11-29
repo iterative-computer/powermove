@@ -64,7 +64,7 @@ pub fn preset(id: &str) -> Option<Vec<Assign>> {
 /// a valid chord (written the way `normalize` reads them).
 pub fn parse(value: &Value) -> Result<Keymap, String> {
     let mut map: Keymap = serde_json::from_value(value.clone())
-        .map_err(|_| "This is not a Powermove keyboard shortcuts file.".to_owned())?;
+        .map_err(|_| "This is not a Forge keyboard shortcuts file.".to_owned())?;
     if !PRESETS.iter().any(|(id, _)| *id == map.preset) {
         return Err(format!("Unknown shortcut preset “{}”.", map.preset));
     }

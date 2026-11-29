@@ -742,7 +742,10 @@ pub mod native {
             let height = if text.is_empty() {
                 0.
             } else {
-                label.sizeThatFits(NSSize::new(width, f64::MAX)).height.ceil()
+                label
+                    .sizeThatFits(NSSize::new(width, f64::MAX))
+                    .height
+                    .ceil()
             };
             let shift = height - label.frame().size.height;
             if shift == 0. {

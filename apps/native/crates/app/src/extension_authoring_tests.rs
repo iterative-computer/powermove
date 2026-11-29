@@ -64,7 +64,10 @@ fn the_shipped_sample_and_a_v3_extension_pass_and_broken_code_reports_why() {
         &[("index.tsx", "export const nothing = 1;")],
     );
     let error = check(&root.join("broken"), &broken).unwrap_err();
-    assert!(error.contains("exports view(), mount(env), or activate(ctx)"), "{error}");
+    assert!(
+        error.contains("exports view(), mount(env), or activate(ctx)"),
+        "{error}"
+    );
     // A compile error names the file, line and column, as main's did.
     fs::write(
         root.join("broken/index.tsx"),
@@ -337,7 +340,10 @@ fn pm555_builtin_effect_reference_is_in_the_working_api_pack() {
     host.extensions = Some(Arc::new(AppExtensions::new(profile.clone())));
     let mut session = McpSession::new(Arc::new(Mutex::new(host)));
     let started = session
-        .dispatch("start_session", &json!({"prompt":"Read built-in effects","includeExtensionStaging":true}))
+        .dispatch(
+            "start_session",
+            &json!({"prompt":"Read built-in effects","includeExtensionStaging":true}),
+        )
         .unwrap();
     let path =
         PathBuf::from(started["apiPackDirectory"].as_str().unwrap()).join("builtin-effects.json");
@@ -369,7 +375,10 @@ fn pm555_publishing_checks_compat_and_v4_effect_shaders() {
     }));
     let mut session = McpSession::new(Arc::new(Mutex::new(host)));
     let started = session
-        .dispatch("start_session", &json!({"prompt":"Create an effect","includeExtensionStaging":true}))
+        .dispatch(
+            "start_session",
+            &json!({"prompt":"Create an effect","includeExtensionStaging":true}),
+        )
         .unwrap();
     let staging = PathBuf::from(started["stagingDirectory"].as_str().unwrap());
     for (id, api, entry, install) in [
@@ -424,10 +433,7 @@ fn words_starter_templates_are_complete_discoverable_and_loadable() {
 
     let found = pm_compat_runner::discovery::scan(&[root]);
     assert_eq!(found.len(), 2);
-    for (item, entry, api) in [
-        (&found[0], "index.tsx", 4),
-        (&found[1], "index.ts", 3),
-    ] {
+    for (item, entry, api) in [(&found[0], "index.tsx", 4), (&found[1], "index.ts", 3)] {
         let manifest = item.manifest.as_ref().unwrap();
         assert_eq!(manifest["id"], item.id);
         assert_eq!(manifest["name"], name);
@@ -443,7 +449,10 @@ fn words_starter_templates_are_complete_discoverable_and_loadable() {
     assert!(effect_code.contains(&json!(name).to_string()));
     let made = crate::store_window::yours(profile.path());
     assert_eq!(made.len(), 2);
-    assert!(made.iter().all(|item| item.name == name && item.broken.is_none()));
+    assert!(
+        made.iter()
+            .all(|item| item.name == name && item.broken.is_none())
+    );
 }
 
 #[test]

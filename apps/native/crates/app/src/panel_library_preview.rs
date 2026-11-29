@@ -73,9 +73,7 @@ pub(super) fn capture_streaming(
     let _ = std::thread::Builder::new()
         .name("panel-library-covers".into())
         .stack_size(COVER_STACK)
-        .spawn(move || {
-            capture_covers(kernel, project, cards, live, tokens, dir, cancel, on_image)
-        })
+        .spawn(move || capture_covers(kernel, project, cards, live, tokens, dir, cancel, on_image))
         .ok()
         .and_then(|thread| thread.join().ok());
 }
@@ -171,15 +169,11 @@ fn capture_covers(
             initial_pubs.insert(p.panel.clone(), p);
         }
         let runtime = Arc::new(runtime.unwrap());
-        let mut cx = HeadlessAppContext::with_platform(
-            cover_text_system(),
-            Arc::new(()),
-            || {
-                Some(Box::new(
-                    gpui_apple::metal_renderer::MetalHeadlessRenderer::new(),
-                ))
-            },
-        );
+        let mut cx = HeadlessAppContext::with_platform(cover_text_system(), Arc::new(()), || {
+            Some(Box::new(
+                gpui_apple::metal_renderer::MetalHeadlessRenderer::new(),
+            ))
+        });
 
         for (card, path, stamp_path, publication) in pending {
             if cancel.load(std::sync::atomic::Ordering::Relaxed) {

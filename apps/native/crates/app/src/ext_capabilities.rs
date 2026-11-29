@@ -55,9 +55,7 @@ fn stat_json(path: &Path) -> Result<Value, String> {
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| path.to_string_lossy().into_owned());
-    let extension = path
-        .extension()
-        .map(|e| e.to_string_lossy().to_lowercase());
+    let extension = path.extension().map(|e| e.to_string_lossy().to_lowercase());
     Ok(json!({
         "name": name,
         "path": path.to_string_lossy(),
@@ -79,7 +77,9 @@ fn storage_file(profile: &Path, extension_id: &str) -> Result<PathBuf, String> {
     if clean.is_empty() || clean == "." || clean == ".." {
         return Err("Invalid extension storage id".into());
     }
-    Ok(profile.join("extension-storage").join(format!("{clean}.json")))
+    Ok(profile
+        .join("extension-storage")
+        .join(format!("{clean}.json")))
 }
 
 fn load_storage(path: &Path) -> Map<String, Value> {
@@ -95,7 +95,8 @@ fn save_storage(path: &Path, map: &Map<String, Value>) -> Result<(), String> {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
     let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
-    let bytes = serde_json::to_vec_pretty(&Value::Object(map.clone())).map_err(|e| e.to_string())?;
+    let bytes =
+        serde_json::to_vec_pretty(&Value::Object(map.clone())).map_err(|e| e.to_string())?;
     fs::write(&tmp, bytes).map_err(|e| e.to_string())?;
     fs::rename(&tmp, path).map_err(|e| {
         let _ = fs::remove_file(&tmp);
@@ -121,8 +122,8 @@ pub fn run_worker_op(
                 .unwrap_or("~");
             let dir = expand_path(raw)?;
             let include_hidden = input["includeHidden"].as_bool().unwrap_or(true);
-            let entries = fs::read_dir(&dir)
-                .map_err(|e| format!("Could not read {}: {e}", dir.display()))?;
+            let entries =
+                fs::read_dir(&dir).map_err(|e| format!("Could not read {}: {e}", dir.display()))?;
             let mut items: Vec<Value> = Vec::new();
             for entry in entries.flatten() {
                 let name = entry.file_name().to_string_lossy().into_owned();
@@ -471,14 +472,18 @@ fn run_exec(input: &Value) -> Result<Value, String> {
     let out_reader = std::thread::spawn(move || {
         let mut buf = Vec::new();
         if let Some(ref mut pipe) = stdout_pipe {
-            let _ = pipe.take(MAX_EXEC_OUTPUT_BYTES as u64).read_to_end(&mut buf);
+            let _ = pipe
+                .take(MAX_EXEC_OUTPUT_BYTES as u64)
+                .read_to_end(&mut buf);
         }
         buf
     });
     let err_reader = std::thread::spawn(move || {
         let mut buf = Vec::new();
         if let Some(ref mut pipe) = stderr_pipe {
-            let _ = pipe.take(MAX_EXEC_OUTPUT_BYTES as u64).read_to_end(&mut buf);
+            let _ = pipe
+                .take(MAX_EXEC_OUTPUT_BYTES as u64)
+                .read_to_end(&mut buf);
         }
         buf
     });
@@ -587,8 +592,13 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            run_worker_op(profile, "my-ext", "ext.storage.get", &json!({"key": "lastFolder"}))
-                .unwrap(),
+            run_worker_op(
+                profile,
+                "my-ext",
+                "ext.storage.get",
+                &json!({"key": "lastFolder"})
+            )
+            .unwrap(),
             json!("/Users/test")
         );
         assert_eq!(
@@ -597,8 +607,13 @@ mod tests {
         );
         run_worker_op(profile, "my-ext", "ext.storage.clear", &json!({})).unwrap();
         assert_eq!(
-            run_worker_op(profile, "my-ext", "ext.storage.get", &json!({"key": "lastFolder"}))
-                .unwrap(),
+            run_worker_op(
+                profile,
+                "my-ext",
+                "ext.storage.get",
+                &json!({"key": "lastFolder"})
+            )
+            .unwrap(),
             Value::Null
         );
     }

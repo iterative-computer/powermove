@@ -16,11 +16,11 @@ import { displayCredits } from '../src/billing/ledger';
 import type { Data } from '../src/db/client';
 import type { Script } from '../scripts/ai-simulator';
 
-const SYSTEM = { role: 'system', content: 'You are Aero, the agent in Powermove.' };
+const SYSTEM = { role: 'system', content: 'You are Aero, the agent in Forge.' };
 const TOOLS = [{ type: 'function', function: { name: 'read_file', description: 'Read a file', parameters: { type: 'object', properties: { path: { type: 'string' } } } } }];
 let ids = 0;
 const chat = (s: Stack, body: Record<string, unknown>, id = `req-metering-${++ids}`) =>
-  s.request('/v2/aero/chat/completions', { json: { stream: true, stream_options: { include_usage: true }, ...body } }, { ...s.user.headers, 'X-Powermove-Request-Id': id });
+  s.request('/v2/aero/chat/completions', { json: { stream: true, stream_options: { include_usage: true }, ...body } }, { ...s.user.headers, 'X-Forge-Request-Id': id });
 const rows = (data: Data) => data.db.select().from(creditLedger).where(ne(creditLedger.kind, 'grant'));
 const rowFor = async (data: Data, s: Stack, id: string) => (await data.db.select().from(creditLedger).where(eq(creditLedger.idempotencyKey, `request:${s.user.id}:${id}`)))[0]!;
 /** Sets the user's period balance to exactly `nano` remaining, with one spend. */

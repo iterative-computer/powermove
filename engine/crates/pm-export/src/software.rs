@@ -159,6 +159,10 @@ pub struct SoftwareSink {
     evidence: Evidence,
     /// Frames of the written file checked so far.
     checked: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    /// Encoder-plane memory handed back to the conversion of a later frame.
+    reused: Vec<crate::convert::Plane>,
+    /// Byte-packing memory reused when a stream needs planar samples.
+    pack_scratch: Vec<u8>,
 }
 
 impl SoftwareSink {
@@ -253,6 +257,8 @@ impl SoftwareSink {
             audio_frames: 0,
             evidence: Evidence::default(),
             checked: Default::default(),
+            reused: Vec::new(),
+            pack_scratch: Vec::new(),
         })
     }
 
@@ -358,18 +364,28 @@ impl Sink for SoftwareSink {
                 "software sink input index, size, or format mismatch".into(),
             ));
         }
-        let bytes = pack(input, self.spec.alpha);
-        self.encoder
+        let stdin = self
+            .encoder
             .0
             .stdin
             .as_mut()
-            .ok_or_else(|| Error::Encode("encoder pipe closed".into()))?
-            .write_all(&bytes)
-            .map_err(io)?;
+            .ok_or_else(|| Error::Encode("encoder pipe closed".into()))?;
+        write_packed(stdin, input, self.spec.alpha, &mut self.pack_scratch).map_err(io)?;
         self.evidence.add(index, self.spec.frames, input);
         self.next += 1;
         Ok(())
     }
+
+    fn video_owned(&mut self, index: u64, input: EncoderInput) -> Result<(), Error> {
+        self.video(index, &input)?;
+        self.reused = input.planes;
+        Ok(())
+    }
+
+    fn take_video_planes(&mut self) -> Vec<crate::convert::Plane> {
+        std::mem::take(&mut self.reused)
+    }
+
     fn audio(&mut self, samples: &[f32]) -> Result<(), Error> {
         let Some(spec) = self.spec.audio else {
             return Err(Error::InvalidFrame("audio was not requested".into()));
@@ -571,8 +587,28 @@ fn mux_options(cmd: &mut Command, s: &ExportSpec) -> Result<(), Error> {
 }
 
 // Only repack the already converted planes. FFmpeg never chooses a matrix.
-fn pack(input: &EncoderInput, alpha: AlphaOutput) -> Vec<u8> {
-    let mut out = Vec::new();
+fn packed_len(input: &EncoderInput, alpha: AlphaOutput) -> usize {
+    match input.format {
+        InputFormat::Y416 => {
+            let samples = input.planes[0].u16().unwrap().len();
+            samples / 4 * if alpha == AlphaOutput::None { 3 } else { 4 } * 2
+        }
+        InputFormat::V216 => input.planes[0].u16().unwrap().len() * 2,
+        _ => input
+            .planes
+            .iter()
+            .map(|p| match &p.data {
+                PlaneData::U8(v) => v.len(),
+                PlaneData::U16(v) => v.len() * 2,
+            })
+            .sum(),
+    }
+}
+
+/// Packs into `out`, keeping its allocation between frames.
+fn pack_into(input: &EncoderInput, alpha: AlphaOutput, out: &mut Vec<u8>) {
+    out.clear();
+    out.reserve_exact(packed_len(input, alpha));
     match input.format {
         InputFormat::Y416 => {
             let data = input.planes[0].u16().unwrap();
@@ -606,6 +642,52 @@ fn pack(input: &EncoderInput, alpha: AlphaOutput) -> Vec<u8> {
             }
         }
     }
+    debug_assert_eq!(out.len(), packed_len(input, alpha));
+}
+
+/// Writes the exact byte stream `pack` would make. Planes already in the
+/// stream's order (the common 8-bit software paths, and 16-bit planes on a
+/// little-endian target) go straight to the pipe rather than through a
+/// frame-sized copy; reordered planes reuse `scratch` instead of allocating
+/// for every frame.
+fn write_packed(
+    mut writer: impl Write,
+    input: &EncoderInput,
+    alpha: AlphaOutput,
+    scratch: &mut Vec<u8>,
+) -> std::io::Result<()> {
+    if matches!(input.format, InputFormat::Y416 | InputFormat::V216) {
+        pack_into(input, alpha, scratch);
+        return writer.write_all(scratch);
+    }
+    for plane in &input.planes {
+        match &plane.data {
+            PlaneData::U8(v) => writer.write_all(v)?,
+            #[cfg(target_endian = "little")]
+            PlaneData::U16(v) => {
+                // The stream is little-endian and so is this target. A u8
+                // slice may read the initialized bytes of the u16 slice;
+                // this is a view of the plane, not a copy.
+                let bytes =
+                    unsafe { std::slice::from_raw_parts(v.as_ptr().cast::<u8>(), v.len() * 2) };
+                writer.write_all(bytes)?;
+            }
+            #[cfg(not(target_endian = "little"))]
+            PlaneData::U16(v) => {
+                scratch.clear();
+                scratch.reserve_exact(v.len() * 2);
+                scratch.extend(v.iter().flat_map(|sample| sample.to_le_bytes()));
+                writer.write_all(scratch)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+fn pack(input: &EncoderInput, alpha: AlphaOutput) -> Vec<u8> {
+    let mut out = Vec::new();
+    pack_into(input, alpha, &mut out);
     out
 }
 
@@ -1020,6 +1102,96 @@ fn probe_and_verify(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn test_input(format: InputFormat, w: u32, h: u32) -> EncoderInput {
+        let planes = crate::convert::plane_layout(format, w, h)
+            .into_iter()
+            .map(|(row_samples, rows, wide)| {
+                let len = row_samples * rows;
+                Plane {
+                    row_samples,
+                    rows,
+                    data: if wide {
+                        PlaneData::U16((0..len).map(|i| (i * 37 % 1024) as u16).collect())
+                    } else {
+                        PlaneData::U8((0..len).map(|i| (i * 19 % 251) as u8).collect())
+                    },
+                }
+            })
+            .collect();
+        EncoderInput {
+            format,
+            width: w,
+            height: h,
+            planes,
+            light: None,
+        }
+    }
+
+    #[test]
+    fn streamed_packing_is_the_single_buffer_byte_stream() {
+        for format in [
+            InputFormat::V420,
+            InputFormat::I420,
+            InputFormat::X420,
+            InputFormat::V216,
+            InputFormat::Y416,
+        ] {
+            for alpha in [AlphaOutput::None, AlphaOutput::Straight] {
+                let input = test_input(format, 8, 4);
+                let expected = pack(&input, alpha);
+                let mut stream = Vec::new();
+                let mut scratch = vec![0xa5; 17];
+                write_packed(&mut stream, &input, alpha, &mut scratch).unwrap();
+                assert_eq!(stream, expected, "{format:?} {alpha:?}");
+                let capacity = scratch.capacity();
+                stream.clear();
+                write_packed(&mut stream, &input, alpha, &mut scratch).unwrap();
+                assert_eq!(stream, expected, "second {format:?} {alpha:?}");
+                assert_eq!(scratch.capacity(), capacity, "packing memory is reused");
+            }
+        }
+    }
+
+    /// User-space packing cost for one UHD frame. The writer is a reused
+    /// allocation so both paths pay the same final copy; the difference is
+    /// the frame-sized intermediate `pack` buffer production used to make.
+    #[test]
+    #[ignore = "measurement: run in a release build with --ignored"]
+    fn measure_streamed_packing() {
+        for format in [InputFormat::V420, InputFormat::I420, InputFormat::X420] {
+            let input = test_input(format, 3840, 2160);
+            let mut scratch = Vec::new();
+            let mut rows = Vec::new();
+            for buffered in [true, false] {
+                let mut times = Vec::new();
+                let mut stream = Vec::with_capacity(packed_len(&input, AlphaOutput::None));
+                for _ in 0..10 {
+                    stream.clear();
+                    let started = std::time::Instant::now();
+                    if buffered {
+                        let bytes = pack(&input, AlphaOutput::None);
+                        stream.extend_from_slice(&bytes);
+                    } else {
+                        write_packed(&mut stream, &input, AlphaOutput::None, &mut scratch).unwrap();
+                    }
+                    times.push(started.elapsed().as_secs_f64() * 1e3);
+                }
+                times.sort_by(f64::total_cmp);
+                rows.push((times[0], times[times.len() / 2]));
+            }
+            let (old, new) = (rows[0], rows[1]);
+            eprintln!(
+                "MEASURE software-pack UHD {format:?}: buffered best {:.1} ms (median {:.1}), streamed best {:.1} ms (median {:.1}), {:.1}% less best time",
+                old.0,
+                old.1,
+                new.0,
+                new.1,
+                100.0 * (old.0 - new.0) / old.0,
+            );
+        }
+    }
+
     #[test]
     fn pcm_dither_is_chunk_independent_and_24_bit_rounding_is_exact() {
         let spec = AudioSpec {

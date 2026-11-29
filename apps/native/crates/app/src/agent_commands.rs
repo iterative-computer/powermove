@@ -69,9 +69,9 @@ pub const AGENT: [(&str, &str, &str, &str); 10] = [
 pub fn refused(command: &str) -> Option<Option<&'static str>> {
     Some(match command {
         "quit" | "closeWindow" | "closeTab" | "closeProject" | "newWindow" | "newTab"
-        | "moveTabToNewWindow"
-        | "nextTab" | "previousTab" | "checkForUpdates" | "help" | "palette" | "fieldMenu"
-        | "agent" | "bringWorkspace" | "bringSignIns" | "panelLibrary" | "welcomeIntro" => None,
+        | "moveTabToNewWindow" | "nextTab" | "previousTab" | "checkForUpdates" | "help"
+        | "palette" | "fieldMenu" | "agent" | "bringWorkspace" | "bringSignIns"
+        | "panelLibrary" | "welcomeIntro" => None,
         "open" | "openRecent" => Some("open_project"),
         "projects" => Some("list_projects"),
         "newProject" => Some("create_project"),

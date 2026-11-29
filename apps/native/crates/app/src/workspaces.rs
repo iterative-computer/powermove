@@ -277,7 +277,7 @@ fn render(
             div()
                 .text_size(px(ty.minimum))
                 .text_color(rgb(c.muted))
-                .child("Ask the Powermove agent to redesign or add an interface section."),
+                .child("Ask the Forge agent to redesign or add an interface section."),
         )
         .into_any_element()
 }

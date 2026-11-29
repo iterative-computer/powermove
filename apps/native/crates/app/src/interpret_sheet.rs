@@ -272,7 +272,12 @@ pub fn surface(
     );
     tone.enabled = video && reading.is_some_and(|r| r.tone_map.is_some());
     // Time and shape: the file's reading, and what is chosen here.
-    let rate_read = reading.map(|r| ((r.frame_rate.automatic.num(), r.frame_rate.automatic.den()), &r.frame_rate.origin));
+    let rate_read = reading.map(|r| {
+        (
+            (r.frame_rate.automatic.num(), r.frame_rate.automatic.den()),
+            &r.frame_rate.origin,
+        )
+    });
     let rate_chosen = chosen.frame_rate.map(|r| (r.num(), r.den()));
     let mut frame_rate = popup(
         "frameRate",
@@ -282,7 +287,8 @@ pub fn surface(
         rate_read.as_ref().map(|(v, o)| (v, *o)),
     );
     frame_rate.enabled = video;
-    let fields_read = reading.map(|r| (field_value(&r.field_order.automatic), &r.field_order.origin));
+    let fields_read =
+        reading.map(|r| (field_value(&r.field_order.automatic), &r.field_order.origin));
     let fields_chosen = field_override_value(&chosen.field_order);
     let mut field_order = popup(
         "fieldOrder",
@@ -497,7 +503,11 @@ impl Chosen {
         );
         // Frame rate: the number and its exact rational; Automatic removes both.
         if self.frame_rate != opened.frame_rate {
-            match self.frame_rate.checked_sub(1).and_then(|i| FRAME_RATES.get(i)) {
+            match self
+                .frame_rate
+                .checked_sub(1)
+                .and_then(|i| FRAME_RATES.get(i))
+            {
                 Some((_, (num, den))) => {
                     interpret.insert("frameRate", Value::from(*num as f64 / *den as f64));
                     interpret.insert("frameRateRational", rational(*num, *den));
@@ -516,7 +526,11 @@ impl Chosen {
             (self.field_order, opened.field_order),
         );
         if self.pixel_aspect != opened.pixel_aspect {
-            match self.pixel_aspect.checked_sub(1).and_then(|i| PIXEL_ASPECTS.get(i)) {
+            match self
+                .pixel_aspect
+                .checked_sub(1)
+                .and_then(|i| PIXEL_ASPECTS.get(i))
+            {
                 Some((_, (num, den))) => {
                     interpret.insert("pixelAspect", rational(*num, *den));
                 }
@@ -675,9 +689,13 @@ impl Controller {
                             let _ = this.update(cx, |v, cx| {
                                 v.change_interpretation(
                                     |p, _| {
-                                        crate::colour::edit_asset_interpretation(p, &asset, |interpret| {
-                                            chosen.write(&opened, interpret);
-                                        })
+                                        crate::colour::edit_asset_interpretation(
+                                            p,
+                                            &asset,
+                                            |interpret| {
+                                                chosen.write(&opened, interpret);
+                                            },
+                                        )
                                     },
                                     cx,
                                 )
@@ -768,7 +786,10 @@ mod tests {
         let read = parsed(&interpret);
         let rate = read.frame_rate.unwrap();
         assert_eq!((rate.num(), rate.den()), (24000, 1001));
-        assert_eq!(read.field_order, pm_media::interlace::FieldOverride::BottomFirst);
+        assert_eq!(
+            read.field_order,
+            pm_media::interlace::FieldOverride::BottomFirst
+        );
         assert_eq!(read.pixel_aspect, Some((10, 11)));
         // Opened again, the sheet shows them.
         let shown = Chosen::shown(&sheet(&read));
@@ -778,7 +799,12 @@ mod tests {
         );
         // Automatic removes each, its rational included.
         assert!(Chosen::default().write(&shown, &mut interpret));
-        for key in ["frameRate", "frameRateRational", "fieldOrder", "pixelAspect"] {
+        for key in [
+            "frameRate",
+            "frameRateRational",
+            "fieldOrder",
+            "pixelAspect",
+        ] {
             assert!(interpret.get(key).is_none(), "{key}");
         }
     }

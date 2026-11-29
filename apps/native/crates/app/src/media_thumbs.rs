@@ -426,6 +426,33 @@ fn still(path: &Path, ffmpeg: Option<&Path>) -> Option<Picture> {
     }
 }
 
+/// PNG bytes as straight RGBA8, with their exact pixel size. FFmpeg carries
+/// its scaled video frame this way so no second probe process is needed just
+/// to learn the size rawvideo cannot say.
+fn png_rgba(bytes: &[u8]) -> Option<(usize, usize, Vec<u8>)> {
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
+    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    let mut reader = decoder.read_info().ok()?;
+    let mut pixels = vec![0; reader.output_buffer_size()?];
+    let info = reader.next_frame(&mut pixels).ok()?;
+    pixels.truncate(info.buffer_size());
+    let rgba = match info.color_type {
+        png::ColorType::Rgba => pixels,
+        png::ColorType::Rgb => pixels
+            .chunks_exact(3)
+            .flat_map(|p| [p[0], p[1], p[2], 255])
+            .collect(),
+        png::ColorType::GrayscaleAlpha => pixels
+            .chunks_exact(2)
+            .flat_map(|p| [p[0], p[0], p[0], p[1]])
+            .collect(),
+        png::ColorType::Grayscale => pixels.iter().flat_map(|&g| [g, g, g, 255]).collect(),
+        png::ColorType::Indexed => return None,
+    };
+    let (w, h) = (info.width as usize, info.height as usize);
+    (rgba.len() == w * h * 4).then_some((w, h, rgba))
+}
+
 /// A frame through FFmpeg, scaled to fit.
 fn frame(path: &Path, at: f64, ffmpeg: Option<&Path>) -> Option<Picture> {
     let out = std::process::Command::new(ffmpeg?)
@@ -435,20 +462,15 @@ fn frame(path: &Path, at: f64, ffmpeg: Option<&Path>) -> Option<Picture> {
         .arg(format!(
             "scale={WIDTH}:{HEIGHT}:force_original_aspect_ratio=decrease"
         ))
-        .args(["-f", "rawvideo", "-pix_fmt", "rgba", "pipe:1"])
+        .args(["-pix_fmt", "rgba"])
+        .args(["-f", "image2pipe", "-vcodec", "png", "pipe:1"])
         .output()
         .ok()?;
     if !out.status.success() || out.stdout.is_empty() {
         return None;
     }
-    // The scaled size from the byte count and the aspect FFmpeg kept.
-    let pixels = out.stdout.len() / 4;
-    let probe = pm_media::probe::probe(path).ok()?;
-    let video = probe.probe.video.as_ref()?;
-    let aspect = video.width as f64 / video.height.max(1) as f64;
-    let w = ((pixels as f64 * aspect).sqrt().round() as usize).max(1);
-    let h = pixels / w;
-    (w * h == pixels).then(|| fitted(w, h, &out.stdout))
+    let (w, h, rgba) = png_rgba(&out.stdout)?;
+    Some(fitted(w, h, &rgba))
 }
 
 /// The first frame with two edges of the frames behind it (a sequence).
@@ -792,6 +814,57 @@ impl crate::session::Controller {
             .detach();
         }
     }
+}
+
+#[test]
+fn ffmpeg_png_frames_carry_their_exact_size_and_pixels() {
+    let mut bytes = vec![];
+    {
+        let mut encoder = png::Encoder::new(&mut bytes, 2, 1);
+        encoder.set_color(png::ColorType::Rgb);
+        encoder.set_depth(png::BitDepth::Eight);
+        encoder
+            .write_header()
+            .unwrap()
+            .write_image_data(&[10, 20, 30, 40, 50, 60])
+            .unwrap();
+    }
+    let (w, h, rgba) = png_rgba(&bytes).unwrap();
+    assert_eq!((w, h), (2, 1));
+    assert_eq!(rgba, vec![10, 20, 30, 255, 40, 50, 60, 255]);
+    assert!(png_rgba(b"not a png").is_none());
+}
+
+#[test]
+fn a_video_poster_reads_without_a_second_probe_when_ffmpeg_is_present() {
+    if std::process::Command::new("ffmpeg")
+        .arg("-version")
+        .output()
+        .is_err()
+    {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let video = dir.path().join("poster.mp4");
+    let made = std::process::Command::new("ffmpeg")
+        .args([
+            "-y",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=640x360:rate=30:duration=0.2",
+            "-pix_fmt",
+            "yuv420p",
+        ])
+        .arg(&video)
+        .output()
+        .unwrap();
+    assert!(made.status.success(), "ffmpeg fixture: {:?}", made);
+    let picture = frame(&video, 0., Some(Path::new("ffmpeg"))).unwrap();
+    assert_eq!(picture.len(), WIDTH as usize * HEIGHT as usize * 4);
+    assert!(picture.chunks_exact(4).any(|px| px[3] != 0));
 }
 
 #[test]

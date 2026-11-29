@@ -9,7 +9,7 @@
   const targetLabel = (target: AdminLogEntry['target']) => (target ? (target.label ?? target.id) : 'Unknown');
 </script>
 
-<svelte:head><title>Moderation log · Powermove Admin</title></svelte:head>
+<svelte:head><title>Moderation log · Forge Admin</title></svelte:head>
 
 <header class="heading">
   <h1>Moderation log</h1>

@@ -180,7 +180,7 @@ fn run(
     if runtime.is_none() {
         let dir = runtime_dir().ok_or_else(|| {
             Failure::Failed(
-                "Transcription can’t start: its runtime is missing. Reinstall Powermove.".into(),
+                "Transcription can’t start: its runtime is missing. Reinstall Forge.".into(),
             )
         })?;
         let loaded = Runtime::load(&dir).map_err(|e| Failure::Failed(e.to_string()))?;

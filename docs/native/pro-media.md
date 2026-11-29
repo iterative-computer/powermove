@@ -44,7 +44,7 @@ on the pro media file thread, never the main thread. Reachable from:
 - Settings › Media: Create Proxies (When Needed: larger than 1080p, or
   deeper than 8 bits at 4K; For All Video; Only When I Ask) applied on
   import, Proxy Size (Automatic, Full, Half, Quarter, 1080p, 720p), Proxy
-  Format; Storage: Location (Change…, refused unless empty or Powermove's;
+  Format; Storage: Location (Change…, refused unless empty or Forge's;
   existing files stay; the next task writes there), Space Used, Clear… (keeps originals, attached proxies
   and the open project's media), Show in Finder. Kept in
   `<profile>/Pro Media/settings.json`: the v1.2.0 profile keys are unchanged.

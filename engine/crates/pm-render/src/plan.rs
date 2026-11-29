@@ -633,7 +633,9 @@ pub(crate) fn build_reusing<'r>(
                 sampling: options.sampling,
                 blur: options.blur,
                 view: options3d.view.clone(),
-                text: text.as_deref_mut().map(crate::text::TextContext::reuse_generation),
+                text: text
+                    .as_deref_mut()
+                    .map(crate::text::TextContext::reuse_generation),
                 preview: options.preview,
                 keep_empty_groups: options.keep_empty_groups,
                 offline_cards: options.offline_cards,
@@ -644,7 +646,8 @@ pub(crate) fn build_reusing<'r>(
                 camera_preview: options3d.plane_camera.is_some(),
                 focus_group: options.focus_group.clone(),
             },
-            !options.final_output && options.sampling == crate::sampling::Sampling::Playback
+            !options.final_output
+                && options.sampling == crate::sampling::Sampling::Playback
                 && options3d.plane_camera.is_some(),
         );
     }
@@ -870,8 +873,10 @@ pub(crate) fn comp_pass<'d>(
             layers_slice.len(),
             time.to_bits(),
         );
-        let needs = if let Some(&(_, cached)) =
-            b.composition_density.iter().find(|(k, _)| *k == density_key)
+        let needs = if let Some(&(_, cached)) = b
+            .composition_density
+            .iter()
+            .find(|(k, _)| *k == density_key)
         {
             cached
         } else {
@@ -1150,7 +1155,15 @@ pub(crate) fn comp_pass<'d>(
             text_run.flush(b, &mut plan.draws);
         }
         let drawn = crate::reuse::draw(
-            scope, b, layer, &ty, time, width, height, scale, &facts,
+            scope,
+            b,
+            layer,
+            &ty,
+            time,
+            width,
+            height,
+            scale,
+            &facts,
             |s, b| {
                 pm_perf::bump(pm_perf::Counter::LayersPlanned);
                 draw_layer(
@@ -1490,7 +1503,8 @@ fn draw_layer<'d>(
                 } else {
                     let (focus_z, blur_pct) = layer_dof.unwrap();
                     let (cw, ch) = scope.comp_size();
-                    let focus_w = if let Some(cam) = scope.projection_camera_3d(time).ok().flatten() {
+                    let focus_w = if let Some(cam) = scope.projection_camera_3d(time).ok().flatten()
+                    {
                         let [fwd, _, _] = cam.basis();
                         let origin_depth = (-cam.position[0] * fwd[0]
                             - cam.position[1] * fwd[1]
@@ -1499,8 +1513,8 @@ fn draw_layer<'d>(
                         (origin_depth + focus_z * pm_eval::space3d::scene_units_per_pixel(ch))
                             .max(0.05)
                     } else {
-                        let f =
-                            cw.max(1.0) * scope.perspective_amount(layer, time).unwrap_or(50.0) / 36.0;
+                        let f = cw.max(1.0) * scope.perspective_amount(layer, time).unwrap_or(50.0)
+                            / 36.0;
                         (1.0 + focus_z / f).max(0.05)
                     };
                     (focus_w, blur_pct * 0.65 * scale_px)
@@ -2076,10 +2090,8 @@ fn place_layer_quad<'d>(
                 );
             // Settled level-2 planes and media use the output-density sampler.
             let sampling = (!local_preview
-                && (matches!(
-                    ty,
-                    "image" | "video" | "precomp" | "shader" | "extension"
-                ) || (plane.is_some() && crate::sampling::is_level2(layer))))
+                && (matches!(ty, "image" | "video" | "precomp" | "shader" | "extension")
+                    || (plane.is_some() && crate::sampling::is_level2(layer))))
             .then_some(b.sampling);
             Draw {
                 layer: id.clone(),
@@ -2804,22 +2816,31 @@ fn native_content_quad<'d>(
             let (raw_dx, raw_dy) = if continuous && !is_source_raster && !camera_preview {
                 let offset = scope.size_anchor_offset(layer, time)?;
                 let (ax, ay) = (-offset.x, -offset.y);
-                let d_xy = match crate::space25d::projected(scope, layer, time, scale, w, hh, ax, ay)? {
-                    Some(plane) => match crate::space25d::corner_density(&plane) {
-                        Some((du, dv)) => (du / w.max(1e-9), dv / hh.max(1e-9)),
-                        None => scale,
-                    },
-                    None => {
-                        let m = scope.world_matrix(layer, time)?;
-                        (
-                            (m[0] * scale.0).hypot(m[1] * scale.1),
-                            (m[2] * scale.0).hypot(m[3] * scale.1),
-                        )
-                    }
-                };
+                let d_xy =
+                    match crate::space25d::projected(scope, layer, time, scale, w, hh, ax, ay)? {
+                        Some(plane) => match crate::space25d::corner_density(&plane) {
+                            Some((du, dv)) => (du / w.max(1e-9), dv / hh.max(1e-9)),
+                            None => scale,
+                        },
+                        None => {
+                            let m = scope.world_matrix(layer, time)?;
+                            (
+                                (m[0] * scale.0).hypot(m[1] * scale.1),
+                                (m[2] * scale.0).hypot(m[3] * scale.1),
+                            )
+                        }
+                    };
                 (
-                    if d_xy.0.is_finite() { js::max(scale.0, d_xy.0) } else { scale.0 },
-                    if d_xy.1.is_finite() { js::max(scale.1, d_xy.1) } else { scale.1 },
+                    if d_xy.0.is_finite() {
+                        js::max(scale.0, d_xy.0)
+                    } else {
+                        scale.0
+                    },
+                    if d_xy.1.is_finite() {
+                        js::max(scale.1, d_xy.1)
+                    } else {
+                        scale.1
+                    },
                 )
             } else {
                 scale
@@ -2873,29 +2894,31 @@ fn native_content_quad<'d>(
                     [-pad, vh + pad],
                 ];
                 let local_bounds = if scope.is_3d_layer(layer)? {
-                    crate::space25d::projected(scope, layer, time, scale, w, hh, -offset.x, -offset.y)?
-                        .map(|p| plane_at_origin(p, b.origin))
-                        .and_then(|p| pm_eval::space3d::inverse_plane(&p))
-                        .and_then(|inv| {
-                            let mut lo = [f64::INFINITY; 2];
-                            let mut hi = [f64::NEG_INFINITY; 2];
-                            for [px, py] in vp_corners {
-                                let denom = inv[2] * px + inv[5] * py + inv[8];
-                                if !denom.is_finite() || denom <= 1e-6 {
-                                    return None;
-                                }
-                                let lx = ((inv[0] * px + inv[3] * py + inv[6]) / denom) * w;
-                                let ly = ((inv[1] * px + inv[4] * py + inv[7]) / denom) * hh;
-                                if !(lx.is_finite() && ly.is_finite()) {
-                                    return None;
-                                }
-                                lo[0] = lo[0].min(lx);
-                                lo[1] = lo[1].min(ly);
-                                hi[0] = hi[0].max(lx);
-                                hi[1] = hi[1].max(ly);
+                    crate::space25d::projected(
+                        scope, layer, time, scale, w, hh, -offset.x, -offset.y,
+                    )?
+                    .map(|p| plane_at_origin(p, b.origin))
+                    .and_then(|p| pm_eval::space3d::inverse_plane(&p))
+                    .and_then(|inv| {
+                        let mut lo = [f64::INFINITY; 2];
+                        let mut hi = [f64::NEG_INFINITY; 2];
+                        for [px, py] in vp_corners {
+                            let denom = inv[2] * px + inv[5] * py + inv[8];
+                            if !denom.is_finite() || denom <= 1e-6 {
+                                return None;
                             }
-                            Some((lo, hi))
-                        })
+                            let lx = ((inv[0] * px + inv[3] * py + inv[6]) / denom) * w;
+                            let ly = ((inv[1] * px + inv[4] * py + inv[7]) / denom) * hh;
+                            if !(lx.is_finite() && ly.is_finite()) {
+                                return None;
+                            }
+                            lo[0] = lo[0].min(lx);
+                            lo[1] = lo[1].min(ly);
+                            hi[0] = hi[0].max(lx);
+                            hi[1] = hi[1].max(ly);
+                        }
+                        Some((lo, hi))
+                    })
                 } else {
                     let world = b.world(scope, layer, time, scale)?;
                     let m = mul(&world, &[1.0, 0.0, 0.0, 1.0, offset.x, offset.y]);
@@ -2929,9 +2952,12 @@ fn native_content_quad<'d>(
                     let playback = !b.final_output
                         && (b.read_ahead || b.sampling == crate::sampling::Sampling::Playback);
                     let max_edge = if playback {
-                        f64::from(width.max(height)).mul_add(1.25, 256.0).clamp(2048.0, 4096.0)
+                        f64::from(width.max(height))
+                            .mul_add(1.25, 256.0)
+                            .clamp(2048.0, 4096.0)
                     } else {
-                        (f64::from(width.max(height)) * 2.0).clamp(8192.0, crate::sampling::MAX_TARGET)
+                        (f64::from(width.max(height)) * 2.0)
+                            .clamp(8192.0, crate::sampling::MAX_TARGET)
                     };
                     let mut eff_dx = raw_dx;
                     let mut eff_dy = raw_dy;
@@ -2947,8 +2973,12 @@ fn native_content_quad<'d>(
                     let full_th = (hh * eff_dy).max(2.0);
                     let full_tw_lim = full_tw.floor().max(2.0);
                     let full_th_lim = full_th.floor().max(2.0);
-                    let mut x0 = (u0 * eff_dx).floor().clamp(0.0, (full_tw_lim - 2.0).max(0.0));
-                    let mut y0 = (v0 * eff_dy).floor().clamp(0.0, (full_th_lim - 2.0).max(0.0));
+                    let mut x0 = (u0 * eff_dx)
+                        .floor()
+                        .clamp(0.0, (full_tw_lim - 2.0).max(0.0));
+                    let mut y0 = (v0 * eff_dy)
+                        .floor()
+                        .clamp(0.0, (full_th_lim - 2.0).max(0.0));
                     let mut x1 = (u1 * eff_dx).ceil().clamp(x0 + 2.0, full_tw_lim);
                     let mut y1 = (v1 * eff_dy).ceil().clamp(y0 + 2.0, full_th_lim);
                     // Snap playback window dimensions to 64px buckets so animated
@@ -3065,10 +3095,7 @@ fn native_content_quad<'d>(
             } else {
                 crate::sampling::MAX_TARGET
             };
-            let (tw, th) = (
-                tw.min(target_cap) as u32,
-                th.min(target_cap) as u32,
-            );
+            let (tw, th) = (tw.min(target_cap) as u32, th.min(target_cap) as u32);
             let inner_scale = derived_scale(&sub, tw, th);
             b.precomp_depth += 1;
             // A precomp renders its own target from its own origin (today's
@@ -4045,10 +4072,7 @@ fn text_quad<'d>(
         measured = local.or(measured);
         let density = legacy_plane_text_density(&projected, bounds, &world, reuse_local);
         if reuse_local && b.record_projection {
-            b.raster_projection = Some(crate::reuse::RasterProjection::Text {
-                bounds,
-                density,
-            });
+            b.raster_projection = Some(crate::reuse::RasterProjection::Text { bounds, density });
         }
         density
     } else if reuse_local {
@@ -5107,7 +5131,11 @@ mod tests {
             let o = BuildOptions::default();
             // A generator draws from a transparent input.
             assert_eq!(
-                draws(&effects, &document(json!([gradient()]), 5., none), o.clone()),
+                draws(
+                    &effects,
+                    &document(json!([gradient()]), 5., none),
+                    o.clone()
+                ),
                 1
             );
             assert_eq!(
@@ -5135,11 +5163,7 @@ mod tests {
             changed.replace_range(at..at + 1, "6");
             let unreviewed = host(&changed);
             assert_eq!(
-                draws(
-                    &unreviewed,
-                    &document(json!([dots()]), 5., none),
-                    o.clone()
-                ),
+                draws(&unreviewed, &document(json!([dots()]), 5., none), o.clone()),
                 1
             );
             assert_eq!(

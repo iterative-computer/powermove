@@ -622,8 +622,7 @@ fn export_frame(k: &KernelHandle, clip: &std::path::Path, size: (u32, u32), time
     renderer
         .set_main_effects_for_document(&p.snapshot.document)
         .unwrap();
-    let mut request =
-        RenderRequest::sized(Size::new(size.0, size.1), Precision::Float16);
+    let mut request = RenderRequest::sized(Size::new(size.0, size.1), Precision::Float16);
     request.export = true;
     request.output_kind = pm_render::OutputKind::Final;
     let mut media = pm_export::render::MediaPaths::default();
@@ -670,8 +669,8 @@ fn viewer_frames(
         headroom: 1.,
         crop: None,
     };
-    let at = Ticks::new((time * pm_protocol::common::TICKS_PER_SECOND as f64).round() as i64)
-        .unwrap();
+    let at =
+        Ticks::new((time * pm_protocol::common::TICKS_PER_SECOND as f64).round() as i64).unwrap();
     let exact = FrameSpec::exact(at, output);
     let paused = FrameSpec {
         exact: false,
@@ -780,19 +779,24 @@ fn a_colour_wheels_grade_changes_a_video_clips_picture() {
         k.call_blocking("video", transact(&p, "Add Color Wheels", vec![add.into()]))
             .unwrap();
         let p = k.published("video").unwrap();
-        let gamma: Vec<Command> = [("gammaRed", 0.21), ("gammaGreen", -0.10), ("gammaBlue", 0.35)]
-            .into_iter()
-            .map(|(key, v)| {
-                pm_kernel::PropertyCommand::Set(SetProperty::new(
-                    target,
-                    format!("wheels.{key}"),
-                    Value::from(v),
-                    at,
-                ))
-                .into()
-            })
-            .collect();
-        k.call_blocking("video", transact(&p, "Gamma", gamma)).unwrap();
+        let gamma: Vec<Command> = [
+            ("gammaRed", 0.21),
+            ("gammaGreen", -0.10),
+            ("gammaBlue", 0.35),
+        ]
+        .into_iter()
+        .map(|(key, v)| {
+            pm_kernel::PropertyCommand::Set(SetProperty::new(
+                target,
+                format!("wheels.{key}"),
+                Value::from(v),
+                at,
+            ))
+            .into()
+        })
+        .collect();
+        k.call_blocking("video", transact(&p, "Gamma", gamma))
+            .unwrap();
         let graded = export_frame(&k, &clip, (W, H), at);
         let changed = changed_pixels(&plain, &graded);
         assert!(

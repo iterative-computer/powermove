@@ -305,7 +305,12 @@ fn alternating_playback_cadence_with_no_cache_room_lands_every_frame() {
         let f = viewer
             .fetch(&src, 1, k, Want::Playback(Duration::from_secs(10)))
             .unwrap();
-        assert_eq!(f.frame.md5_hex().unwrap(), want[f.shown], "frame {}", f.shown);
+        assert_eq!(
+            f.frame.md5_hex().unwrap(),
+            want[f.shown],
+            "frame {}",
+            f.shown
+        );
         asked.push(k);
         shown.push((f.shown, f.exact));
         k += step;
@@ -370,9 +375,15 @@ fn idle_instances_of_a_busy_source_keep_no_decoded_frames() {
     });
     // Exited workers still in the map keep no frames.
     let (_, bytes) = viewer.retained();
-    assert!(bytes <= 2 * frame, "{bytes} bytes kept before upkeep, one frame is {frame}");
+    assert!(
+        bytes <= 2 * frame,
+        "{bytes} bytes kept before upkeep, one frame is {frame}"
+    );
     viewer.prune();
     let (entries, bytes) = viewer.retained();
     assert_eq!(entries, 1, "only the playing instance's worker stays");
-    assert!(bytes <= 2 * frame, "{bytes} bytes kept, one frame is {frame}");
+    assert!(
+        bytes <= 2 * frame,
+        "{bytes} bytes kept, one frame is {frame}"
+    );
 }

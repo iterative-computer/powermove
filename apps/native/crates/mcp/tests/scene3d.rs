@@ -1,5 +1,30 @@
 use pm_mcp::{Automation, McpSession, catalog};
 use serde_json::{Value, json};
+
+// The live catalog applies Forge branding after the pinned compatibility
+// contract. Peel that outermost prose-only delta before comparing the pinned
+// structural contracts underneath.
+fn unbrand_catalog_copy(value: &mut Value) {
+    match value {
+        Value::Object(map) => {
+            for (key, child) in map.iter_mut() {
+                if matches!(key.as_str(), "description" | "instructions") {
+                    if let Some(text) = child.as_str() {
+                        *child = Value::String(text.replace("Forge", "Powermove"));
+                    }
+                } else {
+                    unbrand_catalog_copy(child);
+                }
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                unbrand_catalog_copy(item);
+            }
+        }
+        _ => {}
+    }
+}
 use std::{
     path::PathBuf,
     sync::{Arc, Mutex},
@@ -58,8 +83,9 @@ fn error(s: &mut McpSession, args: Value) -> Value {
 fn only_pinned_native_overlays_change_the_frozen_catalog() {
     let original: Value =
         serde_json::from_str(include_str!("../fixtures/catalog-main-c7f46a056.json")).unwrap();
-    let source: Value =
+    let mut source: Value =
         serde_json::from_str(include_str!("../fixtures/studio3d-native-catalog.json")).unwrap();
+    unbrand_catalog_copy(&mut source);
     let projects: Value =
         serde_json::from_str(include_str!("../fixtures/project-native-catalog.json")).unwrap();
     let speed: Value =
@@ -67,6 +93,9 @@ fn only_pinned_native_overlays_change_the_frozen_catalog() {
     let extensions: Value =
         serde_json::from_str(include_str!("../fixtures/extension-session-native-catalog.json"))
             .unwrap();
+    let mut media: Value =
+        serde_json::from_str(include_str!("../fixtures/media-native-catalog.json")).unwrap();
+    unbrand_catalog_copy(&mut media);
     let viewer: Value =
         serde_json::from_str(include_str!("../fixtures/viewer-handles-native-catalog.json"))
             .unwrap();
@@ -76,6 +105,7 @@ fn only_pinned_native_overlays_change_the_frozen_catalog() {
         // The composition tools add only an optional `compositionId`
         // (9a88988d2); every other field is compared without it.
         let mut tool = tool.clone();
+        unbrand_catalog_copy(&mut tool);
         let target = tool["inputSchema"]["properties"]
             .as_object_mut()
             .and_then(|p| p.remove("compositionId"));
@@ -137,8 +167,6 @@ fn only_pinned_native_overlays_change_the_frozen_catalog() {
             assert_eq!(tool, extension);
         } else if ["import_media", "import_media_to_timeline", "replace_media"].contains(&name) {
             // The media importer takes an image sequence (additive).
-            let media: Value =
-                serde_json::from_str(include_str!("../fixtures/media-native-catalog.json")).unwrap();
             assert_eq!(
                 tool,
                 media["tools"]

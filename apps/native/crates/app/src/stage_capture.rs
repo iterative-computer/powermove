@@ -483,13 +483,18 @@ pub(crate) fn native_stills(out: std::path::PathBuf, device: metal::Device) -> a
                 );
             }
         });
-        // (still, step, the timeline chosen, the Powermove account signed in)
+        // (still, step, the timeline chosen, the Forge account signed in)
         let shots = [
             ("1-welcome", None, "layers", None),
             ("2-timeline-layers", Some(Step::Timeline), "layers", None),
             ("2b-timeline-tracks", Some(Step::Timeline), "tracks", None),
             ("3-agent", Some(Step::Agent), "layers", None),
-            ("3b-agent-signed-in", Some(Step::Agent), "layers", Some("ana@example.com")),
+            (
+                "3b-agent-signed-in",
+                Some(Step::Agent),
+                "layers",
+                Some("ana@example.com"),
+            ),
             ("4-speech-model", Some(Step::Transcription), "layers", None),
             ("5-workspace", Some(Step::Workspace), "layers", None),
         ];

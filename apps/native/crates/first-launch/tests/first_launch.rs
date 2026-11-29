@@ -1,6 +1,7 @@
 mod support;
 use pm_first_launch::{
-    Event, Outcome, SHADER_CACHE, State, Step, TELEMETRY_OUTBOX, TELEMETRY_PREFS, resume_with_secret_consent, run,
+    Event, Outcome, SHADER_CACHE, State, Step, TELEMETRY_OUTBOX, TELEMETRY_PREFS,
+    resume_with_secret_consent, run,
     secrets::{SecretAccess, SecretStep},
 };
 use pm_kernel::{
@@ -698,7 +699,14 @@ fn telemetry_files_written_before_the_gate_still_count_as_fresh() {
     let t = tempdir().unwrap();
     let config = profile(t.path());
     fs::create_dir_all(config.native_profile.join(TELEMETRY_OUTBOX)).unwrap();
-    fs::write(config.native_profile.join(TELEMETRY_OUTBOX).join("batch-1.json"), b"[]").unwrap();
+    fs::write(
+        config
+            .native_profile
+            .join(TELEMETRY_OUTBOX)
+            .join("batch-1.json"),
+        b"[]",
+    )
+    .unwrap();
     fs::write(config.native_profile.join(TELEMETRY_PREFS), b"{}").unwrap();
     run(&config, |_| Ok(())).unwrap();
     assert_eq!(

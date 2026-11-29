@@ -277,7 +277,15 @@ pub fn open(
         index: spec.index,
         extradata: spec.extradata,
     };
-    open_lazily(&stream, &|| Ok(input), purpose, pool, arbiter, threads, prefer)
+    open_lazily(
+        &stream,
+        &|| Ok(input),
+        purpose,
+        pool,
+        arbiter,
+        threads,
+        prefer,
+    )
 }
 
 /// A stream to open decoders for, without its demuxer.

@@ -161,7 +161,7 @@ pub(super) fn call(stage: &Stage, op: &str, args: &Value) -> Result<Value> {
     }
     if path.split('/').skip(1).any(|part| part.starts_with('.')) {
         return Err(Error::invalid(
-            "Hidden extension metadata is managed by Powermove.",
+            "Hidden extension metadata is managed by Forge.",
         ));
     }
     let entry = child(&stage.staging, path, op == "write")?;

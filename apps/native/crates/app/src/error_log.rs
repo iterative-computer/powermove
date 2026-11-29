@@ -29,8 +29,8 @@ use std::{
 
 const LOG_TITLE: &str = "Error Log";
 const LOG_EMPTY_TITLE: &str = "No Errors";
-const LOG_EMPTY_LINE: &str = "Problems Powermove notices appear here.";
-const UNEXPECTED_QUIT: &str = "Powermove quit unexpectedly last time.";
+const LOG_EMPTY_LINE: &str = "Problems Forge notices appear here.";
+const UNEXPECTED_QUIT: &str = "Forge quit unexpectedly last time.";
 /// Rows brought back from earlier launches.
 const KEPT_ROWS: usize = 500;
 const RUNNING: &str = "app.session.running";
@@ -96,7 +96,10 @@ fn code(source: &str) -> String {
 }
 
 enum Persist {
-    Log { code: String, text: String },
+    Log {
+        code: String,
+        text: String,
+    },
     StorageCleanup(u64),
     Clear,
     Bundle(PathBuf, async_channel::Sender<Result<(), String>>),
@@ -241,13 +244,7 @@ fn launch(storage: &mut ServiceStorage, profile: &Path, redactor: &mut Home) {
             recovered_document: None,
         };
         if Diagnostics::crash(storage, crash).is_ok() {
-            let _ = Diagnostics::log(
-                storage,
-                redactor,
-                Level::Error,
-                "Powermove",
-                UNEXPECTED_QUIT,
-            );
+            let _ = Diagnostics::log(storage, redactor, Level::Error, "Forge", UNEXPECTED_QUIT);
         }
     }
     let now = SystemTime::now()
@@ -305,7 +302,7 @@ impl ErrorLogWindow {
         let Some(ns) = crate::platform::ns_window(window) else {
             return;
         };
-        let chosen = crate::platform::paths_named(&ns, true, "Powermove Diagnostics.json");
+        let chosen = crate::platform::paths_named(&ns, true, "Forge Diagnostics.json");
         cx.spawn(async move |_, _| {
             let Ok(Some(path)) = chosen.recv().await else {
                 return;
@@ -364,29 +361,25 @@ impl Render for ErrorLogWindow {
         }
         for entry in log.entries.iter().rev() {
             body = body.child(
-                div()
-                    .flex()
-                    .gap(px(t.space.md))
-                    .py(px(t.space.md))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .gap(px(t.space.xs))
-                            .child(
-                                div()
-                                    .text_role(&t, pm_design::Text::Body)
-                                    .child(entry.message.clone()),
-                            )
-                            .child(
-                                div()
-                                    .text_role(&t, pm_design::Text::Caption)
-                                    .text_color(rgb(t.colors.muted))
-                                    .child(format!("{} · {}", entry.source, age(entry.at))),
-                            ),
-                    ),
+                div().flex().gap(px(t.space.md)).py(px(t.space.md)).child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap(px(t.space.xs))
+                        .child(
+                            div()
+                                .text_role(&t, pm_design::Text::Body)
+                                .child(entry.message.clone()),
+                        )
+                        .child(
+                            div()
+                                .text_role(&t, pm_design::Text::Caption)
+                                .text_color(rgb(t.colors.muted))
+                                .child(format!("{} · {}", entry.source, age(entry.at))),
+                        ),
+                ),
             );
         }
         kit.utility_window(LOG_TITLE, None, vec![], body.into_any_element(), footer)

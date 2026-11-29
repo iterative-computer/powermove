@@ -12,8 +12,9 @@
 //!   proxies are the user's own files: never deleted, only forgotten.
 //! - Always Play Original is per project and asset.
 //! - Exports read originals unless the user picks "Use Proxies (Draft)".
-//! - The main thread reads memory only. File work runs on one file thread,
-//!   encodes on two bounded workers; pausing a task stops its encoder and it
+//! - The main thread reads memory only. One file thread coordinates file
+//!   work (independent identification reads overlap in bounded helpers), and
+//!   encodes run on two bounded workers; pausing a task stops its encoder and it
 //!   starts again on Resume.
 use pm_engine_service::MediaCatalog;
 use pm_promedia::storage::{Location, Storage, StorageClass, StorageSettings};
@@ -25,7 +26,7 @@ use pm_protocol::priority::{ProxyFormat, ProxySize};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 
 /// A generated rendition of an original.
@@ -227,7 +228,7 @@ impl Preferences {
             rows.push((
                 "media.backgroundDelay",
                 "Start Rendering After",
-                "How long Powermove waits after you last edit, play or scrub.",
+                "How long Forge waits after you last edit, play or scrub.",
                 serde_json::json!(self.background_delay_s),
                 BACKGROUND_DELAYS
                     .iter()
@@ -859,10 +860,9 @@ fn attach_check(original: &Path, file: &Path) -> Result<(), String> {
         return attach_check_sequence(&sequence, file);
     }
     let a = pm_media::probe::probe(original).map_err(|_| "The original can't be read.")?;
-    let b =
-        pm_media::probe::probe(file).map_err(|_| "This file isn't a video Powermove can read.")?;
+    let b = pm_media::probe::probe(file).map_err(|_| "This file isn't a video Forge can read.")?;
     let (Some(va), Some(vb)) = (a.probe.video.as_ref(), b.probe.video.as_ref()) else {
-        return Err("This file isn't a video Powermove can read.".into());
+        return Err("This file isn't a video Forge can read.".into());
     };
     let refuse = |why: &str| Err(format!("This file doesn’t match the original. {why}"));
     let aspect = |v: &pm_media::probe::VideoProbe| {
@@ -931,7 +931,7 @@ fn attach_check_sequence(
     sequence: &pm_media::image::sequence::Manifest,
     file: &Path,
 ) -> Result<(), String> {
-    let unreadable = "This file isn't a video Powermove can read.";
+    let unreadable = "This file isn't a video Forge can read.";
     let b = pm_media::probe::probe(file).map_err(|_| unreadable)?;
     let vb = b.probe.video.as_ref().ok_or(unreadable)?;
     let refuse = |why: &str| Err(format!("This file doesn’t match the original. {why}"));
@@ -1023,7 +1023,7 @@ impl Inner {
     }
 
     /// The media storage at `prefs`' location (default: the profile's
-    /// `Media Storage`), opened once per location. A folder Powermove does
+    /// `Media Storage`), opened once per location. A folder Forge does
     /// not own and that has other files in it is refused.
     fn storage(&self, prefs: &Preferences) -> Result<Arc<Storage>, String> {
         let root = storage_root(&self.profile, prefs);
@@ -1680,6 +1680,71 @@ fn storage_root(profile: &Path, prefs: &Preferences) -> PathBuf {
         .unwrap_or_else(|| profile.join("Media Storage"))
 }
 
+/// The file-system facts one original needs before the serial index update:
+/// its content identity, and its size class when that content has not been
+/// checked yet.
+struct IdentifiedSource {
+    content: std::io::Result<String>,
+    large: Option<bool>,
+}
+
+/// Reads originals a few at a time, preserving `originals`' order in the
+/// returned facts. Hashing and probing are independent per file; the index
+/// update itself remains serial and ordered in [`Inner::identify`].
+fn identify_sources(
+    inner: &Arc<Inner>,
+    originals: &[(String, PathBuf)],
+    stop: &AtomicBool,
+) -> Vec<IdentifiedSource> {
+    let one = |path: &Path| {
+        let content = inner.content_of(path, stop);
+        let large = content.as_ref().ok().and_then(|content| {
+            let unchecked = !inner
+                .state
+                .lock()
+                .unwrap()
+                .preview_checked
+                .contains(content);
+            unchecked.then(|| picture(path).is_some_and(|(w, h, ..)| w > 1920 || h > 1080))
+        });
+        IdentifiedSource { content, large }
+    };
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(2)
+        .min(4)
+        .min(originals.len());
+    if workers <= 1 {
+        return originals.iter().map(|(_, path)| one(path)).collect();
+    }
+    let next = AtomicUsize::new(0);
+    let results = Mutex::new(
+        std::iter::repeat_with(|| None)
+            .take(originals.len())
+            .collect::<Vec<Option<IdentifiedSource>>>(),
+    );
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            let (next, results) = (&next, &results);
+            scope.spawn(move || {
+                loop {
+                    let index = next.fetch_add(1, Ordering::Relaxed);
+                    let Some((_, path)) = originals.get(index) else {
+                        break;
+                    };
+                    results.lock().unwrap()[index] = Some(one(path));
+                }
+            });
+        }
+    });
+    results
+        .into_inner()
+        .unwrap()
+        .into_iter()
+        .map(|result| result.expect("every original identified"))
+        .collect()
+}
+
 impl Inner {
     /// [`ProMedia::identify`] on the file thread. `all`: `originals` are all
     /// of `project`'s (the watch follows exactly these), else some of them
@@ -1703,10 +1768,11 @@ impl Inner {
         }
         let mut changed = inner.refresh_present();
         let stop = AtomicBool::new(false);
+        let identified = identify_sources(inner, &originals, &stop);
         let mut previews = Vec::new();
         let mut renew: Vec<(Rendition, Original)> = Vec::new();
-        for (asset, path) in &originals {
-            let content = inner.content_of(path, &stop);
+        for ((asset, path), identified) in originals.iter().zip(identified) {
+            let IdentifiedSource { content, large } = identified;
             if content.is_err()
                 && matches!(pm_media::image::sequence::Manifest::read(path), Ok(Some(_)))
             {
@@ -1771,7 +1837,9 @@ impl Inner {
                     .preview_checked
                     .contains(&content);
                 if unchecked {
-                    let large = picture(path).is_some_and(|(w, h, ..)| w > 1920 || h > 1080);
+                    let large = large.unwrap_or_else(|| {
+                        picture(path).is_some_and(|(w, h, ..)| w > 1920 || h > 1080)
+                    });
                     let mut state = inner.state.lock().unwrap();
                     state.preview_checked.insert(content.clone());
                     if large {
@@ -1994,7 +2062,7 @@ impl ProMedia {
     }
 
     /// Moves the media storage to `folder` (refused unless it is empty or
-    /// Powermove's), on the file thread. Existing files stay where they
+    /// Forge's), on the file thread. Existing files stay where they
     /// are; the next task writes to the new place.
     pub fn set_location(&self, folder: PathBuf) -> async_channel::Receiver<Result<(), String>> {
         self.io_answer(move |inner| {
@@ -2097,9 +2165,8 @@ impl ProMedia {
                 .map(|f| f.path.clone())
         };
         for asset in assets {
-            let original = media.originals.get(asset).cloned();
-            let Some(content) = Inner::content_for(&state, project, asset, original.as_deref())
-            else {
+            let original = media.originals.get(asset).map(PathBuf::as_path);
+            let Some(content) = Inner::content_for(&state, project, asset, original) else {
                 continue;
             };
             let Some(r) = state.index.contents.get(&content) else {
@@ -2702,7 +2769,7 @@ impl crate::session::Controller {
                 use crate::alert::{Alert, Button};
                 let rx = Alert::new(
                     "Clear generated media?",
-                    "Proxies, optimized media and renders the open project doesn’t use are removed. Originals, attached proxies and this project’s media stay. Powermove can make them again.",
+                    "Proxies, optimized media and renders the open project doesn’t use are removed. Originals, attached proxies and this project’s media stay. Forge can make them again.",
                     vec![
                         Button::new("Clear", true).default(),
                         Button::new("Cancel", false).cancel(),
@@ -2932,6 +2999,26 @@ mod tests {
         )
     }
 
+    #[test]
+    fn parallel_identification_preserves_input_order_and_size_facts() {
+        let (dir, media) = service();
+        let originals: Vec<(String, PathBuf)> = (0..12)
+            .map(|i| {
+                let path = dir.path().join(format!("clip{i}.mov"));
+                std::fs::write(&path, format!("bytes {i}")).unwrap();
+                (format!("a{i}"), path)
+            })
+            .collect();
+        let stop = AtomicBool::new(false);
+        let identified = identify_sources(&media.inner, &originals, &stop);
+        assert_eq!(identified.len(), originals.len());
+        for ((_, path), facts) in originals.iter().zip(identified) {
+            let expected = format!("b3:{}", hash_file(path, &stop).unwrap());
+            assert_eq!(facts.content.as_ref().unwrap(), &expected);
+            assert_eq!(facts.large, Some(false), "an unreadable video is not large");
+        }
+    }
+
     /// The review's blocker: byte-identical originals share one stored
     /// proxy; clearing with only the second one's project open keeps it,
     /// and a record still naming a file (attached elsewhere) keeps it too.
@@ -2941,11 +3028,20 @@ mod tests {
     fn importing_to_the_timeline_is_a_setting_on_by_default() {
         let mut prefs = Preferences::default();
         assert!(prefs.import_to_timeline);
-        prefs.set("media.importToTimeline", &serde_json::json!(false)).unwrap();
+        prefs
+            .set("media.importToTimeline", &serde_json::json!(false))
+            .unwrap();
         assert!(!prefs.import_to_timeline);
-        assert!(prefs.set("media.importToTimeline", &serde_json::json!("no")).is_err());
+        assert!(
+            prefs
+                .set("media.importToTimeline", &serde_json::json!("no"))
+                .is_err()
+        );
         let kept: Preferences = serde_json::from_str(r#"{"create":"allVideo"}"#).unwrap();
-        assert!(kept.import_to_timeline, "a profile without it keeps v1's behaviour");
+        assert!(
+            kept.import_to_timeline,
+            "a profile without it keeps v1's behaviour"
+        );
     }
     /// Settings › Media › Still Duration: until the composition ends by
     /// default (v1, After Effects), or one of its lengths; nothing else.
@@ -2953,11 +3049,22 @@ mod tests {
     fn still_duration_is_a_setting_with_v1s_default() {
         let mut prefs = Preferences::default();
         assert_eq!(prefs.still(), None);
-        prefs.set("media.stillDuration", &serde_json::json!(5)).unwrap();
+        prefs
+            .set("media.stillDuration", &serde_json::json!(5))
+            .unwrap();
         assert_eq!(prefs.still(), Some(5.));
-        assert!(prefs.set("media.stillDuration", &serde_json::json!(7)).is_err());
+        assert!(
+            prefs
+                .set("media.stillDuration", &serde_json::json!(7))
+                .is_err()
+        );
         assert_eq!(prefs.still(), Some(5.));
-        assert!(prefs.rows().iter().any(|r| r.0 == "media.stillDuration" && r.3 == serde_json::json!(5)));
+        assert!(
+            prefs
+                .rows()
+                .iter()
+                .any(|r| r.0 == "media.stillDuration" && r.3 == serde_json::json!(5))
+        );
         // A v1.2.0 profile's settings, without it, keep the default.
         let kept: Preferences = serde_json::from_str(r#"{"create":"allVideo"}"#).unwrap();
         assert_eq!(kept.still(), None);

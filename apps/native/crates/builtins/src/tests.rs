@@ -894,8 +894,7 @@ fn settings_show_a_duration_to_two_places() {
         generation: 1,
         project: "synthetic".into(),
     };
-    let mut backend =
-        data::Backend::new(actor.handle(), identity, "settings", false).unwrap();
+    let mut backend = data::Backend::new(actor.handle(), identity, "settings", false).unwrap();
     let publication = backend.settings_snapshot().unwrap();
     let row = publication["rows"]
         .as_array()
@@ -911,9 +910,8 @@ fn settings_show_a_duration_to_two_places() {
 /// contributes: its content before a companion panel, command or hook.
 #[test]
 fn an_extension_is_placed_by_what_it_contributes() {
-    let kind = |c: &[&str]| {
-        models::extension_kind(&c.iter().map(|s| s.to_string()).collect::<Vec<_>>())
-    };
+    let kind =
+        |c: &[&str]| models::extension_kind(&c.iter().map(|s| s.to_string()).collect::<Vec<_>>());
     assert_eq!(kind(&["effects"]), "Effects");
     assert_eq!(kind(&["effects", "hooks"]), "Effects");
     assert_eq!(kind(&["panels", "commands"]), "Panels");
@@ -1365,9 +1363,23 @@ fn an_export_waiting_to_start_is_cancelled_from_its_panel() {
     );
     // Choosing the destination: the slim progress row and its Cancel are
     // absent until work can be cancelled. The save panel owns this choice.
-    finish(panels.observe_export(json!({"phase":"choosingDestination"})).unwrap());
-    let choosing = panels.take_publications().into_iter().rfind(|p| p.panel == "export").unwrap();
-    assert!(!choosing.surface.nodes().values().any(|n| n.props.get("id").and_then(Value::as_str) == Some("export.cancel")));
+    finish(
+        panels
+            .observe_export(json!({"phase":"choosingDestination"}))
+            .unwrap(),
+    );
+    let choosing = panels
+        .take_publications()
+        .into_iter()
+        .rfind(|p| p.panel == "export")
+        .unwrap();
+    assert!(
+        !choosing
+            .surface
+            .nodes()
+            .values()
+            .any(|n| n.props.get("id").and_then(Value::as_str) == Some("export.cancel"))
+    );
     *shown.borrow_mut() = Some(choosing);
     assert!(!asked(&panels, "export.cancel", Duration::from_millis(300)));
     // The destination is chosen and the export waits: the coordinator says
@@ -2567,7 +2579,11 @@ fn memory_settings_follow_durable_metadata_without_history_or_edited_changes() {
     finish(panels.show("settings").unwrap());
     // Settings' AppKit sidebar selects the page through the panel model.
     panels.take_publications();
-    finish(panels.panel_act("settings", &json!({"select":"memory"})).unwrap());
+    finish(
+        panels
+            .panel_act("settings", &json!({"select":"memory"}))
+            .unwrap(),
+    );
     let publication = panels.take_publications().pop().unwrap();
     assert!(
         publication
@@ -3067,7 +3083,13 @@ fn the_timeline_panel_hears_of_a_view_change_made_outside_it() {
     let tracks = frame(&backend);
     assert_eq!(tracks["mode"], "Tracks");
     assert_eq!(tracks["window"]["retained"], true);
-    assert!(tracks["window"]["rows"].as_array().unwrap().iter().all(|row| row["kind"] == "track"));
+    assert!(
+        tracks["window"]["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|row| row["kind"] == "track")
+    );
     save("mode", pm_model::Value::from("layers"));
     assert_eq!(frame(&backend)["window"]["rows"], shown["window"]["rows"]);
 }
@@ -4429,7 +4451,9 @@ fn properties_show_the_3d_section_for_models_lights_and_cameras() {
     run(json!({"operation":"add_object","id":"model","object":{"source":{"primitive":"box"}}}));
     run(json!({"operation":"add_light","id":"lamp","light":{"type":"area"}}));
     // This saved camera has optional bokeh channels authored.
-    run(json!({"operation":"add_camera","id":"cam","camera":{"p":{"irisShape":0,"irisRoundness":0}}}));
+    run(
+        json!({"operation":"add_camera","id":"cam","camera":{"p":{"irisShape":0,"irisRoundness":0}}}),
+    );
     let mut presenter = properties::Properties::default();
     let publish = |presenter: &mut properties::Properties, id: &str| {
         select_layer(&kernel, id);
@@ -4742,9 +4766,18 @@ fn properties_show_the_3d_section_for_models_lights_and_cameras() {
     );
     assert!(row(&p, "3d.dof.focusTarget").is_none());
     assert!(row(&p, "3d.dof.irisShape").is_none());
-    for id in ["camera.focusDistance", "camera.blur", "environment.exposure"] {
+    for id in [
+        "camera.focusDistance",
+        "camera.blur",
+        "environment.exposure",
+    ] {
         let request = presenter
-            .intent(&mut model, Caller::native(), &json!({"type":"key","row":id}), 0.)
+            .intent(
+                &mut model,
+                Caller::native(),
+                &json!({"type":"key","row":id}),
+                0.,
+            )
             .unwrap()
             .unwrap();
         let ack = kernel.call("synthetic", request).wait().unwrap().unwrap();
@@ -4765,15 +4798,17 @@ fn properties_show_the_3d_section_for_models_lights_and_cameras() {
     assert_eq!(labels(&p, "Depth of Field"), ["Enabled"]);
     assert!(!collapsed(&p, "3d.depth-of-field"));
     assert!(!collapsed(&p, "3d.environment"));
-    assert!(presenter
-        .intent(
-            &mut model,
-            Caller::native(),
-            &json!({"type":"collapse","section":"3d.environment","collapsed":true}),
-            0.,
-        )
-        .unwrap()
-        .is_none());
+    assert!(
+        presenter
+            .intent(
+                &mut model,
+                Caller::native(),
+                &json!({"type":"collapse","section":"3d.environment","collapsed":true}),
+                0.,
+            )
+            .unwrap()
+            .is_none()
+    );
     let (mut model, p) = publish(&mut presenter, "cam");
     assert!(collapsed(&p, "3d.environment"));
 
@@ -4845,12 +4880,15 @@ fn properties_show_the_3d_section_for_models_lights_and_cameras() {
     assert_eq!(surface["control"]["options"].as_array().unwrap().len(), 4);
     write(&presenter, &mut model, &surface, json!("side"));
     let p = presenter.snapshot(&mut model, 0., false).unwrap();
-    assert_eq!(row(&p, "3d.extrude.surface").unwrap()["control"]["value"], "side");
+    assert_eq!(
+        row(&p, "3d.extrude.surface").unwrap()["control"]["value"],
+        "side"
+    );
     assert!(row(&p, "ms.front.roughness").is_none());
 }
 
-/// P1 (Sol, PM-750): Settings still says signed in, but Powermove refused
-/// the session (Aero reads it as signed out): the Powermove Account row's
+/// P1 (Sol, PM-750): Settings still says signed in, but Forge refused
+/// the session (Aero reads it as signed out): the Forge Account row's
 /// way back is Sign In, never only Sign Out.
 #[test]
 fn a_rejected_powermove_session_offers_sign_in_in_providers() {
@@ -4893,7 +4931,7 @@ fn a_rejected_powermove_session_offers_sign_in_in_providers() {
     backend.native.agent_link.close();
 }
 
-/// A Powermove account that is signed in (its session goes nowhere here).
+/// A Forge account that is signed in (its session goes nowhere here).
 #[derive(Debug)]
 struct SignedIn;
 impl pm_agents::inference::PowermoveAccount for SignedIn {
@@ -4905,7 +4943,7 @@ impl pm_agents::inference::PowermoveAccount for SignedIn {
     }
 }
 /// Settings › Providers with the development switch on: three providers,
-/// each for its harness (Powermove Account for Aero, OpenAI for Codex,
+/// each for its harness (Forge Account for Aero, OpenAI for Codex,
 /// Anthropic for Claude Code); no Custom endpoint and no Aerolite row.
 #[test]
 fn providers_are_the_powermove_account_for_aero_openai_for_codex_and_anthropic_for_claude_code() {
@@ -4943,7 +4981,7 @@ fn providers_are_the_powermove_account_for_aero_openai_for_codex_and_anthropic_f
     assert_eq!(
         seen,
         [
-            "Powermove Account (Aero)",
+            "Forge Account (Aero)",
             "OpenAI (Codex)",
             "Anthropic (Claude Code)"
         ]
@@ -4969,7 +5007,7 @@ fn providers_are_the_powermove_account_for_aero_openai_for_codex_and_anthropic_f
     for row in &providers {
         let detail = row["detail"].as_str().unwrap_or_default();
         assert!(
-            !detail.contains("Powermove only") && !detail.contains("and Powermove"),
+            !detail.contains("Forge only") && !detail.contains("and Forge"),
             "{row}"
         );
     }
@@ -5166,7 +5204,7 @@ fn stale_settings_presses_never_reach_a_different_account_or_provider() {
         "account.disconnect",
         "provider.disconnect"
     ));
-    // Another Powermove account signed in: Sign Out and Delete seen on the
+    // Another Forge account signed in: Sign Out and Delete seen on the
     // first refuse; the same account, rechecked, still signs out.
     let seen = backend.settings_snapshot().unwrap()["revision"].clone();
     backend.native.facts["cloud"] =
@@ -5325,7 +5363,7 @@ fn storage_rows_show_without_a_project_and_a_new_measurement_republishes() {
     let mut backend = data::Backend::new(actor.handle(), identity, "settings", true).unwrap();
     let fact = |value: &str| {
         json!({"storageSettings":{"rows":[
-            {"id":"storage.native.total","section":"storage","group":"Powermove",
+            {"id":"storage.native.total","section":"storage","group":"Forge",
              "label":"Space Used","control":"status","value":value},
             {"id":"storage.original.backups","section":"storage","group":"Original App",
              "label":"Backups","control":"action","action":"storage.delete.backups",
@@ -5373,8 +5411,7 @@ fn settings_turn_an_extension_off_and_on_again() {
         generation: 1,
         project: "synthetic".into(),
     };
-    let mut backend =
-        data::Backend::new(actor.handle(), identity, "settings", false).unwrap();
+    let mut backend = data::Backend::new(actor.handle(), identity, "settings", false).unwrap();
     let enabled = |b: &mut data::Backend| {
         b.settings_snapshot().unwrap()["extensions"]
             .as_array()
@@ -5392,12 +5429,20 @@ fn settings_turn_an_extension_off_and_on_again() {
         else {
             panic!("a state transaction")
         };
-        actor.handle().state_transaction(tx).wait().unwrap().unwrap();
+        actor
+            .handle()
+            .state_transaction(tx)
+            .wait()
+            .unwrap()
+            .unwrap();
         assert_eq!(enabled(&mut backend), json!(on), "turned {on}");
     }
     // The page moved on since it was shown (the host unloaded it): the
     // switch still stands, for an extension still listed.
-    let stale = backend.settings_snapshot().unwrap()["revision"].as_u64().unwrap() + 7;
+    let stale = backend.settings_snapshot().unwrap()["revision"]
+        .as_u64()
+        .unwrap()
+        + 7;
     let args = json!({"revision":stale,"action":{"type":"extension.enabled","id":"com.example.glow","enabled":false}});
     assert!(matches!(
         backend.native_command("panel.settings", &args),
@@ -5907,9 +5952,9 @@ fn every_color_wheels_on_the_layer_has_its_controls_in_the_color_panel() {
         );
         for wheel in ["lift", "gain"] {
             let id = format!("color:wheel:{effect}:{wheel}");
-            let carried = wheel_props
-                .get(&id)
-                .unwrap_or_else(|| panic!("the {wheel} wheel of Color Wheels {effect} is not drawn"));
+            let carried = wheel_props.get(&id).unwrap_or_else(|| {
+                panic!("the {wheel} wheel of Color Wheels {effect} is not drawn")
+            });
             let master = format!("{wheel}Master");
             let binding = row(&master)["parameter"]["binding"]
                 .as_str()
@@ -6434,22 +6479,12 @@ fn timeline_expanded_properties_follow_the_playhead_during_scrub() {
     assert!(v0.contains("\"value\":0"), "t=0 value: {v0}");
     assert!(d0.contains("Remove Keyframe"), "t=0 diamond: {d0}");
 
-    finish(
-        panels
-            .follow_time("timeline", 5., false)
-            .unwrap()
-            .unwrap(),
-    );
+    finish(panels.follow_time("timeline", 5., false).unwrap().unwrap());
     let (v5, d5) = read_opacity(&panels).unwrap();
     assert!(v5.contains("\"value\":50"), "t=5 value: {v5}");
     assert!(d5.contains("Add Keyframe"), "t=5 diamond: {d5}");
 
-    finish(
-        panels
-            .follow_time("timeline", 10., false)
-            .unwrap()
-            .unwrap(),
-    );
+    finish(panels.follow_time("timeline", 10., false).unwrap().unwrap());
     let (v10, d10) = read_opacity(&panels).unwrap();
     assert!(v10.contains("\"value\":100"), "t=10 value: {v10}");
     assert!(d10.contains("Remove Keyframe"), "t=10 diamond: {d10}");
@@ -6717,11 +6752,22 @@ fn the_easing_panel_eases_the_selected_keyframes_in_one_undo_step() {
     };
     let before = key("k0");
     run(&mut backend, json!({"type":"preset","preset":"expoOut"}));
-    assert_eq!(kernel.published("synthetic").unwrap().history.undo_label.as_deref(), Some("Ease: Expo Out"));
+    assert_eq!(
+        kernel
+            .published("synthetic")
+            .unwrap()
+            .history
+            .undo_label
+            .as_deref(),
+        Some("Ease: Expo Out")
+    );
     assert_eq!(backend.easing_state().unwrap()["interpolation"], "bezier");
     let displayed = backend.easing_state().unwrap();
     for (i, expected) in pm_eval::easing::preset("expoOut").iter().enumerate() {
-        assert!((displayed["curve"][i].as_f64().unwrap() - expected).abs() < 1e-9, "one selected key retains both preset handles: {displayed}");
+        assert!(
+            (displayed["curve"][i].as_f64().unwrap() - expected).abs() < 1e-9,
+            "one selected key retains both preset handles: {displayed}"
+        );
     }
     let eased = key("k0");
     assert_eq!(eased["outInterp"], "bezier", "{eased}");
@@ -6809,7 +6855,12 @@ fn the_easing_panel_eases_the_selected_keyframes_in_one_undo_step() {
                 .map(str::to_owned)
         })
         .collect();
-    for label in ["Expo Out", "Easy Ease", "Apply curve", "Influence and interpolation"] {
+    for label in [
+        "Expo Out",
+        "Easy Ease",
+        "Apply curve",
+        "Influence and interpolation",
+    ] {
         assert!(labels.iter().any(|l| l == label), "{label}: {labels:?}");
     }
     // Saving a named preset opens the editor, then persists through the same
@@ -6834,7 +6885,12 @@ fn the_easing_panel_eases_the_selected_keyframes_in_one_undo_step() {
                 .unwrap(),
         );
     };
-    fire(&publication, "easing:save-preset", "click", Default::default());
+    fire(
+        &publication,
+        "easing:save-preset",
+        "click",
+        Default::default(),
+    );
     let editor = panels.take_publications().pop().unwrap();
     fire(
         &editor,
@@ -7078,31 +7134,92 @@ fn the_export_sheet_knows_the_work_area_it_would_export() {
 fn delete_toast_is_emitted_only_after_project_delete_acknowledgement() {
     use pm_surface::host_api::{HOST_API_VERSION, HostOperation, HostRequest, Identity};
     use pm_surface::host_data::KernelData;
-    for input in [pm_panel_media::Input::DeleteAsset("file".into()), pm_panel_media::Input::Invoke(pm_panel_media::MenuCommand::DeleteComposition("C2".into()))] {
+    for input in [
+        pm_panel_media::Input::DeleteAsset("file".into()),
+        pm_panel_media::Input::Invoke(pm_panel_media::MenuCommand::DeleteComposition("C2".into())),
+    ] {
         let actor = KernelActor::spawn(KernelConfig::default());
         let kernel = actor.handle();
         kernel.open("toast", OpenSource::Untitled(pm_model::json::parse(r#"{"id":"toast","compId":"C1","compName":"Main","w":640,"h":360,"fps":30,"dur":10,"layers":[],"assets":{"file":{"id":"file","name":"Clip.mov","kind":"video"}},"comps":{"C2":{"id":"C2","name":"Second","w":640,"h":360,"fps":30,"dur":10,"layers":[]}}}"#).unwrap())).wait().unwrap().unwrap();
-        let identity = Identity { realm: "assets".into(), generation: 1, project: "toast".into() };
-        let backend = Arc::new(Mutex::new(data::Backend::new(kernel.clone(), identity.clone(), "assets", false).unwrap()));
+        let identity = Identity {
+            realm: "assets".into(),
+            generation: 1,
+            project: "toast".into(),
+        };
+        let backend = Arc::new(Mutex::new(
+            data::Backend::new(kernel.clone(), identity.clone(), "assets", false).unwrap(),
+        ));
         let before = kernel.published("toast").unwrap();
         let catalog = pm_panel_media::Catalog::published(&before).unwrap();
-        let args = serde_json::to_value(pm_panel_media::v4::Request { owner: catalog.stamp, action: pm_panel_media::v4::Action::Input(input) }).unwrap();
+        let args = serde_json::to_value(pm_panel_media::v4::Request {
+            owner: catalog.stamp,
+            action: pm_panel_media::v4::Action::Input(input),
+        })
+        .unwrap();
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
-        data::Data(backend.clone()).enqueue(HostRequest { version: HOST_API_VERSION, realm: identity.realm, generation: 1, project: "toast".into(), request_id: 1, expected_revision: before.revision(), expected_state_revision: None, operation: HostOperation::Command { command: "panel.project".into(), args } }, tx).unwrap();
-        assert!(!backend.lock().unwrap().native.platform.iter().any(|(_, v)| serde_json::from_value::<pm_panel_media::HostRequest>(v.clone()).is_ok_and(|r| matches!(r.effect, pm_panel_media::Effect::Deleted { .. }))));
+        data::Data(backend.clone())
+            .enqueue(
+                HostRequest {
+                    version: HOST_API_VERSION,
+                    realm: identity.realm,
+                    generation: 1,
+                    project: "toast".into(),
+                    request_id: 1,
+                    expected_revision: before.revision(),
+                    expected_state_revision: None,
+                    operation: HostOperation::Command {
+                        command: "panel.project".into(),
+                        args,
+                    },
+                },
+                tx,
+            )
+            .unwrap();
+        assert!(
+            !backend
+                .lock()
+                .unwrap()
+                .native
+                .platform
+                .iter()
+                .any(
+                    |(_, v)| serde_json::from_value::<pm_panel_media::HostRequest>(v.clone())
+                        .is_ok_and(|r| matches!(r.effect, pm_panel_media::Effect::Deleted { .. }))
+                )
+        );
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
             backend.lock().unwrap().tick().unwrap();
-            if rx.try_recv().is_ok() { break; }
+            if rx.try_recv().is_ok() {
+                break;
+            }
             assert!(Instant::now() < deadline);
             thread::sleep(Duration::from_millis(1));
         }
         let effects = std::mem::take(&mut backend.lock().unwrap().native.platform);
-        let deleted: Vec<_> = effects.into_iter().filter(|(op, _)| op == "project.effect").map(|(_, v)| serde_json::from_value::<pm_panel_media::HostRequest>(v).unwrap()).filter(|r| matches!(r.effect, pm_panel_media::Effect::Deleted { .. })).collect();
+        let deleted: Vec<_> = effects
+            .into_iter()
+            .filter(|(op, _)| op == "project.effect")
+            .map(|(_, v)| serde_json::from_value::<pm_panel_media::HostRequest>(v).unwrap())
+            .filter(|r| matches!(r.effect, pm_panel_media::Effect::Deleted { .. }))
+            .collect();
         assert_eq!(deleted.len(), 1);
-        assert_eq!(deleted[0].owner.revision, kernel.published("toast").unwrap().revision());
-        kernel.call("toast", Request::new(Caller::native(), pm_kernel::HistoryCall::Undo).with_document(deleted[0].owner.document).outside_revision(deleted[0].owner.revision)).wait().unwrap().unwrap();
-        let restored = pm_panel_media::Catalog::published(&kernel.published("toast").unwrap()).unwrap();
+        assert_eq!(
+            deleted[0].owner.revision,
+            kernel.published("toast").unwrap().revision()
+        );
+        kernel
+            .call(
+                "toast",
+                Request::new(Caller::native(), pm_kernel::HistoryCall::Undo)
+                    .with_document(deleted[0].owner.document)
+                    .outside_revision(deleted[0].owner.revision),
+            )
+            .wait()
+            .unwrap()
+            .unwrap();
+        let restored =
+            pm_panel_media::Catalog::published(&kernel.published("toast").unwrap()).unwrap();
         assert!(restored.assets.contains_key("file"));
         assert!(restored.compositions.contains_key("C2"));
     }
@@ -7112,21 +7229,80 @@ fn delete_toast_is_emitted_only_after_project_delete_acknowledgement() {
 fn layer_and_keyframe_deletion_never_emit_delete_toast() {
     let actor = actor();
     let kernel = actor.handle();
-    let identity = pm_surface::host_api::Identity { realm: "assets".into(), generation: 1, project: "synthetic".into() };
+    let identity = pm_surface::host_api::Identity {
+        realm: "assets".into(),
+        generation: 1,
+        project: "synthetic".into(),
+    };
     let mut backend = data::Backend::new(kernel.clone(), identity, "assets", false).unwrap();
     let apply = |command: pm_kernel::Command| {
-        let ack = kernel.call("synthetic", Request::new(Caller::native(), pm_kernel::Call::Transact { label: None, expected_revision: None, body: pm_kernel::WriteBody::Commands(vec![command]) })).wait().unwrap().unwrap();
+        let ack = kernel
+            .call(
+                "synthetic",
+                Request::new(
+                    Caller::native(),
+                    pm_kernel::Call::Transact {
+                        label: None,
+                        expected_revision: None,
+                        body: pm_kernel::WriteBody::Commands(vec![command]),
+                    },
+                ),
+            )
+            .wait()
+            .unwrap()
+            .unwrap();
         assert!(matches!(ack.reply, pm_kernel::Reply::Applied { .. }));
     };
-    apply(pm_kernel::KeyframeCommand::Add { layer_id: "a".into(), channel: "opacity".into(), time: 0., key_id: "toast-key".into(), value: Some(pm_model::Value::Number(50.)) }.into());
-    for command in [pm_kernel::Command::Keyframe(pm_kernel::KeyframeCommand::Delete { key_ids: vec!["toast-key".into()] }), pm_kernel::Command::Layer(pm_kernel::LayerCommand::Delete { layer_ids: vec!["a".into()] })] {
-        let before = kernel.published("synthetic").unwrap().snapshot.document.to_value().unwrap();
+    apply(
+        pm_kernel::KeyframeCommand::Add {
+            layer_id: "a".into(),
+            channel: "opacity".into(),
+            time: 0.,
+            key_id: "toast-key".into(),
+            value: Some(pm_model::Value::Number(50.)),
+        }
+        .into(),
+    );
+    for command in [
+        pm_kernel::Command::Keyframe(pm_kernel::KeyframeCommand::Delete {
+            key_ids: vec!["toast-key".into()],
+        }),
+        pm_kernel::Command::Layer(pm_kernel::LayerCommand::Delete {
+            layer_ids: vec!["a".into()],
+        }),
+    ] {
+        let before = kernel
+            .published("synthetic")
+            .unwrap()
+            .snapshot
+            .document
+            .to_value()
+            .unwrap();
         apply(command);
         backend.sync().unwrap();
         backend.tick().unwrap();
-        assert!(!backend.native.platform.iter().any(|(_, v)| serde_json::from_value::<pm_panel_media::HostRequest>(v.clone()).is_ok_and(|r| matches!(r.effect, pm_panel_media::Effect::Deleted { .. }))));
-        kernel.call("synthetic", Request::new(Caller::native(), pm_kernel::HistoryCall::Undo)).wait().unwrap().unwrap();
-        assert_eq!(kernel.published("synthetic").unwrap().snapshot.document.to_value().unwrap(), before);
+        assert!(!backend.native.platform.iter().any(|(_, v)| {
+            serde_json::from_value::<pm_panel_media::HostRequest>(v.clone())
+                .is_ok_and(|r| matches!(r.effect, pm_panel_media::Effect::Deleted { .. }))
+        }));
+        kernel
+            .call(
+                "synthetic",
+                Request::new(Caller::native(), pm_kernel::HistoryCall::Undo),
+            )
+            .wait()
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            kernel
+                .published("synthetic")
+                .unwrap()
+                .snapshot
+                .document
+                .to_value()
+                .unwrap(),
+            before
+        );
     }
 }
 
@@ -7340,24 +7516,45 @@ fn properties_effects_stack_add_edit_and_multiselection_undo() {
 fn export_destination_choice_does_not_start_or_change_the_draft_and_blocks_duplicate_pickers() {
     let actor = actor();
     let identity = pm_surface::host_api::Identity {
-        realm: "export-destination".into(), generation: 1, project: "synthetic".into(),
+        realm: "export-destination".into(),
+        generation: 1,
+        project: "synthetic".into(),
     };
     let mut backend = data::Backend::new(actor.handle(), identity, "export", false).unwrap();
     let before = backend.export_snapshot().unwrap();
-    assert!(backend.native_command("export.destination.choose", &json!({"options":{"format":"invalid"}})).is_err());
-    backend.native_command("export.destination.choose", &json!({"options":before["options"]})).unwrap();
+    assert!(
+        backend
+            .native_command(
+                "export.destination.choose",
+                &json!({"options":{"format":"invalid"}})
+            )
+            .is_err()
+    );
+    backend
+        .native_command(
+            "export.destination.choose",
+            &json!({"options":before["options"]}),
+        )
+        .unwrap();
     assert_eq!(backend.native.export["run"], before["run"]);
     assert_eq!(backend.native.export["options"], before["options"]);
     assert_eq!(backend.native.export["destinationChoosing"], true);
     assert_eq!(backend.native.platform.len(), 1);
     assert_eq!(backend.native.platform[0].0, "export.destination.choose");
     assert_eq!(backend.native.platform[0].1, before["options"]);
-    for command in ["export.destination.choose", "export.begin", "export.queue.add"] {
-        assert!(backend.native_command(command, &json!({"options":before["options"]})).is_err());
+    for command in [
+        "export.destination.choose",
+        "export.begin",
+        "export.queue.add",
+    ] {
+        assert!(
+            backend
+                .native_command(command, &json!({"options":before["options"]}))
+                .is_err()
+        );
     }
     assert_eq!(backend.native.platform.len(), 1);
 }
-
 
 #[test]
 fn properties_show_and_edit_a_layer_transition() {
@@ -7398,14 +7595,22 @@ fn properties_show_and_edit_a_layer_transition() {
             .as_array()
             .unwrap()
             .iter()
-            .filter(|s| s["id"].as_str().is_some_and(|id| id.starts_with("transition-")))
+            .filter(|s| {
+                s["id"]
+                    .as_str()
+                    .is_some_and(|id| id.starts_with("transition-"))
+            })
             .cloned()
             .collect();
         (sections, model)
     };
     let send = |request| {
         let ack = kernel.call("synthetic", request).wait().unwrap().unwrap();
-        assert!(!matches!(ack.reply, pm_kernel::Reply::Throw(_)), "{:?}", ack.reply);
+        assert!(
+            !matches!(ack.reply, pm_kernel::Reply::Throw(_)),
+            "{:?}",
+            ack.reply
+        );
     };
     let (sections, mut model) = snapshot(&mut presenter);
     assert_eq!(sections.len(), 1, "only the In edge has one");
@@ -7414,7 +7619,11 @@ fn properties_show_and_edit_a_layer_transition() {
     assert_eq!(section["title"], "Wipe · In");
     assert_eq!(section["action"], "remove-transition");
     let rows = section["rows"].as_array().unwrap();
-    let row = |label: &str| rows.iter().find(|r| r["label"] == label).unwrap_or_else(|| panic!("{label}"));
+    let row = |label: &str| {
+        rows.iter()
+            .find(|r| r["label"] == label)
+            .unwrap_or_else(|| panic!("{label}"))
+    };
     assert_eq!(row("Type")["control"]["value"], "wipe");
     assert!(
         row("Type")["control"]["options"]
@@ -7426,7 +7635,10 @@ fn properties_show_and_edit_a_layer_transition() {
     let duration = &row("Duration")["control"]["axes"][0];
     assert_eq!(duration["value"], 0.5);
     assert_eq!(duration["unit"], "s");
-    assert!(rows.iter().any(|r| r["control"]["axes"][0]["value"] == 45.), "the angle row");
+    assert!(
+        rows.iter().any(|r| r["control"]["axes"][0]["value"] == 45.),
+        "the angle row"
+    );
     // Duration: the same wipe, its angle kept.
     let handle = duration["binding"]["handle"].as_str().unwrap().to_owned();
     send(
@@ -7436,22 +7648,43 @@ fn properties_show_and_edit_a_layer_transition() {
     );
     let (sections, mut model) = snapshot(&mut presenter);
     let rows = sections[0]["rows"].as_array().unwrap();
-    assert!(rows.iter().any(|r| r["label"] == "Duration" && r["control"]["axes"][0]["value"] == 1.25));
-    assert!(rows.iter().any(|r| r["control"]["axes"][0]["value"] == 45.), "kept");
+    assert!(
+        rows.iter()
+            .any(|r| r["label"] == "Duration" && r["control"]["axes"][0]["value"] == 1.25)
+    );
+    assert!(
+        rows.iter().any(|r| r["control"]["axes"][0]["value"] == 45.),
+        "kept"
+    );
     // Type: a Crossfade, the duration kept.
-    let handle = rows.iter().find(|r| r["label"] == "Type").unwrap()["control"]["binding"]["handle"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    let handle =
+        rows.iter().find(|r| r["label"] == "Type").unwrap()["control"]["binding"]["handle"]
+            .as_str()
+            .unwrap()
+            .to_owned();
     let request = presenter
-        .write(&mut model, Caller::native(), &handle, "crossfade".into(), 0.)
+        .write(
+            &mut model,
+            Caller::native(),
+            &handle,
+            "crossfade".into(),
+            0.,
+        )
         .unwrap();
-    assert!(matches!(&request.call, pm_kernel::Call::Transact { label: Some(l), .. } if l == "Set Crossfade"));
+    assert!(
+        matches!(&request.call, pm_kernel::Call::Transact { label: Some(l), .. } if l == "Set Crossfade")
+    );
     send(request);
     let (sections, mut model) = snapshot(&mut presenter);
     let rows = sections[0]["rows"].as_array().unwrap();
-    assert!(rows.iter().any(|r| r["label"] == "Type" && r["control"]["value"] == "crossfade"));
-    assert!(rows.iter().any(|r| r["label"] == "Duration" && r["control"]["axes"][0]["value"] == 1.25));
+    assert!(
+        rows.iter()
+            .any(|r| r["label"] == "Type" && r["control"]["value"] == "crossfade")
+    );
+    assert!(
+        rows.iter()
+            .any(|r| r["label"] == "Duration" && r["control"]["axes"][0]["value"] == 1.25)
+    );
     // Remove.
     let request = presenter
         .intent(
@@ -7525,15 +7758,25 @@ fn settings_extensions_use_host_health_and_only_reload_an_enabled_error() {
             installed: true,
             enabled,
             version: "1.0.0".into(),
-            source: pm_model::json::parse(&json!({"hostRecord":{
-                "name":id, "author":"Synthetic Labs", "health":{"state":health},
-                "unavailable":unavailable
-            }}).to_string()).unwrap(),
+            source: pm_model::json::parse(
+                &json!({"hostRecord":{
+                    "name":id, "author":"Synthetic Labs", "health":{"state":health},
+                    "unavailable":unavailable
+                }})
+                .to_string(),
+            )
+            .unwrap(),
         })
     })
     .collect();
-    kernel.state_transaction(StateTransaction { expected_revision: None, ops })
-        .wait().unwrap().unwrap();
+    kernel
+        .state_transaction(StateTransaction {
+            expected_revision: None,
+            ops,
+        })
+        .wait()
+        .unwrap()
+        .unwrap();
     let identity = pm_surface::host_api::Identity {
         realm: "settings".into(),
         generation: 1,
@@ -7541,20 +7784,41 @@ fn settings_extensions_use_host_health_and_only_reload_an_enabled_error() {
     };
     let mut backend = data::Backend::new(kernel, identity, "settings", false).unwrap();
     let snapshot = backend.settings_snapshot().unwrap();
-    let extension = |id: &str| snapshot["extensions"].as_array().unwrap().iter()
-        .find(|extension| extension["id"] == id).unwrap();
+    let extension = |id: &str| {
+        snapshot["extensions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|extension| extension["id"] == id)
+            .unwrap()
+    };
     assert_eq!(extension("broken")["attention"], "error");
     assert_eq!(extension("broken")["author"], "Synthetic Labs");
     assert_eq!(extension("away")["attention"], "missing");
     assert!(extension("off")["attention"].is_null());
 
-    let reload = |id| json!({"revision":snapshot["revision"],"action":{"type":"extension.reload","id":id}});
-    assert!(backend.native_command("panel.settings", &reload("away")).is_err());
-    assert!(backend.native_command("panel.settings", &reload("off")).is_err());
-    assert!(backend.native_command("panel.settings", &reload("broken")).is_ok());
-    assert!(backend.native.platform.iter().any(|(op, request)| {
-        op == "command" && request["name"] == "extensionReload.broken"
-    }));
+    let reload =
+        |id| json!({"revision":snapshot["revision"],"action":{"type":"extension.reload","id":id}});
+    assert!(
+        backend
+            .native_command("panel.settings", &reload("away"))
+            .is_err()
+    );
+    assert!(
+        backend
+            .native_command("panel.settings", &reload("off"))
+            .is_err()
+    );
+    assert!(
+        backend
+            .native_command("panel.settings", &reload("broken"))
+            .is_ok()
+    );
+    assert!(
+        backend.native.platform.iter().any(|(op, request)| {
+            op == "command" && request["name"] == "extensionReload.broken"
+        })
+    );
 }
 
 #[test]
@@ -7768,7 +8032,10 @@ fn a_finished_export_check_is_taken_while_the_worker_is_busy() {
     if let Some(Ok(first)) = panels.publish_finished_checks() {
         finish(first);
     }
-    assert!(panels.publish_finished_checks().is_none(), "nothing new finished");
+    assert!(
+        panels.publish_finished_checks().is_none(),
+        "nothing new finished"
+    );
     panels.take_publications();
     let (held, is_held) = std::sync::mpsc::channel();
     let (release, released) = std::sync::mpsc::channel::<()>();
@@ -7784,7 +8051,12 @@ fn a_finished_export_check_is_taken_while_the_worker_is_busy() {
         let mut probe = probe.lock().unwrap();
         let found = crate::delivery::FORMATS
             .iter()
-            .map(|f| (f.to_string(), json!({"available":false,"reason":"Marker check"})))
+            .map(|f| {
+                (
+                    f.to_string(),
+                    json!({"available":false,"reason":"Marker check"}),
+                )
+            })
             .collect::<serde_json::Map<_, _>>();
         probe.done = Some((probe.asked.clone(), Value::Object(found)));
         probe.unpublished = true;
@@ -7800,7 +8072,10 @@ fn a_finished_export_check_is_taken_while_the_worker_is_busy() {
         "main waited {took:?} on the busy Export worker"
     );
     assert!(again.is_none(), "one finished check publishes once");
-    assert!(!probe.lock().unwrap().unpublished, "the completion is taken");
+    assert!(
+        !probe.lock().unwrap().unpublished,
+        "the completion is taken"
+    );
     // The sheet's publication runs on its worker once it is free.
     finish(ticket.expect("the finished check publishes").unwrap());
     panels.close();
@@ -7915,10 +8190,15 @@ fn composition_background_lives_in_properties_and_not_project_settings() {
         .expect("Background row in Properties Composition section");
     assert_eq!(bg_row["label"], "Background");
     let binding = bg_row["control"]["binding"]["handle"].as_str().unwrap();
-    finish(panels.write("inspector", binding, json!("#1E2535")).unwrap());
+    finish(
+        panels
+            .write("inspector", binding, json!("#1E2535"))
+            .unwrap(),
+    );
     let published = kernel.published("synthetic").unwrap();
     let root = published.snapshot.root().unwrap();
-    let comp = pm_kernel::model::comp_node(root, published.snapshot.open_comp().as_deref()).unwrap();
+    let comp =
+        pm_kernel::model::comp_node(root, published.snapshot.open_comp().as_deref()).unwrap();
     assert_eq!(
         comp.get("bg").and_then(|n| match n.kind() {
             pm_model::NodeKind::String(s) => s.as_str(),

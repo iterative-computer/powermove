@@ -849,8 +849,10 @@ mod tests {
         assert_eq!(p.calibration.average_samples, 20.);
         assert_eq!(p.calibration.denoise_backend, "cpu");
         m[1].backend = "metal";
-        assert!(project("production", 8, 128, &m, model, 4., 400., 30).is_err(),
-            "a CPU cost model must not project measurements from Metal");
+        assert!(
+            project("production", 8, 128, &m, model, 4., 400., 30).is_err(),
+            "a CPU cost model must not project measurements from Metal"
+        );
         m[1].backend = "cpu";
         assert!(project("production", 8, 128, &m, model, 4., 400., 30).is_ok());
         m[1].photon_ms = 30.;

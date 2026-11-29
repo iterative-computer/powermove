@@ -504,6 +504,7 @@ impl Exec<'_> {
         self.pipelines.ops.run(
             self.device,
             &mut self.effects.uniforms,
+            self.binds,
             encoder,
             op,
             uniform,
@@ -967,6 +968,7 @@ impl Exec<'_> {
         self.pipelines.ops.run_with_coverage(
             self.device,
             &mut self.effects.uniforms,
+            self.binds,
             encoder,
             Op::Composite,
             &u,
@@ -1007,6 +1009,7 @@ impl Exec<'_> {
         self.pipelines.ops.run_with_coverage(
             self.device,
             &mut self.effects.uniforms,
+            self.binds,
             encoder,
             Op::SolidComposite,
             &u,
@@ -1131,6 +1134,7 @@ impl Exec<'_> {
         self.pipelines.ops.run_with_coverage(
             self.device,
             &mut self.effects.uniforms,
+            self.binds,
             encoder,
             Op::Layer,
             &u,
@@ -1162,9 +1166,10 @@ impl Exec<'_> {
         self.vector_trim = None;
         let completed = std::mem::replace(
             encoder,
-            self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("pm frame after oversized vector draws"),
-            }),
+            self.device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("pm frame after oversized vector draws"),
+                }),
         );
         self.effects.uniforms.flush(self.queue);
         if let Some(slices) = &mut self.effects.slices {
@@ -1172,7 +1177,8 @@ impl Exec<'_> {
         }
         let submission = self.queue.submit([completed.finish()]);
         let repeated = crate::renderer::media_prepare::repeated_vectors(plan);
-        self.binds.drop_textures(&self.vector.trim_submitted_prefix(&repeated));
+        self.binds
+            .drop_textures(&self.vector.trim_submitted_prefix(&repeated));
         // A sliced renderer already waits on its own thread, allowing these
         // allocation waves to stay apart. The viewer worker never waits.
         if let Some(slices) = &mut self.effects.slices {

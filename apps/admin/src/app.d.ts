@@ -3,7 +3,7 @@ import type { AdminUser } from '@powermove/registry/wire';
 declare global {
   namespace App {
     interface Locals {
-      /** The Powermove session token from the httpOnly cookie, never sent to the browser. */
+      /** The Forge session token from the httpOnly cookie, never sent to the browser. */
       token: string | null;
       who: Who;
     }

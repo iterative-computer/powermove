@@ -664,6 +664,7 @@ impl Resampler {
         device: &wgpu::Device,
         encoder: &mut wgpu::CommandEncoder,
         source: &wgpu::Texture,
+        view: Option<&wgpu::TextureView>,
         levels: u32,
         revision: Option<u64>,
         cache: &mut PyramidCache,
@@ -709,7 +710,16 @@ impl Resampler {
             };
             (Arc::new(storage), levels)
         });
-        let view = mip_view(source, 0);
+        // The draw already has a view of this one-level source: borrowing it
+        // as mip zero is the same subresource as a fresh mip-0 view, and its
+        // stable identity lets the draw's bind group survive a regenerated
+        // pyramid (`PyramidCache::begin_frame` keeps only tail storage). A
+        // direct caller that gives no view (or one of another texture) gets
+        // the same fresh mip-0 view as before.
+        let view = view
+            .filter(|view| source.mip_level_count() == 1 && view.texture() == source)
+            .cloned()
+            .unwrap_or_else(|| mip_view(source, 0));
         self.write_levels(device, encoder, &view, &tail.levels, 0, 4);
         let pyramid = Pyramid {
             view,
@@ -1157,7 +1167,7 @@ impl Resampler {
         match levels {
             1 => Pyramid::base(texture, view),
             2 => Pyramid::inline_first(texture, view),
-            _ => self.pyramid(device, encoder, texture, levels, revision, cache),
+            _ => self.pyramid(device, encoder, texture, view, levels, revision, cache),
         }
     }
 }
@@ -1279,6 +1289,7 @@ mod tests {
                     &gpu.device,
                     &mut encoder,
                     &source.texture,
+                    None,
                     n,
                     Some(revision),
                     cache,
@@ -1295,6 +1306,59 @@ mod tests {
         assert_eq!(cache.idle.len(), 1);
         let second = draw(&mut cache);
         assert!(Arc::ptr_eq(&first, &second));
+    }
+
+    /// A pyramid regenerated from the same source borrows the draw's stable
+    /// source view, so the resample bind group is a cache hit even though
+    /// only the tail storage survived the frame boundary.
+    #[test]
+    fn regenerated_pyramids_keep_their_source_binding() {
+        let gpu = pm_gpu::Gpu::new("regenerated pyramid binding").unwrap();
+        let resampler = Resampler::new(&gpu.device);
+        let mut pyramids = PyramidCache::new();
+        let mut binds = crate::binds::BindCache::default();
+        let source = pm_gpu::Target::new(
+            &gpu.device,
+            "stable source view",
+            64,
+            64,
+            wgpu::TextureFormat::Rgba16Float,
+            pm_gpu::target::working_usage(),
+        );
+        let mut first_group = None;
+        for frame in 0..2 {
+            pyramids.begin_frame();
+            binds.begin_frame();
+            let mut encoder = gpu.device.create_command_encoder(&Default::default());
+            let revision = pyramids.changed();
+            let pyramid = resampler.pyramid_for(
+                &gpu.device,
+                &mut encoder,
+                &source.texture,
+                Some(&source.view),
+                5,
+                Some(revision),
+                &mut pyramids,
+            );
+            assert_eq!(
+                pyramid.view, source.view,
+                "mip zero is the one-level source view the draw already had"
+            );
+            let scope = pm_perf::Scope::begin();
+            let group = resampler.bind(&gpu.device, &mut binds, &pyramid);
+            let counts = scope.finish();
+            if frame == 0 {
+                assert_eq!(counts.get(pm_perf::Counter::BindCacheMisses), 1);
+                assert_eq!(counts.get(pm_perf::Counter::BindGroupCreations), 1);
+                first_group = Some(group);
+            } else {
+                assert_eq!(counts.get(pm_perf::Counter::BindCacheHits), 1);
+                assert_eq!(counts.get(pm_perf::Counter::BindGroupCreations), 0);
+                assert_eq!(group, *first_group.as_ref().expect("first frame"));
+            }
+            gpu.queue.submit([encoder.finish()]);
+            binds.end_frame();
+        }
     }
 
     /// A still's own mips are box means rounded to nearest at every

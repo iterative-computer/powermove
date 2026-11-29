@@ -70,11 +70,11 @@ pub const PERFORMANCE_LABELS: &[(&str, &str)] = &[
 ];
 pub const PROXY_EXPORT_WARNING: &str =
     "This uses proxy-only media, so quality may be lower. Relink the originals for full quality.";
-pub const LOCAL_NETWORK_DENIED: &str = "Allow Local Network for Powermove in System Settings.";
+pub const LOCAL_NETWORK_DENIED: &str = "Allow Local Network for Forge in System Settings.";
 pub fn notification_detail(status: Authorization) -> &'static str {
     if status == Authorization::Denied {
-        "Notifications are off for Powermove in System Settings."
+        "Notifications are off for Forge in System Settings."
     } else {
-        "Powermove tells you when your agent finishes or has a question."
+        "Forge tells you when your agent finishes or has a question."
     }
 }

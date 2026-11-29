@@ -10,7 +10,7 @@ mod writer;
 use crate::Delivered;
 use crate::Error;
 use crate::atomic::AtomicOutput;
-use crate::convert::EncoderInput;
+use crate::convert::{EncoderInput, Plane};
 use crate::mp4box::Movie;
 use crate::pipeline::Sink;
 use crate::settings::{ExportSpec, Overwrite};
@@ -35,6 +35,8 @@ pub struct VideoToolboxSink {
     /// An HDR export's MaxCLL and MaxFALL so far: the most of its frames'
     /// peaks and of their averages.
     light: Option<crate::convert::FrameLight>,
+    /// Encoder-plane memory handed back to the conversion of a later frame.
+    reused: Vec<Plane>,
 }
 
 impl VideoToolboxSink {
@@ -75,6 +77,7 @@ impl VideoToolboxSink {
             .then(alpha::AlphaDescriptions::default),
             checked: Arc::default(),
             light: None,
+            reused: Vec::new(),
         })
     }
 
@@ -268,6 +271,16 @@ impl Sink for VideoToolboxSink {
         let samples = self.encoder.take()?;
         let samples = self.described(samples)?;
         self.writer().push_video(samples)
+    }
+
+    fn video_owned(&mut self, index: u64, input: EncoderInput) -> Result<(), Error> {
+        self.video(index, &input)?;
+        self.reused = input.planes;
+        Ok(())
+    }
+
+    fn take_video_planes(&mut self) -> Vec<Plane> {
+        std::mem::take(&mut self.reused)
     }
 
     fn audio(&mut self, interleaved: &[f32]) -> Result<(), Error> {

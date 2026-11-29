@@ -9,10 +9,10 @@
 
   const ariaLabel = $derived(
     kind === 'extensions'
-      ? 'Powermove Settings, Extensions. Two sample effects are installed. Audio-reactive visuals is enabled and Motion tracking is off.'
+      ? 'Forge Settings, Extensions. Two sample effects are installed. Audio-reactive visuals is enabled and Motion tracking is off.'
       : kind === 'performance'
-        ? 'Powermove performance comparison against After Effects on Apple silicon: 660 MB vs 4.10 GB RAM while editing, 65 fps vs 18 fps live scrubbing without RAM preview, and 2.8 s vs 10.2 s 1080p MP4 export.'
-        : 'Powermove Export sheet with Video selected and MP4 output at full 1920 by 1080 resolution, 30 frames per second.'
+        ? 'Forge performance comparison against After Effects on Apple silicon: 660 MB vs 4.10 GB RAM while editing, 65 fps vs 18 fps live scrubbing without RAM preview, and 2.8 s vs 10.2 s 1080p MP4 export.'
+        : 'Forge Export sheet with Video selected and MP4 output at full 1920 by 1080 resolution, 30 frames per second.'
   );
 </script>
 
@@ -80,8 +80,8 @@
               <span class="perf-badge">6.2× less RAM</span>
             </div>
             <div class="perf-bars">
-              <div class="perf-bar-row pm">
-                <span class="perf-app"><img class="perf-app-icon" src="/icons/powermove-app.png" alt="" width="18" height="18" />Powermove</span>
+              <div class="perf-bar-row fg">
+                <span class="perf-app"><img class="perf-app-icon" src="/icons/forge-app.png" alt="" width="18" height="18" />Forge</span>
                 <div class="perf-track"><div class="perf-fill" style="width:16.1%"></div></div>
                 <span class="perf-val">660 MB</span>
               </div>
@@ -99,8 +99,8 @@
               <span class="perf-badge">3.6× faster</span>
             </div>
             <div class="perf-bars">
-              <div class="perf-bar-row pm">
-                <span class="perf-app"><img class="perf-app-icon" src="/icons/powermove-app.png" alt="" width="18" height="18" />Powermove</span>
+              <div class="perf-bar-row fg">
+                <span class="perf-app"><img class="perf-app-icon" src="/icons/forge-app.png" alt="" width="18" height="18" />Forge</span>
                 <div class="perf-track"><div class="perf-fill" style="width:100%"></div></div>
                 <span class="perf-val">65 fps</span>
               </div>
@@ -118,8 +118,8 @@
               <span class="perf-badge">3.6× faster</span>
             </div>
             <div class="perf-bars">
-              <div class="perf-bar-row pm">
-                <span class="perf-app"><img class="perf-app-icon" src="/icons/powermove-app.png" alt="" width="18" height="18" />Powermove</span>
+              <div class="perf-bar-row fg">
+                <span class="perf-app"><img class="perf-app-icon" src="/icons/forge-app.png" alt="" width="18" height="18" />Forge</span>
                 <div class="perf-track"><div class="perf-fill" style="width:27.5%"></div></div>
                 <span class="perf-val">2.8 s</span>
               </div>

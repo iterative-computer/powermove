@@ -1,4 +1,4 @@
-//! The Powermove Cloud account (S083–S086): sign in with Google through the
+//! The Forge Cloud account (S083–S086): sign in with Google through the
 //! browser (PKCE, the `powermove://auth` return link) or with an emailed
 //! code, choose a publisher handle, Remember Installs, sign out and delete the
 //! account. Protocol state lives in `pm-services` (`agent_auth`); this is the
@@ -288,7 +288,9 @@ pub(crate) mod keychain {
     /// falling through to the real one (`pm_agents::edge::keychain_mode`).
     fn fake() -> Option<Box<dyn pm_agents::edge::Secrets>> {
         use pm_agents::edge::{KeychainMode, RefusedKeychain, keychain_mode};
-        let vars = std::env::vars().filter(|(k, _)| k.starts_with("PM_")).collect();
+        let vars = std::env::vars()
+            .filter(|(k, _)| k.starts_with("PM_"))
+            .collect();
         match keychain_mode(&vars) {
             KeychainMode::Real => None,
             KeychainMode::Fake(store) => Some(Box::new(store)),
@@ -400,7 +402,7 @@ pub struct Http {
     /// How often the check's result is asked for, and for how long.
     poll: std::time::Duration,
     patience: std::time::Duration,
-    /// Told when Powermove refuses the stored session (`session_ended`).
+    /// Told when Forge refuses the stored session (`session_ended`).
     ended: Option<async_channel::Sender<()>>,
 }
 impl Http {
@@ -421,7 +423,7 @@ impl Http {
         self.ended = Some(ended);
         self
     }
-    /// Powermove refused the stored session (401): forgotten, as Sign Out
+    /// Forge refused the stored session (401): forgotten, as Sign Out
     /// does, and the app is told, so every surface shows signed out. Never a
     /// dead account left on screen.
     pub(crate) fn session_ended(&mut self) {
@@ -896,7 +898,7 @@ struct Cloud {
     billing: Billed,
     /// The browser check the worker may be waiting on.
     human: std::sync::Arc<HumanGate>,
-    /// Powermove refused the session this launch: the quiet "Your session
+    /// Forge refused the session this launch: the quiet "Your session
     /// ended" until the person signs in again.
     ended: bool,
 }
@@ -1021,7 +1023,7 @@ pub(crate) fn init_with(
         .detach();
     }
 }
-/// Powermove refused the stored session (already forgotten on the worker):
+/// Forge refused the stored session (already forgotten on the worker):
 /// signed out on every surface, with the quiet notice in Settings ›
 /// Account.
 fn session_ended(cx: &mut App) {
@@ -1082,7 +1084,7 @@ async fn wait<T>(pending: pm_services::worker::Pending<T>, cx: &mut AsyncApp) ->
             .await;
     }
 }
-/// The Powermove account as Aero reads it: the session, asked of the
+/// The Forge account as Aero reads it: the session, asked of the
 /// account's own worker each time (never cached), so a sign-out or another
 /// account is seen by the next request. Called on workers, never on main.
 #[derive(Clone)]
@@ -1393,8 +1395,10 @@ mod review {
             }
             ("GET", "/v1/me") => {
                 let handle = HANDLE.lock().unwrap().clone();
-                Ok(json!({"user":{"id":"review","email":EMAIL.lock().unwrap().clone()},
-                    "publisher":{"handle":(!handle.is_empty()).then_some(handle)}}))
+                Ok(
+                    json!({"user":{"id":"review","email":EMAIL.lock().unwrap().clone()},
+                    "publisher":{"handle":(!handle.is_empty()).then_some(handle)}}),
+                )
             }
             // A new account's handle; "taken" is someone else's.
             ("POST", "/v1/me/handle") => match body["handle"].as_str() {
@@ -1606,9 +1610,9 @@ fn complete(done: pm_services::surfaces::agent_auth::CloudCompletion, cx: &mut A
 }
 fn explain_settings(code: &str) -> String {
     if code == "network" {
-        "Can’t reach Powermove Cloud. Check your connection and try again.".into()
+        "Can’t reach Forge Cloud. Check your connection and try again.".into()
     } else if code == "keychain" {
-        "Powermove couldn’t remove your sign-in from the Keychain. Try again.".into()
+        "Forge couldn’t remove your sign-in from the Keychain. Try again.".into()
     } else {
         "Your account couldn’t be updated. Try again.".into()
     }
@@ -1727,7 +1731,7 @@ fn open_billing_page(page: &'static str, plan: Option<String>, cx: &mut App) {
                 }
                 Some(Ok(_)) => {
                     cloud.billing.error =
-                        Some("Powermove couldn’t open your browser. Try again.".into());
+                        Some("Forge couldn’t open your browser. Try again.".into());
                 }
                 Some(Err(error)) => {
                     let code = error.to_string();
@@ -1747,7 +1751,7 @@ fn open_billing_page(page: &'static str, plan: Option<String>, cx: &mut App) {
 }
 fn billing_error(code: &str) -> &'static str {
     match code {
-        "network" => "Can’t reach Powermove. Check your connection and try again.",
+        "network" => "Can’t reach Forge. Check your connection and try again.",
         "api:has_plan" => "You already have a plan. Manage it with Manage Billing.",
         "api:no_billing_account" => "There’s no billing to manage yet. Choose a plan first.",
         "api:rate_limited" => "Too many tries. Wait a moment and try again.",

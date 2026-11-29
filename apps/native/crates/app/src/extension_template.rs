@@ -221,7 +221,9 @@ pub(crate) fn open(
                             cx.update(created);
                             return;
                         }
-                        Err(error) => sheet.sheet.set_footer_message(&error, tokens.colors.warning),
+                        Err(error) => sheet
+                            .sheet
+                            .set_footer_message(&error, tokens.colors.warning),
                     }
                 }
                 _ => {}

@@ -117,13 +117,11 @@ impl Backend {
         rows
     }
     /// Settings › Providers: three providers, each for its harness (the
-    /// Powermove Account for Aero, OpenAI for Codex, Anthropic for Claude
+    /// Forge Account for Aero, OpenAI for Codex, Anthropic for Claude
     /// Code), each row the method, signed in or out with its name (keys
     /// masked), and the action.
     fn providers_rows(&self) -> Vec<Value> {
-        let row = |id: &str, group: &str, label: &str| {
-            json!({"id":format!("providers.{id}"),"section":"providers","group":group,"label":label,"control":"status"})
-        };
+        let row = |id: &str, group: &str, label: &str| json!({"id":format!("providers.{id}"),"section":"providers","group":group,"label":label,"control":"status"});
         let action = |mut row: Value, action: &str, label: &str, detail: String| {
             row["control"] = json!("action");
             row["action"] = json!(action);
@@ -199,7 +197,10 @@ impl Backend {
                 row("openai", OPENAI, "Sign in with ChatGPT"),
                 "providers.openai.sign-out",
                 "Cancel",
-                status.detail.clone().unwrap_or_else(|| "Finish signing in in your browser.".into()),
+                status
+                    .detail
+                    .clone()
+                    .unwrap_or_else(|| "Finish signing in in your browser.".into()),
             )),
             Some((State::Checking, _)) => {
                 let mut r = row("openai", OPENAI, "OpenAI");
@@ -231,7 +232,11 @@ impl Backend {
         if let Some(accounts) = &accounts {
             let claude = accounts.status(Provider::Claude);
             let terms = "Used by Claude Code.";
-            let who = [claude.email.clone(), claude.plan.clone()].into_iter().flatten().collect::<Vec<_>>().join(" · ");
+            let who = [claude.email.clone(), claude.plan.clone()]
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>()
+                .join(" · ");
             let r = match claude.state {
                 State::Connected => {
                     let mut r = action(
@@ -267,7 +272,9 @@ impl Backend {
                     row("claude", ANTHROPIC, "Sign in with Claude"),
                     "providers.claude.sign-in",
                     "Sign In…",
-                    format!("{} {terms}", claude.detail.clone().unwrap_or_default()).trim().to_owned(),
+                    format!("{} {terms}", claude.detail.clone().unwrap_or_default())
+                        .trim()
+                        .to_owned(),
                 ),
             };
             rows.push(r);
@@ -281,7 +288,11 @@ impl Backend {
                         _ => format!(
                             "{masked} · {} {}. {used}",
                             key.models.len(),
-                            if key.models.len() == 1 { "model" } else { "models" }
+                            if key.models.len() == 1 {
+                                "model"
+                            } else {
+                                "models"
+                            }
                         ),
                     };
                     let mut r = action(
@@ -303,7 +314,7 @@ impl Backend {
         }
         rows
     }
-    /// The Powermove Account, which Aero runs on (the same account as
+    /// The Forge Account, which Aero runs on (the same account as
     /// Settings › Account): signed in or out, and where Aero stands on it.
     fn powermove_provider_rows(
         &self,
@@ -311,7 +322,7 @@ impl Backend {
         action: &dyn Fn(Value, &str, &str, String) -> Value,
     ) -> Vec<Value> {
         use pm_agents::inference::Standing;
-        const GROUP: &str = "Powermove Account (Aero)";
+        const GROUP: &str = "Forge Account (Aero)";
         let cloud = &self.native.facts["cloud"];
         if !cloud.is_object() {
             return vec![];
@@ -324,15 +335,15 @@ impl Backend {
             }
             Some(Standing::Free(_)) => pm_agents::inference::NEEDS_PLAN.into(),
             Some(Standing::Unreachable(why)) => why.clone(),
-            _ => "Aero runs on Powermove inference.".into(),
+            _ => "Aero runs on Forge inference.".into(),
         };
-        // Signed in here, but Powermove refused the session (it ended or
+        // Signed in here, but Forge refused the session (it ended or
         // was revoked): the way back is Sign In, never only Sign Out.
         let rejected = cloud["signedIn"] == true && matches!(standing, Some(Standing::SignedOut));
         let mut r = if rejected {
             let identity = cloud["identity"].as_str().unwrap_or_default();
             let mut r = action(
-                row("powermove", GROUP, "Powermove Account"),
+                row("powermove", GROUP, "Forge Account"),
                 "account.sign-in",
                 "Sign In…",
                 format!("Your session as {identity} ended. Sign in again to use Aero."),
@@ -342,7 +353,7 @@ impl Backend {
         } else if cloud["signedIn"] == true {
             let identity = cloud["identity"].as_str().unwrap_or_default();
             let mut r = action(
-                row("powermove", GROUP, "Powermove Account"),
+                row("powermove", GROUP, "Forge Account"),
                 "account.sign-out",
                 "Sign Out",
                 format!("Signed in as {identity}. {aero}"),
@@ -351,10 +362,10 @@ impl Backend {
             r
         } else {
             action(
-                row("powermove", GROUP, "Powermove Account"),
+                row("powermove", GROUP, "Forge Account"),
                 "account.sign-in",
                 "Sign In…",
-                "Signed out. Aero runs on Powermove inference.".into(),
+                "Signed out. Aero runs on Forge inference.".into(),
             )
         };
         r["disabled"] = json!(cloud["busy"] == true);
@@ -365,7 +376,7 @@ impl Backend {
                 row("aero-plan", GROUP, "Aerolite"),
                 "settings.show-account",
                 "Choose a Plan…",
-                "Aerolite, on your Powermove account.".into(),
+                "Aerolite, on your Forge account.".into(),
             ));
         }
         rows
@@ -456,7 +467,7 @@ impl Backend {
                 let group = match r["id"].as_str() {
                     Some("media.importToTimeline" | "media.stillDuration") => "Import",
                     Some("media.renderLimit") => "Storage",
-                    Some("media.cacheLimit") => "Powermove",
+                    Some("media.cacheLimit") => "Forge",
                     _ => "Proxies",
                 };
                 json!({"id":r["id"],"section":or("section", if r["id"] == "media.cacheLimit" { "storage" } else { "media" }),"group":or("group",group),
@@ -902,9 +913,10 @@ impl Backend {
                     .as_str()
                     .is_some_and(|a| a.starts_with("storage.")) =>
             {
-                self.native
-                    .platform
-                    .push(("storage.settings".into(), json!({"action":action["action"]})));
+                self.native.platform.push((
+                    "storage.settings".into(),
+                    json!({"action":action["action"]}),
+                ));
                 Ok(NativeCommand::Value(self.settings_snapshot()?))
             }
             Some("row")
@@ -1134,7 +1146,7 @@ impl Backend {
                 ));
                 Ok(NativeCommand::Value(self.settings_snapshot()?))
             }
-            // The Powermove account's sheets, Keychain, registry and billing
+            // The Forge account's sheets, Keychain, registry and billing
             // calls are the app's.
             Some("row")
                 if matches!(
@@ -1228,7 +1240,11 @@ impl Backend {
                     "providers.anthropic.remove" => accounts.remove_anthropic_key()?,
                     // The secure field is the app's native sheet.
                     kind @ ("providers.openai.key" | "providers.anthropic.key") => {
-                        let which = if kind == "providers.openai.key" { "openai" } else { "anthropic" };
+                        let which = if kind == "providers.openai.key" {
+                            "openai"
+                        } else {
+                            "anthropic"
+                        };
                         self.native.platform.push((
                             "command".into(),
                             json!({"name": format!("providerKey.{which}")}),
@@ -1269,8 +1285,11 @@ impl Backend {
                 let id = action["id"].as_str().ok_or("Extension id")?;
                 let state = self.kernel.state();
                 let entry = state.extensions.get(id).ok_or("Unknown extension")?;
-                if !entry.installed || !entry.enabled || entry.stopped_this_run()
-                    || crate::models::extension_attention(entry.source.get("hostRecord")) != Some("error")
+                if !entry.installed
+                    || !entry.enabled
+                    || entry.stopped_this_run()
+                    || crate::models::extension_attention(entry.source.get("hostRecord"))
+                        != Some("error")
                 {
                     return Err("This extension cannot be reloaded here.".into());
                 }
@@ -1322,7 +1341,7 @@ impl pm_services::surface_backing::projects::ModsHost for PushMod<'_> {
         Ok(())
     }
 }
-/// Settings › Account › Powermove Account, from the app's `cloud` fact
+/// Settings › Account › Forge Account, from the app's `cloud` fact
 /// Row actions that sign out, disconnect or delete: from an older Settings
 /// publication they land only on the target that publication showed.
 #[cfg(test)]
@@ -1342,7 +1361,7 @@ fn destructive(action: &str) -> bool {
             | "providers.anthropic.remove"
     ) || action.starts_with("storage.delete.")
 }
-/// Settings › Agents › Subscriptions: Powermove’s own Aerolite subscription,
+/// Settings › Agents › Subscriptions: Forge’s own Aerolite subscription,
 /// alongside ChatGPT and Claude.
 pub(crate) fn aerolite_subscription_row(cloud: &Value) -> Value {
     let signed_in = cloud["signedIn"] == true;
@@ -1362,7 +1381,7 @@ pub(crate) fn aerolite_subscription_row(cloud: &Value) -> Value {
             row["detail"] = json!("Your session ended. Sign in again.");
             row["reading"] = json!(true);
         } else {
-            row["detail"] = json!("Powermove’s built-in agent, with inference included.");
+            row["detail"] = json!("Forge’s built-in agent, with inference included.");
         }
         return row;
     }
@@ -1403,14 +1422,14 @@ pub(crate) fn cloud_rows(cloud: &Value) -> Vec<Value> {
     }
     let busy = cloud["busy"] == true;
     let row = |id: &str, label: &str, control: &str| {
-        json!({"id":format!("account.{id}"),"section":"account","group":"Powermove Account",
+        json!({"id":format!("account.{id}"),"section":"account","group":"Forge Account",
             "label":label,"control":control,"disabled":busy})
     };
     if cloud["signedIn"] != true {
-        let mut sign_in = row("sign-in", "Powermove Account", "action");
+        let mut sign_in = row("sign-in", "Forge Account", "action");
         sign_in["action"] = json!("account.sign-in");
         sign_in["actionLabel"] = json!("Sign In…");
-        // Powermove refused the session this launch: one quiet notice, in
+        // Forge refused the session this launch: one quiet notice, in
         // view under the row's title.
         if cloud["sessionEnded"] == true {
             sign_in["detail"] = json!("Your session ended. Sign in again.");
@@ -1539,7 +1558,7 @@ pub(crate) fn billing_rows(billing: &Value, busy: bool) -> Vec<Value> {
                     note.to_owned(),
                     format!("Get {name}"),
                     format!(
-                        "{} credits a month\tInference for Aero, run by Powermove",
+                        "{} credits a month\tInference for Aero, run by Forge",
                         pm_agents::inference::grouped(credits(p))
                     ),
                 ];
@@ -1691,7 +1710,7 @@ pub(crate) fn provider_rows(provider: &Value) -> Vec<Value> {
     rows
 }
 /// Settings › Agents › Other Agent Apps (main's AgentClientsSettings): one
-/// row per agent app on this Mac with Add Powermove / Remove, then Copy Setup
+/// row per agent app on this Mac with Add Forge / Remove, then Copy Setup
 /// for any other app.
 pub(crate) fn agent_client_rows(agents: &Value) -> Vec<Value> {
     let Some(clients) = agents["clients"].as_array() else {
@@ -1709,7 +1728,7 @@ pub(crate) fn agent_client_rows(agents: &Value) -> Vec<Value> {
                 Some("unreadable") => {
                     "Its settings can’t be edited automatically. Use Copy Setup below.".into()
                 }
-                _ if custom => "Powermove is set up in this app.".into(),
+                _ if custom => "Forge is set up in this app.".into(),
                 _ => client["detail"].as_str().unwrap_or_default().into(),
             });
         let mut row = json!({"id":format!("agents.{id}"),"section":"agents","group":"Other Agent Apps",
@@ -1724,11 +1743,7 @@ pub(crate) fn agent_client_rows(agents: &Value) -> Vec<Value> {
             (Some("available"), _) => {
                 row["control"] = json!("action");
                 row["action"] = json!("agents.add");
-                row["actionLabel"] = json!(if working {
-                    "Adding…"
-                } else {
-                    "Add Powermove"
-                });
+                row["actionLabel"] = json!(if working { "Adding…" } else { "Add Forge" });
             }
             (Some("connected"), true) => {
                 row["control"] = json!("status");
@@ -1802,7 +1817,7 @@ fn protected_folders_row(folders: &Value) -> Option<Value> {
     }
     if let Some(names) = &refused {
         detail.push(format!(
-            "macOS refused {names}: allow Powermove in System Settings › Privacy & Security › Files and Folders, then check again."
+            "macOS refused {names}: allow Forge in System Settings › Privacy & Security › Files and Folders, then check again."
         ));
     }
     // macOS won't ask about a folder it refused again, but access granted in
@@ -2002,7 +2017,7 @@ mod cloud_tests {
         assert_eq!(
             options[1]["label"],
             "Aerolite\n$9.99\nper month\nYour editing agent, with inference included.\n\
-             Get Aerolite\n1,000 credits a month\tInference for Aero, run by Powermove"
+             Get Aerolite\n1,000 credits a month\tInference for Aero, run by Forge"
         );
         assert_eq!(options.len(), 3);
         // Only the plans the backend lists: Aerolite alone, no Aero anywhere.
@@ -2108,7 +2123,7 @@ mod agent_client_tests {
             {"id":"vscode","name":"VS Code","detail":"","state":"connected","custom":true}],
             "notes":{"claude-desktop":"Quit and reopen Claude to use it."}}));
         assert_eq!(rows.len(), 4);
-        assert_eq!(rows[0]["actionLabel"], "Add Powermove");
+        assert_eq!(rows[0]["actionLabel"], "Add Forge");
         assert_eq!(rows[1]["action"], "agents.remove");
         assert_eq!(rows[1]["detail"], "Quit and reopen Claude to use it.");
         assert_eq!(rows[2]["value"], "Added");

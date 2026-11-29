@@ -22,6 +22,19 @@ test('entropy waiver and hard override', () => {
   expect(result.waived.some((f) => f.kind === 'high_entropy' && f.waived === 'test fixture')).toBe(true);
   expect(result.blocked.some((f) => f.kind === 'github_token' && f.hard)).toBe(true);
 });
+
+test('tsx and jsx source files are scanned for secrets and capabilities', () => {
+  expect(scanText('panel.tsx', `const key = '${samples.openai_key}'`).some((f) => f.kind === 'openai_key' && f.hard)).toBe(true);
+  expect(scanText('component.jsx', `const key = '${samples.github_token}'`).some((f) => f.kind === 'github_token' && f.hard)).toBe(true);
+  expect(scanCapabilities([
+    { path: 'panel.tsx', text: 'fetch("https://example.com")' },
+    { path: 'component.jsx', text: 'navigator.clipboard.writeText("hi")' }
+  ])).toEqual([
+    { path: 'panel.tsx', line: 1, capability: 'network' },
+    { path: 'component.jsx', line: 1, capability: 'clipboard' }
+  ]);
+});
+
 test('nonsecret content and binary skipped', () => {
   expect(scanText('manifest.json', '{"id":"my-extension","version":"1.2.3"}')).toEqual([]);
   expect(scanText('index.ts', 'const png = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAUAABAAAA"')).toEqual([]);

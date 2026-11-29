@@ -27,10 +27,16 @@ HERE = Path(__file__).resolve().parent
 NATIVE = HERE.parent
 ROOT = NATIVE.parents[1]
 IDS = {
+    # V1 update continuity: the cutover/beta identifiers must remain exactly
+    # the signed identifiers existing installs and update manifests already use.
     "cutover": "com.zellzoi.powermove",
     "beta": "com.zellzoi.powermove.native-beta",
+    # Dev/lane ids are stored in local defaults, lane scripts and test profiles;
+    # keep the v1-native prefix rather than orphaning those environments.
     "dev": "com.powermove.native.dev",
 }
+# .pmv documents already carry this UTI/MIME pair in v1 libraries, indexes and
+# LaunchServices registrations. They are format identifiers, not display copy.
 UTI = "com.zellzoi.powermove.project"
 MACHO = {bytes.fromhex(m) for m in (
     "feedface", "cefaedfe", "feedfacf", "cffaedfe", "cafebabe", "bebafeca", "cafebabf", "bfbafeca"
@@ -92,7 +98,7 @@ def info(channel, version, build, sparkle_feed=None, sparkle_key=None, bundle_id
     if bundle_id and (channel != "dev" or not re.fullmatch(r"com\.powermove\.native\.dev(?:\.[A-Za-z0-9-]+)+", bundle_id)):
         raise ValueError("only a dev bundle takes its own com.powermove.native.dev.<name> id")
     value = {
-        "CFBundleName": "Powermove", "CFBundleDisplayName": "Powermove",
+        "CFBundleName": "Forge", "CFBundleDisplayName": "Forge",
         "CFBundleIdentifier": bundle_id or IDS[channel], "CFBundleExecutable": EXECUTABLE,
         "CFBundlePackageType": "APPL", "CFBundleShortVersionString": version,
         "CFBundleVersion": build, "LSMinimumSystemVersion": "14.0",
@@ -102,20 +108,20 @@ def info(channel, version, build, sparkle_feed=None, sparkle_key=None, bundle_id
         "LSApplicationCategoryType": "public.app-category.graphics-design",
         "NSAccentColorName": "AccentColor", "NSHighResolutionCapable": True,
         "NSPrincipalClass": "NSApplication", "CFBundleIconFile": "icon.icns",
-        "CFBundleIconName": "Powermove",
+        "CFBundleIconName": "Forge",
     }
     # Beta/dev remain isolated; only production takes the shipped associations.
     if channel == "cutover":
-        value["CFBundleURLTypes"] = [{"CFBundleURLName": "Powermove", "CFBundleURLSchemes": ["powermove"]}]
+        value["CFBundleURLTypes"] = [{"CFBundleURLName": "Forge", "CFBundleURLSchemes": ["forge", "powermove"]}]
         value["CFBundleDocumentTypes"] = [{
-            "CFBundleTypeName": "Powermove Project", "CFBundleTypeRole": "Editor",
+            "CFBundleTypeName": "Forge Project", "CFBundleTypeRole": "Editor",
             "CFBundleTypeExtensions": ["pmv"], "LSItemContentTypes": [UTI],
             "CFBundleTypeMIMETypes": ["application/vnd.powermove.project"],
             "CFBundleTypeIconFile": "document.icns", "LSTypeIsPackage": False,
         }]
         value["UTExportedTypeDeclarations"] = [{
             "UTTypeIdentifier": UTI, "UTTypeConformsTo": ["public.data"],
-            "UTTypeDescription": "Powermove Project", "UTTypeIconFile": "document.icns",
+            "UTTypeDescription": "Forge Project", "UTTypeIconFile": "document.icns",
             "UTTypeTagSpecification": {"public.filename-extension": ["pmv"],
                                        "public.mime-type": "application/vnd.powermove.project"},
         }]
@@ -156,9 +162,10 @@ def native_file(path):
     return path
 
 
-# The bundle's executable keeps V1's name. Squirrel.Mac (V1's updater) installs
-# the update as "<CFBundleExecutable>.app", so any other name would move a V1
-# user's /Applications/Powermove.app to a new path on the V2 update.
+# The bundle's executable intentionally keeps V1's name even though the app is
+# displayed and packaged as Forge. Squirrel.Mac (V1's updater) installs the
+# update as "<CFBundleExecutable>.app"; changing this hidden compatibility
+# identifier would move a V1 user's installation path during the cutover.
 EXECUTABLE = "Powermove"
 HELPERS = ("pm-store-helper", "pm-glsl-compiler")
 
@@ -271,9 +278,9 @@ def bundle(executable, destination, channel, version, build,
                    "--minimum-deployment-target", "14.0", "--accent-color", "AccentColor",
                    "--output-partial-info-plist", resources / "asset-info.plist",
                    resources / "Assets.xcassets"]
-        icon_bundle = NATIVE / "bundle" / "Powermove.icon"
+        icon_bundle = NATIVE / "bundle" / "Forge.icon"
         if icon_bundle.is_dir():
-            command.extend(["--app-icon", "Powermove", icon_bundle])
+            command.extend(["--app-icon", "Forge", icon_bundle])
         run(command)
     if sparkle_framework:
         shutil.copytree(framework, contents / "Frameworks" / "Sparkle.framework", symlinks=True)
@@ -355,10 +362,10 @@ def dmg(app, destination):
     staging = new_destination(destination.with_suffix(".dmg-staging"))
     staging.mkdir()
     run(["npx", "--yes", CREATE_DMG, "--no-code-sign", "--no-version-in-filename",
-         "--dmg-title", "Powermove", app, staging])
-    made = staging / "Powermove.dmg"
+         "--dmg-title", "Forge", app, staging])
+    made = staging / "Forge.dmg"
     if not made.is_file():
-        raise ValueError("create-dmg wrote no Powermove.dmg")
+        raise ValueError("create-dmg wrote no Forge.dmg")
     made.rename(destination)
     identity = os.environ.get("PM_CODESIGN_IDENTITY")
     if identity:
@@ -425,7 +432,7 @@ V1_REQUIREMENT = HERE / "v1-designated-requirement.txt"
 # electron-updater compares minimumSystemVersion with os.release(), the Darwin
 # kernel version, not the macOS version: macOS 14 is Darwin 23.
 DARWIN = {"14.0": "23.0.0"}
-ZIP_NAME = "Powermove-{version}-mac-arm64.zip"
+ZIP_NAME = "Forge-{version}-mac-arm64.zip"
 
 
 def v1_requirement():
@@ -518,9 +525,9 @@ def feeds(archive, destination, version, build, tag, repo, sign_update, key_file
     appcast = f"""<?xml version="1.0" encoding="utf-8"?>
 <rss version="2.0" xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle">
   <channel>
-    <title>Powermove</title>
+    <title>Forge</title>
     <item>
-      <title>Powermove {escape(version)}</title>
+      <title>Forge {escape(version)}</title>
       <pubDate>{format_datetime(date)}</pubDate>
       <sparkle:version>{escape(build)}</sparkle:version>
       <sparkle:shortVersionString>{escape(version)}</sparkle:shortVersionString>
@@ -560,7 +567,8 @@ def symbols(executable, destination, version, build, run=run):
     run(["posthog-cli"] + (["--dry-run"] if dry else []) + [
         "dsym", "upload", "--directory", destination,
         "--main-dsym", executable.name + ".dSYM",
-        "--release-name", "powermove", "--release-version", version, "--build", build,
+        "--release-name", "powermove",  # crash-release continuity key
+        "--release-version", version, "--build", build,
         "--skip-on-conflict"])
 
 

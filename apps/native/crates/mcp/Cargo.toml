@@ -1,6 +1,6 @@
 [package]
 name = "pm-mcp"
-description = "Headless automation and the frozen Powermove MCP contract"
+description = "Headless automation and the frozen Forge MCP contract"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -33,6 +33,11 @@ synthetic = ["pm-kernel/synthetic"]
 
 [[bench]]
 name = "apply_scale"
+harness = false
+required-features = ["synthetic"]
+
+[[bench]]
+name = "session_scale"
 harness = false
 required-features = ["synthetic"]
 

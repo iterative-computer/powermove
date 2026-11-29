@@ -343,8 +343,10 @@ fn extension_parameter(
     let label = values::text(parameter, "label").unwrap_or(key);
     match values::text(parameter, "type") {
         Some("gradientStops") => {
-            let value=value.ok_or_else(||CommandError::Invalid(format!("{label} needs gradient stops")))?;
-            let raw=serde_json::from_str(&pm_model::json::to_canonical_string(value)).map_err(|_|CommandError::Invalid(format!("{label} needs gradient stops")))?;
+            let value = value
+                .ok_or_else(|| CommandError::Invalid(format!("{label} needs gradient stops")))?;
+            let raw = serde_json::from_str(&pm_model::json::to_canonical_string(value))
+                .map_err(|_| CommandError::Invalid(format!("{label} needs gradient stops")))?;
             pm_fx_defs::handles::validate_stops(&raw).map_err(CommandError::Invalid)?;
             Ok(value.clone())
         }

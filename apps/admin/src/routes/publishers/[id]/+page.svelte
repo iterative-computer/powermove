@@ -7,7 +7,7 @@
   let busy = $state(false);
 </script>
 
-<svelte:head><title>@{p.publisher.handle} · Powermove Admin</title></svelte:head>
+<svelte:head><title>@{p.publisher.handle} · Forge Admin</title></svelte:head>
 
 <header class="heading">
   <a class="back" href="/users">Users</a>

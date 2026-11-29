@@ -65,13 +65,13 @@
 //!
 //! **Format.** Heads and checkpoints carry `version` ([`FORMAT`]). A reader
 //! replays every version up to its own and refuses a newer one as made by a
-//! newer Powermove (the files are kept), instead of failing on a record it
+//! newer Forge (the files are kept), instead of failing on a record it
 //! does not know. Version 2 added save points and ancestors with history
 //! identities.
 
 use std::collections::VecDeque;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, BufWriter, Read, Write};
+use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
@@ -81,7 +81,7 @@ use std::time::{Duration, Instant};
 
 use pm_model::json::{JsString, Map, Value, parse, to_canonical_string};
 use pm_model::ops::{ops_from_value, ops_to_value};
-use pm_model::patch::{patches_from_value, patches_to_value};
+use pm_model::patch::patches_from_value;
 use pm_model::{Document, Op};
 
 use crate::commands::Origin;
@@ -94,7 +94,8 @@ const CHECKPOINT_FORMAT: &str = "powermove-kernel-checkpoint";
 /// reads.
 pub const FORMAT: u32 = 2;
 /// Why a journal from a newer build is not replayed.
-pub const NEWER_FORMAT: &str = "This recovery journal was made by a newer Powermove. Open the project there; the journal is kept.";
+pub const NEWER_FORMAT: &str =
+    "This recovery journal was made by a newer Forge. Open the project there; the journal is kept.";
 
 /// A document this size or larger checkpoints by journal size (`VERIFY_MIN_CHARS`).
 const LARGE_DOCUMENT_BYTES: u64 = 4 << 20;
@@ -516,9 +517,8 @@ fn sync_each(
         .into_iter()
         .zip(results)
         .map(|(project, result)| {
-            let result = result.unwrap_or_else(|| {
-                Err(format!("not confirmed within {} ms", bound.as_millis()))
-            });
+            let result = result
+                .unwrap_or_else(|| Err(format!("not confirmed within {} ms", bound.as_millis())));
             (project, result)
         })
         .collect()
@@ -983,7 +983,7 @@ impl Journal {
             if matches!(tap, Tap::Rev { .. }) {
                 self.revisions += 1;
             }
-            line(&mut buf, &encode_tap(tap));
+            line_tap(&mut buf, tap);
         }
         if let Some(ws) = workspace {
             let mut m = Map::new();
@@ -1290,12 +1290,15 @@ fn checksum(text: &str) -> String {
     pm_model::hash::sha256_hex(text.as_bytes())[..16].to_owned()
 }
 
-fn line(buf: &mut String, value: &Value) {
-    let text = to_canonical_string(value);
-    buf.push_str(&checksum(&text));
+fn line_text(buf: &mut String, text: &str) {
+    buf.push_str(&checksum(text));
     buf.push(' ');
-    buf.push_str(&text);
+    buf.push_str(text);
     buf.push('\n');
+}
+
+fn line(buf: &mut String, value: &Value) {
+    line_text(buf, &to_canonical_string(value));
 }
 
 pub(crate) fn origin_name(origin: Origin) -> &'static str {
@@ -1316,7 +1319,120 @@ pub(crate) fn origin_from(name: Option<&str>) -> Origin {
     }
 }
 
+fn key<S: pm_model::json::write::Sink>(out: &mut S, key: &str, first: &mut bool) {
+    if *first {
+        *first = false;
+    } else {
+        out.push_str(",");
+    }
+    // Every journal key is fixed ASCII.
+    out.push_str("\"");
+    out.push_str(key);
+    out.push_str("\":");
+}
+
+fn string_value<S: pm_model::json::write::Sink>(out: &mut S, value: &str) {
+    pm_model::json::write::write_canonical(&Value::from(value), out);
+}
+
+fn number_value<S: pm_model::json::write::Sink>(out: &mut S, value: f64) {
+    pm_model::json::write::write_canonical(&Value::Number(value), out);
+}
+
+/// A history record in exactly the canonical object form the journal has
+/// always written. Operation and leaf-patch lists are spliced from the
+/// canonical bytes the history already retains, rather than decoded into
+/// values and serialized a second time on every edit.
+fn encode_record_text<S: pm_model::json::write::Sink>(
+    out: &mut S,
+    r: &HistoryRecord,
+    kind: &str,
+    count: Option<usize>,
+) {
+    out.push_str("{");
+    let mut first = true;
+    key(out, "f", &mut first);
+    out.push_str(&r.forward.canonical_text());
+    key(out, "i", &mut first);
+    out.push_str(&r.inverse.canonical_text());
+    key(out, "label", &mut first);
+    string_value(out, &r.label);
+    if let Some(count) = count {
+        key(out, "n", &mut first);
+        number_value(out, count as f64);
+    }
+    key(out, "origin", &mut first);
+    string_value(out, origin_name(r.origin));
+    if let Some(saved) = &r.saved {
+        key(out, "s", &mut first);
+        out.push_str(
+            &saved
+                .canonical_text()
+                .expect("saved patch pairs are never partial"),
+        );
+    }
+    key(out, "t", &mut first);
+    string_value(out, kind);
+    out.push_str("}");
+}
+
+/// Canonical JSON of [`encode_tap`], with immutable history payloads reused.
+fn encode_tap_text(tap: &Tap) -> String {
+    let mut out = String::new();
+    match tap {
+        Tap::Rev {
+            base,
+            revision,
+            ops,
+        } => {
+            out.push_str("{");
+            let mut first = true;
+            key(&mut out, "b", &mut first);
+            number_value(&mut out, *base as f64);
+            key(&mut out, "ops", &mut first);
+            pm_model::json::write::write_canonical(&ops_to_value(ops), &mut out);
+            key(&mut out, "r", &mut first);
+            number_value(&mut out, *revision as f64);
+            key(&mut out, "t", &mut first);
+            string_value(&mut out, "rev");
+            out.push_str("}");
+        }
+        Tap::Push(r) => encode_record_text(&mut out, r, "push", None),
+        Tap::PushExternal(r) => {
+            out.push_str("{\"label\":");
+            string_value(&mut out, &r.label);
+            out.push_str(",\"t\":\"ext\"}");
+        }
+        Tap::Undo { external } => {
+            out.push_str("{\"t\":\"undo\",\"x\":");
+            out.push_str(if *external { "true" } else { "false" });
+            out.push_str("}");
+        }
+        Tap::Redo { external } => {
+            out.push_str("{\"t\":\"redo\",\"x\":");
+            out.push_str(if *external { "true" } else { "false" });
+            out.push_str("}");
+        }
+        Tap::Squash { count, record } => {
+            encode_record_text(&mut out, record, "squash", Some(*count));
+        }
+        Tap::Metadata { ops } => {
+            out.push_str("{\"ops\":");
+            pm_model::json::write::write_canonical(&ops_to_value(ops), &mut out);
+            out.push_str(",\"t\":\"metadata\"}");
+        }
+        Tap::Clear => out.push_str("{\"t\":\"clear\"}"),
+    }
+    out
+}
+
+fn line_tap(buf: &mut String, tap: &Tap) {
+    line_text(buf, &encode_tap_text(tap));
+}
+
+#[cfg(test)]
 fn encode_record(m: &mut Map, r: &HistoryRecord) {
+    use pm_model::patch::patches_to_value;
     m.insert("label", Value::from(r.label.as_str()));
     m.insert("origin", Value::from(origin_name(r.origin)));
     m.insert("f", ops_to_value(&r.forward.to_vec()));
@@ -1329,6 +1445,7 @@ fn encode_record(m: &mut Map, r: &HistoryRecord) {
     }
 }
 
+#[cfg(test)]
 fn encode_tap(tap: &Tap) -> Value {
     let mut m = Map::new();
     match tap {
@@ -1396,14 +1513,17 @@ impl<W: Write> pm_model::json::write::Sink for HashingFile<W> {
 }
 
 /// `to_canonical_string` of `meta` with `history` set to `history.to_saved()`,
-/// the history written step by step from text each step made once.
-fn meta_line(meta: &Map, history: &HistorySnapshot) -> String {
+/// the history written step by step from text each step made once. Also reports
+/// where a `documentHash` string's contents start, for the checkpoint writer's
+/// fixed-length hash placeholder.
+fn meta_line_parts(meta: &Map, history: &HistorySnapshot) -> (String, Option<usize>) {
     use pm_model::json::write::write_canonical;
     let mut keys: Vec<&JsString> = meta.keys().collect();
     let name = JsString::from("history");
     keys.push(&name);
     keys.sort_by(|a, b| a.cmp_utf16(b));
     let mut out = String::from("{");
+    let mut document_hash = None;
     for (i, key) in keys.into_iter().enumerate() {
         if i > 0 {
             out.push(',');
@@ -1413,11 +1533,20 @@ fn meta_line(meta: &Map, history: &HistorySnapshot) -> String {
         if *key == name {
             history.write_saved(&mut out);
         } else if let Some(value) = meta.iter().find(|(k, _)| *k == key).map(|(_, v)| v) {
+            if key.as_str() == Some("documentHash") {
+                // JSON string contents follow their one-byte opening quote.
+                document_hash = Some(out.len() + 1);
+            }
             write_canonical(value, &mut out);
         }
     }
     out.push('}');
-    out
+    (out, document_hash)
+}
+
+#[cfg(test)]
+fn meta_line(meta: &Map, history: &HistorySnapshot) -> String {
+    meta_line_parts(meta, history).0
 }
 
 /// `checkpoint-<n>.json`: one metadata line, then the canonical document.
@@ -1432,14 +1561,31 @@ fn write_checkpoint(
     use sha2::Digest;
     let final_path = dir.join(checkpoint_name(segment));
     let tmp = dir.join(format!("{}.tmp", checkpoint_name(segment)));
-    // The metadata line carries the document's hash, so the document is
-    // streamed (hashed as it goes) into its own temp file first, then the
-    // two are assembled into the checkpoint's temp file.
-    let doc_tmp = dir.join(format!("{}.doc.tmp", checkpoint_name(segment)));
+    // The metadata line carries the document's hash, and a SHA-256 hex digest
+    // is always 64 bytes. Write that line with a fixed-length placeholder,
+    // stream the document into the same temp file while hashing it, then patch
+    // the placeholder in place before the same full sync and atomic rename as
+    // before. This avoids writing every document byte to a second temporary
+    // file and reading it back to assemble the checkpoint.
+    let placeholder = "0".repeat(64);
+    let mut meta = Map::new();
+    meta.insert("format", Value::from(CHECKPOINT_FORMAT));
+    meta.insert("version", Value::Number(f64::from(FORMAT)));
+    meta.insert("project", Value::from(project));
+    meta.insert("base", Value::from(base));
+    meta.insert("bases", bases_value(bases));
+    meta.insert("segment", Value::Number(segment as f64));
+    meta.insert("revision", Value::Number(state.revision as f64));
+    meta.insert("documentHash", Value::from(placeholder.as_str()));
+    meta.insert("workspace", state.workspace.clone());
+    let (meta, hash_at) = meta_line_parts(&meta, &state.history);
+    let hash_at = hash_at.expect("checkpoint metadata has a document hash") as u64;
+    let mut out = BufWriter::with_capacity(64 * 1024, File::create(&tmp)?);
+    out.write_all(meta.as_bytes())?;
+    out.write_all(b"\n")?;
     let digest = {
-        let doc_file = File::create(&doc_tmp)?;
         let mut sink = HashingFile {
-            out: BufWriter::with_capacity(64 * 1024, doc_file),
+            out: &mut out,
             hasher: sha2::Sha256::new(),
             error: None,
         };
@@ -1453,26 +1599,13 @@ fn write_checkpoint(
         sink.out.flush()?;
         pm_model::hash::hex(&sink.hasher.finalize().into())
     };
-    let mut meta = Map::new();
-    meta.insert("format", Value::from(CHECKPOINT_FORMAT));
-    meta.insert("version", Value::Number(f64::from(FORMAT)));
-    meta.insert("project", Value::from(project));
-    meta.insert("base", Value::from(base));
-    meta.insert("bases", bases_value(bases));
-    meta.insert("segment", Value::Number(segment as f64));
-    meta.insert("revision", Value::Number(state.revision as f64));
-    meta.insert("documentHash", Value::from(digest.as_str()));
-    meta.insert("workspace", state.workspace.clone());
-    let mut out = BufWriter::with_capacity(64 * 1024, File::create(&tmp)?);
-    out.write_all(meta_line(&meta, &state.history).as_bytes())?;
-    out.write_all(b"\n")?;
-    io::copy(&mut File::open(&doc_tmp)?, &mut out)?;
     out.flush()?;
-    let file = out.into_inner().map_err(|e| e.into_error())?;
+    let mut file = out.into_inner().map_err(|e| e.into_error())?;
+    file.seek(SeekFrom::Start(hash_at))?;
+    file.write_all(digest.as_bytes())?;
     full_sync(&file)?;
     let bytes = file.metadata()?.len();
     drop(file);
-    fs::remove_file(&doc_tmp)?;
     fs::rename(&tmp, &final_path)?;
     sync_dir(dir)?;
     Ok(bytes)
@@ -2245,7 +2378,10 @@ mod durability_tests {
         assert_eq!(results[1].0, "Stalled");
         assert!(results[1].1.as_ref().unwrap_err().contains("not confirmed"));
         assert_eq!(results[2], ("Fine".into(), Ok(())));
-        assert!(!fine.dirty.load(Ordering::Acquire), "the fine journal was synced");
+        assert!(
+            !fine.dirty.load(Ordering::Acquire),
+            "the fine journal was synced"
+        );
         drop(hold);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -2337,6 +2473,109 @@ mod meta_line_tests {
             meta_line(&meta, &history),
             to_canonical_string(&Value::Object(whole))
         );
+    }
+
+    /// Splicing retained canonical history payloads writes byte-for-byte the
+    /// journal lines of the value-building encoder, checksum included.
+    #[test]
+    fn compact_history_payloads_write_the_legacy_journal_lines() {
+        use pm_model::patch::{Patch, PathPart};
+        let long = format!("{}é", "x".repeat(8192));
+        let forward = vec![Op::Leaf(Patch::set(
+            vec![PathPart::Key("layers".into())],
+            parse(&format!(r#"{{"long":"{long}"}}"#)).unwrap(),
+        ))];
+        let inverse = vec![Op::Leaf(Patch::delete(vec![PathPart::Key(
+            "layers".into(),
+        )]))];
+        let mut history = History::new();
+        history.push(
+            "Label é \"quoted\"\n".into(),
+            Origin::Agent,
+            forward.clone(),
+            inverse.clone(),
+            Some((
+                vec![Patch::set(
+                    vec![PathPart::Key("layers".into())],
+                    Value::Array(vec![Value::from(long)]),
+                )],
+                vec![Patch::delete(vec![PathPart::Key("layers".into())])],
+            )),
+            7,
+        );
+        let record = history.records().last().unwrap().clone();
+        let revision_ops: Arc<[Op]> = forward.into();
+        let metadata_ops: Arc<[Op]> = inverse.into();
+        for tap in [
+            Tap::Rev {
+                base: 6,
+                revision: 7,
+                ops: revision_ops,
+            },
+            Tap::Push(record.clone()),
+            Tap::PushExternal(record.clone()),
+            Tap::Undo { external: false },
+            Tap::Redo { external: true },
+            Tap::Squash { count: 3, record },
+            Tap::Metadata { ops: metadata_ops },
+            Tap::Clear,
+        ] {
+            let mut legacy = String::new();
+            line(&mut legacy, &encode_tap(&tap));
+            let mut compact = String::new();
+            line_tap(&mut compact, &tap);
+            assert_eq!(compact, legacy, "{tap:?}");
+        }
+    }
+
+    /// A checkpoint's final bytes are exactly the metadata line with the real
+    /// document hash followed by the canonical document. Writing it directly
+    /// leaves no assembly temporary behind.
+    #[test]
+    fn a_direct_checkpoint_is_byte_identical_and_complete() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = parse(
+            r#"{"id":"P","compId":"C","w":64,"h":36,"fps":30,"dur":5,"assets":{},"layers":[{"id":"a","name":"A"}]}"#,
+        )
+        .unwrap();
+        let document = Document::new(Some(project), 1);
+        let history = History::new().snapshot();
+        let state = CheckpointState {
+            revision: 9,
+            document: Arc::new(document),
+            history,
+            workspace: Value::Object(Map::new()),
+        };
+        let written = write_checkpoint(
+            dir.path(),
+            "P",
+            "base",
+            &[Ancestor::start("base")],
+            4,
+            &state,
+        )
+        .unwrap();
+        let path = dir.path().join(checkpoint_name(4));
+        let bytes = fs::read(&path).unwrap();
+        assert_eq!(written, bytes.len() as u64);
+        let document_text = to_canonical_string(state.document.root().unwrap());
+        let hash = pm_model::hash::sha256_hex(document_text.as_bytes());
+        let mut meta = Map::new();
+        meta.insert("format", Value::from(CHECKPOINT_FORMAT));
+        meta.insert("version", Value::Number(f64::from(FORMAT)));
+        meta.insert("project", Value::from("P"));
+        meta.insert("base", Value::from("base"));
+        meta.insert("bases", bases_value(&[Ancestor::start("base")]));
+        meta.insert("segment", Value::Number(4.0));
+        meta.insert("revision", Value::Number(9.0));
+        meta.insert("documentHash", Value::from(hash.as_str()));
+        meta.insert("workspace", Value::Object(Map::new()));
+        let expected = format!("{}\n{}", meta_line(&meta, &state.history), document_text);
+        assert_eq!(bytes, expected.as_bytes());
+        assert!(!dir.path().join("checkpoint-00000004.json.doc.tmp").exists());
+        let loaded = read_checkpoint(&path, None).unwrap().unwrap();
+        assert_eq!(loaded.revision, 9);
+        assert!(loaded.document.is_some());
     }
 }
 

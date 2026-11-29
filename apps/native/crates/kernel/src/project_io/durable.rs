@@ -3082,7 +3082,7 @@ use held::{Dir, Kind};
 fn backup_dir_err(path: &Path, e: std::io::Error) -> ProjectIoError {
     if e.kind() == std::io::ErrorKind::NotADirectory {
         ProjectIoError::Invalid(format!(
-            "{} is a link or a file, not a backup folder. Powermove keeps backups only in a real folder.",
+            "{} is a link or a file, not a backup folder. Forge keeps backups only in a real folder.",
             path.display()
         ))
     } else {

@@ -183,10 +183,15 @@ impl CompCommand {
 
     pub(super) fn plan(&self, cx: &mut Cx<'_>) -> Result<(), CommandError> {
         match self {
-            CompCommand::AddCopy { comp_id, composition } => {
+            CompCommand::AddCopy {
+                comp_id,
+                composition,
+            } => {
                 let path = vec!["comps".into(), comp_id.as_str().into()];
                 if cx.lookup(&path).is_some() || values::text(composition, "id") != Some(comp_id) {
-                    return Err(CommandError::Invalid(format!("Invalid copied composition: {comp_id}")));
+                    return Err(CommandError::Invalid(format!(
+                        "Invalid copied composition: {comp_id}"
+                    )));
                 }
                 if cx.lookup(&path[..1]).is_none() {
                     cx.set(vec!["comps".into()], Value::Object(Map::new()))?;

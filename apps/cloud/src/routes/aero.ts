@@ -8,6 +8,7 @@ import type { CallStart } from '../aero/call';
 import { endpointFor } from '../aero/providers';
 import { pricingOf } from '../aero/pricing';
 import { ChatRequest, UnsupportedRequest, prepare } from '../aero/translate';
+import { HEADERS, wireHeader } from '../brand';
 import { V2Error } from '../v2-error';
 
 async function sha256(text: string): Promise<string> {
@@ -16,10 +17,10 @@ async function sha256(text: string): Promise<string> {
 }
 
 /** The thread's prompt cache key, scoped to the account. The client may name its thread (`prompt_cache_key` or
-    `X-Powermove-Thread`); otherwise the thread's opening (system prompt and first user turn) names it, which no
-    later turn changes. */
+    `X-Forge-Thread`, legacy `X-Powermove-Thread`); otherwise the thread's opening (system prompt and first user
+    turn) names it, which no later turn changes. */
 async function cacheKey(c: Context<Env>, userId: string, request: ChatRequest): Promise<string> {
-  const named = request.prompt_cache_key ?? c.req.header('X-Powermove-Thread');
+  const named = request.prompt_cache_key ?? wireHeader(c.req.raw.headers, 'thread');
   const opening = named ?? JSON.stringify([request.messages.find(m => m.role === 'system' || m.role === 'developer')?.content ?? null, request.messages.find(m => m.role === 'user')?.content ?? null]);
   return `pm-${(await sha256(`${userId}\n${opening}`)).slice(0, 40)}`;
 }
@@ -57,7 +58,8 @@ export const aero = new Hono<Env>()
       if (error instanceof UnsupportedRequest) throw new V2Error(400, 'invalid_request');
       throw error;
     }
-    const clientId = c.req.header('X-Powermove-Request-Id');
+    // X-Forge-Request-Id now, the legacy X-Powermove-Request-Id from clients before the rebrand.
+    const clientId = wireHeader(c.req.raw.headers, 'requestId');
     if (clientId !== undefined && !REQUEST_ID.test(clientId)) throw new V2Error(400, 'invalid_request');
     const requestId = clientId ?? c.var.requestId;
     // The call runs in a Durable Object of its own, named by the request's one ledger row: it reserves, calls the
@@ -72,7 +74,8 @@ export const aero = new Hono<Env>()
     c.header('Content-Type', 'text/event-stream; charset=utf-8');
     c.header('Cache-Control', 'no-cache, no-transform');
     c.header('X-Accel-Buffering', 'no');
-    c.header('X-Powermove-Request-Id', requestId);
+    // Emitted under the new name only: shipped clients send the id but none reads it back.
+    c.header(HEADERS.requestId, requestId);
     return c.body(response.body as ReadableStream);
   });
 

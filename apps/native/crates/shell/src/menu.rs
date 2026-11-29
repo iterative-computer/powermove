@@ -23,7 +23,11 @@ pub fn is_fixed(command: &str) -> bool {
 }
 /// The key a menu-bar command has when the person has not changed it.
 pub fn equivalent_accelerator(command: &str) -> Option<String> {
-    let command = if command == "closeProject" { "closeTab" } else { command };
+    let command = if command == "closeProject" {
+        "closeTab"
+    } else {
+        command
+    };
     equivalents()
         .into_iter()
         .find(|e| e.command == command)
@@ -147,9 +151,11 @@ pub fn tools() -> Vec<Item> {
 }
 /// The native timeline's persistent edit tools.
 pub fn timeline_tools() -> Vec<Item> {
-    vec![Item::command("Selection", "timeline.tool:selection", "V"),
-         Item::command("Roll — or ⌥-drag a cut", "timeline.tool:roll", ""),
-         Item::command("Split (C)", "timeline.tool:split", "C")]
+    vec![
+        Item::command("Selection", "timeline.tool:selection", "V"),
+        Item::command("Roll — or ⌥-drag a cut", "timeline.tool:roll", ""),
+        Item::command("Split (C)", "timeline.tool:split", "C"),
+    ]
 }
 /// Items of View ▸ 3D (3d-studio.md §2): the viewer's 3D group as menu items,
 /// in the bar's order (command `studio.view`, arguments `[group, value]`).
@@ -299,9 +305,9 @@ pub fn menus() -> Vec<(&'static str, Vec<Item>)> {
     let k = Item::command;
     vec![
         (
-            "Powermove",
+            "Forge",
             vec![
-                Item::role("About Powermove", "orderFrontStandardAboutPanel:", ""),
+                Item::role("About Forge", "orderFrontStandardAboutPanel:", ""),
                 Item::command("Check for Updates…", "checkForUpdates", ""),
                 Item::command("What’s New…", "whatsNew", ""),
                 sep(),
@@ -309,7 +315,7 @@ pub fn menus() -> Vec<(&'static str, Vec<Item>)> {
                 sep(),
                 Item::role("Services", "services", ""),
                 sep(),
-                Item::role("Hide Powermove", "hide:", "Command+H"),
+                Item::role("Hide Forge", "hide:", "Command+H"),
                 Item::role("Hide Others", "hideOtherApplications:", "Command+Alt+H"),
                 Item::role("Show All", "unhideAllApplications:", ""),
                 sep(),
@@ -318,7 +324,7 @@ pub fn menus() -> Vec<(&'static str, Vec<Item>)> {
                 // question) up (PM-464). The app's quit delegate answers this
                 // action at the end of the responder chain and hands it to the
                 // quit coordinator, which says what holds the quit.
-                Item::role("Quit Powermove", QUIT_ACTION, "Command+Q"),
+                Item::role("Quit Forge", QUIT_ACTION, "Command+Q"),
             ],
         ),
         (
@@ -338,7 +344,10 @@ pub fn menus() -> Vec<(&'static str, Vec<Item>)> {
                 if crate::tabs_mode() {
                     m("closeTab")
                 } else {
-                    Item { label: "Close Project".into(), ..m("closeTab") }
+                    Item {
+                        label: "Close Project".into(),
+                        ..m("closeTab")
+                    }
                 },
                 sep(),
                 m("save"),
@@ -630,7 +639,7 @@ pub fn menus() -> Vec<(&'static str, Vec<Item>)> {
         (
             "Help",
             vec![
-                Item::command("Powermove Help", "help", ""),
+                Item::command("Forge Help", "help", ""),
                 Item::command("Replay Intro", "welcomeIntro", ""),
             ],
         ),
@@ -656,8 +665,24 @@ pub fn extras() -> Vec<(&'static str, Item)> {
         )
     };
     vec![
-        ("Project", Item::registered(&keymap, "Add Composition to Timeline", "native.addCompositionToTimeline", json!([]))),
-        ("Project", Item::registered(&keymap, "Add Layer from Asset", "native.addLayerFromAsset", json!([]))),
+        (
+            "Project",
+            Item::registered(
+                &keymap,
+                "Add Composition to Timeline",
+                "native.addCompositionToTimeline",
+                json!([]),
+            ),
+        ),
+        (
+            "Project",
+            Item::registered(
+                &keymap,
+                "Add Layer from Asset",
+                "native.addLayerFromAsset",
+                json!([]),
+            ),
+        ),
         view("Show Rulers", "viewer.rulers"),
         view("Show Grid", "viewer.grid"),
         view("Clear Guides", "viewer.clearGuides"),
@@ -1006,7 +1031,10 @@ mod transition_tests {
         use crate::keyboard::{Effect, Key, Resolver, shipped};
 
         for chord in ["cmd+alt+d", "shift+d"] {
-            let bindings: Vec<_> = shipped().into_iter().filter(|binding| binding.chord == chord).collect();
+            let bindings: Vec<_> = shipped()
+                .into_iter()
+                .filter(|binding| binding.chord == chord)
+                .collect();
             assert_eq!(bindings.len(), 1, "{chord}");
             let key = |field, compat| Key {
                 token: 1,
@@ -1023,7 +1051,10 @@ mod transition_tests {
                 [Effect::Dispatch { command, .. }] if command == "addDefaultTransition"
             ));
             for (field, compat) in [(true, false), (false, true), (true, true)] {
-                assert_eq!(Resolver::new().submit(key(field, compat)), vec![Effect::Replay(1)]);
+                assert_eq!(
+                    Resolver::new().submit(key(field, compat)),
+                    vec![Effect::Replay(1)]
+                );
             }
         }
     }

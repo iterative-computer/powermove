@@ -11,6 +11,30 @@ use std::{
     path::PathBuf,
     sync::OnceLock,
 };
+
+/// Match pm-mcp's live brand overlay while keeping the pinned upstream catalog
+/// immutable as compatibility evidence.
+fn brand_catalog_copy(value: &mut Value) {
+    match value {
+        Value::Object(map) => {
+            for (key, child) in map.iter_mut() {
+                if matches!(key.as_str(), "description" | "instructions") {
+                    if let Some(text) = child.as_str() {
+                        *child = Value::String(text.replace("Powermove", "Forge"));
+                    }
+                } else {
+                    brand_catalog_copy(child);
+                }
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                brand_catalog_copy(item);
+            }
+        }
+        _ => {}
+    }
+}
 pub const REFERENCE: &str = "c7f46a05641b23944d3692c9d80f9677c7e1ef1d";
 pub const LEGACY_REFERENCE: &str = "07ed5fa17ee640659cb075f9cad1af2095011d60";
 pub fn snapshot() -> &'static Value {
@@ -82,7 +106,10 @@ pub fn expected_catalog() -> Value {
         "7d2bca96086ef06bc0807fb55e0fddfe79d295e66cd2f6f9772686d4519b1b06"
     );
     let extensions: Value = serde_json::from_slice(extensions).unwrap();
-    for overlay in viewer["tools"].as_array().unwrap().iter()
+    for overlay in viewer["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
         .chain(extensions["tools"].as_array().unwrap())
     {
         let base = catalog["tools"]
@@ -116,15 +143,32 @@ pub fn expected_catalog() -> Value {
         .as_array_mut()
         .expect("existing transition command fields")
         .extend([json!("pairedWith"), json!("offset")]);
-    let speed: Value = serde_json::from_str(include_str!(
-        "../../mcp/fixtures/mcp-speed-catalog.json"
-    ))
-    .expect("pinned native MCP speed contract");
+    for tool in catalog["tools"].as_array_mut().unwrap() {
+        if tool["name"] == "apply_commands" {
+            let description = tool["description"].as_str().unwrap();
+            tool["description"] = json!(format!(
+                "{description} Use add_marker only when requested or when a few sparse structural cues would help."
+            ));
+        }
+        if tool["name"] == "render_frames" {
+            tool["inputSchema"]["properties"]["width"]["maximum"] = json!(8192);
+        }
+    }
+    let speed: Value =
+        serde_json::from_str(include_str!("../../mcp/fixtures/mcp-speed-catalog.json"))
+            .expect("pinned native MCP speed contract");
     for (name, overlay) in speed["overlays"].as_object().unwrap() {
-        let base = catalog["tools"].as_array_mut().unwrap().iter_mut()
-            .find(|tool| tool["name"] == name.as_str()).expect("existing main tool");
+        let base = catalog["tools"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|tool| tool["name"] == name.as_str())
+            .expect("existing main tool");
         if let Some(note) = overlay["note"].as_str() {
-            base["description"] = json!(format!("{note}\n\n{}", base["description"].as_str().unwrap()));
+            base["description"] = json!(format!(
+                "{note}\n\n{}",
+                base["description"].as_str().unwrap()
+            ));
         }
         if let Some(properties) = overlay["properties"].as_object() {
             let schema = base["inputSchema"]["properties"].as_object_mut().unwrap();
@@ -134,10 +178,12 @@ pub fn expected_catalog() -> Value {
         }
     }
     // Native panel authoring and portable project export extend the app allowlist.
-    catalog["app"]
-        .as_array_mut()
-        .unwrap()
-        .extend([json!("panel_begin"), json!("panel_build"), json!("export_project")]);
+    catalog["app"].as_array_mut().unwrap().extend([
+        json!("panel_begin"),
+        json!("panel_build"),
+        json!("export_project"),
+    ]);
+    brand_catalog_copy(&mut catalog);
     catalog
 }
 pub fn declarations() -> &'static Value {

@@ -54,10 +54,7 @@ pub(super) enum GradeDrag {
         live: [f64; 2],
     },
     /// v1's gradient bar: its midpoint follows the pointer along the bar.
-    Ramp {
-        range: [f64; 2],
-        live: f64,
-    },
+    Ramp { range: [f64; 2], live: f64 },
     /// A wheel's master strip: the value where the press began, how far
     /// the knob travels (points) over its range, and the value now.
     Master {
@@ -173,7 +170,9 @@ impl SurfaceView {
     ) -> Option<impl IntoElement> {
         // Keep the original drawing while the cancellation travels back
         // through the kernel and the panel publishes the restored value.
-        let kit = self.grade_reverted.as_ref()
+        let kit = self
+            .grade_reverted
+            .as_ref()
             .filter(|(owner, _, _)| *owner == id)
             .map_or(kit, |(_, original, _)| original);
         let tokens = self.table.tokens.clone();
@@ -465,7 +464,9 @@ impl SurfaceView {
             return;
         };
         let t = self.table.tokens.clone();
-        let kit = self.grade_reverted.take()
+        let kit = self
+            .grade_reverted
+            .take()
             .filter(|(owner, _, _)| *owner == id)
             .map_or_else(|| node.kit.clone(), |(_, original, _)| original);
         let original_kit = kit.clone();
@@ -497,7 +498,7 @@ impl SurfaceView {
                     start: event.position,
                     number: Default::default(),
                     motion: pm_surface::kit::NumericMotion::new(0., 0.),
-                infinite: crate::infinite_drag::InfiniteDrag::new(),
+                    infinite: crate::infinite_drag::InfiniteDrag::new(),
                     binding: Some(strip_binding),
                     active: false,
                     grade: Some(GradeDrag::Master {
@@ -565,7 +566,8 @@ impl SurfaceView {
             };
             let name = self.undo_name(id);
             self.scrub_ops.push_back(ScrubOp::Begin(name));
-            self.scrub_ops.push_back(ScrubOp::Value(binding.clone(), value));
+            self.scrub_ops
+                .push_back(ScrubOp::Value(binding.clone(), value));
             self.scrub = Some(ScrubDrag {
                 local_commit: None,
                 id,
@@ -859,7 +861,11 @@ fn unit_in(bounds: Bounds<Pixels>, at: Point<Pixels>) -> (f64, f64) {
 /// for (rounded to a hundredth, as a field shows it).
 fn ramp_unit(value: f64, range: [f64; 2]) -> f64 {
     let span = range[1] - range[0];
-    if span > 0. { ((value - range[0]) / span).clamp(0., 1.) } else { 0.5 }
+    if span > 0. {
+        ((value - range[0]) / span).clamp(0., 1.)
+    } else {
+        0.5
+    }
 }
 fn ramp_value(unit: f64, range: [f64; 2]) -> f64 {
     ((range[0] + unit.clamp(0., 1.) * (range[1] - range[0])) * 100.).round() / 100.

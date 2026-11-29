@@ -1,6 +1,6 @@
-# Powermove design language
+# Forge design language
 
-This is the implementation guide for every new Powermove interface. It turns the current codebase into a reusable design library so an agent can assemble a native-looking feature from existing parts instead of inventing a new visual system.
+This is the implementation guide for every new Forge interface. It turns the current codebase into a reusable design library so an agent can assemble a native-looking feature from existing parts instead of inventing a new visual system.
 
 The design is **quiet, compact, precise, source-connected, and native to macOS**. Neutral surfaces carry the structure. Type and spacing carry most of the hierarchy. The active workspace accent marks primary creation, active editing, selection, and AI actions; orange is the default, while specialized workspaces may use another registered accent. Controls appear when useful and recede when idle.
 
@@ -15,7 +15,7 @@ For nearly every feature:
 5. Use the existing icon set through `api.ui.icon(name)`.
 6. Route document changes through `api.project.apply(...)`, a shared edit binding, or `PM.Edit.apply(...)`. One user action must equal one Undo step.
 7. Implement resting, hover, active, selected, disabled, empty, loading, error, narrow, light, and dark states.
-8. Hot-reload and verify the existing app window in place. Never restart Powermove for a panel-only change.
+8. Hot-reload and verify the existing app window in place. Never restart Forge for a panel-only change.
 
 Preference order:
 
@@ -602,7 +602,7 @@ Do not copy chat bubbles, 20px composer radii, or streaming animation into ordin
 
 ## Editing and behavior contract
 
-Visual consistency without edit consistency is a broken Powermove feature.
+Visual consistency without edit consistency is a broken Forge feature.
 
 ### Document edits
 
@@ -696,7 +696,7 @@ Panels can be moved and resized. Assume every panel will eventually be narrower 
 
 ## Copy language
 
-Powermove copy is direct and editor-specific.
+Forge copy is direct and editor-specific.
 
 - Panel titles: nouns (`Media`, `Takes`, `Inspector`).
 - Commands: verbs (`Import media`, `Add effect`, `Save take`).
@@ -805,7 +805,7 @@ Use a compact, structured preview with a title, message, and list of changes. Er
 - Permanent action bars when contextual actions can live in the header or appear on approach.
 - Orange on every selected control.
 - A hardcoded alternate selection color when the workspace accent already carries that state.
-- Browser-default number, color, range, dialog, or context-menu UI when a Powermove primitive exists.
+- Browser-default number, color, range, dialog, or context-menu UI when a Forge primitive exists.
 - A custom popup without shared dismissal, focus, and viewport behavior.
 - A feature that mutates project state outside the edit boundary.
 - A control that only works with a mouse.

@@ -405,7 +405,7 @@ pub fn permission_lines(permissions: &[String]) -> Vec<(&'static str, bool)> {
         .into_iter()
         .filter_map(|p| {
             Some(match p {
-                "full-access" => ("Needs full access to Powermove", true),
+                "full-access" => ("Needs full access to Forge", true),
                 "project:write" => ("Edits your project", false),
                 "assets" => ("Imports files", false),
                 "network" => ("Uses the network", false),
@@ -442,9 +442,9 @@ pub fn includes_text(contributes: &[String]) -> String {
 pub fn requires_text(api: Option<u32>) -> &'static str {
     match compatibility(api) {
         Compatibility::SupportedLegacy | Compatibility::NativeV4 => {
-            "Supported by this version of Powermove"
+            "Supported by this version of Forge"
         }
-        _ => "A newer version of Powermove",
+        _ => "A newer version of Forge",
     }
 }
 /// "Today", "Yesterday", "3 days ago", then "Sep 19" (and the year once it
@@ -624,8 +624,7 @@ impl Detail {
                     .find(|r| r.get("yankedAt").is_none_or(Value::is_null))
             });
         if listing.size_bytes.is_none() {
-            listing.size_bytes =
-                latest.and_then(|r| r.get("sizeBytes").and_then(Value::as_u64));
+            listing.size_bytes = latest.and_then(|r| r.get("sizeBytes").and_then(Value::as_u64));
         }
         let manifest = latest.and_then(|r| r.get("manifest"));
         let about = value

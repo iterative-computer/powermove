@@ -81,7 +81,9 @@ impl GizmoSurface {
     }
     /// The guide within reach of `p`, by index.
     fn guide_at(&self, p: Point<Pixels>, frame: ViewFrame) -> Option<usize> {
-        if self.rulers.guides_locked { return None; }
+        if self.rulers.guides_locked {
+            return None;
+        }
         let reach = self.tokens.metrics.hit as f64 / 4.;
         self.rulers
             .guides
@@ -100,7 +102,9 @@ impl GizmoSurface {
     }
     /// A press in a ruler starts a guide; a press on a guide carries it.
     pub(super) fn rulers_down(&mut self, p: Point<Pixels>, frame: ViewFrame) -> bool {
-        if self.rulers.guides_locked { return false; }
+        if self.rulers.guides_locked {
+            return false;
+        }
         if let Some(axis) = self.in_band(p) {
             let at = self.comp_along(axis, p, frame);
             self.rulers.guides.push(RulerGuide { axis, at });
@@ -380,7 +384,10 @@ mod lock_tests {
     #[::core::prelude::v1::test]
     fn locking_cancels_drag_and_preserves_guides() {
         let mut rulers = Rulers::default();
-        rulers.guides.push(RulerGuide { axis: Axis::Horizontal, at: 42. });
+        rulers.guides.push(RulerGuide {
+            axis: Axis::Horizontal,
+            at: 42.,
+        });
         rulers.dragging = Some(0);
         rulers.toggle_locked();
         assert!(rulers.guides_locked);

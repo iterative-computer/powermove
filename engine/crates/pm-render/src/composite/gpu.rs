@@ -264,6 +264,7 @@ impl OpPipelines {
         &self,
         device: &wgpu::Device,
         uniforms: &mut crate::exec::UniformPool,
+        binds: &mut crate::binds::BindCache,
         encoder: &mut wgpu::CommandEncoder,
         op: Op,
         uniform: &OpUniform,
@@ -274,7 +275,8 @@ impl OpPipelines {
         viewport: Option<[f32; 4]>,
     ) {
         self.run_with_coverage(
-            device, uniforms, encoder, op, uniform, a, b, None, target, format, viewport, None,
+            device, uniforms, binds, encoder, op, uniform, a, b, None, target, format, viewport,
+            None,
         );
     }
 
@@ -284,6 +286,7 @@ impl OpPipelines {
         &self,
         device: &wgpu::Device,
         uniforms: &mut crate::exec::UniformPool,
+        binds: &mut crate::binds::BindCache,
         encoder: &mut wgpu::CommandEncoder,
         op: Op,
         uniform: &OpUniform,
@@ -296,40 +299,23 @@ impl OpPipelines {
         scissor: Option<[u32; 4]>,
     ) {
         // A 256-byte-aligned range of a pooled chunk (`UniformPool::put`),
-        // the same bytes the op's own buffer held.
+        // the same bytes the op's own buffer held. The bind group is a pure
+        // function of that range and the input views, so the frame cache
+        // returns it unchanged across frames; the next uniform upload writes
+        // the range before the submission that reads it.
         let (buffer, offset) = uniforms.put(device, bytes_of(uniform));
-        let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("pm composite op"),
-            layout: &self.layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                        buffer: &buffer,
-                        offset,
-                        size: wgpu::BufferSize::new(size_of::<OpUniform>() as u64),
-                    }),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(a),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::TextureView(b.unwrap_or(a)),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: wgpu::BindingResource::TextureView(
-                        coverage.unwrap_or(&self.no_coverage),
-                    ),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: wgpu::BindingResource::Sampler(&self.coverage_sampler),
-                },
-            ],
-        });
+        let size = size_of::<OpUniform>() as u64;
+        let bind = binds.op(
+            device,
+            &self.layout,
+            &self.coverage_sampler,
+            &buffer,
+            offset,
+            size,
+            a,
+            b.unwrap_or(a),
+            coverage.unwrap_or(&self.no_coverage),
+        );
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("pm composite op"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -359,5 +345,113 @@ impl OpPipelines {
         pass.set_pipeline(self.get(op, format));
         pass.set_bind_group(0, &bind, &[]);
         pass.draw(0..4, 0..1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The cached group names the uniform range; it does not bake its bytes.
+    /// Two frames with different offsets share one group creation, and each
+    /// copies the texel its own uploaded uniform selects.
+    #[test]
+    fn repeated_op_binding_is_reused_without_baking_its_uniform() {
+        let gpu = pm_gpu::Gpu::new("composite op binding reuse").unwrap();
+        let ops = OpPipelines::new(&gpu.device);
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        let input = pm_gpu::Target::new(
+            &gpu.device,
+            "op input",
+            2,
+            1,
+            format,
+            pm_gpu::target::working_usage(),
+        );
+        let output = pm_gpu::Target::new(
+            &gpu.device,
+            "op output",
+            1,
+            1,
+            format,
+            pm_gpu::target::working_usage(),
+        );
+        for (x, rgba) in [[255, 0, 0, 255], [0, 255, 0, 255]].into_iter().enumerate() {
+            gpu.queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    origin: wgpu::Origin3d {
+                        x: x as u32,
+                        y: 0,
+                        z: 0,
+                    },
+                    ..input.texture.as_image_copy()
+                },
+                &rgba,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: None,
+                    rows_per_image: None,
+                },
+                wgpu::Extent3d {
+                    width: 1,
+                    height: 1,
+                    depth_or_array_layers: 1,
+                },
+            );
+        }
+        let mut uniforms = crate::exec::UniformPool::default();
+        let mut binds = crate::binds::BindCache::default();
+        for frame in 0..2 {
+            uniforms.reset();
+            binds.begin_frame();
+            let mut uniform = OpUniform {
+                m: [
+                    [1.0, 0.0, 0.0, 0.0],
+                    [0.0, 1.0, 0.0, 0.0],
+                    [0.0, 0.0, 1.0, 0.0],
+                ],
+                res: [1.0, 1.0, 0.0, 0.0],
+                ..Default::default()
+            };
+            uniform.off[0] = frame;
+            let mut encoder = gpu.device.create_command_encoder(&Default::default());
+            let scope = pm_perf::Scope::begin();
+            ops.run(
+                &gpu.device,
+                &mut uniforms,
+                &mut binds,
+                &mut encoder,
+                Op::Copy,
+                &uniform,
+                &input.view,
+                None,
+                &output.view,
+                format,
+                None,
+            );
+            let counts = scope.finish();
+            if frame == 0 {
+                assert_eq!(counts.get(pm_perf::Counter::BindCacheMisses), 1);
+                assert_eq!(counts.get(pm_perf::Counter::BindGroupCreations), 1);
+            } else {
+                assert_eq!(counts.get(pm_perf::Counter::BindCacheHits), 1);
+                assert_eq!(counts.get(pm_perf::Counter::BindGroupCreations), 0);
+            }
+            uniforms.flush(&gpu.queue);
+            gpu.queue.submit([encoder.finish()]);
+            let pixels = pm_gpu::readback::read_raw(&gpu.device, &gpu.queue, &output.texture)
+                .expect("copy output");
+            let expected = if frame == 0 {
+                [255, 0, 0, 255]
+            } else {
+                [0, 255, 0, 255]
+            };
+            assert_eq!(
+                &pixels[..4],
+                &expected,
+                "frame {frame} reads the texel its new uniform bytes select"
+            );
+            binds.end_frame();
+        }
     }
 }

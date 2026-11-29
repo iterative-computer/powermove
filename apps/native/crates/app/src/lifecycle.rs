@@ -49,8 +49,12 @@ fn open_edit(p: Option<&Published>, opening: bool, asking: bool) -> Option<Strin
 /// person can end: a question on screen, or an open the window is busy with.
 fn held_note(intent: Intent, asking: bool) -> &'static str {
     match (intent, asking) {
-        (Intent::Quit, true) => "Powermove didn’t quit: answer this window’s question, then quit again.",
-        (Intent::Quit, false) => "Powermove didn’t quit: finish what this window is doing, then quit again.",
+        (Intent::Quit, true) => {
+            "Forge didn’t quit: answer this window’s question, then quit again."
+        }
+        (Intent::Quit, false) => {
+            "Forge didn’t quit: finish what this window is doing, then quit again."
+        }
         _ => "Finish the active edit, open or recovery decision before closing.",
     }
 }
@@ -70,11 +74,11 @@ fn blocker_name(file_chooser: bool, recovering: bool, export_open: bool) -> &'st
 }
 /// The status line of an editor whose sheet or question stopped a quit.
 fn held_by(what: &str) -> String {
-    format!("Powermove didn’t quit: {what} is open. Answer or close it, then quit again.")
+    format!("Forge didn’t quit: {what} is open. Answer or close it, then quit again.")
 }
 /// The status line while a quit already under way waits on its question.
 fn quit_waits_on(what: &str) -> String {
-    format!("Powermove quits once {what} is answered.")
+    format!("Forge quits once {what} is answered.")
 }
 /// What a Quit waits for at a window that cannot close this moment, when
 /// that is work which ends on its own: a save in flight, a project still
@@ -328,7 +332,10 @@ struct Blocker {
 fn find_blocker(cx: &mut App) -> Option<Blocker> {
     let mtm = objc2::MainThreadMarker::new()?;
     // Notices that ask nothing go first; a quit never stops at one.
-    for window in objc2_app_kit::NSApplication::sharedApplication(mtm).windows().iter() {
+    for window in objc2_app_kit::NSApplication::sharedApplication(mtm)
+        .windows()
+        .iter()
+    {
         if !window.isSheet() {
             crate::alert::dismiss_notice(&window);
         }
@@ -349,18 +356,32 @@ fn find_blocker(cx: &mut App) -> Option<Blocker> {
         .as_ref()
         .is_some_and(|c| *c.read(cx).host.borrow().window == *window);
     let what = blocker_name(
-        objc2_foundation::NSObjectProtocol::isKindOfClass(&*sheet, <objc2_app_kit::NSSavePanel as objc2::ClassType>::class()),
+        objc2_foundation::NSObjectProtocol::isKindOfClass(
+            &*sheet,
+            <objc2_app_kit::NSSavePanel as objc2::ClassType>::class(),
+        ),
         on_editor && owner.as_ref().is_some_and(|c| c.read(cx).recovery_pending),
-        on_editor && owner.as_ref().is_some_and(|c| c.read(cx).builtins.windows.contains_key("export")),
+        on_editor
+            && owner
+                .as_ref()
+                .is_some_and(|c| c.read(cx).builtins.windows.contains_key("export")),
     );
-    Some(Blocker { window, owner, what })
+    Some(Blocker {
+        window,
+        owner,
+        what,
+    })
 }
 /// Brings the blocking window forward and says so in its editor.
 fn hold_quit(blocker: Blocker, quitting: bool, cx: &mut App) {
     crate::diag::line(serde_json::json!({"quit":"held", "by":blocker.what, "quitting":quitting}));
     if let Some(owner) = &blocker.owner {
         owner.update(cx, |v, cx| {
-            v.message = if quitting { quit_waits_on(blocker.what) } else { held_by(blocker.what) };
+            v.message = if quitting {
+                quit_waits_on(blocker.what)
+            } else {
+                held_by(blocker.what)
+            };
             cx.notify();
         });
     }
@@ -383,7 +404,9 @@ pub fn begin_quit(cx: &mut App) {
     // closing other windows first left them closed when it then stopped
     // (PM-464), and a second Quit during the quit's own question went
     // unanswered (Sol, w55).
-    let blocker = (!terminating && !asking_now).then(|| find_blocker(cx)).flatten();
+    let blocker = (!terminating && !asking_now)
+        .then(|| find_blocker(cx))
+        .flatten();
     match quit_entry(terminating, quitting, asking_now, blocker.is_some()) {
         QuitEntry::Signal => {
             if !cx.global::<QuitCoordinator>().quitting {
@@ -481,7 +504,10 @@ fn start_quit(cx: &mut App) {
         asked.contains(&weak.entity_id())
     });
     let unattended = cx.global::<QuitCoordinator>().terminating;
-    let ([first, _, ..], false) = (&dirty[..], cx.global::<QuitCoordinator>().discard || unattended) else {
+    let ([first, _, ..], false) = (
+        &dirty[..],
+        cx.global::<QuitCoordinator>().discard || unattended,
+    ) else {
         return next_quit(cx);
     };
     // S002: two or more dirty projects get one question before any per-project sheet.
@@ -546,7 +572,9 @@ fn next_quit(cx: &mut App) {
         hide_for_quit(cx);
         let rest = std::mem::take(&mut cx.global_mut::<QuitCoordinator>().queue);
         for weak in rest.into_iter().rev() {
-            cx.global_mut::<QuitCoordinator>().closing.push(weak.clone());
+            cx.global_mut::<QuitCoordinator>()
+                .closing
+                .push(weak.clone());
             let _ = weak.update(cx, |v, cx| v.request_close(Intent::Quit, cx));
         }
     }
@@ -617,9 +645,9 @@ fn quit_now_alert(note: &str) -> crate::alert::Alert<bool> {
     let work = note.split_once(": ").map_or(note, |(_, work)| work);
     let work = work.trim_end_matches('…');
     Alert::new(
-        "Powermove is still finishing before it quits.",
+        "Forge is still finishing before it quits.",
         format!(
-            "Still {work}. If you quit now, no work is lost: the next time you open the project, Powermove offers to recover your unsaved changes."
+            "Still {work}. If you quit now, no work is lost: the next time you open the project, Forge offers to recover your unsaved changes."
         ),
         vec![
             Button::new("Keep Waiting", false)
@@ -748,7 +776,7 @@ fn cannot_quit_now(reason: &str, cx: &mut App) {
     cancel_quit(cx);
     if let Some(window) = window {
         let _ = Alert::new(
-            "Powermove couldn’t make your unsaved changes safe, so it didn’t quit.",
+            "Forge couldn’t make your unsaved changes safe, so it didn’t quit.",
             format!(
                 "Quitting now could lose them: {reason}. Reconnect or free up the disk, then quit again. Window ▸ Error Log has the details."
             ),
@@ -765,9 +793,9 @@ fn quit_failed_alert(reason: &str) -> crate::alert::Alert<bool> {
     // The kernel's account chooses the sentence and goes to the Error Log.
     let why = crate::surfaces::documents::WriteFailure::of(reason).sentence();
     Alert::new(
-        "Powermove couldn’t finish saving before quitting.",
+        "Forge couldn’t finish saving before quitting.",
         format!(
-            "{why} If you quit anyway, no work is lost: the next time you open a project with unsaved changes, Powermove offers to recover them. Window ▸ Error Log has the details."
+            "{why} If you quit anyway, no work is lost: the next time you open a project with unsaved changes, Forge offers to recover them. Window ▸ Error Log has the details."
         ),
         vec![
             Button::new("Cancel", false).default().key(Key::Escape),
@@ -779,7 +807,7 @@ fn quit_failed_alert(reason: &str) -> crate::alert::Alert<bool> {
 fn session_failed_alert(error: &str) -> crate::alert::Alert<bool> {
     use crate::alert::{Alert, Button, Key};
     Alert::new(
-        "Powermove couldn’t save your window arrangement.",
+        "Forge couldn’t save your window arrangement.",
         format!("{error}. If you quit anyway, your windows open as they were last saved."),
         vec![
             Button::new("Cancel", false).default().key(Key::Escape),
@@ -852,14 +880,18 @@ fn finish_quit(cx: &mut App) {
             })),
             other => other,
         };
-        crate::diag::line(serde_json::json!({"quit":"library_prepared","ok":matches!(result, Some(Ok(_)))}));
+        crate::diag::line(
+            serde_json::json!({"quit":"library_prepared","ok":matches!(result, Some(Ok(_)))}),
+        );
         if let Some(Ok(ShellReply::Compacted { .. })) = &result {
             // A clean quit leaves library.lock released, not to go stale.
             if let Some(Err(e)) = host.kernel.shell(ShellCall::ReleaseLibrary).await {
                 result = Some(Err(e));
             }
         }
-        crate::diag::line(serde_json::json!({"quit":"library_released","ok":matches!(result, Some(Ok(_)))}));
+        crate::diag::line(
+            serde_json::json!({"quit":"library_released","ok":matches!(result, Some(Ok(_)))}),
+        );
         if let Some(Ok(ShellReply::Compacted { .. })) = &result {
             // The Error Log's store: this quit was not a crash.
             crate::error_log::session_ended(signal).await;
@@ -892,7 +924,7 @@ fn finish_quit(cx: &mut App) {
                 // The session's last events (a moment at most; what does not
                 // leave in time goes at the next launch).
                 pm_telemetry::quit(true);
-                // Restart and Bring In: Powermove opens again once this ends.
+                // Restart and Bring In: Forge opens again once this ends.
                 crate::recent_work::relaunch_if_requested();
                 // Everything is written and released: what is left is the
                 // app's own teardown, with no window left to ask from.
@@ -981,7 +1013,7 @@ pub fn install(entity: &Entity<Controller>, window: &mut Window, cx: &mut App) {
             // second or two; the thread that heard the signal bounds it
             // (`quit_limit::signalled`) if a step is still busy (a long open,
             // a large save) or the main thread is held, so a logout never
-            // waits on Powermove. The journals hold the work.
+            // waits on Forge. The journals hold the work.
             while terminations.recv().await.is_ok() {
                 cx.update(|cx| {
                     cx.global_mut::<QuitCoordinator>().terminating = true;
@@ -1185,7 +1217,7 @@ impl Controller {
     /// seen. Not in a development lane launch, which never takes the front.
     fn show_window(&self) {
         if !gpui_macos::child_window::would_hold() {
-            // Hidden (Hide Powermove): it comes forward when the person shows the app.
+            // Hidden (Hide Forge): it comes forward when the person shows the app.
             let window = objc2::rc::Weak::from(&*self.host.borrow().window);
             gpui_macos::child_window::when_shown(move || {
                 if let Some(window) = window.load() {
@@ -1266,7 +1298,9 @@ impl Controller {
         .detach();
     }
     pub fn request_close(&mut self, intent: Intent, cx: &mut Context<Self>) {
-        crate::diag::line(serde_json::json!({"quit":"request_close", "intent":format!("{intent:?}"), "pending":self.close_pending}));
+        crate::diag::line(
+            serde_json::json!({"quit":"request_close", "intent":format!("{intent:?}"), "pending":self.close_pending}),
+        );
         if intent == Intent::Quit && cx.global::<QuitCoordinator>().terminating {
             // A quit signal (logout, shutdown, a script) never waits and never
             // asks: not for a sheet or question on screen, a save, an open,
@@ -1297,7 +1331,9 @@ impl Controller {
                 // finishing: the quit stops, and says so where it stopped.
                 let asking = self.host.borrow().window.attachedSheet().is_some();
                 self.message = held_note(intent, asking).into();
-                crate::diag::line(serde_json::json!({"quit":"held", "intent":"Quit", "asking":asking, "closing":true}));
+                crate::diag::line(
+                    serde_json::json!({"quit":"held", "intent":"Quit", "asking":asking, "closing":true}),
+                );
                 self.bring_forward();
                 cancel_quit(cx);
                 cx.notify();
@@ -1370,18 +1406,20 @@ impl Controller {
                 window.endSheet_returnCode(&sheet, objc2_app_kit::NSModalResponseAbort);
             }
         }
-        let asking = !cancelling_open && (self.recovery_pending
-            || (!quit_now_here && !crate::alert::dismiss_notice(&self.host.borrow().window)));
+        let asking = !cancelling_open
+            && (self.recovery_pending
+                || (!quit_now_here && !crate::alert::dismiss_notice(&self.host.borrow().window)));
         let state = close_state(p.as_deref(), self.opening || asking, self.save_pending);
         // A quit is not refused because of work that ends on its own: it
         // waits (saying what for) and goes on when the work has ended.
-        crate::diag::line(serde_json::json!({"quit":"close_state", "state":format!("{state:?}"), "opening":self.opening, "asking":asking, "operation":self.mcp.operation_in_progress()}));
+        crate::diag::line(
+            serde_json::json!({"quit":"close_state", "state":format!("{state:?}"), "opening":self.opening, "asking":asking, "operation":self.mcp.operation_in_progress()}),
+        );
         // The quit's own windows closing together (nothing asks any more)
         // are not fenced by each other's operation: agents are already
         // refused while quitting (`Host::closing`), and each close holding
         // the one operation made nine tabs close one at a time (run 24).
-        let together = intent == Intent::Quit
-            && !cx.global::<QuitCoordinator>().closing.is_empty();
+        let together = intent == Intent::Quit && !cx.global::<QuitCoordinator>().closing.is_empty();
         let fenced = matches!(state, CloseState::Dirty | CloseState::Clean)
             && self.mcp.operation_in_progress()
             && !together;
@@ -1429,7 +1467,9 @@ impl Controller {
             }
             CloseState::Busy => {
                 self.message = held_note(intent, asking).into();
-                crate::diag::line(serde_json::json!({"quit":"held", "intent":format!("{intent:?}"), "asking":asking}));
+                crate::diag::line(
+                    serde_json::json!({"quit":"held", "intent":format!("{intent:?}"), "asking":asking}),
+                );
                 // What holds the close is in this window: show it. A quit can
                 // come while the app is behind another (the Dock, a script):
                 // the app comes forward too, with this window's tab chosen,
@@ -1509,9 +1549,12 @@ impl Controller {
             // a second and more on a large project); the quit still waits
             // for it before the process ends, and a failure shows the app.
             arm(cx, "windows", crate::quit_limit::WINDOWS);
-            if cx.global::<QuitCoordinator>().queue.iter().all(|w| {
-                w.upgrade().is_none_or(|c| !c.read(cx).dirty())
-            }) {
+            if cx
+                .global::<QuitCoordinator>()
+                .queue
+                .iter()
+                .all(|w| w.upgrade().is_none_or(|c| !c.read(cx).dirty()))
+            {
                 hide_for_quit(cx);
             }
         }
@@ -1741,7 +1784,10 @@ mod tests {
     #[test]
     fn a_signal_quit_never_waits_on_the_last_frame() {
         assert_eq!(super::last_frame_keep(Intent::Quit, true), None);
-        assert_eq!(super::last_frame_keep(Intent::Quit, false), Some(Some(LAST_FRAME_WAIT)));
+        assert_eq!(
+            super::last_frame_keep(Intent::Quit, false),
+            Some(Some(LAST_FRAME_WAIT))
+        );
         for intent in [Intent::Window, Intent::Project] {
             assert_eq!(super::last_frame_keep(intent, false), Some(None));
             // Only the quit goes without it.
@@ -1837,7 +1883,7 @@ mod tests {
         assert_eq!(blocker_name(false, true, true), "the Recover question");
         assert_eq!(blocker_name(false, false, true), "the Export sheet");
         assert_eq!(blocker_name(false, false, false), "a question");
-        assert!(held_by("the Export sheet").starts_with("Powermove didn’t quit: the Export sheet"));
+        assert!(held_by("the Export sheet").starts_with("Forge didn’t quit: the Export sheet"));
     }
     /// A sheet on screen holds every chosen Quit before anything closes,
     /// the second Quit of a quit asking its own question included (it goes on
@@ -1845,8 +1891,14 @@ mod tests {
     /// Quit itself; a signal is never held.
     #[test]
     fn a_sheet_holds_a_quit_before_anything_closes() {
-        assert_eq!(quit_entry(false, false, false, true), QuitEntry::Hold { cancel: true });
-        assert_eq!(quit_entry(false, true, false, true), QuitEntry::Hold { cancel: false });
+        assert_eq!(
+            quit_entry(false, false, false, true),
+            QuitEntry::Hold { cancel: true }
+        );
+        assert_eq!(
+            quit_entry(false, true, false, true),
+            QuitEntry::Hold { cancel: false }
+        );
         assert_eq!(quit_entry(false, true, true, true), QuitEntry::QuitNow);
         assert_eq!(quit_entry(true, false, false, true), QuitEntry::Signal);
         assert_eq!(quit_entry(false, true, false, false), QuitEntry::QuitNow);
@@ -1856,9 +1908,9 @@ mod tests {
     /// generic close note, never nothing.
     #[test]
     fn a_quit_held_by_a_question_says_so() {
-        assert!(held_note(Intent::Quit, true).starts_with("Powermove didn’t quit"));
+        assert!(held_note(Intent::Quit, true).starts_with("Forge didn’t quit"));
         assert!(held_note(Intent::Quit, true).contains("question"));
-        assert!(held_note(Intent::Quit, false).starts_with("Powermove didn’t quit"));
+        assert!(held_note(Intent::Quit, false).starts_with("Forge didn’t quit"));
         assert!(!held_note(Intent::Window, true).contains("quit"));
         // A question is not work that ends on its own: the quit stops at it.
         assert_eq!(quit_waits_for(CloseState::Busy, true, true, true), None);
@@ -1973,7 +2025,7 @@ mod tests {
         assert!(
             alert
                 .informative
-                .starts_with("Powermove isn’t allowed to write there. If you quit anyway")
+                .starts_with("Forge isn’t allowed to write there. If you quit anyway")
         );
         assert!(!alert.informative.contains("os error"));
         assert!(alert.informative.contains("offers to recover"));
@@ -2107,7 +2159,11 @@ mod tests {
         assert!(matches!(answer(&k, quit_call(true)), ShellReply::Durable));
         answer(&k, ShellCall::ReleaseLibrary);
         actor.shutdown();
-        assert_eq!(std::fs::read(&slot).unwrap(), saved, "the saved version is as it was");
+        assert_eq!(
+            std::fs::read(&slot).unwrap(),
+            saved,
+            "the saved version is as it was"
+        );
         match pm_kernel::journal::recover(&dir.path().join("journals/test"), None, None) {
             pm_kernel::journal::Recovery::Recovered(r)
             | pm_kernel::journal::Recovery::Copy { recovered: r, .. } => assert!(
@@ -2124,14 +2180,21 @@ mod tests {
         let (dir, actor, session) = fixture();
         let k = actor.handle();
         let file = dir.path().join("unanswered.pmv");
-        answer(&k, ShellCall::SaveAs {
-            session: session.clone(), path: file.clone(), replace: false,
-        });
+        answer(
+            &k,
+            ShellCall::SaveAs {
+                session: session.clone(),
+                path: file.clone(),
+                replace: false,
+            },
+        );
         let saved = std::fs::read(&file).unwrap();
         edit(&k);
         answer(&k, ShellCall::DeferClose(session));
         let prepare = || ShellCall::PrepareOpen {
-            id: "test".into(), source: SessionSource::File(file.clone()), electron_profile: None,
+            id: "test".into(),
+            source: SessionSource::File(file.clone()),
+            electron_profile: None,
         };
         let ShellReply::RecoveryRequired { ticket, .. } = answer(&k, prepare()) else {
             panic!("fixture must stop at an unanswered recovery choice");
@@ -2141,18 +2204,38 @@ mod tests {
         let mut waiting = std::pin::pin!(crate::session::recovery_answer(&rx, &cancellation));
         let mut cx = TaskContext::from_waker(Waker::noop());
         assert!(waiting.as_mut().poll(&mut cx).is_pending());
-        assert_eq!(quit_waits_for(CloseState::Busy, true, false, true), Some("finishing opening the project"));
+        assert_eq!(
+            quit_waits_for(CloseState::Busy, true, false, true),
+            Some("finishing opening the project")
+        );
         // Quit arrives before any answer, including an off-screen sheet.
         cancel.try_send(()).unwrap();
         assert!(wait(waiting).is_err());
-        assert!(matches!(answer(&k, ShellCall::CancelRecovery { ticket: ticket.clone() }), ShellReply::RecoveryCancelled));
+        assert!(matches!(
+            answer(
+                &k,
+                ShellCall::CancelRecovery {
+                    ticket: ticket.clone()
+                }
+            ),
+            ShellReply::RecoveryCancelled
+        ));
         assert_eq!(std::fs::read(&file).unwrap(), saved);
-        assert!(k.shell(ShellCall::DecideRecovery {
-            ticket, decision: RecoveryDecision::Recover,
-        }).wait().unwrap().is_err());
+        assert!(
+            k.shell(ShellCall::DecideRecovery {
+                ticket,
+                decision: RecoveryDecision::Recover,
+            })
+            .wait()
+            .unwrap()
+            .is_err()
+        );
         // The operation fence is no longer held by the UI wait; the kernel
         // can finish a durable quit while leaving the journal recoverable.
-        assert!(matches!(answer(&k, ShellCall::PrepareQuit), ShellReply::Compacted { .. }));
+        assert!(matches!(
+            answer(&k, ShellCall::PrepareQuit),
+            ShellReply::Compacted { .. }
+        ));
         // Preparing again still offers the unsaved edits: cancellation did
         // not silently select Discard, Open Saved Version or Open as Copy.
         let ShellReply::RecoveryRequired { ticket, .. } = answer(&k, prepare()) else {
@@ -2168,7 +2251,9 @@ mod tests {
     fn quit_cancellation_wins_over_a_simultaneous_sheet_answer() {
         let (sheet, rx) = async_channel::bounded(1);
         let (cancel, cancellation) = async_channel::bounded(1);
-        sheet.try_send(Some(crate::surfaces::recovery::Action::OpenAsCopy)).unwrap();
+        sheet
+            .try_send(Some(crate::surfaces::recovery::Action::OpenAsCopy))
+            .unwrap();
         cancel.try_send(()).unwrap();
         assert!(wait(crate::session::recovery_answer(&rx, &cancellation)).is_err());
     }
@@ -2456,8 +2541,10 @@ mod tests {
         assert!(
             refused
                 .as_ref()
-                .is_err_and(|e| crate::surfaces::documents::WriteFailure::of(&format!("{e:?}"))
-                    == crate::surfaces::documents::WriteFailure::EditOpen),
+                .is_err_and(
+                    |e| crate::surfaces::documents::WriteFailure::of(&format!("{e:?}"))
+                        == crate::surfaces::documents::WriteFailure::EditOpen
+                ),
             "{refused:?}"
         );
         k.call_blocking("test", Request::new(Caller::native(), HistoryCall::Seal))

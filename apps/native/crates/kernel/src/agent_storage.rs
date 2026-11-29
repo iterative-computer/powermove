@@ -509,8 +509,11 @@ impl crate::Kernel {
         let Some(legacy_app) = legacy.get(APPLICATION_STORE).and_then(Value::as_object) else {
             return;
         };
-        let mut app = current.get(APPLICATION_STORE)
-            .and_then(Value::as_object).cloned().unwrap_or_default();
+        let mut app = current
+            .get(APPLICATION_STORE)
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
         for (key, value) in legacy_app {
             if legacy_key(&key.to_string_lossy()) && app.get_key(key).is_none() {
                 app.insert(key.clone(), value.clone());

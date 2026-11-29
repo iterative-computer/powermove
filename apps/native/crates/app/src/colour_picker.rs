@@ -69,6 +69,10 @@ pub struct Picker {
     subscriptions: Vec<Subscription>,
     tokens: pm_design::Tokens,
     motion: pm_shell::motion::Motion<u64>,
+    /// The conversions the channel rows and hue maths share, computed once
+    /// per (colour, gamut) instead of once per row per keystroke. Keyed by
+    /// the exact inputs, so a stale answer is impossible.
+    derived: std::cell::RefCell<Option<(Color, bool, [[f32; 3]; 3], [f32; 3])>>,
     #[cfg(test)]
     renders: usize,
 }
@@ -114,6 +118,7 @@ impl Picker {
             subscriptions: vec![],
             tokens,
             motion: Default::default(),
+            derived: std::cell::RefCell::new(None),
             #[cfg(test)]
             renders: 0,
         };
@@ -459,31 +464,35 @@ impl Picker {
             format!("{:.1}", row[i % 3])
         }
     }
-    fn row_values(&self, row: usize) -> [f32; 3] {
-        match row {
-            0 => {
-                let [l, c, h] = self.color.oklch();
-                [l * 100., c, h]
-            }
-            1 => {
-                if self.p3 {
-                    let [l, a, b] = self.color.oklab();
-                    [l * 100., a, b]
-                } else {
-                    let [h, s, l] = self.color.hsl();
-                    [h, s * 100., l * 100.]
-                }
-            }
-            _ => {
-                let c = if self.p3 {
-                    self.color.p3()
-                } else {
-                    self.color.clipped()
-                };
-                let k = if self.p3 { 1. } else { 255. };
-                [c.0[0] * k, c.0[1] * k, c.0[2] * k]
+    /// Every conversion the rows and hue maths read, as one computation:
+    /// the same functions in the same order as reading them row by row,
+    /// memoized on the exact (colour, gamut) they derive from.
+    fn derived(&self) -> ([[f32; 3]; 3], [f32; 3]) {
+        if let Some((color, p3, rows, hsv)) = *self.derived.borrow() {
+            if color == self.color && p3 == self.p3 {
+                return (rows, hsv);
             }
         }
+        let (color, p3) = (self.color, self.p3);
+        let [l, c, h] = color.oklch();
+        let row0 = [l * 100., c, h];
+        let row1 = if p3 {
+            let [l, a, b] = color.oklab();
+            [l * 100., a, b]
+        } else {
+            let [h, s, l] = color.hsl();
+            [h, s * 100., l * 100.]
+        };
+        let gamut = if p3 { color.p3() } else { color.clipped() };
+        let k = if p3 { 1. } else { 255. };
+        let row2 = [gamut.0[0] * k, gamut.0[1] * k, gamut.0[2] * k];
+        let hsv = gamut.hsv();
+        let rows = [row0, row1, row2];
+        *self.derived.borrow_mut() = Some((color, p3, rows, hsv));
+        (rows, hsv)
+    }
+    fn row_values(&self, row: usize) -> [f32; 3] {
+        self.derived().0[row]
     }
     fn sync_fields(&self, cx: &mut Context<Self>) {
         PREFERENCES.set((self.p3, self.notation, self.hue_mode));
@@ -491,7 +500,9 @@ impl Picker {
             let text = self.channel_text(i);
             f.update(cx, |f, cx| {
                 f.set_label(&self.channel_label(i));
-                f.set_value(&text, cx);
+                if f.is_editing() || f.value() != text {
+                    f.set_value(&text, cx);
+                }
             });
         }
     }
@@ -582,11 +593,7 @@ impl Picker {
         }
     }
     fn hsv(&self) -> [f32; 3] {
-        if self.p3 {
-            self.color.p3().hsv()
-        } else {
-            self.color.clipped().hsv()
-        }
+        self.derived().1
     }
     fn plane(&self, h: f32, s: f32, v: f32, a: f32) -> Color {
         let c = Color::from_hsv(h, s, v, a);
@@ -675,7 +682,11 @@ impl Picker {
                 if f.is_editing() && !f.has_keyboard() {
                     f.blur(cx);
                 }
-                f.set_value(&text, cx);
+                // A drag moves one row at most; rewriting the eight fields
+                // whose text cannot have changed only re-renders them.
+                if f.is_editing() || f.value() != text {
+                    f.set_value(&text, cx);
+                }
             });
         }
         cx.emit(Edit::Value(c.hex()));
@@ -1248,7 +1259,8 @@ impl Render for Picker {
             .on_key_down(cx.listener(|p, e: &KeyDownEvent, window, cx| {
                 let key = e.keystroke.key.as_str();
                 if matches!(key, "enter" | "space")
-                    && (p.stops[NOTATION_STOP].is_focused(window) || p.stops[SETTINGS_STOP].is_focused(window))
+                    && (p.stops[NOTATION_STOP].is_focused(window)
+                        || p.stops[SETTINGS_STOP].is_focused(window))
                 {
                     return;
                 }

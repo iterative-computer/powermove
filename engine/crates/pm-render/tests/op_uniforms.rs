@@ -36,8 +36,8 @@ fn scene(layers: usize) -> Value {
     project(128, 96, 1., no_fill(), all)
 }
 
-/// The frame's pixels and the GPU buffers its second render allocated.
-fn steady(r: &mut Renderer, v: &Value) -> (Vec<f32>, u64) {
+/// The frame's pixels and its second render's counters.
+fn steady(r: &mut Renderer, v: &Value) -> (Vec<f32>, pm_perf::Counters) {
     let doc = load(v);
     let req = RenderRequest::at_scale(Size::new(128, 96), 1., Precision::Float16);
     let mut draw = || {
@@ -50,8 +50,8 @@ fn steady(r: &mut Renderer, v: &Value) -> (Vec<f32>, u64) {
     draw();
     let scope = pm_perf::Scope::begin();
     let f = draw();
-    let buffers = scope.finish().get(pm_perf::Counter::BufferAllocs);
-    (r.read_rgba(&f).unwrap(), buffers)
+    let counts = scope.finish();
+    (r.read_rgba(&f).unwrap(), counts)
 }
 
 #[test]
@@ -59,7 +59,27 @@ fn compositing_ops_allocate_no_buffer_per_op() {
     let mut r = Renderer::headless().unwrap();
     let (few_pixels, few) = steady(&mut r, &scene(2));
     let (many_pixels, many) = steady(&mut r, &scene(8));
-    assert_eq!(few, many, "buffers allocated grow with the ops a frame runs");
+    assert_eq!(
+        few.get(pm_perf::Counter::BufferAllocs),
+        many.get(pm_perf::Counter::BufferAllocs),
+        "buffers allocated grow with the ops a frame runs"
+    );
+    for counts in [&few, &many] {
+        assert_eq!(
+            counts.get(pm_perf::Counter::BindGroupCreations),
+            0,
+            "a steady frame recreates no bind group"
+        );
+        assert_eq!(
+            counts.get(pm_perf::Counter::BindCacheMisses),
+            0,
+            "a steady frame misses no cached binding"
+        );
+    }
+    assert!(
+        many.get(pm_perf::Counter::BindCacheHits) > few.get(pm_perf::Counter::BindCacheHits),
+        "the frame with more compositing ops reuses more cached bindings"
+    );
     // The ops drew (a blend of every layer over the background).
     assert_ne!(few_pixels, many_pixels);
 }

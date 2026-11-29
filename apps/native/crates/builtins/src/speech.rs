@@ -244,7 +244,7 @@ pub(crate) fn rows(status: &Value) -> Vec<Value> {
             "detail":detail,"disabled":active.is_none() || active.is_some_and(|m| m["languages"] == "en")}),
         json!({"id":"speech.storage","section":"transcription","group":"Storage",
             "label":"Downloaded Models","control":"status",
-            "value": if storage > 0 { format!("{} in Powermove’s data folder.", format_bytes(storage)) } else { "No models on this Mac yet.".into() },
+            "value": if storage > 0 { format!("{} in Forge’s data folder.", format_bytes(storage)) } else { "No models on this Mac yet.".into() },
             "detail":"Transcription runs on this Mac and your audio is never uploaded."}),
     ]
 }
@@ -280,7 +280,7 @@ mod tests {
         assert_eq!(facts(&phrases), "831 MB · 2 languages · Phrase timings");
         let settings = rows_of(&status);
         assert_eq!(settings[0]["disabled"], true);
-        assert_eq!(settings[1]["value"], "731 MB in Powermove’s data folder.");
+        assert_eq!(settings[1]["value"], "731 MB in Forge’s data folder.");
     }
     fn rows_of(status: &Value) -> Vec<Value> {
         rows(status)

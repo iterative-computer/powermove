@@ -24,7 +24,9 @@ test('me, handle claim, settings and account deletion', async () =>
     r = await request('/v1/me/repos');
     expect(r.status).toBe(200);
     expect(await r.json() as any).toEqual({ items: [] });
-    for (const [handle, error] of [['X', 'handle_invalid'], ['admin', 'handle_reserved']]) {
+    // `forge` (the set) and the `forge-` prefix are the rebrand's own reservations, alongside the legacy
+    // `powermove` ones. The claim route allows exactly five tries a day, and this test spends them all.
+    for (const [handle, error] of [['X', 'handle_invalid'], ['forge', 'handle_reserved'], ['forge-team', 'handle_reserved']]) {
       r = await request('/v1/me/handle', {
         method: 'POST',
         body: JSON.stringify({ handle }),

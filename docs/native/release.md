@@ -1,8 +1,9 @@
-# Releasing Powermove V2
+# Releasing Forge V2
 
-One manual workflow, `.github/workflows/release-v2.yml` (Actions › Release Powermove V2),
+One manual workflow, `.github/workflows/release-v2.yml` (Actions › Release Forge V2),
 builds, signs, notarizes and publishes a V2 release. Its steps live in
 `apps/native/packaging/release.sh` and `package.py`, so a local dry run runs the same code.
+Artifact, bundle, feed, protocol, and migration-path names below are literal compatibility names.
 
 A release is one GitHub release `v<version>` marked **Latest**, with five assets:
 
@@ -65,7 +66,7 @@ lane and profile launches never use the public feed (`crates/app/src/updates.rs`
    requirement and keeps `signed-app-<v>`, `symbols-<v>` and `dry-run-<v>` (DMG and feeds signed
    with a throwaway key, checked with electron-updater 6.8.3's own parser). Nothing is published.
 2. Install the dry-run DMG on a spare account and open it (not notarized: Control-click › Open).
-   Check that Powermove › Check for Updates… opens Sparkle's window: this is the first launch
+   Check that Forge › Check for Updates… opens Sparkle's window: this is the first launch
    of a Developer ID build, where the hardened runtime loads Sparkle and the FFmpeg libraries.
 3. **Release.** Run workflow again with the same version and notes and *Dry run* unchecked.
    Approve the `release` deployment when GitHub asks. The job notarizes and staples the app
@@ -92,8 +93,8 @@ apps/native/packaging/release.sh build
 export PM_RELEASE_VERSION=2.0.0 PM_RELEASE_CHANNEL=dev PM_RELEASE_ADHOC=1 \
   PM_SPARKLE_FEED=http://127.0.0.1:8765/appcast.xml PM_SPARKLE_PUBLIC_KEY=<throwaway public key>
 apps/native/packaging/release.sh app /private/tmp/pm-release/app.noindex
-apps/native/packaging/release.sh archive /private/tmp/pm-release/app.noindex/Powermove.app /private/tmp/pm-release/out
-PM_RELEASE_EPHEMERAL_KEY=1 apps/native/packaging/release.sh feeds /private/tmp/pm-release/out/Powermove-2.0.0-mac-arm64.zip /private/tmp/pm-release/out/feeds
+apps/native/packaging/release.sh archive /private/tmp/pm-release/app.noindex/Forge.app /private/tmp/pm-release/out
+PM_RELEASE_EPHEMERAL_KEY=1 apps/native/packaging/release.sh feeds /private/tmp/pm-release/out/Forge-2.0.0-mac-arm64.zip /private/tmp/pm-release/out/feeds
 python3 -m unittest discover -s apps/native/packaging/tests -p 'test_*.py'
 ```
 

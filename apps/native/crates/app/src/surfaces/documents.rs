@@ -38,7 +38,7 @@ pub fn unsaved(name: &str) -> Alert<Action> {
 pub fn stopped(name: &str) -> Alert<Action> {
     Alert::new(
         format!("“{name}” stopped after an internal error."),
-        "So nothing half done is kept, Powermove stopped editing and saving it. Reopen it to recover every change made before the error. Window ▸ Error Log has the details.",
+        "So nothing half done is kept, Forge stopped editing and saving it. Reopen it to recover every change made before the error. Window ▸ Error Log has the details.",
         vec![
             Button::new("Reopen", Action::Reopen).default(),
             Button::new("Later", Action::Later).cancel(),
@@ -65,7 +65,7 @@ pub fn service_copy(code: ServiceErrorCode, name: &str) -> (String, &'static str
     use ServiceErrorCode::*;
     match code {
         Offline => (
-            "Powermove can’t connect.".into(),
+            "Forge can’t connect.".into(),
             "Check your internet connection and try again.",
         ),
         NotFound => (
@@ -74,7 +74,7 @@ pub fn service_copy(code: ServiceErrorCode, name: &str) -> (String, &'static str
         ),
         TooLarge => (format!("“{name}” is too large to open."), ""),
         InvalidProject => (
-            format!("“{name}” can’t be opened because it isn’t a Powermove project."),
+            format!("“{name}” can’t be opened because it isn’t a Forge project."),
             "",
         ),
         PermissionDenied => (
@@ -121,7 +121,7 @@ impl WriteFailure {
             Self::ReadOnlyDisk
         } else if has(&["permission denied", "not permitted", "os error 13"]) {
             Self::NotAllowed
-        } else if has(&["changed outside powermove", "other version was preserved"]) {
+        } else if has(&["changed outside forge", "other version was preserved"]) {
             Self::ChangedElsewhere
         } else if has(&["could not save media"]) {
             Self::MissingMedia
@@ -149,7 +149,7 @@ impl WriteFailure {
     pub fn sentence(self) -> &'static str {
         match self {
             Self::DiskFull => "The disk is full.",
-            Self::NotAllowed => "Powermove isn’t allowed to write there.",
+            Self::NotAllowed => "Forge isn’t allowed to write there.",
             Self::ReadOnlyDisk => "The disk can’t be written to.",
             Self::Missing => {
                 "Its file or folder can’t be found. It may have been moved, renamed or deleted, or its disk disconnected."
@@ -191,7 +191,7 @@ pub fn other_version_kept(name: &str, file: &str, kept: &str) -> Alert<Action> {
     Alert::new(
         format!("“{name}” was saved, and another version of its file was kept."),
         format!(
-            "While Powermove was saving, something else (a sync app or another computer) put a different version of “{file}” in its place. Your save is in “{file}”. The other version is next to it as “{kept}”. Nothing was lost; open the other version to see what it holds."
+            "While Forge was saving, something else (a sync app or another computer) put a different version of “{file}” in its place. Your save is in “{file}”. The other version is next to it as “{kept}”. Nothing was lost; open the other version to see what it holds."
         ),
         vec![
             Button::new("Show in Finder", Action::ShowInFinder).default(),
@@ -206,7 +206,7 @@ pub fn saved_beside(name: &str, file: &str, kept: &str) -> Alert<Action> {
     Alert::new(
         format!("“{name}” was saved next to its file, not over it."),
         format!(
-            "While Powermove was saving, something else (a sync app or another computer) put a different version of “{file}” in its place. That version was left where it is. Your save is next to it as “{kept}”. Your changes are also still open: Save As writes them to a new file."
+            "While Forge was saving, something else (a sync app or another computer) put a different version of “{file}” in its place. That version was left where it is. Your save is next to it as “{kept}”. Your changes are also still open: Save As writes them to a new file."
         ),
         vec![
             Button::new("Save As…", Action::SaveAs).default(),
@@ -295,7 +295,7 @@ pub fn kept_beside(file: &str, rows: &[(String, Option<String>)]) -> Option<Aler
     }
     if let Some(kept) = &undecided {
         said.push(format!(
-            "A save of this project did not finish and left a file Powermove could not identify. It was not moved: it is next to “{file}” as “{kept}”."
+            "A save of this project did not finish and left a file Forge could not identify. It was not moved: it is next to “{file}” as “{kept}”."
         ));
     }
     if unconfirmed.is_some() {
@@ -305,12 +305,12 @@ pub fn kept_beside(file: &str, rows: &[(String, Option<String>)]) -> Option<Aler
     }
     if let Some(kept) = &changed {
         said.push(format!(
-            "An earlier version of “{file}” was changed by another app after Powermove had replaced it, so it was not removed. It is next to “{file}” as “{kept}”. Look at it before you remove it."
+            "An earlier version of “{file}” was changed by another app after Forge had replaced it, so it was not removed. It is next to “{file}” as “{kept}”. Look at it before you remove it."
         ));
     }
     if let Some(kept) = &earlier {
         said.push(format!(
-            "An earlier save kept a file next to “{file}” as “{kept}”. “{file}” has been changed by another app since then, so Powermove can’t tell which version that file goes with. Look at it before you remove it."
+            "An earlier save kept a file next to “{file}” as “{kept}”. “{file}” has been changed by another app since then, so Forge can’t tell which version that file goes with. Look at it before you remove it."
         ));
     } else if earlier_restored {
         said.push(format!(
@@ -331,7 +331,7 @@ pub fn kept_beside(file: &str, rows: &[(String, Option<String>)]) -> Option<Aler
     let kept_another = arrived.is_some() || other.is_some() || changed.is_some();
     let message = if restored || (arrived.is_none() && unfinished.is_some()) || undecided.is_some()
     {
-        format!("Powermove was interrupted while saving “{file}”.")
+        format!("Forge was interrupted while saving “{file}”.")
     } else if unconfirmed.is_some() && !kept_another {
         format!("The last save of “{file}” may not have arrived.")
     } else if kept_another {
@@ -352,9 +352,9 @@ pub fn kept_beside(file: &str, rows: &[(String, Option<String>)]) -> Option<Aler
 /// the one moment unsaved work is not protected.
 pub fn not_protected(name: &str, failure: WriteFailure) -> Alert<Action> {
     Alert::new(
-        format!("Powermove couldn’t protect your latest change to “{name}”."),
+        format!("Forge couldn’t protect your latest change to “{name}”."),
         format!(
-            "{} The change is in the open project but not in its recovery data, so it would be lost if Powermove quit unexpectedly. Save the project now. Window ▸ Error Log has the details.",
+            "{} The change is in the open project but not in its recovery data, so it would be lost if Forge quit unexpectedly. Save the project now. Window ▸ Error Log has the details.",
             failure.sentence()
         ),
         vec![
@@ -380,7 +380,7 @@ pub struct OfferedVersion<'a> {
 /// it: which one, from when, how large, with a way to open it.
 pub fn version_offer(name: &str, file: &str, version: &OfferedVersion) -> Alert<Action> {
     let which = if version.saving {
-        "the version Powermove was saving"
+        "the version Forge was saving"
     } else {
         "the last saved version"
     };
@@ -422,7 +422,7 @@ pub fn unidentified_leftovers(name: &str, file: &str, count: usize) -> Alert<Act
     Alert::new(
         format!("“{name}” couldn’t be opened."),
         format!(
-            "The file “{file}” is incomplete or damaged. A save of it that did not finish left {files} next to it that Powermove couldn’t identify, so nothing was put in its place. {they_are} hidden: in Finder, open the project’s folder and press Shift-Command-Period to see {them}. Nothing was moved or removed."
+            "The file “{file}” is incomplete or damaged. A save of it that did not finish left {files} next to it that Forge couldn’t identify, so nothing was put in its place. {they_are} hidden: in Finder, open the project’s folder and press Shift-Command-Period to see {them}. Nothing was moved or removed."
         ),
         vec![
             Button::new("OK", Action::Ok).default().cancel(),
@@ -470,7 +470,7 @@ pub fn open_error(name: &str, failure: OpenFailure, path_exists: bool) -> Alert<
         OpenFailure::Service(code) => service_copy(code, name),
         OpenFailure::Journal => (
             format!("“{name}” couldn’t be opened."),
-            "Powermove couldn’t start the recovery journal that protects unsaved work. Check free space and permissions in your library, then try again.",
+            "Forge couldn’t start the recovery journal that protects unsaved work. Check free space and permissions in your library, then try again.",
         ),
         OpenFailure::ChoiceReplaced => (
             format!("“{name}” wasn’t opened."),
@@ -511,7 +511,7 @@ mod write_failure_tests {
         );
         assert_eq!(
             alert.message,
-            "“cut” couldn’t be opened, but the version Powermove was saving is intact."
+            "“cut” couldn’t be opened, but the version Forge was saving is intact."
         );
         assert!(
             alert
@@ -767,7 +767,7 @@ mod write_failure_tests {
         .unwrap();
         assert_eq!(
             alert.message,
-            "Powermove was interrupted while saving “cut.pmv”."
+            "Forge was interrupted while saving “cut.pmv”."
         );
         assert_eq!(
             alert.informative,
@@ -803,7 +803,7 @@ mod write_failure_tests {
                 WriteFailure::ReadOnlyDisk,
             ),
             (
-                "The project file was moved, deleted, or changed outside Powermove. Your edits are still open.",
+                "The project file was moved, deleted, or changed outside Forge. Your edits are still open.",
                 WriteFailure::ChangedElsewhere,
             ),
             (
@@ -851,7 +851,7 @@ mod write_failure_tests {
         assert!(
             alert
                 .informative
-                .contains("would be lost if Powermove quit unexpectedly")
+                .contains("would be lost if Forge quit unexpectedly")
         );
     }
 }

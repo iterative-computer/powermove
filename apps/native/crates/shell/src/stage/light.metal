@@ -1,4 +1,4 @@
-// The first-run stage's Powermove mark as a lit object, over the dimmed
+// The first-run stage's Forge ember as a lit object, over the dimmed
 // desktop: one full-surface pass, transparent everywhere but the mark and
 // its light. The mark is a signed distance field (mark units); its body is a
 // warm gradient with a bright rim, tone-mapped by an exposure that starts
@@ -84,7 +84,7 @@ fragment float4 light_fragment(Out in [[stage_in]], constant Light &u [[buffer(0
     float3 glow = mix(float3(1.0, 0.46, 0.17), float3(1.0, 0.68, 0.42), hot);
     add += u.bloom * breathe * (0.55 * near + 0.20 * far) * glow;
 
-    // The body: vibrant Powermove orange gradient with a subtle warm ember rim
+    // The body: vibrant Forge orange gradient with a subtle warm ember rim
     // (never a harsh white outline), tone-mapped by the exposure.
     float3 lit = float3(0.);
     float cover = 0.;

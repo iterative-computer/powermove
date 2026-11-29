@@ -37,6 +37,8 @@ unsafe extern "C" {
         scratch: *mut std::ffi::c_void,
         algorithm: i32,
     ) -> usize;
+    fn compression_encode_scratch_buffer_size(algorithm: i32) -> usize;
+    fn compression_decode_scratch_buffer_size(algorithm: i32) -> usize;
 }
 
 /// Bytes of one value (a half float).
@@ -48,10 +50,18 @@ fn row_bytes(width: u32) -> usize {
 
 /// The coded frame of `rgba` (`width` × `height` RGBA16F, little endian).
 pub fn encode(rgba: &[u8], width: u32, height: u32) -> Vec<u8> {
+    let mut out = Vec::with_capacity(rgba.len() / 4);
+    encode_into(rgba, width, height, &mut out);
+    out
+}
+
+/// [`encode`] into `out`, keeping its allocation for the frames a caller
+/// codes one after another. The bytes are exactly `encode`'s.
+pub(crate) fn encode_into(rgba: &[u8], width: u32, height: u32, out: &mut Vec<u8>) {
     let row = row_bytes(width);
     assert_eq!(rgba.len(), row * height as usize, "frame size");
     let stripes: Vec<&[u8]> = rgba.chunks(row * STRIPE_ROWS).collect();
-    let mut out = Vec::with_capacity(rgba.len() / 4);
+    out.clear();
     out.extend_from_slice(MAGIC);
     out.extend_from_slice(&width.to_le_bytes());
     out.extend_from_slice(&height.to_le_bytes());
@@ -70,24 +80,42 @@ pub fn encode(rgba: &[u8], width: u32, height: u32) -> Vec<u8> {
                 s.spawn(move || {
                     crate::qos::apply_class(class);
                     let mut planes = Vec::new();
+                    // The Compression framework otherwise allocates and frees
+                    // this scratch inside every stripe's call.
+                    let mut scratch = vec![
+                        0u8;
+                        // SAFETY: querying the size has no side effects.
+                        unsafe { compression_encode_scratch_buffer_size(LZFSE) }
+                    ];
+                    let scratch = if scratch.is_empty() {
+                        std::ptr::null_mut()
+                    } else {
+                        scratch.as_mut_ptr().cast()
+                    };
                     group
                         .iter()
                         .map(|stripe| {
                             split(stripe, row, &mut planes);
                             let mut packed = vec![0u8; planes.len()];
-                            // SAFETY: both buffers are valid for the sizes given.
+                            // SAFETY: both buffers are valid for the sizes given,
+                            // and scratch is this thread's encode scratch buffer.
                             let n = unsafe {
                                 compression_encode_buffer(
                                     packed.as_mut_ptr(),
                                     packed.len(),
                                     planes.as_ptr(),
                                     planes.len(),
-                                    std::ptr::null_mut(),
+                                    scratch,
                                     LZFSE,
                                 )
                             };
                             if n == 0 {
-                                (planes.clone(), false)
+                                // Store the planes themselves. The compression
+                                // destination is useless output but exactly the
+                                // allocation the next stripe's planes need.
+                                let uncompressed = std::mem::take(&mut planes);
+                                planes = packed;
+                                (uncompressed, false)
                             } else {
                                 packed.truncate(n);
                                 (packed, true)
@@ -110,7 +138,6 @@ pub fn encode(rgba: &[u8], width: u32, height: u32) -> Vec<u8> {
     for (bytes, _) in &coded {
         out.extend_from_slice(bytes);
     }
-    out
 }
 
 /// The frame `encode` coded, if `data` is a whole coded frame of `width` ×
@@ -155,6 +182,18 @@ pub fn decode(data: &[u8], width: u32, height: u32) -> Option<Vec<u8>> {
                     // A frame on screen waits for this read.
                     crate::qos::set_interactive_qos();
                     let mut planes = Vec::new();
+                    // As in encode: one scratch allocation per worker, not
+                    // one inside every stripe's decode call.
+                    let mut scratch = vec![
+                        0u8;
+                        // SAFETY: querying the size has no side effects.
+                        unsafe { compression_decode_scratch_buffer_size(LZFSE) }
+                    ];
+                    let scratch = if scratch.is_empty() {
+                        std::ptr::null_mut()
+                    } else {
+                        scratch.as_mut_ptr().cast()
+                    };
                     group.iter_mut().all(|(dst, (coded, packed, raw))| {
                         let planes: &[u8] = if *packed {
                             planes.resize(*raw, 0);
@@ -165,7 +204,7 @@ pub fn decode(data: &[u8], width: u32, height: u32) -> Option<Vec<u8>> {
                                     planes.len(),
                                     coded.as_ptr(),
                                     coded.len(),
-                                    std::ptr::null_mut(),
+                                    scratch,
                                     LZFSE,
                                 )
                             };
@@ -273,6 +312,77 @@ mod tests {
                     raw.len()
                 );
             }
+        }
+    }
+
+    /// An incompressible stripe is stored as its exact planes (length 0 in
+    /// the table), and `encode_into` writes the same bytes into reused memory.
+    #[test]
+    fn incompressible_frames_round_trip_and_output_memory_is_reused() {
+        let (w, h) = (256, 128);
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let raw: Vec<u8> = (0..w as usize * h as usize * 8)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                (state >> 56) as u8
+            })
+            .collect();
+        let coded = encode(&raw, w, h);
+        let stripes = (raw.len()).div_ceil(w as usize * 8 * STRIPE_ROWS);
+        assert!(
+            (0..stripes).any(|i| u32::from_le_bytes(
+                coded[16 + i * 4..20 + i * 4].try_into().unwrap()
+            ) == 0),
+            "random planes do not compress"
+        );
+        assert_eq!(decode(&coded, w, h).as_deref(), Some(&raw[..]));
+        let mut reused = Vec::new();
+        encode_into(&raw, w, h, &mut reused);
+        assert_eq!(reused, coded);
+        let capacity = reused.capacity();
+        encode_into(&raw, w, h, &mut reused);
+        assert_eq!(reused, coded);
+        assert_eq!(reused.capacity(), capacity);
+    }
+
+    /// Wall time of lossless cache coding at 1080p. A measurement, not a
+    /// gate: `cargo test --release -p pm-engine-service frame_codec::tests::measure_coding -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "measurement: run in a release build with --ignored"]
+    fn measure_coding() {
+        let raw = frame(1920, 1080);
+        let coded = encode(&raw, 1920, 1080);
+        assert_eq!(decode(&coded, 1920, 1080).as_deref(), Some(&raw[..]));
+        let mut reused = Vec::new();
+        for (name, mut run) in [
+            (
+                "encode",
+                Box::new(|| drop(encode(&raw, 1920, 1080))) as Box<dyn FnMut()>,
+            ),
+            (
+                "encode reused output",
+                Box::new(|| encode_into(&raw, 1920, 1080, &mut reused)) as Box<dyn FnMut()>,
+            ),
+            (
+                "decode",
+                Box::new(|| drop(decode(&coded, 1920, 1080))) as Box<dyn FnMut()>,
+            ),
+        ] {
+            run();
+            let mut times = Vec::new();
+            for _ in 0..12 {
+                let started = std::time::Instant::now();
+                run();
+                times.push(started.elapsed().as_secs_f64() * 1e3);
+            }
+            times.sort_by(f64::total_cmp);
+            eprintln!(
+                "MEASURE frame-codec 1080p {name}: best {:.1} ms, median {:.1} ms",
+                times[0],
+                times[times.len() / 2]
+            );
         }
     }
 

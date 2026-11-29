@@ -136,11 +136,22 @@ impl Sink for OutputSink {
     fn video_owned(&mut self, index: u64, input: EncoderInput) -> Result<(), Error> {
         match self {
             #[cfg(all(feature = "engine", target_os = "macos"))]
-            OutputSink::VideoToolbox(s) => s.video(index, &input),
+            OutputSink::VideoToolbox(s) => s.video_owned(index, input),
             #[cfg(all(feature = "engine", target_os = "macos"))]
             OutputSink::Webm(s) => s.video_owned(index, input),
             OutputSink::Software(s) => s.video_owned(index, input),
-            OutputSink::Png(s) => s.video(index, &input),
+            OutputSink::Png(s) => s.video_owned(index, input),
+        }
+    }
+
+    fn take_video_planes(&mut self) -> Vec<crate::convert::Plane> {
+        match self {
+            #[cfg(all(feature = "engine", target_os = "macos"))]
+            OutputSink::VideoToolbox(s) => s.take_video_planes(),
+            #[cfg(all(feature = "engine", target_os = "macos"))]
+            OutputSink::Webm(s) => s.take_video_planes(),
+            OutputSink::Software(s) => s.take_video_planes(),
+            OutputSink::Png(s) => s.take_video_planes(),
         }
     }
 

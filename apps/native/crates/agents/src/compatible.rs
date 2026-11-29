@@ -630,7 +630,10 @@ impl Stream {
         // Telemetry counts: providers that report usage put it on a record.
         let usage = &event["usage"];
         if usage.is_object() {
-            self.usage = Some((usage["prompt_tokens"].as_u64(), usage["completion_tokens"].as_u64()));
+            self.usage = Some((
+                usage["prompt_tokens"].as_u64(),
+                usage["completion_tokens"].as_u64(),
+            ));
         }
         let choice = &event["choices"][0];
         if choice["finish_reason"] == "length" {
@@ -675,7 +678,7 @@ struct Tools {
 const TOOL_TIMEOUT: Duration = Duration::from_secs(3600);
 impl Tools {
     fn start(run: &Run, stop: Arc<AtomicBool>) -> Result<Self, String> {
-        let failed = |e: io::Error| format!("Powermove's tools could not start: {e}");
+        let failed = |e: io::Error| format!("Forge's tools could not start: {e}");
         let mut command = Command::new(&run.tools.0);
         command
             .args(&run.tools.1)
@@ -736,7 +739,7 @@ impl Tools {
         self.stdin
             .write_all(&bytes)
             .and_then(|()| self.stdin.flush())
-            .map_err(|_| "Powermove's tools stopped responding.".to_owned())
+            .map_err(|_| "Forge's tools stopped responding.".to_owned())
     }
     fn request(&mut self, method: &str, params: Value, limit: Duration) -> Result<Value, String> {
         self.next += 1;
@@ -748,7 +751,7 @@ impl Tools {
                 return Err("Stopped.".into());
             }
             if Instant::now() >= deadline {
-                return Err("A Powermove tool took too long to answer.".into());
+                return Err("A Forge tool took too long to answer.".into());
             }
             match self.lines.recv_timeout(Duration::from_millis(50)) {
                 Ok(message) if message["id"] == id => {
@@ -762,7 +765,7 @@ impl Tools {
                 }
                 Ok(_) | Err(mpsc::RecvTimeoutError::Timeout) => {}
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
-                    return Err("Powermove's tools stopped responding.".into());
+                    return Err("Forge's tools stopped responding.".into());
                 }
             }
         }

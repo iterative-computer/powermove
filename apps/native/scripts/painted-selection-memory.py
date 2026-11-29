@@ -129,7 +129,7 @@ class Viewer:
         return self.rpc('tools/call', dict(name=name, arguments=arguments))
 
     def agent(self):
-        self.relay, self.replies = self.start(['--powermove-mcp'], 'relay',
+        self.relay, self.replies = self.start(['--forge-mcp'], 'relay',
                                              dict(PM_NATIVE_PROFILE=str(self.profile)))
         self.rpc('initialize', dict(protocolVersion='2024-11-05', capabilities={},
                  clientInfo=dict(name='painted-selection-memory', version='1')))

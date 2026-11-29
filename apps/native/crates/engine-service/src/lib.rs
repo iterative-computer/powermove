@@ -19,13 +19,13 @@ pub mod qos;
 mod render;
 pub mod render_cache;
 pub mod resources;
-pub mod sequence_watch;
 mod scopes;
+pub mod sequence_watch;
 mod settle;
 pub use scopes::ScopeResult;
+mod picker_sample;
 pub mod studio;
 pub mod surface;
-mod picker_sample;
 pub use surface::{SurfaceQueryKind, SurfaceReply};
 pub mod trace;
 pub mod transport;
@@ -55,12 +55,12 @@ impl Snapshot {
     }
 }
 pub use crate::media::MediaMap;
+pub use frame_inputs::draws_studio;
 use pm_protocol::{
     clock::{AudioLevels, ClockSample, TransportCommand},
     common::{Size, Ticks},
 };
 pub use policy::{Crop, Moment, Output, Quality, Stamp};
-pub use frame_inputs::draws_studio;
 pub use render::{FrameSpec, Scene, metal_device};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
@@ -370,7 +370,11 @@ pub struct Picture {
 }
 impl std::fmt::Debug for Picture {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "Picture({}×{} at {:?})", self.width, self.height, self.time)
+        write!(
+            f,
+            "Picture({}×{} at {:?})",
+            self.width, self.height, self.time
+        )
     }
 }
 impl Picture {
@@ -401,16 +405,28 @@ impl Picture {
     /// Blocking: call it off the main thread.
     pub fn srgb8(&self, max_width: u32) -> Option<(u32, u32, Vec<u8>)> {
         let (w, h, row, bytes) = (self.width, self.height, self.row, &self.bytes);
-        Some(srgb8(w, h, |x, y| {
-            let at = y * row + x * 8;
-            let c = |i: usize| half::f16::from_le_bytes([bytes[at + i * 2], bytes[at + i * 2 + 1]]).to_f32();
-            [c(0), c(1), c(2)]
-        }, max_width as usize))
+        Some(srgb8(
+            w,
+            h,
+            |x, y| {
+                let at = y * row + x * 8;
+                let c = |i: usize| {
+                    half::f16::from_le_bytes([bytes[at + i * 2], bytes[at + i * 2 + 1]]).to_f32()
+                };
+                [c(0), c(1), c(2)]
+            },
+            max_width as usize,
+        ))
     }
 }
 /// Extended linear Display P3 pixels (`at(x, y)`, premultiplied, so over
 /// black as they are) as 8-bit sRGB RGBA, box-scaled to `max_width`.
-fn srgb8(w: usize, h: usize, at: impl Fn(usize, usize) -> [f32; 3], max_width: usize) -> (u32, u32, Vec<u8>) {
+fn srgb8(
+    w: usize,
+    h: usize,
+    at: impl Fn(usize, usize) -> [f32; 3],
+    max_width: usize,
+) -> (u32, u32, Vec<u8>) {
     let step = w.div_ceil(max_width.max(1)).max(1);
     let (ow, oh) = ((w / step).max(1), (h / step).max(1));
     // Display P3 to sRGB primaries (both D65), linear.
@@ -421,7 +437,11 @@ fn srgb8(w: usize, h: usize, at: impl Fn(usize, usize) -> [f32; 3], max_width: u
     ];
     let encode = |v: f32| {
         let v = v.clamp(0., 1.);
-        let e = if v <= 0.003_130_8 { v * 12.92 } else { 1.055 * v.powf(1. / 2.4) - 0.055 };
+        let e = if v <= 0.003_130_8 {
+            v * 12.92
+        } else {
+            1.055 * v.powf(1. / 2.4) - 0.055
+        };
         (e * 255. + 0.5) as u8
     };
     let mut out = Vec::with_capacity(ow * oh * 4);
@@ -461,7 +481,11 @@ mod picture_tests {
         assert_eq!(one([f32::NAN, 4., -1.]), [0, 255, 0, 255]);
         let (w, h, px) = super::srgb8(4, 2, |x, _| if x % 2 == 0 { [1.; 3] } else { [0.; 3] }, 2);
         assert_eq!((w, h), (2, 1));
-        assert_eq!(px[..3], [188, 188, 188], "a box of white and black is linear half");
+        assert_eq!(
+            px[..3],
+            [188, 188, 188],
+            "a box of white and black is linear half"
+        );
     }
 }
 #[derive(Clone, Debug, Default)]
@@ -565,7 +589,7 @@ impl ViewerStatus {
         }
         let what = match &missing.revision {
             Some(revision) => format!(
-                "Effect saved by a newer Powermove: {} version {revision}",
+                "Effect saved by a newer Forge: {} version {revision}",
                 missing.effect
             ),
             None => match resources::named_extension(&missing.effect) {
@@ -624,7 +648,7 @@ struct View {
     export_estimate: Option<export_estimate::Pending>,
     export_estimate_stamp: Option<Stamp>,
     export_estimate_cancel: Arc<std::sync::atomic::AtomicU64>,
-    export_estimate_cache: Option<(Stamp,u64,ExportEstimate)>,
+    export_estimate_cache: Option<(Stamp, u64, ExportEstimate)>,
     refine_progress_stamp: Option<Stamp>,
     /// A Mixer monitor solo not yet handed to the transport.
     monitor: Option<Vec<String>>,
@@ -792,9 +816,12 @@ impl View {
         self.enqueue(TransportCommand::Pause)?;
         // A start still in this queue has never reached audio. Cancel it
         // instead of sending Play ahead of the worker's copy of Pause.
-        self.commands.retain(|cmd| !matches!(cmd,
-            TransportCommand::Play { .. } | TransportCommand::PlayAround { .. }
-        ));
+        self.commands.retain(|cmd| {
+            !matches!(
+                cmd,
+                TransportCommand::Play { .. } | TransportCommand::PlayAround { .. }
+            )
+        });
         self.pause_requested_at.get_or_insert(at);
         // Keep the link alive until the caller releases the viewer lock.
         *audio = self.audio_control.upgrade();
@@ -815,7 +842,11 @@ impl View {
             self.commands.pop_back();
         }
         // Leave a slot for Pause even when edits filled the normal queue.
-        let limit = if cmd == TransportCommand::Pause { 64 } else { 63 };
+        let limit = if cmd == TransportCommand::Pause {
+            64
+        } else {
+            63
+        };
         ensure!(self.commands.len() < limit, "transport queue full");
         if matches!(
             cmd,
@@ -1079,7 +1110,7 @@ impl Viewer {
     /// input wins: the next revision's frame is the first to show it.
     pub fn input_event(&self, input: f64) {
         if let Some(v) = self.shared.state.lock().unwrap().views.get_mut(&self.id) {
-            export_estimate::cancel(v,"export estimate cancelled by input");
+            export_estimate::cancel(v, "export estimate cancelled by input");
             v.pending_input.get_or_insert(input);
         }
     }
@@ -1263,8 +1294,7 @@ impl Viewer {
                 } else {
                     v.retry_now = true;
                 }
-                v.camera_rest_at =
-                    interactive.then(|| trace::now() + policy::SETTLE_IDLE_SECONDS);
+                v.camera_rest_at = interactive.then(|| trace::now() + policy::SETTLE_IDLE_SECONDS);
                 v.studio_view = camera;
                 v.stamp.sequence += 1;
                 if interactive {
@@ -1497,7 +1527,8 @@ impl Viewer {
     pub fn retarget(&self, layer: metal::MetalLayer, crop: Option<Crop>) -> Result<()> {
         self.edit(|v| {
             if let Some(old) = &v.config.layer {
-                v.retired_presenters.push(foreign_types::ForeignType::as_ptr(old) as usize);
+                v.retired_presenters
+                    .push(foreign_types::ForeignType::as_ptr(old) as usize);
             }
             let size = layer.drawable_size();
             v.config.output = Output {
@@ -1797,7 +1828,9 @@ impl Viewer {
             .get(&self.id)
             .map(|v| {
                 let mut status = v.status.clone();
-                if v.refine_progress_stamp != Some(v.stamp) { status.refine_progress = None; }
+                if v.refine_progress_stamp != Some(v.stamp) {
+                    status.refine_progress = None;
+                }
                 if v.export_estimate_stamp != Some(v.stamp) {
                     status.export_estimate = ExportEstimateState::Idle;
                 }
@@ -2643,7 +2676,15 @@ fn request_settle(
             "viewer_id": id, "viewport_preview": !spec.settled, "time": spec.time.get(), "at": now,
         }));
     }
-    (Settling { id, stamp, preview: !spec.settled, cancel }, asked)
+    (
+        Settling {
+            id,
+            stamp,
+            preview: !spec.settled,
+            cancel,
+        },
+        asked,
+    )
 }
 
 fn settle(
@@ -2875,12 +2916,22 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
     let progress_context = progress_work.clone();
     let weak = Arc::downgrade(&shared);
     engine.studio_progress = Some(Arc::new(move |_request, progress| {
-        let Some((id, stamp)) = *progress_context.lock().unwrap() else { return true; };
-        let Some(shared) = weak.upgrade() else { return false; };
+        let Some((id, stamp)) = *progress_context.lock().unwrap() else {
+            return true;
+        };
+        let Some(shared) = weak.upgrade() else {
+            return false;
+        };
         let mut state = shared.state.lock().unwrap();
-        if state.stop || state.halted.is_some() { return false; }
-        let Some(v) = state.views.get_mut(&id) else { return false; };
-        if v.stamp != stamp { return false; }
+        if state.stop || state.halted.is_some() {
+            return false;
+        }
+        let Some(v) = state.views.get_mut(&id) else {
+            return false;
+        };
+        if v.stamp != stamp {
+            return false;
+        }
         if v.status.refine_progress != Some(progress) || v.refine_progress_stamp != Some(stamp) {
             v.status.refine_progress = Some(progress);
             v.refine_progress_stamp = Some(stamp);
@@ -3311,12 +3362,20 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                         !r.scrub && r.transport.rate() == pm_protocol::common::PlaybackRate::STOPPED
                     });
                 if resting
-                    && v.status.frame.as_ref().is_some_and(|r| r.settled && r.gpu_ok)
-                    && v.status.settled_picture.as_ref().is_none_or(|p| p.stamp != f.stamp || p.time != f.spec.time)
+                    && v.status
+                        .frame
+                        .as_ref()
+                        .is_some_and(|r| r.settled && r.gpu_ok)
+                    && v.status
+                        .settled_picture
+                        .as_ref()
+                        .is_none_or(|p| p.stamp != f.stamp || p.time != f.spec.time)
                 {
-                    v.status.settled_picture = Picture::copy(&f.submission.surface, f.stamp, f.spec.time);
+                    v.status.settled_picture =
+                        Picture::copy(&f.submission.surface, f.stamp, f.spec.time);
                     v.status.settled_copies += 1;
-                    v.settled_seq = SETTLED_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                    v.settled_seq =
+                        SETTLED_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
                 }
                 // A stale, failed or dropped frame did not answer the input.
                 // Keep its origin through retries; never consume a newer one.
@@ -3426,7 +3485,8 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                     if let Some(r) = r {
                         if job.preview {
                             let wait_for_answer = outcome == "pending" && {
-                                let (stamp, since) = r.preview_pending.get_or_insert((job.stamp, now));
+                                let (stamp, since) =
+                                    r.preview_pending.get_or_insert((job.stamp, now));
                                 if *stamp != job.stamp {
                                     (*stamp, *since) = (job.stamp, now);
                                 }
@@ -3514,12 +3574,12 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                 settling = None;
                 // Queues and encoders can retain their high-water storage
                 // even after the renderer's caches have emptied.
-                if last_view_closed || project_gpu_peak >= PROJECT_GPU_RENEWAL_BYTES
+                if last_view_closed
+                    || project_gpu_peak >= PROJECT_GPU_RENEWAL_BYTES
                     || engine.metal().current_allocated_size() >= PROJECT_GPU_RENEWAL_BYTES
                 {
-                    match objc2::rc::autoreleasepool(|_| {
-                        engine.rebuild().map(|next| engine = next)
-                    }) {
+                    match objc2::rc::autoreleasepool(|_| engine.rebuild().map(|next| engine = next))
+                    {
                         Ok(()) => {
                             project_gpu_peak = 0;
                             let mut state = shared.state.lock().unwrap();
@@ -3537,9 +3597,13 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                             // this worker, just as after a GPU loss.
                             state.notify();
                             #[cfg(test)]
-                            shared.project_device_renewals.fetch_add(1, std::sync::atomic::Ordering::Release);
+                            shared
+                                .project_device_renewals
+                                .fetch_add(1, std::sync::atomic::Ordering::Release);
                         }
-                        Err(error) => eprintln!("Viewer cleanup could not renew the device: {error:#}"),
+                        Err(error) => {
+                            eprintln!("Viewer cleanup could not renew the device: {error:#}")
+                        }
                     }
                     crate::memory::pressure_relief();
                 }
@@ -3810,9 +3874,10 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                 None
             };
             let playing = r.transport.clock.is_playing();
-            if settling.as_ref().is_some_and(|job| {
-                job.preview && job.id == id && job.stamp == v.stamp
-            }) {
+            if settling
+                .as_ref()
+                .is_some_and(|job| job.preview && job.id == id && job.stamp == v.stamp)
+            {
                 continue;
             }
             if !has_render_slot(
@@ -3839,7 +3904,9 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                 / speed.max(1e-6);
             r.content_frame = frame;
             r.ahead = if !legacy && frame >= 1.99 * interval {
-                (frame / interval + 1e-3).floor().clamp(2., MAX_LEAD_REFRESHES)
+                (frame / interval + 1e-3)
+                    .floor()
+                    .clamp(2., MAX_LEAD_REFRESHES)
             } else {
                 1.
             };
@@ -4039,7 +4106,8 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                 v.quality.scale(
                     &r.auto,
                     if moment == Moment::Scrub
-                        && (!v.adapt_drags || ((v.editing || v.recent_edit) && !render::large_scene(&scene)))
+                        && (!v.adapt_drags
+                            || ((v.editing || v.recent_edit) && !render::large_scene(&scene)))
                     {
                         Moment::Paused
                     } else {
@@ -4054,8 +4122,10 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
             // frames keep their policy. (A play waiting for its audio start
             // draws as it is.) Active 3D camera flight/orbit stays in preview
             // mode and auto-settles via `camera_rest_at`.
-            let resting =
-                !camera_motion && quality == 1. && moment == Moment::Paused && !r.transport.running();
+            let resting = !camera_motion
+                && quality == 1.
+                && moment == Moment::Paused
+                && !r.transport.running();
             let text_grid = (!camera_motion
                 && quality == 1.
                 && (moment != Moment::Scrub || v.editing || v.recent_edit))
@@ -4127,13 +4197,20 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                 studio_preview: if capture {
                     studio::Preview::Final
                 } else if (playing || moment == Moment::Scrub || camera_motion)
-                    && matches!(v.studio_preview, studio::Preview::Refine | studio::Preview::Final)
+                    && matches!(
+                        v.studio_preview,
+                        studio::Preview::Refine | studio::Preview::Final
+                    )
                 {
                     studio::Preview::Live
                 } else {
                     v.studio_preview
                 },
-                studio_view: if capture { studio::ViewCamera::Active } else { v.studio_view.clone() },
+                studio_view: if capture {
+                    studio::ViewCamera::Active
+                } else {
+                    v.studio_view.clone()
+                },
                 camera_motion: !capture && v.camera_rest_at.is_some(),
                 focus_group: if capture { None } else { v.focus_group.clone() },
                 layer: v.config.layer.clone(),
@@ -4250,10 +4327,20 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
         // A requested estimate never competes with viewer work, scanout or
         // playback. Its small calibration passes check for new input between
         // submissions, and stale results cannot enter the viewer's state.
-        if work.is_none() && flights.is_empty()
+        if work.is_none()
+            && flights.is_empty()
             && !runtime.values().any(|r| r.transport.running())
-            && state.views.values().all(|v| !v.dirty && v.commands.is_empty() && v.surface_queries.is_empty() && v.picker_samples.is_empty())
-            && state.views.values().any(|v| v.export_estimate.as_ref().is_some_and(export_estimate::Pending::runnable))
+            && state.views.values().all(|v| {
+                !v.dirty
+                    && v.commands.is_empty()
+                    && v.surface_queries.is_empty()
+                    && v.picker_samples.is_empty()
+            })
+            && state.views.values().any(|v| {
+                v.export_estimate
+                    .as_ref()
+                    .is_some_and(export_estimate::Pending::runnable)
+            })
         {
             drop(state);
             export_estimate::run_one(&mut engine, &shared);
@@ -4355,7 +4442,9 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
             if spec.wide_viewport(&scene)
                 && !engine.definitions_pending()
                 && !engine.draws_studio(&scene, spec.time)
-                && runtime.get(&id).is_none_or(|r| r.preview_fallback != Some(stamp))
+                && runtime
+                    .get(&id)
+                    .is_none_or(|r| r.preview_fallback != Some(stamp))
             {
                 let ask = SettleAsk {
                     id,
@@ -4369,7 +4458,8 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                 let asked = if settling.is_some() {
                     Ok(render::Asked::Busy)
                 } else {
-                    let (job, asked) = request_settle(&mut engine, &shared, &ask, recorder.as_ref());
+                    let (job, asked) =
+                        request_settle(&mut engine, &shared, &ask, recorder.as_ref());
                     if matches!(asked, Ok(render::Asked::Started)) {
                         settling = Some(job);
                     }
@@ -4493,7 +4583,10 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                 // Input and the Metal handoff share this lock. No obsolete
                 // result can reach the drawable after newer input takes it.
                 let abandoned = matches!(
-                    result.as_ref().err().and_then(|e| e.downcast_ref::<pm_render::RenderError>()),
+                    result
+                        .as_ref()
+                        .err()
+                        .and_then(|e| e.downcast_ref::<pm_render::RenderError>()),
                     Some(pm_render::RenderError::Abandoned)
                 );
                 if abandoned
@@ -4817,7 +4910,9 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                 // The next frame, if it is rendered, is uploaded in this
                 // frame's slack instead of at its own turn.
                 let step = frame_ticks * i64::from(rate.map_or(1, |r| r.num.signum()));
-                if slack() && let Ok(next) = Ticks::new(spec.time.get() + step) {
+                if slack()
+                    && let Ok(next) = Ticks::new(spec.time.get() + step)
+                {
                     engine.upload_ahead(&scene, next);
                 }
                 if after.is_some() {
@@ -5345,7 +5440,10 @@ mod worker_tests {
             entered.send(()).unwrap();
             barrier.recv_timeout(Duration::from_secs(10)).unwrap();
         }));
-        view.command(TransportCommand::Play { rate: pm_protocol::common::PlaybackRate::NORMAL }).unwrap();
+        view.command(TransportCommand::Play {
+            rate: pm_protocol::common::PlaybackRate::NORMAL,
+        })
+        .unwrap();
         blocked.recv_timeout(Duration::from_secs(10)).unwrap();
         view.command(TransportCommand::Pause).unwrap();
         let first = view.stamp().unwrap();
@@ -5354,11 +5452,19 @@ mod worker_tests {
         view.command(TransportCommand::Pause).unwrap();
         let duplicate = view.stamp().unwrap();
         release.send(()).unwrap();
-        assert!(is_toggle_pause, "a toggle during the pending stop still pauses");
+        assert!(
+            is_toggle_pause,
+            "a toggle during the pending stop still pauses"
+        );
         assert!(!frozen.wants_display);
-        assert_eq!(frozen.clock.unwrap().state, pm_protocol::clock::TransportState::Stopped);
+        assert_eq!(
+            frozen.clock.unwrap().state,
+            pm_protocol::clock::TransportState::Stopped
+        );
         assert_eq!(duplicate, first, "duplicate Pause does not queue more work");
-        wait_for(&view, "paused frame", |status| status.frame.as_ref().is_some_and(|f| f.stamp == first));
+        wait_for(&view, "paused frame", |status| {
+            status.frame.as_ref().is_some_and(|f| f.stamp == first)
+        });
         assert!(!view.running());
     }
 
@@ -5789,25 +5895,47 @@ mod worker_tests {
         let latest = Ticks::from_whole_seconds(2);
         v.scrub(superseded).unwrap();
         signal.recv_timeout(Duration::from_secs(10)).unwrap();
-        let first_generation = service.shared.superseded.load(std::sync::atomic::Ordering::Acquire);
+        let first_generation = service
+            .shared
+            .superseded
+            .load(std::sync::atomic::Ordering::Acquire);
         for _ in 0..20 {
             v.scrub(superseded).unwrap();
         }
         assert_eq!(
-            service.shared.superseded.load(std::sync::atomic::Ordering::Acquire),
+            service
+                .shared
+                .superseded
+                .load(std::sync::atomic::Ordering::Acquire),
             first_generation
         );
         for step in 1..=100 {
-            v.scrub(Ticks::new(superseded.get() + step * 1000).unwrap()).unwrap();
+            v.scrub(Ticks::new(superseded.get() + step * 1000).unwrap())
+                .unwrap();
         }
         v.scrub(latest).unwrap();
-        assert_eq!(service.shared.state.lock().unwrap().views[&v.id].commands.len(), 2);
+        assert_eq!(
+            service.shared.state.lock().unwrap().views[&v.id]
+                .commands
+                .len(),
+            2
+        );
         release.send(()).unwrap();
         let status = wait_for(&v, "the latest scrub", |s| {
-            s.frame.as_ref().is_some_and(|f| f.gpu_ok && f.time == latest)
+            s.frame
+                .as_ref()
+                .is_some_and(|f| f.gpu_ok && f.time == latest)
         });
         assert!(status.stale_rejections >= 1);
-        assert!(service.shared.drawn.lock().unwrap().iter().all(|(_, t, _)| *t != superseded));
+        assert!(
+            service
+                .shared
+                .drawn
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|(_, t, _)| *t != superseded)
+        );
     }
 
     #[test]
@@ -5815,13 +5943,26 @@ mod worker_tests {
         let service = EngineService::start(pm_gpu::Gpu::new("fly-auto-quality").unwrap()).unwrap();
         let v = shapes_viewer(&service, None);
         v.adapt_drags(true).unwrap();
-        service.shared.slow_frames.store(true, std::sync::atomic::Ordering::Release);
+        service
+            .shared
+            .slow_frames
+            .store(true, std::sync::atomic::Ordering::Release);
         let shown = |v: &Viewer| {
             let stamp = v.stamp();
-            wait_for(v, "camera frame", |s| s.frame.as_ref().is_some_and(|f| f.gpu_ok && Some(f.stamp) == stamp))
+            wait_for(v, "camera frame", |s| {
+                s.frame
+                    .as_ref()
+                    .is_some_and(|f| f.gpu_ok && Some(f.stamp) == stamp)
+            })
         };
         shown(&v);
-        let mut camera = studio::FreeView { ortho: false, roll: 0., eye: [0., 0., 5.], target: [0.; 3], zoom: 1. };
+        let mut camera = studio::FreeView {
+            ortho: false,
+            roll: 0.,
+            eye: [0., 0., 5.],
+            target: [0.; 3],
+            zoom: 1.,
+        };
         for step in 0..4 {
             camera.eye[0] = f64::from(step);
             v.studio_view_at(Some(camera), trace::now()).unwrap();
@@ -5837,16 +5978,37 @@ mod worker_tests {
 
     #[test]
     fn camera_input_keeps_the_oldest_origin_across_superseded_frames() {
-        let service=EngineService::start(pm_gpu::Gpu::new("camera-input-origin").unwrap()).unwrap();
-        let v=shapes_viewer(&service,None);v.capture_next().unwrap();drawn(&v);
-        let (entered,signal)=std::sync::mpsc::channel();let (release,barrier)=std::sync::mpsc::channel();
-        *service.shared.before_submit.lock().unwrap()=Some(Box::new(move||{entered.send(()).unwrap();barrier.recv_timeout(Duration::from_secs(10)).unwrap();}));
-        let origin=trace::now();v.input_event(origin);
-        let mut camera=studio::FreeView{ortho:false,roll:0.,eye:[0.,0.,5.],target:[0.;3],zoom:1.};
-        v.studio_view_at(Some(camera),origin+0.001).unwrap();signal.recv_timeout(Duration::from_secs(10)).unwrap();
-        camera.eye[0]=1.;v.studio_view_at(Some(camera),origin+0.002).unwrap();v.capture_next().unwrap();release.send(()).unwrap();
-        let status=drawn(&v);assert!(status.stale_rejections>0);assert_eq!(status.frame.unwrap().input_host_seconds,Some(origin));
-        v.capture_next().unwrap();assert_eq!(drawn(&v).frame.unwrap().input_host_seconds,None);
+        let service =
+            EngineService::start(pm_gpu::Gpu::new("camera-input-origin").unwrap()).unwrap();
+        let v = shapes_viewer(&service, None);
+        v.capture_next().unwrap();
+        drawn(&v);
+        let (entered, signal) = std::sync::mpsc::channel();
+        let (release, barrier) = std::sync::mpsc::channel();
+        *service.shared.before_submit.lock().unwrap() = Some(Box::new(move || {
+            entered.send(()).unwrap();
+            barrier.recv_timeout(Duration::from_secs(10)).unwrap();
+        }));
+        let origin = trace::now();
+        v.input_event(origin);
+        let mut camera = studio::FreeView {
+            ortho: false,
+            roll: 0.,
+            eye: [0., 0., 5.],
+            target: [0.; 3],
+            zoom: 1.,
+        };
+        v.studio_view_at(Some(camera), origin + 0.001).unwrap();
+        signal.recv_timeout(Duration::from_secs(10)).unwrap();
+        camera.eye[0] = 1.;
+        v.studio_view_at(Some(camera), origin + 0.002).unwrap();
+        v.capture_next().unwrap();
+        release.send(()).unwrap();
+        let status = drawn(&v);
+        assert!(status.stale_rejections > 0);
+        assert_eq!(status.frame.unwrap().input_host_seconds, Some(origin));
+        v.capture_next().unwrap();
+        assert_eq!(drawn(&v).frame.unwrap().input_host_seconds, None);
     }
     #[test]
     fn interactive_frame_step_retains_its_event_origin() {
@@ -5983,7 +6145,9 @@ mod worker_tests {
         let v = shapes_viewer(&service, None);
         let status = wait_for(&v, "a settled picture copied", |s| {
             s.settled_picture.is_some()
-                && s.frame.as_ref().is_some_and(|f| f.settled && Some(f.stamp) == v.stamp())
+                && s.frame
+                    .as_ref()
+                    .is_some_and(|f| f.settled && Some(f.stamp) == v.stamp())
         });
         let (picture, frame) = (status.settled_picture.unwrap(), status.frame.unwrap());
         assert_eq!((picture.stamp, picture.time), (frame.stamp, frame.time));
@@ -6001,13 +6165,18 @@ mod worker_tests {
     fn a_hidden_viewer_gives_its_settled_picture_up_and_few_viewers_keep_one() {
         let service = EngineService::start(pm_gpu::Gpu::new("settled-bound").unwrap()).unwrap();
         let settled = |v: &Viewer| {
-            wait_for(v, "a settled picture copied", |s| s.settled_picture.is_some());
+            wait_for(v, "a settled picture copied", |s| {
+                s.settled_picture.is_some()
+            });
         };
         let hidden = shapes_viewer(&service, None);
         settled(&hidden);
         let taken = hidden.status().settled_picture.unwrap();
         hidden.set_shown(false).unwrap();
-        assert!(hidden.status().settled_picture.is_none(), "a hidden viewer kept its still");
+        assert!(
+            hidden.status().settled_picture.is_none(),
+            "a hidden viewer kept its still"
+        );
         assert!(!taken.bytes.is_empty(), "a reader keeps the still it took");
         let shown: Vec<_> = (0..SETTLED_PICTURES + 2)
             .map(|_| {
@@ -6025,7 +6194,10 @@ mod worker_tests {
             if kept <= SETTLED_PICTURES {
                 break;
             }
-            assert!(std::time::Instant::now() < deadline, "{kept} settled pictures kept");
+            assert!(
+                std::time::Instant::now() < deadline,
+                "{kept} settled pictures kept"
+            );
             std::thread::sleep(Duration::from_millis(5));
         }
         assert!(
@@ -6042,13 +6214,21 @@ mod worker_tests {
         use pm_protocol::common::PlaybackRate;
         let service = EngineService::start(pm_gpu::Gpu::new("hidden-pauses").unwrap()).unwrap();
         let v = shapes_viewer(&service, None);
-        let playing = |s: &ViewerStatus| s.clock.as_ref().is_some_and(|c| c.rate != PlaybackRate::STOPPED);
+        let playing = |s: &ViewerStatus| {
+            s.clock
+                .as_ref()
+                .is_some_and(|c| c.rate != PlaybackRate::STOPPED)
+        };
         let range = pm_protocol::common::TickRange {
             start: Ticks::ZERO,
             end: seconds(1.),
         };
-        v.command(TransportCommand::SetLoop { range: Some(range) }).unwrap();
-        v.command(TransportCommand::Play { rate: PlaybackRate::NORMAL }).unwrap();
+        v.command(TransportCommand::SetLoop { range: Some(range) })
+            .unwrap();
+        v.command(TransportCommand::Play {
+            rate: PlaybackRate::NORMAL,
+        })
+        .unwrap();
         wait_for(&v, "playing", playing);
         v.set_shown(false).unwrap();
         wait_for(&v, "paused while hidden", |s| !playing(s));
@@ -6059,7 +6239,10 @@ mod worker_tests {
         v.command(TransportCommand::Pause).unwrap();
         v.set_shown(true).unwrap();
         std::thread::sleep(Duration::from_millis(500));
-        assert!(!playing(&v.status()), "paused by the person, it played on when shown");
+        assert!(
+            !playing(&v.status()),
+            "paused by the person, it played on when shown"
+        );
     }
     fn drawn(v: &Viewer) -> ViewerStatus {
         let deadline = std::time::Instant::now() + Duration::from_secs(20);
@@ -6212,7 +6395,9 @@ mod worker_tests {
         };
         assert_eq!(
             status.notice().as_deref(),
-            Some("Effect not installed: acme.glow (extension “acme”), bypassed on 4 layers (and 1 more)")
+            Some(
+                "Effect not installed: acme.glow (extension “acme”), bypassed on 4 layers (and 1 more)"
+            )
         );
         // Installed, but providing nothing now: named, with why.
         let off = ViewerStatus {
@@ -6252,7 +6437,7 @@ mod worker_tests {
         };
         assert_eq!(
             newer.notice().as_deref(),
-            Some("Effect saved by a newer Powermove: blur version 99, bypassed on 1 layer")
+            Some("Effect saved by a newer Forge: blur version 99, bypassed on 1 layer")
         );
         status.layer_failures = vec![pm_render::LayerFailure {
             composition: "c".into(),
@@ -6361,8 +6546,7 @@ mod worker_tests {
     /// the grant), so only its own timeouts are counted.
     #[test]
     fn an_idle_released_viewer_sleeps() {
-        let service =
-            EngineService::start(pm_gpu::Gpu::new("idle-sleep-test").unwrap()).unwrap();
+        let service = EngineService::start(pm_gpu::Gpu::new("idle-sleep-test").unwrap()).unwrap();
         let v = shapes_viewer(&service, None);
         idle_released(&service, &v);
         let timeouts = || {
@@ -6396,12 +6580,16 @@ mod worker_tests {
     /// a poll.
     #[test]
     fn a_lease_request_wakes_an_idle_engine() {
-        let service =
-            EngineService::start(pm_gpu::Gpu::new("lease-wake-test").unwrap()).unwrap();
+        let service = EngineService::start(pm_gpu::Gpu::new("lease-wake-test").unwrap()).unwrap();
         let v = shapes_viewer(&service, None);
         idle_released(&service, &v);
         std::thread::sleep(Duration::from_millis(100));
-        let passes = || service.shared.passes.load(std::sync::atomic::Ordering::Acquire);
+        let passes = || {
+            service
+                .shared
+                .passes
+                .load(std::sync::atomic::Ordering::Acquire)
+        };
         let before = passes();
         let started = std::time::Instant::now();
         let other = memory::Registration::new(1, |_, _| {});
@@ -6704,7 +6892,12 @@ mod worker_tests {
         v.scrub(seconds(0.4)).unwrap();
         resume.send(()).unwrap();
         wait_for_pose(&v, seconds(0.4));
-        assert!(!service.shared.invalidate_next_submission.load(Ordering::Relaxed));
+        assert!(
+            !service
+                .shared
+                .invalidate_next_submission
+                .load(Ordering::Relaxed)
+        );
         assert_eq!(service.shared.paused_flight_peak.load(Ordering::Relaxed), 1);
         v.retire();
     }
@@ -6953,9 +7146,10 @@ mod worker_tests {
     fn a_slow_live_edit_draws_reduced_and_settles_at_full_resolution() {
         let service = EngineService::start(pm_gpu::Gpu::new("edit-drag-auto").unwrap()).unwrap();
         let mut config = shapes_config(None);
-        let mut project = serde_json::from_str::<serde_json::Value>(
-            include_str!("../tests/fixtures/shapes.json"),
-        ).unwrap();
+        let mut project = serde_json::from_str::<serde_json::Value>(include_str!(
+            "../tests/fixtures/shapes.json"
+        ))
+        .unwrap();
         let layers = project["layers"].as_array_mut().unwrap();
         let mut spare = layers[0].clone();
         spare["on"] = false.into();
@@ -6972,14 +7166,20 @@ mod worker_tests {
         let snapshot = config.snapshot.clone();
         let v = service.viewer(config).unwrap();
         v.adapt_drags(true).unwrap();
-        service.shared.slow_frames.store(true, std::sync::atomic::Ordering::Release);
-        wait_for(&v, "the first picture", |s| s.frame.as_ref().is_some_and(|f| f.gpu_ok));
+        service
+            .shared
+            .slow_frames
+            .store(true, std::sync::atomic::Ordering::Release);
+        wait_for(&v, "the first picture", |s| {
+            s.frame.as_ref().is_some_and(|f| f.gpu_ok)
+        });
         v.editing(true).unwrap();
         v.snapshot(Snapshot {
             revision: 2,
             document: Arc::new(pm_model::Document::new(snapshot.document.to_value(), 2)),
             ..snapshot
-        }).unwrap();
+        })
+        .unwrap();
         let status = wait_for(&v, "a reduced edit preview", |s| {
             s.frame.as_ref().is_some_and(|f| {
                 f.gpu_ok && f.stamp.revision == 2 && f.moment == Moment::Scrub && f.scale < 1.
@@ -7014,13 +7214,19 @@ mod worker_tests {
         })
         .unwrap();
         wait_for(&v, "the settled picture of the resting edit", |s| {
-            settling().iter().any(|(_, stamp, _, _)| stamp.revision == 2)
+            settling()
+                .iter()
+                .any(|(_, stamp, _, _)| stamp.revision == 2)
                 && s.frame.as_ref().is_some_and(|f| f.settled)
         });
         // And it stays put: no drag frame drawn again and again.
         let presented = v.status().presented;
         std::thread::sleep(Duration::from_millis(1000));
-        assert_eq!(v.status().presented, presented, "a resting edit draws nothing more");
+        assert_eq!(
+            v.status().presented,
+            presented,
+            "a resting edit draws nothing more"
+        );
     }
 
     /// A settled picture is one whole final frame on the worker, which
@@ -7148,7 +7354,8 @@ mod worker_tests {
 
     #[test]
     fn a_wide_paused_viewport_keeps_the_worker_available() {
-        let service = EngineService::start(pm_gpu::Gpu::new("wide-paused-preview").unwrap()).unwrap();
+        let service =
+            EngineService::start(pm_gpu::Gpu::new("wide-paused-preview").unwrap()).unwrap();
         let mut config = shapes_config(None);
         let snapshot = &mut config.snapshot;
         let mut project: serde_json::Value =
@@ -7162,7 +7369,10 @@ mod worker_tests {
             1,
         ));
         config.output.crop = Some(policy::Crop {
-            x: 333, y: 275, canvas_width: 6400, canvas_height: 3600,
+            x: 333,
+            y: 275,
+            canvas_width: 6400,
+            canvas_height: 3600,
         });
         let (entered, began) = std::sync::mpsc::channel();
         let (resume, release) = std::sync::mpsc::channel();
@@ -7719,7 +7929,10 @@ mod worker_tests {
             s.frame.as_ref().is_some_and(|f| f.gpu_ok)
         });
         let edition = service.shared.state.lock().unwrap().views[&v.id]
-            .config.snapshot.document.edition();
+            .config
+            .snapshot
+            .document
+            .edition();
         let captured = || {
             crate::render::SAMPLED
                 .lock()
@@ -7895,7 +8108,8 @@ mod worker_tests {
     fn replacing_a_high_water_document_renews_the_device_and_draws_the_new_viewer() {
         use std::sync::atomic::Ordering;
 
-        let service = EngineService::start(pm_gpu::Gpu::new("project-renew-test").unwrap()).unwrap();
+        let service =
+            EngineService::start(pm_gpu::Gpu::new("project-renew-test").unwrap()).unwrap();
         let old = shapes_viewer(&service, None);
         let first = wait_for(&old, "the first document's frame", |s| {
             s.frame.as_ref().is_some_and(|f| f.gpu_ok)
@@ -7921,9 +8135,17 @@ mod worker_tests {
         let viewer = service.replace_viewer(&old, config).unwrap();
         wait_for(&viewer, "project cleanup and the replacement frame", |s| {
             service.memory_usage().project_releases == 1
-                && s.frame.as_ref().is_some_and(|f| f.gpu_ok && f.stamp.doc_id == old_doc + 1)
+                && s.frame
+                    .as_ref()
+                    .is_some_and(|f| f.gpu_ok && f.stamp.doc_id == old_doc + 1)
         });
-        assert_eq!(service.shared.project_device_renewals.load(Ordering::Acquire), 1);
+        assert_eq!(
+            service
+                .shared
+                .project_device_renewals
+                .load(Ordering::Acquire),
+            1
+        );
         assert_eq!(viewer.status().device_losses, 0);
         viewer.retire();
     }
@@ -8316,8 +8538,7 @@ mod worker_tests {
 
     #[test]
     fn rapid_non_gesture_edit_burst_uses_interactive_scrub_and_settles() {
-        let service =
-            EngineService::start(pm_gpu::Gpu::new("rapid-nudge-burst").unwrap()).unwrap();
+        let service = EngineService::start(pm_gpu::Gpu::new("rapid-nudge-burst").unwrap()).unwrap();
         let v = shapes_viewer(&service, None);
         v.capture_next().unwrap();
         drawn(&v);
@@ -8357,7 +8578,14 @@ mod worker_tests {
                 revision: base.revision + 1,
                 ..view.stamp
             };
-            assert!(only_moved(view, earlier, view.moves, Moment::Scrub, false, false));
+            assert!(only_moved(
+                view,
+                earlier,
+                view.moves,
+                Moment::Scrub,
+                false,
+                false
+            ));
         }
         v.retire();
     }

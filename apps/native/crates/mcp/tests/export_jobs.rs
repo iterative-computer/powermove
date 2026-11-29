@@ -252,7 +252,7 @@ fn deadline_error_keeps_pending_worker_visible_to_drain_without_claiming_cancell
         s.dispatch("export_video", &json!({}))
             .unwrap_err()
             .message
-            .starts_with("Powermove timed out while running __mcp_export_video.")
+            .starts_with("Forge timed out while running __mcp_export_video.")
     );
     let jobs = f.host.lock().unwrap().export_jobs.clone();
     assert!(jobs.drain(Duration::ZERO).is_err());

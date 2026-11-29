@@ -3,9 +3,9 @@
 <plist version="1.0">
 <dict>
 	<key>CFBundleName</key>
-	<string>Powermove</string>
+	<string>Forge</string>
 	<key>CFBundleDisplayName</key>
-	<string>Powermove</string>
+	<string>Forge</string>
 	<key>CFBundleIdentifier</key>
 	<string>com.powermove.native.dev</string>
 	<key>CFBundleExecutable</key>
@@ -28,7 +28,7 @@
 	<key>CFBundleIconFile</key>
 	<string>icon.icns</string>
 	<key>CFBundleIconName</key>
-	<string>Powermove</string>
+	<string>Forge</string>
 	<key>NSHighResolutionCapable</key>
 	<true/>
 	<key>NSPrincipalClass</key>

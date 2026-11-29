@@ -22,9 +22,7 @@ use pm_first_launch::{
 };
 use pm_kernel::locks::{ElectronOwner, electron_owner};
 use pm_services::surface_backing::onboarding::{Choice as Chosen, Onboarding, Step as Onboard};
-use pm_shell::welcome::{
-    Button, Choice, Frame, Progress, Row, Severity, SignInStage, StepRow,
-};
+use pm_shell::welcome::{Button, Choice, Frame, Progress, Row, Severity, SignInStage, StepRow};
 use std::{
     cell::RefCell,
     path::{Path, PathBuf},
@@ -141,7 +139,7 @@ pub enum Message {
     /// A provider's sign-in changed: its line on the agent step, `None`
     /// for not connected.
     Account(pm_agents::Provider, Option<String>),
-    /// Who is signed in to Powermove changed (name or email), `None` for
+    /// Who is signed in to Forge changed (name or email), `None` for
     /// nobody: the account step shows it.
     Powermove(Option<String>),
     /// The account's billing changed: Aero's plan on the agent step.
@@ -258,11 +256,11 @@ impl From<crate::sign_in::Effect> for Effect {
 #[derive(Debug)]
 pub(crate) struct Choices {
     pub timeline: String,
-    /// The agent's provider: `aero` is Powermove's own harness.
+    /// The agent's provider: `aero` is Forge's own harness.
     pub agent: String,
     /// The person chose an agent on its step (else it follows the sign-ins).
     pub agent_picked: bool,
-    /// The Powermove account's plan: what Aero's row offers on Free.
+    /// The Forge account's plan: what Aero's row offers on Free.
     pub aero: AeroPlan,
     /// Maybe Later on Aero's plan card.
     pub offer_later: bool,
@@ -369,7 +367,7 @@ pub struct Flow {
     /// A development review shows one frame and does nothing else
     /// (`PM_NATIVE_REVIEW_FRAME`).
     review: bool,
-    /// Who is signed in to Powermove (name or email), for the account step.
+    /// Who is signed in to Forge (name or email), for the account step.
     powermove: Option<String>,
     /// The account step's email, then the code sent to it.
     sign_in: SignInFlow,
@@ -499,7 +497,7 @@ impl Flow {
             "original-elsewhere" => self.model.gate = Gate::WaitingUnknown,
             "library-failed" => {
                 self.entry = Entry::Failed {
-                    details: "The library is in use by another copy of Powermove.".into(),
+                    details: "The library is in use by another copy of Forge.".into(),
                 }
             }
             _ => return false,
@@ -546,7 +544,9 @@ impl Flow {
         match message {
             Message::Powermove(identity) => {
                 // A review's pretend account stays as it is.
-                if !(cfg!(debug_assertions) && std::env::var_os("PM_NATIVE_REVIEW_ACCOUNT").is_some()) {
+                if !(cfg!(debug_assertions)
+                    && std::env::var_os("PM_NATIVE_REVIEW_ACCOUNT").is_some())
+                {
                     self.powermove = identity;
                 }
                 vec![]
@@ -603,9 +603,10 @@ impl Flow {
             RecentEnd::Done => self.start_after_recent(),
             RecentEnd::WaitingForElectron => {
                 self.recent = Some(Recent::Waiting);
-                let local = self.plan.config.as_ref().is_some_and(|c| {
-                    electron_owner(&c.electron_profile) == ElectronOwner::Local
-                });
+                let local =
+                    self.plan.config.as_ref().is_some_and(|c| {
+                        electron_owner(&c.electron_profile) == ElectronOwner::Local
+                    });
                 if local { vec![Effect::Watch] } else { vec![] }
             }
             RecentEnd::Failed {
@@ -918,7 +919,7 @@ impl Flow {
                             self.choices.agent_picked = true;
                             return vec![Effect::Subscribe(id.clone())];
                         }
-                        // Aero's Connect is the Powermove account's sign-in.
+                        // Aero's Connect is the Forge account's sign-in.
                         _ => {
                             let _ = onboarding.back();
                             return vec![];
@@ -947,10 +948,7 @@ impl Flow {
             // The last step's Continue finishes onboarding (After Effects
             // workspace import is scrapped for now).
             "continue"
-                if matches!(
-                    onboarding.step,
-                    Onboard::Transcription | Onboard::Workspace
-                ) =>
+                if matches!(onboarding.step, Onboard::Transcription | Onboard::Workspace) =>
             {
                 if onboarding.step == Onboard::Transcription {
                     let _ = onboarding.advance();
@@ -1004,7 +1002,11 @@ impl Flow {
         // A reviewed frame only quits: its buttons never copy, ask macOS or
         // touch the Keychain.
         if self.review {
-            return if id == "quit" { vec![Effect::Quit] } else { vec![] };
+            return if id == "quit" {
+                vec![Effect::Quit]
+            } else {
+                vec![]
+            };
         }
         self.error = None;
         match (&self.entry, id) {
@@ -1170,7 +1172,7 @@ fn sign_in_frame(s: &SignInFlow, powermove: Option<&str>, frame: &mut Frame) {
         if s.stage == SignInStage::Email
             && let Some(identity) = signed_in
         {
-            frame.title = "Your Powermove account".into();
+            frame.title = "Your Forge account".into();
             frame.line = format!("Signed in as {identity}.");
             frame.buttons = vec![
                 Button::new("continue", "Continue"),
@@ -1191,10 +1193,9 @@ fn sign_in_frame(s: &SignInFlow, powermove: Option<&str>, frame: &mut Frame) {
                 "Continue in your browser".to_owned(),
                 "Finish with Google, then come back here.".to_owned(),
             ),
-            SignInStage::Done | SignInStage::Handle => (
-                "You’re in".to_owned(),
-                format!("Signed in as {}.", s.email),
-            ),
+            SignInStage::Done | SignInStage::Handle => {
+                ("You’re in".to_owned(), format!("Signed in as {}.", s.email))
+            }
         };
         let ready = s.ready();
         frame.title = title;
@@ -1234,7 +1235,7 @@ impl Flow {
             (Entry::Entering, None) => Frame {
                 surface: "N003".into(),
                 title: pm_first_launch::surfaces::migration::LIBRARY_READY.into(),
-                status: Some("Opening Powermove…".into()),
+                status: Some("Opening Forge…".into()),
                 spinner: true,
                 preview: Some("home".into()),
                 ..Frame::default()
@@ -1286,7 +1287,11 @@ pub(crate) fn step_frame(
             outline: Some(steps_outline(Some(0))),
             line: "Work the way you already do. Switch anytime.".into(),
             choices: vec![
-                row("layers", "Layers", "A row for each element, like After Effects."),
+                row(
+                    "layers",
+                    "Layers",
+                    "A row for each element, like After Effects.",
+                ),
                 row("tracks", "Tracks", "Clips share tracks, like Premiere Pro."),
             ],
             // The real timeline, in the mode chosen.
@@ -1294,10 +1299,10 @@ pub(crate) fn step_frame(
             chosen: Some(choices.timeline.clone()),
             ..Frame::default()
         }),
-        // The Powermove account, before the agents' own sign-ins: create one
+        // The Forge account, before the agents' own sign-ins: create one
         // or log in (the app's one sign-in, as Home and Settings open it), or
         // carry on without one (no network, or later from Settings).
-        // The Powermove account, before the agents' own sign-ins: an email,
+        // The Forge account, before the agents' own sign-ins: an email,
         // then the code sent to it, in the window (`sign_in_frame`); or
         // carry on without one (no network, or later from Settings).
         Onboard::Account => {
@@ -1321,21 +1326,21 @@ pub(crate) fn step_frame(
             choices: vec![
                 // The tag stands in for the detail: one short line under the
                 // name, clear of the row's Connect.
-                // Aero runs on the Powermove account: signed in, its name;
+                // Aero runs on the Forge account: signed in, its name;
                 // signed out, Connect leads back to the account step.
                 // Signed in on Free: its plan to buy, right here; on a plan,
                 // the plan's name.
                 match (&choices.aero, powermove) {
                     (AeroPlan::Offer { .. }, Some(_)) => Choice {
                         badge: Some("Recommended".into()),
-                        detail: Some("Runs on Powermove's inference.".into()),
+                        detail: Some("Runs on Forge's inference.".into()),
                         pill: None,
                         status: None,
                         ..agent("aero", "Aero", "", "powermove", "chatgpt")
                     },
                     (AeroPlan::On(plan), Some(_)) => Choice {
                         badge: Some("Recommended".into()),
-                        detail: Some("Runs on Powermove's inference.".into()),
+                        detail: Some("Runs on Forge's inference.".into()),
                         pill: None,
                         status: Some(plan.clone()),
                         ..agent("aero", "Aero", "", "powermove", "chatgpt")
@@ -1355,7 +1360,13 @@ pub(crate) fn step_frame(
                     "provider.claude",
                     "claude",
                 ),
-                agent("chatgpt", "Codex", "With your ChatGPT account.", "provider.chatgpt", "chatgpt"),
+                agent(
+                    "chatgpt",
+                    "Codex",
+                    "With your ChatGPT account.",
+                    "provider.chatgpt",
+                    "chatgpt",
+                ),
             ],
             chosen: Some(choices.agent_for(accounts)),
             // Aero chosen on Free: its plan's card, to buy here.
@@ -1376,7 +1387,7 @@ pub(crate) fn step_frame(
                         note: "Your editing agent, with inference included.".into(),
                         features: vec![(
                             format!("{credits} credits a month"),
-                            "Inference for Aero, run by Powermove".into(),
+                            "Inference for Aero, run by Forge".into(),
                         )],
                         action: format!("Get {name}"),
                     })
@@ -1415,7 +1426,7 @@ pub(crate) fn step_frame(
                 })
                 .collect();
             let note = (!choices.speech.is_empty())
-                .then(|| "Downloads start when Powermove opens, one at a time.".to_owned());
+                .then(|| "Downloads start when Forge opens, one at a time.".to_owned());
             continuing(Frame {
                 surface: "S109".into(),
                 back: Some("Back to Agent Choice".into()),
@@ -1432,9 +1443,9 @@ pub(crate) fn step_frame(
         }
         Onboard::Workspace | Onboard::Starting | Onboard::Complete => Frame {
             surface: "S110".into(),
-            title: "Opening Powermove".into(),
+            title: "Opening Forge".into(),
             outline: Some(steps_outline(Some(4))),
-            status: Some("Opening Powermove…".into()),
+            status: Some("Opening Forge…".into()),
             spinner: true,
             ..Frame::default()
         },
@@ -1477,7 +1488,7 @@ fn steps_outline(current: Option<usize>) -> pm_shell::welcome::Outline {
         // Each step's own line, shortened.
         notes: [
             "Work the way you already do.",
-            "Your Powermove account.",
+            "Your Forge account.",
             "It builds what you ask for, in the editor.",
             "Captions and transcripts, on this Mac.",
         ]
@@ -1493,7 +1504,7 @@ pub(crate) fn welcome_frame() -> Frame {
     Frame {
         surface: "S107".into(),
         animate: true,
-        title: "Welcome to Powermove".into(),
+        title: "Welcome to Forge".into(),
         line: "A few quick steps, then your editor.\nYou can change any of them later.".into(),
         outline: Some(steps_outline(None)),
         centred: true,
@@ -1504,16 +1515,15 @@ pub(crate) fn welcome_frame() -> Frame {
     }
 }
 
-
 fn library_failed_frame(details: &str) -> Frame {
     Frame {
         surface: "N001".into(),
         title: "Your library couldn’t open".into(),
-        line: "Nothing was changed. If Powermove is open in another window or on another account, quit it, then try again.".into(),
+        line: "Nothing was changed. If Forge is open in another window or on another account, quit it, then try again.".into(),
         details: Some(details.to_owned()),
         preview: Some("home".into()),
         buttons: vec![
-            Button::new("quit", "Quit Powermove").leading(),
+            Button::new("quit", "Quit Forge").leading(),
             Button::new("try_again", "Try Again"),
         ],
         default: Some("try_again".into()),
@@ -1522,7 +1532,7 @@ fn library_failed_frame(details: &str) -> Frame {
 }
 /// The bring-in the person asked for, in the first launch's language.
 fn recent_frame(recent: &Recent) -> Frame {
-    let quit = Button::new("quit", "Quit Powermove").leading();
+    let quit = Button::new("quit", "Quit Forge").leading();
     match recent {
         Recent::Running { step, progress } => {
             let doing = match step {
@@ -1549,7 +1559,7 @@ fn recent_frame(recent: &Recent) -> Frame {
         Recent::Waiting => Frame {
             surface: "N001".into(),
             title: "Quit the original app".into(),
-            line: "Powermove brings in your recent work once the original app is closed. The original app stays unchanged.".into(),
+            line: "Forge brings in your recent work once the original app is closed. The original app stays unchanged.".into(),
             status: Some("Waiting for the original app to quit…".into()),
             spinner: true,
             buttons: vec![quit, Button::new("open_native", "Open Without It")],
@@ -1572,7 +1582,7 @@ fn recent_frame(recent: &Recent) -> Frame {
                 ),
             },
             details: Some(details.clone()),
-            buttons: vec![quit, Button::new("open_native", "Open Powermove")],
+            buttons: vec![quit, Button::new("open_native", "Open Forge")],
             default: Some("open_native".into()),
             preview: Some("home".into()),
                 ..Frame::default()
@@ -1815,7 +1825,7 @@ struct Opened {
     /// The merge before the attach stopped.
     later_failed: bool,
 }
-const LATER_FAILED: &str = "Recent changes from the original app couldn’t be brought in. Powermove will try again next launch.";
+const LATER_FAILED: &str = "Recent changes from the original app couldn’t be brought in. Forge will try again next launch.";
 #[derive(Clone)]
 struct Driver {
     library: Library,
@@ -1877,7 +1887,9 @@ impl Driver {
             );
             let tx = self.tx.clone();
             let connecting = self.connecting.clone();
-            let accounts = Arc::new(std::sync::OnceLock::<std::sync::Weak<pm_agents::account::Accounts>>::new());
+            let accounts = Arc::new(std::sync::OnceLock::<
+                std::sync::Weak<pm_agents::account::Accounts>,
+            >::new());
             let reader = accounts.clone();
             let made = pm_agents::account::Accounts::new(
                 environment,
@@ -1899,7 +1911,7 @@ impl Driver {
     }
     fn begin(self, rx: async_channel::Receiver<Message>, cx: &mut gpui::App) {
         let effects = self.flow.borrow_mut().start();
-        // The account step shows who is signed in to Powermove: the stored
+        // The account step shows who is signed in to Forge: the stored
         // session, read off the main thread, and every change after it.
         if self.library.plan.onboard {
             crate::cloud::init(self.library.plan.profile.clone(), cx);
@@ -2157,9 +2169,7 @@ impl Driver {
                         spawn_bring_in(config, self.tx.clone());
                     }
                 }
-                Effect::WithdrawRequest => {
-                    later::cancel_request(&self.library.plan.profile)
-                }
+                Effect::WithdrawRequest => later::cancel_request(&self.library.plan.profile),
             }
         }
     }
@@ -2413,7 +2423,7 @@ mod step_frame_tests {
     use super::*;
 
     /// The agent rows (Aero, Claude Code, Codex) offer Connect until a
-    /// sign-in answers; Aero's row follows the Powermove account.
+    /// sign-in answers; Aero's row follows the Forge account.
     #[test]
     fn agent_rows_connect_and_show_a_sign_in() {
         let choices = Choices::default();
@@ -2423,10 +2433,24 @@ mod step_frame_tests {
         assert_eq!(ids, ["aero", "claude", "chatgpt"]);
         assert_eq!(frame.choices[0].label, "Aero");
         assert_eq!(frame.chosen.as_deref(), Some("aero"));
-        assert!(frame.choices.iter().all(|c| c.pill.as_deref() == Some("Connect") && c.status.is_none()));
-        // A ChatGPT sign-in is Codex's only; the Powermove account is Aero's.
-        let signed = std::collections::BTreeMap::from([("chatgpt".to_owned(), "Connected · a@b.c".to_owned())]);
-        let frame = step_frame(Onboard::Agent, &choices, &signed, Some("ana@example.com"), None);
+        assert!(
+            frame
+                .choices
+                .iter()
+                .all(|c| c.pill.as_deref() == Some("Connect") && c.status.is_none())
+        );
+        // A ChatGPT sign-in is Codex's only; the Forge account is Aero's.
+        let signed = std::collections::BTreeMap::from([(
+            "chatgpt".to_owned(),
+            "Connected · a@b.c".to_owned(),
+        )]);
+        let frame = step_frame(
+            Onboard::Agent,
+            &choices,
+            &signed,
+            Some("ana@example.com"),
+            None,
+        );
         for (choice, connected) in frame.choices.iter().zip([true, false, true]) {
             assert_eq!(choice.pill.is_none(), connected, "{}", choice.id);
             assert_eq!(choice.status.is_some(), connected, "{}", choice.id);
@@ -2438,16 +2462,11 @@ mod step_frame_tests {
     /// provider's initial `State::Checking` slot as "Checking…".
     #[test]
     fn connecting_one_agent_leaves_the_other_provider_untouched() {
-        let dir = std::env::temp_dir().join(format!(
-            "pm-first-run-accounts-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("pm-first-run-accounts-{}", std::process::id()));
         let environment = pm_agents::launch::Environment::current(dir, vec![], vec![]);
-        let accounts = pm_agents::account::Accounts::new(
-            environment,
-            Arc::new(|_| Ok(())),
-            Arc::new(|| {}),
-        );
+        let accounts =
+            pm_agents::account::Accounts::new(environment, Arc::new(|_| Ok(())), Arc::new(|| {}));
         // Fresh `Accounts::new` starts both slots in `State::Checking`.
         assert_eq!(
             account_updates(&accounts, &[pm_agents::Provider::Chatgpt]),
@@ -2565,7 +2584,7 @@ mod step_frame_tests {
         // Buying here moves nothing: the row keeps its detail line.
         assert_eq!(
             frame.choices[0].detail.as_deref(),
-            Some("Runs on Powermove's inference.")
+            Some("Runs on Forge's inference.")
         );
     }
 
@@ -2642,7 +2661,7 @@ mod step_frame_tests {
         }
         assert_eq!(
             frame.note.as_deref(),
-            Some("Downloads start when Powermove opens, one at a time.")
+            Some("Downloads start when Forge opens, one at a time.")
         );
     }
 
@@ -2651,12 +2670,21 @@ mod step_frame_tests {
     fn step_titles_are_sentence_case() {
         let choices = Choices::default();
         let none = Default::default();
-        for step in [Onboard::Welcome, Onboard::Timeline, Onboard::Account, Onboard::Agent, Onboard::Transcription, Onboard::Workspace] {
+        for step in [
+            Onboard::Welcome,
+            Onboard::Timeline,
+            Onboard::Account,
+            Onboard::Agent,
+            Onboard::Transcription,
+            Onboard::Workspace,
+        ] {
             let title = step_frame(step, &choices, &none, None, None).title;
             assert!(!title.ends_with('.'), "{title}");
             let words: Vec<_> = title.split(' ').skip(1).collect();
             assert!(
-                words.iter().all(|w| w.chars().next().is_some_and(char::is_lowercase) || *w == "Powermove"),
+                words
+                    .iter()
+                    .all(|w| w.chars().next().is_some_and(char::is_lowercase) || *w == "Forge"),
                 "{title}"
             );
         }

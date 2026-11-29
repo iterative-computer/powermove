@@ -1923,8 +1923,7 @@ fn use_leftover_now(
     // A save that is going on right now is not for anyone to choose from.
     if held_by_another(record) == Some(Undecided::Active) {
         return Err(ProjectIoError::Invalid(
-            "This project is being saved right now by another copy of Powermove on this Mac."
-                .into(),
+            "This project is being saved right now by another copy of Forge on this Mac.".into(),
         ));
     }
     // What the chosen file must hold to be the version it is offered as.
@@ -1936,7 +1935,7 @@ fn use_leftover_now(
     let unidentified = || {
         ProjectIoError::Invalid(
             "That file does not hold what the save that left it recorded, so it is not a \
-             version Powermove can vouch for. Nothing was changed."
+             version Forge can vouch for. Nothing was changed."
                 .into(),
         )
     };

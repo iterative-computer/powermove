@@ -36,10 +36,10 @@ CUA = Path.home() / '.local/bin/cua-driver'
 
 
 class Mcp:
-    """Newline JSON-RPC to the running app through its own --powermove-mcp proxy."""
+    """Newline JSON-RPC to the running app through its own MCP proxy (the legacy flag remains accepted)."""
 
     def __init__(self, exe, profile, env):
-        self.p = subprocess.Popen([str(exe), '--powermove-mcp', '--profile', str(profile)],
+        self.p = subprocess.Popen([str(exe), '--forge-mcp', '--profile', str(profile)],
                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                   stderr=subprocess.DEVNULL, text=True, env=env)
         self.n = 0
@@ -94,7 +94,7 @@ class Mcp:
 def bundle(binary, root, lane):
     subprocess.run([str(HERE.parent / 'bundle-dev.sh'), str(binary), str(root)], check=True,
                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    app = root / 'Powermove.app'
+    app = root / 'Forge.app'
     subprocess.run(['/usr/libexec/PlistBuddy', '-c',
                     f'Set :CFBundleIdentifier com.powermove.native.dev.{lane}',
                     str(app / 'Contents/Info.plist')], check=True)

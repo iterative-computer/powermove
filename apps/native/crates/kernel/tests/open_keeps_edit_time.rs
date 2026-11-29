@@ -73,7 +73,11 @@ fn an_open_keeps_the_edit_time_and_a_save_after_an_edit_moves_it() {
             other => panic!("{other:?}"),
         };
         k.shell(ShellCall::Close(session.clone())).unwrap();
-        assert_eq!(at(&dir.0), Some(EDITED), "{format:?}: opened and closed unchanged");
+        assert_eq!(
+            at(&dir.0),
+            Some(EDITED),
+            "{format:?}: opened and closed unchanged"
+        );
         // An edit saved is an edit: the time moves on.
         let session = match k
             .shell(ShellCall::Open {
@@ -112,7 +116,10 @@ fn an_open_keeps_the_edit_time_and_a_save_after_an_edit_moves_it() {
         .unwrap();
         k.shell(ShellCall::Save(session.clone())).unwrap();
         k.shell(ShellCall::Close(session)).unwrap();
-        assert!(at(&dir.0).is_some_and(|t| t > EDITED), "{format:?}: saved after an edit");
+        assert!(
+            at(&dir.0).is_some_and(|t| t > EDITED),
+            "{format:?}: saved after an edit"
+        );
     }
 }
 
@@ -136,7 +143,11 @@ fn a_library_project_closed_untouched_is_not_written_again() {
         encode_disk_value(&Value::Object(slot), DiskFormat::V1_3).unwrap(),
     )
     .unwrap();
-    fs::write(dir.path("store/projects.json"), r#"[{"id":"P","name":"Kept","at":1}]"#).unwrap();
+    fs::write(
+        dir.path("store/projects.json"),
+        r#"[{"id":"P","name":"Kept","at":1}]"#,
+    )
+    .unwrap();
     let mut k = Kernel::new(KernelConfig {
         journal_root: Some(dir.path("journals")),
         ..Default::default()
@@ -165,7 +176,12 @@ fn a_library_project_closed_untouched_is_not_written_again() {
     let session = open(&mut k);
     k.shell(ShellCall::Close(session)).unwrap();
     let body = || fs::read(dir.path("store/project.P.json")).unwrap();
-    let modified = || fs::metadata(dir.path("store/project.P.json")).unwrap().modified().unwrap();
+    let modified = || {
+        fs::metadata(dir.path("store/project.P.json"))
+            .unwrap()
+            .modified()
+            .unwrap()
+    };
     let (before, at) = (body(), modified());
     std::thread::sleep(std::time::Duration::from_millis(20));
     let session = open(&mut k);
@@ -224,7 +240,11 @@ fn a_layout_change_alone_survives_a_clean_close() {
         encode_disk_value(&Value::Object(slot), DiskFormat::V1_3).unwrap(),
     )
     .unwrap();
-    fs::write(dir.path("store/projects.json"), r#"[{"id":"P","name":"Kept","at":1}]"#).unwrap();
+    fs::write(
+        dir.path("store/projects.json"),
+        r#"[{"id":"P","name":"Kept","at":1}]"#,
+    )
+    .unwrap();
     let kernel = || {
         let mut k = Kernel::new(KernelConfig {
             journal_root: Some(dir.path("journals")),
@@ -252,17 +272,15 @@ fn a_layout_change_alone_survives_a_clean_close() {
         ShellReply::Opened { session, .. } => session,
         other => panic!("{other:?}"),
     };
-    let workspace = |k: &mut Kernel| {
-        match k
-            .handle("P", Request::new(Caller::native(), WorkspaceCall::Get))
-            .unwrap()
-            .reply
-            .unwrap()
-            .reply
-        {
-            Reply::Workspace(w) => w,
-            other => panic!("{other:?}"),
-        }
+    let workspace = |k: &mut Kernel| match k
+        .handle("P", Request::new(Caller::native(), WorkspaceCall::Get))
+        .unwrap()
+        .reply
+        .unwrap()
+        .reply
+    {
+        Reply::Workspace(w) => w,
+        other => panic!("{other:?}"),
     };
     let rearranged = |w: &Value| w.get("rearranged") == Some(&Value::from(true));
     let mut k = kernel();
@@ -293,7 +311,10 @@ fn a_layout_change_alone_survives_a_clean_close() {
     k.shell(ShellCall::Save(session.clone())).unwrap();
     k.shell(ShellCall::Close(session)).unwrap();
     assert!(
-        LibraryStore::open(&dir.0).read("projectWorkspace.P").unwrap().is_some(),
+        LibraryStore::open(&dir.0)
+            .read("projectWorkspace.P")
+            .unwrap()
+            .is_some(),
         "the saved project has its workspace record"
     );
     let session = open(&mut k);
@@ -316,7 +337,10 @@ fn a_layout_change_alone_survives_a_clean_close() {
     .unwrap();
     k.shell(ShellCall::Close(session)).unwrap();
     let session = open(&mut k);
-    assert!(rearranged(&workspace(&mut k)), "reopened in the same launch");
+    assert!(
+        rearranged(&workspace(&mut k)),
+        "reopened in the same launch"
+    );
     k.shell(ShellCall::Close(session)).unwrap();
     drop(k);
     let mut k = kernel();

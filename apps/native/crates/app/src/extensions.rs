@@ -768,8 +768,16 @@ fn window_jumps_watchdog_stays_quiet_during_work_and_after_wait() {
     use std::time::Duration;
     assert!(!watchdog_can_present(false, false, None));
     assert!(!watchdog_can_present(true, true, None));
-    assert!(!watchdog_can_present(true, false, Some(Duration::from_secs(179))));
-    assert!(watchdog_can_present(true, false, Some(Duration::from_secs(180))));
+    assert!(!watchdog_can_present(
+        true,
+        false,
+        Some(Duration::from_secs(179))
+    ));
+    assert!(watchdog_can_present(
+        true,
+        false,
+        Some(Duration::from_secs(180))
+    ));
     assert!(watchdog_can_present(true, false, None));
 }
 
@@ -845,7 +853,8 @@ impl Controller {
                     }
                 }
             });
-        }).detach();
+        })
+        .detach();
     }
     fn clear_busy_attention(&mut self) {
         if std::mem::take(&mut self.extensions.busy_attention) {
@@ -857,7 +866,13 @@ impl Controller {
     /// acknowledged kernel edits stay) and the quit goes on. `false` when no
     /// extension in this window is hung.
     pub fn stop_hung_extensions_for_quit(&mut self) -> bool {
-        if self.extensions.host.as_ref().and_then(ExtensionHost::unresponsive_execution).is_none() {
+        if self
+            .extensions
+            .host
+            .as_ref()
+            .and_then(ExtensionHost::unresponsive_execution)
+            .is_none()
+        {
             return false;
         }
         if self.extensions.unresponsive.is_some() {
@@ -1084,7 +1099,9 @@ impl Controller {
         for request in requests {
             self.extension_request(request, cx);
         }
-        if self.extensions.native_seen && let Some(document) = self.extensions.doc_id {
+        if self.extensions.native_seen
+            && let Some(document) = self.extensions.doc_id
+        {
             crate::mcp_services::admit_native(document, publication.revision);
         }
         self.present_page(cx);
@@ -1104,7 +1121,10 @@ impl Controller {
             // A text request can reach Properties when it is already shown.
             Some("focusText") => {
                 let showing = self.host.borrow().window.isKeyWindow()
-                    && self.shell.as_ref().and_then(|shell| shell.upgrade())
+                    && self
+                        .shell
+                        .as_ref()
+                        .and_then(|shell| shell.upgrade())
                         .is_some_and(|shell| shell.read(cx).panel_rect("inspector").is_some());
                 if !showing {
                     return;
@@ -1151,7 +1171,12 @@ impl Controller {
                 else {
                     return;
                 };
-                if !self.extensions.host.as_ref().is_some_and(|host| host.view() == view) {
+                if !self
+                    .extensions
+                    .host
+                    .as_ref()
+                    .is_some_and(|host| host.view() == view)
+                {
                     return;
                 }
                 let restart = "You can wait for it to finish, or stop it and restart extensions. Open extension panels lose what they haven’t saved.";
@@ -1166,7 +1191,7 @@ impl Controller {
                     // No extension's code was running: the extension host's
                     // own work (a project change, its answers) ran long.
                     None => (
-                        "Powermove’s extension host isn’t responding".to_owned(),
+                        "Forge’s extension host isn’t responding".to_owned(),
                         restart.to_owned(),
                     ),
                 };
@@ -1303,7 +1328,10 @@ impl Controller {
                 let shell = self.host.borrow();
                 match open {
                     Some(OpenMenu {
-                        mut entries, at, completion, ..
+                        mut entries,
+                        at,
+                        completion,
+                        ..
                     }) => {
                         append_extension_entries(&mut entries, items);
                         shell.context_menu_with_completion(&entries, at.0, at.1, completion);
@@ -1376,10 +1404,15 @@ impl Controller {
             append_extension_entries(&mut entries, tail);
             entries
         };
-        let locations: Vec<_> = locations.into_iter().filter(|(location, context)| {
-            !pm_builtins::is_protected_surface(location)
-                && !context["panelId"].as_str().is_some_and(pm_builtins::is_protected_surface)
-        }).collect();
+        let locations: Vec<_> = locations
+            .into_iter()
+            .filter(|(location, context)| {
+                !pm_builtins::is_protected_surface(location)
+                    && !context["panelId"]
+                        .as_str()
+                        .is_some_and(pm_builtins::is_protected_surface)
+            })
+            .collect();
         if locations.is_empty() {
             return Some(with_tail(entries));
         }
@@ -1456,7 +1489,10 @@ impl Controller {
                     if row.is_null() {
                         return MenuEntry::separator();
                     }
-                    let label = row["label"].as_str().or_else(|| row.as_str()).unwrap_or_default();
+                    let label = row["label"]
+                        .as_str()
+                        .or_else(|| row.as_str())
+                        .unwrap_or_default();
                     if row["separator"] == true {
                         return MenuEntry::separator();
                     }
@@ -1487,7 +1523,9 @@ impl Controller {
         if let Some(entries) =
             self.collect_extension_menu(locations, entries, vec![], at, completion.clone(), cx)
         {
-            self.host.borrow().context_menu_with_completion(&entries, at.0, at.1, completion);
+            self.host
+                .borrow()
+                .context_menu_with_completion(&entries, at.0, at.1, completion);
         }
     }
     /// v1–3 realms add to the menu, which opens when they answer or the
@@ -1501,7 +1539,9 @@ impl Controller {
         cx: &mut Context<Self>,
     ) {
         let Some(host) = self.extensions.host.as_ref().filter(|h| h.view() != 0) else {
-            self.host.borrow().context_menu_with_completion(&entries, at.0, at.1, completion);
+            self.host
+                .borrow()
+                .context_menu_with_completion(&entries, at.0, at.1, completion);
             return;
         };
         self.extensions.next_menu += 1;
@@ -1511,14 +1551,22 @@ impl Controller {
             .map(|(location, ctx)| json!([location, ctx]))
             .collect();
         host.gather_menus(pairs, key);
-        self.extensions.menu = Some(OpenMenu { key, entries, at, completion });
+        self.extensions.menu = Some(OpenMenu {
+            key,
+            entries,
+            at,
+            completion,
+        });
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(MENU_DEADLINE).await;
             let _ = this.update(cx, |v, _| {
                 if let Some(menu) = v.extensions.menu.take_if(|menu| menu.key == key) {
-                    v.host
-                        .borrow()
-                        .context_menu_with_completion(&menu.entries, menu.at.0, menu.at.1, menu.completion);
+                    v.host.borrow().context_menu_with_completion(
+                        &menu.entries,
+                        menu.at.0,
+                        menu.at.1,
+                        menu.completion,
+                    );
                 }
             });
         })
@@ -2105,7 +2153,10 @@ impl Controller {
         }
         if let Some(token) = cmd.name.strip_prefix(MENU_CLOSED) {
             if let Ok(token) = token.parse::<u64>()
-                && let Some((_, choose)) = self.extensions.choice.take_if(|(waiting, _)| *waiting == token)
+                && let Some((_, choose)) = self
+                    .extensions
+                    .choice
+                    .take_if(|(waiting, _)| *waiting == token)
             {
                 cx.defer(move |cx| choose(None, cx));
             }
@@ -3100,7 +3151,10 @@ impl Controller {
                 let _ = host.set_regions_with_transparent_overlays(Vec::new(), stage.clone());
                 let _ = host.set_content_regions(Some(stage));
                 dirty |= host.present_dock_panel_renderers(
-                    &placements, &fades.borrow(), Some(fill.get()), corner,
+                    &placements,
+                    &fades.borrow(),
+                    Some(fill.get()),
+                    corner,
                 );
                 let _ = host.attach(
                     PAGE_PANEL,
@@ -3673,7 +3727,11 @@ fn wait_ticket(
 /// Every v4 extension's items for a menu, as native entries (off the main
 /// thread). Realms gather in parallel, each giving its contributions 100 ms;
 /// one 150 ms deadline covers them all.
-pub(crate) fn v4_menu_items(runtime: &pm_builtins::Builtins, location: &str, ctx: &Value) -> Vec<MenuEntry> {
+pub(crate) fn v4_menu_items(
+    runtime: &pm_builtins::Builtins,
+    location: &str,
+    ctx: &Value,
+) -> Vec<MenuEntry> {
     let mut entries = vec![];
     let tickets = runtime.gather_menus(location, ctx);
     let deadline = std::time::Instant::now() + std::time::Duration::from_millis(150);
@@ -3739,18 +3797,31 @@ mod recovered_runtime_tests {
         let mut extensions = Extensions::default();
         // Discovery can publish while Recover is awaiting the person's answer.
         extensions.seen = 7;
-        extensions.surfaces.insert("motion-notes".into(), ("Motion Notes".into(), "hash".into()));
-        extensions.forks.insert("custom-timeline".into(), ("timeline".into(), "hash".into()));
+        extensions.surfaces.insert(
+            "motion-notes".into(),
+            ("Motion Notes".into(), "hash".into()),
+        );
+        extensions
+            .forks
+            .insert("custom-timeline".into(), ("timeline".into(), "hash".into()));
         extensions.panel_runtime_changed();
         assert!(extensions.forks.is_empty());
         assert_eq!(extensions.v4_seen, u64::MAX);
         assert_eq!(extensions.v4_themes_seen, u64::MAX);
-        assert_eq!(extensions.seen, 0, "the same publication must be applied again");
-        assert!(extensions.surfaces.is_empty(), "mounts belonged to the retired runtime");
+        assert_eq!(
+            extensions.seen, 0,
+            "the same publication must be applied again"
+        );
+        assert!(
+            extensions.surfaces.is_empty(),
+            "mounts belonged to the retired runtime"
+        );
         assert_ne!(extensions.seen, 7);
         // The next project-runtime rebuild must retry these same definitions.
         extensions.seen = 7;
-        extensions.surfaces.insert("pexels".into(), ("Pexels".into(), "hash".into()));
+        extensions
+            .surfaces
+            .insert("pexels".into(), ("Pexels".into(), "hash".into()));
         extensions.panel_runtime_changed();
         assert_eq!(extensions.seen, 0);
         assert!(extensions.surfaces.is_empty());

@@ -1,0 +1,11 @@
+<svg width="133" height="118" viewBox="0 0 132.17 117.49" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <linearGradient id="ember" x1="0" y1="0" x2="0" y2="117.49" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#FFC478"/>
+      <stop offset="0.45" stop-color="#FA6310"/>
+      <stop offset="1" stop-color="#E03E0A"/>
+    </linearGradient>
+  </defs>
+  <!-- The Forge ember spark: the strike spark/flame mark, evolved from the Powermove tri-spark. -->
+  <path d="M32.72 107.61L6.05 116.29C2.33 117.49 0.00 112.70 2.85 109.72L30.21 81.02C45.06 65.45 56.17 46.26 62.42 25.40L68.77 4.16C70.02 0.00 75.48 0.05 75.95 4.23L77.69 19.70C80.43 44.13 90.21 66.34 105.66 83.28L129.57 109.47C132.17 112.32 129.13 117.40 125.50 116.27L95.01 106.75C75.15 100.54 53.53 100.84 32.72 107.61Z" fill="url(#ember)"/>
+</svg>

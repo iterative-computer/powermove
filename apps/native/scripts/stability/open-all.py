@@ -42,7 +42,7 @@ def bundle(binary, root, lane):
     root.mkdir(parents=True, exist_ok=True)
     subprocess.run([str(HERE.parent / 'bundle-dev.sh'), str(binary), str(root)], check=True,
                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    app = root / 'Powermove.app'
+    app = root / 'Forge.app'
     plist = app / 'Contents/Info.plist'
     with plist.open('rb') as f:
         info = plistlib.load(f)

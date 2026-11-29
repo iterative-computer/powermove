@@ -43,7 +43,7 @@ Detail. Listings are laid out in a grid with minimum column width
 
 | View | Spec |
 |---|---|
-| Featured band | one band `c.panel_secondary`, `m.group_radius`, `m.row × 6` tall. Eyebrow `Curated by Powermove` (collections from a kind: `Collection`) `t.minimum` `c.muted`; title `Featured this week` or the plural kind, `t.display`; up to five listing icons in a row, each a button `Open {name}`; `Explore` push button. Arrows `chevron.left`/`chevron.right` and page dots trailing (AX `Previous collection`, `Next collection`; dots are a tab list labelled `Collections`). Slides change only on request, never by timer. v1.2.0's lifted icon sizes stay; colours come from the listing icons alone |
+| Featured band | one band `c.panel_secondary`, `m.group_radius`, `m.row × 6` tall. Eyebrow `Curated by Forge` (collections from a kind: `Collection`) `t.minimum` `c.muted`; title `Featured this week` or the plural kind, `t.display`; up to five listing icons in a row, each a button `Open {name}`; `Explore` push button. Arrows `chevron.left`/`chevron.right` and page dots trailing (AX `Previous collection`, `Next collection`; dots are a tab list labelled `Collections`). Slides change only on request, never by timer. v1.2.0's lifted icon sizes stay; colours come from the listing icons alone |
 | Shelf | heading `t.heading`, count `t.minimum` `c.muted`, trailing `Show All` link opening the kind page. Up to six rows |
 | Kind page | title in toolbar, heading `{Kind plural}` with count, full grid, `Show More` (`Loading…` while fetching) at the end |
 | Maker page | listings by that maker sorted by installs, `@{handle}` + seal |
@@ -60,7 +60,7 @@ Kinds in order: `Effects`, `Transitions`, `Panels`, `Themes`, `Commands`,
 | Empty kind | same title, `No one has published {kind plural in lower case} yet.` |
 | Empty maker | `Nothing on the Store`, `{handle} hasn’t published anything that’s listed.` |
 | Offline | inline Error `Can’t reach the Store. Check your connection.` + borderless `Retry`, in place of the failed shelf only; the rest stays |
-| Other failure | same placement with `actionErrorText` copy: `Too many requests. Wait a moment and try again.`, `This version of Powermove is too old for the Store. Update Powermove and try again.`, `Something went wrong. Try again.` |
+| Other failure | same placement with `actionErrorText` copy: `Too many requests. Wait a moment and try again.`, `This version of Forge is too old for the Store. Update Forge and try again.`, `Something went wrong. Try again.` |
 
 Keyboard: Tab order toolbar → band → shelves; within a shelf, arrows move between
 rows, Return opens. VoiceOver: each shelf is an `AXList` labelled by its heading.
@@ -73,7 +73,7 @@ Motion). Scroll position of the list is restored on back.
 | Region | Spec |
 |---|---|
 | Header | icon `m.row × 3`; name `t.display`; tagline `t.reading` `c.secondary`; maker line; access summary lines (below); primary action trailing |
-| Access summary | Store-host labels: `Uses the network`, `Uses the clipboard`, `Imports files`, `Edits your project`, `Needs full access to Powermove` (warning symbol + `c.warning`). AX group `Access` |
+| Access summary | Store-host labels: `Uses the network`, `Uses the clipboard`, `Imports files`, `Edits your project`, `Needs full access to Forge` (warning symbol + `c.warning`). AX group `Access` |
 | Description | Markdown, `t.reading`, agent-panel Markdown recipe, no images fetched from unlisted origins |
 | Notes | `t.reading` `c.secondary` lines per state table |
 | What changed | see S078 |
@@ -88,7 +88,7 @@ Motion). Scroll position of the list is restored on back.
 `Yesterday`, else system short date), `Identifier` (selectable), `Forked from`,
 `Includes`, `Opens without asking`, `Compatibility`. Sandbox note beneath:
 `This extension runs in a sandbox with the permissions listed above.` or
-`This extension needs full access to Powermove. Only trust code from people you trust.`
+`This extension needs full access to Forge. Only trust code from people you trust.`
 
 **The one action** — order of precedence exactly as `detailAction`:
 
@@ -107,7 +107,7 @@ Motion). Scroll position of the list is restored on back.
 | Up to date from the Store | `Installed` | quiet text |
 | Off | `Turn On` | push |
 | Otherwise | `Open` | push |
-| Newer app needed | `Install` disabled; note `A newer version of Powermove is needed.` | disabled |
+| Newer app needed | `Install` disabled; note `A newer version of Forge is needed.` | disabled |
 
 Second row of the header when installed: `Uninstall…` (push), and the quiet
 `Publish…` when `secondaryPublish` offers it.
@@ -117,7 +117,7 @@ Second row of the header when installed: `Uninstall…` (push), and the quiet
 | Installed, no trust | `It stays off until you trust it. Trusted extensions run with the same access as the app: your projects, files you open, the network, and your account.` (warning) |
 | Removed from Store | `This extension is no longer on the Store. It stays on this Mac, but won’t get updates.` |
 | Trusted | `Trusted · runs with full access.` + link `Revoke Trust` |
-| Built-in lineage | `Forked from Powermove’s built-in {id} {version}` |
+| Built-in lineage | `Forked from Forge’s built-in {id} {version}` |
 
 Install outcomes go to a one-line inline notice at the top of the content (README
 §3): `{name} is installed.`, `{name} is installed. It stays off until you give it
@@ -206,8 +206,8 @@ toasts become one viewer banner each, with the close button, queued (README §3)
 
 | Kind | Banner | Action |
 |---|---|---|
-| Compatibility | `{name} reported a problem after updating to Powermove {version}. Review the extension before using it.` | `Review Extensions` |
-| Now included | `Powermove now includes {name}’s features in {built-in}.` | `Review Extensions` |
+| Compatibility | `{name} reported a problem after updating to Forge {version}. Review the extension before using it.` | `Review Extensions` |
+| Now included | `Forge now includes {name}’s features in {built-in}.` | `Review Extensions` |
 
 Dismissal is remembered per notice key, as v1.2.0.
 
@@ -221,7 +221,7 @@ line is an inline notice; it never covers New Project.
 | Done, clean | banner `{name} is updated.` |
 | Needs the agent | banner with the reason + action `Update with Agent` |
 | Checks failed | banner `{name} couldn’t pass the update checks. Your current version was kept.` |
-| Restart required | banner `Restart Powermove to update this extension.` |
+| Restart required | banner `Restart Forge to update this extension.` |
 | Agent failed | banner `Couldn’t start the extension update.` |
 
 **Update with local changes** — alert on the Store window:
@@ -282,7 +282,7 @@ Footer: `Cancel` · `Publish…` (default). Disabled while busy, blocked, or unt
 sandbox check passes. Error line above the footer for server errors, plus
 `Extensions can have at most 400 files. Remove some and try again.`,
 `Extensions can be at most 8 MB. Remove large files and try again.`, `This
-extension’s folder is empty.`, `This extension has no manifest.json.`, `Powermove
+extension’s folder is empty.`, `This extension has no manifest.json.`, `Forge
 couldn’t read this extension’s folder.`
 
 ## S080 Preparing, confirming, publishing, withdrawing
@@ -309,10 +309,10 @@ disables.
 {coordinate} {version}`, line: new public `It’s on the Store now, in Discover and
 search.`; new unlisted `It’s on the Store now. Anyone with its link can install
 it.`; update `It’s on the Store now. People who have it get the update the next
-time Powermove checks.`; `Done` default.
+time Forge checks.`; `Done` default.
 
 **Failed**: form returns with the Error line; `Publish…` retries. Not signed in:
-S083 opens first. No handle: S084 handle step. Generic: `Powermove couldn’t publish
+S083 opens first. No handle: S084 handle step. Generic: `Forge couldn’t publish
 from this window. Try again.`
 
 **Nothing to publish** — `Publish` in the toolbar with no eligible items: inline
@@ -345,7 +345,7 @@ source on the Store under your name. Setup values stay on this Mac.`
 | Drag over | Drop target; text `Drop to Use This Image` |
 | Ready | preview + `Icon ready` + `Drop another image to replace it.`; buttons `Remove`, `Adjust…`, `Change…` |
 | Too small | Error `Choose an image at least {n} pixels on its short side.` |
-| Unreadable | Error `Powermove can’t read this image. Choose a PNG, JPEG or WebP.` |
+| Unreadable | Error `Forge can’t read this image. Choose a PNG, JPEG or WebP.` |
 | Bad size after encode | Error `Choose a PNG of 256 KB or smaller.` |
 
 **Cropper** replaces the well inline, not a further sheet: image in a `m.row × 6`
@@ -376,7 +376,7 @@ row is the Sandbox group in S079.
 | State | Title | Line | Actions |
 |---|---|---|---|
 | Running | `Checking Compatibility` | `Running it in the sandbox with the permissions it declares.` | spinner |
-| Couldn't run | `Couldn’t Check` | the reason, or `Powermove couldn’t run the sandbox check in this window. Close this and try again.` | `Check Again` |
+| Couldn't run | `Couldn’t Check` | the reason, or `Forge couldn’t run the sandbox check in this window. Close this and try again.` | `Check Again` |
 | Skipped | `Full Access` | `Needs full access: installs only after the user trusts it.` | none |
 | Passed | `Compatible with the Sandbox` | `It runs with only the permissions it declares.` | none; `checkmark.circle.fill` `c.success` |
 | Failed | `Not Compatible with the Sandbox` | `The agent can fix this for you, or fix it yourself and check again.`; without an agent `Fix {these lines} and check again.` | `Check Again`, `Fix with Agent` (default; `Opening Agent…` while opening) |

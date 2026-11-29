@@ -44,10 +44,10 @@
   <div class="foot-dusk" aria-hidden="true"></div>
   <div class="foot-inner">
     <div class="foot-lead">
-      <a class="brand-link" href="/#top" aria-label="Powermove home">
-        <BrandMark variant="powermove" idPrefix="ftr" height={34} />
+      <a class="brand-link" href="/#top" aria-label="Forge home">
+        <BrandMark variant="forge" idPrefix="ftr" height={34} />
       </a>
-      <p class="foot-line">Powermove is free and open source, for Macs with Apple silicon.</p>
+      <p class="foot-line">Forge is free and open source, for Macs with Apple silicon.</p>
       <div class="foot-cta">
         <a class="pill light" href={download.href}>Download for Mac</a>
         <a class="pill glass" href={GITHUB} target="_blank" rel="noopener">
@@ -76,7 +76,7 @@
     </nav>
 
     <div class="foot-base">
-      <span>© <span class="tabular">{year}</span> Iterative Computer</span>
+      <span>© <span class="tabular">{year}</span> Iterative Computer · Forge builds on the open-source <a href={GITHUB} target="_blank" rel="noopener">Powermove</a> editor</span>
       <span class="foot-meta">
         {#if download.version}<a href={RELEASES} target="_blank" rel="noopener">Version <span class="tabular">{download.version}</span></a>{/if}
         <a href="{GITHUB}/blob/main/LICENSE" target="_blank" rel="noopener">AGPL-3.0</a>

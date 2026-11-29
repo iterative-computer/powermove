@@ -5,6 +5,7 @@ import { eq, and, gt } from 'drizzle-orm';
 import { verification } from './db/auth-schema';
 import { clientIp, enforce } from './abuse';
 import { icons, page } from './page';
+import { BRAND, wireHeader } from './brand';
 
 type Action = 'email_send' | 'first_publish';
 type Proof = { kind: 'challenge' | 'clearance'; action: Action; subject: string; expires: number; nonce: string };
@@ -47,7 +48,8 @@ function enabled(env: CloudflareBindings): boolean {
 export async function requireHuman(c: Context<Env>, action: Action, identity: string): Promise<void> {
   if (!enabled(c.env)) return;
   const subject = await hash(identity);
-  const proof = await read(c.env, c.req.header('X-Powermove-Human'), 'clearance');
+  // X-Forge-Human now, the legacy X-Powermove-Human from clients before the rebrand.
+  const proof = await read(c.env, wireHeader(c.req.raw.headers, 'human'), 'clearance');
   if (proof?.action === action && proof.subject === subject) return;
   const ticket = await sign(c.env, { kind: 'challenge', action, subject, expires: Date.now() + 5 * 60_000, nonce: crypto.randomUUID() });
   throw new ApiError({ error: 'human_verification_required', ticket, scope: `${action}:${subject}`, detail: 'Please complete the quick verification to continue.' });
@@ -72,10 +74,10 @@ export const human = new Hono<Env>()
     return c.html(page({ title: 'Verify', nonce, body: `<div class="badge" id="badge">${icons.spinner}</div><h1 id="title">A quick check</h1><p id="status">Making sure you’re human. This only takes a moment.</p><div id="widget"></div><script nonce="${nonce}">
 const config=${config};const icon=${JSON.stringify(icons).replaceAll('<', '\\u003c')};
 function show(tone,title,text){const badge=document.getElementById('badge');badge.dataset.tone=tone;badge.innerHTML=icon[tone==='success'?'check':'alert'];document.getElementById('title').textContent=title;document.getElementById('status').textContent=text;document.getElementById('widget').hidden=true;}
-function failed(){show('danger','Verification didn’t finish','Head back to Powermove and try again.');location.hash='error';}
+function failed(){show('danger','Verification didn’t finish','Head back to ${BRAND} and try again.');location.hash='error';}
 window.startVerification=()=>turnstile.render('#widget',{sitekey:config.sitekey,action:config.action,cData:config.cdata,appearance:'interaction-only',
 'before-interactive-callback':()=>{location.hash='interaction';document.getElementById('status').textContent='Complete the check below to continue.';},'error-callback':()=>{failed();return true;},'expired-callback':failed,'timeout-callback':failed,
-callback:async token=>{try{const response=await fetch('/v1/human/verify',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({ticket:config.ticket,token})});if(!response.ok)throw Error();show('success','You’re verified','Head back to Powermove to continue.');}catch{failed();}}});
+callback:async token=>{try{const response=await fetch('/v1/human/verify',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({ticket:config.ticket,token})});if(!response.ok)throw Error();show('success','You’re verified','Head back to ${BRAND} to continue.');}catch{failed();}}});
 </script><script nonce="${nonce}" src="https://challenges.cloudflare.com/turnstile/v0/api.js?onload=startVerification&amp;render=explicit" async defer></script>`, foot: 'You can close this tab afterwards.' }));
   })
   .post('/verify', async c => {

@@ -5,19 +5,27 @@ import type { Download } from './releases';
    headline leads every title, description, and structured-data block; the
    pages, sitemap.xml, llms.txt, and llms-full.txt all read from here. */
 
-export const SITE_URL = 'https://trypowermove.com';
+/* PLACEHOLDER ORIGIN — Forge has no production domain yet. Every canonical
+   link, sitemap entry, Open Graph URL, and JSON-LD identifier derives from
+   this one constant so the real domain can be dropped in once it is chosen.
+   (example.com is the reserved documentation domain; nothing is served there.)
+   The upstream Powermove site keeps its own domain and is never claimed here. */
+export const SITE_URL = 'https://forge.example.com';
 export const HEADLINE = 'The video editor that lets you do anything';
 
-export const HOME_TITLE = `${HEADLINE} · Powermove for Mac`;
+export const HOME_TITLE = `${HEADLINE} · Forge for Mac`;
 export const HOME_DESCRIPTION =
   'The video editor that lets you do anything. Ask an agent to build any effect, tool, or panel right inside the app. Free, open source, for Apple silicon Macs.';
 
 /** The plain-language definition of "malleable", reused wherever we explain it. */
 export const MALLEABLE =
-  'Powermove is a malleable video editor: use Aerolite’s built-in agent, or connect Claude Code or Codex, to add extensions, restyle the workspace, and build custom effects while you work.';
+  'Forge is a malleable video editor: use Aerolite’s built-in agent, or connect Claude Code or Codex, to add extensions, restyle the workspace, and build custom effects while you work.';
+
+/** Upstream attribution, reused wherever the site credits Powermove. */
+export const UPSTREAM = 'Forge builds on Powermove, the open-source malleable editor by Iterative Computer.';
 
 export const OG_IMAGE = `${SITE_URL}/og.png?v=3`;
-export const OG_IMAGE_ALT = 'Powermove, the video editor that lets you do anything.';
+export const OG_IMAGE_ALT = 'Forge, the video editor that lets you do anything.';
 
 export const ORG_ID = `${SITE_URL}/#organization`;
 export const APP_ID = `${SITE_URL}/#app`;
@@ -41,20 +49,20 @@ export function organization(): Json {
     name: 'Iterative Computer',
     url: 'https://iterative.computer',
     email: 'hello@iterative.computer',
-    logo: absolute('/powermove-logo.png'),
+    logo: absolute('/forge-logo.png'),
     sameAs: ['https://github.com/iterative-computer', DISCORD],
   };
 }
 
 export function website(): Json {
-  return { '@type': 'WebSite', '@id': SITE_ID, url: SITE_URL + '/', name: 'Powermove', description: HOME_DESCRIPTION, publisher: { '@id': ORG_ID } };
+  return { '@type': 'WebSite', '@id': SITE_ID, url: SITE_URL + '/', name: 'Forge', description: HOME_DESCRIPTION, publisher: { '@id': ORG_ID } };
 }
 
 export function softwareApplication(download: Download): Json {
   return {
     '@type': 'SoftwareApplication',
     '@id': APP_ID,
-    name: 'Powermove',
+    name: 'Forge',
     alternateName: HEADLINE,
     description: `${HEADLINE}. ${MALLEABLE}`,
     url: SITE_URL + '/',

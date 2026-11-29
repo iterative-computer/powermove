@@ -4,14 +4,14 @@ import { withData } from './db';
 import { makeEnv, FakeEmail } from './env';
 import { files, publisher, publishRequest, uploadTree } from './publish-fixture';
 
-const post = (body: unknown, clearance?: string) => ({ method: 'POST', headers: { 'Content-Type': 'application/json', ...(clearance ? { 'X-Powermove-Human': clearance } : {}) }, body: JSON.stringify(body) });
+const post = (body: unknown, clearance?: string, header = 'X-Forge-Human') => ({ method: 'POST', headers: { 'Content-Type': 'application/json', ...(clearance ? { [header]: clearance } : {}) }, body: JSON.stringify(body) });
 const configure = (env: CloudflareBindings) => { env.TURNSTILE_SITE_KEY = 'real-site-key'; env.TURNSTILE_SECRET_KEY = 'real-secret-key'; };
 const digest = async (ticket: string) => Buffer.from(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(ticket))).toString('base64url');
 
 test('email clearance is verified, bound to identity/action, expires, and never exposes email to widget', () => withData(async data => {
   const env = makeEnv(data); configure(env);
   const app = createApp({ data: () => data });
-  const request = (email: string, clearance?: string) => app.request('/v1/auth/email/send', post({ email }, clearance), env);
+  const request = (email: string, clearance?: string, header?: string) => app.request('/v1/auth/email/send', post({ email }, clearance, header), env);
   const required = await request('alice@example.com');
   expect(required.status).toBe(403);
   const challenge = await required.json() as any;
@@ -31,6 +31,8 @@ test('email clearance is verified, bound to identity/action, expires, and never 
     const { clearance } = await receipt.json() as any;
     expect((await app.request('/v1/human/result', post({ ticket: challenge.ticket }), env)).status).toBe(204);
     expect((await request('alice@example.com', clearance)).status).toBe(200);
+    // The legacy pre-rebrand header is still accepted (emit-new, accept-both).
+    expect((await request('alice@example.com', clearance, 'X-Powermove-Human')).status).toBe(200);
     expect((await request('bob@example.com', clearance)).status).toBe(403);
     expect((await request('alice@example.com', `${clearance}tampered`)).status).toBe(403);
     expect((await request('alice@example.com', challenge.ticket)).status).toBe(403);

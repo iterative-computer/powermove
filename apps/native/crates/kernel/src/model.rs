@@ -334,7 +334,13 @@ pub(crate) fn find_layers<'a>(
                 continue;
             };
             if let Some(id) = remaining.take(id) {
-                found.insert(id, LayerLoc { comp_id: comp_id.clone(), index });
+                found.insert(
+                    id,
+                    LayerLoc {
+                        comp_id: comp_id.clone(),
+                        index,
+                    },
+                );
                 if remaining.is_empty() {
                     return found;
                 }
@@ -806,7 +812,8 @@ pub(crate) fn naming_ops(root: &Node, ops: Option<&[pm_model::Op]>) -> Vec<pm_mo
                         taken.insert((*id).to_owned());
                     }
                     for (index, id) in ids.iter().enumerate() {
-                        let keep = id.is_some_and(|i| !is_derived_key_id(i) || taken.insert(i.to_owned()));
+                        let keep =
+                            id.is_some_and(|i| !is_derived_key_id(i) || taken.insert(i.to_owned()));
                         if keep || !matches!(keys[index].kind(), NodeKind::Object(_)) {
                             continue;
                         }
@@ -865,7 +872,11 @@ pub(crate) fn naming_ops(root: &Node, ops: Option<&[pm_model::Op]>) -> Vec<pm_mo
     let mut out = Vec::new();
     let mut lists: Vec<(String, Vec<PathPart>, &Node)> = Vec::new();
     if let Some(layers) = root.get("layers") {
-        lists.push((String::new(), vec![PathPart::Key(JsString::from("layers"))], layers));
+        lists.push((
+            String::new(),
+            vec![PathPart::Key(JsString::from("layers"))],
+            layers,
+        ));
     }
     if let Some(NodeKind::Object(comps)) = root.get("comps").map(Node::kind) {
         for (cid, comp) in comps.iter() {
@@ -887,7 +898,11 @@ pub(crate) fn naming_ops(root: &Node, ops: Option<&[pm_model::Op]>) -> Vec<pm_mo
             if !every && !touched.contains(&(comp.clone(), i)) {
                 continue;
             }
-            let id = layer.get("id").and_then(str_of).unwrap_or_default().to_owned();
+            let id = layer
+                .get("id")
+                .and_then(str_of)
+                .unwrap_or_default()
+                .to_owned();
             let mut path = at.clone();
             path.push(PathPart::Index(i as f64));
             walk(layer, &mut path, &mut String::new(), &comp, &id, &mut out);
@@ -984,11 +999,7 @@ pub fn name_keys_without_ids(project: &mut pm_model::Value) {
         }
     }
     fn layers(list: Option<&mut Value>, comp: &str) {
-        for layer in list
-            .and_then(Value::as_array_mut)
-            .into_iter()
-            .flatten()
-        {
+        for layer in list.and_then(Value::as_array_mut).into_iter().flatten() {
             let id = layer
                 .get("id")
                 .and_then(Value::as_str)
@@ -1018,7 +1029,9 @@ pub fn strip_derived_key_ids(project: &mut pm_model::Value) {
             if let Some(Value::Array(keys)) = m.get_mut("kf") {
                 for key in keys.iter_mut() {
                     if let Value::Object(k) = key
-                        && k.get("i").and_then(Value::as_str).is_some_and(is_derived_key_id)
+                        && k.get("i")
+                            .and_then(Value::as_str)
+                            .is_some_and(is_derived_key_id)
                     {
                         k.remove("i");
                     }
@@ -1130,7 +1143,9 @@ mod derived_key_tests {
         }
         let kf = at(
             &mut moved,
-            &["comps", "C", "layers", "0", "d", "paths", "0", "vertices", "0", "p", "x", "kf"],
+            &[
+                "comps", "C", "layers", "0", "d", "paths", "0", "vertices", "0", "p", "x", "kf",
+            ],
         )
         .as_array_mut()
         .unwrap();

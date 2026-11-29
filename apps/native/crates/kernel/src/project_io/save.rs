@@ -525,15 +525,27 @@ fn retain_index_metadata(text: String, original: Option<&Value>) -> String {
     ) {
         changed |= extras(doc, old, &["offset", "length", "sha256"]);
     }
-    let old: Vec<_> = ["media", "nativeArchivedMedia"]
+    // Index prior records once. Matching every written record by scanning
+    // both prior lists made large-media saves quadratic.
+    let mut old_by_id = HashMap::new();
+    for prior in ["media", "nativeArchivedMedia"]
         .into_iter()
         .filter_map(|key| original.get(key).and_then(Value::as_array))
         .flatten()
-        .collect();
+    {
+        if let Some(id) = prior.get("id").and_then(Value::as_js_string) {
+            // Keep the first duplicate, as the scan this replaces did.
+            old_by_id.entry(id).or_insert(prior);
+        }
+    }
     for field in ["media", "nativeArchivedMedia"] {
         if let Some(Value::Array(media)) = next.as_object_mut().unwrap().get_mut(field) {
             for record in media {
-                if let Some(prior) = old.iter().find(|m| m.get("id") == record.get("id")) {
+                let prior = record
+                    .get("id")
+                    .and_then(Value::as_js_string)
+                    .and_then(|id| old_by_id.get(id).copied());
+                if let Some(prior) = prior {
                     changed |= extras(
                         record,
                         prior,
@@ -1239,12 +1251,18 @@ impl SavePlan {
         {
             return Err(bad("record count"));
         }
+        // Both lookups were nested scans. Projects may carry up to 100,000
+        // records, so verification indexed them before comparing anything.
+        let mut container_records: HashMap<&JsString, _> = HashMap::new();
+        for record in container.media.iter().chain(&container.archived_media) {
+            // `.or_insert` keeps the first duplicate, as the scan this
+            // replaces did on a malformed index.
+            container_records.entry(&record.id).or_insert(record);
+        }
         for want in records {
-            let got = container
-                .media
-                .iter()
-                .chain(&container.archived_media)
-                .find(|r| r.id == want.id)
+            let got = container_records
+                .get(&want.id)
+                .copied()
                 .ok_or_else(|| bad("missing media index"))?;
             if got.id != want.id
                 || got.offset != want.offset
@@ -1258,6 +1276,7 @@ impl SavePlan {
         super::validate_stored_project(pm_model::canonical::project_of(&container.document))
             .map_err(|_| bad("project"))?;
         let _ = document_sha256;
+        let written: std::collections::HashSet<usize> = written.iter().copied().collect();
         for (i, r) in records.iter().enumerate() {
             if self.options.verify == VerifyLevel::Full || written.contains(&i) {
                 let sha =
@@ -1470,6 +1489,56 @@ fn copy_range(
         done += n as u64;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod index_metadata_tests {
+    use super::*;
+
+    /// Every prior media record's unknown fields still land on the record
+    /// with the same id when index metadata is retained through the map.
+    #[test]
+    fn retained_media_metadata_still_follows_each_record_id() {
+        let hash = "0".repeat(64);
+        let generated_records: Vec<String> = (0..128)
+            .map(|i| {
+                format!(
+                    r#"{{"id":"a{i}","revision":"r","type":"application/octet-stream","length":0,"offset":5,"sha256":"{hash}"}}"#
+                )
+            })
+            .collect();
+        let generated = format!(
+            r#"{{"version":4,"document":{{"offset":5,"length":2,"sha256":"{hash}"}},"media":[{}]}}"#,
+            generated_records.join(",")
+        );
+        let original_records: Vec<String> = (0..128)
+            .map(|i| {
+                format!(
+                    r#"{{"id":"a{i}","revision":"old","type":"application/octet-stream","length":0,"offset":5,"sha256":"{hash}","future":{i}}}"#
+                )
+            })
+            .collect();
+        let original = pm_model::json::parse(&format!(
+            r#"{{"version":4,"document":{{"offset":5,"length":2,"sha256":"{hash}"}},"media":[{}]}}"#,
+            original_records.join(",")
+        ))
+        .unwrap();
+        let retained =
+            pm_model::json::parse(&retain_index_metadata(generated, Some(&original))).unwrap();
+        for (i, record) in retained
+            .get("media")
+            .and_then(Value::as_array)
+            .unwrap()
+            .iter()
+            .enumerate()
+        {
+            assert_eq!(
+                record.get("future").and_then(Value::as_f64),
+                Some(i as f64),
+                "record {i}"
+            );
+        }
+    }
 }
 
 /// Test-only points in an embedded source copy, where a test changes the

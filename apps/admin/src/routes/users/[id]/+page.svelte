@@ -5,7 +5,7 @@
   const u = $derived(data.account);
   let busy = $state(false);
 </script>
-<svelte:head><title>{u.name || u.email} · Powermove Admin</title></svelte:head>
+<svelte:head><title>{u.name || u.email} · Forge Admin</title></svelte:head>
 <header class="heading"><a class="back" href="/users">Users</a><h1>{u.name || u.email}</h1><p>{u.email}{u.publisher ? ` · @${u.publisher.handle}` : ''}</p></header>
 <section class="section"><h2 class="section-title">Account</h2><div class="group">
   {@render field('Email', u.email)}

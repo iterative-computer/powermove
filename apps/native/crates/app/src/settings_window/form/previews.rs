@@ -1,5 +1,5 @@
 //! Settings' visual pickers: each option a rounded tile on a wallpaper in
-//! Powermove's dusk, with a crisp mini window inside (traffic lights, clean
+//! Forge's dusk, with a crisp mini window inside (traffic lights, clean
 //! panes) in the appearance it shows. The selected option is ringed by the
 //! shared selection ring (`ring::Ring`), the plan cards' too. Every size and
 //! colour is a token (`pm_design::Settings`, its `PickerPalette`, `Colors`).

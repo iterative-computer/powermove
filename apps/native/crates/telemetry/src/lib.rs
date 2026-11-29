@@ -32,7 +32,7 @@ pub const HOST: &str = "https://us.i.posthog.com";
 pub const DOCS_URL: &str =
     "https://github.com/iterative-computer/powermove/blob/main/docs/telemetry.md";
 /// The onboarding's one quiet line about it (the welcome window, PM-703).
-pub const NOTICE: &str = "Powermove shares anonymous usage and crash reports to get better. You can turn this off in Settings › Privacy.";
+pub const NOTICE: &str = "Forge shares anonymous usage and crash reports to get better. You can turn this off in Settings › Privacy.";
 
 /// The shipping bundles and their channel.
 pub const SHIPPING: [(&str, &str); 2] = [
@@ -314,7 +314,7 @@ pub fn set_active(active: bool) {
     let _ = active;
 }
 
-/// A Powermove Account signed in: joins this install to the account's
+/// A Forge Account signed in: joins this install to the account's
 /// other installs by its opaque id (never the e-mail).
 pub fn identify(account_id: &str) {
     #[cfg(feature = "telemetry")]

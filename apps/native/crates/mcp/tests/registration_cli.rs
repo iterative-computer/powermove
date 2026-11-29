@@ -82,7 +82,7 @@ fn real_native_cli_connect_readback_disconnect_and_archive_original() {
     let config: Value = serde_json::from_slice(&fs::read(&f.config).unwrap()).unwrap();
     assert_eq!(config["foreign"], json!({"keep":true}));
     assert_eq!(
-        config["mcpServers"]["powermove"]["command"],
+        config["mcpServers"]["forge"]["command"],
         json!(
             f.root
                 .join("Powermove Native.app/Contents/MacOS/powermove-native")
@@ -108,7 +108,7 @@ fn exit_success_without_config_publication_never_claims_registration() {
     );
     assert_eq!(
         result.err().unwrap().message,
-        "Claude Code did not publish the requested Powermove connection."
+        "Claude Code did not publish the requested Forge connection."
     );
     assert_eq!(fs::read(&f.config).unwrap(), before);
 }

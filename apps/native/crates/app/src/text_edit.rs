@@ -1680,21 +1680,42 @@ mod tests {
     #[test]
     fn g3_text_default_is_per_mode_and_clamped_to_comp_end() {
         fn duration(p: &pm_kernel::Published, commands: &[pm_kernel::Command]) -> f64 {
-            let pm_kernel::Command::Layer(pm_kernel::LayerCommand::Add(add)) = &commands[0] else { panic!("text add"); };
-            let mut store = pm_kernel::DocumentStore::new_untitled(p.snapshot.root().unwrap().to_value());
-            store.transact("Text", pm_kernel::Origin::Interface, commands).unwrap();
+            let pm_kernel::Command::Layer(pm_kernel::LayerCommand::Add(add)) = &commands[0] else {
+                panic!("text add");
+            };
+            let mut store =
+                pm_kernel::DocumentStore::new_untitled(p.snapshot.root().unwrap().to_value());
+            store
+                .transact("Text", pm_kernel::Origin::Interface, commands)
+                .unwrap();
             let root = store.root().unwrap();
             let loc = pm_kernel::model::find_layer(root, &add.id).unwrap();
-            pm_kernel::model::layer_at(root, &loc).unwrap().get("dur").unwrap().to_value().as_f64().unwrap()
+            pm_kernel::model::layer_at(root, &loc)
+                .unwrap()
+                .get("dur")
+                .unwrap()
+                .to_value()
+                .as_f64()
+                .unwrap()
         }
         let rig = crate::v4_view_tests::rig("timeline", 0);
         let mut p = (*rig.kernel.published(crate::v4_view_tests::PROJECT).unwrap()).clone();
-        for (mode, time, expected) in [("layers", 2., 8.), ("tracks", 2., 5.), ("tracks", 8., 2.), ("layers", 10. - 1. / 30., 1. / 30.)] {
-            p.ui_state.timeline = pm_model::json::parse(&format!(r#"{{"mode":"{mode}"}}"#)).unwrap();
+        for (mode, time, expected) in [
+            ("layers", 2., 8.),
+            ("tracks", 2., 5.),
+            ("tracks", 8., 2.),
+            ("layers", 10. - 1. / 30., 1. / 30.),
+        ] {
+            p.ui_state.timeline =
+                pm_model::json::parse(&format!(r#"{{"mode":"{mode}"}}"#)).unwrap();
             let commands = super::add_text(&p, "title", [0., 0.], None, time);
             assert!((duration(&p, &commands) - expected).abs() < 1e-8);
             let plan = crate::layer_commands::command_plan("newText", &[], &p, time).unwrap();
-            let menu_expected = if mode == "layers" { expected.max(1.) } else { expected };
+            let menu_expected = if mode == "layers" {
+                expected.max(1.)
+            } else {
+                expected
+            };
             assert!((duration(&p, &plan.commands) - menu_expected).abs() < 1e-8);
         }
     }
@@ -1704,9 +1725,14 @@ mod tests {
     /// is the lowest free one above the topmost it overlaps: V4, not V2.
     #[test]
     fn pm512_viewer_text_in_tracks_goes_on_the_track_above_the_topmost_it_overlaps() {
-        use pm_kernel::{Call, Caller, Command, KernelActor, KernelConfig, LayerCommand, OpenSource, Request, WriteBody};
+        use pm_kernel::{
+            Call, Caller, Command, KernelActor, KernelConfig, LayerCommand, OpenSource, Request,
+            WriteBody,
+        };
         let solid = |id: &str, from: f64, dur: f64, track: u32| {
-            format!(r##"{{"id":"{id}","name":"{id}","type":"solid","from":{from},"dur":{dur},"on":true,"track":{track},"d":{{"color":"#ff0000","w":100,"h":100}},"p":{{}}}}"##)
+            format!(
+                r##"{{"id":"{id}","name":"{id}","type":"solid","from":{from},"dur":{dur},"on":true,"track":{track},"d":{{"color":"#ff0000","w":100,"h":100}},"p":{{}}}}"##
+            )
         };
         let project = pm_model::json::parse(&format!(
             r##"{{"id":"P","compId":"C","name":"T","w":200,"h":100,"fps":30,"dur":30,"comps":{{}},"assets":{{}},"layers":[{},{},{},{}]}}"##,
@@ -1718,28 +1744,58 @@ mod tests {
         .unwrap();
         let actor = KernelActor::spawn(KernelConfig::default());
         let kernel = actor.handle();
-        kernel.open("P", OpenSource::Untitled(project)).wait().unwrap().unwrap();
+        kernel
+            .open("P", OpenSource::Untitled(project))
+            .wait()
+            .unwrap()
+            .unwrap();
         let transact = |commands: Vec<Command>| {
-            let call = Call::Transact { label: Some("Edit".into()), expected_revision: None, body: WriteBody::Commands(commands) };
-            kernel.call("P", Request::new(Caller::native(), call)).wait().unwrap().unwrap();
+            let call = Call::Transact {
+                label: Some("Edit".into()),
+                expected_revision: None,
+                body: WriteBody::Commands(commands),
+            };
+            kernel
+                .call("P", Request::new(Caller::native(), call))
+                .wait()
+                .unwrap()
+                .unwrap();
         };
-        transact(vec![LayerCommand::Delete { layer_ids: vec!["v2".into()] }.into()]);
+        transact(vec![
+            LayerCommand::Delete {
+                layer_ids: vec!["v2".into()],
+            }
+            .into(),
+        ]);
         let mut p = (*kernel.published("P").unwrap()).clone();
         p.ui_state.timeline = pm_model::json::parse(r#"{"mode":"tracks"}"#).unwrap();
         let commands = super::add_text(&p, "title", [0., 0.], None, 11.);
-        let Command::Layer(LayerCommand::Add(add)) = &commands[0] else { panic!("text add") };
-        assert_eq!(add.index, Some(0), "directly above the still, the topmost it overlaps");
+        let Command::Layer(LayerCommand::Add(add)) = &commands[0] else {
+            panic!("text add")
+        };
+        assert_eq!(
+            add.index,
+            Some(0),
+            "directly above the still, the topmost it overlaps"
+        );
         assert_eq!(add.track, Some(3), "the lowest free track above V3's still");
         transact(commands);
         let p = kernel.published("P").unwrap();
         let index = pm_panel_timeline::TimelineIndex::from_snapshot(&p.snapshot);
         let order: Vec<_> = index.layers.iter().map(|l| l.id.as_str()).collect();
-        assert_eq!(order, ["title", "still", "a", "b"], "render order, top first");
+        assert_eq!(
+            order,
+            ["title", "still", "a", "b"],
+            "render order, top first"
+        );
         let track = |id: &str| index.layer(id).unwrap().preferred_track;
         assert!(track("title") > track("still") && track("still") > track("a"));
         let layout = pm_panel_timeline::tracks::layout(&index, &Default::default());
         let lane = |id: &str| layout.item(id).unwrap().lane;
-        assert_eq!([lane("title"), lane("still"), lane("a"), lane("b")], [3, 2, 0, 0]);
+        assert_eq!(
+            [lane("title"), lane("still"), lane("a"), lane("b")],
+            [3, 2, 0, 0]
+        );
     }
     fn layout() -> Layout {
         // Two lines: "ab" at y 0 and "cd" at y 20; 10 px per character.
@@ -1764,19 +1820,77 @@ mod tests {
     #[test]
     fn typed_keys_are_never_replaced_by_an_older_read() {
         // The editor has "Hell" while the change for the last "l" waits.
-        assert!(!super::outside_text("Hel", "Hell", "Hel", false, false, 12, Some(10)));
+        assert!(!super::outside_text(
+            "Hel",
+            "Hell",
+            "Hel",
+            false,
+            false,
+            12,
+            Some(10)
+        ));
         // A write is on its way, or the input method is composing.
-        assert!(!super::outside_text("Hel", "Hell", "Hell", true, false, 12, Some(10)));
-        assert!(!super::outside_text("Hel", "Hell", "Hell", false, true, 12, Some(10)));
+        assert!(!super::outside_text(
+            "Hel",
+            "Hell",
+            "Hell",
+            true,
+            false,
+            12,
+            Some(10)
+        ));
+        assert!(!super::outside_text(
+            "Hel",
+            "Hell",
+            "Hell",
+            false,
+            true,
+            12,
+            Some(10)
+        ));
         // The write completed while an older publication was being read.
-        assert!(!super::outside_text("Hel", "Hell", "Hell", false, false, 9, Some(10)));
-        assert!(!super::outside_text("Hel", "Hell", "Hell", false, false, 10, Some(10)));
+        assert!(!super::outside_text(
+            "Hel",
+            "Hell",
+            "Hell",
+            false,
+            false,
+            9,
+            Some(10)
+        ));
+        assert!(!super::outside_text(
+            "Hel",
+            "Hell",
+            "Hell",
+            false,
+            false,
+            10,
+            Some(10)
+        ));
     }
     #[test]
     fn an_outside_edit_can_replace_idle_text() {
-        assert!(super::outside_text("He", "Hell", "Hell", false, false, 11, Some(10)));
-        assert!(super::outside_text("He", "Hell", "Hell", false, false, 10, None));
-        assert!(!super::outside_text("Hell", "Hell", "Hell", false, false, 11, Some(10)));
+        assert!(super::outside_text(
+            "He",
+            "Hell",
+            "Hell",
+            false,
+            false,
+            11,
+            Some(10)
+        ));
+        assert!(super::outside_text(
+            "He", "Hell", "Hell", false, false, 10, None
+        ));
+        assert!(!super::outside_text(
+            "Hell",
+            "Hell",
+            "Hell",
+            false,
+            false,
+            11,
+            Some(10)
+        ));
     }
     #[test]
     fn carets_and_hits_follow_the_engine_lines() {

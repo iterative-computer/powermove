@@ -3,7 +3,7 @@
   const email = $derived(data.who.state === 'not-admin' ? data.who.email : null);
 </script>
 
-<svelte:head><title>Not an admin · Powermove</title></svelte:head>
+<svelte:head><title>Not an admin · Forge</title></svelte:head>
 
 <header class="heading">
   <h1>Not an admin</h1>

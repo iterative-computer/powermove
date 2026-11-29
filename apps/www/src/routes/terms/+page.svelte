@@ -2,14 +2,15 @@
   import Header from '$lib/Header.svelte';
   import Footer from '$lib/Footer.svelte';
   import { GITHUB } from '$lib/links';
+  import { absolute } from '$lib/site';
 
   const updated = 'September 21, 2026';
 </script>
 
 <svelte:head>
-  <title>Terms of Service · Powermove</title>
-  <meta name="description" content="The terms for using Powermove. Short version: it's free, open source, provided as is, and you're responsible for what you make with it and for your AI provider accounts." />
-  <link rel="canonical" href="https://trypowermove.com/terms" />
+  <title>Terms of Service · Forge</title>
+  <meta name="description" content="The terms for using Forge. Short version: it's free, open source, provided as is, and you're responsible for what you make with it and for your AI provider accounts." />
+  <link rel="canonical" href={absolute('/terms')} />
 </svelte:head>
 
 <Header />
@@ -19,16 +20,16 @@
   <p class="meta">Last updated {updated}</p>
 
   <h2>Who we are</h2>
-  <p>Powermove is made by Iterative Computer. By downloading or using the app, or using trypowermove.com, you agree to these terms. If you don't agree, don't use it.</p>
+  <p>Forge is made by Iterative Computer. By downloading or using the app, or using this website, you agree to these terms. If you don't agree, don't use it.</p>
 
   <h2>License</h2>
   <p>
-    The Powermove source code is available <a href={GITHUB} target="_blank" rel="noopener">on GitHub</a> under the <a href="https://www.gnu.org/licenses/agpl-3.0.html" target="_blank" rel="noopener">GNU Affero General Public License v3.0</a>. That license controls what you may do with the code, including running, studying, modifying, redistributing, and hosting it for others. These terms cover your use of the built app and this website, and add nothing that restricts rights the AGPL grants you. Where these terms and the AGPL conflict about the code, the AGPL wins.
+    The Forge source code is available <a href={GITHUB} target="_blank" rel="noopener">on GitHub</a> under the <a href="https://www.gnu.org/licenses/agpl-3.0.html" target="_blank" rel="noopener">GNU Affero General Public License v3.0</a>. That license controls what you may do with the code, including running, studying, modifying, redistributing, and hosting it for others. These terms cover your use of the built app and this website, and add nothing that restricts rights the AGPL grants you. Where these terms and the AGPL conflict about the code, the AGPL wins.
   </p>
 
   <h2>Your content</h2>
   <p>
-    Projects, media, and exports you create with Powermove belong to you. We don't receive them and claim no rights to them. You're responsible for having the rights to any media you import and for anything you publish.
+    Projects, media, and exports you create with Forge belong to you. We don't receive them and claim no rights to them. You're responsible for having the rights to any media you import and for anything you publish.
   </p>
 
   <h2>AI providers</h2>
@@ -40,21 +41,21 @@
   </p>
 
   <h2>Acceptable use</h2>
-  <p>Don't use Powermove to violate any law, infringe anyone's rights, create content that harasses or deceives people, or interfere with the website, GitHub releases, or other users.</p>
+  <p>Don't use Forge to violate any law, infringe anyone's rights, create content that harasses or deceives people, or interfere with the website, GitHub releases, or other users.</p>
 
   <h2>No warranty</h2>
   <p>
-    Powermove is provided "as is" and "as available," without warranties of any kind, express or implied, including fitness for a particular purpose and non-infringement. The agent can create, modify, and delete files in your projects. Keep backups. We don't promise the software will be error-free or that updates will always be available.
+    Forge is provided "as is" and "as available," without warranties of any kind, express or implied, including fitness for a particular purpose and non-infringement. The agent can create, modify, and delete files in your projects. Keep backups. We don't promise the software will be error-free or that updates will always be available.
   </p>
 
   <h2>Limitation of liability</h2>
   <p>
-    To the fullest extent permitted by law, Iterative Computer and its contributors are not liable for any indirect, incidental, special, consequential, or punitive damages, or for lost data, lost profits, or the cost of substitute services, arising from your use of Powermove. Our total liability for any claim is limited to the amount you paid us for the software, which is currently zero.
+    To the fullest extent permitted by law, Iterative Computer and its contributors are not liable for any indirect, incidental, special, consequential, or punitive damages, or for lost data, lost profits, or the cost of substitute services, arising from your use of Forge. Our total liability for any claim is limited to the amount you paid us for the software, which is currently zero.
   </p>
 
   <h2>Changes and termination</h2>
   <p>
-    We may update these terms or stop distributing Powermove at any time. Changes take effect when posted here with a new date. You can stop using the app whenever you like, and the source license continues to apply to the code regardless.
+    We may update these terms or stop distributing Forge at any time. Changes take effect when posted here with a new date. You can stop using the app whenever you like, and the source license continues to apply to the code regardless.
   </p>
 
   <h2>Governing law</h2>

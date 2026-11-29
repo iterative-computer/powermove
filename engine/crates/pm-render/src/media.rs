@@ -2620,18 +2620,29 @@ impl MediaCache {
         let budget = self.effective_image_budget();
         self.image_seen
             .retain(|key, _| self.images.contains_key(key));
-        while self.image_bytes() > budget {
-            let Some(key) = self
-                .image_seen
-                .iter()
-                .filter(|(_, at)| **at < floor)
-                .min_by_key(|(_, at)| **at)
-                .map(|(k, _)| k.clone())
-            else {
+        let mut bytes = self.image_bytes();
+        if bytes <= budget {
+            self.recount();
+            return;
+        }
+        // Evict in one least-recently-used order. Scanning the whole cache
+        // for each victim made scrubbing quadratic exactly when the cache was
+        // fullest.
+        let mut order: Vec<_> = self
+            .image_seen
+            .iter()
+            .filter(|(_, at)| **at < floor)
+            .map(|(key, at)| (*at, key.clone()))
+            .collect();
+        order.sort_unstable_by_key(|(at, _)| *at);
+        for (_, key) in order {
+            if bytes <= budget {
                 break;
-            };
-            self.images.remove(&key);
-            self.image_seen.remove(&key);
+            }
+            if let Some(image) = self.images.remove(&key) {
+                bytes -= image.bytes();
+                self.image_seen.remove(&key);
+            }
         }
         self.recount();
     }
@@ -2649,21 +2660,26 @@ impl MediaCache {
                 bytes -= target.bytes();
                 continue;
             }
-            let Some(key) = self
+            break;
+        }
+        if bytes > budget {
+            // As with stills, choose all victims from one oldest-first order
+            // instead of rescanning the whole frame cache for every eviction.
+            let mut order: Vec<_> = self
                 .frames
                 .iter()
                 .filter(|(_, frame)| Some(frame.entry_epoch) != keep)
-                .min_by_key(|(_, frame)| frame.entry_epoch)
-                .map(|(key, _)| key.clone())
-            else {
-                break;
-            };
-            bytes -= self
-                .frames
-                .remove(&key)
-                .expect("selected above")
-                .target
-                .bytes();
+                .map(|(key, frame)| (frame.entry_epoch, key.clone()))
+                .collect();
+            order.sort_unstable_by_key(|(epoch, _)| *epoch);
+            for (_, key) in order {
+                if bytes <= budget {
+                    break;
+                }
+                if let Some(frame) = self.frames.remove(&key) {
+                    bytes -= frame.target.bytes();
+                }
+            }
         }
         self.recount();
     }

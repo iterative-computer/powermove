@@ -526,8 +526,8 @@ pub fn preview_strip_trim(
         match command {
             super::Command::Timing(
                 timing @ (TimingCommand::TrimIn { .. }
-                    | TimingCommand::TrimOut { .. }
-                    | TimingCommand::PinTracks { .. }),
+                | TimingCommand::TrimOut { .. }
+                | TimingCommand::PinTracks { .. }),
             ) => timing.plan(&mut cx)?,
             _ => return Err(CommandError::Invalid("Expected a strip trim.".into())),
         }
@@ -542,7 +542,9 @@ fn trim(cx: &mut Cx<'_>, layer_ids: &[String], time: f64, start: bool) -> Result
     let mut targets = Vec::with_capacity(layer_ids.len());
     for id in layer_ids {
         let loc = match &locations {
-            Some(locations) => locations.get(id.as_str()).cloned()
+            Some(locations) => locations
+                .get(id.as_str())
+                .cloned()
                 .ok_or_else(|| CommandError::LayerNotFound(id.clone()))?,
             None => cx.find(id)?,
         };
@@ -924,8 +926,11 @@ fn split(
     let mut tails_before: HashMap<usize, Vec<Value>> = HashMap::new();
     let mut changed = false;
     let mut transition_tails = Vec::new();
-    let mut root_rewires: Vec<(HashSet<String>, HashMap<String, String>, Vec<(String, String)>)> =
-        Vec::new();
+    let mut root_rewires: Vec<(
+        HashSet<String>,
+        HashMap<String, String>,
+        Vec<(String, String)>,
+    )> = Vec::new();
 
     for (root, ids) in root_sets {
         let hierarchy_indices: Vec<usize> = layers
@@ -1032,9 +1037,7 @@ fn split(
             };
             let l = &mut layers[idx];
             for field in ["group", "parent", "matteSource"] {
-                let target = values::text(l, field)
-                    .and_then(|v| tail_by.get(v))
-                    .cloned();
+                let target = values::text(l, field).and_then(|v| tail_by.get(v)).cloned();
                 if let Some(target) = target.filter(|x| Some(x.as_str()) != values::text(l, field))
                 {
                     values::obj(l).insert(field, values::s(&target));

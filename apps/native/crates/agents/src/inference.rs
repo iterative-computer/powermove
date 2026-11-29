@@ -39,16 +39,16 @@ pub const TEST_ENDPOINT: &str = "PM_AERO_ENDPOINT";
 /// debug build; a release build never lists or runs it).
 pub const FAKE_MODEL: &str = "fake/model";
 /// The prefix of every Aero model id: the catalogue's, never a saved one
-/// from before Aero ran only on Powermove inference.
+/// from before Aero ran only on Forge inference.
 pub const CATALOGUE: &str = "pm/";
 /// What the test endpoint is sent instead of the person's session.
 pub const DEVELOPMENT_CREDENTIAL: &str = "pm-aero-development";
 /// How long a billing or catalogue read may stay silent.
 const READ_IDLE: Duration = Duration::from_secs(15);
-pub const SIGN_IN: &str = "Sign in to Powermove to use Aero.";
-const SIGN_IN_AGAIN: &str = "Your Powermove session ended. Sign in to Powermove again to use Aero.";
+pub const SIGN_IN: &str = "Sign in to Forge to use Aero.";
+const SIGN_IN_AGAIN: &str = "Your Forge session ended. Sign in to Forge again to use Aero.";
 
-/// The signed-in Powermove account (the app's Cloud session).
+/// The signed-in Forge account (the app's Cloud session).
 #[derive(Clone, PartialEq, Eq)]
 pub struct Session {
     /// The API origin the session belongs to (`https://cloud.trypowermove.com`).
@@ -62,11 +62,11 @@ impl std::fmt::Debug for Session {
             .finish_non_exhaustive()
     }
 }
-/// The app's Powermove account, as Aero reads it: the session, read each
+/// The app's Forge account, as Aero reads it: the session, read each
 /// time it is asked for (a sign-out or another account is seen at once).
 pub trait PowermoveAccount: Send + Sync + std::fmt::Debug {
     fn session(&self) -> Option<Session>;
-    /// Powermove refused this session (401): the app forgets it, as Sign
+    /// Forge refused this session (401): the app forgets it, as Sign
     /// Out does, and shows signed out everywhere.
     fn ended(&self) {}
 }
@@ -126,17 +126,17 @@ pub enum Standing {
     #[default]
     Checking,
     SignedOut,
-    /// Signed in on Free (or a cancelled plan): Aero needs Aerolite or Aero.
+    /// Signed in on Free (or a cancelled plan): Aero needs Forge Aerolite or Aero.
     Free(Billing),
     Ready {
         billing: Billing,
         models: Vec<Model>,
     },
-    /// Powermove couldn't be reached or answered something unreadable.
+    /// Forge couldn't be reached or answered something unreadable.
     Unreachable(String),
 }
 /// What the picker and the panel say on Free.
-pub const NEEDS_PLAN: &str = "Subscribe to Aerolite.";
+pub const NEEDS_PLAN: &str = "Subscribe to Forge Aerolite.";
 
 /// The test endpoint, when `development` (a debug build with the switch on)
 /// and it names plain HTTP on 127.0.0.1 with a port, nothing else.
@@ -223,7 +223,7 @@ fn route(env: &Environment, session: &Session, idle: Duration) -> Result<Route, 
     let net = env
         .net
         .clone()
-        .ok_or("Powermove's network client is unavailable.")?;
+        .ok_or("Forge's network client is unavailable.")?;
     // The person's session never goes to a development fake.
     if net.rerouted(&format!("{origin}{PATH}")) || net.rerouted(&format!("{origin}{BILLING}")) {
         return Err("Aero never goes through the development fakes. Use PM_AERO_ENDPOINT.".into());
@@ -274,7 +274,7 @@ pub fn standing(env: &Environment) -> Standing {
             },
         )
     };
-    let unreachable = || Standing::Unreachable("Aero couldn’t reach Powermove. Try again.".into());
+    let unreachable = || Standing::Unreachable("Aero couldn’t reach Forge. Try again.".into());
     let Ok((status, body)) = get(BILLING) else {
         return unreachable();
     };
@@ -287,21 +287,19 @@ pub fn standing(env: &Environment) -> Standing {
     match parse_billing(status, &body) {
         Ok(BillingAnswer::SignedOut) => ended(),
         Ok(BillingAnswer::Missing) => {
-            Standing::Unreachable("Aero isn’t available on Powermove yet.".into())
+            Standing::Unreachable("Aero isn’t available on Forge yet.".into())
         }
         Ok(BillingAnswer::Billing(billing)) if !billing.subscribed() => Standing::Free(billing),
         Ok(BillingAnswer::Billing(billing)) => match get(&format!("{PATH}/models")) {
             Ok((200, body)) => match parse_models(&body) {
                 Ok(models) => Standing::Ready { billing, models },
-                Err(_) => {
-                    Standing::Unreachable("Aero couldn’t read its models from Powermove.".into())
-                }
+                Err(_) => Standing::Unreachable("Aero couldn’t read its models from Forge.".into()),
             },
             Ok((401, _)) => ended(),
             Ok((403, _)) => Standing::SignedOut,
             _ => unreachable(),
         },
-        Err(_) => Standing::Unreachable("Aero couldn’t read your plan from Powermove.".into()),
+        Err(_) => Standing::Unreachable("Aero couldn’t read your plan from Forge.".into()),
     }
 }
 
@@ -346,11 +344,14 @@ pub fn parse_billing(status: u16, body: &[u8]) -> Result<BillingAnswer, String> 
     let count = |v: &Value, name: &str| v.as_u64().ok_or(format!("billing is missing {name}"));
     let plan = match value.get("plan").ok_or("billing is missing plan")? {
         Value::Null => None,
-        plan => Some(Plan {
-            id: id(&plan["id"], "plan.id")?,
-            name: text(&plan["name"], "plan.name")?,
-            price_cents: count(&plan["priceCents"], "plan.priceCents")?,
-        }),
+        plan => {
+            let plan_id = id(&plan["id"], "plan.id")?;
+            Some(Plan {
+                name: plan_display_name(&plan_id, text(&plan["name"], "plan.name")?),
+                id: plan_id,
+                price_cents: count(&plan["priceCents"], "plan.priceCents")?,
+            })
+        }
     };
     let status = match value.get("status").ok_or("billing is missing status")? {
         Value::Null => None,
@@ -397,9 +398,10 @@ pub fn parse_billing(status: u16, body: &[u8]) -> Result<BillingAnswer, String> 
         .ok_or("billing is missing plans")?
         .iter()
         .map(|p| {
+            let plan_id = id(&p["id"], "plans.id")?;
             Ok(PlanOffer {
-                id: id(&p["id"], "plans.id")?,
-                name: text(&p["name"], "plans.name")?,
+                name: plan_display_name(&plan_id, text(&p["name"], "plans.name")?),
+                id: plan_id,
                 price_cents: count(&p["priceCents"], "plans.priceCents")?,
                 credits: count(&p["credits"], "plans.credits")?,
             })
@@ -416,6 +418,15 @@ pub fn parse_billing(status: u16, body: &[u8]) -> Result<BillingAnswer, String> 
         daily,
         plans,
     }))
+}
+/// The v1 billing API still calls the paid tier plain `Aerolite`. Show the
+/// current product plan name while leaving every other backend/custom name as sent.
+fn plan_display_name(id: &str, name: String) -> String {
+    if id == "aerolite" && name == "Aerolite" {
+        "Forge Aerolite".into()
+    } else {
+        name
+    }
 }
 /// `YYYY-MM-DD`.
 fn date(s: &str) -> Option<Day> {
@@ -435,7 +446,7 @@ fn calendar_day(iso: &str) -> Option<Day> {
 }
 
 /// `GET /models`'s answer: an OpenAI-shaped list (`data[].id`), each entry
-/// optionally with Powermove's `name`, `efforts`, `defaultEffort` and
+/// optionally with Forge's `name`, `efforts`, `defaultEffort` and
 /// `context`. Ids come back in the catalogue's namespace (`pm/<id>`).
 pub fn parse_models(body: &[u8]) -> Result<Vec<Model>, String> {
     let value: Value = serde_json::from_slice(body).map_err(|_| "models is not JSON")?;
@@ -591,7 +602,7 @@ pub fn grouped(n: u64) -> String {
 }
 
 /// The model edge for catalogue model `model` at `effort`, paid by the
-/// Powermove account signed in now, or why it can't run.
+/// Forge account signed in now, or why it can't run.
 pub fn live(env: &Environment, model: &str, effort: &str) -> Result<Live, String> {
     live_in(env, model, effort, None)
 }
@@ -658,8 +669,8 @@ pub fn live_in(
     })
 }
 /// Why a thread's model can't run: it names none of the catalogue's.
-pub const CHOOSE: &str = "Choose a model for Aero from Powermove’s catalogue.";
-pub const CHANGED: &str = "The Powermove account changed during this turn. Send it again.";
+pub const CHOOSE: &str = "Choose a model for Aero from Forge’s catalogue.";
+pub const CHANGED: &str = "The Forge account changed during this turn. Send it again.";
 
 /// The core's connection to Aero's Chat Completions: the picked level as
 /// `reasoning_effort` (none sent for no level). Tool choice is left to the
@@ -731,7 +742,7 @@ mod tests {
     #[test]
     fn the_billing_contract_reads_a_plan_its_credits_days_and_reset() {
         let b = billing(AEROLITE);
-        assert_eq!(b.plan.as_ref().unwrap().name, "Aerolite");
+        assert_eq!(b.plan.as_ref().unwrap().name, "Forge Aerolite");
         assert_eq!(b.plan.as_ref().unwrap().price_cents, 999);
         assert_eq!(b.status, Some(Status::Active));
         assert!(b.subscribed());
@@ -745,7 +756,7 @@ mod tests {
             b.facts(),
             [
                 ("Credits".to_owned(), "812 of 1,000 left".to_owned()),
-                ("Plan".to_owned(), "Aerolite".to_owned()),
+                ("Plan".to_owned(), "Forge Aerolite".to_owned()),
                 ("Resets".to_owned(), "Dec 25".to_owned()),
             ]
         );
@@ -875,7 +886,7 @@ mod tests {
         assert_eq!(live(&env, FAKE_MODEL, "").err().as_deref(), Some(CHOOSE));
     }
 
-    /// P1 (Sol, PM-750): a model id saved before Aero ran only on Powermove
+    /// P1 (Sol, PM-750): a model id saved before Aero ran only on Forge
     /// (an old OpenAI, Anthropic, ChatGPT or Custom route) never runs; only
     /// the catalogue's namespaced ids do.
     #[test]
@@ -1107,7 +1118,7 @@ mod tests {
         let billing = |included, remaining| Billing {
             plan: Some(Plan {
                 id: "aerolite".into(),
-                name: "Aerolite".into(),
+                name: "Forge Aerolite".into(),
                 price_cents: 999,
             }),
             status: Some(Status::Active),

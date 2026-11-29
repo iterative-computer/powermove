@@ -666,7 +666,8 @@ pub fn ease_preset(keys: &[Value], index: usize) -> Option<&'static str> {
     let named = |name: &'static str| (name != "custom").then_some(name);
     // v1's own handles: a non-numeric track's, or a key not yet adopted
     // into the AE model (no interpolation of its own).
-    let legacy = key.get("outInterp").is_none() && (key.get("eo").is_some() || key.get("ei").is_some());
+    let legacy =
+        key.get("outInterp").is_none() && (key.get("eo").is_some() || key.get("ei").is_some());
     if legacy || !keys.iter().all(|k| track::numeric(k.get("v"))) {
         let handle = |field: &str, default: [f64; 2]| {
             key.get(field)
@@ -705,8 +706,20 @@ pub fn ease_preset(keys: &[Value], index: usize) -> Option<&'static str> {
             pm_eval::temporal::unit_handle_from_ease(ease, dt, dv, side)
         }
     };
-    let eo = handle(e.out_interp, e.out_ease, span(other(1).or_else(|| other(-1))), Side::Out, [0., 0.])?;
-    let ei = handle(e.in_interp, e.in_ease, span(other(-1).or_else(|| other(1))), Side::In, [1., 1.])?;
+    let eo = handle(
+        e.out_interp,
+        e.out_ease,
+        span(other(1).or_else(|| other(-1))),
+        Side::Out,
+        [0., 0.],
+    )?;
+    let ei = handle(
+        e.in_interp,
+        e.in_ease,
+        span(other(-1).or_else(|| other(1))),
+        Side::In,
+        [1., 1.],
+    )?;
     named(pm_eval::easing::name_of(eo, ei))
 }
 
@@ -923,23 +936,24 @@ fn insert_preserving_segment(
         return None;
     }
 
-    let handle_to_ease = |key_pt: TimeValue, ctrl_pt: TimeValue, dt: f64, side: Side, fallback_speed: f64| {
-        let reach = match side {
-            Side::Out => ctrl_pt.t - key_pt.t,
-            Side::In => key_pt.t - ctrl_pt.t,
+    let handle_to_ease =
+        |key_pt: TimeValue, ctrl_pt: TimeValue, dt: f64, side: Side, fallback_speed: f64| {
+            let reach = match side {
+                Side::Out => ctrl_pt.t - key_pt.t,
+                Side::In => key_pt.t - ctrl_pt.t,
+            };
+            let rise = match side {
+                Side::Out => ctrl_pt.v - key_pt.v,
+                Side::In => key_pt.v - ctrl_pt.v,
+            };
+            let influence = clamp_influence((reach.max(0.0) / dt) * 100.0);
+            let speed = if reach.abs() > EPSILON {
+                rise / reach
+            } else {
+                fallback_speed
+            };
+            make_ease(speed, influence)
         };
-        let rise = match side {
-            Side::Out => ctrl_pt.v - key_pt.v,
-            Side::In => key_pt.v - ctrl_pt.v,
-        };
-        let influence = clamp_influence((reach.max(0.0) / dt) * 100.0);
-        let speed = if reach.abs() > EPSILON {
-            rise / reach
-        } else {
-            fallback_speed
-        };
-        make_ease(speed, influence)
-    };
 
     let a_out_fallback = pm_eval::temporal::resolved_out_ease(&a, &b).speed;
     let b_in_fallback = pm_eval::temporal::resolved_in_ease(&a, &b).speed;

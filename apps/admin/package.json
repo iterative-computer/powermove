@@ -3,7 +3,7 @@
   "license": "AGPL-3.0-or-later",
   "version": "0.0.0",
   "private": true,
-  "description": "Powermove admin panel (SvelteKit on Cloudflare Workers) at admin.trypowermove.com.",
+  "description": "Forge admin panel (SvelteKit on Cloudflare Workers) at admin.trypowermove.com.",
   "type": "module",
   "scripts": {
     "dev": "vite dev",

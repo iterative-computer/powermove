@@ -666,7 +666,11 @@ pub fn registered_transition(
             if p.get("defaultFrom").is_some() {
                 return None;
             }
-            let kind = p.get("type").and_then(Value::as_str).unwrap_or("number").to_owned();
+            let kind = p
+                .get("type")
+                .and_then(Value::as_str)
+                .unwrap_or("number")
+                .to_owned();
             Some(ParamDefinition {
                 key: p.get("k")?.as_str()?.to_owned(),
                 reference: kind == "layer" || kind == "texture",

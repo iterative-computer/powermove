@@ -29,7 +29,7 @@
     },
     {
       id: 'aerolite',
-      name: 'Powermove Aerolite',
+      name: 'Forge Aerolite',
       price: '$9.99',
       period: 'per month',
       note: 'Built-in intelligence.',

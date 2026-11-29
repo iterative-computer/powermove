@@ -12,7 +12,7 @@ import type { CallStart } from '../src/aero/call';
 import type { Data } from '../src/db/client';
 
 const chat = (s: Stack, body: Record<string, unknown>, id: string) =>
-  s.request('/v2/aero/chat/completions', { json: { stream: true, stream_options: { include_usage: true }, ...body } }, { ...s.user.headers, 'X-Powermove-Request-Id': id });
+  s.request('/v2/aero/chat/completions', { json: { stream: true, stream_options: { include_usage: true }, ...body } }, { ...s.user.headers, 'X-Forge-Request-Id': id });
 const keyOf = (s: Stack, id: string) => `request:${s.user.id}:${id}`;
 const rowFor = async (data: Data, s: Stack, id: string) => (await data.db.select().from(creditLedger).where(eq(creditLedger.idempotencyKey, keyOf(s, id))))[0];
 /** Reads a stream until `marker` shows up, then hangs up. */

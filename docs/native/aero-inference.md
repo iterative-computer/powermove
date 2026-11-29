@@ -1,19 +1,19 @@
 # Aero inference API
 
-Aero, Powermove's own agent, runs only on Powermove inference and is paid for by
-the person's Powermove plan. There are no bring-your-own keys and no custom
+Aero, Forge's own agent, runs only on Forge inference and is paid for by
+the person's Forge plan. There are no bring-your-own keys and no custom
 endpoint. Claude Code and Codex keep their own sign-ins and keys.
 
 The backend is `apps/cloud`. Everything is under `{origin}/v2`, with
-`Authorization: Bearer <Powermove session>`. `/v1/aero/*` answers 404.
+`Authorization: Bearer <Forge session>`. `/v1/aero/*` answers 404.
 
 ## Plans and credits
 
 | Plan | Credits a month |
 |---|---|
 | Free | none |
-| Aerolite | 1,000 |
-| Aero | 2,500 |
+| Forge Aerolite | 1,000 |
+| Forge Aero | 2,500 |
 
 - Credits are granted when a billing period's invoice is paid and reset every
   month: they don't roll over. An upgrade mid-period tops the period up to the
@@ -28,13 +28,13 @@ The backend is `apps/cloud`. Everything is under `{origin}/v2`, with
 `GET /v2/billing`
 
 ```json
-{ "plan": {"id": "aerolite", "name": "Aerolite", "priceCents": 999, "interval": "month"},
+{ "plan": {"id": "aerolite", "name": "Forge Aerolite", "priceCents": 999, "interval": "month"},
   "status": "active", "cancelAtPeriodEnd": false,
   "credits": {"included": 1000, "used": 188, "remaining": 812},
   "period": {"start": "2026-11-25T00:00:00.000Z", "end": "2026-12-25T00:00:00.000Z"},
   "daily": [{"date": "2026-11-25", "credits": 40}],
-  "plans": [{"id": "aerolite", "name": "Aerolite", "priceCents": 999, "credits": 1000},
-            {"id": "aero", "name": "Aero", "priceCents": 1999, "credits": 2500}] }
+  "plans": [{"id": "aerolite", "name": "Forge Aerolite", "priceCents": 999, "credits": 1000},
+            {"id": "aero", "name": "Forge Aero", "priceCents": 1999, "credits": 2500}] }
 ```
 
 - No plan: `plan: null`, `status: null` (or `"canceled"` after a plan ended),

@@ -26,7 +26,7 @@ fn project_name(store: &LibraryStore, id: &str) -> String {
 /// `env/<extension>.env/<KEY>` shows as its extension. Keys stay private.
 fn sign_in_name(id: &str) -> String {
     if id == "cloud/session" || id.starts_with("cloud/human/") {
-        "Powermove Cloud".into()
+        "Forge Cloud".into()
     } else if id == "agent-provider" {
         "Agent provider".into()
     } else {

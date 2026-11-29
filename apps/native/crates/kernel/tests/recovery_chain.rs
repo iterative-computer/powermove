@@ -1062,7 +1062,11 @@ fn a_duplicated_copy_does_not_take_over_its_project() {
             .shell(ShellCall::PrepareOpen {
                 id: id.into(),
                 source: SessionSource::Library {
-                    profile: if id == "sync" { orig.0.clone() } else { root.0.clone() },
+                    profile: if id == "sync" {
+                        orig.0.clone()
+                    } else {
+                        root.0.clone()
+                    },
                     project: id.into(),
                 },
                 electron_profile: None,
@@ -1160,7 +1164,10 @@ fn a_closed_project_is_renamed_unless_it_has_unsaved_work() {
         k.durability_barrier().unwrap();
     }
     let mut k = kernel(&root.0);
-    assert!(matches!(rename(&mut k, "Other"), ShellReply::HasUnsavedWork));
+    assert!(matches!(
+        rename(&mut k, "Other"),
+        ShellReply::HasUnsavedWork
+    ));
     assert_eq!(row_name(), "Base");
     let ShellReply::RecoveryRequired { ticket, .. } = prepare(&mut k) else {
         panic!("the unsaved work was not offered");
@@ -1279,7 +1286,10 @@ fn a_rename_keeps_the_projects_place_and_date() {
     k.durability_barrier().unwrap();
     assert_eq!(store().renamed("film").unwrap(), None);
     let p = store().load("film").unwrap().unwrap();
-    assert_eq!(p.project.get("name").and_then(Value::as_str), Some("Renamed"));
+    assert_eq!(
+        p.project.get("name").and_then(Value::as_str),
+        Some("Renamed")
+    );
     // Renamed again while closed: marked, the body untouched; a save writes
     // the name into the body, and the mark comes off.
     let saved = body();
@@ -1300,7 +1310,11 @@ fn a_rename_keeps_the_projects_place_and_date() {
     assert_eq!(store().renamed("film").unwrap(), None);
     let p = store().load("film").unwrap().unwrap();
     assert_eq!(p.project.get("name").and_then(Value::as_str), Some("Again"));
-    assert!(rows().iter().any(|(id, name, _)| id == "film" && name == "Again"));
+    assert!(
+        rows()
+            .iter()
+            .any(|(id, name, _)| id == "film" && name == "Again")
+    );
 }
 
 /// A body saved while its project is in the Trash (quit compaction of
@@ -1309,9 +1323,8 @@ fn a_rename_keeps_the_projects_place_and_date() {
 #[test]
 fn a_body_saved_in_the_trash_names_its_row_and_takes_off_a_renames_mark() {
     let root = TempDir::new("rename-trash");
-    let writer = || {
-        pm_kernel::persistence::LibraryWriter::open(&root.0, DiskFormat::V1_2, None).unwrap()
-    };
+    let writer =
+        || pm_kernel::persistence::LibraryWriter::open(&root.0, DiskFormat::V1_2, None).unwrap();
     let named = |name: &str| {
         let mut project = value();
         let m = project.as_object_mut().unwrap();
@@ -1337,7 +1350,12 @@ fn a_body_saved_in_the_trash_names_its_row_and_takes_off_a_renames_mark() {
         w.compact_project("film", named("C"), Value::Null, Value::Null, Value::Null)
             .unwrap();
         let store = w.store();
-        let row = store.trash().unwrap().into_iter().find(|r| r.id == "film").unwrap();
+        let row = store
+            .trash()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.id == "film")
+            .unwrap();
         assert_eq!(row.name, "C", "the trashed row says what the body says");
         assert_eq!(store.renamed("film").unwrap(), None);
         assert!(w.restore("film").unwrap());
@@ -1363,8 +1381,14 @@ fn a_body_saved_in_the_trash_names_its_row_and_takes_off_a_renames_mark() {
 /// is gone (an earlier copy's file): the project has a body of its own, so it
 /// is a library project, and it opens as a copy (its file is offline).
 fn offline_file(root: &Path) -> Value {
-    let store = pm_kernel::library::LibraryStore::open(root).dir().to_path_buf();
-    let path = store.parent().unwrap().join("recovery-files").join("film.pmv");
+    let store = pm_kernel::library::LibraryStore::open(root)
+        .dir()
+        .to_path_buf();
+    let path = store
+        .parent()
+        .unwrap()
+        .join("recovery-files")
+        .join("film.pmv");
     let mut file = pm_model::json::Map::new();
     file.insert("path", Value::from(path.to_string_lossy().into_owned()));
     let mut meta = pm_model::json::Map::new();
@@ -1451,10 +1475,17 @@ fn a_quit_folds_in_nothing_the_person_did_not_choose() {
         let before = (rows(&root.0), journals(&root.0));
         assert!(!before.1.is_empty(), "{case}: work left");
         kernel(&root.0).shell(ShellCall::PrepareQuit).unwrap();
-        assert_eq!((rows(&root.0), journals(&root.0)), before, "{case}: left untouched");
+        assert_eq!(
+            (rows(&root.0), journals(&root.0)),
+            before,
+            "{case}: left untouched"
+        );
         let mut k = kernel(&root.0);
         assert!(
-            matches!(prepare(&mut k, &root.0), ShellReply::RecoveryRequired { .. }),
+            matches!(
+                prepare(&mut k, &root.0),
+                ShellReply::RecoveryRequired { .. }
+            ),
             "{case}: the next open asks"
         );
     }
@@ -1488,13 +1519,16 @@ fn a_quit_folds_in_nothing_the_person_did_not_choose() {
 #[test]
 fn an_offline_project_opens_as_itself_and_an_earlier_copy_is_reopened() {
     let root = TempDir::new("offline-open");
-    let store = pm_kernel::library::LibraryStore::open(&root.0).dir().to_path_buf();
+    let store = pm_kernel::library::LibraryStore::open(&root.0)
+        .dir()
+        .to_path_buf();
     let save = |id: &str, meta: Value| {
         let w =
             pm_kernel::persistence::LibraryWriter::open(&root.0, DiskFormat::V1_2, None).unwrap();
         let mut p = value();
         p.as_object_mut().unwrap().insert("id", Value::from(id));
-        w.save_project(id, p, Value::Null, Value::Null, meta).unwrap();
+        w.save_project(id, p, Value::Null, Value::Null, meta)
+            .unwrap();
         w.flush().unwrap();
     };
     let ids = || {
@@ -1542,7 +1576,11 @@ fn an_offline_project_opens_as_itself_and_an_earlier_copy_is_reopened() {
     .into_iter()
     .enumerate()
     {
-        assert_eq!(open(&mut k, round, &profile, project), project, "round {round}: as itself");
+        assert_eq!(
+            open(&mut k, round, &profile, project),
+            project,
+            "round {round}: as itself"
+        );
         assert_eq!(ids(), before, "round {round}: no entry made");
     }
     drop(k);
@@ -1570,13 +1608,18 @@ fn an_offline_project_opens_as_itself_and_an_earlier_copy_is_reopened() {
         let m = p.as_object_mut().unwrap();
         m.insert("id", Value::from("copyold"));
         m.insert("w", Value::from(700.));
-        w.save_project("copyold", p, Value::Null, Value::Null, record).unwrap();
+        w.save_project("copyold", p, Value::Null, Value::Null, record)
+            .unwrap();
         w.flush().unwrap();
     }
     let before = ids();
     let mut k = kernel(&root.0);
     for (round, profile) in [root.0.clone(), store.clone()].into_iter().enumerate() {
-        assert_eq!(open(&mut k, round, &profile, "film"), "copyold", "round {round}: its copy");
+        assert_eq!(
+            open(&mut k, round, &profile, "film"),
+            "copyold",
+            "round {round}: its copy"
+        );
         assert_eq!(ids(), before, "round {round}: no entry made");
     }
     // Edited in that copy and killed: the next open of the project asks, and
@@ -1633,7 +1676,10 @@ fn a_file_entry_whose_file_is_gone_asks_before_recovering_its_work() {
         {
             let mut k = kernel(&root.0);
             let mut project = value();
-            project.as_object_mut().unwrap().insert("id", Value::from("film"));
+            project
+                .as_object_mut()
+                .unwrap()
+                .insert("id", Value::from("film"));
             let ShellReply::Opened { session, .. } = k
                 .shell(ShellCall::PrepareOpen {
                     id: "film".into(),

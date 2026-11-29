@@ -108,15 +108,19 @@ pub struct ProjectLibrary {
     thumbs: HashMap<String, (usize, Option<Arc<Image>>)>,
     /// Home's thumbnail cache and renderer (set by the window that shows it).
     pub thumbnails: Option<ThumbnailSource>,
-    /// Projects whose cached poster has been read, and renders started
-    /// (project, the modification it was started for).
-    posters_read: std::collections::HashSet<String>,
+    /// Projects whose cached poster has been read, keyed by the library
+    /// modification that read answered for, and renders started (project,
+    /// the modification it was started for).
+    posters_read: std::collections::HashMap<String, i64>,
     posters_started: std::collections::HashSet<(String, i64)>,
     /// Projects with no poster, waiting for one drawn at idle, and those
     /// already tried this session (a project that cannot be drawn is not
     /// tried again and again).
     idle_posters: std::collections::VecDeque<(String, (u32, u32), Option<f64>)>,
-    idle_tried: std::collections::HashSet<String>,
+    /// The project modification time an idle poster draw was tried for. A
+    /// failure is not retried in a loop, but a later edit is: a stale poster
+    /// is never a terminal state.
+    idle_tried: std::collections::HashMap<String, i64>,
     /// Projects whose poster could not be drawn: their card says so.
     idle_failed: std::collections::HashSet<String>,
     /// Projects whose poster left offline media out: their card says so.
@@ -133,6 +137,13 @@ pub struct ProjectLibrary {
     /// itself apart by its name. The first (by id, which never changes) has
     /// none.
     numbers: std::collections::HashMap<String, usize>,
+    /// The controller rows revision `numbers`, `repeated` and `titles` were
+    /// computed for. Home renders at display rate; this presentation work is
+    /// done once when the library changes, not once per frame.
+    presentation_revision: Option<u64>,
+    /// The rows that presentation was computed for, shared cheaply into the
+    /// render pass so cards can mutate the view without borrowing the rows.
+    presentation_rows: Rc<Vec<Row>>,
     idle_running: bool,
     /// Development builds: the gallery's real controls.
     #[cfg(debug_assertions)]
@@ -164,6 +175,9 @@ pub struct ProjectLibrary {
     /// Every shown card's title (`fit_title` tells apart those a cut makes alike).
     titles: Vec<String>,
     search: Option<Entity<NativeControl>>,
+    /// The newest search edit. A scan follows a pause in typing; one scan
+    /// reconciles a whole burst rather than every keystroke starting disk IO.
+    search_scan: u64,
     section_label: pm_shell::motion::RollingLabel,
     count_label: pm_shell::motion::RollingLabel,
     /// New Project, the system's glass button: the header's one raised
@@ -237,10 +251,7 @@ impl ProjectLibrary {
         controller.query.section = Section::from_key(&setting("projectsSection"));
         controller.query.sort = Sort::from_key(&setting("projectsSort"));
         let layout = Layout::from_key(&setting("projectsView"));
-        let offer_closed = kernel
-            .state()
-            .settings
-            .get(HOME_AEROLITE_OFFER_DISMISSED)
+        let offer_closed = kernel.state().settings.get(HOME_AEROLITE_OFFER_DISMISSED)
             == Some(&pm_model::Value::Bool(true));
         Self {
             slot_owner: None,
@@ -260,6 +271,8 @@ impl ProjectLibrary {
             idle_failed: Default::default(),
             missing_media: Default::default(),
             numbers: Default::default(),
+            presentation_revision: None,
+            presentation_rows: Rc::default(),
             flat: Default::default(),
             blank: Default::default(),
             idle_running: false,
@@ -278,6 +291,7 @@ impl ProjectLibrary {
             repeated: Default::default(),
             titles: Vec::new(),
             search: None,
+            search_scan: 0,
             section_label: Default::default(),
             count_label: Default::default(),
             new_project: None,
@@ -393,11 +407,22 @@ impl ProjectLibrary {
             }
             HostEffect::FocusProject(id) => (self.sink)(Outbound::FocusProject(id), cx),
             HostEffect::Deleted { id, message } => {
-                if let Some(window) = self.parent() { crate::v4_native::announce(&window, &message); }
+                if let Some(window) = self.parent() {
+                    crate::v4_native::announce(&window, &message);
+                }
                 let weak = cx.entity().downgrade();
-                self.delete_toast = Some(cx.new(|cx| crate::action_toast::ToastView::new(message, move |cx| {
-                    let _ = weak.update(cx, |v, cx| { let _ = v.controller.restore_deleted(id.clone()); cx.notify(); });
-                }, cx)));
+                self.delete_toast = Some(cx.new(|cx| {
+                    crate::action_toast::ToastView::new(
+                        message,
+                        move |cx| {
+                            let _ = weak.update(cx, |v, cx| {
+                                let _ = v.controller.restore_deleted(id.clone());
+                                cx.notify();
+                            });
+                        },
+                        cx,
+                    )
+                }));
             }
             HostEffect::Announce(text) => {
                 if let Some(window) = self.parent() {
@@ -406,7 +431,9 @@ impl ProjectLibrary {
             }
             HostEffect::IntegrationGap(gap) => eprintln!("Project Library: {gap}"),
             HostEffect::Diagnostic(detail) => {
-                crate::error_log::shared(cx).borrow_mut().push("Open", &detail);
+                crate::error_log::shared(cx)
+                    .borrow_mut()
+                    .push("Open", &detail);
             }
         }
     }
@@ -576,7 +603,24 @@ impl ProjectLibrary {
         }
         let mut query = self.controller.query.clone();
         query.text = text;
-        let _ = self.controller.set_query(query);
+        // The cards already loaded filter instantly. Disk reconciliation is
+        // debounced: a sentence typed in a burst costs one scan, not one scan
+        // (and one kernel-index read) per character.
+        self.controller.apply_query(query);
+        self.search_scan = self.search_scan.wrapping_add(1);
+        let generation = self.search_scan;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(400))
+                .await;
+            let _ = this.update(cx, |v, cx| {
+                if v.search_scan == generation {
+                    let _ = v.controller.refresh();
+                }
+                v.pump(cx);
+            });
+        })
+        .detach();
         self.pump(cx);
     }
     /// Permanently dismisses the Home sidebar's Aerolite offer card across
@@ -831,7 +875,11 @@ mod number_tests {
         assert_eq!(n.get("Pa"), None);
         let mut edited = rows.clone();
         edited.reverse();
-        assert_eq!(numbers(&edited), n, "the order cards stand in changes nothing");
+        assert_eq!(
+            numbers(&edited),
+            n,
+            "the order cards stand in changes nothing"
+        );
     }
 }
 #[cfg(test)]
@@ -941,7 +989,7 @@ impl ProjectLibrary {
                 .flex()
                 .flex_col()
                 .gap(px(t.space.xs))
-                // Paper Powermove Aerolite Night Zenith + Sky-Blue surface.
+                // Paper Forge Aerolite Night Zenith + Sky-Blue surface.
                 .rounded(px(corner))
                 .bg(card_bg)
                 .border_1()
@@ -1154,8 +1202,10 @@ impl ProjectLibrary {
         let (renderer, dir) = (source.renderer.clone(), source.dir.clone());
         let (published, profile) = (source.published.clone(), source.profile.clone());
         let id_read = id.clone();
-        if !self.posters_read.contains(&id) {
-            if self.posters_started.insert((id.clone(), i64::MIN)) {
+        let read_for_this_edit = self.posters_read.get(&id).copied() == Some(stamp);
+        let reading = self.posters_started.contains(&(id.clone(), i64::MIN));
+        if !read_for_this_edit {
+            if !reading && self.posters_started.insert((id.clone(), i64::MIN)) {
                 let (profile, dir) = (profile.clone(), dir.clone());
                 cx.spawn(async move |this, cx| {
                     let read = cx
@@ -1174,12 +1224,14 @@ impl ProjectLibrary {
                             // last kept of it, when it shows something, at
                             // once (PM-285).
                             let taken = crate::poster::now_ms();
-                            let png = crate::poster::adopt_last_frame(&profile, &dir, &id_read, taken)?;
+                            let png =
+                                crate::poster::adopt_last_frame(&profile, &dir, &id_read, taken)?;
                             Some((taken, png, false, Some(false)))
                         })
                         .await;
                     let _ = this.update(cx, |v, cx| {
-                        v.posters_read.insert(id.clone());
+                        v.posters_started.remove(&(id.clone(), i64::MIN));
+                        v.posters_read.insert(id.clone(), stamp);
                         if let Some((_, _, missing, _)) = &read {
                             v.mark_missing(&id, *missing);
                         }
@@ -1202,13 +1254,13 @@ impl ProjectLibrary {
         // A poster another build drew is drawn again too (it may show what
         // an older build drew, the Media Offline card).
         if cached.as_ref().is_none_or(|(at, image)| {
-            image.is_none() || *at as i64 == crate::poster::STALE
-        })
-            && self.active.as_deref() != Some(id.as_str())
+            image.is_none() || *at as i64 == crate::poster::STALE || (*at as i64) < stamp
+        }) && self.active.as_deref() != Some(id.as_str())
             && !row.open
             && !row.trashed
-            && self.idle_tried.insert(id.clone())
+            && self.idle_tried.get(&id).is_none_or(|tried| *tried < stamp)
         {
+            self.idle_tried.insert(id.clone(), stamp);
             let size = row.dimensions().unwrap_or((1920, 1080));
             let duration = row.summary.as_ref().and_then(|s| s.duration_seconds);
             self.idle_posters.push_back((id.clone(), size, duration));
@@ -1229,8 +1281,13 @@ impl ProjectLibrary {
                 let png = cx
                     .background_executor()
                     .spawn(async move {
-                        let png = crate::poster::write(&renderer, published, &dir, &poster, taken, size, duration)?;
-                        Some((png, crate::poster::blank(&crate::poster::files(&dir, &poster).1)))
+                        let png = crate::poster::write(
+                            &renderer, published, &dir, &poster, taken, size, duration,
+                        )?;
+                        Some((
+                            png,
+                            crate::poster::blank(&crate::poster::files(&dir, &poster).1),
+                        ))
                     })
                     .await;
                 let _ = this.update(cx, |v, cx| {
@@ -1248,6 +1305,7 @@ impl ProjectLibrary {
     /// what it is: a flat one says why on it only when the project has no
     /// layer that can show (`blank`) or its media is missing.
     fn take_poster(&mut self, id: String, stamp: i64, png: Vec<u8>, blank: Option<bool>) {
+        self.idle_failed.remove(&id);
         if crate::poster::has_content(&png) {
             self.flat.remove(&id);
         } else {
@@ -1607,41 +1665,44 @@ impl ProjectLibrary {
                 // A project with a layer that shows never says Blank.
                 Some(image)
                     if self.flat.contains(&row.id)
-                        && (self.missing_media.contains(&row.id) || self.blank.contains(&row.id)) =>
+                        && (self.missing_media.contains(&row.id)
+                            || self.blank.contains(&row.id)) =>
                 {
                     let (symbol, says) = if self.missing_media.contains(&row.id) {
                         ("photo.badge.exclamationmark", "Media missing")
                     } else {
                         ("rectangle.dashed", "Blank")
                     };
-                    page.relative().bg(rgb(c.viewer)).child(
-                        img(ImageSource::Image(image))
-                            .absolute()
-                            .size_full()
-                            .object_fit(if fills {
-                                ObjectFit::Cover
-                            } else {
-                                ObjectFit::Contain
-                            })
-                            .when(fills, |picture| picture.rounded(px(inner))),
-                    )
-                    .child(
-                        div()
-                            .relative()
-                            .flex()
-                            .flex_col()
-                            .items_center()
-                            .gap(px(t.space.xs))
-                            .text_role(t, Text::Caption)
-                            .text_color(ink(c.text, tr.faint))
-                            .child(kit.symbol(
-                                symbol,
-                                t.metrics.symbol_toolbar,
-                                Weight::Regular,
-                                c.secondary,
-                            ))
-                            .child(says),
-                    )
+                    page.relative()
+                        .bg(rgb(c.viewer))
+                        .child(
+                            img(ImageSource::Image(image))
+                                .absolute()
+                                .size_full()
+                                .object_fit(if fills {
+                                    ObjectFit::Cover
+                                } else {
+                                    ObjectFit::Contain
+                                })
+                                .when(fills, |picture| picture.rounded(px(inner))),
+                        )
+                        .child(
+                            div()
+                                .relative()
+                                .flex()
+                                .flex_col()
+                                .items_center()
+                                .gap(px(t.space.xs))
+                                .text_role(t, Text::Caption)
+                                .text_color(ink(c.text, tr.faint))
+                                .child(kit.symbol(
+                                    symbol,
+                                    t.metrics.symbol_toolbar,
+                                    Weight::Regular,
+                                    c.secondary,
+                                ))
+                                .child(says),
+                        )
                 }
                 Some(image) => page.bg(rgb(c.viewer)).child(
                     img(ImageSource::Image(image))
@@ -1754,7 +1815,8 @@ impl ProjectLibrary {
                     .inset_0()
                     .rounded(px(inner))
                     .shadow(vec![BoxShadow {
-                        color: ink(if selected || !dark { c.text } else { 0xffffff }, edge_ink).into(),
+                        color: ink(if selected || !dark { c.text } else { 0xffffff }, edge_ink)
+                            .into(),
                         offset: point(px(0.), px(0.)),
                         blur_radius: px(0.),
                         spread_radius: px(edge),
@@ -1980,14 +2042,12 @@ impl Render for ProjectLibrary {
             "{shown} {}",
             if shown == 1 { "project" } else { "projects" }
         );
-        let section_label = self.section_label.render(
-            section.title(),
-            &t,
-            Text::Headline,
-            c.text,
-            window,
-        );
-        let count_label = self.count_label.render(&count, &t, Text::Body, c.muted, window);
+        let section_label =
+            self.section_label
+                .render(section.title(), &t, Text::Headline, c.text, window);
+        let count_label = self
+            .count_label
+            .render(&count, &t, Text::Body, c.muted, window);
         let sort = self.controller.query.sort;
         let opening = self
             .controller
@@ -2121,7 +2181,11 @@ impl Render for ProjectLibrary {
                 )
             });
             cx.subscribe(&switch, |v: &mut Self, _, value: &Value, cx| {
-                let layout = if value.as_u64() == Some(1) { Layout::List } else { Layout::Grid };
+                let layout = if value.as_u64() == Some(1) {
+                    Layout::List
+                } else {
+                    Layout::Grid
+                };
                 if layout != v.layout {
                     v.set_layout(layout, cx);
                 }
@@ -2322,21 +2386,46 @@ impl Render for ProjectLibrary {
                 })
                 .into_any_element(),
             Content::Projects => {
-                let mut rows = self.controller.rows.clone();
-                let mut seen = std::collections::HashSet::new();
-                self.repeated = rows
-                    .iter()
-                    .map(Row::title)
-                    .filter(|title| !seen.insert(title.clone()))
-                    .collect();
-                self.numbers = numbers(&rows);
-                self.titles = rows.iter().map(|r| self.shown_title(r)).collect();
+                let revision = self.controller.rows_revision;
+                if self.presentation_revision != Some(revision) {
+                    let rows = &self.controller.rows;
+                    let numbers = numbers(rows);
+                    let titles: Vec<String> = rows
+                        .iter()
+                        .map(|row| match numbers.get(&row.id) {
+                            Some(n) => format!("{} ({n})", row.title()),
+                            None => row.title(),
+                        })
+                        .collect();
+                    let mut counts: HashMap<String, usize> = HashMap::new();
+                    for row in rows {
+                        *counts.entry(row.title()).or_default() += 1;
+                    }
+                    self.repeated = counts
+                        .into_iter()
+                        .filter_map(|(title, count)| (count > 1).then_some(title))
+                        .collect();
+                    self.numbers = numbers;
+                    self.titles = titles;
+                    self.presentation_rows = Rc::new(rows.clone());
+                    self.presentation_revision = Some(revision);
+                }
+                let rows = self.presentation_rows.clone();
+                let mut ordered: Vec<&Row> = rows.iter().collect();
                 if self.controller.opening().is_some() {
-                    let held = self
-                        .held_order
-                        .get_or_insert_with(|| rows.iter().map(|r| r.id.clone()).collect());
+                    let positions = {
+                        let held = self
+                            .held_order
+                            .get_or_insert_with(|| rows.iter().map(|r| r.id.clone()).collect());
+                        held.iter()
+                            .enumerate()
+                            .map(|(position, id)| (id.as_str(), position))
+                            .collect::<HashMap<_, _>>()
+                    };
                     // Cards keep their places; a new one goes at the end.
-                    rows.sort_by_key(|r| held.iter().position(|id| *id == r.id).unwrap_or(usize::MAX));
+                    ordered.sort_by_key(|r| {
+                        positions.get(r.id.as_str()).copied().unwrap_or(usize::MAX)
+                    });
                 } else {
                     self.held_order = None;
                 }
@@ -2358,12 +2447,12 @@ impl Render for ProjectLibrary {
                         let slide = (self.grid == layout).then_some(Preset::Layout);
                         self.grid = layout;
                         let row_gap = t.space.xl;
-                        let lines = rows.len().div_ceil(self.columns);
+                        let lines = ordered.len().div_ceil(self.columns);
                         let mut grid = div()
                             .relative()
                             .w_full()
                             .h(px(lines as f32 * (card_height + row_gap)));
-                        for (i, row) in rows.iter().enumerate() {
+                        for (i, row) in ordered.iter().enumerate() {
                             let (column, line) = (i % self.columns, i / self.columns);
                             let x = kit.animate(
                                 kit::key(&format!("card-x-{}", row.id)),
@@ -2386,7 +2475,8 @@ impl Render for ProjectLibrary {
                         self.grid = (0, 0);
                         list.child(
                             div().flex().flex_col().gap(px(t.space.hair)).children(
-                                rows.iter()
+                                ordered
+                                    .iter()
                                     .map(|row| self.list_row(&kit, row, now, cx))
                                     .collect::<Vec<_>>(),
                             ),

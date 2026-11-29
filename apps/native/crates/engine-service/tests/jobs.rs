@@ -1616,8 +1616,10 @@ fn cube_request(destination: std::path::PathBuf, seconds: i32) -> ExportRequest 
         .handle()
         .open(
             "p",
-            OpenSource::Untitled(pm_scene3d::to_model(&serde_json::json!({"id":"p","compId":"c",
-                "w":320,"h":180,"fps":30,"dur":seconds,"layers":[],"assets":{},"comps":{}}))),
+            OpenSource::Untitled(pm_scene3d::to_model(
+                &serde_json::json!({"id":"p","compId":"c",
+                "w":320,"h":180,"fps":30,"dur":seconds,"layers":[],"assets":{},"comps":{}}),
+            )),
         )
         .wait()
         .unwrap()
@@ -1642,8 +1644,7 @@ fn cube_request(destination: std::path::PathBuf, seconds: i32) -> ExportRequest 
         .unwrap()
         .unwrap();
     let published = actor.handle().published("p").unwrap();
-    let mut root =
-        pm_scene3d::from_model(&published.snapshot.root().unwrap().to_value()).unwrap();
+    let mut root = pm_scene3d::from_model(&published.snapshot.root().unwrap().to_value()).unwrap();
     // Few samples: this is about the export finishing, not how finely it traces.
     let quality = pm_scene3d::quality::resolve(
         &pm_scene3d::quality::preset("production").unwrap(),

@@ -163,7 +163,7 @@ impl Model {
                 "N004",
                 "Bring in your extensions".into(),
                 format!(
-                    "The original app has {} that {} in Powermove yet. {UNTOUCHED}",
+                    "The original app has {} that {} in Forge yet. {UNTOUCHED}",
                     extensions(self.offered()),
                     if self.offered() == 1 {
                         "isn’t"
@@ -201,7 +201,7 @@ impl Model {
                     "Your extensions are in"
                 };
                 let lead = match (r.brought_in, r.could_not_load) {
-                    (0, 0) => "They were already in Powermove.".to_owned(),
+                    (0, 0) => "They were already in Forge.".to_owned(),
                     (_, 0) => "Each one was checked and loads.".to_owned(),
                     (_, 1) => "One couldn’t load. The reason is below.".to_owned(),
                     (_, n) => format!("{n} couldn’t load. The reasons are below."),
@@ -211,7 +211,7 @@ impl Model {
                     title.into(),
                     format!("{lead} Your original app stays unchanged."),
                     vec![if startup {
-                        Button::new("open_native", "Open Powermove")
+                        Button::new("open_native", "Open Forge")
                     } else {
                         Button::new("done", "Done")
                     }],
@@ -229,7 +229,7 @@ impl Model {
                 if startup {
                     vec![
                         Button::new("try_again", "Try Again"),
-                        Button::new("open_native", "Open Powermove"),
+                        Button::new("open_native", "Open Forge"),
                     ]
                 } else {
                     vec![
@@ -255,7 +255,7 @@ impl Model {
             Gate::Offer => vec![
                 (self.scan.new, "New"),
                 (self.scan.changed, "Updated"),
-                (self.scan.already_present, "Already in Powermove"),
+                (self.scan.already_present, "Already in Forge"),
                 (self.skipped(), "Skipped"),
             ],
             Gate::Done => {
@@ -263,7 +263,7 @@ impl Model {
                 vec![
                     (r.brought_in, "Brought in"),
                     (r.could_not_load, "Couldn’t load"),
-                    (r.already_present, "Already in Powermove"),
+                    (r.already_present, "Already in Forge"),
                     (self.skipped_in_result(), "Skipped"),
                 ]
             }

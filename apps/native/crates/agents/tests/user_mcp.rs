@@ -123,10 +123,7 @@ for line in sys.stdin:
         } else {
             let servers = &value["config"]["mcp_servers"];
             assert_eq!(servers["fixture"]["required"], false);
-            assert_eq!(
-                servers["fixture"]["command"],
-                "fixture-only-never-execute"
-            );
+            assert_eq!(servers["fixture"]["command"], "fixture-only-never-execute");
             assert_eq!(servers["powermove"]["required"], true);
             assert_eq!(servers["powermove"]["command"], "/fixture/powermove");
         }

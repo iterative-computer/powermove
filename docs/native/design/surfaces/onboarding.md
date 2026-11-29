@@ -26,8 +26,8 @@ screen from the first frame.
 |---|---|
 | Window | standard titled window, full-size content, title hidden, close button only, centred on the active display. Size `m.welcome_width` × `m.welcome_height` (below), matching v1.2.0's 900 × 640 |
 | Ground | solid `c.window`, no card; content centred, max width `m.sheet_width_wide` |
-| Mark | Powermove mark; the v1.2.0 animation plays once, 9.8 s, on `c.window`, clipped to the window's content area and scaled to fit it. Title and button sit above the animation and are visible throughout |
-| Title | `t.display`, `Welcome to Powermove.` on two lines as v1.2.0 |
+| Mark | Forge mark; the v1.2.0 animation plays once, 9.8 s, on `c.window`, clipped to the window's content area and scaled to fit it. Title and button sit above the animation and are visible throughout |
+| Title | `t.display`, `Welcome to Forge.` on two lines as v1.2.0 |
 | Button | default accent `Begin`, enabled from the first frame. Return or a click skips the animation |
 | Reduce Motion | no animation; the final frame shows at once with `mo.reduced` cross-fade |
 | Progress | no step dots: v1.2.0 has none and the Back button already orients |
@@ -102,7 +102,7 @@ The download outlives onboarding and appears in Background Tasks.
 
 Step and General Settings entry (`Bring My Workspace…`). Title `Grab Your Suitcase.`
 Intro `Bring your panels and tools along.` / `Your agent will unpack them in
-Powermove.` Above the title, a source line with the text `After Effects` (AX `From
+Forge.` Above the title, a source line with the text `After Effects` (AX `From
 After Effects`). v1.2.0's small `Ae` badge is dropped so no third-party mark is
 imitated. The decorative suitcase towers are not ported: they're a canvas animation
 that says nothing, and language §1 asks for quiet. Back AX `Back to Speech Model
@@ -112,7 +112,7 @@ Choice`.
 |---|---|
 | Primary | `Bring My Workspace` |
 | Secondary | `Start Fresh` |
-| Busy | status `t.body` `c.secondary`, spinner: `Preparing your workspace agent…` / `Opening Powermove…`; both buttons and Back disable |
+| Busy | status `t.body` `c.secondary`, spinner: `Preparing your workspace agent…` / `Opening Forge…`; both buttons and Back disable |
 | Failed | Error `Couldn’t open your workspace. Try again, or start fresh.`; controls return |
 
 **Handoff** (`workspace-import.ts`): the choice is an opt-in held until an agent is
@@ -121,7 +121,7 @@ connected.
 | Step | Surface |
 |---|---|
 | Editor opens | a blank project if none is open; agent opens in app context, new thread, scope Workspace |
-| Not connected | composer holds the draft `Bring my After Effects workspace into Powermove.`, S059 gate shows; the request is **not** sent until connected, and never if the draft was edited |
+| Not connected | composer holds the draft `Bring my After Effects workspace into Forge.`, S059 gate shows; the request is **not** sent until connected, and never if the draft was edited |
 | Connected | the draft sends itself once |
 | Agent needs folder access | normal approval card, then the system open panel (N007) |
 | Scanning, unpacking | normal activity rows in the conversation |

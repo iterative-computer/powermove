@@ -82,9 +82,12 @@ pub fn outside_layer_span(layer: &Node, time: f64) -> bool {
     // may sit one epsilon away from the composition's end.
     (time < from - EPSILON || time > from + duration + 2. * EPSILON)
         && !node::is_str(layer.get("type"), "group")
-        && !["transitionIn", "transitionOut"]
-            .iter()
-            .any(|edge| layer.get(edge).and_then(|edge| edge.get("paired")).is_some())
+        && !["transitionIn", "transitionOut"].iter().any(|edge| {
+            layer
+                .get(edge)
+                .and_then(|edge| edge.get("paired"))
+                .is_some()
+        })
 }
 
 /// Extension points for later lanes. Every method has the legacy behavior as
@@ -672,7 +675,9 @@ impl Evaluator {
 
     pub(crate) fn has_layer_errors(&self, cx: &Comp<'_>, layer: Option<&Node>) -> bool {
         !self.error_layers.is_empty()
-            && self.error_layers.contains_key(&(cx.id().clone(), layer_id_string(layer)))
+            && self
+                .error_layers
+                .contains_key(&(cx.id().clone(), layer_id_string(layer)))
     }
 
     pub(crate) fn has_path_errors(&self, cx: &Comp<'_>, layer: &Node) -> bool {
@@ -709,7 +714,13 @@ impl Evaluator {
         })
     }
 
-    fn record_error(&mut self, cx: &Comp<'_>, layer: Option<&Node>, key: &JsString, message: String) {
+    fn record_error(
+        &mut self,
+        cx: &Comp<'_>,
+        layer: Option<&Node>,
+        key: &JsString,
+        message: String,
+    ) {
         let key = Self::error_key(cx, layer, key);
         let owner = (key.comp.clone(), key.layer.clone());
         let err_key = key.key.clone();
@@ -724,7 +735,8 @@ impl Evaluator {
             return;
         }
         let owner = (cx.id().clone(), layer_id_string(layer));
-        if let std::collections::hash_map::Entry::Occupied(mut layer) = self.error_layers.entry(owner)
+        if let std::collections::hash_map::Entry::Occupied(mut layer) =
+            self.error_layers.entry(owner)
             && self
                 .errors
                 .remove(&ErrorKey {

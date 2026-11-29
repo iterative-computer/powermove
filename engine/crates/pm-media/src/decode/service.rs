@@ -444,10 +444,8 @@ impl SessionGuard<'_> {
             .and_then(|o| o.as_ref())
             .map(|fr| fr.pts)
             .unwrap_or(self.source.index.frames[n].pts);
-        let mut window_frames: Vec<(usize, DecodedFrame)> = s
-            .window_frames()
-            .map(|(k, fr)| (k, fr.clone()))
-            .collect();
+        let mut window_frames: Vec<(usize, DecodedFrame)> =
+            s.window_frames().map(|(k, fr)| (k, fr.clone())).collect();
         window_frames.sort_by_key(|(k, fr)| {
             if *k == sample {
                 (2u8, 0i64)

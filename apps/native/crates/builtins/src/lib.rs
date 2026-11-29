@@ -1,8 +1,8 @@
 //! Application v4 embedding. JavaScript owns presentation; the kernel remains
 //! the only document writer. GPUI consumes immutable accepted surfaces.
 #![cfg_attr(test, recursion_limit = "512")]
-mod agent_context;
 pub mod agent_completion;
+mod agent_context;
 mod agent_host;
 mod presets;
 pub use agent_host::NoticeSink;
@@ -250,12 +250,17 @@ mod project_layout_tests {
     fn project_card_curves_and_dot_derive_from_the_outer_shape() {
         for scheme in [pm_design::Scheme::Dark, pm_design::Scheme::Light] {
             let mut tokens = pm_design::Tokens::new(scheme, Default::default());
-            tokens.apply_patch([("metrics.control_radius", 16.)]).unwrap();
+            tokens
+                .apply_patch([("metrics.control_radius", 16.)])
+                .unwrap();
             let m = tokens.metrics;
             let frame = (m.control_radius - m.media_comp_inset).max(2.);
             assert_eq!(m.control_radius, 16.);
             assert_eq!(m.media_frame_radius, frame);
-            assert_eq!(m.media_small_radius, (m.control_radius - m.media_inset).max(2.));
+            assert_eq!(
+                m.media_small_radius,
+                (m.control_radius - m.media_inset).max(2.)
+            );
             assert_eq!(
                 m.media_open_dot_inset,
                 m.media_comp_inset + frame * (1. - 1. / 2_f32.sqrt()) + 3.
@@ -1050,7 +1055,10 @@ impl Builtins {
         (working, attention, elapsed, background)
     }
 
-    pub fn agent_status_with_notice(&self, shown: bool) -> (bool, bool, Option<u64>, usize, bool, bool) {
+    pub fn agent_status_with_notice(
+        &self,
+        shown: bool,
+    ) -> (bool, bool, Option<u64>, usize, bool, bool) {
         // Called by the UI drain. Never wait for the JS backend, provider launch,
         // prompt construction or durable storage. The next drain refreshes facts.
         let mut cached = self
@@ -1060,13 +1068,29 @@ impl Builtins {
         let observed = (|| {
             let entries = self.broker.entries.try_lock().ok()?;
             let Some(entry) = entries.get("agent").cloned() else {
-                return Some((false, false, None, 0, (vec![], 0, String::new()), false, false));
+                return Some((
+                    false,
+                    false,
+                    None,
+                    0,
+                    (vec![], 0, String::new()),
+                    false,
+                    false,
+                ));
             };
             drop(entries);
             let backend = entry.try_lock().ok()?.backend.clone();
             let backend = backend.try_lock().ok()?;
             let Some(agent) = backend.native.agent.clone() else {
-                return Some((false, false, None, 0, (vec![], 0, String::new()), false, false));
+                return Some((
+                    false,
+                    false,
+                    None,
+                    0,
+                    (vec![], 0, String::new()),
+                    false,
+                    false,
+                ));
             };
             drop(backend);
             let mut state = agent.try_lock().ok()?;
@@ -1080,19 +1104,24 @@ impl Builtins {
             let mut revision = 0;
             let mut summaries = panel.summaries();
             summaries.sort_by_key(|thread| thread.id != panel.active_id());
-            let tasks = summaries.into_iter().filter_map(|t| {
-                let s = panel.session(&t.id).ok()?;
-                revision += s.trace.rows.len() as u64 + s.conversation.len() as u64;
-                let attention = panel.launcher_attention(&t.id);
-                if s.run.is_none() && !attention { return None; }
-                let started = s.run.as_ref().map_or(t.updated_at, |r| r.started_at);
-                let step = if s.activity.is_empty() {
-                    s.progress.last().cloned().unwrap_or_default()
-                } else {
-                    s.activity.clone()
-                };
-                Some((t.id, t.title, step, started, attention, s.run.is_some()))
-            }).collect();
+            let tasks = summaries
+                .into_iter()
+                .filter_map(|t| {
+                    let s = panel.session(&t.id).ok()?;
+                    revision += s.trace.rows.len() as u64 + s.conversation.len() as u64;
+                    let attention = panel.launcher_attention(&t.id);
+                    if s.run.is_none() && !attention {
+                        return None;
+                    }
+                    let started = s.run.as_ref().map_or(t.updated_at, |r| r.started_at);
+                    let step = if s.activity.is_empty() {
+                        s.progress.last().cloned().unwrap_or_default()
+                    } else {
+                        s.activity.clone()
+                    };
+                    Some((t.id, t.title, step, started, attention, s.run.is_some()))
+                })
+                .collect();
             Some((
                 session.run.is_some() || background > 0,
                 session.needs_answer(),
@@ -1112,7 +1141,11 @@ impl Builtins {
     /// Live facts across every thread, independent of panel visibility.
     pub fn agent_launcher_tasks(&self) -> LauncherFacts {
         self.agent_status();
-        self.agent_status_cache.lock().unwrap_or_else(|e| e.into_inner()).4.clone()
+        self.agent_status_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .4
+            .clone()
     }
     /// The launcher's task switch, for the main thread: it never waits.
     /// `Ok(false)` while the Agent panel's state is busy (a launch can hold
@@ -1215,8 +1248,9 @@ impl Builtins {
         owner: pm_panel_media::Stamp,
         token: u64,
         approved: bool,
-    ) -> Result<Option<pm_kernel::Pending<std::result::Result<pm_kernel::Ack, pm_kernel::KernelFailure>>>>
-    {
+    ) -> Result<
+        Option<pm_kernel::Pending<std::result::Result<pm_kernel::Ack, pm_kernel::KernelFailure>>>,
+    > {
         let backend = self.backend(PROJECT_PANEL)?;
         let command = {
             let mut backend = backend.shared();
@@ -1228,7 +1262,10 @@ impl Builtins {
                 }),
             };
             backend
-                .native_command("panel.project", &serde_json::to_value(request).map_err(|e| Error::Host(e.to_string()))?)
+                .native_command(
+                    "panel.project",
+                    &serde_json::to_value(request).map_err(|e| Error::Host(e.to_string()))?,
+                )
                 .map_err(Error::Host)?
         };
         Ok(match command {
@@ -1274,7 +1311,13 @@ impl Builtins {
     pub fn agent_current_thread(&self) -> Option<String> {
         // Toolbar actions must not wait for a busy agent worker either.
         self.agent_status();
-        let id = self.agent_status_cache.lock().unwrap_or_else(|e| e.into_inner()).4.2.clone();
+        let id = self
+            .agent_status_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .4
+            .2
+            .clone();
         (!id.is_empty()).then_some(id)
     }
     /// Admit one toolbar direction on the same worker as the composer.
@@ -1542,7 +1585,15 @@ impl Builtins {
             },
         )?;
         Ok(Self {
-            agent_status_cache: Mutex::new((false, false, None, 0, (vec![], 0, String::new()), false, false)),
+            agent_status_cache: Mutex::new((
+                false,
+                false,
+                None,
+                0,
+                (vec![], 0, String::new()),
+                false,
+                false,
+            )),
             pool,
             broker,
             realms: Mutex::default(),
@@ -1939,7 +1990,12 @@ impl Builtins {
         }
     }
     /// Routes a viewer pointer or keyboard event to an active custom tool.
-    pub fn tool_event(&self, panel: &str, tool_id: &str, event: &Value) -> Result<Ticket<Evaluation>> {
+    pub fn tool_event(
+        &self,
+        panel: &str,
+        tool_id: &str,
+        event: &Value,
+    ) -> Result<Ticket<Evaluation>> {
         let realm = self.realm_of(panel)?;
         let script = format!("__pmBuiltin.toolEvent({},{})", json!(tool_id), event);
         if event["type"] == "move" {
@@ -1972,7 +2028,13 @@ impl Builtins {
         for panel in targets {
             if let Ok(realm) = self.realm_of(&panel) {
                 let _ = if matches!(name, "time" | "playback") {
-                    realm.eval_latest(StateChannel::Control { panel: format!("{panel}@ev:{name}"), target: 0 }, script.clone())
+                    realm.eval_latest(
+                        StateChannel::Control {
+                            panel: format!("{panel}@ev:{name}"),
+                            target: 0,
+                        },
+                        script.clone(),
+                    )
                 } else {
                     realm.eval_discrete(script.clone())
                 };
@@ -2209,9 +2271,12 @@ impl Builtins {
         *self.broker.timeline_outline.shared() = Some(view);
         // Geometry can change without a new project, selection, or time
         // subscription value. Refresh the outline's native projection.
-        refresh && self.realm_of("timeline").is_ok_and(|realm| {
-            realm.notify_latest(StateChannel::TimelineOutline, "__pmBuiltin.publish(true)").is_ok()
-        })
+        refresh
+            && self.realm_of("timeline").is_ok_and(|realm| {
+                realm
+                    .notify_latest(StateChannel::TimelineOutline, "__pmBuiltin.publish(true)")
+                    .is_ok()
+            })
     }
     fn prepare_timeline_request(
         &self,
@@ -2349,11 +2414,15 @@ impl Builtins {
         );
     }
     pub fn observe_render_queue(&self, queue: Value) -> Result<Ticket<Evaluation>> {
-        self.realm_of("export")?.eval(format!("runtime.engine('export.queueObserve',{});__pmBuiltin.publish()", queue))
+        self.realm_of("export")?.eval(format!(
+            "runtime.engine('export.queueObserve',{});__pmBuiltin.publish()",
+            queue
+        ))
     }
     pub fn observe_export_destination(&self, destination: Value) -> Result<Ticket<Evaluation>> {
         self.realm_of("export")?.eval(format!(
-            "runtime.engine('export.destinationObserve',{});__pmBuiltin.publish()", destination
+            "runtime.engine('export.destinationObserve',{});__pmBuiltin.publish()",
+            destination
         ))
     }
     /// A disk inventory prepared by the app worker for this Export sheet.
@@ -2493,14 +2562,26 @@ impl Builtins {
         let entries = self.broker.entries.try_lock().ok()?;
         let mut visible = None;
         for panel in ["layer-effects", "inspector"] {
-            let Some(entry) = entries.get(panel) else { continue };
-            let Ok(entry) = entry.try_lock() else { continue };
-            let Ok(backend) = entry.backend.try_lock() else { continue };
-            let Some(model) = backend.model.as_ref() else { continue };
-            if model.effects.layer.as_deref() == Some(layer) && model.effects.ids.iter().any(|id| id == effect) {
+            let Some(entry) = entries.get(panel) else {
+                continue;
+            };
+            let Ok(entry) = entry.try_lock() else {
+                continue;
+            };
+            let Ok(backend) = entry.backend.try_lock() else {
+                continue;
+            };
+            let Some(model) = backend.model.as_ref() else {
+                continue;
+            };
+            if model.effects.layer.as_deref() == Some(layer)
+                && model.effects.ids.iter().any(|id| id == effect)
+            {
                 return Some(true);
             }
-            if let Ok(open) = model.effect_disclosure(layer, effect) { visible = Some(visible.unwrap_or(false) || open); }
+            if let Ok(open) = model.effect_disclosure(layer, effect) {
+                visible = Some(visible.unwrap_or(false) || open);
+            }
         }
         visible
     }
@@ -2590,7 +2671,15 @@ impl Builtins {
                 ..
             } = &mut *entry;
             let ev = overlay_interaction
-                .drive(overlay, generation, current_gen, revision, target, event, detail)
+                .drive(
+                    overlay,
+                    generation,
+                    current_gen,
+                    revision,
+                    target,
+                    event,
+                    detail,
+                )
                 .map_err(Error::Host)?;
             let wire = serde_json::to_string(&ev).map_err(|e| Error::Host(e.to_string()))?;
             let realm = self.realm_of(owner)?;
@@ -2602,14 +2691,19 @@ impl Builtins {
             let current_gen = entry.generation;
             let (surface, interaction) = entry.slots.get_mut(slot).ok_or(Error::Closed)?;
             let ev = interaction
-                .drive(surface, generation, current_gen, revision, target, event, detail)
+                .drive(
+                    surface,
+                    generation,
+                    current_gen,
+                    revision,
+                    target,
+                    event,
+                    detail,
+                )
                 .map_err(Error::Host)?;
             let wire = serde_json::to_string(&ev).map_err(|e| Error::Host(e.to_string()))?;
             let realm = self.realm_of(owner)?;
-            return realm.eval_discrete(format!(
-                "__pmBuiltin.slotEvent({},{wire})",
-                json!(slot)
-            ));
+            return realm.eval_discrete(format!("__pmBuiltin.slotEvent({},{wire})", json!(slot)));
         }
         let entry = self.broker.entry(panel).ok_or(Error::Closed)?;
         let (channel, sample) = Self::event_channel(panel, target, event, &detail);
@@ -2659,7 +2753,11 @@ impl Builtins {
                 None
             }
         });
-        let revision = if semantic.is_some() { entry.surface.revision() } else { revision };
+        let revision = if semantic.is_some() {
+            entry.surface.revision()
+        } else {
+            revision
+        };
         let mut event = entry
             .interaction
             .drive(
@@ -2691,7 +2789,12 @@ impl Builtins {
         detail: EventDetail,
     ) -> Result<Ticket<Evaluation>> {
         self.dispatch(
-            panel, generation, revision, target, event, detail,
+            panel,
+            generation,
+            revision,
+            target,
+            event,
+            detail,
             semantic.map(str::to_owned),
         )
     }
@@ -3155,12 +3258,20 @@ impl EngineProxy for Broker {
         let entry = &mut *entry;
         let assembled;
         let input = if operation == "surface.chunk" {
-            match entry.transfer.push(input, entry.surface.limits.bytes).map_err(Error::Host)? {
+            match entry
+                .transfer
+                .push(input, entry.surface.limits.bytes)
+                .map_err(Error::Host)?
+            {
                 Some(value) => {
                     assembled = value;
                     &assembled
                 }
-                None => return Ok(json!({"accepted":true,"staged":true,"revision":entry.surface.revision()})),
+                None => {
+                    return Ok(
+                        json!({"accepted":true,"staged":true,"revision":entry.surface.revision()}),
+                    );
+                }
             }
         } else {
             input
@@ -3340,8 +3451,12 @@ impl EngineProxy for Broker {
                 Ok(Value::Null)
             }
             "ui.surfaces" => Ok(ui_surfaces::surfaces()),
-            "toolbar.set" | "toolbar.modify.set" | "toolbar.addMenu.set" | "statusBar.set"
-            | "statusBar.modify.set" | "panelHeader.modify.set" => {
+            "toolbar.set"
+            | "toolbar.modify.set"
+            | "toolbar.addMenu.set"
+            | "statusBar.set"
+            | "statusBar.modify.set"
+            | "panelHeader.modify.set" => {
                 let list = ui_surfaces::validate(operation, input)?;
                 let registry = match operation {
                     "toolbar.set" => &self.toolbar_items,
@@ -3371,7 +3486,8 @@ impl EngineProxy for Broker {
                 if !valid {
                     return Err(Error::Invalid("panel header items need a panelId and id"));
                 }
-                self.panel_headers.set(panel, input.as_array().unwrap().clone());
+                self.panel_headers
+                    .set(panel, input.as_array().unwrap().clone());
                 (self.wake)();
                 Ok(Value::Null)
             }
@@ -3386,7 +3502,9 @@ impl EngineProxy for Broker {
                         })
                 });
                 if !valid {
-                    return Err(Error::Invalid("menuBar contributions need a menuName and items"));
+                    return Err(Error::Invalid(
+                        "menuBar contributions need a menuName and items",
+                    ));
                 }
                 self.menu_bar.set(panel, input.as_array().unwrap().clone());
                 (self.wake)();
@@ -3578,8 +3696,8 @@ impl EngineProxy for Broker {
                 if let Some(envelope) = surface.as_object_mut() {
                     envelope.remove("interactive");
                 }
-                let commit = serde_json::from_value(surface)
-                    .map_err(|e| Error::Host(e.to_string()))?;
+                let commit =
+                    serde_json::from_value(surface).map_err(|e| Error::Host(e.to_string()))?;
                 match entry.overlay.apply(commit) {
                     Ok(_) => {
                         let Entry {
@@ -3589,7 +3707,9 @@ impl EngineProxy for Broker {
                         } = &mut *entry;
                         overlay_interaction.reconcile(overlay);
                         let id = format!("{panel}{VIEWER_OVERLAY}");
-                        self.overlay_interactive.shared().insert(id.clone(), interactive);
+                        self.overlay_interactive
+                            .shared()
+                            .insert(id.clone(), interactive);
                         self.publications.shared().insert(
                             id.clone(),
                             Publication {
@@ -3646,13 +3766,15 @@ impl EngineProxy for Broker {
                     backend.native.export["destination"] = input.clone();
                 }
                 backend.native.export["destinationChoosing"] = json!(false);
-                backend.native.export["sequence"] = json!(backend.native.export["sequence"].as_u64().unwrap_or(0) + 1);
+                backend.native.export["sequence"] =
+                    json!(backend.native.export["sequence"].as_u64().unwrap_or(0) + 1);
                 Ok(Value::Null)
             }
             "export.queueObserve" => {
                 let mut backend = entry.backend.shared();
                 backend.native.export["queue"] = input.clone();
-                backend.native.export["sequence"] = json!(backend.native.export["sequence"].as_u64().unwrap_or(0) + 1);
+                backend.native.export["sequence"] =
+                    json!(backend.native.export["sequence"].as_u64().unwrap_or(0) + 1);
                 Ok(Value::Null)
             }
             "export.observe" => {

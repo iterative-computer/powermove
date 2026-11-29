@@ -25,6 +25,10 @@ lto = "thin"
 codegen-units = 1
 debug = "line-tables-only"
 
+[profile.dev]
+debug = "line-tables-only"
+incremental = false
+
 [profile.dev.package."*"]
 opt-level = 2
 
@@ -32,6 +36,7 @@ opt-level = 2
 # Test assertions, overflow checks and the test harness remain enabled.
 [profile.test]
 opt-level = 2
+incremental = false
 
 # The gates' f64 references (supersampled coverage of whole frames, Gaussian
 # blurs at large sigma) run in debug test builds.

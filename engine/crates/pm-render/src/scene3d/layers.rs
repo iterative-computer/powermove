@@ -174,7 +174,10 @@ impl super::model::ModelSource for DocumentModels<'_> {
         let is_model = node::is_str(node::member(Some(record), "kind"), "model");
         let is_gltf = |ext: &str| matches!(ext, "gltf" | "glb" | "vrm");
         if is_model
-            && path.extension().and_then(|e| e.to_str()).is_some_and(is_gltf)
+            && path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(is_gltf)
         {
             return super::gltf::lookup(&path);
         }

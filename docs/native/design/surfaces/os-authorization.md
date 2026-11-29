@@ -3,7 +3,7 @@
 Rows S114 N007. Grammar: [README](README.md) §1–5. Sources:
 `M/agent-notifications.ts`, `R/panels/agent/notification-preferences.ts`,
 `S/agent-notifications.ts`, `M/permissions.ts`, os-base.md. System
-prompts stay system-owned: Powermove words only the usage strings and what happens
+prompts stay system-owned: Forge words only the usage strings and what happens
 after an answer. The Keychain outcome is N002 in [migration.md](migration.md); agent
 computer access is S010. No new tokens.
 
@@ -15,7 +15,7 @@ always plays a sound.
 | Event | Title | Body | Click |
 |---|---|---|---|
 | Agent asked a question | `Your agent has a question` | the question, plain text, system-truncated | bring the thread's window forward, open the agent to that thread, focus the question card |
-| Agent finished | `Powermove` | `Your agent has finished. Your result is ready.` | bring the window forward, open the agent to that thread |
+| Agent finished | `Forge` | `Your agent has finished. Your result is ready.` | bring the window forward, open the agent to that thread |
 
 Both play the bundled sound `Little Victory (Deep)` as the notification's own sound, so
 Focus and notification settings silence it too. v1.2.0 played it through a separate
@@ -23,9 +23,9 @@ process and ignored those settings.
 
 | Case | Spec |
 |---|---|
-| Powermove frontmost, agent visible | no banner, no sound: the card is already on screen |
-| Powermove frontmost, agent hidden | banner, via `willPresent`; toolbar dot still shows |
-| Powermove in background | banner and sound |
+| Forge frontmost, agent visible | no banner, no sound: the card is already on screen |
+| Forge frontmost, agent hidden | banner, via `willPresent`; toolbar dot still shows |
+| Forge in background | banner and sound |
 | Same thread again | a new notification replaces the old one (thread id as identifier) |
 | Run stopped by you | none |
 | Thread deleted before click | opens the agent on the current thread |
@@ -37,9 +37,9 @@ the request arrives with a reason. No pre-prompt.
 
 | Authorization | Row `Agent Notifications` detail | Control |
 |---|---|---|
-| Allowed | `Powermove tells you when your agent finishes or has a question.` | status `Allowed` |
+| Allowed | `Forge tells you when your agent finishes or has a question.` | status `Allowed` |
 | Not asked yet | same | status `Not Set Up` |
-| Denied | `Notifications are off for Powermove in System Settings.` | `Open System Settings…` |
+| Denied | `Notifications are off for Forge in System Settings.` | `Open System Settings…` |
 | Provisional | treated as Allowed | status `Allowed` |
 
 Denied changes nothing else: toolbar dot, card and thread states still work, and no
@@ -59,27 +59,27 @@ CoreText and pointer association need no authorization.
 |---|---|---|
 | Open or import a file | `NSOpenPanel` | a chosen file carries its access; nothing to word |
 | Reopen a recent or project-linked file | security-scoped bookmark | stale or denied bookmark: S006 Relink for media; S004 failed open for projects |
-| Save or export to a folder | `NSSavePanel` | S003 or Export error: `Powermove doesn’t have permission to save here. Choose another location.` |
+| Save or export to a folder | `NSSavePanel` | S003 or Export error: `Forge doesn’t have permission to save here. Choose another location.` |
 | Documents, Desktop, Downloads access by path | TCC prompt, once | denied: same line as the owning surface, plus `Open System Settings…` when the system can show the pane |
 | Removable and network volumes | TCC prompt | same |
-| Agent shell or file work | TCC prompt arrives on behalf of Powermove | agent gets `File Access Was Denied` (S064); access mode doesn't change |
+| Agent shell or file work | TCC prompt arrives on behalf of Forge | agent gets `File Access Was Denied` (S064); access mode doesn't change |
 | Colour eyedropper | `NSColorSampler` | needs no permission; Esc cancels and nothing changes |
 | Region capture (S066) | own window only | none |
-| Local model server | Local Network prompt | denied: S071 Failed, plus detail `Allow Local Network for Powermove in System Settings.` |
+| Local model server | Local Network prompt | denied: S071 Failed, plus detail `Allow Local Network for Forge in System Settings.` |
 | Notifications | above | above |
 | Keychain | system alert | N002 and S011 *Needs re-entry* |
-| Extension requests camera, microphone, screen | refused by the host | no system prompt; the extension's call fails; Error Log entry `{extension} asked for {capability}, which Powermove doesn’t allow.` |
+| Extension requests camera, microphone, screen | refused by the host | no system prompt; the extension's call fails; Error Log entry `{extension} asked for {capability}, which Forge doesn’t allow.` |
 
 **Usage strings** (Info.plist), complete list:
 
 | Key | Copy |
 |---|---|
-| `NSDocumentsFolderUsageDescription` | `Powermove opens projects and media you keep in Documents.` |
-| `NSDesktopFolderUsageDescription` | `Powermove opens projects and media you keep on the Desktop.` |
-| `NSDownloadsFolderUsageDescription` | `Powermove opens projects and media you keep in Downloads.` |
-| `NSRemovableVolumesUsageDescription` | `Powermove opens projects and media on external drives.` |
-| `NSNetworkVolumesUsageDescription` | `Powermove opens projects and media on network drives.` |
-| `NSLocalNetworkUsageDescription` | `Powermove connects to the local model server you set up.` |
+| `NSDocumentsFolderUsageDescription` | `Forge opens projects and media you keep in Documents.` |
+| `NSDesktopFolderUsageDescription` | `Forge opens projects and media you keep on the Desktop.` |
+| `NSDownloadsFolderUsageDescription` | `Forge opens projects and media you keep in Downloads.` |
+| `NSRemovableVolumesUsageDescription` | `Forge opens projects and media on external drives.` |
+| `NSNetworkVolumesUsageDescription` | `Forge opens projects and media on network drives.` |
+| `NSLocalNetworkUsageDescription` | `Forge connects to the local model server you set up.` |
 
 os-base.md still lists placeholder `NSCameraUsageDescription` and
 `NSMicrophoneUsageDescription` strings. Nothing shipped uses them, so they're removed.

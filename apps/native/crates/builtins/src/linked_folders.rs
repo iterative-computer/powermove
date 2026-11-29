@@ -8,7 +8,7 @@
 //! import is the person's edit and one Undo step.
 //!
 //! While the project is open the folders are watched (FSEvents, [`watch`])
-//! and synced one way, Finder → Powermove ([`plan`] + [`Builtins::sync_linked`]):
+//! and synced one way, Finder → Forge ([`plan`] + [`Builtins::sync_linked`]):
 //! - a new file becomes an asset in the folder mirroring its directory;
 //! - a deleted file keeps its asset, which shows as Missing; compositions
 //!   using it keep their layers;
@@ -17,7 +17,7 @@
 //!
 //! Sync writes outside Undo history (`Call::DirectWrite`): the files really
 //! are there, so ⌘Z must not take them away. The person's own edits stay
-//! undoable. Renaming a linked folder in Powermove changes only its name in
+//! undoable. Renaming a linked folder in Forge changes only its name in
 //! the project; nothing on disk is ever renamed, moved or deleted here.
 use crate::Builtins;
 use pm_kernel::{Call, Caller, Reply, Request};
@@ -718,7 +718,9 @@ impl Builtins {
                 let mut record = match asset_record(path, folder, tree.files[path]) {
                     Ok(record) => record,
                     Err(error) => {
-                        if crate::media_import::classify(path).is_some_and(|(kind, _)| kind == "model") {
+                        if crate::media_import::classify(path)
+                            .is_some_and(|(kind, _)| kind == "model")
+                        {
                             done.failed.push((base(path), error));
                         }
                         continue;

@@ -1,6 +1,6 @@
 <!doctype html>
 <html lang="en"><head><meta charset="utf-8">
-<title>Powermove Native · panel states</title>
+<title>Forge · panel states</title>
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <!--
   Key states of every panel spec in docs/native/design/panels/. Colours and
@@ -103,7 +103,7 @@ svg.s13{width:13px;height:13px}svg.s11{width:11px;height:11px}svg.s22{width:26px
 .ppop svg{color:var(--t3)}
 .ring{width:18px;height:18px;border-radius:50%;background:conic-gradient(var(--acc) 0 30%,transparent 0);-webkit-mask:radial-gradient(circle,transparent 6.2px,#000 6.6px);mask:radial-gradient(circle,transparent 6.2px,#000 6.6px);position:absolute}
 </style></head><body>
-<h1>Powermove Native — panel states</h1>
+<h1>Forge — panel states</h1>
 <p class="lede">The pictures for the build specs in <a href="panels/README.md">panels/</a>. Every card is one panel at its default size, drawn with pm-design tokens. They show the states a lane must build and a reviewer will compare against: empty, selected, hover, focus, editing, mixed, error, drop target, working. Where a spec and a picture disagree, the spec wins. Over-the-image chrome (badges, overlay capsule, gizmos) uses dark tokens in light mode too — <a href="language.md">language §4</a>.</p>
 <div class="switch"><button data-s="both" class="on">Dark and Light</button><button data-s="dark">Dark</button><button data-s="light">Light</button></div>
 <div id="out"></div>
@@ -335,7 +335,7 @@ function settings(){
      ${sb('Project','doc')}${sb('General','gear',true)}${sb('Accounts','person')}${sb('Transcription','mic')}${sb('Extensions','puzzle')}</div>
    <div style="flex:1;background:var(--panel);padding:20px;overflow:hidden">
      <div style="text-align:center;font-size:13px;font-weight:600;margin:-10px 0 14px">General</div>
-     <div style="font-size:15px;font-weight:600">General</div><div style="font-size:13px;color:var(--t2);margin:6px 0 12px;line-height:1.45">How Powermove looks and works on this Mac.</div>
+     <div style="font-size:15px;font-weight:600">General</div><div style="font-size:13px;color:var(--t2);margin:6px 0 12px;line-height:1.45">How Forge looks and works on this Mac.</div>
      <div style="font-size:13px;font-weight:600;margin-bottom:6px">Appearance</div>
      <div class="grp">${gr('Appearance','Follow your system setting, or pick a light or dark theme.',pp('Match System'))}${gr('Density','Spacing of panels, rows and controls.',pp('Normal'))}</div>
      <div style="font-size:13px;font-weight:600;margin:16px 0 6px">Playback</div>

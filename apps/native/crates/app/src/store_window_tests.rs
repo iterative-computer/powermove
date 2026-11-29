@@ -975,12 +975,18 @@ fn a_library_card_turns_its_extension_off_and_on_and_has_a_menu() {
     let mut cx = TestAppContext::single();
     let (view, cx) = open(&mut cx, services(&f, true));
     view.update(cx, |v, cx| v.set_page(Page::Library, cx));
-    settle(&view, cx, "library", |v| {
-        matches!(&v.library, crate::store_window::Load::Ready(items) if items.len() == 1)
-    });
+    settle(
+        &view,
+        cx,
+        "library",
+        |v| matches!(&v.library, crate::store_window::Load::Ready(items) if items.len() == 1),
+    );
     click(cx, "store-switch-soft-glow");
     settle(&view, cx, "off", |_| !running(&f));
-    assert!(profile.join("extensions/soft-glow").exists(), "off without uninstalling");
+    assert!(
+        profile.join("extensions/soft-glow").exists(),
+        "off without uninstalling"
+    );
     click(cx, "store-switch-soft-glow");
     settle(&view, cx, "on again", |_| running(&f));
     // The "…" menu is the system's: Uninstall… after a separator.
@@ -1016,7 +1022,8 @@ fn turning_an_extension_off_never_waits_on_the_kernel_where_it_is_asked() {
             pm_compat_runner::StoreAuthority::state(self.inner.as_ref())
         }
         fn transact(&self, tx: pm_kernel::state::StateTransaction) -> Result<(), String> {
-            self.writes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.writes
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             pm_compat_runner::StoreAuthority::transact(self.inner.as_ref(), tx)
         }
         fn project(&self, project: &str) -> Option<(u64, pm_model::Value)> {
@@ -1051,7 +1058,10 @@ fn turning_an_extension_off_never_waits_on_the_kernel_where_it_is_asked() {
         v.turn("soft-glow", false, cx);
         counting.writes.load(std::sync::atomic::Ordering::SeqCst)
     });
-    assert_eq!(during, 0, "the kernel was waited on where Turn Off was asked");
+    assert_eq!(
+        during, 0,
+        "the kernel was waited on where Turn Off was asked"
+    );
     settle(&view, cx, "written", |_| {
         counting.writes.load(std::sync::atomic::Ordering::SeqCst) == 1
     });
@@ -1414,12 +1424,18 @@ fn a_made_extension_with_a_broken_manifest_says_why() {
 #[::core::prelude::v1::test]
 fn words_signed_out_publish_offers_sign_in_in_an_app_window() {
     use crate::store_window::publish_sign_in_message;
-    assert_eq!(publish_sign_in_message(true, true), (crate::publish::SIGN_IN, true));
+    assert_eq!(
+        publish_sign_in_message(true, true),
+        (crate::publish::SIGN_IN, true)
+    );
     assert_eq!(publish_sign_in_message(true, false).1, false);
-    assert_eq!(publish_sign_in_message(false, true), (
-        "Publishing needs a Powermove account, which isn't available in this build yet.",
-        false,
-    ));
+    assert_eq!(
+        publish_sign_in_message(false, true),
+        (
+            "Publishing needs a Forge account, which isn't available in this build yet.",
+            false,
+        )
+    );
 }
 
 #[::core::prelude::v1::test]
@@ -1508,9 +1524,13 @@ fn words_publish_with_no_account_service_has_no_dead_sign_in_button() {
     let mut cx = TestAppContext::single();
     let (view, cx) = open(&mut cx, services(&f, true));
     view.update(cx, |v, cx| v.set_page(Page::Library, cx));
-    settle(&view, cx, "library", |v| v.yours.iter().any(|y| y.id == "made-here"));
+    settle(&view, cx, "library", |v| {
+        v.yours.iter().any(|y| y.id == "made-here")
+    });
     click(cx, "store-publish-made-here");
-    settle(&view, cx, "signed-out answer", |v| v.message.is_some() && v.busy.is_none());
+    settle(&view, cx, "signed-out answer", |v| {
+        v.message.is_some() && v.busy.is_none()
+    });
     assert_eq!(
         view.read_with(cx, |v, _| v.message.clone()).as_deref(),
         Some(crate::publish::SIGN_IN)
@@ -1548,7 +1568,12 @@ fn store_window_populates_listing_detail_and_library_sizes() {
             panic!("detail not ready");
         };
         assert!(detail.listing.size_bytes.is_some_and(|b| b > 0));
-        assert!(detail.releases.iter().all(|r| r.size_bytes.is_some_and(|b| b > 0)));
+        assert!(
+            detail
+                .releases
+                .iter()
+                .all(|r| r.size_bytes.is_some_and(|b| b > 0))
+        );
     });
     click(cx, "store-action");
     settle(&view, cx, "installed", |v| {

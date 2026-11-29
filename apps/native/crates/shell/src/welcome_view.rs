@@ -44,7 +44,7 @@ pub struct WelcomeView {
     /// The sign-in sheet (Settings, Home, the Store): one column in a
     /// small sheet in the app's appearance, the same sign-in as the stage's.
     pub sheet: bool,
-    /// The sheet's Powermove tile, drawn once per appearance.
+    /// The sheet's Forge tile, drawn once per appearance.
     sheet_tile: Option<(bool, std::sync::Arc<gpui::Image>)>,
     /// The sheet's content height as last laid out, and the window height
     /// last asked of AppKit for it (0 before the first).
@@ -447,9 +447,9 @@ impl WelcomeView {
         }
         card
     }
-    /// A plan to buy, in Powermove Aerolite's Night Zenith + Sky-Blue palette:
+    /// A plan to buy, in Forge Aerolite's Night Zenith + Sky-Blue palette:
     /// deep sky night with a subtle sky-blue aurora glow, the official
-    /// `Powermove Aerolite` Geist Width wordmark, large price with period,
+    /// `Forge Aerolite` Geist Width wordmark, large price with period,
     /// note, Sky-Blue CTA button, hairline, and sky-checked features; Maybe
     /// Later quietly under it.
     fn offer_card(
@@ -714,7 +714,7 @@ impl WelcomeView {
                 .map(|label| self.pill(&format!("pill:{}", choice.id), &label, window, cx));
             // A tag with a detail beside it (a speech model) sits after the
             // name, smaller, so the row keeps two lines: the name, then the
-            // detail on one line. A tag alone (Powermove's agent) stands in
+            // detail on one line. A tag alone (Forge's agent) stands in
             // for the detail, under the name.
             let inline_tag = choice.badge.is_some() && choice.detail.is_some();
             // A long list's rows are all two lines at one height.
@@ -987,7 +987,7 @@ impl WelcomeView {
                 .map(|stat| {
                     let mut label = stat.label.clone();
                     if let Some(first) = label.get(..1)
-                        && !label.starts_with("Powermove")
+                        && !label.starts_with("Forge")
                     {
                         label.replace_range(..1, &first.to_lowercase());
                     }
@@ -1284,7 +1284,7 @@ impl WelcomeView {
             .child(right)
             .child(actions)
     }
-    /// The sign-in sheet, one column 32 pt in from its edges: the Powermove
+    /// The sign-in sheet, one column 32 pt in from its edges: the Forge
     /// tile, the title and one line; Continue with Google first, "or",
     /// the email (or the code, the handle, the check) and Continue, each the
     /// column's width; Cancel, quiet, at the foot. The sign-in block is the
@@ -1364,7 +1364,7 @@ impl WelcomeView {
                 div()
                     .id("sign-in-tile")
                     .role(Role::Image)
-                    .aria_label("Powermove")
+                    .aria_label("Forge")
                     .size(px(tile_w as f32))
                     .child(gpui::img(image.clone()).size(px(tile_w as f32)))
             }))
@@ -2804,7 +2804,7 @@ fn picture(name: &str) -> Option<(std::sync::Arc<RenderImage>, (u32, u32))> {
             .clone()
     })
 }
-/// The product beside a step: a real Powermove window (a lane capture of the
+/// The product beside a step: a real Forge window (a lane capture of the
 /// app on a synthetic project, framed on the step's subject) floating on the
 /// field at a little under its size, with its own corners, a hairline rim and
 /// a soft shadow, running off the field's right and bottom edges.
@@ -2854,7 +2854,7 @@ fn preview(id: &str, window: &Window) -> Option<AnyElement> {
     )
 }
 
-/// The Powermove mark, `size` points high, filled with `color`.
+/// The Forge mark, `size` points high, filled with `color`.
 /// Google's multicolour G, as its sign-in branding has it on a sign-in
 /// button (16 pt, drawn once).
 fn google_mark() -> Option<objc2::rc::Retained<objc2_app_kit::NSImage>> {
@@ -2889,7 +2889,7 @@ pub fn open_welcome(
     on_action: OnAction,
     cx: &mut App,
 ) -> anyhow::Result<WindowHandle<WelcomeView>> {
-    open_welcome_window(tokens, frame, on_action, "Welcome to Powermove", true, cx)
+    open_welcome_window(tokens, frame, on_action, "Welcome to Forge", true, cx)
 }
 /// The Welcome frame in its own window, for a step opened later (Settings ›
 /// Storage › Bring In Extensions…): `quits` false closes just the window.
@@ -2985,7 +2985,7 @@ fn capture_utility_welcome() {
             WelcomeView::new(
                 crate::tokens(),
                 Frame {
-                    title: "Welcome to Powermove".into(),
+                    title: "Welcome to Forge".into(),
                     line: "Choose how to get started.".into(),
                     cards: true,
                     chosen: Some("new".into()),

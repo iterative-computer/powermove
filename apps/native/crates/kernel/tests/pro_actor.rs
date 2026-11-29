@@ -75,9 +75,7 @@ fn redo(h: &KernelHandle) {
 fn typed_roll_rejects_an_oversized_delta_without_mutation() {
     let a = actor(vec![clip("a", 0., 4., 0), clip("b", 4., 4., 0)]);
     let h = a.handle();
-    let roll = |delta| {
-        json!({"op":"roll","leftId":"a","rightId":"b","delta":delta,"linked":false})
-    };
+    let roll = |delta| json!({"op":"roll","leftId":"a","rightId":"b","delta":delta,"linked":false});
     let before = tree(&h);
     let published = h.published("P").unwrap();
     let ProReply::Document(ack) = send(&h, roll(100.)) else {

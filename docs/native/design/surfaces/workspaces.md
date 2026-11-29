@@ -29,7 +29,7 @@ Dockable panel `workspaces`, title `Workspaces`, default extent 200 pt.
 | Reset | not in the panel | `Window ▸ Workspace ▸ Reset Workspace` |
 
 Layout: `List` of workspaces (`m.row`), footer with the two push buttons, then hint
-`t.minimum` `c.muted`: `Ask the Powermove agent to redesign or add an interface
+`t.minimum` `c.muted`: `Ask the Forge agent to redesign or add an interface
 section.`
 
 Status (one line `t.minimum` `c.muted` above the hint, polite live region):
@@ -119,7 +119,7 @@ Store`.
 | Suggestions | three borderless buttons above the composer: `Make It More Compact`, `Clarify the Layout`, `Add a Control` |
 
 **Delete a panel** — alert: `Delete the panel “{panel}”?` / `It leaves the Panel
-Library and every workspace. Powermove keeps an archived copy on this Mac.` /
+Library and every workspace. Forge keeps an archived copy on this Mac.` /
 `Cancel` (default) · `Delete Panel` (destructive). This supersedes S012's sentence
 on local panels for this one case, since v1.2.0's “cannot be undone” isn't true under
 N4.

@@ -1251,6 +1251,141 @@ fn transitions_draw_as_wedges_inside_the_clip_and_are_taken_by_a_press() {
     assert!(!plain.ops.iter().any(|o| o.id.starts_with("transition")));
 }
 
+/// Work-area veils sit over strips, cue chips and keys; clip and cue names
+/// sit over the veils; then the column edge; then every transition capsule,
+/// in the order its wedge operations were generated.
+#[test]
+fn veiled_names_and_transition_capsules_keep_exact_paint_order() {
+    let t = tokens();
+    let mut transitioned = clip("transitioned");
+    transitioned.from = 1.;
+    transitioned.duration = 6.;
+    transitioned.transitions = [Some(1.), Some(0.5)];
+    transitioned.transition_selected = Some(Edge::In);
+    let mut captions = clip("captions");
+    captions.from = 1.5;
+    captions.duration = 4.;
+    captions.cues = vec![CueMark {
+        id: "cue".into(),
+        start: 2.,
+        end: 3.,
+        text: "A caption".into(),
+    }];
+    captions.transitions = [None, Some(0.5)];
+    let mut scene = Scene::new(
+        vec![
+            row(
+                "transitioned",
+                RowContent::Layer {
+                    clip: Some(transitioned),
+                    summary: vec![].into(),
+                },
+            ),
+            row(
+                "captions",
+                RowContent::Layer {
+                    clip: Some(captions),
+                    summary: vec![].into(),
+                },
+            ),
+        ],
+        12.,
+        30.,
+        &t,
+    )
+    .unwrap();
+    scene.work_area = (2., 8.);
+    let f = scene.prepare(viewport(&t), &t).unwrap();
+    let at = |id: &str| {
+        f.ops
+            .iter()
+            .position(|o| o.id == id)
+            .unwrap_or_else(|| panic!("missing {id}"))
+    };
+    let veil = f
+        .ops
+        .iter()
+        .position(|o| o.id.starts_with("work-area-veil:"))
+        .expect("work-area veil");
+    let cue_chip = cue_op("captions", "cue");
+    let cue_text = format!("cue-text:captions\u{1f}cue");
+
+    assert!(at("clip:transitioned") < veil);
+    assert!(at(&cue_chip) < veil);
+    assert!(veil < at("clip-content:transitioned"));
+    assert!(at("clip-content:transitioned") < at(&cue_text));
+    assert!(at(&cue_text) < at("column-edge"));
+    assert!(at("column-edge") < at("transition-ground:transitioned:in"));
+    // Holding names aside does not hide them from transition overlap trimming.
+    let wedge = f.ops[at("transition:in:transitioned")].bounds;
+    let name = f.ops[at("clip-content:transitioned")].bounds;
+    assert!(name.x >= wedge.x + wedge.width + 4.);
+
+    let expected = vec![
+        "transition-ground:transitioned:in",
+        "transition:in:transitioned",
+        "transition-selection:transitioned:in",
+        "transition-ground:transitioned:out",
+        "transition:out:transitioned",
+        "transition-ground:captions:out",
+        "transition:out:captions",
+    ];
+    let transition_ids: Vec<_> = f
+        .ops
+        .iter()
+        .filter(|o| o.id.starts_with("transition"))
+        .map(|o| o.id.as_str())
+        .collect();
+    assert_eq!(transition_ids, expected);
+    assert_eq!(
+        f.ops[f.ops.len() - transition_ids.len()..]
+            .iter()
+            .map(|o| o.id.as_str())
+            .collect::<Vec<_>>(),
+        transition_ids,
+        "transition capsules are the contiguous top layer"
+    );
+}
+
+/// With no veil there is no name lift: a name keeps the exact position it
+/// always had inside its clip's operations, while transition capsules still
+/// paint last.
+#[test]
+fn without_work_area_veils_names_keep_their_in_strip_paint_order() {
+    let t = tokens();
+    let mut c = clip("plain");
+    c.from = 1.;
+    c.duration = 6.;
+    c.trim = Some(Edge::In);
+    c.transitions = [Some(1.), None];
+    let scene = Scene::new(
+        vec![row(
+            "plain",
+            RowContent::Layer {
+                clip: Some(c),
+                summary: vec![].into(),
+            },
+        )],
+        12.,
+        30.,
+        &t,
+    )
+    .unwrap();
+    let f = scene.prepare(viewport(&t), &t).unwrap();
+    assert!(!f.ops.iter().any(|o| o.id.starts_with("work-area-veil:")));
+    let at = |id: &str| {
+        f.ops
+            .iter()
+            .position(|o| o.id == id)
+            .unwrap_or_else(|| panic!("missing {id}"))
+    };
+    assert!(at("clip:plain") < at("clip-content:plain"));
+    assert!(at("clip-content:plain") < at("trim:plain"));
+    assert!(at("trim:plain") < at("column-edge"));
+    assert!(at("column-edge") < at("transition-ground:plain:in"));
+    assert_eq!(f.ops.last().unwrap().id, "transition:in:plain");
+}
+
 #[test]
 fn g3_negative_layer_start_has_a_subtle_marker() {
     for scheme in [Scheme::Light, Scheme::Dark] {

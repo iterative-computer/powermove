@@ -95,7 +95,10 @@ fn effect_layers(p: &pm_kernel::Published) -> (IndexKey, Option<&pm_model::Node>
         .root()
         .and_then(|root| pm_kernel::model::comp_node(root, comp.as_deref()))
         .and_then(|comp| comp.get("layers"));
-    ((p.snapshot.doc_id, comp, layers.map(pm_model::Node::rev)), layers)
+    (
+        (p.snapshot.doc_id, comp, layers.map(pm_model::Node::rev)),
+        layers,
+    )
 }
 
 impl EffectIndex {
@@ -106,20 +109,27 @@ impl EffectIndex {
             for (i, layer) in layers.iter().enumerate() {
                 let kind = layer.get("type").and_then(crate::node_string);
                 let has_effect = matches!(layer.get("fx").map(pm_model::Node::kind),
-                    Some(pm_model::NodeKind::Array(fx)) if fx.iter().any(|effect| {
-                        !matches!(effect.get("on").map(pm_model::Node::kind),
-                            Some(pm_model::NodeKind::Bool(false)))
-                    }));
-                if (has_effect || kind == Some("extension")
+                Some(pm_model::NodeKind::Array(fx)) if fx.iter().any(|effect| {
+                    !matches!(effect.get("on").map(pm_model::Node::kind),
+                        Some(pm_model::NodeKind::Bool(false)))
+                }));
+                if (has_effect
+                    || kind == Some("extension")
                     || (kind == Some("shader")
-                        && layer.get("d").and_then(|d| d.get("viewerHandles")).is_some()))
+                        && layer
+                            .get("d")
+                            .and_then(|d| d.get("viewerHandles"))
+                            .is_some()))
                     && let Some(id) = layer.get("id").and_then(crate::node_string)
                 {
                     candidates.insert(id.to_owned(), i);
                 }
             }
         }
-        Self { key, layers: candidates }
+        Self {
+            key,
+            layers: candidates,
+        }
     }
 
     fn may_have_controls(&self, selected: &[String]) -> bool {
@@ -143,10 +153,13 @@ impl EffectIndex {
         let comp_id = p.snapshot.open_comp();
         let mut controls = Vec::new();
         for id in p.selection.layers() {
-            let loc = self.layers.get(id).map(|&index| pm_kernel::model::LayerLoc {
-                comp_id: comp_id.clone(),
-                index,
-            });
+            let loc = self
+                .layers
+                .get(id)
+                .map(|&index| pm_kernel::model::LayerLoc {
+                    comp_id: comp_id.clone(),
+                    index,
+                });
             let Some(loc) = loc else { continue };
             let Some(layer) = pm_kernel::model::layer_at(root, &loc) else {
                 continue;
@@ -347,9 +360,8 @@ mod tests {
         let index = EffectIndex::new(&p);
         assert!(index.layers.is_empty());
         let mut selection = p.clone();
-        selection.selection = pm_kernel::selection::Selection::from_parts(
-            vec!["layer-1654".into()], vec![], None,
-        );
+        selection.selection =
+            pm_kernel::selection::Selection::from_parts(vec!["layer-1654".into()], vec![], None);
         assert_eq!(index.key, effect_layers(&selection).0);
         assert!(!index.may_have_controls(selection.selection.layers()));
     }
@@ -363,11 +375,17 @@ impl GizmoSurface {
         self.effect_read += 1;
         self.effect_again = false;
         let published = self.kernel.published(&self.project);
-        let Some(p) = published.filter(|p| !p.selection.layers().is_empty() && !self.host.playing(cx)) else {
+        let Some(p) =
+            published.filter(|p| !p.selection.layers().is_empty() && !self.host.playing(cx))
+        else {
             self.clear_effect_controls(cx);
             return;
         };
-        if self.effect_controls.iter().any(|c| !p.selection.layers().contains(&c.layer)) {
+        if self
+            .effect_controls
+            .iter()
+            .any(|c| !p.selection.layers().contains(&c.layer))
+        {
             self.clear_effect_controls(cx);
         }
         let (key, _) = effect_layers(&p);
@@ -420,7 +438,9 @@ impl GizmoSurface {
         });
         controls.retain(|c| {
             c.visibility.as_ref().is_none_or(|(effect, open)| {
-                self.host.effect_visible(&c.layer, effect, cx).unwrap_or(*open)
+                self.host
+                    .effect_visible(&c.layer, effect, cx)
+                    .unwrap_or(*open)
             })
         });
         self.effect_controls = controls;
@@ -469,33 +489,44 @@ impl GizmoSurface {
     pub(super) fn effects_hit(&self, at: [f64; 2], scale: f64) -> Option<(usize, usize)> {
         // The small white endpoint centres move the line. The coloured square
         // surrounding a coincident stop still selects and moves that stop.
-        let endpoint = self
-            .effect_controls
-            .iter()
-            .enumerate()
-            .rev()
-            .find_map(|(i, c)| {
-                c.points()
-                    .iter()
-                    .enumerate()
-                    .find(|(_, p)| (p[0] - at[0]).hypot(p[1] - at[1]) * scale <= 4.)
-                    .map(|(j, _)| (i, j))
-            });
-        endpoint
-            .or_else(|| self.effects_stop_hit(at, scale).map(|(i, j)| (i, j + 2)))
+        // Each control's endpoints are transformed once for all three passes
+        // (the mousemove hit path), never once per pass.
+        let points: Vec<Vec<[f64; 2]>> =
+            self.effect_controls.iter().map(Control::points).collect();
+        let hit = |reach: f64| {
+            self.effect_controls
+                .iter()
+                .enumerate()
+                .rev()
+                .find_map(|(i, _)| {
+                    points[i]
+                        .iter()
+                        .enumerate()
+                        .find(|(_, p)| (p[0] - at[0]).hypot(p[1] - at[1]) * scale <= reach)
+                        .map(|(j, _)| (i, j))
+                })
+        };
+        hit(4.)
             .or_else(|| {
                 self.effect_controls
                     .iter()
                     .enumerate()
                     .rev()
                     .find_map(|(i, c)| {
-                        c.points()
-                            .iter()
-                            .enumerate()
-                            .find(|(_, p)| (p[0] - at[0]).hypot(p[1] - at[1]) * scale <= 9.)
-                            .map(|(j, _)| (i, j))
+                        c.stops.iter().enumerate().find_map(|(j, stop)| {
+                            let p = &points[i];
+                            let t = stop.position;
+                            let p = [
+                                p[0][0] + (p[1][0] - p[0][0]) * t,
+                                p[0][1] + (p[1][1] - p[0][1]) * t,
+                            ];
+                            ((p[0] - at[0]).abs() * scale <= 8.
+                                && (p[1] - at[1]).abs() * scale <= 8.)
+                                .then_some((i, j + 2))
+                        })
                     })
             })
+            .or_else(|| hit(9.))
     }
     fn effects_line_hit(&self, at: [f64; 2], scale: f64) -> Option<(usize, f64)> {
         self.effect_controls

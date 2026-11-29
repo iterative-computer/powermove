@@ -6,7 +6,7 @@
 //! reads it through [`Doc`] (the open composition's layer nodes; one layer as
 //! JSON when a result needs it), so a call costs what its commands touch, not
 //! the project's size.
-use crate::{Error, Result, json_value, model};
+use crate::{Error, Result, json_node, json_value, model};
 use pm_kernel::commands::{
     captions::{AddCaptions, CaptionCommand, CaptionEdit, CaptionFormat, CueSource},
     comps::CompPatch,
@@ -77,7 +77,10 @@ impl EditMode {
                 return Err(Error::invalid(format!("Invalid arguments.{key}")));
             }
         }
-        Ok(Self { atomic: args["atomic"] != false, verbose: args["verbose"] == true })
+        Ok(Self {
+            atomic: args["atomic"] != false,
+            verbose: args["verbose"] == true,
+        })
     }
 }
 fn text(v: &Value, k: &str) -> Option<String> {
@@ -292,7 +295,7 @@ impl Doc {
     }
     /// One layer of the open composition as JSON.
     fn layer(&self, id: &str) -> Option<Value> {
-        self.layer_node(id).map(|l| json_value(&l.to_value()))
+        self.layer_node(id).map(|l| json_node(l))
     }
     fn layer_ids(&self) -> std::collections::HashSet<&str> {
         self.layers().filter_map(|l| text_of(l.get("id"))).collect()
@@ -300,12 +303,12 @@ impl Doc {
     fn comp_field(&self, key: &str) -> Value {
         self.comp()
             .and_then(|c| c.get(key))
-            .map_or(Value::Null, |v| json_value(&v.to_value()))
+            .map_or(Value::Null, |v| json_node(v))
     }
     fn root_field(&self, key: &str) -> Value {
         self.root()
             .and_then(|r| r.get(key))
-            .map_or(Value::Null, |v| json_value(&v.to_value()))
+            .map_or(Value::Null, |v| json_node(v))
     }
 }
 fn text_of(node: Option<&pm_model::Node>) -> Option<&str> {
@@ -368,42 +371,93 @@ fn targets(c: &Value, p: &Doc, selection: &[String]) -> Result<Vec<String>> {
 pub fn clean_commands(raw: &[Value]) -> Result<Vec<Value>> {
     if raw.is_empty() {
         return Err(Error::invalid(
-            "No valid Powermove edit commands were supplied.",
+            "No valid Forge edit commands were supplied.",
         ));
     }
-    raw.iter().enumerate().map(|(index, raw)| clean_command(raw, index, true)).collect()
+    raw.iter()
+        .enumerate()
+        .map(|(index, raw)| clean_command(raw, index, true))
+        .collect()
 }
 
 fn clean_command(raw: &Value, index: usize, atomic: bool) -> Result<Value> {
-        const LIMIT: usize = 1_000_000;
-        let suffix = if atomic { " No commands were applied." } else { "" };
-        let invalid = || Error::invalid(format!("Invalid or oversized command at index {index}.{suffix} Each command must be valid JSON with a supported type and at most {LIMIT} characters."));
-        let source = if let Some(text) = raw.as_str() {
-            if text.encode_utf16().count() > LIMIT { return Err(invalid()); }
-            serde_json::from_str::<Value>(text).map_err(|_| invalid())?
-        } else { raw.clone() };
-        let kind = source["type"].as_str().filter(|k| OPERATIONS.contains(k)).ok_or_else(invalid)?;
-        let fields = crate::catalog::catalog()["commandFields"][kind].as_array().ok_or_else(invalid)?;
-        let mut cleaned = serde_json::Map::new();
-        for key in fields {
-            let key = key.as_str().unwrap();
-            if let Some(value) = source.get(key) {cleaned.insert(key.into(),value.clone());}
+    const LIMIT: usize = 1_000_000;
+    let suffix = if atomic {
+        " No commands were applied."
+    } else {
+        ""
+    };
+    let invalid = || {
+        Error::invalid(format!(
+            "Invalid or oversized command at index {index}.{suffix} Each command must be valid JSON with a supported type and at most {LIMIT} characters."
+        ))
+    };
+    let parsed_source;
+    let source = if let Some(text) = raw.as_str() {
+        if text.encode_utf16().count() > LIMIT {
+            return Err(invalid());
         }
-        let mut command = Value::Object(cleaned);
-        let serialized = pm_model::json::to_canonical_string(&model(&command));
-        if serialized.encode_utf16().count() > LIMIT {return Err(invalid());}
-        if ["replace_keyframes", "set_easing"].contains(&kind) && !command["keyframes"].is_array() {return Err(invalid());}
-        if kind == "add_layer" && command.get("from").is_none() {command["from"] = json!(0);}
-        if kind == "create_section" {
-            if !command["section"]["layers"].is_array() {return Err(invalid());}
-            if let Some(section) = command["section"].as_object_mut() {
-                for key in ["__proto__", "prototype", "constructor"] {section.remove(key);}
+        parsed_source = serde_json::from_str::<Value>(text).map_err(|_| invalid())?;
+        &parsed_source
+    } else {
+        raw
+    };
+    let kind = source["type"]
+        .as_str()
+        .filter(|k| OPERATIONS.contains(k))
+        .ok_or_else(invalid)?;
+    let fields = crate::catalog::catalog()["commandFields"][kind]
+        .as_array()
+        .ok_or_else(invalid)?;
+    let mut cleaned = serde_json::Map::new();
+    for key in fields {
+        let key = key.as_str().unwrap();
+        if let Some(value) = source.get(key) {
+            cleaned.insert(key.into(), value.clone());
+        }
+    }
+    let mut command = Value::Object(cleaned);
+    let mut serialized_units = Utf16Units::default();
+    pm_model::json::write_canonical(&model(&command), &mut serialized_units);
+    if serialized_units.0 > LIMIT {
+        return Err(invalid());
+    }
+    if ["replace_keyframes", "set_easing"].contains(&kind) && !command["keyframes"].is_array() {
+        return Err(invalid());
+    }
+    if kind == "add_layer" && command.get("from").is_none() {
+        command["from"] = json!(0);
+    }
+    if kind == "create_section" {
+        if !command["section"]["layers"].is_array() {
+            return Err(invalid());
+        }
+        if let Some(section) = command["section"].as_object_mut() {
+            for key in ["__proto__", "prototype", "constructor"] {
+                section.remove(key);
             }
         }
-        if kind == "update_section" && (!truthy(&command["sectionId"]) || command["layers"].as_array().is_none_or(|l| l.is_empty())) {return Err(invalid());}
-        if ["set_property", "replace_keyframes"].contains(&kind) {command["preserveHandEdits"] = json!(command["preserveHandEdits"] != false);}
-        Ok(command)
+    }
+    if kind == "update_section"
+        && (!truthy(&command["sectionId"])
+            || command["layers"].as_array().is_none_or(|l| l.is_empty()))
+    {
+        return Err(invalid());
+    }
+    if ["set_property", "replace_keyframes"].contains(&kind) {
+        command["preserveHandEdits"] = json!(command["preserveHandEdits"] != false);
+    }
+    Ok(command)
 }
+
+#[derive(Default)]
+struct Utf16Units(usize);
+impl pm_model::json::write::Sink for Utf16Units {
+    fn push_str(&mut self, text: &str) {
+        self.0 += text.encode_utf16().count();
+    }
+}
+
 fn truthy(value: &Value) -> bool {
     match value {
         Value::Null => false,
@@ -473,15 +527,29 @@ pub(crate) fn plan_edits(
     state: &pm_kernel::state::StateSnapshot,
     mode: EditMode,
 ) -> Result<Edits> {
-    plan_on(DocumentStore::scratch(snapshot), selection, cleaned.into_iter(), time, Some(state), Some(mode))
+    plan_on(
+        DocumentStore::scratch(snapshot),
+        selection,
+        cleaned.into_iter(),
+        time,
+        Some(state),
+        Some(mode),
+    )
 }
 
 pub(crate) fn prepare_edits(args: &Value, mode: EditMode) -> Result<Vec<Result<Value>>> {
-    let raw = args["commands"].as_array().map(Vec::as_slice).unwrap_or_default();
+    let raw = args["commands"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
     if mode.atomic || raw.is_empty() {
         return Ok(clean_commands(raw)?.into_iter().map(Ok).collect());
     }
-    Ok(raw.iter().enumerate().map(|(index, raw)| clean_command(raw, index, false)).collect())
+    Ok(raw
+        .iter()
+        .enumerate()
+        .map(|(index, raw)| clean_command(raw, index, false))
+        .collect())
 }
 
 fn plan_on(
@@ -505,7 +573,11 @@ fn plan_on(
     let compact = mode.is_some_and(|mode| !mode.verbose);
     let mut other_ids = Vec::new();
     let mut activity = Vec::new();
-    let mut plan = |scratch: &mut DocumentStore, batch: &mut Batch, command_index: usize, mut c: Value| -> Result<()> {
+    let mut plan = |scratch: &mut DocumentStore,
+                    batch: &mut Batch,
+                    command_index: usize,
+                    mut c: Value|
+     -> Result<()> {
         let kind = c["type"].as_str().unwrap().to_owned();
         let p = Doc::of(scratch);
         let target = || resolve(&c["target"], &p, &batch.selection);
@@ -514,7 +586,7 @@ fn plan_on(
             "set_property" => {
                 let id = target()?;
                 let path = required(&c, "path")?;
-                if let Some((definition, key)) = effect_parameter(state, p.layer(&id), &path) {
+                if let Some((definition, key)) = effect_parameter(state, p.layer_node(&id), &path) {
                     check_grade_value(&definition, &key, &c["value"])?;
                 }
                 let mut s =
@@ -558,7 +630,9 @@ fn plan_on(
             "replace_keyframes" => {
                 let id = target()?;
                 let channel = required(&c, "path")?;
-                if let Some((definition, key)) = effect_parameter(state, p.layer(&id), &channel) {
+                if let Some((definition, key)) =
+                    effect_parameter(state, p.layer_node(&id), &channel)
+                {
                     for k in c["keyframes"].as_array().into_iter().flatten() {
                         check_grade_value(&definition, &key, &k["value"])?;
                     }
@@ -1146,8 +1220,12 @@ fn plan_on(
         }
 
         let id = data["id"].as_str().unwrap_or("").to_owned();
-        let layer = matches!(kind.as_str(), "add_captions" | "edit_captions" | "replace_keyframes")
-            .then(|| after.layer(&id)).flatten();
+        let layer = matches!(
+            kind.as_str(),
+            "add_captions" | "edit_captions" | "replace_keyframes"
+        )
+        .then(|| after.layer(&id))
+        .flatten();
         let layer = layer.as_ref();
         if kind == "add_layer" || kind == "add_captions" {
             data = if kind == "add_captions" {
@@ -1260,7 +1338,9 @@ fn plan_on(
                 }
             }
             batch.selection = selection;
-            batch.results.push(json!({"index":index,"ok":false,"message":error.message}));
+            batch
+                .results
+                .push(json!({"index":index,"ok":false,"message":error.message}));
         }
     }
     let (mut new_ids, changed_layer_ids) = before.map_or_else(
@@ -1272,31 +1352,50 @@ fn plan_on(
             new_ids.push(id);
         }
     }
-    Ok(Edits { batch, new_ids, changed_layer_ids, activity })
+    Ok(Edits {
+        batch,
+        new_ids,
+        changed_layer_ids,
+        activity,
+    })
 }
 
 fn layer_delta(before: &Doc, after: &Doc) -> (Vec<String>, Vec<String>) {
-    let ordered = |doc: &Doc| doc.layers()
-        .filter_map(|layer| Some((text_of(layer.get("id"))?.to_owned(), layer.rev())))
-        .collect::<Vec<_>>();
+    let ordered = |doc: &Doc| {
+        doc.layers()
+            .filter_map(|layer| Some((text_of(layer.get("id"))?.to_owned(), layer.rev())))
+            .collect::<Vec<_>>()
+    };
     let previous = ordered(before);
     let next = ordered(after);
-    let old: std::collections::HashMap<_, _> = previous.iter().map(|(id, rev)| (id.as_str(), *rev)).collect();
+    let old: std::collections::HashMap<_, _> = previous
+        .iter()
+        .map(|(id, rev)| (id.as_str(), *rev))
+        .collect();
     let new: HashSet<_> = next.iter().map(|(id, _)| id.as_str()).collect();
     let mut changed = Vec::new();
     let mut added = Vec::new();
-    let mut old_order = previous.iter().filter(|(id, _)| new.contains(id.as_str())).map(|(id, _)| id);
+    let mut old_order = previous
+        .iter()
+        .filter(|(id, _)| new.contains(id.as_str()))
+        .map(|(id, _)| id);
     for (id, rev) in &next {
         match old.get(id.as_str()) {
             None => {
                 added.push(id.clone());
                 changed.push(id.clone());
             }
-            Some(old_rev) if old_order.next() != Some(id) || old_rev != rev => changed.push(id.clone()),
+            Some(old_rev) if old_order.next() != Some(id) || old_rev != rev => {
+                changed.push(id.clone())
+            }
             _ => (),
         }
     }
-    changed.extend(previous.into_iter().filter_map(|(id, _)| (!new.contains(id.as_str())).then_some(id)));
+    changed.extend(
+        previous
+            .into_iter()
+            .filter_map(|(id, _)| (!new.contains(id.as_str())).then_some(id)),
+    );
     (added, changed)
 }
 pub fn describe(c: &Value) -> String {
@@ -1510,8 +1609,14 @@ fn definition(
 /// The open composition's size, for defaults a definition sizes from it.
 fn comp_size(p: &Doc) -> (f64, f64) {
     (
-        p.comp_field("w").as_f64().filter(|w| *w > 0.0).unwrap_or(1920.0),
-        p.comp_field("h").as_f64().filter(|h| *h > 0.0).unwrap_or(1080.0),
+        p.comp_field("w")
+            .as_f64()
+            .filter(|w| *w > 0.0)
+            .unwrap_or(1920.0),
+        p.comp_field("h")
+            .as_f64()
+            .filter(|h| *h > 0.0)
+            .unwrap_or(1080.0),
     )
 }
 /// A definition's parameters with their defaults resolved: a `defaultFrom`
@@ -1625,18 +1730,31 @@ fn check_grade_value(definition: &Value, key: &str, value: &Value) -> Result<()>
 
 /// The registered definition of the effect a property `path` ("<effect id>.
 /// <key>") of `layer` belongs to, and the key; None for any other property.
+fn lossy_node_text(node: Option<&Node>) -> Option<std::borrow::Cow<'_, str>> {
+    match node?.kind() {
+        NodeKind::String(text) => Some(match text.as_str() {
+            Some(text) => std::borrow::Cow::Borrowed(text),
+            None => std::borrow::Cow::Owned(text.to_string_lossy()),
+        }),
+        _ => None,
+    }
+}
+
 fn effect_parameter(
     state: Option<&pm_kernel::state::StateSnapshot>,
-    layer: Option<Value>,
+    layer: Option<&Node>,
     path: &str,
 ) -> Option<(Value, String)> {
     let (effect, key) = path.split_once('.')?;
-    let layer = layer?;
-    let instance = layer["fx"]
-        .as_array()?
+    let effects = match layer?.get("fx").map(Node::kind) {
+        Some(NodeKind::Array(effects)) => effects.as_slice(),
+        _ => return None,
+    };
+    let instance = effects
         .iter()
-        .find(|fx| fx["id"] == effect)?;
-    let definition = definition(state, "effects", instance["type"].as_str()?).ok()?;
+        .find(|fx| lossy_node_text(fx.get("id")).is_some_and(|id| id.as_ref() == effect))?;
+    let kind = lossy_node_text(instance.get("type"))?;
+    let definition = definition(state, "effects", kind.as_ref()).ok()?;
     Some((definition, key.to_owned()))
 }
 
@@ -1665,7 +1783,7 @@ fn tracks(project: &Doc, only: Option<&HashSet<String>>) -> Result<Vec<(String, 
             if only.is_some_and(|only| !id.is_some_and(|id| only.contains(id))) {
                 continue;
             }
-            let layer = &json_value(&node.to_value());
+            let layer = &json_node(node);
             let entries = json_value(
                 &store
                     .queries()
@@ -1710,6 +1828,20 @@ fn tracks(project: &Doc, only: Option<&HashSet<String>>) -> Result<Vec<(String, 
 #[cfg(test)]
 mod tests {
     use serde_json::{Value, json};
+
+    #[test]
+    fn object_and_string_command_sources_have_the_same_admission_contract() {
+        let object =
+            json!({"type":"set_property","target":1,"path":"opacity","value":50,"ignored":true});
+        let text = serde_json::to_string(&object).unwrap();
+        let from_object = super::clean_command(&object, 0, true).unwrap();
+        let from_text = super::clean_command(&json!(text), 0, true).unwrap();
+        assert_eq!(from_text, from_object);
+        assert_eq!(
+            from_object,
+            json!({"type":"set_property","target":1,"path":"opacity","value":50,"preserveHandEdits":true})
+        );
+    }
 
     /// Planning on the published snapshot gives what planning on the whole
     /// project's JSON gave: names, indexes and $selection resolve the same

@@ -10,7 +10,7 @@ import { parsePricing } from '../src/aero/pricing';
 import { meteredOf } from '../src/aero/meter';
 
 const TOOLS = [{ type: 'function', function: { name: 'read_file', description: 'Read a file', parameters: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'] } } }];
-const SYSTEM = { role: 'system', content: 'You are Aero, the agent in Powermove.' };
+const SYSTEM = { role: 'system', content: 'You are Aero, the agent in Forge.' };
 const chat = (s: Stack, body: Record<string, unknown>, headers: Record<string, string> = {}) =>
   s.request('/v2/aero/chat/completions', { json: { stream: true, stream_options: { include_usage: true }, ...body } }, { ...s.user.headers, ...headers });
 const spends = async (s: Stack, data: Parameters<Parameters<typeof withData>[0]>[0]) => data.db.select().from(creditLedger).where(ne(creditLedger.kind, 'grant'));
@@ -100,7 +100,7 @@ for (const model of ['openai/gpt-6.2-sol', 'anthropic/claude-opus-5-5']) {
       const s = await stack(data);
       try {
         await subscribe(s);
-        const r = await chat(s, { model, reasoning_effort: 'high', messages: [SYSTEM, { role: 'user', content: 'Read the project file.' }], tools: TOOLS }, { 'X-Powermove-Request-Id': 'req-tool-turn-1' });
+        const r = await chat(s, { model, reasoning_effort: 'high', messages: [SYSTEM, { role: 'user', content: 'Read the project file.' }], tools: TOOLS }, { 'X-Forge-Request-Id': 'req-tool-turn-1' });
         expect(r.status).toBe(200);
         expect(r.headers.get('content-type')).toStartWith('text/event-stream');
         const stream = await frames(r);
@@ -143,7 +143,7 @@ for (const model of ['openai/gpt-6.2-sol', 'anthropic/claude-opus-5-5']) {
           SYSTEM, { role: 'user', content: 'Read the project file.' },
           { role: 'assistant', content: reply.content, reasoning_content: reply.reasoning, reasoning_details: reply.details, tool_calls: [{ id: call.id, type: 'function', function: { name: call.name, arguments: call.arguments } }] },
           { role: 'tool', tool_call_id: call.id, content: '{"ok":true}' },
-        ] }, { 'X-Powermove-Request-Id': 'req-tool-turn-2' });
+        ] }, { 'X-Forge-Request-Id': 'req-tool-turn-2' });
         const second = fxReduce(await frames(next));
         expect(second.finish).toBe('stop');
         expect(second.tools).toHaveLength(0);
@@ -176,6 +176,14 @@ test('caching is on for both providers: a stable prompt_cache_key per thread, An
       expect(keys[2]).not.toBe(keys[0]);
       expect(s.ai.requests[0]!.body.store).toBe(false);
 
+      // A client-named thread keys the cache by that name, under the new header and the legacy
+      // pre-rebrand one alike (emit-new, accept-both): both name the same thread.
+      await (await chat(s, { model: 'openai/gpt-6.2-sol', messages: thread }, { 'X-Forge-Thread': 'thread-named-1' })).text();
+      await (await chat(s, { model: 'openai/gpt-6.2-sol', messages: [SYSTEM, { role: 'user', content: 'Different opening.' }] }, { 'X-Powermove-Thread': 'thread-named-1' })).text();
+      const named = s.ai.requests.filter(r => r.provider === 'openai').map(r => r.body.prompt_cache_key).slice(-2);
+      expect(named[1]).toBe(named[0]);
+      expect(named[0]).not.toBe(keys[0]);
+
       await (await chat(s, { model: 'anthropic/claude-sonnet-5-5', tools: TOOLS, messages: [SYSTEM, { role: 'user', content: 'Q1' }, { role: 'assistant', content: 'A1' }, { role: 'user', content: 'Q2' }] })).text();
       const sent = s.ai.requests.at(-1)!.body;
       expect(sent.system.at(-1).cache_control).toEqual({ type: 'ephemeral' });
@@ -196,10 +204,13 @@ test('a replayed request id is refused and meters nothing twice', async () =>
     try {
       await subscribe(s);
       const body = { model: 'openai/gpt-6-luna', messages: [{ role: 'user', content: 'once' }] };
+      // The legacy pre-rebrand header is still accepted, and a replay under either
+      // name is the same request (emit-new, accept-both).
       const first = await chat(s, body, { 'X-Powermove-Request-Id': 'req-replayed-0001' });
       expect(first.status).toBe(200);
+      expect(first.headers.get('X-Forge-Request-Id')).toBe('req-replayed-0001');
       await first.text();
-      const again = await chat(s, body, { 'X-Powermove-Request-Id': 'req-replayed-0001' });
+      const again = await chat(s, body, { 'X-Forge-Request-Id': 'req-replayed-0001' });
       expect(again.status).toBe(409);
       expect(await again.json() as unknown).toEqual({ error: { code: 'duplicate_request' } });
       expect(await spends(s, data)).toHaveLength(1);
@@ -213,7 +224,7 @@ test('a client that aborts mid-stream: the provider stream is read to its end an
     try {
       await subscribe(s);
       s.ai.queue.push({ start: { input_tokens: 30, cache_creation_input_tokens: 0, cache_read_input_tokens: 2_000, output_tokens: 1 }, delta: { output_tokens: 700 } });
-      const r = await chat(s, { model: 'anthropic/claude-opus-5-5', messages: [{ role: 'user', content: 'Write a lot [slow]' }] }, { 'X-Powermove-Request-Id': 'req-aborted-0001' });
+      const r = await chat(s, { model: 'anthropic/claude-opus-5-5', messages: [{ role: 'user', content: 'Write a lot [slow]' }] }, { 'X-Forge-Request-Id': 'req-aborted-0001' });
       expect(r.status).toBe(200);
       const reader = r.body!.getReader();
       const decoder = new TextDecoder();

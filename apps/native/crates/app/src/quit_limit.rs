@@ -154,16 +154,20 @@ fn sync_within(
 /// status: 0 only when each one synced.
 fn signal_exit_status(reports: Option<Vec<(String, Result<(), String>)>>) -> i32 {
     let Some(reports) = reports else {
-        crate::diag::line(serde_json::json!({"quit":"journals_unconfirmed","why":"the sync did not return"}));
+        crate::diag::line(
+            serde_json::json!({"quit":"journals_unconfirmed","why":"the sync did not return"}),
+        );
         return UNCONFIRMED;
     };
     let mut status = 0;
     let mut said = String::new();
     for (project, result) in reports {
         if let Err(why) = result {
-            crate::diag::line(serde_json::json!({"quit":"journal_unconfirmed","project":project,"why":why}));
+            crate::diag::line(
+                serde_json::json!({"quit":"journal_unconfirmed","project":project,"why":why}),
+            );
             said.push_str(&format!(
-                "Powermove quit by signal: the recovery journal of project {project} was not confirmed on disk ({why}).\n"
+                "Forge quit by signal: the recovery journal of project {project} was not confirmed on disk ({why}).\n"
             ));
             status = UNCONFIRMED;
         }
@@ -395,7 +399,9 @@ mod tests {
             }
             // A signal's end where every journal synced.
             "signal-confirmed" => {
-                arm_signal(Duration::from_millis(100), || vec![("Synced".into(), Ok(()))]);
+                arm_signal(Duration::from_millis(100), || {
+                    vec![("Synced".into(), Ok(()))]
+                });
                 std::thread::sleep(Duration::from_secs(30));
             }
             other => panic!("unknown case {other}"),
@@ -408,7 +414,10 @@ mod tests {
     fn a_signal_end_exits_non_zero_when_a_journal_is_not_confirmed() {
         let status = |case| {
             let mut c = child(case, false);
-            assert!(ended_within(&mut c, Duration::from_secs(4)), "{case} did not end");
+            assert!(
+                ended_within(&mut c, Duration::from_secs(4)),
+                "{case} did not end"
+            );
             c.wait().unwrap().code()
         };
         assert_eq!(status("signal-unconfirmed"), Some(UNCONFIRMED));
@@ -420,7 +429,12 @@ mod tests {
     fn a_signal_end_writes_down_unconfirmed_journals_without_diagnostics() {
         let dir = tempfile::tempdir().unwrap();
         let mut c = Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "quit_limit::tests::child_case", "--nocapture", "--test-threads=1"])
+            .args([
+                "--exact",
+                "quit_limit::tests::child_case",
+                "--nocapture",
+                "--test-threads=1",
+            ])
             .env("PM_QUIT_CHILD", "signal-unconfirmed")
             .env("PM_QUIT_TEST_LOG", dir.path())
             .env_remove("PM_NATIVE_MAIN_TRACE")
@@ -430,7 +444,10 @@ mod tests {
             .unwrap();
         assert!(ended_within(&mut c, Duration::from_secs(4)));
         let log = std::fs::read_to_string(dir.path().join("quit-journals.log")).unwrap_or_default();
-        assert!(log.contains("project Stalled") && !log.contains("project Synced"), "{log:?}");
+        assert!(
+            log.contains("project Stalled") && !log.contains("project Synced"),
+            "{log:?}"
+        );
     }
     /// A quit signal ends the process even when an exit handler would never
     /// return: its end runs none.

@@ -542,9 +542,7 @@ impl Session {
         let Some(t) = self.last_target else {
             return false;
         };
-        !self.drained
-            && k < self.next
-            && self.index.samples[k].cts > self.index.samples[t].cts
+        !self.drained && k < self.next && self.index.samples[k].cts > self.index.samples[t].cts
     }
 
     /// Frames currently held by the window.

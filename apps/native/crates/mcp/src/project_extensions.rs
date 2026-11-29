@@ -341,7 +341,11 @@ impl Bundle {
             return Ok(Self::default());
         }
         let value = model_value(value.clone())?;
-        Self::read(value.as_object().ok_or("Invalid queued extension bundle.")?)
+        Self::read(
+            value
+                .as_object()
+                .ok_or("Invalid queued extension bundle.")?,
+        )
     }
 
     pub fn read(extra: &pm_model::json::Map) -> Result<Self, String> {
@@ -433,7 +437,7 @@ impl Bundle {
             "missingExtensions": missing,
             "extensionConsentRequired": missing.iter().any(|e| e.status == Status::Included),
             "extensionNotice": (!missing.is_empty()).then_some(
-                "Tell the person which extensions are missing. To install bundled extensions, ask them to open the project in Powermove and choose an installation option."
+                "Tell the person which extensions are missing. To install bundled extensions, ask them to open the project in Forge and choose an installation option."
             ),
         })
     }

@@ -219,7 +219,11 @@ fn pixel(p: [f64; 3], size: u32) -> (u32, u32) {
         a.map(|x| x / l)
     };
     let cross = |a: [f64; 3], b: [f64; 3]| {
-        [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+        [
+            a[1] * b[2] - a[2] * b[1],
+            a[2] * b[0] - a[0] * b[2],
+            a[0] * b[1] - a[1] * b[0],
+        ]
     };
     let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
     let f = norm([-eye[0], -eye[1], -eye[2]]);
@@ -309,7 +313,13 @@ fn the_menu_cube_shadow_side_reads_against_its_lit_side() {
         };
         request.background = false;
         let frame = renderer
-            .render(&doc, "c", Ticks::ZERO, &request, &pm_render::MapResolver::default())
+            .render(
+                &doc,
+                "c",
+                Ticks::ZERO,
+                &request,
+                &pm_render::MapResolver::default(),
+            )
             .unwrap();
         assert!(frame.failures.is_empty(), "{:?}", frame.failures);
         let pixels = renderer.read_rgba(&frame).unwrap();

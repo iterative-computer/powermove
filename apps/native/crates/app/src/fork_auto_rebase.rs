@@ -1,6 +1,6 @@
 //! Automatic 3-way rebase for user built-in forks across software updates.
 //!
-//! When Powermove ships an updated built-in panel, any user fork (`replaces: [...]`
+//! When Forge ships an updated built-in panel, any user fork (`replaces: [...]`
 //! with a `.forked-from/` merge base) is automatically 3-way merged against the
 //! newly shipped built-in on startup:
 //! - Clean merges update the fork and `.forked-from/` atomically with zero user
@@ -406,13 +406,25 @@ mod tests {
         let new_shipped = "line1\nline2\nline3\nline4\nline5 // app update fix\n";
 
         // Base snapshot in .forked-from
-        write(&fork.join(FORK_BASE), "manifest.json", &builtin_manifest("timeline", "1.0.0"));
+        write(
+            &fork.join(FORK_BASE),
+            "manifest.json",
+            &builtin_manifest("timeline", "1.0.0"),
+        );
         write(&fork.join(FORK_BASE), "index.tsx", base_code);
         // User fork
-        write(&fork, "manifest.json", &fork_manifest("timeline-custom", "timeline", "1.0.0"));
+        write(
+            &fork,
+            "manifest.json",
+            &fork_manifest("timeline-custom", "timeline", "1.0.0"),
+        );
         write(&fork, "index.tsx", user_code);
         // Updated shipped built-in (e.g., after software update)
-        write(&shipped, "manifest.json", &builtin_manifest("timeline", "1.1.0"));
+        write(
+            &shipped,
+            "manifest.json",
+            &builtin_manifest("timeline", "1.1.0"),
+        );
         write(&shipped, "index.tsx", new_shipped);
         write(&shipped, "helper.ts", "export const v = 2;\n");
 
@@ -432,7 +444,8 @@ mod tests {
             "export const v = 2;\n"
         );
         // Fork identity kept, forkedFrom bumped, .forked-from updated.
-        let m: Value = serde_json::from_str(&fs::read_to_string(fork.join("manifest.json")).unwrap()).unwrap();
+        let m: Value =
+            serde_json::from_str(&fs::read_to_string(fork.join("manifest.json")).unwrap()).unwrap();
         assert_eq!(m["id"], "timeline-custom");
         assert_eq!(m["name"], "My Timeline");
         assert_eq!(m["forkedFrom"], "timeline@1.1.0");
@@ -455,11 +468,23 @@ mod tests {
         let fork = root.join("timeline-custom");
         let shipped = builtins.join("timeline");
 
-        write(&fork.join(FORK_BASE), "manifest.json", &builtin_manifest("timeline", "1.0.0"));
+        write(
+            &fork.join(FORK_BASE),
+            "manifest.json",
+            &builtin_manifest("timeline", "1.0.0"),
+        );
         write(&fork.join(FORK_BASE), "index.tsx", "const a = 1;\n");
-        write(&fork, "manifest.json", &fork_manifest("timeline-custom", "timeline", "1.0.0"));
+        write(
+            &fork,
+            "manifest.json",
+            &fork_manifest("timeline-custom", "timeline", "1.0.0"),
+        );
         write(&fork, "index.tsx", "const a = 42;\n");
-        write(&shipped, "manifest.json", &builtin_manifest("timeline", "1.1.0"));
+        write(
+            &shipped,
+            "manifest.json",
+            &builtin_manifest("timeline", "1.1.0"),
+        );
         write(&shipped, "index.tsx", "const a = 99;\n");
 
         let report = auto_rebase_all(&[root], &builtins);

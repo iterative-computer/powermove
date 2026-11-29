@@ -62,7 +62,7 @@ fn n004_leads_with_the_count_shows_skips_in_full_and_lists_the_rest_by_name() {
     assert_eq!(view.title, "Bring in your extensions");
     assert!(
         view.line
-            .starts_with("The original app has 45 extensions that aren’t in Powermove yet."),
+            .starts_with("The original app has 45 extensions that aren’t in Forge yet."),
         "{}",
         view.line
     );
@@ -159,7 +159,7 @@ fn n006_leads_with_the_outcome_exceptions_first_and_successes_by_name() {
         result(
             "youtube-import",
             TransferOutcome::AlreadyPresent,
-            "Already in Powermove.",
+            "Already in Forge.",
         ),
     ];
     entries.extend((0..43).map(|i| {
@@ -187,7 +187,7 @@ fn n006_leads_with_the_outcome_exceptions_first_and_successes_by_name() {
         [
             (43, "Brought in"),
             (1, "Couldn’t load"),
-            (1, "Already in Powermove"),
+            (1, "Already in Forge"),
             (1, "Skipped")
         ]
     );
@@ -246,7 +246,7 @@ fn nothing_new_reads_as_such_and_singular_counts_read_right() {
         model
             .view()
             .line
-            .starts_with("The original app has 1 extension that isn’t in Powermove yet.")
+            .starts_with("The original app has 1 extension that isn’t in Forge yet.")
     );
     let mut model = Model::offer(scan(), Place::Settings);
     model.start();
@@ -257,8 +257,8 @@ fn nothing_new_reads_as_such_and_singular_counts_read_right() {
     assert_eq!(model.view().title, "Nothing new to bring in");
     assert_eq!(
         model.view().line,
-        "They were already in Powermove. Your original app stays unchanged."
+        "They were already in Forge. Your original app stays unchanged."
     );
-    assert_eq!(model.stats(), [(46, "Already in Powermove")]);
+    assert_eq!(model.stats(), [(46, "Already in Forge")]);
     assert!(model.listed().is_none());
 }

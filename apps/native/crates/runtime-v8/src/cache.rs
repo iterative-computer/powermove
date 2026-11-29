@@ -64,6 +64,9 @@ impl CachePrefix {
     }
 }
 /// Bounded cache: eviction only removes derived code, never authored sources/storage.
+/// Entries are shared, not copied, on a hit; eviction drops least-recently-used
+/// entries one at a time rather than clearing everything, so a large insert
+/// does not cost the entries that still fit beside it.
 #[derive(Clone)]
 pub struct CodeCache {
     inner: Arc<Mutex<Cache>>,
@@ -71,8 +74,16 @@ pub struct CodeCache {
 }
 #[derive(Default)]
 struct Cache {
-    entries: HashMap<CacheKey, Vec<u8>>,
+    entries: HashMap<CacheKey, Entry>,
     bytes: usize,
+    /// Monotonic use counter: each hit and insert takes the next tick.
+    tick: u64,
+    #[cfg(test)]
+    insertions: usize,
+}
+struct Entry {
+    data: Arc<[u8]>,
+    tick: u64,
 }
 impl CodeCache {
     pub fn new(budget: usize) -> Self {
@@ -81,22 +92,63 @@ impl CodeCache {
             budget,
         }
     }
-    pub fn get(&self, key: CacheKey) -> Option<Vec<u8>> {
-        self.inner.lock().unwrap().entries.get(&key).cloned()
+    /// The entry's shared bytes: a hit costs an atomic increment, not a copy
+    /// of what can be a megabyte of compiled code or compiler output.
+    pub fn get(&self, key: CacheKey) -> Option<Arc<[u8]>> {
+        let mut c = self.inner.lock().unwrap();
+        c.tick += 1;
+        let tick = c.tick;
+        let entry = c.entries.get_mut(&key)?;
+        entry.tick = tick;
+        Some(entry.data.clone())
     }
     pub fn insert(&self, key: CacheKey, data: Vec<u8>) {
         if data.len() > self.budget {
             return;
         }
         let mut c = self.inner.lock().unwrap();
+        #[cfg(test)]
+        {
+            c.insertions += 1;
+        }
         if let Some(old) = c.entries.remove(&key) {
-            c.bytes -= old.len();
+            c.bytes -= old.data.len();
         }
-        if c.bytes + data.len() > self.budget {
-            c.entries.clear();
-            c.bytes = 0;
+        // Evict least-recently-used entries until the insert fits. Entries are
+        // few (tens per cache), eviction is rare, and scanning for the oldest
+        // keeps the policy exact without an ordering structure to maintain.
+        while c.bytes + data.len() > self.budget {
+            let Some(oldest) = c
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.tick)
+                .map(|(key, _)| *key)
+            else {
+                break;
+            };
+            if let Some(entry) = c.entries.remove(&oldest) {
+                c.bytes -= entry.data.len();
+            }
         }
+        c.tick += 1;
+        let tick = c.tick;
         c.bytes += data.len();
-        c.entries.insert(key, data);
+        c.entries.insert(
+            key,
+            Entry {
+                data: data.into(),
+                tick,
+            },
+        );
+    }
+    /// Snapshot of the accounting, for tests and diagnostics.
+    #[cfg(test)]
+    pub(crate) fn stats(&self) -> (usize, usize) {
+        let c = self.inner.lock().unwrap();
+        (c.entries.len(), c.bytes)
+    }
+    #[cfg(test)]
+    pub(crate) fn insertions(&self) -> usize {
+        self.inner.lock().unwrap().insertions
     }
 }

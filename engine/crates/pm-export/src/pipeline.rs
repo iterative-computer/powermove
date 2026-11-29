@@ -9,7 +9,9 @@
 //! encoder input itself, so tests can compare it exactly without a codec in the way.
 
 use crate::Error;
-use crate::convert::{Chroma, ConvertParams, EncoderInput, WorkingFrame, convert_tagged};
+use crate::convert::{
+    Chroma, ConvertParams, EncoderInput, Plane, WorkingFrame, convert_tagged_reusing,
+};
 use crate::settings::ExportSpec;
 use std::sync::atomic::AtomicBool;
 
@@ -21,6 +23,13 @@ pub trait Sink {
     /// [`Sink::video`] for a frame the caller no longer needs.
     fn video_owned(&mut self, index: u64, input: EncoderInput) -> Result<(), Error> {
         self.video(index, &input)
+    }
+    /// Takes encoder-plane allocations the sink no longer needs. The next CPU
+    /// conversion overwrites every sample it returns; the planes are memory
+    /// reuse only and their old contents are never read. The default is no
+    /// reusable memory.
+    fn take_video_planes(&mut self) -> Vec<Plane> {
+        Vec::new()
     }
     /// Interleaved f32 PCM at the spec's sample rate.
     fn audio(&mut self, interleaved: &[f32]) -> Result<(), Error>;
@@ -63,11 +72,15 @@ enum Message {
 pub struct Overlapped<S: Sink + Send + 'static> {
     tx: Option<std::sync::mpsc::SyncSender<Message>>,
     worker: Option<std::thread::JoinHandle<Result<S, Error>>>,
+    planes_rx: std::sync::mpsc::Receiver<Vec<Plane>>,
 }
 
 impl<S: Sink + Send + 'static> Overlapped<S> {
     pub fn new(sink: S) -> Result<Self, Error> {
         let (tx, rx) = std::sync::mpsc::sync_channel::<Message>(1);
+        // Finished frame memory goes back best-effort: never block the encoder
+        // behind a conversion that has not asked for its next planes yet.
+        let (planes_tx, planes_rx) = std::sync::mpsc::sync_channel::<Vec<Plane>>(1);
         let qos = crate::par::current_qos();
         let worker = std::thread::Builder::new()
             .name("pm-export-encode".into())
@@ -76,7 +89,10 @@ impl<S: Sink + Send + 'static> Overlapped<S> {
                 let mut sink = sink;
                 for message in rx {
                     match message {
-                        Message::Video(index, input) => sink.video_owned(index, input)?,
+                        Message::Video(index, input) => {
+                            sink.video(index, &input)?;
+                            let _ = planes_tx.try_send(input.planes);
+                        }
                         Message::Audio(samples) => sink.audio(&samples)?,
                         Message::Checked(checked) => sink.count_checked(checked),
                     }
@@ -87,6 +103,7 @@ impl<S: Sink + Send + 'static> Overlapped<S> {
         Ok(Self {
             tx: Some(tx),
             worker: Some(worker),
+            planes_rx,
         })
     }
 
@@ -129,6 +146,10 @@ impl<S: Sink + Send + 'static> Sink for Overlapped<S> {
 
     fn video_owned(&mut self, index: u64, input: EncoderInput) -> Result<(), Error> {
         self.send(Message::Video(index, input))
+    }
+
+    fn take_video_planes(&mut self) -> Vec<Plane> {
+        self.planes_rx.try_recv().unwrap_or_default()
     }
 
     fn audio(&mut self, interleaved: &[f32]) -> Result<(), Error> {
@@ -218,12 +239,14 @@ impl<S: Sink> Pipeline<S> {
             dither: self.spec.dither_enabled(),
             frame: index as u32,
         };
-        let input = convert_tagged(
+        let reused = self.sink.take_video_planes();
+        let input = convert_tagged_reusing(
             frame,
             self.spec.input_format(),
             &params,
             self.spec.tags,
             chroma,
+            reused,
         )?;
         self.sink.video_owned(index, input)?;
         self.next += 1;
@@ -549,6 +572,119 @@ mod tests {
         }
         let sink = p.finish().unwrap();
         assert_eq!(sink.frames[0], sink.frames[1]);
+    }
+
+    /// A sink that lends its last frame's plane allocations to the next
+    /// conversion, recording whether the same allocations come back.
+    #[derive(Default)]
+    struct RecyclingSink {
+        frames: Vec<EncoderInput>,
+        planes: Vec<Plane>,
+        lent: Vec<usize>,
+        reused: usize,
+    }
+
+    fn data_ptr(plane: &Plane) -> usize {
+        match &plane.data {
+            crate::convert::PlaneData::U8(v) => v.as_ptr() as usize,
+            crate::convert::PlaneData::U16(v) => v.as_ptr() as usize,
+        }
+    }
+
+    impl Sink for RecyclingSink {
+        type Output = Self;
+
+        fn video(&mut self, index: u64, input: &EncoderInput) -> Result<(), Error> {
+            assert_eq!(index as usize, self.frames.len());
+            self.frames.push(input.clone());
+            Ok(())
+        }
+
+        fn video_owned(&mut self, index: u64, input: EncoderInput) -> Result<(), Error> {
+            if !self.lent.is_empty() {
+                assert_eq!(
+                    input.planes.iter().map(data_ptr).collect::<Vec<_>>(),
+                    self.lent,
+                    "the conversion writes into the lent allocations"
+                );
+                self.reused += 1;
+                self.lent.clear();
+            }
+            self.video(index, &input)?;
+            self.planes = input.planes;
+            Ok(())
+        }
+
+        fn take_video_planes(&mut self) -> Vec<Plane> {
+            let planes = std::mem::take(&mut self.planes);
+            self.lent = planes.iter().map(data_ptr).collect();
+            planes
+        }
+
+        fn audio(&mut self, _: &[f32]) -> Result<(), Error> {
+            Ok(())
+        }
+
+        fn finish(self) -> Result<Self, Error> {
+            Ok(self)
+        }
+    }
+
+    #[test]
+    fn recycled_plane_memory_is_bit_exact_for_every_video_layout() {
+        let codecs = [
+            (Codec::ProRes(ProResProfile::P4444), AlphaOutput::None),
+            (Codec::ProRes(ProResProfile::Standard), AlphaOutput::None),
+            (
+                Codec::H264 {
+                    bitrate_bps: 1_000_000,
+                },
+                AlphaOutput::None,
+            ),
+            (
+                Codec::Hevc {
+                    bitrate_bps: 1_000_000,
+                    ten_bit: true,
+                },
+                AlphaOutput::None,
+            ),
+            (
+                Codec::Vp9 {
+                    bitrate_bps: 1_000_000,
+                },
+                AlphaOutput::Straight,
+            ),
+            (Codec::Png { sixteen_bit: false }, AlphaOutput::Straight),
+            (Codec::Png { sixteen_bit: true }, AlphaOutput::Straight),
+        ];
+        for (codec, alpha) in codecs {
+            let mut s = spec(codec, 2);
+            s.audio = None;
+            s.alpha = alpha;
+            if matches!(codec, Codec::Vp9 { .. } | Codec::Vp8 { .. }) {
+                s.container = Container::Webm;
+            }
+            if matches!(codec, Codec::Png { .. }) {
+                s.container = Container::PngSequence;
+                s.tags = ColorTags::Rec709Image;
+            }
+            let frames: Vec<Vec<f32>> = (0..2).map(ramp).collect();
+            let mut direct = Pipeline::new(s.clone(), MemorySink::default()).unwrap();
+            let mut recycled = Pipeline::new(s, RecyclingSink::default()).unwrap();
+            for f in &frames {
+                let frame = WorkingFrame {
+                    width: 32,
+                    height: 16,
+                    rgba: f,
+                };
+                direct.push_frame(&frame).unwrap();
+                recycled.push_frame(&frame).unwrap();
+            }
+            let direct = direct.finish().unwrap();
+            let recycled = recycled.finish().unwrap();
+            assert_eq!(recycled.frames, direct.frames, "{codec:?}");
+            assert_eq!(recycled.reused, 1, "second frame reuses memory: {codec:?}");
+        }
     }
 
     /// Fails at frame 1.

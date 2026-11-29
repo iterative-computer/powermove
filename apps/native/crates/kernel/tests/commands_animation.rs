@@ -1070,7 +1070,15 @@ fn every_menu_preset_reads_back_by_name() {
     use pm_kernel::commands::keyframes::ease_preset;
     let mut s = store();
     for name in [
-        "linear", "easeIn", "easeOut", "easeInOut", "swish", "power", "expoOut", "backOut", "snap",
+        "linear",
+        "easeIn",
+        "easeOut",
+        "easeInOut",
+        "swish",
+        "power",
+        "expoOut",
+        "backOut",
+        "snap",
         "glide",
     ] {
         run(

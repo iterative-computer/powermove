@@ -69,7 +69,7 @@ optional push button. Source bar and `Back to Composition` stay.
 
 | Cause | Line | Button |
 |---|---|---|
-| Unsupported codec | `Powermove can’t decode {codec} files.` (or `this format` when the codec is unknown) | — |
+| Unsupported codec | `Forge can’t decode {codec} files.` (or `this format` when the codec is unknown) | — |
 | Damaged/unreadable | `The file may be damaged.` | — |
 | Offline | `The file is missing.` | `Locate File…` |
 | Cloud | `The file is stored in {provider}.` | `Download` |

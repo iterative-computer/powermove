@@ -151,7 +151,10 @@ fn slow_frames_end_motion_on_time_not_in_more_frames() {
     slow.to(1., spring);
     let (peak, slow_frames) = run(&mut slow, 6., 5.);
     let (fast_s, slow_s) = (fast_frames as f32 / 120., slow_frames as f32 / 6.);
-    assert!(slow_s <= fast_s + 0.34, "{fast_s} s at 120 Hz, {slow_s} s at 6 Hz");
+    assert!(
+        slow_s <= fast_s + 0.34,
+        "{fast_s} s at 120 Hz, {slow_s} s at 6 Hz"
+    );
     assert!(slow_frames <= 6, "{slow_frames} frames at 6 Hz");
     // Still stable: no wild overshoot from the long steps.
     assert!(peak < 1.2, "{peak}");

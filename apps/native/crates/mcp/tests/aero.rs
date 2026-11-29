@@ -402,7 +402,7 @@ fn a_streamed_provider_error_never_reaches_the_panel_trace_or_session_files() {
         (false, "The provider refused the request as invalid."),
         (
             true,
-            "Powermove refused the session. Sign in to Powermove again in Settings › Providers.",
+            "Forge refused the session. Sign in to Forge again in Settings › Providers.",
         ),
     ] {
         let fixture = Fixture::new();

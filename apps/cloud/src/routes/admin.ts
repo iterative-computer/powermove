@@ -9,6 +9,7 @@ import { user, session, account as authAccount } from '../db/auth-schema';
 import { listing } from './repo-management';
 import { requireAdmin, requireSession } from './session';
 import { enforce, rateLimited } from '../abuse';
+import { BRAND } from '../brand';
 
 type Publisher = typeof publishers.$inferSelect;
 type Account = { id: string; email: string; name: string | null } | null;
@@ -213,7 +214,7 @@ export const adminRoutes = new Hono<Env>()
     const { email } = Admin.Grant.Req.shape.body.parse(await c.req.json().catch(() => null));
     const created = await c.var.data.tx(async (tx) => {
       const [target] = await tx.select({ id: user.id }).from(user).where(sql`lower(${user.email}) = ${email.trim().toLowerCase()}`).limit(1);
-      if (!target) throw new ApiError({ error: 'not_found', detail: 'No Powermove account uses that email.' });
+      if (!target) throw new ApiError({ error: 'not_found', detail: `No ${BRAND} account uses that email.` });
       const inserted = await tx.insert(admins).values({ userId: target.id, grantedBy: s.userId }).onConflictDoNothing().returning();
       if (inserted.length) await tx.insert(moderationLog).values({ userId: target.id, action: 'grant_admin', reason: '', actor: s.userId });
       return { userId: target.id, created: inserted.length > 0 };

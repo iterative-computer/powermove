@@ -11,7 +11,8 @@
 use crate::layout::{Dock, Group, Layout, VIEWER, stacks};
 use pm_design::workspace::*;
 use serde_json::{Map, Value, json};
-use std::collections::BTreeSet;
+use std::borrow::Cow;
+use std::collections::{BTreeSet, HashMap};
 
 /// Built-in workspaces, in menu order (v1's PRESETS ids).
 pub const BUILTIN: [&str; 7] = [
@@ -264,14 +265,15 @@ pub fn one_per_name<'a>(records: Vec<&'a Value>, prefer: &[&str]) -> Vec<&'a Val
             .unwrap_or(usize::MAX)
     };
     let mut kept: Vec<&'a Value> = Vec::with_capacity(records.len());
+    let mut by_name: HashMap<&str, usize> = HashMap::with_capacity(records.len());
     for record in records {
-        match kept
-            .iter_mut()
-            .find(|k| record_name(k) == record_name(record))
-        {
-            Some(k) if rank(record) < rank(k) => *k = record,
+        match by_name.get(record_name(record)).copied() {
+            Some(i) if rank(record) < rank(kept[i]) => kept[i] = record,
             Some(_) => {}
-            None => kept.push(record),
+            None => {
+                by_name.insert(record_name(record), kept.len());
+                kept.push(record);
+            }
         }
     }
     kept
@@ -492,37 +494,49 @@ fn rounded(n: f32) -> Value {
 /// fields are rewritten. A panel that is shown again leaves `hiddenPanels`.
 pub fn write(layout: &Layout, record: &Value) -> Value {
     // All persistent layout writers pass here, including named agent saves.
-    let mut persistent = layout.clone();
+    // Ordinary saves have no transient build tab, so borrow the layout rather
+    // than cloning every dock only to read it back.
+    let mut persistent = Cow::Borrowed(layout);
     let transient: Vec<String> = persistent
         .open_panels()
         .into_iter()
         .filter(|id| id.starts_with("panel-build-"))
         .map(str::to_owned)
         .collect();
-    for id in transient {
-        crate::layout::remove_build(&mut persistent, &id);
+    if !transient.is_empty() {
+        for id in transient {
+            crate::layout::remove_build(persistent.to_mut(), &id);
+        }
     }
-    let layout = &persistent;
+    let layout = persistent.as_ref();
     let mut out = record.as_object().cloned().unwrap_or_default();
+    let empty: &[Value] = &[];
     let old_docks = record
         .pointer("/layout/docks")
         .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
+        .map(Vec::as_slice)
+        .unwrap_or(empty);
     let hidden = record
         .get("hiddenPanels")
         .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
+        .map(Vec::as_slice)
+        .unwrap_or(empty);
+    // One panel write used to scan every old panel and hidden spec again.
+    // Index the first spec for each id once instead: metadata preservation is
+    // linear even when a project has many extension panels.
+    let mut old_specs: HashMap<&str, &Map<String, Value>> = HashMap::new();
+    for spec in old_docks
+        .iter()
+        .filter_map(|d| d.get("panels").and_then(Value::as_array))
+        .flatten()
+        .chain(hidden.iter().filter_map(|h| h.get("spec")))
+    {
+        if let Some((id, object)) = spec.get("id").and_then(Value::as_str).zip(spec.as_object()) {
+            old_specs.entry(id).or_insert(object);
+        }
+    }
     let old_spec = |id: &str| -> Map<String, Value> {
-        old_docks
-            .iter()
-            .filter_map(|d| d.get("panels")?.as_array())
-            .flatten()
-            .chain(hidden.iter().filter_map(|h| h.get("spec")))
-            .find_map(|s| s.as_object().filter(|o| o.get("id") == Some(&json!(id))))
-            .cloned()
-            .unwrap_or_default()
+        old_specs.get(id).copied().cloned().unwrap_or_default()
     };
     let docks: Vec<Value> = layout
         .docks
@@ -588,12 +602,13 @@ pub fn write(layout: &Layout, record: &Value) -> Value {
         out.insert(
             "hiddenPanels".into(),
             hidden
-                .into_iter()
+                .iter()
                 .filter(|h| {
                     h.get("id")
                         .and_then(Value::as_str)
                         .is_none_or(|id| !id.starts_with("panel-build-") && !open.contains(id))
                 })
+                .cloned()
                 .collect::<Vec<_>>()
                 .into(),
         );
@@ -917,6 +932,29 @@ mod tests {
     }
 
     #[test]
+    fn the_first_old_spec_supplies_metadata_for_a_duplicate_panel_id() {
+        let record = json!({
+            "id": "duplicates",
+            "layout": {"docks": [
+                {"id": "center", "panels": ["viewer"]},
+                {"id": "right", "panels": [
+                    {"id": "extension.same", "size": 180, "extension": {"source": "first"}},
+                    {"id": "extension.same", "size": 220, "extension": {"source": "second"}}
+                ]}
+            ]}
+        });
+        let tree = layout(&record);
+        let written = write(&tree, &record);
+        let panels = written["layout"]["docks"][1]["panels"].as_array().unwrap();
+        assert!(
+            panels
+                .iter()
+                .all(|p| p["extension"]["source"] == json!("first")),
+            "the legacy lookup used the first matching spec: {panels:?}"
+        );
+    }
+
+    #[test]
     fn missing_viewer_and_empty_records_still_show_the_composition() {
         let l = layout(
             &json!({"id": "x", "layout": {"docks": [{"id": "left", "panels": ["assets"]}]}}),
@@ -1128,5 +1166,45 @@ mod workspace_restore_tests {
         first.current = Some("design".into());
         assert_eq!(first.active(None), inherited);
         assert_eq!(record_id(&second.active(None)), Some("edit"));
+    }
+
+    /// Explicit microbenchmark for layout saves. It is ignored in ordinary
+    /// runs because wall time is host dependent; run it with
+    /// `cargo test -p pm-shell workspace_write_scan -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn workspace_write_scan() {
+        const PANELS: usize = 160;
+        let panels: Vec<Value> = (0..PANELS)
+            .map(|i| json!({"id": format!("extension.panel-{i}"), "size": 180, "extension": {"order": i}}))
+            .collect();
+        let record = json!({
+            "id": "bench",
+            "hiddenPanels": [{"id": "extension.hidden", "spec": {"id": "extension.hidden", "size": 200}}],
+            "layout": {"docks": [
+                {"id": "center", "flex": true, "panels": [{"id": "viewer", "flex": true}]},
+                {"id": "right", "size": 360, "panels": panels}
+            ]}
+        });
+        let tree = layout(&record);
+        std::hint::black_box(write(
+            std::hint::black_box(&tree),
+            std::hint::black_box(&record),
+        ));
+        let mut writing = std::time::Duration::ZERO;
+        let mut serializing = std::time::Duration::ZERO;
+        let mut bytes = 0usize;
+        for _ in 0..200 {
+            let started = std::time::Instant::now();
+            let written = write(std::hint::black_box(&tree), std::hint::black_box(&record));
+            writing += started.elapsed();
+            let started = std::time::Instant::now();
+            bytes += std::hint::black_box(written.to_string()).len();
+            serializing += started.elapsed();
+        }
+        eprintln!(
+            "workspace_write_scan: write {writing:?}, serialize {serializing:?}, total {:?} for 200 writes of {PANELS} panels ({bytes} bytes)",
+            writing + serializing
+        );
     }
 }

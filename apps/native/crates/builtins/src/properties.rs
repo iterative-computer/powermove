@@ -65,11 +65,7 @@ const PART_TRANSFORMS: &[(&str, &str, &[&str], &str, f64)] = &[
 
 /// The two transition fields and their slot names.
 const TRANSITION_EDGES: [(&str, &str, pm_kernel::commands::effects::Edge); 2] = [
-    (
-        "transitionIn",
-        "in",
-        pm_kernel::commands::effects::Edge::In,
-    ),
+    ("transitionIn", "in", pm_kernel::commands::effects::Edge::In),
     (
         "transitionOut",
         "out",
@@ -85,9 +81,82 @@ fn node_string(node: &Node) -> Option<&str> {
     }
 }
 
+/// `data::wire` without the string roundtrip. The canonical text a model
+/// value serializes to parses back into exactly this tree — integers in
+/// plain decimal become u64/i64, everything else floating point, object keys
+/// in UTF-16 order — so building it directly is the same conversion.
+#[cfg(test)]
+pub(crate) static WIRE_ROUNDTRIP: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+fn wire(value: &pm_model::Value) -> Value {
+    use pm_model::Value as Model;
+    #[cfg(test)]
+    if WIRE_ROUNDTRIP.load(std::sync::atomic::Ordering::Relaxed) {
+        return super::data::wire(value);
+    }
+    match value {
+        Model::Null => Value::Null,
+        Model::Bool(bit) => Value::Bool(*bit),
+        Model::Number(n) => wire_number(*n),
+        Model::String(text) => match text.as_str() {
+            Some(text) => Value::String(text.into()),
+            None => super::data::wire(value),
+        },
+        Model::Array(items) => Value::Array(items.iter().map(wire).collect()),
+        Model::Object(map) => {
+            let mut members: Vec<_> = map.iter().collect();
+            if members
+                .iter()
+                .any(|(key, _)| key.as_str().is_none())
+            {
+                return super::data::wire(value);
+            }
+            // The canonical text sorts object keys by UTF-16 code units;
+            // WTF-8 byte order only differs outside the BMP.
+            members.sort_by(|(a, _), (b, _)| {
+                a.as_str()
+                    .unwrap()
+                    .encode_utf16()
+                    .cmp(b.as_str().unwrap().encode_utf16())
+            });
+            let mut object = serde_json::Map::with_capacity(members.len());
+            for (key, member) in members {
+                object.insert(key.as_str().unwrap().into(), wire(member));
+            }
+            Value::Object(object)
+        }
+    }
+}
+fn wire_number(n: f64) -> Value {
+    if !n.is_finite() {
+        // JavaScript writes NaN and infinities as null.
+        return Value::Null;
+    }
+    let abs = n.abs();
+    // A plain decimal (no exponent) covers [1e-6, 1e21) and zero; only then
+    // does the canonical text parse back as an integer. Below 2^53 the exact
+    // decimal is the only one within half a ulp, so the shortest text JavaScript
+    // writes is the integer itself; past it neighbours are far enough apart
+    // that the text rounds significant digits off, which only the roundtrip
+    // reproduces — and inspector values never reach it.
+    if (abs == 0.0 || (1e-6..1e21).contains(&abs)) && n == n.trunc() {
+        if abs < 9007199254740992.0 {
+            if n >= 0.0 {
+                return Value::Number((n as u64).into());
+            }
+            return Value::Number((n as i64).into());
+        }
+        return super::data::wire(&pm_model::Value::Number(n));
+    }
+    serde_json::Number::from_f64(n)
+        .map(Value::Number)
+        .unwrap_or(Value::Null)
+}
+
 fn member(node: &Node, key: &str) -> Value {
     node.get(key)
-        .map(|value| super::data::wire(&value.to_value()))
+        .map(|value| wire(&value.to_value()))
         .unwrap_or_default()
 }
 
@@ -259,13 +328,13 @@ impl Properties {
             // Layers named for their kind usually show the generic 3D label.
             // The inspector uses the Camera label to format camera headings.
             let named = target["first"]["name"].as_str().unwrap_or("") == *label;
-            target["first"]["typeLabel"] = json!(
-                if named && *role != pm_panel_studio3d::properties::Role::Camera {
-                    "3D Layer"
-                } else {
-                    label
-                }
-            );
+            target["first"]["typeLabel"] = json!(if named
+                && *role != pm_panel_studio3d::properties::Role::Camera
+            {
+                "3D Layer"
+            } else {
+                label
+            });
             target["first"]["acceptsEffects"] = json!(false);
             target["first"]["studio"] = json!(true);
         }
@@ -400,7 +469,7 @@ impl Properties {
                     Err(error) => return Err(error.to_string()),
                 };
                 let lease = self.lease(model, id, field.binding.clone())?;
-                let value = super::data::wire(&state.value);
+                let value = wire(&state.value);
                 let control = match (&field.kind, &value) {
                     (FieldType::Number(spec), Value::Number(_)) => {
                         let mut axis = json!({"binding":lease,"value":value,"unit":unit,"step":spec.step,"precision":2,"mixed":state.mixed});
@@ -470,7 +539,7 @@ impl Properties {
                             _ if contributed.is_some() => json!(
                                 contributed
                                     .iter()
-                                    .flat_map(|p| p.options.iter().map(super::data::wire))
+                                    .flat_map(|p| p.options.iter().map(wire))
                                     .collect::<Vec<_>>()
                             ),
                             // Every layer a layer can follow is the host's to list
@@ -613,21 +682,19 @@ impl Properties {
                     // Orientation and Rotation are unified into a single 3D
                     // Rotation row; only show legacy Orientation when a layer
                     // already carries non-zero, animated, or scripted values.
-                    let has_legacy_orientation = ["orientation.x", "orientation.y", "orientation.z"]
-                        .iter()
-                        .any(|path| {
-                            let binding = Binding::Property(PropertyId::new(&layer, *path));
-                            model.binding_state(&binding, time).is_ok_and(|state| {
-                                state.animated
-                                    || state.key_at_playhead
-                                    || state.mixed
-                                    || state.expression.is_some()
-                                    || state
-                                        .value
-                                        .as_f64()
-                                        .is_some_and(|v| v.abs() > 1e-6)
-                            })
-                        });
+                    let has_legacy_orientation =
+                        ["orientation.x", "orientation.y", "orientation.z"]
+                            .iter()
+                            .any(|path| {
+                                let binding = Binding::Property(PropertyId::new(&layer, *path));
+                                model.binding_state(&binding, time).is_ok_and(|state| {
+                                    state.animated
+                                        || state.key_at_playhead
+                                        || state.mixed
+                                        || state.expression.is_some()
+                                        || state.value.as_f64().is_some_and(|v| v.abs() > 1e-6)
+                                })
+                            });
                     if has_legacy_orientation {
                         groups.push((
                             "orientation",
@@ -753,8 +820,24 @@ impl Properties {
                     })];
                     if dof_on {
                         for (id, label, path, unit, step, min, max) in [
-                            ("dofFocus", "Focus Distance", "dofFocus", "px", 5., None, None),
-                            ("dofBlur", "Blur Strength", "dofBlur", "%", 1., Some(0.), Some(100.)),
+                            (
+                                "dofFocus",
+                                "Focus Distance",
+                                "dofFocus",
+                                "px",
+                                5.,
+                                None,
+                                None,
+                            ),
+                            (
+                                "dofBlur",
+                                "Blur Strength",
+                                "dofBlur",
+                                "%",
+                                1.,
+                                Some(0.),
+                                Some(100.),
+                            ),
                         ] {
                             let binding = Binding::Property(PropertyId::new(&layer, path));
                             if let Ok(state) = model.binding_state(&binding, time)
@@ -789,9 +872,13 @@ impl Properties {
                                     "animation": animation,
                                     "control": {"kind": "number", "axes": [axis]}
                                 });
-                                if let Some(expression) =
-                                    self.expression(model, id, vec![binding], state.expression.clone(), time)?
-                                {
+                                if let Some(expression) = self.expression(
+                                    model,
+                                    id,
+                                    vec![binding],
+                                    state.expression.clone(),
+                                    time,
+                                )? {
                                     row["expression"] = expression;
                                 }
                                 dof_rows.push(row);
@@ -937,9 +1024,9 @@ impl Properties {
                             "static"
                         };
                         let control = if key == "color" {
-                            json!({"kind":"colour","binding":lease,"value":super::data::wire(&state.value)})
+                            json!({"kind":"colour","binding":lease,"value":wire(&state.value)})
                         } else {
-                            json!({"kind":"number","axes":[{"binding":lease,"value":super::data::wire(&state.value),"unit":unit,"step":if matches!(key,"delay"|"duration"|"stagger") {0.01} else if matches!(key,"tracking"|"blur") {0.5} else {1.0},"precision":2}]})
+                            json!({"kind":"number","axes":[{"binding":lease,"value":wire(&state.value),"unit":unit,"step":if matches!(key,"delay"|"duration"|"stagger") {0.01} else if matches!(key,"tracking"|"blur") {0.5} else {1.0},"precision":2}]})
                         };
                         rows.push(json!({"id":path,"label":label,"locked":!model.editable(&layer),"animation":animation,"control":control}));
                     }
@@ -984,7 +1071,7 @@ impl Properties {
             }
             let bg_binding = Binding::Composition("bg".into());
             if let Ok(state) = model.binding_state(&bg_binding, time) {
-                let value = super::data::wire(&state.value);
+                let value = wire(&state.value);
                 if value.is_string() {
                     let lease = self.lease(model, "bg", bg_binding.clone())?;
                     let hex = self.lease(model, "bg#hex", bg_binding)?;
@@ -1259,10 +1346,8 @@ impl Properties {
                 let id = format!("3d.part.{key}.{field}");
                 let channel = &part["p"][field];
                 let state = if !channel.is_null() {
-                    let binding = Binding::Property(PropertyId::new(
-                        layer,
-                        format!("pt.{key}.{field}"),
-                    ));
+                    let binding =
+                        Binding::Property(PropertyId::new(layer, format!("pt.{key}.{field}")));
                     model.binding_state(&binding, time).ok()
                 } else {
                     None
@@ -1467,7 +1552,7 @@ impl Properties {
                 if stored.get(key).is_some() {
                     let binding = Binding::Property(PropertyId::new(layer, &path));
                     if let Ok(state) = model.binding_state(&binding, time) {
-                        let value = super::data::wire(&state.value);
+                        let value = wire(&state.value);
                         let lease = self.lease(model, &path, binding)?;
                         let control = match (range, &value) {
                             (_, Value::String(_)) => {
@@ -1567,7 +1652,7 @@ impl Properties {
                 Err(pm_panel_inspector::InspectorError::MissingProperty(_)) => return Ok(None),
                 Err(error) => return Err(error.to_string()),
             };
-            let value = super::data::wire(&state.value);
+            let value = wire(&state.value);
             let lease = this.lease(model, path, binding)?;
             let control = match (range, &value) {
                 (_, Value::String(_)) => json!({"kind":"colour","binding":lease,"value":value}),
@@ -1663,25 +1748,38 @@ impl Properties {
         }
         let sources = pm_panel_studio3d::extrude::sources(model.published(), layer)
             .map_err(|e| e.to_string())?;
-        let surfaces = extrude::SURFACE_LABELS.iter()
+        let surfaces = extrude::SURFACE_LABELS
+            .iter()
             .filter(|(surface, _)| *surface != "bevel" || bevel != "none")
             .map(|(surface, _)| *surface)
             .collect::<Vec<_>>();
-        let surface = model.published().selection.channel()
+        let surface = model
+            .published()
+            .selection
+            .channel()
             .and_then(|channel| channel.strip_prefix("studioSurface:"))
             .and_then(|channel| channel.split_once(':'))
             .filter(|(_, owner)| *owner == layer)
             .and_then(|(side, _)| surfaces.iter().copied().find(|surface| *surface == side))
             .unwrap_or("front");
-        let options: Vec<_> = surfaces.iter().map(|side| json!({
-            "v":side, "label": match *side {
-                "bevel" => "Bevel", "side" => "Side", "back" => "Back", _ => "Front",
-            },
-        })).collect();
+        let options: Vec<_> = surfaces
+            .iter()
+            .map(|side| {
+                json!({
+                    "v":side, "label": match *side {
+                        "bevel" => "Bevel", "side" => "Side", "back" => "Back", _ => "Front",
+                    },
+                })
+            })
+            .collect();
         let selector = "3d.extrude.surface";
         let lease = self.control_lease(selector);
-        let mut rows = vec![row(selector, "Surface", Value::Null,
-            json!({"kind":"choice","binding":lease,"value":surface,"options":options}))];
+        let mut rows = vec![row(
+            selector,
+            "Surface",
+            Value::Null,
+            json!({"kind":"choice","binding":lease,"value":surface,"options":options}),
+        )];
         // Each surface reads like a model's material: Opacity in percent,
         // and Emission (colour) with its strength, as on 3D models.
         for (key, label, range, unit, precision) in [
@@ -1735,7 +1833,8 @@ impl Properties {
         }
         let id = "3d.extrude.material";
         let collapsed = self.collapsed.get(id).copied().unwrap_or(false);
-        sections.push(json!({"id":id,"title":"Surface Material","collapsed":collapsed,"rows":rows}));
+        sections
+            .push(json!({"id":id,"title":"Surface Material","collapsed":collapsed,"rows":rows}));
         Ok(sections)
     }
     /// 3d-studio.md §8: Model, Material and its groups, Light, Camera, Shot
@@ -2006,7 +2105,7 @@ impl Properties {
                         .snapshot
                         .root()
                         .and_then(|r| r.get("assets"))
-                        .map(|a| super::data::wire(&a.to_value()))
+                        .map(|a| wire(&a.to_value()))
                         && let Some(assets) = assets.as_object()
                     {
                         for (id, asset) in assets {
@@ -2098,7 +2197,7 @@ impl Properties {
                 Err(pm_panel_inspector::InspectorError::MissingProperty(_)) => continue,
                 Err(error) => return Err(error.to_string()),
             };
-            let value = super::data::wire(&state.value);
+            let value = wire(&state.value);
             let lease = self.lease(model, &field.id, binding)?;
             let control = match (field.kind, &value) {
                 ("color", Value::String(_)) => {
@@ -2106,15 +2205,16 @@ impl Properties {
                 }
                 ("number", Value::Number(_)) => {
                     let fine = field.max.is_some_and(|max| max <= 2.);
-                    let step = if matches!(field.id.as_str(), "camera.fStop" | "camera.focusDistance") {
-                        0.1
-                    } else if field.id == "camera.irisAspect" {
-                        0.05
-                    } else if fine {
-                        0.01
-                    } else {
-                        1.
-                    };
+                    let step =
+                        if matches!(field.id.as_str(), "camera.fStop" | "camera.focusDistance") {
+                            0.1
+                        } else if field.id == "camera.irisAspect" {
+                            0.05
+                        } else if fine {
+                            0.01
+                        } else {
+                            1.
+                        };
                     // A small value (fog density 0.002) shows its first two
                     // significant digits instead of reading "0".
                     let n = value.as_f64().unwrap_or(0.).abs();
@@ -2378,7 +2478,7 @@ impl Properties {
                     Err(error) => return Err(error.to_string()),
                 };
                 let lease = self.lease(model, &path, binding)?;
-                let value = super::data::wire(&state.value);
+                let value = wire(&state.value);
                 let control = match (key, &value) {
                     ("shape", Value::String(_)) => {
                         json!({"kind":"choice","binding":lease,"value":value,"options":["rect","ellipse"],"mixed":state.mixed})
@@ -2416,9 +2516,9 @@ impl Properties {
         self.adapter.selection(handle)
     }
     pub fn valid(&self, handle: &str, channels: &[String]) -> bool {
-        self.handles
-            .iter()
-            .any(|(path, h)| h == handle && channels == [path.clone()])
+        // Lease handles are unique per row, so the row's key answers this
+        // without scanning (and cloning) every lease.
+        channels.len() == 1 && self.handles.get(&channels[0]).is_some_and(|h| h == handle)
     }
     /// Type Settings (v1): one row per variation axis of the text layer's
     /// font, plus axes the layer saved from a font this Mac doesn't have. A
@@ -2654,7 +2754,13 @@ impl Properties {
             let duration = t["dur"].as_f64().unwrap_or(0.5);
             let paired = t["paired"].as_str().is_some();
             let offset = t["offset"].as_f64().unwrap_or_else(|| {
-                if paired { -duration / 2. } else if slot == "in" { 0. } else { -duration }
+                if paired {
+                    -duration / 2.
+                } else if slot == "in" {
+                    0.
+                } else {
+                    -duration
+                }
             });
             let mut options: Vec<Value> = self
                 .transitions
@@ -2691,7 +2797,7 @@ impl Properties {
                     Err(pm_panel_inspector::InspectorError::MissingProperty(_)) => continue,
                     Err(error) => return Err(error.to_string()),
                 };
-                let value = super::data::wire(&state.value);
+                let value = wire(&state.value);
                 let id = format!("transition.{slot}.p.{}", param.key);
                 let lease = self.lease(model, &id, binding)?;
                 let control = match (param.kind.as_str(), &value) {
@@ -2733,7 +2839,9 @@ impl Properties {
                 rows.push(json!({"id":id,"label":label,"locked":locked,"animation":animation,"control":control}));
             }
             let id = format!("transition-{slot}");
-            let name = registered.as_ref().map_or(kind, |definition| definition.label.as_str());
+            let name = registered
+                .as_ref()
+                .map_or(kind, |definition| definition.label.as_str());
             let title = format!("{name} · {}", if slot == "in" { "In" } else { "Out" });
             let mut section = json!({"id":id,"title":title,
                 "collapsed":self.collapsed.get(&id).copied().unwrap_or(false),
@@ -2743,7 +2851,9 @@ impl Properties {
                 let fitted = published.snapshot.root().and_then(|root| {
                     let loc = pm_kernel::model::find_layer(root, layer)?;
                     pm_kernel::commands::transition_edges::fitted_edge(
-                        root, pm_kernel::model::layer_at(root, &loc)?, edge,
+                        root,
+                        pm_kernel::model::layer_at(root, &loc)?,
+                        edge,
                     )
                 });
                 let actual = fitted.map_or(0., |edge| edge.duration);
@@ -2770,7 +2880,9 @@ impl Properties {
         value: pm_model::Value,
         time: f64,
     ) -> Result<Request, String> {
-        use pm_kernel::commands::effects::{Edge, EffectCommand, TransitionSpec, retime_transition};
+        use pm_kernel::commands::effects::{
+            Edge, EffectCommand, TransitionSpec, retime_transition,
+        };
         if self.document != Some(model.document_id())
             || self.selection != model.selected_layers()
             || self.selection.len() != 1
@@ -2778,16 +2890,19 @@ impl Properties {
             return Err("Transition selection changed".into());
         }
         let (slot, what) = control.split_once('.').ok_or("Invalid transition field")?;
-        let (field, _, edge) = TRANSITION_EDGES.into_iter()
+        let (field, _, edge) = TRANSITION_EDGES
+            .into_iter()
             .find(|(_, candidate, _)| *candidate == slot)
             .ok_or("Invalid transition field")?;
         let layer = model.primary().ok_or("No selected layer")?.to_owned();
         if !model.editable(&layer) {
             return Err("Select one unlocked layer".into());
         }
-        let record = super::data::wire(&model.layer(&layer).map_err(|e| e.to_string())?);
+        let record = wire(&model.layer(&layer).map_err(|e| e.to_string())?);
         let transition = &record[field];
-        let kind = transition["type"].as_str().ok_or("The transition was removed")?;
+        let kind = transition["type"]
+            .as_str()
+            .ok_or("The transition was removed")?;
         let duration = transition["dur"].as_f64().unwrap_or(0.5);
         let old_offset = transition["offset"].as_f64().unwrap_or(-duration / 2.);
         let peer = transition["paired"].as_str();
@@ -2797,43 +2912,72 @@ impl Properties {
             return Err("Its extension is not installed".into());
         }
         let revision = model.revision();
-        let make_request = |label, commands| Ok(Request::new(
-            caller,
-            pm_kernel::Call::Transact {
-                label: Some(label),
-                expected_revision: Some(revision),
-                body: pm_kernel::WriteBody::Commands(commands),
-            },
-        ));
+        let make_request = |label, commands| {
+            Ok(Request::new(
+                caller,
+                pm_kernel::Call::Transact {
+                    label: Some(label),
+                    expected_revision: Some(revision),
+                    body: pm_kernel::WriteBody::Commands(commands),
+                },
+            ))
+        };
         if let Some(param) = what.strip_prefix("p.") {
             let param = param.strip_suffix("#hex").unwrap_or(param);
             if registered.as_ref().is_none_or(|definition| {
-                !definition.definition.params.iter().any(|p| p.key == param && !p.reference)
+                !definition
+                    .definition
+                    .params
+                    .iter()
+                    .any(|p| p.key == param && !p.reference)
             }) {
                 return Err("Transition controls changed; select the transition again.".into());
             }
             if let Some(peer) = peer {
-                let other = if edge == Edge::In { "transitionOut" } else { "transitionIn" };
-                let commands = [(layer.as_str(), field), (peer, other)].into_iter()
+                let other = if edge == Edge::In {
+                    "transitionOut"
+                } else {
+                    "transitionIn"
+                };
+                let commands = [(layer.as_str(), field), (peer, other)]
+                    .into_iter()
                     .map(|(clip, channel)| {
                         pm_kernel::PropertyCommand::Set(
                             pm_kernel::commands::properties::SetProperty::new(
-                                clip, format!("{channel}.p.{param}"), value.clone(), time,
+                                clip,
+                                format!("{channel}.p.{param}"),
+                                value.clone(),
+                                time,
                             ),
-                        ).into()
+                        )
+                        .into()
                     })
                     .collect();
                 return make_request("Edit Transition".into(), commands);
             }
-            return self.adapter.set(model, caller, handle, &[value], time)
+            return self
+                .adapter
+                .set(model, caller, handle, &[value], time)
                 .map_err(|error| error.to_string());
         }
-        let seconds = || value.as_f64().filter(|n| n.is_finite()).ok_or("Expected a finite number");
+        let seconds = || {
+            value
+                .as_f64()
+                .filter(|n| n.is_finite())
+                .ok_or("Expected a finite number")
+        };
         let (label, definition, next_duration, offset) = match what {
             "type" => {
                 let id = value.as_str().ok_or("Expected a transition")?;
-                let chosen = self.transition_definition(id).ok_or("That transition is not installed")?;
-                (format!("Set {}", chosen.label), chosen.definition, duration, old_offset)
+                let chosen = self
+                    .transition_definition(id)
+                    .ok_or("That transition is not installed")?;
+                (
+                    format!("Set {}", chosen.label),
+                    chosen.definition,
+                    duration,
+                    old_offset,
+                )
             }
             "duration" => {
                 let next = seconds()?;
@@ -2841,8 +2985,10 @@ impl Properties {
                     return Err("Transition duration must be between 0.02 and 600 seconds".into());
                 }
                 if peer.is_none() {
-                    let params = transition["p"].as_object()
-                        .map(|p| p.keys().cloned().collect::<Vec<_>>()).unwrap_or_default();
+                    let params = transition["p"]
+                        .as_object()
+                        .map(|p| p.keys().cloned().collect::<Vec<_>>())
+                        .unwrap_or_default();
                     return make_request(
                         "Edit Transition".into(),
                         vec![retime_transition(&layer, edge, kind, &params, next).into()],
@@ -2853,11 +2999,19 @@ impl Properties {
                 } else {
                     old_offset.clamp(-next, 0.)
                 };
-                ("Edit Transition".into(), registered.ok_or("Missing transition")?.definition, next, offset)
+                (
+                    "Edit Transition".into(),
+                    registered.ok_or("Missing transition")?.definition,
+                    next,
+                    offset,
+                )
             }
-            "offset" if peer.is_some() => {
-                ("Edit Transition".into(), registered.ok_or("Missing transition")?.definition, duration, seconds()?)
-            }
+            "offset" if peer.is_some() => (
+                "Edit Transition".into(),
+                registered.ok_or("Missing transition")?.definition,
+                duration,
+                seconds()?,
+            ),
             _ => return Err("Invalid transition field".into()),
         };
         let spec = Box::new(TransitionSpec {
@@ -2930,7 +3084,7 @@ impl Properties {
                 Ok(s) if s.animated => "animated",
                 _ => "static",
             };
-            let mut axis = json!({"binding":lease,"value":super::data::wire(&state.value),"step":1,"precision":2,"mixed":false});
+            let mut axis = json!({"binding":lease,"value":wire(&state.value),"step":1,"precision":2,"mixed":false});
             if let Some(min) = state.axis.min {
                 axis["min"] = json!(min);
             }
@@ -2964,20 +3118,18 @@ impl Properties {
         value: pm_model::Value,
         time: f64,
     ) -> Result<Request, String> {
-        if let Some(control) = self
+        // The handle names one row: look it up once and dispatch on the row's
+        // path instead of scanning every lease per kind of edit.
+        let row = self
             .handles
             .iter()
             .find(|(_, h)| *h == handle)
-            .and_then(|(path, _)| path.strip_prefix("transition."))
-        {
+            .map(|(path, _)| path.clone());
+        let row = row.as_deref();
+        if let Some(control) = row.and_then(|path| path.strip_prefix("transition.")) {
             return self.transition_write(model, caller, handle, control, value, time);
         }
-        if let Some(control) = self
-            .handles
-            .iter()
-            .find(|(_, h)| *h == handle)
-            .and_then(|(path, _)| path.strip_prefix("animator."))
-        {
+        if let Some(control) = row.and_then(|path| path.strip_prefix("animator.")) {
             let (id, field) = control.rsplit_once('.').ok_or("Invalid animator field")?;
             if !matches!(field, "unit" | "order" | "shape" | "easing") {
                 return Err("Invalid animator field".into());
@@ -3019,10 +3171,7 @@ impl Properties {
             ));
         }
         // A variation axis may not be stored yet: set_axis creates it first.
-        if let Some((id, _)) = self
-            .handles
-            .iter()
-            .find(|(id, h)| *h == handle && id.starts_with("fontAxis."))
+        if let Some(id) = row.filter(|id| id.starts_with("fontAxis."))
             && let Some(axis) = self.axes.get(id)
         {
             let layer = model.primary().ok_or("No selected layer")?.to_owned();
@@ -3056,12 +3205,7 @@ impl Properties {
                 )
                 .map_err(|e| e.to_string());
         }
-        if let Some(key) = self
-            .handles
-            .iter()
-            .find(|(_, h)| *h == handle)
-            .and_then(|(path, _)| path.strip_prefix("captions."))
-        {
+        if let Some(key) = row.and_then(|path| path.strip_prefix("captions.")) {
             let layer_id = model.primary().ok_or("No selected layer")?.to_owned();
             let published = model.published().clone();
             if model.selected_layers().len() != 1
@@ -3069,7 +3213,7 @@ impl Properties {
             {
                 return Err("The selection changed".into());
             }
-            let value = super::data::wire(&value);
+            let value = wire(&value);
             let patch = pm_model::json::parse(&json!({ key: value }).to_string())
                 .map_err(|e| e.to_string())?;
             let edit = pm_kernel::commands::captions::CaptionEdit::Style {
@@ -3087,11 +3231,7 @@ impl Properties {
                 },
             ));
         }
-        if self
-            .handles
-            .iter()
-            .any(|(path, h)| h == handle && path.starts_with("expr."))
-        {
+        if row.is_some_and(|path| path.starts_with("expr.")) {
             // The field holds the whole source; cleared, the expression goes.
             let source = value.as_str().ok_or("Expected text")?.trim().to_owned();
             return match self
@@ -3109,11 +3249,7 @@ impl Properties {
                 V4Plan::Service(_) => Err("Expected an edit".into()),
             };
         }
-        if self
-            .handles
-            .iter()
-            .any(|(path, h)| h == handle && path == "25d.dof.enabled")
-        {
+        if row == Some("25d.dof.enabled") {
             let layer = model.primary().ok_or("Choose a layer")?.to_owned();
             let on = value.as_bool().ok_or("Expected checkbox")?;
             let mut commands: Vec<pm_kernel::Command> = Vec::new();
@@ -3128,7 +3264,10 @@ impl Properties {
             commands.push(pm_kernel::PropertyCommand::Set(set_blur).into());
             if on
                 && model
-                    .binding_state(&Binding::Property(PropertyId::new(&layer, "dofFocus")), time)
+                    .binding_state(
+                        &Binding::Property(PropertyId::new(&layer, "dofFocus")),
+                        time,
+                    )
                     .is_err()
             {
                 let mut set_focus = pm_kernel::commands::properties::SetProperty::new(
@@ -3150,12 +3289,7 @@ impl Properties {
                 },
             ));
         }
-        if let Some(control) = self
-            .handles
-            .iter()
-            .find(|(_, h)| *h == handle)
-            .and_then(|(path, _)| path.strip_prefix("3d."))
-        {
+        if let Some(control) = row.and_then(|path| path.strip_prefix("3d.")) {
             let published = model.published().clone();
             if (!control.starts_with("scene.") && model.selected_layers().len() != 1)
                 || published.selection.layers() != model.selected_layers()
@@ -3164,14 +3298,23 @@ impl Properties {
             }
             if control == "extrude.surface" {
                 let layer = model.primary().ok_or("Choose a layer")?;
-                let surface = value.as_str().filter(|surface| {
-                    pm_panel_studio3d::extrude::SURFACE_LABELS.iter().any(|(name, _)| name == surface)
-                }).ok_or("Choose an extrusion surface")?;
-                return Ok(Request::new(caller, pm_kernel::SelectionCall::Channel(
-                    Some(format!("studioSurface:{surface}:{layer}")),
-                ).user()));
+                let surface = value
+                    .as_str()
+                    .filter(|surface| {
+                        pm_panel_studio3d::extrude::SURFACE_LABELS
+                            .iter()
+                            .any(|(name, _)| name == surface)
+                    })
+                    .ok_or("Choose an extrusion surface")?;
+                return Ok(Request::new(
+                    caller,
+                    pm_kernel::SelectionCall::Channel(Some(format!(
+                        "studioSurface:{surface}:{layer}"
+                    )))
+                    .user(),
+                ));
             }
-            let value = super::data::wire(&value);
+            let value = wire(&value);
             let (label, commands) = if let Some((key, field)) = control
                 .strip_prefix("part.")
                 .and_then(|part| part.split_once('.'))
@@ -3513,7 +3656,7 @@ impl Properties {
                 if !model.editable(&layer) || !active {
                     return Err("Choose an editable model part".into());
                 }
-                let record = super::data::wire(&model.layer(&layer).map_err(|e| e.to_string())?);
+                let record = wire(&model.layer(&layer).map_err(|e| e.to_string())?);
                 let saved = &record["d"]["data"]["object"]["parts"][key]["p"];
                 let states: Vec<_> = fields
                     .iter()
@@ -3684,8 +3827,10 @@ impl Properties {
             && result.is_ok()
             && let Some(layer) = model.primary()
         {
-            self.commands
-                .push(("timeline.focusGraph".into(), vec![json!(layer), json!(path)]));
+            self.commands.push((
+                "timeline.focusGraph".into(),
+                vec![json!(layer), json!(path)],
+            ));
         }
         if has_group {
             self.adapter.dispose(handle);

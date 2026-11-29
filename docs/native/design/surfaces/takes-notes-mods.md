@@ -82,7 +82,7 @@ Menu: `Reload` · `Set Up…` or `Variables…` · `Show in Finder` · separator
 
 | State | Copy |
 |---|---|
-| None added | `Ask the agent to change anything about Powermove — it shows up here.` |
+| None added | `Ask the agent to change anything about Forge — it shows up here.` |
 | Action failed | viewer banner: `Couldn’t turn on {name}.`, `Couldn’t turn off {name}.`, `Couldn’t reload {name}.`, `Couldn’t show {name}.`, `Couldn’t remove {name}.`, with the reason appended |
 
 Remove alert: `Remove {name}?` / `It moves to the Trash. You can always ask for it
@@ -122,7 +122,7 @@ the host draws around it and what happens when it misbehaves. `pm-compat-host` a
 | Needs values | S011 `EmptyState` |
 | Permission undecided | content area `EmptyState` `lock.shield`, `{Panel} Needs Permission`, `{extension} needs your OK before it can run.`, button `Review…` opening the permission sheet |
 | Denied | `EmptyState`, `{Panel} Isn’t Allowed to Run`, `Change this in Settings ▸ Extensions.`, button `Open Settings` |
-| Unsupported API | `EmptyState`, `{Panel} Needs an Update`, `This extension uses something this version of Powermove doesn’t support.` |
+| Unsupported API | `EmptyState`, `{Panel} Needs an Update`, `This extension uses something this version of Forge doesn’t support.` |
 | Missing owner | a workspace names a panel whose extension is gone: same card, `EmptyState` `puzzlepiece.extension`, `{Panel} Isn’t Installed`, `Add it from the Store to use this panel.`, button `Open Store`. The dock slot stays, so the layout survives |
 
 **Focus and keyboard.** Tab into a panel enters authored content at its first focusable

@@ -16,7 +16,7 @@ test('email OTP signs in and returns a usable bearer', async () =>
     const message = (env.EMAIL as FakeEmail).outbox[0]!;
     expect(message.to).toBe('otp@example.com');
     expect(message.from).toBe(env.EMAIL_FROM);
-    expect(message.subject).toBe('Your Powermove sign-in code');
+    expect(message.subject).toBe('Your Forge sign-in code');
     const otp = message.text.match(/\b\d{6}\b/)?.[0];
     expect(otp).toBeTruthy();
     const verified = await app.request('/v1/auth/email/verify', {

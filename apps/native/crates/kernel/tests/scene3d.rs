@@ -115,7 +115,10 @@ fn camera_keyframe_add_and_toggle_before_the_layer_start() {
         Some("cam"),
     )
     .unwrap();
-    assert_eq!(resolved.scene["camera"]["p"]["fov"]["v"].as_f64(), Some(60.));
+    assert_eq!(
+        resolved.scene["camera"]["p"]["fov"]["v"].as_f64(),
+        Some(60.)
+    );
 }
 
 #[test]
@@ -1154,50 +1157,127 @@ fn legacy_sample_command_updates_composition_quality_in_one_undo_step() {
     );
     assert_eq!(s.revision(), revision);
     assert_eq!(project(&s), after);
-    apply(&mut s, json!({"operation":"set_environment","patch":{"samples":4}}));
-    let lowered=project(&s);
-    assert_eq!(lowered["comps"]["C"]["studioQuality"]["minSamples"],4);
-    assert_eq!(lowered["comps"]["C"]["studioQuality"]["maxSamples"],4);
-    s.undo().unwrap();assert_eq!(project(&s),after);
+    apply(
+        &mut s,
+        json!({"operation":"set_environment","patch":{"samples":4}}),
+    );
+    let lowered = project(&s);
+    assert_eq!(lowered["comps"]["C"]["studioQuality"]["minSamples"], 4);
+    assert_eq!(lowered["comps"]["C"]["studioQuality"]["maxSamples"], 4);
+    s.undo().unwrap();
+    assert_eq!(project(&s), after);
 }
 
 #[test]
 fn extrusion_surfaces_channels_undo_and_pmv_roundtrip() {
-    let mut s=DocumentStore::new_untitled(to_model(&json!({"id":"P","compId":"C","w":640,"h":360,"fps":30,"dur":10,"assets":{},"layers":[{"id":"title","name":"Title","type":"text","on":true,"from":0,"dur":10,"p":{},"d":{"text":"Studio","font":"Arial","fontSize":60,"color":"#E8E2CF"}}]})));
-    let flat=project(&s);
-    apply(&mut s,json!({"operation":"set_extrusion","target":"title","patch":{"enabled":true,"depth":30,"bevelStyle":"convex","bevelDepth":4}}));
-    let extruded=project(&s);
-    assert_eq!(layer(&s,"title")["threeD"],true);
-    assert_eq!(layer(&s,"title")["d"]["extrusion"]["p"]["depth"]["v"],30);
-    s.undo().unwrap();assert_eq!(project(&s),flat);s.redo().unwrap();assert_eq!(project(&s),extruded);
-    for (i,surface) in pm_scene3d::extrusion::SURFACES.iter().enumerate() {
-        apply(&mut s,json!({"operation":"set_surface_material_properties","target":"title","materialIndex":i,"patch":{"color":"#FFFFFF","roughness":0.25,"metallic":0.8}}));
-        apply(&mut s,json!({"operation":"set_surface_material_map","target":"title","surface":surface,"slot":"normal","map":"paint"}));
-        s.execute(PropertyCommand::Set(SetProperty::new("title",format!("ms.{surface}.roughness"),0.7,0.)).into(),Origin::Mcp).unwrap();
-        assert_eq!(layer(&s,"title")["d"]["extrusion"]["surfaces"][surface]["properties"]["roughness"]["v"],0.7);
+    let mut s = DocumentStore::new_untitled(to_model(
+        &json!({"id":"P","compId":"C","w":640,"h":360,"fps":30,"dur":10,"assets":{},"layers":[{"id":"title","name":"Title","type":"text","on":true,"from":0,"dur":10,"p":{},"d":{"text":"Studio","font":"Arial","fontSize":60,"color":"#E8E2CF"}}]}),
+    ));
+    let flat = project(&s);
+    apply(
+        &mut s,
+        json!({"operation":"set_extrusion","target":"title","patch":{"enabled":true,"depth":30,"bevelStyle":"convex","bevelDepth":4}}),
+    );
+    let extruded = project(&s);
+    assert_eq!(layer(&s, "title")["threeD"], true);
+    assert_eq!(layer(&s, "title")["d"]["extrusion"]["p"]["depth"]["v"], 30);
+    s.undo().unwrap();
+    assert_eq!(project(&s), flat);
+    s.redo().unwrap();
+    assert_eq!(project(&s), extruded);
+    for (i, surface) in pm_scene3d::extrusion::SURFACES.iter().enumerate() {
+        apply(
+            &mut s,
+            json!({"operation":"set_surface_material_properties","target":"title","materialIndex":i,"patch":{"color":"#FFFFFF","roughness":0.25,"metallic":0.8}}),
+        );
+        apply(
+            &mut s,
+            json!({"operation":"set_surface_material_map","target":"title","surface":surface,"slot":"normal","map":"paint"}),
+        );
+        s.execute(
+            PropertyCommand::Set(SetProperty::new(
+                "title",
+                format!("ms.{surface}.roughness"),
+                0.7,
+                0.,
+            ))
+            .into(),
+            Origin::Mcp,
+        )
+        .unwrap();
+        assert_eq!(
+            layer(&s, "title")["d"]["extrusion"]["surfaces"][surface]["properties"]["roughness"]["v"],
+            0.7
+        );
     }
-    let authored=project(&s);
-    assert!(s.execute(command(json!({"operation":"set_extrusion","target":"title","patch":{"depth":-1}})),Origin::Mcp).is_err());
+    let authored = project(&s);
+    assert!(
+        s.execute(
+            command(json!({"operation":"set_extrusion","target":"title","patch":{"depth":-1}})),
+            Origin::Mcp
+        )
+        .is_err()
+    );
     assert!(s.execute(command(json!({"operation":"set_material_map","target":"title","slot":"normal","map":{"layerId":"title"}})),Origin::Mcp).is_err());
-    assert_eq!(project(&s),authored);
-    let mut dir=common::TempDir::new("extrusion");dir.0=std::fs::canonicalize(&dir.0).unwrap();let path=dir.path("text.pmv");
-    common::save_as(&mut s,&path).unwrap();
-    let mut reopened=DocumentStore::open(pm_kernel::project_io::open_project(&path,Default::default()).unwrap());
-    assert_eq!(project(&reopened),authored);reopened.undo().unwrap();reopened.redo().unwrap();assert_eq!(project(&reopened),authored);
-    apply(&mut reopened,json!({"operation":"set_material_properties","target":"title","surface":"back","patch":{"roughness":null}}));
-    assert!(layer(&reopened,"title")["d"]["extrusion"]["surfaces"]["back"]["properties"].get("roughness").is_none());
-    reopened.undo().unwrap();assert_eq!(project(&reopened),authored);
+    assert_eq!(project(&s), authored);
+    let mut dir = common::TempDir::new("extrusion");
+    dir.0 = std::fs::canonicalize(&dir.0).unwrap();
+    let path = dir.path("text.pmv");
+    common::save_as(&mut s, &path).unwrap();
+    let mut reopened = DocumentStore::open(
+        pm_kernel::project_io::open_project(&path, Default::default()).unwrap(),
+    );
+    assert_eq!(project(&reopened), authored);
+    reopened.undo().unwrap();
+    reopened.redo().unwrap();
+    assert_eq!(project(&reopened), authored);
+    apply(
+        &mut reopened,
+        json!({"operation":"set_material_properties","target":"title","surface":"back","patch":{"roughness":null}}),
+    );
+    assert!(
+        layer(&reopened, "title")["d"]["extrusion"]["surfaces"]["back"]["properties"]
+            .get("roughness")
+            .is_none()
+    );
+    reopened.undo().unwrap();
+    assert_eq!(project(&reopened), authored);
 }
 
 #[test]
 fn live_material_source_records_undo_and_reopen_without_rewriting_sources() {
-    let mut s=DocumentStore::new_untitled(to_model(&json!({"id":"P","compId":"C","w":640,"h":360,"fps":30,"dur":10,"assets":{},"layers":[{"id":"art","name":"Art","type":"group","on":false,"from":0,"dur":10,"p":{}},{"id":"paint","name":"Paint","type":"solid","group":"art","on":true,"from":0,"dur":10,"p":{},"d":{"w":32,"h":32,"color":"#FF0000"}}]})));
-    apply(&mut s,json!({"operation":"add_object","id":"model","object":{"source":{"primitive":"box"}}}));
-    let before=project(&s);let source=layer(&s,"art");
+    let mut s = DocumentStore::new_untitled(to_model(
+        &json!({"id":"P","compId":"C","w":640,"h":360,"fps":30,"dur":10,"assets":{},"layers":[{"id":"art","name":"Art","type":"group","on":false,"from":0,"dur":10,"p":{}},{"id":"paint","name":"Paint","type":"solid","group":"art","on":true,"from":0,"dur":10,"p":{},"d":{"w":32,"h":32,"color":"#FF0000"}}]}),
+    ));
+    apply(
+        &mut s,
+        json!({"operation":"add_object","id":"model","object":{"source":{"primitive":"box"}}}),
+    );
+    let before = project(&s);
+    let source = layer(&s, "art");
     s.execute(command(json!({"operation":"update_object","target":"model","patch":{"material":{"screen":"screen","maps":{"color":{"layerId":"art"}}},"sourceMaterials":{"1":{"emissive":{"compositionId":"screen"}}}}})),Origin::Mcp).unwrap();
-    let saved=project(&s);assert_eq!(layer(&s,"art"),source);assert_eq!(layer(&s,"model")["d"]["data"]["object"]["material"]["maps"]["color"],json!({"layerId":"art"}));
-    s.undo().unwrap();assert_eq!(project(&s),before);s.redo().unwrap();assert_eq!(project(&s),saved);
-    let mut dir=common::TempDir::new("live-material");dir.0=std::fs::canonicalize(&dir.0).unwrap();let path=dir.path("material.pmv");common::save_as(&mut s,&path).unwrap();let mut opened=DocumentStore::open(pm_kernel::project_io::open_project(&path,Default::default()).unwrap());assert_eq!(project(&opened),saved);opened.undo().unwrap();assert_eq!(project(&opened),before);opened.redo().unwrap();assert_eq!(project(&opened),saved);
+    let saved = project(&s);
+    assert_eq!(layer(&s, "art"), source);
+    assert_eq!(
+        layer(&s, "model")["d"]["data"]["object"]["material"]["maps"]["color"],
+        json!({"layerId":"art"})
+    );
+    s.undo().unwrap();
+    assert_eq!(project(&s), before);
+    s.redo().unwrap();
+    assert_eq!(project(&s), saved);
+    let mut dir = common::TempDir::new("live-material");
+    dir.0 = std::fs::canonicalize(&dir.0).unwrap();
+    let path = dir.path("material.pmv");
+    common::save_as(&mut s, &path).unwrap();
+    let mut opened = DocumentStore::open(
+        pm_kernel::project_io::open_project(&path, Default::default()).unwrap(),
+    );
+    assert_eq!(project(&opened), saved);
+    opened.undo().unwrap();
+    assert_eq!(project(&opened), before);
+    opened.redo().unwrap();
+    assert_eq!(project(&opened), saved);
 }
 
 #[test]
@@ -1286,7 +1366,17 @@ fn repeated_imports_are_grounded_separated_framed_and_one_undo_each() {
     };
     let a = bounds("one");
     let b = bounds("two");
-    assert!(pm_kernel::commands::scene3d::prepare_geometry(&s.snapshot(),None,&to_model(&json!({"operation":"auto_studio","target":camera})),&[],0.,&geometry).is_err());
+    assert!(
+        pm_kernel::commands::scene3d::prepare_geometry(
+            &s.snapshot(),
+            None,
+            &to_model(&json!({"operation":"auto_studio","target":camera})),
+            &[],
+            0.,
+            &geometry
+        )
+        .is_err()
+    );
     assert!(
         a[1].abs() < 1e-6 && b[1].abs() < 1e-6,
         "models must meet the ground: {a:?} {b:?}"
@@ -1366,26 +1456,65 @@ fn repeated_imports_are_grounded_separated_framed_and_one_undo_each() {
 
 #[test]
 fn constant_scene_channels_match_the_expression_evaluator_with_animation() {
-    fn express_constants(v:&mut Value) {
+    fn express_constants(v: &mut Value) {
         match v {
-            Value::Object(m) if m.contains_key("v") && m.get("kf").is_some_and(|k|k.as_array().is_some_and(Vec::is_empty)) && m.get("expr").is_none_or(Value::is_null) => {m.insert("expr".into(),json!("value"));}
-            Value::Object(m)=>for v in m.values_mut(){express_constants(v)},
-            Value::Array(a)=>for v in a{express_constants(v)},
-            _=>{}
+            Value::Object(m)
+                if m.contains_key("v")
+                    && m.get("kf")
+                        .is_some_and(|k| k.as_array().is_some_and(Vec::is_empty))
+                    && m.get("expr").is_none_or(Value::is_null) =>
+            {
+                m.insert("expr".into(), json!("value"));
+            }
+            Value::Object(m) => {
+                for v in m.values_mut() {
+                    express_constants(v)
+                }
+            }
+            Value::Array(a) => {
+                for v in a {
+                    express_constants(v)
+                }
+            }
+            _ => {}
         }
     }
-    let mut s=store();
-    apply(&mut s,json!({"operation":"add_object","id":"model","object":{"source":{"primitive":"box"},"p":{"rx":{"v":0,"kf":[{"t":0,"v":0},{"t":2,"v":90}],"expr":null}},"material":{"p":{"color":"#33AA77","roughness":{"v":0.2,"kf":[],"expr":"time * 0.1 + value"},"metalness":0.4,"emissive":"#223344"}}}}));
-    apply(&mut s,json!({"operation":"add_light","id":"key","light":{"type":"area"}}));
-    apply(&mut s,json!({"operation":"add_camera","id":"camera"}));
-    let mut expressed=project(&s);express_constants(&mut expressed);
-    let other=DocumentStore::new_untitled(to_model(&expressed));
-    for t in [0.,0.5,1.5] {
-        let direct=pm_kernel::commands::scene3d::resolve_scene(&s.snapshot(),None,t).unwrap();
-        let evaluated=pm_kernel::commands::scene3d::resolve_scene(&other.snapshot(),None,t).unwrap();
-        assert_eq!(direct.scene,evaluated.scene,"t={t}");assert_eq!(direct.model_worlds,evaluated.model_worlds);assert_eq!(direct.targets,evaluated.targets);assert_eq!(direct.opacities,evaluated.opacities);
-        let object=direct.scene["objects"].as_array().unwrap().iter().find(|o|o["id"]=="model").unwrap();
-        assert!((object["material"]["p"]["roughness"]["v"].as_f64().expect("numeric roughness")-(0.2+t*0.1)).abs()<1e-6,"{object}");
+    let mut s = store();
+    apply(
+        &mut s,
+        json!({"operation":"add_object","id":"model","object":{"source":{"primitive":"box"},"p":{"rx":{"v":0,"kf":[{"t":0,"v":0},{"t":2,"v":90}],"expr":null}},"material":{"p":{"color":"#33AA77","roughness":{"v":0.2,"kf":[],"expr":"time * 0.1 + value"},"metalness":0.4,"emissive":"#223344"}}}}),
+    );
+    apply(
+        &mut s,
+        json!({"operation":"add_light","id":"key","light":{"type":"area"}}),
+    );
+    apply(&mut s, json!({"operation":"add_camera","id":"camera"}));
+    let mut expressed = project(&s);
+    express_constants(&mut expressed);
+    let other = DocumentStore::new_untitled(to_model(&expressed));
+    for t in [0., 0.5, 1.5] {
+        let direct = pm_kernel::commands::scene3d::resolve_scene(&s.snapshot(), None, t).unwrap();
+        let evaluated =
+            pm_kernel::commands::scene3d::resolve_scene(&other.snapshot(), None, t).unwrap();
+        assert_eq!(direct.scene, evaluated.scene, "t={t}");
+        assert_eq!(direct.model_worlds, evaluated.model_worlds);
+        assert_eq!(direct.targets, evaluated.targets);
+        assert_eq!(direct.opacities, evaluated.opacities);
+        let object = direct.scene["objects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|o| o["id"] == "model")
+            .unwrap();
+        assert!(
+            (object["material"]["p"]["roughness"]["v"]
+                .as_f64()
+                .expect("numeric roughness")
+                - (0.2 + t * 0.1))
+                .abs()
+                < 1e-6,
+            "{object}"
+        );
     }
 }
 
@@ -1422,7 +1551,10 @@ fn enabling_untouched_legacy_landscape_fog_migrates_with_undo_and_reopen() {
 #[test]
 fn authored_or_active_legacy_fog_is_preserved_in_studios_and_landscapes() {
     for (channels, terrain) in [
-        (json!({"fogDensity":0.002,"fogDistance":10000.,"fogHeightFalloff":0.}), false),
+        (
+            json!({"fogDensity":0.002,"fogDistance":10000.,"fogHeightFalloff":0.}),
+            false,
+        ),
         (json!({"fogHeightFalloff":0.03}), true),
         (json!({"fogBaseHeight":5}), true),
         (
@@ -1474,53 +1606,104 @@ fn world_density_migration_respects_an_explicit_shape_patch() {
 
 #[test]
 fn offline_sampling_limits_are_undoable_saved_and_legacy_quality_still_opens() {
-    let mut s=store();let before=project(&s);
-    apply(&mut s,json!({"operation":"set_render_quality","preset":"production"}));
-    let q=project(&s)["comps"]["C"]["studioQuality"].clone();
-    assert_eq!(q["minSamples"],8);assert_eq!(q["maxSamples"],128);
-    assert_eq!(q["edgeSamplesMultiplier"],2);assert_eq!(q["transmissionBounces"],8);
-    let authored=project(&s);s.undo().unwrap();assert_eq!(project(&s),before);s.redo().unwrap();
-    let mut dir=common::TempDir::new("sampling-policy");dir.0=std::fs::canonicalize(&dir.0).unwrap();
-    let path=dir.path("sampling.pmv");common::save_as(&mut s,&path).unwrap();
-    let mut reopened=common::open_store(&path);assert_eq!(project(&reopened),authored);
-    reopened.undo().unwrap();assert_eq!(project(&reopened),before);
-    let mut legacy=pm_scene3d::quality::preset("production").unwrap();
-    for key in ["perceptualNoise","edgeSamplesMultiplier","diffuseBounces","glossyBounces","transmissionBounces"]{legacy.as_object_mut().unwrap().remove(key);}
-    legacy["minSamples"]=json!(32);legacy["maxSamples"]=json!(256);legacy["noiseThreshold"]=json!(0.03);
-    assert_eq!(pm_scene3d::quality::validate(legacy.clone()).unwrap(),legacy);
-    legacy["diffuseBounces"]=json!(33);assert!(pm_scene3d::quality::validate(legacy).is_err());
+    let mut s = store();
+    let before = project(&s);
+    apply(
+        &mut s,
+        json!({"operation":"set_render_quality","preset":"production"}),
+    );
+    let q = project(&s)["comps"]["C"]["studioQuality"].clone();
+    assert_eq!(q["minSamples"], 8);
+    assert_eq!(q["maxSamples"], 128);
+    assert_eq!(q["edgeSamplesMultiplier"], 2);
+    assert_eq!(q["transmissionBounces"], 8);
+    let authored = project(&s);
+    s.undo().unwrap();
+    assert_eq!(project(&s), before);
+    s.redo().unwrap();
+    let mut dir = common::TempDir::new("sampling-policy");
+    dir.0 = std::fs::canonicalize(&dir.0).unwrap();
+    let path = dir.path("sampling.pmv");
+    common::save_as(&mut s, &path).unwrap();
+    let mut reopened = common::open_store(&path);
+    assert_eq!(project(&reopened), authored);
+    reopened.undo().unwrap();
+    assert_eq!(project(&reopened), before);
+    let mut legacy = pm_scene3d::quality::preset("production").unwrap();
+    for key in [
+        "perceptualNoise",
+        "edgeSamplesMultiplier",
+        "diffuseBounces",
+        "glossyBounces",
+        "transmissionBounces",
+    ] {
+        legacy.as_object_mut().unwrap().remove(key);
+    }
+    legacy["minSamples"] = json!(32);
+    legacy["maxSamples"] = json!(256);
+    legacy["noiseThreshold"] = json!(0.03);
+    assert_eq!(
+        pm_scene3d::quality::validate(legacy.clone()).unwrap(),
+        legacy
+    );
+    legacy["diffuseBounces"] = json!(33);
+    assert!(pm_scene3d::quality::validate(legacy).is_err());
 }
 
 #[test]
 fn enabling_untouched_legacy_studio_fog_migrates_without_terrain() {
-    let mut s=store();
-    apply(&mut s,json!({"operation":"set_world","id":"world"}));
-    let before=project(&s);
-    s.execute(PropertyCommand::Set(SetProperty::new("world","world.fogDensity",0.004,0.)).into(),Origin::Interface).unwrap();
-    let p=layer(&s,"world")["d"]["data"]["object"]["world"]["p"].clone();
-    assert_eq!(p["fogHeightFalloff"]["v"],0.06);
-    assert_eq!(p["fogDistance"]["v"],400.);
-    let enabled=project(&s);s.undo().unwrap();assert_eq!(project(&s),before);
-    s.redo().unwrap();assert_eq!(project(&s),enabled);
-    let mut dir=common::TempDir::new("studio-fog");dir.0=std::fs::canonicalize(&dir.0).unwrap();
-    let path=dir.path("fog.pmv");common::save_as(&mut s,&path).unwrap();
-    let mut reopened=common::open_store(&path);assert_eq!(project(&reopened),enabled);
-    reopened.undo().unwrap();assert_eq!(project(&reopened),before);
+    let mut s = store();
+    apply(&mut s, json!({"operation":"set_world","id":"world"}));
+    let before = project(&s);
+    s.execute(
+        PropertyCommand::Set(SetProperty::new("world", "world.fogDensity", 0.004, 0.)).into(),
+        Origin::Interface,
+    )
+    .unwrap();
+    let p = layer(&s, "world")["d"]["data"]["object"]["world"]["p"].clone();
+    assert_eq!(p["fogHeightFalloff"]["v"], 0.06);
+    assert_eq!(p["fogDistance"]["v"], 400.);
+    let enabled = project(&s);
+    s.undo().unwrap();
+    assert_eq!(project(&s), before);
+    s.redo().unwrap();
+    assert_eq!(project(&s), enabled);
+    let mut dir = common::TempDir::new("studio-fog");
+    dir.0 = std::fs::canonicalize(&dir.0).unwrap();
+    let path = dir.path("fog.pmv");
+    common::save_as(&mut s, &path).unwrap();
+    let mut reopened = common::open_store(&path);
+    assert_eq!(project(&reopened), enabled);
+    reopened.undo().unwrap();
+    assert_eq!(project(&reopened), before);
 }
 
 #[test]
 fn studio_world_fog_activation_and_creation_migrate_only_untouched_shapes() {
-    for existing in [false,true] { for explicit in [false,true] {
-        let mut s=store();
-        if existing {apply(&mut s,json!({"operation":"set_world","id":"world"}));}
-        let before=project(&s);
-        let mut p=json!({"fogDensity":0.004});
-        if explicit {p["fogDistance"]=json!(10000.);p["fogHeightFalloff"]=json!(0.);}
-        apply(&mut s,json!({"operation":"set_world","id":"world","world":{"p":p}}));
-        let p=layer(&s,"world")["d"]["data"]["object"]["world"]["p"].clone();
-        assert_eq!(p["fogDistance"]["v"],if explicit {10000.}else{400.});
-        assert_eq!(p["fogHeightFalloff"]["v"],if explicit {0.}else{0.06});
-        let after=project(&s);s.undo().unwrap();assert_eq!(project(&s),before);
-        s.redo().unwrap();assert_eq!(project(&s),after);
-    }}
+    for existing in [false, true] {
+        for explicit in [false, true] {
+            let mut s = store();
+            if existing {
+                apply(&mut s, json!({"operation":"set_world","id":"world"}));
+            }
+            let before = project(&s);
+            let mut p = json!({"fogDensity":0.004});
+            if explicit {
+                p["fogDistance"] = json!(10000.);
+                p["fogHeightFalloff"] = json!(0.);
+            }
+            apply(
+                &mut s,
+                json!({"operation":"set_world","id":"world","world":{"p":p}}),
+            );
+            let p = layer(&s, "world")["d"]["data"]["object"]["world"]["p"].clone();
+            assert_eq!(p["fogDistance"]["v"], if explicit { 10000. } else { 400. });
+            assert_eq!(p["fogHeightFalloff"]["v"], if explicit { 0. } else { 0.06 });
+            let after = project(&s);
+            s.undo().unwrap();
+            assert_eq!(project(&s), before);
+            s.redo().unwrap();
+            assert_eq!(project(&s), after);
+        }
+    }
 }

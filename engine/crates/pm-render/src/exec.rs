@@ -196,6 +196,25 @@ impl UniformPool {
         (chunk.buffer.clone(), base)
     }
 
+    /// [`Self::put_with`] of `count` uniform slots of one stride each:
+    /// `write` copies slot `i`'s uniform bytes at its start and answers how
+    /// many that was ([`write_uniform`]); the stride's padding after them
+    /// is zeroed here, so the pool holds exactly what a zero-filled staging
+    /// buffer copied into it did — without the staging allocation and copy.
+    pub(crate) fn put_strided(
+        &mut self,
+        device: &wgpu::Device,
+        count: usize,
+        mut write: impl FnMut(usize, &mut [u8]) -> usize,
+    ) -> (wgpu::Buffer, u64) {
+        self.put_with(device, count as u64 * UNIFORM_STRIDE, |data| {
+            for (i, slot) in data.chunks_exact_mut(UNIFORM_STRIDE as usize).enumerate() {
+                let written = write(i, slot);
+                slot[written..].fill(0);
+            }
+        })
+    }
+
     /// Sends what passes wrote since the last flush, one write per chunk.
     /// Called before every submission of the frame's encoder.
     pub(crate) fn flush(&mut self, queue: &wgpu::Queue) {
@@ -208,6 +227,15 @@ impl UniformPool {
             }
         }
     }
+}
+
+/// Copies a plain `repr(C)` uniform's bytes into the start of a uniform
+/// slot, answering their count for [`UniformPool::put_strided`] (the rest
+/// of the stride is zero padding).
+fn write_uniform<T: Copy>(slot: &mut [u8], uniform: &T) -> usize {
+    let raw = bytes_of(uniform);
+    slot[..raw.len()].copy_from_slice(raw);
+    raw.len()
 }
 
 pub(crate) struct Exec<'a> {
@@ -1269,12 +1297,14 @@ impl Exec<'_> {
                 Some(index)
             })
             .collect();
-        // Uniforms: one slot per draw plus the background quad.
+        // Uniforms: one slot per draw plus the background quad, written
+        // into the frame's pool in place — no staging buffer zeroed, filled
+        // and copied for every pass.
         let slots = resolved.len() + 1;
-        let mut data = vec![0u8; slots * UNIFORM_STRIDE as usize];
         // A region's origin in the full frame's GL rows (`region_viewport`):
         // solids compute coverage from full-frame pixel positions.
         let region_origin = region.map_or([0.0, 0.0], |g| [g.x as f32, (fh - g.y - th) as f32]);
+        let working = self.working;
         let quad = |m: [f64; 6], uv: [f64; 4], color: [f64; 4]| QuadUniform {
             m: m3(&m),
             res: [fw as f32, fh as f32, region_origin[0], region_origin[1]],
@@ -1287,39 +1317,43 @@ impl Exec<'_> {
             [0.0, 0.0, 1.0, 1.0],
             [0.0; 4],
         );
-        data[..size_of::<QuadUniform>()].copy_from_slice(bytes_of(&background));
-        for (i, r) in resolved.iter().enumerate() {
-            let decode = r.encoded && self.working == WorkingEncoding::LinearLight;
-            let color = r.solid.unwrap_or([
-                r.alpha,
-                if r.from_fbo { 1.0 } else { 0.0 },
-                if decode { 1.0 } else { 0.0 },
-                0.0,
-            ]);
-            let mut u = quad(r.matrix, r.uv, color);
-            u.m = r.uniform_matrix();
-            if let Some(bounds) = r.sample_bounds {
-                u.scene = bounds;
-            }
-            if let Some((exposure, background, weighted)) = r.scene {
-                u.color[2] = if self.working == WorkingEncoding::LinearLight {
-                    2.0
-                } else {
-                    3.0
-                };
-                u.color[3] = f32::from(background.is_some()) + 2.0 * f32::from(weighted);
-                let bg = background.unwrap_or([0.0; 3]);
-                u.scene = [bg[0], bg[1], bg[2], exposure];
-            }
-            let at = (i + 1) * UNIFORM_STRIDE as usize;
-            if let Some(sample) = &level2[i] {
-                let raw = bytes_of(&sample_uniforms[*sample]);
-                data[at..at + raw.len()].copy_from_slice(raw);
-            } else {
-                data[at..at + size_of::<QuadUniform>()].copy_from_slice(bytes_of(&u));
-            }
-        }
-        let (buffer, base) = self.effects.uniforms.put(self.device, &data);
+        let (buffer, base) =
+            self.effects
+                .uniforms
+                .put_strided(self.device, slots, |index, slot| {
+                    if index == 0 {
+                        return write_uniform(slot, &background);
+                    }
+                    let i = index - 1;
+                    let r = &resolved[i];
+                    let decode = r.encoded && working == WorkingEncoding::LinearLight;
+                    let color = r.solid.unwrap_or([
+                        r.alpha,
+                        if r.from_fbo { 1.0 } else { 0.0 },
+                        if decode { 1.0 } else { 0.0 },
+                        0.0,
+                    ]);
+                    let mut u = quad(r.matrix, r.uv, color);
+                    u.m = r.uniform_matrix();
+                    if let Some(bounds) = r.sample_bounds {
+                        u.scene = bounds;
+                    }
+                    if let Some((exposure, background, weighted)) = r.scene {
+                        u.color[2] = if working == WorkingEncoding::LinearLight {
+                            2.0
+                        } else {
+                            3.0
+                        };
+                        u.color[3] = f32::from(background.is_some()) + 2.0 * f32::from(weighted);
+                        let bg = background.unwrap_or([0.0; 3]);
+                        u.scene = [bg[0], bg[1], bg[2], exposure];
+                    }
+                    if let Some(sample) = &level2[i] {
+                        write_uniform(slot, &sample_uniforms[*sample])
+                    } else {
+                        write_uniform(slot, &u)
+                    }
+                });
         let base = base as u32;
         let quad_bind = self
             .pipelines
@@ -1378,19 +1412,22 @@ impl Exec<'_> {
                     0.0,
                     0.0,
                 ];
-                let b = self.device.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some("pm fill"),
-                    size: size_of::<FillUniform>() as u64,
-                    usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                    mapped_at_creation: false,
-                });
-                self.queue.write_buffer(&b, 0, bytes_of(&u));
+                // A 256-byte-aligned range of a pooled chunk (`UniformPool`),
+                // not a buffer of the pass's own written through a staging
+                // copy: the same bytes, sent before the submission that
+                // reads them (`composite::gpu::OpPipelines::run` does the
+                // same for its op uniform).
+                let (buffer, offset) = self.effects.uniforms.put(self.device, bytes_of(&u));
                 Some(self.device.create_bind_group(&wgpu::BindGroupDescriptor {
                     label: Some("pm fill"),
                     layout: &self.pipelines.fill_layout,
                     entries: &[wgpu::BindGroupEntry {
                         binding: 2,
-                        resource: b.as_entire_binding(),
+                        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                            buffer: &buffer,
+                            offset,
+                            size: wgpu::BufferSize::new(size_of::<FillUniform>() as u64),
+                        }),
                     }],
                 }))
             }
@@ -1508,32 +1545,31 @@ impl Exec<'_> {
         target: &Target,
     ) {
         let th = target.height();
-        let mut data = vec![0u8; resolved.len().max(1) * UNIFORM_STRIDE as usize];
-        for (i, r) in resolved.iter().enumerate() {
-            let id = i as u32;
-            let alpha = r.solid.map_or(r.alpha, |c| c[3]);
-            let u = QuadUniform {
-                m: r.uniform_matrix(),
-                res: [full.0 as f32, full.1 as f32, 0.0, 0.0],
-                uv: r.uv.map(|v| v as f32),
-                color: [
-                    alpha as f32,
-                    (id & 0x7ff) as f32,
-                    (id >> 11) as f32,
-                    if r.from_fbo { 1.0 } else { 0.0 },
-                ],
-                scene: [0.0; 4],
-            };
-            let at = i * UNIFORM_STRIDE as usize;
-            data[at..at + size_of::<QuadUniform>()].copy_from_slice(bytes_of(&u));
-        }
-        let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("pm id quads"),
-            size: data.len() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        self.queue.write_buffer(&buffer, 0, &data);
+        // One slot per draw of the frame's uniform pool, written in place:
+        // not a buffer of the pass's own filled through a staging copy.
+        let slots = resolved.len().max(1);
+        let (buffer, base) = self
+            .effects
+            .uniforms
+            .put_strided(self.device, slots, |i, slot| {
+                let Some(r) = resolved.get(i) else { return 0 };
+                let id = i as u32;
+                let alpha = r.solid.map_or(r.alpha, |c| c[3]);
+                let u = QuadUniform {
+                    m: r.uniform_matrix(),
+                    res: [full.0 as f32, full.1 as f32, 0.0, 0.0],
+                    uv: r.uv.map(|v| v as f32),
+                    color: [
+                        alpha as f32,
+                        (id & 0x7ff) as f32,
+                        (id >> 11) as f32,
+                        if r.from_fbo { 1.0 } else { 0.0 },
+                    ],
+                    scene: [0.0; 4],
+                };
+                write_uniform(slot, &u)
+            });
+        let base = base as u32;
         let quad_bind = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("pm id quads"),
             layout: &self.pipelines.quad_layout,
@@ -1601,7 +1637,7 @@ impl Exec<'_> {
         });
         region_viewport(&mut pass, region, full.0, full.1, th);
         for (i, r) in resolved.iter().enumerate() {
-            let offset = (i as u64 * UNIFORM_STRIDE) as u32;
+            let offset = base + (i as u64 * UNIFORM_STRIDE) as u32;
             match (&binds[i], r.solid) {
                 (_, Some(_)) => {
                     pass.set_pipeline(&self.pipelines.id_solid);
@@ -1741,6 +1777,61 @@ mod uniform_pool_tests {
             }
             buffer = a;
         }
+    }
+
+    /// The strided slots a pass writes in place land at consecutive strides
+    /// with zero padding, exactly the bytes a zero-filled staging buffer
+    /// copied into the pool held — including when the frame before held
+    /// larger uniforms in the same slots.
+    #[test]
+    fn strided_slots_hold_their_uniforms_and_zero_padding() {
+        let gpu = pm_gpu::Gpu::new("strided uniform pool test").unwrap();
+        let mut pool = UniformPool::default();
+        let stride = UNIFORM_STRIDE as usize;
+        // The bytes a zero-filled staging copy of `sizes`' uniforms would
+        // hold: each uniform at its slot's start, the padding zero.
+        let staged = |sizes: &[usize], fill: fn(usize) -> u8| {
+            let mut data = vec![0u8; sizes.len() * stride];
+            for (i, &size) in sizes.iter().enumerate() {
+                for b in &mut data[i * stride..i * stride + size] {
+                    *b = fill(i);
+                }
+            }
+            data
+        };
+        // Frame one: three slots of the larger (224-byte) resample uniform.
+        pool.reset();
+        let wide = [224, 224, 224];
+        let (a, base_a) = pool.put_strided(&gpu.device, wide.len(), |i, slot| {
+            let written = wide[i];
+            slot[..written].fill(i as u8 + 1);
+            written
+        });
+        assert_eq!(base_a, 0, "the frame's first slots start the chunk");
+        pool.flush(&gpu.queue);
+        assert_eq!(
+            read(&gpu, &a, base_a, (wide.len() * stride) as u64),
+            staged(&wide, |i| i as u8 + 1),
+            "uniform bytes at each slot's start, zeros to the stride"
+        );
+        // Frame two reuses the chunk: the smaller (112-byte) quad uniform in
+        // the same slots. What was a wide uniform's bytes last frame is zero
+        // padding now — none of it survives.
+        pool.reset();
+        let narrow = [112, 224, 112];
+        let (b, base_b) = pool.put_strided(&gpu.device, narrow.len(), |i, slot| {
+            let written = narrow[i];
+            slot[..written].fill(i as u8 + 101);
+            written
+        });
+        assert_eq!(b, a, "the next frame reuses the chunk");
+        assert_eq!(base_b, base_a);
+        pool.flush(&gpu.queue);
+        assert_eq!(
+            read(&gpu, &b, base_b, (narrow.len() * stride) as u64),
+            staged(&narrow, |i| i as u8 + 101),
+            "no byte of a wider uniform of the last frame survives"
+        );
     }
 }
 

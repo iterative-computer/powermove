@@ -215,7 +215,11 @@ impl Controller {
                 } else {
                     crate::provider_keys::Kind::Anthropic
                 };
-                let accounts = self.builtins.runtime.as_ref().and_then(|r| r.agent_accounts());
+                let accounts = self
+                    .builtins
+                    .runtime
+                    .as_ref()
+                    .and_then(|r| r.agent_accounts());
                 if let Some(accounts) = accounts {
                     let window = self.account_window(cx);
                     crate::provider_keys::open(kind, window, accounts, cx)
@@ -289,7 +293,7 @@ impl Controller {
         let window = self.account_window(cx);
         let rx = Alert::new(
             format!("Delete {name}?"),
-            "Its files move to the archive in your Powermove profile, and its settings are kept.",
+            "Its files move to the archive in your Forge profile, and its settings are kept.",
             vec![
                 Button::new("Cancel", false).default().cancel(),
                 Button::new("Delete", true).destructive(),
@@ -525,9 +529,11 @@ impl Controller {
             crate::diag::line(serde_json::json!({"last_frame": "loading"}));
             return (Kept::NotYet, None);
         }
-        let (Some(session), Some(published), Some(viewer)) =
-            (self.session.as_ref(), self.published.as_ref(), self.viewer.as_ref())
-        else {
+        let (Some(session), Some(published), Some(viewer)) = (
+            self.session.as_ref(),
+            self.published.as_ref(),
+            self.viewer.as_ref(),
+        ) else {
             return (Kept::Nothing, None);
         };
         // A window not shown keeps its picture as it hides (`follow_shown`)
@@ -571,8 +577,10 @@ impl Controller {
             .spawn(async move {
                 let started = std::time::Instant::now();
                 let stored = crate::poster::write_last_frame(&picture, &profile, &project, &mark);
-                crate::diag::line(serde_json::json!({"last_frame": if stored { "stored" } else { "failed" },
-                    "time": time, "ms": started.elapsed().as_secs_f64() * 1000.}));
+                crate::diag::line(
+                    serde_json::json!({"last_frame": if stored { "stored" } else { "failed" },
+                    "time": time, "ms": started.elapsed().as_secs_f64() * 1000.}),
+                );
                 let _ = done.try_send(());
             })
             .detach();
@@ -600,7 +608,10 @@ impl Controller {
             return;
         };
         let now = std::time::Instant::now();
-        if self.last_frame_watch.saw(frame.stamp.revision, frame.time.get(), now) {
+        if self
+            .last_frame_watch
+            .saw(frame.stamp.revision, frame.time.get(), now)
+        {
             self.look_still_after(crate::poster::LAST_FRAME_STILL, cx);
         }
     }
@@ -627,8 +638,10 @@ impl Controller {
         let since = watch.stored.map(|at| now - at);
         let busy = self.playing() || self.settling.is_some() || self.awaiting_extension_effects();
         if busy && crate::diag::enabled() {
-            crate::diag::line(serde_json::json!({"last_frame": "busy", "playing": self.playing(),
-                "settling": self.settling.is_some(), "awaiting": self.awaiting_extension_effects()}));
+            crate::diag::line(
+                serde_json::json!({"last_frame": "busy", "playing": self.playing(),
+                "settling": self.settling.is_some(), "awaiting": self.awaiting_extension_effects()}),
+            );
         }
         match crate::poster::still(held, since, watch.writing, busy) {
             crate::poster::Still::Wait(next) => Some(next),
@@ -711,8 +724,11 @@ impl Controller {
         // Home's own thumbnails: the cache under this profile, and the frame
         // renderer of the project this window has open.
         let factory: Rc<dyn Fn(&str) -> Option<pm_compat_runner::FrameRenderer>> = {
-            let (kernel, profile, overrides) =
-                (self.kernel.clone(), self.profile.clone(), self.job_overrides.clone());
+            let (kernel, profile, overrides) = (
+                self.kernel.clone(),
+                self.profile.clone(),
+                self.job_overrides.clone(),
+            );
             Rc::new(move |project: &str| {
                 crate::mcp_services::frame_renderer(
                     kernel.clone(),

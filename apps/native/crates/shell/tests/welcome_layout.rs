@@ -30,7 +30,7 @@ fn summary(overflow: bool) -> Frame {
     let rows = if overflow {
         let mut rows = vec![note(
             "Displacement Origin Guide",
-            "It was copied but couldn’t load: requires a stage selector that the viewer no longer has, so it waits until it is updated for this version of Powermove.",
+            "It was copied but couldn’t load: requires a stage selector that the viewer no longer has, so it waits until it is updated for this version of Forge.",
             Severity::Warning,
         )];
         rows.extend((1..14).map(|i| {
@@ -66,7 +66,7 @@ fn summary(overflow: bool) -> Frame {
             names: (1..=45).map(|i| format!("Extension Number {i}")).collect(),
             preview: 6,
         }),
-        buttons: vec![Button::new("open_native", "Open Powermove")],
+        buttons: vec![Button::new("open_native", "Open Forge")],
         default: Some("open_native".into()),
         ..Frame::default()
     }
@@ -194,7 +194,7 @@ fn keychain_failure_and_retry_surfaces_render_headlessly() {
             (
                 "keychain-consent",
                 "Keep your sign-ins",
-                "Powermove can keep your extension secrets and sign-ins. Continue to allow one macOS Keychain request for Powermove Safe Storage. Your original app stays unchanged.",
+                "Forge can keep your extension secrets and sign-ins. Continue to allow one macOS Keychain request for Powermove Safe Storage. Your original app stays unchanged.",
                 false,
             ),
         ] {
@@ -218,13 +218,13 @@ fn keychain_failure_and_retry_surfaces_render_headlessly() {
                 line: line.into(),
                 buttons: if retry {
                     vec![
-                        Button::new("quit", "Quit Powermove").leading(),
+                        Button::new("quit", "Quit Forge").leading(),
                         Button::new("skip_secret_consent", "Continue Without Them"),
                         Button::new("resume_with_secret_consent", "Try Again"),
                     ]
                 } else {
                     vec![
-                        Button::new("quit", "Quit Powermove").leading(),
+                        Button::new("quit", "Quit Forge").leading(),
                         Button::new("skip_secret_consent", "Not Now"),
                         Button::new("continue", "Continue"),
                     ]
@@ -295,7 +295,7 @@ fn the_primary_button_never_moves_between_frames() {
         .collect();
     let frames = vec![
         Frame {
-            title: "Welcome to Powermove".into(),
+            title: "Welcome to Forge".into(),
             line: "A few quick steps, then your editor.".into(),
             buttons: vec![Button::new("begin", "Begin")],
             default: Some("begin".into()),
@@ -304,7 +304,7 @@ fn the_primary_button_never_moves_between_frames() {
         continuing("Choose your timeline", vec![row("a"), row("b")]),
         continuing("Choose your agent", vec![row("a"), row("b"), row("c")]),
         Frame {
-            title: "Sign in to Powermove".into(),
+            title: "Sign in to Forge".into(),
             line: "Your account remembers the extensions you install on each Mac.".into(),
             buttons: vec![
                 Button::new("create_account", "Create Account"),
@@ -316,9 +316,9 @@ fn the_primary_button_never_moves_between_frames() {
         },
         Frame {
             title: "Quit the original app to continue".into(),
-            line: "Powermove copies your library while the original app is closed. Save your work there and quit it.".into(),
+            line: "Forge copies your library while the original app is closed. Save your work there and quit it.".into(),
             steps,
-            buttons: vec![Button::new("pause", "Pause"), Button::new("quit", "Quit Powermove").leading()],
+            buttons: vec![Button::new("pause", "Pause"), Button::new("quit", "Quit Forge").leading()],
             default: Some("pause".into()),
             ..Frame::default()
         },

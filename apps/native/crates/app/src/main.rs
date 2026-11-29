@@ -9,18 +9,14 @@
 // the Rust heap is "Malloc Small/Large" (not mimalloc's tag-100
 // "IOAccelerator"). A bare binary needs `MallocLargeCache=0` exported to match.
 
-mod action_toast;
 mod access;
-#[cfg(test)]
-#[path = "../../../vendor/gpui-ce/crates/gpui_macos/src/native_text_selection.rs"]
-mod native_text_selection;
+mod action_toast;
 mod after_open;
-mod agent_coedit;
 mod agent_clients;
+mod agent_coedit;
 mod alert;
 mod appearance;
 mod builtins;
-mod tabs;
 #[cfg(test)]
 mod builtins_tests;
 mod cloud;
@@ -29,108 +25,112 @@ mod cloud_media;
 #[cfg(test)]
 mod cloud_tests;
 mod colour;
-mod colour_panel;
 mod colour_model;
+mod colour_panel;
 mod colour_picker;
 mod diag;
 #[path = "surfaces/dialogs.rs"]
 mod dialogs;
-mod entry;
 mod effect_lab;
+mod entry;
 mod error_log;
 mod export_coordinator;
-mod render_queue;
 mod expression_sheet;
+mod ext_capabilities;
 mod extension_authoring;
 mod extension_template;
 mod extension_transfer;
 mod extension_vars;
-mod ext_capabilities;
 mod extensions;
 mod figma_paste;
 mod file_coordination;
 mod first_run;
-mod fork_auto_rebase;
-mod sign_in;
 mod first_run_stage;
+mod fork_auto_rebase;
+#[cfg(test)]
+#[path = "../../../vendor/gpui-ce/crates/gpui_macos/src/native_text_selection.rs"]
+mod native_text_selection;
+mod render_queue;
+mod sign_in;
+mod tabs;
 // Development builds only (it draws with `pm_shell::capture_app`); the
 // stage tests run in them.
-#[cfg(debug_assertions)]
-mod stage_capture;
 mod generated_panel;
 mod gizmo;
 mod gizmo_layer;
 #[cfg(all(test, target_os = "macos"))]
 mod gpui_memory_tests;
 mod infinite_drag;
-mod interpret_sheet;
 mod interaction_work;
+mod interpret_sheet;
 mod keyframe_sheets;
 mod poster;
+#[cfg(debug_assertions)]
+mod stage_capture;
 
 mod agent_commands;
 mod agent_speech;
 mod captions_generate;
 mod captions_panel;
+mod document_paths;
+mod frame_facts;
+mod gesture_publish;
+mod ghost;
 #[cfg(test)]
 mod gizmo_tests;
 mod layer_commands;
-mod frame_facts;
 #[path = "surfaces/library.rs"]
 mod library_surface;
 mod lifecycle;
+mod linked_sync;
 mod mcp;
 mod mcp_extensions;
 mod mcp_services;
 mod media;
 mod media_import;
-mod transitions;
 mod media_refresh;
-mod linked_sync;
-mod media_thumbs;
-mod quick_look;
 mod media_sequence;
+mod media_thumbs;
 #[cfg(debug_assertions)]
 mod memory_review;
 mod migration_report;
 mod mixer_panel;
 mod notes_panel;
 mod notifications;
+mod pages;
 mod panel_bridge;
 #[cfg(all(test, target_os = "macos"))]
 mod panel_capture_tests;
-#[cfg(all(test, target_os = "macos"))]
-mod project_capture_tests;
-mod project_extensions;
 mod panel_library;
 mod panel_library_preview;
-mod ghost;
 mod panels;
 #[cfg(test)]
 mod parity_tests;
 mod perf_gate;
 mod perf_panel;
-mod document_paths;
 mod platform;
-mod popover_drag;
 mod play_range;
 mod playback;
 mod playhead;
+mod popover_drag;
 #[cfg(test)]
 mod pro_edit_tests;
 mod pro_media;
+#[cfg(all(test, target_os = "macos"))]
+mod project_capture_tests;
+mod project_extensions;
 mod project_library;
 mod provider_keys;
 mod providers;
 mod publish;
+mod quick_look;
 mod quit_limit;
 mod raster_overrides;
-mod render_frames;
 mod recent_work;
+mod region_attach;
+mod render_frames;
 mod rows;
 mod session;
-mod speed_sheet;
-mod region_attach;
 mod settings_window;
 mod shader_panel;
 mod shape_tool;
@@ -139,12 +139,14 @@ mod shortcuts;
 mod shuttle;
 mod skimming;
 mod smoke;
+mod speed_sheet;
 mod storage;
-mod pages;
 mod store_motion;
 mod store_window;
 #[cfg(test)]
 mod store_window_tests;
+mod studio_estimate_probe;
+mod studio_panes;
 mod surface_routes;
 mod surfaces;
 #[cfg(test)]
@@ -158,8 +160,10 @@ mod timeline_surface;
 #[cfg(test)]
 mod timeline_tests;
 mod transcription;
+mod transitions;
+#[cfg(test)]
+mod ui_latency_bench;
 mod updates;
-mod whats_new_sheet;
 mod v4_compile;
 mod v4_control;
 mod v4_native;
@@ -167,14 +171,10 @@ mod v4_quote;
 mod v4_view;
 #[cfg(test)]
 mod v4_view_tests;
-#[cfg(test)]
-mod ui_latency_bench;
-mod gesture_publish;
-mod studio_panes;
-mod studio_estimate_probe;
 mod viewer2;
 mod viewer_overlays;
 mod waveforms;
+mod whats_new_sheet;
 mod workspaces;
 use anyhow::{Context, Result};
 use gpui::AppContext;
@@ -187,8 +187,10 @@ use std::{
     sync::Arc,
 };
 
-/// MCP's host export folder is ~/Powermove for the default native profile.
-/// An explicit test or lane profile keeps its exports to itself.
+/// MCP's host export folder is ~/Forge for a new default native profile. A
+/// migrated home that already has ~/Powermove keeps it: external automation may
+/// read files there, and moving existing output is not a rebrand. Explicit test
+/// or lane profiles keep their exports to themselves.
 fn export_folder(profile: &std::path::Path, home: Option<std::ffi::OsString>) -> PathBuf {
     let home = home.filter(|home| !home.is_empty()).map(PathBuf::from);
     match home {
@@ -197,7 +199,13 @@ fn export_folder(profile: &std::path::Path, home: Option<std::ffi::OsString>) ->
                 .native_profile
                 == profile =>
         {
-            home.join("Powermove")
+            let forge = home.join("Forge");
+            let legacy = home.join("Powermove");
+            if forge.exists() || !legacy.exists() {
+                forge
+            } else {
+                legacy
+            }
         }
         _ => profile.join("exports"),
     }
@@ -428,12 +436,19 @@ fn main() -> Result<()> {
     let headless = args
         .first()
         .is_some_and(|a| a == "--engine-job" || a == "--smoke" || a == "--gate-p1-smoke")
-        || args.iter().any(|a| a == "--powermove-mcp" || a == "--listen")
-        || args.first().is_some_and(|a| a == "--studio3d-estimate-probe");
+        || args
+            .iter()
+            .any(|a| a == "--powermove-mcp" || a == "--listen")
+        || args
+            .first()
+            .is_some_and(|a| a == "--studio3d-estimate-probe");
     if !headless {
         platform::route_sigterm();
     }
-    if args.first().is_some_and(|a| a == "--studio3d-estimate-probe") {
+    if args
+        .first()
+        .is_some_and(|a| a == "--studio3d-estimate-probe")
+    {
         return studio_estimate_probe::run(&args[1..]);
     }
     if args.first().is_some_and(|a| a == "--engine-job") {
@@ -461,7 +476,9 @@ fn main() -> Result<()> {
             // Same app executable and newline-delimited stdio contract.
         } else if args[i] == "--exports" && eval_host {
             i += 1;
-            eval_exports = Some(PathBuf::from(args.get(i).context("--exports needs a directory")?));
+            eval_exports = Some(PathBuf::from(
+                args.get(i).context("--exports needs a directory")?,
+            ));
         } else if args[i] == "--agent-run" && mcp_mode {
             // The provider run this tool server belongs to (orchestration).
             i += 1;
@@ -493,11 +510,19 @@ fn main() -> Result<()> {
     if eval_host {
         anyhow::ensure!(!mcp_mode, "Choose one MCP host mode");
         let profile = profile.context("Supply --profile with an isolated eval profile")?;
-        let exports = eval_exports.context("Supply --exports with an isolated eval output folder")?;
-        anyhow::ensure!(profile.is_absolute() && exports.is_absolute(), "Use absolute eval paths");
-        let checked = first_run::Plan::resolve(Some(profile.clone()), None, std::env::var_os("HOME"))
-            .context("Use an isolated native eval profile")?;
-        anyhow::ensure!(checked.launch != pm_first_launch::Launch::Migrate, "Eval never migrates a profile");
+        let exports =
+            eval_exports.context("Supply --exports with an isolated eval output folder")?;
+        anyhow::ensure!(
+            profile.is_absolute() && exports.is_absolute(),
+            "Use absolute eval paths"
+        );
+        let checked =
+            first_run::Plan::resolve(Some(profile.clone()), None, std::env::var_os("HOME"))
+                .context("Use an isolated native eval profile")?;
+        anyhow::ensure!(
+            checked.launch != pm_first_launch::Launch::Migrate,
+            "Eval never migrates a profile"
+        );
         return mcp_services::headless(profile, exports, launch, true);
     }
     // A person's app is never started with a profile or a lane flag.
@@ -544,7 +569,7 @@ fn main() -> Result<()> {
         // A library made here would stop the first launch copy from ever running.
         anyhow::ensure!(
             plan.launch != pm_first_launch::Launch::Migrate,
-            "Open Powermove once to finish copying your library"
+            "Open Forge once to finish copying your library"
         );
         return mcp_services::headless(profile, exports, launch, false);
     }
@@ -581,10 +606,14 @@ fn main() -> Result<()> {
         let mcp_host = mcp::Host::new(actor.handle(), worker_profile.clone());
         // Export files an earlier session ended by force left (only those
         // its ledger names), before any export runs (PM-478).
-        let removed =
-            pm_engine_service::jobs::adopt_export_ledger(worker_profile.join("exports-in-progress"));
+        let removed = pm_engine_service::jobs::adopt_export_ledger(
+            worker_profile.join("exports-in-progress"),
+        );
         if !removed.is_empty() {
-            eprintln!("Powermove removed {} unfinished export file(s) a forced quit left.", removed.len());
+            eprintln!(
+                "Forge removed {} unfinished export file(s) a forced quit left.",
+                removed.len()
+            );
         }
         let gpu = pm_gpu::Gpu::new("powermove-native")?;
         let engine = Arc::new(pm_engine_service::EngineService::start_with_fonts(

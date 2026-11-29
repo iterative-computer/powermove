@@ -37,7 +37,7 @@ impl Call {
     }
 }
 const TIMED_OUT: &str =
-    "Powermove stopped this call after the tool timed out. Inspect before retrying.";
+    "Forge stopped this call after the tool timed out. Inspect before retrying.";
 /// The worker's end, installed as `Automation::surfaces`.
 pub struct Bridge(async_channel::Sender<Call>);
 impl SurfaceHook for Bridge {
@@ -61,7 +61,7 @@ impl SurfaceHook for Bridge {
         };
         answer.recv_timeout(Duration::from_secs(limit)).map_err(|_| {
             cancelled.store(true, Ordering::Release);
-            Error::invalid(format!("Powermove timed out while running {tool}. Inspect get_workspace_state or capture_panel before retrying; an edit may already have completed."))
+            Error::invalid(format!("Forge timed out while running {tool}. Inspect get_workspace_state or capture_panel before retrying; an edit may already have completed."))
         })?
     }
 }
@@ -168,8 +168,8 @@ fn target(windows: &Shared, project: Option<&str>, cx: &mut AsyncApp) -> Result<
     });
     found.ok_or_else(|| {
         Error::invalid(match project {
-            Some(_) => "Open this project in a Powermove window before using its panels.",
-            None => "Open the Powermove window (the project library) before using app panels.",
+            Some(_) => "Open this project in a Forge window before using its panels.",
+            None => "Open the Forge window (the project library) before using app panels.",
         })
     })
 }
@@ -769,7 +769,7 @@ async fn handle(call: &Call, windows: &Shared, cx: &mut AsyncApp) -> Result<Valu
             }
             Ok(out)
         }
-        other => Err(Error::invalid(format!("Unknown Powermove tool: {other}"))),
+        other => Err(Error::invalid(format!("Unknown Forge tool: {other}"))),
     }
 }
 
@@ -884,7 +884,7 @@ fn check_points(
 
 /// The Agent popover is a child window of the editor, not a docked panel. The
 /// panel tools reach it by this id: open_panel shows it (presented like any
-/// child window, so never forward while Powermove is inactive),
+/// child window, so never forward while Forge is inactive),
 /// get_panel_state and interact_panel read and act on its view, capture_panel
 /// draws its window.
 const AGENT: &str = "agent";

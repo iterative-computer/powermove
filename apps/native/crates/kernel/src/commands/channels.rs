@@ -173,7 +173,10 @@ pub(crate) fn materialize(layer: &mut Value, channel: &str) -> Option<Vec<Step>>
     }
     if matches!(channel, "dofBlur" | "dofFocus")
         && super::values::flag(layer, "threeD")
-        && let Some(p) = layer.as_object_mut().and_then(|l| l.get_mut("p")).and_then(Value::as_object_mut)
+        && let Some(p) = layer
+            .as_object_mut()
+            .and_then(|l| l.get_mut("p"))
+            .and_then(Value::as_object_mut)
         && p.get(channel).is_none()
     {
         let mut prop = pm_model::Map::new();

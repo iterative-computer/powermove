@@ -141,7 +141,13 @@ fn native_group_bounds(reference: &Value, label: &str) -> Option<V> {
     let layer = get(&case, "layer")?.as_f64()? as usize;
     let time = get(&case, "t")?.as_str()?;
     let corners = get(reference, &format!("{composition}:{layer}:{time}"))?.as_array()?;
-    let [Value::Number(x0), Value::Number(y0), Value::Number(x1), Value::Number(y1)] = corners.as_slice() else {
+    let [
+        Value::Number(x0),
+        Value::Number(y0),
+        Value::Number(x1),
+        Value::Number(y1),
+    ] = corners.as_slice()
+    else {
         panic!("native group bounds must contain four corners");
     };
     Some(bounds_obj(&Bounds {
@@ -161,9 +167,9 @@ fn layer_queries_match(memoize: bool) {
     let vectors = load();
     let mut stats = Stats::default();
     let (mut fragile, mut fragile_differ) = (0, 0);
-    let native_bounds = std::env::var_os("PM_LAYER_VECTORS").is_none().then(|| {
-        parse(include_str!("vectors/native-group-bounds.json")).unwrap()
-    });
+    let native_bounds = std::env::var_os("PM_LAYER_VECTORS")
+        .is_none()
+        .then(|| parse(include_str!("vectors/native-group-bounds.json")).unwrap());
     let mut native_cases = 0;
     replay_with(&vectors, memoize, &mut |op, what, ours, want| {
         *stats.ops.entry(op.to_owned()).or_default() += 1;
@@ -185,7 +191,11 @@ fn layer_queries_match(memoize: bool) {
         }
     });
     if let Some(Value::Object(reference)) = native_bounds {
-        assert_eq!(native_cases, reference.len(), "native group bounds coverage");
+        assert_eq!(
+            native_cases,
+            reference.len(),
+            "native group bounds coverage"
+        );
     }
 
     eprintln!(

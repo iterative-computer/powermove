@@ -52,7 +52,10 @@ fn the_layer_list_locks_and_names_as_the_per_layer_queries() {
         .filter(|l| l.effectively_locked)
         .map(|l| l.name.as_str())
         .collect();
-    assert_eq!(locked, ["Outer", "Inner", "Deep", "Own lock", "Twin locked"]);
+    assert_eq!(
+        locked,
+        ["Outer", "Inner", "Deep", "Own lock", "Twin locked"]
+    );
     let names: Vec<(String, String)> = layers.into_iter().map(|l| (l.id, l.name)).collect();
     assert_eq!(layer_names(root, None), names);
 }

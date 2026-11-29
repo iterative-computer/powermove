@@ -149,12 +149,13 @@ fn f(values: &[f64]) -> Call {
 }
 
 /// Shared named-uniform transport for effects and extension fragment layers.
-pub(crate) fn stop_calls(key:&str, stops:&super::plan::StopBindings)->Vec<(String,Call)> {
-    let mut calls=vec![(format!("u_{key}Count"),f(&[stops.count as f64]))];
+pub(crate) fn stop_calls(key: &str, stops: &super::plan::StopBindings) -> Vec<(String, Call)> {
+    let mut calls = vec![(format!("u_{key}Count"), f(&[stops.count as f64]))];
     for i in 0..16 {
-        calls.push((format!("u_{key}P{i}"),f(&[stops.positions[i]])));
-        calls.push((format!("u_{key}C{i}"),f(&stops.colors[i])));
-    } calls
+        calls.push((format!("u_{key}P{i}"), f(&[stops.positions[i]])));
+        calls.push((format!("u_{key}C{i}"), f(&stops.colors[i])));
+    }
+    calls
 }
 
 /// `setParam`: the named uniform when the program has it active (GL's
@@ -162,7 +163,10 @@ pub(crate) fn stop_calls(key:&str, stops:&super::plan::StopBindings)->Vec<(Strin
 /// alias.
 fn param_calls(program: &GpuProgram, params: &[Param], calls: &mut Vec<(String, Call)>) {
     for (index, p) in params.iter().enumerate() {
-        if let Binding::Stops(ref stops)=p.value {calls.extend(stop_calls(&p.key,stops));continue;}
+        if let Binding::Stops(ref stops) = p.value {
+            calls.extend(stop_calls(&p.key, stops));
+            continue;
+        }
         let named = format!("u_{}", p.key);
         let name = if active(program.fragment_block.as_ref(), &named)
             || active(program.vertex_block.as_ref(), &named)
@@ -186,7 +190,10 @@ fn param_calls(program: &GpuProgram, params: &[Param], calls: &mut Vec<(String, 
 /// `shader_layers::fallback::call`).
 fn runner_param_calls(params: &[Param], calls: &mut Vec<(String, Call)>) {
     for (index, p) in params.iter().enumerate() {
-        if let Binding::Stops(ref stops)=p.value {calls.extend(stop_calls(&p.key,stops));continue;}
+        if let Binding::Stops(ref stops) = p.value {
+            calls.extend(stop_calls(&p.key, stops));
+            continue;
+        }
         let name = format!("u_{}|{}{index}", p.key, if p.color { "u_c" } else { "u_p" });
         let call = match p.value {
             Binding::Stops(_) => unreachable!("stop collections bind named uniforms above"),
@@ -870,7 +877,9 @@ impl<'c> Gpu<'c> {
             let clips = match bounds {
                 Some(bounds) => {
                     pm_perf::bump(pm_perf::Counter::EffectScissorHits);
-                    let rects = bounds.packed.as_ref()
+                    let rects = bounds
+                        .packed
+                        .as_ref()
                         .and_then(|packed| packed.get(pass as usize).copied())
                         .unwrap_or([bounds.output, EMPTY]);
                     Some(rects.map(|r| clip.map_or(r, |clip| super::bounds::intersect(clip, r))))

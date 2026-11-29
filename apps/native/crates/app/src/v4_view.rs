@@ -264,7 +264,9 @@ impl Outline {
                 .is_some()
     }
     #[cfg(test)]
-    pub fn scroll_for_test(&self) -> f32 { self.scroll_y.get() }
+    pub fn scroll_for_test(&self) -> f32 {
+        self.scroll_y.get()
+    }
     #[cfg(test)]
     pub fn scroll_layer_shift_for_test(&self) -> f32 {
         self.recorded_scroll_y.get() - self.scroll_y.get()
@@ -315,8 +317,7 @@ impl Outline {
                 return false;
             }
         }
-        let stepped =
-            window.step_scroll_layer(&self.handle, point(px(0.), px(-scroll_y)), cx);
+        let stepped = window.step_scroll_layer(&self.handle, point(px(0.), px(-scroll_y)), cx);
         if stepped {
             self.scroll_y.set(scroll_y);
             // Rows past JS's window are asked for as before; they arrive as
@@ -438,7 +439,10 @@ mod undo_name_tests {
     fn a_colour_drag_undoes_by_its_controls_name() {
         assert_eq!(super::undo_name_of("Lift colour").as_deref(), Some("Lift"));
         assert_eq!(super::undo_name_of("Curve").as_deref(), Some("Curve"));
-        assert_eq!(super::undo_name_of("Temperature").as_deref(), Some("Temperature"));
+        assert_eq!(
+            super::undo_name_of("Temperature").as_deref(),
+            Some("Temperature")
+        );
         assert_eq!(super::undo_name_of(" "), None);
     }
 }
@@ -697,11 +701,20 @@ impl SurfaceView {
     /// Seed a synthetic hover for headless captures without OS input.
     #[cfg(test)]
     pub(crate) fn capture_composition_tab_hover(&mut self, hovered: bool) {
-        if !hovered { return; }
-        let tabs = || self.publication.surface.nodes().values()
-            .filter(|n| n.props.get("role").and_then(Value::as_str) == Some("tab"));
-        let id = tabs().find(|n| n.props.get("aria-selected") == Some(&Value::Bool(false)))
-            .or_else(|| tabs().next()).map(|n| n.id);
+        if !hovered {
+            return;
+        }
+        let tabs = || {
+            self.publication
+                .surface
+                .nodes()
+                .values()
+                .filter(|n| n.props.get("role").and_then(Value::as_str) == Some("tab"))
+        };
+        let id = tabs()
+            .find(|n| n.props.get("aria-selected") == Some(&Value::Bool(false)))
+            .or_else(|| tabs().next())
+            .map(|n| n.id);
         if let Some(id) = id {
             self.motion.hovers.hover(id, true, &self.table.tokens);
         }
@@ -1238,15 +1251,23 @@ impl SurfaceView {
         }
         self.publication = compiled.publication;
         self.prepared = Rc::new(compiled.prepared);
-        if self.grade_reverted.as_ref().is_some_and(|(id, _, finished_at)| {
-            finished_at.is_some_and(|ticket| compiled.ticket > ticket)
-                || self.prepared.node(*id).is_none()
-        }) {
+        if self
+            .grade_reverted
+            .as_ref()
+            .is_some_and(|(id, _, finished_at)| {
+                finished_at.is_some_and(|ticket| compiled.ticket > ticket)
+                    || self.prepared.node(*id).is_none()
+            })
+        {
             self.grade_reverted = None;
         }
         if self.scrub_settled.is_some_and(|(id, value, ticket)| {
-            compiled.ticket > ticket || self.prepared.node(id).and_then(|n| n.number)
-                .is_none_or(|n| n.text(n.value) == n.text(value))
+            compiled.ticket > ticket
+                || self
+                    .prepared
+                    .node(id)
+                    .and_then(|n| n.number)
+                    .is_none_or(|n| n.text(n.value) == n.text(value))
         }) {
             self.scrub_settled = None;
         }
@@ -1285,8 +1306,10 @@ impl SurfaceView {
     }
     /// A new generation (an extension reloaded, a fork swapped in) reuses node
     /// ids, so nothing bound to the old tree may carry over.
-    fn restart(&mut self, cx:&mut Context<Self>) {
-        if let Some((_,picker,_))=self.colour.take() {picker.update(cx,|p,_|p.cancel_pending());}
+    fn restart(&mut self, cx: &mut Context<Self>) {
+        if let Some((_, picker, _)) = self.colour.take() {
+            picker.update(cx, |p, _| p.cancel_pending());
+        }
         self.quote_selection = Default::default();
         self.disclosures.clear();
         self.sent_ranges.clear();
@@ -1318,9 +1341,16 @@ impl SurfaceView {
         self.announce_statuses(window);
         let prepared = self.prepared.clone();
         let live = |id: &Id| prepared.nodes.contains_key(id);
-        if self.colour.as_ref().is_some_and(|(id,_,_)| !live(id) || self.leases.get(id) != prepared.node(*id).map(|n| &n.binding)) {
-            if let Some((_,picker,_))=self.colour.take() {picker.update(cx,|p,_|p.cancel_pending());}
-            if self.scrub_busy || self.scrub_gesture.is_some() || !self.scrub_ops.is_empty() {self.scrub_ops.push_back(ScrubOp::Finish(false));self.scrub_pump(cx);}
+        if self.colour.as_ref().is_some_and(|(id, _, _)| {
+            !live(id) || self.leases.get(id) != prepared.node(*id).map(|n| &n.binding)
+        }) {
+            if let Some((_, picker, _)) = self.colour.take() {
+                picker.update(cx, |p, _| p.cancel_pending());
+            }
+            if self.scrub_busy || self.scrub_gesture.is_some() || !self.scrub_ops.is_empty() {
+                self.scrub_ops.push_back(ScrubOp::Finish(false));
+                self.scrub_pump(cx);
+            }
         }
 
         self.controls.retain(|id, _| live(id));
@@ -1330,7 +1360,8 @@ impl SurfaceView {
         self.cull.retain(|id| live(id));
         self.truncated.borrow_mut().retain(|id, _| live(id));
         self.row_sources.retain(|id, _| live(id));
-        self.scrolls.retain(|id, _| prepared.node(*id).is_some_and(|n| n.scroll_y || n.scroll_x));
+        self.scrolls
+            .retain(|id, _| prepared.node(*id).is_some_and(|n| n.scroll_y || n.scroll_x));
         self.sent_ranges.retain(|id, _| live(id));
         self.list_widths.retain(|id, _| live(id));
         self.pending_ranges.retain(|id, _| live(id));
@@ -1460,7 +1491,8 @@ impl SurfaceView {
                 continue;
             }
             let user_message = self.publication.panel == "agent"
-                && surface.node(id)
+                && surface
+                    .node(id)
                     .and_then(|node| node.props.get("metadata"))
                     .is_some_and(|metadata| {
                         metadata.get("quoteSource").is_some()
@@ -1479,33 +1511,61 @@ impl SurfaceView {
                         v.keyboard_focused_user_message = None;
                     }
                 });
-                self.subscriptions.entry(id).or_default().extend([focused, blurred]);
+                self.subscriptions
+                    .entry(id)
+                    .or_default()
+                    .extend([focused, blurred]);
                 self.focus_events.insert(id);
                 continue;
             }
-            if !prepared.node(id).is_some_and(|node| node.component == Some(Component::ToolbarItem)) {
+            if !prepared
+                .node(id)
+                .is_some_and(|node| node.component == Some(Component::ToolbarItem))
+            {
                 continue;
             }
             let mut at = Some(id);
             let mut interested = false;
             while let Some(target) = at {
-                let Some(node) = surface.node(target) else { break; };
-                interested |= node.listeners.contains_key("focus") || node.listeners.contains_key("blur");
+                let Some(node) = surface.node(target) else {
+                    break;
+                };
+                interested |=
+                    node.listeners.contains_key("focus") || node.listeners.contains_key("blur");
                 at = node.parent;
             }
-            if !interested { continue; }
+            if !interested {
+                continue;
+            }
             let focused = cx.on_focus(handle, window, move |v, _, cx| {
                 v.pointer(id, "focus", EventDetail::default(), cx);
             });
             let blurred = cx.on_blur(handle, window, move |v, window, cx| {
                 // Carry the next control's semantic name so a row retains its
                 // reveal while Tab moves between actions in that same row.
-                let next = v.publication.surface.node(id).filter(|node|node.input.is_none())
-                    .and_then(|_|v.focused_node(window)).and_then(|next|v.publication.surface.node(next))
-                    .and_then(|node|node.props.get("id")).cloned();
-                v.pointer(id, "blur", EventDetail { value: next, ..Default::default() }, cx);
+                let next = v
+                    .publication
+                    .surface
+                    .node(id)
+                    .filter(|node| node.input.is_none())
+                    .and_then(|_| v.focused_node(window))
+                    .and_then(|next| v.publication.surface.node(next))
+                    .and_then(|node| node.props.get("id"))
+                    .cloned();
+                v.pointer(
+                    id,
+                    "blur",
+                    EventDetail {
+                        value: next,
+                        ..Default::default()
+                    },
+                    cx,
+                );
             });
-            self.subscriptions.entry(id).or_default().extend([focused, blurred]);
+            self.subscriptions
+                .entry(id)
+                .or_default()
+                .extend([focused, blurred]);
             self.focus_events.insert(id);
         }
         if let Some(build) = self.panel_build.clone() {
@@ -1522,7 +1582,14 @@ impl SurfaceView {
     /// A drag's undo step, named for its control: its label without the
     /// accessibility suffix ("Lift colour" undoes as "Lift").
     pub(super) fn undo_name(&self, id: Id) -> Option<String> {
-        undo_name_of(self.publication.surface.node(id)?.props.get("label")?.as_str()?)
+        undo_name_of(
+            self.publication
+                .surface
+                .node(id)?
+                .props
+                .get("label")?
+                .as_str()?,
+        )
     }
     /// Whether a disclosure button shows its group open: the press not yet
     /// published, else the publication.
@@ -1888,9 +1955,7 @@ impl SurfaceView {
         // echo native input without emitting a redundant `setProps` op retain
         // the user's typed text across blur and re-publications.
         let value = match (view.number, node.input.as_ref(), node.props.get("value")) {
-            (Some(number), _, _) => {
-                number.text(self.scrub_readout(id).unwrap_or(number.value))
-            }
+            (Some(number), _, _) => number.text(self.scrub_readout(id).unwrap_or(number.value)),
             (None, Some(input), _) => input.displayed.clone(),
             (None, None, value) => value.map(value_text).unwrap_or_default(),
         };
@@ -1930,7 +1995,11 @@ impl SurfaceView {
                 f.set_unit(unit);
                 let epoch_advanced = composer_epoch
                     .is_some_and(|epoch| f.composer_epoch().is_some_and(|prev| prev < epoch));
-                if input_in_flight && composer_sending.is_none() && host.is_none() && !epoch_advanced {
+                if input_in_flight
+                    && composer_sending.is_none()
+                    && host.is_none()
+                    && !epoch_advanced
+                {
                     return;
                 }
                 match (composer_epoch, host) {
@@ -1975,7 +2044,12 @@ impl SurfaceView {
             // A composer's panel draws the surface it is written on; a
             // colour's hex stands in its row's well.
             field.set_bare(kind == TextKind::Composer || view.bare);
-            field.set_inline_name(node.props.get("metadata").and_then(|m| m.get("inlineRename")) == Some(&Value::Bool(true)));
+            field.set_inline_name(
+                node.props
+                    .get("metadata")
+                    .and_then(|m| m.get("inlineRename"))
+                    == Some(&Value::Bool(true)),
+            );
             if view.code {
                 field.set_code(pm_design::MONO_FONT);
             }
@@ -2215,15 +2289,24 @@ impl SurfaceView {
                 // Escape closes it unchanged (an AppKit field commits on
                 // Escape unless told otherwise).
                 f.set_escape_cancels(view.cancel_change);
-                if let Some(end) = node.props.get("metadata").and_then(|m| m.get("selectionEnd")).and_then(Value::as_u64) {
+                if let Some(end) = node
+                    .props
+                    .get("metadata")
+                    .and_then(|m| m.get("selectionEnd"))
+                    .and_then(Value::as_u64)
+                {
                     f.begin_editing_selecting_to(end as usize, cx);
-                } else { f.begin_editing_selecting_all(cx); }
+                } else {
+                    f.begin_editing_selecting_all(cx);
+                }
             });
         }
         self.fields.insert(id, field);
     }
     #[cfg(test)]
-    pub fn outline_scroll_for_test(&self) -> f32 { self.natives.outline.scroll_for_test() }
+    pub fn outline_scroll_for_test(&self) -> f32 {
+        self.natives.outline.scroll_for_test()
+    }
     #[cfg(test)]
     pub fn outline_scroll_shift_for_test(&self) -> f32 {
         self.natives.outline.scroll_layer_shift_for_test()
@@ -2428,8 +2511,13 @@ impl SurfaceView {
         self.scrolls.get(&id).map(|scroll| scroll.offset())
     }
     #[cfg(test)]
-    pub(crate) fn test_scroll_state(&self, id: Id) -> Option<(Point<Pixels>, Bounds<Pixels>, Point<Pixels>)> {
-        self.scrolls.get(&id).map(|s| (s.offset(), s.bounds(), s.max_offset()))
+    pub(crate) fn test_scroll_state(
+        &self,
+        id: Id,
+    ) -> Option<(Point<Pixels>, Bounds<Pixels>, Point<Pixels>)> {
+        self.scrolls
+            .get(&id)
+            .map(|s| (s.offset(), s.bounds(), s.max_offset()))
     }
     #[cfg(test)]
     pub fn click_semantic(&mut self, semantic: &str, cx: &mut Context<Self>) {
@@ -2893,9 +2981,7 @@ impl SurfaceView {
                         "ms": sent.elapsed().as_secs_f64() * 1000.}),
                     );
                 }
-                if is_input
-                    && let Some(count) = v.in_flight_inputs.get_mut(&id)
-                {
+                if is_input && let Some(count) = v.in_flight_inputs.get_mut(&id) {
                     *count = count.saturating_sub(1);
                     if *count == 0 {
                         v.in_flight_inputs.remove(&id);
@@ -3076,7 +3162,7 @@ impl SurfaceView {
             .props
             .get("value")
             .and_then(Value::as_str)
-            .and_then(|text|Color::parse_draft(text,"Hex",1.))
+            .and_then(|text| Color::parse_draft(text, "Hex", 1.))
             .unwrap_or(Color([0.5, 0.5, 0.5, 1.]));
         let tokens = self.table.tokens.clone();
         let source = self.natives.sample_color.borrow().clone();
@@ -3110,7 +3196,9 @@ impl SurfaceView {
                 }
             }
             Edit::Finish(commit) => {
-                if !commit && binding.is_none() {v.change(id,initial.clone(),cx);}
+                if !commit && binding.is_none() {
+                    v.change(id, initial.clone(), cx);
+                }
                 if bound_edit.replace(false) {
                     v.scrub_ops.push_back(ScrubOp::Finish(*commit));
                     v.scrub_pump(cx);
@@ -3614,7 +3702,9 @@ impl SurfaceView {
                 n.value,
             ));
             let name = self.undo_name(id);
-            if !self.begin_gain_scrub(binding.as_ref(), n.value, name.as_deref()) && binding.is_some() {
+            if !self.begin_gain_scrub(binding.as_ref(), n.value, name.as_deref())
+                && binding.is_some()
+            {
                 self.scrub_ops.push_back(ScrubOp::Begin(name));
             }
         }
@@ -3690,10 +3780,7 @@ impl SurfaceView {
             semantic: node.semantic.clone(),
             start: event.position,
             number,
-            motion: pm_surface::kit::NumericMotion::new(
-                f64::from(event.position.x),
-                number.value,
-            ),
+            motion: pm_surface::kit::NumericMotion::new(f64::from(event.position.x), number.value),
             infinite: crate::infinite_drag::InfiniteDrag::new(),
             binding: node.binding.clone().filter(|_| !node.local_change),
             active: false,
@@ -3780,7 +3867,8 @@ impl SurfaceView {
             drag.binding = binding.clone();
         }
         let id = live_id;
-        let live_gain = (began && self.begin_gain_scrub(binding.as_ref(), n.value, name.as_deref()))
+        let live_gain = (began
+            && self.begin_gain_scrub(binding.as_ref(), n.value, name.as_deref()))
             || self.gain_scrub.is_some();
         self.scrub_shown = Some((id, value));
         if live_gain {
@@ -3813,7 +3901,9 @@ impl SurfaceView {
             if !commit {
                 self.scrub_settled = Some((drag.id, drag.number.value, self.latest));
                 if let Some(field) = self.fields.get(&drag.id) {
-                    field.update(cx, |f, cx| f.set_value(&drag.number.text(drag.number.value), cx));
+                    field.update(cx, |f, cx| {
+                        f.set_value(&drag.number.text(drag.number.value), cx)
+                    });
                 }
             }
             return;
@@ -3868,7 +3958,10 @@ impl SurfaceView {
             cx.notify();
             return;
         }
-        if !commit && drag.active && let Some(kit) = drag.grade_original {
+        if !commit
+            && drag.active
+            && let Some(kit) = drag.grade_original
+        {
             self.grade_motion.borrow_mut().remove(&drag.id);
             self.grade_reverted = Some((drag.id, kit, None));
             cx.notify();
@@ -3956,7 +4049,10 @@ impl SurfaceView {
                                 pm_kernel::Reply::Gesture(id) => Some(id),
                                 _ => None,
                             };
-                            Ok::<(Option<pm_kernel::Ack>, Option<u64>), String>((Some(ack), started))
+                            Ok::<(Option<pm_kernel::Ack>, Option<u64>), String>((
+                                Some(ack),
+                                started,
+                            ))
                         }
                         (ScrubOp::Value(handle, value), Some(gesture)) => {
                             let pending = runtime
@@ -4066,14 +4162,23 @@ impl SurfaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if self.scrub.as_ref().is_some_and(|d| d.active || d.grade.is_some()) {
+        if self
+            .scrub
+            .as_ref()
+            .is_some_and(|d| d.active || d.grade.is_some())
+        {
             self.scrub_release(false, cx);
             self.capture = None;
         } else if self.dragging.is_some() {
             cx.stop_active_drag(window);
             self.end_drag(cx);
-        } else if let Some(capture) = self.capture.filter(|c| !c.layer_drag && c.button == 0 && c.moved)
-            && self.publication.surface.node(capture.target)
+        } else if let Some(capture) = self
+            .capture
+            .filter(|c| !c.layer_drag && c.button == 0 && c.moved)
+            && self
+                .publication
+                .surface
+                .node(capture.target)
                 .is_some_and(|node| node.listeners.contains_key("pointercancel"))
         {
             self.capture = None;
@@ -4094,7 +4199,11 @@ impl SurfaceView {
             move |bounds, _, _| origin.set(bounds.origin),
             move |_, _, window, cx| {
                 if let Some(view) = weak.upgrade()
-                    && view.read(cx).scrub.as_ref().is_some_and(|d| d.active && d.grade.is_none())
+                    && view
+                        .read(cx)
+                        .scrub
+                        .as_ref()
+                        .is_some_and(|d| d.active && d.grade.is_none())
                 {
                     window.set_window_cursor_style(gpui::CursorStyle::ResizeLeftRight);
                 }
@@ -4143,7 +4252,8 @@ impl SurfaceView {
                             return;
                         };
                         let threshold = v.table.tokens.metrics.drag_threshold;
-                        capture.moved |= (event.position - capture.origin).magnitude() > threshold as f64;
+                        capture.moved |=
+                            (event.position - capture.origin).magnitude() > threshold as f64;
                         let capture = *capture;
                         // A row reorder is native. Forward its captured moves before
                         // generic panel capture can consume them; native listener
@@ -4369,8 +4479,15 @@ impl SurfaceView {
     fn quote_plain<'a>(&'a self, id: Id, display: &'a str) -> &'a str {
         let mut at = Some(id);
         while let Some(id) = at {
-            let metadata = self.publication.surface.node(id).and_then(|n| n.props.get("metadata"));
-            if let Some(plain) = metadata.and_then(|m| m.get("quoteText")).and_then(Value::as_str) {
+            let metadata = self
+                .publication
+                .surface
+                .node(id)
+                .and_then(|n| n.props.get("metadata"));
+            if let Some(plain) = metadata
+                .and_then(|m| m.get("quoteText"))
+                .and_then(Value::as_str)
+            {
                 return plain;
             }
             if metadata.and_then(|m| m.get("quoteSource")).is_some() {
@@ -4458,7 +4575,11 @@ impl SurfaceView {
                 text = text.with_highlights([(
                     range,
                     HighlightStyle {
-                        color: Some(gpui::rgb_to_hsla(rgb(self.table.tokens.colors.selected_text))),
+                        color: Some(gpui::rgb_to_hsla(rgb(self
+                            .table
+                            .tokens
+                            .colors
+                            .selected_text))),
                         ..Default::default()
                     },
                 )]);
@@ -4563,14 +4684,19 @@ impl SurfaceView {
         let retained_rows = if node.outline_retained {
             self.natives.outline.scene.borrow().as_ref().map(|scene| {
                 let (start, end) = self.natives.outline.rows.get();
-                (start..end).filter_map(|index| scene.span(index))
+                (start..end)
+                    .filter_map(|index| scene.span(index))
                     .map(|(row, _, _)| row.id.clone())
                     .collect::<std::collections::BTreeSet<_>>()
             })
-        } else { None };
+        } else {
+            None
+        };
         for child in node.children.iter().take(shown).filter(|child| {
             retained_rows.as_ref().is_none_or(|rows| {
-                self.prepared.node(**child).and_then(|node| node.semantic.as_ref())
+                self.prepared
+                    .node(**child)
+                    .and_then(|node| node.semantic.as_ref())
                     .and_then(|id| id.strip_prefix("timeline:row:"))
                     .is_some_and(|id| rows.contains(id))
             })
@@ -4632,7 +4758,11 @@ impl SurfaceView {
                 continue;
             }
             let on = lit == Some(part);
-            let spring = t.spring(if on { Preset::HoverIn } else { Preset::HoverOut });
+            let spring = t.spring(if on {
+                Preset::HoverIn
+            } else {
+                Preset::HoverOut
+            });
             let lit_amount = pm_shell::motion::animate(
                 &self.motion.values,
                 part | LIT_KEY,
@@ -4832,7 +4962,10 @@ impl SurfaceView {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         if self.appkit
-            || !matches!(node.component, Some(Component::Switch | Component::TextField))
+            || !matches!(
+                node.component,
+                Some(Component::Switch | Component::TextField)
+            )
         {
             return None;
         }
@@ -5003,7 +5136,11 @@ impl SurfaceView {
         {
             element.style().background = Some(background.clone());
         }
-        if self.publication.surface.node(id).and_then(|node| node.props.get("metadata"))
+        if self
+            .publication
+            .surface
+            .node(id)
+            .and_then(|node| node.props.get("metadata"))
             .is_some_and(|m| m["wordEllipsis"] == true)
         {
             let label: SharedString = self.shown_text(id, 2).into();
@@ -5013,32 +5150,51 @@ impl SurfaceView {
             text.refine(&node.style.text);
             let font_size = text.font_size.to_pixels(window.rem_size());
             let leading = font_size * t.typography.reading_leading;
-            let line = window.text_system().shape_line(label.clone(), font_size, &[text.to_run(label.len())]);
+            let line = window.text_system().shape_line(
+                label.clone(),
+                font_size,
+                &[text.to_run(label.len())],
+            );
             // Leave room for the layout engine to snap the measured width to pixels.
             let width = px(f32::from(line.width).ceil());
-            return Err(element.w(width).h(leading).min_w(px(0.))
-                .child(canvas(
-                    move |bounds, window, _| {
-                        if line.width <= bounds.size.width {
-                            return Some(line.clone());
-                        }
-                        let shape = |s: SharedString| {
-                            let run = text.to_run(s.len());
-                            window.text_system().shape_line(s, font_size, &[run])
-                        };
-                        // Remove complete trailing words; keep the full label in the button's AX name.
-                        label.rmatch_indices(char::is_whitespace)
-                            .map(|(at, _)| format!("{}…", label[..at].trim_end()).into())
-                            .chain(std::iter::once(SharedString::from("…")))
-                            .map(shape)
-                            .find(|line| line.width <= bounds.size.width)
-                    },
-                    move |bounds, line, window, cx| {
-                        if let Some(line) = line {
-                            let _ = line.paint(bounds.origin, leading, gpui::TextAlign::Left, None, window, cx);
-                        }
-                    },
-                ).absolute().inset_0())
+            return Err(element
+                .w(width)
+                .h(leading)
+                .min_w(px(0.))
+                .child(
+                    canvas(
+                        move |bounds, window, _| {
+                            if line.width <= bounds.size.width {
+                                return Some(line.clone());
+                            }
+                            let shape = |s: SharedString| {
+                                let run = text.to_run(s.len());
+                                window.text_system().shape_line(s, font_size, &[run])
+                            };
+                            // Remove complete trailing words; keep the full label in the button's AX name.
+                            label
+                                .rmatch_indices(char::is_whitespace)
+                                .map(|(at, _)| format!("{}…", label[..at].trim_end()).into())
+                                .chain(std::iter::once(SharedString::from("…")))
+                                .map(shape)
+                                .find(|line| line.width <= bounds.size.width)
+                        },
+                        move |bounds, line, window, cx| {
+                            if let Some(line) = line {
+                                let _ = line.paint(
+                                    bounds.origin,
+                                    leading,
+                                    gpui::TextAlign::Left,
+                                    None,
+                                    window,
+                                    cx,
+                                );
+                            }
+                        },
+                    )
+                    .absolute()
+                    .inset_0(),
+                )
                 .into_any_element());
         }
         if self
@@ -5049,10 +5205,7 @@ impl SurfaceView {
             && self.natives.views.borrow().contains_key("timeline")
         {
             let m = &self.table.tokens.metrics;
-            element = element
-                .pr(px(m.gap))
-                .min_w(px(0.))
-                .overflow_hidden();
+            element = element.pr(px(m.gap)).min_w(px(0.)).overflow_hidden();
         }
         if let Some(build) = &self.panel_build {
             if id == 0 || node.parent == Some(0) {
@@ -5183,15 +5336,15 @@ impl SurfaceView {
             // `metadata.scrollAnchor: "end"` (a conversation): a scroller that
             // was at its end stays there as content grows; once scrolled up,
             // it stays where the person left it.
-            let metadata = self.publication.surface.node(id).and_then(|n| n.props.get("metadata"));
+            let metadata = self
+                .publication
+                .surface
+                .node(id)
+                .and_then(|n| n.props.get("metadata"));
             let anchor = metadata.and_then(|m| m["scrollAnchor"].as_str());
             let follows = anchor == Some("end");
             let starts = anchor == Some("start");
-            let user_away = self
-                .follow
-                .borrow()
-                .get(&id)
-                .is_some_and(|f| f.away);
+            let user_away = self.follow.borrow().get(&id).is_some_and(|f| f.away);
             if follows && !user_away && scroll.offset().y <= -scroll.max_offset().y + px(1.) {
                 scroll.scroll_to_bottom();
             }
@@ -5234,27 +5387,41 @@ impl SurfaceView {
             if let Some(threshold) = metadata.and_then(|m| m["scrollCompactBelow"].as_f64()) {
                 let view = cx.entity().downgrade();
                 let known = self.follow.borrow().get(&id).and_then(|f| f.compact);
-                element = element.child(canvas(
-                    move |bounds, _, cx| {
-                        let compact = f64::from(f32::from(bounds.size.height)) < threshold;
-                        if known != Some(compact) {
-                            let view = view.clone();
-                            cx.defer(move |cx| {
-                                let _ = view.update(cx, |v, cx| {
-                                    let previous = v.follow.borrow_mut().entry(id).or_default()
-                                        .compact.replace(compact);
-                                    if previous != Some(compact) {
-                                        v.send(id, "scroll", EventDetail {
-                                            value: Some(json!({ "compact": compact })),
-                                            ..Default::default()
-                                        }, cx);
-                                    }
+                element = element.child(
+                    canvas(
+                        move |bounds, _, cx| {
+                            let compact = f64::from(f32::from(bounds.size.height)) < threshold;
+                            if known != Some(compact) {
+                                let view = view.clone();
+                                cx.defer(move |cx| {
+                                    let _ = view.update(cx, |v, cx| {
+                                        let previous = v
+                                            .follow
+                                            .borrow_mut()
+                                            .entry(id)
+                                            .or_default()
+                                            .compact
+                                            .replace(compact);
+                                        if previous != Some(compact) {
+                                            v.send(
+                                                id,
+                                                "scroll",
+                                                EventDetail {
+                                                    value: Some(json!({ "compact": compact })),
+                                                    ..Default::default()
+                                                },
+                                                cx,
+                                            );
+                                        }
+                                    });
                                 });
-                            });
-                        }
-                    },
-                    |_, _, _, _| {},
-                ).absolute().inset_0());
+                            }
+                        },
+                        |_, _, _, _| {},
+                    )
+                    .absolute()
+                    .inset_0(),
+                );
             }
             if follows {
                 element = element.on_scroll_wheel(cx.listener(move |_, _, window, cx| {
@@ -5308,18 +5475,22 @@ impl SurfaceView {
         }
         if self.publication.panel == "agent" && node.semantic.as_deref() == Some("agent-composer") {
             let measured = self.agent_composer_height.clone();
-            element = element.child(canvas(
-                move |bounds, window, cx| {
-                    let height = f32::from(bounds.size.height);
-                    if (measured.replace(height) - height).abs() > 0.5 {
-                        let window = window.window_handle();
-                        cx.defer(move |cx| {
-                            let _ = cx.update_window(window, |_, window, _| window.refresh());
-                        });
-                    }
-                },
-                |_, _, _, _| {},
-            ).absolute().inset_0());
+            element = element.child(
+                canvas(
+                    move |bounds, window, cx| {
+                        let height = f32::from(bounds.size.height);
+                        if (measured.replace(height) - height).abs() > 0.5 {
+                            let window = window.window_handle();
+                            cx.defer(move |cx| {
+                                let _ = cx.update_window(window, |_, window, _| window.refresh());
+                            });
+                        }
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .inset_0(),
+            );
         }
         if let Some(geometry) = node.virtual_window {
             element = element.on_scroll_wheel(cx.listener(move |_, _, window, cx| {
@@ -5426,7 +5597,10 @@ impl SurfaceView {
             if self.keyboard_focused_user_message == Some(id) {
                 let (ink, width, _) = self.table.tokens.focus_ring();
                 element = element.focus_visible_style(move |style| {
-                    style.border(px(width)).border_color(rgb(ink)).rounded(px(width))
+                    style
+                        .border(px(width))
+                        .border_color(rgb(ink))
+                        .rounded(px(width))
                 });
             }
             let reveal = self
@@ -5630,7 +5804,10 @@ impl SurfaceView {
             );
         }
         // A disabled field mounts no editor; it still shows its value, dimmed.
-        if let Some(text) = self.disabled_field_text(node).filter(|_| !has_offscreen_control) {
+        if let Some(text) = self
+            .disabled_field_text(node)
+            .filter(|_| !has_offscreen_control)
+        {
             let t = &self.table.tokens;
             children.push(
                 div()
@@ -5641,8 +5818,13 @@ impl SurfaceView {
                     .into_any_element(),
             );
         }
-        let ring_only = self.publication.surface.node(id).and_then(|n| n.props.get("metadata"))
-            .and_then(|m| m.get("selectionRingOnly")) == Some(&Value::Bool(true));
+        let ring_only = self
+            .publication
+            .surface
+            .node(id)
+            .and_then(|n| n.props.get("metadata"))
+            .and_then(|m| m.get("selectionRingOnly"))
+            == Some(&Value::Bool(true));
         // A cell can keep its id when list switches to grid. Its old hover
         // animation must not paint a wash behind a ring-only grid card.
         // A split pill's part washes through the pill its row draws.
@@ -5770,11 +5952,10 @@ impl SurfaceView {
             return element;
         }
         match outline.row_top(row) {
-            Some(top) => element
-                .absolute()
-                .left(px(0.))
-                .right(px(0.))
-                .top(px(top - if parent.outline_retained { 0. } else {
+            Some(top) => element.absolute().left(px(0.)).right(px(0.)).top(px(top
+                - if parent.outline_retained {
+                    0.
+                } else {
                     outline.top(parent.outline_first.as_ref().unwrap())
                 })),
             None => element.absolute().top(px(0.)).invisible(),
@@ -5987,7 +6168,9 @@ impl SurfaceView {
         }
         if dismiss {
             let view = cx.entity().downgrade();
-            let peers = self.other_menu_triggers(anchor.unwrap_or(id)).into_iter()
+            let peers = self
+                .other_menu_triggers(anchor.unwrap_or(id))
+                .into_iter()
                 .map(|r| Bounds::new(point(px(r.x), px(r.y)), size(px(r.w), px(r.h))))
                 .collect();
             wrapper = pm_shell::kit::dismiss_menu_on_press(
@@ -6240,7 +6423,10 @@ impl SurfaceView {
             let c = &self.table.tokens.colors;
             let drag = PanelDrag {
                 panel: self.publication.panel.clone(),
-                label: self.publication.surface.node(id)
+                label: self
+                    .publication
+                    .surface
+                    .node(id)
                     .and_then(|surface| surface.props.get("metadata"))
                     .and_then(|metadata| metadata["dragLabel"].as_str())
                     .map(Into::into)
@@ -6328,7 +6514,11 @@ impl SurfaceView {
                     cx.stop_propagation();
                 });
         }
-        if let Some((layer, path)) = node.timeline_scrub.clone().filter(|_| node.number.is_none()) {
+        if let Some((layer, path)) = node
+            .timeline_scrub
+            .clone()
+            .filter(|_| node.number.is_none())
+        {
             let outline = self.natives.outline.clone();
             element = element.cursor_col_resize().on_mouse_down(
                 MouseButton::Left,
@@ -6401,7 +6591,10 @@ impl SurfaceView {
                     )
                 })
         });
-        let ring_only = props.and_then(|p| p.get("metadata")).and_then(|m| m.get("selectionRingOnly")) == Some(&Value::Bool(true));
+        let ring_only = props
+            .and_then(|p| p.get("metadata"))
+            .and_then(|m| m.get("selectionRingOnly"))
+            == Some(&Value::Bool(true));
         let wash = clickable && (node.component.is_some() || control_role) && !ring_only;
         if wash {
             // Pressed while the button is down on it; any release ends it.
@@ -6619,7 +6812,12 @@ impl SurfaceView {
         if key == "Escape" {
             let mut at = Some(id);
             while let Some(node) = at.and_then(|id| self.prepared.node(id)) {
-                if let Kit::Anchored { anchor: Some(trigger), dismiss: true, .. } = node.kit {
+                if let Kit::Anchored {
+                    anchor: Some(trigger),
+                    dismiss: true,
+                    ..
+                } = node.kit
+                {
                     self.focus_pressed(trigger, window, cx);
                     break;
                 }
@@ -6646,8 +6844,14 @@ impl SurfaceView {
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let t = &self.table.tokens;
-        if self.publication.surface.node(node.id).and_then(|n| n.props.get("metadata"))
-            .and_then(|m| m.get("tooltipWhenTruncated")) == Some(&Value::Bool(true)) {
+        if self
+            .publication
+            .surface
+            .node(node.id)
+            .and_then(|n| n.props.get("metadata"))
+            .and_then(|m| m.get("tooltipWhenTruncated"))
+            == Some(&Value::Bool(true))
+        {
             let text: SharedString = self.shown_text(node.id, 3).into();
             let mut style = window.text_style();
             // The surface's root font is applied after its children are built.
@@ -6660,16 +6864,29 @@ impl SurfaceView {
             let truncated = self.truncated.clone();
             let id = node.id;
             let view = cx.entity().downgrade();
-            element = element.child(canvas(move |bounds, _, cx| {
-                let clipped = width > bounds.size.width;
-                if truncated.borrow_mut().insert(id, clipped) != Some(clipped) {
-                    cx.defer(move |cx| { let _ = view.update(cx, |_, cx| cx.notify()); });
-                }
-            }, |_, _, _, _| {}).absolute().inset_0());
+            element = element.child(
+                canvas(
+                    move |bounds, _, cx| {
+                        let clipped = width > bounds.size.width;
+                        if truncated.borrow_mut().insert(id, clipped) != Some(clipped) {
+                            cx.defer(move |cx| {
+                                let _ = view.update(cx, |_, cx| cx.notify());
+                            });
+                        }
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .inset_0(),
+            );
         }
         if self.prepared.anchors.contains(&node.id)
             || self.quote_owner(node.id) == Some(node.id)
-            || self.publication.surface.node(node.id).and_then(|node| node.props.get("metadata"))
+            || self
+                .publication
+                .surface
+                .node(node.id)
+                .and_then(|node| node.props.get("metadata"))
                 .is_some_and(|m| m["menuAnchor"] == true)
         {
             let (id, anchors) = (node.id, self.anchors.clone());
@@ -6751,23 +6968,47 @@ impl SurfaceView {
                     let track = t.colors.field;
                     let stroke = t.metrics.export_job_progress_height;
                     let side = t.metrics.symbol_panel;
-                    element = element.child(canvas(|_,_,_|(), move |bounds,_,window,_| {
-                        let center = bounds.center();
-                        let radius = side / 2. - stroke;
-                        for (fraction, color) in [(1., track), (value, accent)] {
-                            let mut path = PathBuilder::stroke(px(stroke));
-                            for step in 0..=48 {
-                                let angle = -std::f32::consts::FRAC_PI_2 + std::f32::consts::TAU * fraction * step as f32 / 48.;
-                                let p = center + point(px(radius * angle.cos()), px(radius * angle.sin()));
-                                if step == 0 { path.move_to(p); } else { path.line_to(p); }
-                            }
-                            if let Ok(path) = path.build() { window.paint_path(path, rgb(color)); }
-                        }
-                    }).size(px(side)).flex_none());
+                    element = element.child(
+                        canvas(
+                            |_, _, _| (),
+                            move |bounds, _, window, _| {
+                                let center = bounds.center();
+                                let radius = side / 2. - stroke;
+                                for (fraction, color) in [(1., track), (value, accent)] {
+                                    let mut path = PathBuilder::stroke(px(stroke));
+                                    for step in 0..=48 {
+                                        let angle = -std::f32::consts::FRAC_PI_2
+                                            + std::f32::consts::TAU * fraction * step as f32 / 48.;
+                                        let p = center
+                                            + point(
+                                                px(radius * angle.cos()),
+                                                px(radius * angle.sin()),
+                                            );
+                                        if step == 0 {
+                                            path.move_to(p);
+                                        } else {
+                                            path.line_to(p);
+                                        }
+                                    }
+                                    if let Ok(path) = path.build() {
+                                        window.paint_path(path, rgb(color));
+                                    }
+                                }
+                            },
+                        )
+                        .size(px(side))
+                        .flex_none(),
+                    );
                 } else {
-                    element = element.child(div().h(px(t.metrics.export_job_progress_height)).w_full()
-                        .rounded(px(t.metrics.border)).overflow_hidden().bg(rgb(t.colors.field))
-                        .child(div().h_full().w(relative(*value)).bg(rgb(t.colors.accent))));
+                    element = element.child(
+                        div()
+                            .h(px(t.metrics.export_job_progress_height))
+                            .w_full()
+                            .rounded(px(t.metrics.border))
+                            .overflow_hidden()
+                            .bg(rgb(t.colors.field))
+                            .child(div().h_full().w(relative(*value)).bg(rgb(t.colors.accent))),
+                    );
                 }
             }
             Kit::Progress(Some(value)) => {
@@ -6819,11 +7060,7 @@ impl SurfaceView {
             | Kit::Pad { .. }
             | Kit::Ramp { .. } => {}
             Kit::Disclosure { open, always_show } => {
-                let open = self
-                    .disclosures
-                    .get(&node.id)
-                    .copied()
-                    .unwrap_or(*open);
+                let open = self.disclosures.get(&node.id).copied().unwrap_or(*open);
                 let group: SharedString = format!("disclosure-{}", node.id).into();
                 element = element.group(group.clone()).child(
                     div()
@@ -6908,13 +7145,16 @@ impl SurfaceView {
             .as_ref()
             .and_then(|key| crate::media_thumbs::resolve(key))
         {
-            let mut picture = img(path).absolute().inset_0().size_full().object_fit(
-                if node.contain {
-                    ObjectFit::Contain
-                } else {
-                    ObjectFit::Cover
-                },
-            );
+            let mut picture =
+                img(path)
+                    .absolute()
+                    .inset_0()
+                    .size_full()
+                    .object_fit(if node.contain {
+                        ObjectFit::Contain
+                    } else {
+                        ObjectFit::Cover
+                    });
             picture.style().corner_radii = node.style.corner_radii.clone();
             element = element.child(picture);
         }
@@ -6929,7 +7169,11 @@ impl SurfaceView {
                         "chevron.up.chevron.down",
                         t.metrics.symbol_inline,
                         pm_shell::symbol::Weight::Regular,
-                        if node.disabled { t.colors.muted } else { t.colors.secondary },
+                        if node.disabled {
+                            t.colors.muted
+                        } else {
+                            t.colors.secondary
+                        },
                         window,
                     ));
             } else {
@@ -7227,8 +7471,11 @@ impl Render for SurfaceView {
             // Measured each frame: a change resizes the body's content.
             let natural = self.natural.clone();
             let column_natural = self.column_natural.clone();
-            let scrolls: Vec<(Id, ScrollHandle)> =
-                self.scrolls.iter().map(|(id, h)| (*id, h.clone())).collect();
+            let scrolls: Vec<(Id, ScrollHandle)> = self
+                .scrolls
+                .iter()
+                .map(|(id, h)| (*id, h.clone()))
+                .collect();
             // The vertical scrollers shown, with their floors: each fills what
             // the panel leaves it (`element`), so the panel's height is
             // measured without what they stretched past their floor.
@@ -7312,15 +7559,25 @@ impl Render for SurfaceView {
             .child(Self::tracking(cx, self.origin.clone()))
             .children(self.colour.as_ref().map(|(id, picker, _)| {
                 let bounds = self.anchors.borrow().get(id).copied().unwrap_or_default();
-                let width=px(t.metrics.color_picker_width);
-                let height=px(t.metrics.color_picker_plane_height+t.metrics.control+2.*t.space.md+t.space.sm);
-                let margin=px(t.space.lg);let gap=px(t.space.sm);
-                let x=(bounds.origin.x+bounds.size.width-width).max(margin).min((viewport.width-width-margin).max(margin));
-                let below=bounds.origin.y+bounds.size.height+gap;
-                let y=if below+height<=viewport.height-margin {below}else{(bounds.origin.y-gap-height).max(margin)};
+                let width = px(t.metrics.color_picker_width);
+                let height = px(t.metrics.color_picker_plane_height
+                    + t.metrics.control
+                    + 2. * t.space.md
+                    + t.space.sm);
+                let margin = px(t.space.lg);
+                let gap = px(t.space.sm);
+                let x = (bounds.origin.x + bounds.size.width - width)
+                    .max(margin)
+                    .min((viewport.width - width - margin).max(margin));
+                let below = bounds.origin.y + bounds.size.height + gap;
+                let y = if below + height <= viewport.height - margin {
+                    below
+                } else {
+                    (bounds.origin.y - gap - height).max(margin)
+                };
                 deferred(
                     anchored()
-                        .position(point(x,y))
+                        .position(point(x, y))
                         .snap_to_window()
                         .child(picker.clone()),
                 )
@@ -7649,8 +7906,19 @@ impl SurfaceView {
         let menu_value = props.is_some_and(|p| p.contains_key("aria-haspopup"))
             && (!shown.trim().is_empty()
                 || props.is_some_and(|p| p.get("value").is_some_and(|v| !v.is_null())));
-        if props.and_then(|p| p.get("metadata")).and_then(|m| m.get("tooltipWhenTruncated")) == Some(&Value::Bool(true)) {
-            return self.truncated.borrow().get(&id).copied().unwrap_or(false).then(|| node.title.clone()).flatten();
+        if props
+            .and_then(|p| p.get("metadata"))
+            .and_then(|m| m.get("tooltipWhenTruncated"))
+            == Some(&Value::Bool(true))
+        {
+            return self
+                .truncated
+                .borrow()
+                .get(&id)
+                .copied()
+                .unwrap_or(false)
+                .then(|| node.title.clone())
+                .flatten();
         }
         node.title
             .clone()
@@ -7921,7 +8189,9 @@ mod tests {
     fn colour_picker_live_preview_commits_one_undo_and_keys_animated_color(
         cx: &mut gpui::TestAppContext,
     ) {
-        use crate::v4_view_tests::{PROJECT, project_json, publication, rig_project, settle, window};
+        use crate::v4_view_tests::{
+            PROJECT, project_json, publication, rig_project, settle, window,
+        };
         use pm_surface::kit::Component;
         use serde_json::Value;
         use std::time::Duration;
@@ -7979,7 +8249,9 @@ mod tests {
             p.input_numeric(8, "191.25", cx);
         });
         settle(&mut vcx, |cx| {
-            view.read_with(cx, |v, _| v.scrub_gesture.is_some() && !v.scrub_busy && v.scrub_ops.is_empty())
+            view.read_with(cx, |v, _| {
+                v.scrub_gesture.is_some() && !v.scrub_busy && v.scrub_ops.is_empty()
+            })
         });
         assert_eq!(
             rig.kernel.published(PROJECT).unwrap().history.entries,
@@ -7988,17 +8260,20 @@ mod tests {
         );
         picker.update(&mut vcx, |p, cx| p.finish(true, cx));
         settle(&mut vcx, |cx| {
-            view.read_with(cx, |v, _| v.colour.is_none() && !v.scrub_busy && v.scrub_ops.is_empty())
+            view.read_with(cx, |v, _| {
+                v.colour.is_none() && !v.scrub_busy && v.scrub_ops.is_empty()
+            })
         });
         let published = rig.kernel.published(PROJECT).unwrap();
         assert_eq!(published.history.entries, before + 1);
         let root = published.snapshot.root().unwrap();
         let location = pm_kernel::model::find_layer(root, "l0").unwrap();
-        let layer = pm_kernel::model::layer_at(root, &location).unwrap().to_value();
-        let json: Value = serde_json::from_str(&pm_model::json::to_canonical_string(&layer)).unwrap();
-        let keys = json["d"]["color"]["kf"]
-            .as_array()
-            .expect("animated color");
+        let layer = pm_kernel::model::layer_at(root, &location)
+            .unwrap()
+            .to_value();
+        let json: Value =
+            serde_json::from_str(&pm_model::json::to_canonical_string(&layer)).unwrap();
+        let keys = json["d"]["color"]["kf"].as_array().expect("animated color");
         assert!(
             keys.iter()
                 .any(|k| k["t"].as_f64() == Some(1.) && k["v"] == json!("#8040BF")),
@@ -8086,7 +8361,11 @@ impl SurfaceView {
         let tokens = &self.table.tokens;
         let minimum = tokens.agent_panel_minimum_height();
         if self.prepared.semantics.contains_key("agent-composer") {
-            minimum.max(self.agent_composer_height.get() + tokens.metrics.header + tokens.metrics.text_padding)
+            minimum.max(
+                self.agent_composer_height.get()
+                    + tokens.metrics.header
+                    + tokens.metrics.text_padding,
+            )
         } else {
             minimum
         }

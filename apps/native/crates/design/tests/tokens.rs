@@ -165,7 +165,10 @@ fn a_strip_keeps_its_layer_hue_and_its_states_differ_by_the_rim() {
         lightness(m.top) < lightness(m.bottom),
         "as the reference: deep at the top, more luminous toward the foot"
     );
-    assert!(m.opacity < 1., "glass: the grid and the row behind show through");
+    assert!(
+        m.opacity < 1.,
+        "glass: the grid and the row behind show through"
+    );
     let hover = dark.strip(green, StripState::Hover);
     assert_eq!(
         (hover.top, hover.bottom),
@@ -302,7 +305,10 @@ fn a_waveform_is_light_inside_the_glass() {
                 assert!(lightness(m.level.0) > 0.85, "{hue:06x}: a pale line");
             } else {
                 assert!((-0.16..-0.09).contains(&step), "{hue:06x}: {step}");
-                assert!(lightness(m.wave.0) > 0.65 && lightness(m.level.0) > 0.55, "{hue:06x}");
+                assert!(
+                    lightness(m.wave.0) > 0.65 && lightness(m.level.0) > 0.55,
+                    "{hue:06x}"
+                );
             }
         }
     }

@@ -473,10 +473,8 @@ impl Run {
             self.start.vars.as_ref(),
             &self.start.records,
         ));
-        realm.eval(format!(
-            "__compatHost.boot({},\"{token}\")",
-            self.start.records
-        ))?;
+        let plan = host.stage_records(self.start.records.clone());
+        realm.eval(format!("__compatHost.boot(\"{plan}\",\"{token}\")"))?;
         self.start
             .shared
             .exports
@@ -652,9 +650,9 @@ impl Run {
         let place = place.map_or_else(String::new, |place| format!(" (in {place})"));
         self.failure = Some(match name {
             Some(name) => format!("{name} stopped responding while drawing the export{place}"),
-            None => format!(
-                "Powermove's extension host stopped responding while drawing the export{place}"
-            ),
+            None => {
+                format!("Forge's extension host stopped responding while drawing the export{place}")
+            }
         });
     }
     fn page(&mut self, message: Value) {

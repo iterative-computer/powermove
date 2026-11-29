@@ -37,7 +37,7 @@ fn cold_auth_queue_keeps_eight_newest_and_delivers_in_order() {
     for index in 0..9 {
         let admission = queue
             .push_link(&format!(
-                "powermove://auth?state=synthetic-{index}&token=synthetic-callback"
+                "forge://auth?state=synthetic-{index}&token=synthetic-callback"
             ))
             .unwrap();
         assert_eq!(
@@ -103,7 +103,7 @@ fn dev_build_does_not_claim_file_associations() {
     assert!(!entrypoints::EntryQueue::register(false, false, &mut hook).unwrap());
     assert!(hook.associations.is_empty());
     assert!(entrypoints::EntryQueue::register(true, false, &mut hook).unwrap());
-    assert_eq!(hook.associations, ["pmv:powermove"]);
+    assert_eq!(hook.associations, ["pmv:forge", "pmv:powermove"]);
 }
 
 #[test]

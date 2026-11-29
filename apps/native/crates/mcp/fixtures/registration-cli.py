@@ -23,9 +23,9 @@ else:
     config = Path(os.environ['PM_REGISTRATION_TEST_CONFIG'])
     value = json.loads(config.read_text(encoding='utf-8'))
     if args[1] == 'add':
-        assert args[2:6] == ['--scope', 'user', 'powermove', '--']
-        value.setdefault('mcpServers', {})['powermove'] = {'type': 'stdio', 'command': args[6], 'args': args[7:]}
+        assert args[2:6] == ['--scope', 'user', 'forge', '--']
+        value.setdefault('mcpServers', {})['forge'] = {'type': 'stdio', 'command': args[6], 'args': args[7:]}
     else:
-        assert args[2:] == ['--scope', 'user', 'powermove']
-        value.get('mcpServers', {}).pop('powermove', None)
+        assert args[2:4] == ['--scope', 'user'] and args[4] in ('forge', 'powermove')
+        value.get('mcpServers', {}).pop(args[4], None)
     config.write_text(json.dumps(value), encoding='utf-8')

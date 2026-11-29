@@ -178,7 +178,8 @@ impl Pricing {
     }
 
     pub fn parse(bytes: &[u8]) -> Result<Self, String> {
-        let p: Self = serde_json::from_slice(bytes).map_err(|e| format!("invalid pricing JSON: {e}"))?;
+        let p: Self =
+            serde_json::from_slice(bytes).map_err(|e| format!("invalid pricing JSON: {e}"))?;
         if p.version.trim().is_empty() {
             return Err("pricing.version is empty".into());
         }
@@ -241,10 +242,7 @@ pub fn recording_exchanges(rec: &Recording) -> Vec<MeteredTokens> {
             let Some(d) = ev.data.as_ref() else {
                 continue;
             };
-            let ty = d["type"]
-                .as_str()
-                .or(ev.event.as_deref())
-                .unwrap_or("");
+            let ty = d["type"].as_str().or(ev.event.as_deref()).unwrap_or("");
             if matches!(ty, "response.completed" | "response.incomplete")
                 && let Some(u) = d.pointer("/response/usage")
             {
@@ -323,8 +321,13 @@ pub struct RunCreditGroup {
 }
 
 /// Summarise credit burn for observed runs (`RunRecord`s) using `pricing`.
-pub fn summarize_runs(runs: &[RunRecord], suite_version: u32, pricing: &Pricing) -> Vec<RunCreditGroup> {
-    let mut by: BTreeMap<(String, String, String, String, String), Vec<&RunRecord>> = BTreeMap::new();
+pub fn summarize_runs(
+    runs: &[RunRecord],
+    suite_version: u32,
+    pricing: &Pricing,
+) -> Vec<RunCreditGroup> {
+    let mut by: BTreeMap<(String, String, String, String, String), Vec<&RunRecord>> =
+        BTreeMap::new();
     for r in runs {
         if r.suite_version != suite_version {
             continue;
@@ -353,7 +356,10 @@ pub fn summarize_runs(runs: &[RunRecord], suite_version: u32, pricing: &Pricing)
             let mut nanos = Vec::new();
             let mut unpriced = 0u32;
             for r in &group {
-                match r.tokens.and_then(|u| pricing.cost_nano_usd(&r.model, u.into())) {
+                match r
+                    .tokens
+                    .and_then(|u| pricing.cost_nano_usd(&r.model, u.into()))
+                {
                     Some(n) => nanos.push(n),
                     None => unpriced += 1,
                 }
@@ -395,9 +401,8 @@ pub fn render_run_credits(groups: &[RunCreditGroup], pricing: &Pricing) -> Strin
         "harness       model                       effort  task                          runs   med USD   med cred  edits/1k  edits/2.5k\n",
     );
     for g in groups {
-        let fmt_opt = |v: Option<f64>, f: fn(f64) -> String| {
-            v.map(f).unwrap_or_else(|| "n/a".into())
-        };
+        let fmt_opt =
+            |v: Option<f64>, f: fn(f64) -> String| v.map(f).unwrap_or_else(|| "n/a".into());
         out.push_str(&format!(
             "{:<13} {:<27} {:<7} {:<29} {:>4}  {:>8}  {:>9}  {:>8}  {:>10}\n",
             g.harness,
@@ -433,39 +438,165 @@ pub const WORKLOAD_PROFILES: &[WorkloadProfile] = &[
         name: "quick-edit",
         description: "3 turns (cut/trim/grade, ~30k cached prompt + 1.5k output)",
         turns: &[
-            MeteredTokens { input: 10_000, cache_read: 0, cache_write: 8_000, cache_write_long: 0, output: 450 },
-            MeteredTokens { input: 11_500, cache_read: 9_500, cache_write: 1_500, cache_write_long: 0, output: 600 },
-            MeteredTokens { input: 12_500, cache_read: 11_000, cache_write: 1_000, cache_write_long: 0, output: 450 },
+            MeteredTokens {
+                input: 10_000,
+                cache_read: 0,
+                cache_write: 8_000,
+                cache_write_long: 0,
+                output: 450,
+            },
+            MeteredTokens {
+                input: 11_500,
+                cache_read: 9_500,
+                cache_write: 1_500,
+                cache_write_long: 0,
+                output: 600,
+            },
+            MeteredTokens {
+                input: 12_500,
+                cache_read: 11_000,
+                cache_write: 1_000,
+                cache_write_long: 0,
+                output: 450,
+            },
         ],
     },
     WorkloadProfile {
         name: "typical-edit",
         description: "6 turns (multi-step edit + frame check, ~110k input mostly cached + 4.5k output)",
         turns: &[
-            MeteredTokens { input: 12_000, cache_read: 0, cache_write: 10_000, cache_write_long: 0, output: 600 },
-            MeteredTokens { input: 15_000, cache_read: 11_500, cache_write: 3_000, cache_write_long: 0, output: 800 },
-            MeteredTokens { input: 18_000, cache_read: 14_500, cache_write: 3_000, cache_write_long: 0, output: 900 },
-            MeteredTokens { input: 20_500, cache_read: 17_500, cache_write: 2_500, cache_write_long: 0, output: 800 },
-            MeteredTokens { input: 22_000, cache_read: 19_500, cache_write: 2_000, cache_write_long: 0, output: 800 },
-            MeteredTokens { input: 23_500, cache_read: 21_500, cache_write: 1_500, cache_write_long: 0, output: 600 },
+            MeteredTokens {
+                input: 12_000,
+                cache_read: 0,
+                cache_write: 10_000,
+                cache_write_long: 0,
+                output: 600,
+            },
+            MeteredTokens {
+                input: 15_000,
+                cache_read: 11_500,
+                cache_write: 3_000,
+                cache_write_long: 0,
+                output: 800,
+            },
+            MeteredTokens {
+                input: 18_000,
+                cache_read: 14_500,
+                cache_write: 3_000,
+                cache_write_long: 0,
+                output: 900,
+            },
+            MeteredTokens {
+                input: 20_500,
+                cache_read: 17_500,
+                cache_write: 2_500,
+                cache_write_long: 0,
+                output: 800,
+            },
+            MeteredTokens {
+                input: 22_000,
+                cache_read: 19_500,
+                cache_write: 2_000,
+                cache_write_long: 0,
+                output: 800,
+            },
+            MeteredTokens {
+                input: 23_500,
+                cache_read: 21_500,
+                cache_write: 1_500,
+                cache_write_long: 0,
+                output: 600,
+            },
         ],
     },
     WorkloadProfile {
         name: "heavy-extension",
         description: "12 turns (build/debug custom effect or panel + render checks, ~360k input mostly cached + 14k output)",
         turns: &[
-            MeteredTokens { input: 14_000, cache_read: 0, cache_write: 12_000, cache_write_long: 0, output: 900 },
-            MeteredTokens { input: 18_000, cache_read: 13_500, cache_write: 4_000, cache_write_long: 0, output: 1_200 },
-            MeteredTokens { input: 22_000, cache_read: 17_500, cache_write: 4_000, cache_write_long: 0, output: 1_400 },
-            MeteredTokens { input: 25_000, cache_read: 21_500, cache_write: 3_000, cache_write_long: 0, output: 1_400 },
-            MeteredTokens { input: 28_000, cache_read: 24_500, cache_write: 3_000, cache_write_long: 0, output: 1_400 },
-            MeteredTokens { input: 31_000, cache_read: 27_500, cache_write: 3_000, cache_write_long: 0, output: 1_200 },
-            MeteredTokens { input: 33_000, cache_read: 30_500, cache_write: 2_000, cache_write_long: 0, output: 1_200 },
-            MeteredTokens { input: 35_000, cache_read: 32_500, cache_write: 2_000, cache_write_long: 0, output: 1_200 },
-            MeteredTokens { input: 37_000, cache_read: 34_500, cache_write: 2_000, cache_write_long: 0, output: 1_100 },
-            MeteredTokens { input: 39_000, cache_read: 36_500, cache_write: 2_000, cache_write_long: 0, output: 1_100 },
-            MeteredTokens { input: 40_500, cache_read: 38_500, cache_write: 1_500, cache_write_long: 0, output: 1_000 },
-            MeteredTokens { input: 42_000, cache_read: 40_000, cache_write: 1_500, cache_write_long: 0, output: 900 },
+            MeteredTokens {
+                input: 14_000,
+                cache_read: 0,
+                cache_write: 12_000,
+                cache_write_long: 0,
+                output: 900,
+            },
+            MeteredTokens {
+                input: 18_000,
+                cache_read: 13_500,
+                cache_write: 4_000,
+                cache_write_long: 0,
+                output: 1_200,
+            },
+            MeteredTokens {
+                input: 22_000,
+                cache_read: 17_500,
+                cache_write: 4_000,
+                cache_write_long: 0,
+                output: 1_400,
+            },
+            MeteredTokens {
+                input: 25_000,
+                cache_read: 21_500,
+                cache_write: 3_000,
+                cache_write_long: 0,
+                output: 1_400,
+            },
+            MeteredTokens {
+                input: 28_000,
+                cache_read: 24_500,
+                cache_write: 3_000,
+                cache_write_long: 0,
+                output: 1_400,
+            },
+            MeteredTokens {
+                input: 31_000,
+                cache_read: 27_500,
+                cache_write: 3_000,
+                cache_write_long: 0,
+                output: 1_200,
+            },
+            MeteredTokens {
+                input: 33_000,
+                cache_read: 30_500,
+                cache_write: 2_000,
+                cache_write_long: 0,
+                output: 1_200,
+            },
+            MeteredTokens {
+                input: 35_000,
+                cache_read: 32_500,
+                cache_write: 2_000,
+                cache_write_long: 0,
+                output: 1_200,
+            },
+            MeteredTokens {
+                input: 37_000,
+                cache_read: 34_500,
+                cache_write: 2_000,
+                cache_write_long: 0,
+                output: 1_100,
+            },
+            MeteredTokens {
+                input: 39_000,
+                cache_read: 36_500,
+                cache_write: 2_000,
+                cache_write_long: 0,
+                output: 1_100,
+            },
+            MeteredTokens {
+                input: 40_500,
+                cache_read: 38_500,
+                cache_write: 1_500,
+                cache_write_long: 0,
+                output: 1_000,
+            },
+            MeteredTokens {
+                input: 42_000,
+                cache_read: 40_000,
+                cache_write: 1_500,
+                cache_write_long: 0,
+                output: 900,
+            },
         ],
     },
 ];
@@ -533,8 +664,8 @@ mod tests {
     use super::*;
 
     fn fixture_pricing() -> Pricing {
-        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../../cloud/test/fixtures/pricing.json");
+        let path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../cloud/test/fixtures/pricing.json");
         Pricing::load(&path).expect("cloud fixture pricing.json")
     }
 

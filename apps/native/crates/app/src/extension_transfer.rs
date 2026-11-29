@@ -276,9 +276,18 @@ pub fn open_from_settings(
                                 let owner = owner.clone();
                                 let _ = handle.update(cx, |view, _, cx| {
                                     cx.observe(&editor, |_, _, cx| cx.notify()).detach();
-                                    view.set_extension_slot(Rc::new(move |id, tokens, window, cx| {
-                                        crate::builtins::window_slot(Some(&owner), id, tokens, window, cx)
-                                    }), cx);
+                                    view.set_extension_slot(
+                                        Rc::new(move |id, tokens, window, cx| {
+                                            crate::builtins::window_slot(
+                                                Some(&owner),
+                                                id,
+                                                tokens,
+                                                window,
+                                                cx,
+                                            )
+                                        }),
+                                        cx,
+                                    );
                                 });
                             }
                             OPEN.with(|o| *o.borrow_mut() = Some(handle));

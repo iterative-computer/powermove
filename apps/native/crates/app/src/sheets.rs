@@ -102,7 +102,10 @@ impl OpenSheet {
         let cancelled = tx.clone();
         let target: Retained<Target> = unsafe {
             msg_send![
-                super(Target::alloc(mtm).set_ivars(TargetState { tx, sheet_keys: Cell::new(false) })),
+                super(Target::alloc(mtm).set_ivars(TargetState {
+                    tx,
+                    sheet_keys: Cell::new(false)
+                })),
                 init
             ]
         };

@@ -578,19 +578,13 @@ fn the_layer_menu_has_the_shipped_rows_in_the_shipped_order() {
 #[test]
 fn copied_groups_keep_stack_order_and_import_nested_sources_in_one_step() {
     use crate::layer_commands::copy_layers;
-    let shape = |id: &str, group: Option<&str>| {
-        json!({"id":id,"name":id,"type":"shape","group":group,"from":0,"dur":2,"p":{},"d":{}})
-    };
+    let shape = |id: &str, group: Option<&str>| json!({"id":id,"name":id,"type":"shape","group":group,"from":0,"dur":2,"p":{},"d":{}});
     let precomp = |id: &str, nested: &str, group: Option<&str>| {
         json!({"id":id,"name":id,"type":"precomp","group":group,"from":0,"dur":2,"p":{},
                "d":{"comp":nested,"w":32,"h":18}})
     };
-    let comp = |id: &str, layers: Vec<serde_json::Value>| {
-        json!({"id":id,"name":id,"w":32,"h":18,"fps":30,"dur":4,"layers":layers})
-    };
-    let group = |id: &str, parent: Option<&str>| {
-        json!({"id":id,"name":id,"type":"group","group":parent,"from":0,"dur":4,"p":{},"d":{}})
-    };
+    let comp = |id: &str, layers: Vec<serde_json::Value>| json!({"id":id,"name":id,"w":32,"h":18,"fps":30,"dur":4,"layers":layers});
+    let group = |id: &str, parent: Option<&str>| json!({"id":id,"name":id,"type":"group","group":parent,"from":0,"dur":4,"p":{},"d":{}});
     let source = Desk::new(json!({
         "id":"source","compId":"main","name":"Source","w":32,"h":18,"fps":30,"dur":8,
         "assets":{"media":{"id":"media","kind":"image","name":"Source image","sourcePath":"source.png"}},
@@ -601,12 +595,20 @@ fn copied_groups_keep_stack_order_and_import_nested_sources_in_one_step() {
             "other":comp("other", vec![])
         }
     }));
-    let originals = [("media".to_owned(), std::path::PathBuf::from("/synthetic/source.png"))].into();
+    let originals = [(
+        "media".to_owned(),
+        std::path::PathBuf::from("/synthetic/source.png"),
+    )]
+    .into();
     source.select(&["standalone", "g"]);
     let (copied, selected) = copy_layers(&source.published(), None, false, &originals).unwrap();
     assert_eq!(selected, ["g", "standalone"]);
     assert_eq!(
-        copied.layers.iter().map(|l| l.get("id").and_then(Value::as_str).unwrap()).collect::<Vec<_>>(),
+        copied
+            .layers
+            .iter()
+            .map(|l| l.get("id").and_then(Value::as_str).unwrap())
+            .collect::<Vec<_>>(),
         ["g", "inner", "placed", "standalone"],
     );
     let apply = |desk: &Desk| {
@@ -617,11 +619,26 @@ fn copied_groups_keep_stack_order_and_import_nested_sources_in_one_step() {
         plan.select.unwrap()
     };
     let from = source.published();
-    source.call(Call::OpenComposition { comp_id: "other".into(), document: from.snapshot.doc_id });
+    source.call(Call::OpenComposition {
+        comp_id: "other".into(),
+        document: from.snapshot.doc_id,
+    });
     let same_project = apply(&source);
     let placed = layer_of(&source.published(), &same_project[2]);
-    assert_eq!(placed.get("d").unwrap().get("comp").unwrap().as_str(), Some("nested"));
-    assert_eq!(source.document().get("assets").unwrap().as_object().unwrap().len(), 1);
+    assert_eq!(
+        placed.get("d").unwrap().get("comp").unwrap().as_str(),
+        Some("nested")
+    );
+    assert_eq!(
+        source
+            .document()
+            .get("assets")
+            .unwrap()
+            .as_object()
+            .unwrap()
+            .len(),
+        1
+    );
 
     let target = Desk::new(json!({
         "id":"target","compId":"main","name":"Target","w":32,"h":18,"fps":30,"dur":8,
@@ -633,23 +650,66 @@ fn copied_groups_keep_stack_order_and_import_nested_sources_in_one_step() {
     let new = apply(&target);
     let p = target.published();
     let placed = layer_of(&p, &new[2]);
-    assert_eq!(placed.get("group").and_then(Value::as_str), Some(new[1].as_str()));
-    let nested = placed.get("d").unwrap().get("comp").unwrap().as_str().unwrap();
+    assert_eq!(
+        placed.get("group").and_then(Value::as_str),
+        Some(new[1].as_str())
+    );
+    let nested = placed
+        .get("d")
+        .unwrap()
+        .get("comp")
+        .unwrap()
+        .as_str()
+        .unwrap();
     assert_ne!(nested, "nested");
     let doc = target.document();
     let comps = doc.get("comps").unwrap();
-    assert_eq!(comps.get("nested"), before.get("comps").unwrap().get("nested"));
-    let layer = &comps.get(nested).unwrap().get("layers").unwrap().as_array().unwrap()[0];
-    assert_ne!(layer.get("id").and_then(Value::as_str), Some("nested-layer"));
-    let deep = layer.get("d").unwrap().get("comp").unwrap().as_str().unwrap();
-    let image = &comps.get(deep).unwrap().get("layers").unwrap().as_array().unwrap()[0];
+    assert_eq!(
+        comps.get("nested"),
+        before.get("comps").unwrap().get("nested")
+    );
+    let layer = &comps
+        .get(nested)
+        .unwrap()
+        .get("layers")
+        .unwrap()
+        .as_array()
+        .unwrap()[0];
+    assert_ne!(
+        layer.get("id").and_then(Value::as_str),
+        Some("nested-layer")
+    );
+    let deep = layer
+        .get("d")
+        .unwrap()
+        .get("comp")
+        .unwrap()
+        .as_str()
+        .unwrap();
+    let image = &comps
+        .get(deep)
+        .unwrap()
+        .get("layers")
+        .unwrap()
+        .as_array()
+        .unwrap()[0];
     let data = image.get("d").unwrap();
     let asset = data.get("asset").and_then(Value::as_str).unwrap();
     assert_ne!(asset, "media");
     assert_eq!(data.get("assetId").and_then(Value::as_str), Some(asset));
     let assets = doc.get("assets").unwrap();
-    assert_eq!(assets.get("media"), before.get("assets").unwrap().get("media"));
-    assert_eq!(assets.get(asset).unwrap().get("sourcePath").and_then(Value::as_str), Some("/synthetic/source.png"));
+    assert_eq!(
+        assets.get("media"),
+        before.get("assets").unwrap().get("media")
+    );
+    assert_eq!(
+        assets
+            .get(asset)
+            .unwrap()
+            .get("sourcePath")
+            .and_then(Value::as_str),
+        Some("/synthetic/source.png")
+    );
     assert_eq!(p.history.undo_label.as_deref(), Some("Paste"));
     target.undo();
     assert_eq!(target.document(), before);
@@ -668,15 +728,17 @@ fn a_pasted_3d_model_brings_its_model_and_original_across_projects() {
     let archive = Archive::open(archive_dir.path()).unwrap();
     let stl = b"solid t\nfacet normal 0 0 1\nouter loop\nvertex 0 0 0\nvertex 1 0 0\nvertex 0 1 0\nendloop\nendfacet\nendsolid t\n";
     let prepared = import::prepare(
-        vec![ImportFile { name: "part.stl".into(), mime: "model/stl".into(), bytes: stl.to_vec() }],
+        vec![ImportFile {
+            name: "part.stl".into(),
+            mime: "model/stl".into(),
+            bytes: stl.to_vec(),
+        }],
         None,
     )
     .unwrap();
     let model_bytes = prepared.bytes.clone();
     let receipt = Arc::new(archive.admit(prepared).unwrap());
-    let empty = |id: &str, assets: serde_json::Value| {
-        json!({"id":id,"compId":"main","name":id,"w":32,"h":18,"fps":30,"dur":8,"assets":assets,"layers":[],"comps":{}})
-    };
+    let empty = |id: &str, assets: serde_json::Value| json!({"id":id,"compId":"main","name":id,"w":32,"h":18,"fps":30,"dur":8,"assets":assets,"layers":[],"comps":{}});
     let source = Desk::new(empty("source", json!({})));
     let import = pm_kernel::Scene3dCommand::Import {
         comp: None,
@@ -693,36 +755,72 @@ fn a_pasted_3d_model_brings_its_model_and_original_across_projects() {
     });
     let sources = |p: &Published, asset: &str| -> Vec<String> {
         let assets = p.snapshot.root().unwrap().get("assets").unwrap().to_value();
-        assets.get(asset).unwrap().get("native3dSources").unwrap().as_array().unwrap().iter()
-            .map(|s| s.get("id").and_then(Value::as_str).unwrap().to_owned()).collect()
+        assets
+            .get(asset)
+            .unwrap()
+            .get("native3dSources")
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s.get("id").and_then(Value::as_str).unwrap().to_owned())
+            .collect()
     };
     assert_eq!(sources(&source.published(), "model"), ["model-source-0"]);
     source.select(&["part"]);
     let (copied, _) = copy_layers(&source.published(), None, false, &Default::default()).unwrap();
 
     // The target already has different assets under both ids.
-    let target = Desk::new(empty("target", json!({
-        "model":{"id":"model","kind":"image","name":"Other"},
-        "model-source-0":{"id":"model-source-0","kind":"image","name":"Other original"}
-    })));
+    let target = Desk::new(empty(
+        "target",
+        json!({
+            "model":{"id":"model","kind":"image","name":"Other"},
+            "model-source-0":{"id":"model-source-0","kind":"image","name":"Other original"}
+        }),
+    ));
     let p = target.published();
     let plan = copied.paste(&p, 0.).unwrap();
     target.call(transaction(&plan, Some(p.revision())).unwrap());
     let pasted = plan.select.unwrap();
     let check = |p: &Published| {
         let layer = layer_of(p, &pasted[0]);
-        let asset = layer.get("d").unwrap().get("data").unwrap().get("object").unwrap()
-            .get("source").unwrap().get("assetId").and_then(Value::as_str).unwrap().to_owned();
+        let asset = layer
+            .get("d")
+            .unwrap()
+            .get("data")
+            .unwrap()
+            .get("object")
+            .unwrap()
+            .get("source")
+            .unwrap()
+            .get("assetId")
+            .and_then(Value::as_str)
+            .unwrap()
+            .to_owned();
         assert_ne!(asset, "model");
         let originals = sources(p, &asset);
         assert_eq!(originals.len(), 1);
         assert_ne!(originals[0], "model-source-0");
         let assets = p.snapshot.root().unwrap().get("assets").unwrap().to_value();
-        assert_eq!(assets.get("model").unwrap().get("name").and_then(Value::as_str), Some("Other"));
+        assert_eq!(
+            assets
+                .get("model")
+                .unwrap()
+                .get("name")
+                .and_then(Value::as_str),
+            Some("Other")
+        );
         let dir = tempfile::tempdir().unwrap();
-        for (id, bytes) in [(asset.as_str(), &model_bytes[..]), (originals[0].as_str(), &stl[..])] {
+        for (id, bytes) in [
+            (asset.as_str(), &model_bytes[..]),
+            (originals[0].as_str(), &stl[..]),
+        ] {
             let out = dir.path().join(format!("{id}.bin"));
-            p.media.get(id).unwrap_or_else(|| panic!("no media for {id}")).copy_to(&out).unwrap();
+            p.media
+                .get(id)
+                .unwrap_or_else(|| panic!("no media for {id}"))
+                .copy_to(&out)
+                .unwrap();
             assert_eq!(std::fs::read(&out).unwrap(), bytes, "{id}");
         }
     };
@@ -787,7 +885,11 @@ fn layer_menu_rows_change_the_project_as_the_shipped_app_did_with_one_undo_each(
     step("a", &["Hide"], "Hide Layers", &|| {
         assert_eq!(flag("a", "on"), Some(false))
     });
-    assert!(labels(&menu(&desk, "a", 1.)).iter().any(|label| label == "Show"));
+    assert!(
+        labels(&menu(&desk, "a", 1.))
+            .iter()
+            .any(|label| label == "Show")
+    );
     step("a", &["Show"], "Show Layers", &|| {
         assert_eq!(flag("a", "on"), Some(true))
     });
@@ -1073,8 +1175,7 @@ fn ripple_delete_closes_each_removed_span_and_a_moving_group_carries_its_members
     let published = desk.published();
     assert!(command_plan("rippleDelete", &[], &published, 0.).is_none());
     assert!(
-        crate::layer_commands::disabled(Some(&published), &desk.layers())
-            .contains("rippleDelete")
+        crate::layer_commands::disabled(Some(&published), &desk.layers()).contains("rippleDelete")
     );
 }
 
@@ -1291,13 +1392,15 @@ fn align_and_distribute_run_on_the_selection_as_one_undo_step() {
     desk.select(&["a", "b"]);
     let published = desk.published();
     assert!(command_plan("distributeLayers", &[json!("horizontal")], &published, 0.).is_none());
-    let off =
-        crate::layer_commands::disabled(Some(&published), &desk.layers());
+    let off = crate::layer_commands::disabled(Some(&published), &desk.layers());
     assert!(off.contains("distributeLayers") && !off.contains("alignLayers"));
     // Each selected anchor meets the leftmost selected anchor.
     desk.run("alignLayers", &[json!("left")], 0.);
     assert_eq!((x(&desk, "a"), x(&desk, "b")), (100., 100.));
-    assert_eq!(desk.published().history.undo_label.as_deref(), Some("Align Left"));
+    assert_eq!(
+        desk.published().history.undo_label.as_deref(),
+        Some("Align Left")
+    );
     desk.undo();
     assert_eq!(desk.document(), before);
 }
@@ -1314,9 +1417,7 @@ fn import_folder_is_live_in_the_file_menu_and_keeps_the_folders_as_media_folders
             .any(|i| i.command == "importFolder" && i.label == "Import Folder…")
     );
     let desk = Desk::new(project(vec![shape("a")]));
-    let off = |published: Option<&Published>| {
-        crate::layer_commands::disabled(published, &[])
-    };
+    let off = |published: Option<&Published>| crate::layer_commands::disabled(published, &[]);
     assert!(!off(Some(&desk.published())).contains("importFolder"));
     assert!(off(None).contains("importFolder"));
 

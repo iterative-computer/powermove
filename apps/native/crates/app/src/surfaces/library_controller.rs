@@ -22,7 +22,7 @@ pub struct Request {
 }
 #[derive(Clone, Debug)]
 pub enum Outcome {
-    Loaded { snapshot: Snapshot, rows: Vec<Row> },
+    Loaded { snapshot: Snapshot },
     Changed,
     Duplicated(String),
     Opened(pm_kernel::session::ShellReply),
@@ -111,7 +111,15 @@ pub struct LibraryController<P> {
     pub selected: Option<String>,
     serial: u64,
     load: Option<u64>,
+    /// A refresh requested while one was already in flight. At most one
+    /// filesystem scan ever waits behind the scan that is running, and it is
+    /// the newest one: typing ahead of the worker cannot pile scans in front
+    /// of Open, Rename or Trash.
+    load_again: bool,
     loaded: bool,
+    /// Advances whenever `rows` changes, so Home computes its presentation
+    /// once per library change rather than once per frame.
+    pub(crate) rows_revision: u64,
     failed: bool,
     mutation: Option<Request>,
     pending_duplicate: Option<String>,
@@ -136,7 +144,9 @@ impl<P: LibraryPort> LibraryController<P> {
             selected: None,
             serial: 0,
             load: None,
+            load_again: false,
             loaded: false,
+            rows_revision: 0,
             failed: false,
             mutation: None,
             pending_duplicate: None,
@@ -153,9 +163,17 @@ impl<P: LibraryPort> LibraryController<P> {
         self.serial
     }
     pub fn refresh(&mut self) -> Result<(), Failure> {
+        self.failed = false;
+        // A scan already running cannot be hurried or cancelled. Remember
+        // that a newer answer is wanted and send exactly one, with the newest
+        // query, when it returns. This keeps an open or mutation behind at
+        // most the scan already being read, never behind a burst of searches.
+        if self.load.is_some() {
+            self.load_again = true;
+            return Ok(());
+        }
         let serial = self.serial();
         self.load = Some(serial);
-        self.failed = false;
         if let Err(e) = self.port.enqueue(Request {
             serial,
             command: Command::Load(self.query.clone()),
@@ -166,8 +184,21 @@ impl<P: LibraryPort> LibraryController<P> {
         }
         Ok(())
     }
-    pub fn set_query(&mut self, query: Query) -> Result<(), Failure> {
+    /// Changes presentation over the snapshot already read, without asking
+    /// the filesystem for a new one. Home uses this while search text is
+    /// being typed; the caller decides when a reconciliation scan is due.
+    pub fn apply_query(&mut self, query: Query) {
         self.query = query;
+        if self.loaded {
+            let rows = self.query.apply(&self.snapshot);
+            if rows != self.rows {
+                self.rows = rows;
+                self.rows_revision = self.rows_revision.wrapping_add(1);
+            }
+        }
+    }
+    pub fn set_query(&mut self, query: Query) -> Result<(), Failure> {
+        self.apply_query(query);
         self.refresh()
     }
     pub fn content(&self) -> Content {
@@ -400,10 +431,19 @@ impl<P: LibraryPort> LibraryController<P> {
         while let Some(completion) = self.port.poll() {
             if self.load == Some(completion.serial) {
                 self.load = None;
+                let mut again = std::mem::take(&mut self.load_again);
                 match completion.result {
-                    Ok(Outcome::Loaded { snapshot, rows }) => {
+                    Ok(Outcome::Loaded { snapshot, .. }) => {
+                        // The answer may have been read before the query last
+                        // changed. Its snapshot is still useful; presentation
+                        // is applied here so the rows shown are always for the
+                        // query now, never for the keystroke that started IO.
+                        let rows = self.query.apply(&snapshot);
+                        if rows != self.rows {
+                            self.rows = rows;
+                            self.rows_revision = self.rows_revision.wrapping_add(1);
+                        }
                         self.snapshot = snapshot;
-                        self.rows = rows;
                         self.loaded = true;
                         self.failed = false;
                         if self
@@ -441,7 +481,7 @@ impl<P: LibraryPort> LibraryController<P> {
                                 }) {
                                     self.query.text.clear();
                                     self.pending_duplicate = Some(id);
-                                    let _ = self.refresh();
+                                    again = true;
                                 }
                             }
                         }
@@ -452,6 +492,9 @@ impl<P: LibraryPort> LibraryController<P> {
                             "Your projects can’t be shown right now.".into(),
                         ));
                     }
+                }
+                if again {
+                    let _ = self.refresh();
                 }
                 continue;
             }
@@ -466,7 +509,9 @@ impl<P: LibraryPort> LibraryController<P> {
             match completion.result {
                 Ok(outcome) => {
                     if let Command::Trash(id) = &request.command {
-                        let name = self.row(id).map_or_else(|_| "project".to_owned(), |r| r.name.clone());
+                        let name = self
+                            .row(id)
+                            .map_or_else(|_| "project".to_owned(), |r| r.name.clone());
                         self.effects.push_back(HostEffect::Deleted {
                             id: id.clone(),
                             message: format!("Deleted {name}"),

@@ -72,7 +72,7 @@ are never quietly clamped.
 | Not adjacent | `Roll needs two clips that touch.` / `Slide needs a clip with a neighbour on each side.` |
 | Clip intersects interval, ambiguous gap | `Ripple Delete can’t work out what should move. Select clips next to each other.` |
 | Time remap or source keys | `This edit doesn’t work on a clip with time remapping or animated source time.` |
-| Unknown media length | `Powermove doesn’t know this clip’s media length yet.` |
+| Unknown media length | `Forge doesn’t know this clip’s media length yet.` |
 | Broken link | `This clip’s link is damaged. Unlink it first.` |
 
 ## Linked audio and video
@@ -131,7 +131,7 @@ No fit-to-fill and no rate change, ever. Resolved edits are one undo step, `Inse
 
 Refusals, viewer banner, atomic: `Choose a track for this edit.`, `This video has no
 audio.`, `The target track is locked.`, `Linked clips on both tracks must be targeted.`,
-`Powermove doesn’t know this source’s length yet.`, `This would go past the end of the
+`Forge doesn’t know this source’s length yet.`, `This would go past the end of the
 composition. Extend it first.`
 
 VoiceOver: marks announce `In set at {timecode}`; targets read as pop-ups; refusals `.high`.

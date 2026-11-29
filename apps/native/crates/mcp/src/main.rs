@@ -6,7 +6,7 @@ use std::{
 fn main() {
     let result = std::thread::spawn(run).join().expect("MCP worker panicked");
     if let Err(e) = result {
-        eprintln!("Powermove MCP: {e}");
+        eprintln!("Forge MCP: {e}");
         std::process::exit(1);
     }
 }
@@ -23,7 +23,10 @@ fn run() -> pm_mcp::Result<()> {
             "Supply --profile /absolute/isolated-native-profile; no user profile is discovered",
         )
     })?;
-    if args.iter().any(|a| a == "--powermove-mcp") {
+    if args
+        .iter()
+        .any(|a| a == "--forge-mcp" || a == "--powermove-mcp")
+    {
         let run = value("--agent-run").map(|p| p.to_string_lossy().into_owned());
         return transport::proxy_stdio(&profile, run);
     }

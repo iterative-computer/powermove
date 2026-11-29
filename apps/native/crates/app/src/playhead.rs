@@ -209,21 +209,23 @@ impl Playhead {
                 return;
             };
             let dot: Retained<AnyObject> =
-                unsafe { Retained::from_raw(objc2::msg_send![objc2::class!(CALayer), new]) }.unwrap();
+                unsafe { Retained::from_raw(objc2::msg_send![objc2::class!(CALayer), new]) }
+                    .unwrap();
             let text: Retained<AnyObject> =
                 unsafe { Retained::from_raw(objc2::msg_send![objc2::class!(CATextLayer), new]) }
                     .unwrap();
-            let font = objc2_app_kit::NSFont::monospacedDigitSystemFontOfSize_weight(
-                size,
-                unsafe { objc2_app_kit::NSFontWeightMedium },
-            );
+            let font =
+                objc2_app_kit::NSFont::monospacedDigitSystemFontOfSize_weight(size, unsafe {
+                    objc2_app_kit::NSFontWeightMedium
+                });
             // CATextLayer.font is a CFTypeRef; NSFont is toll-free bridged to CTFont.
             let font_ref = Retained::as_ptr(&font) as *const std::ffi::c_void;
             unsafe {
                 let _: () = objc2::msg_send![&*dot, setCornerRadius: 3f64];
                 let _: () = objc2::msg_send![&*text, setFont: font_ref];
                 let _: () = objc2::msg_send![&*text, setFontSize: size];
-                let _: () = objc2::msg_send![&*text, setAlignmentMode: objc2_quartz_core::kCAAlignmentLeft];
+                let _: () =
+                    objc2::msg_send![&*text, setAlignmentMode: objc2_quartz_core::kCAAlignmentLeft];
                 let _: () = objc2::msg_send![parent, addSublayer: &*dot];
                 let _: () = objc2::msg_send![parent, addSublayer: &*text];
             }
@@ -329,7 +331,8 @@ impl Skimmer {
         unsafe {
             let _: () = objc2::msg_send![&*text, setFont: font_ref];
             let _: () = objc2::msg_send![&*text, setFontSize: t.typography.minimum as f64];
-            let _: () = objc2::msg_send![&*text, setAlignmentMode: objc2_quartz_core::kCAAlignmentLeft];
+            let _: () =
+                objc2::msg_send![&*text, setAlignmentMode: objc2_quartz_core::kCAAlignmentLeft];
             let _: () = objc2::msg_send![&*chip, addSublayer: &*text];
             let _: () = objc2::msg_send![parent, addSublayer: &*line];
             let _: () = objc2::msg_send![parent, addSublayer: &*chip];
@@ -378,13 +381,16 @@ impl Skimmer {
             let _: () = objc2::msg_send![&*self.line, setBackgroundColor: &*ink];
             let _: () = objc2::msg_send![&*self.line, setFrame: NSRect::new(
                 NSPoint::new(x - border / 2., height - bottom), NSSize::new(border, (bottom - top).max(0.)))];
-            let _: () = objc2::msg_send![&*self.chip, setBackgroundColor: &*colour(t.colors.floating, 1.)];
-            let _: () = objc2::msg_send![&*self.chip, setBorderColor: &*colour(t.colors.separator, 1.)];
+            let _: () =
+                objc2::msg_send![&*self.chip, setBackgroundColor: &*colour(t.colors.floating, 1.)];
+            let _: () =
+                objc2::msg_send![&*self.chip, setBorderColor: &*colour(t.colors.separator, 1.)];
             let _: () = objc2::msg_send![&*self.chip, setBorderWidth: border];
             let _: () = objc2::msg_send![&*self.chip, setCornerRadius: m.control_radius as f64];
             let _: () = objc2::msg_send![&*self.chip, setFrame: NSRect::new(
                 NSPoint::new(x + 2. * border, height - (top + border) - chip.height), chip)];
-            let _: () = objc2::msg_send![&*self.text, setForegroundColor: &*colour(t.colors.text, 1.)];
+            let _: () =
+                objc2::msg_send![&*self.text, setForegroundColor: &*colour(t.colors.text, 1.)];
             let _: () = objc2::msg_send![&*self.text, setContentsScale: scale];
             let _: () = objc2::msg_send![&*self.text, setFrame: NSRect::new(
                 NSPoint::new(border + m.gap as f64 / 2., border + (line_tall - text_tall) / 2.),

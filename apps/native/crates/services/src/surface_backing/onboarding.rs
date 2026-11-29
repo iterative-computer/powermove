@@ -71,7 +71,7 @@ pub enum Step {
     Animation,
     Welcome,
     Timeline,
-    /// The Powermove account: sign in or create one (or not now), before
+    /// The Forge account: sign in or create one (or not now), before
     /// the agent step's sign-ins.
     Account,
     Agent,

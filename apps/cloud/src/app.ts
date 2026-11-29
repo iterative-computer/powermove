@@ -24,6 +24,7 @@ import { aero } from './routes/aero';
 import { V2Error } from './v2-error';
 import { productionProblems } from './production';
 import { rateAuth } from './routes/session';
+import { wireHeader } from './brand';
 export const MIN_DESKTOP_VERSION = '0.0.0';
 export function createApp(deps: {
   data: (env: CloudflareBindings) => Data;
@@ -45,7 +46,8 @@ export function createApp(deps: {
     await next();
   });
   app.use('*', async (c, next) => {
-    const client = c.req.header('X-Powermove-Client');
+    // X-Forge-Client now, the legacy X-Powermove-Client from clients before the rebrand.
+    const client = wireHeader(c.req.raw.headers, 'client');
     const version = client?.match(/^desktop\/(\d+)\.(\d+)\.(\d+)(?:-[0-9A-Za-z.-]+)?$/);
     if (version) {
       const current = version.slice(1, 4).map(Number);

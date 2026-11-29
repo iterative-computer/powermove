@@ -58,12 +58,14 @@ test('real JS mutation and page-feedback JSON roundtrip through the Rust admissi
   await h.settle();
   const batch = h.batches[0],
     feedback = h.messages.filter((message) => message.kind !== 'event');
+  const flock = Bun.which('flock');
   const child = Bun.spawnSync(
     process.env.PM_REMOTE_DOM_WIRE_BIN
       ? [process.env.PM_REMOTE_DOM_WIRE_BIN]
       : [
-          'flock',
-          '/tmp/pm-build.lock',
+          // Linux runners serialize this cargo build; macOS has no flock, and
+          // cargo's own target-directory lock is sufficient there.
+          ...(flock ? [flock, '/tmp/pm-build.lock'] : []),
           'cargo',
           'run',
           '--quiet',

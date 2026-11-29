@@ -320,7 +320,9 @@ mod tests {
             "#34C75980"
         );
         assert_eq!(
-            Color::parse_draft("#34C759 /", "Hex", c.0[3]).unwrap().hex(),
+            Color::parse_draft("#34C759 /", "Hex", c.0[3])
+                .unwrap()
+                .hex(),
             "#34C75980"
         );
         assert_eq!(

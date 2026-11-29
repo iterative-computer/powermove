@@ -91,8 +91,16 @@ pub fn tasks() -> Arc<Mutex<BackgroundTasks>> {
     static TASKS: std::sync::OnceLock<Arc<Mutex<BackgroundTasks>>> = std::sync::OnceLock::new();
     TASKS.get_or_init(Arc::default).clone()
 }
-pub(crate) fn toolbar_activity(job: Option<&Run>, tasks: &BackgroundTasks) -> Option<ExportActivity> {
-    let local = job.map(|job| (job.task_id.get().copied(), job.progress.load(Ordering::Acquire)));
+pub(crate) fn toolbar_activity(
+    job: Option<&Run>,
+    tasks: &BackgroundTasks,
+) -> Option<ExportActivity> {
+    let local = job.map(|job| {
+        (
+            job.task_id.get().copied(),
+            job.progress.load(Ordering::Acquire),
+        )
+    });
     // Before admission there is no Background Tasks row for this run.
     let mut count = usize::from(matches!(local, Some((None, 1..))));
     let mut percent = None;
@@ -178,7 +186,11 @@ impl AgentExport {
     pub fn begin(spec: TaskSpec, project: &str) -> Result<Self, String> {
         Self::begin_with_cancel(spec, project, Arc::default())
     }
-    fn begin_with_cancel(spec: TaskSpec, project: &str, cancel: Arc<AtomicBool>) -> Result<Self, String> {
+    fn begin_with_cancel(
+        spec: TaskSpec,
+        project: &str,
+        cancel: Arc<AtomicBool>,
+    ) -> Result<Self, String> {
         let tasks = tasks();
         let mut tasks = tasks.lock().unwrap();
         let id = tasks
@@ -225,47 +237,92 @@ impl AgentExport {
 }
 impl Controller {
     pub fn choose_builtin_export_destination(&mut self, options: Value, cx: &mut Context<Self>) {
-        let Some(runtime) = self.builtins.runtime.clone() else { return; };
-        let Some(p) = self.published.clone() else { return; };
+        let Some(runtime) = self.builtins.runtime.clone() else {
+            return;
+        };
+        let Some(p) = self.published.clone() else {
+            return;
+        };
         let typed = match pm_builtins::delivery::options(&options) {
             Ok(options) if self.builtins.export_job.is_none() => options,
-            _ => { let _ = runtime.observe_export_destination(Value::Null); return; }
+            _ => {
+                let _ = runtime.observe_export_destination(Value::Null);
+                return;
+            }
         };
         let document = p.snapshot.doc_id;
-        let filename = format!("{}.{}", p.snapshot.root().and_then(|r| r.get("name"))
-            .and_then(crate::node_string).unwrap_or("Untitled"), typed.format.extension());
+        let filename = format!(
+            "{}.{}",
+            p.snapshot
+                .root()
+                .and_then(|r| r.get("name"))
+                .and_then(crate::node_string)
+                .unwrap_or("Untitled"),
+            typed.format.extension()
+        );
         let profile = self.profile.clone();
         let project_path = self.path.clone();
         let project = p.project.clone();
         let last_export = crate::platform::last_export_folder();
         cx.spawn(async move |this, cx| {
-            let folder = cx.background_executor().spawn(async move {
-                let key = crate::document_paths::export_key(&project, project_path.as_deref());
-                crate::document_paths::export_folder(&profile, &key, project_path.as_deref(), last_export.as_deref())
-            }).await;
-            let picker = this.update(cx, |v, _| crate::platform::export_destination_in(
-                &v.host.borrow().window, typed.format == Format::Png, &filename, Some(&folder),
-            ));
+            let folder = cx
+                .background_executor()
+                .spawn(async move {
+                    let key = crate::document_paths::export_key(&project, project_path.as_deref());
+                    crate::document_paths::export_folder(
+                        &profile,
+                        &key,
+                        project_path.as_deref(),
+                        last_export.as_deref(),
+                    )
+                })
+                .await;
+            let picker = this.update(cx, |v, _| {
+                crate::platform::export_destination_in(
+                    &v.host.borrow().window,
+                    typed.format == Format::Png,
+                    &filename,
+                    Some(&folder),
+                )
+            });
             let path = match picker {
                 Ok(picker) => picker.recv().await.ok().flatten(),
                 Err(_) => return,
             };
             let _ = this.update(cx, |v, cx| {
-                if !v.published.as_ref().is_some_and(|p| p.snapshot.doc_id == document)
-                    || !v.builtins.runtime.as_ref().is_some_and(|r| Arc::ptr_eq(r, &runtime)) { return; }
-                let selection = path.map(|path| {
-                    let replace_confirmed = typed.format != Format::Png
-                        && !crate::platform::reviewing_saves() && path.exists();
-                    let selection = json!({"path":path.to_string_lossy(),"format":typed.format});
-                    v.builtins.export_destination = Some(Destination {
-                        document, format: typed.format, path, replace_confirmed,
-                    });
-                    selection
-                }).unwrap_or(Value::Null);
+                if !v
+                    .published
+                    .as_ref()
+                    .is_some_and(|p| p.snapshot.doc_id == document)
+                    || !v
+                        .builtins
+                        .runtime
+                        .as_ref()
+                        .is_some_and(|r| Arc::ptr_eq(r, &runtime))
+                {
+                    return;
+                }
+                let selection = path
+                    .map(|path| {
+                        let replace_confirmed = typed.format != Format::Png
+                            && !crate::platform::reviewing_saves()
+                            && path.exists();
+                        let selection =
+                            json!({"path":path.to_string_lossy(),"format":typed.format});
+                        v.builtins.export_destination = Some(Destination {
+                            document,
+                            format: typed.format,
+                            path,
+                            replace_confirmed,
+                        });
+                        selection
+                    })
+                    .unwrap_or(Value::Null);
                 let _ = runtime.observe_export_destination(selection);
                 cx.notify();
             });
-        }).detach();
+        })
+        .detach();
     }
     /// `without`: the person chose Export Without Them after a refusal naming
     /// offline clips; the same frozen export runs again, leaving them out.
@@ -278,7 +335,14 @@ impl Controller {
     ) {
         self.begin_export_mode(options, retry, without, false, cx);
     }
-    pub fn begin_export_mode(&mut self, options: Value, retry: bool, without: bool, enqueue: bool, cx: &mut Context<Self>) {
+    pub fn begin_export_mode(
+        &mut self,
+        options: Value,
+        retry: bool,
+        without: bool,
+        enqueue: bool,
+        cx: &mut Context<Self>,
+    ) {
         let Some(runtime) = self.builtins.runtime.clone() else {
             return;
         };
@@ -340,14 +404,24 @@ impl Controller {
             typed.format.extension()
         );
         let chosen = if saved.is_none() {
-            self.builtins.export_destination.as_mut()
+            self.builtins
+                .export_destination
+                .as_mut()
                 .filter(|d| d.document == p.snapshot.doc_id && d.format == typed.format)
-                .map(|d| { let consent = d.replace_confirmed; d.replace_confirmed = false; (d.path.clone(), consent) })
-        } else { None };
+                .map(|d| {
+                    let consent = d.replace_confirmed;
+                    d.replace_confirmed = false;
+                    (d.path.clone(), consent)
+                })
+        } else {
+            None
+        };
         // A cached path only carries replacement consent once. If a file
         // appeared since Choose, ask before replacing it.
         let panel_asks = chosen.as_ref().map_or(
-            typed.format != Format::Png && !crate::platform::reviewing_saves(), |d| d.1);
+            typed.format != Format::Png && !crate::platform::reviewing_saves(),
+            |d| d.1,
+        );
         let profile = self.profile.clone();
         let project_path = self.path.clone();
         let last_export = crate::platform::last_export_folder();
@@ -372,9 +446,14 @@ impl Controller {
                 cx.background_executor()
                     .spawn(async move {
                         let key = crate::document_paths::export_key(&id, project_path.as_deref());
-                        let folder = needs_picker.then(|| crate::document_paths::export_folder(
-                            &folder_profile, &key, project_path.as_deref(), last_export.as_deref(),
-                        ));
+                        let folder = needs_picker.then(|| {
+                            crate::document_paths::export_folder(
+                                &folder_profile,
+                                &key,
+                                project_path.as_deref(),
+                                last_export.as_deref(),
+                            )
+                        });
                         (folder, key)
                     })
                     .await
@@ -398,7 +477,10 @@ impl Controller {
                 Some((frozen.destination, frozen.replace))
             } else if let Some(destination) = match chosen {
                 Some((path, _)) => Some(path),
-                None => match picker { Some(picker) => picker.recv().await.ok().flatten(), None => None },
+                None => match picker {
+                    Some(picker) => picker.recv().await.ok().flatten(),
+                    None => None,
+                },
             } {
                 crate::platform::exported_to(&destination);
                 let profile = profile.clone();
@@ -408,10 +490,13 @@ impl Controller {
                 let options = typed.clone();
                 // The save panel only confirms replacing the video. Check
                 // it and the captions together before asking about any others.
-                let existing = cx.background_executor()
+                let existing = cx
+                    .background_executor()
                     .spawn(async move {
                         let files = sidecar_format(&options)
-                            .map(|format| sidecar_files(&publication, &options.range, format, &chosen))
+                            .map(|format| {
+                                sidecar_files(&publication, &options.range, format, &chosen)
+                            })
                             .unwrap_or_default();
                         existing_outputs(&chosen, &files)
                     })
@@ -462,7 +547,11 @@ impl Controller {
             };
             if !enqueue {
                 let _ = this.update(cx, |v, cx| {
-                    if v.builtins.export_job.as_ref().is_some_and(|j| Arc::ptr_eq(j, &job)) {
+                    if v.builtins
+                        .export_job
+                        .as_ref()
+                        .is_some_and(|j| Arc::ptr_eq(j, &job))
+                    {
                         if queue_id.is_none() {
                             v.close_export_sheet(cx);
                         }
@@ -475,10 +564,16 @@ impl Controller {
                 cx.spawn(async move |cx| {
                     let mut last = 1;
                     loop {
-                        cx.background_executor().timer(std::time::Duration::from_millis(150)).await;
+                        cx.background_executor()
+                            .timer(std::time::Duration::from_millis(150))
+                            .await;
                         let progress = watched.progress.load(Ordering::Acquire);
                         let current = owner.update(cx, |v, cx| {
-                            let running = v.builtins.export_job.as_ref().is_some_and(|j| Arc::ptr_eq(j, &watched));
+                            let running = v
+                                .builtins
+                                .export_job
+                                .as_ref()
+                                .is_some_and(|j| Arc::ptr_eq(j, &watched));
                             if running && progress != last {
                                 v.sync_export_toolbar();
                                 cx.notify();
@@ -490,17 +585,28 @@ impl Controller {
                         }
                         last = progress;
                     }
-                }).detach();
+                })
+                .detach();
             }
             if remember_destination {
                 let _ = this.update(cx, |v, _| {
-                    if v.published.as_ref().is_some_and(|now| now.snapshot.doc_id == p.snapshot.doc_id)
-                        && v.builtins.runtime.as_ref().is_some_and(|now| Arc::ptr_eq(now, &runtime)) {
+                    if v.published
+                        .as_ref()
+                        .is_some_and(|now| now.snapshot.doc_id == p.snapshot.doc_id)
+                        && v.builtins
+                            .runtime
+                            .as_ref()
+                            .is_some_and(|now| Arc::ptr_eq(now, &runtime))
+                    {
                         v.builtins.export_destination = Some(Destination {
-                            document: p.snapshot.doc_id, format: typed.format,
-                            path: destination.clone(), replace_confirmed: false,
+                            document: p.snapshot.doc_id,
+                            format: typed.format,
+                            path: destination.clone(),
+                            replace_confirmed: false,
                         });
-                        let _ = runtime.observe_export_destination(json!({"path":destination.to_string_lossy(),"format":typed.format}));
+                        let _ = runtime.observe_export_destination(
+                            json!({"path":destination.to_string_lossy(),"format":typed.format}),
+                        );
                     }
                 });
             }
@@ -583,15 +689,23 @@ impl Controller {
             };
             if enqueue {
                 let queue_runtime = runtime.clone();
-                let added = queue_store.run(move |queue| {
-                    let result = frozen.record().and_then(|input| queue.add(input));
-                    publish_queue(queue, &queue_runtime);
-                    result
-                }).await;
+                let added = queue_store
+                    .run(move |queue| {
+                        let result = frozen.record().and_then(|input| queue.add(input));
+                        publish_queue(queue, &queue_runtime);
+                        result
+                    })
+                    .await;
                 let _ = this.update(cx, |v, cx| {
-                    if v.builtins.export_job.as_ref().is_some_and(|j| Arc::ptr_eq(j, &job)) {
+                    if v.builtins
+                        .export_job
+                        .as_ref()
+                        .is_some_and(|j| Arc::ptr_eq(j, &job))
+                    {
                         v.builtins.export_job = None;
-                        if let Err(error) = added { v.message = error; }
+                        if let Err(error) = added {
+                            v.message = error;
+                        }
                         cx.notify();
                     }
                 });
@@ -619,30 +733,46 @@ impl Controller {
             }
             let began = std::time::Instant::now();
             let (result, history) = start_tracked_export(
-                cx.background_executor(), frozen, job.clone(),
+                cx.background_executor(),
+                frozen,
+                job.clone(),
                 EngineJob {
                     activity,
                     overrides,
                     #[cfg(test)]
                     executable: None,
-                }, runtime.clone(), tasks, queue_store.clone(),
+                },
+                runtime.clone(),
+                tasks,
+                queue_store.clone(),
             );
             let result = result.await;
             let history_id = match history {
-                Some(receipt) => receipt.recv().await.unwrap_or_else(|_| Err("Render queue worker stopped".into())).map(Some),
+                Some(receipt) => receipt
+                    .recv()
+                    .await
+                    .unwrap_or_else(|_| Err("Render queue worker stopped".into()))
+                    .map(Some),
                 None => Ok(queue_id),
             };
             let settled = match history_id {
                 Ok(Some(id)) => {
-                    let outcome = if job.cancel.load(Ordering::Acquire) { "Cancelled" }
-                        else if result.is_ok() { "Done" } else { "Failed" };
+                    let outcome = if job.cancel.load(Ordering::Acquire) {
+                        "Cancelled"
+                    } else if result.is_ok() {
+                        "Done"
+                    } else {
+                        "Failed"
+                    };
                     let error = result.as_ref().err().cloned().unwrap_or_default();
                     let queue_runtime = runtime.clone();
-                    queue_store.run(move |queue| {
-                        let result = queue.finish(id, outcome, error);
-                        publish_queue(queue, &queue_runtime);
-                        result
-                    }).await
+                    queue_store
+                        .run(move |queue| {
+                            let result = queue.finish(id, outcome, error);
+                            publish_queue(queue, &queue_runtime);
+                            result
+                        })
+                        .await
                 }
                 Ok(None) => Ok(()),
                 Err(error) => Err(error),
@@ -686,7 +816,7 @@ impl Controller {
                             // As v1 said it.
                             v.note("Export cancelled".into(), cx);
                         }
-                        Err(_) => {},
+                        Err(_) => {}
                     }
                 }
                 if let Err(error) = settled {
@@ -717,7 +847,10 @@ fn start_tracked_export(
     runtime: Arc<pm_builtins::Builtins>,
     tasks: Arc<Mutex<BackgroundTasks>>,
     store: crate::render_queue::Store,
-) -> (gpui::Task<Result<Finished, String>>, Option<crate::render_queue::Reply<u64>>) {
+) -> (
+    gpui::Task<Result<Finished, String>>,
+    Option<crate::render_queue::Reply<u64>>,
+) {
     let running = QueuedRun {
         store: store.clone(),
         id: Arc::new(frozen.queue.map_or_else(OnceLock::new, OnceLock::from)),
@@ -738,7 +871,9 @@ fn start_tracked_export(
         })
     });
     let worker = executor.clone();
-    let task = executor.spawn(execute(frozen, job, engine, runtime, worker, tasks, running));
+    let task = executor.spawn(execute(
+        frozen, job, engine, runtime, worker, tasks, running,
+    ));
     (task, history)
 }
 
@@ -852,7 +987,11 @@ async fn execute(
     }
     match &result {
         Err(error) if job.cancel.load(Ordering::Acquire) && error.message == "cancelled" => {
-            observe(&runtime, json!({"phase":if frozen.queue.is_some() { "idle" } else { "cancelled" }})).await
+            observe(
+                &runtime,
+                json!({"phase":if frozen.queue.is_some() { "idle" } else { "cancelled" }}),
+            )
+            .await
         }
         Err(error) => {
             let offline = !error.offline.is_empty();
@@ -1165,7 +1304,9 @@ async fn execute_inner(
     #[cfg(test)]
     let start_began = std::time::Instant::now();
     let handle = pm_engine_service::jobs::ExportHandle::start_scheduled(
-        &executable, session, engine.activity,
+        &executable,
+        session,
+        engine.activity,
     )
     .map_err(|e| e.to_string())?;
     *job.handle.lock().unwrap() = Some(handle);
@@ -1173,7 +1314,10 @@ async fn execute_inner(
     let _ = job.child_started.set(std::time::Instant::now());
     #[cfg(test)]
     if test_engine {
-        eprintln!("Export request built in {request_took:?}, engine start took {:?}", start_began.elapsed());
+        eprintln!(
+            "Export request built in {request_took:?}, engine start took {:?}",
+            start_began.elapsed()
+        );
     }
     let started = std::time::Instant::now();
     let mut pace = Pace::default();
@@ -1184,7 +1328,9 @@ async fn execute_inner(
         if frozen.queue.is_some() {
             let foreground = objc2_app_kit::NSRunningApplication::currentApplication().isActive();
             if queue_foreground != Some(foreground) {
-                if let Some(handle) = job.handle.lock().unwrap().as_ref() { handle.queue_foreground(foreground); }
+                if let Some(handle) = job.handle.lock().unwrap().as_ref() {
+                    handle.queue_foreground(foreground);
+                }
                 queue_foreground = Some(foreground);
             }
         }
@@ -1237,7 +1383,7 @@ async fn execute_inner(
                 }
                 JobState::Cancelled => Err("cancelled".into()),
                 _ => Err(final_status.error.map_or_else(
-                    || "Powermove lost contact with the export engine. Try again.".into(),
+                    || "Forge lost contact with the export engine. Try again.".into(),
                     Failure::from,
                 )),
             };
@@ -1295,11 +1441,14 @@ async fn execute_inner(
         if let Some(&id) = queue.id.get() {
             let progress = status.progress;
             let queue_runtime = runtime.clone();
-            let _ = queue.store.run(move |queue| {
-                queue.progress(id, progress);
-                publish_queue(queue, &queue_runtime);
-                Ok(())
-            }).await;
+            let _ = queue
+                .store
+                .run(move |queue| {
+                    queue.progress(id, progress);
+                    publish_queue(queue, &queue_runtime);
+                    Ok(())
+                })
+                .await;
         }
         observe(runtime, run).await;
         executor.timer(std::time::Duration::from_millis(50)).await;
@@ -1318,7 +1467,10 @@ impl Preview {
     fn show(&mut self, preview: Option<&pm_protocol::priority::JobPreview>) -> Option<&str> {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         if let Some(p) = preview
-            && self.file.as_ref().is_none_or(|(frame, ..)| *frame != p.frame)
+            && self
+                .file
+                .as_ref()
+                .is_none_or(|(frame, ..)| *frame != p.frame)
         {
             let n = NEXT.fetch_add(1, Ordering::Relaxed);
             let dir = std::env::temp_dir().join("powermove-export-previews");
@@ -1384,7 +1536,11 @@ mod pace_tests {
         let at = |ms: u64| start + std::time::Duration::from_millis(60_000 + ms);
         let mut pace = Pace::default();
         assert_eq!(pace.left(0, 270, at(0)), None, "nothing done yet");
-        assert_eq!(pace.left(1, 270, at(0)), None, "the first frame starts the clock");
+        assert_eq!(
+            pace.left(1, 270, at(0)),
+            None,
+            "the first frame starts the clock"
+        );
         assert_eq!(pace.left(5, 270, at(133)), None, "too few frames to trust");
         assert_eq!(pace.left(14, 270, at(433)), None, "measured too briefly");
         let left = pace.left(20, 270, at(633)).unwrap();
@@ -1580,9 +1736,18 @@ fn plain_failure(message: &str) -> String {
 
 impl Frozen {
     fn record(&self) -> Result<Value, String> {
-        let root = self.publication.snapshot.root().ok_or("Missing queued composition")?;
-        let comp = pm_kernel::model::comp_node(root, self.publication.snapshot.open_comp().as_deref());
-        let name = comp.and_then(|c| c.get("name")).or_else(|| root.get("name")).and_then(crate::node_string).unwrap_or("Untitled");
+        let root = self
+            .publication
+            .snapshot
+            .root()
+            .ok_or("Missing queued composition")?;
+        let comp =
+            pm_kernel::model::comp_node(root, self.publication.snapshot.open_comp().as_deref());
+        let name = comp
+            .and_then(|c| c.get("name"))
+            .or_else(|| root.get("name"))
+            .and_then(crate::node_string)
+            .unwrap_or("Untitled");
         Ok(json!({"name":name,
             "project": self.publication.project, "document": pm_model::json::to_canonical_string(root),
             "options": self.options, "originals": self.media.originals, "proxies":self.media.proxies,
@@ -1592,18 +1757,42 @@ impl Frozen {
     }
     fn restore(record: &Value, template: &pm_kernel::Published, id: u64) -> Result<Self, String> {
         let mut publication = template.clone();
-        let document = pm_model::json::parse(record["document"].as_str().ok_or("Missing queued composition")?).map_err(|e|e.to_string())?;
-        publication.snapshot.document = Arc::new(pm_model::Document::from_root(Some(pm_model::Node::from_value(document, 0)), 0));
+        let document = pm_model::json::parse(
+            record["document"]
+                .as_str()
+                .ok_or("Missing queued composition")?,
+        )
+        .map_err(|e| e.to_string())?;
+        publication.snapshot.document = Arc::new(pm_model::Document::from_root(
+            Some(pm_model::Node::from_value(document, 0)),
+            0,
+        ));
         publication.snapshot.revision = 0;
         publication.project = record["project"].as_str().unwrap_or_default().into();
-        Ok(Self { publication: Arc::new(publication), queue:Some(id),
-            options:serde_json::from_value(record["options"].clone()).map_err(|e|e.to_string())?,
-            media:pm_engine_service::MediaCatalog { originals:serde_json::from_value(record["originals"].clone()).map_err(|e|e.to_string())?,
-                proxies:serde_json::from_value(record["proxies"].clone()).map_err(|e|e.to_string())?, ..Default::default() },
-            resources: Arc::new(serde_json::from_value(record["resources"].clone()).map_err(|e|e.to_string())?),
-            extensions: Arc::new(pm_mcp::project_extensions::Bundle::from_queue(&record["extensionBundle"])?),
-            playhead: record["playhead"].as_f64().unwrap_or(0.), destination:serde_json::from_value(record["destination"].clone()).map_err(|e|e.to_string())?,
-            replace:record["replace"] == true, without_offline:record["withoutOffline"] == true })
+        Ok(Self {
+            publication: Arc::new(publication),
+            queue: Some(id),
+            options: serde_json::from_value(record["options"].clone())
+                .map_err(|e| e.to_string())?,
+            media: pm_engine_service::MediaCatalog {
+                originals: serde_json::from_value(record["originals"].clone())
+                    .map_err(|e| e.to_string())?,
+                proxies: serde_json::from_value(record["proxies"].clone())
+                    .map_err(|e| e.to_string())?,
+                ..Default::default()
+            },
+            resources: Arc::new(
+                serde_json::from_value(record["resources"].clone()).map_err(|e| e.to_string())?,
+            ),
+            extensions: Arc::new(pm_mcp::project_extensions::Bundle::from_queue(
+                &record["extensionBundle"],
+            )?),
+            playhead: record["playhead"].as_f64().unwrap_or(0.),
+            destination: serde_json::from_value(record["destination"].clone())
+                .map_err(|e| e.to_string())?,
+            replace: record["replace"] == true,
+            without_offline: record["withoutOffline"] == true,
+        })
     }
 }
 impl Controller {
@@ -1621,7 +1810,9 @@ impl Controller {
         if self.builtins.export_job.is_some() {
             return;
         }
-        let (Some(template), Some(runtime)) = (self.published.clone(), self.builtins.runtime.clone()) else {
+        let (Some(template), Some(runtime)) =
+            (self.published.clone(), self.builtins.runtime.clone())
+        else {
             return;
         };
         let reservation = Arc::new(Run::default());
@@ -1629,49 +1820,64 @@ impl Controller {
         let store = crate::render_queue::store(&self.profile);
         cx.spawn(async move |this, cx| {
             let queue_runtime = runtime.clone();
-            let taken = store.run(move |queue| {
-                let result = (|| {
-                    let Some((id, record)) = queue.take_pending()? else {
-                        return Ok(None);
-                    };
-                    match Frozen::restore(&record, &template, id) {
-                        Ok(frozen) => Ok(Some((id, frozen))),
-                        Err(error) => {
-                            queue.finish(id, "Failed", error.clone())?;
-                            Err(error)
+            let taken = store
+                .run(move |queue| {
+                    let result = (|| {
+                        let Some((id, record)) = queue.take_pending()? else {
+                            return Ok(None);
+                        };
+                        match Frozen::restore(&record, &template, id) {
+                            Ok(frozen) => Ok(Some((id, frozen))),
+                            Err(error) => {
+                                queue.finish(id, "Failed", error.clone())?;
+                                Err(error)
+                            }
                         }
-                    }
-                })();
-                publish_queue(queue, &queue_runtime);
-                result
-            }).await;
-            let id = taken.as_ref().ok().and_then(|job| job.as_ref().map(|(id, _)| *id));
-            let started = this.update(cx, |v, cx| {
-                if !v.builtins.export_job.as_ref().is_some_and(|job| Arc::ptr_eq(job, &reservation)) {
-                    return false;
-                }
-                v.builtins.export_job = None;
-                match taken {
-                    Ok(Some((_, frozen))) if !reservation.cancel.load(Ordering::Acquire) => {
-                        v.builtins.export_retry = Some(frozen);
-                        v.begin_builtin_export(Value::Null, true, false, cx);
-                        return true;
-                    }
-                    Err(error) => v.message = error,
-                    _ => {}
-                }
-                v.sync_export_toolbar();
-                cx.notify();
-                false
-            }).unwrap_or(false);
-            if !started && let Some(id) = id {
-                let _ = store.run(move |queue| {
-                    let result = queue.finish(id, "Cancelled", String::new());
-                    publish_queue(queue, &runtime);
+                    })();
+                    publish_queue(queue, &queue_runtime);
                     result
-                }).await;
+                })
+                .await;
+            let id = taken
+                .as_ref()
+                .ok()
+                .and_then(|job| job.as_ref().map(|(id, _)| *id));
+            let started = this
+                .update(cx, |v, cx| {
+                    if !v
+                        .builtins
+                        .export_job
+                        .as_ref()
+                        .is_some_and(|job| Arc::ptr_eq(job, &reservation))
+                    {
+                        return false;
+                    }
+                    v.builtins.export_job = None;
+                    match taken {
+                        Ok(Some((_, frozen))) if !reservation.cancel.load(Ordering::Acquire) => {
+                            v.builtins.export_retry = Some(frozen);
+                            v.begin_builtin_export(Value::Null, true, false, cx);
+                            return true;
+                        }
+                        Err(error) => v.message = error,
+                        _ => {}
+                    }
+                    v.sync_export_toolbar();
+                    cx.notify();
+                    false
+                })
+                .unwrap_or(false);
+            if !started && let Some(id) = id {
+                let _ = store
+                    .run(move |queue| {
+                        let result = queue.finish(id, "Cancelled", String::new());
+                        publish_queue(queue, &runtime);
+                        result
+                    })
+                    .await;
             }
-        }).detach();
+        })
+        .detach();
     }
 }
 
@@ -1691,15 +1897,22 @@ mod frozen_queue_tests {
         let directory = tempfile::tempdir().unwrap();
         let mut media = pm_engine_service::MediaCatalog::default();
         for (index, item) in opened.file.media.iter().enumerate() {
-            if matches!(&item.source, pm_kernel::project_io::MediaSource::Embedded { .. }) {
+            if matches!(
+                &item.source,
+                pm_kernel::project_io::MediaSource::Embedded { .. }
+            ) {
                 let path = directory.path().join(format!("launch-audio-{index}.mp3"));
                 item.copy_to(&path).unwrap();
                 media.originals.insert(item.id.to_string(), path);
             }
         }
-        assert!(!media.originals.is_empty(), "Launch fixture lost its embedded audio");
+        assert!(
+            !media.originals.is_empty(),
+            "Launch fixture lost its embedded audio"
+        );
         let rig = rig_source("export", pm_kernel::OpenSource::File(opened));
-        rig.runtime.update_media(media.originals.clone(), Default::default());
+        rig.runtime
+            .update_media(media.originals.clone(), Default::default());
         let wait = |ticket: pm_runtime_v8::Ticket<pm_runtime_v8::Evaluation>| {
             let deadline = Instant::now() + Duration::from_secs(30);
             loop {
@@ -1731,12 +1944,15 @@ mod frozen_queue_tests {
             let (ready, summary) = view.read_with(&visual, |view, _| {
                 let nodes = view.publication.surface.nodes();
                 let find = |id| {
-                    nodes.values().find(|node| node.props.get("id").and_then(Value::as_str) == Some(id))
+                    nodes
+                        .values()
+                        .find(|node| node.props.get("id").and_then(Value::as_str) == Some(id))
                 };
                 let ready = find("export.queue.add").is_some_and(|node| {
                     node.props.get("disabled").and_then(Value::as_bool) != Some(true)
                 });
-                let summary = find("export.summary").and_then(|node| node.props.get("label").cloned());
+                let summary =
+                    find("export.summary").and_then(|node| node.props.get("label").cloned());
                 (ready, summary)
             });
             if ready {
@@ -1795,9 +2011,17 @@ mod frozen_queue_tests {
         };
         let run = Arc::new(Run::default());
         let (result, history) = start_tracked_export(
-            &cx.executor(), frozen, run.clone(),
-            EngineJob { activity: Default::default(), overrides: None, executable: Some(engine) },
-            rig.runtime.clone(), Arc::default(), store.clone(),
+            &cx.executor(),
+            frozen,
+            run.clone(),
+            EngineJob {
+                activity: Default::default(),
+                overrides: None,
+                executable: Some(engine),
+            },
+            rig.runtime.clone(),
+            Arc::default(),
+            store.clone(),
         );
         // An independent UI action must complete while the disk worker is
         // still held behind the watchdog barrier.
@@ -1809,7 +2033,10 @@ mod frozen_queue_tests {
             visual.run_until_parked();
             std::thread::sleep(Duration::from_millis(1));
         }
-        let handoff = run.child_started.get().map(|started| started.duration_since(clicked));
+        let handoff = run
+            .child_started
+            .get()
+            .map(|started| started.duration_since(clicked));
         let history = history.unwrap();
         assert!(history.is_empty(), "Queue write finished before release");
         run.cancel.store(true, Ordering::Release);
@@ -1824,14 +2051,20 @@ mod frozen_queue_tests {
         }
         assert!(result.is_ready(), "The headless export did not stop");
         let outcome = cx.foreground_executor().block_on(result);
-        store.submit(move |queue| queue.finish(history_id, "Cancelled", String::new()))
-            .recv_blocking().unwrap().unwrap();
+        store
+            .submit(move |queue| queue.finish(history_id, "Cancelled", String::new()))
+            .recv_blocking()
+            .unwrap()
+            .unwrap();
         assert!(
             handoff.is_some_and(|elapsed| elapsed < Duration::from_secs(1)),
             "Delivery worker did not start within one second (command {request_time:?}, handoff {handoff:?}, error {:?})",
             outcome.err()
         );
-        eprintln!("Launch video: Export click to headless engine handoff {:?} (command {request_time:?})", handoff.unwrap());
+        eprintln!(
+            "Launch video: Export click to headless engine handoff {:?} (command {request_time:?})",
+            handoff.unwrap()
+        );
     }
 
     #[test]
@@ -1841,7 +2074,9 @@ mod frozen_queue_tests {
         let mut options = Options::new(640, 360, 30.);
         options.format = Format::Json;
         let mut media = pm_engine_service::MediaCatalog::default();
-        media.originals.insert("clip".into(), PathBuf::from("/media/clip.mov"));
+        media
+            .originals
+            .insert("clip".into(), PathBuf::from("/media/clip.mov"));
         let mut extensions = pm_mcp::project_extensions::Bundle::default();
         extensions.entries.push(pm_mcp::project_extensions::Entry {
             id: "test-effect".into(),
@@ -1855,15 +2090,29 @@ mod frozen_queue_tests {
             items: vec![],
             status: pm_mcp::project_extensions::Status::Excluded,
         });
-        let frozen = Frozen { publication:publication.clone(), queue:None, options,
-            media, resources:Arc::default(), extensions:Arc::new(extensions),
-            playhead:1.25, destination:PathBuf::from("/exports/Film.pmv"),
-            replace:false, without_offline:false };
+        let frozen = Frozen {
+            publication: publication.clone(),
+            queue: None,
+            options,
+            media,
+            resources: Arc::default(),
+            extensions: Arc::new(extensions),
+            playhead: 1.25,
+            destination: PathBuf::from("/exports/Film.pmv"),
+            replace: false,
+            without_offline: false,
+        };
         let record = frozen.record().unwrap();
         let mut changed = (*publication).clone();
-        changed.snapshot.document = Arc::new(pm_model::Document::new(Some(pm_model::json::parse(r#"{"name":"Other project","layers":[]}"#).unwrap()), 99));
+        changed.snapshot.document = Arc::new(pm_model::Document::new(
+            Some(pm_model::json::parse(r#"{"name":"Other project","layers":[]}"#).unwrap()),
+            99,
+        ));
         let restored = Frozen::restore(&record, &changed, 42).unwrap();
-        assert_eq!(restored.publication.snapshot.document.to_value(), publication.snapshot.document.to_value());
+        assert_eq!(
+            restored.publication.snapshot.document.to_value(),
+            publication.snapshot.document.to_value()
+        );
         assert_eq!(restored.options.format, Format::Json);
         assert_eq!(restored.media.originals, frozen.media.originals);
         assert_eq!(restored.destination, frozen.destination);
@@ -1872,7 +2121,13 @@ mod frozen_queue_tests {
         assert_eq!(restored.extensions.entries, frozen.extensions.entries);
         let mut legacy = record;
         legacy.as_object_mut().unwrap().remove("extensionBundle");
-        assert!(Frozen::restore(&legacy, &changed, 43).unwrap().extensions.entries.is_empty());
+        assert!(
+            Frozen::restore(&legacy, &changed, 43)
+                .unwrap()
+                .extensions
+                .entries
+                .is_empty()
+        );
     }
 }
 
@@ -1881,13 +2136,19 @@ mod toolbar_activity_tests {
     use super::*;
 
     fn enqueue(tasks: &mut BackgroundTasks, kind: TaskKind) -> TaskId {
-        tasks.enqueue("window".into(), "project".into(), TaskSpec {
-            title: "Film".into(),
-            kind,
-            unit: ProgressUnit::Frames,
-            priority: 0,
-            total: 100,
-        }).unwrap()
+        tasks
+            .enqueue(
+                "window".into(),
+                "project".into(),
+                TaskSpec {
+                    title: "Film".into(),
+                    kind,
+                    unit: ProgressUnit::Frames,
+                    priority: 0,
+                    total: 100,
+                },
+            )
+            .unwrap()
     }
 
     #[test]
@@ -1897,7 +2158,10 @@ mod toolbar_activity_tests {
         assert_eq!(toolbar_activity(Some(&job), &tasks), None);
 
         job.progress.store(1, Ordering::Release);
-        let preparing = Some(ExportActivity { percent: None, count: 1 });
+        let preparing = Some(ExportActivity {
+            percent: None,
+            count: 1,
+        });
         assert_eq!(toolbar_activity(Some(&job), &tasks), preparing);
 
         let id = enqueue(&mut tasks, TaskKind::Export);
@@ -1905,13 +2169,19 @@ mod toolbar_activity_tests {
         job.task_id.set(id).unwrap();
         assert_eq!(toolbar_activity(Some(&job), &tasks), preparing);
         job.progress.store(2, Ordering::Release);
-        assert_eq!(toolbar_activity(Some(&job), &tasks).unwrap().percent, Some(0));
+        assert_eq!(
+            toolbar_activity(Some(&job), &tasks).unwrap().percent,
+            Some(0)
+        );
 
         job.progress.store(44, Ordering::Release);
-        assert_eq!(toolbar_activity(Some(&job), &tasks), Some(ExportActivity {
-            percent: Some(42),
-            count: 1,
-        }));
+        assert_eq!(
+            toolbar_activity(Some(&job), &tasks),
+            Some(ExportActivity {
+                percent: Some(42),
+                count: 1,
+            })
+        );
         tasks.finish(ticket, Ok(())).unwrap();
         assert_eq!(toolbar_activity(Some(&job), &tasks), None);
     }
@@ -1923,10 +2193,22 @@ mod toolbar_activity_tests {
         let ticket = tasks.start_next().unwrap();
         let pending = enqueue(&mut tasks, TaskKind::Export);
         enqueue(&mut tasks, TaskKind::Captions);
-        assert_eq!(toolbar_activity(None, &tasks), Some(ExportActivity { percent: None, count: 2 }));
+        assert_eq!(
+            toolbar_activity(None, &tasks),
+            Some(ExportActivity {
+                percent: None,
+                count: 2
+            })
+        );
 
         tasks.progress(ticket, 42, 100).unwrap();
-        assert_eq!(toolbar_activity(None, &tasks), Some(ExportActivity { percent: Some(42), count: 2 }));
+        assert_eq!(
+            toolbar_activity(None, &tasks),
+            Some(ExportActivity {
+                percent: Some(42),
+                count: 2
+            })
+        );
         tasks.cancel(pending).unwrap();
         tasks.cancel(running).unwrap();
         assert_eq!(toolbar_activity(None, &tasks).unwrap().count, 1);

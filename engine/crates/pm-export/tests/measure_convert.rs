@@ -9,8 +9,14 @@
 
 use std::time::Instant;
 
-use pm_export::convert::{Chroma, ConvertParams, PlaneData, WorkingFrame, convert_tagged};
-use pm_export::{AlphaOutput, ColorTags, InputFormat, WorkingEncoding};
+use pm_export::convert::{
+    Chroma, ConvertParams, EncoderInput, Plane, PlaneData, WorkingFrame, convert_tagged,
+};
+use pm_export::pipeline::Sink;
+use pm_export::{
+    AlphaOutput, Codec, ColorTags, Container, Dither, InputFormat, Overwrite, Pipeline,
+    ProResProfile, WorkingEncoding,
+};
 
 const W: u32 = 3840;
 const H: u32 = 2160;
@@ -152,6 +158,149 @@ pub fn measure() {
                 cpu[cpu.len() / 2]
             );
         }
+    }
+}
+
+/// A no-op sink that can lend the last frame's planes to the next conversion.
+/// It isolates the conversion allocation cost from any encoder.
+struct ReuseSink {
+    recycle: bool,
+    planes: Vec<Plane>,
+}
+
+impl Sink for ReuseSink {
+    type Output = ();
+
+    fn video(&mut self, _: u64, _: &EncoderInput) -> Result<(), pm_export::Error> {
+        Ok(())
+    }
+
+    fn video_owned(&mut self, _: u64, input: EncoderInput) -> Result<(), pm_export::Error> {
+        if self.recycle {
+            self.planes = input.planes;
+        }
+        Ok(())
+    }
+
+    fn take_video_planes(&mut self) -> Vec<Plane> {
+        std::mem::take(&mut self.planes)
+    }
+
+    fn audio(&mut self, _: &[f32]) -> Result<(), pm_export::Error> {
+        Ok(())
+    }
+
+    fn finish(self) -> Result<(), pm_export::Error> {
+        Ok(())
+    }
+}
+
+fn reuse_spec(codec: Codec, container: Container) -> pm_export::ExportSpec {
+    pm_export::ExportSpec {
+        width: W,
+        height: H,
+        rate: pm_time::Rate::FPS_25,
+        frames: 7,
+        codec,
+        container,
+        tags: ColorTags::Rec709QuickTime,
+        alpha: AlphaOutput::None,
+        working: WorkingEncoding::Standard,
+        dither: Dither::Off,
+        audio: None,
+        timecode: None,
+        destination: std::path::PathBuf::from("/tmp/pm-export-measure-reuse"),
+        overwrite: Overwrite::Fail,
+        mode: None,
+    }
+}
+
+/// Measures seven conversions through `Pipeline`: exactly the production
+/// frame conversion path, with and without the sink lending plane memory back.
+#[test]
+#[ignore = "measurement: run in a release build with --ignored"]
+fn measure_uhd_conversion_plane_reuse() {
+    let rgba = picture();
+    let frame = WorkingFrame {
+        width: W,
+        height: H,
+        rgba: &rgba,
+    };
+    let cases = [
+        (
+            "420v 8-bit 4:2:0 (H.264)",
+            reuse_spec(
+                Codec::H264 {
+                    bitrate_bps: 4_000_000,
+                },
+                Container::Mp4,
+            ),
+        ),
+        (
+            "yuv420p 8-bit 4:2:0 (VP9)",
+            reuse_spec(
+                Codec::Vp9 {
+                    bitrate_bps: 4_000_000,
+                },
+                Container::Webm,
+            ),
+        ),
+        (
+            "x420 10-bit 4:2:0 (HEVC)",
+            reuse_spec(
+                Codec::Hevc {
+                    bitrate_bps: 4_000_000,
+                    ten_bit: true,
+                },
+                Container::Mp4,
+            ),
+        ),
+        (
+            "v216 10-bit 4:2:2 (ProRes 422)",
+            reuse_spec(Codec::ProRes(ProResProfile::Standard), Container::Mov),
+        ),
+        (
+            "y416 12-bit 4:4:4 (ProRes 4444)",
+            reuse_spec(Codec::ProRes(ProResProfile::P4444), Container::Mov),
+        ),
+    ];
+    for (name, spec) in cases {
+        let mut results = [Vec::new(), Vec::new()];
+        // Alternate the two modes so a machine-wide slowdown is shared by both.
+        for _ in 0..5 {
+            for recycle in [false, true] {
+                let (started, used) = (Instant::now(), cpu_ms());
+                let mut pipeline = Pipeline::new(
+                    spec.clone(),
+                    ReuseSink {
+                        recycle,
+                        planes: Vec::new(),
+                    },
+                )
+                .unwrap();
+                for _ in 0..spec.frames {
+                    pipeline.push_frame_with(&frame, Chroma::Filtered).unwrap();
+                }
+                pipeline.finish().unwrap();
+                results[usize::from(recycle)]
+                    .push((started.elapsed().as_secs_f64() * 1e3, cpu_ms() - used));
+            }
+        }
+        let best = |rows: &[(f64, f64)], i| {
+            rows.iter()
+                .map(|row| if i == 0 { row.0 } else { row.1 })
+                .fold(f64::INFINITY, f64::min)
+        };
+        let (fw, fc) = (best(&results[0], 0), best(&results[0], 1));
+        let (rw, rc) = (best(&results[1], 0), best(&results[1], 1));
+        let plane_bytes: usize = pm_export::convert::plane_layout(spec.input_format(), W, H)
+            .iter()
+            .map(|(samples, rows, wide)| samples * rows * if *wide { 2 } else { 1 })
+            .sum();
+        eprintln!(
+            "MEASURE convert-reuse UHD {name}, seven filtered frames: fresh wall {fw:.1} ms/processor {fc:.0} ms; recycled wall {rw:.1} ms/processor {rc:.0} ms; {:.1} MiB of plane allocation avoided per frame after the first",
+            plane_bytes as f64 / (1024.0 * 1024.0),
+        );
     }
 }
 

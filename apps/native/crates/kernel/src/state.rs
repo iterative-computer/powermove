@@ -159,7 +159,8 @@ fn builtin_registries() -> Arc<BTreeMap<String, Vec<Registration>>> {
 /// A state transaction staged on a revision another write has moved past
 /// (`StateTransaction::expected_revision`): nothing was changed. A writer that
 /// patches what it read stages again on the new state.
-pub const STATE_CHANGED: &str = "Something else changed the project’s view at the same moment, so this change was not made.";
+pub const STATE_CHANGED: &str =
+    "Something else changed the project’s view at the same moment, so this change was not made.";
 impl StateSnapshot {
     /// The state every kernel starts from, before any profile is attached.
     pub fn seeded() -> Self {
@@ -601,7 +602,7 @@ pub enum StateOp {
         owner: Writer,
     },
     Extension(ExtensionEntry),
-    /// Forgets an extension whose folder is gone (deleted outside Powermove):
+    /// Forgets an extension whose folder is gone (deleted outside Forge):
     /// its entry and on/off preference go; its saved values stay.
     RemoveExtension {
         id: String,
@@ -639,7 +640,9 @@ impl StateSnapshot {
     /// and there is no legacy snapshot to preserve.
     pub(crate) fn legacy_rollback_snapshot(&self) -> Value {
         use pm_model::json::Map;
-        let settings = self.settings.iter()
+        let settings = self
+            .settings
+            .iter()
             .map(|(key, value)| (key.clone().into(), value.clone()))
             .collect();
         let extensions = self.extensions.values().map(extension_value).collect();
@@ -905,8 +908,10 @@ mod workspace_tests {
 mod extension_switch_tests {
     use super::*;
     fn entry(stopped: bool) -> ExtensionEntry {
-        let source =
-            parse(&format!(r#"{{"hostRecord":{{"stopped":{stopped},"name":"Glow"}}}}"#)).unwrap();
+        let source = parse(&format!(
+            r#"{{"hostRecord":{{"stopped":{stopped},"name":"Glow"}}}}"#
+        ))
+        .unwrap();
         ExtensionEntry {
             id: "glow".into(),
             installed: true,
@@ -925,7 +930,12 @@ mod extension_switch_tests {
         assert!(!off.enabled && off.stopped_this_run());
         let on = off.switched(true);
         assert!(on.enabled && !on.stopped_this_run());
-        let name = |e: &ExtensionEntry| e.source.get("hostRecord").and_then(|r| r.get("name")).cloned();
+        let name = |e: &ExtensionEntry| {
+            e.source
+                .get("hostRecord")
+                .and_then(|r| r.get("name"))
+                .cloned()
+        };
         assert_eq!(name(&on), name(&stopped), "the rest of its record stays");
         let mut extensions = BTreeMap::new();
         extensions.insert("glow".to_owned(), entry(false));

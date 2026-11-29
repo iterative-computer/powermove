@@ -22,48 +22,34 @@
     {
       "layers": [
         {
-          "hidden-specializations": [
-            {
-              "value": false
-            },
-            {
-              "appearance": "tinted",
-              "value": true
-            }
-          ],
-          "image-name": "playhead-trail.svg",
-          "name": "Motion trail",
+          "image-name": "sparks.svg",
+          "name": "Sparks",
           "opacity-specializations": [
             {
-              "value": 0.82
+              "value": 0.78
             },
             {
               "appearance": "dark",
-              "value": 0.96
+              "value": 0.9
             }
-          ]
-        },
-        {
-          "hidden-specializations": [
+          ],
+          "fill-specializations": [
             {
-              "value": true
+              "value": {
+                "solid": "extended-srgb:1.00000,0.54118,0.14118,1.00000"
+              }
             },
             {
               "appearance": "tinted",
-              "value": false
-            }
-          ],
-          "image-name": "playhead-trail-tinted.svg",
-          "name": "Motion trail tinted",
-          "opacity-specializations": [
-            {
-              "value": 0.72
+              "value": {
+                "solid": "extended-srgb:1.00000,1.00000,1.00000,1.00000"
+              }
             }
           ]
         }
       ],
       "lighting": "individual",
-      "name": "Trail",
+      "name": "Sparks",
       "shadow": {
         "kind": "none",
         "opacity": 0
@@ -73,12 +59,14 @@
     {
       "layers": [
         {
+          "image-name": "ember.svg",
+          "name": "Ember",
           "fill-specializations": [
             {
               "value": {
                 "linear-gradient": [
-                  "extended-srgb:1.00000,0.43529,0.12157,1.00000",
-                  "extended-srgb:0.88627,0.28235,0.01176,1.00000"
+                  "extended-srgb:1.00000,0.82745,0.41569,1.00000",
+                  "extended-srgb:0.90980,0.28235,0.04314,1.00000"
                 ]
               }
             },
@@ -86,8 +74,8 @@
               "appearance": "dark",
               "value": {
                 "linear-gradient": [
-                  "extended-srgb:1.00000,0.46667,0.15294,1.00000",
-                  "extended-srgb:0.90980,0.30980,0.02353,1.00000"
+                  "extended-srgb:1.00000,0.85098,0.45490,1.00000",
+                  "extended-srgb:0.92941,0.30980,0.05490,1.00000"
                 ]
               }
             },
@@ -97,50 +85,63 @@
                 "solid": "extended-srgb:1.00000,1.00000,1.00000,1.00000"
               }
             }
-          ],
-          "image-name": "playhead-stem.svg",
-          "name": "Playhead stem"
-        },
-        {
-          "fill-specializations": [
-            {
-              "value": {
-                "linear-gradient": [
-                  "extended-srgb:1.00000,0.45490,0.14118,1.00000",
-                  "extended-srgb:0.89020,0.29020,0.01569,1.00000"
-                ]
-              }
-            },
-            {
-              "appearance": "dark",
-              "value": {
-                "linear-gradient": [
-                  "extended-srgb:1.00000,0.48235,0.16863,1.00000",
-                  "extended-srgb:0.91373,0.31765,0.02745,1.00000"
-                ]
-              }
-            },
-            {
-              "appearance": "tinted",
-              "value": {
-                "solid": "extended-srgb:1.00000,1.00000,1.00000,1.00000"
-              }
-            }
-          ],
-          "image-name": "playhead-head.svg",
-          "name": "Playhead head"
+          ]
         }
       ],
       "lighting": "combined",
-      "name": "Playhead",
+      "name": "Ember",
       "shadow": {
         "kind": "neutral",
-        "opacity": 0.22
+        "opacity": 0.2
       },
       "specular": true,
       "translucency": {
         "enabled": true,
-        "value": 0.12
+        "value": 0.08
+      }
+    },
+    {
+      "layers": [
+        {
+          "image-name": "anvil.svg",
+          "name": "Anvil",
+          "fill-specializations": [
+            {
+              "value": {
+                "linear-gradient": [
+                  "extended-srgb:0.33333,0.31373,0.29804,1.00000",
+                  "extended-srgb:0.09020,0.07451,0.06275,1.00000"
+                ]
+              }
+            },
+            {
+              "appearance": "dark",
+              "value": {
+                "linear-gradient": [
+                  "extended-srgb:0.45882,0.43529,0.41569,1.00000",
+                  "extended-srgb:0.12941,0.10588,0.09020,1.00000"
+                ]
+              }
+            },
+            {
+              "appearance": "tinted",
+              "value": {
+                "solid": "extended-srgb:1.00000,1.00000,1.00000,1.00000"
+              }
+            }
+          ]
+        }
+      ],
+      "lighting": "combined",
+      "name": "Anvil",
+      "shadow": {
+        "kind": "neutral",
+        "opacity": 0.24
+      },
+      "specular": true,
+      "translucency": {
+        "enabled": true,
+        "value": 0.06
       }
     }
   ],

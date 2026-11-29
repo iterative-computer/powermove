@@ -9,7 +9,13 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::path::Path;
 
-pub const MCP_FLAG: &str = "--powermove-mcp";
+/// New external-client registrations use the Forge server name and flag.
+pub const MCP_SERVER_KEY: &str = "forge";
+pub const MCP_FLAG: &str = "--forge-mcp";
+/// v1 user configurations already contain these exact names; keep recognising
+/// and removing them, but never write them for a new registration.
+pub const LEGACY_MCP_SERVER_KEY: &str = "powermove";
+pub const LEGACY_MCP_FLAG: &str = "--powermove-mcp";
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Client {
@@ -98,25 +104,35 @@ fn digest(text: &str) -> String {
     format!("{:x}", Sha256::digest(text.as_bytes()))
 }
 fn entry(client: Client, executable: &Path) -> std::result::Result<Value, Problem> {
+    entry_with_flag(client, executable, MCP_FLAG)
+}
+fn legacy_entry(client: Client, executable: &Path) -> std::result::Result<Value, Problem> {
+    entry_with_flag(client, executable, LEGACY_MCP_FLAG)
+}
+fn entry_with_flag(
+    client: Client,
+    executable: &Path,
+    flag: &'static str,
+) -> std::result::Result<Value, Problem> {
     let command = executable
         .to_str()
         .filter(|s| !s.contains('\0'))
         .filter(|_| executable.is_absolute())
         .ok_or(Problem::InvalidExecutable)?;
     Ok(match client {
-        Client::Vscode => json!({"type":"stdio","command":command,"args":[MCP_FLAG]}),
-        Client::Opencode => json!({"type":"local","command":[command,MCP_FLAG],"enabled":true}),
-        _ => json!({"command":command,"args":[MCP_FLAG]}),
+        Client::Vscode => json!({"type":"stdio","command":command,"args":[flag]}),
+        Client::Opencode => json!({"type":"local","command":[command,flag],"enabled":true}),
+        _ => json!({"command":command,"args":[flag]}),
     })
 }
 pub fn copy_setup(client: Client, executable: &Path) -> std::result::Result<String, Problem> {
     let value = entry(client, executable)?;
     if client == Client::Codex {
         let mut document = toml_edit::DocumentMut::new();
-        document["mcp_servers"]["powermove"] = codex_entry(executable)?;
+        document["mcp_servers"][MCP_SERVER_KEY] = codex_entry(executable)?;
         Ok(document.to_string())
     } else {
-        serde_json::to_string_pretty(&json!({(client.key()):{"powermove":value}}))
+        serde_json::to_string_pretty(&json!({(client.key()):{(MCP_SERVER_KEY):value}}))
             .map_err(|_| Problem::Unreadable)
     }
 }
@@ -159,7 +175,8 @@ fn current_hash(client: Client, text: &str) -> std::result::Result<Option<String
             return Err(Problem::Unreadable);
         }
         Ok(servers
-            .get("powermove")
+            .get(MCP_SERVER_KEY)
+            .or_else(|| servers.get(LEGACY_MCP_SERVER_KEY))
             .map(|item| digest(&item.to_string())))
     } else {
         let doc = json_document(text)?;
@@ -170,9 +187,47 @@ fn current_hash(client: Client, text: &str) -> std::result::Result<Option<String
             return Err(Problem::Unreadable);
         }
         Ok(servers
-            .get("powermove")
+            .get(MCP_SERVER_KEY)
+            .or_else(|| servers.get(LEGACY_MCP_SERVER_KEY))
             .map(|value| digest(&value.to_string())))
     }
+}
+fn present_server_keys(
+    client: Client,
+    text: &str,
+) -> std::result::Result<Vec<&'static str>, Problem> {
+    if text.len() > 16 * 1024 * 1024 {
+        return Err(Problem::TooLarge);
+    }
+    let mut keys = Vec::new();
+    if client == Client::Codex {
+        let doc = text
+            .parse::<toml_edit::DocumentMut>()
+            .map_err(|_| Problem::Unreadable)?;
+        if let Some(servers) = doc.get("mcp_servers") {
+            if !servers.is_table() {
+                return Err(Problem::Unreadable);
+            }
+            for key in [MCP_SERVER_KEY, LEGACY_MCP_SERVER_KEY] {
+                if servers.get(key).is_some() {
+                    keys.push(key);
+                }
+            }
+        }
+    } else {
+        let doc = json_document(text)?;
+        if let Some(servers) = doc.get(client.key()) {
+            if !servers.is_object() {
+                return Err(Problem::Unreadable);
+            }
+            for key in [MCP_SERVER_KEY, LEGACY_MCP_SERVER_KEY] {
+                if servers.get(key).is_some() {
+                    keys.push(key);
+                }
+            }
+        }
+    }
+    Ok(keys)
 }
 pub fn classify_claude(
     text: &str,
@@ -187,17 +242,23 @@ pub fn classify_claude(
     if doc.get("mcpServers").is_some_and(|s| !s.is_object()) {
         return Found::Unreadable;
     }
-    let Some(current) = doc.get("mcpServers").and_then(|s| s.get("powermove")) else {
+    let Some(current) = doc.get("mcpServers").and_then(|s| {
+        s.get(MCP_SERVER_KEY)
+            .or_else(|| s.get(LEGACY_MCP_SERVER_KEY))
+    }) else {
         return if legacy_added {
             Found::ReceiptButRemoved
         } else {
             Found::Absent
         };
     };
-    if entry(Client::ClaudeDesktop, native).is_ok_and(|e| &e == current) {
+    if entry(Client::ClaudeDesktop, native).is_ok_and(|e| &e == current)
+        || legacy_entry(Client::ClaudeDesktop, native).is_ok_and(|e| &e == current)
+    {
         return Found::ThisApp;
     }
-    if original.is_some_and(|path| entry(Client::ClaudeDesktop, path).is_ok_and(|e| &e == current))
+    if original
+        .is_some_and(|path| legacy_entry(Client::ClaudeDesktop, path).is_ok_and(|e| &e == current))
     {
         return Found::OriginalApp;
     }
@@ -214,8 +275,10 @@ pub fn original_switch_receipt(
         return Err(Problem::WrongConsent);
     }
     let doc = json_document(text)?;
-    if doc.get("mcpServers").and_then(|s| s.get("powermove"))
-        != Some(&entry(Client::ClaudeDesktop, original)?)
+    if doc.get("mcpServers").and_then(|s| {
+        s.get(MCP_SERVER_KEY)
+            .or_else(|| s.get(LEGACY_MCP_SERVER_KEY))
+    }) != Some(&legacy_entry(Client::ClaudeDesktop, original)?)
     {
         return Err(Problem::Handwritten);
     }
@@ -331,13 +394,13 @@ pub fn plan(
     };
     if client == Client::ClaudeCode {
         let mut commands = Vec::new();
-        if current.is_some() {
+        for key in present_server_keys(client, text)? {
             commands.push(vec![
                 "mcp".into(),
                 "remove".into(),
                 "--scope".into(),
                 "user".into(),
-                "powermove".into(),
+                key.into(),
             ]);
         }
         let expected_entry = entry(client, executable)?;
@@ -347,7 +410,7 @@ pub fn plan(
                 "add".into(),
                 "--scope".into(),
                 "user".into(),
-                "powermove".into(),
+                MCP_SERVER_KEY.into(),
                 "--".into(),
                 executable.to_str().unwrap().into(),
                 MCP_FLAG.into(),
@@ -369,30 +432,41 @@ pub fn plan(
         let mut document = text
             .parse::<toml_edit::DocumentMut>()
             .map_err(|_| Problem::Unreadable)?;
+        if let Some(servers) = document
+            .get_mut("mcp_servers")
+            .and_then(toml_edit::Item::as_table_mut)
+        {
+            servers.remove(LEGACY_MCP_SERVER_KEY);
+        }
         if connect {
-            document["mcp_servers"]["powermove"] = codex_entry(executable)?;
+            document["mcp_servers"][MCP_SERVER_KEY] = codex_entry(executable)?;
         } else if let Some(servers) = document
             .get_mut("mcp_servers")
             .and_then(toml_edit::Item::as_table_mut)
         {
-            servers.remove("powermove");
+            servers.remove(MCP_SERVER_KEY);
+            servers.remove(LEGACY_MCP_SERVER_KEY);
         }
         let next = document.to_string();
         next_receipt.managed_entry_hash = current_hash(client, &next)?;
         next
     } else {
         let mut doc = json_document(text)?;
+        if let Some(servers) = doc.get_mut(client.key()).and_then(Value::as_object_mut) {
+            servers.remove(LEGACY_MCP_SERVER_KEY);
+        }
         if connect {
             if doc.get(client.key()).is_none() {
                 doc[client.key()] = json!({});
             }
-            doc[client.key()]["powermove"] = entry(client, executable)?;
+            doc[client.key()][MCP_SERVER_KEY] = entry(client, executable)?;
         } else if let Some(servers) = doc.get_mut(client.key()).and_then(Value::as_object_mut) {
-            servers.remove("powermove");
+            servers.remove(MCP_SERVER_KEY);
+            servers.remove(LEGACY_MCP_SERVER_KEY);
         }
         next_receipt.managed_entry_hash = doc
             .get(client.key())
-            .and_then(|s| s.get("powermove"))
+            .and_then(|s| s.get(MCP_SERVER_KEY))
             .map(|e| digest(&e.to_string()));
         format!(
             "{}\n",
@@ -498,7 +572,7 @@ impl Controller {
 mod tests {
     use super::*;
     fn executable() -> &'static Path {
-        Path::new("/Applications/Powermove.app/Contents/MacOS/Powermove")
+        Path::new("/Applications/Forge.app/Contents/MacOS/Powermove")
     }
     fn connect(client: Client, text: &str, receipt: Option<&Receipt>) -> Change {
         plan(
@@ -516,6 +590,12 @@ mod tests {
             _ => panic!("expected file plan"),
         }
     }
+    fn legacy_setup(client: Client, executable: &Path) -> String {
+        copy_setup(client, executable)
+            .unwrap()
+            .replace(MCP_SERVER_KEY, LEGACY_MCP_SERVER_KEY)
+            .replace(MCP_FLAG, LEGACY_MCP_FLAG)
+    }
     #[test]
     fn all_nine_client_shapes_use_native_executable_and_literal_args() {
         assert_eq!(CLIENTS.len(), 9);
@@ -527,10 +607,10 @@ mod tests {
         }
         let value: Value =
             serde_json::from_str(&copy_setup(Client::Vscode, executable()).unwrap()).unwrap();
-        assert_eq!(value["servers"]["powermove"]["type"], "stdio");
+        assert_eq!(value["servers"][MCP_SERVER_KEY]["type"], "stdio");
         let value: Value =
             serde_json::from_str(&copy_setup(Client::Opencode, executable()).unwrap()).unwrap();
-        assert_eq!(value["mcp"]["powermove"]["command"][1], MCP_FLAG);
+        assert_eq!(value["mcp"][MCP_SERVER_KEY]["command"][1], MCP_FLAG);
     }
     #[test]
     fn explicit_consent_is_required_and_no_launch_registration_exists() {
@@ -624,6 +704,7 @@ mod tests {
         )
         .unwrap();
         assert!(!file(&removed).contains("--powermove-mcp"));
+        assert!(!file(&removed).contains("--forge-mcp"));
         assert!(file(&removed).contains("# handwritten"));
         let changed = next.replace("startup_timeout_sec = 60", "startup_timeout_sec = 90");
         assert_eq!(
@@ -644,7 +725,7 @@ mod tests {
                 "add",
                 "--scope",
                 "user",
-                "powermove",
+                MCP_SERVER_KEY,
                 "--",
                 executable().to_str().unwrap(),
                 MCP_FLAG
@@ -706,7 +787,7 @@ mod tests {
     fn original_app_switch_requires_exact_entry_and_consumes_explicit_consent() {
         use super::super::client_consent::{Answer, Found};
         let original = Path::new("/Applications/Powermove Original.app/Contents/MacOS/Powermove");
-        let text = copy_setup(Client::ClaudeDesktop, original).unwrap();
+        let text = legacy_setup(Client::ClaudeDesktop, original);
         assert_eq!(
             classify_claude(&text, Some(original), executable(), false),
             Found::OriginalApp
@@ -740,7 +821,7 @@ mod tests {
         .unwrap();
         assert_eq!(removed.consent_answer, Some(Answer::Declined));
         let mut custom: Value = serde_json::from_str(&text).unwrap();
-        custom["mcpServers"]["powermove"]["env"] = json!({"custom":"kept"});
+        custom["mcpServers"][LEGACY_MCP_SERVER_KEY]["env"] = json!({"custom":"kept"});
         assert_eq!(
             classify_claude(&custom.to_string(), Some(original), executable(), false),
             Found::Customized

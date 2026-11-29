@@ -1779,15 +1779,9 @@ mod tests {
         let n = SAMPLE_EVERY as usize;
         // Frames 0 and n hold both query slots.
         assert!(encode(&mut watchdog, &gpu, true));
-        assert_eq!(
-            frames(&mut watchdog, &gpu, n - 1),
-            vec![false; n - 1]
-        );
+        assert_eq!(frames(&mut watchdog, &gpu, n - 1), vec![false; n - 1]);
         assert!(encode(&mut watchdog, &gpu, true));
-        assert_eq!(
-            frames(&mut watchdog, &gpu, n - 1),
-            vec![false; n - 1]
-        );
+        assert_eq!(frames(&mut watchdog, &gpu, n - 1), vec![false; n - 1]);
         // Due, but no slot is free: untimed, and still due after it.
         assert_eq!(frames(&mut watchdog, &gpu, 2), vec![false, false]);
         watchdog.inflight.clear();

@@ -20,7 +20,7 @@ export async function run(mode: 'grant' | 'revoke'): Promise<void> {
     await client.query('begin');
     const found = await client.query<{ id: string; email: string }>('select id, email from "user" where lower(email) = $1', [email.trim().toLowerCase()]);
     const account = found.rows[0];
-    if (!account) throw new Error(`No Powermove account uses ${email}. Sign in once with it first.`);
+    if (!account) throw new Error(`No Forge account uses ${email}. Sign in once with it first.`);
     if (mode === 'grant') {
       const inserted = await client.query('insert into admins (user_id) values ($1) on conflict do nothing returning user_id', [account.id]);
       if (inserted.rowCount) {

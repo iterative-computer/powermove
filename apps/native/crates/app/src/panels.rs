@@ -187,7 +187,7 @@ fn refused(f: &pm_first_launch::WaitingFolder) -> bool {
 pub fn askable(folders: &[pm_first_launch::WaitingFolder]) -> bool {
     folders.iter().any(|f| !refused(f))
 }
-/// The explanation before Powermove opens the folders (Settings › Media).
+/// The explanation before Forge opens the folders (Settings › Media).
 pub fn folder_access_prompt(folders: &[pm_first_launch::WaitingFolder]) -> String {
     let named = |refused_ones: bool| {
         folders
@@ -200,13 +200,13 @@ pub fn folder_access_prompt(folders: &[pm_first_launch::WaitingFolder]) -> Strin
     let mut text = Vec::new();
     if askable(folders) {
         text.push(format!(
-            "Some originals are in folders macOS protects: {}. When you continue, macOS asks once for each folder; allow it so Powermove can bring the files in.",
+            "Some originals are in folders macOS protects: {}. When you continue, macOS asks once for each folder; allow it so Forge can bring the files in.",
             named(false)
         ));
     }
     if folders.iter().any(refused) {
         text.push(format!(
-            "macOS refused {}. If you've since allowed Powermove in System Settings › Privacy & Security › Files and Folders, continuing checks again; otherwise those files stay offline.",
+            "macOS refused {}. If you've since allowed Forge in System Settings › Privacy & Security › Files and Folders, continuing checks again; otherwise those files stay offline.",
             named(true)
         ));
     }

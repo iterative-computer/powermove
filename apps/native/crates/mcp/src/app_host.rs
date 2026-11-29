@@ -62,7 +62,10 @@ pub struct ProjectExtensions {
 impl ProjectTurns {
     fn bind_document(&mut self, document: u64) {
         if self.document != document {
-            *self = Self { document, ..Self::default() };
+            *self = Self {
+                document,
+                ..Self::default()
+            };
         }
     }
 
@@ -193,7 +196,11 @@ impl Host {
         label: &str,
     ) {
         let mut recent = self.recent_turn.lock().unwrap();
-        if self.kernel.published(project).is_none_or(|view| view.snapshot.doc_id != document) {
+        if self
+            .kernel
+            .published(project)
+            .is_none_or(|view| view.snapshot.doc_id != document)
+        {
             return;
         }
         let turns = recent.entry(project.into()).or_default();
@@ -204,7 +211,9 @@ impl Host {
                 turns.begin_builtin(run);
             }
             if turns.builtin_run.as_deref() == Some(run) {
-                if let Some((_, title)) = turns.builtin.writers.iter_mut().find(|(w, _)| *w == writer) {
+                if let Some((_, title)) =
+                    turns.builtin.writers.iter_mut().find(|(w, _)| *w == writer)
+                {
                     *title = label.into();
                 } else {
                     turns.builtin.writers.push((writer, label.into()));
@@ -220,8 +229,14 @@ impl Host {
 
     pub fn latest_turn(&self, project: &str, document: u64) -> Option<RecentTurn> {
         let recent = self.recent_turn.lock().unwrap();
-        let turns = recent.get(project).filter(|turns| turns.document == document)?;
-        let turn = if turns.show_builtin { &turns.builtin } else { &turns.external };
+        let turns = recent
+            .get(project)
+            .filter(|turns| turns.document == document)?;
+        let turn = if turns.show_builtin {
+            &turns.builtin
+        } else {
+            &turns.external
+        };
         (!turn.writers.is_empty()).then(|| turn.clone())
     }
 
@@ -450,7 +465,7 @@ impl Host {
         match self.deciding.lock().unwrap().as_deref() {
             Some(project) => Error::conflict(format!(
                 "“{project}” has unsaved work from a session that ended unexpectedly. \
-                 Powermove is waiting for someone to choose what to do with it in its \
+                 Forge is waiting for someone to choose what to do with it in its \
                  window, and nothing has changed yet. list_projects and the Store tools \
                  still work. Ask them to choose, then try again."
             )),

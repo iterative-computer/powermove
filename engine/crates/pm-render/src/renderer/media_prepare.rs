@@ -84,9 +84,11 @@ pub(crate) fn repeated_vectors(plan: &CompPlan) -> std::collections::HashSet<[u8
                 collect(&input.plan, seen, repeated);
             }
             // An effect asset can reuse an earlier draw's raster.
-            repeated.extend(chain.passes.vector_assets().iter().filter_map(|asset| {
-                asset.vector.as_ref().map(crate::vector::VectorSource::key)
-            }));
+            repeated.extend(
+                chain.passes.vector_assets().iter().filter_map(|asset| {
+                    asset.vector.as_ref().map(crate::vector::VectorSource::key)
+                }),
+            );
         }
     }
 
@@ -120,12 +122,9 @@ fn visit_stills(plan: &CompPlan, visit: &mut impl FnMut(&std::path::Path, Interp
                 Source::Comp(plan) | Source::Accumulate(plan) => visit_stills(plan, visit),
                 _ => {}
             },
-            Content::Placed(placed) => content(
-                &placed.content,
-                matrix,
-                placed.plane.as_ref(),
-                visit,
-            ),
+            Content::Placed(placed) => {
+                content(&placed.content, matrix, placed.plane.as_ref(), visit)
+            }
             Content::Composite(node) => {
                 if let composite::Node::Layer(layer) = &**node {
                     for draw in &layer.content {

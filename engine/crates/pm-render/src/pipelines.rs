@@ -725,10 +725,19 @@ impl Pipelines {
     ) -> impl FnOnce() + Send + use<> {
         let i = format_index(format);
         let pipelines = [
-            &self.draw[i], &self.rect[i], &self.flip[i], &self.background[i],
-            &self.draw_bounded[i], &self.draw_add[i], &self.solid[i],
-            &self.solid_add[i], &self.rect_add[i], &self.scene[i], &self.scene_add[i],
-        ].map(Arc::clone);
+            &self.draw[i],
+            &self.rect[i],
+            &self.flip[i],
+            &self.background[i],
+            &self.draw_bounded[i],
+            &self.draw_add[i],
+            &self.solid[i],
+            &self.solid_add[i],
+            &self.rect_add[i],
+            &self.scene[i],
+            &self.scene_add[i],
+        ]
+        .map(Arc::clone);
         move || {
             for pipeline in pipelines {
                 pipeline.get();

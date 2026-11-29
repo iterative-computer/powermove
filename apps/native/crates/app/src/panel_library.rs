@@ -259,9 +259,9 @@ impl PanelLibrary {
         let project = e.session.as_ref().map(|s| s.project.clone());
         // The viewer's cover is the project's own poster frame (Home's, in
         // the profile's thumbnail cache): its picture is the engine's.
-        let poster = project.as_ref().map(|id| {
-            crate::poster::files(&e.profile.join("caches/thumbnails"), id).0
-        });
+        let poster = project
+            .as_ref()
+            .map(|id| crate::poster::files(&e.profile.join("caches/thumbnails"), id).0);
         let dir = crate::media::cache_root(&e.profile).join("panel-covers-v1");
         let tokens = self.tokens.clone();
         self.preview_cancel
@@ -528,14 +528,17 @@ impl PanelLibrary {
                 )
             });
             let run = command.to_owned();
-            cx.subscribe(&control, move |v: &mut Self, _, _: &serde_json::Value, cx| {
-                v.send(run.clone(), cx)
-            })
+            cx.subscribe(
+                &control,
+                move |v: &mut Self, _, _: &serde_json::Value, cx| v.send(run.clone(), cx),
+            )
             .detach();
             self.buttons.insert(key.clone(), control);
         }
         let control = self.buttons[&key].clone();
-        control.update(cx, |c, cx| c.update(&serde_json::Value::Null, &[], disabled, cx));
+        control.update(cx, |c, cx| {
+            c.update(&serde_json::Value::Null, &[], disabled, cx)
+        });
         Some(control)
     }
     /// The action under a card: the system button, or (a test window) the
@@ -675,7 +678,12 @@ impl PanelLibrary {
                 .flex()
                 .items_center()
                 .justify_center()
-                .child(kit.symbol(symbol, t.metrics.symbol_panel * 1.5, Weight::Regular, t.colors.faint))
+                .child(kit.symbol(
+                    symbol,
+                    t.metrics.symbol_panel * 1.5,
+                    Weight::Regular,
+                    t.colors.faint,
+                ))
                 .into_any_element(),
         }
     }
@@ -742,7 +750,9 @@ impl PanelLibrary {
         .to_owned();
         let delete_command = owner
             .map(|id| format!("extensionArchive.{id}"))
-            .or_else(|| (card.origin == Origin::Yours).then(|| format!("library-delete:{}", card.id)));
+            .or_else(|| {
+                (card.origin == Origin::Yours).then(|| format!("library-delete:{}", card.id))
+            });
         let key = kit::key(&format!("library-card-{}", card.id));
         let hover = if self.focused.as_deref() == Some(&card.id) {
             1.
@@ -757,7 +767,8 @@ impl PanelLibrary {
             )
             .opacity(hover)
             .rounded(px(t.radius.nested(
-                t.radius.nested(pm_shell::scale().settings.group_radius, t.space.sm),
+                t.radius
+                    .nested(pm_shell::scale().settings.group_radius, t.space.sm),
                 t.space.xs,
             )))
             .bg(rgb(c.floating))
@@ -771,7 +782,17 @@ impl PanelLibrary {
         let cover = self.cover(kit, &card.id, &symbol);
         let keyboard = command.clone();
         let element = self
-            .card(kit, &card.id, width, cover, card.title.clone(), source, action, delete, dimmed)
+            .card(
+                kit,
+                &card.id,
+                width,
+                cover,
+                card.title.clone(),
+                source,
+                action,
+                delete,
+                dimmed,
+            )
             .track_focus(self.focus.get(&card.id).expect("card focus"))
             .role(Role::Group)
             .aria_label(format!("{}, {}", card.title, title))
@@ -827,7 +848,9 @@ impl PanelLibrary {
         // symbol, one inset apart, corners nested in the cover's.
         let names = pm_shell::layout::Panels::new(Vec::new());
         let inset = t.space.xs;
-        let cover_corner = t.radius.nested(pm_shell::scale().settings.group_radius, t.space.sm);
+        let cover_corner = t
+            .radius
+            .nested(pm_shell::scale().settings.group_radius, t.space.sm);
         let mut map = div().size_full().flex().gap(px(inset)).p(px(inset));
         if let Some(layout) = layout {
             for dock in &layout.docks {
@@ -899,35 +922,55 @@ impl PanelLibrary {
             .on_click(cx.listener(move |v, _, _, cx| {
                 cx.stop_propagation();
                 if let Some(e) = v.editor.as_ref().and_then(WeakEntity::upgrade) {
-                    e.update(cx, |e, cx| e.confirm_workspace_delete(id.clone(), name.clone(), cx));
+                    e.update(cx, |e, cx| {
+                        e.confirm_workspace_delete(id.clone(), name.clone(), cx)
+                    });
                 }
             }))
             .into_any_element()
         });
-        let source = if card.builtin { "Built In" } else { "Saved by You" };
+        let source = if card.builtin {
+            "Built In"
+        } else {
+            "Saved by You"
+        };
         let detail = format!("{source} · {} panels", card.panels);
         let keyboard = command.clone();
         let keyboard_delete = (!card.builtin).then(|| (card.id.clone(), card.name.clone()));
         let element = self
-            .card(kit, &card.id, width, map.into_any_element(), card.name.clone(), detail, action, delete, false)
+            .card(
+                kit,
+                &card.id,
+                width,
+                map.into_any_element(),
+                card.name.clone(),
+                detail,
+                action,
+                delete,
+                false,
+            )
             .track_focus(self.focus.get(&card.id).expect("workspace focus"))
             .role(Role::Group)
             .aria_label(card.name.clone())
             .tab_index(0)
-            .on_key_down(cx.listener(move |v, e: &KeyDownEvent, _, cx| match e.keystroke.key.as_str() {
-                "enter" => {
-                    v.send(keyboard.clone(), cx);
-                    cx.stop_propagation();
-                }
-                "backspace" | "delete" => {
-                    if let Some((id, name)) = &keyboard_delete
-                        && let Some(e) = v.editor.as_ref().and_then(WeakEntity::upgrade)
-                    {
-                        e.update(cx, |v, cx| v.confirm_workspace_delete(id.clone(), name.clone(), cx));
+            .on_key_down(cx.listener(move |v, e: &KeyDownEvent, _, cx| {
+                match e.keystroke.key.as_str() {
+                    "enter" => {
+                        v.send(keyboard.clone(), cx);
                         cx.stop_propagation();
                     }
+                    "backspace" | "delete" => {
+                        if let Some((id, name)) = &keyboard_delete
+                            && let Some(e) = v.editor.as_ref().and_then(WeakEntity::upgrade)
+                        {
+                            e.update(cx, |v, cx| {
+                                v.confirm_workspace_delete(id.clone(), name.clone(), cx)
+                            });
+                            cx.stop_propagation();
+                        }
+                    }
+                    _ => {}
                 }
-                _ => {}
             }));
         kit.track_hover(element, key).into_any_element()
     }
@@ -992,7 +1035,11 @@ impl Render for PanelLibrary {
             .px(px(st.sidebar_inset))
             .pb(px(st.sidebar_inset))
             .bg(pm_shell::view::tint(ground, ground_alpha))
-            .children(self.search.clone().map(|field| div().mb(px(t.space.md)).child(field)));
+            .children(
+                self.search
+                    .clone()
+                    .map(|field| div().mb(px(t.space.md)).child(field)),
+            );
         for page in Page::ALL {
             let heading = match page {
                 Page::Panels(None) => Some("Panels"),
@@ -1006,7 +1053,8 @@ impl Render for PanelLibrary {
             if count == 0
                 && matches!(
                     page,
-                    Page::Panels(Some(Origin::Yours | Origin::Store)) | Page::Workspaces(Some(false))
+                    Page::Panels(Some(Origin::Yours | Origin::Store))
+                        | Page::Workspaces(Some(false))
                 )
             {
                 continue;
@@ -1014,7 +1062,11 @@ impl Render for PanelLibrary {
             if let Some(heading) = heading {
                 sidebar = sidebar.child(
                     div()
-                        .pt(px(if page == Page::Panels(None) { 0. } else { t.space.lg }))
+                        .pt(px(if page == Page::Panels(None) {
+                            0.
+                        } else {
+                            t.space.lg
+                        }))
                         .pb(px(t.space.xs))
                         .px(px(t.space.md))
                         .text_role(&t, Text::Caption)
@@ -1025,7 +1077,9 @@ impl Render for PanelLibrary {
             }
             let symbol = match page {
                 Page::Panels(None) => "square.grid.2x2",
-                Page::Panels(Some(Origin::BuiltIn)) | Page::Workspaces(Some(true)) => "square.stack",
+                Page::Panels(Some(Origin::BuiltIn)) | Page::Workspaces(Some(true)) => {
+                    "square.stack"
+                }
                 Page::Panels(Some(Origin::Yours)) => "wand.and.stars",
                 Page::Panels(Some(Origin::Store)) => "puzzlepiece.extension",
                 Page::Workspaces(None) => "rectangle.3.group",
@@ -1050,11 +1104,14 @@ impl Render for PanelLibrary {
             );
         }
         let store = self.action(&kit, "store".into(), "Browse the Store…", false, window, cx);
-        sidebar = sidebar.child(div().flex_1()).child(div().flex().justify_center().child(store));
+        sidebar = sidebar
+            .child(div().flex_1())
+            .child(div().flex().justify_center().child(store));
         // The content: the page's title on the traffic lights' line, then
         // the cards, as many to a row as fit, the room shared out.
         let gap = t.space.lg;
-        let width = (f32::from(window.viewport_size().width) - st.sidebar - 2. * st.page_inset).max(160.);
+        let width =
+            (f32::from(window.viewport_size().width) - st.sidebar - 2. * st.page_inset).max(160.);
         let (columns, card_w) = grid(width, 200., gap);
         let mut cells: Vec<AnyElement> = vec![];
         let empty = match self.page {
@@ -1086,12 +1143,23 @@ impl Render for PanelLibrary {
         let mut cells = cells.into_iter().peekable();
         while cells.peek().is_some() {
             let row: Vec<AnyElement> = cells.by_ref().take(columns).collect();
-            grid_el = grid_el.child(div().flex_none().flex().items_start().gap(px(gap)).children(row));
+            grid_el = grid_el.child(
+                div()
+                    .flex_none()
+                    .flex()
+                    .items_start()
+                    .gap(px(gap))
+                    .children(row),
+            );
         }
         let fade = if t.accessibility.reduce_motion {
             1.
         } else {
-            kit.animate(kit::key("library-page-fade"), 1., Some(pm_design::motion::Preset::Show))
+            kit.animate(
+                kit::key("library-page-fade"),
+                1.,
+                Some(pm_design::motion::Preset::Show),
+            )
         };
         let body = if empty {
             let (symbol, heading, detail) = if !self.query.trim().is_empty() {
@@ -1153,7 +1221,14 @@ impl Render for PanelLibrary {
                 .into_any_element()
         };
         let save = matches!(self.page, Page::Workspaces(_)).then(|| {
-            self.action(&kit, "layout:save".into(), "Save Current as New", !saves, window, cx)
+            self.action(
+                &kit,
+                "layout:save".into(),
+                "Save Current as New",
+                !saves,
+                window,
+                cx,
+            )
         });
         let [top_slots, bottom_slots] = ["panelLibrary.top", "panelLibrary.bottom"]
             .map(|id| crate::builtins::window_slot(self.editor.as_ref(), id, &t, window, cx));
@@ -1359,18 +1434,21 @@ fn open_library(editor: Entity<Controller>, cx: &mut App) {
                         cx,
                     )
                 });
-                cx.subscribe(&search, |v: &mut PanelLibrary, _, event: &serde_json::Value, cx| {
-                    if let Some(text) = event.as_str() {
-                        v.query = text.to_owned();
-                        cx.notify();
-                    } else if event["key"] == "Escape" {
-                        if let Some(field) = &v.search {
-                            field.read(cx).clear_search();
+                cx.subscribe(
+                    &search,
+                    |v: &mut PanelLibrary, _, event: &serde_json::Value, cx| {
+                        if let Some(text) = event.as_str() {
+                            v.query = text.to_owned();
+                            cx.notify();
+                        } else if event["key"] == "Escape" {
+                            if let Some(field) = &v.search {
+                                field.read(cx).clear_search();
+                            }
+                            v.query.clear();
+                            cx.notify();
                         }
-                        v.query.clear();
-                        cx.notify();
-                    }
-                })
+                    },
+                )
                 .detach();
                 PanelLibrary {
                     editor: Some(editor.downgrade()),
@@ -1431,7 +1509,11 @@ mod tests {
             .unwrap()
             .join()
             .unwrap();
-        assert!(images.contains_key("timeline"), "timeline cover drawn: {:?}", images.keys());
+        assert!(
+            images.contains_key("timeline"),
+            "timeline cover drawn: {:?}",
+            images.keys()
+        );
     }
     #[test]
     fn panel_feedback_goes_from_add_to_added_to_show() {

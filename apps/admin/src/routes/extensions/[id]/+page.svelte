@@ -17,7 +17,7 @@
   };
 </script>
 
-<svelte:head><title>{e.name} · Powermove Admin</title></svelte:head>
+<svelte:head><title>{e.name} · Forge Admin</title></svelte:head>
 
 <header class="heading">
   <a class="back" href="/extensions">Extensions</a>

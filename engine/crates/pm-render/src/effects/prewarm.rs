@@ -380,7 +380,6 @@ fn push_program(out: &mut Vec<Key>, kind: DefinitionKind, id: &str) {
     }
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::JobQueue;
@@ -397,6 +396,9 @@ mod tests {
         for _ in 0..4 {
             ready.recv().unwrap();
         }
-        assert_eq!(pending.lock().unwrap().drain(..).collect::<Vec<_>>(), [3, 0, 1]);
+        assert_eq!(
+            pending.lock().unwrap().drain(..).collect::<Vec<_>>(),
+            [3, 0, 1]
+        );
     }
 }

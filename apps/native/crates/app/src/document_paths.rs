@@ -5,8 +5,18 @@ pub fn needs_panel(has_file: bool, save_as: bool) -> bool {
     save_as || !has_file
 }
 pub fn project_directory(home: &Path, last: Option<&Path>) -> PathBuf {
-    last.map(Path::to_path_buf)
-        .unwrap_or_else(|| home.join("Movies/Powermove"))
+    last.map(Path::to_path_buf).unwrap_or_else(|| {
+        // Fresh libraries start at Movies/Forge. A migrated library that already
+        // has Movies/Powermove keeps using it until the person chooses elsewhere:
+        // continuity of their existing project location beats renaming their files.
+        let forge = home.join("Movies/Forge");
+        let legacy = home.join("Movies/Powermove");
+        if legacy.is_dir() && !forge.is_dir() {
+            legacy
+        } else {
+            forge
+        }
+    })
 }
 fn writable_directory(path: &Path) -> bool {
     use std::os::unix::ffi::OsStrExt;
@@ -140,11 +150,21 @@ fn remember_folder(profile: &Path, project: Option<&str>, folder: &Path) {
 mod tests {
     use super::*;
     #[test]
-    fn first_save_uses_movies_powermove() {
+    fn first_save_uses_movies_forge_without_a_legacy_folder() {
         assert_eq!(
             project_directory(Path::new("/editor"), None),
-            PathBuf::from("/editor/Movies/Powermove")
+            PathBuf::from("/editor/Movies/Forge")
         );
+    }
+    #[test]
+    fn an_existing_legacy_movie_folder_keeps_migrated_saves_together() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let legacy = home.join("Movies/Powermove");
+        std::fs::create_dir_all(&legacy).unwrap();
+        assert_eq!(project_directory(home, None), legacy);
+        std::fs::create_dir_all(home.join("Movies/Forge")).unwrap();
+        assert_eq!(project_directory(home, None), home.join("Movies/Forge"));
     }
     #[test]
     fn save_reuses_last_project_folder() {
@@ -253,14 +273,11 @@ mod unavailable_folder_tests {
         let movies = home.join("Movies");
         let profile = root.join("profile");
         std::fs::create_dir_all(&movies).unwrap();
-        std::fs::write(movies.join("Powermove"), b"synthetic obstruction").unwrap();
+        std::fs::write(movies.join("Forge"), b"synthetic obstruction").unwrap();
         assert_eq!(prepare_save_folder(&profile, &home), movies);
-        std::fs::remove_file(movies.join("Powermove")).unwrap();
-        assert_eq!(
-            prepare_save_folder(&profile, &home),
-            movies.join("Powermove")
-        );
-        assert!(movies.join("Powermove").is_dir());
+        std::fs::remove_file(movies.join("Forge")).unwrap();
+        assert_eq!(prepare_save_folder(&profile, &home), movies.join("Forge"));
+        assert!(movies.join("Forge").is_dir());
         std::fs::remove_dir_all(root).unwrap();
     }
 }

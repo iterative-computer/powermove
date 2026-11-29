@@ -257,7 +257,9 @@ fn project_extensions_open_old_builtin_3d_bundles_without_warning() {
     assert!(prepare(&builtin).frame().is_none());
 
     // A stale entry can be ignored only if every reference is builtin.
-    builtin.items.extend(sample_entry("toy", "Toy", "", 0).items);
+    builtin
+        .items
+        .extend(sample_entry("toy", "Toy", "", 0).items);
     assert!(prepare(&builtin).frame().is_some());
 }
 
@@ -283,7 +285,10 @@ fn project_extensions_each_choice_dismisses_the_sheet(cx: &mut gpui::TestAppCont
         let reply = sheet(frame.clone(), tokens.clone(), parent, &mut app).unwrap();
         let dialog = cx.windows().into_iter().find(|&id| id != parent).unwrap();
         let mut view = gpui::VisualTestContext::from_window(dialog, cx);
-        let at = view.debug_bounds(button).expect("visible sheet button").center();
+        let at = view
+            .debug_bounds(button)
+            .expect("visible sheet button")
+            .center();
         view.simulate_click(at, gpui::Modifiers::none());
         assert_eq!(reply.try_recv().unwrap(), choice);
         assert_eq!(cx.windows(), vec![parent], "{button} left the sheet open");

@@ -219,10 +219,19 @@ impl TargetPool {
         // A discarded target's submitted commands still own its storage.
         // Count that in usage, but keep the reusable working set: trimming
         // it to compensate would force those same allocations next frame.
+        // The free list is small but hot during playback: checking every
+        // retained texture against every free texture made each returned
+        // target quadratic in pool occupancy. Build the identity set once
+        // for this budget computation instead.
+        let free_textures: std::collections::HashSet<_> = self
+            .free
+            .iter()
+            .map(|(_, target, _)| &target.texture)
+            .collect();
         let checked_out = self
             .retained
             .iter()
-            .filter(|(texture, _)| !self.free.iter().any(|(_, t, _)| &t.texture == *texture))
+            .filter(|(texture, _)| !free_textures.contains(*texture))
             .map(|(_, (bytes, _))| *bytes)
             .sum::<u64>();
         self.playback_budget.saturating_sub(checked_out)
@@ -454,7 +463,11 @@ impl TargetPool {
                             if recency == 0 {
                                 (0, 0, 0)
                             } else {
-                                (recency, use_.peak.max(use_.previous_peak).min(4), use_.takes)
+                                (
+                                    recency,
+                                    use_.peak.max(use_.previous_peak).min(4),
+                                    use_.takes,
+                                )
                             }
                         });
                     // With the same reuse history, evict the cheaper

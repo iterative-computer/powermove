@@ -279,7 +279,7 @@ impl Monitor {
         for id in self.order.clone() {
             self.finish(
                 &id,
-                &RunResult::failure("Powermove closed before the run finished.", true),
+                &RunResult::failure("Forge closed before the run finished.", true),
                 now,
             );
         }

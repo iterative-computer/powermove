@@ -78,11 +78,22 @@ impl MediaCommand {
 
     pub(super) fn plan(&self, cx: &mut Cx<'_>) -> Result<(), CommandError> {
         match self {
-            MediaCommand::AddCopy { asset_id, asset, .. } => {
-                if cx.lookup(&["assets".into(), asset_id.as_str().into()]).is_some() {
-                    return Err(CommandError::Invalid(format!("Asset id already exists: {asset_id}")));
+            MediaCommand::AddCopy {
+                asset_id, asset, ..
+            } => {
+                if cx
+                    .lookup(&["assets".into(), asset_id.as_str().into()])
+                    .is_some()
+                {
+                    return Err(CommandError::Invalid(format!(
+                        "Asset id already exists: {asset_id}"
+                    )));
                 }
-                MediaCommand::AddAsset { asset_id: asset_id.clone(), asset: asset.clone() }.plan(cx)
+                MediaCommand::AddAsset {
+                    asset_id: asset_id.clone(),
+                    asset: asset.clone(),
+                }
+                .plan(cx)
             }
             MediaCommand::Replace { layer_id, asset_id } => {
                 let (loc, layer) = cx.layer_mut_checked(layer_id)?;
@@ -156,7 +167,13 @@ impl MediaCommand {
 }
 
 pub(crate) fn copied_media(command: &crate::Command) -> Vec<MediaEntry> {
-    let crate::Command::Media(MediaCommand::AddCopy { asset_id, media, originals, .. }) = command else {
+    let crate::Command::Media(MediaCommand::AddCopy {
+        asset_id,
+        media,
+        originals,
+        ..
+    }) = command
+    else {
         return vec![];
     };
     media

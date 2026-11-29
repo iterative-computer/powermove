@@ -238,7 +238,7 @@ impl Shared {
         if let Some((task, after)) = pending {
             let response = self.channel.borrow_mut().poll(after);
             match response {
-                Ok(Some(value)) => reply(&task, &value),
+                Ok(Some(bytes)) => reply_bytes(&task, &bytes, "application/json"),
                 Ok(None) => *self.pending.borrow_mut() = Some((task, after)),
                 Err(_) => fail_task(&task),
             }
@@ -615,7 +615,7 @@ define_class!(
                     let Some(after)=q.parse::<u64>().ok() else {fail_task(task);return};
                     let polled=s.channel.borrow_mut().poll(after);
                     match polled {
-                        Ok(Some(v))=>reply(task,&v),
+                        Ok(Some(bytes))=>reply_bytes(task,&bytes,"application/json"),
                         Ok(None)=>{
                             // There is exactly one long poll per rendering document.
                             if s.pending.borrow().is_some(){fail_task(task);return}
@@ -1064,7 +1064,11 @@ impl SlotView {
             let solid = CAShapeLayer::new();
             group.addSublayer(&solid);
             unsafe { layer.setMask(Some(&group)) };
-            SlotMask { group, solid, gradients: Vec::new() }
+            SlotMask {
+                group,
+                solid,
+                gradients: Vec::new(),
+            }
         });
         mask.group.setFrame(bounds);
         mask.solid.setFrame(bounds);
@@ -1074,8 +1078,14 @@ impl SlotView {
             if r.w <= 0. || r.h <= 0. {
                 continue;
             }
-            let frame = NSRect::new(NSPoint::new(r.x, bounds.size.height - r.y - r.h), NSSize::new(r.w, r.h));
-            let Some((_, [top, bottom])) = fades.iter().find(|(rect, fade)| rect == r && *fade != [0., 0.]) else {
+            let frame = NSRect::new(
+                NSPoint::new(r.x, bounds.size.height - r.y - r.h),
+                NSSize::new(r.w, r.h),
+            );
+            let Some((_, [top, bottom])) = fades
+                .iter()
+                .find(|(rect, fade)| rect == r && *fade != [0., 0.])
+            else {
                 add_bottom_rounded(&path, frame, radius);
                 continue;
             };
@@ -1391,9 +1401,8 @@ impl ColdPanelOverlay {
         view.addSubview(&picture);
         let aperture: Retained<SnapshotView> =
             unsafe { msg_send![super(SnapshotView::alloc(mtm).set_ivars(())), init] };
-        let attachment = PanelAttachment::with_aperture(
-            parent, editor, &view, Retained::into_super(aperture),
-        );
+        let attachment =
+            PanelAttachment::with_aperture(parent, editor, &view, Retained::into_super(aperture));
         Self {
             attachment,
             view,
@@ -1439,7 +1448,11 @@ fn panel_aperture(body: Rect, clip: Rect) -> Rect {
 }
 
 fn aperture_radius(height: f64, aperture: Rect, radius: f64) -> f64 {
-    if aperture.y + aperture.h >= height { radius } else { 0. }
+    if aperture.y + aperture.h >= height {
+        radius
+    } else {
+        0.
+    }
 }
 
 struct PanelRenderers {
@@ -2039,12 +2052,16 @@ impl MacDomHost {
             }
             let mut live = false;
             let key = renderers.snapshots.key(id, *body);
-            let fade = fades.iter().find(|(owner, _)| owner == id)
+            let fade = fades
+                .iter()
+                .find(|(owner, _)| owner == id)
                 .map_or([0., 0.], |(_, fade)| *fade);
             if let Some(mirror) = renderers.views.get_mut(id) {
                 mirror.page.set_body_fades(
-                    (fade != [0., 0.]).then(|| (panel_aperture(*body, *clip), fade))
-                        .into_iter().collect(),
+                    (fade != [0., 0.])
+                        .then(|| (panel_aperture(*body, *clip), fade))
+                        .into_iter()
+                        .collect(),
                 );
                 mirror.page.set_fill(fill);
                 mirror.page.set_corner_radius(radius);
@@ -2078,9 +2095,7 @@ impl MacDomHost {
                 let shown = overlays.entry(id.clone()).or_insert_with(|| {
                     ColdPanelOverlay::new(mtm, &renderers.parent, &renderers.editor)
                 });
-                presented |= shown.present(
-                    image, *body, *clip, radius, fade,
-                );
+                presented |= shown.present(image, *body, *clip, radius, fade);
             } else {
                 presented |= overlays.remove(id).is_some();
             }
@@ -2666,11 +2681,14 @@ impl MacDomHost {
         *self.shared.stale_layouts.borrow_mut() = stale;
         *self.shared.retiring_layouts.borrow_mut() = retiring;
         if self.snapshot_targets != snapshot_targets {
-            self.frozen_pixels.retain(|id, _| snapshot_targets.contains_key(id));
+            self.frozen_pixels
+                .retain(|id, _| snapshot_targets.contains_key(id));
             let snapshots = self.shared.snapshots.borrow();
             for id in snapshot_targets.keys() {
                 if let Some(image) = snapshots.get(id).and_then(|s| s.image.as_ref()) {
-                    self.frozen_pixels.entry(id.clone()).or_insert_with(|| image.clone());
+                    self.frozen_pixels
+                        .entry(id.clone())
+                        .or_insert_with(|| image.clone());
                 }
             }
             self.snapshot_targets = snapshot_targets;
@@ -2679,7 +2697,11 @@ impl MacDomHost {
         Ok(())
     }
     pub fn panel_layouts_settled(&self) -> bool {
-        self.shared.layouts.borrow().values().all(|(_, _, applied)| *applied)
+        self.shared
+            .layouts
+            .borrow()
+            .values()
+            .all(|(_, _, applied)| *applied)
     }
     pub fn panel_uses_snapshot(&self, id: &str) -> bool {
         self.snapshot_targets.contains_key(id)
@@ -2880,7 +2902,11 @@ impl MacDomHost {
                 .and_then(|bodies| bodies.iter().find(|(panel, _)| panel == &id))
                 .map_or(viewport, |(_, clip)| viewport.intersection(*clip));
             if frozen.is_none()
-                && settled && applied && rect.intersection(clip) == rect && rect.w > 0. && rect.h > 0.
+                && settled
+                && applied
+                && rect.intersection(clip) == rect
+                && rect.w > 0.
+                && rect.h > 0.
             {
                 let mut snapshots = self.shared.snapshots.borrow_mut();
                 let snapshot = snapshots.entry(id.clone()).or_default();
@@ -2946,8 +2972,7 @@ impl MacDomHost {
                 } else {
                     snapshots.get(&id).and_then(|s| s.image.as_ref())
                 };
-                let Some((source, image)) = image
-                else {
+                let Some((source, image)) = image else {
                     if let Some((view, _)) = self.overlays.get(&id) {
                         view.setHidden(true);
                     }
@@ -2970,7 +2995,10 @@ impl MacDomHost {
                 });
                 // Scale only across the divider. Overscan may have captured
                 // more height than the body, for scrolling behind its clip.
-                let scaled = Rect { w: rect.w, ..*source };
+                let scaled = Rect {
+                    w: rect.w,
+                    ..*source
+                };
                 let (outer, inner) = snapshot_geometry(scaled, rect, clip, viewport.h);
                 picture.setImageScaling(NSImageScaling::ScaleAxesIndependently);
                 view.setFrame(NSRect::new(
@@ -3049,7 +3077,10 @@ impl MacDomHost {
             NSSize::new(viewport.w, viewport.h),
         ));
         let (regions, radius) = if let Some(aperture) = aperture {
-            (vec![aperture], aperture_radius(viewport.h, aperture, self.corner_radius))
+            (
+                vec![aperture],
+                aperture_radius(viewport.h, aperture, self.corner_radius),
+            )
         } else {
             (self.shared.panels.borrow().visible(), self.corner_radius)
         };

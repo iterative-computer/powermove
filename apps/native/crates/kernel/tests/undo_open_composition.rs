@@ -49,7 +49,14 @@ fn open_now(k: &Kernel) -> Option<String> {
     pm_kernel::model::open_comp_id(k.project("P").unwrap().store().root().unwrap())
 }
 fn has_comp(k: &Kernel, comp: &str) -> bool {
-    k.project("P").unwrap().store().root().unwrap().get("comps").and_then(|c| c.get(comp)).is_some()
+    k.project("P")
+        .unwrap()
+        .store()
+        .root()
+        .unwrap()
+        .get("comps")
+        .and_then(|c| c.get(comp))
+        .is_some()
 }
 fn undo(k: &mut Kernel) -> Reply {
     call(k, HistoryCall::Undo)
@@ -58,11 +65,13 @@ fn new_comp_open_with_a_layer(k: &mut Kernel) {
     transact(
         k,
         "New Composition",
-        vec![CompCommand::Create {
-            comp_id: "C9".into(),
-            settings: NewComp::default(),
-        }
-        .into()],
+        vec![
+            CompCommand::Create {
+                comp_id: "C9".into(),
+                settings: NewComp::default(),
+            }
+            .into(),
+        ],
     );
     open_comp(k, "C9");
     // Something done after it, then undone.
@@ -79,15 +88,23 @@ fn new_comp_open_with_a_layer(k: &mut Kernel) {
 #[test]
 fn undoing_new_composition_while_it_is_open_goes_back_and_removes_it() {
     let mut k = Kernel::new(Default::default());
-    k.open("P", OpenSource::Untitled(parse(PROJECT).unwrap())).unwrap();
+    k.open("P", OpenSource::Untitled(parse(PROJECT).unwrap()))
+        .unwrap();
     let before = open_now(&k);
     new_comp_open_with_a_layer(&mut k);
     assert_eq!(open_now(&k).as_deref(), Some("C9"));
     assert!(matches!(undo(&mut k), Reply::Bool(true)), "undo the rename");
     let reply = undo(&mut k);
-    assert!(matches!(reply, Reply::Bool(true)), "undo New Composition: {reply:?}");
+    assert!(
+        matches!(reply, Reply::Bool(true)),
+        "undo New Composition: {reply:?}"
+    );
     assert!(!has_comp(&k, "C9"), "the new composition is removed");
-    assert_eq!(open_now(&k), before, "the composition open before it is open again");
+    assert_eq!(
+        open_now(&k),
+        before,
+        "the composition open before it is open again"
+    );
     // Redo brings it back; the editor stays where it is.
     assert!(matches!(call(&mut k, HistoryCall::Redo), Reply::Bool(true)));
     assert!(has_comp(&k, "C9"));
@@ -96,7 +113,8 @@ fn undoing_new_composition_while_it_is_open_goes_back_and_removes_it() {
 #[test]
 fn the_previous_composition_is_the_one_open_before_not_the_main_one() {
     let mut k = Kernel::new(Default::default());
-    k.open("P", OpenSource::Untitled(parse(PROJECT).unwrap())).unwrap();
+    k.open("P", OpenSource::Untitled(parse(PROJECT).unwrap()))
+        .unwrap();
     open_comp(&mut k, "C2");
     new_comp_open_with_a_layer(&mut k);
     undo(&mut k);
@@ -108,5 +126,8 @@ fn the_previous_composition_is_the_one_open_before_not_the_main_one() {
 #[test]
 fn a_missing_open_composition_is_not_named_by_id() {
     let message = pm_kernel::document::OPEN_COMP_MISSING;
-    assert!(!message.contains("C9") && !message.contains('{'), "{message}");
+    assert!(
+        !message.contains("C9") && !message.contains('{'),
+        "{message}"
+    );
 }

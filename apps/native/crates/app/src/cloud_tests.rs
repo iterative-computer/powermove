@@ -1,4 +1,4 @@
-//! The Powermove Cloud host against the fixture registry, through the same
+//! The Forge Cloud host against the fixture registry, through the same
 //! `pm-services` work the sign-in sheets submit. The session lives in a
 //! memory vault here; the app's is the Keychain.
 use crate::cloud::{Http, Vault};
