@@ -378,11 +378,9 @@ fn deliver_live(
             // credential it was sent (P1-6, ABI rule 13).
             let shown: Vec<&str> = all.iter().map(|(_, v)| v.as_str()).collect();
             let safe = safe_failure(code, &failure, &shown);
-            // Aero's backend: the plan's credits are spent (the contract's 402).
+            // Aero's backend: the plan can't pay (the contract's 402).
             if code == 402 {
-                *failed.lock().unwrap() = Some(
-                    "You’re out of Aerolite credits. They come back when your plan resets.".into(),
-                );
+                *failed.lock().unwrap() = Some(unpaid_words(&failure).into());
             }
             return status(remote, fetch, code).and_then(|_| push(remote, fetch, &safe));
         }
@@ -394,6 +392,17 @@ fn deliver_live(
         return Ok(());
     }
     Err("The provider refused the refreshed credential.".into())
+}
+
+/// Aero's words for a 402: a failed payment (`payment_failed`) points to the
+/// card, anything else (`credits_exhausted`, older backends) is spent credits.
+pub(crate) fn unpaid_words(body: &[u8]) -> &'static str {
+    let value: Value = serde_json::from_slice(body).unwrap_or_default();
+    if value["error"]["code"] == "payment_failed" {
+        "Your Aerolite payment didn’t go through, so Aero can’t run. Update your card in Settings › Account › Manage Billing…"
+    } else {
+        "You’re out of Aerolite credits. They come back when your plan resets."
+    }
 }
 
 /// What the core hears of a failed provider response: the status and, when
@@ -765,4 +774,26 @@ pub fn evaluate(
         wait_ready(&runtime);
     }
     Err("Evaluator exceeded its time limit.".into())
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_failed_payment_points_to_the_card_and_anything_else_is_spent_credits() {
+        let failed = super::unpaid_words(br#"{"error":{"code":"payment_failed"}}"#);
+        assert_eq!(
+            failed,
+            "Your Aerolite payment didn’t go through, so Aero can’t run. Update your card in Settings › Account › Manage Billing…"
+        );
+        for body in [
+            &br#"{"error":{"code":"credits_exhausted"}}"#[..],
+            b"",
+            b"not json",
+        ] {
+            assert_eq!(
+                super::unpaid_words(body),
+                "You’re out of Aerolite credits. They come back when your plan resets."
+            );
+        }
+    }
 }

@@ -491,6 +491,14 @@ fn aero_runs_only_on_the_powermove_session_and_follows_its_plan() {
     assert!(aero::evaluate(&model, &scope, "Say hello.", &[]).is_err());
     let spent = model.take_failure().unwrap_or_default();
     assert!(spent.contains("out of Aerolite credits"), "{spent}");
+    // A failed payment: the turn ends pointing to the card.
+    control(&f.base, serde_json::json!({"aero": "past_due"}));
+    assert!(aero::evaluate(&model, &scope, "Say hello.", &[]).is_err());
+    let unpaid = model.take_failure().unwrap_or_default();
+    assert!(
+        unpaid.contains("Aerolite payment didn’t go through"),
+        "{unpaid}"
+    );
     control(&f.base, serde_json::json!({"aero": "plan"}));
     let signed_out = Environment {
         powermove: None,

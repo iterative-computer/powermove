@@ -312,13 +312,18 @@ pub fn speech_delete(model: &str, size: &str) -> Confirmation {
 pub fn delete_account() -> Confirmation {
     Confirmation {
         message: "Delete your Powermove account?".into(),
-        informative:
-            "Your published extensions stay on the Store under your handle. This can’t be undone."
-                .into(),
+        informative: "Any Aerolite subscription is cancelled right away. Your published extensions stay on the Store under your handle. This can’t be undone.".into(),
         buttons: vec!["Cancel".into(), "Delete Account".into()],
         default: 0,
         destructive: Some(1),
     }
+}
+/// Delete Account refused: Powermove Cloud couldn't cancel the Aerolite
+/// subscription in Stripe (`api:billing_unavailable`), so the account stays.
+pub fn delete_account_failed(error: &str) -> Option<&'static str> {
+    (error == "api:billing_unavailable").then_some(
+        "Your account wasn’t deleted because your Aerolite subscription couldn’t be cancelled. Try again in a few minutes.",
+    )
 }
 pub fn registry_switch(origin: &str, to_default: bool) -> Confirmation {
     if to_default {
@@ -500,6 +505,19 @@ mod tests {
     fn destructive_and_registry_confirmation_defaults_match_opus() {
         let delete = delete_account();
         assert_eq!(delete.buttons[delete.default], "Cancel");
+        assert!(
+            delete
+                .informative
+                .starts_with("Any Aerolite subscription is cancelled right away."),
+            "{}",
+            delete.informative
+        );
+        assert!(
+            delete_account_failed("api:billing_unavailable")
+                .unwrap()
+                .contains("wasn’t deleted")
+        );
+        assert_eq!(delete_account_failed("api:unknown"), None);
         assert_ne!(Some(delete.default), delete.destructive);
         let speech = speech_delete("Model", "1 GB");
         assert_eq!(speech.message, "Delete Model?");

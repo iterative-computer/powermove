@@ -13,7 +13,7 @@ Refresh tokens rotate; a reused one answers `refresh_token_reused`.
 POST /control merges test knobs: refresh_barrier (hold refreshes until that many
 arrived, 3 s at most), refresh_delay (seconds before a refresh answers),
 hold_seconds (before a Codex reply), account (the account a sign-in gets),
-aero (the account's billing: plan (Aerolite mid-period), aero, free, cancelling, past_due, out (no credits
+aero (the account's billing: plan (Aerolite mid-period), aero, free, cancelling, past_due (402 payment_failed on chat), out (no credits
 left; 402 on chat), missing (404), error (500), rejected (401), echo (chat repeats the request's credential
 in its error)).
 Every request's headers and body are kept in /stats "raw" for leak checks."""
@@ -341,6 +341,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(401, {"error": {"code": "unauthorized"}})
             if control["aero"] == "out":
                 return self.reply(402, {"error": {"code": "credits_exhausted"}})
+            if control["aero"] == "past_due":
+                return self.reply(402, {"error": {"code": "payment_failed"}})
             if control["aero"] not in RUNS_AERO:
                 return self.reply(403, {"error": {"code": "no_plan"}})
             time.sleep(control["hold_seconds"])
