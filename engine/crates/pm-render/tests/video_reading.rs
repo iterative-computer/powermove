@@ -8,7 +8,7 @@
 //! reconstructed with Lanczos-3 at the tagged siting; the matrix comes from
 //! Kr/Kb, primaries convert in linear light through matrices derived from
 //! the published chromaticities, the sRGB curve is extended (superwhites
-//! kept), and PQ/HLG follow ST 2084, BT.2100 and the BT.2390 EETF.
+//! kept), and PQ/HLG follow ST 2084, BT.2100 and the perceptual default.
 //!
 //! A 1:1 video layer is rendered at all three project depths and compared
 //! with it in display codes, as is today's viewer (its paused and playing
@@ -260,8 +260,8 @@ fn codes(frame: &DecodedFrame) -> Codes {
 fn reference(r: &Reading, frame: &DecodedFrame) -> (Vec<[f64; 4]>, Vec<bool>) {
     use pm_reference::chroma::reconstruct_lanczos3;
     use pm_reference::color::{
-        Primaries as P, Transfer as T, apply, dequantize_chroma, dequantize_luma, eetf_bt2390,
-        hlg_ootf, invert, matrix_coefficients, mul, ycbcr_to_rgb,
+        Primaries as P, Transfer as T, apply, dequantize_chroma, dequantize_luma, hlg_ootf, invert,
+        matrix_coefficients, mul, ycbcr_to_rgb,
     };
     let c = codes(frame);
     // The range is the reading's, written by hand; the decoder's frame must
@@ -361,11 +361,11 @@ fn reference(r: &Reading, frame: &DecodedFrame) -> (Vec<[f64; 4]>, Vec<bool>) {
                     } else {
                         hlg_ootf(s.map(|v| T::Hlg.to_linear(v)), 1000.0).map(|v| v * 1000.0)
                     };
-                    let sdr = nits.map(|n| {
-                        let e = eetf_bt2390(T::Pq.from_linear(n / 10_000.0), 1000.0, 203.0);
-                        T::Pq.to_linear(e) * 10_000.0 / 203.0
-                    });
-                    apply(&to709, sdr).map(|l| T::Srgb.from_linear(l))
+                    // The default tone mapping: the one step taken from
+                    // `pm_color::perceptual` (its own tests and w155's
+                    // independent model pin it).
+                    pm_color::perceptual::map(apply(&to709, nits.map(|n| n / 203.0)), 1000.0)
+                        .map(|l| T::Srgb.from_linear(l))
                 }
             };
             let k = alpha * 255.0;

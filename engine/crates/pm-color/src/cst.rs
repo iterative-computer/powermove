@@ -79,6 +79,23 @@ pub const TONE_MAPPING: [&str; 6] = [
     "BT.2446 Method C",
 ];
 
+/// Interpret Footage's tone mappings for an HDR or Apple Log source in an
+/// SDR project: the transform's, [`PERCEPTUAL`] (`crate::perceptual`, the
+/// default for PQ and HLG) and [`APPLE_LOG_LOOK`].
+pub const SOURCE_TONE_MAPPING: [&str; 8] = [
+    TONE_MAPPING[0],
+    TONE_MAPPING[1],
+    TONE_MAPPING[2],
+    TONE_MAPPING[3],
+    TONE_MAPPING[4],
+    TONE_MAPPING[5],
+    "Perceptual (hue preserving)",
+    "Apple Log to Rec.709",
+];
+pub const PERCEPTUAL: usize = 6;
+/// `crate::apple_log`, the default for an Apple Log source.
+pub const APPLE_LOG_LOOK: usize = 7;
+
 pub const GAMUT_MAPPING: [&str; 3] = ["None", "Clip", "ACES Reference Gamut Compression"];
 
 /// The transfers that hold HDR display light.
@@ -517,10 +534,21 @@ fn tone_map(l: [f64; 3], s: &Settings) -> [f64; 3] {
 }
 
 /// An HDR source in an SDR project (Interpret Footage › Tone Mapping):
-/// BT.2020 display light in cd/m² to SDR relative light by `method` (a
-/// `TONE_MAPPING` index), from `source_peak`. Method 1 (BT.2390 per
-/// channel) is the default, `tonemap::to_sdr`.
+/// BT.2020 display light in cd/m² to SDR relative light in BT.2020 by
+/// `method` (a `SOURCE_TONE_MAPPING` index), from `source_peak`.
+/// [`PERCEPTUAL`] is the default, `tonemap::to_sdr`.
 pub fn tone_to_sdr(nits: [f64; 3], method: usize, source_peak: f64, desaturation: f64) -> [f64; 3] {
+    if method == APPLE_LOG_LOOK {
+        let code = crate::apple_log::look(apply(&conversion(2, 0), nits.map(|c| c / SDR_WHITE)));
+        return apply(&conversion(0, 2), code.map(crate::transfer::display_decode));
+    }
+    if method == PERCEPTUAL {
+        let sdr = crate::perceptual::map(
+            apply(&conversion(2, 0), nits.map(|c| c / SDR_WHITE)),
+            source_peak,
+        );
+        return apply(&conversion(0, 2), sdr);
+    }
     let s = Settings {
         tone: method,
         source_peak,

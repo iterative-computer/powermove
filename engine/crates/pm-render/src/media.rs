@@ -1026,13 +1026,25 @@ fn video_color(
             (true, AlphaMode::Opaque) if interp.alpha.is_none() => AlphaMode::Straight,
             (true, other) => other,
         },
-        tone_map: (is_hdr_signal(desc.transfer) && !hdr_light).then(|| {
-            reading.tone_map.unwrap_or(ToneMap {
-                transfer: desc.transfer,
-                peak_nits: 1000.0,
-                method: interp.tone_mapping.unwrap_or(1),
-            })
-        }),
+        // A sequence's proxy or optimized movie carries its frames' light
+        // (pm-proxy's BT.2020 PQ), which draws as the frames do: untone
+        // mapped unless Interpret Footage chooses a tone mapping.
+        tone_map: pm_media::interpret::default_tone_mapping(desc.transfer)
+            .filter(|_| !hdr_light && (!sequence || interp.tone_mapping.is_some()))
+            .map(|automatic| {
+                reading
+                    .tone_map
+                    .filter(|t| t.transfer == desc.transfer)
+                    .unwrap_or(ToneMap {
+                        transfer: desc.transfer,
+                        peak_nits: if desc.transfer == Transfer::AppleLog {
+                            12.0 * pm_color::tonemap::SDR_WHITE
+                        } else {
+                            1000.0
+                        },
+                        method: interp.tone_mapping.unwrap_or(automatic),
+                    })
+            }),
         chromaticities: None,
         power: None,
     }
@@ -1081,6 +1093,11 @@ fn source_uniform(
     let tone = color
         .tone_map
         .filter(|t| matches!(t.transfer, Transfer::Pq | Transfer::Hlg));
+    // An Apple Log source in an SDR project takes its look (or the method
+    // chosen for it) after the curve and the primaries.
+    let log_tone = color
+        .tone_map
+        .filter(|t| t.transfer == Transfer::AppleLog && color.transfer == Transfer::AppleLog);
     let transfer = match (color.transfer, tone) {
         (_, Some(t)) if t.transfer == Transfer::Pq => 5,
         (_, Some(_)) => 6,
@@ -1146,7 +1163,7 @@ fn source_uniform(
         ],
         matte,
         hdr: [
-            tone.map_or(0.0, |t| t.peak_nits as f32),
+            tone.or(log_tone).map_or(0.0, |t| t.peak_nits as f32),
             if color.matrix == MatrixCoefficients::Bt2020Cl {
                 1.0
             } else {
@@ -1155,9 +1172,15 @@ fn source_uniform(
             color.power.unwrap_or(1.0),
             if tone.is_none() { 1.0 } else { 0.0 },
         ],
-        // The tone mapping chosen for an HDR source in an SDR project, and
-        // its Highlight Desaturation (the Color Space Transform's default).
-        tone: [tone.map_or(1.0, |t| t.method as f32), 15.0, 0.0, 0.0],
+        // The tone mapping chosen for an HDR or Apple Log source in an SDR
+        // project, its Highlight Desaturation (the Color Space Transform's
+        // default), and whether it applies to a camera log.
+        tone: [
+            tone.or(log_tone).map_or(1.0, |t| t.method as f32),
+            15.0,
+            if log_tone.is_some() { 1.0 } else { 0.0 },
+            0.0,
+        ],
         ..Default::default()
     };
     // Primaries columns (the matrix is row-major).

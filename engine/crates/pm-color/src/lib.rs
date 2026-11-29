@@ -13,6 +13,8 @@
 //! | [`alpha`] | Premultiplication rules for sources and outputs |
 //! | [`primaries`] | Linear-light conversion between primaries (P3 stills, the P3 viewer canvas), no clipping |
 //! | [`tonemap`] | BT.2100 light and the BT.2390 EETF, applied where the target cannot hold HDR |
+//! | [`perceptual`] | The default HDR to SDR: a luminance shoulder and hue-preserving OKLab gamut compression |
+//! | [`apple_log`] | Apple Log to Rec.709: the look of Apple's LUT, as an analytic model |
 //! | [`camera_log`] | Apple Log, S-Log3, V-Log, LogC3 and LogC4 from the vendors' transforms |
 //! | [`lut`] | Strict `.cube` reading, tetrahedral evaluation in f64 and the GPU table layout |
 //! | [`scopes`] | Waveform, parade, vectorscope and histogram in f64: the reference for the GPU scopes |
@@ -27,6 +29,7 @@
 //! same inputs give the same bits on every target (section 2, determinism).
 
 pub mod alpha;
+pub mod apple_log;
 pub mod camera_log;
 pub mod cdl;
 pub mod cst;
@@ -39,6 +42,7 @@ pub mod gamut;
 pub mod key;
 pub mod linear;
 pub mod lut;
+pub mod perceptual;
 pub mod primaries;
 pub mod scopes;
 pub mod standard;
