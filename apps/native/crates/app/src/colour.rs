@@ -24,11 +24,17 @@ pub struct CameraLog {
 }
 
 /// Interpret Footage's camera readings, in menu order.
-pub const CAMERA_LOGS: [CameraLog; 6] = [
+pub const CAMERA_LOGS: [CameraLog; 7] = [
     CameraLog {
         label: "Apple Log",
         transfer: "appleLog",
         primaries: "bt2020",
+    },
+    // iPhone 17 Pro: the Apple Log curve in Apple Wide Gamut.
+    CameraLog {
+        label: "Apple Log 2 (Apple Wide Gamut)",
+        transfer: "appleLog",
+        primaries: "appleWideGamut",
     },
     CameraLog {
         label: "S-Log3 (S-Gamut3.Cine)",
