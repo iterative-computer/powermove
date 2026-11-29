@@ -605,7 +605,14 @@ def symbols(executable, destination, version, build, run=run):
     executable = native_file(executable)
     destination = new_destination(destination)
     destination.mkdir(parents=True)
-    run(["dsymutil", executable, "-o", destination / (executable.name + ".dSYM")])
+    target = destination / (executable.name + ".dSYM")
+    packed = executable.with_name(executable.name + ".dSYM")
+    if packed.is_dir() and not packed.is_symlink():
+        # [profile.dist] packs line-table debuginfo into a sibling .dSYM before
+        # stripping symbols from the shipped Mach-O; reuse it directly.
+        shutil.copytree(packed, target)
+    else:
+        run(["dsymutil", executable, "-o", target])
     dry = os.environ.get("POSTHOG_CLI_DRY_RUN") == "1"
     if not os.environ.get("POSTHOG_CLI_API_KEY") and not dry:
         print("No POSTHOG_CLI_API_KEY: the dSYM is written; the upload is skipped.")

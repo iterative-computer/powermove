@@ -539,6 +539,93 @@ releaseDate: '2026-11-27T09:30:00.000Z'
             self.assertNotIn("CARGO_TARGET_DIR", result.stderr)
             self.assertIn("PM_RELEASE_VERSION", result.stderr)
 
+    def test_release_script_builds_with_dist_profile_and_omits_agent_runtimes_by_default(self):
+        script = package.HERE / "release.sh"
+        log = self.root / "cargo.log"
+        fake_cargo = self.root / "fake-cargo"
+        fake_cargo.write_text(f"#!/bin/sh\nprintf '%s\\n' \"$*\" >> {str(log)!r}\n")
+        fake_cargo.chmod(0o755)
+        env = {
+            "PATH": os.environ.get("PATH", ""),
+            "CARGO_TARGET_DIR": str(self.root / "target"),
+            "PM_CARGO": str(fake_cargo),
+            "PM_BUILD_COMMIT": "0123456789",
+        }
+        result = package.subprocess.run(["bash", str(script), "build"], env=env, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        lines = log.read_text().splitlines()
+        self.assertEqual(len(lines), 3)
+        for line in lines:
+            self.assertIn("--profile dist", line)
+            self.assertNotIn("--release", line)
+
+        # release.sh app must not require PM_CODEX_VENDOR or PM_CLAUDE_RUNTIME and
+        # must resolve binaries from $CARGO_TARGET_DIR/dist by default.
+        app_env = {
+            "PATH": os.environ.get("PATH", ""),
+            "PM_RELEASE_VERSION": "2.0.6",
+            "CARGO_TARGET_DIR": str(self.root / "target"),
+            "SPARKLE_DIR": str(self.root / "sparkle"),
+            "PM_SPARKLE_PUBLIC_KEY": "BQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQU=",
+            "PM_FFMPEG_DIR": str(self.root / "ffmpeg"),
+            "PM_TRANSCRIBE_RUNTIME": str(self.root / "transcribe"),
+        }
+        result = package.subprocess.run(
+            ["bash", str(script), "app", str(self.root / "out")],
+            env=app_env, capture_output=True, text=True,
+        )
+        self.assertNotIn("PM_CODEX_VENDOR", result.stderr)
+        self.assertNotIn("PM_CLAUDE_RUNTIME", result.stderr)
+
+    def test_symbols_reuses_packed_dsym_and_falls_back_to_dsymutil(self):
+        binary = self.root / "powermove-native"
+        binary.write_bytes(bytes.fromhex("cffaedfe") + b"synthetic native binary")
+        binary.chmod(0o755)
+        with patch.object(package, "macos"), patch.dict(os.environ, {}, clear=True):
+            calls = []
+            out_fallback = self.root / "symbols-fallback"
+            package.symbols(binary, out_fallback, "2.0.6", "2.0.6", run=calls.append)
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(calls[0][0], "dsymutil")
+
+            packed = self.root / "powermove-native.dSYM"
+            (packed / "Contents/Resources/DWARF").mkdir(parents=True)
+            (packed / "Contents/Resources/DWARF/powermove-native").write_bytes(b"packed dwarf")
+            calls.clear()
+            out_packed = self.root / "symbols-packed"
+            package.symbols(binary, out_packed, "2.0.6", "2.0.6", run=calls.append)
+            self.assertEqual(calls, [])
+            self.assertEqual(
+                (out_packed / "powermove-native.dSYM/Contents/Resources/DWARF/powermove-native").read_bytes(),
+                b"packed dwarf",
+            )
+
+    def test_default_bundle_does_not_embed_codex_or_claude_runtimes(self):
+        # Verified directly on PackagingTests helper conventions via package.bundle.
+        repo = self.root / "fixture-repo"
+        native = repo / "apps/native"
+        shutil.copytree(package.HERE / "tests/fixtures/Assets.xcassets", native / "bundle/Assets.xcassets")
+        for name in ("icon.icns", "document.icns"):
+            (native / "bundle" / name).write_bytes(b"synthetic icon input")
+        binary = self.root / "bin-native"
+        binary.write_bytes(bytes.fromhex("cffaedfe") + b"synthetic native binary")
+        binary.chmod(0o755)
+        for helper in package.HELPERS:
+            (self.root / helper).write_bytes(binary.read_bytes())
+            (self.root / helper).chmod(0o755)
+        ffmpeg_dir = self.root / "ffmpeg-out"
+        (ffmpeg_dir / "bin").mkdir(parents=True)
+        for tool in ("ffmpeg", "ffprobe"):
+            shutil.copy2(binary, ffmpeg_dir / "bin" / tool)
+        (ffmpeg_dir / "lib").mkdir()
+        shutil.copy2(binary, ffmpeg_dir / "lib/libavformat.63.dylib")
+        app = self.root / "Slim.app"
+        with patch.object(package, "ROOT", repo), patch.object(package, "NATIVE", native), \
+                patch.dict(os.environ, {"PM_FFMPEG_DIR": str(ffmpeg_dir)}):
+            package.bundle(binary, app, "cutover", "2.0.6", "2.0.6", compile_assets=False)
+        self.assertFalse((app / "Contents/Resources/codex").exists())
+        self.assertFalse((app / "Contents/Resources/claude").exists())
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -4,8 +4,9 @@
 # Nothing here notarizes, tags, uploads or publishes (package.py notarize and
 # the workflow's publish job do, after approval).
 #
-#   release.sh build                 release binaries (app with telemetry and the real Aero core,
-#                                    Store helper, shader compiler) in $CARGO_TARGET_DIR/release
+#   release.sh build                 dist binaries (thin-LTO, stripped, packed .dSYM; app with
+#                                    telemetry and the real Aero core, Store helper, shader compiler)
+#                                    in $CARGO_TARGET_DIR/${PM_RELEASE_PROFILE:-dist}
 #   release.sh app <new-folder>      <folder>/Powermove.app with Sparkle, signed; on a Developer ID
 #                                    signature it must pass V1's Squirrel.Mac requirement
 #   release.sh archive <app> <new-folder>   Powermove-<v>-mac-arm64.zip (both updaters) and .dmg
@@ -21,7 +22,8 @@
 #   PM_SPARKLE_KEY_FILE  feeds only: the EdDSA private key file (never in the repo); or
 #                        PM_RELEASE_EPHEMERAL_KEY=1 (dry runs): a throwaway key signs feeds that
 #                        are never published, since the real key lives only in the release environment
-#   PM_FFMPEG_DIR PM_TRANSCRIBE_RUNTIME PM_CODEX_VENDOR PM_CLAUDE_RUNTIME   bundled runtimes
+#   PM_FFMPEG_DIR PM_TRANSCRIBE_RUNTIME   bundled media and speech runtimes
+#   PM_CODEX_VENDOR PM_CLAUDE_RUNTIME     optional: agent runtimes download on demand on first sign-in
 #   PM_RELEASE_REPO (default iterative-computer/powermove), PM_RELEASE_NOTES (Markdown file)
 #   PM_CARGO             the cargo command (default cargo; a shared Mac passes its slot wrapper)
 #   Local proofs only: PM_RELEASE_BUNDLE_ID (a dev bundle's own com.powermove.native.dev.<name>)
@@ -47,17 +49,20 @@ build)
   need CARGO_TARGET_DIR
   cd "$native"
   export PM_BUILD_COMMIT=${PM_BUILD_COMMIT:-$(git rev-parse --short=10 HEAD)}
+  profile=${PM_RELEASE_PROFILE:-dist}
+  cargo_profile=$profile
+  [ "$profile" = debug ] && cargo_profile=dev
   export CARGO_PROFILE_RELEASE_DEBUG=line-tables-only
   # require-core: the build fails rather than ship a stub Aero core.
   read -r -a cargo <<< "${PM_CARGO:-cargo}"
-  "${cargo[@]}" +1.96.1 build --locked --release -p pm-native-app --features telemetry,pm-agents/require-core
-  "${cargo[@]}" +1.96.1 build --locked --release -p pm-runtime-v8 --features macos-sandbox --bin pm-store-helper
-  "${cargo[@]}" +1.96.1 build --locked --release -p pm-glsl --bin pm-glsl-compiler
+  "${cargo[@]}" +1.96.1 build --locked --profile "$cargo_profile" -p pm-native-app --features telemetry,pm-agents/require-core
+  "${cargo[@]}" +1.96.1 build --locked --profile "$cargo_profile" -p pm-runtime-v8 --features macos-sandbox --bin pm-store-helper
+  "${cargo[@]}" +1.96.1 build --locked --profile "$cargo_profile" -p pm-glsl --bin pm-glsl-compiler
   ;;
 app)
   version
-  need CARGO_TARGET_DIR SPARKLE_DIR PM_SPARKLE_PUBLIC_KEY PM_FFMPEG_DIR PM_TRANSCRIBE_RUNTIME PM_CODEX_VENDOR PM_CLAUDE_RUNTIME
-  release=${CARGO_TARGET_DIR}/${PM_RELEASE_PROFILE:-release}
+  need CARGO_TARGET_DIR SPARKLE_DIR PM_SPARKLE_PUBLIC_KEY PM_FFMPEG_DIR PM_TRANSCRIBE_RUNTIME
+  release=${CARGO_TARGET_DIR}/${PM_RELEASE_PROFILE:-dist}
   out=${2:?new folder}
   [ -e "$out" ] && { echo "release: $out exists" >&2; exit 1; }
   mkdir -p "$out"
@@ -67,7 +72,8 @@ app)
     --sparkle-framework "$SPARKLE_DIR/Sparkle.framework" \
     --sparkle-feed "$feed" --sparkle-key "$PM_SPARKLE_PUBLIC_KEY" \
     --transcribe-runtime "$PM_TRANSCRIBE_RUNTIME" \
-    --claude-runtime "$PM_CLAUDE_RUNTIME" --codex-vendor "$PM_CODEX_VENDOR" \
+    ${PM_CLAUDE_RUNTIME:+--claude-runtime "$PM_CLAUDE_RUNTIME"} \
+    ${PM_CODEX_VENDOR:+--codex-vendor "$PM_CODEX_VENDOR"} \
     ${PM_RELEASE_BUNDLE_ID:+--bundle-id "$PM_RELEASE_BUNDLE_ID"}
   if [ "${PM_RELEASE_ADHOC:-}" = 1 ]; then
     [ "$channel" = dev ] || { echo "release: ad-hoc signing is for dev bundles only" >&2; exit 1; }
