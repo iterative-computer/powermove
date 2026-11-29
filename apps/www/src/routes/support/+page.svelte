@@ -16,7 +16,7 @@
 </svelte:head>
 
 <main class="wrap moved">
-  <p>Support has moved to <a href="{HELP}/support">support.trypowermove.com</a>.</p>
+  <p>Support has moved to <a href="{HELP}/support">the help center</a>.</p>
 </main>
 
 <style>
