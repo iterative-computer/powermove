@@ -535,7 +535,7 @@ fn video_probe(path: &Path, input: &Input, v: usize) -> Result<(VideoProbe, Fram
         None
     };
     let alpha_mode = alpha.map(|_| hevc_alpha_mode(&info, &idx).unwrap_or(AlphaMode::Straight));
-    let color = color::interpret(&info, atom(b"colr"), &side, alpha_mode);
+    let color = color::interpret(&info, atom(b"colr"), atom(b"logs"), &side, alpha_mode);
 
     // Pixel aspect: `pasp`, else FFmpeg's sample aspect ratio.
     let (pixel_aspect, pixel_aspect_source) = match atom(b"pasp").filter(|p| p.len() >= 8) {
