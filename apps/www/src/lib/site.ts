@@ -28,6 +28,7 @@ export const absolute = (path: string) => (path.startsWith('http') ? path : SITE
 /** Every indexable page, in sitemap order. */
 export const PAGES = [
   { path: '/', title: HOME_TITLE },
+  { path: '/support', title: 'Support' },
   { path: '/privacy', title: 'Privacy Policy' },
   { path: '/terms', title: 'Terms of Service' },
 ] as const;

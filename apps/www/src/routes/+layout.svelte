@@ -1,12 +1,16 @@
 <script lang="ts">
   import '@powermove/tokens/tokens.css';
   import '../app.css';
+  import { startSupport } from '$lib/support';
 
   let { children } = $props();
 
   // Cloudflare Web Analytics. The site token is public but lives in the
   // gitignored .env so the secret scan stays strict; unset means no beacon.
   const beaconToken = import.meta.env.VITE_CF_BEACON_TOKEN;
+
+  // Mallo, the support agent, in the corner of every page.
+  $effect(() => { void startSupport(); });
 </script>
 
 <svelte:head>

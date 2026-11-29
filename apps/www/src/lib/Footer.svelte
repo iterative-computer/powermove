@@ -28,6 +28,7 @@
     {
       title: 'Company',
       links: [
+        { label: 'Support', href: '/support' },
         { label: 'Iterative Computer', href: 'https://iterative.computer', external: true },
         { label: 'Join our Discord', href: DISCORD, external: true },
         { label: 'hello@iterative.computer', href: 'mailto:hello@iterative.computer' },
