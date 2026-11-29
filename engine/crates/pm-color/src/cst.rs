@@ -530,6 +530,16 @@ pub fn perceptual_peak(s: &Settings) -> f64 {
     }
 }
 
+/// Whether Perceptual takes `s`'s input through the SDR system OOTF first
+/// (`crate::perceptual::scene_to_display`): a scene-referred camera curve
+/// (ACEScct, ACEScc, the camera logs) written to an SDR display encoding
+/// (sRGB, gamma 2.2, gamma 2.4). Rec. 709 (camera) output is the OETF, a
+/// scene encoding whose display already applies it; Linear input stays as
+/// the engine reads linear footage, light as shown.
+const fn scene_to_display(s: &Settings) -> bool {
+    s.input_transfer >= 7 && matches!(s.output_transfer, 0 | 2 | 3)
+}
+
 /// Tone mapping on BT.2020 relative light.
 fn tone_map(l: [f64; 3], s: &Settings) -> [f64; 3] {
     let hdr_out = s.output_transfer == PQ || s.output_transfer == HLG;
@@ -552,6 +562,9 @@ fn tone_map(l: [f64; 3], s: &Settings) -> [f64; 3] {
     let in_709 = |l: [f64; 3]| apply(&conversion(2, 0), l);
     let from_709 = |l: [f64; 3]| apply(&conversion(0, 2), l);
     match method(s) {
+        PERCEPTUAL if scene_to_display(s) => {
+            from_709(crate::perceptual::map_scene(in_709(l), perceptual_peak(s)))
+        }
         PERCEPTUAL => from_709(crate::perceptual::map(in_709(l), perceptual_peak(s))),
         APPLE_LOG_LOOK => {
             from_709(crate::apple_log::look(in_709(l)).map(crate::transfer::display_decode))
@@ -766,6 +779,7 @@ vec3 cs_2446c(vec3 n,float a){const float k1=.83802,k3=.74204;float ip=100.*pow(
 // The tone mapping that applies (pm_color::cst::method).
 int cs_method(int m,int it,int ot){bool scene=it==1||it>=5,sdr=ot==0||(ot>=2&&ot<=4);if(m==6&&!scene)return 0;if(m==6&&(ot==5||ot==6))return 2;if((m==6||m==7)&&!sdr)return 0;return m;}
 vec3 cs_tone(vec3 l,int m,int it,int ot,float sp,float tp,float ds){bool hdr=ot==5||ot==6;float t=hdr?tp:203.;vec3 n=l*203.;float d=clamp(ds/100.,0.,1.);
+ if(m==6&&it>=7&&(ot==0||ot==2||ot==3))return cs_to_2020(0)*pm_perceptual_scene_sdr(cs_from_2020(0)*l,min(cs_dec(1.,it)*203.,10000.));
  if(m==6)return cs_to_2020(0)*pm_perceptual_sdr(cs_from_2020(0)*l,it>=7?min(cs_dec(1.,it)*203.,10000.):sp);
  if(m==7){vec3 v=pm_apple_log_sdr(cs_from_2020(0)*l);return cs_to_2020(0)*vec3(lut_e_dec(v.r),lut_e_dec(v.g),lut_e_dec(v.b));}
  if((m==1||m==2||m==3)&&sp<=t)return l;
@@ -935,7 +949,9 @@ mod tests {
 
     /// Perceptual, the effect's default, changes nothing unless the input
     /// holds light past SDR white and the output is an SDR display; then it
-    /// gives the footage path's numbers (`tone_to_sdr`) from the curve's top.
+    /// gives the footage path's numbers from the curve's top: a camera log
+    /// through the SDR system OOTF (`perceptual::map_scene`), so its mid
+    /// grey lands where the standard puts it.
     #[test]
     fn perceptual_acts_only_on_scene_light_and_matches_the_footage_path() {
         let s = Settings {
@@ -985,14 +1001,8 @@ mod tests {
             [0.75, 0.7, 0.6],
             [0.3, 0.5, 0.65],
         ] {
-            let light = apply(&conversion(6, 2), decode(10, code));
-            let want = encode(
-                0,
-                apply(
-                    &conversion(2, 0),
-                    tone_to_sdr(light.map(|c| c * SDR_WHITE), PERCEPTUAL, peak, 15.),
-                ),
-            );
+            let light = apply(&conversion(6, 0), decode(10, code));
+            let want = encode(0, crate::perceptual::map_scene(light, peak));
             let got = transform(code, &slog);
             for c in 0..3 {
                 assert!(
@@ -1001,12 +1011,21 @@ mod tests {
                 );
             }
         }
-        // Mid grey stays mid grey (below the knee nothing moves).
-        let grey = transform(encode(10, [0.18; 3]), &slog);
-        assert!(
-            grey.iter().all(|v| (v - e_encode(0.18)).abs() < 1e-9),
-            "{grey:?}"
-        );
+        // Mid grey lands on the BT.709 OETF's code 0.409 (104 of 255) as the
+        // engine shows Rec.709 codes, in light for every display encoding.
+        let standard = e_decode(0.409);
+        for (ot, enc) in [(0, 0.409), (2, standard.powf(1. / 2.2)), (3, standard.powf(1. / 2.4))] {
+            let grey = transform(encode(10, [0.18; 3]), &Settings { output_transfer: ot, ..slog });
+            assert!(grey.iter().all(|v| (v - enc).abs() < 2e-4), "{ot}: {grey:?} {enc}");
+        }
+        // To Rec. 709 (camera), the OETF already carries the system gamma:
+        // scene grey encodes as the OETF's 0.409 with no OOTF applied.
+        let camera = transform(encode(10, [0.18; 3]), &Settings { output_transfer: 4, ..slog });
+        assert!(camera.iter().all(|v| (v - 0.409).abs() < 2e-4), "{camera:?}");
+        // Linear input is display light as the engine reads it: no OOTF.
+        let linear = Settings { input_transfer: 1, ..s };
+        let grey = transform([0.18; 3], &linear);
+        assert!(grey.iter().all(|v| (v - e_encode(0.18)).abs() < 1e-9), "{grey:?}");
     }
 
     /// The Apple Log look in the transform is Interpret Footage's: Apple Log
