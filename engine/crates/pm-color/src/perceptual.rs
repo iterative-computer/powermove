@@ -292,6 +292,90 @@ fn pm_perceptual_sdr(c: vec3<f32>, peak: f32) -> vec3<f32> {{
     )
 }
 
+/// GLSL ES 3.0 defining `vec3 pm_perceptual_sdr(vec3 c, float peak)` and
+/// the OKLab helpers, [`map`] in f32 for the Color Space Transform effect:
+/// the WGSL's steps with the same constants (pm-render's grade tests hold
+/// the effect to [`map`]).
+pub fn glsl() -> String {
+    let m = |m: [[f64; 3]; 3]| {
+        // GLSL matrices are column-major.
+        format!(
+            "mat3({})",
+            (0..3)
+                .flat_map(|j| (0..3).map(move |i| format!("{:e}", m[i][j])))
+                .collect::<Vec<_>>()
+                .join(",")
+        )
+    };
+    format!(
+        r#"vec3 pm_ok_cbrt(vec3 v){{return sign(v)*pow(abs(v),vec3(1./3.));}}
+vec3 pm_oklab(vec3 c){{return {m2}*pm_ok_cbrt({m1}*c);}}
+vec3 pm_oklab_inverse(vec3 lab){{vec3 l={m2i}*lab;return {m1i}*(l*l*l);}}
+float pm_pq(float e){{float p=pow(max(e,0.),1./78.84375);return 10000.*pow(max(p-.8359375,0.)/(18.8515625-18.6875*p),1./.1593017578125);}}
+float pm_pq_inv(float n){{float y=pow(max(n/10000.,0.),.1593017578125);return pow((.8359375+18.8515625*y)/(1.+18.6875*y),78.84375);}}
+float pm_perceptual_shoulder(float x,float peak){{
+ if(peak<=1.)return min(x,1.);
+ if(x<={knee})return x;
+ float ek=pm_pq_inv({knee}*{white}),ep=pm_pq_inv(peak*{white}),e1=pm_pq_inv({white});
+ float s=(ep-ek)/(e1-ek);
+ float t=clamp((pm_pq_inv(x*{white})-ek)/(ep-ek),0.,1.);
+ return pm_pq(ek+(e1-ek)*s*t/(1.+(s-1.)*t))/{white};}}
+float pm_perceptual_distance(float g0,vec3 c){{
+ vec3 d=c-vec3(g0);
+ vec3 up=mix(vec3(0.),d/max(1.-g0,1e-9),greaterThan(d,vec3(1e-12)));
+ vec3 dn=mix(vec3(0.),-d/max(g0,1e-9),lessThan(d,vec3(-1e-12)));
+ vec3 m=max(up,dn);
+ return max(m.x,max(m.y,m.z));}}
+vec3 pm_perceptual_sdr(vec3 c,float peak){{
+ vec3 yw=vec3({y0},{y1},{y2});
+ float y=dot(c,yw);
+ if(!(y>0.))return vec3(0.);
+ float k=pm_perceptual_shoulder(y,peak/{white})/y;
+ vec3 c1=c*k;
+ vec3 lab=pm_oklab(c1);
+ if(length(lab.yz)<{neutral})return clamp(c1,0.,1.);
+ if(k<1.){{
+  vec3 faded=pm_oklab_inverse(vec3(lab.x,lab.yz*pow(k,{desaturation})));
+  float yf=dot(faded,yw);
+  c1=faded*(yf>1e-12?k*y/yf:1.);
+  lab=pm_oklab(c1);
+ }}
+ float chroma=length(lab.yz);
+ float ld=lab.x-.5;
+ float e=.5+abs(ld)+{alpha}*chroma;
+ float l0=.5*(1.+sign(ld)*(e-sqrt(max(e*e-2.*abs(ld),0.))));
+ float g0=pow(clamp(l0,0.,1.),3.);
+ float r=pm_perceptual_distance(g0,c1);
+ if(r<={threshold})return clamp(c1,0.,1.);
+ float x=(r-{threshold})/(1.-{threshold});
+ float goal={threshold}+(1.-{threshold})*x/pow(1.+pow(x,{power}),1./{power});
+ vec3 line=vec3(g0)+goal/r*(c1-vec3(g0));
+ vec3 d=vec3(lab.x-l0,lab.yz);
+ float lo=0.,hi=1.;
+ for(int i=0;i<{bisections};i++){{float mid=(lo+hi)/2.;if(pm_perceptual_distance(g0,pm_oklab_inverse(vec3(l0,0.,0.)+mid*d))<=goal)lo=mid;else hi=mid;}}
+ vec3 ray=pm_oklab_inverse(vec3(l0,0.,0.)+lo*d);
+ return clamp(mix(line,ray,smoothstep({blend0},{blend1},r)),0.,1.);}}
+"#,
+        m1 = m(M1),
+        m2 = m(M2),
+        m1i = m(M1_INV),
+        m2i = m(M2_INV),
+        knee = f(KNEE),
+        white = f(SDR_WHITE),
+        y0 = f(Y709[0]),
+        y1 = f(Y709[1]),
+        y2 = f(Y709[2]),
+        alpha = f(ALPHA),
+        threshold = f(THRESHOLD),
+        power = f(POWER),
+        desaturation = f(DESATURATION),
+        bisections = BISECTIONS,
+        neutral = f(NEUTRAL),
+        blend0 = f(BLEND_START),
+        blend1 = f(BLEND_END),
+    )
+}
+
 fn f(v: f64) -> String {
     format!("{v:.9e}")
 }
