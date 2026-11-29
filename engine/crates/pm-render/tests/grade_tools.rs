@@ -597,10 +597,25 @@ fn color_space_transform_matches_its_reference() {
         ..base
     };
     all.extend([
-        ("S-Log3 S-Gamut3.Cine to sRGB, Perceptual", perceptual(6, 10, 0, 0)),
-        ("LogC4 AWG4 to Rec. 709 gamma 2.4, Perceptual", perceptual(9, 13, 0, 3)),
-        ("V-Log V-Gamut to Rec. 709 camera, Perceptual", perceptual(7, 11, 0, 4)),
-        ("PQ 4000 to sRGB, Perceptual", Settings { tone: cst::PERCEPTUAL, ..hdr }),
+        (
+            "S-Log3 S-Gamut3.Cine to sRGB, Perceptual",
+            perceptual(6, 10, 0, 0),
+        ),
+        (
+            "LogC4 AWG4 to Rec. 709 gamma 2.4, Perceptual",
+            perceptual(9, 13, 0, 3),
+        ),
+        (
+            "V-Log V-Gamut to Rec. 709 camera, Perceptual",
+            perceptual(7, 11, 0, 4),
+        ),
+        (
+            "PQ 4000 to sRGB, Perceptual",
+            Settings {
+                tone: cst::PERCEPTUAL,
+                ..hdr
+            },
+        ),
         (
             "PQ 4000 to PQ 1000, Perceptual (BT.2390 luminance)",
             Settings {
@@ -610,7 +625,10 @@ fn color_space_transform_matches_its_reference() {
                 ..hdr
             },
         ),
-        ("Rec. 709 to P3 gamma 2.2, Perceptual (no tone map)", perceptual(0, 0, 1, 2)),
+        (
+            "Rec. 709 to P3 gamma 2.2, Perceptual (no tone map)",
+            perceptual(0, 0, 1, 2),
+        ),
         (
             "Apple Log Rec. 2020 to sRGB, Apple Log look",
             Settings {

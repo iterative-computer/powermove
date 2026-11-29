@@ -1402,7 +1402,11 @@ fn camera_log_converts_as_each_vendor_publishes() {
                 json!({"clip": video_asset("clip", "log.mkv", None)}),
                 json!({"colorDepth": depth}),
             );
-            let got = patch_means(&png16(&doc, &m, dir.path(), &format!("cst-{prim}-{depth}")), W, H);
+            let got = patch_means(
+                &png16(&doc, &m, dir.path(), &format!("cst-{prim}-{depth}")),
+                W,
+                H,
+            );
             audit.patches(
                 &format!("CST {name} → Rec.709 sRGB ({depth}-bit project)"),
                 &expected,
@@ -1421,7 +1425,11 @@ fn camera_log_converts_as_each_vendor_publishes() {
                 Some(json!({"primaries": prim, "transfer": trc, "toneMapping": "none"})))}),
             json!({}),
         );
-        let got = patch_means(&png16(&doc, &m, dir.path(), &format!("interp-{prim}")), W, H);
+        let got = patch_means(
+            &png16(&doc, &m, dir.path(), &format!("interp-{prim}")),
+            W,
+            H,
+        );
         audit.patches(&format!("Interpret {name}"), &expected, &got, 0.0008);
 
         // Tone mapped for an SDR project, the two ways a colourist reaches it
@@ -1445,13 +1453,30 @@ fn camera_log_converts_as_each_vendor_publishes() {
                 "cst",
                 "colorSpaceTransform",
                 1,
-                &[("inputGamut", gamut), ("inputTransfer", transfer), ("toneMapping", tone)],
+                &[
+                    ("inputGamut", gamut),
+                    ("inputTransfer", transfer),
+                    ("toneMapping", tone),
+                ],
             )],
             None,
         );
         let by_interpret = tone_doc(vec![], Some(json!({"primaries": prim, "transfer": trc})));
-        let effect = patch_means(&png16(&by_effect, &m, dir.path(), &format!("cst-tone-{prim}")), W, H);
-        let footage = patch_means(&png16(&by_interpret, &m, dir.path(), &format!("interp-tone-{prim}")), W, H);
+        let effect = patch_means(
+            &png16(&by_effect, &m, dir.path(), &format!("cst-tone-{prim}")),
+            W,
+            H,
+        );
+        let footage = patch_means(
+            &png16(
+                &by_interpret,
+                &m,
+                dir.path(),
+                &format!("interp-tone-{prim}"),
+            ),
+            W,
+            H,
+        );
         audit.patches(
             &format!("CST {label} = Interpret Footage default, {name}"),
             &footage,

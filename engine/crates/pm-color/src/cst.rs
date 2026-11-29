@@ -503,7 +503,7 @@ const fn scene_light(t: usize) -> bool {
 /// Whether transfer `t` encodes an SDR display (sRGB, gamma 2.2 and 2.4,
 /// Rec. 709).
 const fn sdr_display(t: usize) -> bool {
-    matches!(t, 0 | 2 | 3 | 4)
+    matches!(t, 0 | 2..=4)
 }
 
 /// The tone mapping `s` applies. Perceptual maps light past SDR white to an
@@ -952,10 +952,24 @@ mod tests {
         assert_eq!(method(&p3), 0);
         // A log to a log, or to linear: none either.
         for ot in [1, 7, 13] {
-            assert_eq!(method(&Settings { input_transfer: 10, output_transfer: ot, ..s }), 0);
+            assert_eq!(
+                method(&Settings {
+                    input_transfer: 10,
+                    output_transfer: ot,
+                    ..s
+                }),
+                0
+            );
         }
         // HDR to HDR: BT.2390 on luminance.
-        assert_eq!(method(&Settings { input_transfer: PQ, output_transfer: PQ, ..s }), 2);
+        assert_eq!(
+            method(&Settings {
+                input_transfer: PQ,
+                output_transfer: PQ,
+                ..s
+            }),
+            2
+        );
         // S-Log3 / S-Gamut3.Cine to sRGB: the footage path's perceptual, in
         // Rec. 2020 display light, from S-Log3's top (38.4 × 203 cd/m²).
         let slog = Settings {
@@ -965,17 +979,34 @@ mod tests {
         };
         let peak = perceptual_peak(&slog);
         assert!((peak / SDR_WHITE - 38.42).abs() < 0.01, "{peak}");
-        for code in [[0.41, 0.41, 0.41], [0.6, 0.45, 0.3], [0.75, 0.7, 0.6], [0.3, 0.5, 0.65]] {
+        for code in [
+            [0.41, 0.41, 0.41],
+            [0.6, 0.45, 0.3],
+            [0.75, 0.7, 0.6],
+            [0.3, 0.5, 0.65],
+        ] {
             let light = apply(&conversion(6, 2), decode(10, code));
-            let want = encode(0, apply(&conversion(2, 0), tone_to_sdr(light.map(|c| c * SDR_WHITE), PERCEPTUAL, peak, 15.)));
+            let want = encode(
+                0,
+                apply(
+                    &conversion(2, 0),
+                    tone_to_sdr(light.map(|c| c * SDR_WHITE), PERCEPTUAL, peak, 15.),
+                ),
+            );
             let got = transform(code, &slog);
             for c in 0..3 {
-                assert!((got[c] - want[c]).abs() < 1e-12, "{code:?}: {got:?} {want:?}");
+                assert!(
+                    (got[c] - want[c]).abs() < 1e-12,
+                    "{code:?}: {got:?} {want:?}"
+                );
             }
         }
         // Mid grey stays mid grey (below the knee nothing moves).
         let grey = transform(encode(10, [0.18; 3]), &slog);
-        assert!(grey.iter().all(|v| (v - e_encode(0.18)).abs() < 1e-9), "{grey:?}");
+        assert!(
+            grey.iter().all(|v| (v - e_encode(0.18)).abs() < 1e-9),
+            "{grey:?}"
+        );
     }
 
     /// The Apple Log look in the transform is Interpret Footage's: Apple Log
@@ -989,12 +1020,26 @@ mod tests {
                 tone: APPLE_LOG_LOOK,
                 ..Settings::default()
             };
-            for code in [[0.4883; 3], [0.55, 0.47, 0.42], [0.62, 0.6, 0.5], [0.35, 0.45, 0.6]] {
+            for code in [
+                [0.4883; 3],
+                [0.55, 0.47, 0.42],
+                [0.62, 0.6, 0.5],
+                [0.35, 0.45, 0.6],
+            ] {
                 let light = apply(&conversion(gamut, 2), decode(9, code));
-                let want = encode(0, apply(&conversion(2, 0), tone_to_sdr(light.map(|c| c * SDR_WHITE), APPLE_LOG_LOOK, 0., 15.)));
+                let want = encode(
+                    0,
+                    apply(
+                        &conversion(2, 0),
+                        tone_to_sdr(light.map(|c| c * SDR_WHITE), APPLE_LOG_LOOK, 0., 15.),
+                    ),
+                );
                 let got = transform(code, &s);
                 for c in 0..3 {
-                    assert!((got[c] - want[c]).abs() < 1e-12, "{gamut} {code:?}: {got:?} {want:?}");
+                    assert!(
+                        (got[c] - want[c]).abs() < 1e-12,
+                        "{gamut} {code:?}: {got:?} {want:?}"
+                    );
                 }
             }
         }

@@ -1838,7 +1838,10 @@ fn apple_log_in_an_sdr_project_takes_apples_look_unless_none_is_chosen() {
     let raw = read(json!({ "transfer": "linear", "primaries": "bt709" }));
     // Apple Log (BT.2020) and Apple Log 2 (the same curve in Apple Wide
     // Gamut) take the same look on their Rec.709 scene light.
-    for (primaries, source) in [("bt2020", P::BT2020), ("appleWideGamut", P::APPLE_WIDE_GAMUT)] {
+    for (primaries, source) in [
+        ("bt2020", P::BT2020),
+        ("appleWideGamut", P::APPLE_WIDE_GAMUT),
+    ] {
         let look = read(json!({ "transfer": "appleLog", "primaries": primaries }));
         let none = read(json!({
             "transfer": "appleLog",
@@ -1861,7 +1864,9 @@ fn apple_log_in_an_sdr_project_takes_apples_look_unless_none_is_chosen() {
                     worst_none.max((f64::from(n[c]) - T::Srgb.from_linear(light[c])).abs());
             }
         }
-        eprintln!("Apple Log in {primaries}: look max |Δ| {worst_look:.2e}; None: {worst_none:.2e}");
+        eprintln!(
+            "Apple Log in {primaries}: look max |Δ| {worst_look:.2e}; None: {worst_none:.2e}"
+        );
         assert!(worst_look < 2e-3, "{primaries} look {worst_look}");
         assert!(worst_none < 5e-3, "{primaries} none {worst_none}");
         assert_ne!(look, none);
@@ -1891,7 +1896,13 @@ fn other_camera_logs_take_the_perceptual_tone_map_in_an_sdr_project() {
     };
     let raw = read(json!({ "transfer": "linear", "primaries": "bt709" }));
     for (transfer, primaries, curve, gamut, engine) in [
-        ("sLog3", "sGamut3Cine", Curve::SLog3, P::S_GAMUT3_CINE, Tr::SLog3),
+        (
+            "sLog3",
+            "sGamut3Cine",
+            Curve::SLog3,
+            P::S_GAMUT3_CINE,
+            Tr::SLog3,
+        ),
         ("vLog", "vGamut", Curve::VLog, P::V_GAMUT, Tr::VLog),
         ("logC3", "awgGen3", Curve::LogC3, P::AWG3, Tr::LogC3),
         ("logC4", "awgGen4", Curve::LogC4, P::AWG4, Tr::LogC4),
@@ -1933,7 +1944,10 @@ fn an_apple_log_2_movie_draws_apples_look_without_an_interpretation() {
         // of the 10-bit source moves them by about 1.5e-3.
         let centre = &px[(16 * 64 + 32) * 4..][..3];
         for c in 0..3 {
-            assert!((f64::from(centre[c]) - grey[c]).abs() < 3e-3, "{file}: {centre:?} {grey:?}");
+            assert!(
+                (f64::from(centre[c]) - grey[c]).abs() < 3e-3,
+                "{file}: {centre:?} {grey:?}"
+            );
         }
     }
 }

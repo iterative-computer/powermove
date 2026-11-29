@@ -147,16 +147,30 @@ fn apple_log_and_apple_log_2_read_from_the_logs_atom() {
         let c = &p.video.unwrap().color;
         assert_eq!(c.interpreted.transfer, Transfer::AppleLog, "{file}");
         assert_eq!(c.interpreted.primaries, primaries, "{file}");
-        assert_eq!(c.interpreted.matrix, MatrixCoefficients::Bt2020Ncl, "{file}");
+        assert_eq!(
+            c.interpreted.matrix,
+            MatrixCoefficients::Bt2020Ncl,
+            "{file}"
+        );
         assert!(c.tagged.source.iter().any(|s| s == "logs"), "{file}");
         let logs = Origin::File {
             source: "logs".into(),
         };
         assert_eq!(c.origins.transfer, logs, "{file}");
-        assert!(!c.defaults_applied.iter().any(|d| d.contains("untagged transfer")), "{file}");
+        assert!(
+            !c.defaults_applied
+                .iter()
+                .any(|d| d.contains("untagged transfer")),
+            "{file}"
+        );
         if primaries == Primaries::AppleWideGamut {
             assert_eq!(c.origins.primaries, logs, "{file}");
-            assert!(!c.defaults_applied.iter().any(|d| d.contains("untagged primaries")), "{file}");
+            assert!(
+                !c.defaults_applied
+                    .iter()
+                    .any(|d| d.contains("untagged primaries")),
+                "{file}"
+            );
         }
     }
 }

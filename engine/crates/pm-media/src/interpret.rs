@@ -1063,7 +1063,11 @@ mod tests {
         for (transfer, method, peak) in expect {
             let t = hdr_tone_map(transfer, None).unwrap();
             assert_eq!(t.method, method, "{transfer:?}");
-            assert!((t.peak_nits - peak).abs() < 0.01 * peak, "{transfer:?} {}", t.peak_nits);
+            assert!(
+                (t.peak_nits - peak).abs() < 0.01 * peak,
+                "{transfer:?} {}",
+                t.peak_nits
+            );
         }
     }
 

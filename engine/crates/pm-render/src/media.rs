@@ -1032,9 +1032,7 @@ fn video_color(
         tone_map: pm_media::interpret::default_tone_mapping(desc.transfer)
             .filter(|_| {
                 !hdr_light
-                    && (!sequence
-                        || interp.tone_mapping.is_some()
-                        || v.color.hdr_frames.is_some())
+                    && (!sequence || interp.tone_mapping.is_some() || v.color.hdr_frames.is_some())
             })
             .map(|automatic| {
                 reading
@@ -1098,9 +1096,9 @@ fn source_uniform(
     // A camera log source in an SDR project takes its tone map (Apple's look
     // for Apple Log, else perceptual, or the method chosen for it) after the
     // curve and the primaries.
-    let log_tone = color.tone_map.filter(|t| {
-        pm_color::camera_log::is_log(t.transfer) && color.transfer == t.transfer
-    });
+    let log_tone = color
+        .tone_map
+        .filter(|t| pm_color::camera_log::is_log(t.transfer) && color.transfer == t.transfer);
     let transfer = match (color.transfer, tone) {
         (_, Some(t)) if t.transfer == Transfer::Pq => 5,
         (_, Some(_)) => 6,

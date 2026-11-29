@@ -724,7 +724,13 @@ mod interpret_tests {
                 (256, 144, [2, 2, 1], Bt709),
                 (1920, 1080, [2, 2, 2], Bt709),
             ] {
-                let c = interpret(&info(codec, w, h, tags), None, None, &SideData::default(), None);
+                let c = interpret(
+                    &info(codec, w, h, tags),
+                    None,
+                    None,
+                    &SideData::default(),
+                    None,
+                );
                 let table = video_reading(&c.tagged, w as u32, h as u32);
                 let i = c.interpreted;
                 assert_eq!(i.matrix, matrix, "{codec} {w}×{h} {tags:?}");

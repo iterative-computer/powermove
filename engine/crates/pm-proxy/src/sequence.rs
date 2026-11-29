@@ -323,10 +323,7 @@ struct FrameFacts {
     hdr: Option<Transfer>,
 }
 
-fn frame_facts(
-    manifest: &SequenceManifest,
-    control: &GenerationControl<'_>,
-) -> Result<FrameFacts> {
+fn frame_facts(manifest: &SequenceManifest, control: &GenerationControl<'_>) -> Result<FrameFacts> {
     let pool = pm_media::pool::FramePool::new(0);
     let mut facts = None;
     let mut depth = 8;
@@ -351,10 +348,10 @@ fn frame_facts(
         facts = Some(size);
         depth = depth.max(still.bit_depth);
         alpha |= still.color.alpha != AlphaMode::Opaque;
-        let signal = cicp_color(&still.color)?
-            .map_or(still.color.transfer, |(_, t)| t);
-        let signal = (still.color.gamma.is_none() && matches!(signal, Transfer::Pq | Transfer::Hlg))
-            .then_some(signal);
+        let signal = cicp_color(&still.color)?.map_or(still.color.transfer, |(_, t)| t);
+        let signal = (still.color.gamma.is_none()
+            && matches!(signal, Transfer::Pq | Transfer::Hlg))
+        .then_some(signal);
         // Every frame an HDR signal (PQ wins a mix of PQ and HLG: the
         // carrier is PQ, and both tone map from their 1,000 cd/m² peak).
         hdr = match (index, hdr, signal) {

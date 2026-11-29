@@ -1157,7 +1157,11 @@ fn an_hdr_still_sequence_and_its_proxy_draw_alike() {
         .stored
         .path;
         let probed = pm_media::probe::probe(&proxy).unwrap().probe;
-        assert_eq!(probed.video.unwrap().color.hdr_frames, Some(signal), "{name}");
+        assert_eq!(
+            probed.video.unwrap().color.hdr_frames,
+            Some(signal),
+            "{name}"
+        );
         let drawn = |path: &std::path::Path| {
             let mut source = layer(
                 "seq",

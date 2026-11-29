@@ -254,7 +254,9 @@ mod tests {
             Primaries::AwgGen4,
             Primaries::AppleWideGamut,
         ]
-        .map(|primaries| source_key_bytes(&ColorDescription { primaries, ..d }, &p, Precision::Float16));
+        .map(|primaries| {
+            source_key_bytes(&ColorDescription { primaries, ..d }, &p, Precision::Float16)
+        });
         for (i, a) in gamuts.iter().enumerate() {
             assert!(gamuts[i + 1..].iter().all(|b| b != a), "gamut {i}");
         }
