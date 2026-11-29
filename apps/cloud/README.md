@@ -279,6 +279,10 @@ while any development setting is present or a required one is missing
    (an account blocked for review in `aero_blocks`), `billing: duplicate
    subscription` and `email ceiling reached`; a Stripe alert on disputes.
 7. **Migrations** applied to the production database before the Worker deploy.
+8. **Support (Median) after every deploy**: `MEDIAN_KEY` (`median_key_…`) is a Worker secret and
+   `MEDIAN_TOOLS_URL` a var. Right after the deploy run `MEDIAN_KEY=… bun run median:check`: it re-syncs Mallo's
+   tools with Median (otherwise the manifest Median holds drifts from the code) and checks that anonymous and
+   wrong-key requests get 401 with no tool names. Mallo's knowledge lives in `docs/support` (`bun docs/support/sync.ts`).
 
 ## Production provisioning
 
