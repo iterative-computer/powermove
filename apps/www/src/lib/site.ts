@@ -14,7 +14,7 @@ export const HOME_DESCRIPTION =
 
 /** The plain-language definition of "malleable", reused wherever we explain it. */
 export const MALLEABLE =
-  'Powermove is a malleable video editor: use Aerolite’s built-in agent, or connect Claude Code or Codex, to add extensions, restyle the workspace, and build custom effects while you work.';
+  'Powermove is a malleable video editor: use the built-in Aero agent, or connect Claude Code or Codex, to add extensions, restyle the workspace, and build custom effects while you work.';
 
 export const OG_IMAGE = `${SITE_URL}/og.png?v=3`;
 export const OG_IMAGE_ALT = 'Powermove, the video editor that lets you do anything.';
@@ -71,7 +71,7 @@ export function softwareApplication(download: Download): Json {
     screenshot: absolute('/editor-window.png'),
     image: OG_IMAGE,
     featureList: [
-      'Use Aerolite’s built-in AI agent or connect Claude Code, Codex, or an OpenAI-compatible model',
+      'Use the built-in Aero AI agent or connect Claude Code or Codex',
       'Agent-built extensions, panels, themes, effects, and shaders',
       'Built natively in Rust and Metal for Apple silicon Macs',
       'Export MP4, WebM, and ProRes video with audio, still frames, PNG sequences, or a self-contained project',
