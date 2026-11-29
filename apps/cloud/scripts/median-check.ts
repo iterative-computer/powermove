@@ -1,4 +1,5 @@
-/* After every cloud deploy: re-sync Mallo's tools with Median and check the route stays closed to everyone else.
+/* After every cloud deploy: re-sync Mallo's tools with Median, check the route stays closed to everyone else, and check
+   the help site's sign-in route sends a visitor nobody signed in to the browser sign-in page.
    MEDIAN_KEY=… bun scripts/median-check.ts [https://cloud.trypowermove.com/v1/median]
    (the key is the Worker's MEDIAN_KEY secret; keep it out of shell history and logs). Exits non-zero on any miss. */
 const url = process.argv[2] ?? 'https://cloud.trypowermove.com/v1/median';
@@ -25,6 +26,12 @@ const body = await r.json().catch(() => null) as { connected?: boolean; tools?: 
 check(r.status === 200 && body?.connected === true, `bearer GET connects (${r.status})`);
 check(body?.tools === TOOLS.length, `manifest has ${TOOLS.length} tools (${body?.tools})`);
 check(r.headers.get('cache-control')?.includes('no-store') ?? false, 'bearer GET: Cache-Control no-store');
+const origin = new URL(url).origin;
+const site = await fetch(`${origin}/v1/support/site?median_request=median-check`, { redirect: 'manual' });
+check(site.status === 302 && new URL(site.headers.get('location') ?? '/', origin).pathname === '/v1/support/sign-in', `site sign-in, signed out: the sign-in page (${site.status})`);
+const signIn = Bun.spawnSync(['median', 'site', 'sign-in', 'get', '--json']);
+const method = signIn.exitCode === 0 ? JSON.parse(signIn.stdout.toString()) as { method?: string; appUrl?: string } : null;
+check(method?.method === 'app' && method.appUrl === `${origin}/v1/support/site`, `Median site signs in with this app (${method?.method} ${method?.appUrl})`);
 if (failures.length) process.exit(1);
 
 export {};
