@@ -676,8 +676,7 @@ fn source_light(path: &Path, interp: Option<&Interpretation>) -> Option<SourceLi
             content_light: video.color.content_light,
         }),
         camera if pm_color::camera_log::is_log(camera) => Some(SourceLight {
-            peak_nits: (pm_color::camera_log::decode(camera, 1.0)? * pm_color::tonemap::SDR_WHITE)
-                .min(10000.0),
+            peak_nits: pm_media::interpret::camera_log_peak(camera)?,
             mastering: None,
             content_light: None,
         }),
@@ -1037,11 +1036,8 @@ fn video_color(
                     .filter(|t| t.transfer == desc.transfer)
                     .unwrap_or(ToneMap {
                         transfer: desc.transfer,
-                        peak_nits: if desc.transfer == Transfer::AppleLog {
-                            12.0 * pm_color::tonemap::SDR_WHITE
-                        } else {
-                            1000.0
-                        },
+                        peak_nits: pm_media::interpret::camera_log_peak(desc.transfer)
+                            .unwrap_or(1000.0),
                         method: interp.tone_mapping.unwrap_or(automatic),
                     })
             }),
@@ -1093,11 +1089,12 @@ fn source_uniform(
     let tone = color
         .tone_map
         .filter(|t| matches!(t.transfer, Transfer::Pq | Transfer::Hlg));
-    // An Apple Log source in an SDR project takes its look (or the method
-    // chosen for it) after the curve and the primaries.
-    let log_tone = color
-        .tone_map
-        .filter(|t| t.transfer == Transfer::AppleLog && color.transfer == Transfer::AppleLog);
+    // A camera log source in an SDR project takes its tone map (Apple's look
+    // for Apple Log, else perceptual, or the method chosen for it) after the
+    // curve and the primaries.
+    let log_tone = color.tone_map.filter(|t| {
+        pm_color::camera_log::is_log(t.transfer) && color.transfer == t.transfer
+    });
     let transfer = match (color.transfer, tone) {
         (_, Some(t)) if t.transfer == Transfer::Pq => 5,
         (_, Some(_)) => 6,

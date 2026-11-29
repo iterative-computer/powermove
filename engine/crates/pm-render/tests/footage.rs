@@ -1794,7 +1794,13 @@ fn camera_log_interpretation_reads_real_video_through_the_vendor_curve() {
         render(&mut r, &doc, size, 0.0, &res)
     };
     let raw = read(json!({ "transfer": "linear", "primaries": "bt709" }));
-    let log = read(json!({ "transfer": "sLog3", "primaries": "sGamut3Cine" }));
+    // Tone Mapping None: the curve as published (an SDR project otherwise
+    // tone maps it, below).
+    let log = read(json!({
+        "transfer": "sLog3",
+        "primaries": "sGamut3Cine",
+        "toneMapping": "none"
+    }));
     let gamut = mul(&invert(&P::BT709.to_xyz()), &P::S_GAMUT3_CINE.to_xyz());
     let mut worst = 0f64;
     for (a, b) in raw.chunks_exact(4).zip(log.chunks_exact(4)) {
@@ -1830,31 +1836,106 @@ fn apple_log_in_an_sdr_project_takes_apples_look_unless_none_is_chosen() {
         render(&mut r, &doc, size, 0.0, &res)
     };
     let raw = read(json!({ "transfer": "linear", "primaries": "bt709" }));
-    let look = read(json!({ "transfer": "appleLog", "primaries": "bt2020" }));
-    let none = read(json!({
-        "transfer": "appleLog",
-        "primaries": "bt2020",
-        "toneMapping": "none"
-    }));
-    let gamut = mul(&invert(&P::BT709.to_xyz()), &P::BT2020.to_xyz());
-    let (mut worst_look, mut worst_none) = (0f64, 0f64);
-    for ((a, b), n) in raw
-        .chunks_exact(4)
-        .zip(look.chunks_exact(4))
-        .zip(none.chunks_exact(4))
-    {
-        let codes = [a[0], a[1], a[2]].map(|c| T::Srgb.to_linear(f64::from(c)));
-        let light = apply(&gamut, codes.map(|c| Curve::AppleLog.to_linear(c)));
-        let want = pm_color::apple_log::look(light);
+    // Apple Log (BT.2020) and Apple Log 2 (the same curve in Apple Wide
+    // Gamut) take the same look on their Rec.709 scene light.
+    for (primaries, source) in [("bt2020", P::BT2020), ("appleWideGamut", P::APPLE_WIDE_GAMUT)] {
+        let look = read(json!({ "transfer": "appleLog", "primaries": primaries }));
+        let none = read(json!({
+            "transfer": "appleLog",
+            "primaries": primaries,
+            "toneMapping": "none"
+        }));
+        let gamut = mul(&invert(&P::BT709.to_xyz()), &source.to_xyz());
+        let (mut worst_look, mut worst_none) = (0f64, 0f64);
+        for ((a, b), n) in raw
+            .chunks_exact(4)
+            .zip(look.chunks_exact(4))
+            .zip(none.chunks_exact(4))
+        {
+            let codes = [a[0], a[1], a[2]].map(|c| T::Srgb.to_linear(f64::from(c)));
+            let light = apply(&gamut, codes.map(|c| Curve::AppleLog.to_linear(c)));
+            let want = pm_color::apple_log::look(light);
+            for c in 0..3 {
+                worst_look = worst_look.max((f64::from(b[c]) - want[c]).abs());
+                worst_none =
+                    worst_none.max((f64::from(n[c]) - T::Srgb.from_linear(light[c])).abs());
+            }
+        }
+        eprintln!("Apple Log in {primaries}: look max |Δ| {worst_look:.2e}; None: {worst_none:.2e}");
+        assert!(worst_look < 2e-3, "{primaries} look {worst_look}");
+        assert!(worst_none < 5e-3, "{primaries} none {worst_none}");
+        assert_ne!(look, none);
+    }
+}
+
+/// S-Log3, V-Log, LogC3 and LogC4 in an SDR project take the perceptual
+/// tone map by default (as Resolve's Color Space Transform tone maps a
+/// camera log), from the scene light of the curve's top code: each pixel
+/// against `pm_color::perceptual` on the codes the file holds.
+#[test]
+fn other_camera_logs_take_the_perceptual_tone_map_in_an_sdr_project() {
+    use pm_protocol::color::Transfer as Tr;
+    use pm_reference::camera_log::Curve;
+    use pm_reference::color::{Primaries as P, Transfer as T, apply, invert, mul};
+    let Some(path) = formats("video/bars709-prores4444.mov") else {
+        return;
+    };
+    let src = MediaSource::open(&path).unwrap();
+    let v = src.probe.video.as_ref().unwrap();
+    let size = (v.width, v.height);
+    let mut r = Renderer::headless().unwrap();
+    let mut read = |interpret: Value| {
+        let (mut doc, res) = document(&path, size, 25.0, Some(interpret));
+        doc["colorDepth"] = json!(32);
+        render(&mut r, &doc, size, 0.0, &res)
+    };
+    let raw = read(json!({ "transfer": "linear", "primaries": "bt709" }));
+    for (transfer, primaries, curve, gamut, engine) in [
+        ("sLog3", "sGamut3Cine", Curve::SLog3, P::S_GAMUT3_CINE, Tr::SLog3),
+        ("vLog", "vGamut", Curve::VLog, P::V_GAMUT, Tr::VLog),
+        ("logC3", "awgGen3", Curve::LogC3, P::AWG3, Tr::LogC3),
+        ("logC4", "awgGen4", Curve::LogC4, P::AWG4, Tr::LogC4),
+    ] {
+        let peak = pm_media::interpret::camera_log_peak(engine).unwrap();
+        let mapped = read(json!({ "transfer": transfer, "primaries": primaries }));
+        let to709 = mul(&invert(&P::BT709.to_xyz()), &gamut.to_xyz());
+        let mut worst = 0f64;
+        for (a, b) in raw.chunks_exact(4).zip(mapped.chunks_exact(4)) {
+            let codes = [a[0], a[1], a[2]].map(|c| T::Srgb.to_linear(f64::from(c)));
+            let light = apply(&to709, codes.map(|c| curve.to_linear(c)));
+            let want = pm_color::perceptual::map(light, peak);
+            for c in 0..3 {
+                worst = worst.max((f64::from(b[c]) - T::Srgb.from_linear(want[c])).abs());
+            }
+        }
+        eprintln!("{transfer}: perceptual from {peak:.0} cd/m², max |Δ| {worst:.2e}");
+        assert!(worst < 2e-3, "{transfer}: {worst}");
+    }
+}
+
+/// A movie AVFoundation wrote in Apple Log 2 (an iPhone 17 Pro's log video,
+/// the `logs` atom naming Apple Wide Gamut) reads as Apple Log 2 with no
+/// interpretation and draws Apple's look: its 18 % grey as the look's grey.
+#[test]
+fn an_apple_log_2_movie_draws_apples_look_without_an_interpretation() {
+    use pm_reference::camera_log::Curve;
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/apple-log");
+    for file in ["apple-log-prores.mov", "apple-log-2-hevc.mov"] {
+        let path = dir.join(file);
+        let size = (64, 32);
+        let mut r = Renderer::headless().unwrap();
+        let (doc, res) = document(&path, size, 30.0, None);
+        let px = render(&mut r, &doc, size, 0.0, &res);
+        // Y' 492 of 10-bit video range, neutral chroma.
+        let code = (492.0 - 64.0) / 876.0;
+        let grey = pm_color::apple_log::look([Curve::AppleLog.to_linear(code); 3]);
+        // The look's codes are the working (display-encoded) values; a code
+        // of the 10-bit source moves them by about 1.5e-3.
+        let centre = &px[(16 * 64 + 32) * 4..][..3];
         for c in 0..3 {
-            worst_look = worst_look.max((f64::from(b[c]) - want[c]).abs());
-            worst_none = worst_none.max((f64::from(n[c]) - T::Srgb.from_linear(light[c])).abs());
+            assert!((f64::from(centre[c]) - grey[c]).abs() < 3e-3, "{file}: {centre:?} {grey:?}");
         }
     }
-    eprintln!("Apple Log look: max |Δ| {worst_look:.2e}; None: {worst_none:.2e}");
-    assert!(worst_look < 2e-3, "look {worst_look}");
-    assert!(worst_none < 5e-3, "none {worst_none}");
-    assert_ne!(look, none);
 }
 
 /// Anamorphic video fills the quad the document authors: the coded frame is

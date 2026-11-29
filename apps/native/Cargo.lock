@@ -5351,6 +5351,7 @@ dependencies = [
  "image",
  "libc",
  "md-5",
+ "pm-color",
  "pm-perf",
  "pm-protocol",
  "pm-time",

@@ -13,7 +13,8 @@
 //! ```json
 //! {
 //!   "primaries": "bt709" | "bt601_625" | "bt601_525" | "bt2020" | "displayP3" | "bt470M" |
-//!     "genericFilm" | "dciP3" | "ebu3213" | "sGamut3" | "sGamut3Cine" | "vGamut" | "awgGen3" | "awgGen4",
+//!     "genericFilm" | "dciP3" | "ebu3213" | "sGamut3" | "sGamut3Cine" | "vGamut" | "awgGen3" | "awgGen4" |
+//!     "appleWideGamut",
 //!   "transfer": "displayE" | "bt1886" | "sceneReferredBt709" | "linear" | "gamma22" | "pq" | "hlg" |
 //!     "appleLog" | "sLog3" | "vLog" | "logC3" | "logC4",
 //!   "matrix": "bt709" | "bt601" | "bt2020Ncl" | "identity",
@@ -109,7 +110,7 @@ pub struct Interpretation {
     /// (the default) or its SDR base only.
     pub gain_map: Option<crate::image::Rendition>,
     /// How an HDR or Apple Log source is tone mapped into an SDR project
-    /// ([`TONE_MAPPING`], an index of `pm_color::cst::SOURCE_TONE_MAPPING`);
+    /// ([`TONE_MAPPING`], an index of `pm_color::cst::TONE_MAPPING`);
     /// `None` is the source's default ([`default_tone_mapping`]).
     pub tone_mapping: Option<u32>,
     /// Set when the frames come from a converted copy of the asset's
@@ -372,9 +373,11 @@ impl Interpretation {
 }
 
 /// The stored names of the tone mappings, in
-/// `pm_color::cst::SOURCE_TONE_MAPPING`'s order: `perceptual` is the default
-/// for PQ and HLG (owner decision HDR-2), `appleLogRec709` for Apple Log. A
-/// project that stored a choice keeps it.
+/// `pm_color::cst::TONE_MAPPING`'s order: `perceptual` is the default
+/// for PQ and HLG (owner decision HDR-2) and for S-Log3, V-Log, LogC3 and
+/// LogC4 (as Resolve's Color Space Transform tone maps a camera log),
+/// `appleLogRec709` for Apple Log and Apple Log 2. A project that stored a
+/// choice keeps it; `none` keeps a log's scene light.
 pub const TONE_MAPPING: [&str; 8] = [
     "none",
     "bt2390",
@@ -396,10 +399,22 @@ pub const APPLE_LOG_TONE_MAPPING: u32 = 7;
 /// Interpret Footage chose none; `None` when it draws as it reads.
 pub fn default_tone_mapping(transfer: Transfer) -> Option<u32> {
     match transfer {
-        Transfer::Pq | Transfer::Hlg => Some(DEFAULT_TONE_MAPPING),
+        Transfer::Pq
+        | Transfer::Hlg
+        | Transfer::SLog3
+        | Transfer::VLog
+        | Transfer::LogC3
+        | Transfer::LogC4 => Some(DEFAULT_TONE_MAPPING),
         Transfer::AppleLog => Some(APPLE_LOG_TONE_MAPPING),
         _ => None,
     }
+}
+
+/// A camera log's content peak in cd/m²: the scene light of its top code
+/// (1.0) over SDR white (Apple Log: 12 × 203), at most PQ's 10,000.
+pub fn camera_log_peak(transfer: Transfer) -> Option<f64> {
+    let top = pm_color::camera_log::decode(transfer, 1.0)?;
+    Some((top * pm_color::tonemap::SDR_WHITE).min(10000.0))
 }
 
 const KNOWN: [&str; 14] = [
@@ -463,7 +478,7 @@ pub struct ToneMap {
     /// Peak luminance of the HDR content in cd/m² (L_HDR): 1000 for HLG;
     /// for PQ the mastering display's maximum when tagged, else 1000.
     pub peak_nits: f64,
-    /// `pm_color::cst::SOURCE_TONE_MAPPING` index: [`DEFAULT_TONE_MAPPING`]
+    /// `pm_color::cst::TONE_MAPPING` index: [`DEFAULT_TONE_MAPPING`]
     /// (perceptual) unless Interpret Footage chose another.
     pub method: u32,
 }
@@ -560,11 +575,10 @@ fn hdr_tone_map(transfer: Transfer, mastering: Option<&MasteringDisplay>) -> Opt
                 .map_or(1000.0, |l| l.min(10000.0)),
             method: DEFAULT_TONE_MAPPING,
         }),
-        // Scene light to 12 (Apple Log's top code) over SDR white.
-        Transfer::AppleLog => Some(ToneMap {
+        camera if pm_color::camera_log::is_log(camera) => Some(ToneMap {
             transfer,
-            peak_nits: 12.0 * 203.0,
-            method: APPLE_LOG_TONE_MAPPING,
+            peak_nits: camera_log_peak(camera)?,
+            method: default_tone_mapping(camera)?,
         }),
         _ => None,
     }
@@ -1033,6 +1047,24 @@ mod tests {
             1000.0
         );
         assert_eq!(hdr_tone_map(Transfer::DisplayE, None), None);
+    }
+
+    /// Every camera log takes a tone map in an SDR project: Apple's look
+    /// for Apple Log, perceptual for the others, each from its curve's top.
+    #[test]
+    fn camera_logs_tone_map_from_the_top_of_their_curve() {
+        let expect = [
+            (Transfer::AppleLog, APPLE_LOG_TONE_MAPPING, 12.0 * 203.0),
+            (Transfer::SLog3, DEFAULT_TONE_MAPPING, 38.42 * 203.0),
+            (Transfer::VLog, DEFAULT_TONE_MAPPING, 46.08 * 203.0),
+            (Transfer::LogC3, DEFAULT_TONE_MAPPING, 10000.0),
+            (Transfer::LogC4, DEFAULT_TONE_MAPPING, 10000.0),
+        ];
+        for (transfer, method, peak) in expect {
+            let t = hdr_tone_map(transfer, None).unwrap();
+            assert_eq!(t.method, method, "{transfer:?}");
+            assert!((t.peak_nits - peak).abs() < 0.01 * peak, "{transfer:?} {}", t.peak_nits);
+        }
     }
 
     fn other_profile(alpha: AlphaMode) -> crate::image::ImageColor {
