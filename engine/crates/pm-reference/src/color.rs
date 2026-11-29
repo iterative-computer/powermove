@@ -413,6 +413,13 @@ impl Primaries {
         b: [0.0991, -0.0308],
         white: D65,
     };
+    /// Apple Wide Gamut (Apple Log 2 white paper, 2025, as quoted).
+    pub const APPLE_WIDE_GAMUT: Primaries = Primaries {
+        r: [0.725, 0.301],
+        g: [0.221, 0.814],
+        b: [0.068, -0.076],
+        white: D65,
+    };
 
     /// ACES AP1 (S-2014-004), ACES white.
     pub const AP1: Primaries = Primaries {
