@@ -101,11 +101,14 @@ function browserPage(c: Context<Env>, nonce: string, csp: string) {
 
 const signInStyle = `
 .stack{display:flex;flex-direction:column;gap:8px;width:100%;margin-top:24px}
-.stack .button{margin-top:0;width:100%}
+.stack .button{margin-top:0;width:100%;border:0;font:inherit;font-weight:500;cursor:default}
+.foot a{color:var(--tx-2);text-underline-offset:3px}
+#status:empty{display:none}
+.or+.stack{margin-top:0}
 .button.quiet{background:transparent;color:var(--tx);box-shadow:inset 0 0 0 1px var(--line)}
 .button.quiet:hover{background:var(--line)}
 .button[disabled]{opacity:.5;pointer-events:none}
-.or{display:flex;align-items:center;gap:12px;margin:12px 0 4px;color:var(--tx-3);font-size:12px}
+.or{display:flex;align-items:center;gap:12px;width:100%;margin:16px 0;color:var(--tx-3);font-size:12px}
 .or::before,.or::after{content:"";flex:1;height:1px;background:var(--line)}
 input{width:100%;min-height:40px;padding:0 12px;border:0;border-radius:6px;background:var(--bg);color:var(--tx);font:inherit;box-shadow:inset 0 0 0 1px var(--line)}
 input:focus-visible{outline:0;box-shadow:inset 0 0 0 1px var(--tx-3)}
