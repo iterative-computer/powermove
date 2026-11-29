@@ -424,6 +424,13 @@ pub struct Host {
     /// Select part of the screen is up: the popover stepped aside for it and
     /// is not dismissed by the editor taking key meanwhile.
     agent_picking: bool,
+    /// Open floating "Tell the agent…" steer popover for this editor (at most one).
+    pub(crate) steer_window: Option<AnyWindowHandle>,
+    /// True while a deferred open of the steer popover is already queued.
+    pub(crate) steer_opening: bool,
+    /// When the steer popover last closed on outside click, so the same click
+    /// on the toolbar pill does not immediately reopen it.
+    pub(crate) steer_dismissed: Option<std::time::Instant>,
     /// The Settings page the next show asks for (Keyboard Shortcuts…).
     pub settings_page: Option<String>,
     /// The development switch's Powermove harness is on: the Agent panel's
@@ -505,6 +512,11 @@ impl Controller {
             runtime.close();
         }
         let windows = std::mem::take(&mut self.builtins.windows);
+        if let Some(steer) = self.builtins.steer_window.take() {
+            let _ = steer.update(cx, |_, w, _| w.remove_window());
+        }
+        self.builtins.steer_opening = false;
+        self.builtins.steer_dismissed = None;
         // The Settings window stays open across the restart: its chrome,
         // where its back and forward go, and that this editor hosts it.
         if let Some(form) = &mut self.builtins.settings_form {
@@ -2135,10 +2147,11 @@ impl Controller {
         let undo_document = self.session.as_ref()
             .and_then(|s| self.kernel.published(&s.project))
             .map(|view| view.snapshot.doc_id);
-        if was_working && !working
-            && let Some((session, document)) = self.session.as_ref().zip(undo_document)
-        {
-            self.mcp.finish_builtin_turn(&session.project, document);
+        if was_working && !working {
+            self.close_agent_steer(cx);
+            if let Some((session, document)) = self.session.as_ref().zip(undo_document) {
+                self.mcp.finish_builtin_turn(&session.project, document);
+            }
         }
         let undo_available = self.session.as_ref().zip(undo_document)
             .is_some_and(|(session, document)| self.mcp.latest_turn(&session.project, document).is_some());
@@ -2776,6 +2789,7 @@ impl Controller {
         cx.notify();
     }
     pub(crate) fn open_agent_from_launcher(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_agent_steer(cx);
         if self.builtins.agent_docked || self.builtins.agent_parked {
             self.host.borrow().send_command("panel:activate:agent", vec![]);
         } else {
@@ -2785,6 +2799,7 @@ impl Controller {
 
     /// View ▸ Agent and its shortcut toggle the popover or parked panel.
     pub fn toggle_agent(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_agent_steer(cx);
         if self.builtins.agent_docked {
             self.builtins.agent_parked = true;
             self.host.borrow().send_command("panel:park:agent", vec![]);

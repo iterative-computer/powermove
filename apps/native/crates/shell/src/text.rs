@@ -447,6 +447,23 @@ impl TextField {
         }
         self.set_value(value, cx);
     }
+    /// Desired height for a `TextKind::Composer` field, growing with wrapped
+    /// lines up to `max_lines` before scrolling internally.
+    pub fn composer_height_capped(&self, window: &mut Window, max_lines: f32) -> f32 {
+        let lines = self
+            .lines(window)
+            .max(self.value.lines().count() as f32)
+            .max(1.)
+            .min(max_lines);
+        // Each line as the editor spaces it (v1's 1.5), and its inset above and below.
+        let line = self.tokens.typography.body
+            * gpui_macos::native_text::COMPOSER_LEADING as f32;
+        (lines * line + 2. * COMPOSER_TEXT_ORIGIN.1).max(self.tokens.metrics.hit)
+    }
+    /// Desired height for a `TextKind::Composer` field up to `tokens.metrics.composer_max_lines`.
+    pub fn composer_height(&self, window: &mut Window) -> f32 {
+        self.composer_height_capped(window, self.tokens.metrics.composer_max_lines)
+    }
     /// Send and Return sample the same native editor. Marked input belongs to
     /// the input method until the person commits it.
     pub fn composer_submission(&mut self) -> Option<String> {
@@ -611,17 +628,7 @@ impl Render for TextField {
             .when(self.fill, |d| d.h_full())
             .when(!self.fill, |d| {
                 d.h(px(if self.kind == TextKind::Composer {
-                    // Grows with its lines, up to the composer's limit.
-                    let lines = composer
-                        .unwrap_or(1.)
-                        .max(self.value.lines().count() as f32)
-                        .max(1.)
-                        .min(self.tokens.metrics.composer_max_lines);
-                    // Each line as the editor spaces it (v1's 1.5), and
-                    // its inset above and below.
-                    let line = self.tokens.typography.body
-                        * gpui_macos::native_text::COMPOSER_LEADING as f32;
-                    (lines * line + 2. * COMPOSER_TEXT_ORIGIN.1).max(self.tokens.metrics.hit)
+                    self.composer_height(window)
                 } else if self.inline_name {
                     f32::from(window.line_height())
                 } else if bare {
