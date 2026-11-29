@@ -58,3 +58,21 @@ c848300241fef98b3c369c73471d65610710f184:src/extensions/keymap-default/keymap.te
 375abe6b02844d4c179c40a32f7f652bb79cb509:apps/native/vendor/fx/src/gateway/host_stream_provider.zig:generic-api-key:862
 375abe6b02844d4c179c40a32f7f652bb79cb509:apps/native/vendor/fx/src/core/shared/text_utils.zig:generic-api-key:2492
 375abe6b02844d4c179c40a32f7f652bb79cb509:apps/native/vendor/fx/src/core/workspace/capture_store.zig:generic-api-key:5432
+
+# vendor/fx (Apache-2.0, vendored 2026-11-24 in 36a9c4baf): synthetic keys inside fx test blocks that exercise its own
+# secret masking (sk-live…, gho_42…, gw-key…, 001122… hex keys, an acct_fixture JWT). Reviewed 2026-11-28; not credentials.
+36a9c4baf2c3c144d6dcd19db023fb116f1adbc6:apps/native/vendor/fx/src/core/agent/runtime/execution_memory.zig:generic-api-key:2162
+36a9c4baf2c3c144d6dcd19db023fb116f1adbc6:apps/native/vendor/fx/src/core/agent/runtime/execution_memory.zig:generic-api-key:2208
+36a9c4baf2c3c144d6dcd19db023fb116f1adbc6:apps/native/vendor/fx/src/core/app/trace_report.zig:generic-api-key:4578
+36a9c4baf2c3c144d6dcd19db023fb116f1adbc6:apps/native/vendor/fx/src/core/app/trace_report.zig:generic-api-key:6167
+36a9c4baf2c3c144d6dcd19db023fb116f1adbc6:apps/native/vendor/fx/src/core/app/trace_report.zig:generic-api-key:6304
+36a9c4baf2c3c144d6dcd19db023fb116f1adbc6:apps/native/vendor/fx/src/core/app/trace_report.zig:generic-api-key:6400
+36a9c4baf2c3c144d6dcd19db023fb116f1adbc6:apps/native/vendor/fx/src/core/auth/credentials.zig:generic-api-key:1814
+36a9c4baf2c3c144d6dcd19db023fb116f1adbc6:apps/native/vendor/fx/src/core/mcp_host/owner.zig:generic-api-key:1428
+36a9c4baf2c3c144d6dcd19db023fb116f1adbc6:apps/native/vendor/fx/src/core/mcp_host/owner_core.zig:generic-api-key:678
+36a9c4baf2c3c144d6dcd19db023fb116f1adbc6:apps/native/vendor/fx/src/core/mcp_host/owner_wire.zig:generic-api-key:812
+36a9c4baf2c3c144d6dcd19db023fb116f1adbc6:apps/native/vendor/fx/src/core/shared/text_utils.zig:generic-api-key:2492
+36a9c4baf2c3c144d6dcd19db023fb116f1adbc6:apps/native/vendor/fx/src/core/workspace/capture_retention.zig:generic-api-key:1236
+36a9c4baf2c3c144d6dcd19db023fb116f1adbc6:apps/native/vendor/fx/src/core/workspace/capture_retention.zig:generic-api-key:1516
+36a9c4baf2c3c144d6dcd19db023fb116f1adbc6:apps/native/vendor/fx/src/core/workspace/capture_store.zig:generic-api-key:5432
+36a9c4baf2c3c144d6dcd19db023fb116f1adbc6:apps/native/vendor/fx/src/gateway/host_stream_provider.zig:generic-api-key:862
