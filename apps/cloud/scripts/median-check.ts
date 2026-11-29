@@ -26,3 +26,5 @@ check(r.status === 200 && body?.connected === true, `bearer GET connects (${r.st
 check(body?.tools === TOOLS.length, `manifest has ${TOOLS.length} tools (${body?.tools})`);
 check(r.headers.get('cache-control')?.includes('no-store') ?? false, 'bearer GET: Cache-Control no-store');
 if (failures.length) process.exit(1);
+
+export {};

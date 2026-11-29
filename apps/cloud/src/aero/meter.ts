@@ -22,7 +22,7 @@ import { and, eq, inArray, sql } from 'drizzle-orm';
 import type { LanguageModelUsage, TextStreamPart, ToolSet } from 'ai';
 import type { Data } from '../db/client';
 import { aeroBlocks, creditLedger } from '../db/schema';
-import { lockBalance, periodBalance, spendingPeriod } from '../billing/ledger';
+import { lockBalance, periodBalance, refusal, spendingPeriod } from '../billing/ledger';
 import { type AeroModel, type Metered, modelById } from './catalogue';
 import { type Pricing, ceilingRates, cost } from './pricing';
 import type { Emit } from '../telemetry';
@@ -238,7 +238,7 @@ export class Meter {
       // Under the account's lock (which period changes take too), the period by the database clock.
       await lockBalance(tx, userId);
       const now = await spendingPeriod(tx, userId);
-      if (!now) throw new V2Error(402, 'credits_exhausted');
+      if (!now) throw new V2Error(402, await refusal(tx, userId));
       // An account under review (a settled cost once passed its hold) gets nothing until someone clears it.
       const [blocked] = await tx.select({ userId: aeroBlocks.userId }).from(aeroBlocks).where(eq(aeroBlocks.userId, userId)).limit(1);
       if (blocked) throw new V2Error(403, 'account_review');

@@ -12,7 +12,7 @@
 Make it yours while you edit. A free, open-source motion and video editor for Apple silicon Macs —<br>
 ask an agent to build any effect, tool, or panel right inside the app.
 
-[Website](https://trypowermove.com) · [Download for Mac](https://github.com/iterative-computer/powermove/releases/latest) · [Discord](https://discord.gg/6ebptZF3Ch)
+[Website](https://trypowermove.com) · [Download for Mac](https://github.com/iterative-computer/powermove/releases/latest) · [Discord](https://discord.gg/5N7Pum4bEN)
 
 [![macOS on Apple silicon](https://img.shields.io/badge/macOS-Apple%20silicon-111111?style=flat-square&logo=apple)](https://trypowermove.com)
 [![Rust 1.96.1](https://img.shields.io/badge/Rust-1.96.1-111111?style=flat-square&logo=rust)](apps/native/rust-toolchain.toml)
@@ -68,11 +68,11 @@ Coming from Powermove 1? On first launch, Powermove copies your library and exte
 
 ## Agents and plans
 
-Powermove works with its built-in **Aerolite** agent as well as your own **Claude Code** or **Codex** subscription. Every agent edits through the same undoable tool layer and renders frames to inspect its own work.
+Powermove works with its built-in **Aero** agent as well as your own **Claude Code** or **Codex** subscription. Every agent edits through the same undoable tool layer and renders frames to inspect its own work.
 
 | Agent | What it is | Sign-in |
 | --- | --- | --- |
-| **Aerolite** | Powermove's built-in AI agent. Pick a model and effort level per thread. | Powermove account (Aerolite plan) |
+| **Aero** | Powermove's built-in AI agent. Pick a model and effort level per thread. | Powermove account (Aerolite plan) |
 | **Claude Code** | Anthropic's coding agent, bundled with the app. | Your own Claude Code subscription |
 | **Codex** | OpenAI's coding agent, bundled with the app. | Your own Codex subscription |
 
@@ -121,13 +121,13 @@ flowchart TB
     panels["<b>Built-in panels</b><br/>timeline · viewer · inspector · effects<br/>export · agent · color · easing · project"]
     mods["<b>Your extensions</b><br/>v4 API, plus Powermove 1 compatibility"]
     v8["<b>Extension runtime</b><br/>V8 isolates, sandbox enabled"]
-    agents["<b>Agents</b><br/>Aerolite · Claude Code · Codex"]
+    agents["<b>Agents</b><br/>Aero · Claude Code · Codex"]
     mcp["<b>Tool layer</b><br/>typed, undoable MCP tools"]
     kernel["<b>Kernel</b><br/>single writer: document, transactions,<br/>history, journal, library"]
     engine["<b>Engine</b><br/>Metal renderer · media · audio · text · 3D · export"]
   end
   store["<b>Store helper</b><br/>sandboxed process per Store extension"]
-  cloud["<b>Powermove Cloud</b><br/>accounts · Store registry · billing · Aerolite"]
+  cloud["<b>Powermove Cloud</b><br/>accounts · Store registry · billing · Aero"]
 
   shell --> panels
   panels --> v8
@@ -137,7 +137,7 @@ flowchart TB
   kernel --> engine
   mods -.-> store
   store -.-> cloud
-  agents -.->|Aerolite| cloud
+  agents -.->|Aero| cloud
 ```
 
 The kernel is the single writer to every project. Panels, extensions, and agents all commit through typed transactions, so a drag on the timeline and a multi-step agent edit share one history and one undo stack.
@@ -152,9 +152,9 @@ Further reading: [native engine design](docs/rust-engine.md) ·
 ```text
 apps/
   native/        The macOS app: Rust workspace (crates/), in-app JS (js/), vendored GPUI,
-                 taffy, and Aerolite's core (vendor/), plus bundle and packaging scripts
+                 taffy, and Aero's core (vendor/), plus bundle and packaging scripts
   cloud/         Powermove Cloud: Hono Worker on Cloudflare for accounts, Store, billing
-                 (Stripe), and Aerolite
+                 (Stripe), and Aero
   www/           trypowermove.com, a prerendered SvelteKit site on Cloudflare Workers
   admin/         Admin panel, SvelteKit on Cloudflare Workers
 engine/          The native engine (second Rust workspace): Metal render, media, audio,
@@ -208,7 +208,7 @@ for d in v4 compat remote-dom; do (cd "apps/native/js/$d" && bun install); done
 # Powermove's LGPL-only FFmpeg, built reproducibly from checksummed sources
 PM_FFMPEG_OUT="$PM_FFMPEG_DIR" engine/third_party/ffmpeg/build.sh
 
-# Pinned Zig for Aerolite's core (without it, Aerolite builds as an unavailable stub)
+# Pinned Zig for Aero's core (without it, Aero builds as an unavailable stub)
 apps/native/vendor/fx/install-zig.sh
 ```
 
@@ -256,7 +256,7 @@ The local cloud stack requires Docker. See [apps/cloud/README.md](apps/cloud/REA
 
 ## Contributing
 
-Issues and pull requests are welcome. For larger changes, open an issue or stop by [Discord](https://discord.gg/6ebptZF3Ch) first.
+Issues and pull requests are welcome. For larger changes, open an issue or stop by [Discord](https://discord.gg/5N7Pum4bEN) first.
 
 - Work on a branch (`feat/…`, `fix/…`), not directly on `main`. Pull requests are merged rather than squashed, so keep each commit self-contained.
 - Run checks for what you changed: `cargo fmt`, `cargo clippy`, and `cargo test` for Rust; `bun run typecheck` and `bun run test` for JavaScript.

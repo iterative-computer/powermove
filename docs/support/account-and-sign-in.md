@@ -73,10 +73,13 @@ When you delete your account:
 
 - your account and its sign-ins end,
 - your list of installed extensions is deleted,
+- an Aerolite subscription is cancelled in Stripe right away, so you are not charged again,
 - your plan and credit records in Powermove are removed,
 - extensions you published stay on the Store under your handle.
 
-**If you have an Aerolite plan, cancel it first** with Manage Billing in Settings › Account. Deleting your account does not cancel the subscription with Stripe on its own. If you already deleted your account and are still being charged, Mallo hands this to the team.
+Cancelling on delete ends the plan at once: the rest of the current period and its credits are gone, and nothing is refunded automatically. If you want to use the period you paid for, cancel with Manage Billing… first and delete your account after the period ends.
+
+If Powermove can't reach Stripe to cancel the subscription, it doesn't delete the account. Try again in a few minutes. If it keeps failing, Mallo hands this to the team.
 
 ## Can I change my email address?
 

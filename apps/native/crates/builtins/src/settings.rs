@@ -1394,6 +1394,7 @@ pub(crate) fn aerolite_subscription_row(cloud: &Value) -> Value {
         let included = billing["credits"]["included"].as_u64();
         row["actionLabel"] = json!("Manage…");
         row["detail"] = json!(match (remaining, included) {
+            _ if billing["status"] == "past_due" => format!("{plan} · Payment failed"),
             (Some(rem), Some(inc)) if inc > 0 => format!(
                 "{plan} · {} of {} credits left",
                 pm_agents::inference::grouped(rem),
@@ -1942,6 +1943,17 @@ mod cloud_tests {
         assert_eq!(active["action"], "settings.show-account");
         assert_eq!(active["actionLabel"], "Manage…");
         assert_eq!(active["detail"], "Aerolite · 812 of 1,000 credits left");
+        let mut due = json!({"signedIn": true, "billing": {"state": "ready", "subscribed": true,
+            "status": "past_due", "plan": {"name": "Aerolite"}, "credits": {"included": 0, "remaining": 0}}});
+        assert_eq!(
+            aerolite_subscription_row(&due)["detail"],
+            "Aerolite · Payment failed"
+        );
+        due["billing"]["status"] = json!("active");
+        assert_eq!(
+            aerolite_subscription_row(&due)["detail"],
+            "Aerolite · Active"
+        );
     }
     #[test]
     fn powermove_account_rows_follow_the_session() {

@@ -304,5 +304,5 @@
     {/each}
   </div>
 
-  <p class="pricing-fine">Prices in US dollars. Credits pay for Aerolite’s inference.</p>
+  <p class="pricing-fine">Prices in US dollars. Credits pay for Aero’s inference.</p>
 </section>

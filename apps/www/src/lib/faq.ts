@@ -5,7 +5,7 @@ import type { Qa } from './site';
 export const HOME_FAQ: Qa[] = [
   {
     q: 'What is Powermove?',
-    a: 'Powermove is a free, open-source video and motion editor for Apple silicon Macs that you can customize with AI. Use Aerolite’s built-in agent, or connect your own Claude Code or Codex account, to add extensions, restyle the workspace, and build custom effects.',
+    a: 'Powermove is a free, open-source video and motion editor for Apple silicon Macs that you can customize with AI. Use the built-in Aero agent, or connect your own Claude Code or Codex account, to add extensions, restyle the workspace, and build custom effects.',
   },
   {
     q: 'What is a malleable video editor?',
@@ -13,7 +13,7 @@ export const HOME_FAQ: Qa[] = [
   },
   {
     q: 'Can I make motion graphics with Claude or Codex?',
-    a: 'Yes. Powermove works with its built-in Aerolite agent as well as Claude Code, Codex, or any OpenAI-compatible model. Describe what you want in the agent panel and it edits layers, keyframes, and effects through the same undoable tools you use — and if an effect doesn’t exist yet, it can build one.',
+    a: 'Yes. Powermove works with its built-in Aero agent as well as Claude Code and Codex. Describe what you want in the agent panel and it edits layers, keyframes, and effects through the same undoable tools you use — and if an effect doesn’t exist yet, it can build one.',
   },
   {
     q: 'Is Powermove free?',
@@ -33,6 +33,6 @@ export const HOME_FAQ: Qa[] = [
   },
   {
     q: 'Do my projects leave my Mac?',
-    a: 'No. Your projects, media, and renders stay local on your Mac. Only your prompts are sent to the AI provider you choose — and with a local model, nothing leaves your machine.',
+    a: 'No. Your projects, media, and renders stay local on your Mac. Only your prompts are sent to the AI provider you choose.',
   },
 ];

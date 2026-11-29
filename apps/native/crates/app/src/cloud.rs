@@ -1972,7 +1972,7 @@ pub fn delete_account(owner: Retained<NSWindow>, cx: &mut App) {
             let pending = cx
                 .global::<Cloud>()
                 .worker
-                .submit(|host| host.delete_account());
+                .submit(|host| Ok(host.delete_account().map_err(|e| e.to_string())));
             let Ok(pending) = pending else {
                 return;
             };
@@ -1980,11 +1980,17 @@ pub fn delete_account(owner: Retained<NSWindow>, cx: &mut App) {
                 let result = wait(pending, cx).await;
                 cx.update(|cx| {
                     let cloud = cx.global_mut::<Cloud>();
-                    if result.is_some() {
-                        cloud.signed_in = false;
-                        cloud.account = None;
-                    } else {
-                        crate::alert::note(&explain_settings("api:unknown"), "");
+                    match result {
+                        Some(Ok(())) => {
+                            cloud.signed_in = false;
+                            cloud.account = None;
+                        }
+                        Some(Err(error))
+                            if let Some(words) = copy::delete_account_failed(&error) =>
+                        {
+                            crate::alert::note(words, "");
+                        }
+                        _ => crate::alert::note(&explain_settings("api:unknown"), ""),
                     }
                     changed(cx);
                 });
