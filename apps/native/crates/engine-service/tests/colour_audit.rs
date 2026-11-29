@@ -841,6 +841,8 @@ const S_GAMUT3_CINE: [[f64; 2]; 3] = [[0.766, 0.275], [0.225, 0.800], [0.089, -0
 const V_GAMUT: [[f64; 2]; 3] = [[0.730, 0.280], [0.165, 0.840], [0.100, -0.030]];
 const AWG3: [[f64; 2]; 3] = [[0.6840, 0.3130], [0.2210, 0.8480], [0.0861, -0.1020]];
 const AWG4: [[f64; 2]; 3] = [[0.7347, 0.2653], [0.1424, 0.8576], [0.0991, -0.0308]];
+/// Apple Wide Gamut (Apple Log 2 white paper, 2025, as quoted).
+const APPLE_WIDE_GAMUT: [[f64; 2]; 3] = [[0.725, 0.301], [0.221, 0.814], [0.068, -0.076]];
 
 /// Apple Log Profile White Paper (2023).
 fn apple_log(v: f64) -> f64 {
@@ -1322,7 +1324,7 @@ fn camera_log_converts_as_each_vendor_publishes() {
     let m = media(&[("clip", &path)]);
     let to709 = |g: [[f64; 2]; 3]| mul(&invert(&to_xyz(REC709)), &to_xyz(g));
     // (name, CST gamut, CST transfer, interpret primaries, transfer, curve, gamut)
-    let cameras: [Camera; 5] = [
+    let cameras: [Camera; 6] = [
         (
             "Apple Log / Rec.2020",
             2.,
@@ -1331,6 +1333,15 @@ fn camera_log_converts_as_each_vendor_publishes() {
             "appleLog",
             apple_log,
             REC2020,
+        ),
+        (
+            "Apple Log 2 / Apple Wide Gamut",
+            12.,
+            9.,
+            "appleWideGamut",
+            "appleLog",
+            apple_log,
+            APPLE_WIDE_GAMUT,
         ),
         (
             "S-Log3 / S-Gamut3.Cine",
@@ -1362,11 +1373,17 @@ fn camera_log_converts_as_each_vendor_publishes() {
                 linear.map(|l| srgb_encode(l.clamp(0., 1.)))
             })
             .collect();
+        // Tone Mapping None: the curve as published (the effect's default,
+        // Perceptual, tone maps a log for an SDR display; checked below).
         let cst = fx(
             "cst",
             "colorSpaceTransform",
             1,
-            &[("inputGamut", gamut), ("inputTransfer", transfer)],
+            &[
+                ("inputGamut", gamut),
+                ("inputTransfer", transfer),
+                ("toneMapping", 0.),
+            ],
         );
         // The effect reads the layer from working storage: half float in a
         // 16-bit project (the codes rounded to 11 significant bits, under
@@ -1385,7 +1402,7 @@ fn camera_log_converts_as_each_vendor_publishes() {
                 json!({"clip": video_asset("clip", "log.mkv", None)}),
                 json!({"colorDepth": depth}),
             );
-            let got = patch_means(&png16(&doc, &m, dir.path(), &format!("cst-{trc}")), W, H);
+            let got = patch_means(&png16(&doc, &m, dir.path(), &format!("cst-{prim}-{depth}")), W, H);
             audit.patches(
                 &format!("CST {name} → Rec.709 sRGB ({depth}-bit project)"),
                 &expected,
@@ -1404,8 +1421,43 @@ fn camera_log_converts_as_each_vendor_publishes() {
                 Some(json!({"primaries": prim, "transfer": trc, "toneMapping": "none"})))}),
             json!({}),
         );
-        let got = patch_means(&png16(&doc, &m, dir.path(), &format!("interp-{trc}")), W, H);
+        let got = patch_means(&png16(&doc, &m, dir.path(), &format!("interp-{prim}")), W, H);
         audit.patches(&format!("Interpret {name}"), &expected, &got, 0.0008);
+
+        // Tone mapped for an SDR project, the two ways a colourist reaches it
+        // (Interpret Footage's default; the transform's Perceptual, or its
+        // Apple Log look for Apple Log): one picture.
+        let (tone, label) = if trc == "appleLog" {
+            (7., "Apple Log look")
+        } else {
+            (6., "Perceptual")
+        };
+        let tone_doc = |effects: Vec<Value>, interpret: Option<Value>| {
+            document(
+                vec![clip_layer("clip", effects)],
+                vec![],
+                json!({"clip": video_asset("clip", "log.mkv", interpret)}),
+                json!({"colorDepth": 32}),
+            )
+        };
+        let by_effect = tone_doc(
+            vec![fx(
+                "cst",
+                "colorSpaceTransform",
+                1,
+                &[("inputGamut", gamut), ("inputTransfer", transfer), ("toneMapping", tone)],
+            )],
+            None,
+        );
+        let by_interpret = tone_doc(vec![], Some(json!({"primaries": prim, "transfer": trc})));
+        let effect = patch_means(&png16(&by_effect, &m, dir.path(), &format!("cst-tone-{prim}")), W, H);
+        let footage = patch_means(&png16(&by_interpret, &m, dir.path(), &format!("interp-tone-{prim}")), W, H);
+        audit.patches(
+            &format!("CST {label} = Interpret Footage default, {name}"),
+            &footage,
+            &effect,
+            0.0008,
+        );
     }
     // A camera LUT on interpreted footage: Input Space LogC3 (AWG3) turns
     // the working picture back into LogC3 codes for a table made for them
@@ -1433,7 +1485,9 @@ fn camera_log_converts_as_each_vendor_publishes() {
         vec![clip_layer("clip", vec![camera])],
         vec![],
         json!({
-            "clip": video_asset("clip", "log.mkv", Some(json!({"primaries": "awgGen3", "transfer": "logC3"}))),
+            // Tone Mapping None: the LUT reads scene light (an SDR project
+            // otherwise tone maps the log first).
+            "clip": video_asset("clip", "log.mkv", Some(json!({"primaries": "awgGen3", "transfer": "logC3", "toneMapping": "none"}))),
             "lut": {"id": "lut", "name": "LogC3-to-Rec709.cube", "kind": "lut", "format": "cube"},
         }),
         json!({}),
