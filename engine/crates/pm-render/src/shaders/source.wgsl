@@ -229,14 +229,15 @@ fn to_working(input: vec3<f32>) -> vec3<f32> {
     }
     if (P.tone.z == 1.0) {
         // A camera log source in an SDR project: scene light in Rec.709 to
-        // Apple's look (Apple Log's default), perceptual (the other logs'),
-        // or another method on that light placed at SDR white; None keeps
+        // Apple's look (Apple Log's default), perceptual (the other logs':
+        // the SDR system OOTF to display light, then the shoulder), or
+        // another method on that light placed at SDR white; None keeps
         // scene light.
         let method = u32(P.tone.x + 0.5);
         if (method == 7u) {
             l = pm_e_decode3(pm_apple_log_sdr(l));
         } else if (method == 6u) {
-            l = pm_perceptual_sdr(l, P.hdr.x);
+            l = pm_perceptual_scene_sdr(l, P.hdr.x);
         } else if (method != 0u) {
             l = pm_cst_tone_sdr(l * 203.0, method, P.hdr.x, P.tone.y);
         }

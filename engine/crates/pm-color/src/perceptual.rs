@@ -32,8 +32,19 @@
 //!    cube; in between the two blend smoothly. Both lie inside, so the result
 //!    does.
 //!
-//! [`map`] is the f64 reference; [`wgsl`] defines `pm_perceptual_sdr`, the
-//! same steps in f32.
+//! Scene-referred light (a camera or ACES log, 0.18 mid grey) is first
+//! taken to display light by the SDR system OOTF ([`scene_to_display`]):
+//! the BT.709 OETF gives the Rec.709 signal a camera's Rec.709 output,
+//! Resolve's forward OOTF and the makers' LUTs write, and the engine shows
+//! that signal as it shows every Rec.709 code (the working display curve;
+//! SDR files are retagged, never re-encoded). It puts 18 % scene grey at
+//! code 0.409 (104 of 255; on a BT.1886 display 11.7 % light) instead of
+//! 0.18 light (code 118), and is applied to luminance, so chromaticity
+//! stays the shoulder's. [`map_scene`] is that and [`map`]; display light
+//! (PQ, HLG after BT.2100's own OOTF) takes [`map`] alone.
+//!
+//! [`map`] is the f64 reference; [`wgsl`] defines `pm_perceptual_sdr` and
+//! `pm_perceptual_scene_sdr`, the same steps in f32.
 
 use crate::tonemap::{SDR_WHITE, pq_eotf, pq_inverse_eotf};
 
@@ -53,8 +64,11 @@ pub const BLEND_START: f64 = 1.0;
 pub const BLEND_END: f64 = 1.5;
 /// OKLab chroma below which a colour is neutral (above f32 round-off).
 const NEUTRAL: f64 = 1e-5;
-/// Bisection steps of the search along the OKLab ray.
-pub const BISECTIONS: u32 = 20;
+/// Bisection steps of the search along the OKLab ray: 24 resolves it to
+/// 6e-8, f32's own precision, so the GPU's f32 and this f64 reference take
+/// the same steps and agree near black (20 left 1e-6, two thirds of a
+/// 10-bit code on a gamma 2.4 output's sub-blacks).
+pub const BISECTIONS: u32 = 24;
 
 /// Rec.709 luminance.
 const Y709: [f64; 3] = [0.2126, 0.7152, 0.0722];
@@ -93,6 +107,41 @@ pub fn oklab(c: [f64; 3]) -> [f64; 3] {
 /// OKLab to linear Rec.709.
 pub fn oklab_inverse(lab: [f64; 3]) -> [f64; 3] {
     mul(&M1_INV, mul(&M2_INV, lab).map(|v| v * v * v))
+}
+
+/// The SDR system OOTF on relative luminance: the BT.709 OETF's code, as
+/// display light through the working display curve (the engine's reading
+/// of a Rec.709 code). Scene 1.0 stays 1.0; above it both curves continue,
+/// so highlights stay ordered for the shoulder.
+pub fn system_ootf(y: f64) -> f64 {
+    if y <= 0.0 {
+        return y;
+    }
+    crate::transfer::display_decode(crate::transfer::bt709_oetf(y))
+}
+
+/// Scene light (linear Rec.709, 0.18 mid grey) to SDR display light:
+/// [`system_ootf`] on Rec.709 luminance, every component scaled alike.
+pub fn scene_to_display(c: [f64; 3]) -> [f64; 3] {
+    let y = Y709[0] * c[0] + Y709[1] * c[1] + Y709[2] * c[2];
+    if y <= 0.0 {
+        return c;
+    }
+    let k = system_ootf(y) / y;
+    c.map(|v| v * k)
+}
+
+/// The display peak of scene light whose peak is `scene_peak` cd/m² (its
+/// relative light × 203), capped at PQ's 10,000 cd/m².
+pub fn display_peak(scene_peak: f64) -> f64 {
+    (system_ootf(scene_peak / SDR_WHITE) * SDR_WHITE).min(10000.0)
+}
+
+/// Scene light (linear Rec.709 relative to SDR white, 0.18 mid grey) whose
+/// peak is `scene_peak` cd/m² to SDR linear Rec.709: [`scene_to_display`],
+/// then [`map`] from [`display_peak`].
+pub fn map_scene(c: [f64; 3], scene_peak: f64) -> [f64; 3] {
+    map(scene_to_display(c), display_peak(scene_peak))
 }
 
 /// The luminance curve: relative luminance `x` (1 = SDR white) of content
@@ -271,6 +320,21 @@ fn pm_perceptual_sdr(c: vec3<f32>, peak: f32) -> vec3<f32> {{
     let w = smoothstep({blend0}, {blend1}, r);
     return clamp(mix(line, ray, w), vec3<f32>(0.0), vec3<f32>(1.0));
 }}
+
+// Scene light to SDR: the system OOTF (the BT.709 OETF's code as display
+// light) on luminance, then pm_perceptual_sdr from the scene peak's display
+// peak.
+fn pm_system_ootf(y: f32) -> f32 {{
+    if (!(y > 0.0)) {{ return y; }}
+    let e = select(1.099 * pow(y, 0.45) - 0.099, 4.5 * y, y < 0.018);
+    return select(pow((e + 0.055) / 1.055, 2.4), e / 12.92, e <= 0.04045);
+}}
+
+fn pm_perceptual_scene_sdr(c: vec3<f32>, peak: f32) -> vec3<f32> {{
+    let y = dot(c, vec3<f32>({y0}, {y1}, {y2}));
+    let d = select(c, c * (pm_system_ootf(y) / y), y > 0.0);
+    return pm_perceptual_sdr(d, min(pm_system_ootf(peak / {white}) * {white}, 10000.0));
+}}
 "#,
         m1 = m(M1),
         m2 = m(M2),
@@ -355,6 +419,11 @@ vec3 pm_perceptual_sdr(vec3 c,float peak){{
  for(int i=0;i<{bisections};i++){{float mid=(lo+hi)/2.;if(pm_perceptual_distance(g0,pm_oklab_inverse(vec3(l0,0.,0.)+mid*d))<=goal)lo=mid;else hi=mid;}}
  vec3 ray=pm_oklab_inverse(vec3(l0,0.,0.)+lo*d);
  return clamp(mix(line,ray,smoothstep({blend0},{blend1},r)),0.,1.);}}
+float pm_system_ootf(float y){{if(!(y>0.))return y;float e=y<.018?4.5*y:1.099*pow(y,.45)-.099;return e<=.04045?e/12.92:pow((e+.055)/1.055,2.4);}}
+vec3 pm_perceptual_scene_sdr(vec3 c,float peak){{
+ float y=dot(c,vec3({y0},{y1},{y2}));
+ vec3 d=y>0.?c*(pm_system_ootf(y)/y):c;
+ return pm_perceptual_sdr(d,min(pm_system_ootf(peak/{white})*{white},10000.));}}
 "#,
         m1 = m(M1),
         m2 = m(M2),
@@ -707,5 +776,42 @@ mod tests {
         let pq = to_working_light(HdrSignal::Pq, [pq_inverse_eotf(203.0); 3]);
         let (a, b) = (map(hlg, HLG_PEAK), map(pq, HLG_PEAK));
         assert!((a[0] - b[0]).abs() < 2e-3, "{a:?} {b:?}");
+    }
+
+    /// Scene light takes the SDR system OOTF before the shoulder: 18 % scene
+    /// grey lands on the BT.709 OETF's code 0.409, 104 of 255 (ARRI's
+    /// Rec.709 LUTs give 102, Panasonic's 108; on BT.1886 that is 11.7 %
+    /// light, and HLG's own BT.2100 chain and BT.2408's PQ grey put it at 26
+    /// of 203 cd/m², 12.8 %), for every camera peak. Chromaticity is kept,
+    /// highlights still reach white at the peak, and the ramp is monotonic.
+    #[test]
+    fn scene_mid_grey_lands_where_the_standard_puts_it() {
+        assert_eq!(system_ootf(0.0), 0.0);
+        assert!((system_ootf(1.0) - 1.0).abs() < 1e-12);
+        for peak in [1000.0, 7799.0, 9355.0, 10000.0] {
+            let grey = map_scene([0.18; 3], peak);
+            for v in grey {
+                let code = crate::transfer::display_encode(v);
+                assert!((code - 0.409).abs() < 1e-4, "{peak}: {grey:?}");
+                assert_eq!((code * 255.0).round(), 104.0, "{peak}");
+            }
+            // The scene peak reaches SDR white.
+            let top = map_scene([peak / SDR_WHITE; 3], peak);
+            assert!(top.iter().all(|v| (v - 1.0).abs() < 1e-9), "{peak}: {top:?}");
+            let mut last = -1.0;
+            for i in 0..=4096 {
+                let y = (peak / SDR_WHITE) * (f64::from(i) / 4096.0).powi(3);
+                let v = map_scene([y; 3], peak)[1];
+                assert!(v >= last - 1e-12, "{peak} at {y}");
+                last = v;
+            }
+        }
+        // HLG: 18 % grey's BT.2408 signal (38 %) on its 1,000 cd/m² display.
+        let hlg = to_working_light(HdrSignal::Hlg, [0.38; 3])[0];
+        assert!((0.12..0.135).contains(&hlg), "{hlg}");
+        // A diffuse colour keeps its chromaticity through the OOTF.
+        let c = [0.3, 0.15, 0.05];
+        let d = scene_to_display(c);
+        assert!((d[0] / d[1] - 2.0).abs() < 1e-12 && (d[1] / d[2] - 3.0).abs() < 1e-12);
     }
 }

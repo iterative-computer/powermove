@@ -98,9 +98,14 @@ vec3 pm_perceptual_sdr(vec3 c,float peak){
  vec3 line=vec3(g0)+goal/r*(c1-vec3(g0));
  vec3 d=vec3(lab.x-l0,lab.yz);
  float lo=0.,hi=1.;
- for(int i=0;i<20;i++){float mid=(lo+hi)/2.;if(pm_perceptual_distance(g0,pm_oklab_inverse(vec3(l0,0.,0.)+mid*d))<=goal)lo=mid;else hi=mid;}
+ for(int i=0;i<24;i++){float mid=(lo+hi)/2.;if(pm_perceptual_distance(g0,pm_oklab_inverse(vec3(l0,0.,0.)+mid*d))<=goal)lo=mid;else hi=mid;}
  vec3 ray=pm_oklab_inverse(vec3(l0,0.,0.)+lo*d);
  return clamp(mix(line,ray,smoothstep(1.000000000e0,1.500000000e0,r)),0.,1.);}
+float pm_system_ootf(float y){if(!(y>0.))return y;float e=y<.018?4.5*y:1.099*pow(y,.45)-.099;return e<=.04045?e/12.92:pow((e+.055)/1.055,2.4);}
+vec3 pm_perceptual_scene_sdr(vec3 c,float peak){
+ float y=dot(c,vec3(2.126000000e-1,7.152000000e-1,7.220000000e-2));
+ vec3 d=y>0.?c*(pm_system_ootf(y)/y):c;
+ return pm_perceptual_sdr(d,min(pm_system_ootf(peak/2.030000000e2)*2.030000000e2,10000.));}
 vec3 pm_al_oetf(vec3 l){return mix(1.099*pow(max(l,0.),vec3(.45))-.099,4.5*l,lessThan(l,vec3(.018)));}
 float pm_al_rational(float x){float v=max(x,0.);return v*(2.245923000e0*v+2.221410000e-1)/(v*(2.440281000e0*v+6.846240000e-1)+1.832310000e-1);}
 float pm_apple_log_curve(float x){
@@ -137,6 +142,7 @@ vec3 cs_2446c(vec3 n,float a){const float k1=.83802,k3=.74204;float ip=100.*pow(
 // The tone mapping that applies (pm_color::cst::method).
 int cs_method(int m,int it,int ot){bool scene=it==1||it>=5,sdr=ot==0||(ot>=2&&ot<=4);if(m==6&&!scene)return 0;if(m==6&&(ot==5||ot==6))return 2;if((m==6||m==7)&&!sdr)return 0;return m;}
 vec3 cs_tone(vec3 l,int m,int it,int ot,float sp,float tp,float ds){bool hdr=ot==5||ot==6;float t=hdr?tp:203.;vec3 n=l*203.;float d=clamp(ds/100.,0.,1.);
+ if(m==6&&it>=7&&(ot==0||ot==2||ot==3))return cs_to_2020(0)*pm_perceptual_scene_sdr(cs_from_2020(0)*l,min(cs_dec(1.,it)*203.,10000.));
  if(m==6)return cs_to_2020(0)*pm_perceptual_sdr(cs_from_2020(0)*l,it>=7?min(cs_dec(1.,it)*203.,10000.):sp);
  if(m==7){vec3 v=pm_apple_log_sdr(cs_from_2020(0)*l);return cs_to_2020(0)*vec3(lut_e_dec(v.r),lut_e_dec(v.g),lut_e_dec(v.b));}
  if((m==1||m==2||m==3)&&sp<=t)return l;

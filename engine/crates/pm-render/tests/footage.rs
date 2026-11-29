@@ -1875,8 +1875,10 @@ fn apple_log_in_an_sdr_project_takes_apples_look_unless_none_is_chosen() {
 
 /// S-Log3, V-Log, LogC3 and LogC4 in an SDR project take the perceptual
 /// tone map by default (as Resolve's Color Space Transform tone maps a
-/// camera log), from the scene light of the curve's top code: each pixel
-/// against `pm_color::perceptual` on the codes the file holds.
+/// camera log), from the scene light of the curve's top code, after the SDR
+/// system OOTF (BT.709 OETF on BT.1886): each pixel against
+/// `pm_color::perceptual::map_scene` on the codes the file holds, and an
+/// 18 % grey on the BT.709 OETF's code 104.
 #[test]
 fn other_camera_logs_take_the_perceptual_tone_map_in_an_sdr_project() {
     use pm_protocol::color::Transfer as Tr;
@@ -1914,13 +1916,18 @@ fn other_camera_logs_take_the_perceptual_tone_map_in_an_sdr_project() {
         for (a, b) in raw.chunks_exact(4).zip(mapped.chunks_exact(4)) {
             let codes = [a[0], a[1], a[2]].map(|c| T::Srgb.to_linear(f64::from(c)));
             let light = apply(&to709, codes.map(|c| curve.to_linear(c)));
-            let want = pm_color::perceptual::map(light, peak);
+            let want = pm_color::perceptual::map_scene(light, peak);
             for c in 0..3 {
                 worst = worst.max((f64::from(b[c]) - T::Srgb.from_linear(want[c])).abs());
             }
         }
         eprintln!("{transfer}: perceptual from {peak:.0} cd/m², max |Δ| {worst:.2e}");
         assert!(worst < 2e-3, "{transfer}: {worst}");
+        let grey = pm_color::perceptual::map_scene(apply(&to709, [0.18; 3]), peak);
+        assert!(
+            grey.iter().all(|v| (T::Srgb.from_linear(*v) * 255.0).round() == 104.0),
+            "{transfer}: grey {grey:?}"
+        );
     }
 }
 
