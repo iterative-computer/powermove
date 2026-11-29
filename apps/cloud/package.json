@@ -30,6 +30,7 @@
     "@ai-sdk/anthropic": "4.0.106",
     "@ai-sdk/openai": "4.0.121",
     "@hono/zod-validator": "0.9.1",
+    "@mediansh/agent-tools": "0.4.0",
     "@neondatabase/serverless": "1.1.0",
     "@powermove/registry": "workspace:*",
     "ai": "7.0.177",
