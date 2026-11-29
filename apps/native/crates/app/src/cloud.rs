@@ -1699,18 +1699,19 @@ pub fn subscribe_offered(cx: &mut App) {
         None => crate::settings_window::show_page("account", cx),
     }
 }
-/// The support page on the website, where Mallo (Median) answers.
-pub const SUPPORT_URL: &str = "https://trypowermove.com/support";
-/// The support page as the app opens it: signed in through a one-time ticket in the fragment (never sent to a
-/// server, so never in a log), or `#open` to open the conversation anonymously.
-pub(crate) fn support_link(ticket: Option<&str>) -> String {
+/// The help center and Mallo's chat: Median's site on our domain.
+pub const SUPPORT_URL: &str = "https://support.trypowermove.com/support";
+/// Where the app sends the browser for support. With a one-time ticket it goes through this account's cloud first
+/// (`/v1/support/open`, the ticket in the fragment, so it never reaches a server log), which signs the browser in to
+/// the help site and goes on there; without one, straight to the help site.
+pub(crate) fn support_link(origin: &str, ticket: Option<&str>) -> String {
     match ticket {
-        Some(ticket) => format!("{SUPPORT_URL}#ticket={ticket}"),
-        None => format!("{SUPPORT_URL}#open"),
+        Some(ticket) => format!("{origin}/v1/support/open#ticket={ticket}"),
+        None => SUPPORT_URL.to_owned(),
     }
 }
-/// Help › Contact Support… and Settings › About › Get Help: the support page, signed in to this account when
-/// there is one; signed out, or when no ticket can be had, it opens anonymously. The browser opens either way.
+/// Help › Contact Support… and Settings › About › Get Help: the help site, signed in to this account when there is
+/// one; signed out, or when no ticket can be had, it opens anonymously. The browser opens either way.
 pub fn contact_support(cx: &mut App) {
     contact_support_with(cx, |url| {
         crate::platform::open_url(url);
@@ -1721,20 +1722,22 @@ pub(crate) fn contact_support_with(cx: &mut App, open: impl FnOnce(&str) + 'stat
         .has_global::<Cloud>()
         .then(|| cx.global_mut::<Cloud>())
         .and_then(|cloud| {
+            let origin = cloud.origin;
             cloud
                 .signed_in
                 .then(|| cloud.worker.submit(|host| Ok(host.support_ticket())).ok())
                 .flatten()
+                .map(|pending| (origin, pending))
         });
-    let Some(pending) = pending else {
-        return open(&support_link(None));
+    let Some((origin, pending)) = pending else {
+        return open(&support_link("", None));
     };
     cx.spawn(async move |cx| {
         let ticket = match wait(pending, cx).await {
             Some(Ok(ticket)) => Some(ticket),
             _ => None,
         };
-        cx.update(|_| open(&support_link(ticket.as_deref())));
+        cx.update(|_| open(&support_link(origin, ticket.as_deref())));
     })
     .detach();
 }
