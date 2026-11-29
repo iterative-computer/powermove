@@ -1,6 +1,6 @@
 import { Hono, type Context } from 'hono';
 import type { Env } from '../env';
-import { spendable } from '../billing/ledger';
+import { refusal, spendable } from '../billing/ledger';
 import { clientIp, consume } from '../abuse';
 import { AERO_BODY_BYTES, readJsonLimited } from '../body';
 import { MODELS, modelById } from '../aero/catalogue';
@@ -45,7 +45,8 @@ export const aero = new Hono<Env>()
     const rate = await consume(c.var.data.db, 'aero_user', userId);
     if (!rate.ok) throw new V2Error(429, 'rate_limited', rate.retryAfterSeconds);
     const { remainingNano, subscriptionId, period } = await spendable(c.var.data.db, userId, pricingOf(c.env).creditNanoUsd);
-    if (remainingNano <= 0 || !subscriptionId || !period) throw new V2Error(402, 'credits_exhausted');
+    if (!subscriptionId || !period) throw new V2Error(402, await refusal(c.var.data.db, userId));
+    if (remainingNano <= 0) throw new V2Error(402, 'credits_exhausted');
     const parsed = ChatRequest.safeParse(await readJsonLimited(c, AERO_BODY_BYTES));
     if (!parsed.success) throw new V2Error(400, 'invalid_request');
     const request = parsed.data;

@@ -130,6 +130,13 @@ export async function spendingPeriod(db: Db, userId: string): Promise<{ subscrip
   return { subscriptionId: sub.id, period: { start: sub.start, end: sub.end } };
 }
 
+/** Why an account with no spending period can't spend: `payment_failed` while its plan's payment failed
+    (past_due, unpaid), else `credits_exhausted`. Both are 402, so older apps read either as "no credits". */
+export async function refusal(db: Db, userId: string): Promise<'payment_failed' | 'credits_exhausted'> {
+  const sub = await currentSubscription(db, userId);
+  return sub?.status === 'past_due' || sub?.status === 'unpaid' ? 'payment_failed' : 'credits_exhausted';
+}
+
 /** What an Aero request may spend now, in nano-USD: the current period's balance less running holds, or nothing. */
 export async function spendable(db: Db, userId: string, unit: number): Promise<{ remainingNano: number; subscriptionId: string | null; period: Period | null }> {
   const current = await spendingPeriod(db, userId);
