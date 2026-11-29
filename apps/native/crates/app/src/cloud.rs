@@ -741,6 +741,20 @@ impl Http {
             .and_then(billing_url)
             .ok_or_else(|| ServiceError::message(ServiceErrorCode::InvalidData, "billing_url"))
     }
+    /// `POST /v1/support/ticket`: a one-time ticket (two minutes, single use) that signs this account in to the
+    /// support page.
+    fn support_ticket(&mut self) -> pm_services::Result<String> {
+        let value = self.call("POST", "/v1/support/ticket", Some(json!({})), true)?;
+        value["ticket"]
+            .as_str()
+            .filter(|t| {
+                t.len() == 43
+                    && t.bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+            })
+            .map(str::to_owned)
+            .ok_or_else(|| ServiceError::message(ServiceErrorCode::InvalidData, "support_ticket"))
+    }
     /// Remember Installs: what the Store installed or removed on this Mac.
     pub fn record_install(&mut self, repo: &str, release: Option<&str>) -> pm_services::Result<()> {
         match release {
@@ -1684,6 +1698,45 @@ pub fn subscribe_offered(cx: &mut App) {
         Some(plan) => subscribe(plan, cx),
         None => crate::settings_window::show_page("account", cx),
     }
+}
+/// The support page on the website, where Mallo (Median) answers.
+pub const SUPPORT_URL: &str = "https://trypowermove.com/support";
+/// The support page as the app opens it: signed in through a one-time ticket in the fragment (never sent to a
+/// server, so never in a log), or `#open` to open the conversation anonymously.
+pub(crate) fn support_link(ticket: Option<&str>) -> String {
+    match ticket {
+        Some(ticket) => format!("{SUPPORT_URL}#ticket={ticket}"),
+        None => format!("{SUPPORT_URL}#open"),
+    }
+}
+/// Help › Contact Support… and Settings › About › Get Help: the support page, signed in to this account when
+/// there is one; signed out, or when no ticket can be had, it opens anonymously. The browser opens either way.
+pub fn contact_support(cx: &mut App) {
+    contact_support_with(cx, |url| {
+        crate::platform::open_url(url);
+    });
+}
+pub(crate) fn contact_support_with(cx: &mut App, open: impl FnOnce(&str) + 'static) {
+    let pending = cx
+        .has_global::<Cloud>()
+        .then(|| cx.global_mut::<Cloud>())
+        .and_then(|cloud| {
+            cloud
+                .signed_in
+                .then(|| cloud.worker.submit(|host| Ok(host.support_ticket())).ok())
+                .flatten()
+        });
+    let Some(pending) = pending else {
+        return open(&support_link(None));
+    };
+    cx.spawn(async move |cx| {
+        let ticket = match wait(pending, cx).await {
+            Some(Ok(ticket)) => Some(ticket),
+            _ => None,
+        };
+        cx.update(|_| open(&support_link(ticket.as_deref())));
+    })
+    .detach();
 }
 /// Manage Billing: the Stripe Customer Portal opens in the browser.
 pub fn manage_billing(cx: &mut App) {

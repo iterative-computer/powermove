@@ -42,4 +42,8 @@ interface CloudflareBindings {
   AERO_PRICING?: string;
   /** Sign-in codes sent across all addresses in a UTC day (default 150, below the mail quota). */
   EMAIL_DAILY_LIMIT?: string;
+  /* Support (Median). MEDIAN_KEY is a secret (median_key_…): it signs the widget identity and verifies Median's tool
+     calls. MEDIAN_TOOLS_URL is the tools route's public address. */
+  MEDIAN_KEY?: string;
+  MEDIAN_TOOLS_URL?: string;
 }

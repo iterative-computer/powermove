@@ -1,0 +1,84 @@
+# The agent: Aero, Claude Code and Codex
+
+## What can the agent do?
+
+The agent lives in the agent panel (View › Agent). You describe what you want, and it works in your project: it can edit layers, keyframes and effects, add an effect, or build a new panel or extension. Its edits go through the same undo history as yours, so ⌘Z takes them back. Undo Extension Change rolls back an extension edit in one step.
+
+## Which agents can I use?
+
+The agent panel has three choices:
+
+| Agent | What it is | What you need |
+|---|---|---|
+| **Aero** | Powermove's own agent | A Powermove Account with the Aerolite plan |
+| **Claude Code** | Anthropic's coding agent, bundled with Powermove | Your own Claude sign-in or an Anthropic API key |
+| **Codex** | OpenAI's coding agent, bundled with Powermove | Your own ChatGPT sign-in or an OpenAI API key |
+
+You switch between them in the agent panel's composer.
+
+## What is Aero?
+
+Aero is Powermove's built-in agent. It runs on Powermove's own AI service (Powermove inference), and the Aerolite plan pays for it with 1,000 credits a month. You don't need an API key or another subscription.
+
+Aero lets you pick a model and an effort level. The model picker lists the models Powermove offers, from OpenAI and Anthropic. Bigger models and higher effort use more credits.
+
+Note: the plan is called Aerolite, and the agent is called Aero. There is no separate "Aero" plan for sale.
+
+## How do I connect Claude Code or Codex?
+
+Open Settings › Providers. There are three groups:
+
+- **Powermove Account (Aero):** your Powermove sign-in, and how many Aerolite credits are left.
+- **OpenAI (Codex):** Sign in with ChatGPT, or add an API key. Used by Codex. Codex keeps one sign-in, so adding a key replaces the ChatGPT sign-in, and the other way round.
+- **Anthropic (Claude Code):** Sign in with Claude, or add an API key. The key is used by Claude Code while you are signed out of Claude.
+
+Signing in opens your browser. When you finish, Powermove shows "Signed in as" with your account.
+
+## Does Powermove see my Claude or ChatGPT login?
+
+Claude Code and Codex keep their own sign-ins inside Powermove's bundled copies, in Powermove's own folder. Powermove does not read, copy or share the Claude Code or Codex logins you use elsewhere on your Mac, for example in Terminal. Signing in or out inside Powermove doesn't change those.
+
+API keys you add are kept in your Mac's Keychain.
+
+## What uses credits?
+
+Only Aero. Claude Code and Codex run on your own subscription or key, so their usage is billed by Anthropic or OpenAI under your account with them, not by Powermove. See "Plans and credits".
+
+## What are the Approvals choices?
+
+The composer has an Approvals menu that sets how much the agent may do on its own:
+
+- **Composition only:** edit the composition. No shell, files or web.
+- **Supervised:** ask before anything outside the project sandbox.
+- **Auto:** Codex and Claude approve routine actions themselves.
+- **Full access:** run commands and edit files anywhere without prompts.
+
+If you're unsure, start with Composition only or Supervised.
+
+## Can I use my own API, Ollama, LM Studio or a local model?
+
+Not in Powermove 2 today. The agent panel offers Aero, Claude Code and Codex. Claude Code and Codex can use an Anthropic or OpenAI API key. If you need another provider, Mallo can pass the request to the team.
+
+## Will the agent tell me when it's done?
+
+Yes, if you allow notifications. The first time you send a run, macOS asks whether Powermove may send notifications. You can check this in Settings › Agents › Agent Notifications. If it says "Notifications are off for Powermove in System Settings.", choose Open System Settings… to turn them on.
+
+## Common agent messages
+
+- "Sign in to Powermove to use Aero." Sign in from Settings › Providers or Settings › Account.
+- "Your Powermove session ended. Sign in to Powermove again to use Aero." Sign in again.
+- "Subscribe to Aerolite." You are on Free. Aero needs Aerolite. Or switch to Claude Code or Codex.
+- "You're out of Aerolite credits. They come back when your plan resets." See "Plans and credits".
+- "Sign in to Claude in Settings › Providers" or "Sign in to ChatGPT in Settings › Providers." Connect that agent first.
+- "Powermove needs to install Claude Code first" (or Codex). Choose the Install button. This needs an internet connection.
+- "The model is overloaded right now. Try again in a moment." The AI provider is busy. Wait and try again.
+- "The provider's rate limit was reached. Wait a moment and try again."
+- "Sign-in needs attention." Reconnect your agent account in Settings, then send your request again.
+- "Agent is temporarily unavailable." Try again. With Claude Code or Codex, check whether you've reached a usage limit on that account.
+- "Agent session couldn't reopen." Restart Powermove to reconnect the agent.
+
+If an agent problem keeps happening, Mallo can file it for the team. It helps to say which agent and model you used and what you asked.
+
+## Can the agent break my project?
+
+Agent edits are undoable like your own. The agent can also create, change and delete files when you give it wider access, so keep backups of important work and use a narrower Approvals setting when you're unsure.

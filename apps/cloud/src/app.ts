@@ -21,6 +21,7 @@ import { installRoutes } from './routes/installs';
 import { billing } from './routes/billing';
 import { stripeWebhook } from './routes/stripe-webhook';
 import { aero } from './routes/aero';
+import { medianTools, support } from './routes/support';
 import { V2Error } from './v2-error';
 import { productionProblems } from './production';
 import { rateAuth } from './routes/session';
@@ -125,7 +126,7 @@ export function createApp(deps: {
   ).route('/v1/repos', repoManagement).route('/v1/admin', adminRoutes).route('/v1/store', storeRoutes).route(
     '/v1/store',
     storeUtility,
-  ).route('/v1/installs', installRoutes).route('/v2/billing', billing).route('/v2/stripe/webhook', stripeWebhook).route('/v2/aero', aero);
+  ).route('/v1/installs', installRoutes).route('/v2/billing', billing).route('/v2/stripe/webhook', stripeWebhook).route('/v2/aero', aero).route('/v1/support', support).route('/v1/median', medianTools);
   // The direct OAuth routes share the auth routes' per-IP edge limit.
   app.post('/v1/auth/sign-in/oauth2', async (c) => {
     await rateAuth(c);

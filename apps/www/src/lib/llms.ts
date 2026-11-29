@@ -1,5 +1,5 @@
 import { HOME_FAQ } from './faq';
-import { DISCORD, GITHUB, RELEASES } from './links';
+import { DISCORD, GITHUB, RELEASES, SUPPORT_EMAIL } from './links';
 import { HEADLINE, MALLEABLE, absolute } from './site';
 
 /* llms.txt (https://llmstxt.org) and its long form, built from the same data
@@ -27,6 +27,7 @@ ${FACTS.map((fact) => `- ${fact}`).join('\n')}
 ## Pages
 
 - [Home](${absolute('/')}): ${HEADLINE}. What Powermove is, what it does, and FAQs.
+- [Support](${absolute('/support')}): Ask Mallo, Powermove’s support agent, or reach the team on Discord or by email.
 
 ## Get Powermove
 
@@ -60,5 +61,9 @@ ${FACTS.map((fact) => `- ${fact}`).join('\n')}
 ## Frequently asked questions
 
 ${qa(HOME_FAQ)}
+
+## Support
+
+Ask Mallo, Powermove’s support agent, at ${absolute('/support')}. In the app, Help ▸ Contact Support opens it signed in to your Powermove Account. The community is on Discord (${DISCORD}) and the team reads ${SUPPORT_EMAIL}.
 `;
 }

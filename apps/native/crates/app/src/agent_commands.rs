@@ -71,7 +71,8 @@ pub fn refused(command: &str) -> Option<Option<&'static str>> {
         "quit" | "closeWindow" | "closeTab" | "closeProject" | "newWindow" | "newTab"
         | "moveTabToNewWindow"
         | "nextTab" | "previousTab" | "checkForUpdates" | "help" | "palette" | "fieldMenu"
-        | "agent" | "bringWorkspace" | "bringSignIns" | "panelLibrary" | "welcomeIntro" => None,
+        | "agent" | "bringWorkspace" | "bringSignIns" | "panelLibrary" | "welcomeIntro"
+        | "contactSupport" => None,
         "open" | "openRecent" => Some("open_project"),
         "projects" => Some("list_projects"),
         "newProject" => Some("create_project"),
@@ -379,7 +380,8 @@ mod tests {
                     "bringWorkspace",
                     "bringSignIns",
                     "panelLibrary",
-                    "welcomeIntro"
+                    "welcomeIntro",
+                    "contactSupport"
                 ]
                 .contains(&command.as_str()),
                 "{command} is an edit with no agent route"

@@ -1076,3 +1076,28 @@ main { overflow: clip; }
   html { scroll-behavior: auto; }
   *, *::before, *::after { transition: none !important; animation: none !important; }
 }
+
+/* ---- support widget (Mallo, @mediansh/widget) ----
+   The widget reads shadcn-style variables. They map onto our tokens on its own container only, so they never meet
+   the site's names (the site's --accent is the brand orange; shadcn's is a hover wash). Light and dark follow
+   data-theme through the tokens. */
+[data-median-widget] {
+  --background: var(--bg-panel);
+  --foreground: var(--tx);
+  --card: var(--bg-float);
+  --card-foreground: var(--tx);
+  --popover: var(--bg-float);
+  --popover-foreground: var(--tx);
+  --muted: var(--bg-row);
+  --muted-foreground: var(--tx-3);
+  --secondary: var(--bg-row-hi);
+  --secondary-foreground: var(--tx);
+  --primary: var(--tx);
+  --primary-foreground: var(--bg-window);
+  --destructive: var(--danger);
+  --border: var(--line-strong);
+  --input: var(--line-strong);
+  --ring: color-mix(in srgb, var(--accent) 60%, transparent);
+  --radius: var(--r-lg);
+  font-family: var(--font-geist-sans), Geist, -apple-system, BlinkMacSystemFont, sans-serif;
+}
