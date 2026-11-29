@@ -190,6 +190,26 @@ pub struct ColorInfo {
     /// Size of an embedded ICC profile and its BLAKE3 hash.
     pub icc: Option<IccProfile>,
     pub hdr: Option<HdrFormat>,
+    /// An image sequence's proxy or optimized movie (pm-proxy's BT.2020 PQ
+    /// carrier) whose every frame holds this HDR signal ([`HDR_FRAMES_TAG`]):
+    /// it is tone mapped as its frames are.
+    pub hdr_frames: Option<Transfer>,
+}
+
+/// The container tag pm-proxy writes on a sequence's PQ carrier when every
+/// frame is an HDR signal: `pq` or `hlg`.
+pub const HDR_FRAMES_TAG: &str = "com.powermove.hdr-frames";
+
+/// The HDR signal a container's [`HDR_FRAMES_TAG`] names.
+pub fn hdr_frames(metadata: &[(String, String)]) -> Option<Transfer> {
+    metadata
+        .iter()
+        .find(|(k, _)| k == HDR_FRAMES_TAG)
+        .and_then(|(_, v)| match v.as_str() {
+            "pq" => Some(Transfer::Pq),
+            "hlg" => Some(Transfer::Hlg),
+            _ => None,
+        })
 }
 
 /// The origin of each value of [`ColorInfo::interpreted`].
@@ -526,6 +546,7 @@ pub fn interpret(
             data: d.clone(),
         }),
         hdr,
+        hdr_frames: None,
     }
 }
 

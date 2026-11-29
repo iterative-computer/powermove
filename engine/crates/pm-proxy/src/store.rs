@@ -28,8 +28,10 @@ pub struct ProxyRecipe {
 
 /// The image-sequence encoding pipeline. 2: associated alpha unpremultiplied
 /// by the native reader, and PQ scene 1.0 at the 203 cd/m² the renderer
-/// reads. A sequence proxy of an earlier pipeline is never reused.
-pub const SEQUENCE_PIPELINE: u32 = 2;
+/// reads. 3: a PQ carrier of HDR frames names their signal
+/// (`pm_media::probe::color::HDR_FRAMES_TAG`), so it is tone mapped as they are. A
+/// sequence proxy of an earlier pipeline is never reused.
+pub const SEQUENCE_PIPELINE: u32 = 3;
 
 impl ProxyRecipe {
     /// 4: every colour field is tagged with the original's reading

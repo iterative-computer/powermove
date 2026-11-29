@@ -428,7 +428,10 @@ fn probe_with_input_fingerprint(
     measure_unstated_audio_lengths(&input, &mut streams);
     let (video, index) = match video_stream {
         Some(v) => {
-            let (p, idx) = video_probe(path, &input, v)?;
+            let (mut p, idx) = video_probe(path, &input, v)?;
+            // Only a PQ movie can be a sequence's HDR carrier.
+            p.color.hdr_frames = color::hdr_frames(&input.all_metadata(None))
+                .filter(|_| p.color.interpreted.transfer == pm_protocol::color::Transfer::Pq);
             (Some(p), Some(idx))
         }
         None => (None, None),

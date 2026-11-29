@@ -1095,6 +1095,120 @@ fn an_associated_alpha_sequence_and_its_proxy_composite_alike() {
     }
 }
 
+/// An HDR still sequence (PQ or HLG frames) in an SDR project: its proxy,
+/// pm-proxy's BT.2020 PQ carrier, names its frames' signal and is tone
+/// mapped as they are, so toggling proxies changes nothing (the 18 % grey
+/// half and the 3 × SDR white half alike). An EXR sequence's carrier is
+/// not marked and stays untone mapped, as its frames are.
+#[test]
+fn an_hdr_still_sequence_and_its_proxy_draw_alike() {
+    use pm_protocol::color::Transfer;
+    use pm_protocol::priority::{ProxyFormat, ProxySize};
+    let dir = tempfile::tempdir().unwrap();
+    let ffmpeg =
+        std::path::PathBuf::from(std::env::var_os("PM_FFMPEG_DIR").unwrap()).join("bin/ffmpeg");
+    let stills = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/hdr-stills");
+    for (name, signal) in [("pq", Transfer::Pq), ("hlg", Transfer::Hlg)] {
+        let folder = dir.path().join(name);
+        std::fs::create_dir(&folder).unwrap();
+        for n in 1..=2 {
+            std::fs::copy(
+                stills.join(format!("still-hdr-{name}.heic")),
+                folder.join(format!("shot.{n:04}.heic")),
+            )
+            .unwrap();
+        }
+        let manifest = pm_media::image::sequence::Manifest {
+            powermove_image_sequence: 1,
+            dir: folder.clone(),
+            prefix: "shot.".into(),
+            suffix: ".heic".into(),
+            padding: 4,
+            first: 1,
+            last: 2,
+            rate: [10, 1],
+        };
+        let retained = folder.join("retained");
+        std::fs::write(&retained, manifest.to_bytes()).unwrap();
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let hash = pm_proxy::sequence_identity(&retained, &cancel)
+            .unwrap()
+            .unwrap();
+        let store = pm_proxy::ProxyStore::open(folder.join("store")).unwrap();
+        let proxy = pm_proxy::generate_with_disk_probe(
+            pm_proxy::GenerationRequest {
+                source: &retained,
+                source_hash: &hash,
+                format: ProxyFormat::ProResHq,
+                size: ProxySize::Full,
+                ffmpeg: &ffmpeg,
+                ffprobe: &ffmpeg.with_file_name("ffprobe"),
+                store: &store,
+                control: pm_proxy::GenerationControl {
+                    cancel: &cancel,
+                    pause: &|| false,
+                    on_pause: &|_| {},
+                    on_progress: &|_| {},
+                },
+            },
+            &|_| Ok((40 << 30, 100 << 30)),
+        )
+        .unwrap()
+        .stored
+        .path;
+        let probed = pm_media::probe::probe(&proxy).unwrap().probe;
+        assert_eq!(probed.video.unwrap().color.hdr_frames, Some(signal), "{name}");
+        let drawn = |path: &std::path::Path| {
+            let mut source = layer(
+                "seq",
+                "video",
+                json!({"asset":"clip","w":64,"h":36,"fit":"stretch"}),
+                32.0,
+                18.0,
+                1.0,
+            );
+            source["from"] = json!(0);
+            let mut doc = project(64, 36, 1.0, no_fill(), vec![source]);
+            doc["colorDepth"] = json!(32);
+            asset(&mut doc, "clip", "video", "heic", 64, 36, 0.2);
+            doc["assets"]["clip"]["imageSequence"] =
+                json!({"fps":10,"frames":2,"first":1,"last":2});
+            let mut resolver = MapResolver::default();
+            resolver.paths.insert("clip".into(), path.into());
+            let document = load(&doc);
+            let mut renderer = Renderer::headless().unwrap();
+            let request = RenderRequest::at_scale(Size::new(64, 36), 1.0, Precision::Float32);
+            let frame = renderer
+                .render(
+                    &document,
+                    "Ptest-root",
+                    support::ticks(0.0),
+                    &request,
+                    &resolver,
+                )
+                .unwrap();
+            assert!(frame.failures.is_empty(), "{:?}", frame.failures);
+            let rgba = renderer.read_rgba(&frame).unwrap();
+            [16usize, 48].map(|x| {
+                let at = (18 * 64 + x) * 4;
+                [rgba[at], rgba[at + 1], rgba[at + 2]]
+            })
+        };
+        let files = drawn(&retained);
+        let from_proxy = drawn(&proxy);
+        // The bright half is tone mapped below white, not 3.0 of scene light.
+        assert!(files[1][1] < 1.0, "{name}: files {files:?}");
+        for (half, (a, b)) in files.iter().zip(&from_proxy).enumerate() {
+            for c in 0..3 {
+                assert!(
+                    (a[c] - b[c]).abs() < 0.01,
+                    "{name} half {half}: files {files:?}, proxy {from_proxy:?}"
+                );
+            }
+        }
+    }
+}
+
 /// A project saved with an earlier build's sequence asset (its frames
 /// transcoded to a WebM rendition) plays exactly as before: the video path,
 /// frame k at k / fps.

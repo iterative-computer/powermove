@@ -578,6 +578,10 @@ mod real {
                 "{name}: {stream}"
             );
             assert_eq!(stream["r_frame_rate"], "24000/1001");
+            // Only a carrier of HDR-signal frames is tone mapped as an HDR
+            // source; one of EXR or ICC frames carries no marker.
+            let probed = pm_media::probe::probe(&output.stored.path).unwrap().probe;
+            assert_eq!(probed.video.unwrap().color.hdr_frames, None, "{name}");
             if name == "exr" {
                 let decoded = Command::new(&ffmpeg)
                     .args(["-v", "error", "-i"])

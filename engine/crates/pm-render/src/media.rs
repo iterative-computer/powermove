@@ -1026,10 +1026,16 @@ fn video_color(
             (true, other) => other,
         },
         // A sequence's proxy or optimized movie carries its frames' light
-        // (pm-proxy's BT.2020 PQ), which draws as the frames do: untone
-        // mapped unless Interpret Footage chooses a tone mapping.
+        // (pm-proxy's BT.2020 PQ), which draws as the frames do: tone mapped
+        // when its frames are HDR signals (the carrier says so), else
+        // untone mapped unless Interpret Footage chooses a tone mapping.
         tone_map: pm_media::interpret::default_tone_mapping(desc.transfer)
-            .filter(|_| !hdr_light && (!sequence || interp.tone_mapping.is_some()))
+            .filter(|_| {
+                !hdr_light
+                    && (!sequence
+                        || interp.tone_mapping.is_some()
+                        || v.color.hdr_frames.is_some())
+            })
             .map(|automatic| {
                 reading
                     .tone_map
