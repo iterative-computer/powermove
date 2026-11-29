@@ -1,6 +1,6 @@
 <script lang="ts">
   import BrandMark from '$lib/BrandMark.svelte';
-  import { DISCORD, GITHUB, RELEASES } from '$lib/links';
+  import { DISCORD, GITHUB, HELP, RELEASES } from '$lib/links';
   import { download, resolveDownload, stars } from '$lib/download.svelte';
 
   type Link = { label: string; href: string; external?: boolean };
@@ -28,7 +28,7 @@
     {
       title: 'Company',
       links: [
-        { label: 'Support', href: '/support' },
+        { label: 'Support', href: HELP, external: true },
         { label: 'Iterative Computer', href: 'https://iterative.computer', external: true },
         { label: 'Join our Discord', href: DISCORD, external: true },
         { label: 'hello@iterative.computer', href: 'mailto:hello@iterative.computer' },
