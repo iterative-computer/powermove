@@ -59,7 +59,7 @@ The agent panel also shows a notice when you are low: "Low on credits" after 80%
 
 ## What happens when I run out?
 
-Aero stops with "You're out of Aerolite credits. They come back when your plan resets." Settings › Account says "You're out of credits until" your reset date.
+Aero stops with "You're out of Aerolite credits. They come back when your plan resets." Settings › Account says "You're out of credits until" your reset date. If Settings › Account shows "Payment failed" instead, the credits aren't spent: the renewal payment failed. See "Billing".
 
 You can keep using the whole editor, and you can switch the agent panel to Claude Code or Codex if you have them. Your credits come back at the start of your next monthly period.
 

@@ -69,6 +69,7 @@ Yes, if you allow notifications. The first time you send a run, macOS asks wheth
 - "Your Powermove session ended. Sign in to Powermove again to use Aero." Sign in again.
 - "Subscribe to Aerolite." You are on Free. Aero needs Aerolite. Or switch to Claude Code or Codex.
 - "You're out of Aerolite credits. They come back when your plan resets." See "Plans and credits".
+- "Your Aerolite payment didn't go through, so Aero can't run." Update your card in Settings › Account › Manage Billing…. See "Billing".
 - "Sign in to Claude in Settings › Providers" or "Sign in to ChatGPT in Settings › Providers." Connect that agent first.
 - "Powermove needs to install Claude Code first" (or Codex). Choose the Install button. This needs an internet connection.
 - "The model is overloaded right now. Try again in a moment." The AI provider is busy. Wait and try again.

@@ -43,7 +43,7 @@ Your plan stays active until the end of the period you paid for. Settings › Ac
 
 ## What happens if a payment fails?
 
-If a renewal payment fails, Settings › Account shows "Payment failed" and "Update your payment method to keep Aerolite running." While the payment is failed, Aero can't use credits.
+If a renewal payment fails, Settings › Account shows "Payment failed" and "Update your payment method to keep Aerolite running." While the payment is failed, Aero can't use credits. Aero says "Your Aerolite payment didn't go through, so Aero can't run. Update your card in Settings › Account › Manage Billing…" (earlier versions of the app say "You're out of Aerolite credits" instead).
 
 Update your card in Manage Billing…. When Stripe takes the payment, the new month's credits are added.
 
@@ -75,7 +75,7 @@ Not right now. Aerolite is the only plan for sale.
 
 ## I deleted my account. Am I still being charged?
 
-Deleting your Powermove Account does not cancel a Stripe subscription by itself. Cancel with Manage Billing… before deleting your account. If you already deleted it and see a new charge, Mallo hands this to the team.
+Deleting your Powermove Account cancels your Aerolite subscription in Stripe right away, with no refund, so you are not charged again. Accounts deleted on or before November 28, 2026 may not have been cancelled this way. If you deleted your account and see a new charge, Mallo hands this to the team.
 
 ## What can Mallo do with my billing?
 
