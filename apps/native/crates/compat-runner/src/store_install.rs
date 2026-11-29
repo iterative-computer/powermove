@@ -228,6 +228,18 @@ fn commit(
             "This release isn't the one the Store page offered, so it wasn't installed.".into(),
         ));
     }
+    let id = statement.extension.as_str();
+    let target = profile.join("extensions").join(id);
+    let folder_present = fs::symlink_metadata(&target).is_ok();
+    let local_in_kernel = kernel.state().extensions.get(id).is_some_and(|entry| {
+        entry.installed && entry.source.get(crate::store_kernel::SLOT).is_none()
+    });
+    let local_on_disk = folder_present && fs::symlink_metadata(target.join(STORE_MARKER)).is_err();
+    if local_in_kernel || local_on_disk {
+        return Err(Error::Host(
+            "This extension is already installed locally. Delete it in Settings › Extensions before installing from the Store.".into(),
+        ));
+    }
     let mut adapter = KernelStoreAdapter::new(kernel);
     let current = adapter.load(&statement.extension).map_err(refusal)?;
     let pinned_publisher = current
@@ -240,8 +252,6 @@ fn commit(
         })
         .map(|release| release.publisher.as_str());
     let switching_publisher = pinned_publisher.is_some_and(|p| p != statement.publisher);
-    let folder_present =
-        fs::symlink_metadata(profile.join("extensions").join(statement.extension.as_str())).is_ok();
     if !switching_publisher
         && folder_present
         && let Some(installed) = current
@@ -1016,6 +1026,87 @@ mod tests {
         assert!(archived[0].path().join("manifest.json").is_file());
         assert!(super::archive(&kernel, &profile, "my-glow").is_err());
         assert!(super::archive(&kernel, &profile, "../escape").is_err());
+    }
+    #[test]
+    fn installing_over_a_local_extension_explains_it_is_installed_locally() {
+        let root = tempfile::tempdir().unwrap();
+        let profile = root.path().canonicalize().unwrap();
+        let kernel = Mutex::new(Kernel::new(KernelConfig::default()));
+        let mut trust = TrustStore::default();
+        let key = SigningKey::from_bytes(&[7; 32]).verifying_key();
+        trust
+            .trust("synthetic-publisher".into(), "synthetic-key".into(), key)
+            .unwrap();
+        let (release, bytes) = signed("2.0.8", "release-two", b"export default 'store'");
+
+        // Case 1: local folder on disk (without .powermove-store.json) and registered in kernel.
+        let folder = profile.join("extensions/synthetic-store");
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join("index.ts"), b"export default 'local'").unwrap();
+        kernel
+            .lock()
+            .unwrap()
+            .state_transaction(pm_kernel::state::StateTransaction {
+                ops: vec![pm_kernel::state::StateOp::Extension(
+                    pm_kernel::state::ExtensionEntry {
+                        id: "synthetic-store".into(),
+                        installed: true,
+                        enabled: true,
+                        version: "2.0.1".into(),
+                        source: pm_model::json::parse(r#"{"hostRecord":{"trust":"local"}}"#)
+                            .unwrap(),
+                    },
+                )],
+                ..Default::default()
+            })
+            .unwrap();
+
+        let err = install_verified(
+            &kernel,
+            &profile,
+            "synthetic",
+            &request("release-two", "2.0.8"),
+            &release,
+            &bytes,
+            &trust,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("already installed locally"),
+            "expected local-install explanation, got: {err}"
+        );
+        assert!(
+            !err.contains("Another change"),
+            "must not report generic concurrency conflict: {err}"
+        );
+        assert_eq!(
+            fs::read(folder.join("index.ts")).unwrap(),
+            b"export default 'local'"
+        );
+        assert!(!profile.join("extensions/.archive").exists());
+
+        // Case 2: local folder on disk even before kernel discovery registers it.
+        let kernel_fresh = Mutex::new(Kernel::new(KernelConfig::default()));
+        let err_disk = install_verified(
+            &kernel_fresh,
+            &profile,
+            "synthetic",
+            &request("release-two", "2.0.8"),
+            &release,
+            &bytes,
+            &trust,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err_disk.contains("already installed locally"),
+            "expected local-install explanation for disk folder, got: {err_disk}"
+        );
+        assert_eq!(
+            fs::read(folder.join("index.ts")).unwrap(),
+            b"export default 'local'"
+        );
     }
 }
 

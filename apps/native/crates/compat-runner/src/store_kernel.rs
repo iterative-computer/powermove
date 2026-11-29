@@ -12,7 +12,7 @@ use pm_store_host::{
 
 use std::sync::{Arc, Mutex};
 
-const SLOT: &str = "storeHostV1";
+pub(crate) const SLOT: &str = "storeHostV1";
 
 pub struct StoreArchive<'a> {
     pub profile: &'a str,

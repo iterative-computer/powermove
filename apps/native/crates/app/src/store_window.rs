@@ -707,19 +707,58 @@ impl StoreWindow {
             .iter()
             .find(|i| i.repo.as_deref() == Some(listing.repo_id.as_str()))
     }
+    /// A Store install on this Mac sharing this listing's extension id (`slug`).
+    fn installed_same_id(&self, listing: &Listing) -> Option<&Installed> {
+        let Load::Ready(items) = &self.library else {
+            return None;
+        };
+        items.iter().find(|i| i.id == listing.slug)
+    }
+    /// A local extension on this Mac (outside the Store) matching this listing's
+    /// extension id or published coordinate.
+    fn local_installed(&self, listing: &Listing) -> Option<&Yours> {
+        let coordinate = format!("{}/{}", listing.handle, listing.slug);
+        self.yours.iter().find(|y| {
+            y.id == listing.slug || y.coordinate.as_deref() == Some(coordinate.as_str())
+        })
+    }
+    /// Whether this listing (or an extension sharing its id) is already
+    /// installed on this Mac, from the Store or locally.
+    fn already_installed(&self, listing: &Listing) -> bool {
+        self.installed(listing).is_some()
+            || self.installed_same_id(listing).is_some()
+            || self.local_installed(listing).is_some()
+    }
     /// The detail page's primary action, by the shipped precedence.
     pub fn action(&self, detail: &Detail) -> DetailAction {
-        let item = self.installed(&detail.listing).map(|i| ItemFacts {
-            group: ItemGroup::Store,
-            health: Health::Ready,
-            enabled: true,
-            fork: false,
-            published_repo: None,
-            update: i.update.is_some(),
-            update_modified: false,
-            removed: i.removed,
-            publish: None,
-        });
+        let item = self
+            .installed(&detail.listing)
+            .map(|i| ItemFacts {
+                group: ItemGroup::Store,
+                health: Health::Ready,
+                enabled: true,
+                fork: false,
+                published_repo: None,
+                update: i.update.is_some(),
+                update_modified: false,
+                removed: i.removed,
+                publish: None,
+            })
+            .or_else(|| {
+                (self.installed_same_id(&detail.listing).is_some()
+                    || self.local_installed(&detail.listing).is_some())
+                .then(|| ItemFacts {
+                    group: ItemGroup::Store,
+                    health: Health::Ready,
+                    enabled: true,
+                    fork: false,
+                    published_repo: None,
+                    update: false,
+                    update_modified: false,
+                    removed: false,
+                    publish: None,
+                })
+            });
         let installing = self.busy.as_deref() == Some(detail.listing.repo_id.as_str());
         detail_action(
             item.as_ref(),
@@ -740,6 +779,36 @@ impl StoreWindow {
             return;
         };
         let updating = self.installed_repo(&pick.repo);
+        if updating {
+            if matches!(
+                &self.library,
+                Load::Ready(items)
+                    if items.iter().any(|i| {
+                        i.repo.as_deref() == Some(pick.repo.as_str())
+                            && i.release.as_deref() == Some(pick.release.as_str())
+                    })
+            ) {
+                self.message = Some(format!("{} is already installed.", pick.name));
+                cx.notify();
+                return;
+            }
+        } else {
+            if self.yours.iter().any(|y| y.id == pick.extension) {
+                self.message = Some(
+                    "This extension is already installed locally. Delete it in Settings › Extensions before installing from the Store.".into(),
+                );
+                cx.notify();
+                return;
+            }
+            if matches!(
+                &self.library,
+                Load::Ready(items) if items.iter().any(|i| i.id == pick.extension)
+            ) {
+                self.message = Some(format!("{} is already installed.", pick.name));
+                cx.notify();
+                return;
+            }
+        }
         self.busy = Some(pick.repo.clone());
         self.message = None;
         let (kernel, profile) = (self.services.kernel.clone(), self.services.profile.clone());
@@ -1700,7 +1769,7 @@ impl StoreWindow {
                 .text_color(rgb(c.faint))
                 .child("Installing…")
                 .into_any_element()
-        } else if self.installed(listing).is_some() {
+        } else if self.already_installed(listing) {
             div()
                 .id(SharedString::from(action_id))
                 .role(Role::Image)
@@ -2777,7 +2846,11 @@ impl StoreWindow {
         };
         // The one action, then Uninstall for an install.
         let action = self.action(detail);
-        let installed = self.installed(listing).cloned();
+        let installed = self
+            .installed(listing)
+            .or_else(|| self.installed_same_id(listing))
+            .cloned();
+        let local = self.local_installed(listing).cloned();
         let can_act = match action {
             DetailAction::Install | DetailAction::InstallAndSetUp | DetailAction::Update => {
                 self.services.source.is_some() && self.busy.is_none()
@@ -2914,10 +2987,14 @@ impl StoreWindow {
         if let Some(latest) = &listing.latest {
             facts.push(fact(
                 "Version",
-                text(match &installed {
-                    Some(item) if item.version != latest.1 => {
+                text(match (&installed, &local) {
+                    (Some(item), _) if item.version != latest.1 => {
                         format!("{} installed · {} available", item.version, latest.1)
                     }
+                    (None, Some(item)) if !item.version.is_empty() && item.version != latest.1 => {
+                        format!("{} installed locally · {} available", item.version, latest.1)
+                    }
+                    (None, Some(_)) => format!("{} · installed locally", latest.1),
                     _ => latest.1.clone(),
                 }),
             ));

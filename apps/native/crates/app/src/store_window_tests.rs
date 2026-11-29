@@ -1588,3 +1588,129 @@ fn yours_reads_published_coordinate_from_provenance() {
     assert_eq!(made[0].published.as_deref(), Some("1.0.0"));
     assert_eq!(made[0].coordinate.as_deref(), Some("zellzoi/my-ext"));
 }
+
+#[::core::prelude::v1::test]
+fn locally_installed_extension_shows_installed_and_blocks_reinstall() {
+    let f = fixture();
+    let folder = f.profile.path().join("extensions/soft-glow");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(
+        folder.join("manifest.json"),
+        r#"{"id":"soft-glow","name":"Soft Glow","version":"0.9.0","apiVersion":3,"author":"agent"}"#,
+    )
+    .unwrap();
+    std::fs::write(folder.join("index.ts"), "export default 'local';").unwrap();
+
+    let mut cx = TestAppContext::single();
+    let (view, cx) = open(&mut cx, services(&f, true));
+    settle(&view, cx, "storefront and local library", |v| {
+        ready(&v.shelves) && ready(&v.library) && v.yours.iter().any(|y| y.id == "soft-glow")
+    });
+
+    click(cx, "store-row-soft-glow");
+    settle(&view, cx, "detail", |v| {
+        v.detail.as_ref().is_some_and(|(_, load)| ready(load))
+    });
+
+    let action = view.read_with(cx, |v, _| {
+        let crate::store_window::Load::Ready(detail) = &v.detail.as_ref().unwrap().1 else {
+            unreachable!()
+        };
+        v.action(detail)
+    });
+    assert_eq!(action, pm_services::surfaces::store::DetailAction::Installed);
+    assert!(!action.enabled());
+    assert!(
+        cx.debug_bounds("store-uninstall").is_none(),
+        "local extensions must not expose Store Uninstall"
+    );
+
+    // Clicking the disabled Installed button must not start an install or overwrite local files.
+    click(cx, "store-action");
+    assert!(view.read_with(cx, |v, _| v.busy.is_none()));
+    assert_eq!(
+        std::fs::read_to_string(folder.join("index.ts")).unwrap(),
+        "export default 'local';"
+    );
+
+    // Even a direct install call is refused clearly without hitting the Store.
+    view.update(cx, |v, cx| {
+        v.install(
+            crate::store_window::Pick {
+                release: GLOW_NEW.into(),
+                repo: GLOW_REPO.into(),
+                extension: "soft-glow".into(),
+                version: "1.1.0".into(),
+                name: "Soft Glow".into(),
+            },
+            cx,
+        );
+    });
+    assert!(view.read_with(cx, |v, _| v.busy.is_none()));
+    let message = view.read_with(cx, |v, _| v.message.clone()).unwrap_or_default();
+    assert!(
+        message.contains("already installed locally"),
+        "expected local-install refusal, got: {message}"
+    );
+}
+
+#[::core::prelude::v1::test]
+fn already_installed_store_extension_blocks_reinstall() {
+    let f = fixture();
+    let profile = f.profile.path().canonicalize().unwrap();
+    let source = services(&f, true).source.unwrap();
+    store_install::install_from(
+        &source,
+        f.kernel.as_ref(),
+        &profile,
+        "native",
+        &store_install::Request {
+            release: GLOW_NEW,
+            repo: GLOW_REPO,
+            extension: "soft-glow",
+            version: "1.1.0",
+        },
+    )
+    .unwrap();
+
+    let mut cx = TestAppContext::single();
+    let (view, cx) = open(&mut cx, services(&f, true));
+    settle(&view, cx, "storefront and library", |v| {
+        ready(&v.shelves)
+            && matches!(&v.library, crate::store_window::Load::Ready(items) if items.len() == 1)
+    });
+
+    click(cx, "store-row-soft-glow");
+    settle(&view, cx, "detail", |v| {
+        v.detail.as_ref().is_some_and(|(_, load)| ready(load))
+    });
+
+    let action = view.read_with(cx, |v, _| {
+        let crate::store_window::Load::Ready(detail) = &v.detail.as_ref().unwrap().1 else {
+            unreachable!()
+        };
+        v.action(detail)
+    });
+    assert_eq!(action, pm_services::surfaces::store::DetailAction::Installed);
+    assert!(!action.enabled());
+    assert!(cx.debug_bounds("store-uninstall").is_some());
+
+    // Direct install of the same already-installed release is refused immediately.
+    view.update(cx, |v, cx| {
+        v.install(
+            crate::store_window::Pick {
+                release: GLOW_NEW.into(),
+                repo: GLOW_REPO.into(),
+                extension: "soft-glow".into(),
+                version: "1.1.0".into(),
+                name: "Soft Glow".into(),
+            },
+            cx,
+        );
+    });
+    assert!(view.read_with(cx, |v, _| v.busy.is_none()));
+    assert_eq!(
+        view.read_with(cx, |v, _| v.message.clone()).as_deref(),
+        Some("Soft Glow is already installed.")
+    );
+}
