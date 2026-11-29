@@ -1194,6 +1194,12 @@ impl Backend {
                 ));
                 Ok(NativeCommand::Value(self.settings_snapshot()?))
             }
+            Some("row") if action["action"] == "about.support" => {
+                self.native
+                    .platform
+                    .push(("command".into(), json!({"name": "contactSupport"})));
+                Ok(NativeCommand::Value(self.settings_snapshot()?))
+            }
             Some("row") if action["action"] == "about.check-updates" => {
                 self.native
                     .platform

@@ -1314,3 +1314,79 @@ fn sign_out_against_a_refusing_server_still_signs_out(cx: &mut gpui::TestAppCont
     );
     assert!(items.map.lock().unwrap().is_empty());
 }
+
+/// Help › Contact Support: signed in, the app asks for a one-time ticket with its session and opens the support
+/// page with it in the fragment; when the ticket can't be had, or signed out, the page opens anonymously.
+#[gpui::test]
+fn contact_support_opens_the_page_signed_in_with_a_ticket_or_anonymously(
+    cx: &mut gpui::TestAppContext,
+) {
+    cx.executor().allow_parking();
+    const TICKET: &str = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJ0123-_x";
+    let (origin, seen) = scripted(Arc::new(|path, _, count| {
+        match path {
+        "/v1/me" => (200, r#"{"user":{"id":"u","email":"person@example.com"},"publisher":null,"settings":{"rememberInstalls":true}}"#.into()),
+        "/v2/billing" => (404, "{}".into()),
+        "/v1/support/ticket" if count == 1 => (200, format!(r#"{{"ticket":"{TICKET}","expiresIn":120}}"#)),
+        "/v1/support/ticket" => (200, r#"{"ticket":"../not a ticket"}"#.into()),
+        _ => (404, "{}".into()),
+    }
+    }));
+    let sealed = serde_json::json!({"origin":origin,"token":"session","expiresAt":"2099-01-01T00:00:00.000Z"})
+        .to_string()
+        .into_bytes();
+    let profile = tempfile::tempdir().unwrap();
+    let path = profile.path().to_owned();
+    cx.update(|cx| {
+        crate::cloud::init_with(
+            path.clone(),
+            origin,
+            move || Http::new(origin, Box::new(crate::cloud::Memory(Some(sealed))), path),
+            cx,
+        )
+    });
+    settle(cx, signed_in);
+    let opened = Arc::new(Mutex::new(Vec::<String>::new()));
+    let open = |opened: &Arc<Mutex<Vec<String>>>| {
+        let opened = opened.clone();
+        move |url: &str| opened.lock().unwrap().push(url.to_owned())
+    };
+    cx.update(|cx| crate::cloud::contact_support_with(cx, open(&opened)));
+    settle(cx, |_| opened.lock().unwrap().len() == 1);
+    assert_eq!(
+        opened.lock().unwrap()[0],
+        format!("https://trypowermove.com/support#ticket={TICKET}")
+    );
+    let asked: Vec<_> = seen
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|s| s.path == "/v1/support/ticket")
+        .cloned()
+        .collect();
+    assert_eq!(asked.len(), 1);
+    assert!(asked[0].bearer, "the ticket is asked for with the session");
+    // A malformed answer is never put in a URL: the page opens anonymously.
+    cx.update(|cx| crate::cloud::contact_support_with(cx, open(&opened)));
+    settle(cx, |_| opened.lock().unwrap().len() == 2);
+    assert_eq!(
+        opened.lock().unwrap()[1],
+        "https://trypowermove.com/support#open"
+    );
+    // Signed out: no request, the anonymous page.
+    cx.update(crate::cloud::sign_out);
+    settle(cx, |cx| !signed_in(cx));
+    cx.update(|cx| crate::cloud::contact_support_with(cx, open(&opened)));
+    assert_eq!(
+        opened.lock().unwrap()[2],
+        "https://trypowermove.com/support#open"
+    );
+    assert_eq!(
+        seen.lock()
+            .unwrap()
+            .iter()
+            .filter(|s| s.path == "/v1/support/ticket")
+            .count(),
+        2
+    );
+}

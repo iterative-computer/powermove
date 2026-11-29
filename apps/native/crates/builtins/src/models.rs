@@ -1113,6 +1113,12 @@ impl Backend {
                     "label":"Software Updates","control":"action","action":"about.check-updates",
                     "actionLabel":"Check for Updates…"}),
                 );
+                rows.push(
+                    json!({"id":"about.support","section":"about","group":"Powermove",
+                    "label":"Get Help","control":"action","action":"about.support",
+                    "actionLabel":"Contact Support…",
+                    "detail":"Ask Mallo, Powermove’s support agent. Signed in, it opens with your account."}),
+                );
             }
         }
         // Targets stay here: recorded for this revision, not published.
