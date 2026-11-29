@@ -111,3 +111,7 @@ RGB float32 ramp in one Deflate strip without a floating-point predictor.
 The tests pin Chromium upload hashes for the six exact integer cases and
 retain native 32-bit float precision; app composition measurements cover all
 seven, including the float case's ≤1 CV decoder rounding difference.
+
+## Apple Log
+
+`apple-log/apple-log-prores.mov` (ProRes 422 HQ, Apple Log) and `apple-log/apple-log-2-hevc.mov` (HEVC Main 10, Apple Log 2) are 64×32, two frames of 18 % grey in the Apple Log curve (Y′ 492 of 10-bit video range), written by AVAssetWriter with the colour properties AVFoundation documents: Apple Log with BT.2020 primaries, Apple Log 2 with no primaries or transfer; both BT.2020 matrix. The log identifier lands in the sample description's `logs` atom (`com.apple.rec2020.apple-log`, `com.apple.apple-wide-gamut.apple-log`), which is how the probe reads them. `apple-log/make.swift` writes them (`swiftc -O make.swift -o /tmp/make-applelog && /tmp/make-applelog apple-log-prores.mov al prores && /tmp/make-applelog apple-log-2-hevc.mov al2 hevc`).

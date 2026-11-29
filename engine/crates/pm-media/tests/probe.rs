@@ -131,6 +131,50 @@ fn color_interpretation_follows_section_9() {
     assert_eq!(p.video.unwrap().alpha, Some(AlphaSource::HevcAlphaLayer));
 }
 
+/// Movies AVFoundation writes in Apple Log and Apple Log 2 (an iPhone's log
+/// video): the `logs` atom names the curve and the gamut, which for Apple
+/// Log 2 the H.273 tags leave unspecified.
+#[test]
+fn apple_log_and_apple_log_2_read_from_the_logs_atom() {
+    use pm_media::interpret::Origin;
+    use pm_protocol::color::Transfer;
+    let f = fixtures_dir().join("apple-log");
+    for (file, primaries) in [
+        ("apple-log-prores.mov", Primaries::Bt2020),
+        ("apple-log-2-hevc.mov", Primaries::AppleWideGamut),
+    ] {
+        let p = probe(&f.join(file)).unwrap().probe;
+        let c = &p.video.unwrap().color;
+        assert_eq!(c.interpreted.transfer, Transfer::AppleLog, "{file}");
+        assert_eq!(c.interpreted.primaries, primaries, "{file}");
+        assert_eq!(
+            c.interpreted.matrix,
+            MatrixCoefficients::Bt2020Ncl,
+            "{file}"
+        );
+        assert!(c.tagged.source.iter().any(|s| s == "logs"), "{file}");
+        let logs = Origin::File {
+            source: "logs".into(),
+        };
+        assert_eq!(c.origins.transfer, logs, "{file}");
+        assert!(
+            !c.defaults_applied
+                .iter()
+                .any(|d| d.contains("untagged transfer")),
+            "{file}"
+        );
+        if primaries == Primaries::AppleWideGamut {
+            assert_eq!(c.origins.primaries, logs, "{file}");
+            assert!(
+                !c.defaults_applied
+                    .iter()
+                    .any(|d| d.contains("untagged primaries")),
+                "{file}"
+            );
+        }
+    }
+}
+
 /// A 10-bit HEVC MOV written by VideoToolbox with these H.273 tags (None:
 /// untagged), then `bsf` (an `hevc_metadata` rewrite of the bitstream's VUI)
 /// over a stream copy that keeps the tags in the `colr` atom.

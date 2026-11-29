@@ -107,6 +107,14 @@ pub fn chromaticities(p: Primaries) -> Option<Chromaticities> {
             b: [0.0991, -0.0308],
             w: D65,
         },
+        // Apple Log 2 white paper (2025), as published secondary sources quote
+        // it; to be checked against the paper itself.
+        Primaries::AppleWideGamut => Chromaticities {
+            r: [0.725, 0.301],
+            g: [0.221, 0.814],
+            b: [0.068, -0.076],
+            w: D65,
+        },
         Primaries::Unspecified => return None,
     })
 }

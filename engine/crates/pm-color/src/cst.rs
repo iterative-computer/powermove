@@ -32,7 +32,7 @@ use crate::tonemap::{KB, KG, KR, SDR_WHITE, eetf_to, pq_eotf, pq_inverse_eotf};
 use pm_protocol::color::{Primaries, Transfer};
 
 /// The gamut choices, in menu order.
-pub const GAMUTS: [&str; 12] = [
+pub const GAMUTS: [&str; 13] = [
     "Rec. 709 / sRGB",
     "P3-D65",
     "Rec. 2020",
@@ -45,6 +45,7 @@ pub const GAMUTS: [&str; 12] = [
     "ARRI Wide Gamut 4",
     "RED Wide Gamut RGB",
     "Blackmagic Wide Gamut (Gen 5)",
+    "Apple Wide Gamut",
 ];
 
 /// The transfer choices, in menu order. sRGB is the project's own display
@@ -70,30 +71,22 @@ pub const TRANSFERS: [&str; 18] = [
     "Nikon N-Log",
 ];
 
-pub const TONE_MAPPING: [&str; 6] = [
+/// The tone mappings, shared by the transform and Interpret Footage (an HDR
+/// or camera log source in an SDR project). [`PERCEPTUAL`]
+/// (`crate::perceptual`) is the transform's default and Interpret Footage's
+/// for PQ, HLG and the camera logs other than Apple's; [`APPLE_LOG_LOOK`]
+/// (`crate::apple_log`) is the default for Apple Log and Apple Log 2.
+pub const TONE_MAPPING: [&str; 8] = [
     "None",
     "BT.2390 (per channel)",
     "BT.2390 (luminance)",
     "BT.2390 (saturation preserving)",
     "BT.2446 Method A",
     "BT.2446 Method C",
-];
-
-/// Interpret Footage's tone mappings for an HDR or Apple Log source in an
-/// SDR project: the transform's, [`PERCEPTUAL`] (`crate::perceptual`, the
-/// default for PQ and HLG) and [`APPLE_LOG_LOOK`].
-pub const SOURCE_TONE_MAPPING: [&str; 8] = [
-    TONE_MAPPING[0],
-    TONE_MAPPING[1],
-    TONE_MAPPING[2],
-    TONE_MAPPING[3],
-    TONE_MAPPING[4],
-    TONE_MAPPING[5],
     "Perceptual (hue preserving)",
     "Apple Log to Rec.709",
 ];
 pub const PERCEPTUAL: usize = 6;
-/// `crate::apple_log`, the default for an Apple Log source.
 pub const APPLE_LOG_LOOK: usize = 7;
 
 pub const GAMUT_MAPPING: [&str; 3] = ["None", "Clip", "ACES Reference Gamut Compression"];
@@ -168,6 +161,7 @@ pub fn gamut(index: usize) -> Chromaticities {
             [0.1005841, -0.0820452],
             [0.3127170, 0.3290312],
         ),
+        12 => tagged(Primaries::AppleWideGamut),
         _ => tagged(Primaries::Bt709),
     }
 }
@@ -500,6 +494,42 @@ pub fn reference_gamut_compression(rgb: [f64; 3]) -> [f64; 3] {
     })
 }
 
+/// Whether transfer `t` holds light past SDR white: PQ, HLG, linear,
+/// ACEScct/ACEScc and the camera logs.
+const fn scene_light(t: usize) -> bool {
+    t == 1 || t >= PQ
+}
+
+/// Whether transfer `t` encodes an SDR display (sRGB, gamma 2.2 and 2.4,
+/// Rec. 709).
+const fn sdr_display(t: usize) -> bool {
+    matches!(t, 0 | 2..=4)
+}
+
+/// The tone mapping `s` applies. Perceptual maps light past SDR white to an
+/// SDR display (to an HDR output it is BT.2390 on luminance, and a display
+/// picture or a log/linear output takes none); the Apple Log look renders
+/// to an SDR display only.
+pub fn method(s: &Settings) -> usize {
+    let (it, ot) = (s.input_transfer, s.output_transfer);
+    match s.tone {
+        PERCEPTUAL if !scene_light(it) => 0,
+        PERCEPTUAL if ot == PQ || ot == HLG => 2,
+        PERCEPTUAL | APPLE_LOG_LOOK if !sdr_display(ot) => 0,
+        m => m,
+    }
+}
+
+/// The peak Perceptual maps to SDR white, in cd/m²: a camera curve's top
+/// (its code 1.0, as Interpret Footage takes it), else Source Peak.
+pub fn perceptual_peak(s: &Settings) -> f64 {
+    if s.input_transfer >= 7 {
+        (decode(s.input_transfer, [1.; 3])[0] * SDR_WHITE).min(10000.)
+    } else {
+        s.source_peak
+    }
+}
+
 /// Tone mapping on BT.2020 relative light.
 fn tone_map(l: [f64; 3], s: &Settings) -> [f64; 3] {
     let hdr_out = s.output_transfer == PQ || s.output_transfer == HLG;
@@ -519,7 +549,13 @@ fn tone_map(l: [f64; 3], s: &Settings) -> [f64; 3] {
         let k = eetf_nits(m, s.source_peak, target) / m;
         n.map(|c| c * k)
     };
-    match s.tone {
+    let in_709 = |l: [f64; 3]| apply(&conversion(2, 0), l);
+    let from_709 = |l: [f64; 3]| apply(&conversion(0, 2), l);
+    match method(s) {
+        PERCEPTUAL => from_709(crate::perceptual::map(in_709(l), perceptual_peak(s))),
+        APPLE_LOG_LOOK => {
+            from_709(crate::apple_log::look(in_709(l)).map(crate::transfer::display_decode))
+        }
         1 | 2 | 3 if s.source_peak <= target => l,
         1 => rel(per_channel(nits)),
         2 => rel(blend(
@@ -535,7 +571,7 @@ fn tone_map(l: [f64; 3], s: &Settings) -> [f64; 3] {
 
 /// An HDR source in an SDR project (Interpret Footage › Tone Mapping):
 /// BT.2020 display light in cd/m² to SDR relative light in BT.2020 by
-/// `method` (a `SOURCE_TONE_MAPPING` index), from `source_peak`.
+/// `method` (a `TONE_MAPPING` index), from `source_peak`.
 /// [`PERCEPTUAL`] is the default, `tonemap::to_sdr`.
 pub fn tone_to_sdr(nits: [f64; 3], method: usize, source_peak: f64, desaturation: f64) -> [f64; 3] {
     if method == APPLE_LOG_LOOK {
@@ -625,7 +661,7 @@ fn pm_cst_tone_sdr(n: vec3<f32>, method: u32, sp: f32, desat: f32) -> vec3<f32> 
 pub fn is_identity(s: &Settings) -> bool {
     s.input_gamut == s.output_gamut
         && s.input_transfer == s.output_transfer
-        && s.tone == 0
+        && method(s) == 0
         && s.gamut_mapping == 0
 }
 
@@ -687,8 +723,9 @@ pub fn glsl() -> String {
         )
     };
     format!(
-        "{HEAD}{prelude}{to}{from}const mat3 CS_2020_TO_AP1={a};\nconst mat3 CS_AP1_TO_2020={b};\n{BODY}",
+        "{HEAD}{prelude}{to}{from}const mat3 CS_2020_TO_AP1={a};\nconst mat3 CS_AP1_TO_2020={b};\n{looks}{BODY}",
         prelude = &lut[start..end],
+        looks = crate::perceptual::glsl() + &crate::apple_log::glsl(),
         to = table("cs_to_2020", true),
         from = table("cs_from_2020", false),
         a = mat(conversion(2, 4)),
@@ -726,7 +763,11 @@ vec3 cs_channels(vec3 n,float sp,float tp){return vec3(cs_map(n.r,sp,tp),cs_map(
 vec3 cs_scaled(vec3 n,float m,float sp,float tp){return m<=0.?n:n*(cs_map(m,sp,tp)/m);}
 vec3 cs_2446a(vec3 n,float lh){float rh=1.+32.*pow(lh/10000.,1./2.4),rs=1.+32.*pow(.01,1./2.4);vec3 p=pow(clamp(n/lh,0.,1.),vec3(1./2.4));float y=dot(p,vec3(.2627,.6780,.0593));float yp=log(1.+(rh-1.)*y)/log(rh);float yc=yp<=.7399?1.077*yp:yp<.9909?-1.151*yp*yp+2.7811*yp-.6302:.5*yp+.5;float ys=(pow(rs,yc)-1.)/(rs-1.);float f=y>0.?ys/(1.1*y):0.;float cb=f*(p.b-y)/1.8814,cr=f*(p.r-y)/1.4746;float yt=ys-max(.1*cr,0.);float r=yt+1.4746*cr,b=yt+1.8814*cb;float g=(yt-.2627*r-.0593*b)/.6780;return pow(max(vec3(r,g,b),0.),vec3(2.4));}
 vec3 cs_2446c(vec3 n,float a){const float k1=.83802,k3=.74204;float ip=100.*pow(.8,2.4)/k1;float k2=k1*(1.-k3)*ip,k4=k1*ip-k2*log(1.-k3);mat3 ct=mat3(1.-2.*a,a,a,a,1.-2.*a,a,a,a,1.-2.*a);mat3 tx=mat3(.6370,.2627,0.,.1446,.6780,.0281,.1689,.0593,1.0610);mat3 tr=mat3(1.7167,-.6667,.0176,-.3557,1.6165,-.0428,-.2534,.0158,.9421);vec3 xyz=tx*(ct*max(n,0.));float s=xyz.x+xyz.y+xyz.z;if(xyz.y<=0.||s<=0.)return vec3(0.);float yh=xyz.y;float ys=yh<ip?k1*yh:k2*log(yh/ip-k3)+k4;vec3 rgb=tr*(xyz*(ys/yh));float sr=rgb.r+rgb.g+rgb.b;return (rgb-a*sr)/(1.-3.*a)/100.;}
-vec3 cs_tone(vec3 l,int m,int ot,float sp,float tp,float ds){bool hdr=ot==5||ot==6;float t=hdr?tp:203.;vec3 n=l*203.;float d=clamp(ds/100.,0.,1.);
+// The tone mapping that applies (pm_color::cst::method).
+int cs_method(int m,int it,int ot){bool scene=it==1||it>=5,sdr=ot==0||(ot>=2&&ot<=4);if(m==6&&!scene)return 0;if(m==6&&(ot==5||ot==6))return 2;if((m==6||m==7)&&!sdr)return 0;return m;}
+vec3 cs_tone(vec3 l,int m,int it,int ot,float sp,float tp,float ds){bool hdr=ot==5||ot==6;float t=hdr?tp:203.;vec3 n=l*203.;float d=clamp(ds/100.,0.,1.);
+ if(m==6)return cs_to_2020(0)*pm_perceptual_sdr(cs_from_2020(0)*l,it>=7?min(cs_dec(1.,it)*203.,10000.):sp);
+ if(m==7){vec3 v=pm_apple_log_sdr(cs_from_2020(0)*l);return cs_to_2020(0)*vec3(lut_e_dec(v.r),lut_e_dec(v.g),lut_e_dec(v.b));}
  if((m==1||m==2||m==3)&&sp<=t)return l;
  if(m==1)return cs_channels(n,sp,t)/203.;
  if(m==2||m==3){float k=m==2?dot(n,vec3(.2627,.6780,.0593)):max(n.r,max(n.g,n.b));vec3 kept=cs_scaled(n,k,sp,t);return mix(kept,cs_channels(n,sp,t),d)/203.;}
@@ -737,9 +778,9 @@ float cs_rgc1(float a,float v,float l,float t){float d=(a-v)/abs(a);if(d<t)retur
 vec3 cs_rgc(vec3 c){float a=max(c.r,max(c.g,c.b));if(a==0.)return c;return vec3(cs_rgc1(a,c.r,1.147,.815),cs_rgc1(a,c.g,1.264,.803),cs_rgc1(a,c.b,1.312,.880));}
 void main(){
  vec4 c=texture(u_tex,v_st);
- int ig=int(u_inputGamut+.5),it=int(u_inputTransfer+.5),og=int(u_outputGamut+.5),ot=int(u_outputTransfer+.5),tm=int(u_toneMapping+.5),gm=int(u_gamutMapping+.5);
+ int ig=int(u_inputGamut+.5),it=int(u_inputTransfer+.5),og=int(u_outputGamut+.5),ot=int(u_outputTransfer+.5),tm=cs_method(int(u_toneMapping+.5),it,ot),gm=int(u_gamutMapping+.5);
  if(c.a<=0.||!lut_finite(c.a)||(ig==og&&it==ot&&tm==0&&gm==0)){o=c;return;}
- vec3 l=cs_tone(cs_to_2020(ig)*cs_dec3(c.rgb/c.a,it),tm,ot,u_sourcePeak,u_targetPeak,u_desaturation);
+ vec3 l=cs_tone(cs_to_2020(ig)*cs_dec3(c.rgb/c.a,it),tm,it,ot,u_sourcePeak,u_targetPeak,u_desaturation);
  if(gm==2)l=CS_AP1_TO_2020*cs_rgc(CS_2020_TO_AP1*l);
  vec3 v=cs_from_2020(og)*l;
  if(gm==1)v=max(v,0.);
@@ -890,6 +931,140 @@ mod tests {
         // Past the threshold, compressed but still ordered.
         let past = reference_gamut_compression([0.1, 1., 0.9]);
         assert!(past[0] > 0.1 && past[0] < 0.185 + 1e-12);
+    }
+
+    /// Perceptual, the effect's default, changes nothing unless the input
+    /// holds light past SDR white and the output is an SDR display; then it
+    /// gives the footage path's numbers (`tone_to_sdr`) from the curve's top.
+    #[test]
+    fn perceptual_acts_only_on_scene_light_and_matches_the_footage_path() {
+        let s = Settings {
+            tone: PERCEPTUAL,
+            ..Settings::default()
+        };
+        assert!(is_identity(&s));
+        // A display picture to another display gamut: no tone map.
+        let p3 = Settings {
+            output_gamut: 1,
+            output_transfer: 2,
+            ..s
+        };
+        assert_eq!(method(&p3), 0);
+        // A log to a log, or to linear: none either.
+        for ot in [1, 7, 13] {
+            assert_eq!(
+                method(&Settings {
+                    input_transfer: 10,
+                    output_transfer: ot,
+                    ..s
+                }),
+                0
+            );
+        }
+        // HDR to HDR: BT.2390 on luminance.
+        assert_eq!(
+            method(&Settings {
+                input_transfer: PQ,
+                output_transfer: PQ,
+                ..s
+            }),
+            2
+        );
+        // S-Log3 / S-Gamut3.Cine to sRGB: the footage path's perceptual, in
+        // Rec. 2020 display light, from S-Log3's top (38.4 × 203 cd/m²).
+        let slog = Settings {
+            input_gamut: 6,
+            input_transfer: 10,
+            ..s
+        };
+        let peak = perceptual_peak(&slog);
+        assert!((peak / SDR_WHITE - 38.42).abs() < 0.01, "{peak}");
+        for code in [
+            [0.41, 0.41, 0.41],
+            [0.6, 0.45, 0.3],
+            [0.75, 0.7, 0.6],
+            [0.3, 0.5, 0.65],
+        ] {
+            let light = apply(&conversion(6, 2), decode(10, code));
+            let want = encode(
+                0,
+                apply(
+                    &conversion(2, 0),
+                    tone_to_sdr(light.map(|c| c * SDR_WHITE), PERCEPTUAL, peak, 15.),
+                ),
+            );
+            let got = transform(code, &slog);
+            for c in 0..3 {
+                assert!(
+                    (got[c] - want[c]).abs() < 1e-12,
+                    "{code:?}: {got:?} {want:?}"
+                );
+            }
+        }
+        // Mid grey stays mid grey (below the knee nothing moves).
+        let grey = transform(encode(10, [0.18; 3]), &slog);
+        assert!(
+            grey.iter().all(|v| (v - e_encode(0.18)).abs() < 1e-9),
+            "{grey:?}"
+        );
+    }
+
+    /// The Apple Log look in the transform is Interpret Footage's: Apple Log
+    /// (Rec. 2020) and Apple Log 2 (Apple Wide Gamut) to an SDR display.
+    #[test]
+    fn the_apple_log_look_matches_the_footage_path() {
+        for gamut in [2, 12] {
+            let s = Settings {
+                input_gamut: gamut,
+                input_transfer: 9,
+                tone: APPLE_LOG_LOOK,
+                ..Settings::default()
+            };
+            for code in [
+                [0.4883; 3],
+                [0.55, 0.47, 0.42],
+                [0.62, 0.6, 0.5],
+                [0.35, 0.45, 0.6],
+            ] {
+                let light = apply(&conversion(gamut, 2), decode(9, code));
+                let want = encode(
+                    0,
+                    apply(
+                        &conversion(2, 0),
+                        tone_to_sdr(light.map(|c| c * SDR_WHITE), APPLE_LOG_LOOK, 0., 15.),
+                    ),
+                );
+                let got = transform(code, &s);
+                for c in 0..3 {
+                    assert!(
+                        (got[c] - want[c]).abs() < 1e-12,
+                        "{gamut} {code:?}: {got:?} {want:?}"
+                    );
+                }
+            }
+        }
+        // To a log output the look does not apply.
+        let s = Settings {
+            input_gamut: 2,
+            input_transfer: 9,
+            output_transfer: 10,
+            tone: APPLE_LOG_LOOK,
+            ..Settings::default()
+        };
+        assert_eq!(method(&s), 0);
+    }
+
+    /// Apple Wide Gamut reaches past BT.2020's red and blue (BT.2020's red
+    /// and blue lie inside it, its own outside BT.2020); BT.2020's green
+    /// lies just outside it.
+    #[test]
+    fn apple_wide_gamut_reaches_past_rec_2020_red_and_blue() {
+        let inside = |v: [f64; 3]| v.iter().all(|&c| c > -1e-9);
+        for primary in [[1., 0., 0.], [0., 0., 1.]] {
+            assert!(inside(apply(&conversion(2, 12), primary)), "{primary:?}");
+            assert!(!inside(apply(&conversion(12, 2), primary)), "{primary:?}");
+        }
+        assert!(!inside(apply(&conversion(2, 12), [0., 1., 0.])));
     }
 
     /// BT.2390 in the transform: a 1,000 cd/m² peak to SDR white, black and

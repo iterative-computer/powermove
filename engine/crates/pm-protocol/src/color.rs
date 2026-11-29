@@ -38,6 +38,10 @@ pub enum Primaries {
     AwgGen3,
     /// ARRI Wide Gamut 4. No H.273 code.
     AwgGen4,
+    /// Apple Wide Gamut, Apple Log 2's primaries (iPhone 17 Pro). No H.273
+    /// code: the file leaves its primaries unspecified and names the space
+    /// in its `logs` atom.
+    AppleWideGamut,
     /// Not tagged; the interpretation rules in section 9 choose.
     Unspecified,
 }
@@ -59,6 +63,7 @@ impl Primaries {
             | Primaries::VGamut
             | Primaries::AwgGen3
             | Primaries::AwgGen4
+            | Primaries::AppleWideGamut
             | Primaries::Unspecified => 2,
         }
     }

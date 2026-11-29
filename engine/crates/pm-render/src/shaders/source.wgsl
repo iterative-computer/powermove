@@ -228,9 +228,10 @@ fn to_working(input: vec3<f32>) -> vec3<f32> {
         l = mat3x3<f32>(P.p0.xyz, P.p1.xyz, P.p2.xyz) * l;
     }
     if (P.tone.z == 1.0) {
-        // An Apple Log source in an SDR project: scene light in Rec.709 to
-        // its look (the default), perceptual, or another method on that
-        // light placed at SDR white; None keeps scene light.
+        // A camera log source in an SDR project: scene light in Rec.709 to
+        // Apple's look (Apple Log's default), perceptual (the other logs'),
+        // or another method on that light placed at SDR white; None keeps
+        // scene light.
         let method = u32(P.tone.x + 0.5);
         if (method == 7u) {
             l = pm_e_decode3(pm_apple_log_sdr(l));

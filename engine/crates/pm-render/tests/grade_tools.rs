@@ -586,6 +586,64 @@ fn color_space_transform_matches_its_reference() {
             ..hdr
         },
     ));
+    // Perceptual (the effect's default) and the Apple Log look, the footage
+    // path's tone maps.
+    let perceptual = |input_gamut, input_transfer, output_gamut, output_transfer| Settings {
+        input_gamut,
+        input_transfer,
+        output_gamut,
+        output_transfer,
+        tone: cst::PERCEPTUAL,
+        ..base
+    };
+    all.extend([
+        (
+            "S-Log3 S-Gamut3.Cine to sRGB, Perceptual",
+            perceptual(6, 10, 0, 0),
+        ),
+        (
+            "LogC4 AWG4 to Rec. 709 gamma 2.4, Perceptual",
+            perceptual(9, 13, 0, 3),
+        ),
+        (
+            "V-Log V-Gamut to Rec. 709 camera, Perceptual",
+            perceptual(7, 11, 0, 4),
+        ),
+        (
+            "PQ 4000 to sRGB, Perceptual",
+            Settings {
+                tone: cst::PERCEPTUAL,
+                ..hdr
+            },
+        ),
+        (
+            "PQ 4000 to PQ 1000, Perceptual (BT.2390 luminance)",
+            Settings {
+                output_gamut: 2,
+                output_transfer: 5,
+                tone: cst::PERCEPTUAL,
+                ..hdr
+            },
+        ),
+        (
+            "Rec. 709 to P3 gamma 2.2, Perceptual (no tone map)",
+            perceptual(0, 0, 1, 2),
+        ),
+        (
+            "Apple Log Rec. 2020 to sRGB, Apple Log look",
+            Settings {
+                tone: cst::APPLE_LOG_LOOK,
+                ..perceptual(2, 9, 0, 0)
+            },
+        ),
+        (
+            "Apple Log 2 Apple Wide Gamut to sRGB, Apple Log look",
+            Settings {
+                tone: cst::APPLE_LOG_LOOK,
+                ..perceptual(12, 9, 0, 0)
+            },
+        ),
+    ]);
     for (name, s) in all {
         let p = json!({
             "inputGamut": s.input_gamut, "inputTransfer": s.input_transfer,

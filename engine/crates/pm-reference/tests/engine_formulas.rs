@@ -363,6 +363,7 @@ fn vendor_gamuts_agree_with_the_independent_reference() {
         (Engine::VGamut, Primaries::V_GAMUT),
         (Engine::AwgGen3, Primaries::AWG3),
         (Engine::AwgGen4, Primaries::AWG4),
+        (Engine::AppleWideGamut, Primaries::APPLE_WIDE_GAMUT),
     ] {
         let actual = pm_color::primaries::conversion(engine, Engine::Bt709).unwrap();
         let (from, to) = (reference.to_xyz(), Primaries::BT709.to_xyz());

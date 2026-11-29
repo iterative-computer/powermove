@@ -70,8 +70,19 @@ fn subsampling_id(s: Subsampling) -> u8 {
     }
 }
 
+/// The H.273 code, and for the camera gamuts that have none an id of their
+/// own above H.273's range (they all write 2, unspecified, which made two
+/// readings of one file share a key).
 fn primaries_id(p: Primaries) -> u8 {
-    p.h273()
+    match p {
+        Primaries::SGamut3 => 240,
+        Primaries::SGamut3Cine => 241,
+        Primaries::VGamut => 242,
+        Primaries::AwgGen3 => 243,
+        Primaries::AwgGen4 => 244,
+        Primaries::AppleWideGamut => 245,
+        other => other.h273(),
+    }
 }
 
 fn siting_id(s: ChromaSiting) -> u8 {
@@ -233,6 +244,22 @@ mod tests {
             source_key_bytes(&d, &p, Precision::Unorm8)
         );
         assert_eq!(base, source_key_bytes(&d, &p, Precision::Float16));
+        // The camera gamuts, which share H.273's "unspecified", key apart.
+        let gamuts = [
+            Primaries::Unspecified,
+            Primaries::SGamut3,
+            Primaries::SGamut3Cine,
+            Primaries::VGamut,
+            Primaries::AwgGen3,
+            Primaries::AwgGen4,
+            Primaries::AppleWideGamut,
+        ]
+        .map(|primaries| {
+            source_key_bytes(&ColorDescription { primaries, ..d }, &p, Precision::Float16)
+        });
+        for (i, a) in gamuts.iter().enumerate() {
+            assert!(gamuts[i + 1..].iter().all(|b| b != a), "gamut {i}");
+        }
     }
 
     #[test]

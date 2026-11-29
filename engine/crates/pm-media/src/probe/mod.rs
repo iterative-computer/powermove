@@ -428,7 +428,10 @@ fn probe_with_input_fingerprint(
     measure_unstated_audio_lengths(&input, &mut streams);
     let (video, index) = match video_stream {
         Some(v) => {
-            let (p, idx) = video_probe(path, &input, v)?;
+            let (mut p, idx) = video_probe(path, &input, v)?;
+            // Only a PQ movie can be a sequence's HDR carrier.
+            p.color.hdr_frames = color::hdr_frames(&input.all_metadata(None))
+                .filter(|_| p.color.interpreted.transfer == pm_protocol::color::Transfer::Pq);
             (Some(p), Some(idx))
         }
         None => (None, None),
@@ -535,7 +538,7 @@ fn video_probe(path: &Path, input: &Input, v: usize) -> Result<(VideoProbe, Fram
         None
     };
     let alpha_mode = alpha.map(|_| hevc_alpha_mode(&info, &idx).unwrap_or(AlphaMode::Straight));
-    let color = color::interpret(&info, atom(b"colr"), &side, alpha_mode);
+    let color = color::interpret(&info, atom(b"colr"), atom(b"logs"), &side, alpha_mode);
 
     // Pixel aspect: `pasp`, else FFmpeg's sample aspect ratio.
     let (pixel_aspect, pixel_aspect_source) = match atom(b"pasp").filter(|p| p.len() >= 8) {

@@ -29,7 +29,7 @@ pub const CURVE_CHANNELS: [&str; 4] = ["Master", "Red", "Green", "Blue"];
 pub const CST: &str = "colorSpaceTransform";
 /// Color Space Transform's choices, in `pm_color::cst`'s order (pm-render's
 /// grade tests hold the two lists equal).
-pub const CST_GAMUTS: [&str; 12] = [
+pub const CST_GAMUTS: [&str; 13] = [
     "Rec. 709 / sRGB",
     "P3-D65",
     "Rec. 2020",
@@ -42,6 +42,7 @@ pub const CST_GAMUTS: [&str; 12] = [
     "ARRI Wide Gamut 4",
     "RED Wide Gamut RGB",
     "Blackmagic Wide Gamut (Gen 5)",
+    "Apple Wide Gamut",
 ];
 pub const CST_TRANSFERS: [&str; 18] = [
     "sRGB (working)",
@@ -63,14 +64,19 @@ pub const CST_TRANSFERS: [&str; 18] = [
     "Fujifilm F-Log",
     "Nikon N-Log",
 ];
-pub const CST_TONE_MAPPING: [&str; 6] = [
+pub const CST_TONE_MAPPING: [&str; 8] = [
     "None",
     "BT.2390 (per channel)",
     "BT.2390 (luminance)",
     "BT.2390 (saturation preserving)",
     "BT.2446 Method A",
     "BT.2446 Method C",
+    "Perceptual (hue preserving)",
+    "Apple Log to Rec.709",
 ];
+/// Perceptual: the default, which maps only light past SDR white to an SDR
+/// display, so the transform's defaults still change nothing.
+pub const CST_DEFAULT_TONE_MAPPING: usize = 6;
 pub const CST_GAMUT_MAPPING: [&str; 3] = ["None", "Clip", "ACES Reference Gamut Compression"];
 
 #[allow(clippy::too_many_arguments)]
@@ -245,8 +251,12 @@ fn curves() -> Definition {
 
 /// A choice among `labels`, its first the default.
 fn choice(key: &str, label: &str, group: &str, labels: &[&str]) -> Parameter {
+    choice_from(key, label, group, labels, 0)
+}
+
+fn choice_from(key: &str, label: &str, group: &str, labels: &[&str], default: usize) -> Parameter {
     serde_json::from_value(json!({
-        "k": key, "label": label, "group": group, "def": 0, "min": 0,
+        "k": key, "label": label, "group": group, "def": default, "min": 0,
         "max": labels.len() - 1, "step": 1, "advanced": false,
         "options": labels.iter().enumerate()
             .map(|(v, label)| json!({"v": v, "label": label})).collect::<Vec<_>>(),
@@ -270,11 +280,12 @@ fn color_space_transform() -> Definition {
             "Output",
             &CST_TRANSFERS,
         ),
-        choice(
+        choice_from(
             "toneMapping",
             "Tone Mapping",
             "Tone Mapping",
             &CST_TONE_MAPPING,
+            CST_DEFAULT_TONE_MAPPING,
         ),
         number(
             "sourcePeak",

@@ -190,6 +190,26 @@ pub struct ColorInfo {
     /// Size of an embedded ICC profile and its BLAKE3 hash.
     pub icc: Option<IccProfile>,
     pub hdr: Option<HdrFormat>,
+    /// An image sequence's proxy or optimized movie (pm-proxy's BT.2020 PQ
+    /// carrier) whose every frame holds this HDR signal ([`HDR_FRAMES_TAG`]):
+    /// it is tone mapped as its frames are.
+    pub hdr_frames: Option<Transfer>,
+}
+
+/// The container tag pm-proxy writes on a sequence's PQ carrier when every
+/// frame is an HDR signal: `pq` or `hlg`.
+pub const HDR_FRAMES_TAG: &str = "com.powermove.hdr-frames";
+
+/// The HDR signal a container's [`HDR_FRAMES_TAG`] names.
+pub fn hdr_frames(metadata: &[(String, String)]) -> Option<Transfer> {
+    metadata
+        .iter()
+        .find(|(k, _)| k == HDR_FRAMES_TAG)
+        .and_then(|(_, v)| match v.as_str() {
+            "pq" => Some(Transfer::Pq),
+            "hlg" => Some(Transfer::Hlg),
+            _ => None,
+        })
 }
 
 /// The origin of each value of [`ColorInfo::interpreted`].
@@ -218,8 +238,24 @@ fn tag<T: Into<i64>>(v: T, unspecified: &[i64]) -> Option<u8> {
     (!unspecified.contains(&v) && (0..=255).contains(&v)).then_some(v as u8)
 }
 
-/// Reads tags from FFmpeg's codec parameters and the MOV `colr` atom, then
-/// applies section 9 ("Per-source interpretation"):
+/// The colour space a QuickTime `logs` sample description atom names (the
+/// reverse-DNS identifier AVFoundation writes for
+/// `AVVideoLogTransferFunctionKey`, the atom's whole payload): Apple Log
+/// in BT.2020, or Apple Log 2 in Apple Wide Gamut (the same curve; the file
+/// leaves its primaries and transfer unspecified).
+pub fn log_space(logs: &[u8]) -> Option<(Transfer, Primaries)> {
+    let id = logs.split(|&b| b == 0).next()?;
+    match id {
+        b"com.apple.rec2020.apple-log" => Some((Transfer::AppleLog, Primaries::Bt2020)),
+        b"com.apple.apple-wide-gamut.apple-log" => {
+            Some((Transfer::AppleLog, Primaries::AppleWideGamut))
+        }
+        _ => None,
+    }
+}
+
+/// Reads tags from FFmpeg's codec parameters and the MOV `colr` and `logs`
+/// atoms, then applies section 9 ("Per-source interpretation"):
 ///
 /// * untagged matrix, primaries, transfer and range follow [`video_reading`],
 ///   the table the source monitor, composition and export share;
@@ -229,6 +265,7 @@ fn tag<T: Into<i64>>(v: T, unspecified: &[i64]) -> Option<u8> {
 pub fn interpret(
     info: &CodecInfo,
     colr: Option<&[u8]>,
+    logs: Option<&[u8]>,
     side: &SideData,
     alpha: Option<AlphaMode>,
 ) -> ColorInfo {
@@ -350,6 +387,23 @@ pub fn interpret(
             });
             Transfer::DisplayE
         }
+    };
+    // A camera log the file names (Apple Log, Apple Log 2) is the reading:
+    // its curve, and its gamut where the tags leave it out or disagree.
+    let log = logs.and_then(log_space);
+    if log.is_some() {
+        tagged.source.push("logs".into());
+        defaults.retain(|d| !d.starts_with("untagged transfer"));
+        from[1] = Some(file("logs"));
+    }
+    let transfer = log.map_or(transfer, |(t, _)| t);
+    let primaries = match log {
+        Some((_, p)) if p != primaries => {
+            defaults.retain(|d| !d.starts_with("untagged primaries"));
+            from[0] = Some(file("logs"));
+            p
+        }
+        _ => primaries,
     };
     let matrix = if rgb_format {
         from[2] = Some(file("RGB pixel format"));
@@ -492,6 +546,7 @@ pub fn interpret(
             data: d.clone(),
         }),
         hdr,
+        hdr_frames: None,
     }
 }
 
@@ -669,7 +724,13 @@ mod interpret_tests {
                 (256, 144, [2, 2, 1], Bt709),
                 (1920, 1080, [2, 2, 2], Bt709),
             ] {
-                let c = interpret(&info(codec, w, h, tags), None, &SideData::default(), None);
+                let c = interpret(
+                    &info(codec, w, h, tags),
+                    None,
+                    None,
+                    &SideData::default(),
+                    None,
+                );
                 let table = video_reading(&c.tagged, w as u32, h as u32);
                 let i = c.interpreted;
                 assert_eq!(i.matrix, matrix, "{codec} {w}×{h} {tags:?}");
@@ -712,7 +773,7 @@ mod electron_tests {
         info.color_primaries = tags[0] as _;
         info.color_trc = tags[1] as _;
         info.color_space = tags[2] as _;
-        interpret(&info, None, &SideData::default(), None)
+        interpret(&info, None, None, &SideData::default(), None)
     }
 
     #[test]

@@ -18,7 +18,7 @@ use std::{path::Path, rc::Rc};
 
 // Every value the engine reads is a choice here: an override the sheet could
 // not show would look like Automatic.
-const PRIMARIES: [(&str, Primaries); 14] = [
+const PRIMARIES: [(&str, Primaries); 15] = [
     ("Rec. 709", Primaries::Bt709),
     ("Rec. 601 (625-line, PAL)", Primaries::Bt601_625),
     ("Rec. 601 (525-line, NTSC)", Primaries::Bt601_525),
@@ -33,6 +33,7 @@ const PRIMARIES: [(&str, Primaries); 14] = [
     ("V-Gamut", Primaries::VGamut),
     ("ARRI Wide Gamut 3", Primaries::AwgGen3),
     ("ARRI Wide Gamut 4", Primaries::AwgGen4),
+    ("Apple Wide Gamut", Primaries::AppleWideGamut),
 ];
 const TRANSFERS: [(&str, Transfer); 14] = [
     ("sRGB / Rec. 709 (display)", Transfer::DisplayE),
@@ -213,7 +214,7 @@ fn matte_hex(matte: [f64; 3]) -> String {
 /// Tone Mapping's choices (an HDR source in an SDR project): the Color
 /// Space Transform's labels, stored by pm-media's names.
 fn tones() -> Vec<(&'static str, &'static str)> {
-    pm_color::cst::SOURCE_TONE_MAPPING
+    pm_color::cst::TONE_MAPPING
         .into_iter()
         .zip(pm_media::interpret::TONE_MAPPING)
         .collect()
@@ -254,8 +255,9 @@ pub fn surface(
     );
     matrix.enabled = video;
     range.enabled = video;
-    // An HDR or Apple Log source drawn in an SDR project: perceptual (HDR)
-    // or Apple's Rec.709 look (Apple Log) unless chosen here.
+    // An HDR or camera log source drawn in an SDR project: perceptual (HDR
+    // and the other logs) or Apple's Rec.709 look (Apple Log and Apple Log
+    // 2) unless chosen here.
     let choices = tones();
     let tone_read = reading.and_then(|r| r.tone_map);
     let apple_log = tone_read.is_some_and(|t| t.transfer == Transfer::AppleLog);
@@ -822,6 +824,7 @@ mod tests {
                 "vGamut",
                 "awgGen3",
                 "awgGen4",
+                "appleWideGamut",
             ],
         );
         offered(
@@ -879,6 +882,7 @@ mod tests {
                 | Primaries::VGamut
                 | Primaries::AwgGen3
                 | Primaries::AwgGen4
+                | Primaries::AppleWideGamut
                 | Primaries::Unspecified => {}
             }
             match t {

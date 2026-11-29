@@ -121,6 +121,39 @@ fn pm_apple_log_sdr(c: vec3<f32>) -> vec3<f32> {{
     )
 }
 
+/// GLSL ES 3.0 defining `vec3 pm_apple_log_sdr(vec3 c)`, the WGSL's
+/// [`look`] for the Color Space Transform effect. Needs
+/// `perceptual::glsl()` (OKLab).
+pub fn glsl() -> String {
+    let f = |v: f64| format!("{v:.9e}");
+    format!(
+        r#"vec3 pm_al_oetf(vec3 l){{return mix(1.099*pow(max(l,0.),vec3(.45))-.099,4.5*l,lessThan(l,vec3(.018)));}}
+float pm_al_rational(float x){{float v=max(x,0.);return v*({a}*v+{b})/(v*({c}*v+{d})+{e});}}
+float pm_apple_log_curve(float x){{
+ float top=pm_al_oetf(vec3(min(pm_al_rational({xmax}),1.))).x;
+ float u=clamp((x-{rise})/({xmax}-{rise}),0.,1.);
+ return min(pm_al_oetf(vec3(min(pm_al_rational(x),1.))).x+(1.-top)*u*u,1.);}}
+vec3 pm_apple_log_sdr(vec3 c){{
+ float y=dot(c,vec3(.2126,.7152,.0722));
+ float n=max({w}*y+(1.-{w})*max(c.r,max(c.g,c.b)),1e-9);
+ float v=pm_apple_log_curve(n);
+ float lin=v<.081?v/4.5:pow((v+.099)/1.099,1./.45);
+ vec3 lab=pm_oklab(c*(lin/n));
+ vec3 o=pm_oklab_inverse(vec3(lab.x,lab.yz*{sat}));
+ return pm_al_oetf(clamp(o,0.,1.));}}
+"#,
+        a = f(A),
+        b = f(B),
+        c = f(C),
+        d = f(D),
+        e = f(E),
+        xmax = f(SCENE_MAX),
+        rise = f(RISE_FROM),
+        w = f(NORM_LUMINANCE),
+        sat = f(SATURATION),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -204,7 +204,7 @@ const MEDIA_MODES: [(MediaMode, &str); 4] = [
 impl Action {
     /// Every action the View menu can hold; an item's tag is its place here.
     /// New actions go at the end, so earlier tags stay as they are.
-    const ALL: [Action; 39] = [
+    const ALL: [Action; 40] = [
         Action::Output(OutputMode::Sdr),
         Action::Output(OutputMode::Pq),
         Action::Output(OutputMode::Hlg),
@@ -244,6 +244,7 @@ impl Action {
         Action::ClearGuides,
         Action::LockGuides,
         Action::Snapping,
+        Action::Interpret(Some(6)),
     ];
     fn tag(self) -> isize {
         Self::ALL.iter().position(|a| *a == self).unwrap() as isize
