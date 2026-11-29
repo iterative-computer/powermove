@@ -45,7 +45,8 @@ Your projects, media and renders are kept on your Mac. When you use an agent, wh
 ## Where do I get help?
 
 - Website: https://trypowermove.com
-- Support: https://trypowermove.com/support
+- Help center: https://support.trypowermove.com
+- Ask Mallo: https://support.trypowermove.com/support
 - Discord: https://discord.gg/5N7Pum4bEN
 - GitHub issues: https://github.com/iterative-computer/powermove/issues
 - Email: hello@iterative.computer

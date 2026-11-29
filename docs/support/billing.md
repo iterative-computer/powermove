@@ -79,7 +79,7 @@ Deleting your Powermove Account cancels your Aerolite subscription in Stripe rig
 
 ## What can Mallo do with my billing?
 
-When you are signed in (open Help › Contact Support… in Powermove, so Mallo knows it's you), Mallo can:
+When you are signed in (open Help › Contact Support… in Powermove, or press Sign in on support.trypowermove.com, so Mallo knows it's you), Mallo can:
 
 - check your plan, its status, renewal or end date and your credits,
 - list your recent invoices with links to view, download or pay them,

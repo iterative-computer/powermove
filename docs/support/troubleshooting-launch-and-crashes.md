@@ -82,4 +82,4 @@ If nothing helps, Mallo hands this to the team.
 
 ## Help › Powermove Help is greyed out
 
-In-app help isn't available yet. Ask Mallo at https://trypowermove.com/support. In Powermove releases after 2.0.5, Help › Contact Support… (and Settings › About › Get Help) opens that page signed in to your Powermove Account, so Mallo can look at your plan and billing.
+In-app help isn't available yet. The help center is at https://support.trypowermove.com, and you can ask Mallo at https://support.trypowermove.com/support. In Powermove releases after 2.0.5, Help › Contact Support… (and Settings › About › Get Help) opens it signed in to your Powermove Account, so Mallo can look at your plan and billing.

@@ -84,3 +84,7 @@ If Powermove can't reach Stripe to cancel the subscription, it doesn't delete th
 ## Can I change my email address?
 
 There is no way to change your email address in the app. Mallo hands this to the team.
+
+## How do I sign in on the help center?
+
+On support.trypowermove.com, press Sign in and use your Powermove Account: Continue with Google, or an email code. In Powermove, Help › Contact Support… opens the help center for you; press Sign in there and it signs you in with the account Powermove uses, with no code. If more than half an hour has passed, open it from Powermove again. Signed in, your chat is the same on every device, and Mallo can look at your plan and billing. The help articles don't need you to sign in.
