@@ -46,4 +46,6 @@ interface CloudflareBindings {
      calls. MEDIAN_TOOLS_URL is the tools route's public address. */
   MEDIAN_KEY?: string;
   MEDIAN_TOOLS_URL?: string;
+  /** The help site (Median's public site on our domain). Defaults to https://support.trypowermove.com. */
+  SUPPORT_SITE_URL?: string;
 }

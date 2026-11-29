@@ -1315,8 +1315,9 @@ fn sign_out_against_a_refusing_server_still_signs_out(cx: &mut gpui::TestAppCont
     assert!(items.map.lock().unwrap().is_empty());
 }
 
-/// Help › Contact Support: signed in, the app asks for a one-time ticket with its session and opens the support
-/// page with it in the fragment; when the ticket can't be had, or signed out, the page opens anonymously.
+/// Help › Contact Support: signed in, the app asks for a one-time ticket with its session and opens its cloud's
+/// support hand-off with it in the fragment (which signs the browser in to the help site); when the ticket can't be
+/// had, or signed out, the help site opens anonymously.
 #[gpui::test]
 fn contact_support_opens_the_page_signed_in_with_a_ticket_or_anonymously(
     cx: &mut gpui::TestAppContext,
@@ -1355,7 +1356,7 @@ fn contact_support_opens_the_page_signed_in_with_a_ticket_or_anonymously(
     settle(cx, |_| opened.lock().unwrap().len() == 1);
     assert_eq!(
         opened.lock().unwrap()[0],
-        format!("https://trypowermove.com/support#ticket={TICKET}")
+        format!("{origin}/v1/support/open#ticket={TICKET}")
     );
     let asked: Vec<_> = seen
         .lock()
@@ -1371,7 +1372,7 @@ fn contact_support_opens_the_page_signed_in_with_a_ticket_or_anonymously(
     settle(cx, |_| opened.lock().unwrap().len() == 2);
     assert_eq!(
         opened.lock().unwrap()[1],
-        "https://trypowermove.com/support#open"
+        "https://support.trypowermove.com/support"
     );
     // Signed out: no request, the anonymous page.
     cx.update(crate::cloud::sign_out);
@@ -1379,7 +1380,7 @@ fn contact_support_opens_the_page_signed_in_with_a_ticket_or_anonymously(
     cx.update(|cx| crate::cloud::contact_support_with(cx, open(&opened)));
     assert_eq!(
         opened.lock().unwrap()[2],
-        "https://trypowermove.com/support#open"
+        "https://support.trypowermove.com/support"
     );
     assert_eq!(
         seen.lock()

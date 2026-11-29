@@ -1,13 +1,13 @@
 import { expect, test } from 'bun:test';
 import { and, eq } from 'drizzle-orm';
-import { medianSecret, publicKeyFromMedianKey, signMedianUser } from '@mediansh/agent-tools';
+import { medianSecret, medianSiteSigningKey, publicKeyFromMedianKey } from '@mediansh/agent-tools';
 import { withData } from './db';
 import { seedSession } from './helpers';
 import { type Stack, stack, subscribe } from './billing-helpers';
-import { verification } from '../src/db/auth-schema';
+import { user, verification } from '../src/db/auth-schema';
 import { aeroBlocks, moderationLog } from '../src/db/schema';
 
-/* Support (Median): Mallo's tools route, and the desktop app's ticket hand-off to the website's widget. */
+/* Support (Median): Mallo's tools route, and signing people in to the help site (the app's ticket, or the browser). */
 
 const hex = (bytes: number) => Array.from(crypto.getRandomValues(new Uint8Array(bytes)), b => b.toString(16).padStart(2, '0')).join('');
 /** A well-formed Median key, made up for the test. */
@@ -185,7 +185,24 @@ test('latestVersion reads the newest published Mac release, and says so when Git
     } finally { globalThis.fetch = real; await s.stop(); }
   }));
 
-test('the app’s support ticket: signed in only, single use, short-lived, and exchanged only from the website', async () =>
+/** The Median site token a sign-in redirect carries, checked against the key it must be signed with. */
+async function siteToken(s: Stack, location: string | null, request: string) {
+  const url = new URL(location!);
+  expect(`${url.origin}${url.pathname}`).toBe('https://api.median.sh/sites/sign-in');
+  const token = url.searchParams.get('token')!;
+  const [header, claims, mac] = token.split('.');
+  const key = await crypto.subtle.importKey('raw', new TextEncoder().encode(await medianSiteSigningKey(s.env.MEDIAN_KEY!)), { name: 'HMAC', hash: 'SHA-256' }, false, ['verify']);
+  expect(await crypto.subtle.verify('HMAC', key, Buffer.from(mac!, 'base64url'), new TextEncoder().encode(`${header}.${claims}`))).toBe(true);
+  expect(JSON.parse(Buffer.from(header!, 'base64url').toString())).toMatchObject({ alg: 'HS256', kid: publicKeyFromMedianKey(s.env.MEDIAN_KEY!) });
+  const body = JSON.parse(Buffer.from(claims!, 'base64url').toString());
+  expect(body).toMatchObject({ aud: 'median-site', req: request });
+  expect(body.exp - body.iat).toBeLessThanOrEqual(600);
+  return body as { sub: string; email: string; name?: string };
+}
+const cookieFrom = (r: Response, name: string) => r.headers.getSetCookie().find(c => c.startsWith(`${name}=`))?.split(';')[0] ?? null;
+const own = { origin: 'https://cloud.trypowermove.com', 'content-type': 'application/json' };
+
+test('the app’s ticket signs this browser in to the help site once: same origin only, single use, short-lived', async () =>
   withData(async (data) => {
     const s = await supported(data);
     try {
@@ -196,38 +213,96 @@ test('the app’s support ticket: signed in only, single use, short-lived, and e
         expect(r.headers.get('cache-control')).toBe('no-store');
         return await r.json() as { ticket: string; expiresIn: number };
       };
-      const site = { origin: 'https://trypowermove.com', 'content-type': 'application/json' };
-      const exchange = (ticket: string, headers: Record<string, string> = site) =>
-        s.app.request('/v1/support/identity', { method: 'POST', headers, body: JSON.stringify({ ticket }) }, s.env);
+      const open = (ticket: string, headers: Record<string, string> = own) =>
+        s.app.request('/v1/support/open', { method: 'POST', headers, body: JSON.stringify({ ticket }) }, s.env);
+      const site = (request: string, cookie?: string | null) =>
+        s.app.request(`/v1/support/site?median_request=${request}`, { headers: cookie ? { cookie } : {} }, s.env);
+
+      // The page the app opens carries no ticket in the URL a server sees, and goes on to the help site.
+      const landing = await s.app.request('/v1/support/open', {}, s.env);
+      expect(landing.status).toBe(200);
+      expect(landing.headers.get('content-security-policy')).toContain("connect-src 'self'");
+      expect(await landing.text()).toContain('"https://support.trypowermove.com/support"');
 
       const { ticket, expiresIn } = await mint();
       expect(expiresIn).toBe(120);
       // Stored hashed: the ticket itself is nowhere in the database.
-      const rows = await data.db.select().from(verification);
-      expect(rows.some(row => row.id.includes(ticket) || row.value.includes(ticket))).toBe(false);
+      expect((await data.db.select().from(verification)).some(row => row.id.includes(ticket) || row.value.includes(ticket))).toBe(false);
 
-      const elsewhere = await exchange(ticket, { origin: 'https://evil.example', 'content-type': 'application/json' });
-      expect(elsewhere.status).toBe(403);
-      expect(elsewhere.headers.get('access-control-allow-origin')).toBeNull();
-      const preflight = await s.app.request('/v1/support/identity', { method: 'OPTIONS', headers: { origin: 'https://trypowermove.com', 'access-control-request-method': 'POST' } }, s.env);
-      expect(preflight.status).toBe(204);
-      expect(preflight.headers.get('access-control-allow-origin')).toBe('https://trypowermove.com');
+      // Another site can't sign a browser in with a ticket (login CSRF), and doesn't use it up.
+      expect((await open(ticket, { origin: 'https://evil.example', 'content-type': 'application/json' })).status).toBe(403);
+      expect((await open(ticket, { 'content-type': 'application/json' })).status).toBe(403);
 
-      const r = await exchange(ticket);
+      const r = await open(ticket);
       expect(r.status).toBe(200);
-      expect(r.headers.get('access-control-allow-origin')).toBe('https://trypowermove.com');
-      expect(r.headers.get('cache-control')).toContain('no-store');
-      const signed = await r.json() as { apiKey: string; user: { id: string; hash: string; email: string; name: string } };
-      expect(signed.apiKey).toBe(publicKeyFromMedianKey(s.env.MEDIAN_KEY));
-      expect(signed.user).toMatchObject({ id: s.user.id, email: 'jude@example.com', name: 'Jude' });
-      expect(signed.user.hash).toBe(await signMedianUser(s.user.id, s.env.MEDIAN_KEY));
+      expect(await r.json() as unknown).toEqual({ signedIn: true });
+      const raw = r.headers.getSetCookie().find(c => c.startsWith('__Host-pm-support='))!;
+      for (const part of ['HttpOnly', 'Secure', 'SameSite=Lax', 'Path=/', 'Max-Age=1800']) expect(raw).toContain(part);
+      const visit = cookieFrom(r, '__Host-pm-support');
+      // Used once: the same ticket again signs nobody in.
+      expect(await (await open(ticket)).json() as unknown).toEqual({ signedIn: false });
+      expect(await (await open('not-a-ticket')).json() as unknown).toEqual({ signedIn: false });
 
-      // Used once: the same ticket again is an anonymous visitor.
-      expect(await (await exchange(ticket)).json() as unknown).toEqual({ apiKey: signed.apiKey });
-      expect(await (await exchange('not-a-ticket')).json() as unknown).toEqual({ apiKey: signed.apiKey });
+      // The site's sign-in route signs that account in, and the cookie is spent.
+      const signed = await site('req_one', visit);
+      expect(signed.status).toBe(302);
+      expect(signed.headers.get('cache-control')).toContain('no-store');
+      expect(signed.headers.getSetCookie().some(c => c.startsWith('__Host-pm-support=;') && c.includes('Max-Age=0'))).toBe(true);
+      expect(await siteToken(s, signed.headers.get('location'), 'req_one')).toMatchObject({ sub: s.user.id, email: 'jude@example.com', name: 'Jude' });
+
+      // Spent, unknown, or nobody: the browser sign-in page, coming back to this same request.
+      for (const cookie of [visit, '__Host-pm-support=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA', null]) {
+        const nobody = await site('req_two', cookie);
+        expect(nobody.status).toBe(302);
+        const to = new URL(nobody.headers.get('location')!);
+        expect(to.pathname).toBe('/v1/support/sign-in');
+        expect(to.searchParams.get('return')).toEndWith('/v1/support/site?median_request=req_two');
+      }
+      // A bearer session is not a browser: it never signs the site in.
+      expect(new URL((await s.app.request('/v1/support/site?median_request=req_three', { headers: s.user.headers }, s.env)).headers.get('location')!).pathname).toBe('/v1/support/sign-in');
+      expect((await s.app.request('/v1/support/site', {}, s.env)).status).toBe(404);
+      expect((await site('bad%20request')).status).toBe(404);
 
       const late = await mint();
       await data.db.update(verification).set({ expiresAt: new Date(Date.now() - 1000) }).where(and(eq(verification.value, s.user.id)));
-      expect(await (await exchange(late.ticket)).json() as unknown).toEqual({ apiKey: signed.apiKey });
+      expect(await (await open(late.ticket)).json() as unknown).toEqual({ signedIn: false });
+    } finally { await s.stop(); }
+  }));
+
+test('browser sign-in for the help site: the page only returns to our own route, and an email code signs the browser in', async () =>
+  withData(async (data) => {
+    const s = await supported(data);
+    try {
+      const back = 'https://cloud.trypowermove.com/v1/support/site?median_request=req_email';
+      for (const bad of ['https://evil.example/v1/support/site?median_request=x', 'https://cloud.trypowermove.com/v1/me?median_request=x',
+        'https://cloud.trypowermove.com/v1/support/site?median_request=x&next=https://evil.example', 'javascript:alert(1)', '']) {
+        const r = await s.app.request(`/v1/support/sign-in?return=${encodeURIComponent(bad)}`, {}, s.env);
+        expect(r.status).toBe(400);
+        expect(await r.text()).not.toContain('evil.example');
+        const google = await s.app.request(`/v1/support/google?return=${encodeURIComponent(bad)}`, {}, s.env);
+        expect(google.headers.get('location')).toBe('https://support.trypowermove.com/support');
+      }
+      const page = await s.app.request(`/v1/support/sign-in?return=${encodeURIComponent(back)}`, {}, s.env);
+      expect(page.status).toBe(200);
+      expect(page.headers.get('content-security-policy')).toContain("frame-ancestors 'none'");
+      const html = await page.text();
+      expect(html).toContain(`/v1/support/google?return=${encodeURIComponent(back)}`);
+      expect(html).toContain('Email me a code');
+
+      const email = 'mara@example.com';
+      expect((await s.app.request('/v1/auth/email/send', { method: 'POST', headers: own, body: JSON.stringify({ email }) }, s.env)).status).toBe(200);
+      const otp = (s.env.EMAIL as unknown as { outbox: Array<{ text: string }> }).outbox.at(-1)!.text.match(/\b\d{6}\b/)![0];
+      const verify = (headers: Record<string, string>, code = otp) => s.app.request('/v1/support/email', { method: 'POST', headers, body: JSON.stringify({ email, otp: code }) }, s.env);
+      expect((await verify({ origin: 'https://evil.example', 'content-type': 'application/json' })).status).toBe(403);
+      expect((await verify(own, otp === '000000' ? '111111' : '000000')).status).toBe(400);
+      const ok = await verify(own);
+      expect(ok.status).toBe(200);
+      const session = ok.headers.getSetCookie().find(c => c.includes('session_token='))!;
+      expect(session).toContain('HttpOnly');
+      const signed = await s.app.request('/v1/support/site?median_request=req_email', { headers: { cookie: session.split(';')[0]! } }, s.env);
+      expect(signed.status).toBe(302);
+      const claims = await siteToken(s, signed.headers.get('location'), 'req_email');
+      const [mara] = await data.db.select().from(user).where(eq(user.email, email));
+      expect(claims).toMatchObject({ sub: mara!.id, email });
     } finally { await s.stop(); }
   }));
