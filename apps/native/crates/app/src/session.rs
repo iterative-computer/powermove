@@ -2130,6 +2130,9 @@ impl Controller {
         let Some(mut p) = self.kernel.published(&session.project) else {
             return;
         };
+        if self.unsaved_new && shows_a_save(&p) {
+            self.unsaved_new = false;
+        }
         let previous = self.published.clone();
         let document_changed = previous.as_ref().is_none_or(|old| {
             old.snapshot.doc_id != p.snapshot.doc_id || old.revision() != p.revision()
@@ -6592,4 +6595,12 @@ mod delete_media_question_tests {
         );
         assert_eq!(super::delete_media_question(None, 4, 2).0, "Delete 4 media files?");
     }
+}
+
+/// A project made with + New Project counts as saved once any save of it
+/// shows, the person's or an agent's over MCP: from then on closing it never
+/// moves it to the Trash. A save in progress, or a clean state with history
+/// behind it, is one.
+pub(crate) fn shows_a_save(p: &pm_kernel::Published) -> bool {
+    p.saving || (!p.dirty && p.history.entries > 0)
 }

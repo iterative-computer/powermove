@@ -1497,6 +1497,14 @@ impl Controller {
         })
         .detach();
     }
+    /// A save of this project showed since + New Project made it (also one
+    /// an agent made over MCP that no publication has carried here yet).
+    fn saved_since_created(&self) -> bool {
+        self.session
+            .as_ref()
+            .and_then(|s| self.kernel.published(&s.project))
+            .is_some_and(|p| crate::session::shows_a_save(&p))
+    }
     fn discard_and_close(&mut self, intent: Intent, cx: &mut Context<Self>) {
         let Some(session) = self.session.clone() else {
             self.complete_close(intent, cx);
@@ -1505,7 +1513,7 @@ impl Controller {
         let kernel = self.kernel.clone();
         let profile = self.profile.clone();
         let project = session.project.clone();
-        let trash_unsaved = self.unsaved_new;
+        let trash_unsaved = self.unsaved_new && !self.saved_since_created();
         if intent == Intent::Quit {
             // Don't Save is answered: archiving the changes is bounded too,
             // and the windows go at once while it finishes behind (it took
@@ -1591,7 +1599,8 @@ impl Controller {
         let kernel = self.kernel.clone();
         let profile = self.profile.clone();
         let session = self.session.clone();
-        let trash_unsaved = std::mem::take(&mut self.unsaved_new);
+        let trash_unsaved =
+            std::mem::take(&mut self.unsaved_new) && !self.saved_since_created();
         if intent == Intent::Quit {
             // This window's questions are answered: its close is bounded.
             arm(cx, "windows", crate::quit_limit::WINDOWS);
@@ -2369,6 +2378,20 @@ mod tests {
         wait(discard_close(&k, session)).unwrap();
         answer(&k, ShellCall::PrepareQuit);
         assert_eq!(std::fs::read(path).unwrap(), base);
+        actor.shutdown();
+    }
+    /// A new project an agent saved over MCP is kept when it closes: only
+    /// one that was never saved goes to the Trash.
+    #[test]
+    fn any_save_counts_for_a_new_project() {
+        let (_dir, actor, session) = fixture();
+        let k = actor.handle();
+        assert!(!crate::session::shows_a_save(&k.published("test").unwrap()), "untouched");
+        edit(&k);
+        assert!(!crate::session::shows_a_save(&k.published("test").unwrap()), "edited, unsaved");
+        answer(&k, ShellCall::Save(session.clone()));
+        assert!(crate::session::shows_a_save(&k.published("test").unwrap()), "saved");
+        answer(&k, ShellCall::Close(session));
         actor.shutdown();
     }
     #[test]
