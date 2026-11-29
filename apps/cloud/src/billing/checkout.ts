@@ -1,0 +1,87 @@
+import { and, eq, sql } from 'drizzle-orm';
+import type Stripe from 'stripe';
+import type { Data } from '../db/client';
+import { user } from '../db/auth-schema';
+import { checkoutSessions, stripeCustomers } from '../db/schema';
+import { currentSubscription, lockBalance, publicStatus } from './ledger';
+import { type Plan, planById, type PlanId } from './plans';
+import { stripeClient } from './stripe';
+import { V2Error } from '../v2-error';
+
+/** The return page Checkout and the Portal send the browser back to, on the Worker's own origin (APP_ORIGIN: under
+    wrangler dev the request's host is the production route, so it can't come from the request). */
+export const returnUrl = (env: CloudflareBindings, fallbackOrigin: string, status: 'success' | 'cancel' | 'portal') =>
+  `${env.APP_ORIGIN ?? fallbackOrigin}/v2/billing/return?status=${status}`;
+
+/** The account's Stripe customer, created once and keyed to the user. */
+export async function customerFor(data: Data, stripe: Stripe, userId: string): Promise<string> {
+  const db = data.db;
+  const [existing] = await db.select().from(stripeCustomers).where(eq(stripeCustomers.userId, userId)).limit(1);
+  if (existing) return existing.stripeCustomerId;
+  const [account] = await db.select({ email: user.email, name: user.name }).from(user).where(eq(user.id, userId)).limit(1);
+  if (!account) throw new V2Error(401, 'unauthorized');
+  const customer = await stripe.customers.create({ email: account.email, name: account.name, metadata: { userId } }, { idempotencyKey: `customer:${userId}` });
+  await db.insert(stripeCustomers).values({ userId, stripeCustomerId: customer.id }).onConflictDoNothing();
+  const [winner] = await db.select().from(stripeCustomers).where(eq(stripeCustomers.userId, userId)).limit(1);
+  return winner!.stripeCustomerId;
+}
+
+/** The account's Stripe customer id if the Worker ever created one. */
+export async function existingCustomer(data: Data, userId: string): Promise<string | null> {
+  const [row] = await data.db.select().from(stripeCustomers).where(eq(stripeCustomers.userId, userId)).limit(1);
+  return row?.stripeCustomerId ?? null;
+}
+
+/** The plan's price: the exact configured price id, never a lookup. */
+function priceFor(env: CloudflareBindings, plan: Plan): string {
+  const configured = env[plan.envPrice];
+  if (!configured) throw new V2Error(503, 'billing_unavailable');
+  return configured;
+}
+
+/** Checkout sessions created before this carry older settings (no promotion codes) and are not handed back. */
+const CHECKOUT_SETTINGS_SINCE = new Date('2026-11-28T04:28:00Z');
+
+/** A Checkout for `planId`: refused with `has_plan` while a plan is live; one open Checkout per account, handed back
+    again under the account's lock instead of a second (two paid Checkouts would be two subscriptions). */
+export async function checkoutUrl(data: Data, env: CloudflareBindings, userId: string, planId: PlanId, fallbackOrigin: string): Promise<string> {
+  const sub = await currentSubscription(data.db, userId);
+  const status = sub ? publicStatus(sub.status) : null;
+  if (status === 'active' || status === 'past_due') throw new V2Error(409, 'has_plan');
+  const plan = planById(planId);
+  const stripe = stripeClient(env);
+  const customer = await customerFor(data, stripe, userId);
+  const price = priceFor(env, plan);
+  return data.tx(async (tx) => {
+    await lockBalance(tx, userId);
+    const [open] = await tx.select().from(checkoutSessions).where(and(eq(checkoutSessions.userId, userId), sql`${checkoutSessions.expiresAt} > now() + interval '5 minutes'`)).limit(1);
+    // A session made before Checkout's current settings (promotion codes, 2026-11-28) is replaced, not reused.
+    if (open && open.createdAt >= CHECKOUT_SETTINGS_SINCE) return open.url;
+    if (open) await stripe.checkout.sessions.expire(open.sessionId).catch(() => null);
+    const session = await stripe.checkout.sessions.create({
+      mode: 'subscription',
+      customer,
+      line_items: [{ price, quantity: 1 }],
+      automatic_tax: { enabled: true },
+      allow_promotion_codes: true,
+      billing_address_collection: 'required',
+      tax_id_collection: { enabled: true },
+      customer_update: { address: 'auto', name: 'auto' },
+      success_url: returnUrl(env, fallbackOrigin, 'success'),
+      cancel_url: returnUrl(env, fallbackOrigin, 'cancel'),
+    }, { idempotencyKey: `checkout:${userId}:${crypto.randomUUID()}` });
+    if (!session.url) throw new V2Error(502, 'billing_unavailable');
+    const expiresAt = new Date((session.expires_at ?? Math.floor(Date.now() / 1000) + 86_400) * 1000);
+    await tx.insert(checkoutSessions).values({ userId, sessionId: session.id, url: session.url, expiresAt })
+      .onConflictDoUpdate({ target: checkoutSessions.userId, set: { sessionId: session.id, url: session.url, expiresAt, createdAt: new Date() } });
+    return session.url;
+  });
+}
+
+/** A Stripe Customer Portal session for the account's own customer, or `no_billing_account`. */
+export async function portalUrl(data: Data, env: CloudflareBindings, userId: string, fallbackOrigin: string): Promise<string> {
+  const customer = await existingCustomer(data, userId);
+  if (!customer) throw new V2Error(409, 'no_billing_account');
+  const session = await stripeClient(env).billingPortal.sessions.create({ customer, return_url: returnUrl(env, fallbackOrigin, 'portal') });
+  return session.url;
+}

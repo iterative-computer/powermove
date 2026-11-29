@@ -140,7 +140,7 @@ export function startFakeStripe(options: FakeStripeOptions = {}): FakeStripe {
   function invoiceFor(sub: Obj, reason: string, period: { start: number; end: number }, amount: number, status: 'paid' | 'open') {
     const item = sub.items.data[0];
     const invoice = {
-      id: id('in'), object: 'invoice', customer: sub.customer, billing_reason: reason, status, currency: 'usd',
+      id: id('in'), object: 'invoice', customer: sub.customer, billing_reason: reason, status, currency: 'usd', number: `FAKE-${state.invoices.size + 1}`,
       amount_due: amount, amount_paid: status === 'paid' ? amount : 0, created: now(), livemode: false,
       parent: { type: 'subscription_details', subscription_details: { subscription: sub.id, metadata: sub.metadata } },
       lines: { object: 'list', has_more: false, data: [{ id: id('il'), object: 'line_item', amount, currency: 'usd', period, pricing: { type: 'price_details', price_details: { price: item.price.id, product: item.price.product } }, parent: { type: 'subscription_item_details', subscription_item_details: { subscription: sub.id, subscription_item: item.id, proration: false } } }] },
@@ -151,6 +151,7 @@ export function startFakeStripe(options: FakeStripeOptions = {}): FakeStripe {
       invoice.payment_intent = charge.payment_intent;
       invoice.charge = charge.id;
     }
+    invoice.hosted_invoice_url = `${base}/invoice/${invoice.id}`;
     state.invoices.set(invoice.id, invoice);
     return invoice;
   }
@@ -340,6 +341,12 @@ export function startFakeStripe(options: FakeStripeOptions = {}): FakeStripe {
         await emit('customer.subscription.deleted', sub);
         return Response.json(sub);
       }
+      if ((match = path.match(/^\/v1\/subscriptions\/(sub_\w+)$/)) && method === 'POST') {
+        const sub = state.subscriptions.get(match[1]!);
+        if (!sub) return error(404, 'no such subscription');
+        if (form.cancel_at_period_end !== undefined) await setCancelAtPeriodEnd(sub.id, form.cancel_at_period_end === 'true');
+        return Response.json(sub);
+      }
       if ((match = path.match(/^\/v1\/charges\/(ch_\w+)$/)) && method === 'GET') {
         const charge = state.charges.get(match[1]!);
         return charge ? Response.json(charge) : error(404, 'no such charge');
@@ -349,8 +356,9 @@ export function startFakeStripe(options: FakeStripeOptions = {}): FakeStripe {
         return invoice ? Response.json(invoice) : error(404, 'no such invoice');
       }
       if (path === '/v1/invoices' && method === 'GET') {
-        const subscription = url.searchParams.get('subscription'), status = url.searchParams.get('status');
-        const data = [...state.invoices.values()].filter(invoice => (!subscription || invoice.parent?.subscription_details?.subscription === subscription) && (!status || invoice.status === status));
+        const subscription = url.searchParams.get('subscription'), status = url.searchParams.get('status'), customer = url.searchParams.get('customer');
+        const data = [...state.invoices.values()].filter(invoice => (!subscription || invoice.parent?.subscription_details?.subscription === subscription) && (!status || invoice.status === status) && (!customer || invoice.customer === customer))
+          .sort((a, b) => b.created - a.created);
         return Response.json(list(data, path));
       }
       if (path === '/v1/invoice_payments' && method === 'GET') {
