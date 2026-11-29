@@ -1561,7 +1561,72 @@ fn camera_log_converts_as_each_vendor_publishes() {
         &got,
         0.002,
     );
+    mid_grey_lands_on_the_bt709_code(dir.path(), &mut audit);
     audit.finish("camera_log");
+}
+
+/// The BT.709 OETF.
+fn bt709_oetf(l: f64) -> f64 {
+    if l < 0.018 {
+        4.5 * l
+    } else {
+        1.099 * l.powf(0.45) - 0.099
+    }
+}
+
+/// The code a camera curve gives scene light `y` (bisection on the curve).
+fn log_code(curve: fn(f64) -> f64, y: f64) -> f64 {
+    let (mut lo, mut hi) = (0., 1.);
+    for _ in 0..60 {
+        let mid = (lo + hi) / 2.;
+        if curve(mid) < y { lo = mid } else { hi = mid }
+    }
+    lo
+}
+
+/// Mid grey where the standard puts it: 18 % scene grey through each camera
+/// log's default in an SDR project (Interpret Footage, Perceptual) lands on
+/// the BT.709 OETF's code 0.409 (104 of 255), as the camera's own Rec.709
+/// output and the makers' LUTs place it (ARRI 102, Panasonic 108), not on
+/// 0.18 light (code 118). The SDR system OOTF, `pm_color::perceptual`.
+fn mid_grey_lands_on_the_bt709_code(dir: &Path, audit: &mut Audit) {
+    let cameras: [(&str, &str, &str, fn(f64) -> f64); 4] = [
+        ("S-Log3", "sGamut3Cine", "sLog3", s_log3),
+        ("V-Log", "vGamut", "vLog", v_log),
+        ("LogC3 EI800", "awgGen3", "logC3", log_c3),
+        ("LogC4", "awgGen4", "logC4", log_c4),
+    ];
+    let mut p: Vec<[f64; 3]> = cameras.iter().map(|c| [log_code(c.3, 0.18); 3]).collect();
+    p.resize(COLS * ROWS, [0.5; 3]);
+    let source = Source {
+        name: "grey.mkv",
+        codec: &["-c:v", "ffv1", "-level", "3"],
+        chroma: "444",
+        ycc: Ycc::new(BT709, 10, false),
+        tags: Some(("bt709", "bt709", "bt709")),
+        patches: &p,
+    };
+    let (path, codes) = source.write(dir);
+    let m = media(&[("clip", &path)]);
+    for (i, (name, prim, trc, curve)) in cameras.into_iter().enumerate() {
+        let doc = document(
+            vec![clip_layer("clip", vec![])],
+            vec![],
+            json!({"clip": video_asset("clip", "grey.mkv", Some(json!({"primaries": prim, "transfer": trc})))}),
+            json!({"colorDepth": 32}),
+        );
+        let got = patch_means(&png16(&doc, &m, dir, &format!("grey-{trc}")), W, H)[i];
+        // Neutral, below the shoulder's knee: the OETF of the file's grey.
+        let want = bt709_oetf(curve(codes[i][1]));
+        audit.patches(&format!("{name} 18 % grey, Interpret default = BT.709 OETF"), &[[want; 3]], &[got], 0.0008);
+        let code = (got[1] * 255.).round();
+        audit.row(
+            &format!("{name} 18 % grey, 8-bit code"),
+            "104 ± 2 (BT.709 OETF of 0.18)",
+            code,
+            (102. ..=106.).contains(&code),
+        );
+    }
 }
 
 // ------------------------------------------------------------------- grading
