@@ -6,6 +6,7 @@
    - signed webhooks (`Stripe-Signature: t=…,v1=…`) posted to the Worker, in the current API's object shapes;
    - development controls: POST /_fake/subscriptions/:id/renew (a new period starts now, its invoice is paid),
      /fail-renewal (the renewal payment fails), /end (a subscription set to cancel at period end ends);
+   - `failRequests(/pattern/)`: REST calls whose `METHOD /path` matches answer 500 (a Stripe outage), until reset;
    - payments: every paid invoice has a payment intent and a charge (invoice payments list them), refunds
      (charge.refunded), and controls for a dispute (charge.dispute.created), a voided or uncollectible invoice.
 
@@ -38,6 +39,10 @@ export interface FakeStripe {
   markUncollectible(invoiceId: string): Promise<void>;
   /** Sends an event of any shape, signed (a test's own event). */
   emit(type: string, object: Obj): Promise<void>;
+  /** REST calls whose `METHOD /path` matches answer 500 (Stripe down), until called with null. */
+  failRequests(pattern: RegExp | null): void;
+  /** Every REST call made, as `METHOD /path`. */
+  calls: string[];
   /** Sends an already-delivered event again (a Stripe retry). */
   redeliver(eventId: string): Promise<number>;
   stop(): Promise<void>;
@@ -96,6 +101,8 @@ export function startFakeStripe(options: FakeStripeOptions = {}): FakeStripe {
   const secret = options.webhookSecret ?? FAKE_WEBHOOK_SECRET;
   const state: FakeStripe['state'] = { customers: new Map(), prices: new Map(), products: new Map(), sessions: new Map(), subscriptions: new Map(), invoices: new Map(), charges: new Map(), events: [] };
   const deliveries: FakeStripe['deliveries'] = [];
+  const calls: string[] = [];
+  let failing: RegExp | null = null;
   let base = '';
 
   function createProduct(name: string, metadata: Obj = {}) {
@@ -318,6 +325,8 @@ export function startFakeStripe(options: FakeStripeOptions = {}): FakeStripe {
       // The REST API.
       if (!path.startsWith('/v1/')) return error(404, 'not found');
       if (!request.headers.get('authorization')?.startsWith('Bearer sk_test_')) return error(401, 'invalid api key');
+      calls.push(`${method} ${path}`);
+      if (failing?.test(`${method} ${path}`)) return Response.json({ error: { type: 'api_error', message: 'fake outage' } }, { status: 500 });
       if (path === '/v1/customers' && method === 'POST') {
         const customer = { id: id('cus'), object: 'customer', email: form.email ?? null, name: form.name ?? null, metadata: form.metadata ?? {}, created: now(), livemode: false };
         state.customers.set(customer.id, customer);
@@ -334,10 +343,17 @@ export function startFakeStripe(options: FakeStripeOptions = {}): FakeStripe {
         const data = [...state.prices.values()].filter(price => price.active && (keys.length === 0 || keys.includes(price.lookup_key)));
         return Response.json(list(data, path));
       }
+      if (path === '/v1/subscriptions' && method === 'GET') {
+        const customer = url.searchParams.get('customer'), status = url.searchParams.get('status') ?? 'active';
+        const data = [...state.subscriptions.values()].filter(sub => (!customer || sub.customer === customer) && (status === 'all' || sub.status === status));
+        return Response.json(list(data, path));
+      }
       if ((match = path.match(/^\/v1\/subscriptions\/(sub_\w+)$/)) && method === 'DELETE') {
         const sub = state.subscriptions.get(match[1]!);
         if (!sub) return error(404, 'no such subscription');
-        Object.assign(sub, { status: 'canceled', canceled_at: now() });
+        // Stripe refuses to cancel an ended subscription.
+        if (sub.status === 'canceled') return error(400, 'subscription already canceled');
+        Object.assign(sub, { status: 'canceled', canceled_at: now(), ended_at: now() });
         await emit('customer.subscription.deleted', sub);
         return Response.json(sub);
       }
@@ -372,6 +388,14 @@ export function startFakeStripe(options: FakeStripeOptions = {}): FakeStripe {
         if (!charge) return error(400, 'no such payment');
         await refundCharge(charge);
         return Response.json({ id: id('re'), object: 'refund', amount: charge.amount, charge: charge.id, payment_intent: charge.payment_intent, status: 'succeeded' });
+      }
+      if ((match = path.match(/^\/v1\/checkout\/sessions\/(cs_\w+)\/expire$/)) && method === 'POST') {
+        const session = state.sessions.get(match[1]!);
+        if (!session) return error(404, 'no such session');
+        if (session.status !== 'open') return error(400, 'session is not open');
+        session.status = 'expired';
+        await emit('checkout.session.expired', session);
+        return Response.json(session);
       }
       if ((match = path.match(/^\/v1\/checkout\/sessions\/(cs_\w+)$/)) && method === 'GET') {
         const session = state.sessions.get(match[1]!);
@@ -408,7 +432,7 @@ export function startFakeStripe(options: FakeStripeOptions = {}): FakeStripe {
   base = `http://localhost:${server.port}`;
 
   return {
-    url: base, deliveries, state, pay, renew, failRenewal, setCancelAtPeriodEnd, switchPlan, end, refund, dispute,
+    url: base, deliveries, calls, failRequests: (pattern) => { failing = pattern; }, state, pay, renew, failRenewal, setCancelAtPeriodEnd, switchPlan, end, refund, dispute,
     voidInvoice: (invoiceId) => closeInvoice(invoiceId, 'void'), markUncollectible: (invoiceId) => closeInvoice(invoiceId, 'uncollectible'), emit,
     redeliver: async (eventId) => { const event = state.events.find(entry => entry.id === eventId); if (!event) throw new Error('no such event'); return send(event); },
     stop: async () => { await server.stop(true); },

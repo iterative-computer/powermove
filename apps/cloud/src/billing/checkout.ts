@@ -85,3 +85,28 @@ export async function portalUrl(data: Data, env: CloudflareBindings, userId: str
   const session = await stripeClient(env).billingPortal.sessions.create({ customer, return_url: returnUrl(env, fallbackOrigin, 'portal') });
   return session.url;
 }
+
+/** Ends every Stripe subscription of an account that is being deleted, now: no proration and no refund (refunds
+    stay a teammate's call). Stripe stops collecting a cancelled subscription's open invoices. Safe to repeat: ended
+    subscriptions are skipped and each cancel carries its own idempotency key. Any Stripe failure throws 503
+    `billing_unavailable`, so the account is never deleted while a charge keeps running. */
+export async function cancelSubscriptionsNow(data: Data, env: CloudflareBindings, userId: string): Promise<number> {
+  const customer = await existingCustomer(data, userId);
+  if (!customer) return 0;
+  const stripe = stripeClient(env);
+  try {
+    // Stripe's own list, not our rows: a subscription whose webhook hasn't arrived yet is cancelled too.
+    const listed = await stripe.subscriptions.list({ customer, status: 'all', limit: 100 });
+    const live = listed.data.filter(sub => sub.status !== 'canceled' && sub.status !== 'incomplete_expired');
+    for (const sub of live) {
+      await stripe.subscriptions.cancel(sub.id, { prorate: false, invoice_now: false, cancellation_details: { comment: 'account deleted' } }, { idempotencyKey: `account-delete:${sub.id}` });
+    }
+    // An open Checkout could still start a new subscription for the deleted account.
+    const [open] = await data.db.select().from(checkoutSessions).where(eq(checkoutSessions.userId, userId)).limit(1);
+    if (open) await stripe.checkout.sessions.expire(open.sessionId).catch(() => null);
+    return live.length;
+  } catch (error) {
+    console.error('account delete: cancel subscriptions', (error as Error)?.name);
+    throw new V2Error(503, 'billing_unavailable');
+  }
+}

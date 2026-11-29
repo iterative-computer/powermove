@@ -10,6 +10,7 @@ import { lineageFor, toListing } from '../dto';
 import { canViewDetail } from '../lifecycle';
 import { requireSession } from './session';
 import { enforce } from '../abuse';
+import { cancelSubscriptionsNow } from '../billing/checkout';
 export const me = new Hono<Env>()
   .get('/', async (c) => {
     const s = requireSession(c);
@@ -110,6 +111,8 @@ export const me = new Hono<Env>()
   )
   .delete('/', async (c) => {
     const s = requireSession(c);
+    // Aerolite ends with the account: a Stripe failure refuses the delete (503 billing_unavailable).
+    await cancelSubscriptionsNow(c.var.data, c.env, s.userId);
     await c.var.data.tx(async (tx) => {
       await tx.update(publishers).set({ userId: null, tombstonedAt: new Date() }).where(
         eq(publishers.userId, s.userId),
