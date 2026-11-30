@@ -12,7 +12,7 @@
 Make it yours while you edit. A free, open-source motion and video editor for Apple silicon Macs —<br>
 ask an agent to build any effect, tool, or panel right inside the app.
 
-[Website](https://trypowermove.com) · [Download for Mac](https://github.com/iterative-computer/powermove/releases/latest) · [Discord](https://discord.gg/5N7Pum4bEN)
+[Website](https://trypowermove.com) · [Download for Mac](https://github.com/iterative-computer/powermove/releases/latest) · [Discord](https://discord.gg/5N7Pum4bEN) · [Sponsor](https://opencollective.com/iterative-computer)
 
 [![macOS on Apple silicon](https://img.shields.io/badge/macOS-Apple%20silicon-111111?style=flat-square&logo=apple)](https://trypowermove.com)
 [![Rust 1.96.1](https://img.shields.io/badge/Rust-1.96.1-111111?style=flat-square&logo=rust)](apps/native/rust-toolchain.toml)
@@ -65,6 +65,18 @@ Most video editors ship a fixed feature set and a plugin SDK for the brave. Powe
 | **Only what you need** | Toggle any extension off in Settings when you don't need it, and back on whenever you do. |
 
 Coming from Powermove 1? On first launch, Powermove copies your library and extensions over automatically while leaving your original profile untouched.
+
+## Sponsors
+
+<p align="center">
+  <a href="https://github.com/rauchg"><img src="https://github.com/rauchg.png?size=120" width="56" height="56" alt="Guillermo Rauch"></a>
+  <br>
+  <a href="https://github.com/rauchg">Guillermo Rauch</a>
+  <br>
+  <sub>through his <a href="https://rauchg-oss-grants.vercel.app/">OSS Grants</a> program</sub>
+</p>
+
+Powermove is free and open source. You can support it on [Open Collective](https://opencollective.com/iterative-computer).
 
 ## Agents and plans
 
