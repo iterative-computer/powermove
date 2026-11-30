@@ -16,6 +16,10 @@ use super::values::{self, property};
 use super::{Cx, channels, new_id};
 use crate::error::CommandError;
 
+#[path = "svg_import.rs"]
+mod svg_import;
+pub use svg_import::{SvgBlock, SvgLayer};
+
 /// Blend modes (`PM.BLENDS`).
 pub const BLEND_MODES: [&str; 9] = [
     "normal",
@@ -220,6 +224,13 @@ pub enum LayerCommand {
         label: String,
         layers: Vec<BlockLayer>,
     },
+    /// Place or refresh a parsed editable SVG block in one transaction.
+    Svg(Box<SvgBlock>),
+    UseSvgImage {
+        layer: String,
+        image: String,
+        time: f64,
+    },
     /// `reorder_layer` (`reorderLayer`): moves the layer (with a group's
     /// members) to `index`, entering or leaving the destination's group.
     /// `Unlock the destination before moving layers`. Entering or leaving a
@@ -255,6 +266,14 @@ impl LayerCommand {
             LayerCommand::Duplicate { .. } => "Duplicate",
             LayerCommand::Paste { .. } => "Paste",
             LayerCommand::InsertBlock { label, .. } => return label.clone(),
+            LayerCommand::UseSvgImage { .. } => "Use SVG as Image",
+            LayerCommand::Svg(block) => {
+                if block.update.is_some() {
+                    "Update from File"
+                } else {
+                    "Import SVG"
+                }
+            }
             LayerCommand::Reorder { .. } => "Reorder Layer",
             LayerCommand::Restack { to, .. } => match to {
                 Restack::Forward => "Bring forward",
@@ -283,6 +302,10 @@ impl LayerCommand {
                 foreign,
             } => paste(cx, comp.as_deref(), layers, new_ids, *index, *time, *foreign),
             LayerCommand::InsertBlock { layers, .. } => insert_block(cx, layers),
+            LayerCommand::Svg(block) => svg_import::apply(cx, block),
+            LayerCommand::UseSvgImage { layer, image, time } => {
+                svg_import::flatten(cx, layer, image, *time)
+            }
             LayerCommand::Reorder {
                 layer_id,
                 index,

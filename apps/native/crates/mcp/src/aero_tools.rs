@@ -330,12 +330,24 @@ impl Tools {
             "video" => "edit_video",
             "3d" => "edit_3d",
             "selection" => "select_layers",
+            "import_svg" => "import_media_to_timeline",
+            "update_svg" => "update_svg_from_file",
             _ => {
                 return Err(Error::invalid(
-                    "Choose edit op commands, strips, video, 3d or selection.",
+                    "Choose edit op commands, strips, video, 3d, selection, import_svg, or update_svg.",
                 ));
             }
         };
+        if input.op == "import_svg"
+            && !input.args["path"].as_str().is_some_and(|path| {
+                Path::new(path)
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("svg"))
+            })
+        {
+            return Err(Error::invalid("Provide a local .svg file path."));
+        }
+        let media = matches!(input.op, "import_svg" | "update_svg");
         let expected = input.revision.ok_or_else(|| {
             Error::invalid(
                 "Edit needs a revision. Read project state and use the revision you planned on.",
@@ -359,7 +371,8 @@ impl Tools {
         // Dispatch writes an edit aimed at a composition by id as raw ops,
         // which an abort doesn't take back yet (PM-734): such an edit is
         // committed and warned about, never refused.
-        let scoped = input.args.get("compositionId").is_some()
+        let scoped = media
+            || input.args.get("compositionId").is_some()
             || (self.session.agent_token.is_some() && self.active()?.default_comp.is_some());
         let before = if self.check_edits {
             match self.findings(&comp, self.own.get(&comp).and_then(|own| own.stride)) {
@@ -390,7 +403,9 @@ impl Tools {
         // The last point where Stop cancels the edit: past it, the mutation is
         // admitted and settles as one transaction before the turn ends.
         self.halted()?;
-        let lease = if backing == "select_layers" {
+        // SVG file changes use native media Undo. They atomically attach a
+        // retained source and its layer edits in their own guarded transaction.
+        let lease = if media || backing == "select_layers" {
             None
         } else {
             let mut host = Automation::fenced(&self.session.host, document)?;

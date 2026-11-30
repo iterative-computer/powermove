@@ -50,6 +50,7 @@ struct Recorder {
     lease: RefCell<Option<Entity<u8>>>,
     /// Files dropped on the viewer.
     files: RefCell<Vec<std::path::PathBuf>>,
+    svg_drop_point: Cell<Option<[f64; 2]>>,
     /// Where each outline was placed over the viewer.
     placements: RefCell<Vec<Option<crate::gizmo_layer::Placement>>>,
     /// Focused group changes requested by double-clicking a group or empty canvas.
@@ -217,6 +218,16 @@ impl Host for Recording {
     }
     fn drop_files(&self, paths: Vec<std::path::PathBuf>, _: bool, _: &mut App) {
         self.0.files.borrow_mut().extend(paths);
+    }
+    fn drop_files_at(
+        &self,
+        paths: Vec<std::path::PathBuf>,
+        alt: bool,
+        point: Option<[f64; 2]>,
+        cx: &mut App,
+    ) {
+        self.0.svg_drop_point.set(point);
+        self.drop_files(paths, alt, cx);
     }
     fn shape_variant(&self, _: &App) -> String {
         self.0
@@ -3305,6 +3316,25 @@ fn files_dropped_on_the_viewer_are_imported_there(cx: &mut TestAppContext) {
         .simulate_event(gpui::FileDropEvent::Submit { position: at });
     s.vcx.run_until_parked();
     assert_eq!(*s.recorder.files.borrow(), paths);
+}
+
+#[gpui::test]
+fn svg_drop_uses_the_cursor_in_composition_pixels(cx: &mut TestAppContext) {
+    let mut s = stage(cx);
+    s.recorder.scale.set(Some(2.));
+    let at = s.point_of([56., 78.]);
+    let paths = vec![std::path::PathBuf::from("/media/Mark.SVG")];
+    s.vcx.simulate_event(gpui::FileDropEvent::Entered {
+        position: at,
+        paths: gpui::ExternalPaths(paths.clone().into()),
+    });
+    s.vcx
+        .simulate_event(gpui::FileDropEvent::Pending { position: at });
+    s.vcx
+        .simulate_event(gpui::FileDropEvent::Submit { position: at });
+    s.vcx.run_until_parked();
+    assert_eq!(*s.recorder.files.borrow(), paths);
+    assert_eq!(s.recorder.svg_drop_point.get(), Some([56., 78.]));
 }
 
 #[gpui::test]

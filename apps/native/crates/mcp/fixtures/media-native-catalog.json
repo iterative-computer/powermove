@@ -7,6 +7,11 @@
         "type": "object",
         "additionalProperties": false,
         "properties": {
+          "svgMode": {
+            "type": "string",
+            "enum": ["editable", "image"],
+            "description": "How to place an SVG. Editable creates a group of shapes. Image places one flat layer. Defaults to editable."
+          },
           "path": {
             "type": "string",
             "minLength": 1

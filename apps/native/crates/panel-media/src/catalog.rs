@@ -580,7 +580,11 @@ fn collect_composition_media_ids<'a>(comp: &'a Value, ids: &mut HashSet<&'a str>
 fn collect_layer_media_ids<'a>(value: &'a Value, ids: &mut HashSet<&'a str>) {
     match value {
         Value::Object(fields) => {
-            ids.extend(["asset", "assetId"].into_iter().filter_map(|key| text(value, key)));
+            ids.extend(
+                ["asset", "assetId", "svgSourceAsset"]
+                    .into_iter()
+                    .filter_map(|key| text(value, key)),
+            );
             if let Some(maps) = value.get("maps").and_then(Value::as_object) {
                 ids.extend(maps.values().filter_map(Value::as_str));
             }
@@ -600,6 +604,9 @@ fn reference_counts(root: &Value) -> HashMap<String, usize> {
     let mut out = HashMap::new();
     for l in layers(root) {
         if let Some(a) = layer_asset(l) {
+            *out.entry(a.into()).or_default() += 1;
+        }
+        if let Some(a) = l.get("d").and_then(|d| text(d, "svgSourceAsset")) {
             *out.entry(a.into()).or_default() += 1;
         }
         if let Some(d) = l.get("d").and_then(|d| d.get("data")) {

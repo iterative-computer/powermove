@@ -140,6 +140,13 @@ pub fn native_tools() -> &'static Vec<Value> {
         let mut tools: Vec<Value> = serde_json::from_str(include_str!("../fixtures/native-tools.json"))
             .expect("native tools");
         tools.extend(speed_catalog()["tools"].as_array().unwrap().iter().cloned());
+        tools.push(serde_json::json!({
+            "name": "update_svg_from_file",
+            "description": "Refresh a linked SVG group from its original file. Matching SVG IDs keep their animation. Removed elements remain hidden.",
+            "inputSchema": {"type": "object", "properties": {
+                "layerId": {"type": "string", "minLength": 1, "description": "The linked SVG group's layer ID."}
+            }, "required": ["layerId"], "additionalProperties": false}
+        }));
         tools.push(serde_json::from_str(include_str!("../fixtures/effect-lab-native-tool.json"))
             .expect("native effect lab tool"));
         tools
@@ -182,6 +189,7 @@ pub fn composition_names() -> Vec<String> {
         "edit_layer_strips",
         "edit_video",
         "edit_3d",
+        "update_svg_from_file",
         "fork_builtin_extension",
         "stage_fork_rebase",
         "publish_extensions",
@@ -330,6 +338,7 @@ pub const IMPLEMENTED: &[&str] = &[
     "import_media",
     "replace_media",
     "import_media_to_timeline",
+    "update_svg_from_file",
     "thread_list",
     "thread_read",
     "validate_effect",
@@ -361,6 +370,7 @@ pub const HOST_BACKED: &[&str] = &[
     "import_media",
     "replace_media",
     "import_media_to_timeline",
+    "update_svg_from_file",
     "fork_builtin_extension",
     "stage_fork_rebase",
     "publish_extensions",
@@ -442,7 +452,7 @@ pub fn backing(name: &str) -> &'static str {
             "pm-kernel asset/folder/reference snapshot and optional live media registry"
         }
         "manage_media" => "pm-kernel guarded asset/folder edits and native media Undo",
-        "replace_media" | "import_media" | "import_media_to_timeline" => {
+        "replace_media" | "import_media" | "import_media_to_timeline" | "update_svg_from_file" => {
             "durable media import/version service: verified bytes, fingerprints, retained versions and native Undo"
         }
         "fork_builtin_extension" | "stage_fork_rebase" | "publish_extensions" => {

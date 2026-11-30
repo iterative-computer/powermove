@@ -4975,7 +4975,9 @@ dependencies = [
  "pm-text",
  "pm-time",
  "pm-transcribe",
+ "roxmltree 0.21.2",
  "serde_json",
+ "sha2",
  "tempfile",
  "zstd",
 ]

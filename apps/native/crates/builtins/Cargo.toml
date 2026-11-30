@@ -44,5 +44,7 @@ pm-export = { path = "../../../../engine/crates/pm-export" }
 pm-render = { path = "../../../../engine/crates/pm-render" }
 pm-audio = { path = "../../../../engine/crates/pm-audio" }
 pm-media = { path = "../../../../engine/crates/pm-media" }
+roxmltree = "0.21"
+sha2 = "0.10"
 
 [target.'cfg(target_os = "macos")'.dev-dependencies]
