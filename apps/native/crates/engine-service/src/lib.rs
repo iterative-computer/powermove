@@ -648,6 +648,7 @@ struct View {
     studio_view: studio::ViewCamera,
     camera_rest_at: Option<f64>,
     focus_group: Option<String>,
+    point_edit_layer: Option<String>,
     /// Auto draws dragged frames of a slow project reduced (an editor's
     /// viewer); otherwise every paused frame is exact.
     adapt_drags: bool,
@@ -1336,6 +1337,19 @@ impl Viewer {
         self.edit(|v| {
             if v.focus_group != group {
                 v.focus_group = group;
+                v.stamp.sequence += 1;
+                bump_site(line!(), "");
+                v.dirty = true;
+            }
+            Ok(())
+        })
+    }
+    /// Fade other layers during canvas point editing. Exact requests use
+    /// the document's normal opacity.
+    pub fn point_edit_layer(&self, layer: Option<String>) -> Result<()> {
+        self.edit(|v| {
+            if v.point_edit_layer != layer {
+                v.point_edit_layer = layer;
                 v.stamp.sequence += 1;
                 bump_site(line!(), "");
                 v.dirty = true;
@@ -2204,6 +2218,7 @@ impl EngineService {
                 studio_view: studio::ViewCamera::Active,
                 camera_rest_at: None,
                 focus_group: None,
+                point_edit_layer: None,
                 adapt_drags: false,
                 editing: false,
                 edit_rested: false,
@@ -2508,6 +2523,7 @@ struct SettleAsk {
     mastering: color::Mastering,
     resources: Arc<resources::ResourceSnapshot>,
     focus_group: Option<String>,
+    point_edit_layer: Option<String>,
 }
 /// The longest lead of a playing frame, in refreshes (50 ms at 120 Hz):
 /// what an edit made while playing waits at most before it is drawn.
@@ -2539,6 +2555,7 @@ struct Work {
     studio_view: studio::ViewCamera,
     camera_motion: bool,
     focus_group: Option<String>,
+    point_edit_layer: Option<String>,
     layer: Option<metal::MetalLayer>,
     overlays: OverlayGeometry,
     provider: Option<LockedOverlayProvider>,
@@ -2613,6 +2630,7 @@ fn request_settle(
     let (id, stamp) = (ask.id, ask.stamp);
     let spec = ask.spec;
     engine.focus_group(ask.focus_group.clone());
+    engine.point_edit_layer(ask.point_edit_layer.clone());
     engine.mastering = ask.mastering;
     engine.set_resources(ask.resources.clone());
     engine.use_compat_document(stamp.doc_id);
@@ -3997,6 +4015,7 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                         mastering: v.mastering,
                         resources: v.resources.clone(),
                         focus_group: v.focus_group.clone(),
+                        point_edit_layer: v.point_edit_layer.clone(),
                     });
                 }
             }
@@ -4192,6 +4211,7 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                 studio_view: if capture { studio::ViewCamera::Active } else { v.studio_view.clone() },
                 camera_motion: !capture && v.camera_rest_at.is_some(),
                 focus_group: if capture { None } else { v.focus_group.clone() },
+                point_edit_layer: if capture { None } else { v.point_edit_layer.clone() },
                 layer: v.config.layer.clone(),
                 overlays: if v.overlay_time.is_none_or(|t| t == time) {
                     v.overlays.clone()
@@ -4329,6 +4349,7 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
             studio_view,
             camera_motion,
             focus_group,
+            point_edit_layer,
             layer,
             overlays,
             provider,
@@ -4361,6 +4382,7 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
             engine.studio_camera(studio_view);
             engine.camera_motion(camera_motion);
             engine.focus_group(focus_group.clone());
+            engine.point_edit_layer(point_edit_layer.clone());
             engine.mastering = mastering;
             engine.set_resources(resources.clone());
             engine.use_compat_document(stamp.doc_id);
@@ -4421,6 +4443,7 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                     mastering,
                     resources,
                     focus_group,
+                    point_edit_layer,
                 };
                 let asked = if settling.is_some() {
                     Ok(render::Asked::Busy)

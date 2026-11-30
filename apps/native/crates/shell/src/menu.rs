@@ -140,6 +140,9 @@ pub fn tools() -> Vec<Item> {
         ("Anchor Point", "toolAnchor"),
         ("Shape", "toolShape"),
         ("Pen", "toolPen"),
+        ("Move Points", "vector.enter"),
+        ("Bend", "toolBend"),
+        ("Cut Path", "toolCut"),
         ("Text", "toolText"),
     ]
     .iter()

@@ -75,6 +75,7 @@ pub(crate) struct BuildKey {
     pub camera_preview: bool,
     /// Interactive viewer group focus (`RenderRequest::focus_group`).
     pub focus_group: Option<String>,
+    pub point_edit_layer: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

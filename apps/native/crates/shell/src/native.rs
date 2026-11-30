@@ -1237,6 +1237,20 @@ define_class!(
                 let _ = tx.try_send(Command { name: "toolShape".into(), args, token: None });
             }
         }
+        #[unsafe(method(vectorTool:))]
+        fn vector_tool(&self, sender: &NSSegmentedControl) {
+            if let Some((command, _, _)) = VECTOR_TOOLS.get(sender.selectedSegment() as usize)
+                && let Some(tx) = &self.ivars().sender {
+                crate::telemetry::command(command, pm_telemetry::Via::Toolbar);
+                let _ = tx.try_send(Command { name: (*command).into(), args: vec![], token: None });
+            }
+        }
+        #[unsafe(method(vectorDone:))]
+        fn vector_done(&self, _: &NSButton) {
+            if let Some(tx) = &self.ivars().sender {
+                let _ = tx.try_send(Command { name: "toolSelect".into(), args: vec![], token: None });
+            }
+        }
         #[unsafe(method(tool:))]
         fn tool(&self, sender: &NSSegmentedControl) {
             if let Some((command, _, _)) = TOOLS.get(sender.selectedSegment() as usize)
@@ -1687,9 +1701,35 @@ const TOOLS: [(&str, &str, &str); 5] = [
     ("toolSelect", "cursorarrow", "Select (V)"),
     ("toolAnchor", "scope", "Anchor (Y)"),
     ("toolShape", "square.on.circle", "Shape (Q)"),
-    ("toolPen", "pencil.tip", "Pen (G)"),
+    ("toolPen", "pencil.tip", "Pen (P)"),
     ("toolText", "textformat", "Text (⌘T)"),
 ];
+const VECTOR_TOOLS: [(&str, &str, &str); 4] = [
+    ("toolEditPoints", "cursorarrow", "Move Points"),
+    ("toolPen", "pencil.tip", "Pen (P)"),
+    ("toolBend", "vector.bend", "Bend"),
+    ("toolCut", "scissors", "Cut"),
+];
+
+fn toolbar_stack(mtm: MainThreadMarker, spacing: f64) -> Retained<NSStackView> {
+    let stack = NSStackView::new(mtm);
+    stack.setOrientation(NSUserInterfaceLayoutOrientation::Horizontal);
+    stack.setAlignment(NSLayoutAttribute::CenterY);
+    stack.setSpacing(spacing);
+    stack.setDetachesHiddenViews(true);
+    stack
+}
+
+fn toolbar_groups(item: &NSToolbarItem) -> Option<(Retained<SegmentedControl>, Retained<NSStackView>)> {
+    let stack = item.view()?.downcast::<NSStackView>().ok()?;
+    let groups = stack.arrangedSubviews().to_vec();
+    let [normal, vector] = groups.as_slice() else { return None };
+    Some((normal.clone().downcast().ok()?, vector.clone().downcast().ok()?))
+}
+
+fn vector_segments(group: &NSStackView) -> Option<Retained<SegmentedControl>> {
+    group.arrangedSubviews().to_vec().first()?.clone().downcast().ok()
+}
 /// The Shape tool's variants: id, menu label, symbol.
 pub const SHAPES: [(&str, &str, &str); 5] = [
     ("rect", "Rectangle", "square"),
@@ -1737,6 +1777,14 @@ mod toolbar_tag_tests {
         );
         assert_eq!(super::TOOLS[super::SHAPE_SEGMENT as usize].0, "toolShape");
         assert!(super::TOOLBAR.contains(&"add"));
+    }
+
+    #[test]
+    fn vector_toolbar_keeps_the_four_tools_in_the_designed_order() {
+        assert_eq!(
+            super::VECTOR_TOOLS.map(|(command, _, _)| command),
+            ["toolEditPoints", "toolPen", "toolBend", "toolCut"],
+        );
     }
 
     /// Each button the toolbar builds has a tag (its `TOOLBAR` slot);
@@ -3309,7 +3357,38 @@ impl ToolbarDelegate {
             }
             control.set_variants(SHAPE_SEGMENT, &menu);
             control.sizeToFit();
-            item.setView(Some(&control));
+            let vector = SegmentedControl::new(mtm, NSControlSize::Regular, VECTOR_TOOLS.len());
+            unsafe {
+                vector.setTarget(Some(target));
+                vector.setAction(Some(sel!(vectorTool:)));
+            }
+            vector.setAccessibilityLabel(Some(&NSString::from_str("Vector Tools")));
+            vector.setSelectedSegmentBezelColor(Some(&native_color(t.colors.accent_wash)));
+            for (index, (_, glyph, label)) in VECTOR_TOOLS.iter().enumerate() {
+                let index = index as isize;
+                vector.set_segment_image(index, &toolbar_symbol(glyph, label, t), label);
+                vector.setToolTip_forSegment(Some(&NSString::from_str(label)), index);
+                vector.setWidth_forSegment(TOOL_SEGMENT, index);
+                vector.setImageScaling_forSegment(NSImageScaling::ScaleNone, index);
+            }
+            vector.sizeToFit();
+            let done = unsafe {
+                NSButton::buttonWithTitle_target_action(
+                    &NSString::from_str("Done"), Some(target), Some(sel!(vectorDone:)), mtm,
+                )
+            };
+            done.setBezelStyle(NSBezelStyle::Toolbar);
+            done.setBezelColor(Some(&native_color(t.colors.accent)));
+            done.sizeToFit();
+            let group = toolbar_stack(mtm, t.space.xs as f64);
+            group.addArrangedSubview(&vector);
+            group.addArrangedSubview(&done);
+            let tools = toolbar_stack(mtm, 0.);
+            tools.addArrangedSubview(&control);
+            tools.addArrangedSubview(&group);
+            group.setHidden(true);
+            tools.setFrameSize(tools.fittingSize());
+            item.setView(Some(&tools));
             item.setLabel(&NSString::from_str("Tools"));
             return Some(item);
         }
@@ -3656,10 +3735,7 @@ impl Host {
                 .or(task_image.as_deref())
                 .or(base.image.as_deref()),
         );
-        if let Some(control) = item
-            .view()
-            .and_then(|v| v.downcast::<SegmentedControl>().ok())
-        {
+        if let Some((control, _)) = toolbar_groups(&item) {
             let (_, glyph, name) = TOOLS[0];
             let fallback = toolbar_symbol(glyph, name, &self.tokens);
             control.set_segment_image(0, icon.as_deref().unwrap_or(&fallback), name);
@@ -4827,6 +4903,7 @@ pub struct Host {
     pub keyboard_navigated: Cell<bool>,
     pub extension_toolbar_context: Cell<bool>,
     pub canvas_focus: Cell<bool>,
+    vector_points: Cell<bool>,
     pub studio_flying: Rc<Cell<bool>>,
     flowchart: Option<flowchart::Popover>,
     /// The Agent composer's chooser while it is open (PM-727).
@@ -5074,6 +5151,7 @@ impl Host {
             keyboard_navigated: Cell::new(false),
             extension_toolbar_context: Cell::new(false),
             canvas_focus: Cell::new(false),
+            vector_points: Cell::new(false),
             studio_flying: Rc::new(Cell::new(false)),
             flowchart: None,
             chooser: None,
@@ -5522,7 +5600,8 @@ impl Host {
                             return std::ptr::null_mut();
                         }
                         let canvas_tab =
-                            chord == "tab" && host.borrow().composition_canvas_focused();
+                            host.borrow().composition_canvas_focused()
+                                && (chord == "tab" || chord == "shift+tab" && host.borrow().vector_points.get());
                         if matches!(chord.as_str(), "tab" | "shift+tab")
                             && !name.contains("Text")
                             && !canvas_tab
@@ -5980,6 +6059,16 @@ impl Host {
                 "Missing toolbar item: {id}"
             );
         }
+        let tool_item = self._toolbar.items().to_vec().into_iter()
+            .find(|item| item.itemIdentifier().to_string() == "tools").expect("Tools");
+        let (normal, vector) = toolbar_groups(&tool_item).expect("both tool groups");
+        for (command, index) in [("toolPen", 1), ("toolCut", 3), ("toolEditPoints", 0)] {
+            self.select_tool(command);
+            assert!(normal.isHidden() && !vector.isHidden());
+            assert_eq!(vector_segments(&vector).unwrap().selectedSegment(), index);
+        }
+        self.select_tool("toolSelect");
+        assert!(!normal.isHidden() && vector.isHidden());
         assert_eq!(
             self.layer.pixel_format(),
             metal::MTLPixelFormat::RGBA16Float
@@ -7929,13 +8018,16 @@ impl Host {
                 }
             }
             if item.itemIdentifier().to_string() == "tools"
-                && let Some(view) = item.view()
+                && let Some((normal, vector)) = toolbar_groups(&item)
             {
-                for (index, (command, _, _)) in TOOLS.iter().enumerate() {
-                    let on = !disabled.contains(*command);
-                    unsafe {
-                        let _: () = msg_send![&*view,setEnabled:on,forSegment:index as isize];
+                let set_enabled = |control: &SegmentedControl, tools: &[(&str, &str, &str)]| {
+                    for (index, (command, _, _)) in tools.iter().enumerate() {
+                        control.setEnabled_forSegment(!disabled.contains(*command), index as isize);
                     }
+                };
+                set_enabled(&normal, &TOOLS);
+                if let Some(control) = vector_segments(&vector) {
+                    set_enabled(&control, &VECTOR_TOOLS);
                 }
             }
         }
@@ -7949,9 +8041,7 @@ impl Host {
             if item.itemIdentifier().to_string() != "tools" {
                 continue;
             }
-            let Some(control) = item
-                .view()
-                .and_then(|v| v.downcast::<SegmentedControl>().ok())
+            let Some((control, _)) = toolbar_groups(&item)
             else {
                 continue;
             };
@@ -7975,19 +8065,24 @@ impl Host {
         }
     }
     pub fn select_tool(&self, command: &str) {
-        // Hand, Zoom and Rotate remain available from the menu and keys.
-        // Clear the highlight when the active tool has no visible segment.
-        let index = TOOLS
-            .iter()
-            .position(|(c, _, _)| *c == command)
-            .map_or(-1, |index| index as isize);
+        self.vector_points.set(matches!(command, "toolEditPoints" | "toolBend" | "toolCut"));
+        let active = |tools: &[(&str, &str, &str)]| {
+            tools.iter().position(|(c, _, _)| *c == command).map(|i| i as isize)
+        };
         for item in self._toolbar.items().to_vec() {
-            if item.itemIdentifier().to_string() == "tools"
-                && let Some(control) = item
-                    .view()
-                    .and_then(|view| view.downcast::<SegmentedControl>().ok())
-            {
-                control.setSelectedSegment(index);
+            if item.itemIdentifier().to_string() != "tools" {
+                continue;
+            }
+            let Some((normal, vector)) = toolbar_groups(&item) else { continue };
+            let index = active(&VECTOR_TOOLS);
+            normal.setHidden(index.is_some());
+            vector.setHidden(index.is_none());
+            normal.setSelectedSegment(active(&TOOLS).unwrap_or(-1));
+            if let Some(control) = vector_segments(&vector) {
+                control.setSelectedSegment(index.unwrap_or(-1));
+            }
+            if let Some(view) = item.view() {
+                view.setFrameSize(view.fittingSize());
             }
         }
     }

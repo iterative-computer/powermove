@@ -1052,6 +1052,16 @@ impl Controller {
             // The Agent panel is a popover while its own window is open, a docked panel otherwise.
             "agentPopover":self.builtins.opening_windows.contains("agent")
                 || self.builtins.windows.get("agent").is_some_and(|w| cx.windows().contains(w))});
+        let editing_points = matches!(self.tool.as_str(), "toolEditPoints" | "toolBend" | "toolCut");
+        let (vector_edit, vector_ghosts) = self
+            .builtins
+            .gizmos
+            .as_ref()
+            .map(|gizmo| gizmo.read(cx).vector_facts(editing_points))
+            .unwrap_or_default();
+        let mut facts = facts;
+        facts["vectorEdit"] = vector_edit;
+        facts["vectorGhosts"] = vector_ghosts;
         (facts, io)
     }
     /// Paused, panels follow the playhead. Playing, only Properties does
@@ -5008,6 +5018,9 @@ impl crate::gizmo::Host for ControllerDelegate {
             "toolShape" => Tool::Shape,
             "toolText" => Tool::Text,
             "toolPen" => Tool::Pen,
+            "toolEditPoints" => Tool::EditPoints,
+            "toolBend" => Tool::Bend,
+            "toolCut" => Tool::Cut,
             _ => Tool::Other,
         }
     }
@@ -5229,6 +5242,25 @@ impl crate::gizmo::Host for ControllerDelegate {
     }
     fn command(&self, name: &str, cx: &mut App) {
         crate::timeline_surface::Delegate::command(self, name, cx);
+    }
+    fn vector_changed(&self, cx: &mut App) {
+        let controller = self.0.clone();
+        cx.defer(move |cx| {
+            let _ = controller.update(cx, |v, cx| {
+                if let Some(viewer) = &v.viewer {
+                    let layer = v
+                        .builtins
+                        .gizmos
+                        .as_ref()
+                        .and_then(|gizmo| gizmo.read(cx).point_edit_layer());
+                    let _ = viewer.point_edit_layer(layer);
+                }
+                v.update_view_builtins(cx);
+            });
+        });
+    }
+    fn vector_seek(&self, seconds: f64, cx: &mut App) {
+        let _ = self.0.update(cx, |v, _| v.seek(seconds));
     }
     fn text_input(
         &self,

@@ -313,6 +313,7 @@ fn build_options(
         keep_empty_groups: request.depth_id,
         compat_probe_only: false,
         focus_group: (!request.export).then(|| request.focus_group.clone()).flatten(),
+        point_edit_layer: (!request.export && request.viewer).then(|| request.point_edit_layer.clone()).flatten(),
     }
 }
 

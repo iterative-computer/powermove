@@ -38,7 +38,7 @@ use objc2::{
 };
 use objc2_app_kit::{
     NSAlert, NSAlertStyle, NSBackingStoreType, NSBeep, NSButton as Objc2NSButton,
-    NSCursorFrameResizeDirections, NSCursorFrameResizePosition, NSEventModifierFlags, NSEventType,
+    NSCursor, NSCursorFrameResizeDirections, NSCursorFrameResizePosition, NSEventModifierFlags, NSEventType,
     NSPasteboard, NSRequestUserAttentionType, NSScreen, NSView as Objc2NSView,
     NSViewLayerContentsRedrawPolicy, NSVisualEffectMaterial, NSVisualEffectState,
     NSWindow as Objc2NSWindow, NSWindowButton as Objc2NSWindowButton, NSWindowOcclusionState,
@@ -3281,6 +3281,23 @@ unsafe extern "C" fn dealloc_view(this: &Objc2Object, _: Sel) {
     }
 }
 
+thread_local! {
+    static CUSTOM_CURSORS: std::cell::RefCell<std::collections::HashMap<u64, Retained<NSCursor>>> = Default::default();
+}
+
+/// Registers the retained native cursor used by `CursorStyle::Custom`. The
+/// factory runs on the UI thread only when the id is first used.
+pub fn register_cursor(id: u64, make: impl FnOnce() -> Option<Retained<NSCursor>>) -> CursorStyle {
+    CUSTOM_CURSORS.with_borrow_mut(|cursors| {
+        use std::collections::hash_map::Entry;
+        if let Entry::Vacant(entry) = cursors.entry(id) {
+            let Some(cursor) = make() else { return CursorStyle::Crosshair };
+            entry.insert(cursor);
+        }
+        CursorStyle::Custom(id)
+    })
+}
+
 /// Public AppKit APIs only. Cache the retained cursor on the main thread;
 /// a missing SF Symbol falls back without unwrapping across the ObjC boundary.
 fn split_cursor() -> ObjcId {
@@ -3324,6 +3341,11 @@ unsafe extern "C" fn reset_cursor_rects(this: &Objc2Object, _: Sel) {
             CursorStyle::Arrow => msg_send![class!(NSCursor), arrowCursor],
             CursorStyle::IBeam => msg_send![class!(NSCursor), IBeamCursor],
             CursorStyle::Split => split_cursor(),
+            CursorStyle::Custom(id) => CUSTOM_CURSORS.with_borrow(|cursors| {
+                cursors.get(&id).map_or_else(|| msg_send![class!(NSCursor), crosshairCursor], |cursor| {
+                    Retained::as_ptr(cursor).cast_mut().cast()
+                })
+            }),
             CursorStyle::Crosshair => msg_send![class!(NSCursor), crosshairCursor],
             CursorStyle::ClosedHand => msg_send![class!(NSCursor), closedHandCursor],
             CursorStyle::OpenHand => msg_send![class!(NSCursor), openHandCursor],

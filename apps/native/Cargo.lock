@@ -5450,6 +5450,7 @@ dependencies = [
  "pm-text",
  "pm-time",
  "pm-transcribe",
+ "pm-vector",
  "png",
  "raw-window-handle",
  "serde",
