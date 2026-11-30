@@ -144,6 +144,9 @@ impl ExtensionHost for AppExtensions {
     fn history(&self) -> PathBuf {
         self.profile.join("agent-change-history")
     }
+    fn recorder(&self) -> Option<pm_ext_history::History> {
+        Some(pm_ext_history::History::new(&self.profile))
+    }
     fn builtins(&self) -> Option<PathBuf> {
         pm_builtins::builtin_sources(&self.profile.join("builtin-extensions")).ok()
     }

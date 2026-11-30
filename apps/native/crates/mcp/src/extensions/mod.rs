@@ -48,6 +48,80 @@ pub trait ExtensionHost: Send + Sync {
     }
     /// The authoring pack written into each agent workspace (`api/`).
     fn api_pack(&self) -> Vec<(String, String)>;
+    /// Where extension versions are recorded (`pm_ext_history`), if anywhere.
+    /// Recording only observes: it reads extension folders after a change.
+    fn recorder(&self) -> Option<pm_ext_history::History> {
+        None
+    }
+}
+
+/// Records the named extensions as they are on disk now, as `author`.
+/// Failures are silent: history never stands in the way of a change.
+pub fn record_versions(
+    host: &dyn ExtensionHost,
+    changes: &[(String, String)],
+    author: &pm_ext_history::Author,
+    always: bool,
+) {
+    if let Some(history) = host.recorder() {
+        let _ = history.record_extensions(&host.roots(), changes, author, always);
+    }
+}
+/// The versions an agent publication records: before it, the person's
+/// unrecorded edits; after it, each change with its summary and change set.
+pub fn record_publication(
+    host: &dyn ExtensionHost,
+    declared: &[Value],
+    change_set: Option<&str>,
+    agent: &str,
+) {
+    let ids = declared.iter().filter_map(|c| c["id"].as_str());
+    match change_set {
+        None => {
+            // Only what is installed now: one not made yet is not "removed".
+            let installed = folders(&host.roots());
+            let changes: Vec<_> = ids
+                .filter(|id| installed.contains_key(*id))
+                .map(|id| (id.to_owned(), "Edited on this Mac".to_owned()))
+                .collect();
+            record_versions(host, &changes, &pm_ext_history::Author::person(None), false);
+        }
+        Some(set) => {
+            let changes: Vec<_> = declared
+                .iter()
+                .filter_map(|c| {
+                    let summary = c["summary"]
+                        .as_str()
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or("Changed by an agent");
+                    Some((
+                        c["id"].as_str()?.to_owned(),
+                        format!(
+                            "{summary}\n\nChange-Set: {set}\nAction: {}\n",
+                            c["action"].as_str().unwrap_or("updated")
+                        ),
+                    ))
+                })
+                .collect();
+            record_versions(host, &changes, &pm_ext_history::Author::agent(agent), true);
+        }
+    }
+}
+/// After Undo put a change set back: each extension it restored, as `author`.
+pub fn record_restore(host: &dyn ExtensionHost, record: &Value, author: &pm_ext_history::Author) {
+    let set = record["id"].as_str().unwrap_or_default();
+    let changes: Vec<_> = record["changes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|c| {
+            Some((
+                c["id"].as_str()?.to_owned(),
+                format!("Undid an agent change\n\nRestores: {set}\n"),
+            ))
+        })
+        .collect();
+    record_versions(host, &changes, author, true);
 }
 
 pub fn extension_id(s: &str) -> bool {
@@ -1057,6 +1131,26 @@ pub fn fork(
         &pretty(&Value::Object(rewritten)),
     )?;
     File::open(&dest)?.sync_all()?;
+    // The fork's starting point is Powermove's version (recorded from the
+    // stage, which is only read), so the agent's version on top holds exactly
+    // what the agent changed.
+    if let (Some(history), Some(live)) = (host.recorder(), host.roots().last()) {
+        let folder = live.join(&fork_id);
+        let key = pm_ext_history::key(&dest, &fork_id);
+        if let Ok(_lock) = history.lock()
+            && let Ok(files) = pm_ext_history::read_folder(&dest)
+            && let Ok(tree) = history.store(&key, &folder, &files)
+        {
+            let _ = history.commit(
+                &key,
+                &folder,
+                tree,
+                &pm_ext_history::Author::app(),
+                &format!("Started from the built-in {forked_from}"),
+                false,
+            );
+        }
+    }
     Ok(
         json!({"dir":dest,"forkId":fork_id,"files":tree.files.keys().collect::<Vec<_>>(),
         "forkedFrom":forked_from,

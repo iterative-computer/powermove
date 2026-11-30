@@ -38,7 +38,7 @@ thread_watch captures a specific run and delivers its result automatically after
 /// the run's process handle drops. Any other connection, even with the
 /// profile's credential, can't act as a run.
 pub mod grants {
-    use crate::Access;
+    use crate::{Access, Provider};
     use std::{
         collections::BTreeMap,
         io::Read,
@@ -50,6 +50,7 @@ pub mod grants {
         access: Access,
         project: Option<String>,
         workspace: Option<PathBuf>,
+        provider: Option<Provider>,
     }
     fn table() -> &'static Mutex<BTreeMap<String, Entry>> {
         static TABLE: OnceLock<Mutex<BTreeMap<String, Entry>>> = OnceLock::new();
@@ -69,13 +70,14 @@ pub mod grants {
     }
     /// A new token for `run` at `access`.
     pub fn issue(run: &str, access: Access, project: Option<&str>) -> std::io::Result<Grant> {
-        issue_for_workspace(run, access, project, None)
+        issue_for_workspace(run, access, project, None, None)
     }
     pub(super) fn issue_for_workspace(
         run: &str,
         access: Access,
         project: Option<&str>,
         workspace: Option<PathBuf>,
+        provider: Option<Provider>,
     ) -> std::io::Result<Grant> {
         let mut bytes = [0u8; 32];
         std::fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
@@ -87,6 +89,7 @@ pub mod grants {
                 access,
                 project: project.map(str::to_owned),
                 workspace,
+                provider,
             },
         );
         Ok(Grant(token))
@@ -115,6 +118,10 @@ pub mod grants {
     /// The authenticated provider's workspace, set by the launcher.
     pub fn workspace(token: &str) -> Option<PathBuf> {
         table().lock().unwrap().get(token)?.workspace.clone()
+    }
+    /// The agent a live token's run belongs to, if a launcher named it.
+    pub fn provider(token: &str) -> Option<Provider> {
+        table().lock().unwrap().get(token)?.provider
     }
     /// The project a live token's run was started from, if any.
     pub fn project(token: &str) -> Option<String> {
@@ -439,6 +446,7 @@ pub fn launch(environment: &Environment, mut request: Request) -> Result<Handle,
         request.access,
         request.project.as_deref(),
         Some(request.workspace.clone()),
+        Some(request.provider),
     )
     .map_err(|e| format!("The agent's tool access couldn't be prepared: {e}"))?;
     let token = grant.token().to_owned();

@@ -136,6 +136,17 @@ goes through a journal in `<profile>/agent-change-history/<project>` that a cras
 rolls back at the next start; `rescan_all` reloads every window at once. The
 palette's **Undo Extension Change** restores the newest change set.
 
+Every extension (owner + id) also has a local git history (`pm-ext-history`,
+gix, objects and refs only) in `<profile>/extension-history/<owner>~<id>`, with
+the extension folder as its work tree. It records only: it reads extension
+folders and writes only inside `extension-history/` (under its per-profile
+lock), never in an extension folder, and ignores `.git`, `node_modules` and
+`.DS_Store` in any case. A background thread (`extension_history.rs`) gives
+each extension its first version at launch and records the person's saved
+edits; agent publications and Undo, Store releases, a fork's start and its
+automatic updates record their own author after they finish. Undo still uses
+`agent-change-history`.
+
 Built-in panels mount through `panels/<id>/mount.tsx` and the `BuiltinEnv`
 contract (`src/builtin.ts`). The build writes each built-in's source as an
 extension tree (`scripts/builtin-sources.ts`, shared imports become
