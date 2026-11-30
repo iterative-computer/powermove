@@ -2044,10 +2044,14 @@ fn capture_store_redesign() {
     });
 }
 
-#[gpui::test]
-fn publish_unifies_failed_checks_and_opens_dismissible_agent_sidebar(cx: &mut TestAppContext) {
+#[::core::prelude::v1::test]
+fn publish_unifies_failed_checks_and_opens_dismissible_agent_sidebar() {
     let f = fixture();
-    let (view, cx) = open(cx, services(&f, false));
+    let mut cx = TestAppContext::single();
+    let (view, cx) = open(&mut cx, services(&f, false));
+    settle(&view, cx, "storefront", |v| {
+        ready(&v.shelves) && ready(&v.library)
+    });
     view.update(cx, |v, cx| {
         let mut tokens = pm_shell::tokens();
         tokens.accessibility.reduce_motion = true;

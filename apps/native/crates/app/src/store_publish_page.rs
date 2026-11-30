@@ -456,7 +456,17 @@ impl StoreWindow {
                 .p(px(t.space.xxl))
                 .child(self.publish_form(page, plan, &problems, editable, cx));
             let footer = self.publish_checks(page, prepared, &problems, cx);
-            let agent_sidebar = (page.agent_open || agent_width > 0.5).then(|| {
+            let has_agent_sidebar = page.agent_open || agent_width > 0.5;
+            let preview_width = (available
+                - form_width
+                - t.metrics.border
+                - if has_agent_sidebar {
+                    t.metrics.border
+                } else {
+                    0.
+                })
+            .max(0.);
+            let agent_sidebar = has_agent_sidebar.then(|| {
                 self.publish_agent_sidebar(
                     page,
                     agent_width,
@@ -481,7 +491,7 @@ impl StoreWindow {
                         .child(footer),
                 )
                 .child(div().w(px(t.metrics.border)).bg(rgb(c.separator)))
-                .child(self.publish_preview(page, prepared, available - form_width, cx))
+                .child(self.publish_preview(page, prepared, preview_width, cx))
                 .children(agent_sidebar)
         } else {
             div().flex_1().flex().items_center().justify_center().child(
@@ -1307,14 +1317,19 @@ impl StoreWindow {
         let t = &self.tokens;
         let c = &t.colors;
         let draft = &page.draft;
-        let content_width = (width - 2. * (t.space.xxl + t.space.lg)).max(0.);
+        let card_pad = if page.list_preview {
+            t.space.md
+        } else {
+            t.space.xxl
+        };
+        let content_width = (width - 2. * (t.space.xxl + card_pad + t.metrics.border)).max(0.);
         let maker = prepared
             .plan
             .coordinate
             .split('/')
             .next()
             .unwrap_or_default();
-        let meta = format!("{maker} · {}", kind_label(&draft.category));
+        let kind = kind_label(&draft.category);
         let name = if draft.name.trim().is_empty() {
             "Extension name"
         } else {
@@ -1324,84 +1339,124 @@ impl StoreWindow {
             .button("store-preview-get", "Get", true, !page.list_preview)
             .rounded_full();
         let preview = if page.list_preview {
+            let tile_width = self
+                .row_preview_width()
+                .min((content_width * 0.35).max(80.));
             self.list_row(
                 "store-publish-preview-row",
-                self.preview_tile(
-                    &page.id,
-                    page.icon.clone(),
-                    self.row_preview_width().min(content_width * 0.25),
-                ),
+                self.preview_tile(&page.id, page.icon.clone(), tile_width),
                 name,
                 &draft.tagline,
-                div().child(meta),
-                div(),
+                div().child(format!("{kind} · {maker}")),
+                div().child("0 installs"),
                 mock_get.into_any_element(),
             )
             .into_any_element()
         } else {
-            let (trust, color) = match prepared.plan.sandbox {
-                SandboxState::Passed => ("Runs in the sandbox", c.success),
-                SandboxState::FullAccess => ("Needs full access", c.warning),
+            let (trust, symbol, color, passed) = match prepared.plan.sandbox {
+                SandboxState::Passed => ("Runs in the sandbox", "checkmark.shield", c.success, true),
+                SandboxState::FullAccess => {
+                    ("Needs full access", "exclamationmark.shield", c.warning, true)
+                }
                 _ => (
                     "Sandbox check needs a fix. Nobody sees this page until it passes.",
+                    "exclamationmark.shield",
                     c.danger,
+                    false,
                 ),
             };
+            let about = prepared
+                .plan
+                .first_publish
+                .then_some(draft.notes.as_str())
+                .filter(|notes| !notes.trim().is_empty() && notes.trim() != draft.tagline.trim());
+            let hero_size = self.hero_size().min((content_width * 0.22).max(48.));
             div()
                 .flex()
                 .flex_col()
-                .gap(px(t.space.md))
+                .gap(px(t.space.xl))
                 .child(
                     div()
                         .flex()
                         .items_center()
-                        .gap(px(t.space.md))
-                        .child(self.icon_well(&page.id, page.icon.clone(), t.metrics.control * 2.))
+                        .gap(px(t.space.xl))
+                        .pb(px(t.space.xs))
+                        .child(self.icon_well(&page.id, page.icon.clone(), hero_size))
                         .child(
                             div()
                                 .flex()
                                 .flex_col()
                                 .flex_1()
                                 .min_w(px(0.))
+                                .gap(px(t.space.hair))
                                 .child(
                                     div()
                                         .truncate()
                                         .text_role(t, Text::Display)
                                         .child(name.to_owned()),
                                 )
+                                .when(!draft.tagline.trim().is_empty(), |d| {
+                                    d.child(
+                                        div()
+                                            .truncate()
+                                            .text_role(t, Text::Reading)
+                                            .text_color(rgb(c.secondary))
+                                            .child(draft.tagline.clone()),
+                                    )
+                                })
                                 .child(
                                     div()
                                         .truncate()
-                                        .text_color(rgb(c.secondary))
-                                        .child(draft.tagline.clone()),
-                                )
-                                .child(
-                                    div()
-                                        .text_role(t, Text::Caption)
                                         .text_color(rgb(c.muted))
-                                        .child(meta),
+                                        .child(format!("by {maker} · {kind}")),
                                 ),
                         )
                         .child(mock_get),
                 )
-                .child(
-                    self.preview_tile(&page.id, page.icon.clone(), content_width)
-                        .corner(t, t.radius.nested(t.radius.xl, t.space.lg)),
-                )
+                .child(self.preview_tile(&page.id, page.icon.clone(), content_width))
+                .children(about.map(|notes| {
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(t.space.xs))
+                        .child(div().text_role(t, Text::Heading).child("About"))
+                        .child(
+                            div()
+                                .text_role(t, Text::Reading)
+                                .text_color(rgb(c.secondary))
+                                .child(notes.to_owned()),
+                        )
+                }))
                 .child(
                     div()
                         .flex()
                         .items_center()
                         .gap(px(t.space.sm))
                         .min_w(px(0.))
-                        .text_color(rgb(c.muted))
-                        .child(self.kit().symbol(
-                            "checkmark.shield",
-                            t.metrics.symbol_inline,
-                            Weight::Semibold,
-                            color,
-                        ))
-                        .child(div().flex_1().min_w(px(0.)).child(trust)),
+                        .child(
+                            div()
+                                .size(px(t.metrics.control))
+                                .flex_none()
+                                .corner(t, t.radius.md)
+                                .bg(ink(color, t.ink.tint))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(self.kit().symbol(
+                                    symbol,
+                                    t.metrics.symbol_inline,
+                                    Weight::Semibold,
+                                    color,
+                                )),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .when(passed, |d| d.text_role(t, Text::Label))
+                                .when(!passed, |d| d.text_color(rgb(c.muted)))
+                                .child(trust),
+                        ),
                 )
                 .into_any_element()
         };
@@ -1442,7 +1497,7 @@ impl StoreWindow {
             )
             .child(
                 div()
-                    .p(px(t.space.lg))
+                    .p(px(card_pad))
                     .corner(t, t.radius.xl)
                     .overflow_hidden()
                     .bg(rgb(c.window))
