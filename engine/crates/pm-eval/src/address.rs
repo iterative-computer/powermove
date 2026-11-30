@@ -583,23 +583,10 @@ pub fn layer3d_properties(layer: &Node) -> JsResult<Vec<PropEntry<'_>>> {
     let data = node::member(d, "data");
     let modeling = node::member(d, "modeling");
     let mut out = Vec::new();
-    let extrusion = node::member(d, "extrusion");
-    collect_kf(
-        &mut out,
-        node::member(extrusion, "p"),
-        &s("geo"),
-        &js("Geometry Options"),
-    );
-    for surface in ["front", "bevel", "side", "back"] {
-        collect_kf(
-            &mut out,
-            node::member(
-                node::member(node::member(extrusion, "surfaces"), surface),
-                "properties",
-            ),
-            &s(&format!("ms.{surface}")),
-            &js("Surface Material"),
-        );
+    let extrusion=node::member(d,"extrusion");
+    collect_kf(&mut out,node::member(extrusion,"p"),&s("geo"),&js("Geometry Options"));
+    for surface in ["front","bevel","side","back"] {
+        collect_kf(&mut out,node::member(node::member(node::member(extrusion,"surfaces"),surface),"properties"),&s(&format!("ms.{surface}")),&js("Surface Material"));
     }
     if role.is_none() && !node::truthy(modeling) {
         return Ok(out);
@@ -681,8 +668,7 @@ pub fn layer3d_properties(layer: &Node) -> JsResult<Vec<PropEntry<'_>>> {
                 &s("mi"),
                 &js("Part Materials"),
             );
-            for (index, part) in entries_or_empty(node::member(object, "sourceMaterialProperties"))
-            {
+            for (index, part) in entries_or_empty(node::member(object, "sourceMaterialProperties")) {
                 collect_kf(
                     &mut out,
                     part.node(),
@@ -826,7 +812,7 @@ pub fn is_scene_key(key: &[u8]) -> bool {
     .any(|p| key.starts_with(p))
 }
 
-/// `/^(g|mp|ta|ts)\./`.
+/// Property keys stored in collections or nested vector records.
 pub fn is_structured_key(key: &[u8]) -> bool {
     [
         &b"g."[..],
@@ -899,40 +885,22 @@ pub fn find_prop<'a>(layer: &'a Node, key: &JsString) -> JsResult<Got<'a>> {
         if !matching.is_nullish() {
             return Ok(matching);
         }
-        if let Some(key) = key.as_str() {
-            let mut parts = key.split('.');
-            let (kind, id) = (
-                parts.next().unwrap_or_default(),
-                parts.next().unwrap_or_default(),
-            );
-            let id_matches = |n: &&Node| node::is_str(node::member(Some(n), "id"), id);
-            let paths = node::member(node::member(Some(layer), "d"), "paths");
-            let path = match kind {
-                "g" => node::array(paths)
+        if let Some((owner, field)) = key.as_str().and_then(|s| s.rsplit_once('.')) {
+            let (prefix, vertex) = owner
+                .split_once(".v.")
+                .map_or((owner, None), |(path, vertex)| (path, Some(vertex)));
+            let path = crate::vector::path_by_prefix(layer, prefix);
+            let owner = if let Some(vertex) = vertex {
+                node::array(node::member(path, "vertices"))
                     .unwrap_or_default()
                     .iter()
-                    .find(id_matches),
-                "mp" => node::array(node::member(Some(layer), "masks"))
-                    .unwrap_or_default()
-                    .iter()
-                    .find(id_matches)
-                    .and_then(|m| node::member(Some(m), "path")),
-                _ => None,
+                    .find(|n| node::is_str(node::member(Some(n), "id"), vertex))
+            } else {
+                path
             };
-            let p = match parts.next() {
-                Some("v") => {
-                    let id = parts.next().unwrap_or_default();
-                    let vertex = node::array(node::member(path, "vertices"))
-                        .unwrap_or_default()
-                        .iter()
-                        .find(|n| node::is_str(node::member(Some(n), "id"), id));
-                    node::member(node::member(vertex, "p"), parts.next().unwrap_or_default())
-                }
-                Some(field) => node::member(node::member(path, "p"), field),
-                None => None,
-            };
-            if node::is_property(p) {
-                return Ok(p.map_or(Got::Undefined, Got::Node));
+            let prop = node::member(node::member(owner, "p"), field);
+            if node::is_property(prop) {
+                return Ok(prop.map_or(Got::Undefined, Got::Node));
             }
         }
         return Ok(Got::Undefined);
@@ -1234,11 +1202,9 @@ mod tests {
 
     #[test]
     fn finds_an_imported_models_part_material_overrides() {
-        let layer = n(
-            r#"{"type":"3d","d":{"definition":"powermove.3d.object","data":{"object":{
+        let layer = n(r#"{"type":"3d","d":{"definition":"powermove.3d.object","data":{"object":{
             "materialProperties":{"opacity":{"v":80,"kf":[]}},
-            "sourceMaterialProperties":{"8":{"roughness":{"v":0.06,"kf":[]}}}}}}}"#,
-        );
+            "sourceMaterialProperties":{"8":{"roughness":{"v":0.06,"kf":[]}}}}}}}"#);
         let get = |k: &str| find_prop(&layer, &JsString::from(k)).unwrap();
         assert!(get("mi.8.roughness").node().is_some());
         assert!(get("mi.opacity").node().is_some());

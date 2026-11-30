@@ -37,6 +37,12 @@ impl Codec for ChannelValue {
             ChannelValue::Path(path) => path.encode(),
         }
     }
+
+    fn mismatches(&self, path: &mut String, out: &mut Vec<String>) {
+        if let ChannelValue::Path(geometry) = self {
+            geometry.mismatches(path, out);
+        }
+    }
 }
 
 impl ChannelValue {

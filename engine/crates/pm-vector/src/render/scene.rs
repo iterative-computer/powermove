@@ -206,7 +206,11 @@ impl CoverageItem {
             rgba(slot.0.with_alpha_scale(opacity as f32))
         };
         if let PaintKind::Solid(text) = &paint.kind {
-            self.color = color(text, alpha * paint.opacity);
+            if text.is_empty() {
+                self.color[3] *= paint.opacity as f32;
+            } else {
+                self.color = color(text, alpha * paint.opacity);
+            }
             return self;
         }
         let stops = paint

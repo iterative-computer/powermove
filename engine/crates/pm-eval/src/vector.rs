@@ -13,6 +13,21 @@ use pm_vector::{
 
 use crate::{JsResult, JsValue, Scope, bounds::EvaluatedPath, node};
 
+pub(crate) fn path_by_prefix<'d>(layer: &'d Node, prefix: &str) -> Option<&'d Node> {
+    let (namespace, id) = prefix.split_once('.')?;
+    let id_matches = |path: &&Node| node::is_str(node::member(Some(path), "id"), id);
+    match namespace {
+        "g" => node::array(node::member(node::member(Some(layer), "d"), "paths"))?
+            .iter()
+            .find(id_matches),
+        "mp" => node::array(node::member(Some(layer), "masks"))?
+            .iter()
+            .find(id_matches)
+            .and_then(|mask| node::member(Some(mask), "path")),
+        _ => None,
+    }
+}
+
 pub fn decode_geometry(value: &JsValue) -> Option<PathGeometry> {
     let JsValue::Object(value) = value else {
         return None;
@@ -211,9 +226,10 @@ impl<'d> Scope<'_, 'd> {
                             radius: number(read("radius")?, 1.0).max(0.0),
                         }
                     }
-                    Some("solid") | None => {
-                        PaintKind::Solid(read("color")?.to_js_string().to_string_lossy())
-                    }
+                    Some("solid") | None => PaintKind::Solid(match read("color")? {
+                        JsValue::Undefined | JsValue::Null => String::new(),
+                        value => value.to_js_string().to_string_lossy(),
+                    }),
                     _ => continue,
                 };
             let mut stops: Vec<_> = node::array(node::member(Some(record), "stops"))
@@ -711,7 +727,8 @@ impl<'d> Stack<'_, 'd> {
                             stops: Vec::new(),
                         };
                         draw.fill_paint.get_or_insert_with(|| solid(&colors.fill));
-                        draw.stroke_paint.get_or_insert_with(|| solid(&colors.stroke));
+                        draw.stroke_paint
+                            .get_or_insert_with(|| solid(&colors.stroke));
                     }
                     draw
                 })
@@ -760,6 +777,9 @@ impl<'d> Stack<'_, 'd> {
                     stroke.alpha *= fade;
                 }
             };
+            if !draws.iter().any(applies) {
+                return Ok(draws);
+            }
             let original = (delay_frames == 0.0).then(|| draws.clone());
             for draw in draws.iter_mut().filter(|d| applies(d)) {
                 apply(draw, 0);
@@ -1115,6 +1135,12 @@ mod tests {
         let after: Vec<_> = [0.7, 0.9, 1.3, 1.5, 2.0]
             .map(|t| read(&project, t))
             .to_vec();
+        with_scope(&project, |scope| {
+            let layer = &scope.layers()[0];
+            let property = node::member(node::member(Some(path(layer)), "p"), "path");
+            let queried = scope.channel_p(layer, property, 0.9, "g.p.path").unwrap();
+            assert_eq!(decode_geometry(&queried), Some(before[1].clone()));
+        });
         assert_eq!(before, after);
         let migrated = project.clone();
         migrate_project(&mut project, None);

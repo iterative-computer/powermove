@@ -1556,10 +1556,11 @@ impl VectorCache {
         // What the frame's encoder would hold: past its bound, the scenes
         // resolve on their own (which records or submits as it must).
         let paint_bytes = paint_size(chosen.iter().flat_map(|(i, layout, _, _)| {
+            let scene = missing[*i].1;
             layout
                 .cells
                 .iter()
-                .map(|c| stop_count(&missing[*i].1.items[c.item]))
+                .map(move |cell| stop_count(&scene.items[cell.item]))
         }));
         // A same-format atlas grows to the union of its size and the
         // extent, so the bound is charged what is actually allocated.

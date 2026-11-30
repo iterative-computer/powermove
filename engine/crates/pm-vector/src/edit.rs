@@ -509,6 +509,22 @@ pub fn interpolate(
         contours.push((i.unwrap_or(left.len() + n), contour));
     }
     contours.sort_by_key(|(i, _)| *i);
+    for (i, (_, contour)) in contours.iter_mut().enumerate() {
+        if let Some(points) = &mut contour.points {
+            let mut ids: std::collections::HashSet<_> =
+                points.iter().filter_map(|p| p.id.clone()).collect();
+            for (j, point) in points.iter_mut().enumerate() {
+                if point.id.is_none() {
+                    let mut id = JsString::from(format!("morph-{i}-{j}").as_str());
+                    while !ids.insert(id.clone()) {
+                        id = JsString::from(format!("{}-", id.to_string_lossy()).as_str());
+                    }
+                    point.id = Some(id);
+                }
+            }
+        }
+    }
+
     let mut geometry = a.clone();
     geometry.contours = Some(contours.into_iter().map(|(_, c)| c).collect());
     geometry
