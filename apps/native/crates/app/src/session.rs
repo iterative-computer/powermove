@@ -359,6 +359,7 @@ pub struct Controller {
     /// The revision [`RAW_ERROR_NOTE`] was shown at ([`Self::settle_message`]).
     raw_note_at: Option<u64>,
     pub(crate) action_toast: Option<Entity<crate::action_toast::ToastView>>,
+    pub(crate) svg_sources: crate::svg_source::Watch,
     pub path: Option<PathBuf>,
     pub recent: Vec<(String, String)>,
     /// What the shell reads from the project on every frame, kept per
@@ -1719,6 +1720,7 @@ impl Controller {
             message: "No project".into(),
             raw_note_at: None,
             action_toast: None,
+            svg_sources: Default::default(),
             path: None,
             recent: vec![],
             frame_facts: Default::default(),
@@ -2373,6 +2375,7 @@ impl Controller {
             self.message.clear();
         }
         self.published = Some(p);
+        self.watch_svg_sources(cx);
         if document_changed {
             self.reconcile_missing_definitions();
         }
@@ -2675,6 +2678,9 @@ impl Controller {
                 true
             }
             Clipboard::Layers(layers) => {
+                if self.paste_shape_as_morph(&layers.layers, cx) {
+                    return true;
+                }
                 let Some(plan) = self.published.as_ref().and_then(|p| layers.paste(p, time)) else {
                     return false;
                 };
@@ -2847,6 +2853,16 @@ impl Controller {
         revision: Option<u64>,
         cx: &mut Context<Self>,
     ) {
+        self.run_layer_plan_with_svg(plan, revision, None, cx);
+    }
+
+    pub(crate) fn run_layer_plan_with_svg(
+        &mut self,
+        plan: crate::layer_commands::Plan,
+        revision: Option<u64>,
+        svg: Option<pm_builtins::svg_import::ImportedSvg>,
+        cx: &mut Context<Self>,
+    ) {
         let Some(call) = crate::layer_commands::transaction(&plan, revision) else {
             if let Some(ids) = plan.select {
                 self.call(
@@ -2863,6 +2879,7 @@ impl Controller {
             .zip(self.published.clone())
             .map(|(ids, p)| (crate::layer_commands::key_count(&p, &ids), ids));
         let project = session.project.clone();
+        let document = self.published.as_ref().map(|p| p.snapshot.doc_id);
         let pending = self
             .kernel
             .call(&session.project, Request::new(Caller::native(), call));
@@ -2885,6 +2902,9 @@ impl Controller {
                             crate::layer_commands::transition_notice(&published, &transitions)
                     {
                         v.note(message, cx);
+                    }
+                    if let (Some(svg), Some(document)) = (&svg, document) {
+                        v.show_svg_import_toast(svg, document, cx);
                     }
                     // Simplify Keyframes says what it did, as the shipped app.
                     if let Some((before, ids)) = counted
@@ -4804,6 +4824,12 @@ impl Controller {
                 &serde_json::json!({ "name": &cmd.name, "args": &cmd.args }),
             );
         }
+        if cmd.name == "vector.updateSvg" {
+            if let Some(layer) = cmd.args.first().and_then(serde_json::Value::as_str) {
+                self.update_linked_svg(layer.to_owned(), cx);
+            }
+            return true;
+        }
         if cmd.name == crate::v4_quote::CITE_COMMAND {
             return self
                 .builtins
@@ -4909,6 +4935,9 @@ impl Controller {
                 }
             }
             return true;
+        }
+        if matches!(cmd.name.as_str(), "vector.seek" | "vector.panelKeyPath" | "vector.addAnimator" | "vector.morphMenu") {
+            return self.panel_vector_command(&cmd.name, &cmd.args, cmd.token.is_some(), window, cx);
         }
         match cmd.name.as_str() {
             "timeline.parentMenu" => {
@@ -5027,7 +5056,7 @@ impl Controller {
                 runtime.set_active_tool(None);
                 runtime.emit_event("tool", &serde_json::json!({ "tool": self.tool }));
             }
-            // The Pen tool shows the selection's paths; others hide them.
+            // The vector tools show the selection's paths.
             if let Some(gizmos) = self.builtins.gizmos.clone() {
                 gizmos.update(cx, |g, cx| g.refresh(cx));
             }
@@ -5067,6 +5096,74 @@ impl Controller {
                 _ => self.hide_home(cx),
             }
             return true;
+        }
+        let point_editing = matches!(self.tool.as_str(), "toolEditPoints" | "toolBend" | "toolCut");
+        let canvas = self.host.borrow().composition_canvas_focused();
+        if !self.home_visible && let Some(gizmo) = self.builtins.gizmos.clone() {
+            use crate::gizmo::PointKey;
+            let step = || cmd.args.first().and_then(serde_json::Value::as_i64).unwrap_or(1).signum();
+            let action = match cmd.name.as_str() {
+                "vector.stepPoint" if point_editing && canvas => Some(PointKey::Step(step())),
+                "vector.keyPath" if point_editing && canvas => Some(PointKey::Key),
+                "vector.jumpKey" if point_editing && canvas => Some(PointKey::Jump(step())),
+                "vector.ghosts" if point_editing && canvas => Some(PointKey::Ghosts),
+                "selectAll" | "contextSelectAll" if point_editing && canvas => Some(PointKey::All),
+                "delete" if point_editing && canvas => Some(PointKey::Delete),
+                "nudgeSelection" if point_editing && canvas => Some(PointKey::Nudge(
+                    [0, 1].map(|i| cmd.args.get(i).and_then(serde_json::Value::as_f64).unwrap_or_default())
+                )),
+                "undo" | "contextUndo" if self.tool == "toolPen" && gizmo.read(cx).pen_drawing() => Some(PointKey::Undo),
+                _ => None,
+            };
+            if let Some(action) = action {
+                cx.defer(move |cx| gizmo.update(cx, |g, cx| g.point_key(action, cx)));
+                return true;
+            }
+            match cmd.name.as_str() {
+                "vector.canvasMorphMenu" if canvas && gizmo.read(cx).has_path_key_selected() =>
+                {
+                    self.host.borrow().send_command("vector.morphMenu", vec![]);
+                    return true;
+                }
+                "vector.setGhosts" => {
+                    if let [layer, mode] = cmd.args.as_slice()
+                        && let (Some(layer), Some(mode)) = (layer.as_str(), mode.as_str())
+                    {
+                        return gizmo.update(cx, |g, cx| g.set_pen_ghosts(layer.into(), mode, cx));
+                    }
+                }
+                "vector.enter" => {
+                    if self.tool == "toolPen" {
+                        cx.defer(move |cx| gizmo.update(cx, |g, cx| g.finish_pen(true, cx)));
+                        return true;
+                    }
+                    if self.published.as_ref().is_some_and(|published| {
+                        let [id] = published.selection.layers() else { return false };
+                        published.snapshot.root().is_some_and(|root| {
+                            pm_kernel::model::list_layers(root, None).iter().any(|layer|
+                                layer.id == *id && layer.kind == "shape" && !layer.effectively_locked)
+                        })
+                    }) {
+                        if let Some(path) = cmd.args.first().and_then(serde_json::Value::as_str) {
+                            gizmo.update(cx, |g, _| g.request_pen_path(path.to_owned()));
+                        }
+                        self.host.borrow().send_command("toolEditPoints", vec![]);
+                        return true;
+                    }
+                }
+                "vector.escape" if self.tool == "toolPen" => {
+                    cx.defer(move |cx| gizmo.update(cx, |g, cx| g.finish_pen(false, cx)));
+                    return true;
+                }
+                "vector.escape" if point_editing => {
+                    cx.defer(move |cx| gizmo.update(cx, |g, cx| {
+                        g.cancel(cx);
+                    }));
+                    self.host.borrow().send_command("toolSelect", vec![]);
+                    return true;
+                }
+                _ => {}
+            }
         }
         if matches!(cmd.name.as_str(), "deselect" | "cancel") && self.cancel_gesture(cx) {
             return true;

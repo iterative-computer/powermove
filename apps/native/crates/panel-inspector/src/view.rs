@@ -450,15 +450,24 @@ impl Inspector {
         )
         .map_err(eval_error)?;
         if let Some(prop) = channel.node() {
+            // An animator, paint, stroke or Follow parameter may be stored
+            // as a scalar until its first key. evP expects a channel object.
+            if pm_eval::address::is_structured_key(id.path.as_bytes())
+                && matches!(prop.kind(), NodeKind::Number(_) | NodeKind::Bool(_) | NodeKind::String(_))
+            {
+                return Ok(prop.to_value());
+            }
             let animated = !matches!(prop.get("kf").map(Node::kind), None | Some(NodeKind::Null))
                 && !matches!(prop.get("kf").map(Node::kind), Some(NodeKind::Array(keys)) if keys.is_empty());
             let expressed = pm_eval::node::truthy(prop.get("expr"));
+            let legacy_path = pm_eval::node::truthy(prop.get("legacyVertices"))
+                || pm_eval::node::truthy(prop.get("legacyShape"));
             // The evaluator returns the stored value for ordinary static channels.
-            if !animated && !expressed && matches!(prop.kind(), NodeKind::Object(_)) {
+            if !animated && !expressed && !legacy_path && matches!(prop.kind(), NodeKind::Object(_)) {
                 return Ok(prop.get("v").map(Node::to_value).unwrap_or(Value::Null));
             }
             let prop = prop.to_value();
-            self.reads_time |= animated || expressed;
+            self.reads_time |= animated || expressed || legacy_path;
             return self.query("evP", &id.layer, Some(&id.path), Some(prop), time);
         }
         let layer = self.layer_node(&id.layer)?;

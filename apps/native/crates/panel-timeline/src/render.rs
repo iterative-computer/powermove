@@ -481,6 +481,7 @@ pub struct Scene {
     positions: std::sync::Arc<HashMap<String, usize>>,
     control_times: std::sync::Arc<HashMap<String, std::sync::Arc<[f64]>>>,
     track_ends: std::sync::Arc<HashMap<String, Vec<f64>>>,
+    vector_rows: std::sync::Arc<HashMap<String, VectorRow>>,
     pub duration: f64,
     pub fps: f64,
     pub work_area: (f64, f64),
@@ -494,6 +495,46 @@ pub struct Scene {
     /// The timeline holds the keyboard: selected rows take the accent tint
     /// then, the neutral selection fill otherwise (the Mac convention, PM-367).
     pub focused: bool,
+}
+
+#[derive(Clone, Debug)]
+enum VectorRow {
+    MorphPairs(Vec<MorphSpan>),
+    Live { from: f64, to: f64 },
+}
+
+#[derive(Clone, Debug)]
+struct MorphSpan {
+    from: String,
+    to: String,
+    start: f64,
+    end: f64,
+}
+
+fn vector_row(layer: &crate::Layer, channel: &crate::Channel) -> Option<VectorRow> {
+    if channel.vector_path() {
+        use pm_model::schema::{Codec, PathGeometry};
+        let mut keys: Vec<_> = channel.keys.iter()
+            .map(|key| (key, PathGeometry::decode(key.value.clone()).ok()))
+            .collect();
+        keys.sort_by(|(a, _), (b, _)| a.time.total_cmp(&b.time));
+        let pairs = keys.windows(2).filter_map(|pair| {
+            let [(from, Some(a)), (to, Some(b))] = pair else { return None };
+            let morph = from.stored.get("morph").is_some_and(|settings|
+                matches!(settings.kind(), pm_model::NodeKind::Object(_)));
+            (from.time < to.time && (morph || a.differs_as_morph_target(b))).then(|| MorphSpan {
+                from: from.id.clone(),
+                to: to.id.clone(),
+                start: layer.from + from.time,
+                end: layer.from + to.time,
+            })
+        }).collect();
+        Some(VectorRow::MorphPairs(pairs))
+    } else if channel.vector_live() {
+        Some(VectorRow::Live { from: layer.from, to: layer.from + layer.duration })
+    } else {
+        None
+    }
 }
 /// Where dropped media joins the layer stack ([`Scene::drop_before`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -747,6 +788,7 @@ impl Scene {
                 })
                 .collect::<Vec<_>>()
         };
+        let mut vector_rows = HashMap::new();
         // Layers with a selected key: only their marks are copied to show it.
         let rows = model
             .rows()
@@ -765,11 +807,14 @@ impl Scene {
                     || Cow::Owned(crate::v4::row_id(&row.id)),
                     |layer| Cow::Borrowed(layer.row_id.as_str()),
                 );
-                if let Some(previous) = previous
-                    .and_then(|scene| scene.positions.get(id.as_ref()).map(|&i| &scene.rows[i]))
-                    && previous.depth == row.depth
+                if let Some(scene) = previous
+                    && let Some(row_index) = scene.positions.get(id.as_ref())
+                    && scene.rows[*row_index].depth == row.depth
                 {
-                    return Ok(previous.clone());
+                    if let Some(decoration) = scene.vector_rows.get(id.as_ref()) {
+                        vector_rows.insert(id.to_string(), decoration.clone());
+                    }
+                    return Ok(scene.rows[*row_index].clone());
                 }
                 let (content, is_selected) = match &row.id {
                     RowId::Layer(id) => {
@@ -823,6 +868,9 @@ impl Scene {
                     ),
                     RowId::Property { layer_id, channel } => {
                         let layer = model.index.layer(layer_id).ok_or(Error::DuplicateId)?;
+                        if let Some(decoration) = layer.channel(channel).and_then(|c| vector_row(layer, c)) {
+                            vector_rows.insert(id.to_string(), decoration);
+                        }
                         let keys = keys(layer, model.track_channels(layer_id, channel));
                         let state = if keys.is_empty() {
                             KeyState::Static
@@ -927,6 +975,7 @@ impl Scene {
             rows
         };
         let mut scene = Self::from_rows(rows, model.index.duration, model.index.fps, t, previous)?;
+        scene.vector_rows = std::sync::Arc::new(vector_rows);
         scene.work_area = (model.index.work[0], model.index.work[1]);
         scene.markers = model
             .index
@@ -1226,6 +1275,7 @@ impl Scene {
             positions: std::sync::Arc::new(positions),
             control_times: std::sync::Arc::new(control_times),
             track_ends: std::sync::Arc::new(track_ends),
+            vector_rows: Default::default(),
             duration,
             fps,
             work_area: (0., duration),
@@ -2078,6 +2128,17 @@ impl Scene {
             RowContent::Property { state, keys } => {
                 let preview = preview_keys(keys);
                 let keys = preview.as_deref().unwrap_or(keys);
+                if let Some(decoration) = self.vector_rows.get(&row.id) {
+                    match decoration {
+                        VectorRow::MorphPairs(pairs) => {
+                            paint_morph_bands(&row.id, preview.as_deref(), pairs, y + h / 2., v, t, ops);
+                        }
+                        VectorRow::Live { from, to } => {
+                            paint_live_wave(&row.id, *from, *to, y + h / 2., v, t, ops);
+                            return;
+                        }
+                    }
+                }
                 let mut o = Op::new(
                     format!("toggle:{}", row.id),
                     match state {
@@ -2849,6 +2910,86 @@ struct Within {
 /// spaced marks, not a bar), and every mark is clipped to the strip.
 /// A key glyph's look: shape, colour, selected (opacity and keyline), half.
 type Glyph<'a> = (&'a str, u32, bool, Option<&'a str>);
+
+fn paint_morph_bands(
+    row: &str,
+    preview: Option<&[Key]>,
+    pairs: &[MorphSpan],
+    y: f64,
+    v: Viewport,
+    t: &Tokens,
+    ops: &mut Vec<Op>,
+) {
+    if pairs.is_empty() {
+        return;
+    }
+    let end_times = preview.map(|keys| {
+        keys.iter().map(|key| (key.id.as_str(), key.seconds)).collect::<HashMap<_, _>>()
+    });
+    let first = if preview.is_some() {
+        0
+    } else {
+        pairs.partition_point(|pair| pair.end < v.scroll_time)
+    };
+    let height = f64::from(t.metrics.keyframe);
+    for pair in &pairs[first..] {
+        let (start, end) = end_times.as_ref().map_or((pair.start, pair.end), |times| {
+            (
+                times.get(pair.from.as_str()).copied().unwrap_or(pair.start),
+                times.get(pair.to.as_str()).copied().unwrap_or(pair.end),
+            )
+        });
+        let x = v.x(start).max(v.layer_column);
+        if preview.is_none() && x > v.width {
+            break;
+        }
+        let right = v.x(end).min(v.width);
+        if right <= x {
+            continue;
+        }
+        let bounds = Rect::new(x, y - height / 2., right - x, height);
+        let mut band = Op::new(
+            format!("morph:{row}:{}", pair.from), "rounded-rect", bounds, t.colors.accent_wash,
+        );
+        band.radius = height / 2.;
+        band.decorative = true;
+        ops.push(band);
+        let font_size = f64::from(t.typography.minimum);
+        if bounds.width >= 5. * font_size {
+            let mut label = Op::new(
+                format!("morph-label:{row}:{}", pair.from), "text", bounds, t.colors.accent_text,
+            );
+            label.text = Some("morph".into());
+            label.font_size = font_size;
+            label.detail = json!({"align":"center"});
+            label.decorative = true;
+            ops.push(label);
+        }
+    }
+}
+
+fn paint_live_wave(row: &str, from: f64, to: f64, y: f64, v: Viewport, t: &Tokens, ops: &mut Vec<Op>) {
+    let x = v.x(from).max(v.layer_column);
+    let right = v.x(to).min(v.width);
+    if right <= x {
+        return;
+    }
+    let amplitude = f64::from(t.metrics.border) * 2.;
+    let mut wave = Op::new(
+        format!("live:{row}"),
+        "vector-live",
+        Rect::new(x, y - amplitude, right - x, amplitude * 2.),
+        t.colors.success,
+    );
+    wave.stroke = f64::from(t.metrics.border);
+    wave.decorative = true;
+    wave.detail = json!({
+        "phase": (x - v.x(from)).rem_euclid(f64::from(t.metrics.keyframe)),
+        "period": t.metrics.keyframe
+    });
+    ops.push(wave);
+}
+
 /// A collapsed layer's summary marks are this much smaller than a key.
 const SUMMARY_KEY_INSET: f32 = 5.;
 fn paint_keys(

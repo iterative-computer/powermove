@@ -7,7 +7,8 @@
 //! draw, with the bounds and bitmap size `rasterPaths` computes. Values are
 //! already evaluated (`pathValues`); paths are in layer pixels.
 
-use kurbo::{Affine, BezPath, Cap, Join, Point, Stroke};
+use kurbo::{Affine, BezPath, Cap, Join, Point, Shape, Stroke};
+use pm_model::schema::{PathGeometry, StrokeAlign};
 
 use crate::canvas::{CanvasPath, CanvasTransform, TransformOp};
 use crate::js;
@@ -83,6 +84,13 @@ pub struct PathValues {
     /// Optional per-path fill rule (`p.fillRule`: `"evenodd"` or `"nonzero"`).
     pub fill_rule: Option<FillRule>,
     pub vertices: Vec<Vertex>,
+    /// Whole-path geometry, when stored as a Path channel.
+    pub geometry: Option<PathGeometry>,
+    pub stroke_style: Option<Stroke>,
+    pub stroke_align: Option<StrokeAlign>,
+    pub fill_paint: Option<crate::paint::Paint>,
+    pub stroke_paint: Option<crate::paint::Paint>,
+    pub legacy_colors: Option<PathColors>,
 }
 
 impl Default for PathValues {
@@ -109,6 +117,12 @@ impl Default for PathValues {
             fill_group: None,
             fill_rule: None,
             vertices: Vec::new(),
+            geometry: None,
+            stroke_style: None,
+            stroke_align: None,
+            fill_paint: None,
+            stroke_paint: None,
+            legacy_colors: None,
         }
     }
 }
@@ -141,7 +155,10 @@ impl PathValues {
 
     /// `closed && fillEnabled && trimEnd - trimStart >= 99.999`.
     pub fn fills(&self) -> bool {
-        self.closed && self.fill_enabled && self.trim_end - self.trim_start >= 99.999
+        let has_closed = self.geometry.as_ref().map_or(self.closed, |g| {
+            g.contours.iter().flatten().any(|c| c.closed == Some(true))
+        });
+        has_closed && self.fill_enabled && self.trim_end - self.trim_start >= 99.999
     }
 
     /// Alpha for fills: `clamp(fillOpacity, 0, 100) / 100`, or 1 when not finite.
@@ -200,6 +217,14 @@ pub fn rotate(radians: f64) -> Affine {
 
 /// `pathPoints`: the first vertex, then 32 samples per cubic segment.
 pub fn path_points(v: &PathValues) -> Vec<Point> {
+    if let Some(geometry) = &v.geometry {
+        let mut points = Vec::new();
+        kurbo::flatten(crate::edit::trace(geometry).iter(), 0.1, |el| match el {
+            kurbo::PathEl::MoveTo(p) | kurbo::PathEl::LineTo(p) => points.push(p),
+            _ => {}
+        });
+        return points;
+    }
     let mut points = Vec::new();
     let Some(first) = v.vertices.first() else {
         return points;
@@ -230,6 +255,10 @@ pub fn path_points(v: &PathValues) -> Vec<Point> {
 /// portion of its 32-sample flattening as line segments (in one or two runs
 /// when the offset wraps past the end).
 pub fn trace_path(v: &PathValues) -> BezPath {
+    if let Some(geometry) = &v.geometry {
+        let path = crate::edit::trace(geometry);
+        return crate::animator::trim(&path, v.trim_start, v.trim_end, v.trim_offset, true);
+    }
     let mut ctx = CanvasPath::new();
     let start = js::max(0.0, js::min(100.0, js::or0(v.trim_start))) / 100.0;
     let end = js::max(start, js::min(100.0, js::or0(v.trim_end)) / 100.0);
@@ -353,6 +382,7 @@ pub fn copy_matrix(v: &PathValues, i: u32) -> Affine {
 pub struct PathStroke {
     pub style: Stroke,
     pub alpha: f64,
+    pub align: Option<StrokeAlign>,
 }
 
 /// One draw: path `path` (an index into the layer's paths and
@@ -361,6 +391,8 @@ pub struct PathStroke {
 #[derive(Debug, Clone, PartialEq)]
 pub struct PathDraw {
     pub path: usize,
+    /// A stack can give copies separate shapes (for example with delay).
+    pub outline: Option<BezPath>,
     pub copy: u32,
     /// The canvas calls placing the copy: `transform(groupMatrix)`,
     /// `translate(i · repeatX, i · repeatY)`, `rotate(i · repeatRotation)`.
@@ -374,6 +406,8 @@ pub struct PathDraw {
     /// Optional per-path fill rule (`p.fillRule`).
     pub fill_rule: Option<FillRule>,
     pub stroke: Option<PathStroke>,
+    pub fill_paint: Option<crate::paint::Paint>,
+    pub stroke_paint: Option<crate::paint::Paint>,
 }
 
 impl PathDraw {
@@ -468,18 +502,24 @@ impl PathLayer {
                 let width = js::max(0.0, v.stroke_width);
                 draws.push(PathDraw {
                     path: index,
+                    outline: None,
                     copy: i,
                     ops,
                     transform: CanvasTransform::of(&ops).affine(),
                     fill: v.fills().then(|| v.fill_alpha()),
                     fill_group: v.fill_group.clone(),
                     fill_rule: v.fill_rule,
+                    fill_paint: v.fill_paint.clone(),
+                    stroke_paint: v.stroke_paint.clone(),
                     stroke: (v.stroke_width > 0.0).then(|| PathStroke {
-                        style: Stroke::new(if width.is_finite() { width } else { 1.0 })
-                            .with_join(Join::Miter)
-                            .with_caps(Cap::Butt)
-                            .with_miter_limit(CANVAS_MITER_LIMIT),
+                        style: v.stroke_style.clone().unwrap_or_else(|| {
+                            Stroke::new(if width.is_finite() { width } else { 1.0 })
+                                .with_join(Join::Miter)
+                                .with_caps(Cap::Butt)
+                                .with_miter_limit(CANVAS_MITER_LIMIT)
+                        }),
                         alpha: v.stroke_alpha(),
+                        align: v.stroke_align.clone(),
                     }),
                 });
             }
@@ -549,14 +589,49 @@ impl PathLayer {
             * self.layer_to_pixels(raster)
     }
 
+    pub fn draw_path<'a>(&'a self, draw: &'a PathDraw) -> &'a BezPath {
+        draw.outline.as_ref().unwrap_or(&self.traced[draw.path])
+    }
+
+    pub fn refresh_bounds(&mut self) {
+        if let Some(r) = self
+            .draws
+            .iter()
+            .filter_map(|draw| {
+                let path = self.draw_path(draw);
+                if path.elements().is_empty() {
+                    return None;
+                }
+                let pad = draw.stroke.as_ref().map_or(4.0, |stroke| {
+                    let s = &stroke.style;
+                    let [a, b, c, d, _, _] = draw.transform.as_coeffs();
+                    let scale = js::hypot(a, b).max(js::hypot(c, d));
+                    let alignment = if stroke.align.is_some() { 1.0 } else { 0.5 };
+                    s.width * alignment * s.miter_limit.max(2.0_f64.sqrt()) * scale + 4.0
+                });
+                let r = (draw.transform * path).bounding_box().inflate(pad, pad);
+                r.is_finite().then_some(r)
+            })
+            .reduce(|a, b| a.union(b))
+        {
+            self.bounds = PathBounds {
+                x0: r.x0,
+                y0: r.y0,
+                x1: r.x1,
+                y1: r.y1,
+                w: r.width().max(1.0),
+                h: r.height().max(1.0),
+            };
+        }
+    }
+
     /// Geometric bounds of every draw (fill and stroke outline excluded), for
     /// level 2 rendering at output resolution.
     pub fn geometric_bounds(&self) -> Option<kurbo::Rect> {
-        use kurbo::Shape;
         self.draws
             .iter()
-            .filter(|d| !self.traced[d.path].elements().is_empty())
-            .map(|d| (d.transform * &self.traced[d.path]).bounding_box())
+            .filter(|d| !self.draw_path(d).elements().is_empty())
+            .map(|d| (d.transform * self.draw_path(d)).bounding_box())
             .reduce(|a, b| a.union(b))
     }
 }

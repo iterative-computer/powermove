@@ -2,7 +2,7 @@
 //! probing, byte retention and the kernel's reply all wait on a worker.
 use crate::{platform, session::Controller};
 use gpui::{App, Context};
-use pm_builtins::media_import::{ImportProgress, ImportRequest, Outcome, extensions};
+use pm_builtins::media_import::{ImportProgress, ImportRequest, Outcome, SvgPlacement, extensions};
 use serde_json::json;
 use std::{
     path::PathBuf,
@@ -75,7 +75,17 @@ impl Controller {
                             return;
                         }
                         let place_at = (place && v.places_imports()).then(|| v.time());
-                        v.bring(plan, place_at.map(|at| (at, None)), None, cx);
+                        let mut plan = plan;
+                        if place && place_at.is_none() {
+                            v.place_svg_files(&mut plan.files, cx);
+                        }
+                        v.bring(
+                            plan,
+                            place_at.map(|at| (at, None)),
+                            None,
+                            SvgPlacement::default(),
+                            cx,
+                        );
                     });
                 } else {
                     let _ = this.update(cx, |v, cx| {
@@ -187,11 +197,51 @@ impl Controller {
     /// Finder, or a copied picture such as a screenshot, become layers at the
     /// playhead, stored with the project as an import stores them.
     pub(crate) fn paste_media(&mut self, cx: &mut Context<Self>) -> bool {
-        match platform::pasteboard_media() {
-            Some(media) => self.paste_pasted(media, cx),
-            None => false,
+        if let Some(svg) = platform::pasteboard_svg() {
+            return self.paste_svg(svg, cx);
         }
+        platform::pasteboard_media().is_some_and(|media| self.paste_pasted(media, cx))
     }
+    fn paste_svg(&mut self, text: String, cx: &mut Context<Self>) -> bool {
+        let Some(published) = self.published.as_ref() else {
+            return false;
+        };
+        let document = published.snapshot.doc_id;
+        let comp = published.snapshot.open_comp();
+        let place_at = Some(self.time());
+        cx.spawn(async move |this, cx| {
+            let staged = cx
+                .background_executor()
+                .spawn(async move { stage_pasted_svg(&text) })
+                .await;
+            let _ = this.update(cx, |v, cx| {
+                if v.published
+                    .as_ref()
+                    .is_none_or(|p| p.snapshot.doc_id != document || p.snapshot.open_comp() != comp)
+                {
+                    return;
+                }
+                match staged {
+                    Ok((dir, path)) => v.import(
+                        ImportRequest {
+                            paths: vec![path],
+                            place_at,
+                            staged: Some(dir),
+                            ..Default::default()
+                        },
+                        cx,
+                    ),
+                    Err(reason) => {
+                        v.message = reason;
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+        true
+    }
+
     pub(crate) fn paste_pasted(
         &mut self,
         media: platform::PastedMedia,
@@ -202,11 +252,17 @@ impl Controller {
         }
         let place_at = self.places_imports().then(|| self.time());
         match media {
-            platform::PastedMedia::Files(paths) => {
+            platform::PastedMedia::Files(mut paths) => {
                 // Files that are no media (a copied document) are not a
                 // paste for the importer: the app's own clipboard has it.
                 if !pasted_files_hold_media(&paths) {
                     return false;
+                }
+                if place_at.is_none() {
+                    self.place_svg_files(&mut paths, cx);
+                    if paths.is_empty() {
+                        return true;
+                    }
                 }
                 self.import(
                     ImportRequest {
@@ -245,10 +301,28 @@ impl Controller {
         }
         true
     }
+    /// Explicit SVG imports land in the composition even when ordinary
+    /// media imports are sent to the Project panel by default.
+    fn place_svg_files(&mut self, paths: &mut Vec<PathBuf>, cx: &mut Context<Self>) {
+        let svg: Vec<_> = paths
+            .extract_if(.., |path| pm_builtins::media_import::is_svg_path(path))
+            .collect();
+        if !svg.is_empty() {
+            self.import(
+                ImportRequest {
+                    paths: svg,
+                    place_at: Some(self.time()),
+                    ..Default::default()
+                },
+                cx,
+            );
+        }
+    }
+
     /// Files dropped on the window: projects open, media lands at the playhead.
     pub(crate) fn import_dropped(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
         let place = self.places_imports().then(|| (self.time(), None));
-        self.import_drop(paths, false, place, None, cx);
+        self.import_drop(paths, false, place, None, SvgPlacement::default(), cx);
     }
     /// Settings › Media › Add Imported Media to the Timeline.
     pub(crate) fn places_imports(&self) -> bool {
@@ -278,8 +352,19 @@ impl Controller {
         alt: bool,
         cx: &mut Context<Self>,
     ) {
+        self.drop_on_viewer_at(paths, alt, None, cx);
+    }
+
+    pub(crate) fn drop_on_viewer_at(
+        &mut self,
+        paths: Vec<PathBuf>,
+        alt: bool,
+        center: Option<(f64, f64)>,
+        cx: &mut Context<Self>,
+    ) {
         let at = self.time();
-        self.import_drop(paths, alt, Some((at, Some(0))), None, cx);
+        let svg = svg_drop_placement(alt, center, None);
+        self.import_drop(paths, alt, Some((at, Some(0))), None, svg, cx);
     }
     /// Files dropped on the Project panel: assets in `folder`, no layers.
     pub(crate) fn import_to_panel(
@@ -289,7 +374,7 @@ impl Controller {
         as_folder: bool,
         cx: &mut Context<Self>,
     ) {
-        self.import_drop(paths, as_folder, None, folder, cx);
+        self.import_drop(paths, as_folder, None, folder, SvgPlacement::default(), cx);
     }
     /// Media dropped on the timeline: Finder files at the time and place in
     /// the stack under the pointer, or the Project panel's dragged items.
@@ -301,9 +386,19 @@ impl Controller {
         use crate::timeline_surface::Dropped;
         match drop.what {
             Dropped::Files { paths, alt } => {
-                self.import_drop(paths, alt, Some((drop.at, drop.index)), None, cx)
+                let svg = svg_drop_placement(alt, None, Some(self.time()));
+                self.import_drop(paths, alt, Some((drop.at, drop.index)), None, svg, cx)
             }
-            Dropped::ProjectItems => self.place_project_items(drop.at, drop.index, cx),
+            Dropped::ProjectItems | Dropped::ProjectItemsAsImage => self.place_project_items_at(
+                drop.at,
+                drop.index,
+                svg_drop_placement(
+                    matches!(drop.what, Dropped::ProjectItemsAsImage),
+                    None,
+                    Some(self.time()),
+                ),
+                cx,
+            ),
         }
     }
     /// The Project panel's dragged items placed at `at` from stack `index`
@@ -615,60 +710,84 @@ impl Controller {
         index: Option<usize>,
         cx: &mut Context<Self>,
     ) {
-        let Some(runtime) = self.builtins.runtime.clone() else {
+        self.place_project_items_at(at, index, SvgPlacement::default(), cx);
+    }
+
+    pub(crate) fn place_project_items_at(
+        &mut self,
+        at: f64,
+        index: Option<usize>,
+        svg: SvgPlacement,
+        cx: &mut Context<Self>,
+    ) {
+        let (Some(runtime), Some(published)) =
+            (self.builtins.runtime.clone(), self.published.clone())
+        else {
             if let Some(view) = self.builtins.views.get(pm_builtins::PROJECT_PANEL).cloned() {
                 view.update(cx, |v, cx| v.end_drag(cx));
             }
             return;
         };
         let check = runtime.clone();
+        let still = self.pro_media.preferences().still();
+        let document = published.snapshot.doc_id;
+        let revision = published.revision();
+        let composition = published.snapshot.open_comp();
         cx.spawn(async move |this, cx| {
-            let drag = cx
+            let result = cx
                 .background_executor()
-                .spawn(async move { runtime.project_drag() })
+                .spawn(async move {
+                    let drag = runtime.project_drag()?;
+                    let (assets, compositions) = match &drag.primary {
+                        pm_panel_media::ItemId::Composition(id) => (vec![], vec![id.clone()]),
+                        _ => (drag.assets, vec![]),
+                    };
+                    Some(
+                        pm_builtins::media_import::place_items_with_svg(
+                            &published,
+                            &assets,
+                            &compositions,
+                            at,
+                            index,
+                            still,
+                            svg,
+                        )
+                        .map(|(layers, commands, notices)| (drag.name, layers, commands, notices)),
+                    )
+                })
                 .await;
             let _ = this.update(cx, |v, cx| {
                 if !v
                     .builtins
                     .runtime
                     .as_ref()
-                    .is_some_and(|r| std::sync::Arc::ptr_eq(r, &check))
+                    .is_some_and(|r| Arc::ptr_eq(r, &check))
                 {
                     return;
                 }
                 if let Some(view) = v.builtins.views.get(pm_builtins::PROJECT_PANEL).cloned() {
                     view.update(cx, |v, cx| v.end_drag(cx));
                 }
-                let (Some(drag), Some(published)) = (drag, v.published.clone()) else {
+                if v.published.as_ref().is_none_or(|p| {
+                    p.snapshot.doc_id != document || p.snapshot.open_comp() != composition
+                }) {
                     return;
-                };
-                let (assets, compositions) = match &drag.primary {
-                    pm_panel_media::ItemId::Composition(id) => (vec![], vec![id.clone()]),
-                    _ => (drag.assets.clone(), vec![]),
-                };
-                let still = v.pro_media.preferences().still();
-                match pm_builtins::media_import::place_items(
-                    &published,
-                    &assets,
-                    &compositions,
-                    at,
-                    index,
-                    still,
-                ) {
-                    Ok((layers, commands)) => {
-                        let label = format!("Add {}", drag.name);
+                }
+                match result {
+                    Some(Ok((name, layers, commands, mut notices))) => {
                         let plan = crate::layer_commands::Plan {
-                            label,
+                            label: format!("Add {name}"),
                             commands,
                             select: Some(layers),
                             count_keys: None,
                         };
-                        v.run_layer_plan(plan, cx);
+                        v.run_layer_plan_with_svg(plan, Some(revision), notices.pop(), cx);
                     }
-                    Err(why) => {
+                    Some(Err(why)) => {
                         v.message = why;
                         cx.notify();
                     }
+                    None => {}
                 }
             });
         })
@@ -687,6 +806,7 @@ impl Controller {
         alt: bool,
         place: Option<(f64, Option<usize>)>,
         folder: Option<String>,
+        svg: SvgPlacement,
         cx: &mut Context<Self>,
     ) {
         let media = self.open_dropped_project(paths, cx);
@@ -721,7 +841,7 @@ impl Controller {
                 if v.session.is_none() {
                     return;
                 }
-                v.bring(plan, place, folder, cx);
+                v.bring(plan, place, folder, svg, cx);
                 drop(received);
             });
         })
@@ -735,6 +855,7 @@ impl Controller {
         plan: Brought,
         place: Option<(f64, Option<usize>)>,
         folder: Option<String>,
+        svg: SvgPlacement,
         cx: &mut Context<Self>,
     ) {
         if !plan.kept.is_empty() {
@@ -755,6 +876,7 @@ impl Controller {
                     folder: folder.clone(),
                     place_at: place.map(|(at, _)| at),
                     place_index: place.and_then(|(_, index)| index),
+                    svg,
                     ..Default::default()
                 },
                 cx,
@@ -1109,6 +1231,9 @@ impl Controller {
                         // Settings › Media › Create Proxies, once the
                         // catalog resolves the new files.
                         v.pro_media.after_import(outcome.assets.clone());
+                        if let Some(svg) = outcome.svg.last() {
+                            v.show_svg_import_toast(svg, document, cx);
+                        }
                         if add_3d && !outcome.assets.is_empty() {
                             v.add_imported_models(outcome.assets.clone(), cx);
                         }
@@ -1133,6 +1258,37 @@ impl Controller {
         })
         .detach();
     }
+}
+
+pub(crate) fn svg_drop_placement(
+    alt: bool,
+    center: Option<(f64, f64)>,
+    at: Option<f64>,
+) -> SvgPlacement {
+    use pm_builtins::svg_import::SvgMode;
+    SvgPlacement {
+        mode: if alt {
+            SvgMode::Image
+        } else {
+            SvgMode::Editable
+        },
+        center,
+        at,
+    }
+}
+
+fn stage_pasted_svg(text: &str) -> Result<(tempfile::TempDir, PathBuf), String> {
+    let dir = tempfile::Builder::new()
+        .prefix("powermove-paste-")
+        .tempdir()
+        .map_err(|err| err.to_string())?;
+    let path = dir.path().join("Pasted SVG.svg");
+    let text = text
+        .trim_start()
+        .trim_start_matches('\u{feff}')
+        .trim_start();
+    std::fs::write(&path, text).map_err(|err| err.to_string())?;
+    Ok((dir, path))
 }
 
 /// How long the pill says "Done" after the last import ends (v1's 3.4 s).
@@ -1231,15 +1387,25 @@ pub(crate) fn plan_import(paths: Vec<PathBuf>, alt: bool) -> Brought {
     let mut plan = Brought::default();
     for dir in folders {
         let frames = folder_frames(&dir);
-        if !alt && plan.sequence.is_none() && crate::media_sequence::candidate(&frames) {
+        if !alt
+            && plan.sequence.is_none()
+            && !frames
+                .iter()
+                .any(|path| pm_builtins::media_import::is_svg_path(path))
+            && crate::media_sequence::candidate(&frames)
+        {
             plan.sequence = Some((frames.clone(), frames));
         } else {
             plan.kept.push(dir);
         }
     }
-    match (!alt && plan.sequence.is_none())
-        .then(|| crate::media_sequence::offered(&files))
-        .flatten()
+    match (!alt
+        && plan.sequence.is_none()
+        && !files
+            .iter()
+            .any(|path| pm_builtins::media_import::is_svg_path(path)))
+    .then(|| crate::media_sequence::offered(&files))
+    .flatten()
     {
         Some(frames) => plan.sequence = Some((frames, files)),
         None => plan.files = files,

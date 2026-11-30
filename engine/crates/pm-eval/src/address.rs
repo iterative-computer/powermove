@@ -103,6 +103,7 @@ pub fn content_fields(layer_type: &[u8]) -> &'static [&'static str] {
             "smoothing",
             "stroke",
             "strokeColor",
+            "fillEnabled",
             "points",
         ],
         b"image" => &["fit", "w", "h"],
@@ -332,15 +333,29 @@ fn collect_path<'a>(
     };
     // path.p (throws on null)
     let p = item_member(path, "p")?;
+    let modern = node::member(p, "path").is_some();
     for (k, prop) in entries_or_empty(p) {
+        if modern && matches!(k.as_str(), Some("closed")) {
+            continue;
+        }
         if node::is_property(prop.node()) {
             out.push(PropEntry {
                 key: cat(&[prefix, &s("."), &k]),
                 prop,
-                label: JsValue::String(k),
+                label: if k.as_str() == Some("path") {
+                    js("Path")
+                } else {
+                    JsValue::String(k)
+                },
                 group: group.clone(),
             });
         }
+    }
+    if let Item::Node(path) = path {
+        collect_vector_style(out, Some(path), &prefix.to_string_lossy(), &group);
+    }
+    if modern {
+        return Ok(());
     }
     let vertices = item_member(path, "vertices")?;
     for (index, vertex) in node::for_of_or_empty(vertices)?.iter().enumerate() {
@@ -359,6 +374,61 @@ fn collect_path<'a>(
         }
     }
     Ok(())
+}
+
+fn collect_record<'a>(
+    out: &mut Vec<PropEntry<'a>>,
+    record: Option<&'a Node>,
+    prefix: &str,
+    group: &JsValue,
+    fields: &[&str],
+) {
+    for (key, prop) in entries_or_empty(record) {
+        if key.as_str().is_some_and(|k| fields.contains(&k)) {
+            out.push(PropEntry {
+                key: s(&format!("{prefix}.{}", key.to_string_lossy())),
+                label: JsValue::String(key),
+                prop,
+                group: group.clone(),
+            });
+        }
+    }
+}
+
+fn collect_vector_style<'a>(
+    out: &mut Vec<PropEntry<'a>>,
+    owner: Option<&'a Node>,
+    prefix: &str,
+    group: &JsValue,
+) {
+    for (record, fields) in [
+        (
+            "strokeStyle",
+            ["cap", "join", "align", "miterLimit", "dashOffset"].as_slice(),
+        ),
+        (
+            "fillPaint",
+            [
+                "color", "opacity", "x1", "y1", "x2", "y2", "radius", "focalX", "focalY",
+            ]
+            .as_slice(),
+        ),
+        (
+            "strokePaint",
+            [
+                "color", "opacity", "x1", "y1", "x2", "y2", "radius", "focalX", "focalY",
+            ]
+            .as_slice(),
+        ),
+    ] {
+        collect_record(
+            out,
+            node::member(owner, record),
+            &format!("{prefix}.{record}"),
+            group,
+            fields,
+        );
+    }
 }
 
 /// `structuredProperties(layer)`.
@@ -412,6 +482,55 @@ pub fn structured_properties(layer: &Node) -> JsResult<Vec<PropEntry<'_>>> {
             }
         }
     }
+    collect_vector_style(&mut out, d, "c", &js("Shape style"));
+    for animator in node::array(node::member(d, "shapeAnimators")).unwrap_or_default() {
+        let id = node::string(node::member(Some(animator), "id"))
+            .and_then(JsString::as_str)
+            .unwrap_or_default();
+        let group = or_str(node::member(Some(animator), "kind"), "Shape animator");
+        collect_record(
+            &mut out,
+            Some(animator),
+            &format!("sa.{id}"),
+            &group,
+            &[
+                "enabled",
+                "start",
+                "end",
+                "offset",
+                "mode",
+                "amount",
+                "join",
+                "miterLimit",
+                "size",
+                "detail",
+                "speed",
+                "correlation",
+                "seed",
+                "radius",
+                "ridges",
+                "smooth",
+                "angle",
+                "centerX",
+                "centerY",
+                "copies",
+                "x",
+                "y",
+                "rotation",
+                "scale",
+                "fadeStart",
+                "fadeEnd",
+                "delayFrames",
+            ],
+        );
+    }
+    collect_record(
+        &mut out,
+        node::member(Some(layer), "followPath"),
+        "followPath",
+        &js("Follow path"),
+        &["progress", "orient"],
+    );
     Ok(out)
 }
 
@@ -693,11 +812,21 @@ pub fn is_scene_key(key: &[u8]) -> bool {
     .any(|p| key.starts_with(p))
 }
 
-/// `/^(g|mp|ta|ts)\./`.
+/// Property keys stored in collections or nested vector records.
 pub fn is_structured_key(key: &[u8]) -> bool {
-    [&b"g."[..], b"mp.", b"ta.", b"ts."]
-        .iter()
-        .any(|p| key.starts_with(p))
+    [
+        &b"g."[..],
+        b"mp.",
+        b"ta.",
+        b"ts.",
+        b"sa.",
+        b"followPath.",
+        b"c.strokeStyle.",
+        b"c.fillPaint.",
+        b"c.strokePaint.",
+    ]
+    .iter()
+    .any(|p| key.starts_with(p))
 }
 
 /// `/^(transitionIn|transitionOut)\.p\.([a-zA-Z][a-zA-Z0-9]*)$/`.
@@ -752,7 +881,29 @@ pub fn find_prop<'a>(layer: &'a Node, key: &JsString) -> JsResult<Got<'a>> {
         return Ok(found(scene_properties(layer)?));
     }
     if is_structured_key(k) {
-        return Ok(found(structured_properties(layer)?));
+        let matching = found(structured_properties(layer)?);
+        if !matching.is_nullish() {
+            return Ok(matching);
+        }
+        if let Some((owner, field)) = key.as_str().and_then(|s| s.rsplit_once('.')) {
+            let (prefix, vertex) = owner
+                .split_once(".v.")
+                .map_or((owner, None), |(path, vertex)| (path, Some(vertex)));
+            let path = crate::vector::path_by_prefix(layer, prefix);
+            let owner = if let Some(vertex) = vertex {
+                node::array(node::member(path, "vertices"))
+                    .unwrap_or_default()
+                    .iter()
+                    .find(|n| node::is_str(node::member(Some(n), "id"), vertex))
+            } else {
+                path
+            };
+            let prop = node::member(node::member(owner, "p"), field);
+            if node::is_property(prop) {
+                return Ok(prop.map_or(Got::Undefined, Got::Node));
+            }
+        }
+        return Ok(Got::Undefined);
     }
     let l = Some(layer);
     if let Some(p) = node::member(l, "p")

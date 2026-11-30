@@ -36,12 +36,14 @@ mod captions;
 mod layer;
 mod project;
 mod scene3d;
+mod vector;
 
 pub use blender::*;
 pub use captions::*;
 pub use layer::*;
 pub use project::*;
 pub use scene3d::*;
+pub use vector::*;
 
 use std::collections::BTreeMap;
 

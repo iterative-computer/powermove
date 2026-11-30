@@ -787,7 +787,10 @@ fn a_legacy_shape_at_rest_is_device_coverage() {
     }
     // Covered where it lands on the output grid: an eighth of a pixel's
     // move is a new coverage, never the old texture slid along.
-    assert_ne!(keys[0], keys[1], "the shape was sampled from a local texture");
+    assert_ne!(
+        keys[0], keys[1],
+        "the shape was sampled from a local texture"
+    );
 }
 
 /// Legacy 3D shapes use the same projected geometry as native shapes,
@@ -902,4 +905,44 @@ fn subpixel_rules_keep_canvas_filter_support_at_rest_and_device_area_when_scaled
         assert_eq!(alpha[(126 * W + 128) as usize], 0.0);
         assert_eq!(alpha[(129 * W + 128) as usize], 0.0);
     }
+}
+
+#[test]
+fn editable_path_paints_linear_dashed_stroke_and_radial_even_odd_fill() {
+    let mut renderer = Renderer::headless().unwrap();
+    let geometry = json!({"contours":[
+        {"closed":true,"points":[{"x":-90,"y":-70},{"x":90,"y":-70},{"x":90,"y":70},{"x":-90,"y":70}]},
+        {"closed":true,"points":[{"x":-12,"y":-12},{"x":12,"y":-12},{"x":12,"y":12},{"x":-12,"y":12}]}
+    ]});
+    let d = json!({
+        "fillRule":"evenodd",
+        "paths":[{
+            "id":"badge","p":{"path":ch(geometry),"strokeWidth":ch(json!(6)),"fillEnabled":ch(json!(true))},
+            "strokeStyle":{"cap":"butt","join":"bevel","dashArray":[12,8]},
+            "fillPaint":{"kind":"radial","x1":0,"y1":0,"radius":90,"stops":[{"position":0,"color":"#ffffff"},{"position":1,"color":"#0000ff"}]},
+            "strokePaint":{"kind":"linear","x1":-90,"x2":90,"stops":[{"position":0,"color":"#ff0000"},{"position":1,"color":"#00ff00"}]}
+        }]
+    });
+    let pixels = render_rgba(
+        &mut renderer,
+        project(
+            W,
+            H,
+            2.0,
+            no_fill(),
+            vec![placed("vector", "shape", d, 2, 0.0, 100.0)],
+        ),
+        &MapResolver::default(),
+    );
+    let px = |x: usize, y: usize| {
+        let i = (y * W as usize + x) * 4;
+        [pixels[i], pixels[i + 1], pixels[i + 2], pixels[i + 3]]
+    };
+    assert_eq!(px(128, 128)[3], 0.0, "same-winding hole uses even-odd");
+    assert!(px(148, 128)[0] > px(200, 128)[0], "radial ramp");
+    let left = px(44, 57);
+    let right = px(205, 57);
+    assert!(left[0] > left[1] && left[3] > 0.9, "{left:?}");
+    assert!(right[1] > right[0] && right[3] > 0.9, "{right:?}");
+    assert_eq!(px(54, 57)[3], 0.0, "dash gap");
 }

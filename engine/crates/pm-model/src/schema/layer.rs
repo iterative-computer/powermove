@@ -11,6 +11,7 @@ pub enum ChannelValue {
     String(JsString),
     Bool(bool),
     Numbers(Vec<f64>),
+    Path(super::PathGeometry),
 }
 
 impl Codec for ChannelValue {
@@ -20,6 +21,9 @@ impl Codec for ChannelValue {
             Value::String(s) => Ok(ChannelValue::String(s)),
             Value::Bool(b) => Ok(ChannelValue::Bool(b)),
             Value::Array(_) => Vec::<f64>::decode(value).map(ChannelValue::Numbers),
+            Value::Object(_) if value.get("contours").is_some() => {
+                super::PathGeometry::decode(value).map(ChannelValue::Path)
+            }
             other => Err(other),
         }
     }
@@ -30,6 +34,13 @@ impl Codec for ChannelValue {
             ChannelValue::String(s) => Value::String(s.clone()),
             ChannelValue::Bool(b) => Value::Bool(*b),
             ChannelValue::Numbers(items) => items.encode(),
+            ChannelValue::Path(path) => path.encode(),
+        }
+    }
+
+    fn mismatches(&self, path: &mut String, out: &mut Vec<String>) {
+        if let ChannelValue::Path(geometry) = self {
+            geometry.mismatches(path, out);
         }
     }
 }
@@ -88,6 +99,7 @@ record! {
         eo: Vec<f64> = "eo",
         ei: Vec<f64> = "ei",
         hold: bool = "hold",
+        morph: super::PathMorph = "morph",
     }
 }
 
@@ -214,6 +226,8 @@ record! {
     pub struct PathVertex {
         id: JsString = "id",
         p: JsMap<Channel> = "p",
+        mirroring: super::PointMirroring = "mirroring",
+        corner_radius: Prop<f64> = "cornerRadius",
     }
 }
 
@@ -225,6 +239,9 @@ record! {
         parent: Nullable<JsString> = "parent",
         vertices: Vec<PathVertex> = "vertices",
         p: JsMap<Channel> = "p",
+        fill_paint: super::VectorPaint = "fillPaint",
+        stroke_paint: super::VectorPaint = "strokePaint",
+        stroke_style: super::VectorStroke = "strokeStyle",
     }
 }
 
@@ -334,6 +351,16 @@ record! {
         stroke_color: Prop<JsString> = "strokeColor",
         points: Prop<f64> = "points",
         paths: Vec<VectorPath> = "paths",
+        fill_paint: super::VectorPaint = "fillPaint",
+        stroke_paint: super::VectorPaint = "strokePaint",
+        stroke_style: super::VectorStroke = "strokeStyle",
+        fill_rule: super::VectorFillRule = "fillRule",
+        fill_enabled: Prop<bool> = "fillEnabled",
+        shape_stack_edited: bool = "shapeStackEdited",
+        shape_animators: Vec<super::ShapeAnimator> = "shapeAnimators",
+        svg_source: super::SvgSource = "svgSource",
+        svg_id: JsString = "svgId",
+        import_notes: Vec<JsString> = "importNotes",
         svg_width: f64 = "svgWidth",
         svg_height: f64 = "svgHeight",
         svg_source_asset: JsString = "svgSourceAsset",
@@ -425,6 +452,7 @@ record! {
         transition_in: Nullable<Transition> = "transitionIn",
         transition_out: Nullable<Transition> = "transitionOut",
         masks: Vec<Mask> = "masks",
+        follow_path: super::FollowPath = "followPath",
         d: LayerContent = "d",
         locked_intent: Map = "locked_intent",
         /// Additive (section 6): 1 for layers created before cutover, 2 after.

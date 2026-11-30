@@ -2825,6 +2825,7 @@ mod effect_delta;
 mod effect_registry;
 mod expressions;
 mod text_animators;
+mod vector_panels;
 mod trim_paths;
 
 mod precomp_delta;
@@ -6248,32 +6249,92 @@ fn properties_select_model_nodes_and_keyframe_their_transform() {
     assert_eq!(scale["control"]["axes"][0]["min"], 0);
     assert_eq!(scale["control"]["axes"][0]["max"], 10000);
     assert!(row(&p, "3d.part.0.roughness")["control"].is_object());
-    // Editing an unstored Part Material color (swatch or color picker hex) keeps
-    // the row id and binding handle stable across the first and subsequent writes
-    // so the open color picker is never torn down and rolled back mid-gesture.
+    // Part Material is never highlighted, even after a viewer focus_part request.
+    presenter.focus_part(&json!({"layer":"model","slot":0,"seq":1}));
+    let p_focused = presenter.snapshot(&mut inspector(), 0., false).unwrap();
+    let part_material_section = p_focused["sections"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["id"] == "3d.part.0")
+        .expect("Part Material section");
+    assert_eq!(part_material_section["focused"], false);
+    // Every Part Material value row is keyframeable right away before any edit.
+    for key in [
+        "color",
+        "metallic",
+        "roughness",
+        "clearcoat",
+        "transmission",
+        "ior",
+        "emissionColor",
+        "emissionIntensity",
+        "iridescence",
+    ] {
+        assert_eq!(
+            row(&p_focused, &format!("3d.part.0.{key}"))["animation"],
+            "static",
+            "expected 3d.part.0.{key} to be keyframeable"
+        );
+    }
+    // Keyframing an unstored Part Material numeric property works across time.
+    let key_roughness = json!({"type":"key","row":"3d.part.0.roughness"});
+    send(&mut presenter, key_roughness.clone(), 0.);
+    let p_r0 = presenter.snapshot(&mut inspector(), 0., false).unwrap();
+    assert_eq!(row(&p_r0, "3d.part.0.roughness")["animation"], "key-at-playhead");
+    let r_handle = row(&p_r0, "3d.part.0.roughness")["control"]["axes"][0]["binding"]["handle"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let r0 = row(&p_r0, "3d.part.0.roughness")["control"]["axes"][0]["value"]
+        .as_f64()
+        .unwrap();
+    let r1_target = if (r0 - 0.8).abs() > 0.2 { 0.8 } else { 0.2 };
+    run(presenter
+        .write(&mut inspector(), native, &r_handle, data::model(&json!(r1_target)).unwrap(), 1.)
+        .unwrap());
+    let p_rmid = presenter.snapshot(&mut inspector(), 0.5, false).unwrap();
+    assert_eq!(row(&p_rmid, "3d.part.0.roughness")["animation"], "animated");
+    let r_mid = row(&p_rmid, "3d.part.0.roughness")["control"]["axes"][0]["value"]
+        .as_f64()
+        .unwrap();
+    assert!(
+        (r_mid - (r0 + r1_target) * 0.5).abs() < 1e-3,
+        "expected interpolated roughness halfway between {r0} and {r1_target}, got {r_mid}"
+    );
+    run(Request::new(native, pm_kernel::HistoryCall::Undo));
+    run(Request::new(native, pm_kernel::HistoryCall::Undo));
+    let _ = presenter.snapshot(&mut inspector(), 0., false).unwrap();
+
+    // Keyframing Part Material Color smoothly interpolates hex values across keyframes.
     let color_before = row(&p, "3d.part.0.color");
     let color_handle = color_before["control"]["binding"]["handle"]
         .as_str()
         .expect("part material color handle")
         .to_owned();
-    let write_color = |presenter: &crate::properties::Properties, hex: &str| {
+    let write_color = |presenter: &crate::properties::Properties, hex: &str, t: f64| {
         let mut model = inspector();
         let req = presenter
-            .write(&mut model, native, &color_handle, pm_model::Value::from(hex), 0.)
+            .write(&mut model, native, &color_handle, pm_model::Value::from(hex), t)
             .expect("write part material color");
         run(req);
     };
-    write_color(&presenter, "#ff3366");
+    write_color(&presenter, "#ff0000", 0.);
     let p_after_first = presenter.snapshot(&mut inspector(), 0., false).unwrap();
     let color_after_first = row(&p_after_first, "3d.part.0.color");
     assert_eq!(color_after_first["control"]["binding"]["handle"], color_handle);
-    assert_eq!(color_after_first["control"]["value"], "#ff3366");
-    write_color(&presenter, "#22cc88");
-    let p_after_second = presenter.snapshot(&mut inspector(), 0., false).unwrap();
+    assert_eq!(color_after_first["control"]["value"], "#ff0000");
+    send(&mut presenter, json!({"type":"key","row":"3d.part.0.color"}), 0.);
+    write_color(&presenter, "#0000ff", 1.);
+    let p_color_mid = presenter.snapshot(&mut inspector(), 0.5, false).unwrap();
+    assert_eq!(row(&p_color_mid, "3d.part.0.color")["animation"], "animated");
+    assert_eq!(row(&p_color_mid, "3d.part.0.color")["control"]["value"], "#800080");
+    let p_after_second = presenter.snapshot(&mut inspector(), 1., false).unwrap();
     let color_after_second = row(&p_after_second, "3d.part.0.color");
     assert_eq!(color_after_second["control"]["binding"]["handle"], color_handle);
-    assert_eq!(color_after_second["control"]["value"], "#22cc88");
+    assert_eq!(color_after_second["control"]["value"], "#0000ff");
     // Restore clean state for the remaining part transform assertions.
+    run(Request::new(native, pm_kernel::HistoryCall::Undo));
     run(Request::new(native, pm_kernel::HistoryCall::Undo));
     run(Request::new(native, pm_kernel::HistoryCall::Undo));
     let _ = presenter.snapshot(&mut inspector(), 0., false).unwrap();

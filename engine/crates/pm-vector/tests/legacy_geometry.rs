@@ -428,6 +428,7 @@ fn path_values(v: &Value) -> PathValues {
         repeat_y: field(v, "repeatY"),
         repeat_rotation: field(v, "repeatRotation"),
         vertices,
+        ..PathValues::default()
     }
 }
 

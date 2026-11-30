@@ -1694,6 +1694,16 @@
     "loose": false
   },
   {
+    "id": "K172",
+    "chord": "p",
+    "command": "toolPen",
+    "args": [],
+    "priority": 100,
+    "in_fields": false,
+    "repeat": false,
+    "loose": false
+  },
+  {
     "id": "K166",
     "chord": "g",
     "command": "toolPen",
@@ -1706,7 +1716,7 @@
   {
     "id": "K167",
     "chord": "shift+g",
-    "command": "toolPen",
+    "command": "vector.ghosts",
     "args": [],
     "priority": 100,
     "in_fields": false,
@@ -1747,16 +1757,6 @@
     "id": "K171",
     "chord": "shift+n",
     "command": "workOut",
-    "args": [],
-    "priority": 100,
-    "in_fields": false,
-    "repeat": false,
-    "loose": false
-  },
-  {
-    "id": "K172",
-    "chord": "p",
-    "command": "timeline.revealProperty:p",
     "args": [],
     "priority": 100,
     "in_fields": false,
@@ -1837,6 +1837,36 @@
       true
     ],
     "priority": 100,
+    "in_fields": false,
+    "repeat": false,
+    "loose": false
+  },
+  {
+    "id": "vector.morphMenu",
+    "chord": "m",
+    "command": "vector.morphMenu",
+    "args": [],
+    "priority": 85,
+    "in_fields": false,
+    "repeat": false,
+    "loose": false
+  },
+  {
+    "id": "vector.addAnimator",
+    "chord": "shift+a",
+    "command": "vector.addAnimator",
+    "args": [],
+    "priority": 85,
+    "in_fields": false,
+    "repeat": false,
+    "loose": false
+  },
+  {
+    "id": "vector.panelKeyPath",
+    "chord": "k",
+    "command": "vector.panelKeyPath",
+    "args": [],
+    "priority": 85,
     "in_fields": false,
     "repeat": false,
     "loose": false
@@ -3078,6 +3108,94 @@
     "priority": 100,
     "in_fields": false,
     "repeat": true,
+    "loose": false
+  },
+  {
+    "id": "vector.canvasMorphMenu",
+    "chord": "m",
+    "command": "vector.canvasMorphMenu",
+    "args": [],
+    "priority": 86,
+    "in_fields": false,
+    "repeat": false,
+    "loose": false
+  },
+  {
+    "id": "vector.escape",
+    "chord": "escape",
+    "command": "vector.escape",
+    "args": [],
+    "priority": 86,
+    "in_fields": false,
+    "repeat": false,
+    "loose": false
+  },
+  {
+    "id": "vector.enter",
+    "chord": "enter",
+    "command": "vector.enter",
+    "args": [],
+    "priority": 86,
+    "in_fields": false,
+    "repeat": false,
+    "loose": false
+  },
+  {
+    "id": "vector.nextPoint",
+    "chord": "tab",
+    "command": "vector.stepPoint",
+    "args": [
+      1
+    ],
+    "priority": -1,
+    "in_fields": false,
+    "repeat": false,
+    "loose": false
+  },
+  {
+    "id": "vector.previousPoint",
+    "chord": "shift+tab",
+    "command": "vector.stepPoint",
+    "args": [
+      -1
+    ],
+    "priority": 110,
+    "in_fields": false,
+    "repeat": false,
+    "loose": false
+  },
+  {
+    "id": "vector.keyPath",
+    "chord": "k",
+    "command": "vector.keyPath",
+    "args": [],
+    "priority": 86,
+    "in_fields": false,
+    "repeat": false,
+    "loose": false
+  },
+  {
+    "id": "vector.previousKey",
+    "chord": "alt+left",
+    "command": "vector.jumpKey",
+    "args": [
+      -1
+    ],
+    "priority": 86,
+    "in_fields": false,
+    "repeat": false,
+    "loose": false
+  },
+  {
+    "id": "vector.nextKey",
+    "chord": "alt+right",
+    "command": "vector.jumpKey",
+    "args": [
+      1
+    ],
+    "priority": 86,
+    "in_fields": false,
+    "repeat": false,
     "loose": false
   },
   {

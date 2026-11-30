@@ -140,10 +140,11 @@ fn every_keymap_and_menu_command_has_an_owner(_: &mut TestAppContext) {
     // keyframe dialogs to `keyframe_sheets::Kind::of`.
     let surfaces = include_str!("surface_routes.rs");
     let keyframes = include_str!("keyframe_sheets.rs");
+    let vector_panels = include_str!("vector_panels.rs");
     let known = |name: &str| {
         route(name, &[]).is_some()
             || UNAVAILABLE.contains(&name)
-            || [session, view, native, surfaces, keyframes]
+            || [session, view, native, surfaces, keyframes, vector_panels]
                 .iter()
                 .any(|s| match_arm(s, name))
             || name.starts_with("tool")

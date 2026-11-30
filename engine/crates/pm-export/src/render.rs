@@ -1293,6 +1293,7 @@ pub fn frame_request(
         origin: None,
         output_tone,
         focus_group: None,
+        point_edit_layer: None,
     }
 }
 

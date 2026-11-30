@@ -2357,6 +2357,7 @@ dependencies = [
  "i_overlay",
  "kurbo",
  "libm",
+ "pm-model",
  "png",
  "resvg",
  "ryu-js",

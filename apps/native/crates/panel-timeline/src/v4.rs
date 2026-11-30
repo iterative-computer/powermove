@@ -763,6 +763,9 @@ pub fn project_window(
                     }
                 }
                 RowId::Property { layer_id, channel } => {
+                    if model.index.channel(layer_id, channel).is_some_and(|c| c.vector_live()) {
+                        return Ok(live_heading(model, row, layer_id, channel));
+                    }
                     value = json!({ "id": row_id(&row.id), "depth": row.depth });
                     value["kind"] = json!("property");
                     value["layer"] = json!(layer_id);
@@ -810,6 +813,19 @@ fn path_heading(
         "layer": layer_id, "locked": layer.effectively_locked, "selected": false,
         "label": layer.path_name(path),
     }))
+}
+
+fn live_heading(
+    model: &crate::TimelineModel,
+    row: &crate::Row,
+    layer_id: &str,
+    channel: &str,
+) -> Value {
+    json!({
+        "id": row_id(&row.id), "depth": row.depth, "kind": "heading", "layer": layer_id,
+        "locked": model.index.layer(layer_id).is_none_or(|layer| layer.effectively_locked),
+        "selected": false, "label": model.channel_label(layer_id, channel),
+    })
 }
 #[derive(Debug)]
 enum TrackRow {
@@ -947,6 +963,9 @@ fn track_window(
                 let row = &model.rows()[*i];
                 match &row.id {
                     RowId::Path { layer_id, path } => path_heading(model, row, layer_id, path)?,
+                    RowId::Property { layer_id, channel }
+                        if model.index.channel(layer_id, channel).is_some_and(|c| c.vector_live()) =>
+                        live_heading(model, row, layer_id, channel),
                     RowId::Property { layer_id, channel } => json!({
                         "id": row_id(&row.id), "depth": row.depth, "kind": "property",
                         "layer": layer_id, "path": channel, "selected": false,

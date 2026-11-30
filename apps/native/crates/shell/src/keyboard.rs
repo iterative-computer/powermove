@@ -352,3 +352,60 @@ pub fn physical_fallback(key: String, code: u16, shift: bool) -> String {
     }
     key
 }
+
+#[cfg(test)]
+mod vector_tests {
+    use super::*;
+
+    #[test]
+    fn vector_panel_shortcuts_yield_to_existing_commands_outside_the_panels() {
+        for (chord, first, fallbacks) in [
+            (
+                "m",
+                "vector.morphMenu",
+                &["vector.canvasMorphMenu", "toggleLayerStrips"][..],
+            ),
+            ("shift+a", "vector.addAnimator", &["timeline.revealProperty:a"][..]),
+            (
+                "k",
+                "vector.panelKeyPath",
+                &["vector.keyPath", "shuttleStop", "nextVisibleEvent"][..],
+            ),
+            ("tab", "vector.stepPoint", &["composition.flowchart"][..]),
+            ("escape", "blurField", &["vector.escape", "deselect"][..]),
+            ("enter", "text.editSelected", &["vector.enter", "renameLayer"][..]),
+            ("alt+left", "vector.jumpKey", &["nudgeKeyframes"][..]),
+            ("alt+right", "vector.jumpKey", &["nudgeKeyframes"][..]),
+        ] {
+            let key = Key {
+                token: 1,
+                chord: chord.into(),
+                field: false,
+                repeat: false,
+                up: false,
+                compat: false,
+            };
+            for handled in [true, false] {
+                let mut resolver = Resolver::new();
+                assert!(matches!(resolver.submit(key.clone()).as_slice(),
+                    [Effect::Dispatch { command, .. }] if command == first));
+                if handled {
+                    assert_eq!(resolver.resolve(key.token, true), vec![Effect::Consumed(key.token)]);
+                } else {
+                    for &fallback in fallbacks {
+                        assert!(matches!(resolver.resolve(key.token, false).as_slice(),
+                            [Effect::Dispatch { command, .. }] if command == fallback));
+                    }
+                }
+            }
+            let field = Resolver::new().submit(Key { field: true, ..key });
+            match chord {
+                "tab" => assert!(matches!(field.as_slice(),
+                    [Effect::Dispatch { command, .. }] if command == "composition.flowchart")),
+                "escape" => assert!(matches!(field.as_slice(),
+                    [Effect::Dispatch { command, .. }] if command == "blurField")),
+                _ => assert_eq!(field, vec![Effect::Replay(1)]),
+            }
+        }
+    }
+}

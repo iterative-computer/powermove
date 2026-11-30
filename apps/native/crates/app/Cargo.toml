@@ -42,6 +42,7 @@ pm-gpu = { path = "../../../../engine/crates/pm-gpu" }
 pm-time = { path = "../../../../engine/crates/pm-time" }
 pm-color = { path = "../../../../engine/crates/pm-color" }
 pm-protocol = { path = "../../../../engine/crates/pm-protocol" }
+pm-vector = { path = "../../../../engine/crates/pm-vector" }
 pm-render = { path = "../../../../engine/crates/pm-render" }
 pm-eval = { path = "../../../../engine/crates/pm-eval" }
 pm-text = { path = "../../../../engine/crates/pm-text", default-features = false, features = ["system"] }

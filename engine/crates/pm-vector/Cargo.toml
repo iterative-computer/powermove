@@ -17,6 +17,7 @@ conformance = []
 render = ["dep:i_overlay", "usvg/text", "usvg/system-fonts", "dep:usvg", "dep:resvg", "dep:tiny-skia"]
 
 [dependencies]
+pm-model = { path = "../pm-model" }
 kurbo = "0.13.1"
 libm.workspace = true
 ryu-js.workspace = true

@@ -227,7 +227,10 @@ export class InspectorSession {
       // reply is the new projection. Apply it, or the group never opens.
       const value = ack?.value;
       if (
-        intent.type === "collapse" &&
+        (intent.type === "collapse" ||
+          intent.type === "vector-action" ||
+          (intent.type === "set-value" &&
+            intent.row.startsWith("vector-control."))) &&
         this.alive &&
         value &&
         typeof value === "object" &&
@@ -304,6 +307,16 @@ export class InspectorSession {
           });
         } else if (request.type === "animator-menu") {
           await this.dispatch({ type: "add-animator", preset: choice });
+        } else if (request.type === "vector-menu") {
+          await this.dispatch({
+            type: "vector-action",
+            action: "menu",
+            value: choice,
+          });
+          if (choice === "pick-follow") {
+            const items = this.model.inspect().vectorPicker;
+            if (items) this.nativeRequest({ ...request, items });
+          }
         } else if (request.type === "animator-add-menu") {
           await this.dispatch({
             type: "add-animator-property",

@@ -68,6 +68,7 @@ pub mod text_measure;
 pub mod track_cache;
 pub mod transform;
 pub mod transition_fit;
+pub mod vector;
 
 pub use comp::{Comp, CompError};
 pub use evaluator::{

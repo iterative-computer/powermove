@@ -37,6 +37,51 @@ fn wait_export_publication(ticket: pm_runtime_v8::Ticket<pm_runtime_v8::Evaluati
     }
 }
 
+/// Recreate viewer facts and key selection for panel states that normally
+/// depend on a live canvas or timeline.
+fn apply_capture_selection(r: &crate::v4_view_tests::Rig) -> f64 {
+    use pm_kernel::SelectionCall;
+
+    let mut changes = Vec::new();
+    if let Ok(layer) = std::env::var("PM_PANEL_CAPTURE_LAYER") {
+        changes.push(SelectionCall::Layers {
+            ids: vec![layer.clone()],
+            add: false,
+        });
+        if let Ok(key) = std::env::var("PM_PANEL_CAPTURE_KEY") {
+            changes.push(SelectionCall::LayerKeys(vec![(layer, key)]));
+        }
+    }
+    let has_selection = !changes.is_empty();
+    if has_selection {
+        r.kernel
+            .call(
+                PROJECT,
+                pm_kernel::Request::new(pm_kernel::Caller::native(), SelectionCall::Batch(changes)),
+            )
+            .wait()
+            .unwrap()
+            .unwrap();
+    }
+    let facts = std::env::var("PM_PANEL_CAPTURE_FACTS")
+        .ok()
+        .map(|value| serde_json::from_str::<serde_json::Value>(&value).expect("capture facts JSON"));
+    let time = facts
+        .as_ref()
+        .and_then(|facts| facts["time"].as_f64())
+        .unwrap_or_default();
+    let publish = has_selection || facts.is_some();
+    if let Some(facts) = facts {
+        r.runtime.update_facts(facts);
+    }
+    if publish {
+        for (_, ticket) in r.runtime.publish() {
+            wait_export_publication(ticket.unwrap());
+        }
+    }
+    time
+}
+
 #[test]
 #[ignore = "writes PNGs; set PM_PANEL_CAPTURE"]
 fn capture_builtin_panels() {
@@ -85,29 +130,8 @@ fn capture_builtin_panels() {
                 } else {
                     rig(panel, 8)
                 };
-                if let Ok(layer) = std::env::var("PM_PANEL_CAPTURE_LAYER") {
-                    r.kernel
-                        .call(
-                            PROJECT,
-                            pm_kernel::Request::new(
-                                pm_kernel::Caller::native(),
-                                pm_kernel::SelectionCall::Layers {
-                                    ids: vec![layer],
-                                    add: false,
-                                },
-                            ),
-                        )
-                        .wait()
-                        .unwrap()
-                        .unwrap();
-                    for (_, ticket) in r.runtime.publish() {
-                        let ticket = ticket.unwrap();
-                        while ticket.try_take().is_none() {
-                            std::thread::sleep(std::time::Duration::from_millis(1));
-                        }
-                    }
-                }
-                if let Ok(layer) = std::env::var("PM_PANEL_CAPTURE_EXPAND") {
+                let capture_time = apply_capture_selection(&r);
+                if panel == "timeline" && let Ok(layer) = std::env::var("PM_PANEL_CAPTURE_EXPAND") {
                     let ticket = r.runtime.timeline_action(serde_json::json!({"type":"disclosure", "id":pm_panel_timeline::v4::row_id(&pm_panel_timeline::RowId::Layer(layer)), "open":true})).unwrap();
                     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
                     loop {
@@ -304,7 +328,9 @@ fn capture_builtin_panels() {
                         let outline = natives.outline.clone();
                         if capture_timeline {
                             use crate::timeline_tests::{Recorder, Recording};
-                            let delegate = std::rc::Rc::new(Recording(std::rc::Rc::new(Recorder::default())));
+                            let recorder = Recorder::default();
+                            *recorder.time.borrow_mut() = capture_time;
+                            let delegate = std::rc::Rc::new(Recording(std::rc::Rc::new(recorder)));
                             let timeline = cx.new(|cx| crate::timeline_surface::TimelineSurface::new(
                                 r.kernel.clone(),
                                 PROJECT.into(),
@@ -340,6 +366,9 @@ fn capture_builtin_panels() {
                     // The live AppKit layer has no window in this harness.
                     // Paint its first-frame text at the same origin.
                     let slot = crate::playback::timecode_slot(&timeline_tokens);
+                    let fps = crate::session::published_rate(
+                        &r.kernel.published(PROJECT).unwrap(),
+                    ).to_f64();
                     window.update(&mut cx, |frame, _, cx| {
                         let bounds = frame.view.read(cx)
                             .timeline_timecode_bounds(px(w), px(slot.w))
@@ -348,6 +377,7 @@ fn capture_builtin_panels() {
                             bounds.left(),
                             bounds.center().y - px(timeline_tokens.metrics.ruler / 2.),
                             timeline_tokens,
+                            crate::captions_panel::timecode(capture_time, fps),
                         ));
                         cx.notify();
                     }).unwrap();
@@ -605,7 +635,7 @@ fn capture_track_disclosure() {
 struct Frame {
     view: gpui::Entity<SurfaceView>,
     fill: u32,
-    timecode: Option<(gpui::Pixels, gpui::Pixels, Tokens)>,
+    timecode: Option<(gpui::Pixels, gpui::Pixels, Tokens, String)>,
 }
 impl gpui::Render for Frame {
     fn render(
@@ -619,13 +649,13 @@ impl gpui::Render for Frame {
             .bg(gpui::rgb(self.fill))
             .font_family(pm_design::TEXT_FONT)
             .child(self.view.clone())
-            .children(self.timecode.as_ref().map(|(x, y, tokens)| {
+            .children(self.timecode.as_ref().map(|(x, y, tokens, timecode)| {
                 gpui::div().absolute().left(*x).top(*y)
                     .h(px(tokens.metrics.ruler)).flex().items_center()
                     .text_color(gpui::rgb(tokens.colors.text))
                     .text_size(px(tokens.typography.timecode))
                     .font_weight(gpui::FontWeight::MEDIUM)
-                    .child("00:00:00:00")
+                    .child(timecode.clone())
             }))
     }
 }

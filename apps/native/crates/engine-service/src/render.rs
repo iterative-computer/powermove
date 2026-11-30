@@ -666,6 +666,7 @@ pub struct Engine {
     studio_preview: crate::studio::Preview,
     studio_view: crate::studio::ViewCamera,
     focus_group: Option<String>,
+    point_edit_layer: Option<String>,
     #[cfg(feature = "kernel")]
     studio_resources: crate::studio::StudioResourceCache,
     /// Set by the device's lost callback or an internal GPU error: the
@@ -1197,6 +1198,7 @@ impl Engine {
         next.studio_progress = self.studio_progress.clone();
         next.studio_view = self.studio_view.clone();
         next.focus_group = self.focus_group.clone();
+        next.point_edit_layer = self.point_edit_layer.clone();
         if let Some(fonts) = &self.fonts {
             next.set_fonts(fonts.clone());
         }
@@ -1398,6 +1400,7 @@ impl Engine {
             studio_preview: crate::studio::Preview::debug_default().map_err(anyhow::Error::msg)?,
             studio_view: crate::studio::ViewCamera::Active,
             focus_group: None,
+            point_edit_layer: None,
             #[cfg(feature = "kernel")]
             studio_resources: crate::studio::StudioResourceCache::default(),
             lost,
@@ -1540,6 +1543,7 @@ impl Engine {
             studio_preview: self.studio_preview,
             studio_view: self.studio_view.key(),
             focus_group: focus_group_key(self.focus_group.as_deref()),
+            point_edit_layer: focus_group_key(self.point_edit_layer.as_deref()),
         }
     }
     pub(crate) fn reuse_scene_setup(&mut self, scene: &Scene, edition: Option<u64>) {
@@ -1850,6 +1854,9 @@ impl Engine {
     }
     pub fn focus_group(&mut self, group: Option<String>) {
         self.focus_group = group;
+    }
+    pub fn point_edit_layer(&mut self, layer: Option<String>) {
+        self.point_edit_layer = layer;
     }
     #[cfg(feature = "kernel")]
     pub(crate) fn start_export_calibration(
@@ -2296,6 +2303,7 @@ impl Engine {
             && !spec.exact
             && self.setup_edition(scene) == scene.doc.edition()
             && self.focus_group.is_none()
+            && self.point_edit_layer.is_none()
             && self.studio_view == crate::studio::ViewCamera::Active;
         // A playing or paused frame waits a moment for its frame on disk
         // rather than drawing what was rendered because it can't be drawn
@@ -2443,6 +2451,7 @@ impl Engine {
                 request.sampling = self.frame_sampling(scene, &spec);
                 request.output_tone = self.output_tone;
                 request.focus_group = (!spec.exact).then(|| self.focus_group.clone()).flatten();
+                request.point_edit_layer = (!spec.exact).then(|| self.point_edit_layer.clone()).flatten();
                 // An exact read never takes a stand-in, whatever the moment,
                 // and draws from original media without reused draws.
                 // PM_ABL_PREVIEW=0 turns preview-size media off (measurement only).
@@ -3006,6 +3015,7 @@ impl Engine {
         let mut request = spec.request(scene)?;
         request.output_tone = self.output_tone;
         request.focus_group = (!spec.exact).then(|| self.focus_group.clone()).flatten();
+        request.point_edit_layer = (!spec.exact).then(|| self.point_edit_layer.clone()).flatten();
         let surface = self.cache_surface(size)?;
         let job = crate::settle::Job {
             key,

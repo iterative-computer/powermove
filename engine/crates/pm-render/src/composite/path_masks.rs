@@ -15,7 +15,7 @@
 //! `r16float`.
 
 use kurbo::{Affine, BezPath};
-use pm_vector::render::scene::PixelRect;
+use pm_vector::render::scene::{CoverageItem, FillRule, ItemStyle, PixelRect};
 use pm_vector::{MaskMode, PathMasks};
 
 use super::gaussian::{
@@ -138,7 +138,18 @@ impl PathMaskPipelines {
             .masks
             .iter()
             .filter_map(|m| {
-                let path = m.transform_from(cov.world).affine() * &m.path;
+                let transform = m.transform_from(cov.world).affine();
+                let path = if m.fill_rule == FillRule::EvenOdd {
+                    CoverageItem {
+                        path: m.path.clone(),
+                        transform,
+                        style: ItemStyle::Fill(m.fill_rule),
+                        color: [0.0; 4],
+                    }
+                    .device_outline()
+                } else {
+                    transform * &m.path
+                };
                 let bounds = bounds(&path, w, h)?;
                 let kernel = Kernel::new(m.blur_sigma(world));
                 let reach = kernel.as_ref().map_or(0, |k| k.extent);

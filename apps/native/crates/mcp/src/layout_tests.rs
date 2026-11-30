@@ -264,11 +264,16 @@ fn corpus_project_reads_selection_rollback_and_library_management() {
                 "{}",
                 String::from_utf8_lossy(&output.stderr)
             );
-            assert_eq!(
-                actual,
-                serde_json::from_slice::<Value>(&output.stdout).unwrap(),
-                "{tool}"
-            );
+            let mut expected: Value = serde_json::from_slice(&output.stdout).unwrap();
+            if tool == "get_project_state" {
+                let operations = expected["availableOperations"].as_array_mut().unwrap();
+                let index = operations
+                    .iter()
+                    .position(|operation| operation == "set_content")
+                    .unwrap();
+                operations.insert(index + 1, json!("edit_vector"));
+            }
+            assert_eq!(actual, expected, "{tool}");
         }
         let layer = before["layers"][0]["id"].as_str().unwrap();
         let selection = result(session.call("select_layers", json!({"layerIds":[layer]})));

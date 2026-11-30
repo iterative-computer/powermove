@@ -49,6 +49,8 @@ mod data;
 pub mod delivery;
 pub mod figma;
 pub mod media_import;
+#[cfg(target_os = "macos")]
+pub mod svg_import;
 mod models;
 mod properties;
 mod publication;
@@ -3950,6 +3952,7 @@ fn inspector_platform<'a>(panel: &str, request: &'a Value) -> Result<(&'a str, V
             Some("part-pick") => return Ok(("partPick", input.clone())),
             Some("animator-menu") => return Ok(("contextMenu", input["items"].clone())),
             Some("animator-add-menu") => return Ok(("contextMenu", input["items"].clone())),
+            Some("vector-menu") => return Ok(("contextMenu", input["items"].clone())),
             Some("row-menu") => {
                 let items = input["items"]
                     .as_array()

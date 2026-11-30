@@ -453,7 +453,7 @@ impl McpSession {
             drop(host);
             return publish(session, extensions.as_ref(), args, &self.host);
         }
-        if name == "import_media_to_timeline"
+        if matches!(name, "import_media_to_timeline" | "update_svg_from_file")
             && (session.access == "editor" || session.project.is_none())
         {
             return Err(Error::invalid(
@@ -1064,10 +1064,12 @@ impl McpSession {
                     .media_importer
                     .clone()
                     .ok_or_else(|| Error::unavailable(catalog::backing(name)))?;
-                let expected = session
-                    .transaction
-                    .as_ref()
-                    .map_or(session.baseline, |t| t.revision);
+                let expected = self.aero_revision.unwrap_or_else(|| {
+                    session
+                        .transaction
+                        .as_ref()
+                        .map_or(session.baseline, |t| t.revision)
+                });
                 if host.revision(&id)? != expected {
                     return Err(Error::conflict(
                         "The project changed. Read get_project_state before retrying.",
@@ -1093,6 +1095,14 @@ impl McpSession {
                     }
                 }
                 let project = frozen.project.clone();
+                let svg =
+                    (name == "import_media_to_timeline" && args["sequence"].is_null()).then(|| {
+                        crate::services::SvgPlacement {
+                            comp: host.composition.clone(),
+                            at: args["at"].as_f64().unwrap_or(session.time),
+                            image: args["svgMode"] == "image",
+                        }
+                    });
                 let imported = importer.import(&crate::services::MediaImport {
                     frozen,
                     path: args["path"].as_str().unwrap_or_default().into(),
@@ -1101,6 +1111,7 @@ impl McpSession {
                     expected_fingerprint: args["expectedFingerprint"].as_str().map(str::to_owned),
                     writer: self.writer,
                     sequence: args["sequence"]["fps"].as_f64(),
+                    svg,
                 })?;
                 // Media Undo is separate from run grouping, like manage_media.
                 session.external_actions = true;
@@ -1115,7 +1126,12 @@ impl McpSession {
                 if let Some(note) = &imported.note {
                     result["missing"] = json!(note);
                 }
-                if name == "import_media_to_timeline" && imported.kind == "model" {
+                if let Some(report) = &imported.svg_report {
+                    result["importReport"] = json!({"notes": report});
+                }
+                if let Some(layer) = imported.layer {
+                    result["layerId"] = json!(layer);
+                } else if name == "import_media_to_timeline" && imported.kind == "model" {
                     drop(host);
                     let layer = pm_kernel::new_id("layer");
                     self.dispatch("edit_3d", &json!({"operation":"add_object","id":layer,"name":imported.name,"object":{"source":{"assetId":imported.asset},"useSourceMaterials":true}}))?;
@@ -1141,6 +1157,40 @@ impl McpSession {
                     }
                 }
                 Ok(result)
+            }
+            "update_svg_from_file" => {
+                let importer = host
+                    .media_importer
+                    .clone()
+                    .ok_or_else(|| Error::unavailable(catalog::backing(name)))?;
+                let expected = self.aero_revision.unwrap_or_else(|| {
+                    session
+                        .transaction
+                        .as_ref()
+                        .map_or(session.baseline, |tx| tx.revision)
+                });
+                let frozen = host.freeze(&id)?;
+                if frozen.revision != expected {
+                    return Err(Error::conflict(
+                        "The project changed. Read get_project_state before retrying.",
+                    ));
+                }
+                let layer = args["layerId"]
+                    .as_str()
+                    .ok_or_else(|| Error::invalid("Supply a linked SVG group."))?;
+                let outcome = importer.update_svg(&frozen, layer, self.writer)?;
+                let revision = outcome.revision;
+                let updated = revision != expected;
+                session.external_actions |= updated;
+                session.committed |= updated;
+                session.baseline = revision;
+                if let Some(tx) = session.transaction.as_mut() {
+                    tx.revision = revision;
+                }
+                Ok(
+                    json!({"status": if updated { "updated" } else { "up_to_date" },
+                    "layerId": layer, "revision": revision, "importReport": {"notes": outcome.notes}}),
+                )
             }
             "manage_media" => {
                 let expected = session

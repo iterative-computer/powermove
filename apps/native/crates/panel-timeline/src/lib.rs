@@ -19,6 +19,7 @@ mod snapshot;
 pub mod stagger;
 pub mod tracks;
 pub mod v4;
+pub mod vector;
 mod v4_actions;
 
 pub use behaviour::*;
@@ -1180,7 +1181,12 @@ impl TimelineModel {
     }
 
     pub fn property_visible(&self, layer: &str, channel: &Channel) -> bool {
-        self.reveal.visible(layer, channel)
+        if channel.vector_path() && channel.keys.is_empty() {
+            return false;
+        }
+        (self.reveal.layers.get(layer).is_none_or(|reveal| reveal.paths.is_none())
+            && channel.vector_live())
+            || self.reveal.visible(layer, channel)
             || self
                 .editing_property
                 .as_ref()
@@ -1205,6 +1211,7 @@ impl TimelineModel {
                     layer.channel_available(&channel.path)
                         && (!channel.keys.is_empty()
                             || (explicitly_open
+                                && !channel.vector_live()
                                 && self.property_visible(id, channel)
                                 && !self.reveal.retained_empty.contains(&(id.into(), channel.path.clone()))))
                 })

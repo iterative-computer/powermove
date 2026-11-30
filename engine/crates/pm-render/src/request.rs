@@ -97,6 +97,9 @@ pub struct RenderRequest {
     /// Viewer-only group focus: render only this group and its descendants in
     /// the top-level composition (never set for exports or exact captures).
     pub focus_group: Option<String>,
+    /// The edited layer stays at full opacity while other top-level
+    /// content is dimmed in the interactive viewer.
+    pub point_edit_layer: Option<String>,
 }
 
 /// BT.2390 on the finished frame ([`crate::composite::ColorSettings::hdr`]):
@@ -154,6 +157,7 @@ impl RenderRequest {
             origin: None,
             output_tone: None,
             focus_group: None,
+            point_edit_layer: None,
         }
     }
 
@@ -178,6 +182,7 @@ impl RenderRequest {
             origin: None,
             output_tone: None,
             focus_group: None,
+            point_edit_layer: None,
         }
     }
 
@@ -220,6 +225,7 @@ impl RenderRequest {
             origin: None,
             output_tone: None,
             focus_group: None,
+            point_edit_layer: None,
         })
     }
 
