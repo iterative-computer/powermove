@@ -2296,31 +2296,25 @@ mod tests {
             .find(|layer| layer["name"] == "mark")
             .unwrap();
         let mark_id = mark["id"].as_str().unwrap();
-        let root = before.snapshot.root().unwrap();
-        let loc = pm_kernel::model::find_layer(root, mark_id).unwrap();
-        let keys = json!([{"id":"svg-key","t":1.,"v":mark["d"]["paths"][0]["p"]["path"]["v"]}]);
-        let animator = json!([{"id":"svg-trim","kind":"trim","start":{"v":0.,"kf":[]}}]);
-        let ops = [
-            (
-                vec![
-                    "d".into(),
-                    "paths".into(),
-                    0_usize.into(),
-                    "p".into(),
-                    "path".into(),
-                    "kf".into(),
-                ],
-                &keys,
-            ),
-            (vec!["d".into(), "shapeAnimators".into()], &animator),
-        ]
-        .into_iter()
-        .map(|(tail, value)| {
-            let mut path = loc.path();
-            path.extend(tail);
-            pm_model::Patch::set(path, crate::data::model(value).unwrap()).into()
-        })
-        .collect();
+        use pm_kernel::commands::vector::{PathEdit, VectorCommand};
+        use pm_model::schema::{ShapeAnimator, ShapeAnimatorKind};
+
+        let commands = vec![
+            VectorCommand::EditPath {
+                layer_id: mark_id.to_owned(),
+                path_id: mark["d"]["paths"][0]["id"].as_str().unwrap().to_owned(),
+                time: 2.,
+                edit: PathEdit::Key,
+            }.into(),
+            VectorCommand::AddAnimator {
+                layer_id: mark_id.to_owned(),
+                animator: ShapeAnimator {
+                    id: Some("svg-trim".into()),
+                    kind: Some(ShapeAnimatorKind::Trim),
+                    ..Default::default()
+                },
+            }.into(),
+        ];
         let ack = kernel
             .call(
                 "p",
@@ -2329,7 +2323,7 @@ mod tests {
                     pm_kernel::Call::Transact {
                         label: Some("Animate SVG".into()),
                         expected_revision: Some(before.revision()),
-                        body: pm_kernel::WriteBody::Ops(ops),
+                        body: pm_kernel::WriteBody::Commands(commands),
                     },
                 ),
             )
@@ -2376,6 +2370,7 @@ mod tests {
         let old = before_layers.iter().find(|layer| layer["id"] == mark_id).unwrap();
         let old_channel = &old["d"]["paths"][0]["p"]["path"];
         let new_channel = &mark["d"]["paths"][0]["p"]["path"];
+        assert_eq!(old_channel["kf"].as_array().unwrap().len(), 1);
         assert_eq!(new_channel["kf"], old_channel["kf"]);
         assert_eq!(new_channel["v"]["contours"][0]["points"][1]["x"], 30.);
         assert_eq!(mark["d"]["shapeAnimators"], old["d"]["shapeAnimators"]);
