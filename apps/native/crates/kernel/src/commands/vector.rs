@@ -386,7 +386,7 @@ fn convert_shape(
         "smoothing",
         "points",
     ];
-    // Alias the independent paint channels so adding a path also keeps
+    // Copy the independent paint channels so adding a path also keeps
     // the existing preset's animated colors and stroke width.
     let line = d.get("shape").and_then(Value::as_str) == Some("line");
     let paint_channels: Vec<_> = [
@@ -435,7 +435,10 @@ fn convert_shape(
             props.insert(name, values::property(value));
         }
     }
-    for (name, channel) in paint_channels {
+    for (name, mut channel) in paint_channels {
+        for key in track::keys_mut(&mut channel) {
+            values::obj(key).insert("i", values::s(&new_id("k")));
+        }
         props.insert(name, channel);
     }
     let geometry = outline
@@ -1393,7 +1396,8 @@ mod tests {
     fn converting_a_preset_and_adding_a_path_preserves_size_and_radius_animation() {
         let mut store = store(
             r#"[{"id":"l","type":"shape","from":0,"dur":3,"d":{
-            "shape":"rect","h":80,"color":"blue",
+            "shape":"rect","h":80,
+            "color":{"v":"blue","kf":[{"i":"color-start","t":0,"v":"blue"},{"i":"color-end","t":1,"v":"red"}]},
             "w":{"v":60,"kf":[{"t":0,"v":60,"hold":true},{"t":1,"v":140}]},
             "radius":{"v":0,"kf":[{"t":0.25,"v":0},{"t":1.25,"v":16}]}
         }}]"#,
@@ -1449,6 +1453,13 @@ mod tests {
             Some(true)
         );
         assert_eq!(evaluate(&store, true, 0.5), between);
+        let fill_keys = track::keys_of(&converted["paths"][0]["p"]["fill"]);
+        assert_eq!(fill_keys.len(), 2);
+        for (copy, source) in fill_keys.iter().zip(track::keys_of(&original["color"])) {
+            assert_ne!(copy["i"], source["i"]);
+            assert_eq!(copy["t"], source["t"]);
+            assert_eq!(copy["v"], source["v"]);
+        }
         store.undo().unwrap();
         assert_eq!(data(&store, "l"), original);
         store.redo().unwrap();
