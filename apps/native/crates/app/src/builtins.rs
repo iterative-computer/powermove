@@ -353,7 +353,7 @@ pub struct Host {
     pub agent_docked: bool,
     pub agent_shown: bool,
     pub agent_parked: bool,
-    agent_working: bool,
+    pub(crate) agent_working: bool,
     /// Where the Agent popover was last put down, from its editor's
     /// top-left corner (GPUI points): it reopens there in this window.
     pub agent_place: Option<(f32, f32)>,

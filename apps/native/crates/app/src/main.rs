@@ -50,6 +50,7 @@ mod extensions;
 mod figma_paste;
 mod file_coordination;
 mod first_run;
+mod star_nudge;
 mod fork_auto_rebase;
 mod sign_in;
 mod first_run_stage;
