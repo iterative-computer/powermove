@@ -9,6 +9,7 @@
 //!   read as Chromium reads it.
 
 pub mod color;
+pub mod outline;
 pub mod scene;
 pub mod svg;
 pub mod svg_depth;

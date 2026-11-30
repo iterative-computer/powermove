@@ -421,7 +421,7 @@ impl Renderer {
                 crops,
             }));
         }
-        if has_paths {
+        if has_paths || pm_eval::vector::has_vector_additions(node) {
             let (_, colors, layer_paths) = crate::vector::paths(&mut scope, node, seconds)
                 .map_err(|e| RenderError::Request(e.to_string()))?;
             let raster = layer_paths.raster(scale);

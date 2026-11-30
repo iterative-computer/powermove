@@ -30,6 +30,7 @@ pub const OPERATIONS: &[&str] = &[
     "set_easing",
     "set_expression",
     "set_content",
+    "edit_vector",
     "set_layer",
     "set_composition",
     "add_layer",
@@ -750,6 +751,11 @@ fn plan_on(
                     CaptionCommand::Edit { layer_id: id, edit }.into()
                 }
             }
+            "edit_vector" => {
+                let id = target()?;
+                data = json!({"id":id,"pathId":c["pathId"],"action":c["action"]});
+                crate::vector_commands::plan(&c, id, time)?
+            }
             "set_content" => {
                 let id = target()?;
                 data = json!({"id":id,"keys":c["patch"].as_object().map(|m|m.keys().collect::<Vec<_>>()).unwrap_or_default()});
@@ -1308,6 +1314,7 @@ pub fn describe(c: &Value) -> String {
         "set_easing" => "Set easing",
         "set_expression" => "Set expression",
         "set_content" => "Edit content",
+        "edit_vector" => "Edit vector",
         "add_captions" => "Add Captions",
         "edit_captions" => "Edit Captions",
         "set_layer" => "Edit layer",

@@ -246,8 +246,8 @@ fn smoothstep(e0: f32, e1: f32, x: f32) -> f32 {
 /// One mask on the path route, in its own space.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PathMask {
-    /// Filled with the nonzero rule.
     pub path: BezPath,
+    pub fill_rule: path::FillRule,
     /// The canvas calls that build `path` (`tracePath`, `ellipse`, or
     /// `rect`), for the Canvas2D emulation.
     pub outline: MaskOutline,
@@ -337,6 +337,11 @@ fn path_mask(m: &MaskValues) -> PathMask {
         TransformOp::Rotate(js::or0(m.rotation) * core::f64::consts::PI / 180.0),
     ];
     let mut outline = MaskOutline::Path;
+    let fill_rule = m
+        .path
+        .as_ref()
+        .and_then(|path| path.fill_rule)
+        .unwrap_or_default();
     let path = match &m.path {
         Some(v) => {
             ops.extend([
@@ -344,8 +349,16 @@ fn path_mask(m: &MaskValues) -> PathMask {
                 TransformOp::Rotate(js::radians(v.rotation)),
                 TransformOp::Scale(v.scale_x / 100.0, v.scale_y / 100.0),
             ]);
+            let mut geometry = v.geometry.clone();
+            for contour in geometry
+                .iter_mut()
+                .flat_map(|g| g.contours.iter_mut().flatten())
+            {
+                contour.closed = Some(true);
+            }
             path::trace_path(&PathValues {
                 closed: true,
+                geometry,
                 trim_start: 0.0,
                 trim_end: 100.0,
                 ..v.clone()
@@ -380,6 +393,7 @@ fn path_mask(m: &MaskValues) -> PathMask {
     };
     PathMask {
         path,
+        fill_rule,
         outline,
         transform: CanvasTransform::of(&ops).affine(),
         ops,

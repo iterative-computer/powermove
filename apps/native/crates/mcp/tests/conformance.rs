@@ -273,7 +273,7 @@ fn captured_installed_stdio_pairs_replay_with_owner_3d_contract() {
                     if tool["name"] == "apply_commands" {
                         let description = tool["description"].as_str().unwrap();
                         tool["description"] = json!(format!(
-                            "{description} Use add_marker only when requested or when a few sparse structural cues would help."
+                            "{description} Use add_marker only when requested or when a few sparse structural cues would help. edit_vector accepts target, action, pathId, animatorId, time (composition seconds) and patch. Vector actions are convertShape, addPath, append, prepend, editPoints, insert, delete, bend, cut, close, open, reverse, outlineStroke, key, setMorph, morphToLayer, morphToGeometry, setStyle, addAnimator, setAnimator, removeAnimator, reorderAnimator, setFollow, staggerChildren. Use zero-based contour and segment indices and stable point IDs. Use set_property or replace_keyframes for Path and animator channels."
                         ));
                     }
                     if tool["name"] == "render_frames" {
@@ -301,6 +301,35 @@ fn captured_installed_stdio_pairs_replay_with_owner_3d_contract() {
     }
 }
 #[test]
+fn vector_point_keys_round_trip_through_apply_commands() {
+    let f = Fixture::new();
+    let id = f.create();
+    let mut session = f.session();
+    start(&mut session);
+    value(session.call(
+        "apply_commands",
+        json!({"commands":[
+            {"type":"add_layer","id":"vector","layerType":"shape","duration":2},
+            {"type":"edit_vector","target":"vector","pathId":"path","action":"addPath"},
+            {"type":"edit_vector","target":"vector","pathId":"path","action":"append",
+             "patch":{"point":{"id":"first","x":10,"y":20}}},
+            {"type":"edit_vector","target":"vector","pathId":"path","action":"append",
+             "patch":{"point":{"id":"second","x":40,"y":60}}},
+            {"type":"edit_vector","target":"vector","pathId":"path","action":"key","time":0.5}
+        ]}),
+    ));
+    let project = f.host.lock().unwrap().read_document(&id).unwrap();
+    let layer = project["layers"].as_array().unwrap().iter()
+        .find(|layer| layer["id"] == "vector").unwrap();
+    let path = &layer["d"]["paths"][0];
+    assert_eq!(path["p"]["path"]["kf"].as_array().unwrap().len(), 1);
+    let key = &path["p"]["path"]["kf"][0];
+    assert_eq!(key["t"], 0.5);
+    assert_eq!(key["v"]["contours"][0]["points"][0]["x"], 10.0);
+    assert_eq!(key["v"]["contours"][0]["points"][1]["y"], 60.0);
+}
+
+#[test]
 fn source_bodies_match_state_and_timeline_pages() {
     let f = Fixture::new();
     let id = f.create();
@@ -322,13 +351,19 @@ fn source_bodies_match_state_and_timeline_pages() {
         let project = host.read_document(&id).unwrap();
         let selection = host.selection(&id).unwrap();
         drop(host);
-        let expected = node(
+        let mut expected = node(
             "source-pairs.mjs",
             Some(&json!({"project":project,"selection":selection,"tool":tool,"arguments":args})),
         );
         let mut actual = value(session.call(tool, args));
         if tool == "get_project_state" {
             actual.as_object_mut().unwrap().remove("compositions");
+            let operations = expected["availableOperations"].as_array_mut().unwrap();
+            let index = operations
+                .iter()
+                .position(|operation| operation == "set_content")
+                .unwrap();
+            operations.insert(index + 1, json!("edit_vector"));
         }
         assert_eq!(actual, expected, "{tool}");
     }

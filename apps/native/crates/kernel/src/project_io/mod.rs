@@ -755,7 +755,7 @@ fn from_container_with_history(
     let parsed_history = fields.remove("history");
     let workspace = fields.remove("ws");
     normalize_compositions(&mut project);
-    let canonical = crate::model::to_canonical(project);
+    let canonical = canonical_with_vectors(project);
     let open_comp = open_comp_id(&canonical).map(str::to_owned);
     let (retained_history, history) = if let Some(raw) = raw_history {
         let (retained, history) = History::from_saved_json(raw.json(), open_comp.as_deref());
@@ -797,6 +797,18 @@ fn from_container_with_history(
     };
     crate::memory::pressure_relief();
     Ok(opened)
+}
+
+/// Share the vector upgrade between file and library opens.
+pub(crate) fn canonical_with_vectors(project: Value) -> Value {
+    let mut canonical = crate::model::to_canonical(project);
+    if pm_eval::vector::migrate_project(
+        &mut canonical,
+        Some(Arc::new(pm_wasm::expr::PmExpressions)),
+    ) {
+        crate::model::name_keys_without_ids(&mut canonical);
+    }
+    canonical
 }
 
 /// `normalizeCompositions` (main `core/validate/project.ts`): a project from

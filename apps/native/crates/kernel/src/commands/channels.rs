@@ -54,6 +54,7 @@ pub(crate) fn content_fields(layer_type: &str) -> &'static [&'static str] {
             "smoothing",
             "stroke",
             "strokeColor",
+            "fillEnabled",
             "points",
         ],
         "image" => &["fit", "w", "h"],
@@ -129,6 +130,26 @@ fn wrap(layer: &mut Value, path: &[Step]) {
 /// `property(layer, path)`: makes the channel exist where the old code did
 /// and returns its path, or `None` (`Property “x” was not found`).
 pub(crate) fn materialize(layer: &mut Value, channel: &str) -> Option<Vec<Step>> {
+    if let Some(path) = vector_nested(layer, channel)
+        && get(layer, &path).is_some()
+    {
+        wrap(layer, &path);
+        if channel.starts_with("sa.")
+            && let Some(d) = layer
+                .as_object_mut()
+                .and_then(|l| l.get_mut("d"))
+                .and_then(Value::as_object_mut)
+        {
+            d.insert("shapeStackEdited", Value::Bool(true));
+        }
+    }
+    if channel.ends_with(".path")
+        && let Some(path) = structured(layer, channel)
+        && let Some(prop) = get_mut(layer, &path).and_then(Value::as_object_mut)
+    {
+        prop.remove("legacyVertices");
+        prop.remove("legacyShape");
+    }
     if let Some(k) = channel.strip_prefix("c.")
         && can_animate_content(layer, k)
     {
@@ -173,7 +194,10 @@ pub(crate) fn materialize(layer: &mut Value, channel: &str) -> Option<Vec<Step>>
     }
     if matches!(channel, "dofBlur" | "dofFocus")
         && super::values::flag(layer, "threeD")
-        && let Some(p) = layer.as_object_mut().and_then(|l| l.get_mut("p")).and_then(Value::as_object_mut)
+        && let Some(p) = layer
+            .as_object_mut()
+            .and_then(|l| l.get_mut("p"))
+            .and_then(Value::as_object_mut)
         && p.get(channel).is_none()
     {
         let mut prop = pm_model::Map::new();
@@ -201,6 +225,42 @@ pub(crate) fn materialize(layer: &mut Value, channel: &str) -> Option<Vec<Step>>
         p.insert("blur", Value::Object(prop));
     }
     find(layer, channel)
+}
+
+const PAINT_RECORDS: [&str; 3] = ["strokeStyle", "fillPaint", "strokePaint"];
+
+fn vector_nested(layer: &Value, channel: &str) -> Option<Vec<Step>> {
+    if let Some(field @ ("progress" | "orient")) = channel.strip_prefix("followPath.") {
+        return Some(vec![key("followPath"), key(field)]);
+    }
+    if let Some(rest) = channel.strip_prefix("sa.") {
+        let (id, field) = rest.split_once('.')?;
+        if matches!(field, "kind" | "id" | "pathId" | "legacyNative") {
+            return None;
+        }
+        let i = index_by_id(layer.get("d")?.get("shapeAnimators"), id)?;
+        return Some(vec![
+            key("d"),
+            key("shapeAnimators"),
+            Step::Index(i),
+            key(field),
+        ]);
+    }
+    let (mut base, rest) = if let Some(rest) = channel.strip_prefix("g.") {
+        let (id, rest) = rest.split_once('.')?;
+        let i = index_by_id(layer.get("d")?.get("paths"), id)?;
+        (vec![key("d"), key("paths"), Step::Index(i)], rest)
+    } else {
+        (vec![key("d")], channel.strip_prefix("c.")?)
+    };
+    let (record, field) = rest.split_once('.')?;
+    if !PAINT_RECORDS.contains(&record)
+        || matches!(field, "kind" | "stops" | "transform" | "dashArray")
+    {
+        return None;
+    }
+    base.extend([key(record), key(field)]);
+    Some(base)
 }
 
 /// Vector path channels (`structuredProperties`): `g.<pathId>.<key>` and
@@ -240,6 +300,9 @@ fn structured(layer: &Value, channel: &str) -> Option<Vec<Step>> {
 /// `PM.findProp(layer, key) || layer.p[key]`, read only.
 pub(crate) fn find(layer: &Value, channel: &str) -> Option<Vec<Step>> {
     let found = |path: Vec<Step>| get(layer, &path).filter(|v| is_property(v)).map(|_| path);
+    if let Some(path) = vector_nested(layer, channel) {
+        return found(path);
+    }
     if ["g.", "mp.", "ta.", "ts."]
         .iter()
         .any(|prefix| channel.starts_with(prefix))
@@ -349,6 +412,14 @@ fn path_channels(path: &Value, at: Vec<Step>, prefix: &str, out: &mut Vec<(Strin
         prefix,
         out,
     );
+    for record in PAINT_RECORDS {
+        direct_channels(
+            path.get(record),
+            [at.clone(), vec![key(record)]].concat(),
+            &format!("{prefix}.{record}"),
+            out,
+        );
+    }
     let vertices = path.get("vertices").and_then(Value::as_array);
     for (j, vertex) in vertices.into_iter().flatten().enumerate() {
         if let Some(id) = vertex.get("id").and_then(Value::as_str) {
@@ -437,6 +508,37 @@ pub(crate) fn all(layer: &Value) -> Vec<(String, Vec<Step>)> {
             }
         }
     }
+    let d = layer.get("d");
+    for record in PAINT_RECORDS {
+        direct_channels(
+            d.and_then(|d| d.get(record)),
+            vec![key("d"), key(record)],
+            &format!("c.{record}"),
+            &mut out,
+        );
+    }
+    for (i, animator) in d
+        .and_then(|d| d.get("shapeAnimators"))
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .enumerate()
+    {
+        if let Some(id) = animator.get("id").and_then(Value::as_str) {
+            direct_channels(
+                Some(animator),
+                vec![key("d"), key("shapeAnimators"), Step::Index(i)],
+                &format!("sa.{id}"),
+                &mut out,
+            );
+        }
+    }
+    direct_channels(
+        layer.get("followPath"),
+        vec![key("followPath")],
+        "followPath",
+        &mut out,
+    );
     for k in ["blend", "mblur", "matteMode", "on"] {
         if layer.get(k).is_some_and(is_property) {
             out.push((format!("l.{k}"), vec![key(k)]));

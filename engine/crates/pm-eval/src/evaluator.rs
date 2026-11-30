@@ -1182,6 +1182,16 @@ impl Evaluator {
         }) else {
             return Ok(JsValue::Null);
         };
+        if (node::truthy(node::member(Some(p), "legacyVertices"))
+            || node::truthy(node::member(Some(p), "legacyShape")))
+            && let Some(layer) = layer
+            && let Some(prefix) = key.as_str().and_then(|s| s.strip_suffix(".path"))
+            && let Some(path) = crate::vector::path_by_prefix(layer, prefix)
+        {
+            let mut scope = crate::Scope::open(self, cx);
+            let geometry = scope.editable_path(layer, path, time, prefix)?;
+            return Ok(JsValue::from(pm_model::schema::Codec::encode(&geometry)));
+        }
         let expr = node::get(p, b"expr");
         let color = interpolates_color(key.as_bytes());
         if !expr.truthy() {

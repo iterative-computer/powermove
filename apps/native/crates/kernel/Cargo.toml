@@ -26,6 +26,7 @@ serde = { version = "1", features = ["derive"] }
 # math, both already linked through pm-wasm.
 pm-edit = { path = "../../../../engine/crates/pm-edit" }
 pm-eval = { path = "../../../../engine/crates/pm-eval" }
+pm-vector = { path = "../../../../engine/crates/pm-vector", features = ["render"] }
 # Expression validation (`expressionDiagnostic`).
 pm-expr = { path = "../../../../engine/crates/pm-expr" }
 # Text types for the measure stub the group-placement kernel takes.

@@ -89,7 +89,12 @@ impl<'d> Scope<'_, 'd> {
         }
         // A matrix whose channels are all time-independent is the same at
         // every time while the document is unchanged (`channel_memo`).
-        let kept = self.ev.kept_local_matrix(self.comp, layer);
+        let follows = node::member(Some(layer), "followPath").is_some();
+        let kept = if follows {
+            Some(None)
+        } else {
+            self.ev.kept_local_matrix(self.comp, layer)
+        };
         if let Some(Some(m)) = kept {
             return Ok(m);
         }
@@ -106,13 +111,18 @@ impl<'d> Scope<'_, 'd> {
 
     /// The channels [`Scope::local_matrix`] reads, and nothing else.
     fn local_matrix_uncached(&mut self, layer: &'d Node, time: f64) -> JsResult<Mat2d> {
-        let px = self.num(layer, "position.x", time)?;
-        let py = self.num(layer, "position.y", time)?;
+        let mut px = self.num(layer, "position.x", time)?;
+        let mut py = self.num(layer, "position.y", time)?;
         let ax = self.num(layer, "anchor.x", time)?;
         let ay = self.num(layer, "anchor.y", time)?;
         let sx = self.num(layer, "scale.x", time)? / 100.0;
         let sy = self.num(layer, "scale.y", time)? / 100.0;
-        let r = math::deg_to_rad(self.num(layer, "rotation", time)?);
+        let mut r = math::deg_to_rad(self.num(layer, "rotation", time)?);
+        if let Some((position, angle)) = self.follow_path_pose(layer, time)? {
+            px = position.x;
+            py = position.y;
+            r += angle.unwrap_or(0.0);
+        }
         let sk = math::tan(math::deg_to_rad(self.num(layer, "skew", time)?));
         let c = math::cos(r);
         let s = math::sin(r);

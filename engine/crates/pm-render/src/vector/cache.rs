@@ -12,7 +12,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use pm_protocol::color::Precision;
-use pm_vector::kurbo::{Affine, BezPath, Cap, Join, PathEl};
+use pm_vector::kurbo::{self, Affine, BezPath, Cap, Join, PathEl};
 use pm_vector::render::scene::{
     AtlasLayout, CoverageItem, CoverageScene, FillRule, ItemStyle, OutlineScratch, PixelRect,
 };
@@ -213,7 +213,10 @@ impl UploadSlots {
 
     /// A paint buffer of at least `bytes` for this encoder.
     fn next_paint(&mut self, device: &wgpu::Device, bytes: u64) -> Result<usize, String> {
-        let limit = device.limits().max_buffer_size;
+        let limits = device.limits();
+        let limit = limits
+            .max_buffer_size
+            .min(u64::from(limits.max_storage_buffer_binding_size));
         if bytes > limit {
             return Err(format!(
                 "paint data needs {bytes} bytes, buffer limit {limit}"
@@ -231,6 +234,7 @@ impl UploadSlots {
                 size: capacity,
                 usage: wgpu::BufferUsages::UNIFORM
                     | wgpu::BufferUsages::VERTEX
+                    | wgpu::BufferUsages::STORAGE
                     | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             });
@@ -436,7 +440,7 @@ fn outline_key(item: &CoverageItem, scale: f64) -> Vec<u64> {
         }
     }
     key.push(scale.to_bits());
-    match &item.style {
+    match item.style.coverage() {
         ItemStyle::Fill(FillRule::NonZero) => key.push(5),
         ItemStyle::Fill(FillRule::EvenOdd) => key.push(6),
         ItemStyle::Stroke(stroke) => {
@@ -459,25 +463,86 @@ fn outline_key(item: &CoverageItem, scale: f64) -> Vec<u64> {
             key.extend(stroke.dash_pattern.iter().map(|v| v.to_bits()));
             key.push(stroke.dash_offset.to_bits());
         }
+        ItemStyle::Gradient { .. } => unreachable!(),
     }
     key
+}
+
+const PAINT_FLOATS: usize = 22;
+const STOP_FLOATS: usize = 5;
+
+fn paint_size(items: impl Iterator<Item = usize>) -> u64 {
+    (4 * (4 + items
+        .map(|stops| PAINT_FLOATS + STOP_FLOATS * stops)
+        .sum::<usize>())) as u64
+}
+
+fn stop_count(item: &CoverageItem) -> usize {
+    item.gradient().map_or(0, |g| g.stops.len())
+}
+
+fn push_paint(
+    data: &mut Vec<f32>,
+    stops: &mut Vec<f32>,
+    offset: usize,
+    item: &CoverageItem,
+    to_device: kurbo::Vec2,
+) {
+    data.extend_from_slice(&item.premultiplied());
+    if let Some(gradient) = item.gradient()
+        && item.transform.determinant().abs() > 1e-12
+    {
+        let inverse =
+            gradient.to_gradient * item.transform.inverse() * Affine::translate(to_device);
+        let [a, b, c, d, e, f] = inverse.as_coeffs().map(|n| n as f32);
+        let (kind, x, y) = gradient
+            .focal
+            .map_or((1.0, 0.0, 0.0), |p| (2.0, p.x as f32, p.y as f32));
+        data.extend_from_slice(&[
+            a,
+            c,
+            e,
+            kind,
+            b,
+            d,
+            f,
+            gradient.stops.len() as f32,
+            x,
+            y,
+            (offset + stops.len()) as f32,
+            0.0,
+        ]);
+        for (position, rgba) in &gradient.stops {
+            stops.push(*position);
+            stops.extend_from_slice(rgba);
+        }
+    } else {
+        data.extend_from_slice(&[0.0; PAINT_FLOATS - 10]);
+    }
 }
 
 const PAINT_WGSL: &str = r#"
 struct Globals { size: vec4<f32> };
 @group(0) @binding(0) var coverage: texture_2d<f32>;
 @group(0) @binding(1) var<uniform> globals: Globals;
+@group(0) @binding(2) var<storage, read> ramp_data: array<f32>;
 
 struct In {
     @builtin(vertex_index) vertex: u32,
     @location(0) rect: vec4<f32>,
     @location(1) cell: vec2<f32>,
     @location(2) color: vec4<f32>,
+    @location(3) gx: vec4<f32>,
+    @location(4) gy: vec4<f32>,
+    @location(5) focus: vec4<f32>,
 };
 struct Out {
     @builtin(position) position: vec4<f32>,
     @location(0) cell: vec2<f32>,
     @location(1) @interpolate(flat) color: vec4<f32>,
+    @location(2) @interpolate(flat) gx: vec4<f32>,
+    @location(3) @interpolate(flat) gy: vec4<f32>,
+    @location(4) @interpolate(flat) focus: vec4<f32>,
 };
 
 @vertex fn vs(v: In) -> Out {
@@ -487,12 +552,52 @@ struct Out {
     o.position = vec4<f32>(p.x / globals.size.x * 2.0 - 1.0, 1.0 - p.y / globals.size.y * 2.0, 0.0, 1.0);
     o.cell = v.cell + corner * v.rect.zw;
     o.color = v.color;
+    o.gx = v.gx;
+    o.gy = v.gy;
+    o.focus = v.focus;
     return o;
+}
+
+fn stop_color(at: u32) -> vec4<f32> {
+    return vec4<f32>(ramp_data[at + 1u], ramp_data[at + 2u], ramp_data[at + 3u], ramp_data[at + 4u]);
+}
+
+fn ramp(i: Out) -> vec4<f32> {
+    let p = vec3<f32>(i.position.xy, 1.0);
+    let q = vec2<f32>(dot(i.gx.xyz, p), dot(i.gy.xyz, p));
+    var t = q.x;
+    if (i.gx.w == 2.0) {
+        let direction = q - i.focus.xy;
+        let a = dot(direction, direction);
+        let b = dot(direction, i.focus.xy);
+        let c = 1.0 - dot(i.focus.xy, i.focus.xy);
+        // If k scales direction to the circle, t = 1 / k.
+        t = a / max(sqrt(max(b * b + a * c, 0.0)) - b, 1e-20);
+    }
+    let first = u32(i.focus.z);
+    let last = first + (u32(i.gy.w) - 1u) * 5u;
+    var lo = first;
+    var hi = last;
+    if (t < ramp_data[first]) {
+        hi = first;
+    } else if (t >= ramp_data[last]) {
+        lo = last;
+    } else {
+        while (hi - lo > 5u) {
+            let mid = lo + ((hi - lo) / 10u) * 5u;
+            if (t < ramp_data[mid]) { hi = mid; } else { lo = mid; }
+        }
+    }
+    let interval = ramp_data[hi] - ramp_data[lo];
+    let weight = select(0.0, clamp((t - ramp_data[lo]) / interval, 0.0, 1.0), interval > 0.0);
+    let color = mix(stop_color(lo), stop_color(hi), weight);
+    return vec4<f32>(color.rgb * color.a, color.a);
 }
 
 fn paint(i: Out) -> vec4<f32> {
     let cov = textureLoad(coverage, vec2<i32>(floor(i.cell)), 0).r;
-    return i.color * cov;
+    if (i.gx.w == 0.0) { return i.color * cov; }
+    return ramp(i) * cov;
 }
 @fragment fn fs(i: Out) -> @location(0) vec4<f32> { return paint(i); }
 // RGBA16F targets store the nearest half of the painted value
@@ -531,6 +636,16 @@ impl Paint {
                     },
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
             ],
         });
         let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -547,9 +662,9 @@ impl Paint {
                     entry_point: Some("vs"),
                     compilation_options: Default::default(),
                     buffers: &[Some(wgpu::VertexBufferLayout {
-                        array_stride: 40,
+                        array_stride: (PAINT_FLOATS * 4) as u64,
                         step_mode: wgpu::VertexStepMode::Instance,
-                        attributes: &wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x2, 2 => Float32x4],
+                        attributes: &wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x2, 2 => Float32x4, 3 => Float32x4, 4 => Float32x4, 5 => Float32x4],
                     })],
                 },
                 primitive: wgpu::PrimitiveState {
@@ -1218,7 +1333,11 @@ impl VectorCache {
         if self.bytes > bytes_room || self.entries.len() > entries_room {
             // Animated content inserts every frame: evicting a sixteenth
             // below the bound lets one LRU pass serve the next inserts.
-            let bytes = if recording { bytes_room } else { bytes_room - bytes_room / 16 };
+            let bytes = if recording {
+                bytes_room
+            } else {
+                bytes_room - bytes_room / 16
+            };
             self.evict(bytes, entries_room - entries_room / 16, false);
         }
         self.bytes += bytes;
@@ -1436,7 +1555,13 @@ impl VectorCache {
         }
         // What the frame's encoder would hold: past its bound, the scenes
         // resolve on their own (which records or submits as it must).
-        let paint_bytes = 16 + cells as u64 * 40;
+        let paint_bytes = paint_size(chosen.iter().flat_map(|(i, layout, _, _)| {
+            let scene = missing[*i].1;
+            layout
+                .cells
+                .iter()
+                .map(move |cell| stop_count(&scene.items[cell.item]))
+        }));
         // A same-format atlas grows to the union of its size and the
         // extent, so the bound is charged what is actually allocated.
         let atlas_dims = match &self.batch_atlas {
@@ -1541,7 +1666,9 @@ impl VectorCache {
         let paint = self.paint.get_or_insert_with(|| Paint::new(device));
         // As `render_scene`, with each scene's region offset on the atlas.
         self.paint_data.clear();
-        self.paint_data.reserve(4 + cells * 10);
+        self.paint_data.reserve((paint_bytes / 4) as usize);
+        let mut gradient_stops = Vec::new();
+        let stop_offset = 4 + cells * PAINT_FLOATS;
         self.paint_data
             .extend_from_slice(&[atlas.width as f32, atlas.height as f32, 0.0, 0.0]);
         for (i, l, (px, py), (ox, oy)) in &chosen {
@@ -1555,10 +1682,19 @@ impl VectorCache {
                     (c.x + px) as f32,
                     (c.y + py) as f32,
                 ]);
-                self.paint_data
-                    .extend_from_slice(&scene.items[c.item].premultiplied());
+                push_paint(
+                    &mut self.paint_data,
+                    &mut gradient_stops,
+                    stop_offset,
+                    &scene.items[c.item],
+                    kurbo::Vec2::new(
+                        f64::from(rect.x) - f64::from(*ox),
+                        f64::from(rect.y) - f64::from(*oy),
+                    ),
+                );
             }
         }
+        self.paint_data.extend(gradient_stops);
         let bytes = crate::composite::gaussian::f32_bytes(&self.paint_data);
         let Ok(paint_slot) = self.frame_slots.next_paint(device, bytes.len() as u64) else {
             return 0;
@@ -1585,6 +1721,14 @@ impl VectorCache {
                             buffer: paint_buffer,
                             offset: 0,
                             size: std::num::NonZeroU64::new(16),
+                        }),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                            buffer: paint_buffer,
+                            offset: 0,
+                            size: std::num::NonZeroU64::new(bytes.len() as u64),
                         }),
                     },
                 ],
@@ -1736,7 +1880,12 @@ impl VectorCache {
         // holds: input slots, page and value growth (the replaced ones stay
         // held), and paint data. Past the bound, the scene records and
         // submits on its own.
-        let paint_bytes = 16 + layout.cells.len() as u64 * 40;
+        let paint_bytes = paint_size(
+            layout
+                .cells
+                .iter()
+                .map(|c| stop_count(&scene.items[c.item])),
+        );
         let mut adds = self.frame_slots.paint_growth(paint_bytes);
         for (i, &(w, h)) in layout.pages.iter().enumerate() {
             self.scene_batch.reset_transformed(&page_items(i));
@@ -1814,7 +1963,9 @@ impl VectorCache {
         // Uniform globals and every instance's paint data are one upload.
         // The first 16 bytes are the uniform; the vertex slice starts there.
         self.paint_data.clear();
-        self.paint_data.reserve(4 + layout.cells.len() * 10);
+        self.paint_data.reserve((paint_bytes / 4) as usize);
+        let mut gradient_stops = Vec::new();
+        let stop_offset = 4 + layout.cells.len() * PAINT_FLOATS;
         self.paint_data
             .extend_from_slice(&[rect.width as f32, rect.height as f32, 0.0, 0.0]);
         for c in &layout.cells {
@@ -1827,8 +1978,15 @@ impl VectorCache {
                 c.x as f32,
                 c.y as f32,
             ]);
-            self.paint_data.extend_from_slice(&item.premultiplied());
+            push_paint(
+                &mut self.paint_data,
+                &mut gradient_stops,
+                stop_offset,
+                item,
+                kurbo::Vec2::new(f64::from(rect.x), f64::from(rect.y)),
+            );
         }
+        self.paint_data.extend(gradient_stops);
         let bytes = crate::composite::gaussian::f32_bytes(&self.paint_data);
         let paint_slot = slots.next_paint(device, bytes.len() as u64)?;
         let paint_buffer = &slots.paints[paint_slot].0;
@@ -1886,6 +2044,14 @@ impl VectorCache {
                                     buffer: paint_buffer,
                                     offset: 0,
                                     size: std::num::NonZeroU64::new(16),
+                                }),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 2,
+                                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                                    buffer: paint_buffer,
+                                    offset: 0,
+                                    size: std::num::NonZeroU64::new(bytes.len() as u64),
                                 }),
                             },
                         ],

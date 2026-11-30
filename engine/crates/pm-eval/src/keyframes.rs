@@ -41,7 +41,10 @@
 
 use std::sync::{Arc, OnceLock};
 
-use pm_model::{Node, NodeKind};
+use pm_model::{
+    Node, NodeKind,
+    schema::{Codec, PathGeometry, PathMorph},
+};
 
 use crate::easing::{SpringConfig, SpringTables, bezier, handles, spring_lookup};
 use crate::js_sem::{self, JsResult, JsThrow, JsValue};
@@ -667,9 +670,61 @@ impl PreparedTrack {
             )),
             PreparedTrack::Throws(e) => Err(e.clone()),
             PreparedTrack::Temporal(track) => Ok(track.value(t)),
-            PreparedTrack::Discrete => discrete(keys, t, interpolate_color, springs),
+            PreparedTrack::Discrete => {
+                if let Some(path) = path_keyframe(keys, t) {
+                    Ok(path)
+                } else {
+                    discrete(keys, t, interpolate_color, springs)
+                }
+            }
         }
     }
+}
+
+/// Path keys use the standard easing curve on a normalized 0–1 segment.
+fn path_keyframe(keys: &[Node], time: f64) -> Option<JsValue> {
+    let value = |key: &Node| -> Option<PathGeometry> {
+        let stored = node::member(Some(key), "v")?;
+        node::member(Some(stored), "contours")?;
+        PathGeometry::decode(stored.to_value()).ok()
+    };
+    let first = keys.first()?;
+    if node::member(node::member(Some(first), "v"), "contours").is_none() {
+        return None;
+    }
+    let time_of = |key: &Node| node::number(node::member(Some(key), "t")).unwrap_or(0.0);
+    let hi = keys.partition_point(|key| time_of(key) <= time);
+    let result = if hi == 0 {
+        value(first)?
+    } else if hi == keys.len() || time == time_of(&keys[hi - 1]) {
+        value(&keys[hi - 1])?
+    } else {
+        let a = &keys[hi - 1];
+        let b = &keys[hi];
+        let scalar = |key: &Node, v: f64| {
+            let mut source = key.to_value();
+            if let Some(fields) = source.as_object_mut() {
+                fields.insert("v", pm_model::Value::Number(v));
+            }
+            Node::from_value(source, 0)
+        };
+        let normalized = [scalar(a, 0.0), scalar(b, 1.0)];
+        let curve = Curve::new(
+            &adopt_key(&normalized, 0),
+            &adopt_key(&normalized, 1),
+            crate::easing::shared_spring_table,
+        );
+        let amount = curve.value_number(time, 0.0);
+        let from = value(a)?;
+        if amount == 0.0 {
+            from
+        } else {
+            let morph =
+                node::member(Some(a), "morph").and_then(|m| PathMorph::decode(m.to_value()).ok());
+            pm_vector::edit::interpolate(&from, &value(b)?, amount, morph.as_ref())
+        }
+    };
+    Some(JsValue::Object(Box::new(result.encode())))
 }
 
 /// `evalKfs(kf, t, interpolateColor)` without caching.
