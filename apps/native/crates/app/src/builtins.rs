@@ -652,7 +652,7 @@ impl Controller {
             }
         };
         runtime.set_presets_folder(&self.mcp.profile);
-        let mut environment = pm_agents::launch::Environment::current(
+        let environment = pm_agents::launch::Environment::current(
             self.mcp.profile.clone(),
             pm_mcp::catalog::names(),
             pm_mcp::catalog::composition_names(),
@@ -666,21 +666,10 @@ impl Controller {
                     .get("PM_AERO_DEV")
                     .is_some_and(|value| value == "1")
                     || self.mcp.profile.join("aero-dev").is_file()));
-        // Aero ships: it runs only on Powermove inference, the Powermove
-        // account's Aerolite plan.
-        environment.aero = Some(crate::mcp::aero_launcher());
-        environment.powermove = crate::cloud::aero_account(cx);
+        let profile = self.mcp.profile.clone();
+        let (environment, open) =
+            agent_environment(environment, crate::cloud::aero_account(cx), switch, profile);
         self.builtins.providers = switch;
-        environment.compatible = Some(Arc::new(crate::providers::Chat {
-            profile: self.mcp.profile.clone(),
-        }));
-        // Settings › Providers' Keychain and network only with the switch on:
-        // with it off, nothing new is read or fetched (P1-5).
-        let open = if switch {
-            crate::provider_keys::attach(&mut environment)
-        } else {
-            Arc::new(pm_agents::account::open_in_browser)
-        };
         runtime.set_agent_environment(environment, open);
         let observation_kernel = self.kernel.clone();
         runtime.set_agent_capture(Arc::new(move |project, document, revision, time| {
@@ -6491,5 +6480,49 @@ impl Render for PanelBody {
                     .clone()
                     .cached(StyleRefinement::default().w_full().h(px(self.height))),
             )
+    }
+}
+
+/// What every agent gets to run with. Aero ships (it runs only on Powermove
+/// inference, the Powermove account's Aerolite plan, and reaches it through
+/// the network client); the development switch adds Settings › Providers:
+/// the person's own keys behind the Keychain door. 2.0.6 attached the
+/// network client only with the switch on, so Aero couldn't start in
+/// shipped builds.
+pub(crate) fn agent_environment(
+    mut environment: pm_agents::launch::Environment,
+    powermove: Option<Arc<dyn pm_agents::inference::PowermoveAccount>>,
+    switch: bool,
+    profile: std::path::PathBuf,
+) -> (pm_agents::launch::Environment, Arc<pm_agents::account::Opener>) {
+    environment.aero = Some(crate::mcp::aero_launcher());
+    environment.powermove = powermove;
+    crate::provider_keys::attach_network(&mut environment);
+    environment.compatible = Some(Arc::new(crate::providers::Chat { profile }));
+    // Settings › Providers' Keychain only with the switch on: with it off,
+    // nothing new is read (P1-5).
+    let open = if switch {
+        crate::provider_keys::attach(&mut environment)
+    } else {
+        Arc::new(pm_agents::account::open_in_browser)
+    };
+    (environment, open)
+}
+
+#[cfg(test)]
+mod agent_environment_tests {
+    /// A shipping build (switch off) offers Aero with a network client to
+    /// reach Powermove, and keeps the person's own keys and the shared OpenAI
+    /// sign-in's broker off.
+    #[test]
+    fn shipping_builds_give_aero_a_network_client_and_keep_keys_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = pm_agents::launch::Environment::current(dir.path().to_path_buf(), vec![], vec![]);
+        let (env, _) = super::agent_environment(base, None, false, dir.path().to_path_buf());
+        assert!(env.aero.is_some(), "Aero is offered");
+        assert!(env.net.is_some(), "Aero can reach Powermove");
+        assert!(env.providers(), "Aero's plan and models are read");
+        assert!(!env.provider_keys(), "no Keychain, key broker or sign-in watcher");
+        assert!(env.secrets.is_none());
     }
 }

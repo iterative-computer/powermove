@@ -234,7 +234,7 @@ impl Accounts {
     /// Switch off: nothing is read. The Keychain is read on a worker, never
     /// on the calling thread.
     pub fn refresh_anthropic(self: &Arc<Self>) {
-        if !self.environment.providers() {
+        if !self.environment.provider_keys() {
             return;
         }
         let (Some(secrets), Some(net)) = (self.environment.secrets.clone(), self.environment.net.clone()) else {
@@ -478,7 +478,7 @@ impl Accounts {
                         Some("Codex couldn’t remove the sign-in. Try Sign Out again.".into());
                     return Ok(status);
                 }
-                if self.environment.providers() {
+                if self.environment.provider_keys() {
                     crate::codex_auth::identity_changed();
                 }
                 self.set_models(Provider::Chatgpt, vec![]);
@@ -534,7 +534,7 @@ impl Accounts {
         // A new sign-in or key is a new identity: turns on the old one end.
         if matches!(job, Job::Connect | Job::ConnectKey)
             && status.state == State::Connected
-            && self.environment.providers()
+            && self.environment.provider_keys()
         {
             crate::codex_auth::identity_changed();
         }

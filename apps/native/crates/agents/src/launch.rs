@@ -304,7 +304,7 @@ impl Environment {
         }
         let mut vars = self.vars.clone();
         vars.insert("CODEX_HOME".into(), home.display().to_string());
-        if self.providers()
+        if self.provider_keys()
             && let Some(net) = self.net.clone()
         {
             let broker = crate::refresh_broker::url(&home.display().to_string(), net)?;
@@ -312,9 +312,16 @@ impl Environment {
         }
         Ok(vars)
     }
-    /// The development switch's Settings › Providers (and the Powermove harness).
+    /// Aero is offered (shipping builds since 2.0.6): its plan and models are
+    /// read from the Powermove account.
     pub fn providers(&self) -> bool {
         self.aero.is_some()
+    }
+    /// The development switch's Settings › Providers: the person's own keys
+    /// (the Keychain door is attached only with the switch on) and the shared
+    /// OpenAI sign-in's broker and watcher. Off in shipping builds.
+    pub fn provider_keys(&self) -> bool {
+        self.secrets.is_some()
     }
 }
 /// An exclusive advisory lock, given up after five seconds.
@@ -487,7 +494,7 @@ pub fn launch(environment: &Environment, mut request: Request) -> Result<Handle,
     }?;
     // A Codex run on the shared OpenAI sign-in stops when that sign-in is
     // signed out or replaced in Settings › Providers.
-    let handle = if environment.providers() && provider == Provider::Chatgpt {
+    let handle = if environment.provider_keys() && provider == Provider::Chatgpt {
         watch_sign_in(handle, request_run)
     } else {
         handle
@@ -563,7 +570,7 @@ fn claude(
     // Settings › Providers' Anthropic key runs Claude Code only when Claude
     // Code says plainly that it is signed out: a status that times out or
     // fails never bills the key (P1-5). Switch off: nothing is read.
-    if env.providers()
+    if env.provider_keys()
         && crate::account::claude_key_fallback(&crate::account::claude_status_of(
             &executable,
             &vars,
