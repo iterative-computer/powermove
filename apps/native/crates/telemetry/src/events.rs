@@ -128,6 +128,10 @@ pub enum StepAction {
     Completed,
     Skipped,
     Back,
+    /// The last step's Join the Discord.
+    Discord,
+    /// The last step's Star Powermove on GitHub.
+    GithubStar,
 }
 
 /// Onboarding step names are the onboarding's own fixed ids (PM-703).
