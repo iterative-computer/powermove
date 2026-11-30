@@ -1092,7 +1092,7 @@ mod tests {
             r#"[{"id":"s","type":"shape","from":0.5,"d":{"paths":[{"id":"p",
             "vertices":[{"id":"first","p":{"x":{"v":0,"kf":[{"t":0,"v":0,"hold":true},{"t":1,"v":10}]},
                 "y":{"v":0,"kf":[{"t":0.5,"v":5},{"t":1.5,"v":15}]}}}],
-            "p":{"closed":{"v":false},"trimEnd":{"v":50},"copies":{"v":3}}
+            "p":{"closed":{"v":false},"trimEnd":{"v":50,"kf":[]},"copies":{"v":3,"kf":[]}}
         }]}}]"#,
         );
         let read = |project: &Value, time| {
@@ -1182,7 +1182,7 @@ mod tests {
     fn repeater_samples_the_previous_stack_at_each_copy_time() {
         let project = project(
             r#"[{"id":"s","type":"shape","from":0,"d":{"paths":[{"id":"p",
-            "p":{"strokeWidth":{"v":2},"path":{"v":{"contours":[]},"kf":[
+            "p":{"strokeWidth":{"v":2,"kf":[]},"path":{"v":{"contours":[]},"kf":[
                 {"t":0,"v":{"contours":[{"closed":false,"points":[{"id":"a","x":0,"y":0},{"id":"b","x":20,"y":0}]}]}},
                 {"t":1,"v":{"contours":[{"closed":false,"points":[{"id":"a","x":0,"y":60},{"id":"b","x":20,"y":60}]}]}}
             ]}}}],"shapeAnimators":[{"id":"r","kind":"repeater","copies":2,"x":30,"fadeEnd":50,"delayFrames":15},
@@ -1210,7 +1210,7 @@ mod tests {
         let transform = r#""from":0,"p":{"position.x":{"v":0},"position.y":{"v":0},"scale.x":{"v":100},"scale.y":{"v":100},"rotation":{"v":0},"skew":{"v":0},"anchor.x":{"v":0},"anchor.y":{"v":0}}"#;
         let layers = format!(
             r#"[{{"id":"s","type":"shape",{transform},"d":{{"paths":[{{"id":"p","p":{{
-            "x":{{"v":25}},"y":{{"v":30}},"path":{{"v":{{"contours":[{{"points":[{{"x":0,"y":0}},{{"x":0,"y":100}}]}}]}},"kf":[]}}
+            "x":{{"v":25,"kf":[]}},"y":{{"v":30,"kf":[]}},"path":{{"v":{{"contours":[{{"points":[{{"x":0,"y":0}},{{"x":0,"y":100}}]}}]}},"kf":[]}}
         }}}}]}}}},{{"id":"f","type":"solid",{transform},"followPath":{{"layerId":"s","pathId":"p","progress":50,"orient":true}}}}]"#
         );
         let project = project(&layers);

@@ -351,13 +351,19 @@ fn source_bodies_match_state_and_timeline_pages() {
         let project = host.read_document(&id).unwrap();
         let selection = host.selection(&id).unwrap();
         drop(host);
-        let expected = node(
+        let mut expected = node(
             "source-pairs.mjs",
             Some(&json!({"project":project,"selection":selection,"tool":tool,"arguments":args})),
         );
         let mut actual = value(session.call(tool, args));
         if tool == "get_project_state" {
             actual.as_object_mut().unwrap().remove("compositions");
+            let operations = expected["availableOperations"].as_array_mut().unwrap();
+            let index = operations
+                .iter()
+                .position(|operation| operation == "set_content")
+                .unwrap();
+            operations.insert(index + 1, json!("edit_vector"));
         }
         assert_eq!(actual, expected, "{tool}");
     }

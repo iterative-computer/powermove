@@ -1515,6 +1515,9 @@ pub fn scene_pixels(
                 };
                 (item.transform * region.path, FillRule::NonZero, cells)
             }
+            ItemStyle::Gradient { .. } => {
+                return Err("The fixture reference expects a solid paint".into());
+            }
         };
         let coverage = fill(&device, rule, cells, w, h);
         // A contour can coincide with a pixel boundary: neither adjoining
