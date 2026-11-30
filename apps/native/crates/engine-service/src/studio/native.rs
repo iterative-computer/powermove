@@ -959,6 +959,7 @@ impl SceneSource for DocumentSource {
                                 emission,
                                 1.,
                                 false,
+                                &bound,
                             );
                         }
                         if bound.emissive {
@@ -1079,6 +1080,7 @@ impl SceneSource for DocumentSource {
                             emission_color,
                             emission_intensity,
                             basic,
+                            &bound,
                         );
                         if bound.emissive {
                             maps::screen(object, index, &mut selected, &mut gpu, basic);
@@ -1154,6 +1156,7 @@ impl SceneSource for DocumentSource {
                         color(p, "emissive", "#000000"),
                         n(p, "emissiveIntensity", 1.),
                         false,
+                        &bound,
                     );
                     if bound.emissive {
                         maps::screen(object, Some(0), &mut material, &mut gpu, false);

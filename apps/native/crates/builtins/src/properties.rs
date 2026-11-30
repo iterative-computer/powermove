@@ -40,9 +40,8 @@ pub struct Properties {
     slots: BTreeMap<String, Vec<Value>>,
     model_parts: BTreeMap<String, Vec<pm_scene3d::geometry::ModelPart>>,
     part_names: BTreeMap<String, String>,
-    /// The model part a viewer double-click focused, `(layer, slot)`, and
-    /// the request number it came with (each request opens its section once).
-    part_focus: Option<(String, u64)>,
+    /// The model part a viewer double-click requested, tracked by request
+    /// number so each request expands its section once.
     part_request: u64,
     /// The registered transitions (v1's transitions-basic and any an
     /// extension adds), for a transition's Type menu and parameter labels.
@@ -68,6 +67,55 @@ const PART_TRANSFORMS: &[(&str, &str, &[&str], &str, f64)] = &[
     ("rotation", "Rotation", &["rx", "ry", "rz"], "°", 1.),
     ("scale", "Scale", &["scale"], "%", 1.),
 ];
+const PART_MATERIAL_FIELDS: &[(&str, &str, Option<(f64, f64, f64)>, &str)] = &[
+    ("color", "Color", None, ""),
+    ("metallic", "Metalness", Some((0., 1., 0.01)), ""),
+    ("roughness", "Roughness", Some((0., 1., 0.01)), ""),
+    ("clearcoat", "Clearcoat", Some((0., 1., 0.01)), ""),
+    ("transmission", "Transmission", Some((0., 1., 0.01)), ""),
+    ("ior", "IOR", Some((1., 2.6, 0.01)), ""),
+    ("emissionColor", "Emission", None, ""),
+    ("emissionIntensity", "Emission Strength", Some((0., 100., 0.1)), ""),
+    ("iridescence", "Iridescence", Some((0., 1200., 10.)), "nm"),
+];
+
+fn part_material_default(
+    object: &Value,
+    slot: Option<&Value>,
+    key: &str,
+    range: Option<(f64, f64, f64)>,
+) -> Value {
+    let material_key = match key {
+        "metallic" => "metalness",
+        "emissionColor" => "emissive",
+        "emissionIntensity" => "emissiveIntensity",
+        _ => key,
+    };
+    let raw = if object["useSourceMaterials"] == true {
+        slot.map(|s| s["values"][key].clone())
+            .unwrap_or(Value::Null)
+    } else {
+        object["material"]["p"][material_key]["v"].clone()
+    };
+    match range {
+        None => {
+            if raw.is_string() {
+                raw
+            } else if key == "emissionColor" {
+                json!("#000000")
+            } else {
+                json!("#FFFFFF")
+            }
+        }
+        Some((min, _, _)) => {
+            if raw.is_number() {
+                raw
+            } else {
+                json!(min)
+            }
+        }
+    }
+}
 
 /// The two transition fields and their slot names.
 const TRANSITION_EDGES: [(&str, &str, pm_kernel::commands::effects::Edge); 2] = [
@@ -189,20 +237,17 @@ impl Properties {
         };
         Ok(json!({"handle":handle,"channels":[id]}))
     }
-    /// The viewer's `focusPart` fact: a new request opens that slot's
-    /// section and marks it; `null` leaves part focus.
+    /// The viewer's `focusPart` fact: a new request opens that slot's section.
     pub fn focus_part(&mut self, fact: &Value) {
-        let (Some(layer), Some(slot), Some(request)) = (
+        let (Some(_layer), Some(slot), Some(request)) = (
             fact["layer"].as_str(),
             fact["slot"].as_u64(),
             fact["seq"].as_u64(),
         ) else {
-            self.part_focus = None;
             return;
         };
         if request != self.part_request {
             self.part_request = request;
-            self.part_focus = Some((layer.to_owned(), slot));
             self.collapsed.insert(format!("3d.part.{slot}"), false);
         }
     }
@@ -212,16 +257,6 @@ impl Properties {
         time: f64,
         playing: bool,
     ) -> Result<Value, String> {
-        // Leaving the model leaves its part (Electron's scene3d api.ts): a
-        // selection that changes to anything but the model alone.
-        if self.selection != model.selected_layers()
-            && self
-                .part_focus
-                .as_ref()
-                .is_some_and(|(layer, _)| model.selected_layers() != [layer.clone()])
-        {
-            self.part_focus = None;
-        }
         if self.document != Some(model.document_id()) || self.selection != model.selected_layers() {
             self.adapter.retire();
             self.handles.clear();
@@ -1833,22 +1868,7 @@ impl Properties {
             let title = "Part Material";
             let stored = &object["sourceMaterialProperties"][index.to_string()];
             let mut rows = vec![];
-            for (key, label, range, unit) in [
-                ("color", "Color", None, ""),
-                ("metallic", "Metalness", Some((0., 1., 0.01)), ""),
-                ("roughness", "Roughness", Some((0., 1., 0.01)), ""),
-                ("clearcoat", "Clearcoat", Some((0., 1., 0.01)), ""),
-                ("transmission", "Transmission", Some((0., 1., 0.01)), ""),
-                ("ior", "IOR", Some((1., 2.6, 0.01)), ""),
-                ("emissionColor", "Emission", None, ""),
-                (
-                    "emissionIntensity",
-                    "Emission Strength",
-                    Some((0., 100., 0.1)),
-                    "",
-                ),
-                ("iridescence", "Iridescence", Some((0., 1200., 10.)), "nm"),
-            ] {
+            for &(key, label, range, unit) in PART_MATERIAL_FIELDS {
                 let path = format!("mi.{index}.{key}");
                 let control_id = format!("3d.part.{index}.{key}");
                 let keep_control = self.handles.contains_key(&control_id);
@@ -1885,29 +1905,17 @@ impl Properties {
                         continue;
                     }
                 }
-                // Not overridden yet: the part's own value; the first edit
-                // creates the override.
+                // Not overridden yet: the part's own value; the first edit or
+                // keyframe creates the sparse override channel.
                 let lease = self.control_lease(&control_id);
-                let material_key = match key {
-                    "metallic" => "metalness",
-                    "emissionColor" => "emissive",
-                    "emissionIntensity" => "emissiveIntensity",
-                    _ => key,
-                };
-                let value = if object["useSourceMaterials"] == true {
-                    slot["values"][key].clone()
-                } else {
-                    object["material"]["p"][material_key]["v"].clone()
-                };
+                let value = part_material_default(object, Some(&slot), key, range);
                 let control = match range {
-                    None => {
-                        json!({"kind":"colour","binding":lease,"value":if value.is_string() { value } else { json!("#FFFFFF") }})
-                    }
+                    None => json!({"kind":"colour","binding":lease,"value":value}),
                     Some((min, max, step)) => {
-                        json!({"kind":"number","axes":[{"binding":lease,"value":if value.is_number() { value } else { json!(min) },"unit":unit,"step":step,"precision":2,"min":min,"max":max}]})
+                        json!({"kind":"number","axes":[{"binding":lease,"value":value,"unit":unit,"step":step,"precision":2,"min":min,"max":max}]})
                     }
                 };
-                rows.push(json!({"id":control_id,"label":label,"locked":locked,"animation":null,"control":control}));
+                rows.push(json!({"id":control_id,"label":label,"locked":locked,"animation":"static","control":control}));
             }
             // AE 27: a layer, group or composition as the part's material.
             let mut options = vec![json!({"v":null,"label":"None"})];
@@ -1920,12 +1928,8 @@ impl Properties {
             rows.push(json!({"id":id,"label":"Color Map","locked":locked,"animation":null,"control":{"kind":"choice","binding":lease,"value":value,"options":options}}));
             let id = format!("3d.part.{index}");
             let collapsed = self.collapsed.get(&id).copied().unwrap_or(false);
-            let focused = self
-                .part_focus
-                .as_ref()
-                .is_some_and(|(l, s)| l == layer && *s == index);
             sections.push(
-                json!({"id":id,"title":title,"collapsed":collapsed,"focused":focused,"rows":rows}),
+                json!({"id":id,"title":title,"collapsed":collapsed,"focused":false,"rows":rows}),
             );
         }
         Ok(sections)
@@ -4113,6 +4117,73 @@ impl Properties {
                 )));
             }
         }
+        // Unstored Part Material rows (`3d.part.<slot>.<prop>`) materialize
+        // their sparse `mi.<slot>.<prop>` channel and insert their first key in
+        // a single undoable transaction when keyed from the diamond or menu.
+        if let Some((idx_str, prop)) = row
+            .strip_prefix("3d.part.")
+            .and_then(|rest| rest.split_once('.'))
+            && let Ok(index) = idx_str.parse::<u64>()
+            && let Some(&(_, label, range, _)) = PART_MATERIAL_FIELDS
+                .iter()
+                .find(|spec| spec.0 == prop)
+            && (intent["type"] == "key"
+                || matches!(
+                    intent["action"].as_str(),
+                    Some("add-key" | "remove-animation" | "reset")
+                ))
+        {
+            let layer = model.primary().ok_or("No selected layer")?.to_owned();
+            let record = super::data::wire(&model.layer(&layer).map_err(|e| e.to_string())?);
+            let object = &record["d"]["data"]["object"];
+            let stored = object["sourceMaterialProperties"][idx_str]
+                .get(prop)
+                .is_some();
+            if !stored {
+                if !model.editable(&layer) {
+                    return Err("Locked layers can’t be edited.".into());
+                }
+                let clear_or_reset = intent["removeAnimation"] == true
+                    || matches!(intent["action"].as_str(), Some("remove-animation" | "reset"));
+                if clear_or_reset {
+                    return Ok(None);
+                }
+                let asset = object["source"]["assetId"].as_str();
+                let slot = asset
+                    .and_then(|id| self.slots.get(id))
+                    .and_then(|slots| slots.iter().find(|s| s["index"].as_u64() == Some(index)));
+                let default_value = part_material_default(object, slot, prop, range);
+                let default_model = super::data::model(&default_value)?;
+                let (_, mut commands) = pm_panel_studio3d::properties::command(
+                    model.published(),
+                    time,
+                    &format!("part.{index}.{prop}"),
+                    default_value,
+                )
+                .map_err(|e| e.to_string())?;
+                let channel = format!("mi.{index}.{prop}");
+                commands.push(
+                    pm_kernel::KeyframeCommand::Add {
+                        layer_id: layer.clone(),
+                        channel: channel.clone(),
+                        time,
+                        key_id: pm_kernel::new_id("kf"),
+                        value: Some(default_model),
+                    }
+                    .into(),
+                );
+                self.commands
+                    .push(("timeline.focusGraph".into(), vec![json!(layer), json!(channel)]));
+                return Ok(Some(Request::new(
+                    caller,
+                    pm_kernel::Call::Transact {
+                        label: Some(format!("Add keyframe for {label}")),
+                        expected_revision: Some(model.revision()),
+                        body: pm_kernel::WriteBody::Commands(commands),
+                    },
+                )));
+            }
+        }
         // Part material and extrusion surface rows kept under their initial
         // 3d.part.* / 3d.extrude.* row id after their first edit still expose
         // keyframe/expression actions via their underlying mi.* / ms.* channel.
@@ -4243,8 +4314,9 @@ impl Properties {
             && result.is_ok()
             && let Some(layer) = model.primary()
         {
+            let focus_path = synthetic_channel.as_deref().unwrap_or(path);
             self.commands
-                .push(("timeline.focusGraph".into(), vec![json!(layer), json!(path)]));
+                .push(("timeline.focusGraph".into(), vec![json!(layer), json!(focus_path)]));
         }
         if has_group {
             self.adapter.dispose(handle);
