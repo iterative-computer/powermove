@@ -127,6 +127,7 @@ fn read_layer_from(
             layer: id,
             kind: info.kind,
             name: info.name,
+            preset: false,
             locked: true,
             world: [1., 0., 0., 1., 0., 0.],
             targets: vec![],
@@ -137,16 +138,23 @@ fn read_layer_from(
         pm_kernel::model::layer_at(root, &pm_kernel::model::find_layer(root, &id)?)?.to_value();
     let layer = &layer;
     let loc = pm_kernel::model::find_layer(root, &id)?;
+    let preset = info.kind == "shape"
+        && layer
+            .get("d")
+            .and_then(|d| d.get("paths"))
+            .and_then(Value::as_array)
+            .is_none_or(Vec::is_empty);
     // Off main, through the project's font-fed mirror.
     let (world, targets, animation) = crate::text_host::query(p, |q| {
         let world = q.world_matrix(None, &id, time)?;
         // Static channels read as stored; animated ones through `evP`, which
         // evaluates a structured channel (`g.…`, `mp.…`) with its keys.
         let mut evaluate = |prop: &Value, key: &str| {
-            let animated = prop
-                .get("kf")
-                .and_then(Value::as_array)
-                .is_some_and(|k| !k.is_empty())
+            let animated = prop.get("legacyShape").is_some_and(Value::is_truthy)
+                || prop
+                    .get("kf")
+                    .and_then(Value::as_array)
+                    .is_some_and(|k| !k.is_empty())
                 || prop
                     .get("expr")
                     .and_then(Value::as_str)
@@ -327,6 +335,7 @@ fn read_layer_from(
         layer: id,
         kind: info.kind,
         name: info.name,
+        preset,
         locked: false,
         world,
         targets,

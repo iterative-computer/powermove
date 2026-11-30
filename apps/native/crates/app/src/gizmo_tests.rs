@@ -4762,3 +4762,34 @@ fn vector_pen_undo_removes_the_last_point_and_keeps_drawing(cx: &mut TestAppCont
     assert_eq!(s.surface.read_with(&s.vcx, |g, _| g.pen_paths()), [3]);
     assert!(s.recorder.commands.borrow().is_empty());
 }
+
+#[gpui::test]
+fn vector_pen_adds_a_path_without_replacing_a_shape_preset(cx: &mut TestAppContext) {
+    let project = project_of("shape").replace(r#""d":{"w":100,"h":100}"#, r##""d":{"shape":"rect","color":"#b0d0e8","w":100,"h":100}"##);
+    let mut s = stage_on(cx, &project);
+    s.recorder.tool.set(Some(Tool::Pen));
+    let before = s.rig.kernel.published(PROJECT).unwrap().history.entries;
+    let pos = s.point_of([330., 100.]);
+    s.vcx.simulate_click(pos, Modifiers::none());
+    s.refresh(cx);
+    assert!(s.recorder.reports.borrow().is_empty(), "{:?}", s.recorder.reports.borrow());
+    let paths = s.surface.read_with(&s.vcx, |g, _| g.pen_paths());
+    assert_eq!(paths, [4, 1], "the original rectangle and the new path coexist");
+    assert_eq!(s.rig.kernel.published(PROJECT).unwrap().history.entries, before + 1);
+    s.undo(cx);
+    let layer = layer_value(&s.rig.kernel, "l0").unwrap();
+    assert!(layer.get("d").unwrap().get("paths").is_none_or(|paths| paths.as_array().unwrap().is_empty()));
+}
+
+#[gpui::test]
+fn vector_edit_points_opens_the_outline_of_a_shape_preset(cx: &mut TestAppContext) {
+    let project = project_of("shape").replace(r#""d":{"w":100,"h":100}"#, r##""d":{"shape":"ellipse","color":"#b0d0e8","w":100,"h":100}"##);
+    let mut s = stage_on(cx, &project);
+    s.recorder.tool.set(Some(Tool::EditPoints));
+    s.refresh(cx);
+    assert!(s.recorder.reports.borrow().is_empty(), "{:?}", s.recorder.reports.borrow());
+    assert_eq!(s.surface.read_with(&s.vcx, |g, _| g.pen_paths()), [4]);
+    let layer = layer_value(&s.rig.kernel, "l0").unwrap();
+    let path = layer.get("d").unwrap().get("paths").unwrap().as_array().unwrap().first().unwrap();
+    assert!(pen_geometry(path).is_some_and(closed_somewhere));
+}

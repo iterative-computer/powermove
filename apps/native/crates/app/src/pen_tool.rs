@@ -79,6 +79,7 @@ pub struct PenPose {
     pub layer: String,
     pub kind: String,
     name: String,
+    preset: bool,
     /// Locked layers (or inside locked groups) take no path edits.
     pub locked: bool,
     /// Layer space → composition, for a new path's first vertex.
@@ -257,6 +258,7 @@ struct DrawGesture {
     target: Target,
     mask: Option<String>,
     add_layer: Option<AddLayer>,
+    preset: Option<String>,
     start: [f64; 2],
     point: [f64; 2],
     raw_handle: [f64; 2],
@@ -452,6 +454,7 @@ impl GizmoSurface {
             self.pen_selection = None;
             self.pen_pointer = None;
             self.pen_target_request = None;
+            self.pen_conversion = None;
             self.pen_point_history = None;
             self.pen_added_key = None;
             self.pen_snaps = None;
@@ -547,6 +550,24 @@ impl GizmoSurface {
                 s.pen = pose;
                 let needs_facts = old_matrix != s.pen_matrix();
                 s.pen_ready = !own_work;
+                if tool.edits_points()
+                    && !own_work
+                    && let Some(layer) = s
+                        .pen
+                        .as_ref()
+                        .filter(|p| p.preset)
+                        .map(|pose| pose.layer.clone())
+                    && s.pen_conversion.as_ref() != Some(&(layer.clone(), revision))
+                {
+                    s.pen_conversion = Some((layer.clone(), revision));
+                    let command = VectorCommand::ConvertShape {
+                        layer_id: layer,
+                        path_id: new_id("path"),
+                        time,
+                    };
+                    s.pen_transact("Convert shape to path", vec![command.into()], None, cx);
+                    return;
+                }
                 if !own_work {
                     s.reconcile_points(cx);
                 }
@@ -1051,6 +1072,7 @@ impl GizmoSurface {
         };
         inverse_point(&target.matrix, point)?;
         Some(DrawGesture {
+            preset: selected.filter(|pose| pose.preset).map(|_| new_id("path")),
             drawing,
             target,
             mask,
@@ -1502,12 +1524,23 @@ impl GizmoSurface {
             target,
             mask,
             add_layer,
+            preset,
             ..
         } = drawing;
         let mut commands = vec![];
         let select = add_layer.as_ref().map(|layer| layer.id.clone());
         if let Some(layer) = add_layer {
             commands.push(LayerCommand::Add(Box::new(layer)).into());
+        }
+        if let Some(path_id) = preset {
+            commands.push(
+                VectorCommand::ConvertShape {
+                    layer_id: drawing.layer.clone(),
+                    path_id,
+                    time,
+                }
+                .into(),
+            );
         }
         if target.vertices.is_empty() {
             commands.push(
@@ -1949,6 +1982,7 @@ mod tests {
             target: target(vec![]),
             mask: None,
             add_layer: None,
+            preset: None,
             start: [10., 10.],
             point: [10., 10.],
             raw_handle: [0.; 2],
