@@ -43,6 +43,9 @@ fn key_only_label(command: &str, args: &[Value]) -> Option<String> {
         "toggleLayerStrips" => "Show Layer Bars".into(),
         "timeline.tool:split" => "Split Tool".into(),
         "renameLayer" => "Rename Layer".into(),
+        "vector.morphMenu" => "Morph to Shape…".into(),
+        "vector.addAnimator" => "Add Vector Animator".into(),
+        "vector.panelKeyPath" => "Key Path from a Panel".into(),
         "newCamera" => "New Camera".into(),
         "studio.view" => {
             let action = args.first().and_then(Value::as_str).unwrap_or("");

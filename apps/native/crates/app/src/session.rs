@@ -2678,6 +2678,9 @@ impl Controller {
                 true
             }
             Clipboard::Layers(layers) => {
+                if self.paste_shape_as_morph(&layers.layers, cx) {
+                    return true;
+                }
                 let Some(plan) = self.published.as_ref().and_then(|p| layers.paste(p, time)) else {
                     return false;
                 };
@@ -4932,6 +4935,9 @@ impl Controller {
                 }
             }
             return true;
+        }
+        if matches!(cmd.name.as_str(), "vector.seek" | "vector.panelKeyPath" | "vector.addAnimator" | "vector.morphMenu") {
+            return self.panel_vector_command(&cmd.name, &cmd.args, cmd.token.is_some(), window, cx);
         }
         match cmd.name.as_str() {
             "timeline.parentMenu" => {

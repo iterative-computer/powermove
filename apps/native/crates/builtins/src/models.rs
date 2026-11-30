@@ -295,6 +295,9 @@ impl Backend {
         let time = self.time();
         let playing = self.native.facts["playing"].as_bool().unwrap_or(false);
         self.native.properties.failures = self.native.facts["layerFailures"].clone();
+        self.native.properties.vector_selection(&self.native.facts["vectorEdit"]);
+        self.native.properties.vector_ghosts = self.native.facts["vectorGhosts"].clone();
+        self.native.properties.svg_changed = self.native.facts["svgChanged"].clone();
         self.native
             .properties
             .focus_part(&self.native.facts["focusPart"]);
@@ -479,6 +482,11 @@ impl Backend {
                     numeric.push(number);
                     values.push(match value.as_f64() {
                         Some(n) => readout(n),
+                        None if value["contours"].is_array() => {
+                            let points: usize = value["contours"].as_array().into_iter().flatten()
+                                .map(|contour| contour["points"].as_array().map_or(0, Vec::len)).sum();
+                            format!("{points} {}", if points == 1 { "point" } else { "points" })
+                        }
                         None => value.to_string(),
                     });
                     animated |= state.animated;
@@ -2235,6 +2243,7 @@ impl Backend {
         }
         let value = match command {
             "panel.inspector" => {
+                self.native.properties.vector_selection(&self.native.facts["vectorEdit"]);
                 let request = self.native.properties.intent(
                     self.model.as_mut().ok_or("No open project")?,
                     self.caller,
@@ -2252,6 +2261,7 @@ impl Backend {
                 self.inspector_snapshot()?
             }
             "panel.binding" => {
+                self.native.properties.vector_selection(&self.native.facts["vectorEdit"]);
                 let handle = args["handle"].as_str().ok_or("binding handle")?;
                 if self.native.fields.contains_key(handle) {
                     return Err(

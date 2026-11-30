@@ -74,6 +74,7 @@ export type Control =
   | ({ kind: "toggle" } & Field<boolean>)
   | ({ kind: "colour"; hexBinding?: Binding; hex?: string } & Field<string>)
   | ({ kind: "fill"; description: string } & Field<Json>)
+  | { kind: "gradient"; start: string; end: string }
   | ({ kind: "segmented"; options: SegmentOption[] } & Field<string>)
   /** A read-only fact in the value column (`Font  Not installed`). */
   | { kind: "status"; value: string };
@@ -91,6 +92,24 @@ export interface Row {
   separateDimensions?: boolean;
   expression?: { binding: Binding; source: string; error: string | null };
   error?: { kind: "number" } | { kind: "range"; min: number; max: number };
+  /** Whole-path keys use the same diamond in the trailing slot. */
+  pathNavigation?: { previous?: number; next?: number };
+  stepper?: string;
+  keyTrailing?: boolean;
+  pointPosition?: boolean;
+}
+export interface VectorAction {
+  id: string;
+  label: string;
+  value?: Json;
+  disabled?: boolean;
+}
+export interface VectorAnimator {
+  id: string;
+  name: string;
+  live?: boolean;
+  repeater?: boolean;
+  rows: Row[];
 }
 export type SectionAction =
   | "mask"
@@ -155,12 +174,26 @@ export interface Section {
   /** The imported-model part a viewer double-click picked. */
   focused?: boolean;
   parts?: PartsSectionData;
+  /** The source link for an editable SVG group. */
+  vectorSource?: { fileName: string; changed: boolean };
+  vectorActions?: VectorAction[];
+  vectorAnimators?: VectorAnimator[];
+  vectorMenu?: AnimatorAddItem[];
+  vectorPathChoices?: AnimatorAddItem[];
+  vectorDisclosure?: Section;
+  morph?: { from: MorphShape; to: MorphShape };
+}
+export interface MorphShape {
+  name: string;
+  points: number;
+  contours: { closed: boolean; points: number[][] }[];
 }
 export interface InspectorSnapshot {
   target: Target;
   /** Already ordered, applicable rows only. Mixed state computed by the model
    * for visible properties, never by walking selected layers in the view. */
   sections: Section[];
+  vectorPicker?: AnimatorAddItem[];
   playing: boolean;
   time: number;
 }
@@ -195,6 +228,7 @@ export type Intent =
   | { type: "remove-animator"; animator: string }
   | { type: "add-animator-property"; animator: string; item: string }
   | { type: "remove-mask"; mask: string }
+  | { type: "vector-action"; action: string; value?: Json }
   | { type: "set-value"; row: string; value: Json };
 export type ModelOperation = Extract<
   HostOperation,
@@ -221,6 +255,7 @@ export type NativeRequest =
   | { type: "new-layer-menu"; anchor: number; items: (string | null)[] }
   | { type: "row-menu"; anchor: number; row: string; items: MenuItem[] }
   | { type: "animator-menu"; anchor: number; items: AnimatorPreset[] }
+  | { type: "vector-menu"; anchor: number; items: AnimatorAddItem[] }
   | {
       type: "animator-add-menu";
       anchor: number;
@@ -252,11 +287,16 @@ export function sectionRows(section: Section): Row[] {
   return [
     ...section.rows,
     ...(section.animators ?? []).flatMap((animator) => animator.rows),
+    ...(section.vectorAnimators ?? []).flatMap((animator) => animator.rows),
     ...(section.masks ?? []).flatMap((mask) => mask.rows),
+    ...(section.vectorDisclosure && !section.vectorDisclosure.collapsed
+      ? sectionRows(section.vectorDisclosure)
+      : []),
   ];
 }
 export function rowBindings(row: Row): Binding[] {
-  if (row.control.kind === "status") return [];
+  if (row.control.kind === "status" || row.control.kind === "gradient")
+    return [];
   const fields = "axes" in row.control ? row.control.axes : [row.control];
   return [
     ...fields.map((field) => field.binding),

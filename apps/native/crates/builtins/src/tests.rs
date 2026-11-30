@@ -2825,6 +2825,7 @@ mod effect_delta;
 mod effect_registry;
 mod expressions;
 mod text_animators;
+mod vector_panels;
 mod trim_paths;
 
 mod precomp_delta;

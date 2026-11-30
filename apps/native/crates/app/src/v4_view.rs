@@ -4620,6 +4620,9 @@ impl SurfaceView {
         if node.hover_group {
             children.push(self.hover_probe(id, cx));
         }
+        if let Some(thumbnail) = &node.vector_thumbnail {
+            children.push(thumbnail.clone().element(&self.table.tokens));
+        }
         self.element_close(id, element, children, window, cx)
     }
     /// A split pill's row (`pm_shell::pill`): the hover wash that stands on
@@ -6157,21 +6160,25 @@ impl SurfaceView {
             let panel = self.publication.panel.clone();
             let own = move |drag: &PanelDrag| drag.panel == panel;
             let own_over = own.clone();
-            let effect_target = node
+            let vector_target = node.semantic.as_ref().is_some_and(|s| s.starts_with("vector-animator:"));
+            let stack_target = vector_target || node
                 .semantic
                 .as_ref()
                 .is_some_and(|s| s.starts_with("layer-effects:effect:"));
+            if !vector_target {
+                element = element
+                    .on_drag_over::<ExternalPaths>(move |style, _, _, _| style.bg(target))
+                    .on_drop(cx.listener(move |v, paths: &ExternalPaths, window, cx| {
+                        cx.stop_propagation();
+                        let detail = file_drop(paths.paths(), window.modifiers().alt);
+                        let received = gpui_macos::ReceivedDrop::for_paths(paths.paths());
+                        v.send_with_drop(id, "drop", detail, received, cx);
+                    }));
+            }
             element = element
-                .on_drag_over::<ExternalPaths>(move |style, _, _, _| style.bg(target))
-                .on_drop(cx.listener(move |v, paths: &ExternalPaths, window, cx| {
-                    cx.stop_propagation();
-                    let detail = file_drop(paths.paths(), window.modifiers().alt);
-                    let received = gpui_macos::ReceivedDrop::for_paths(paths.paths());
-                    v.send_with_drop(id, "drop", detail, received, cx);
-                }))
                 .on_drag_move(
                     cx.listener(move |v, event: &DragMoveEvent<PanelDrag>, _, cx| {
-                        if effect_target
+                        if stack_target
                             && event.drag(cx).panel == v.publication.panel
                             && event.bounds.contains(&event.event.position)
                         {
@@ -6227,7 +6234,7 @@ impl SurfaceView {
                         return;
                     }
                     cx.stop_propagation();
-                    let y = if effect_target {
+                    let y = if stack_target {
                         v.anchor_bounds(id).map(|bounds| {
                             f64::from(
                                 f32::from(window.mouse_position().y - bounds.origin.y)
@@ -6527,6 +6534,23 @@ impl SurfaceView {
             .iter()
             .find(|(_, h)| h.is_focused(window))
             .map(|(id, _)| *id)
+    }
+
+    pub(crate) fn activate_panel_control(
+        &mut self, semantic: &str, window: &mut Window, cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(id) = self.prepared.semantics.get(semantic).copied() else {
+            return false;
+        };
+        if self.publication.surface.node(id).is_none_or(|node| node.props.get("disabled") == Some(&Value::Bool(true))) {
+            return false;
+        }
+        self.activate(id, EventDetail::default(), window, cx);
+        true
+    }
+
+    pub(crate) fn key_vector_point_path(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        self.activate_panel_control("key:vector-point.position", window, cx)
     }
     /// The native shortcut queue runs before GPUI keydown. Forward Delete
     /// to the effect list when this panel owns keyboard focus.

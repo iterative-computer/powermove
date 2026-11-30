@@ -7,6 +7,7 @@ import {
   ColourWell,
   DisclosureGroup,
   EmptyState,
+  GradientBar,
   InspectorRow,
   NumberField,
   PopUpButton,
@@ -23,10 +24,14 @@ import type {
   Finish,
   Binding,
   MenuItem,
+  MorphShape,
   PartsSectionData,
   Row,
   RowAction,
+  Section,
   SectionAction,
+  VectorAction,
+  VectorAnimator,
 } from "./contracts";
 import { InspectorSession } from "./session";
 
@@ -318,23 +323,41 @@ function Field({
   if (fields)
     return (
       <>
-        {fields.map((axis, index) => (
-          <NumberField
-            key={axis.axis ?? index}
-            id={`value:${row.id}:${axis.axis ?? index}`}
-            label={axis.axis ? `${row.label} ${axis.axis}` : row.label}
-            binding={axis.binding.handle}
-            value={axis.value}
-            mixed={axis.mixed}
-            disabled={disabled(axis.binding, axis.disabled)}
-            unit={axis.unit}
-            step={axis.step}
-            precision={axis.precision}
-            min={axis.min}
-            max={axis.max}
-            style={style}
-          />
-        ))}
+        {fields.map((axis, index) => {
+          const field = (
+            <NumberField
+              key={axis.axis ?? index}
+              id={`value:${row.id}:${axis.axis ?? index}`}
+              label={axis.axis ? `${row.label} ${axis.axis}` : row.label}
+              binding={axis.binding.handle}
+              value={axis.value}
+              mixed={axis.mixed}
+              disabled={disabled(axis.binding, axis.disabled)}
+              unit={axis.unit}
+              step={axis.step}
+              precision={axis.precision}
+              min={axis.min}
+              max={axis.max}
+              style={style}
+            />
+          );
+          return row.pointPosition ? (
+            <div
+              key={axis.axis ?? index}
+              style={{
+                ...horizontal,
+                flexGrow: 1,
+                minWidth: token("metrics.hit"),
+                gap: token("metrics.pill_inset"),
+              }}
+            >
+              <text style={caption}>{axis.axis}</text>
+              {field}
+            </div>
+          ) : (
+            field
+          );
+        })}
         {control.kind === "point" ? (
           <Action
             id={`pad:${row.id}`}
@@ -363,6 +386,10 @@ function Field({
       >
         {control.value}
       </text>
+    );
+  if (control.kind === "gradient")
+    return (
+      <GradientBar label={row.label} start={control.start} end={control.end} />
     );
   const bound = {
     ...common,
@@ -466,6 +493,68 @@ function Field({
       );
   }
 }
+function KeyframeMark({
+  row,
+  session,
+  partTransform,
+  compact,
+}: {
+  row: Row;
+  session: InspectorSession;
+  partTransform?: boolean;
+  compact?: boolean;
+}) {
+  const disabled = !!row.locked || !!row.disabled;
+  const keyValue =
+    row.animation === "key-at-playhead"
+      ? "keyframe at playhead"
+      : row.animation === "animated"
+        ? "animated"
+        : "not animated";
+  return row.animation ? (
+    <Action
+      id={`key:${row.id}`}
+      label={`Keyframe, ${row.label}`}
+      value={keyValue}
+      disabled={disabled}
+      // One small mark whose shape says the state, as the timeline's:
+      // outline = static, half = animated, filled = key at playhead.
+      symbol={
+        row.animation === "key-at-playhead"
+          ? "diamond.fill"
+          : row.animation === "animated"
+            ? "diamond.lefthalf.filled"
+            : "diamond"
+      }
+      style={{
+        ...(compact ? { flexShrink: 0 } : {}),
+        symbolSize: token("metrics.symbol_inline"),
+        color: token(
+          row.animation === "static" ? "colors.muted" : "colors.accent",
+        ),
+      }}
+      // Option-click adds (or edits) an expression, as Option-click
+      // on After Effects' stopwatch does (PM-502).
+      onActivate={(event) =>
+        event.altKey &&
+        !partTransform &&
+        !row.pathNavigation &&
+        !row.pointPosition
+          ? session.send({
+              type: "row-action",
+              row: row.id,
+              action: "edit-expression",
+            })
+          : session.send({
+              type: "key",
+              row: row.id,
+              removeAnimation: false,
+            })
+      }
+    />
+  ) : null;
+}
+
 function Property({
   row,
   session,
@@ -477,29 +566,48 @@ function Property({
   key?: string;
 }) {
   const disabled = !!row.locked || !!row.disabled;
-  const keyValue =
-    row.animation === "key-at-playhead"
-      ? "keyframe at playhead"
-      : row.animation === "animated"
-        ? "animated"
-        : "not animated";
   const requestMenu = (event: SurfaceEvent) =>
     session.nativeRequest({
       type: "row-menu",
       anchor: event.currentTarget,
       row: row.id,
-      items: partTransform
-        ? rowMenu(row).filter(
-            ({ action }) =>
-              action === "add-key" || action === "remove-animation",
-          )
-        : rowMenu(row),
+      items: row.pathNavigation
+        ? rowMenu(row)
+            .filter(
+              ({ action }) =>
+                action === "add-key" ||
+                action === "remove-animation" ||
+                action === "show-graph" ||
+                action.startsWith("ease:"),
+            )
+            .map((item) =>
+              item.action === "show-graph"
+                ? { ...item, label: "Edit Easing…" }
+                : item,
+            )
+        : partTransform
+          ? rowMenu(row).filter(
+              ({ action }) =>
+                action === "add-key" || action === "remove-animation",
+            )
+          : rowMenu(row),
     });
+  const mark = row.animation ? (
+    <KeyframeMark row={row} session={session} partTransform={partTransform} />
+  ) : null;
   return (
     <div
       id={`row:${row.id}`}
       onPointerDown={(event) => {
-        if (event.button === 2) requestMenu(event);
+        if (
+          event.button === 2 &&
+          !row.pointPosition &&
+          !row.stepper &&
+          !row.id.startsWith("vector-control.") &&
+          row.control.kind !== "gradient"
+        ) {
+          requestMenu(event);
+        }
       }}
     >
       <InspectorRow
@@ -519,49 +627,12 @@ function Property({
             : undefined
         }
         leading={
-          row.animation ? (
-            <Action
-              id={`key:${row.id}`}
-              label={`Keyframe, ${row.label}`}
-              value={keyValue}
-              disabled={disabled}
-              // One small mark whose shape says the state, as the timeline's:
-              // outline = static, half = animated, filled = key at playhead.
-              symbol={
-                row.animation === "key-at-playhead"
-                  ? "diamond.fill"
-                  : row.animation === "animated"
-                    ? "diamond.lefthalf.filled"
-                    : "diamond"
-              }
-              style={{
-                symbolSize: token("metrics.symbol_inline"),
-                color: token(
-                  row.animation === "static" ? "colors.muted" : "colors.accent",
-                ),
-              }}
-              // Option-click adds (or edits) an expression, as Option-click
-              // on After Effects' stopwatch does (PM-502).
-              onActivate={(event) =>
-                event.altKey && !partTransform
-                  ? session.send({
-                      type: "row-action",
-                      row: row.id,
-                      action: "edit-expression",
-                    })
-                  : session.send({
-                      type: "key",
-                      row: row.id,
-                      removeAnimation: false,
-                    })
-              }
-            />
-          ) : (
-            gutter
-          )
+          row.pathNavigation || row.keyTrailing ? undefined : (mark ?? gutter)
         }
         trailing={
-          row.linked !== undefined ? (
+          row.pathNavigation || row.keyTrailing ? (
+            mark
+          ) : row.linked !== undefined ? (
             <Action
               id={`link:${row.id}`}
               // One glyph (the system has no slashed link: it drew
@@ -605,7 +676,60 @@ function Property({
           ) : null
         }
       >
-        <Field row={row} session={session} />
+        {row.stepper ? (
+          <div style={horizontal}>
+            <Field row={row} session={session} />
+            {[-1, 1].map((step) => (
+              <Action
+                key={String(step)}
+                id={`${row.id}:${step}`}
+                label={`${step < 0 ? "Decrease" : "Increase"} ${row.label.toLowerCase()}`}
+                symbol={step < 0 ? "chevron.left" : "chevron.right"}
+                style={{ symbolSize: token("metrics.symbol_inline") }}
+                disabled={disabled}
+                onActivate={(event) =>
+                  session.send({
+                    type: "vector-action",
+                    action: row.stepper!,
+                    value: step * (event.shiftKey ? 10 : 1),
+                  })
+                }
+              />
+            ))}
+          </div>
+        ) : row.pathNavigation ? (
+          <div style={horizontal}>
+            <Field row={row} session={session} />
+            {(["previous", "next"] as const).map((direction) => {
+              const time = row.pathNavigation?.[direction];
+              return (
+                <Action
+                  key={direction}
+                  id={`${row.id}:${direction}`}
+                  label={
+                    direction === "previous"
+                      ? "Previous Path key"
+                      : "Next Path key"
+                  }
+                  symbol={
+                    direction === "previous" ? "chevron.left" : "chevron.right"
+                  }
+                  disabled={time === undefined}
+                  style={{ symbolSize: token("metrics.symbol_inline") }}
+                  onActivate={() =>
+                    session.send({
+                      type: "vector-action",
+                      action: "seek",
+                      value: time,
+                    })
+                  }
+                />
+              );
+            })}
+          </div>
+        ) : (
+          <Field row={row} session={session} />
+        )}
       </InspectorRow>
       {row.expression || row.error ? (
         // Under its row, from the label's x to the panel's inset: the
@@ -673,6 +797,7 @@ function PartsTree({
   session,
 }: {
   parts: PartsSectionData;
+  key?: string;
   rows: Row[];
   locked: boolean;
   session: InspectorSession;
@@ -1051,6 +1176,342 @@ function FinishShelf({
     </div>
   );
 }
+
+const vectorInset = {
+  paddingLeft: token("metrics.inset"),
+  paddingRight: token("metrics.inset"),
+};
+const caption = {
+  color: token("colors.muted"),
+  fontSize: token("typography.minimum"),
+};
+
+function VectorActions({
+  actions,
+  session,
+  locked,
+}: {
+  actions: VectorAction[];
+  session: InspectorSession;
+  locked: boolean;
+}) {
+  return (
+    <div
+      style={{
+        ...horizontal,
+        ...vectorInset,
+        flexWrap: "wrap",
+        gap: token("metrics.gap"),
+      }}
+    >
+      {actions.map(({ id, label, value, disabled }) => (
+        <Action
+          key={id}
+          id={`vector:${id}`}
+          label={label}
+          disabled={locked || disabled}
+          style={{
+            ...well,
+            paddingLeft: token("metrics.gap"),
+            paddingRight: token("metrics.gap"),
+          }}
+          onActivate={() =>
+            session.send({ type: "vector-action", action: id, value })
+          }
+        >
+          {label}
+        </Action>
+      ))}
+    </div>
+  );
+}
+
+function VectorSource({
+  source,
+}: {
+  source: NonNullable<Section["vectorSource"]>;
+}) {
+  return (
+    <div style={vectorInset}>
+      <div
+        style={{
+          ...horizontal,
+          ...well,
+          gap: token("metrics.gap"),
+          padding: token("metrics.gap"),
+        }}
+      >
+        <text
+          attr={{ symbol: "doc" }}
+          style={{ color: token("colors.secondary") }}
+        />
+        <div style={{ ...column, overflow: "hidden" }}>
+          <text
+            title={source.fileName}
+            style={{
+              fontSize: token("typography.label"),
+              textOverflow: "ellipsis",
+              whiteSpace: "nowrap",
+            }}
+          >
+            {source.fileName}
+          </text>
+          <text
+            style={
+              source.changed
+                ? { ...caption, color: token("colors.warning") }
+                : caption
+            }
+          >
+            {source.changed
+              ? "Changed on disk"
+              : "Linked · watching for changes"}
+          </text>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function MorphTile({ shape }: { shape: MorphShape }) {
+  return (
+    <div
+      style={{
+        ...horizontal,
+        ...well,
+        gap: token("metrics.gap"),
+        padding: token("metrics.gap"),
+        flexGrow: 1,
+        overflow: "hidden",
+      }}
+    >
+      <div
+        role="presentation"
+        metadata={{ vectorThumbnail: shape.contours }}
+        style={{
+          width: token("metrics.control"),
+          height: token("metrics.control"),
+          flexShrink: 0,
+        }}
+      />
+      <div style={{ ...column, overflow: "hidden" }}>
+        <text
+          title={shape.name}
+          style={{
+            fontSize: token("typography.label"),
+            textOverflow: "ellipsis",
+            whiteSpace: "nowrap",
+          }}
+        >
+          {shape.name}
+        </text>
+        <text style={caption}>{shape.points} points</text>
+      </div>
+    </div>
+  );
+}
+
+function RepeaterTiming({
+  fade,
+  delay,
+  session,
+}: {
+  fade: Row;
+  delay: Row;
+  session: InspectorSession;
+}) {
+  if (!("axes" in fade.control) || !("axes" in delay.control)) return null;
+  const [start, end] = fade.control.axes;
+  const [frames] = delay.control.axes;
+  if (!start || !end || !frames) return null;
+  const field = (
+    row: Row,
+    axis: Extract<Row["control"], { axes: unknown }>["axes"][number],
+    label: string,
+  ) => (
+    <NumberField
+      id={`value:${row.id}:${label}`}
+      label={label}
+      binding={axis.binding.handle}
+      value={axis.value}
+      mixed={axis.mixed}
+      disabled={!!row.locked || !session.ready(axis.binding.handle)}
+      unit={axis.unit}
+      step={axis.step}
+      precision={0}
+      min={axis.min}
+      max={axis.max}
+      style={{ flexGrow: 1, flexBasis: 0, minWidth: token("metrics.hit") }}
+    />
+  );
+  const inlineLabel = {
+    fontSize: token("typography.minimum"),
+    color: token("colors.secondary"),
+    flexShrink: 0,
+    whiteSpace: "nowrap",
+  };
+  return (
+    <div
+      id={`repeater-timing:${fade.id}`}
+      role="group"
+      label="Repeater Fade and Delay"
+      style={{
+        ...horizontal,
+        flexWrap: "nowrap",
+        gap: token("metrics.pill_inset"),
+        padding: token("metrics.pill_inset"),
+      }}
+    >
+      <text style={inlineLabel}>Fade</text>
+      {field(fade, start, "Fade start")}
+      <text id={`repeater-fade-arrow:${fade.id}`} style={inlineLabel}>→</text>
+      {field(fade, end, "Fade end")}
+      <KeyframeMark row={fade} session={session} compact />
+      <text style={inlineLabel}>Delay</text>
+      {field(delay, frames, "Delay")}
+      <KeyframeMark row={delay} session={session} compact />
+    </div>
+  );
+}
+
+function AnimatorRows({
+  animator,
+  session,
+}: {
+  animator: VectorAnimator;
+  session: InspectorSession;
+}) {
+  const fade = animator.repeater
+    ? animator.rows.find((row) => row.id.endsWith(".fade"))
+    : undefined;
+  const delay = animator.repeater
+    ? animator.rows.find((row) => row.id.endsWith(".delayFrames"))
+    : undefined;
+  return (
+    <>
+      {animator.rows
+        .filter((row) => row !== fade && row !== delay)
+        .map((row) => (
+          <Property key={row.id} row={row} session={session} />
+        ))}
+      {fade && delay ? (
+        <RepeaterTiming fade={fade} delay={delay} session={session} />
+      ) : null}
+    </>
+  );
+}
+
+function VectorAnimatorStack({
+  animators,
+  session,
+  locked,
+}: {
+  animators: VectorAnimator[];
+  session: InspectorSession;
+  locked: boolean;
+}) {
+  const [collapsed, collapse] = useState<Record<string, boolean>>({});
+  const [drag, setDrag] = useState<string>();
+  const [insert, setInsert] = useState<number>();
+  function clearDrag() {
+    setDrag(undefined);
+    setInsert(undefined);
+  }
+  return (
+    <div style={{ ...column, ...vectorInset, gap: token("metrics.gap") }}>
+      {animators.map((animator, index) => (
+        <div
+          key={animator.id}
+          id={`vector-animator:${animator.id}`}
+          data-pm-drop="files"
+          style={{
+            ...well,
+            borderRadius: token("metrics.panel_radius"),
+            ...column,
+            ...(insert === index
+              ? {
+                  borderTopWidth: token("metrics.border"),
+                  borderColor: token("colors.accent"),
+                }
+              : insert === index + 1 && index === animators.length - 1
+                ? {
+                    borderBottomWidth: token("metrics.border"),
+                    borderColor: token("colors.accent"),
+                  }
+                : {}),
+          }}
+          preventDefault={{ dragover: true, drop: true }}
+          onDragOver={(event) => {
+            if (drag)
+              setInsert(
+                index + (event.y !== undefined && event.y > 0.5 ? 1 : 0),
+              );
+          }}
+          onDrop={(event) => {
+            const from = animators.findIndex(({ id }) => id === drag);
+            const slot =
+              index + (event.y !== undefined && event.y > 0.5 ? 1 : 0);
+            if (from >= 0) {
+              const to = slot > from ? slot - 1 : slot;
+              if (to !== from)
+                session.send({
+                  type: "vector-action",
+                  action: "reorder-animator",
+                  value: { id: drag!, to },
+                });
+            }
+            clearDrag();
+          }}
+        >
+          <DisclosureGroup
+            label={animator.name}
+            open={!collapsed[animator.id]}
+            onChange={(open) =>
+              collapse((current) => ({ ...current, [animator.id]: !open }))
+            }
+            alwaysShowChevron
+            leading={
+              <div
+                id={`vector-reorder:${animator.id}`}
+                label={`Drag to reorder ${animator.name}`}
+                metadata={{ dragLabel: animator.name, item: animator.id }}
+                onDragStart={locked ? undefined : () => setDrag(animator.id)}
+                onDragEnd={clearDrag}
+              >
+                <text attr={{ symbol: "line.3.horizontal" }} style={caption} />
+              </div>
+            }
+            accessory={
+              <div style={horizontal}>
+                {animator.live ? (
+                  <text style={{ ...caption, color: token("colors.success") }}>
+                    live
+                  </text>
+                ) : null}
+                <Action
+                  id={`remove-vector-animator:${animator.id}`}
+                  label={`Remove ${animator.name}`}
+                  symbol="minus"
+                  disabled={locked}
+                  onActivate={() =>
+                    session.send({
+                      type: "vector-action",
+                      action: "remove-animator",
+                      value: animator.id,
+                    })
+                  }
+                />
+              </div>
+            }
+          >
+            <AnimatorRows animator={animator} session={session} />
+          </DisclosureGroup>
+        </div>
+      ))}
+    </div>
+  );
+}
+
 export function InspectorPanel({
   session,
   effects,
@@ -1125,6 +1586,7 @@ export function InspectorPanel({
     canDrop &&
     event.drag?.types.includes("application/x-powermove-effect") &&
     event.drag.data !== undefined;
+  const locked = target.kind === "layers" && target.first.locked;
   const content: ComponentChildren =
     target.kind === "no-project" ? (
       <EmptyState
@@ -1239,9 +1701,11 @@ export function InspectorPanel({
             label={section.title}
             open={!section.collapsed}
             style={
-              section.focused
-                ? { background: token("colors.selected_fill") }
-                : undefined
+              section.id === "vector-point"
+                ? { background: token("colors.accent_wash") }
+                : section.focused
+                  ? { background: token("colors.selected_fill") }
+                  : undefined
             }
             onChange={(open) =>
               session.send({
@@ -1251,7 +1715,51 @@ export function InspectorPanel({
               })
             }
             accessory={
-              section.id === "effects" && effects ? (
+              section.vectorPathChoices ? (
+                <Action
+                  id="vector:choose-path"
+                  label="Choose Path"
+                  symbol="chevron.up.chevron.down"
+                  menu
+                  onActivate={(event) =>
+                    session.nativeRequest({
+                      type: "vector-menu",
+                      anchor: event.currentTarget,
+                      items: section.vectorPathChoices!,
+                    })
+                  }
+                />
+              ) : section.vectorMenu ? (
+                <Action
+                  id="vector:add-animator"
+                  label="Add Vector Animator"
+                  symbol="plus"
+                  menu
+                  disabled={locked}
+                  style={{
+                    ...well,
+                    background: token("colors.accent_wash"),
+                    color: token("colors.accent"),
+                  }}
+                  onActivate={(event) =>
+                    session.nativeRequest({
+                      type: "vector-menu",
+                      anchor: event.currentTarget,
+                      items: section.vectorMenu!,
+                    })
+                  }
+                />
+              ) : section.id === "vector-fill" && section.rows.length === 0 ? (
+                <Action
+                  id="vector:add-fill"
+                  label="Add Fill"
+                  symbol="plus"
+                  disabled={locked}
+                  onActivate={() =>
+                    session.send({ type: "vector-action", action: "add-fill" })
+                  }
+                />
+              ) : section.id === "effects" && effects ? (
                 <Action
                   id="inspector:add-effect"
                   label="Add effect"
@@ -1273,6 +1781,29 @@ export function InspectorPanel({
               ) : undefined
             }
           >
+            {section.vectorSource ? (
+              <VectorSource source={section.vectorSource} />
+            ) : null}
+            {section.morph ? (
+              <div
+                style={{
+                  ...horizontal,
+                  ...vectorInset,
+                  gap: token("metrics.gap"),
+                }}
+              >
+                <MorphTile shape={section.morph.from} />
+                <text attr={{ symbol: "arrow.right" }} style={caption} />
+                <MorphTile shape={section.morph.to} />
+              </div>
+            ) : null}
+            {section.vectorAnimators?.length ? (
+              <VectorAnimatorStack
+                session={session}
+                animators={section.vectorAnimators}
+                locked={locked}
+              />
+            ) : null}
             {section.id === "effects" && effects ? (
               <EffectControls {...effects} embedded />
             ) : null}
@@ -1373,6 +1904,38 @@ export function InspectorPanel({
                   <Property key={row.id} row={row} session={session} />
                 ))
             )}
+            {section.vectorActions?.length ? (
+              <VectorActions
+                session={session}
+                actions={section.vectorActions}
+                locked={locked}
+              />
+            ) : null}
+            {section.vectorDisclosure ? (
+              <DisclosureGroup
+                id={`section:${section.vectorDisclosure.id}`}
+                label={section.vectorDisclosure.title}
+                open={!section.vectorDisclosure.collapsed}
+                onChange={(open) =>
+                  session.send({
+                    type: "collapse",
+                    section: section.vectorDisclosure!.id,
+                    collapsed: !open,
+                  })
+                }
+              >
+                {section.vectorDisclosure.rows.map((row) => (
+                  <Property key={row.id} row={row} session={session} />
+                ))}
+                {section.vectorDisclosure.vectorActions ? (
+                  <VectorActions
+                    session={session}
+                    locked={locked}
+                    actions={section.vectorDisclosure.vectorActions}
+                  />
+                ) : null}
+              </DisclosureGroup>
+            ) : null}
             {section.note ? (
               <text
                 style={{
