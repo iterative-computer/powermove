@@ -289,7 +289,7 @@ fn commit(
     let root = profile.join("extensions");
     let staging = root.join(format!(".{id}.install"));
     let history = pm_ext_history::History::new(profile);
-    let _history = pm_ext_history::lock();
+    let _history = history.lock().map_err(|e| Error::Host(e.0))?;
     // Edits made on this Mac to the release it replaces are kept as a version.
     if folder_present {
         let key = pm_ext_history::key(&target, &id);
@@ -341,20 +341,28 @@ fn commit(
     );
     Ok(id)
 }
-/// Records that a person deleted `id` (its folder went to the archive).
-fn record_removed(profile: &Path, id: &str, key: &str) {
+/// Moves `id`'s folder to the archive and records that the person deleted
+/// it, both under the profile's history lock (so no publication, Undo or
+/// recorded save sees it half done). `None` when there was no folder.
+fn remove_recorded(profile: &Path, id: &str) -> std::io::Result<Option<std::path::PathBuf>> {
     let history = pm_ext_history::History::new(profile);
-    let _history = pm_ext_history::lock();
+    let _history = history.lock().map_err(|e| std::io::Error::other(e.0))?;
     let folder = profile.join("extensions").join(id);
-    if let Ok(tree) = history.store(key, &folder, &pm_ext_history::Files::new()) {
+    let key = pm_ext_history::key(&folder, id);
+    let place = archive_folder(&profile.join("extensions"), id)?;
+    if place.is_some()
+        && let Ok(tree) = history.store(&key, &folder, &pm_ext_history::Files::new())
+    {
         let _ = history.commit(
-            key,
+            &key,
             &folder,
             tree,
             &pm_ext_history::Author::person(None),
             "Deleted",
+            false,
         );
     }
+    Ok(place)
 }
 
 /// Moves `<root>/<id>` into `<root>/.archive/<id>-<seconds>` (dot folders are
@@ -400,9 +408,7 @@ pub fn uninstall(kernel: &dyn StoreAuthority, profile: &Path, id: &str) -> Resul
         pm_store_host::install::uninstall(&mut adapter, &extension, state.revision)
             .map_err(refusal)?;
     }
-    let key = pm_ext_history::key(&root.join(id), id);
-    archive_folder(&root, id).map_err(|e| Error::Host(e.to_string()))?;
-    record_removed(profile, id, &key);
+    remove_recorded(profile, id).map_err(|e| Error::Host(e.to_string()))?;
     Ok(())
 }
 
@@ -417,12 +423,8 @@ pub fn archive(kernel: &dyn StoreAuthority, profile: &Path, id: &str) -> Result<
     if crate::store_host::marker(&root.join(id)).is_some() {
         return uninstall(kernel, profile, id);
     }
-    let key = pm_ext_history::key(&root.join(id), id);
-    match archive_folder(&root, id) {
-        Ok(Some(_)) => {
-            record_removed(profile, id, &key);
-            Ok(())
-        }
+    match remove_recorded(profile, id) {
+        Ok(Some(_)) => Ok(()),
         Ok(None) => Err(Error::Host("That extension isn’t on this Mac.".into())),
         Err(e) => Err(Error::Host(e.to_string())),
     }
