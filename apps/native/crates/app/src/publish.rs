@@ -518,19 +518,22 @@ pub(crate) fn import_folder(profile: &Path, selected: &Path) -> Result<String, S
 /// A first listing's category, from what the manifest contributes.
 pub(crate) fn category(manifest: &Value) -> &'static str {
     let contributes = &manifest["contributes"];
-    for (key, category) in [
-        ("effects", "effects"),
-        ("transitions", "transitions"),
-        ("layers", "layers"),
-        ("themes", "themes"),
-        ("panels", "panels"),
-        ("tools", "tools"),
-    ] {
-        if contributes.get(key).is_some() {
-            return category;
-        }
-    }
-    "commands"
+    [
+        "effects",
+        "transitions",
+        "layers",
+        "themes",
+        "panels",
+        "tools",
+    ]
+    .into_iter()
+    .find(|kind| {
+        contributes.get(*kind).is_some()
+            || contributes
+                .as_array()
+                .is_some_and(|items| items.iter().any(|item| item.as_str() == Some(*kind)))
+    })
+    .unwrap_or("commands")
 }
 /// Waivers carry the reason the code gives (`// powermove-secret-ok: …`).
 pub fn draft_reasons(prepared: &Prepared, draft: &mut Draft) {
@@ -928,6 +931,67 @@ mod tests {
     #[test]
     fn prepare_icon_rejects_non_image_bytes() {
         assert!(prepare_icon_png(b"not an image").is_err());
+    }
+
+    #[test]
+    fn store_publish_kind_follows_the_manifest_contributions() {
+        use serde_json::json;
+        assert_eq!(
+            super::category(&json!({"contributes": ["panels", "effects"]})),
+            "effects"
+        );
+        assert_eq!(
+            super::category(&json!({"contributes": {"themes": []}})),
+            "themes"
+        );
+        assert_eq!(super::category(&json!({})), "commands");
+    }
+
+    #[test]
+    fn store_folder_import_refuses_replacing_an_existing_extension() {
+        let profile = tempfile::tempdir().unwrap();
+        let source = tempfile::tempdir().unwrap();
+        let manifest = r#"{"id":"spectrum","name":"Spectrum","version":"1.0.0","apiVersion":3}"#;
+        std::fs::write(source.path().join("manifest.json"), manifest).unwrap();
+        std::fs::write(
+            source.path().join("index.ts"),
+            "export default function() {}",
+        )
+        .unwrap();
+
+        assert_eq!(
+            super::import_folder(profile.path(), source.path()).unwrap(),
+            "Spectrum"
+        );
+        assert!(
+            super::import_folder(profile.path(), source.path())
+                .unwrap_err()
+                .contains("already")
+        );
+        assert_eq!(
+            std::fs::read_to_string(profile.path().join("extensions/spectrum/manifest.json"))
+                .unwrap(),
+            manifest
+        );
+    }
+
+    #[test]
+    fn store_draft_is_local_to_the_extension_and_can_be_restored() {
+        let root = tempfile::tempdir().unwrap();
+        let saved = super::SavedDraft {
+            draft: super::Draft {
+                notes: "New colours".into(),
+                ..Default::default()
+            },
+            last_version: Some("1.0.0".into()),
+        };
+        super::save_draft(root.path(), "spectrum", &saved).unwrap();
+        let restored = super::read_draft(root.path(), "spectrum").unwrap();
+        assert_eq!(restored.last_version, saved.last_version);
+        assert_eq!(restored.draft.notes, saved.draft.notes);
+        assert!(super::read_draft(root.path(), "different").is_none());
+        super::remove_draft(root.path(), "spectrum");
+        assert!(super::read_draft(root.path(), "spectrum").is_none());
     }
 }
 

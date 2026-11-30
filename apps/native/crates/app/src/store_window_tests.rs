@@ -1840,7 +1840,7 @@ fn capture_store_redesign() {
     std::fs::create_dir_all(&made).unwrap();
     std::fs::write(
         made.join("manifest.json"),
-        r#"{"id":"spectrum","name":"Spectrum","author":"user","version":"1.0.0","apiVersion":3}"#,
+        r#"{"id":"spectrum","name":"Spectrum","author":"user","version":"1.0.0","apiVersion":3,"contributes":["effects"]}"#,
     )
     .unwrap();
     std::fs::write(made.join("index.ts"), "export default function() {}").unwrap();

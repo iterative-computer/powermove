@@ -119,6 +119,7 @@ pub(super) struct PublishPage {
     pub(super) problem: Option<String>,
     pub(super) fields: HashMap<Field, Entity<TextField>>,
     pub(super) saved: bool,
+    opened_at: std::time::Instant,
     list_preview: bool,
     segments: Option<Entity<NativeControl>>,
     collapsed: HashSet<Check>,
@@ -137,6 +138,7 @@ impl PublishPage {
             problem: None,
             fields: HashMap::new(),
             saved: false,
+            opened_at: std::time::Instant::now(),
             list_preview: false,
             segments: None,
             collapsed: HashSet::new(),
@@ -266,10 +268,13 @@ impl StoreWindow {
         }
     }
 
-    pub(super) fn render_publish_page(&self, window: &Window, cx: &mut Context<Self>) -> Div {
+    pub(super) fn render_publish_page(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let page = self.publishing.as_ref().expect("Publish page is open");
         let t = &self.tokens;
         let c = &t.colors;
+        if page.phase == PublishPhase::Preparing && !t.accessibility.reduce_motion {
+            window.request_animation_frame();
+        }
         let name = if page.draft.name.trim().is_empty() {
             &page.name
         } else {
@@ -338,12 +343,24 @@ impl StoreWindow {
                 .child(self.publish_preview(page, prepared, width - form_width, cx))
         } else {
             div().flex_1().flex().items_center().justify_center().child(
-                self.status(
-                    page.phase
-                        .progress()
-                        .as_deref()
-                        .unwrap_or("Checking extension…"),
-                ),
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(t.space.md))
+                    .child(
+                        div()
+                            .text_role(t, Text::Heading)
+                            .child("Checking extension…"),
+                    )
+                    .children(Check::ALL.into_iter().map(|check| {
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(t.space.sm))
+                            .text_color(rgb(c.muted))
+                            .child(self.check_spinner(page))
+                            .child(check.title())
+                    })),
             )
         };
         div()
@@ -643,9 +660,26 @@ impl StoreWindow {
                     .child(
                         self.button("store-publish-submit", &label, enabled, enabled)
                             .rounded_full()
-                            .on_click(cx.listener(|v, _, _, cx| v.submit_publish(cx))),
+                            .when(enabled, |d| {
+                                d.on_click(cx.listener(|v, _, _, cx| v.submit_publish(cx)))
+                            }),
                     ),
             )
+    }
+
+    fn check_spinner(&self, page: &PublishPage) -> AnyElement {
+        let t = &self.tokens;
+        if t.accessibility.reduce_motion {
+            self.kit().symbol(
+                "arrow.clockwise",
+                t.metrics.symbol_inline,
+                Weight::Medium,
+                t.colors.muted,
+            )
+        } else {
+            pm_shell::welcome_view::spinner(page.opened_at.elapsed().as_secs_f64(), t)
+                .into_any_element()
+        }
     }
 
     fn publish_check(
@@ -662,9 +696,7 @@ impl StoreWindow {
         let failures = check.failures(plan, problems);
         let checking = page.phase == PublishPhase::Preparing;
         let full = check == Check::Sandbox && plan.sandbox == SandboxState::FullAccess;
-        let (symbol, color) = if checking {
-            ("arrow.clockwise", c.muted)
-        } else if failures > 0 {
+        let (symbol, color) = if failures > 0 {
             ("xmark", c.danger)
         } else if full {
             ("exclamationmark", c.warning)
@@ -709,12 +741,12 @@ impl StoreWindow {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .child(self.kit().symbol(
-                        symbol,
-                        t.metrics.symbol_inline,
-                        Weight::Semibold,
-                        color,
-                    )),
+                    .child(if checking {
+                        self.check_spinner(page)
+                    } else {
+                        self.kit()
+                            .symbol(symbol, t.metrics.symbol_inline, Weight::Semibold, color)
+                    }),
             )
             .child(div().text_role(t, Text::Label).child(title));
         let has_waivers = check == Check::Secrets && !plan.waivable_findings.is_empty();

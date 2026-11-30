@@ -1908,6 +1908,7 @@ impl StoreWindow {
                 None,
             )
             .debug_selector(move || id.to_string())
+            .aria_disabled(!enabled)
             .when(!enabled, |d| self.kit().disabled(d))
     }
     fn skeleton_block(&self, block: Div, corner: f32) -> Div {
@@ -4219,6 +4220,7 @@ impl StoreWindow {
                         false,
                     )
                     .debug_selector(|| "store-trust-info".into())
+                    .aria_description(tip.clone())
                     .tooltip(kit::tooltip(t, tip)),
             )
     }
