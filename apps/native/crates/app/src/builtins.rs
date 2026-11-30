@@ -4994,6 +4994,13 @@ impl crate::timeline_surface::Delegate for ControllerDelegate {
     }
 }
 impl crate::gizmo::Host for ControllerDelegate {
+    fn reveal_in_timeline(&self, layer: &str, cx: &mut App) {
+        let timeline = self.0.upgrade().and_then(|c| c.read(cx).builtins.timeline.clone());
+        if let Some(timeline) = timeline {
+            let layer = layer.to_owned();
+            timeline.update(cx, |t, cx| t.scroll_to_layer(layer, cx));
+        }
+    }
     fn sample_color(&self, cx: &App) -> Option<crate::colour_picker::SampleSource> {
         self.0.upgrade()?.read(cx).builtins.natives.sample_color.borrow().clone()
     }
