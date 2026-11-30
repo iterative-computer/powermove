@@ -1161,4 +1161,113 @@ mod tests {
         // Zero remaining is handled by outOfCredits instead of lowCredits.
         assert_eq!(billing(1000, 0).low_credits(), None);
     }
+
+    #[test]
+    fn missing_network_client_fails_with_unavailable_and_attached_client_reaches_aerolite() {
+        #[derive(Debug)]
+        struct Signed;
+        impl PowermoveAccount for Signed {
+            fn session(&self) -> Option<Session> {
+                Some(Session {
+                    origin: "https://cloud.trypowermove.com".into(),
+                    token: "session-token".into(),
+                })
+            }
+        }
+        #[derive(Debug)]
+        struct MockCloud(std::sync::Mutex<Vec<(String, String)>>);
+        impl Net for MockCloud {
+            fn stream(
+                &self,
+                request: &NetRequest<'_>,
+                _: &std::sync::atomic::AtomicBool,
+                on: &mut dyn FnMut(crate::edge::Chunk<'_>) -> Result<(), String>,
+            ) -> Result<(), String> {
+                assert!(
+                    request
+                        .headers
+                        .iter()
+                        .any(|(k, v)| k == "authorization" && v == "Bearer session-token")
+                );
+                assert!(
+                    request
+                        .headers
+                        .iter()
+                        .any(|(k, v)| k == "x-powermove-client" && v.starts_with("desktop/"))
+                );
+                self.0
+                    .lock()
+                    .unwrap()
+                    .push((request.method.into(), request.url.into()));
+                let body = match request.url {
+                    "https://cloud.trypowermove.com/v2/billing" => AEROLITE.as_bytes(),
+                    "https://cloud.trypowermove.com/v2/aero/models" => {
+                        br#"{"data":[{"id":"openai/gpt-6.2-sol","name":"GPT-6.2 Sol","efforts":["low","medium","high"],"defaultEffort":"medium","default":true,"context":1050000}]}"#
+                    }
+                    other => return Err(format!("unexpected url {other}")),
+                };
+                on(crate::edge::Chunk::Status(200))?;
+                on(crate::edge::Chunk::Data(body))
+            }
+        }
+        // Without a network client (the v2.0.6 / unmerged-main regression),
+        // both standing and live_in report the exact unavailable error.
+        let without_net = Environment {
+            powermove: Some(Arc::new(Signed)),
+            net: None,
+            ..Environment::default()
+        };
+        assert_eq!(
+            standing(&without_net),
+            Standing::Unreachable("Powermove's network client is unavailable.".into())
+        );
+        assert_eq!(
+            live_in(&without_net, "pm/openai/gpt-6.2-sol", "medium", Some("thread-12345678"))
+                .err()
+                .as_deref(),
+            Some("Powermove's network client is unavailable.")
+        );
+
+        // With the network client attached, standing reads billing + models
+        // and live_in produces a ready Powermove inference edge.
+        let cloud = Arc::new(MockCloud(Default::default()));
+        let with_net = Environment {
+            powermove: Some(Arc::new(Signed)),
+            net: Some(cloud.clone()),
+            ..Environment::default()
+        };
+        match standing(&with_net) {
+            Standing::Ready { billing, models } => {
+                assert!(billing.subscribed());
+                assert_eq!(billing.plan.as_ref().unwrap().id, "aerolite");
+                assert_eq!(models.len(), 1);
+                assert_eq!(models[0].id, "pm/openai/gpt-6.2-sol");
+            }
+            other => panic!("expected Standing::Ready, got {other:?}"),
+        }
+        let seen = cloud.0.lock().unwrap().clone();
+        assert_eq!(
+            seen,
+            vec![
+                ("GET".into(), "https://cloud.trypowermove.com/v2/billing".into()),
+                ("GET".into(), "https://cloud.trypowermove.com/v2/aero/models".into()),
+            ]
+        );
+        let live =
+            live_in(&with_net, "pm/openai/gpt-6.2-sol", "medium", Some("thread-12345678")).unwrap();
+        assert_eq!(live.provider, "aero");
+        assert_eq!(live.model, "openai/gpt-6.2-sol");
+        let (origin, headers) = (live.credentials)(None).unwrap();
+        assert_eq!(origin, "https://cloud.trypowermove.com");
+        assert!(
+            headers
+                .iter()
+                .any(|(k, v)| k == "authorization" && v == "Bearer session-token")
+        );
+        assert!(
+            headers
+                .iter()
+                .any(|(k, v)| k == "x-powermove-thread" && v == "thread-12345678")
+        );
+    }
 }

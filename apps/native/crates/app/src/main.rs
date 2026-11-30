@@ -746,11 +746,11 @@ fn main() -> Result<()> {
                 playback::install(&entity, cx);
                 #[cfg(debug_assertions)]
                 memory_review::install(&entity, service.clone(), cx);
+                cloud::init(profile.clone(), cx);
                 let opening = entry::take_for_new_window(cx)
                     .or_else(|| launch.take().map(entry::Pending::File));
                 entity.update(cx, |v, cx| v.initialize(opening, cx));
                 entry::register(&entity, window.window_handle(), cx);
-                cloud::init(profile.clone(), cx);
                 providers::init(profile.clone(), cx);
                 agent_clients::init(profile.clone(), cx);
                 if let Some(ns) = platform::ns_window(window) {
