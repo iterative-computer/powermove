@@ -368,7 +368,7 @@ pub fn prepare(
     })
 }
 /// A first listing's category, from what the manifest contributes.
-fn category(manifest: &Value) -> &'static str {
+pub(crate) fn category(manifest: &Value) -> &'static str {
     let contributes = &manifest["contributes"];
     for (key, category) in [
         ("effects", "effects"),
@@ -690,7 +690,9 @@ pub fn update_icon(
                 .call("GET", "/v1/me", None, true)
                 .map_err(|_| SIGN_IN.to_owned())?;
             let Some(handle) = me["publisher"]["handle"].as_str() else {
-                return Err("Choose a handle in Settings › Accounts before updating an icon.".into());
+                return Err(
+                    "Choose a handle in Settings › Accounts before updating an icon.".into(),
+                );
             };
             (handle.to_owned(), local_id.to_owned())
         }

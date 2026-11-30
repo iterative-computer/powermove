@@ -16,8 +16,6 @@ pub enum CatalogState {
     Ready,
     Failed(ServiceErrorCode),
 }
-/// S075 has no user sort control or remembered-install list. Low-level Store
-/// API sort remains in its existing client for other consumers.
 #[derive(Debug, Clone, Default)]
 pub struct CatalogQuery {
     pub text: Option<String>,
@@ -544,6 +542,9 @@ pub struct Listing {
     pub size_bytes: Option<u64>,
     pub permissions: Vec<String>,
     pub install_count: u64,
+    pub fork_count: Option<u64>,
+    pub licence: Option<String>,
+    pub forked_from: Option<String>,
 }
 impl Listing {
     pub fn from_value(value: &Value) -> Option<Self> {
@@ -579,6 +580,16 @@ impl Listing {
                 .get("installCount")
                 .and_then(Value::as_u64)
                 .unwrap_or(0),
+            fork_count: value.get("forkCount").and_then(Value::as_u64),
+            licence: text("licence"),
+            forked_from: value.get("forkedFrom").and_then(|origin| {
+                Some(format!(
+                    "{}/{} · {}",
+                    origin.get("handle")?.as_str()?,
+                    origin.get("slug")?.as_str()?,
+                    origin.get("version")?.as_str()?
+                ))
+            }),
         })
     }
     /// `publisher/slug`, the Store coordinate.
@@ -604,6 +615,10 @@ pub struct Release {
     pub withdrawn: bool,
     pub api_version: Option<u32>,
     pub size_bytes: Option<u64>,
+    pub file_count: Option<u64>,
+    /// None when an older Store response omitted release access metadata.
+    pub permissions: Option<Vec<String>>,
+    pub link_hosts: Option<Vec<String>>,
 }
 /// A detail page: the listing, its about text and every release, newest first
 /// as the Store sends them.
@@ -674,6 +689,15 @@ impl Detail {
                             .and_then(Value::as_u64)
                             .and_then(|n| u32::try_from(n).ok()),
                         size_bytes: r.get("sizeBytes").and_then(Value::as_u64),
+                        file_count: r.get("fileCount").and_then(Value::as_u64),
+                        permissions: r
+                            .pointer("/manifest/permissions")
+                            .filter(|v| v.is_array())
+                            .map(|v| strings(Some(v))),
+                        link_hosts: r
+                            .pointer("/manifest/links")
+                            .filter(|v| v.is_array())
+                            .map(|v| strings(Some(v))),
                     })
                 })
                 .collect(),

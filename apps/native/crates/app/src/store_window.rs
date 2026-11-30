@@ -27,7 +27,13 @@ use pm_shell::{
     symbol::Weight,
 };
 use serde_json::{Value, json};
-use std::{cell::RefCell, collections::HashMap, path::PathBuf, rc::Rc, sync::Arc};
+use std::{
+    cell::RefCell,
+    collections::{HashMap, HashSet},
+    path::{Path, PathBuf},
+    rc::Rc,
+    sync::Arc,
+};
 
 pub type Client = StoreClient<Box<dyn StoreTransport + Send>>;
 type CardAnchors = Rc<RefCell<HashMap<String, Bounds<Pixels>>>>;
@@ -217,9 +223,85 @@ pub struct Installed {
     pub release: Option<String>,
     /// (version, release id) of a newer release the Store has.
     pub update: Option<(String, String)>,
+    update_facts: UpdateFacts,
+    permissions: Option<Vec<String>>,
+    links: Option<Vec<String>>,
+    category: String,
+    tagline: String,
+    broken: bool,
     /// The Store no longer lists it.
     pub removed: bool,
 }
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct UpdateFacts {
+    notes: Option<String>,
+    access: Vec<String>,
+}
+
+impl Installed {
+    fn pick(&self) -> Option<Pick> {
+        if self.removed {
+            return None;
+        }
+        let (version, release) = self.update.as_ref()?;
+        Some(Pick {
+            release: release.clone(),
+            repo: self.repo.clone()?,
+            extension: self.id.clone(),
+            version: version.clone(),
+            name: self.name.clone(),
+        })
+    }
+
+    fn attention_key(&self) -> Option<(String, Option<String>)> {
+        if self.removed {
+            Some((self.id.clone(), None))
+        } else {
+            Some((self.id.clone(), Some(self.update.as_ref()?.1.clone())))
+        }
+    }
+
+    fn update_facts(&self, release: &pm_services::surfaces::store::Release) -> UpdateFacts {
+        let mut facts = UpdateFacts {
+            notes: release.notes.clone(),
+            ..Default::default()
+        };
+        let (Some(before), Some(after)) = (&self.permissions, &release.permissions) else {
+            return facts;
+        };
+        let hosts: Vec<_> = release
+            .link_hosts
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .filter(|host| {
+                self.links
+                    .as_ref()
+                    .is_some_and(|links| !links.contains(host))
+            })
+            .map(|host| host.trim_start_matches("https://"))
+            .collect();
+        let new_links = !hosts.is_empty() && after.iter().any(|p| p == "network");
+        for permission in after.iter().filter(|p| !before.contains(p)) {
+            let sentence = match permission.as_str() {
+                "full-access" => "use full access to Powermove".to_owned(),
+                "project:write" => "edit your project".to_owned(),
+                "assets" => "import files".to_owned(),
+                "network" => "use the internet".to_owned(),
+                "clipboard" => "use the clipboard".to_owned(),
+                _ => format!("use the {permission} permission"),
+            };
+            facts.access.push(sentence);
+        }
+        if new_links {
+            facts
+                .access
+                .push(format!("open {} in your browser", hosts.join(", ")));
+        }
+        facts
+    }
+}
+
 /// A release a person chose to install: the page's extension and version
 /// for it, which its signed envelope must name.
 #[derive(Clone, Debug)]
@@ -249,6 +331,8 @@ enum Reply {
     Shelves(u64, Result<Vec<Shelf>, String>),
     Catalog(pm_services::surfaces::store::SearchReply),
     Detail(u64, Box<Result<Detail, String>>),
+    SourcePaths(u64, Result<Vec<String>, String>),
+    SourceFile(u64, String, Result<String, String>),
     /// What is installed, what was made here, a note, and whether the Store
     /// was asked about updates (the first, local reply was not).
     /// From load `u64` (an older load's late answer is dropped).
@@ -276,8 +360,10 @@ pub struct StoreWindow {
     sort: Sort,
     all_listings: Vec<Listing>,
     sort_anchor: Rc<RefCell<Option<Bounds<Pixels>>>>,
-    detail_origin: Option<Bounds<Pixels>>,
-    art_anchors: CardAnchors,
+    show_versions: bool,
+    source_paths: Option<Load<Vec<String>>>,
+    source_file: Option<(String, Load<String>)>,
+    source_generation: u64,
     frame_kit: Option<Kit>,
     services: Services,
     tokens: Tokens,
@@ -305,6 +391,8 @@ pub struct StoreWindow {
     shelves_generation: u64,
     /// The Library's own loads: a later load's answer wins.
     library_generation: u64,
+    checking_updates: bool,
+    dismissed_updates: HashSet<(String, Option<String>)>,
     tx: async_channel::Sender<Reply>,
     /// A Library card's open "…" menu (v1.2.0's card menu), each card's
     /// button where it was drawn, and the row the pointer lights.
@@ -372,8 +460,10 @@ impl StoreWindow {
             sort: Sort::MostInstalled,
             all_listings: Vec::new(),
             sort_anchor: Default::default(),
-            detail_origin: None,
-            art_anchors: Default::default(),
+            show_versions: false,
+            source_paths: None,
+            source_file: None,
+            source_generation: 0,
             frame_kit: None,
             services,
             tokens,
@@ -395,6 +485,8 @@ impl StoreWindow {
             generation: 0,
             shelves_generation: 0,
             library_generation: 0,
+            checking_updates: false,
+            dismissed_updates: HashSet::new(),
             tx,
             card_menu: None,
             card_anchors: Default::default(),
@@ -586,6 +678,7 @@ impl StoreWindow {
 
     /// What the Store installed here, then which of those it has updates for.
     fn load_library(&mut self) {
+        self.checking_updates = true;
         self.library_generation += 1;
         let generation = self.library_generation;
         let profile = self.services.profile.clone();
@@ -610,7 +703,11 @@ impl StoreWindow {
                 })
                 .filter(|r| uuid_like(&r.repo_id) && uuid_like(&r.release_id))
                 .collect();
-            let checked = client.and_then(|mut c| c.versions(&releases));
+            let mut client = client;
+            let checked = client
+                .as_mut()
+                .map_err(|error| pm_services::ServiceError::message(error.code, error.to_string()))
+                .and_then(|c| c.versions(&releases));
             let note = match checked {
                 Ok(versions) => {
                     for version in versions {
@@ -620,11 +717,22 @@ impl StoreWindow {
                         else {
                             continue;
                         };
-                        item.removed = version.state != "ok";
+                        item.removed = version.state != "ok"
+                            || (version.current.yanked && version.latest.is_none());
                         item.update = version
                             .latest
                             .filter(|l| item.release.as_deref() != Some(l.release_id.as_str()))
                             .map(|l| (l.version, l.release_id));
+                        if let (Some((_, release)), Some(handle), Some(slug), Ok(client)) =
+                            (&item.update, &version.handle, &version.slug, &mut client)
+                            && !item.removed
+                            && let Ok(value) = client.detail(handle, slug)
+                            && let Some(detail) = Detail::from_value(&value)
+                            && let Some(next) =
+                                detail.releases.iter().find(|next| &next.id == release)
+                        {
+                            item.update_facts = item.update_facts(next);
+                        }
                     }
                     None
                 }
@@ -641,7 +749,6 @@ impl StoreWindow {
                 self.scroll.offset()
             };
         }
-        self.art_anchors.borrow_mut().clear();
         self.scroll.set_offset(if page == Page::Extensions {
             self.extensions_scroll
         } else {
@@ -675,13 +782,15 @@ impl StoreWindow {
     fn refresh_catalog(&mut self, cx: &mut Context<Self>) {
         self.scroll.set_offset(Point::default());
         self.extensions_scroll = Point::default();
-        self.art_anchors.borrow_mut().clear();
         self.message = None;
         self.load_catalog();
         cx.notify();
     }
     pub fn open_detail(&mut self, listing: Listing, cx: &mut Context<Self>) {
-        self.detail_origin = None;
+        self.show_versions = false;
+        self.source_paths = None;
+        self.source_file = None;
+        self.source_generation += 1;
         if self.detail.is_none() {
             self.listing_scroll = self.scroll.offset();
         }
@@ -701,11 +810,6 @@ impl StoreWindow {
             Reply::Detail(generation, Box::new(detail))
         });
         cx.notify();
-    }
-    fn open_card(&mut self, listing: Listing, id: &str, cx: &mut Context<Self>) {
-        let origin = self.art_anchors.borrow().get(id).copied();
-        self.open_detail(listing, cx);
-        self.detail_origin = origin;
     }
     pub fn back(&mut self, cx: &mut Context<Self>) {
         if self.detail.take().is_some() {
@@ -838,33 +942,17 @@ impl StoreWindow {
         self.message = None;
         let (kernel, profile) = (self.services.kernel.clone(), self.services.profile.clone());
         self.run(move |_| {
-            let request = store_install::Request {
-                release: &pick.release,
-                repo: &pick.repo,
-                extension: &pick.extension,
-                version: &pick.version,
-            };
-            match store_install::install_from(
-                &source,
-                kernel.as_ref(),
-                &profile,
-                "native",
-                &request,
-            ) {
-                Ok(_) => {
-                    pm_compat_runner::host::rescan_all();
-                    // Picked from the Store catalogue: its public id, and a
-                    // Store install telemetry may name from now on.
-                    pm_telemetry::store_installed(&pick.extension, !updating);
-                    crate::cloud::remember_install(&profile, &pick.repo, Some(&pick.release));
-                    Reply::Done(if updating {
-                        format!("{} is updated.", pick.name)
-                    } else {
-                        format!("{} is installed.", pick.name)
+            Reply::Done(
+                install_pick(&source, kernel.as_ref(), &profile, &pick, updating)
+                    .map(|()| {
+                        if updating {
+                            format!("{} is updated.", pick.name)
+                        } else {
+                            format!("{} is installed.", pick.name)
+                        }
                     })
-                }
-                Err(error) => Reply::Done(refusal(error)),
-            }
+                    .unwrap_or_else(|error| error),
+            )
         });
         cx.notify();
     }
@@ -988,6 +1076,12 @@ impl StoreWindow {
                     self.ensure_icons([url]);
                 }
             }
+            Reply::SourcePaths(generation, result) if generation == self.source_generation => {
+                self.source_paths = Some(result.map_or_else(Load::Failed, Load::Ready));
+            }
+            Reply::SourceFile(generation, path, result) if generation == self.source_generation => {
+                self.source_file = Some((path, result.map_or_else(Load::Failed, Load::Ready)));
+            }
             Reply::Library(generation, mut items, yours, note, checked)
                 if generation == self.library_generation =>
             {
@@ -1001,8 +1095,12 @@ impl StoreWindow {
                         {
                             item.update = was.update.clone();
                             item.removed = was.removed;
+                            item.update_facts = was.update_facts.clone();
                         }
                     }
+                }
+                if checked {
+                    self.checking_updates = false;
                 }
                 self.library = Load::Ready(items);
                 self.yours = yours;
@@ -1352,6 +1450,32 @@ const CATEGORIES: [(&str, &str); 7] = [
     ("tools", "Tool"),
 ];
 const VISIBILITY: [(&str, &str); 2] = [("public", "Public"), ("unlisted", "Unlisted")];
+fn install_pick(
+    source: &store_install::Source,
+    kernel: &dyn StoreAuthority,
+    profile: &Path,
+    pick: &Pick,
+    updating: bool,
+) -> Result<(), String> {
+    store_install::install_from(
+        source,
+        kernel,
+        profile,
+        "native",
+        &store_install::Request {
+            release: &pick.release,
+            repo: &pick.repo,
+            extension: &pick.extension,
+            version: &pick.version,
+        },
+    )
+    .map_err(refusal)?;
+    pm_compat_runner::host::rescan_all();
+    pm_telemetry::store_installed(&pick.extension, !updating);
+    crate::cloud::remember_install(profile, &pick.repo, Some(&pick.release));
+    Ok(())
+}
+
 fn now_seconds() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1498,11 +1622,30 @@ pub fn scan(profile: &std::path::Path) -> Vec<Installed> {
                 release: text(marker.get("releaseId")),
                 id: found.id,
                 update: None,
+                update_facts: UpdateFacts::default(),
+                permissions: manifest.map(|m| manifest_strings(m, "permissions")),
+                links: manifest.map(|m| manifest_strings(m, "links")),
+                category: manifest
+                    .map(crate::publish::category)
+                    .unwrap_or_default()
+                    .into(),
+                tagline: text(manifest.and_then(|m| m.get("description"))).unwrap_or_default(),
+                broken: manifest.is_none(),
                 removed: false,
             })
         })
         .collect()
 }
+fn manifest_strings(manifest: &Value, field: &str) -> Vec<String> {
+    manifest[field]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::to_owned)
+        .collect()
+}
+
 fn today() -> (i32, u32, u32) {
     let days = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1732,11 +1875,8 @@ impl StoreWindow {
             icon,
         } = face;
         let (from, to) = art(seed);
-        let anchors = self.art_anchors.clone();
-        let tile_radius = t.radius.md + t.space.hair;
+        let tile_radius = t.radius.nested(t.radius.lg, t.space.xs);
         let art_inset = (TILE - ART) / 2.;
-        let art_id = id.to_owned();
-        // v1's 75 ms interaction response, on a critically damped spring.
         let interaction = SpringConfig::new(14_400., 240., 1.);
         let card = div()
             .id(SharedString::from(id.to_owned()))
@@ -1755,13 +1895,6 @@ impl StoreWindow {
             .when(!t.accessibility.reduce_motion, |card| {
                 card.transitions(|style| style.bg(interaction).w(interaction).h(interaction))
             });
-        let anchor = canvas(
-            move |bounds, _, _| {
-                anchors.borrow_mut().insert(art_id, bounds);
-            },
-            |_, _, _, _| (),
-        )
-        .size_full();
         let tile = if let Some(image) = icon {
             div()
                 .relative()
@@ -1775,7 +1908,6 @@ impl StoreWindow {
                         .size_full()
                         .object_fit(ObjectFit::Cover),
                 )
-                .child(div().absolute().inset_0().child(anchor))
         } else {
             div()
                 .flex_none()
@@ -1793,8 +1925,7 @@ impl StoreWindow {
                             135.,
                             linear_color_stop(rgb(from), 0.),
                             linear_color_stop(rgb(to), 1.),
-                        ))
-                        .child(anchor),
+                        )),
                 )
         };
         card.child(tile)
@@ -1946,7 +2077,9 @@ impl StoreWindow {
     fn list(&self, window: &Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
         match self.page {
             Page::Extensions => vec![self.extensions(window, cx).into_any_element()],
-            Page::Installed | Page::Updates | Page::MadeByYou => self.library_rows(window, cx),
+            Page::Installed => self.installed_rows(cx),
+            Page::Updates => self.updates_rows(cx),
+            Page::MadeByYou => self.made_rows(window, cx),
         }
     }
 
@@ -2121,11 +2254,35 @@ impl StoreWindow {
         );
     }
 
+    fn hero_size(&self) -> f32 {
+        self.tokens.metrics.control * 3.
+    }
+
+    fn icon_well(&self, seed: &str, icon: Option<Arc<Image>>, side: f32) -> Div {
+        let t = &self.tokens;
+        let (from, to) = art(seed);
+        div()
+            .flex_none()
+            .size(px(side))
+            .corner(t, t.radius.xl)
+            .overflow_hidden()
+            .bg(linear_gradient(
+                135.,
+                linear_color_stop(rgb(from), 0.),
+                linear_color_stop(rgb(to), 1.),
+            ))
+            .children(icon.map(|image| {
+                img(ImageSource::Image(image))
+                    .size_full()
+                    .object_fit(ObjectFit::Cover)
+            }))
+    }
+
     fn preview_tile(&self, seed: &str, icon: Option<Arc<Image>>, width: f32) -> Div {
         let t = &self.tokens;
         let (from, to) = art(seed);
         let height = width * 9. / 16.;
-        let icon_size = (height / 2.).min(HERO);
+        let icon_size = (height / 2.).min(self.hero_size());
         let radius = t.radius.lg;
         div()
             .flex_none()
@@ -2380,10 +2537,7 @@ impl StoreWindow {
             Load::Ready(items) => items.as_slice(),
             _ => &[],
         };
-        let updates = installed
-            .iter()
-            .filter(|i| i.removed || i.update.is_some())
-            .count();
+        let updates = self.waiting_updates().count();
         let nav =
             |page, id: &'static str, label: &'static str, symbol: &str, count: Option<usize>| {
                 let active = self.page == page;
@@ -2560,7 +2714,6 @@ impl StoreWindow {
         // published as it is (nothing to publish): their corner is the switch.
         let wanted: Vec<(String, String)> = items
             .iter()
-            .filter(|i| i.update.is_none())
             .map(|i| (i.id.clone(), i.name.clone()))
             .chain(
                 self.yours
@@ -2774,157 +2927,332 @@ impl StoreWindow {
             CardAct::Uninstall => self.confirm_uninstall(menu.id, menu.name, menu.repo, window, cx),
         }
     }
-    /// Library (S077): what needs you, what the Store installed here and
-    /// what was made here, each a section of cards.
-    fn library_rows(&self, window: &Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    fn installed_rows(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let Load::Ready(items) = &self.library else {
+            return vec![];
+        };
         let t = &self.tokens;
-        let c = &t.colors;
-        let items = match &self.library {
-            Load::Ready(items) => items.clone(),
-            Load::Loading => return vec![],
-            Load::Failed(_) => return vec![self.load_failed(cx).into_any_element()],
-        };
-        let (width, across) = self.card_width(window);
-        let mut out = Vec::new();
-        let (attention, calm): (Vec<_>, Vec<_>) = items
-            .into_iter()
-            .partition(|i| i.removed || i.update.is_some());
-        let installed_card = |item: Installed, cx: &mut Context<Self>| {
-            let (line, ink) = if item.removed {
-                ("No longer on the Store".to_owned(), c.warning)
-            } else if let Some((version, _)) = &item.update {
-                (format!("Update to {version} available"), c.warning)
-            } else {
-                (format!("Version {}", item.version), c.muted)
-            };
-            let id = item.id.clone();
-            let update = match (&item.update, &item.repo, item.removed) {
-                (Some((version, release)), Some(repo), false) => {
-                    let pick = Pick {
-                        release: release.clone(),
-                        repo: repo.clone(),
-                        extension: item.id.clone(),
-                        version: version.clone(),
-                        name: item.name.clone(),
+        let (attention, installed): (Vec<_>, Vec<_>) = items
+            .iter()
+            .partition(|item| item.removed || item.broken || self.needs_trust(&item.id));
+        let rows = |items: &[&Installed], cx: &mut Context<Self>| {
+            items
+                .iter()
+                .map(|item| {
+                    let id = item.id.clone();
+                    let row_id = format!("store-installed-{id}");
+                    let listing = self
+                        .known_listings()
+                        .into_iter()
+                        .find(|listing| Some(&listing.repo_id) == item.repo.as_ref());
+                    let action = self.card_corner(
+                        CardMenu {
+                            id,
+                            name: item.name.clone(),
+                            repo: item.repo.clone(),
+                            yours: false,
+                            published: false,
+                            coordinate: None,
+                            switch_in_menu: false,
+                        },
+                        None,
+                        cx,
+                    );
+                    let problem = if item.broken {
+                        Some("Can’t load")
+                    } else if self.needs_trust(&item.id) {
+                        Some("Needs trust")
+                    } else if item.removed {
+                        Some("No longer on the Store")
+                    } else {
+                        None
                     };
-                    let busy = self.busy.as_deref() == Some(repo.as_str());
-                    let button = self
-                        .button(
-                            format!("store-update-{id}"),
-                            if busy { "Updating…" } else { "Update" },
-                            self.busy.is_none() && self.services.source.is_some(),
-                            true,
+                    self.list_row(
+                        &row_id,
+                        self.preview_tile(
+                            item.repo.as_deref().unwrap_or(&item.id),
+                            self.shelf_icon_by_repo(item.repo.as_deref()),
+                            self.row_preview_width(),
+                        ),
+                        &item.name,
+                        listing
+                            .as_ref()
+                            .map_or(item.tagline.as_str(), |listing| listing.tagline.as_str()),
+                        div()
+                            .child(problem.unwrap_or(kind_label(&item.category)).to_owned())
+                            .when(problem.is_some(), |d| d.text_color(rgb(t.colors.warning))),
+                        false,
+                        self.version_text(item.version.clone()),
+                        action,
+                    )
+                    .debug_selector(move || row_id.clone())
+                    .when_some(listing, |row, listing| {
+                        row.cursor_pointer().on_click(
+                            cx.listener(move |v, _, _, cx| v.open_detail(listing.clone(), cx)),
                         )
-                        .on_click(cx.listener(move |v, _, _, cx| v.install(pick.clone(), cx)))
-                        .into_any_element();
-                    Some(button)
-                }
-                _ => None,
-            };
-            // Its one action (Update), else its switch; the menu has the rest.
-            let action = self.card_corner(
-                CardMenu {
-                    id: id.clone(),
-                    name: item.name.clone(),
-                    repo: item.repo.clone(),
-                    yours: false,
-                    published: false,
-                    coordinate: None,
-                    switch_in_menu: update.is_some(),
-                },
-                update,
-                cx,
-            );
-            let facts_text = {
-                let base = if item.update.is_some() {
-                    format!("Version {} installed", item.version)
-                } else {
-                    "From the Store".to_owned()
-                };
-                if item.size_bytes > 0 {
-                    format!("{base} · {}", format_size(item.size_bytes))
-                } else {
-                    base
-                }
-            };
-            let facts = div().child(div().truncate().child(facts_text));
-            let card = self
-                .frame(
-                    &format!("store-installed-{id}"),
-                    width,
-                    Face {
-                        seed: item.repo.as_deref().unwrap_or(&item.id),
-                        name: &item.name,
-                        line: Some((line, ink)),
-                        icon: self.shelf_icon_by_repo(item.repo.as_deref()),
-                    },
-                    facts,
-                    action,
-                )
-                .debug_selector({
-                    let id = id.clone();
-                    move || format!("store-installed-{id}")
+                    })
+                    .into_any_element()
                 })
-                .into_any_element();
-            (format!("layout-installed-{id}"), card)
+                .collect::<Vec<_>>()
         };
-        // Check for Updates heads the first Store section.
-        let mut check = (!attention.is_empty() || !calm.is_empty()).then(|| {
-            self.head_action("store-check-updates", "Check for Updates", None)
-                .when(self.busy.is_some(), |d| self.kit().disabled(d))
+        let mut sections = Vec::new();
+        if !attention.is_empty() {
+            sections.push(self.section(
+                self.heading("Needs attention", None),
+                div().children(rows(&attention, cx)),
+            ));
+        }
+        if !installed.is_empty() {
+            sections.extend(rows(&installed, cx));
+        }
+        if sections.is_empty() {
+            sections.push(
+                self.empty_card(
+                    "Nothing installed yet",
+                    "Extensions you get from the Store appear here.",
+                    Some(
+                        self.button("store-discover", "Browse Extensions", true, false)
+                            .on_click(cx.listener(|v, _, _, cx| v.set_page(Page::Extensions, cx)))
+                            .into_any_element(),
+                    ),
+                )
+                .into_any_element(),
+            );
+        }
+        sections
+    }
+
+    fn needs_trust(&self, id: &str) -> bool {
+        self.services
+            .kernel
+            .state()
+            .extensions
+            .get(id)
+            .and_then(|entry| entry.source.pointer("/hostRecord/health/state"))
+            .and_then(Value::as_str)
+            == Some("needs-trust")
+    }
+
+    fn waiting_updates(&self) -> impl Iterator<Item = &Installed> {
+        let items = match &self.library {
+            Load::Ready(items) => items.as_slice(),
+            _ => &[],
+        };
+        items.iter().filter(|item| {
+            item.attention_key()
+                .is_some_and(|key| !self.dismissed_updates.contains(&key))
+        })
+    }
+
+    fn updates_actions(&self, cx: &mut Context<Self>) -> Div {
+        let enabled = self.busy.is_none() && !self.checking_updates;
+        let plain = self
+            .waiting_updates()
+            .filter(|item| item.update_facts.access.is_empty() && item.pick().is_some())
+            .count();
+        div()
+            .flex()
+            .items_center()
+            .gap(px(self.tokens.space.sm))
+            .children((plain > 1).then(|| {
+                self.button("store-update-all", "Update All", enabled, false)
+                    .rounded_full()
+                    .on_click(cx.listener(|v, _, _, cx| v.update_all(cx)))
+            }))
+            .child(
+                self.button(
+                    "store-check-updates",
+                    if self.checking_updates {
+                        "Checking…"
+                    } else {
+                        "Check Now"
+                    },
+                    enabled,
+                    false,
+                )
+                .rounded_full()
                 .on_click(cx.listener(|v, _, _, cx| {
-                    if v.busy.is_none() {
+                    if v.busy.is_none() && !v.checking_updates {
                         v.message = None;
                         v.load_library();
                         cx.notify();
                     }
+                })),
+            )
+    }
+
+    fn updates_rows(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let items: Vec<_> = self.waiting_updates().collect();
+        if items.is_empty() {
+            return vec![
+                self.status(if self.checking_updates {
+                    "Checking for updates…"
+                } else {
+                    "Everything is up to date."
+                })
+                .into_any_element(),
+            ];
+        }
+        let t = &self.tokens;
+        let count = items.len();
+        let rows = div()
+            .flex()
+            .flex_col()
+            .gap(px(t.space.md))
+            .children(items.into_iter().map(|item| self.update_card(item, cx)));
+        vec![self.section(
+            self.heading(&format!("Waiting for you · {count}"), None),
+            rows,
+        )]
+    }
+
+    fn update_card(&self, item: &Installed, cx: &mut Context<Self>) -> Div {
+        let t = &self.tokens;
+        let c = &t.colors;
+        let seed = item.repo.as_deref().unwrap_or(&item.id);
+        let Some(key) = item.attention_key() else {
+            return div();
+        };
+        let dismiss = |label: &str| {
+            let key = key.clone();
+            self.button(format!("store-dismiss-{}", item.id), label, true, false)
+                .rounded_full()
+                .on_click(cx.listener(move |v, _, _, cx| {
+                    v.dismissed_updates.insert(key.clone());
+                    cx.notify();
                 }))
-                .into_any_element()
-        });
-        if self.page == Page::Updates {
-            let count = attention.len();
-            if count == 0 {
-                return vec![self.status("Everything is up to date.").into_any_element()];
+        };
+        let mut summary = div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w(px(0.))
+            .gap(px(t.space.xs));
+        let mut actions = div()
+            .flex()
+            .flex_none()
+            .flex_col()
+            .items_end()
+            .gap(px(t.space.xs));
+        let title = div()
+            .flex()
+            .items_baseline()
+            .gap(px(t.space.sm))
+            .child(div().text_role(t, Text::Heading).child(item.name.clone()));
+        if item.removed {
+            summary = summary.child(title)
+                .child(div().text_role(t, Text::Caption).text_color(rgb(c.muted)).child("No longer on the Store"))
+                .child(div().text_color(rgb(c.secondary)).child(
+                    "Its maker took it off the store. It keeps working in your projects but won’t get updates."));
+            let (id, name, repo) = (item.id.clone(), item.name.clone(), item.repo.clone());
+            actions = actions
+                .flex_row()
+                .items_center()
+                .child(dismiss("Keep"))
+                .child(
+                    self.link(format!("store-remove-{}", item.id), "Remove")
+                        .on_click(cx.listener(move |v, _, window, cx| {
+                            if v.busy.is_none() {
+                                v.confirm_uninstall(
+                                    id.clone(),
+                                    name.clone(),
+                                    repo.clone(),
+                                    window,
+                                    cx,
+                                );
+                            }
+                        })),
+                );
+        } else if let Some(pick) = item.pick() {
+            let added = !item.update_facts.access.is_empty();
+            summary = summary.child(
+                title.child(self.version_text(format!("{} → {}", item.version, pick.version))),
+            );
+            if added {
+                summary = summary.child(div().child(format!(
+                    "This update asks for something new. It wants to {}.",
+                    item.update_facts.access.join(", ")
+                )));
             }
-            let rows = self.grid(
-                attention
-                    .into_iter()
-                    .map(|i| installed_card(i, cx))
-                    .collect(),
-                width,
-                across,
-            );
-            return vec![self.section(
-                self.heading(&format!("Waiting for you · {count}"), check),
-                rows,
-            )];
+            if let Some(notes) = &item.update_facts.notes {
+                summary = summary.child(div().text_color(rgb(c.secondary)).child(notes.clone()));
+            }
+            let busy = self.busy.as_deref() == Some(pick.repo.as_str());
+            let enabled = self.busy.is_none() && self.services.source.is_some();
+            actions = actions
+                .child(
+                    self.button(
+                        format!("store-update-{}", item.id),
+                        if busy {
+                            "Updating…"
+                        } else if added {
+                            "Allow and Update"
+                        } else {
+                            "Update"
+                        },
+                        enabled,
+                        added,
+                    )
+                    .rounded_full()
+                    .on_click(cx.listener(move |v, _, _, cx| v.install(pick.clone(), cx))),
+                )
+                .children(added.then(|| dismiss(&format!("Stay on {}", item.version))));
         }
-        let needs_you = !attention.is_empty();
-        if needs_you {
-            let cards = attention
-                .into_iter()
-                .map(|i| installed_card(i, cx))
-                .collect();
-            let grid = self.grid(cards, width, across);
-            out.push(self.section(self.heading("Needs Attention", check.take()), grid));
+        div()
+            .flex()
+            .items_start()
+            .gap(px(t.space.lg))
+            .p(px(t.space.lg))
+            .corner(t, t.radius.lg)
+            .bg(rgb(c.panel_secondary))
+            .child(self.icon_well(
+                seed,
+                self.shelf_icon_by_repo(item.repo.as_deref()),
+                t.metrics.control * 1.5,
+            ))
+            .child(summary)
+            .child(actions)
+    }
+
+    fn update_all(&mut self, cx: &mut Context<Self>) {
+        if self.busy.is_some() || self.checking_updates {
+            return;
         }
-        if !calm.is_empty() {
-            let cards = calm.into_iter().map(|i| installed_card(i, cx)).collect();
-            let grid = self.grid(cards, width, across);
-            out.push(self.section(self.heading("Installed", check.take()), grid));
-        } else if !needs_you {
-            let empty = self.empty_card(
-                "Nothing Installed Yet",
-                "Extensions you install from the Store live here, and update when their makers \
-                 publish.",
-                Some(
-                    self.button("store-discover", "Discover Extensions", true, false)
-                        .on_click(cx.listener(|v, _, _, cx| v.set_page(Page::Extensions, cx)))
-                        .into_any_element(),
-                ),
-            );
-            out.push(self.section(self.heading("Installed", None), empty));
+        let Some(source) = self.services.source.clone() else {
+            self.message = Some(SIGNING.into());
+            cx.notify();
+            return;
+        };
+        let picks: Vec<_> = self
+            .waiting_updates()
+            .filter(|item| item.update_facts.access.is_empty())
+            .filter_map(Installed::pick)
+            .collect();
+        if picks.is_empty() {
+            return;
         }
+        self.busy = Some("updates".into());
+        self.message = Some("Updating extensions…".into());
+        let (kernel, profile) = (self.services.kernel.clone(), self.services.profile.clone());
+        self.run(move |_| {
+            let mut failures = Vec::new();
+            for pick in &picks {
+                if let Err(error) = install_pick(&source, kernel.as_ref(), &profile, pick, true) {
+                    failures.push(format!("{} — {error}", pick.name));
+                }
+            }
+            Reply::Done(if failures.is_empty() {
+                format!("Updated {} extensions.", picks.len())
+            } else {
+                failures.join("\n")
+            })
+        });
+        cx.notify();
+    }
+
+    fn made_rows(&self, window: &Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let (width, across) = self.card_width(window);
+        let c = &self.tokens.colors;
         // Made on this Mac: published from here (v1.2.0's Library › Made by You).
         let made = if self.yours.is_empty() {
             self.empty_card(
@@ -3009,11 +3337,7 @@ impl StoreWindow {
                 .collect();
             self.grid(cards, width, across)
         };
-        if self.page == Page::MadeByYou {
-            vec![self.section(self.heading("Made by you", None), made)]
-        } else {
-            out
-        }
+        vec![self.section(self.heading("Made by you", None), made)]
     }
     /// A made-here extension whose manifest can't be loaded: the card says
     /// why, and offers no Publish and no switch until it is fixed (its "…"
@@ -3108,65 +3432,10 @@ impl StoreWindow {
                 div()
                     .text_role(t, Text::Label)
                     .text_color(rgb(c.muted))
-                    .child(self.title_for_back()),
+                    .child(format!("{} / {}", self.page.title(), listing.name)),
             );
-        let (from, to) = art(&listing.repo_id);
-        let origin = self.detail_origin;
-        let corner = t.radius.xl + t.space.xs;
-        let small_corner = t.radius.md;
-        let smoothing = t.radius.smoothing;
-        let hero = if let Some(image) = self.icon_for_url(listing.icon_url.as_deref()) {
-            div()
-                .flex_none()
-                .size(px(HERO))
-                .overflow_hidden()
-                .corner(t, corner)
-                .bg(rgb(c.floating))
-                .opacity(shown)
-                .child(
-                    img(ImageSource::Image(image))
-                        .size_full()
-                        .object_fit(ObjectFit::Cover),
-                )
-                .into_any_element()
-        } else {
-            canvas(
-                |_, _, _| (),
-                move |bounds, _, window, _| {
-                    let (bounds, radius) = if let Some(start) = origin.filter(|_| shown < 1.) {
-                        let mix = |a: Pixels, b: Pixels| a + (b - a) * shown;
-                        (
-                            Bounds::new(
-                                point(
-                                    mix(start.origin.x, bounds.origin.x),
-                                    mix(start.origin.y, bounds.origin.y),
-                                ),
-                                size(
-                                    mix(start.size.width, bounds.size.width),
-                                    mix(start.size.height, bounds.size.height),
-                                ),
-                            ),
-                            small_corner + (corner - small_corner) * shown,
-                        )
-                    } else {
-                        (bounds, corner)
-                    };
-                    window.paint_quad(
-                        PaintQuad::new(bounds)
-                            .corner_radii(px(radius))
-                            .corner_smoothing(smoothing)
-                            .background(linear_gradient(
-                                135.,
-                                linear_color_stop(rgb(from), 0.),
-                                linear_color_stop(rgb(to), 1.),
-                            )),
-                    );
-                },
-            )
-            .flex_none()
-            .size(px(HERO))
-            .into_any_element()
-        };
+        let icon = self.icon_for_url(listing.icon_url.as_deref());
+        let hero = self.icon_well(&listing.repo_id, icon.clone(), self.hero_size());
         let seal = listing.verified.then(|| {
             div()
                 .id("store-detail-verified")
@@ -3208,7 +3477,17 @@ impl StoreWindow {
                     .gap(px(t.space.xs))
                     .text_color(rgb(c.muted))
                     .child(format!("by {}", listing.handle))
-                    .children(seal),
+                    .children(seal)
+                    .child(format!(
+                        "· {} · {} installs",
+                        kind_label(&listing.category),
+                        short_count(listing.install_count)
+                    ))
+                    .children(
+                        listing
+                            .fork_count
+                            .map(|n| format!("· {} forks", short_count(n))),
+                    ),
             );
         let mut head = div()
             .flex()
@@ -3253,6 +3532,7 @@ impl StoreWindow {
             DetailAction::Install | DetailAction::InstallAndSetUp | DetailAction::Update => {
                 self.services.source.is_some() && self.busy.is_none()
             }
+            DetailAction::TurnOn => self.busy.is_none(),
             _ => false,
         };
         let primary = matches!(
@@ -3269,8 +3549,24 @@ impl StoreWindow {
                 .as_ref()
                 .map(|l| (listing.slug.clone(), (l.1.clone(), l.0.clone()))),
         };
-        let mut button = self.button("store-action", action.label(), can_act, primary);
-        if can_act && let Some((extension, (version, release))) = offer {
+        let label = if action == DetailAction::Install {
+            "Get"
+        } else {
+            action.label()
+        };
+        let mut button = self
+            .button("store-action", label, can_act, primary)
+            .rounded_full();
+        if action == DetailAction::TurnOn && can_act {
+            let id = installed
+                .as_ref()
+                .map(|item| item.id.clone())
+                .unwrap_or_else(|| listing.slug.clone());
+            button = button.on_click(cx.listener(move |v, _, _, cx| v.turn(&id, true, cx)));
+        } else if primary
+            && can_act
+            && let Some((extension, (version, release))) = offer
+        {
             let pick = Pick {
                 release,
                 repo: listing.repo_id.clone(),
@@ -3278,7 +3574,17 @@ impl StoreWindow {
                 version,
                 name: listing.name.clone(),
             };
-            button = button.on_click(cx.listener(move |v, _, _, cx| v.install(pick.clone(), cx)));
+            let item = installed.clone();
+            button = button.on_click(cx.listener(move |v, _, _, cx| {
+                if action == DetailAction::Update {
+                    if let Some(item) = &item {
+                        v.set_page(Page::Updates, cx);
+                        v.message = Some(format!("Review the update for {}.", item.name));
+                    }
+                } else {
+                    v.install(pick.clone(), cx);
+                }
+            }));
         }
         let mut actions = div()
             .flex()
@@ -3306,233 +3612,398 @@ impl StoreWindow {
                     .into_any_element(),
             );
         }
-        // A small label over its card or text, as a Settings page.
-        let block = |title: &str, body: AnyElement| {
+        let latest = listing.latest.as_ref().and_then(|latest| {
+            detail
+                .releases
+                .iter()
+                .find(|release| release.id == latest.0)
+        });
+        let whats_new = latest.map(|release| {
             div()
                 .flex()
                 .flex_col()
-                .pb(px(t.space.xxl))
+                .gap(px(t.space.sm))
                 .child(
                     div()
-                        .px(px(CARD_PAD))
-                        .pb(px(t.space.md))
-                        .text_role(t, Text::Label)
-                        .text_color(rgb(c.muted))
-                        .child(title.to_string()),
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(div().text_role(t, Text::Heading).child("What's new"))
+                        .child(self.version_text(format!(
+                            "{} · {}",
+                            release.version,
+                            relative_date(&release.published_at, today())
+                        ))),
                 )
-                .child(body)
-                .into_any_element()
-        };
-        let card = || {
-            div()
-                .flex()
-                .flex_col()
-                .corner(t, t.radius.lg)
-                .bg(rgb(c.panel))
-        };
-        let fact = |key: &str, value: AnyElement| {
-            div()
-                .flex()
-                .gap(px(t.space.xl))
-                .px(px(CARD_PAD))
-                .py(px(t.space.md + t.space.hair))
+                .children(
+                    release
+                        .notes
+                        .clone()
+                        .filter(|notes| !notes.trim().is_empty())
+                        .map(|notes| div().text_color(rgb(c.secondary)).child(notes)),
+                )
                 .child(
-                    div()
-                        .flex_none()
-                        .w(px(FACT_KEY))
-                        .text_color(rgb(c.secondary))
-                        .child(key.to_string()),
+                    self.link(
+                        "store-version-history",
+                        if self.show_versions {
+                            "Hide version history"
+                        } else {
+                            "Version history"
+                        },
+                    )
+                    .on_click(cx.listener(|v, _, _, cx| {
+                        v.show_versions = !v.show_versions;
+                        cx.notify();
+                    })),
                 )
-                .child(div().flex_1().min_w(px(0.)).child(value))
-        };
-        let text = |s: String| div().child(s).into_any_element();
-        // About only when it says more than the tagline under the name.
-        if let Some(about) = detail
-            .about
-            .as_ref()
-            .filter(|a| a.trim() != listing.tagline.trim())
-        {
-            out.push(block(
-                "About",
-                div()
-                    .px(px(CARD_PAD))
-                    .text_role(t, Text::Reading)
-                    .child(about.clone())
-                    .into_any_element(),
-            ));
-        }
-        let mut facts: Vec<Div> = vec![
-            fact(
-                "Made by",
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(t.space.xs))
-                    .child(listing.handle.clone())
-                    .when(listing.verified, |d| {
-                        d.child(pm_shell::symbol::symbol(
-                            "checkmark.seal.fill",
-                            m.symbol_inline,
-                            Weight::Semibold,
-                            c.verified,
-                            window,
-                        ))
-                    })
-                    .into_any_element(),
-            ),
-            fact("Kind", text(kind_label(&listing.category).to_string())),
-        ];
-        if let Some(latest) = &listing.latest {
-            facts.push(fact(
-                "Version",
-                text(match (&installed, &local) {
-                    (Some(item), _) if item.version != latest.1 => {
-                        format!("{} installed · {} available", item.version, latest.1)
-                    }
-                    (None, Some(item)) if !item.version.is_empty() && item.version != latest.1 => {
-                        format!(
-                            "{} installed locally · {} available",
-                            item.version, latest.1
-                        )
-                    }
-                    (None, Some(_)) => format!("{} · installed locally", latest.1),
-                    _ => latest.1.clone(),
-                }),
-            ));
-            if let Some(bytes) = listing
-                .size_bytes
-                .or_else(|| installed.as_ref().map(|i| i.size_bytes).filter(|&b| b > 0))
-            {
-                facts.push(fact("Size", text(format_size(bytes))));
-            }
-            let updated = relative_date(&latest.3, today());
-            if !updated.is_empty() {
-                facts.push(fact("Updated", text(updated)));
-            }
-        }
-        facts.push(fact(
-            "Identifier",
-            text(format!("{}/{}", listing.handle, listing.slug)),
-        ));
-        let uses = permission_lines(&detail.listing.permissions);
-        let listed = !uses.is_empty() || !detail.link_hosts.is_empty();
-        if listed {
-            let mut lines = div().flex().flex_col().gap(px(t.space.hair));
-            for (label, warn) in uses {
-                lines = lines.child(
-                    div()
-                        .text_color(rgb(if warn { c.warning } else { c.text }))
-                        .child(label),
-                );
-            }
-            if !detail.link_hosts.is_empty() {
-                lines = lines.child(div().child(format!(
-                    "Opens {} in your browser without asking",
-                    detail.link_hosts.join(", ")
-                )));
-            }
-            facts.push(fact("Access", lines.into_any_element()));
-        }
+                .when(self.show_versions, |d| {
+                    d.child(self.version_rows(detail, cx))
+                })
+        });
+        let mut details = div().flex().flex_col().child(
+            div()
+                .text_role(t, Text::Heading)
+                .mb(px(t.space.xs))
+                .child("Details"),
+        );
         if !detail.contributes.is_empty() {
-            facts.push(fact("Includes", text(includes_text(&detail.contributes))));
+            details = details
+                .child(self.detail_fact("Adds", div().child(includes_text(&detail.contributes))));
         }
-        facts.push(fact(
-            "Compatibility",
-            text(requires_text(listing.latest.as_ref().and_then(|l| l.2)).to_string()),
+        details = details.child(self.detail_fact(
+            "Works with",
+            div().child(requires_text(
+                listing.latest.as_ref().and_then(|latest| latest.2),
+            )),
         ));
-        let mut details = card();
-        for (i, row) in facts.into_iter().enumerate() {
-            if i > 0 {
-                details = details.child(self.kit().separator().mx(px(CARD_PAD)));
-            }
-            details = details.child(row);
+        if let Some(licence) = &listing.licence {
+            details = details.child(self.detail_fact("Licence", div().child(licence.clone())));
         }
-        // v1.2.0's order: what changed, then the facts and the sandbox's word.
-        let details = div()
+        if let Some(release) = latest.filter(|r| r.file_count.is_some_and(|n| n > 0)) {
+            let id = release.id.clone();
+            let label = if self.source_paths.is_some() {
+                "Hide source".into()
+            } else {
+                format!("Read {} files", release.file_count.unwrap_or_default())
+            };
+            details = details.child(
+                self.detail_fact(
+                    "Source",
+                    self.link("store-source-toggle", label)
+                        .on_click(cx.listener(move |v, _, _, cx| v.toggle_source(&id, cx))),
+                ),
+            );
+        }
+        if let Some(origin) = &listing.forked_from {
+            details = details.child(self.detail_fact("Forked from", div().child(origin.clone())));
+        }
+        let sidebar_width = t.metrics.value_column * 2.;
+        let width =
+            (f32::from(window.viewport_size().width) - t.settings.sidebar - 2. * t.space.xxl)
+                .clamp(0., t.metrics.store_column);
+        let stack = width < sidebar_width * 2. + t.space.xxl;
+        let preview_width = if stack {
+            width
+        } else {
+            width - sidebar_width - t.space.xxl
+        };
+        let left = div()
             .flex()
             .flex_col()
-            .gap(px(t.space.md))
-            .child(details)
-            .child(
-                div()
-                    .px(px(CARD_PAD))
-                    .text_color(rgb(c.muted))
-                    // v1's sentence where access is listed; where none is,
-                    // it would point at nothing.
-                    .child(if listed {
-                        "This extension runs in a sandbox with the permissions listed above."
-                    } else {
-                        "This extension runs in a sandbox and asks for no permissions."
-                    }),
-            );
-        let mut versions = card();
-        for (i, release) in detail.releases.iter().enumerate() {
-            if i > 0 {
-                versions = versions.child(self.kit().separator().mx(px(CARD_PAD)));
-            }
-            let id = release.version.clone();
-            let date = relative_date(&release.published_at, today());
-            let meta = match (date.is_empty(), release.size_bytes) {
-                (false, Some(bytes)) => format!("{date} · {}", format_size(bytes)),
-                (true, Some(bytes)) => format_size(bytes),
-                _ => date,
-            };
-            versions = versions.child(
-                div()
-                    .debug_selector(move || format!("store-version-{id}"))
-                    .flex()
-                    .flex_col()
-                    .px(px(CARD_PAD))
-                    .py(px(t.space.md + t.space.hair))
-                    .child(
+            .flex_1()
+            .min_w(px(0.))
+            .gap(px(t.space.xl))
+            .child(self.preview_tile(&listing.repo_id, icon, preview_width))
+            .children(
+                detail
+                    .about
+                    .as_ref()
+                    .filter(|about| {
+                        !about.trim().is_empty() && about.trim() != listing.tagline.trim()
+                    })
+                    .map(|about| {
                         div()
                             .flex()
-                            .items_baseline()
-                            .gap(px(t.space.md))
-                            .when(release.withdrawn, |d| {
-                                d.child(div().text_color(rgb(c.warning)).child("Withdrawn"))
-                            })
+                            .flex_col()
+                            .gap(px(t.space.xs))
+                            .child(div().text_role(t, Text::Heading).child("About"))
                             .child(
                                 div()
-                                    .text_role(t, Text::Label)
-                                    .text_color(rgb(if release.withdrawn {
-                                        c.muted
-                                    } else {
-                                        c.text
-                                    }))
-                                    .child(release.version.clone()),
+                                    .text_role(t, Text::Reading)
+                                    .text_color(rgb(c.secondary))
+                                    .child(about.clone()),
                             )
-                            .child(
-                                div()
-                                    .text_role(t, Text::Caption)
-                                    .text_color(rgb(c.muted))
-                                    .child(meta),
-                            ),
-                    )
-                    .children(release.notes.clone().map(|note| {
-                        div()
-                            .pt(px(t.space.hair))
-                            .text_color(rgb(c.secondary))
-                            .child(note)
-                    })),
+                    }),
             );
-        }
-        if !detail.releases.is_empty() {
-            out.push(block("Version History", versions.into_any_element()));
-        }
-        out.push(block("Details", details.into_any_element()));
+        let right = div()
+            .flex()
+            .flex_col()
+            .gap(px(t.space.xl))
+            .when(!stack, |d| d.flex_none().w(px(sidebar_width)))
+            .child(self.trust_line(detail))
+            .children(whats_new)
+            .child(details);
+        out.push(
+            div()
+                .flex()
+                .gap(px(t.space.xxl))
+                .when(stack, |d| d.flex_col())
+                .child(left)
+                .child(right)
+                .into_any_element(),
+        );
+        out.extend(
+            self.source_view(listing, latest, cx)
+                .map(IntoElement::into_any_element),
+        );
         vec![
             back.into_any_element(),
             head.into_any_element(),
             self.settling(
                 Skeleton::Detail,
                 false,
-                div().flex().flex_col().children(out),
+                div().flex().flex_col().gap(px(t.space.xl)).children(out),
                 window,
             )
             .opacity(shown)
             .into_any_element(),
         ]
+    }
+
+    fn link(&self, id: impl Into<SharedString>, label: impl Into<SharedString>) -> Stateful<Div> {
+        let label = label.into();
+        let id = id.into();
+        let selector = id.clone();
+        div()
+            .id(id)
+            .debug_selector(move || selector.to_string())
+            .role(Role::Button)
+            .aria_label(label.clone())
+            .cursor_pointer()
+            .text_role(&self.tokens, Text::Label)
+            .text_color(rgb(self.tokens.colors.verified))
+            .hover_style(|d| d.underline())
+            .child(label)
+    }
+
+    fn version_text(&self, version: String) -> Div {
+        div()
+            .text_role(&self.tokens, Text::Caption)
+            .font_family(pm_design::MONO_FONT)
+            .text_color(rgb(self.tokens.colors.muted))
+            .child(version)
+    }
+
+    fn detail_fact(&self, label: &str, value: impl IntoElement) -> Div {
+        let t = &self.tokens;
+        div().flex().flex_col().child(self.kit().separator()).child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(t.space.lg))
+                .py(px(t.space.sm))
+                .child(
+                    div()
+                        .flex_1()
+                        .text_color(rgb(t.colors.muted))
+                        .child(label.to_owned()),
+                )
+                .child(div().text_right().child(value)),
+        )
+    }
+
+    fn trust_line(&self, detail: &Detail) -> Div {
+        let t = &self.tokens;
+        let c = &t.colors;
+        let permissions = permission_lines(&detail.listing.permissions);
+        let full = permissions.iter().any(|(_, warn)| *warn);
+        let ink_color = if full { c.warning } else { c.success };
+        let mut lines: Vec<_> = permissions
+            .into_iter()
+            .map(|(label, _)| format!("{label}."))
+            .collect();
+        if !detail.link_hosts.is_empty() {
+            lines.push(format!(
+                "Opens {} in your browser without asking.",
+                detail.link_hosts.join(", ")
+            ));
+        }
+        if lines.is_empty() {
+            lines.push("This extension asks for no extra permissions.".into());
+        }
+        lines.push("Checked on every version before it went live.".into());
+        let tip = lines.join("\n");
+        div()
+            .flex()
+            .items_center()
+            .gap(px(t.space.sm))
+            .child(
+                div()
+                    .size(px(t.metrics.control))
+                    .flex_none()
+                    .corner(t, t.radius.md)
+                    .bg(ink(ink_color, t.ink.tint))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(self.kit().symbol(
+                        if full {
+                            "exclamationmark.shield"
+                        } else {
+                            "checkmark.shield"
+                        },
+                        t.metrics.symbol_inline,
+                        Weight::Semibold,
+                        ink_color,
+                    )),
+            )
+            .child(div().text_role(t, Text::Label).child(if full {
+                "Needs full access"
+            } else {
+                "Runs in the sandbox"
+            }))
+            .child(
+                self.kit()
+                    .icon_button(
+                        "store-trust-info",
+                        "info.circle",
+                        "Extension permissions",
+                        false,
+                    )
+                    .debug_selector(|| "store-trust-info".into())
+                    .tooltip(kit::tooltip(t, tip)),
+            )
+    }
+
+    fn version_rows(&self, detail: &Detail, _cx: &mut Context<Self>) -> Div {
+        let t = &self.tokens;
+        div()
+            .flex()
+            .flex_col()
+            .children(detail.releases.iter().map(|release| {
+                let id = release.version.clone();
+                div()
+                    .debug_selector(move || format!("store-version-{id}"))
+                    .flex()
+                    .flex_col()
+                    .py(px(t.space.sm))
+                    .child(self.kit().separator())
+                    .child(
+                        div()
+                            .flex()
+                            .items_baseline()
+                            .gap(px(t.space.sm))
+                            .pt(px(t.space.xs))
+                            .child(self.version_text(release.version.clone()))
+                            .child(self.version_text(relative_date(&release.published_at, today())))
+                            .when(release.withdrawn, |d| {
+                                d.child(div().text_color(rgb(t.colors.warning)).child("Withdrawn"))
+                            }),
+                    )
+                    .children(
+                        release
+                            .notes
+                            .clone()
+                            .map(|notes| div().text_color(rgb(t.colors.secondary)).child(notes)),
+                    )
+            }))
+    }
+
+    fn toggle_source(&mut self, release: &str, cx: &mut Context<Self>) {
+        self.source_generation += 1;
+        let generation = self.source_generation;
+        self.source_file = None;
+        if self.source_paths.take().is_none() {
+            let release = release.to_owned();
+            self.source_paths = Some(Load::Loading);
+            self.run(move |client| {
+                Reply::SourcePaths(
+                    generation,
+                    client
+                        .and_then(|mut c| c.source_paths(&release))
+                        .map_err(load_error),
+                )
+            });
+        }
+        cx.notify();
+    }
+
+    fn read_source(
+        &mut self,
+        listing: &Listing,
+        version: &str,
+        path: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.source_generation += 1;
+        let generation = self.source_generation;
+        let (handle, slug, version) = (
+            listing.handle.clone(),
+            listing.slug.clone(),
+            version.to_owned(),
+        );
+        self.source_file = Some((path.clone(), Load::Loading));
+        self.run(move |client| {
+            let result = client
+                .and_then(|mut c| c.source_text(&handle, &slug, &version, &path))
+                .map_err(|_| "Powermove couldn't preview this file as text.".into());
+            Reply::SourceFile(generation, path, result)
+        });
+        cx.notify();
+    }
+
+    fn source_view(
+        &self,
+        listing: &Listing,
+        latest: Option<&pm_services::surfaces::store::Release>,
+        cx: &mut Context<Self>,
+    ) -> Option<Div> {
+        let paths = self.source_paths.as_ref()?;
+        let version = &latest?.version;
+        let t = &self.tokens;
+        let files =
+            match paths {
+                Load::Loading => self.status("Loading source…"),
+                Load::Failed(error) => self.status(error),
+                Load::Ready(paths) => div().flex().flex_wrap().gap(px(t.space.md)).children(
+                    paths.iter().enumerate().map(|(i, path)| {
+                        let (listing, version, path) =
+                            (listing.clone(), version.clone(), path.clone());
+                        self.link(format!("store-file-{i}"), path.clone())
+                            .on_click(cx.listener(move |v, _, _, cx| {
+                                v.read_source(&listing, &version, path.clone(), cx)
+                            }))
+                    }),
+                ),
+            };
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(t.space.md))
+                .child(div().text_role(t, Text::Heading).child("Source"))
+                .child(files)
+                .children(self.source_file.as_ref().map(|(path, text)| {
+                    let contents = match text {
+                        Load::Loading => "Loading…",
+                        Load::Failed(error) => error,
+                        Load::Ready(text) => text,
+                    };
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(t.space.xs))
+                        .p(px(t.space.md))
+                        .corner(t, t.radius.lg)
+                        .bg(rgb(t.colors.viewer))
+                        .child(self.version_text(path.clone()))
+                        .child(
+                            div()
+                                .font_family(pm_design::MONO_FONT)
+                                .child(contents.to_owned()),
+                        )
+                })),
+        )
     }
     fn message_line(&self, cx: &mut Context<Self>) -> Option<Div> {
         let message = self.message.as_deref()?;
@@ -3566,13 +4037,6 @@ impl StoreWindow {
             );
         }
         Some(line)
-    }
-    fn title_for_back(&self) -> &'static str {
-        if self.query.trim().is_empty() {
-            self.page.title()
-        } else {
-            "Results"
-        }
     }
 }
 
@@ -3629,11 +4093,18 @@ impl Render for StoreWindow {
             column = column
                 .child(
                     div()
-                        .id("store-heading")
-                        .role(Role::Heading)
-                        .text_role(&t, Text::Display)
+                        .flex()
+                        .items_center()
+                        .justify_between()
                         .mb(px(t.space.xl))
-                        .child(self.page.title()),
+                        .child(
+                            div()
+                                .id("store-heading")
+                                .role(Role::Heading)
+                                .text_role(&t, Text::Display)
+                                .child(self.page.title()),
+                        )
+                        .children((self.page == Page::Updates).then(|| self.updates_actions(cx))),
                 )
                 .children(self.message_line(cx));
         }
@@ -3719,7 +4190,6 @@ const TILE: f32 = 44.;
 const ART: f32 = 30.;
 const NARROW: f32 = 640.;
 /// An extension page's art, and the key column of its facts.
-const HERO: f32 = 80.;
 const FACT_KEY: f32 = 120.;
 
 /// A listing's artwork when it has none: two hues fixed by its repository
@@ -3808,4 +4278,63 @@ fn cached_shelves(profile: &std::path::Path) -> Option<Vec<Shelf>> {
         ))
     }));
     (!shelves.is_empty()).then_some(shelves)
+}
+
+#[cfg(test)]
+mod redesign_tests {
+    use super::*;
+
+    #[::core::prelude::v1::test]
+    fn store_update_reports_only_new_permissions_and_hosts() {
+        let installed = Installed {
+            id: "demo".into(),
+            name: "Demo".into(),
+            version: "1.0.0".into(),
+            size_bytes: 0,
+            repo: None,
+            release: None,
+            update: None,
+            update_facts: UpdateFacts::default(),
+            permissions: Some(vec!["network".into()]),
+            links: Some(vec!["https://already.example".into()]),
+            category: "tools".into(),
+            tagline: String::new(),
+            broken: false,
+            removed: false,
+        };
+        let value = json!({
+            "repoId": "repo", "owner": {"handle": "maker"}, "slug": "demo",
+            "releases": [{
+                "id": "next", "version": "1.1.0", "notes": "Adds two connections.",
+                "manifest": {"permissions": ["network", "clipboard"], "links": [
+                    "https://already.example", "https://new.example"
+                ]}
+            }]
+        });
+        let detail = Detail::from_value(&value).unwrap();
+        assert_eq!(
+            installed.update_facts(&detail.releases[0]),
+            UpdateFacts {
+                notes: Some("Adds two connections.".into()),
+                access: vec![
+                    "use the clipboard".into(),
+                    "open new.example in your browser".into()
+                ],
+            }
+        );
+    }
+
+    #[::core::prelude::v1::test]
+    fn store_catalog_counts_only_the_listed_kind() {
+        let mut listing = Listing::from_value(&json!({
+            "repoId": "one", "slug": "demo", "owner": {"handle": "maker"}, "category": "panels",
+        }))
+        .unwrap();
+        let mut other = listing.clone();
+        listing.repo_id = "two".into();
+        other.category = "other".into();
+        assert_eq!(kind_counts(&[listing, other]), [0, 0, 1, 0, 0, 0, 0]);
+        assert_eq!(short_count(2_400), "2.4k");
+        assert_eq!(short_count(1_000), "1k");
+    }
 }

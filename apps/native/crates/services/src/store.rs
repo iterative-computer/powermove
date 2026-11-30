@@ -245,12 +245,71 @@ impl<T: StoreTransport> StoreClient<T> {
         }
         Ok(detail)
     }
+    /// Paths in the public source tree for a release.
+    pub fn source_paths(&mut self, release: &str) -> Result<Vec<String>> {
+        #[derive(Deserialize)]
+        struct Tree {
+            files: Vec<File>,
+        }
+        #[derive(Deserialize)]
+        struct File {
+            path: String,
+        }
+        uuid(release)?;
+        let tree: Tree =
+            self.request(&format!("/v1/store/releases/{release}/tree"), vec![], None)?;
+        Ok(tree.files.into_iter().map(|file| file.path).collect())
+    }
+
+    /// A bounded, read-only text preview of a public Store source file.
+    pub fn source_text(
+        &mut self,
+        handle: &str,
+        slug_value: &str,
+        release: &str,
+        path: &str,
+    ) -> Result<String> {
+        ensure!(valid_handle(handle), "invalid publisher handle");
+        slug(slug_value)?;
+        version(release)?;
+        ensure!(
+            !path.contains(['\\', '\0']) && path.split('/').all(|s| !matches!(s, "" | "." | "..")),
+            "invalid Store source path"
+        );
+        let mut url = self.origin.join(&format!(
+            "/v1/store/x/{handle}/{slug_value}/r/{release}/file"
+        ))?;
+        url.path_segments_mut()
+            .map_err(|_| {
+                crate::ServiceError::message(
+                    crate::ServiceErrorCode::InvalidData,
+                    "invalid Store source URL",
+                )
+            })?
+            .extend(path.split('/'));
+        const MAX_SOURCE: usize = 512 * 1024;
+        let response = self.transport.send(
+            Request {
+                method: Method::Get,
+                url,
+                body: None,
+            },
+            MAX_SOURCE,
+        )?;
+        ensure!(response.status == 200, Unavailable; "Store source file is unavailable");
+        ensure!(response.body.len() <= MAX_SOURCE, TooLarge; "Store source preview is too large");
+        let text = String::from_utf8(response.body).map_err(|_| {
+            crate::ServiceError::message(
+                crate::ServiceErrorCode::InvalidData,
+                "This file is not text.",
+            )
+        })?;
+        Ok(text.trim_start_matches('\u{feff}').to_owned())
+    }
+
     /// Fetches a Store listing's admitted content-addressed PNG icon.
     pub fn icon(&mut self, icon_url: &str) -> Result<Vec<u8>> {
-        let url = self
-            .origin
-            .join(icon_url)
-            .context("invalid icon URL")?;
+        let url = self.origin.join(icon_url).context("invalid icon URL")?;
         ensure!(
             url.origin() == self.origin.origin()
                 && url.username().is_empty()

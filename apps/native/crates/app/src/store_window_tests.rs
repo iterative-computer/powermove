@@ -843,7 +843,8 @@ fn browse_open_an_extension_and_install_it_with_a_click() {
     settle(&view, cx, "detail", |v| {
         v.detail.as_ref().is_some_and(|(_, load)| ready(load))
     });
-    // Every release is listed, newest first; the action is Install.
+    // Version history shows every release, newest first.
+    click(cx, "store-version-history");
     assert!(cx.debug_bounds("store-version-1.1.0").is_some());
     assert!(cx.debug_bounds("store-version-1.0.0").is_some());
     let action = view.read_with(cx, |v, _| {
@@ -925,7 +926,6 @@ fn library_shows_an_update_notice_and_updates_then_uninstall_archives() {
         matches!(&v.library, crate::store_window::Load::Ready(items)
             if items.len() == 1 && items[0].update.as_ref().is_some_and(|u| u.0 == "1.1.0"))
     });
-    view.update(cx, |v, cx| v.set_page(Page::Updates, cx));
     click(cx, "store-update-soft-glow");
     settle(&view, cx, "update", |v| {
         v.busy.is_none()
@@ -1118,7 +1118,6 @@ fn an_update_answered_with_an_older_signed_release_is_refused_and_keeps_the_inst
         matches!(&v.library, crate::store_window::Load::Ready(items)
             if items.len() == 1 && items[0].update.as_ref().is_some_and(|u| u.0 == "1.1.0"))
     });
-    view.update(cx, |v, cx| v.set_page(Page::Updates, cx));
     click(cx, "store-update-soft-glow");
     settle(&view, cx, "refused", |v| {
         v.busy.is_none() && v.message.is_some()
