@@ -9,7 +9,7 @@ pub(super) enum PublishPhase {
     Editing,
     Freezing,
     Confirming,
-    Uploading,
+    Uploading(Option<(usize, usize)>),
     Publishing,
 }
 
@@ -18,15 +18,18 @@ impl PublishPhase {
         matches!(self, Self::Preparing | Self::Editing)
     }
 
-    fn progress(self) -> Option<&'static str> {
-        match self {
-            Self::Preparing => Some("Checking extension…"),
-            Self::Editing => None,
-            Self::Freezing => Some("Preparing release…"),
-            Self::Confirming => Some("Waiting for confirmation…"),
-            Self::Uploading => Some("Uploading…"),
-            Self::Publishing => Some("Publishing…"),
-        }
+    fn progress(self) -> Option<String> {
+        Some(match self {
+            Self::Preparing => "Checking extension…".into(),
+            Self::Editing => return None,
+            Self::Freezing => "Preparing release…".into(),
+            Self::Confirming => "Waiting for confirmation…".into(),
+            Self::Uploading(Some((uploaded, total))) => {
+                format!("Uploading {uploaded} of {total} files…")
+            }
+            Self::Uploading(None) => "Uploading…".into(),
+            Self::Publishing => "Publishing…".into(),
+        })
     }
 }
 
@@ -334,12 +337,14 @@ impl StoreWindow {
                 .child(div().w(px(t.metrics.border)).bg(rgb(c.separator)))
                 .child(self.publish_preview(page, prepared, width - form_width, cx))
         } else {
-            div()
-                .flex_1()
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(self.status(page.phase.progress().unwrap_or("Checking extension…")))
+            div().flex_1().flex().items_center().justify_center().child(
+                self.status(
+                    page.phase
+                        .progress()
+                        .as_deref()
+                        .unwrap_or("Checking extension…"),
+                ),
+            )
         };
         div()
             .size_full()
@@ -594,7 +599,7 @@ impl StoreWindow {
         let progress = page.phase.progress();
         let enabled = blocked == 0 && progress.is_none();
         let label = if let Some(progress) = progress {
-            progress.to_owned()
+            progress
         } else if blocked == 1 {
             "Fix 1 thing to publish".into()
         } else if blocked > 1 {

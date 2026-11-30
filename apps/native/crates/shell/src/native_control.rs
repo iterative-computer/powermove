@@ -1548,6 +1548,19 @@ impl NativeControl {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        Self::header_search_with_shortcut(label, id, value, "⌘F", t, window, cx)
+    }
+
+    /// The search field in a sidebar whose focus shortcut differs from Find.
+    pub fn header_search_with_shortcut(
+        label: &str,
+        id: &str,
+        value: &str,
+        shortcut: &str,
+        t: &pm_design::Tokens,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let mut control = Self::new(
             ControlSpec {
                 kind: Kind::Search,
@@ -1575,7 +1588,7 @@ impl NativeControl {
             field.setControlSize(NSControlSize::Large);
             field.sizeToFit();
             control.height = field.fittingSize().height as f32;
-            add_search_hint(field, "⌘F", t.typography.body, f64::from(t.space.md), mtm);
+            add_search_hint(field, shortcut, t.typography.body, f64::from(t.space.md), mtm);
             search_hint(field, value.is_empty());
         }
         control

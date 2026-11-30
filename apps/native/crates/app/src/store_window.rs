@@ -535,10 +535,11 @@ impl StoreWindow {
     /// The native search field; only a real AppKit window can host one.
     pub fn attach_search(&mut self, window: &Window, cx: &mut Context<Self>) {
         let field = cx.new(|cx| {
-            NativeControl::header_search(
+            NativeControl::header_search_with_shortcut(
                 "Search extensions",
                 "store-search",
                 &self.query,
+                "⌘K",
                 &self.tokens,
                 window,
                 cx,
@@ -944,7 +945,7 @@ impl StoreWindow {
         let installing = self.busy.as_deref() == Some(listing.repo_id.as_str());
         detail_action(
             item.as_ref(),
-            Some(listing.repo_id),
+            Some(&listing.repo_id),
             declares_values,
             installing,
             listing.latest.as_ref().and_then(|l| l.2),
@@ -1243,7 +1244,9 @@ impl StoreWindow {
             {
                 if let Some(page) = &mut self.publishing {
                     page.phase = match progress {
-                        crate::publish::Progress::Uploading => PublishPhase::Uploading,
+                        crate::publish::Progress::Uploading(files) => {
+                            PublishPhase::Uploading(files)
+                        }
                         crate::publish::Progress::Publishing => PublishPhase::Publishing,
                     };
                 }
@@ -1472,7 +1475,7 @@ impl StoreWindow {
         let Some(prepared) = page.prepared.clone() else {
             return;
         };
-        page.phase = PublishPhase::Uploading;
+        page.phase = PublishPhase::Uploading(None);
         let (account, profile) = (self.services.account.clone(), self.services.profile.clone());
         let generation = self.publish_generation;
         let tx = self.tx.clone();
@@ -1985,7 +1988,7 @@ impl StoreWindow {
 
     fn content_width(&self, window: &Window) -> f32 {
         let t = &self.tokens;
-        (f32::from(window.viewport_size().width) - t.settings.sidebar - 2. * t.space.xxl)
+        (f32::from(window.viewport_size().width) - t.metrics.settings_sidebar - 2. * t.space.xxl)
             .clamp(0., t.metrics.store_column)
     }
 
@@ -2049,7 +2052,7 @@ impl StoreWindow {
     }
     fn status(&self, text: &str) -> Div {
         div()
-            .px(px(t.space.md))
+            .px(px(self.tokens.space.md))
             .pb(px(self.tokens.space.xl))
             .text_color(rgb(self.tokens.colors.secondary))
             .child(text.to_string())
@@ -2234,7 +2237,13 @@ impl StoreWindow {
                 .map(|listing| self.catalog_row(listing, window, cx)),
         );
         match self.catalog.state {
-            CatalogState::Failed(_) if items.is_empty() => body = body.child(self.load_failed(cx)),
+            CatalogState::Failed(_)
+                if items.is_empty()
+                    || self.kind_filter.is_some()
+                    || !self.query.trim().is_empty() =>
+            {
+                body = body.child(self.load_failed(cx));
+            }
             CatalogState::Failed(code) => {
                 body = body.child(self.status(&load_error(pm_services::ServiceError::message(
                     code, GENERIC,
@@ -2585,72 +2594,47 @@ impl StoreWindow {
             _ => &[],
         };
         let updates = self.waiting_updates().count();
-        let nav =
-            |page, id: &'static str, label: &'static str, symbol: &str, count: Option<usize>| {
-                let active = self.page == page;
-                div()
-                    .id(id)
-                    .debug_selector(move || id.into())
-                    .role(Role::Button)
-                    .aria_label(label)
-                    .flex()
-                    .items_center()
-                    .gap(px(t.space.sm))
-                    .px(px(t.space.sm))
-                    .h(px(t.settings.sidebar_row))
-                    .corner(t, t.radius.md)
-                    .cursor_pointer()
-                    .text_color(rgb(if active { c.text } else { c.secondary }))
-                    .when(active, |d| d.bg(rgb(c.fill_strong)))
-                    .hover_style(|d| d.bg(rgb(c.fill_strong)))
-                    .child(self.kit().symbol(
-                        symbol,
-                        t.metrics.symbol_inline,
-                        Weight::Medium,
-                        c.muted,
-                    ))
-                    .child(div().flex_1().child(label))
-                    .children(count.map(|n| {
-                        let badge = page == Page::Updates;
+        let nav = |page, id: &'static str, label: &str, symbol: &str, count: Option<usize>| {
+            let badge = page == Page::Updates;
+            self.kit()
+                .nav_row(
+                    id,
+                    symbol,
+                    label.to_owned(),
+                    count.filter(|_| !badge),
+                    self.page == page,
+                )
+                .debug_selector(move || id.into())
+                .when_some(count.filter(|_| badge), |d, n| {
+                    d.aria_label(format!("{label}, {n}")).child(
                         div()
+                            .flex_none()
+                            .rounded_full()
+                            .px(px(t.space.xs))
+                            .bg(rgb(c.accent))
+                            .text_color(rgb(c.selected_text))
                             .text_role(t, Text::Caption)
-                            .text_color(rgb(if badge { c.selected_text } else { c.muted }))
-                            .when(badge, |d| {
-                                d.bg(rgb(c.accent)).rounded_full().px(px(t.space.xs))
-                            })
-                            .child(n.to_string())
-                    }))
-                    .on_click(cx.listener(move |v, _, _, cx| v.set_page(page, cx)))
-            };
+                            .font_features(kit::tabular())
+                            .child(n.to_string()),
+                    )
+                })
+                .on_click(cx.listener(move |v, _, _, cx| v.set_page(page, cx)))
+        };
         div()
             .flex()
             .flex_col()
             .flex_none()
-            .w(px(t.settings.sidebar))
-            .p(px(t.settings.sidebar_inset))
+            .w(px(t.metrics.settings_sidebar))
+            .p(px(Kit::SIDEBAR_INSET))
             .gap(px(t.space.xs))
-            .bg(rgb(c.panel_secondary))
+            .when(!self.embedded, |d| d.bg(rgb(c.panel_secondary)))
             .child(
                 div()
-                    .flex()
-                    .items_center()
-                    .gap(px(t.space.xs))
                     .mb(px(t.space.md))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(0.))
-                            .children(self.search.clone())
-                            .when(self.search.is_none(), |d| {
-                                d.child(div().text_color(rgb(c.muted)).child("Search extensions"))
-                            }),
-                    )
-                    .child(
-                        div()
-                            .text_role(t, Text::Caption)
-                            .text_color(rgb(c.faint))
-                            .child("⌘K"),
-                    ),
+                    .children(self.search.clone())
+                    .when(self.search.is_none(), |d| {
+                        d.child(div().text_color(rgb(c.muted)).child("Search extensions"))
+                    }),
             )
             .child(nav(
                 Page::Extensions,
@@ -2701,11 +2685,20 @@ impl StoreWindow {
                     .unwrap_or('?')
                     .to_uppercase()
                     .to_string();
-                let published = self
+                let published: Vec<_> = self
                     .yours
                     .iter()
-                    .filter(|item| item.published.is_some())
-                    .count();
+                    .filter_map(|item| item.coordinate.as_deref())
+                    .collect();
+                let known = self.known_listings();
+                let installs: Option<u64> = published.iter().try_fold(0u64, |sum, coordinate| {
+                    let item = known.iter().find(|item| item.coordinate() == *coordinate)?;
+                    Some(sum.saturating_add(item.install_count))
+                });
+                let mut summary = format!("{} published", published.len());
+                if let Some(installs) = installs.filter(|_| !published.is_empty()) {
+                    summary.push_str(&format!(" · {} installs", short_count(installs)));
+                }
                 div()
                     .flex()
                     .items_center()
@@ -2730,7 +2723,7 @@ impl StoreWindow {
                                 div()
                                     .text_role(t, Text::Caption)
                                     .text_color(rgb(c.muted))
-                                    .child(format!("{published} published")),
+                                    .child(summary),
                             ),
                     )
             }))
@@ -3241,8 +3234,14 @@ impl StoreWindow {
             .state()
             .extensions
             .get(id)
-            .and_then(|entry| entry.source.pointer("/hostRecord/health/state"))
-            .and_then(Value::as_str)
+            .and_then(|entry| {
+                entry
+                    .source
+                    .get("hostRecord")?
+                    .get("health")?
+                    .get("state")?
+                    .as_str()
+            })
             == Some("needs-trust")
     }
 
@@ -3287,6 +3286,7 @@ impl StoreWindow {
                 .on_click(cx.listener(|v, _, _, cx| {
                     if v.busy.is_none() && !v.checking_updates {
                         v.message = None;
+                        v.dismissed_updates.retain(|(_, release)| release.is_none());
                         v.load_library();
                         cx.notify();
                     }
@@ -3854,7 +3854,6 @@ impl StoreWindow {
             .installed(listing)
             .or_else(|| self.installed_same_id(listing))
             .cloned();
-        let local = self.local_installed(listing).cloned();
         let can_act = match action {
             DetailAction::Install | DetailAction::InstallAndSetUp | DetailAction::Update => {
                 self.services.source.is_some() && self.busy.is_none()
@@ -4501,7 +4500,7 @@ impl Render for StoreWindow {
             .size_full()
             .flex()
             .flex_col()
-            .bg(rgb(t.colors.window))
+            .when(!self.embedded, |d| d.bg(rgb(t.colors.window)))
             .text_color(rgb(t.colors.text))
             .text_role(&t, Text::Body)
             .font_family(pm_design::TEXT_FONT)
@@ -4518,6 +4517,7 @@ impl Render for StoreWindow {
                             .flex_col()
                             .flex_1()
                             .min_w(px(0.))
+                            .bg(rgb(t.colors.window))
                             .children(top_slots)
                             .child(body)
                             .children(bottom_slots),

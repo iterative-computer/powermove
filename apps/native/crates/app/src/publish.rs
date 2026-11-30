@@ -455,7 +455,7 @@ pub(crate) fn local_tree_changed(profile: &Path, id: &str, published_tree: &str)
         .and_then(|inputs| {
             publish_tree::snapshot(&inputs).map_err(|(problem, path)| problem.text(&path))
         })
-        .is_ok_and(|snapshot| snapshot.tree_sha != published_tree)
+        .map_or(true, |snapshot| snapshot.tree_sha != published_tree)
 }
 
 /// Admit a folder through the same bounded snapshot rules as publishing.
@@ -613,7 +613,7 @@ pub fn freeze(prepared: &Prepared, form: &Value, now: u64) -> Result<Frozen, Str
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Progress {
-    Uploading,
+    Uploading(Option<(usize, usize)>),
     Publishing,
 }
 
@@ -639,7 +639,7 @@ pub(crate) fn upload_with_progress(
     let offline = |_| "Can’t reach the Store. Check your connection and try again.".to_owned();
     let mut release = None;
     for attempt in 0..2 {
-        progress(Progress::Uploading);
+        progress(Progress::Uploading(None));
         let shas: Vec<&str> = frozen.objects.iter().map(|o| o.sha.as_str()).collect();
         let mut missing = std::collections::BTreeSet::new();
         for chunk in shas.chunks(1000) {
@@ -654,6 +654,16 @@ pub(crate) fn upload_with_progress(
                 missing.extend(sha.as_str().map(str::to_owned));
             }
         }
+        let blobs: std::collections::HashSet<&str> = frozen
+            .objects
+            .iter()
+            .filter(|object| object.kind == Kind::Blob && missing.contains(&object.sha))
+            .map(|object| object.sha.as_str())
+            .collect();
+        let mut uploaded = 0;
+        if !blobs.is_empty() {
+            progress(Progress::Uploading(Some((uploaded, blobs.len()))));
+        }
         let parts: Vec<(String, Vec<u8>)> = frozen
             .objects
             .iter()
@@ -666,6 +676,14 @@ pub(crate) fn upload_with_progress(
                 return Err(format!(
                     "The Store refused one of the files ({code}). Try again."
                 ));
+            }
+            let before = uploaded;
+            uploaded += batch
+                .iter()
+                .filter(|(sha, _)| blobs.contains(sha.as_str()))
+                .count();
+            if uploaded != before {
+                progress(Progress::Uploading(Some((uploaded, blobs.len()))));
             }
         }
         let path = format!(

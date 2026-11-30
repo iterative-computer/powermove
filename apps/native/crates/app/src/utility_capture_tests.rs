@@ -42,7 +42,7 @@ pub(crate) fn capture_with_hover<V: Render + 'static>(
         (m.palette_width, m.palette_height)
     } else if name.starts_with("store-redesign") {
         (
-            m.store_column + t.settings.sidebar + t.space.xxl * 2.,
+            m.store_column + m.settings_sidebar + t.space.xxl * 2.,
             m.min_height + t.space.section * 4.,
         )
     } else if name.starts_with("store") {
