@@ -1317,12 +1317,7 @@ impl StoreWindow {
         let t = &self.tokens;
         let c = &t.colors;
         let draft = &page.draft;
-        let card_pad = if page.list_preview {
-            t.space.md
-        } else {
-            t.space.xxl
-        };
-        let content_width = (width - 2. * (t.space.xxl + card_pad + t.metrics.border)).max(0.);
+        let content_width = (width - 2. * t.space.xxl).max(0.);
         let maker = prepared
             .plan
             .coordinate
@@ -1371,48 +1366,46 @@ impl StoreWindow {
                 .then_some(draft.notes.as_str())
                 .filter(|notes| !notes.trim().is_empty() && notes.trim() != draft.tagline.trim());
             let hero_size = self.hero_size().min((content_width * 0.22).max(48.));
-            div()
+            let head = div()
                 .flex()
-                .flex_col()
+                .items_center()
                 .gap(px(t.space.xl))
+                .pb(px(t.space.xxl))
+                .child(self.icon_well(&page.id, page.icon.clone(), hero_size))
                 .child(
                     div()
                         .flex()
-                        .items_center()
-                        .gap(px(t.space.xl))
-                        .pb(px(t.space.xs))
-                        .child(self.icon_well(&page.id, page.icon.clone(), hero_size))
+                        .flex_col()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .gap(px(t.space.hair))
                         .child(
                             div()
-                                .flex()
-                                .flex_col()
-                                .flex_1()
-                                .min_w(px(0.))
-                                .gap(px(t.space.hair))
-                                .child(
-                                    div()
-                                        .truncate()
-                                        .text_role(t, Text::Display)
-                                        .child(name.to_owned()),
-                                )
-                                .when(!draft.tagline.trim().is_empty(), |d| {
-                                    d.child(
-                                        div()
-                                            .truncate()
-                                            .text_role(t, Text::Reading)
-                                            .text_color(rgb(c.secondary))
-                                            .child(draft.tagline.clone()),
-                                    )
-                                })
-                                .child(
-                                    div()
-                                        .truncate()
-                                        .text_color(rgb(c.muted))
-                                        .child(format!("by {maker} · {kind}")),
-                                ),
+                                .truncate()
+                                .text_role(t, Text::Display)
+                                .child(name.to_owned()),
                         )
-                        .child(mock_get),
+                        .when(!draft.tagline.trim().is_empty(), |d| {
+                            d.child(
+                                div()
+                                    .truncate()
+                                    .text_role(t, Text::Reading)
+                                    .text_color(rgb(c.secondary))
+                                    .child(draft.tagline.clone()),
+                            )
+                        })
+                        .child(
+                            div()
+                                .truncate()
+                                .text_color(rgb(c.muted))
+                                .child(format!("by {maker} · {kind}")),
+                        ),
                 )
+                .child(mock_get);
+            let left = div()
+                .flex()
+                .flex_col()
+                .gap(px(t.space.xl))
                 .child(self.preview_tile(&page.id, page.icon.clone(), content_width))
                 .children(about.map(|notes| {
                     div()
@@ -1426,37 +1419,47 @@ impl StoreWindow {
                                 .text_color(rgb(c.secondary))
                                 .child(notes.to_owned()),
                         )
-                }))
+                }));
+            let trust_row = div()
+                .flex()
+                .items_center()
+                .gap(px(t.space.sm))
+                .min_w(px(0.))
+                .child(
+                    div()
+                        .size(px(t.metrics.control))
+                        .flex_none()
+                        .corner(t, t.radius.md)
+                        .bg(ink(color, t.ink.tint))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(self.kit().symbol(
+                            symbol,
+                            t.metrics.symbol_inline,
+                            Weight::Semibold,
+                            color,
+                        )),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .when(passed, |d| d.text_role(t, Text::Label))
+                        .when(!passed, |d| d.text_color(rgb(c.muted)))
+                        .child(trust),
+                );
+            div()
+                .flex()
+                .flex_col()
+                .child(head)
                 .child(
                     div()
                         .flex()
-                        .items_center()
-                        .gap(px(t.space.sm))
-                        .min_w(px(0.))
-                        .child(
-                            div()
-                                .size(px(t.metrics.control))
-                                .flex_none()
-                                .corner(t, t.radius.md)
-                                .bg(ink(color, t.ink.tint))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .child(self.kit().symbol(
-                                    symbol,
-                                    t.metrics.symbol_inline,
-                                    Weight::Semibold,
-                                    color,
-                                )),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w(px(0.))
-                                .when(passed, |d| d.text_role(t, Text::Label))
-                                .when(!passed, |d| d.text_color(rgb(c.muted)))
-                                .child(trust),
-                        ),
+                        .flex_col()
+                        .gap(px(t.space.xxl))
+                        .child(left)
+                        .child(trust_row),
                 )
                 .into_any_element()
         };
@@ -1485,26 +1488,19 @@ impl StoreWindow {
             .flex_1()
             .min_w(px(0.))
             .overflow_y_scroll()
-            .p(px(t.space.xxl))
-            .bg(rgb(c.viewer))
+            .px(px(t.space.xxl))
+            .pt(px(t.space.xl))
+            .pb(px(t.space.xxl))
+            .bg(rgb(c.window))
             .child(
                 div()
                     .flex()
                     .items_center()
                     .justify_end()
-                    .pb(px(t.space.lg))
+                    .pb(px(t.space.xl))
                     .child(segments),
             )
-            .child(
-                div()
-                    .p(px(card_pad))
-                    .corner(t, t.radius.xl)
-                    .overflow_hidden()
-                    .bg(rgb(c.window))
-                    .border_color(rgb(c.separator))
-                    .border(px(t.metrics.border))
-                    .child(preview),
-            )
+            .child(preview)
     }
 }
 
