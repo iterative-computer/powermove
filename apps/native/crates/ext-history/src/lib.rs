@@ -1,10 +1,11 @@
-//! Local history for every extension folder. Each extension (owner + id) has
-//! its own repository in `<profile>/extension-history/<owner>~<id>`, with the
-//! extension folder as its work tree; nothing is ever written inside an
-//! extension folder by the history itself, so Store uploads, `.pmv` bundles and
-//! the hot-reload watcher never see it. A developer's own `.git` in an
-//! extension folder is left alone: it is ignored like `node_modules`, never
-//! read, written or committed to.
+//! Local history for every extension folder, recording only. Each extension
+//! (owner + id) has its own repository in
+//! `<profile>/extension-history/<owner>~<id>`, with the extension folder as its
+//! work tree. This crate only reads extension folders and writes only inside
+//! `extension-history/`: it never creates, changes, moves or deletes anything
+//! in an extension folder, so Store uploads, `.pmv` bundles and the hot-reload
+//! watcher never see it. A developer's own `.git` is ignored like
+//! `node_modules`: never read, written or committed to.
 //!
 //! Only objects, trees, commits and one branch are used (no index, no checkout,
 //! no network). People never see these words: the app says "history",
@@ -23,10 +24,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-mod apply;
-pub use apply::apply;
-mod update;
-
 /// The profile folder that holds every extension's history.
 pub const FOLDER: &str = "extension-history";
 /// A Store install's marker, whose `repoId` names the extension's owner.
@@ -36,8 +33,8 @@ const BRANCH: &str = "refs/heads/main";
 const MAX_FILE: u64 = 32 * 1024 * 1024;
 /// An extension bigger than this is not recorded (it is still loaded).
 const MAX_TOTAL: u64 = 256 * 1024 * 1024;
-/// Entries a change check looks at per extension before it stops.
-const MAX_ENTRIES: usize = 20_000;
+/// Files an extension may have and still be recorded.
+const MAX_FILES: usize = 20_000;
 
 /// Names that are never recorded and never touched, at any depth: a
 /// developer's own repository, installed packages and Finder litter. Compared
@@ -67,9 +64,8 @@ fn fail(_: impl std::fmt::Display) -> Error {
 }
 pub type Result<T> = std::result::Result<T, Error>;
 
-/// Held while extension folders or their histories change: one per profile,
-/// across every process (the app, a headless host) and thread, so recovery,
-/// publication, Undo, Store installs and recorded saves never interleave.
+/// Held while a history is written: one per profile, across every process
+/// (the app, a headless host) and thread, so two recorders never interleave.
 pub struct Lock(#[allow(dead_code)] fs::File);
 
 /// Who made a change.
@@ -140,7 +136,7 @@ pub fn read_folder(folder: &Path) -> Result<Files> {
                 walk(&entry.path(), &format!("{path}/"), out, total)?;
             } else if meta.is_file() && meta.len() <= MAX_FILE {
                 *total += meta.len();
-                if *total > MAX_TOTAL || out.len() >= MAX_ENTRIES {
+                if *total > MAX_TOTAL || out.len() >= MAX_FILES {
                     return Err(Error(
                         "This extension is too large to keep a history of.".into(),
                     ));
@@ -166,17 +162,13 @@ pub fn read_folder(folder: &Path) -> Result<Files> {
 /// modes; no contents), to notice a saved edit without reading every file.
 pub fn stamp(folder: &Path) -> u64 {
     use std::hash::{Hash, Hasher};
-    fn walk(dir: &Path, hasher: &mut std::collections::hash_map::DefaultHasher, left: &mut usize) {
+    fn walk(dir: &Path, hasher: &mut std::collections::hash_map::DefaultHasher) {
         let Ok(entries) = fs::read_dir(dir) else {
             return;
         };
         let mut entries: Vec<_> = entries.flatten().collect();
         entries.sort_by_key(|e| e.file_name());
         for entry in entries {
-            if *left == 0 {
-                return;
-            }
-            *left -= 1;
             let name = entry.file_name();
             if ignored(&name.to_string_lossy()) {
                 continue;
@@ -189,12 +181,12 @@ pub fn stamp(folder: &Path) -> u64 {
             meta.permissions().mode().hash(hasher);
             meta.modified().ok().hash(hasher);
             if meta.is_dir() {
-                walk(&entry.path(), hasher, left);
+                walk(&entry.path(), hasher);
             }
         }
     }
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    walk(folder, &mut hasher, &mut MAX_ENTRIES.clone());
+    walk(folder, &mut hasher);
     hasher.finish()
 }
 
@@ -440,24 +432,38 @@ impl History {
         let tree = self.store(key, folder, &files)?;
         self.commit(key, folder, tree, author, message, false)
     }
-    /// Moves the newest version back to `to` (`None`: no versions), used only
-    /// to roll back a publication that never finished.
-    pub fn reset(&self, key: &str, to: Option<ObjectId>) -> Result<()> {
-        let Some(repo) = self.open(key)? else {
-            return Ok(());
-        };
-        let path = repo.git_dir().join(BRANCH);
-        match to {
-            Some(id) => {
-                fs::create_dir_all(path.parent().expect("branch folder"))?;
-                let temp = path.with_extension("writing");
-                fs::write(&temp, format!("{id}\n"))?;
-                fs::rename(temp, path)?;
+}
+
+impl History {
+    /// After a change finished on disk, records each named extension as it now
+    /// is (`(id, message)`; one that is gone records as removed), under the
+    /// profile lock. Reads extension folders only.
+    pub fn record_extensions(
+        &self,
+        roots: &[PathBuf],
+        changes: &[(String, String)],
+        author: &Author,
+        always: bool,
+    ) -> Result<()> {
+        let _lock = self.lock()?;
+        let found = folders(roots);
+        for (id, message) in changes.iter().filter(|(id, _)| extension_id(id)) {
+            if let Some(folder) = found.get(id) {
+                let key = key(folder, id);
+                let tree = self.store(&key, folder, &read_folder(folder)?)?;
+                self.commit(&key, folder, tree, author, message, always)?;
+                continue;
             }
-            None => match fs::remove_file(path) {
-                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
-                _ => {}
-            },
+            let gone = roots.last().map(|r| r.join(id)).unwrap_or_default();
+            for key in self.keys() {
+                if key.rsplit_once('~').map(|(_, k)| k) != Some(id.as_str()) {
+                    continue;
+                }
+                let empty = self.store(&key, &gone, &Files::new())?;
+                if self.head(&key)?.is_some_and(|v| v.tree != empty) {
+                    self.commit(&key, &gone, empty, author, message, always)?;
+                }
+            }
         }
         Ok(())
     }

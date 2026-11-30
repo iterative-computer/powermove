@@ -451,7 +451,8 @@ impl McpSession {
                 .clone()
                 .ok_or_else(|| Error::unavailable(catalog::backing(name)))?;
             drop(host);
-            return publish(session, extensions.as_ref(), args, &self.host);
+            let agent = agent_name(self.agent_token.as_deref());
+            return publish(session, extensions.as_ref(), args, &self.host, agent);
         }
         if matches!(name, "import_media_to_timeline" | "update_svg_from_file")
             && (session.access == "editor" || session.project.is_none())
@@ -1744,7 +1745,6 @@ impl McpSession {
                     &root.join("extensions"),
                     project,
                     &format!("{run_id}-1"),
-                    agent_name(self.agent_token.as_deref()),
                 )?)
             }
             _ => None,
@@ -2255,13 +2255,18 @@ fn publish(
     extensions: &dyn crate::extensions::ExtensionHost,
     args: &Value,
     receipts: &Arc<Mutex<Automation>>,
+    agent: &str,
 ) -> Result<Value> {
     let stage = session
         .stage
         .as_ref()
         .ok_or_else(|| Error::invalid("Extension staging requires project access"))?;
     let declared = args["extensions"].as_array().cloned().unwrap_or_default();
+    crate::extensions::record_publication(extensions, &declared, None, agent);
     let record = crate::extensions::publish(extensions, stage, &declared)?;
+    if let Some(record) = &record {
+        crate::extensions::record_publication(extensions, &declared, record["id"].as_str(), agent);
+    }
     // Promotion is committed now. Record it before renewing staging: a
     // subsequent staging/disk failure must not lose result recovery.
     if let (Some(owner), Some(id)) = (
@@ -2273,6 +2278,9 @@ fn publish(
             .map_err(|_| Error::unavailable("Extension recovery receipts"))?;
         if let Some(receipt) = host.completion_receipt_mut(owner) {
             receipt.extensions.push(id.into());
+            receipt
+                .extension_projects
+                .insert(id.into(), stage.project.clone());
             for change in &declared {
                 if let Some(id) = change["id"].as_str() {
                     let action = change["action"].as_str().unwrap_or("updated");
@@ -2291,13 +2299,7 @@ fn publish(
     }
     session.publications += 1;
     let run = format!("{}-{}", session.run, session.publications);
-    let next = crate::extensions::prepare(
-        extensions,
-        &stage.staging,
-        &stage.project,
-        &run,
-        &stage.author,
-    )?;
+    let next = crate::extensions::prepare(extensions, &stage.staging, &stage.project, &run)?;
     let staging = next.staging.clone();
     session.stage = Some(next);
     Ok(

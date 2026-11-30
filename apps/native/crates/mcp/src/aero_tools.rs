@@ -137,15 +137,10 @@ impl Tools {
                 Err(e) => return Err(e.into()),
             };
             let stage = match saved {
-                Some(saved) if saved.project == project && staging.is_dir() => extensions::resume(
-                    host,
-                    &staging,
-                    project,
-                    &active.run,
-                    "Aero",
-                    saved.baseline,
-                )?,
-                _ => extensions::prepare(host, &staging, project, &active.run, "Aero")?,
+                Some(saved) if saved.project == project && staging.is_dir() => {
+                    extensions::resume(host, &staging, project, &active.run, saved.baseline)?
+                }
+                _ => extensions::prepare(host, &staging, project, &active.run)?,
             };
             save_stage(&stage_path, &stage)?;
             active.stage = Some(stage);
@@ -813,8 +808,12 @@ impl Tools {
                 .extensions
                 .clone()
                 .ok_or_else(|| Error::unavailable("extension history"))?;
-            let result =
-                extensions::restore(host.as_ref(), id, &pm_ext_history::Author::agent("Aero"))?;
+            let result = extensions::restore(host.as_ref(), &self.project, id)?;
+            extensions::record_restore(
+                host.as_ref(),
+                &result,
+                &pm_ext_history::Author::agent("Aero"),
+            );
             // Only the restored extensions follow the installed trees again;
             // the session's other drafts stay staged.
             let restored: Vec<String> = result["changes"]

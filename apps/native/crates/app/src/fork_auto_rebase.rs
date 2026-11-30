@@ -7,7 +7,6 @@
 //!   or agent intervention.
 //! - True overlapping-line conflicts leave the live fork untouched so it keeps
 //!   running seamlessly on the backward-compatible v4 API instead of breaking.
-use pm_ext_history::{Author, History};
 use pm_mcp::extensions::{FORK_BASE, extension_id, merge_text};
 use serde_json::{Map, Value, json};
 use std::{
@@ -46,7 +45,21 @@ pub fn ensure_rebased_async(profile: PathBuf) {
                 }
             }
             let roots = crate::extensions::roots(&profile);
-            let report = auto_rebase_all(&roots, &builtins, &History::new(&profile));
+            // History observes only: the person's edits are a version before,
+            // each fork's update is Powermove's version after.
+            let history = pm_ext_history::History::new(&profile);
+            let (app, you) = (pm_ext_history::Author::app(), pm_ext_history::Author::person(None));
+            pm_ext_history::sync(&history, &roots, (&app, "History started"), (&you, "Edited on this Mac"));
+            let report = auto_rebase_all(&roots, &builtins);
+            let updated: Vec<_> = report
+                .rebased
+                .iter()
+                .map(|(fork, origin)| {
+                    let shipped = origin.replacen('@', " ", 1);
+                    (fork.clone(), format!("Updated to the shipped {shipped}"))
+                })
+                .collect();
+            let _ = history.record_extensions(&roots, &updated, &app, false);
             for (fork_id, origin) in &report.rebased {
                 eprintln!(
                     "extensions: automatically rebased fork {fork_id} onto updated {origin}"
@@ -67,17 +80,8 @@ pub fn ensure_rebased_async(profile: PathBuf) {
 
 /// Scans `roots` for user forks whose `.forked-from/` differs from the shipped
 /// `builtins` directory and atomically 3-way merges any clean updates.
-pub fn auto_rebase_all(roots: &[PathBuf], builtins: &Path, history: &History) -> Report {
+pub fn auto_rebase_all(roots: &[PathBuf], builtins: &Path) -> Report {
     let mut report = Report::default();
-    // Every fork is read and written under the profile lock, so a save, a
-    // publication or an Undo can't land between the merge and its write; an
-    // update a quit interrupted is finished first.
-    let Ok(_lock) = history.lock() else {
-        return report;
-    };
-    if history.finish_updates().is_err() {
-        return report;
-    }
     let mut seen = BTreeSet::new();
     // Iterate in reverse so the winning (writable) root takes precedence.
     for root in roots.iter().rev() {
@@ -98,7 +102,7 @@ pub fn auto_rebase_all(roots: &[PathBuf], builtins: &Path, history: &History) ->
             if !user_dir.join(FORK_BASE).join("manifest.json").is_file() {
                 continue;
             }
-            match auto_rebase_one(&user_dir, &fork_id, builtins, history) {
+            match auto_rebase_one(&user_dir, &fork_id, builtins) {
                 Ok(Some(RebaseOutcome::Rebased(origin))) => {
                     report.rebased.push((fork_id, origin));
                 }
@@ -136,7 +140,7 @@ fn read_tree(root: &Path, skip: Option<&str>) -> Result<Tree, String> {
         for entry in entries.flatten() {
             let name = entry.file_name();
             let name_str = name.to_string_lossy();
-            if skip.is_some_and(|s| s == name_str.as_ref()) || pm_ext_history::ignored(&name_str) {
+            if skip.is_some_and(|s| s == name_str.as_ref()) {
                 continue;
             }
             let path = entry.path();
@@ -169,6 +173,18 @@ fn read_tree(root: &Path, skip: Option<&str>) -> Result<Tree, String> {
     Ok(out)
 }
 
+fn write_tree(dest: &Path, tree: &Tree) -> Result<(), String> {
+    fs::create_dir_all(dest).map_err(|e| e.to_string())?;
+    for (rel, data) in &tree.files {
+        let path = dest.join(rel);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        fs::write(&path, data).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
 fn manifest_map(data: Option<&Vec<u8>>) -> Result<Map<String, Value>, String> {
     let bytes = data.ok_or("missing manifest.json")?;
     match serde_json::from_slice::<Value>(bytes) {
@@ -191,7 +207,6 @@ fn auto_rebase_one(
     user_dir: &Path,
     fork_id: &str,
     builtins: &Path,
-    history: &History,
 ) -> Result<Option<RebaseOutcome>, String> {
     let base_dir = user_dir.join(FORK_BASE);
     let user = read_tree(user_dir, Some(FORK_BASE))?;
@@ -317,44 +332,41 @@ fn auto_rebase_one(
     );
     let _ = pm_compat_runner::manifest::parse(&Value::Object(manifest.clone()))?;
 
-    // In place, recorded files only: a developer's `.git` and `node_modules`
-    // stay. The person's edits are a version first, so the update is
-    // undoable; the update is journaled, so a quit midway finishes next time.
-    let existing = pm_ext_history::read_folder(user_dir).map_err(|e| e.0)?;
-    let file = |path: &str, data: Vec<u8>| pm_ext_history::File {
-        executable: existing.get(path).is_some_and(|f| f.executable),
-        data,
-    };
-    let mut target: pm_ext_history::Files = files
-        .into_iter()
-        .filter(|(rel, _)| rel != "manifest.json")
-        .map(|(rel, data)| (rel.clone(), file(&rel, data)))
-        .collect();
-    for (rel, data) in current.files {
-        let rel = format!("{FORK_BASE}/{rel}");
-        target.insert(rel.clone(), file(&rel, data));
+    // Atomic swap: stage -> backup old -> promote staged -> delete backup.
+    let parent = user_dir.parent().ok_or("fork has no parent dir")?;
+    let pid = std::process::id();
+    let staged = parent.join(format!(".rebase-stage-{fork_id}-{pid}"));
+    let backup = parent.join(format!(".rebase-backup-{fork_id}-{pid}"));
+    let _ = fs::remove_dir_all(&staged);
+    let _ = fs::remove_dir_all(&backup);
+
+    let mut out_tree = Tree { files };
+    out_tree.files.remove("manifest.json");
+    if let Err(err) = (|| -> Result<(), String> {
+        write_tree(&staged, &out_tree)?;
+        write_tree(&staged.join(FORK_BASE), &current)?;
+        let manifest_bytes = format!(
+            "{}\n",
+            serde_json::to_string_pretty(&Value::Object(manifest)).map_err(|e| e.to_string())?
+        );
+        fs::write(staged.join("manifest.json"), manifest_bytes).map_err(|e| e.to_string())?;
+        Ok(())
+    })() {
+        let _ = fs::remove_dir_all(&staged);
+        return Err(err);
     }
-    let manifest_bytes = format!(
-        "{}\n",
-        serde_json::to_string_pretty(&Value::Object(manifest)).map_err(|e| e.to_string())?
-    );
-    target.insert(
-        "manifest.json".into(),
-        file("manifest.json", manifest_bytes.into_bytes()),
-    );
-    let key = pm_ext_history::key(user_dir, fork_id);
-    history
-        .record(&key, user_dir, &Author::person(None), "Edited on this Mac")
-        .map_err(|e| e.0)?;
-    history
-        .update(
-            &key,
-            user_dir,
-            &target,
-            &Author::app(),
-            &format!("Updated to the shipped {origin} {current_version}"),
-        )
-        .map_err(|e| e.0)?;
+
+    fs::rename(user_dir, &backup).map_err(|e| {
+        let _ = fs::remove_dir_all(&staged);
+        e.to_string()
+    })?;
+    if let Err(err) = fs::rename(&staged, user_dir) {
+        // Restore original fork immediately if promotion fails.
+        let _ = fs::rename(&backup, user_dir);
+        let _ = fs::remove_dir_all(&staged);
+        return Err(err.to_string());
+    }
+    let _ = fs::remove_dir_all(&backup);
     Ok(Some(RebaseOutcome::Rebased(format!(
         "{origin}@{current_version}"
     ))))
@@ -417,14 +429,8 @@ mod tests {
         write(&shipped, "manifest.json", &builtin_manifest("timeline", "1.1.0"));
         write(&shipped, "index.tsx", new_shipped);
         write(&shipped, "helper.ts", "export const v = 2;\n");
-        // A developer's own repository in the fork stays as it is.
-        write(&fork.join(".git"), "config", "[remote \"origin\"]\n");
 
-        let report = auto_rebase_all(
-            std::slice::from_ref(&root),
-            &builtins,
-            &History::new(tmp.path()),
-        );
+        let report = auto_rebase_all(&[root.clone()], &builtins);
         assert_eq!(
             report.rebased,
             vec![("timeline-custom".into(), "timeline@1.1.0".into())]
@@ -449,21 +455,8 @@ mod tests {
             new_shipped
         );
 
-        assert_eq!(
-            fs::read_to_string(fork.join(".git/config")).unwrap(),
-            "[remote \"origin\"]\n"
-        );
-        // The update is Powermove's version, on top of the person's.
-        let log = History::new(tmp.path())
-            .log("local~timeline-custom", 10)
-            .unwrap();
-        assert_eq!(log.len(), 2);
-        assert_eq!(log[0].author, "Powermove");
-        assert_eq!(log[0].message, "Updated to the shipped timeline 1.1.0");
-        assert_eq!(log[1].author, "You");
-
         // Second run is a clean O(1) no-op.
-        let second = auto_rebase_all(&[root], &builtins, &History::new(tmp.path()));
+        let second = auto_rebase_all(&[root], &builtins);
         assert!(second.rebased.is_empty());
         assert!(second.conflicts.is_empty());
     }
@@ -483,7 +476,7 @@ mod tests {
         write(&shipped, "manifest.json", &builtin_manifest("timeline", "1.1.0"));
         write(&shipped, "index.tsx", "const a = 99;\n");
 
-        let report = auto_rebase_all(&[root], &builtins, &History::new(tmp.path()));
+        let report = auto_rebase_all(&[root], &builtins);
         assert!(report.rebased.is_empty());
         assert_eq!(
             report.conflicts,
@@ -494,79 +487,5 @@ mod tests {
             fs::read_to_string(fork.join("index.tsx")).unwrap(),
             "const a = 42;\n"
         );
-    }
-
-    #[test]
-    fn an_update_the_app_quit_during_is_finished_at_the_next_launch() {
-        let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path().join("extensions");
-        let builtins = tmp.path().join("builtins");
-        let fork = root.join("timeline-custom");
-        let shipped = builtins.join("timeline");
-        write(
-            &fork.join(FORK_BASE),
-            "manifest.json",
-            &builtin_manifest("timeline", "1.0.0"),
-        );
-        write(&fork.join(FORK_BASE), "index.tsx", "a\nb\n");
-        write(
-            &fork,
-            "manifest.json",
-            &fork_manifest("timeline-custom", "timeline", "1.0.0"),
-        );
-        write(&fork, "index.tsx", "A\nb\n");
-        write(
-            &shipped,
-            "manifest.json",
-            &builtin_manifest("timeline", "1.1.0"),
-        );
-        write(&shipped, "index.tsx", "a\nB\n");
-        let history = History::new(tmp.path());
-        // The finished update, as it was journaled before any file moved.
-        let mut to = pm_ext_history::read_folder(&fork).unwrap();
-        let file = |s: &str| pm_ext_history::File {
-            data: s.as_bytes().to_vec(),
-            executable: false,
-        };
-        to.insert("index.tsx".into(), file("A\nB\n"));
-        to.insert(format!("{FORK_BASE}/index.tsx"), file("a\nB\n"));
-        to.insert(
-            format!("{FORK_BASE}/manifest.json"),
-            file(&builtin_manifest("timeline", "1.1.0")),
-        );
-        let mut manifest: Value =
-            serde_json::from_str(&fork_manifest("timeline-custom", "timeline", "1.0.0")).unwrap();
-        manifest["forkedFrom"] = json!("timeline@1.1.0");
-        to.insert("manifest.json".into(), file(&manifest.to_string()));
-        let key = "local~timeline-custom";
-        history
-            .record(key, &fork, &Author::person(None), "Edited on this Mac")
-            .unwrap();
-        let tree = history.store(key, &fork, &to).unwrap();
-        std::fs::write(
-            tmp.path()
-                .join("extension-history/.updating-local~timeline-custom.json"),
-            json!({"key":key,"folder":fork,"tree":tree.to_string(),"name":"Powermove",
-                "email":"app@local.powermove","message":"Updated to the shipped timeline 1.1.0"})
-            .to_string(),
-        )
-        .unwrap();
-        // The app quit after the new base was written, before the source and manifest.
-        write(
-            &fork.join(FORK_BASE),
-            "manifest.json",
-            &builtin_manifest("timeline", "1.1.0"),
-        );
-        write(&fork.join(FORK_BASE), "index.tsx", "a\nB\n");
-
-        auto_rebase_all(&[root], &builtins, &history);
-        assert_eq!(
-            fs::read_to_string(fork.join("index.tsx")).unwrap(),
-            "A\nB\n"
-        );
-        let m: Value =
-            serde_json::from_str(&fs::read_to_string(fork.join("manifest.json")).unwrap()).unwrap();
-        assert_eq!(m["forkedFrom"], "timeline@1.1.0");
-        assert_eq!(history.head(key).unwrap().unwrap().author, "Powermove");
     }
 }

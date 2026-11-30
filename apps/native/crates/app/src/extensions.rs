@@ -2768,19 +2768,37 @@ impl Controller {
             .map(|(_, btn)| btn.clone())
             .collect()
     }
-    /// Puts back what the newest agent extension change replaced. Files move
-    /// on a worker; windows reload.
+    /// Puts back what the newest agent extension change replaced, for this
+    /// project or an app-wide run. Files move on a worker; windows reload.
     fn undo_extension_change(&mut self, cx: &mut Context<Self>) {
         let extensions = crate::extension_authoring::AppExtensions::new(self.profile.clone());
+        let project = self.session.as_ref().map(|s| s.project.clone());
         let task = cx.background_executor().spawn(async move {
-            use pm_mcp::extensions::{newest_change_set, restore};
-            let set = match newest_change_set(&extensions) {
-                Ok(Some(set)) => set,
-                Ok(None) => return "No extension change to undo.".to_owned(),
-                Err(error) => return error.message,
+            use pm_mcp::extensions::{change_sets, history_for, restore};
+            let newest = [project.as_deref(), Some("powermove-global")]
+                .into_iter()
+                .flatten()
+                .filter_map(|p| {
+                    let set = change_sets(&history_for(&extensions, p))
+                        .into_iter()
+                        .next()?;
+                    Some((p.to_owned(), set))
+                })
+                .max_by(|a, b| a.1["createdAt"].as_str().cmp(&b.1["createdAt"].as_str()));
+            let Some((project, set)) = newest else {
+                return "No extension change to undo.".to_owned();
             };
-            match restore(&extensions, &set, &pm_ext_history::Author::person(None)) {
+            match restore(
+                &extensions,
+                &project,
+                set["id"].as_str().unwrap_or_default(),
+            ) {
                 Ok(record) => {
+                    pm_mcp::extensions::record_restore(
+                        &extensions,
+                        &record,
+                        &pm_ext_history::Author::person(None),
+                    );
                     let names: Vec<&str> = record["changes"]
                         .as_array()
                         .into_iter()

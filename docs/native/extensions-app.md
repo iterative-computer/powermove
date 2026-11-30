@@ -132,30 +132,20 @@ changes against a snapshot of the stage, scans text for credentials, then
 `extension_authoring::check` compiles each one with the native compiler and
 activates it on a synthetic project: v1–3 in a trusted realm, v4 in a panel
 isolate, a fork in place of its built-in. Promotion into the profile's folder
-goes through a journal (`<profile>/extension-history/.publishing.json`) that a
-crash rolls back at the next start; `rescan_all` reloads every window at once.
-The palette's **Undo Extension Change** restores the newest change set.
+goes through a journal in `<profile>/agent-change-history/<project>` that a crash
+rolls back at the next start; `rescan_all` reloads every window at once. The
+palette's **Undo Extension Change** restores the newest change set.
 
-## Extension history
-
-Every extension (owner + id) has a local git history (`pm-ext-history`, gix,
-objects and refs only) in `<profile>/extension-history/<owner>~<id>`, with the
-extension folder as its work tree. Nothing is written inside an extension folder,
-so Store uploads, `.pmv` bundles and the watcher never see it; `.git`,
-`node_modules` and `.DS_Store` are never recorded or touched, so a developer's
-own clone stays theirs; names compare ignoring case, as APFS does. Every
-change to extension folders or histories holds the profile lock
-(`extension-history/.lock`, flock, shared by every process). A background
-thread (`extension_history.rs`) gives each extension its first version at
-launch and records the person's saved edits;
-agents (`Claude via Powermove`…), Store releases (one per version) and
-Powermove (a fork's starting point, automatic updates) record their own. A
-publication's versions carry `Change-Set`/`Action`/`Folder`/`Archived` trailers.
-Publication and Undo run one journal (`.publishing.json`) that names every
-archive place before a folder moves and rolls everything back on failure; Undo
-of a removal moves the archived folder itself back. Fork updates use a
-roll-forward journal (`.updating-*.json`). The backups older releases kept in
-`agent-change-history` are no longer written; storage maintenance ages them out.
+Every extension (owner + id) also has a local git history (`pm-ext-history`,
+gix, objects and refs only) in `<profile>/extension-history/<owner>~<id>`, with
+the extension folder as its work tree. It records only: it reads extension
+folders and writes only inside `extension-history/` (under its per-profile
+lock), never in an extension folder, and ignores `.git`, `node_modules` and
+`.DS_Store` in any case. A background thread (`extension_history.rs`) gives
+each extension its first version at launch and records the person's saved
+edits; agent publications and Undo, Store releases, a fork's start and its
+automatic updates record their own author after they finish. Undo still uses
+`agent-change-history`.
 
 Built-in panels mount through `panels/<id>/mount.tsx` and the `BuiltinEnv`
 contract (`src/builtin.ts`). The build writes each built-in's source as an

@@ -304,12 +304,11 @@ fn an_agent_adds_a_panel_a_timeline_column_and_a_viewer_overlay_then_one_is_undo
         profile: profile.clone(),
         roots: vec![live.clone()],
     };
-    let newest = pm_mcp::extensions::newest_change_set(&extensions)
-        .unwrap()
-        .unwrap();
-    assert_eq!(newest, published["changeSetId"]);
-    pm_mcp::extensions::restore(&extensions, &newest, &pm_ext_history::Author::person(None))
-        .unwrap();
+    let project = host.lock().unwrap().active_project().unwrap();
+    let newest =
+        pm_mcp::extensions::change_sets(&pm_mcp::extensions::history_for(&extensions, &project));
+    assert_eq!(newest[0]["id"], published["changeSetId"]);
+    pm_mcp::extensions::restore(&extensions, &project, newest[0]["id"].as_str().unwrap()).unwrap();
     assert!(!live.join("viewer-fork").exists());
     assert!(live.join("timeline-fork").exists() && live.join("shot-notes").exists());
     let _ = fs::remove_dir_all(profile);

@@ -5688,7 +5688,6 @@ version = "0.1.0"
 dependencies = [
  "pm-acceptance",
  "pm-compat-runner",
- "pm-ext-history",
  "pm-mcp",
  "pm-promedia",
  "pm-recorder",

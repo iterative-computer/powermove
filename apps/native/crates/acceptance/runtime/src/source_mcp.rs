@@ -16,8 +16,8 @@ impl ExtensionHost for Sources {
     fn roots(&self) -> Vec<PathBuf> {
         vec![self.profile.join("extensions")]
     }
-    fn history(&self) -> pm_ext_history::History {
-        pm_ext_history::History::new(&self.profile)
+    fn history(&self) -> PathBuf {
+        self.profile.join("agent-change-history")
     }
     fn builtins(&self) -> Option<PathBuf> {
         Some(self.builtins.clone())

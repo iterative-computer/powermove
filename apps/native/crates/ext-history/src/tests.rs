@@ -42,7 +42,14 @@ fn fingerprint(dir: &Path) -> BTreeMap<String, (Vec<u8>, u32, SystemTime)> {
                 out.insert(
                     path,
                     (
-                        fs::read(entry.path()).unwrap(),
+                        if meta.file_type().is_symlink() {
+                            fs::read_link(entry.path())
+                                .unwrap()
+                                .into_os_string()
+                                .into_encoded_bytes()
+                        } else {
+                            fs::read(entry.path()).unwrap()
+                        },
                         meta.permissions().mode(),
                         meta.modified().unwrap(),
                     ),
@@ -131,15 +138,13 @@ fn a_developers_own_repository_and_remote_stay_byte_for_byte() {
     let history = History::new(profile.path());
 
     sync(&history, std::slice::from_ref(&root), first(), edit());
-    // An edit, then an undo of it through the history, still leave `.git` alone.
+    // A saved edit is recorded; `.git` stays out of the history and untouched.
     fs::write(dev.join("index.tsx"), "export const v = 2;\n").unwrap();
     sync(&history, std::slice::from_ref(&root), first(), edit());
     let log = history.log("local~cloned", 10).unwrap();
     assert_eq!(log.len(), 2);
     assert_eq!(log[0].author, "You");
     let first = history.files("local~cloned", log[1].tree).unwrap();
-    let now = history.files("local~cloned", log[0].tree).unwrap();
-    apply(&dev, &now, &first).unwrap();
 
     let after = fingerprint(&dev);
     let git_part = |f: &BTreeMap<String, (Vec<u8>, u32, SystemTime)>| {
@@ -150,10 +155,6 @@ fn a_developers_own_repository_and_remote_stay_byte_for_byte() {
     };
     assert_eq!(git_part(&after), git_part(&before));
     assert!(!first.keys().any(|k| k.starts_with(".git")));
-    assert_eq!(
-        fs::read_to_string(dev.join("index.tsx")).unwrap(),
-        "export const v = 1;\n"
-    );
 }
 
 #[test]
@@ -242,43 +243,6 @@ fn migration_cost_on_a_realistic_library() {
     assert_eq!((initial.recorded, again.recorded), (48, 0));
 }
 
-// ---- review w165: each reproduces a data-loss case on this Mac's filesystem ----
-
-fn file(data: &str) -> File {
-    File {
-        data: data.as_bytes().to_vec(),
-        executable: false,
-    }
-}
-fn files(entries: &[(&str, &str)]) -> Files {
-    entries
-        .iter()
-        .map(|(p, d)| ((*p).to_owned(), file(d)))
-        .collect()
-}
-
-#[test]
-fn a_case_only_rename_keeps_the_file() {
-    let dir = tempfile::tempdir().unwrap();
-    fs::write(dir.path().join("Effect.ts"), "old").unwrap();
-    apply(
-        dir.path(),
-        &files(&[("Effect.ts", "old")]),
-        &files(&[("effect.ts", "new")]),
-    )
-    .unwrap();
-    let names: Vec<String> = fs::read_dir(dir.path())
-        .unwrap()
-        .flatten()
-        .map(|e| e.file_name().into_string().unwrap())
-        .collect();
-    assert_eq!(names, ["effect.ts"]);
-    assert_eq!(
-        fs::read_to_string(dir.path().join("effect.ts")).unwrap(),
-        "new"
-    );
-}
-
 #[test]
 fn a_developers_repository_is_protected_in_any_case() {
     let dir = tempfile::tempdir().unwrap();
@@ -287,80 +251,9 @@ fn a_developers_repository_is_protected_in_any_case() {
     fs::create_dir_all(dir.path().join("Node_Modules/x")).unwrap();
     fs::write(dir.path().join("Node_Modules/x/a.js"), "x").unwrap();
     assert!(ignored(".GIT") && ignored("Node_Modules") && ignored(".ds_store"));
+    fs::create_dir_all(dir.path().join("src/.GIT")).unwrap();
+    fs::write(dir.path().join("src/.GIT/config"), "mine").unwrap();
     assert!(read_folder(dir.path()).unwrap().is_empty());
-    assert!(
-        apply(
-            dir.path(),
-            &Files::new(),
-            &files(&[(".GIT/config", "theirs")])
-        )
-        .is_err()
-    );
-    assert_eq!(
-        fs::read_to_string(dir.path().join(".git/config")).unwrap(),
-        "mine"
-    );
-}
-
-#[test]
-fn writing_a_file_never_touches_a_sibling_named_like_its_temporary() {
-    let dir = tempfile::tempdir().unwrap();
-    let outside = tempfile::tempdir().unwrap();
-    fs::write(dir.path().join("index.ts"), "v1").unwrap();
-    fs::write(dir.path().join(".index.ts.pm-writing"), "precious").unwrap();
-    fs::write(outside.path().join("target"), "outside").unwrap();
-    std::os::unix::fs::symlink(
-        outside.path().join("target"),
-        dir.path().join(".main.ts.pm-writing"),
-    )
-    .unwrap();
-    let before = read_folder(dir.path()).unwrap();
-    let mut after = before.clone();
-    after.insert("index.ts".into(), file("v2"));
-    after.insert("main.ts".into(), file("main"));
-    apply(dir.path(), &before, &after).unwrap();
-    assert_eq!(
-        fs::read_to_string(dir.path().join("index.ts")).unwrap(),
-        "v2"
-    );
-    assert_eq!(
-        fs::read_to_string(dir.path().join("main.ts")).unwrap(),
-        "main"
-    );
-    assert_eq!(
-        fs::read_to_string(dir.path().join(".index.ts.pm-writing")).unwrap(),
-        "precious"
-    );
-    assert_eq!(
-        fs::read_to_string(outside.path().join("target")).unwrap(),
-        "outside"
-    );
-}
-
-#[test]
-fn writing_through_a_linked_folder_is_refused() {
-    let dir = tempfile::tempdir().unwrap();
-    let outside = tempfile::tempdir().unwrap();
-    std::os::unix::fs::symlink(outside.path(), dir.path().join("src")).unwrap();
-    assert!(apply(dir.path(), &Files::new(), &files(&[("src/index.ts", "x")])).is_err());
-    assert!(!outside.path().join("index.ts").exists());
-}
-
-#[test]
-fn a_file_that_became_a_folder_rolls_back() {
-    let dir = tempfile::tempdir().unwrap();
-    fs::write(dir.path().join("src"), "file").unwrap();
-    let before = files(&[("src", "file")]);
-    let next = files(&[("src/index.ts", "child")]);
-    apply(dir.path(), &before, &next).unwrap();
-    assert_eq!(
-        fs::read_to_string(dir.path().join("src/index.ts")).unwrap(),
-        "child"
-    );
-    let mut owned = before.clone();
-    owned.extend(next.clone());
-    apply(dir.path(), &owned, &before).unwrap();
-    assert_eq!(fs::read_to_string(dir.path().join("src")).unwrap(), "file");
 }
 
 #[test]
@@ -412,34 +305,63 @@ fn identical_trees_still_record_a_change_set_when_asked() {
 }
 
 #[test]
-fn an_interrupted_update_is_finished_by_the_next_lock_holder() {
+fn recording_never_creates_changes_or_deletes_a_file_in_an_extension_folder() {
     let profile = tempfile::tempdir().unwrap();
-    let dir = extension(&profile.path().join("extensions"), "alpha", "a\n");
+    let root = profile.path().join("extensions");
+    let plain = extension(&root, "plain", "a\n");
+    let dev = extension(&root, "dev", "b\n");
+    fs::create_dir_all(dev.join(".git/refs")).unwrap();
+    fs::write(dev.join(".git/config"), "[remote \"origin\"]\n").unwrap();
+    fs::create_dir_all(dev.join("node_modules/x")).unwrap();
+    fs::write(dev.join("node_modules/x/a.js"), "x").unwrap();
+    fs::write(dev.join(".index.tsx.pm-writing"), "keep").unwrap();
+    std::os::unix::fs::symlink("/nonexistent", dev.join("link")).unwrap();
+    let before = (fingerprint(&plain), fingerprint(&dev));
     let history = History::new(profile.path());
-    history
-        .record("local~alpha", &dir, &Author::person(None), "Started")
-        .unwrap();
-    let mut to = read_folder(&dir).unwrap();
-    to.insert("index.tsx".into(), file("b\n"));
-    to.insert(".forked-from/index.tsx".into(), file("base\n"));
-    // The app quit after the journal was written and one file moved.
-    let tree = history.store("local~alpha", &dir, &to).unwrap();
-    fs::create_dir_all(dir.join(".forked-from")).unwrap();
-    fs::write(dir.join(".forked-from/index.tsx"), "base\n").unwrap();
-    fs::write(
-        history.root().join(".updating-local~alpha.json"),
-        serde_json::json!({"key":"local~alpha","folder":dir,"tree":tree.to_string(),
-            "name":"Powermove","email":"app@local.powermove","message":"Updated"})
-        .to_string(),
-    )
-    .unwrap();
+    for _ in 0..2 {
+        sync(&history, std::slice::from_ref(&root), first(), edit());
+    }
     let _lock = history.lock().unwrap();
-    history.finish_updates().unwrap();
-    assert_eq!(fs::read_to_string(dir.join("index.tsx")).unwrap(), "b\n");
-    let head = history.head("local~alpha").unwrap().unwrap();
+    for (id, folder) in [("plain", &plain), ("dev", &dev)] {
+        let key = key(folder, id);
+        history
+            .record(&key, folder, &Author::agent("Claude"), "x")
+            .unwrap();
+        let tree = history
+            .store(&key, folder, &read_folder(folder).unwrap())
+            .unwrap();
+        history
+            .commit(
+                &key,
+                folder,
+                tree,
+                &Author::store(),
+                "y\n\nChange-Set: r",
+                true,
+            )
+            .unwrap();
+        stamp(folder);
+        history.log(&key, 10).unwrap();
+    }
+    assert_eq!((fingerprint(&plain), fingerprint(&dev)), before);
     assert_eq!(
-        (head.author.as_str(), head.message.as_str(), head.tree),
-        ("Powermove", "Updated", tree)
+        fs::read_dir(&root).unwrap().count(),
+        2,
+        "nothing new beside the extensions"
     );
-    assert!(!history.root().join(".updating-local~alpha.json").exists());
+}
+
+#[test]
+fn a_change_deep_in_a_large_extension_is_noticed() {
+    let profile = tempfile::tempdir().unwrap();
+    let dir = extension(&profile.path().join("extensions"), "big", "a\n");
+    for d in 0..30 {
+        fs::create_dir_all(dir.join(format!("assets/{d}"))).unwrap();
+        for f in 0..800 {
+            fs::write(dir.join(format!("assets/{d}/{f}.txt")), "x").unwrap();
+        }
+    }
+    let before = stamp(&dir);
+    fs::write(dir.join("assets/29/799.txt"), "y").unwrap();
+    assert_ne!(stamp(&dir), before);
 }

@@ -12,6 +12,7 @@ pub(crate) struct Receipt {
     pub(crate) changed: bool,
     pub(crate) unsafe_undo: bool,
     pub(crate) extensions: Vec<String>,
+    pub(crate) extension_projects: std::collections::BTreeMap<String, String>,
     pub(crate) health_ids: Vec<String>,
     pub(crate) changes: std::collections::BTreeMap<String, String>,
     limits: Vec<String>,
@@ -203,6 +204,7 @@ impl Automation {
                     changed: false,
                     unsafe_undo: false,
                     extensions: vec![],
+                    extension_projects: Default::default(),
                     health_ids: vec![],
                     changes: Default::default(),
                     limits: vec![],
@@ -397,6 +399,7 @@ impl Automation {
                     .as_ref()
                     .map(crate::automation::document_json)
                     .transpose()?;
+                let journals = receipt.extension_projects.clone();
                 let changed = receipt.changed;
                 let expected = receipt.expected;
                 // Extension restore checks the exact live tree and refuses newer edits.
@@ -405,7 +408,7 @@ impl Automation {
                         .extensions
                         .as_ref()
                         .ok_or_else(|| Error::unavailable("Extension recovery"))?;
-                    crate::extensions::restore(host.as_ref(), set, &pm_ext_history::Author::person(None)).map_err(|mut error| {
+                    crate::extensions::restore(host.as_ref(), journals.get(set).map(String::as_str).unwrap_or(project), set).inspect(|record| crate::extensions::record_restore(host.as_ref(), record, &pm_ext_history::Author::person(None))).map_err(|mut error| {
                         if self.completions[run].extensions.len() < sets.len() {
                             error.message = format!("Some extension changes were restored before recovery stopped: {}. Project edits were preserved.",error.message);
                         }

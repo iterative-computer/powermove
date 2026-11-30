@@ -1,16 +1,14 @@
-//! Agent extension authoring, as main's `fork.ts`, `rebase.ts` and
-//! `validate-staged-extensions.ts`. An agent edits a private stage;
-//! publication checks a snapshot of it that the agent cannot write, promotes
-//! it through a journal, and records each extension's new version in its
-//! history (`pm_ext_history`) as the agent's, which Undo restores from.
-//! Nothing in a stage runs until it is published.
+//! Agent extension authoring, as main's `change-history.ts`, `fork.ts`,
+//! `rebase.ts` and `validate-staged-extensions.ts`. An agent edits a private
+//! stage; publication checks a snapshot of it that the agent cannot write,
+//! promotes it atomically through a journal, and keeps the previous version for
+//! Undo. Nothing in a stage runs until it is published.
 mod merge;
 mod scan;
 pub use merge::merge_text;
 pub use scan::{scan_extension, scan_text};
 
 use crate::{Error, Result};
-use pm_ext_history::{Author, Files, History};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
@@ -24,11 +22,9 @@ use std::{
 
 const MAX_FILES: usize = 4_000;
 const MAX_BYTES: u64 = 32 * 1024 * 1024;
-const SNAPSHOT: &str = ".snapshot-";
-/// A committed change set's record in the backups older releases kept.
 const RECORD: &str = "change-set.json";
-/// The publication in progress, in the history folder.
-const JOURNAL: &str = ".publishing.json";
+const SNAPSHOT: &str = ".snapshot-";
+const PENDING: &str = ".pending-";
 pub const FORK_BASE: &str = ".forked-from";
 
 /// What the application supplies. Everything here runs on an MCP worker.
@@ -36,8 +32,8 @@ pub trait ExtensionHost: Send + Sync {
     /// Folders the app loads extensions from, later ones winning. The last is
     /// the writable user folder that publication promotes into.
     fn roots(&self) -> Vec<PathBuf>;
-    /// The extensions' history; agent processes never get its path.
-    fn history(&self) -> History;
+    /// App-owned change history; agent processes never get this path.
+    fn history(&self) -> PathBuf;
     /// The shipped built-in extension sources, read-only.
     fn builtins(&self) -> Option<PathBuf>;
     /// The frozen manifest parser (apiVersion 1–4), normalized.
@@ -52,9 +48,88 @@ pub trait ExtensionHost: Send + Sync {
     }
     /// The authoring pack written into each agent workspace (`api/`).
     fn api_pack(&self) -> Vec<(String, String)>;
+    /// Where extension versions are recorded (`pm_ext_history`), if anywhere.
+    /// Recording only observes: it reads extension folders after a change.
+    fn recorder(&self) -> Option<pm_ext_history::History> {
+        None
+    }
 }
 
-pub use pm_ext_history::{extension_id, folders};
+/// Records the named extensions as they are on disk now, as `author`.
+/// Failures are silent: history never stands in the way of a change.
+pub fn record_versions(
+    host: &dyn ExtensionHost,
+    changes: &[(String, String)],
+    author: &pm_ext_history::Author,
+    always: bool,
+) {
+    if let Some(history) = host.recorder() {
+        let _ = history.record_extensions(&host.roots(), changes, author, always);
+    }
+}
+/// The versions an agent publication records: before it, the person's
+/// unrecorded edits; after it, each change with its summary and change set.
+pub fn record_publication(
+    host: &dyn ExtensionHost,
+    declared: &[Value],
+    change_set: Option<&str>,
+    agent: &str,
+) {
+    let ids = declared.iter().filter_map(|c| c["id"].as_str());
+    match change_set {
+        None => {
+            // Only what is installed now: one not made yet is not "removed".
+            let installed = folders(&host.roots());
+            let changes: Vec<_> = ids
+                .filter(|id| installed.contains_key(*id))
+                .map(|id| (id.to_owned(), "Edited on this Mac".to_owned()))
+                .collect();
+            record_versions(host, &changes, &pm_ext_history::Author::person(None), false);
+        }
+        Some(set) => {
+            let changes: Vec<_> = declared
+                .iter()
+                .filter_map(|c| {
+                    let summary = c["summary"]
+                        .as_str()
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or("Changed by an agent");
+                    Some((
+                        c["id"].as_str()?.to_owned(),
+                        format!(
+                            "{summary}\n\nChange-Set: {set}\nAction: {}\n",
+                            c["action"].as_str().unwrap_or("updated")
+                        ),
+                    ))
+                })
+                .collect();
+            record_versions(host, &changes, &pm_ext_history::Author::agent(agent), true);
+        }
+    }
+}
+/// After Undo put a change set back: each extension it restored, as `author`.
+pub fn record_restore(host: &dyn ExtensionHost, record: &Value, author: &pm_ext_history::Author) {
+    let set = record["id"].as_str().unwrap_or_default();
+    let changes: Vec<_> = record["changes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|c| {
+            Some((
+                c["id"].as_str()?.to_owned(),
+                format!("Undid an agent change\n\nRestores: {set}\n"),
+            ))
+        })
+        .collect();
+    record_versions(host, &changes, author, true);
+}
+
+pub fn extension_id(s: &str) -> bool {
+    (2..=64).contains(&s.len())
+        && (s.as_bytes()[0].is_ascii_lowercase() || s.as_bytes()[0].is_ascii_digit())
+        && s.bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
 fn invalid(message: impl Into<String>) -> Error {
     Error::invalid(message)
 }
@@ -140,8 +215,7 @@ fn read_tree(root: &Path, skip_top: Option<&str>, budget: &mut Budget) -> Result
     ) -> Result<()> {
         for entry in sorted(dir)? {
             let name = name(&entry)?;
-            if (prefix.is_empty() && Some(name.as_str()) == skip) || pm_ext_history::ignored(&name)
-            {
+            if prefix.is_empty() && Some(name.as_str()) == skip {
                 continue;
             }
             let relative = if prefix.is_empty() {
@@ -239,11 +313,32 @@ fn tree_hash(root: &Path) -> Result<String> {
     }
     Ok(format!("{:x}", hash.finalize()))
 }
+/// Extension folders by id across `roots`, later roots winning.
+fn folders(roots: &[PathBuf]) -> BTreeMap<String, PathBuf> {
+    let mut out = BTreeMap::new();
+    for root in roots {
+        for entry in fs::read_dir(root).into_iter().flatten().flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let is_dir = fs::symlink_metadata(entry.path()).is_ok_and(|m| m.is_dir());
+            if is_dir && extension_id(&name) {
+                out.insert(name, entry.path());
+            }
+        }
+    }
+    out
+}
 pub(crate) fn hashes(roots: &[PathBuf]) -> Result<BTreeMap<String, String>> {
     folders(roots)
         .into_iter()
         .map(|(id, dir)| Ok((id, tree_hash(&dir)?)))
         .collect()
+}
+fn root_hash(map: &BTreeMap<String, String>) -> String {
+    let mut hash = Sha256::new();
+    for (id, value) in map {
+        hash.update(format!("{id}\0{value}\0"));
+    }
+    format!("{:x}", hash.finalize())
 }
 fn fresh(prefix: &str) -> String {
     pm_kernel::new_id(prefix)
@@ -279,10 +374,9 @@ fn now_iso() -> String {
 pub struct Stage {
     pub roots: Vec<PathBuf>,
     pub staging: PathBuf,
+    pub history: PathBuf,
     pub project: String,
     pub run: String,
-    /// The agent whose versions publication records ("Claude", "Codex", "Aero").
-    pub author: String,
     pub baseline: BTreeMap<String, String>,
 }
 impl Stage {
@@ -334,34 +428,33 @@ pub fn preview_source(
     Ok(manifest)
 }
 
-/// Recovery and every change to live extension folders run under the
-/// profile's lock (shared by every process and thread) and this process's
-/// live lock, so a person's saves, Store installs and another host's
-/// publication never interleave with them.
-fn guarded<T>(history: &History, task: impl FnOnce() -> Result<T>) -> Result<T> {
-    locked(|| {
-        let _profile = history.lock().map_err(history_error)?;
-        task()
-    })
+pub fn history_for(host: &dyn ExtensionHost, project: &str) -> PathBuf {
+    let safe: String = project
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(120)
+        .collect();
+    host.history().join(safe)
 }
-fn history_error(e: pm_ext_history::Error) -> Error {
-    Error::invalid(e.0)
-}
-
 pub fn prepare(
     host: &dyn ExtensionHost,
     staging: &Path,
     project: &str,
     run: &str,
-    author: &str,
 ) -> Result<Stage> {
     let roots = host.roots();
     let live = roots
         .last()
         .ok_or_else(|| invalid("No user extension folder."))?;
-    let history = host.history();
-    guarded(&history, || {
-        recover_locked(&history, &roots)?;
+    let history = history_for(host, project);
+    locked(|| {
+        recover_locked(&history, live)?;
         fs::create_dir_all(live)?;
         if staging.exists() {
             fs::remove_dir_all(staging)?;
@@ -374,9 +467,9 @@ pub fn prepare(
             baseline: hashes(&[staging.to_owned()])?,
             roots: roots.clone(),
             staging: staging.to_owned(),
+            history: history.clone(),
             project: project.into(),
             run: run.into(),
-            author: author.into(),
         })
     })
 }
@@ -390,13 +483,15 @@ pub fn resume(
     staging: &Path,
     project: &str,
     run: &str,
-    author: &str,
     baseline: BTreeMap<String, String>,
 ) -> Result<Stage> {
     let roots = host.roots();
-    let history = host.history();
-    guarded(&history, || {
-        recover_locked(&history, &roots)?;
+    let live = roots
+        .last()
+        .ok_or_else(|| invalid("No user extension folder."))?;
+    let history = history_for(host, project);
+    locked(|| {
+        recover_locked(&history, live)?;
         if !staging.is_dir() {
             return Err(invalid("The saved extension stage is missing."));
         }
@@ -404,9 +499,9 @@ pub fn resume(
             baseline,
             roots: roots.clone(),
             staging: staging.to_owned(),
+            history: history.clone(),
             project: project.into(),
             run: run.into(),
-            author: author.into(),
         })
     })
 }
@@ -433,25 +528,24 @@ pub fn refresh(stage: &mut Stage, ids: &[String]) -> Result<()> {
     Ok(())
 }
 
-/// What a publication reports back: its change-set id and changes.
-pub fn record_json(id: &str, project: &str, changes: &[Value]) -> Value {
-    json!({"version":1,"id":id,"projectId":project,"createdAt":now_iso(),"changes":changes})
+/// The published record of one change set, kept with its `before` trees.
+pub fn record_json(id: &str, project: &str, before: &str, after: &str, changes: &[Value]) -> Value {
+    json!({"version":1,"id":id,"projectId":project,"createdAt":now_iso(),
+        "beforeRootHash":before,"afterRootHash":after,"changes":changes})
 }
 
-/// Validate, then promote the declared changes and record each as a version
-/// by the agent. `Ok(None)` means nothing changed. Errors carry main's
-/// agent-facing wording.
+/// Validate, then atomically promote the declared changes. `Ok(None)` means
+/// nothing changed. Errors carry main's agent-facing wording.
 pub fn publish(
     host: &dyn ExtensionHost,
     stage: &Stage,
     declared: &[Value],
 ) -> Result<Option<Value>> {
     let ids: Vec<&str> = declared.iter().filter_map(|c| c["id"].as_str()).collect();
-    let history = host.history();
-    // App-owned scratch beside the histories: agent processes never get it.
-    let scratch = history.root().join(".publishing");
-    fs::create_dir_all(&scratch)?;
-    let snapshot = scratch.join(fresh(&format!("{SNAPSHOT}{}-", stage.run)));
+    fs::create_dir_all(&stage.history)?;
+    let snapshot = stage
+        .history
+        .join(fresh(&format!("{SNAPSHOT}{}-", stage.run)));
     let result = (|| {
         let copy = snapshot.join("stage");
         fs::create_dir_all(&copy)?;
@@ -468,9 +562,7 @@ pub fn publish(
             copy_tree(&dir, &copy.join(&id))?;
         }
         validate(host, &copy, declared)?;
-        guarded(&history, || {
-            promote(host, &history, stage, &copy, &unchanged, declared)
-        })
+        locked(|| promote(host, stage, &copy, &unchanged, declared))
     })();
     let _ = fs::remove_dir_all(&snapshot);
     result
@@ -511,305 +603,13 @@ fn validate(host: &dyn ExtensionHost, copy: &Path, declared: &[Value]) -> Result
     }
     Ok(())
 }
-
-type Oid = pm_ext_history::ObjectId;
-
-/// One extension of a publication or Undo, as its journal keeps it. Every
-/// place a folder will move to is in the journal before it moves.
-#[derive(Clone, Debug)]
-struct Step {
-    id: String,
-    key: String,
-    /// The newest version before (what a rollback returns to).
-    before: Option<Oid>,
-    /// The files it ends with; `None` moves its folder to `archive`.
-    next: Option<Oid>,
-    /// The writable folder already had this extension.
-    existing: bool,
-    /// Where its folder goes when removed, relative to the writable folder.
-    archive: Option<String>,
-    /// An archived folder that comes back in place first (Undo of a removal),
-    /// so its `.git`, `node_modules` and unrecorded files return as they were.
-    revive: Option<String>,
-    message: String,
-}
-impl Step {
-    fn json(&self) -> Value {
-        json!({"id":self.id,"key":self.key,"before":self.before.map(|o| o.to_string()),
-            "next":self.next.map(|o| o.to_string()),"existing":self.existing,
-            "archive":self.archive,"revive":self.revive,"message":self.message})
-    }
-    fn parse(value: &Value) -> Option<Self> {
-        let oid = |v: &Value| v.as_str().and_then(|s| Oid::from_hex(s.as_bytes()).ok());
-        let place = |v: &Value| v.as_str().filter(|p| archived_place(p)).map(str::to_owned);
-        Some(Self {
-            id: value["id"]
-                .as_str()
-                .filter(|id| extension_id(id))?
-                .to_owned(),
-            key: value["key"].as_str()?.to_owned(),
-            before: oid(&value["before"]),
-            next: oid(&value["next"]),
-            existing: value["existing"].as_bool()?,
-            archive: place(&value["archive"]),
-            revive: place(&value["revive"]),
-            message: value["message"].as_str().unwrap_or_default().to_owned(),
-        })
-    }
-}
-/// A place inside the writable folder's archive, and nowhere else.
-fn archived_place(path: &str) -> bool {
-    path.strip_prefix(".archive/")
-        .is_some_and(|name| !name.is_empty() && !name.contains('/') && !name.starts_with('.'))
-}
-fn journal_path(history: &History) -> PathBuf {
-    history.root().join(JOURNAL)
-}
-fn write_journal(history: &History, steps: &[Step]) -> Result<()> {
-    fs::create_dir_all(history.root())?;
-    let path = journal_path(history);
-    let temp = path.with_extension("writing");
-    write_file(
-        &temp,
-        format!(
-            "{:#}\n",
-            Value::Array(steps.iter().map(Step::json).collect())
-        )
-        .as_bytes(),
-    )?;
-    File::open(&temp)?.sync_all()?;
-    fs::rename(temp, path)?;
-    Ok(())
-}
-/// A free place in `<root>/.archive` for `id` (dot folders are never loaded),
-/// relative to `root`, as Settings › Delete uses: nothing is deleted.
-fn plan_archive(root: &Path, id: &str, taken: &[Step]) -> Result<String> {
-    fs::create_dir_all(root.join(".archive"))?;
-    let seconds = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
-    let mut n = 0;
-    loop {
-        let place = if n == 0 {
-            format!(".archive/{id}-{seconds}")
-        } else {
-            format!(".archive/{id}-{seconds}-{n}")
-        };
-        if fs::symlink_metadata(root.join(&place)).is_err()
-            && !taken
-                .iter()
-                .any(|s| s.archive.as_deref() == Some(place.as_str()))
-        {
-            return Ok(place);
-        }
-        n += 1;
-    }
-}
-/// Gives `id` the files of `to` in the writable folder: in place when it is
-/// there (recorded files only), else as a new folder that appears whole.
-fn materialize(live: &Path, id: &str, owned: &Files, to: &Files) -> Result<()> {
-    let target = live.join(id);
-    if target.is_dir() {
-        return pm_ext_history::apply(&target, owned, to).map_err(history_error);
-    }
-    let making = live.join(format!(".{id}.publishing"));
-    if making.exists() {
-        fs::remove_dir_all(&making)?;
-    }
-    pm_ext_history::apply(&making, &Files::new(), to).map_err(history_error)?;
-    fs::rename(making, target)?;
-    Ok(())
-}
-/// The effective files of `id` across the roots now (none when it is gone).
-fn effective(roots: &[PathBuf], id: &str) -> Result<Files> {
-    folders(roots)
-        .get(id)
-        .map_or(Ok(Files::new()), |dir| read_folder(dir))
-}
-fn read_folder(dir: &Path) -> Result<Files> {
-    pm_ext_history::read_folder(dir).map_err(history_error)
-}
-/// Records the effective state of `id` as the newest version of `key`.
-fn record_effective(
-    history: &History,
-    roots: &[PathBuf],
-    key: &str,
-    id: &str,
-    author: &Author,
-    message: &str,
-    always: bool,
-) -> Result<()> {
-    let live = roots.last().expect("a writable extension folder").join(id);
-    let folder = folders(roots).get(id).cloned().unwrap_or(live);
-    let tree = history
-        .store(key, &folder, &effective(roots, id)?)
-        .map_err(history_error)?;
-    history
-        .commit(key, &folder, tree, author, message, always)
-        .map_err(history_error)?;
-    Ok(())
-}
-fn version_of(history: &History, key: &str, id: Oid) -> Result<pm_ext_history::Version> {
-    history
-        .log(key, usize::MAX)
-        .map_err(history_error)?
-        .into_iter()
-        .find(|v| v.id == id)
-        .ok_or_else(|| invalid("The extension history lost a version."))
-}
-fn tree_files(history: &History, key: &str, version: Option<Oid>) -> Result<Files> {
-    match version {
-        None => Ok(Files::new()),
-        Some(id) => history
-            .files(key, version_of(history, key, id)?.tree)
-            .map_err(history_error),
-    }
-}
-
-/// Carries out `steps` under the profile lock: journal first, then the
-/// folders, then one version each by `author` (always, so the change set
-/// names every extension it touched). Any failure puts every step back.
-fn execute(history: &History, roots: &[PathBuf], steps: &[Step], author: &Author) -> Result<()> {
-    let live = roots.last().expect("a writable extension folder");
-    write_journal(history, steps)?;
-    let result = (|| -> Result<()> {
-        for step in steps {
-            let target = live.join(&step.id);
-            match step.next {
-                Some(tree) => {
-                    if let Some(place) = &step.revive
-                        && !target.exists()
-                        && live.join(place).is_dir()
-                    {
-                        fs::rename(live.join(place), &target)?;
-                    }
-                    let to = history.files(&step.key, tree).map_err(history_error)?;
-                    let owned = if target.is_dir() {
-                        read_folder(&target)?
-                    } else {
-                        Files::new()
-                    };
-                    materialize(live, &step.id, &owned, &to)?;
-                }
-                None => {
-                    if target.exists() {
-                        let place = step.archive.as_ref().expect("a planned archive place");
-                        fs::rename(&target, live.join(place))?;
-                    }
-                }
-            }
-        }
-        for step in steps {
-            record_effective(
-                history,
-                roots,
-                &step.key,
-                &step.id,
-                author,
-                &step.message,
-                true,
-            )?;
-        }
-        Ok(())
-    })();
-    match result {
-        Ok(()) => {
-            fs::remove_file(journal_path(history))?;
-            Ok(())
-        }
-        Err(error) => {
-            // A failed rollback keeps the journal so the next holder retries it.
-            if rollback(history, live, steps).is_ok() {
-                let _ = fs::remove_file(journal_path(history));
-            }
-            Err(error)
-        }
-    }
-}
-/// Puts every step of an unfinished publication or Undo back, newest first,
-/// histories included. Nothing is deleted: a folder that should not be there
-/// goes to the archive. Safe to repeat.
-fn rollback(history: &History, live: &Path, steps: &[Step]) -> Result<()> {
-    fs::create_dir_all(live)?;
-    for step in steps.iter().rev() {
-        let target = live.join(&step.id);
-        match step.next {
-            None => {
-                if let Some(place) = &step.archive
-                    && live.join(place).is_dir()
-                    && !target.exists()
-                {
-                    fs::rename(live.join(place), &target)?;
-                }
-            }
-            Some(tree) if step.existing => {
-                let before = tree_files(history, &step.key, step.before)?;
-                let mut owned = before.clone();
-                owned.extend(history.files(&step.key, tree).map_err(history_error)?);
-                materialize(live, &step.id, &owned, &before)?;
-            }
-            Some(_) => {
-                let making = live.join(format!(".{}.publishing", step.id));
-                if making.exists() {
-                    // Made by this step alone, never anyone's folder.
-                    fs::remove_dir_all(making)?;
-                }
-                if target.is_dir() {
-                    let place = match &step.revive {
-                        Some(place) if !live.join(place).exists() => place.clone(),
-                        _ => plan_archive(live, &step.id, steps)?,
-                    };
-                    fs::rename(&target, live.join(place))?;
-                }
-            }
-        }
-        history
-            .reset(&step.key, step.before)
-            .map_err(history_error)?;
-    }
-    Ok(())
-}
-fn recover_locked(history: &History, roots: &[PathBuf]) -> Result<()> {
-    let path = journal_path(history);
-    let Ok(bytes) = fs::read(&path) else {
-        return Ok(());
-    };
-    let live = roots
-        .last()
-        .ok_or_else(|| invalid("No user extension folder."))?;
-    let steps: Vec<Step> = match serde_json::from_slice::<Value>(&bytes) {
-        Ok(Value::Array(steps)) => steps.iter().filter_map(Step::parse).collect(),
-        _ => return Err(invalid("An unfinished extension change could not be read.")),
-    };
-    rollback(history, live, &steps)?;
-    fs::remove_file(path)?;
-    Ok(())
-}
-/// Boot-time repair of an interrupted publication, Undo or update, before the
-/// extension host scans live folders. Leftover snapshots go too.
-pub fn recover_all(host: &dyn ExtensionHost) -> Result<()> {
-    let history = host.history();
-    guarded(&history, || {
-        recover_locked(&history, &host.roots())?;
-        history.finish_updates().map_err(history_error)?;
-        let scratch = history.root().join(".publishing");
-        if scratch.exists() {
-            fs::remove_dir_all(scratch)?;
-        }
-        Ok(())
-    })
-}
-
 fn promote(
     host: &dyn ExtensionHost,
-    history: &History,
     stage: &Stage,
     copy: &Path,
     unchanged: &BTreeSet<String>,
     declared: &[Value],
 ) -> Result<Option<Value>> {
-    // Another host's unfinished change is settled before this one starts.
-    recover_locked(history, &stage.roots)?;
     let mut staged = hashes(&[copy.to_owned()])?;
     for id in unchanged {
         staged.insert(id.clone(), stage.baseline[id].clone());
@@ -887,221 +687,134 @@ fn promote(
             )));
         }
     }
-    let installed = folders(&stage.roots);
+    let pending = stage
+        .history
+        .join(fresh(&format!("{PENDING}{}-", stage.run)));
+    let (before, next) = (pending.join("before"), pending.join("next"));
+    fs::create_dir_all(&before)?;
+    fs::create_dir_all(&next)?;
+    for id in &actual {
+        if staged.contains_key(id) {
+            copy_tree(&copy.join(id), &next.join(id))?;
+        }
+    }
+    let mut after = current.clone();
+    for id in &actual {
+        match staged.get(id) {
+            Some(hash) => after.insert(id.clone(), hash.clone()),
+            None => after.remove(id),
+        };
+    }
     let changes: Vec<Value> = declared
         .iter()
         .map(|c| json!({"id":c["id"],"action":c["action"],"summary":c["summary"]}))
         .collect();
-    let mut steps: Vec<Step> = Vec::new();
-    for id in &actual {
-        let target = live.join(id);
-        let key = match installed.get(id) {
-            Some(dir) => pm_ext_history::key(dir, id),
-            None => pm_ext_history::key(&copy.join(id), id),
-        };
-        // Edits the person made by hand become their own version first, so
-        // the agent's version holds exactly what the agent changed.
-        if installed.contains_key(id) {
-            record_effective(
-                history,
-                &stage.roots,
-                &key,
-                id,
-                &Author::person(None),
-                "Edited on this Mac",
-                false,
-            )?;
+    let record = record_json(
+        &stage.run,
+        &stage.project,
+        &root_hash(&current),
+        &root_hash(&after),
+        &changes,
+    );
+    write_file(&pending.join(RECORD), format!("{:#}\n", record).as_bytes())?;
+    let swap = || -> Result<()> {
+        for id in &actual {
+            let target = live.join(id);
+            if target.exists() {
+                fs::rename(&target, before.join(id))?;
+            }
+            if next.join(id).exists() {
+                fs::rename(next.join(id), &target)?;
+            }
         }
-        let before = history.head(&key).map_err(history_error)?.map(|v| v.id);
-        let next = match staged.contains_key(id) {
-            true => Some(
-                history
-                    .store(&key, &target, &read_folder(&copy.join(id))?)
-                    .map_err(history_error)?,
-            ),
-            false => None,
-        };
-        let archive = match next {
-            None => Some(plan_archive(live, id, &steps)?),
-            Some(_) => None,
-        };
-        let summary = changes
-            .iter()
-            .find(|c| c["id"] == id.as_str())
-            .and_then(|c| c["summary"].as_str())
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or("Changed by an agent");
-        let existing = target.is_dir();
-        let mut message = format!(
-            "{summary}\n\nChange-Set: {}\nAction: {}\nFolder: {}\n",
-            stage.run,
-            action(id),
-            if existing { "existing" } else { "new" }
-        );
-        if let Some(place) = &archive {
-            message.push_str(&format!("Archived: {place}\n"));
+        let final_dir = stage.history.join(&stage.run);
+        if final_dir.exists() {
+            fs::remove_dir_all(&final_dir)?;
         }
-        steps.push(Step {
-            id: id.clone(),
-            key,
-            before,
-            next,
-            existing,
-            archive,
-            revive: None,
-            message,
-        });
+        fs::rename(&pending, final_dir)?;
+        Ok(())
+    };
+    if let Err(error) = swap() {
+        // A failed rollback keeps the journal so the next start retries it.
+        if rollback(&pending, live, &record).is_ok() {
+            let _ = fs::remove_dir_all(&pending);
+        }
+        return Err(error);
     }
-    execute(history, &stage.roots, &steps, &Author::agent(&stage.author))?;
     host.reload(&actual);
-    Ok(Some(record_json(&stage.run, &stage.project, &changes)))
+    Ok(Some(record))
 }
-
-/// The newest version of a history that is not undone (an undone change set
-/// and its undo cancel out), and the change sets undone above it.
-fn newest(log: &[pm_ext_history::Version]) -> (usize, Vec<&str>) {
-    let mut top = 0;
-    let mut undone = vec![];
-    while let Some(restored) = log.get(top).and_then(|v| v.trailer("Restores")) {
-        let Some(at) = log[top + 1..]
-            .iter()
-            .position(|v| v.trailer("Change-Set") == Some(restored))
-        else {
-            break;
-        };
-        undone.push(restored);
-        top += at + 2;
-    }
-    (top, undone)
-}
-/// The newest agent change that Undo can still put back, across every
-/// extension.
-pub fn newest_change_set(host: &dyn ExtensionHost) -> Result<Option<String>> {
-    let history = host.history();
-    let mut best: Option<(i64, String)> = None;
-    for key in history.keys() {
-        let log = history.log(&key, 200).map_err(history_error)?;
-        let (top, _) = newest(&log);
-        if let Some(version) = log.get(top)
-            && let Some(set) = version.trailer("Change-Set")
-            && best.as_ref().is_none_or(|(time, _)| version.time > *time)
+/// Undo a journal: restore each backup; remove what was moved in without one.
+fn rollback(pending: &Path, live: &Path, record: &Value) -> Result<()> {
+    fs::create_dir_all(live)?;
+    for change in record["changes"].as_array().into_iter().flatten() {
+        let id = change["id"].as_str().unwrap_or_default();
+        if !extension_id(id) {
+            return Err(invalid("Invalid pending extension id."));
+        }
+        let target = live.join(id);
+        let previous = pending.join("before").join(id);
+        if previous.exists() {
+            // The backup stays until the whole journal goes, so a crash during
+            // recovery never leaves a half-restored copy as the only one.
+            let restored = pending.join("restore").join(id);
+            if restored.exists() {
+                fs::remove_dir_all(&restored)?;
+            }
+            copy_tree(&previous, &restored)?;
+            if target.exists() {
+                fs::remove_dir_all(&target)?;
+            }
+            fs::rename(&restored, &target)?;
+        } else if change["action"] != "removed"
+            && !pending.join("next").join(id).exists()
+            && target.exists()
         {
-            best = Some((version.time, set.to_owned()));
+            fs::remove_dir_all(&target)?;
         }
     }
-    Ok(best.map(|(_, set)| set))
+    Ok(())
 }
-/// Put back what a change set replaced, as one new version each by `author`,
-/// all or nothing. Only the newest publication can be undone, so a later edit
-/// is never silently discarded. A removed extension's own folder comes back
-/// from the archive, with everything in it.
-pub fn restore(host: &dyn ExtensionHost, change_set: &str, author: &Author) -> Result<Value> {
-    if change_set.is_empty()
-        || change_set.len() > 160
-        || !change_set
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-    {
-        return Err(invalid("Invalid extension change-set id."));
+fn recover_locked(history: &Path, live: &Path) -> Result<()> {
+    fs::create_dir_all(history)?;
+    for entry in sorted(history)? {
+        let name = name(&entry)?;
+        if !name.starts_with(PENDING) || !entry.path().is_dir() {
+            continue;
+        }
+        if let Some(record) = fs::read(entry.path().join(RECORD))
+            .ok()
+            .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+        {
+            rollback(&entry.path(), live, &record)?;
+        }
+        fs::remove_dir_all(entry.path())?;
     }
-    let roots = host.roots();
-    let live = roots
-        .last()
-        .ok_or_else(|| invalid("No user extension folder."))?
-        .clone();
-    let history = host.history();
-    let changes = guarded(&history, || {
-        recover_locked(&history, &roots)?;
-        let mut found = Vec::new();
-        let mut undone = false;
-        for key in history.keys() {
-            let log = history.log(&key, 200).map_err(history_error)?;
-            let (top, undone_sets) = newest(&log);
-            let Some(at) = log
-                .iter()
-                .position(|v| v.trailer("Change-Set") == Some(change_set))
-            else {
-                continue;
-            };
-            if undone_sets.contains(&change_set) {
-                undone = true;
-                continue;
+    Ok(())
+}
+/// Boot-time repair of every project's interrupted promotion, before the
+/// extension host scans live folders. Leftover snapshots go too.
+pub fn recover_all(host: &dyn ExtensionHost) -> Result<()> {
+    let Some(live) = host.roots().last().cloned() else {
+        return Ok(());
+    };
+    locked(|| {
+        for entry in fs::read_dir(host.history()).into_iter().flatten().flatten() {
+            if entry.path().is_dir() {
+                recover_locked(&entry.path(), &live)?;
+                for leftover in fs::read_dir(entry.path())?.flatten() {
+                    if leftover.file_name().to_string_lossy().starts_with(SNAPSHOT) {
+                        fs::remove_dir_all(leftover.path())?;
+                    }
+                }
             }
-            let id = key
-                .split_once('~')
-                .map(|(_, id)| id.to_owned())
-                .unwrap_or_default();
-            if !extension_id(&id) {
-                return Err(invalid("Invalid extension id."));
-            }
-            let now = history
-                .store(&key, &live.join(&id), &effective(&roots, &id)?)
-                .map_err(history_error)?;
-            if at != top || log[0].tree != log[at].tree || now != log[0].tree {
-                return Err(invalid(
-                    "Newer extension changes exist. Restore newer change sets first.",
-                ));
-            }
-            found.push((key, id, log[0].id, log[at].clone()));
         }
-        if found.is_empty() {
-            return Err(invalid(if undone {
-                "This extension change was already undone."
-            } else {
-                "Invalid extension change set."
-            }));
-        }
-        let mut steps: Vec<Step> = Vec::new();
-        for (key, id, head, change) in &found {
-            let existing = live.join(id).is_dir();
-            let mut message = format!("Undid an agent change\n\nRestores: {change_set}\n");
-            let (next, archive, revive) = if change.trailer("Folder") == Some("new") {
-                let place = plan_archive(&live, id, &steps)?;
-                message.push_str(&format!("Archived: {place}\n"));
-                (None, Some(place), None)
-            } else {
-                let tree = match change.parent {
-                    Some(parent) => version_of(&history, key, parent)?.tree,
-                    None => history
-                        .store(key, &live.join(id), &Files::new())
-                        .map_err(history_error)?,
-                };
-                let revive = change
-                    .trailer("Archived")
-                    .filter(|p| archived_place(p))
-                    .map(str::to_owned);
-                (Some(tree), None, revive)
-            };
-            steps.push(Step {
-                id: id.clone(),
-                key: key.clone(),
-                before: Some(*head),
-                next,
-                existing,
-                archive,
-                revive,
-                message,
-            });
-        }
-        execute(&history, &roots, &steps, author)?;
-        Ok(found
-            .iter()
-            .map(|(_, id, _, change)| {
-                json!({"id":id,"action":change.trailer("Action").unwrap_or("updated")})
-            })
-            .collect::<Vec<_>>())
-    })?;
-    let ids: Vec<String> = changes
-        .iter()
-        .filter_map(|c| c["id"].as_str().map(str::to_owned))
-        .collect();
-    host.reload(&ids);
-    Ok(json!({"id":change_set,"changes":changes,"restored":true}))
+        Ok(())
+    })
 }
 
-/// Storage maintenance for the backups older releases kept in
-/// `agent-change-history` (no longer written): committed change sets age out;
-/// unfinished ones are left for a person to recover.
+/// Rotation for committed change sets. Pending promotions and rollback
+/// snapshots belong to the extension transaction's recovery path.
 pub fn tidy_history(
     history: &Path,
     now: std::time::SystemTime,
@@ -1216,6 +929,96 @@ fn history_bytes(root: &Path, idle: &impl Fn() -> bool) -> Result<u64> {
     Ok(bytes)
 }
 
+/// Change sets of a project, newest first.
+pub fn change_sets(history: &Path) -> Vec<Value> {
+    let mut out: Vec<Value> = fs::read_dir(history)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| !e.file_name().to_string_lossy().starts_with('.'))
+        .filter_map(|e| serde_json::from_slice(&fs::read(e.path().join(RECORD)).ok()?).ok())
+        .filter(|r: &Value| r["restored"] != true)
+        .collect();
+    out.sort_by(|a, b| b["createdAt"].as_str().cmp(&a["createdAt"].as_str()));
+    out
+}
+/// Put back what a change set replaced. Only the newest publication can be
+/// undone, so a later edit is never silently discarded.
+pub fn restore(host: &dyn ExtensionHost, project: &str, change_set: &str) -> Result<Value> {
+    if change_set.is_empty()
+        || change_set.len() > 160
+        || !change_set
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err(invalid("Invalid extension change-set id."));
+    }
+    let roots = host.roots();
+    let live = roots
+        .last()
+        .ok_or_else(|| invalid("No user extension folder."))?
+        .clone();
+    let history = history_for(host, project);
+    let record = locked(|| {
+        recover_locked(&history, &live)?;
+        let directory = history.join(change_set);
+        let mut record: Value = serde_json::from_slice(&fs::read(directory.join(RECORD))?)
+            .map_err(|_| invalid("Invalid extension change set."))?;
+        if record["restored"] == true {
+            return Err(invalid("This extension change was already undone."));
+        }
+        if root_hash(&hashes(&roots)?) != record["afterRootHash"].as_str().unwrap_or_default() {
+            return Err(invalid(
+                "Newer extension changes exist. Restore newer change sets first.",
+            ));
+        }
+        let (before, redo) = (directory.join("before"), directory.join("redo"));
+        if redo.exists() {
+            fs::remove_dir_all(&redo)?;
+        }
+        fs::create_dir_all(&redo)?;
+        let mut touched = vec![];
+        let result = (|| -> Result<()> {
+            for change in record["changes"].as_array().into_iter().flatten() {
+                let id = change["id"]
+                    .as_str()
+                    .filter(|id| extension_id(id))
+                    .ok_or_else(|| invalid("Invalid extension id."))?;
+                let target = live.join(id);
+                if target.exists() {
+                    fs::rename(&target, redo.join(id))?;
+                }
+                touched.push(id.to_owned());
+                if before.join(id).exists() {
+                    copy_tree(&before.join(id), &target)?;
+                }
+            }
+            Ok(())
+        })();
+        if let Err(error) = result {
+            for id in touched.iter().rev() {
+                let _ = fs::remove_dir_all(live.join(id));
+                let _ = fs::rename(redo.join(id), live.join(id));
+            }
+            return Err(error);
+        }
+        record["restored"] = json!(true);
+        write_file(
+            &directory.join(RECORD),
+            format!("{:#}\n", record).as_bytes(),
+        )?;
+        Ok(record)
+    })?;
+    let ids: Vec<String> = record["changes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|c| c["id"].as_str().map(str::to_owned))
+        .collect();
+    host.reload(&ids);
+    Ok(record)
+}
+
 // ---- forks -------------------------------------------------------------------
 
 fn manifest_object(data: Option<&Vec<u8>>, label: &str) -> Result<serde_json::Map<String, Value>> {
@@ -1328,25 +1131,25 @@ pub fn fork(
         &pretty(&Value::Object(rewritten)),
     )?;
     File::open(&dest)?.sync_all()?;
-    // The fork's starting point is Powermove's version, so what the agent
-    // changes is its own version and a later update merges from this one.
-    if let Some(live) = host.roots().last() {
-        let history = host.history();
+    // The fork's starting point is Powermove's version (recorded from the
+    // stage, which is only read), so the agent's version on top holds exactly
+    // what the agent changed.
+    if let (Some(history), Some(live)) = (host.recorder(), host.roots().last()) {
+        let folder = live.join(&fork_id);
         let key = pm_ext_history::key(&dest, &fork_id);
-        let _lock = history.lock().map_err(history_error)?;
-        let tree = history
-            .store(&key, &live.join(&fork_id), &read_folder(&dest)?)
-            .map_err(history_error)?;
-        history
-            .commit(
+        if let Ok(_lock) = history.lock()
+            && let Ok(files) = pm_ext_history::read_folder(&dest)
+            && let Ok(tree) = history.store(&key, &folder, &files)
+        {
+            let _ = history.commit(
                 &key,
-                &live.join(&fork_id),
+                &folder,
                 tree,
-                &Author::app(),
+                &pm_ext_history::Author::app(),
                 &format!("Started from the built-in {forked_from}"),
                 false,
-            )
-            .map_err(history_error)?;
+            );
+        }
     }
     Ok(
         json!({"dir":dest,"forkId":fork_id,"files":tree.files.keys().collect::<Vec<_>>(),
