@@ -948,6 +948,34 @@ mod tests {
     }
 
     #[test]
+    fn store_upload_carries_no_history_files() {
+        let profile = tempfile::tempdir().unwrap();
+        let folder = profile.path().join("extensions/spectrum");
+        std::fs::create_dir_all(folder.join(".git/objects")).unwrap();
+        std::fs::write(folder.join(".git/config"), "[core]\n").unwrap();
+        std::fs::write(
+            folder.join("manifest.json"),
+            r#"{"id":"spectrum","name":"Spectrum","version":"1.0.0","apiVersion":3}"#,
+        )
+        .unwrap();
+        std::fs::write(folder.join("index.ts"), "export default 1").unwrap();
+        let history = pm_ext_history::History::new(profile.path());
+        let app = pm_ext_history::Author::app();
+        let report = pm_ext_history::sync(
+            &history,
+            &[profile.path().join("extensions")],
+            (&app, "History started"),
+            (&app, "Edited"),
+        );
+        assert_eq!(report.recorded, 1);
+        let inputs =
+            super::read_folder(&super::open_folder(profile.path(), "spectrum").unwrap()).unwrap();
+        let mut paths: Vec<_> = inputs.iter().map(|i| i.path.as_str()).collect();
+        paths.sort();
+        assert_eq!(paths, ["index.ts", "manifest.json"]);
+    }
+
+    #[test]
     fn store_folder_import_refuses_replacing_an_existing_extension() {
         let profile = tempfile::tempdir().unwrap();
         let source = tempfile::tempdir().unwrap();

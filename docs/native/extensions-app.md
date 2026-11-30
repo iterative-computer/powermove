@@ -132,9 +132,23 @@ changes against a snapshot of the stage, scans text for credentials, then
 `extension_authoring::check` compiles each one with the native compiler and
 activates it on a synthetic project: v1–3 in a trusted realm, v4 in a panel
 isolate, a fork in place of its built-in. Promotion into the profile's folder
-goes through a journal in `<profile>/agent-change-history/<project>` that a crash
-rolls back at the next start; `rescan_all` reloads every window at once. The
-palette's **Undo Extension Change** restores the newest change set.
+goes through a journal (`<profile>/extension-history/.publishing.json`) that a
+crash rolls back at the next start; `rescan_all` reloads every window at once.
+The palette's **Undo Extension Change** restores the newest change set.
+
+## Extension history
+
+Every extension (owner + id) has a local git history (`pm-ext-history`, gix,
+objects and refs only) in `<profile>/extension-history/<owner>~<id>`, with the
+extension folder as its work tree. Nothing is written inside an extension folder,
+so Store uploads, `.pmv` bundles and the watcher never see it; `.git`,
+`node_modules` and `.DS_Store` are never recorded or touched, so a developer's
+own clone stays theirs. A background thread (`extension_history.rs`) gives each
+extension its first version at launch and records the person's saved edits;
+agents (`Claude via Powermove`…), Store releases (one per version) and
+Powermove (a fork's starting point, automatic updates) record their own. A
+publication's versions carry `Change-Set`/`Action`/`Folder` trailers, and Undo
+writes the version before back in place as a new version with `Restores`.
 
 Built-in panels mount through `panels/<id>/mount.tsx` and the `BuiltinEnv`
 contract (`src/builtin.ts`). The build writes each built-in's source as an

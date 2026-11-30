@@ -17,7 +17,6 @@ const FAMILIES: &[&str] = &[
     // Retain media indexes; payloads are linked to the live source.
     "extensions",
     "Agent State",
-    "Agent Change History",
     "Agent Tasks",
     "Fork Updates",
     "Attachment Cache",

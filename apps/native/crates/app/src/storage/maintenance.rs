@@ -82,12 +82,7 @@ pub(super) const CATEGORIES: &[Category] = &[
         id: "agent-history",
         title: "Agent Run History",
         detail: "Expires old run data while keeping saved files and exports.",
-        paths: &[
-            "mcp-runs",
-            "mcp-archives",
-            "Agent Change History",
-            "agent-change-history",
-        ],
+        paths: &["mcp-runs", "mcp-archives"],
         bucket: Bucket::AgentHistory,
     },
     Category {
@@ -397,35 +392,7 @@ pub(super) fn clean(
 }
 
 fn clean_history(profile: &Path, now: SystemTime, idle: &impl Fn() -> bool) -> anyhow::Result<u64> {
-    let paths = [
-        "mcp-runs",
-        "mcp-archives",
-        "agent-change-history",
-        "Agent Change History",
-    ];
-    let logical = |parts: &[&str]| {
-        let mut found = Vec::new();
-        for part in parts {
-            if let Some(root) = owned_dir(profile, part) {
-                files(&root, idle, &mut found, &|_| true);
-            }
-        }
-        found.iter().map(File::len).sum::<u64>()
-    };
-    let mcp_limit = HISTORY_LIMIT.saturating_sub(logical(&paths[2..]));
-    let mut freed = clean_mcp(profile, mcp_limit, now, idle)?;
-    for history in &paths[2..] {
-        if !idle() {
-            break;
-        }
-        let other: Vec<_> = paths.into_iter().filter(|part| part != history).collect();
-        let limit = HISTORY_LIMIT.saturating_sub(logical(&other));
-        if let Some(root) = owned_dir(profile, history) {
-            freed =
-                freed.saturating_add(pm_mcp::extensions::tidy_history(&root, now, limit, idle)?);
-        }
-    }
-    Ok(freed)
+    Ok(clean_mcp(profile, HISTORY_LIMIT, now, idle)?)
 }
 
 fn clean_recovery(profile: &Path, now: SystemTime, idle: &impl Fn() -> bool) -> io::Result<u64> {
@@ -622,7 +589,7 @@ mod tests {
         assert!(logical(&["backups"]) <= BACKUP_LIMIT);
         assert!(logical(&["journals"]) <= JOURNAL_LIMIT);
         assert!(logical(CACHE_FOLDERS) <= CACHE_DEFAULT);
-        assert!(logical(&["mcp-runs", "mcp-archives", "Agent Change History"]) <= HISTORY_LIMIT);
+        assert!(logical(&["mcp-runs", "mcp-archives"]) <= HISTORY_LIMIT);
         assert!(logical(&["codex-runtime/log"]) <= LOG_LIMIT);
         assert!(logical(&["claude-runtime/debug"]) <= LOG_LIMIT);
         assert!(
