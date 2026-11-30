@@ -116,19 +116,82 @@ fn client_header() -> String {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Page {
-    Discover,
-    Kind(usize),
-    Library,
+    Extensions,
+    Installed,
+    Updates,
+    MadeByYou,
 }
 impl Page {
     fn title(self) -> &'static str {
         match self {
-            Self::Discover => "Discover",
-            Self::Kind(i) => KINDS[i].1,
-            Self::Library => "Library",
+            Self::Extensions => "Extensions",
+            Self::Installed => "Installed",
+            Self::Updates => "Updates",
+            Self::MadeByYou => "Publish an extension",
         }
     }
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Sort {
+    MostInstalled,
+    Newest,
+    Name,
+}
+
+impl Sort {
+    const ALL: [Self; 3] = [Self::MostInstalled, Self::Newest, Self::Name];
+
+    fn key(self) -> &'static str {
+        match self {
+            Self::MostInstalled => "installs",
+            Self::Newest => "new",
+            Self::Name => "name",
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::MostInstalled => "Most installed",
+            Self::Newest => "Newest",
+            Self::Name => "Name",
+        }
+    }
+}
+
+fn kind_counts(items: &[Listing]) -> [usize; KINDS.len()] {
+    let mut counts = [0; KINDS.len()];
+    for item in items {
+        if let Some(index) = KINDS.iter().position(|(kind, _)| *kind == item.category) {
+            counts[index] += 1;
+        }
+    }
+    counts
+}
+
+fn short_count(count: u64) -> String {
+    let (unit, suffix) = if count >= 1_000_000 {
+        (1_000_000, "m")
+    } else if count >= 1_000 {
+        (1_000, "k")
+    } else {
+        return count.to_string();
+    };
+    let rounded = count as f64 / unit as f64;
+    let value = format!("{rounded:.1}");
+    format!("{}{suffix}", value.trim_end_matches(".0"))
+}
+
+fn listing_pick(listing: &Listing) -> Option<Pick> {
+    let (release, version, _, _) = listing.latest.as_ref()?;
+    Some(Pick {
+        release: release.clone(),
+        repo: listing.repo_id.clone(),
+        extension: listing.slug.clone(),
+        version: version.clone(),
+        name: listing.name.clone(),
+    })
+}
+
 /// One storefront shelf: its id (`featured`, `new` or a kind), its title and
 /// its listings.
 #[derive(Clone, Debug, PartialEq)]
@@ -208,7 +271,11 @@ pub struct StoreWindow {
     transitions: StoreMotion,
     scroll: ScrollHandle,
     listing_scroll: Point<Pixels>,
-    discover_scroll: Point<Pixels>,
+    extensions_scroll: Point<Pixels>,
+    kind_filter: Option<usize>,
+    sort: Sort,
+    all_listings: Vec<Listing>,
+    sort_anchor: Rc<RefCell<Option<Bounds<Pixels>>>>,
     detail_origin: Option<Bounds<Pixels>>,
     art_anchors: CardAnchors,
     frame_kit: Option<Kit>,
@@ -217,11 +284,6 @@ pub struct StoreWindow {
     pub page: Page,
     pub query: String,
     search: Option<Entity<NativeControl>>,
-    /// Discover · Library, the system's segmented control (a real window only).
-    pages: Option<Entity<NativeControl>>,
-    /// Publish, a pull-down of the extensions made on this Mac (v1.2.0's
-    /// header Publish menu).
-    publish_menu: Option<Entity<NativeControl>>,
     pub focus: FocusHandle,
     pub shelves: Load<Vec<Shelf>>,
     catalog: Catalog,
@@ -305,17 +367,19 @@ impl StoreWindow {
             transitions: StoreMotion::default(),
             scroll: ScrollHandle::new(),
             listing_scroll: Point::default(),
-            discover_scroll: Point::default(),
+            extensions_scroll: Point::default(),
+            kind_filter: None,
+            sort: Sort::MostInstalled,
+            all_listings: Vec::new(),
+            sort_anchor: Default::default(),
             detail_origin: None,
             art_anchors: Default::default(),
             frame_kit: None,
             services,
             tokens,
-            page: Page::Discover,
+            page: Page::Extensions,
             query: String::new(),
             search: None,
-            pages: None,
-            publish_menu: None,
             focus: cx.focus_handle(),
             shelves,
             catalog: Catalog::default(),
@@ -346,6 +410,7 @@ impl StoreWindow {
             window.ensure_icons(urls);
         }
         window.load_shelves();
+        window.load_catalog();
         window.load_library();
         window
     }
@@ -382,105 +447,7 @@ impl StoreWindow {
         })
         .detach();
         self.search = Some(field);
-        let index = json!(usize::from(self.page == Page::Library));
-        let tokens = self.tokens.clone();
-        let pages = cx.new(|cx| {
-            NativeControl::new(
-                ControlSpec {
-                    kind: Kind::Segmented,
-                    label: "Store pages",
-                    identifier: "store.pages",
-                    value: &index,
-                    options: vec![json!("Discover"), json!("Library")],
-                    disabled: false,
-                    default: false,
-                    destructive: false,
-                    inline: false,
-                    quiet: false,
-                    pull: false,
-                    tint: None,
-                    symbol: None,
-                    glass: true,
-                    well: false,
-                },
-                &tokens,
-                window,
-                cx,
-            )
-        });
-        cx.subscribe(&pages, |v: &mut Self, _, value: &Value, cx| {
-            let page = if value.as_u64() == Some(1) {
-                Page::Library
-            } else {
-                Page::Discover
-            };
-            if page != v.page || v.detail.is_some() {
-                v.set_page(page, cx);
-            }
-        })
-        .detach();
-        self.pages = Some(pages);
-        // Publish's sheets attach to the window the Store is in.
         self.owner = crate::platform::ns_window(window);
-        let (options, empty) = self.publish_rows();
-        let publish = cx.new(|cx| {
-            let mut control = NativeControl::new(
-                ControlSpec {
-                    kind: Kind::Popup,
-                    pull: true,
-                    label: "Publish",
-                    identifier: "store.publish",
-                    value: &json!("Publish"),
-                    options,
-                    disabled: empty,
-                    default: false,
-                    destructive: false,
-                    inline: false,
-                    quiet: false,
-                    tint: None,
-                    symbol: None,
-                    glass: false,
-                    well: false,
-                },
-                &tokens,
-                window,
-                cx,
-            );
-            control.use_header_well();
-            control
-        });
-        cx.subscribe(&publish, |v: &mut Self, _, value: &Value, cx| {
-            if let Some(id) = value.as_str() {
-                v.publish_from_owner(id.to_owned(), cx);
-            }
-        })
-        .detach();
-        self.publish_menu = Some(publish);
-    }
-    /// Publish's rows: each extension made here, by name (its id the value).
-    fn publish_rows(&self) -> (Vec<Value>, bool) {
-        let rows: Vec<Value> = self
-            .yours
-            .iter()
-            .map(|y| json!({"label": y.name, "v": y.id}))
-            .collect();
-        let empty = rows.is_empty();
-        (rows, empty)
-    }
-    fn show_publish_rows(&self, cx: &mut Context<Self>) {
-        if let Some(menu) = &self.publish_menu {
-            let (options, empty) = self.publish_rows();
-            menu.update(cx, |m, cx| m.update(&json!("Publish"), &options, empty, cx));
-        }
-    }
-    /// The segmented control follows the page however it changed.
-    fn show_page(&self, cx: &mut Context<Self>) {
-        if let Some(pages) = &self.pages {
-            let index = json!(usize::from(self.page == Page::Library));
-            pages.update(cx, |p, cx| {
-                p.update(&index, &[json!("Discover"), json!("Library")], false, cx)
-            });
-        }
     }
     /// Runs `work` on a worker with a fresh Store client.
     fn run(&self, work: impl FnOnce(pm_services::Result<Client>) -> Reply + Send + 'static) {
@@ -521,7 +488,9 @@ impl StoreWindow {
                     let bytes = cached.or_else(|| {
                         let fetched = client.as_mut()?.icon(&url).ok()?;
                         if let Some(path) = &cache
-                            && path.parent().is_some_and(|dir| std::fs::create_dir_all(dir).is_ok())
+                            && path
+                                .parent()
+                                .is_some_and(|dir| std::fs::create_dir_all(dir).is_ok())
                         {
                             let partial = path.with_extension("png.partial");
                             if std::fs::write(&partial, &fetched).is_ok() {
@@ -588,12 +557,12 @@ impl StoreWindow {
     /// A kind's shelf or search results, through `pm-services`' catalog
     /// (stale replies are dropped; earlier results stay until replaced).
     fn load_catalog(&mut self) {
-        let category = match self.page {
-            Page::Kind(i) => Some(KINDS[i].0.to_owned()),
-            _ => None,
-        };
+        let category = self.kind_filter.map(|i| KINDS[i].0.to_owned());
         let text = (!self.query.trim().is_empty()).then(|| self.query.trim().to_owned());
-        match self.catalog.search(CatalogQuery { text, category }) {
+        match self
+            .catalog
+            .search_sorted(CatalogQuery { text, category }, Some(self.sort.key()))
+        {
             Ok(work) => self.run(move |client| match client {
                 Ok(mut client) => Reply::Catalog(work.run(&mut client)),
                 Err(error) => Reply::Catalog(work.fail(error)),
@@ -611,28 +580,8 @@ impl StoreWindow {
         }
     }
     pub(crate) fn show_made_library(&mut self, cx: &mut Context<Self>) {
-        if self.page == Page::Library && self.detail.is_none() {
-            self.load_library();
-            cx.notify();
-        } else {
-            self.set_page(Page::Library, cx);
-        }
-    }
-
-    fn new_extension(&self, window: &Window, cx: &mut Context<Self>) {
-        let Some(owner) = crate::platform::ns_window(window) else {
-            return;
-        };
-        let this = cx.entity().downgrade();
-        crate::extension_template::open(
-            self.services.profile.clone(),
-            &owner,
-            &self.tokens,
-            cx,
-            move |cx| {
-                let _ = this.update(cx, |v, cx| v.show_made_library(cx));
-            },
-        );
+        self.set_page(Page::MadeByYou, cx);
+        self.load_library();
     }
 
     /// What the Store installed here, then which of those it has updates for.
@@ -685,61 +634,50 @@ impl StoreWindow {
         });
     }
     pub fn set_page(&mut self, page: Page, cx: &mut Context<Self>) {
+        if self.page == Page::Extensions {
+            self.extensions_scroll = if self.detail.is_some() {
+                self.listing_scroll
+            } else {
+                self.scroll.offset()
+            };
+        }
         self.art_anchors.borrow_mut().clear();
-        let direction = match (self.page, page, self.detail.is_some()) {
-            (_, _, true) => -1.,
-            (Page::Discover, Page::Kind(_), false) => {
-                self.discover_scroll = self.scroll.offset();
-                1.
-            }
-            (Page::Kind(_), Page::Discover, false) => -1.,
-            _ => 0.,
-        };
-        let offset = if page == Page::Discover
-            && matches!(self.page, Page::Kind(_))
-            && self.query.trim().is_empty()
-        {
-            self.discover_scroll
+        self.scroll.set_offset(if page == Page::Extensions {
+            self.extensions_scroll
         } else {
             Point::default()
-        };
-        self.scroll.set_offset(offset);
+        });
         self.transitions
-            .navigate(direction, self.tokens.accessibility.reduce_motion);
+            .navigate(0., self.tokens.accessibility.reduce_motion);
         self.page = page;
         self.detail = None;
         self.message = None;
-        match page {
-            Page::Discover if self.query.trim().is_empty() => self.load_shelves(),
-            Page::Library => self.load_library(),
-            _ => self.load_catalog(),
-        }
-        self.show_page(cx);
         cx.notify();
     }
     pub fn set_query(&mut self, text: &str, cx: &mut Context<Self>) {
         if self.query == text {
             return;
         }
-        self.art_anchors.borrow_mut().clear();
-        if self.detail.is_some() || self.query.trim().is_empty() != text.trim().is_empty() {
-            self.transitions
-                .navigate(0., self.tokens.accessibility.reduce_motion);
+        if self.page != Page::Extensions || self.detail.is_some() {
+            self.set_page(Page::Extensions, cx);
         }
-        self.scroll.set_offset(Point::default());
         self.query = text.to_owned();
-        self.detail = None;
+        self.refresh_catalog(cx);
+    }
+
+    pub(crate) fn set_kind_filter(&mut self, filter: Option<usize>, cx: &mut Context<Self>) {
+        if self.kind_filter != filter {
+            self.kind_filter = filter;
+            self.refresh_catalog(cx);
+        }
+    }
+
+    fn refresh_catalog(&mut self, cx: &mut Context<Self>) {
+        self.scroll.set_offset(Point::default());
+        self.extensions_scroll = Point::default();
+        self.art_anchors.borrow_mut().clear();
         self.message = None;
-        if self.page == Page::Library {
-            self.page = Page::Discover;
-            self.show_page(cx);
-        }
-        if self.query.trim().is_empty() && self.page == Page::Discover {
-            self.catalog.close();
-            self.load_shelves();
-        } else {
-            self.load_catalog();
-        }
+        self.load_catalog();
         cx.notify();
     }
     pub fn open_detail(&mut self, listing: Listing, cx: &mut Context<Self>) {
@@ -801,9 +739,9 @@ impl StoreWindow {
     /// extension id or published coordinate.
     fn local_installed(&self, listing: &Listing) -> Option<&Yours> {
         let coordinate = format!("{}/{}", listing.handle, listing.slug);
-        self.yours.iter().find(|y| {
-            y.id == listing.slug || y.coordinate.as_deref() == Some(coordinate.as_str())
-        })
+        self.yours
+            .iter()
+            .find(|y| y.id == listing.slug || y.coordinate.as_deref() == Some(coordinate.as_str()))
     }
     /// Whether this listing (or an extension sharing its id) is already
     /// installed on this Mac, from the Store or locally.
@@ -814,12 +752,16 @@ impl StoreWindow {
     }
     /// The detail page's primary action, by the shipped precedence.
     pub fn action(&self, detail: &Detail) -> DetailAction {
+        self.listing_action(&detail.listing, detail.declares_values)
+    }
+
+    fn listing_action(&self, listing: &Listing, declares_values: bool) -> DetailAction {
         let item = self
-            .installed(&detail.listing)
+            .installed(listing)
             .map(|i| ItemFacts {
                 group: ItemGroup::Store,
                 health: Health::Ready,
-                enabled: true,
+                enabled: self.running(&i.id),
                 fork: false,
                 published_repo: None,
                 update: i.update.is_some(),
@@ -828,8 +770,8 @@ impl StoreWindow {
                 publish: None,
             })
             .or_else(|| {
-                (self.installed_same_id(&detail.listing).is_some()
-                    || self.local_installed(&detail.listing).is_some())
+                (self.installed_same_id(listing).is_some()
+                    || self.local_installed(listing).is_some())
                 .then(|| ItemFacts {
                     group: ItemGroup::Store,
                     health: Health::Ready,
@@ -842,13 +784,13 @@ impl StoreWindow {
                     publish: None,
                 })
             });
-        let installing = self.busy.as_deref() == Some(detail.listing.repo_id.as_str());
+        let installing = self.busy.as_deref() == Some(listing.repo_id.as_str());
         detail_action(
             item.as_ref(),
-            Some(&detail.listing.repo_id),
-            detail.declares_values,
+            Some(listing.repo_id),
+            declares_values,
             installing,
-            detail.listing.latest.as_ref().and_then(|l| l.2),
+            listing.latest.as_ref().and_then(|l| l.2),
         )
     }
     /// Installs (or updates to) a release, then every window rescans.
@@ -1017,7 +959,13 @@ impl StoreWindow {
                         .borrow_mut()
                         .push("Store", &error.to_string());
                 }
-                self.catalog.receive(reply);
+                if self.catalog.receive(reply)
+                    && self.kind_filter.is_none()
+                    && self.query.trim().is_empty()
+                    && self.catalog.state == CatalogState::Ready
+                {
+                    self.all_listings = self.catalog_items();
+                }
                 let urls: Vec<String> = self
                     .catalog_items()
                     .into_iter()
@@ -1058,8 +1006,7 @@ impl StoreWindow {
                 }
                 self.library = Load::Ready(items);
                 self.yours = yours;
-                self.show_publish_rows(cx);
-                if note.is_some() && self.page == Page::Library {
+                if note.is_some() && matches!(self.page, Page::Installed | Page::Updates) {
                     self.message = note;
                 }
             }
@@ -1379,19 +1326,14 @@ impl StoreWindow {
             .collect()
     }
     fn on_key(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
-        if event.keystroke.key == "f" && event.keystroke.modifiers.platform {
+        if matches!(event.keystroke.key.as_str(), "f" | "k") && event.keystroke.modifiers.platform {
             if let Some(field) = &self.search {
                 field.read(cx).focus();
             }
             return;
         }
         if event.keystroke.key == "escape" {
-            // Esc steps back from a listing or a kind's page; on Discover or
-            // Library the Store, a page of the window, closes back to the
-            // project.
-            if self.detail.is_none() && matches!(self.page, Page::Kind(_)) {
-                self.set_page(Page::Discover, cx);
-            } else if self.detail.is_none() && self.embedded {
+            if self.detail.is_none() && self.embedded {
                 pm_shell::send_menu_command("closeTab");
             } else {
                 self.back(cx);
@@ -1642,6 +1584,31 @@ impl StoreWindow {
                 );
         }
 
+        if kind == Skeleton::Catalogue {
+            return body.children((0..4).map(|_| {
+                let width = self.row_preview_width();
+                div()
+                    .flex()
+                    .items_center()
+                    .p(px(t.space.sm))
+                    .gap(px(t.space.lg))
+                    .child(
+                        self.skeleton_block(
+                            div().w(px(width)).h(px(width * 9. / 16.)),
+                            t.radius.lg,
+                        ),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .flex()
+                            .flex_col()
+                            .gap(px(t.space.md))
+                            .child(bar(0.36, t.text(Text::Label).size))
+                            .child(bar(0.62, t.text(Text::Caption).size)),
+                    )
+            }));
+        }
         let (width, across) = self.card_width(window);
         let card = || {
             div()
@@ -1735,12 +1702,11 @@ impl StoreWindow {
                     .on_click(cx.listener(|v, _, _, cx| {
                         if let Some((listing, _)) = v.detail.clone() {
                             v.open_detail(listing, cx);
-                        } else if v.page == Page::Library {
-                            v.load_library();
-                        } else if v.page == Page::Discover && v.query.trim().is_empty() {
+                        } else if v.page == Page::Extensions {
                             v.load_shelves();
-                        } else {
                             v.load_catalog();
+                        } else {
+                            v.load_library();
                         }
                         cx.notify();
                     })),
@@ -1783,7 +1749,9 @@ impl StoreWindow {
             .p(px(CARD_PAD))
             .corner(t, t.radius.lg)
             .bg(rgb(c.panel))
-            .hover_style(|style| style.bg(rgb(pm_design::mix(c.panel, c.text, t.translucency.hover))))
+            .hover_style(|style| {
+                style.bg(rgb(pm_design::mix(c.panel, c.text, t.translucency.hover)))
+            })
             .when(!t.accessibility.reduce_motion, |card| {
                 card.transitions(|style| style.bg(interaction).w(interaction).h(interaction))
             });
@@ -1830,151 +1798,37 @@ impl StoreWindow {
                 )
         };
         card.child(tile)
-        .child(
-            div()
-                .flex_1()
-                .min_w(px(0.))
-                .flex()
-                .flex_col()
-                .child(
-                    div()
-                        .truncate()
-                        .text_role(t, Text::Title)
-                        .child(name.to_owned()),
-                )
-                .children(line.map(|(text, ink)| {
-                    div()
-                        .truncate()
-                        .text_role(t, Text::Body)
-                        .text_color(rgb(ink))
-                        .child(text)
-                }))
-                .child(
-                    facts
-                        .flex()
-                        .items_center()
-                        .gap(px(t.space.xs))
-                        .min_w(px(0.))
-                        .pt(px(t.space.hair))
-                        .text_role(t, Text::Body)
-                        .text_color(rgb(c.faint)),
-                ),
-        )
-        .child(action)
-    }
-    /// A listing's card: what it does, who made it, and a check when it is
-    /// here or a plus that opens its page (where its access is shown before
-    /// it is installed). `place` names the shelf it is on: one listing can be
-    /// on several, and each card keeps its own hover.
-    fn card(
-        &self,
-        place: &str,
-        listing: &Listing,
-        width: f32,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let t = &self.tokens;
-        let (c, m) = (&t.colors, &t.metrics);
-        let slug = listing.slug.clone();
-        let item = listing.clone();
-        let open = item.clone();
-        let id = format!("store-{place}-{}", listing.repo_id);
-        let symbol = |name: &str, color: u32| {
-            pm_shell::symbol::symbol(name, m.symbol_inline, Weight::Semibold, color, window)
-        };
-        let action_id = format!("store-{place}-{}-action", listing.repo_id);
-        // v1.2.0's corner: + installs at once, the words while it runs, a
-        // tick once it is here. A listing it cannot install plainly (no
-        // release, or a build with no Store key) opens its page instead.
-        let action = if self.busy.as_deref() == Some(listing.repo_id.as_str()) {
-            div()
-                .id(SharedString::from(action_id))
-                .flex_none()
-                .px(px(t.space.sm))
-                .text_role(t, Text::Body)
-                .text_color(rgb(c.faint))
-                .child("Installing…")
-                .into_any_element()
-        } else if self.already_installed(listing) {
-            div()
-                .id(SharedString::from(action_id))
-                .role(Role::Image)
-                .aria_label("Installed")
-                .flex_none()
-                .size(px(m.control))
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(symbol("checkmark", c.faint))
-                .into_any_element()
-        } else {
-            let pick = listing.latest.as_ref().map(|latest| Pick {
-                release: latest.0.clone(),
-                repo: listing.repo_id.clone(),
-                extension: listing.slug.clone(),
-                version: latest.1.clone(),
-                name: listing.name.clone(),
-            });
-            let direct = pick.filter(|_| self.services.source.is_some());
-            let origin = id.clone();
-            self.kit()
-                .icon_button(
-                    action_id,
-                    "plus",
-                    format!("Install: {}", listing.name),
-                    false,
-                )
-                .bg(rgb(c.floating))
-                .when(self.busy.is_some(), |d| self.kit().disabled(d))
-                .on_click(cx.listener(move |v, _, _, cx| {
-                    cx.stop_propagation();
-                    match direct.clone() {
-                        Some(pick) => v.install(pick, cx),
-                        None => v.open_card(open.clone(), &origin, cx),
-                    }
-                }))
-                .into_any_element()
-        };
-        let facts = div()
-            .child(div().truncate().child(format!("by {}", listing.handle)))
-            .when(listing.verified, |d| {
-                d.child(
-                    div()
-                        .id(SharedString::from(format!(
-                            "store-{place}-{}-verified",
-                            listing.repo_id
-                        )))
-                        .flex_none()
-                        .role(Role::Image)
-                        .aria_label("Verified")
-                        .child(symbol("checkmark.seal.fill", c.verified)),
-                )
-            })
-            .when_some(listing.size_bytes, |d, bytes| {
-                d.child(div().flex_none().child(format!("· {}", format_size(bytes))))
-            });
-        // Keyed by repository: two makers' listings may share a slug.
-        self.frame(
-            &id,
-            width,
-            Face {
-                seed: &listing.repo_id,
-                name: &listing.name,
-                line: (!listing.tagline.is_empty()).then(|| (listing.tagline.clone(), c.muted)),
-                icon: self.icon_for_url(listing.icon_url.as_deref()),
-            },
-            facts,
-            action,
-        )
-        .role(Role::Button)
-        .aria_label(listing.name.clone())
-        .when(!t.accessibility.reduce_motion, |card| {
-            card.active_style(move |style| style.w(px(width * 0.985)).h(px(CARD_HEIGHT * 0.985)))
-        })
-        .debug_selector(move || format!("store-row-{slug}"))
-        .on_click(cx.listener(move |v, _, _, cx| v.open_card(item.clone(), &id, cx)))
-        .into_any_element()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .truncate()
+                            .text_role(t, Text::Title)
+                            .child(name.to_owned()),
+                    )
+                    .children(line.map(|(text, ink)| {
+                        div()
+                            .truncate()
+                            .text_role(t, Text::Body)
+                            .text_color(rgb(ink))
+                            .child(text)
+                    }))
+                    .child(
+                        facts
+                            .flex()
+                            .items_center()
+                            .gap(px(t.space.xs))
+                            .min_w(px(0.))
+                            .pt(px(t.space.hair))
+                            .text_role(t, Text::Body)
+                            .text_color(rgb(c.faint)),
+                    ),
+            )
+            .child(action)
     }
     /// How wide a card is and how many share a row: two (one when the
     /// column is narrow), as v1.2.0's grid.
@@ -2012,25 +1866,6 @@ impl StoreWindow {
                     .child(card)
             }))
             .into_any_element()
-    }
-    fn cards(
-        &self,
-        place: &str,
-        listings: &[Listing],
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let (width, across) = self.card_width(window);
-        let cards = listings
-            .iter()
-            .map(|listing| {
-                (
-                    format!("layout-{place}-{}", listing.repo_id),
-                    self.card(place, listing, width, window, cx),
-                )
-            })
-            .collect();
-        self.grid(cards, width, across)
     }
     fn status(&self, text: &str) -> Div {
         div()
@@ -2109,179 +1944,574 @@ impl StoreWindow {
             .into_any_element()
     }
     fn list(&self, window: &Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let mut out = Vec::new();
-        let searching = !self.query.trim().is_empty();
         match self.page {
-            Page::Discover if !searching => match &self.shelves {
-                Load::Loading => {}
-                Load::Failed(_) => out.push(self.load_failed(cx).into_any_element()),
-                Load::Ready(shelves) if shelves.is_empty() => out.push(
-                    self.kit()
-                        .empty_state(
-                            "shippingbox",
-                            "Nothing Here Yet",
-                            "Extensions people publish show up here. Make one with your agent \
-                             and publish it from your Library.",
-                        )
-                        .into_any_element(),
-                ),
-                Load::Ready(shelves) => {
-                    for shelf in shelves.clone() {
-                        let kind = KINDS.iter().position(|(id, _)| *id == shelf.id);
-                        let title = if shelf.id == "featured" {
-                            "Featured"
-                        } else {
-                            shelf.title.as_str()
-                        };
-                        let all = kind.map(|i| {
-                            self.head_action(
-                                &format!("store-show-all-{}", shelf.id),
-                                "Show All",
-                                Some("arrow.right"),
-                            )
-                                .on_click(
-                                    cx.listener(move |v, _, _, cx| v.set_page(Page::Kind(i), cx)),
-                                )
-                                .into_any_element()
-                        });
-                        let cards = self.cards(&shelf.id, &shelf.listings, window, cx);
-                        out.push(self.section(self.heading(title, all), cards));
-                    }
-                }
-            },
-            Page::Library => out.extend(self.library_rows(window, cx)),
-            _ => {
-                let items = self.catalog_items();
-                let title = if searching {
-                    format!("Results for “{}”", self.query.trim())
-                } else {
-                    self.page.title().to_owned()
-                };
-                let mut body = div().flex().flex_col().gap(px(self.tokens.space.xl));
-                if !items.is_empty() {
-                    body = body.child(self.cards("results", &items, window, cx));
-                }
-                match self.catalog.state {
-                    CatalogState::Loading => {
-                        body = body.child(self.skeleton(Skeleton::Catalogue, window))
-                    }
-                    CatalogState::Failed(_) => body = body.child(self.load_failed(cx)),
-                    CatalogState::Ready if items.is_empty() => {
-                        body = body.child(if searching {
-                            self.kit().empty_state(
-                                "magnifyingglass",
-                                &format!("No Results for “{}”", self.query.trim()),
-                                "Try a shorter name, a maker’s handle, or a kind such as \
-                                 “transition”.",
-                            )
-                        } else {
-                            self.kit().empty_state(
-                                "shippingbox",
-                                "Nothing Here Yet",
-                                &format!(
-                                    "No one has published {} yet.",
-                                    self.page.title().to_lowercase()
-                                ),
-                            )
-                        })
-                    }
-                    _ => {}
-                }
-                if self.catalog.next_cursor.is_some()
-                    && !matches!(self.catalog.state, CatalogState::Loading)
-                {
-                    body = body.child(
-                        div().flex().justify_center().child(
-                            self.button("store-more", "Show More", true, false)
-                                .on_click(cx.listener(|v, _, _, cx| v.more(cx))),
-                        ),
-                    );
-                }
-                out.push(self.section(self.heading(&title, None), body));
-            }
+            Page::Extensions => vec![self.extensions(window, cx).into_any_element()],
+            Page::Installed | Page::Updates | Page::MadeByYou => self.library_rows(window, cx),
         }
-        out
     }
-    /// v1.2.0's head: the title (on a kind's page, the way back), then
-    /// Discover · Library, search and Publish.
-    fn header(&self, label: Div, window: &Window, cx: &mut Context<Self>) -> Div {
+
+    fn known_listings(&self) -> Vec<Listing> {
+        let shelves = match &self.shelves {
+            Load::Ready(shelves) => shelves.as_slice(),
+            _ => &[],
+        };
+        let mut seen = std::collections::HashSet::new();
+        self.all_listings
+            .iter()
+            .chain(shelves.iter().flat_map(|shelf| &shelf.listings))
+            .filter(|item| seen.insert(item.repo_id.as_str()))
+            .cloned()
+            .collect()
+    }
+
+    fn display_listings(&self) -> Vec<Listing> {
+        if self.catalog.state == CatalogState::Ready {
+            return self.catalog_items();
+        }
+        let query = self.query.trim().to_lowercase();
+        let mut items = self.known_listings();
+        items.retain(|item| {
+            self.kind_filter.is_none_or(|i| item.category == KINDS[i].0)
+                && (query.is_empty()
+                    || [
+                        &item.name,
+                        &item.handle,
+                        &item.tagline,
+                        &item.category,
+                        &item.slug,
+                    ]
+                    .iter()
+                    .any(|part| part.to_lowercase().contains(&query)))
+        });
+        items.sort_by(|a, b| match self.sort {
+            Sort::MostInstalled => b.install_count.cmp(&a.install_count),
+            Sort::Newest => b
+                .latest
+                .as_ref()
+                .map(|l| &l.3)
+                .cmp(&a.latest.as_ref().map(|l| &l.3)),
+            Sort::Name => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
+        });
+        items
+    }
+
+    fn extensions(&self, window: &Window, cx: &mut Context<Self>) -> Div {
         let t = &self.tokens;
-        let (c, m) = (&t.colors, &t.metrics);
-        let kit = self.kit();
-        let back = matches!(self.page, Page::Kind(_)) && self.query.trim().is_empty();
-        let reduced = t.accessibility.reduce_motion;
-        let arrow = pm_shell::motion::animate(
-            &self.motion.values,
-            kit::key("store-back-chevron"),
-            f32::from(back),
-            if reduced {
-                pm_design::motion::Spring::SNAP
-            } else {
-                pm_design::motion::Spring::settling(0.10)
+        let known = self.known_listings();
+        let items = self.display_listings();
+        let counts = kind_counts(&known);
+        let chip = |filter: Option<usize>, label: &str, count| {
+            let id = filter.map_or_else(
+                || "store-filter-all".to_owned(),
+                |i| format!("store-filter-{}", KINDS[i].0),
+            );
+            let selector = id.clone();
+            self.kit()
+                .button(id, format!("{label}  {count}"), Button::Quiet, None, None)
+                .debug_selector(move || selector.clone())
+                .rounded_full()
+                .when(self.kind_filter == filter, |d| {
+                    d.bg(rgb(t.colors.fill_strong))
+                })
+                .on_click(cx.listener(move |v, _, _, cx| v.set_kind_filter(filter, cx)))
+        };
+        let anchor = self.sort_anchor.clone();
+        let sort = self
+            .kit()
+            .button(
+                "store-sort",
+                format!("Sort: {}", self.sort.label()),
+                Button::Quiet,
+                None,
+                Some("chevron.down"),
+            )
+            .child(
+                canvas(
+                    move |bounds, _, _| *anchor.borrow_mut() = Some(bounds),
+                    |_, _, _, _| (),
+                )
+                .absolute()
+                .inset_0()
+                .size_full(),
+            )
+            .on_click(cx.listener(|v, _, window, cx| v.open_sort_menu(window, cx)));
+        let mut body = div().flex().flex_col().gap(px(t.space.md)).child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(t.space.xs))
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .flex_1()
+                        .gap(px(t.space.xs))
+                        .child(chip(None, "All", known.len()))
+                        .children(counts.into_iter().enumerate().filter_map(|(i, count)| {
+                            (count > 0).then(|| chip(Some(i), KINDS[i].1, count))
+                        })),
+                )
+                .child(sort),
+        );
+        body = body.children(
+            items
+                .iter()
+                .map(|listing| self.catalog_row(listing, window, cx)),
+        );
+        match self.catalog.state {
+            CatalogState::Failed(_) if items.is_empty() => body = body.child(self.load_failed(cx)),
+            CatalogState::Ready if items.is_empty() => {
+                body = body.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(t.space.sm))
+                        .child(self.status("No extensions found."))
+                        .children((self.kind_filter.is_some() || !self.query.is_empty()).then(
+                            || {
+                                self.button("store-show-all", "Show all", true, false)
+                                    .on_click(cx.listener(|v, _, _, cx| {
+                                        v.kind_filter = None;
+                                        v.query.clear();
+                                        if let Some(field) = &v.search {
+                                            field.read(cx).clear_search();
+                                        }
+                                        v.refresh_catalog(cx);
+                                    }))
+                            },
+                        )),
+                );
+            }
+            _ => {}
+        }
+        if self.catalog.next_cursor.is_some() && self.catalog.state != CatalogState::Loading {
+            body = body.child(
+                div().flex().justify_center().child(
+                    self.button("store-more", "Show More", true, false)
+                        .on_click(cx.listener(|v, _, _, cx| v.more(cx))),
+                ),
+            );
+        }
+        body
+    }
+
+    fn open_sort_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(bounds) = *self.sort_anchor.borrow() else {
+            return;
+        };
+        let options =
+            Sort::ALL.map(|sort| json!({"label": sort.label(), "checked": sort == self.sort}));
+        let this = cx.entity().downgrade();
+        crate::v4_native::menu_at(
+            window,
+            &options,
+            crate::v4_native::Place::Below(bounds),
+            cx,
+            move |index, cx| {
+                let Some(sort) = index.and_then(|i| Sort::ALL.get(i).copied()) else {
+                    return;
+                };
+                let _ = this.update(cx, |v, cx| {
+                    if sort != v.sort {
+                        v.sort = sort;
+                        v.refresh_catalog(cx);
+                    }
+                });
             },
-        )
-        .clamp(0., 1.);
-        let title = div()
-            .id(if back {
-                "store-title-back"
-            } else {
-                "store-heading"
-            })
-            .flex()
+        );
+    }
+
+    fn preview_tile(&self, seed: &str, icon: Option<Arc<Image>>, width: f32) -> Div {
+        let t = &self.tokens;
+        let (from, to) = art(seed);
+        let height = width * 9. / 16.;
+        let icon_size = (height / 2.).min(HERO);
+        let radius = t.radius.lg;
+        div()
             .flex_none()
+            .w(px(width))
+            .h(px(height))
+            .flex()
             .items_center()
-            .text_role(t, Text::Display)
+            .justify_center()
+            .corner(t, radius)
+            .bg(linear_gradient(
+                135.,
+                linear_color_stop(rgb(pm_design::mix(from, t.colors.viewer, 0.60)), 0.),
+                linear_color_stop(rgb(pm_design::mix(to, t.colors.viewer, 0.60)), 1.),
+            ))
             .child(
                 div()
-                    .w(px(22. * arrow))
+                    .size(px(icon_size))
+                    .corner(t, t.radius.nested(radius, t.space.xs))
                     .overflow_hidden()
-                    .opacity(arrow)
-                    .child(kit.symbol(
-                        "chevron.left",
-                        m.symbol_toolbar + 1.,
-                        Weight::Semibold,
-                        c.muted,
-                    )),
+                    .bg(linear_gradient(
+                        135.,
+                        linear_color_stop(rgb(from), 0.),
+                        linear_color_stop(rgb(to), 1.),
+                    ))
+                    .children(icon.map(|image| {
+                        img(ImageSource::Image(image))
+                            .size_full()
+                            .object_fit(ObjectFit::Cover)
+                    })),
             )
-            .child(label);
-        let title = if back {
-            title
-                .debug_selector(|| "store-title-back".into())
-                .role(Role::Button)
-                .aria_label("Back to Discover")
-                .on_click(cx.listener(|v, _, _, cx| v.set_page(Page::Discover, cx)))
-        } else {
-            title.role(Role::Heading).aria_label("Store")
+    }
+
+    fn row_preview_width(&self) -> f32 {
+        self.tokens.metrics.control * 5.
+    }
+
+    fn catalog_row(
+        &self,
+        listing: &Listing,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let t = &self.tokens;
+        let c = &t.colors;
+        let id = format!("store-list-{}", listing.repo_id);
+        let action_id = format!("{id}-action");
+        let item = listing.clone();
+        let slug = item.slug.clone();
+        let featured = matches!(&self.shelves, Load::Ready(shelves) if shelves.iter().any(|s| {
+            s.id == "featured" && s.listings.iter().any(|l| l.repo_id == listing.repo_id)
+        }));
+        let action = self.listing_action(listing, false);
+        let label = match action {
+            DetailAction::Install => "Get",
+            DetailAction::Installing if self.installed(listing).is_some() => "Updating…",
+            _ => action.label(),
         };
-        let width = f32::from(window.viewport_size().width);
-        let search = div()
-            .flex_none()
-            .w(px(SEARCH.min(width - SEARCH_ROOM).max(SEARCH_LEAST)))
-            .children(self.search.clone());
-        // v1.2.0's head: the title, then one toolbar: Discover · Library
-        // where you are, then search and Publish at the far edge.
+        let action = if action == DetailAction::Installed {
+            div()
+                .flex()
+                .items_center()
+                .gap(px(t.space.xs))
+                .text_color(rgb(c.muted))
+                .child(self.kit().symbol(
+                    "checkmark",
+                    t.metrics.symbol_inline,
+                    Weight::Semibold,
+                    c.success,
+                ))
+                .child("Installed")
+                .into_any_element()
+        } else {
+            let item = item.clone();
+            self.button(
+                action_id,
+                label,
+                self.busy.is_none() && action.enabled(),
+                false,
+            )
+            .rounded_full()
+            .when(
+                action == DetailAction::Install && self.busy.is_none(),
+                |d| {
+                    d.group_hover_style(id.clone(), |style| {
+                        style.bg(rgb(c.accent)).text_color(rgb(c.selected_text))
+                    })
+                },
+            )
+            .on_click(cx.listener(move |v, _, _, cx| {
+                cx.stop_propagation();
+                if v.busy.is_some() || !action.enabled() {
+                    return;
+                }
+                match action {
+                    DetailAction::Install => {
+                        if let Some(pick) = listing_pick(&item)
+                            .filter(|_| v.services.source.is_some() && item.permissions.is_empty())
+                        {
+                            v.install(pick, cx);
+                        } else {
+                            v.open_detail(item.clone(), cx);
+                        }
+                    }
+                    DetailAction::TurnOn => {
+                        let id = v
+                            .installed(&item)
+                            .map(|i| i.id.clone())
+                            .unwrap_or_else(|| item.slug.clone());
+                        v.turn(&id, true, cx);
+                    }
+                    DetailAction::Update => v.set_page(Page::Updates, cx),
+                    _ => v.open_detail(item.clone(), cx),
+                }
+            }))
+            .into_any_element()
+        };
+        self.list_row(
+            &id,
+            self.preview_tile(
+                &listing.repo_id,
+                self.icon_for_url(listing.icon_url.as_deref()),
+                self.row_preview_width(),
+            ),
+            &listing.name,
+            &listing.tagline,
+            div()
+                .flex()
+                .items_center()
+                .gap(px(t.space.xs))
+                .child(format!(
+                    "{} · {}",
+                    kind_label(&listing.category),
+                    listing.handle
+                ))
+                .when(listing.verified, |d| {
+                    d.child(
+                        div()
+                            .id(format!("{id}-verified"))
+                            .role(Role::Image)
+                            .aria_label("Verified")
+                            .child(pm_shell::symbol::symbol(
+                                "checkmark.seal.fill",
+                                t.metrics.symbol_inline,
+                                Weight::Semibold,
+                                c.verified,
+                                window,
+                            )),
+                    )
+                }),
+            featured,
+            div().child(format!("{} installs", short_count(listing.install_count))),
+            action,
+        )
+        .role(Role::Button)
+        .aria_label(listing.name.clone())
+        .cursor_pointer()
+        .debug_selector(move || format!("store-row-{slug}"))
+        .on_click(cx.listener(move |v, _, _, cx| v.open_detail(item.clone(), cx)))
+        .into_any_element()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn list_row(
+        &self,
+        id: &str,
+        tile: Div,
+        name: &str,
+        tagline: &str,
+        meta: Div,
+        featured: bool,
+        count: Div,
+        action: AnyElement,
+    ) -> Stateful<Div> {
+        let t = &self.tokens;
+        let c = &t.colors;
+        div()
+            .id(id.to_owned())
+            .group(id.to_owned())
+            .flex()
+            .items_center()
+            .gap(px(t.space.lg))
+            .p(px(t.space.sm))
+            .corner(t, t.radius.lg)
+            .hover_style(|d| d.bg(rgb(c.fill)))
+            .child(tile)
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .gap(px(t.space.hair))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(t.space.sm))
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_role(t, Text::Heading)
+                                    .child(name.to_owned()),
+                            )
+                            .when(featured, |d| {
+                                d.child(
+                                    div()
+                                        .rounded_full()
+                                        .px(px(t.space.xs))
+                                        .bg(rgb(c.accent_wash))
+                                        .text_role(t, Text::Caption)
+                                        .text_color(rgb(c.accent_text))
+                                        .child("PICK"),
+                                )
+                            }),
+                    )
+                    .when(!tagline.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .truncate()
+                                .text_color(rgb(c.secondary))
+                                .child(tagline.to_owned()),
+                        )
+                    })
+                    .child(
+                        meta.text_role(t, Text::Caption)
+                            .text_color(rgb(c.muted))
+                            .truncate(),
+                    ),
+            )
+            .child(
+                count
+                    .flex_none()
+                    .w(px(t.metrics.control * 3.))
+                    .text_right()
+                    .text_role(t, Text::Caption)
+                    .text_color(rgb(c.muted)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .w(px(t.metrics.control * 4.))
+                    .justify_end()
+                    .child(action),
+            )
+    }
+
+    fn sidebar(&self, cx: &mut Context<Self>) -> Div {
+        let t = &self.tokens;
+        let c = &t.colors;
+        let installed = match &self.library {
+            Load::Ready(items) => items.as_slice(),
+            _ => &[],
+        };
+        let updates = installed
+            .iter()
+            .filter(|i| i.removed || i.update.is_some())
+            .count();
+        let nav =
+            |page, id: &'static str, label: &'static str, symbol: &str, count: Option<usize>| {
+                let active = self.page == page;
+                div()
+                    .id(id)
+                    .debug_selector(move || id.into())
+                    .role(Role::Button)
+                    .aria_label(label)
+                    .flex()
+                    .items_center()
+                    .gap(px(t.space.sm))
+                    .px(px(t.space.sm))
+                    .h(px(t.settings.sidebar_row))
+                    .corner(t, t.radius.md)
+                    .cursor_pointer()
+                    .text_color(rgb(if active { c.text } else { c.secondary }))
+                    .when(active, |d| d.bg(rgb(c.fill_strong)))
+                    .hover_style(|d| d.bg(rgb(c.fill_strong)))
+                    .child(self.kit().symbol(
+                        symbol,
+                        t.metrics.symbol_inline,
+                        Weight::Medium,
+                        c.muted,
+                    ))
+                    .child(div().flex_1().child(label))
+                    .children(count.map(|n| {
+                        let badge = page == Page::Updates;
+                        div()
+                            .text_role(t, Text::Caption)
+                            .text_color(rgb(if badge { c.selected_text } else { c.muted }))
+                            .when(badge, |d| {
+                                d.bg(rgb(c.accent)).rounded_full().px(px(t.space.xs))
+                            })
+                            .child(n.to_string())
+                    }))
+                    .on_click(cx.listener(move |v, _, _, cx| v.set_page(page, cx)))
+            };
         div()
             .flex()
             .flex_col()
             .flex_none()
-            .gap(px(t.space.xl))
-            .mb(px(t.space.section))
-            .child(title)
+            .w(px(t.settings.sidebar))
+            .p(px(t.settings.sidebar_inset))
+            .gap(px(t.space.xs))
+            .bg(rgb(c.panel_secondary))
+            .child(div().mb(px(t.space.md)).children(self.search.clone()))
+            .child(nav(
+                Page::Extensions,
+                "store-extensions",
+                "Extensions",
+                "sparkle",
+                None,
+            ))
             .child(
+                div()
+                    .px(px(t.space.sm))
+                    .mt(px(t.space.md))
+                    .text_role(t, Text::Caption)
+                    .text_color(rgb(c.muted))
+                    .child("YOUR LIBRARY"),
+            )
+            .child(nav(
+                Page::Installed,
+                "store-library",
+                "Installed",
+                "square.grid.2x2",
+                Some(installed.len()),
+            ))
+            .child(nav(
+                Page::Updates,
+                "store-updates",
+                "Updates",
+                "arrow.clockwise",
+                (updates > 0).then_some(updates),
+            ))
+            .child(nav(
+                Page::MadeByYou,
+                "store-made-by-you",
+                "Made by you",
+                "pencil",
+                Some(self.yours.len()),
+            ))
+            .child(div().flex_1())
+            .child(
+                self.button("store-publish-start", "Publish an Extension", true, false)
+                    .on_click(cx.listener(|v, _, _, cx| v.show_made_library(cx))),
+            )
+            .children(crate::cloud::store_identity(cx).map(|handle| {
+                let initial = handle
+                    .trim_start_matches('@')
+                    .chars()
+                    .next()
+                    .unwrap_or('?')
+                    .to_uppercase()
+                    .to_string();
+                let published = self
+                    .yours
+                    .iter()
+                    .filter(|item| item.published.is_some())
+                    .count();
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(t.space.md))
-                    .min_h(px(m.control))
-                    .children(self.pages.clone())
-                    .child(div().flex_1())
-                    .child(search)
-                    .children(
-                        self.publish_menu
-                            .clone()
-                            .map(|control| kit.header_well(control)),
-                    ),
-            )
+                    .gap(px(t.space.sm))
+                    .p(px(t.space.sm))
+                    .child(
+                        div()
+                            .size(px(t.settings.avatar))
+                            .rounded_full()
+                            .bg(rgb(c.fill_strong))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(initial),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .child(div().truncate().child(handle))
+                            .child(
+                                div()
+                                    .text_role(t, Text::Caption)
+                                    .text_color(rgb(c.muted))
+                                    .child(format!("{published} published")),
+                            ),
+                    )
+            }))
     }
     /// Whether the extension runs: on, and not stopped for this run.
     fn running(&self, id: &str) -> bool {
@@ -2339,7 +2569,8 @@ impl StoreWindow {
                     .map(|y| (y.id.clone(), y.name.clone())),
             )
             .collect();
-        self.switches.retain(|id, _| wanted.iter().any(|(w, _)| w == id));
+        self.switches
+            .retain(|id, _| wanted.iter().any(|(w, _)| w == id));
         for (id, name) in wanted {
             if self.switches.contains_key(&id) {
                 continue;
@@ -2577,14 +2808,15 @@ impl StoreWindow {
                         name: item.name.clone(),
                     };
                     let busy = self.busy.as_deref() == Some(repo.as_str());
-                    let button = self.button(
-                        format!("store-update-{id}"),
-                        if busy { "Updating…" } else { "Update" },
-                        self.busy.is_none() && self.services.source.is_some(),
-                        true,
-                    )
-                    .on_click(cx.listener(move |v, _, _, cx| v.install(pick.clone(), cx)))
-                    .into_any_element();
+                    let button = self
+                        .button(
+                            format!("store-update-{id}"),
+                            if busy { "Updating…" } else { "Update" },
+                            self.busy.is_none() && self.services.source.is_some(),
+                            true,
+                        )
+                        .on_click(cx.listener(move |v, _, _, cx| v.install(pick.clone(), cx)))
+                        .into_any_element();
                     Some(button)
                 }
                 _ => None,
@@ -2649,6 +2881,24 @@ impl StoreWindow {
                 }))
                 .into_any_element()
         });
+        if self.page == Page::Updates {
+            let count = attention.len();
+            if count == 0 {
+                return vec![self.status("Everything is up to date.").into_any_element()];
+            }
+            let rows = self.grid(
+                attention
+                    .into_iter()
+                    .map(|i| installed_card(i, cx))
+                    .collect(),
+                width,
+                across,
+            );
+            return vec![self.section(
+                self.heading(&format!("Waiting for you · {count}"), check),
+                rows,
+            )];
+        }
         let needs_you = !attention.is_empty();
         if needs_you {
             let cards = attention
@@ -2669,7 +2919,7 @@ impl StoreWindow {
                  publish.",
                 Some(
                     self.button("store-discover", "Discover Extensions", true, false)
-                        .on_click(cx.listener(|v, _, _, cx| v.set_page(Page::Discover, cx)))
+                        .on_click(cx.listener(|v, _, _, cx| v.set_page(Page::Extensions, cx)))
                         .into_any_element(),
                 ),
             );
@@ -2759,11 +3009,11 @@ impl StoreWindow {
                 .collect();
             self.grid(cards, width, across)
         };
-        let create = self
-            .head_action("store-new-extension", "New Extension…", None)
-            .on_click(cx.listener(|v, _, window, cx| v.new_extension(window, cx)));
-        out.push(self.section(self.heading("Made by You", Some(create.into_any_element())), made));
-        out
+        if self.page == Page::MadeByYou {
+            vec![self.section(self.heading("Made by you", None), made)]
+        } else {
+            out
+        }
     }
     /// A made-here extension whose manifest can't be loaded: the card says
     /// why, and offers no Publish and no switch until it is fixed (its "…"
@@ -3140,7 +3390,10 @@ impl StoreWindow {
                         format!("{} installed · {} available", item.version, latest.1)
                     }
                     (None, Some(item)) if !item.version.is_empty() && item.version != latest.1 => {
-                        format!("{} installed locally · {} available", item.version, latest.1)
+                        format!(
+                            "{} installed locally · {} available",
+                            item.version, latest.1
+                        )
                     }
                     (None, Some(_)) => format!("{} · installed locally", latest.1),
                     _ => latest.1.clone(),
@@ -3326,17 +3579,16 @@ impl StoreWindow {
 impl Render for StoreWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.motion.frame(window);
-        let (kind, loading) = match (&self.detail, self.page, self.query.trim().is_empty()) {
-            (Some((_, state)), _, _) => (Skeleton::Detail, matches!(state, Load::Loading)),
-            (None, Page::Library, _) => (Skeleton::Library, matches!(self.library, Load::Loading)),
-            (None, Page::Discover, true) => {
-                (Skeleton::Discover, matches!(self.shelves, Load::Loading))
-            }
-            _ => (
+        let (kind, loading) = match (&self.detail, self.page) {
+            (Some((_, state)), _) => (Skeleton::Detail, matches!(state, Load::Loading)),
+            (None, Page::Extensions) => (
                 Skeleton::Catalogue,
-                matches!(self.catalog.state, CatalogState::Loading)
-                    && self.catalog.items.is_empty(),
+                matches!(
+                    self.catalog.state,
+                    CatalogState::Idle | CatalogState::Loading
+                ) && self.display_listings().is_empty(),
             ),
+            _ => (Skeleton::Library, matches!(self.library, Load::Loading)),
         };
         self.transitions
             .frame(loading.then_some(kind), &self.tokens, window);
@@ -3374,19 +3626,15 @@ impl Render for StoreWindow {
             .min_w(px(0.))
             .max_w(px(t.metrics.store_column));
         if self.detail.is_none() {
-            let label = self.transitions.title.render(
-                if matches!(self.page, Page::Kind(_)) && self.query.trim().is_empty() {
-                    "Discover"
-                } else {
-                    "Store"
-                },
-                &t,
-                Text::Display,
-                t.colors.text,
-                window,
-            );
             column = column
-                .child(self.header(label, window, cx))
+                .child(
+                    div()
+                        .id("store-heading")
+                        .role(Role::Heading)
+                        .text_role(&t, Text::Display)
+                        .mb(px(t.space.xl))
+                        .child(self.page.title()),
+                )
                 .children(self.message_line(cx));
         }
         let [top_slots, bottom_slots] = ["store.top", "store.bottom"]
@@ -3430,9 +3678,23 @@ impl Render for StoreWindow {
             .text_role(&t, Text::Body)
             .font_family(pm_design::TEXT_FONT)
             .when(!self.embedded, |d| d.pt(px(t.metrics.toolbar)))
-            .children(top_slots)
-            .child(body)
-            .children(bottom_slots)
+            .child(
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_h(px(0.))
+                    .child(self.sidebar(cx))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .children(top_slots)
+                            .child(body)
+                            .children(bottom_slots),
+                    ),
+            )
             .child(self.kit().settle())
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::on_key))

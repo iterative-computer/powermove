@@ -87,6 +87,10 @@ impl Default for Catalog {
 }
 impl Catalog {
     pub fn search(&mut self, query: CatalogQuery) -> Result<SearchWork> {
+        self.search_sorted(query, None)
+    }
+
+    pub fn search_sorted(&mut self, query: CatalogQuery, sort: Option<&str>) -> Result<SearchWork> {
         if query
             .text
             .as_ref()
@@ -100,6 +104,7 @@ impl Catalog {
         let search = Search {
             query: query.text.map(|s| s.trim().into()),
             category: query.category,
+            sort: sort.map(str::to_owned),
             ..Search::default()
         };
         self.search = search.clone();
@@ -627,8 +632,7 @@ impl Detail {
                     .find(|r| r.get("yankedAt").is_none_or(Value::is_null))
             });
         if listing.size_bytes.is_none() {
-            listing.size_bytes =
-                latest.and_then(|r| r.get("sizeBytes").and_then(Value::as_u64));
+            listing.size_bytes = latest.and_then(|r| r.get("sizeBytes").and_then(Value::as_u64));
         }
         let manifest = latest.and_then(|r| r.get("manifest"));
         let about = value

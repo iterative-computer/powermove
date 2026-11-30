@@ -28,15 +28,14 @@ pub const NOTES_ONE: &str = "5a1c0000-0000-4000-8000-0000000000b1";
 const PUBLISHER: &str = "fixture-publisher";
 const KEY_ID: &str = "fixture-key";
 const SEED: [u8; 32] = [9; 32];
-const GLOW_ICON_HASH: &str =
-    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const GLOW_ICON_HASH: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 // Valid 1x1 transparent PNG.
 const TINY_PNG: &[u8] = &[
-    0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44,
-    0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F,
-    0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0x00,
-    0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00, 0x00, 0x00, 0x00, 0x49,
-    0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+    0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
+    0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F, 0x15, 0xC4,
+    0x89, 0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0x00, 0x01, 0x00, 0x00,
+    0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE,
+    0x42, 0x60, 0x82,
 ];
 
 /// A release: (id, repo, extension id, name, version, published).
@@ -884,13 +883,12 @@ fn kinds_and_search_narrow_the_catalog() {
     let mut cx = TestAppContext::single();
     let (view, cx) = open(&mut cx, services(&f, true));
     settle(&view, cx, "storefront", |v| ready(&v.shelves));
-    click(cx, "store-show-all-panels");
+    click(cx, "store-filter-panels");
     settle(&view, cx, "panels", |v| {
-        v.page == Page::Kind(2) && cx_rows(v) == ["shot-notes"]
+        v.page == Page::Extensions && cx_rows(v) == ["shot-notes"]
     });
-    // The kind page's title is the way back to Discover.
-    click(cx, "store-title-back");
-    assert_eq!(view.read_with(cx, |v, _| v.page), Page::Discover);
+    click(cx, "store-filter-all");
+    assert_eq!(view.read_with(cx, |v, _| v.page), Page::Extensions);
     view.update(cx, |v, cx| v.set_query("glow", cx));
     settle(&view, cx, "search", |v| cx_rows(v) == ["soft-glow"]);
     assert!(cx.debug_bounds("store-row-soft-glow").is_some());
@@ -922,11 +920,12 @@ fn library_shows_an_update_notice_and_updates_then_uninstall_archives() {
     .unwrap();
     let mut cx = TestAppContext::single();
     let (view, cx) = open(&mut cx, services(&f, true));
-    view.update(cx, |v, cx| v.set_page(Page::Library, cx));
+    view.update(cx, |v, cx| v.set_page(Page::Updates, cx));
     settle(&view, cx, "update notice", |v| {
         matches!(&v.library, crate::store_window::Load::Ready(items)
             if items.len() == 1 && items[0].update.as_ref().is_some_and(|u| u.0 == "1.1.0"))
     });
+    view.update(cx, |v, cx| v.set_page(Page::Updates, cx));
     click(cx, "store-update-soft-glow");
     settle(&view, cx, "update", |v| {
         v.busy.is_none()
@@ -992,13 +991,19 @@ fn a_library_card_turns_its_extension_off_and_on_and_has_a_menu() {
     assert!(running(&f));
     let mut cx = TestAppContext::single();
     let (view, cx) = open(&mut cx, services(&f, true));
-    view.update(cx, |v, cx| v.set_page(Page::Library, cx));
-    settle(&view, cx, "library", |v| {
-        matches!(&v.library, crate::store_window::Load::Ready(items) if items.len() == 1)
-    });
+    view.update(cx, |v, cx| v.set_page(Page::Installed, cx));
+    settle(
+        &view,
+        cx,
+        "library",
+        |v| matches!(&v.library, crate::store_window::Load::Ready(items) if items.len() == 1),
+    );
     click(cx, "store-switch-soft-glow");
     settle(&view, cx, "off", |_| !running(&f));
-    assert!(profile.join("extensions/soft-glow").exists(), "off without uninstalling");
+    assert!(
+        profile.join("extensions/soft-glow").exists(),
+        "off without uninstalling"
+    );
     click(cx, "store-switch-soft-glow");
     settle(&view, cx, "on again", |_| running(&f));
     // The "…" menu is the system's: Uninstall… after a separator.
@@ -1034,7 +1039,8 @@ fn turning_an_extension_off_never_waits_on_the_kernel_where_it_is_asked() {
             pm_compat_runner::StoreAuthority::state(self.inner.as_ref())
         }
         fn transact(&self, tx: pm_kernel::state::StateTransaction) -> Result<(), String> {
-            self.writes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.writes
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             pm_compat_runner::StoreAuthority::transact(self.inner.as_ref(), tx)
         }
         fn project(&self, project: &str) -> Option<(u64, pm_model::Value)> {
@@ -1069,7 +1075,10 @@ fn turning_an_extension_off_never_waits_on_the_kernel_where_it_is_asked() {
         v.turn("soft-glow", false, cx);
         counting.writes.load(std::sync::atomic::Ordering::SeqCst)
     });
-    assert_eq!(during, 0, "the kernel was waited on where Turn Off was asked");
+    assert_eq!(
+        during, 0,
+        "the kernel was waited on where Turn Off was asked"
+    );
     settle(&view, cx, "written", |_| {
         counting.writes.load(std::sync::atomic::Ordering::SeqCst) == 1
     });
@@ -1104,11 +1113,12 @@ fn an_update_answered_with_an_older_signed_release_is_refused_and_keeps_the_inst
     account.lock().unwrap().replay = Some((GLOW_NEW, GLOW_OLD));
     let mut cx = TestAppContext::single();
     let (view, cx) = open(&mut cx, services(&f, true));
-    view.update(cx, |v, cx| v.set_page(Page::Library, cx));
+    view.update(cx, |v, cx| v.set_page(Page::Installed, cx));
     settle(&view, cx, "update notice", |v| {
         matches!(&v.library, crate::store_window::Load::Ready(items)
             if items.len() == 1 && items[0].update.as_ref().is_some_and(|u| u.0 == "1.1.0"))
     });
+    view.update(cx, |v, cx| v.set_page(Page::Updates, cx));
     click(cx, "store-update-soft-glow");
     settle(&view, cx, "refused", |v| {
         v.busy.is_none() && v.message.is_some()
@@ -1194,8 +1204,8 @@ fn capture_utility_store() {
         })
     });
     for (name, page) in [
-        ("store-library", Page::Library),
-        ("store-panels", Page::Kind(2)),
+        ("store-library", Page::Installed),
+        ("store-updates", Page::Updates),
     ] {
         let svc = services(&f, true);
         crate::utility_capture_tests::capture(name, |_, cx| {
@@ -1248,7 +1258,7 @@ fn offline_store_and_catalog_retry_without_exposing_transport_details() {
     click(cx, "store-retry");
     settle(&view, cx, "retried storefront", |v| ready(&v.shelves));
     blocked.store(true, Ordering::SeqCst);
-    view.update(cx, |v, cx| v.set_page(Page::Kind(2), cx));
+    view.update(cx, |v, cx| v.set_kind_filter(Some(2), cx));
     settle(&view, cx, "offline catalog", |v| {
         matches!(
             v.catalog_state_for_tests(),
@@ -1433,22 +1443,29 @@ fn a_made_extension_with_a_broken_manifest_says_why() {
 #[::core::prelude::v1::test]
 fn words_signed_out_publish_offers_sign_in_in_an_app_window() {
     use crate::store_window::publish_sign_in_message;
-    assert_eq!(publish_sign_in_message(true, true), (crate::publish::SIGN_IN, true));
+    assert_eq!(
+        publish_sign_in_message(true, true),
+        (crate::publish::SIGN_IN, true)
+    );
     assert_eq!(publish_sign_in_message(true, false).1, false);
-    assert_eq!(publish_sign_in_message(false, true), (
-        "Publishing needs a Powermove account, which isn't available in this build yet.",
-        false,
-    ));
+    assert_eq!(
+        publish_sign_in_message(false, true),
+        (
+            "Publishing needs a Powermove account, which isn't available in this build yet.",
+            false,
+        )
+    );
 }
 
 #[::core::prelude::v1::test]
-fn words_made_by_you_has_a_new_extension_action() {
+fn made_by_you_opens_from_publish_without_a_new_extension_action() {
     let f = fixture();
     let mut cx = TestAppContext::single();
     let (view, cx) = open(&mut cx, services(&f, false));
-    view.update(cx, |v, cx| v.set_page(Page::Library, cx));
+    click(cx, "store-publish-start");
+    assert_eq!(view.read_with(cx, |v, _| v.page), Page::MadeByYou);
     settle(&view, cx, "library", |v| ready(&v.library));
-    assert!(cx.debug_bounds("store-new-extension").is_some());
+    assert!(cx.debug_bounds("store-new-extension").is_none());
 }
 
 #[::core::prelude::v1::test]
@@ -1504,7 +1521,7 @@ fn capture_words_extension_library() {
         crate::utility_capture_tests::capture(capture, |_, cx| {
             cx.new(|cx| {
                 let mut v = StoreWindow::new(services(&f, false), pm_shell::tokens(), cx);
-                v.set_page(Page::Library, cx);
+                v.set_page(Page::MadeByYou, cx);
                 if signed_out {
                     v.message = Some(crate::publish::SIGN_IN.to_owned());
                 }
@@ -1526,10 +1543,14 @@ fn words_publish_with_no_account_service_has_no_dead_sign_in_button() {
     .unwrap();
     let mut cx = TestAppContext::single();
     let (view, cx) = open(&mut cx, services(&f, true));
-    view.update(cx, |v, cx| v.set_page(Page::Library, cx));
-    settle(&view, cx, "library", |v| v.yours.iter().any(|y| y.id == "made-here"));
+    view.update(cx, |v, cx| v.set_page(Page::MadeByYou, cx));
+    settle(&view, cx, "library", |v| {
+        v.yours.iter().any(|y| y.id == "made-here")
+    });
     click(cx, "store-publish-made-here");
-    settle(&view, cx, "signed-out answer", |v| v.message.is_some() && v.busy.is_none());
+    settle(&view, cx, "signed-out answer", |v| {
+        v.message.is_some() && v.busy.is_none()
+    });
     assert_eq!(
         view.read_with(cx, |v, _| v.message.clone()).as_deref(),
         Some(crate::publish::SIGN_IN)
@@ -1567,7 +1588,12 @@ fn store_window_populates_listing_detail_and_library_sizes() {
             panic!("detail not ready");
         };
         assert!(detail.listing.size_bytes.is_some_and(|b| b > 0));
-        assert!(detail.releases.iter().all(|r| r.size_bytes.is_some_and(|b| b > 0)));
+        assert!(
+            detail
+                .releases
+                .iter()
+                .all(|r| r.size_bytes.is_some_and(|b| b > 0))
+        );
     });
     click(cx, "store-action");
     settle(&view, cx, "installed", |v| {
@@ -1637,7 +1663,10 @@ fn locally_installed_extension_shows_installed_and_blocks_reinstall() {
         };
         v.action(detail)
     });
-    assert_eq!(action, pm_services::surfaces::store::DetailAction::Installed);
+    assert_eq!(
+        action,
+        pm_services::surfaces::store::DetailAction::Installed
+    );
     assert!(!action.enabled());
     assert!(
         cx.debug_bounds("store-uninstall").is_none(),
@@ -1666,7 +1695,9 @@ fn locally_installed_extension_shows_installed_and_blocks_reinstall() {
         );
     });
     assert!(view.read_with(cx, |v, _| v.busy.is_none()));
-    let message = view.read_with(cx, |v, _| v.message.clone()).unwrap_or_default();
+    let message = view
+        .read_with(cx, |v, _| v.message.clone())
+        .unwrap_or_default();
     assert!(
         message.contains("already installed locally"),
         "expected local-install refusal, got: {message}"
@@ -1710,7 +1741,10 @@ fn already_installed_store_extension_blocks_reinstall() {
         };
         v.action(detail)
     });
-    assert_eq!(action, pm_services::surfaces::store::DetailAction::Installed);
+    assert_eq!(
+        action,
+        pm_services::surfaces::store::DetailAction::Installed
+    );
     assert!(!action.enabled());
     assert!(cx.debug_bounds("store-uninstall").is_some());
 
@@ -1763,9 +1797,7 @@ fn store_window_fetches_and_caches_listing_icons_and_omits_new_shelf() {
     assert!(icon_url.ends_with(&format!("/v1/store/icons/{GLOW_ICON_HASH}.png")));
 
     settle(&view, cx, "listing icon loaded", |v| {
-        v.icons
-            .get(&icon_url)
-            .is_some_and(|image| image.is_some())
+        v.icons.get(&icon_url).is_some_and(|image| image.is_some())
     });
 
     let cached = f

@@ -1443,6 +1443,15 @@ pub fn identity(cx: &App) -> Option<String> {
         account.email.clone()
     })
 }
+pub(crate) fn store_identity(cx: &App) -> Option<String> {
+    let cloud = cx.try_global::<Cloud>()?;
+    let account = cloud.account.as_ref().filter(|_| cloud.signed_in)?;
+    Some(match &account.handle {
+        Some(handle) if !handle.is_empty() => format!("@{handle}"),
+        _ => account.identity(),
+    })
+}
+
 /// Calls `f` with who is signed in whenever the account changes.
 pub fn on_change(cx: &mut App, f: impl Fn(Option<String>, &mut App) + 'static) {
     cx.observe_global::<Cloud>(move |cx| f(identity(cx), cx))
