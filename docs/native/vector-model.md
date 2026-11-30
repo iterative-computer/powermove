@@ -14,7 +14,7 @@ transform channels. Stored key times use seconds in layer time.
 | `fillRule` | Layer default or per-path `p.fillRule`. `nonzero` (default) or `evenodd`. |
 | `d.shapeAnimators` | Ordered list of animator records. Each has an `id`, a `kind`, and optional `enabled` (default true). A `pathId` scopes a migrated entry to its original path. See parameters below. |
 | `followPath` | On a following layer. `layerId` and `pathId` identify the target in the same composition. `progress` is an animatable percentage and `orient` is an animatable switch. |
-| `d.svgSource`, `d.svgId`, `d.importNotes` | A linked group stores `svgSource: {path, contentHash}` and optional string notes. Each imported child stores its matched SVG ID in `svgId`. |
+| `d.svgSource`, `d.svgId`, `d.importNotes` | A linked group stores `svgSource: {path, contentHash}` and an optional import report in `importNotes`. The report stays in project data and agent results. Each imported child stores its matched SVG ID in `svgId`. |
 
 Existing files may omit every new field. Typed records follow the document
 codec and preserve absent fields, unknown fields, and unrecognized values.
@@ -61,7 +61,9 @@ SetMorph, SetMorphGeometry, and SetMorphTarget. A morph pair is identified by th
 earlier key. SetMorphTarget samples the named source layer and optional path
 at the playhead. SetMorphGeometry writes an already parsed shape. The
 optional geometry `name` labels the thumbnail. New point and cut endpoint
-IDs come from the caller.
+IDs come from the caller. The Point X / Y diamond calls `PathEdit::Key` at the
+playhead. The Path row and Point diamond read the same key. Editing a point’s
+coordinates on an animated path adds or updates the whole Path key.
 
 Style, animator, and follow-path fields that can hold keys use these addresses.
 

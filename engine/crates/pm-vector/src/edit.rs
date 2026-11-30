@@ -720,7 +720,7 @@ mod tests {
             direction: Some(MorphDirection::Counter),
             ..PathMorph::default()
         };
-        let positions = |settings| {
+        let positions = |settings: &PathMorph| {
             interpolate(&from, &to, 0.5, Some(settings))
                 .contours
                 .unwrap()[0]
