@@ -5,6 +5,12 @@
 //! attention"). Every request runs on a worker; installs go through the same
 //! verified path the palette used, so a Store extension runs contained as
 //! before, and every window rescans when one lands.
+#[path = "store_owner_page.rs"]
+mod owner_page;
+#[path = "store_publish_page.rs"]
+mod publish_page;
+use publish_page::{PublishPage, PublishPhase};
+
 use crate::store_motion::{Skeleton, StoreMotion};
 use gpui::{prelude::*, *};
 use pm_compat_runner::{StoreAuthority, discovery, store_install};
@@ -323,6 +329,8 @@ pub struct Yours {
     pub published: Option<String>,
     /// The Store coordinate (`handle/slug`) this Mac last published to.
     pub coordinate: Option<String>,
+    category: String,
+    changed: bool,
     /// Why its manifest can't be loaded (PM-505): the card says so instead of
     /// looking like a healthy extension.
     pub broken: Option<String>,
@@ -331,19 +339,23 @@ enum Reply {
     Shelves(u64, Result<Vec<Shelf>, String>),
     Catalog(pm_services::surfaces::store::SearchReply),
     Detail(u64, Box<Result<Detail, String>>),
+    OwnerListing(u64, Result<Listing, String>),
+    OwnerChanged(u64, Listing, Result<String, String>),
     SourcePaths(u64, Result<Vec<String>, String>),
     SourceFile(u64, String, Result<String, String>),
     /// What is installed, what was made here, a note, and whether the Store
     /// was asked about updates (the first, local reply was not).
     /// From load `u64` (an older load's late answer is dropped).
     Library(u64, Vec<Installed>, Vec<Yours>, Option<String>, bool),
-    Prepared(Box<Result<crate::publish::Prepared, String>>),
-    Frozen(
-        Box<(
-            crate::publish::Prepared,
-            Result<crate::publish::Frozen, String>,
-        )>,
+    Prepared(
+        u64,
+        Box<Result<(Arc<crate::publish::Prepared>, Draft, Option<Arc<Image>>), String>>,
     ),
+    Frozen(u64, Box<Result<crate::publish::Frozen, String>>),
+    DraftIcon(u64, Result<(String, Arc<Image>), String>),
+    PermissionDeclared(u64, Result<(), String>),
+    PublishProgress(u64, crate::publish::Progress),
+    Published(u64, String, Result<String, String>),
     IconUpdated(Result<String, String>),
     IconLoaded(String, Option<Arc<Image>>),
     Done(String),
@@ -354,6 +366,7 @@ pub struct StoreWindow {
     motion: Motion<u64>,
     transitions: StoreMotion,
     scroll: ScrollHandle,
+    detail_scroll: ScrollHandle,
     listing_scroll: Point<Pixels>,
     extensions_scroll: Point<Pixels>,
     kind_filter: Option<usize>,
@@ -377,8 +390,9 @@ pub struct StoreWindow {
     pub library: Load<Vec<Installed>>,
     /// Extensions made on this Mac (Library › Yours).
     pub yours: Vec<Yours>,
-    /// The publish being prepared or confirmed, and the sheet asking for it.
-    publishing: Option<(crate::publish::Prepared, Option<crate::sheets::OpenSheet>)>,
+    publishing: Option<PublishPage>,
+    publish_generation: u64,
+    just_published: Option<String>,
     owner: Option<objc2::rc::Retained<objc2_app_kit::NSWindow>>,
     /// The extension or repository an install, update or uninstall is running for.
     pub busy: Option<String>,
@@ -454,6 +468,7 @@ impl StoreWindow {
             motion: Motion::default(),
             transitions: StoreMotion::default(),
             scroll: ScrollHandle::new(),
+            detail_scroll: ScrollHandle::new(),
             listing_scroll: Point::default(),
             extensions_scroll: Point::default(),
             kind_filter: None,
@@ -477,6 +492,8 @@ impl StoreWindow {
             library: Load::Loading,
             yours: Vec::new(),
             publishing: None,
+            publish_generation: 0,
+            just_published: None,
             owner: None,
             slot_owner: None,
             busy: None,
@@ -685,11 +702,12 @@ impl StoreWindow {
         let tx = self.tx.clone();
         self.run(move |client| {
             let mut installed = scan(&profile);
+            let yours = yours(&profile);
             // What is on this Mac shows at once; updates fill in.
             let _ = tx.send_blocking(Reply::Library(
                 generation,
                 installed.clone(),
-                yours(&profile),
+                yours.clone(),
                 None,
                 false,
             ));
@@ -738,7 +756,7 @@ impl StoreWindow {
                 }
                 Err(error) => Some(load_error(error)),
             };
-            Reply::Library(generation, installed, yours(&profile), note, true)
+            Reply::Library(generation, installed, yours, note, true)
         });
     }
     pub fn set_page(&mut self, page: Page, cx: &mut Context<Self>) {
@@ -757,6 +775,8 @@ impl StoreWindow {
         self.transitions
             .navigate(0., self.tokens.accessibility.reduce_motion);
         self.page = page;
+        self.just_published = None;
+        self.generation += 1;
         self.detail = None;
         self.message = None;
         cx.notify();
@@ -787,6 +807,13 @@ impl StoreWindow {
         cx.notify();
     }
     pub fn open_detail(&mut self, listing: Listing, cx: &mut Context<Self>) {
+        if self
+            .just_published
+            .as_deref()
+            .is_some_and(|coordinate| coordinate != listing.coordinate())
+        {
+            self.just_published = None;
+        }
         self.show_versions = false;
         self.source_paths = None;
         self.source_file = None;
@@ -794,7 +821,7 @@ impl StoreWindow {
         if self.detail.is_none() {
             self.listing_scroll = self.scroll.offset();
         }
-        self.scroll.set_offset(Point::default());
+        self.detail_scroll.set_offset(Point::default());
         self.transitions
             .navigate(1., self.tokens.accessibility.reduce_motion);
         self.generation += 1;
@@ -811,8 +838,37 @@ impl StoreWindow {
         });
         cx.notify();
     }
+    fn open_owner(&mut self, coordinate: &str, cx: &mut Context<Self>) {
+        if let Some(listing) = self
+            .known_listings()
+            .into_iter()
+            .find(|item| item.coordinate() == coordinate)
+        {
+            self.open_detail(listing, cx);
+            return;
+        }
+        let Some((handle, slug)) = coordinate.split_once('/') else {
+            return;
+        };
+        let (handle, slug) = (handle.to_owned(), slug.to_owned());
+        self.generation += 1;
+        let generation = self.generation;
+        self.run(move |client| {
+            Reply::OwnerListing(
+                generation,
+                client
+                    .and_then(|mut c| c.detail(&handle, &slug))
+                    .map_err(load_error)
+                    .and_then(|value| {
+                        Listing::from_value(&value).ok_or_else(|| GENERIC.to_owned())
+                    }),
+            )
+        });
+    }
+
     pub fn back(&mut self, cx: &mut Context<Self>) {
         if self.detail.take().is_some() {
+            self.just_published = None;
             self.transitions
                 .navigate(-1., self.tokens.accessibility.reduce_motion);
             self.scroll.set_offset(self.listing_scroll);
@@ -847,13 +903,6 @@ impl StoreWindow {
             .iter()
             .find(|y| y.id == listing.slug || y.coordinate.as_deref() == Some(coordinate.as_str()))
     }
-    /// Whether this listing (or an extension sharing its id) is already
-    /// installed on this Mac, from the Store or locally.
-    fn already_installed(&self, listing: &Listing) -> bool {
-        self.installed(listing).is_some()
-            || self.installed_same_id(listing).is_some()
-            || self.local_installed(listing).is_some()
-    }
     /// The detail page's primary action, by the shipped precedence.
     pub fn action(&self, detail: &Detail) -> DetailAction {
         self.listing_action(&detail.listing, detail.declares_values)
@@ -864,7 +913,11 @@ impl StoreWindow {
             .installed(listing)
             .map(|i| ItemFacts {
                 group: ItemGroup::Store,
-                health: Health::Ready,
+                health: if self.needs_trust(&i.id) {
+                    Health::NeedsTrust
+                } else {
+                    Health::Ready
+                },
                 enabled: self.running(&i.id),
                 fork: false,
                 published_repo: None,
@@ -1076,6 +1129,25 @@ impl StoreWindow {
                     self.ensure_icons([url]);
                 }
             }
+            Reply::OwnerListing(generation, result) if generation == self.generation => {
+                match result {
+                    Ok(listing) => self.open_detail(listing, cx),
+                    Err(error) => self.message = Some(error),
+                }
+            }
+            Reply::OwnerChanged(generation, listing, result) => {
+                self.busy = None;
+                if result.is_ok() {
+                    self.just_published = None;
+                    self.load_shelves();
+                    self.load_catalog();
+                    self.load_library();
+                    if generation == self.generation {
+                        self.open_detail(listing, cx);
+                    }
+                }
+                self.message = Some(result.unwrap_or_else(|error| error));
+            }
             Reply::SourcePaths(generation, result) if generation == self.source_generation => {
                 self.source_paths = Some(result.map_or_else(Load::Failed, Load::Ready));
             }
@@ -1087,7 +1159,9 @@ impl StoreWindow {
             {
                 // A local listing keeps what the Store last said about each
                 // install, until it is asked again.
-                if !checked && let Load::Ready(known) = &self.library {
+                if (!checked || note.is_some())
+                    && let Load::Ready(known) = &self.library
+                {
                     for item in &mut items {
                         if let Some(was) = known
                             .iter()
@@ -1108,34 +1182,92 @@ impl StoreWindow {
                     self.message = note;
                 }
             }
-            Reply::Prepared(result) => {
-                self.busy = None;
+            Reply::Prepared(generation, result) if generation == self.publish_generation => {
                 match *result {
-                    Ok(prepared) => match crate::publish::plan_problem(&prepared.plan) {
-                        Some(problem) => self.message = Some(problem),
-                        None => {
-                            let mut draft = Draft::for_plan(&prepared.plan);
-                            if prepared.plan.first_publish {
-                                draft.icon_png = crate::publish::default_icon_png(&prepared);
-                            }
-                            self.publishing = Some((prepared, None));
-                            self.publish_sheet(draft, None, cx);
+                    Ok((prepared, draft, icon)) => {
+                        if let Some(page) = &mut self.publishing {
+                            page.name = draft.name.clone();
+                            page.prepared = Some(prepared);
+                            page.draft = draft;
+                            page.icon = icon;
+                            page.phase = PublishPhase::Editing;
+                            page.fields.clear();
                         }
-                    },
-                    Err(message) => self.message = Some(message),
+                        self.persist_publish();
+                    }
+                    Err(message) => {
+                        self.publishing = None;
+                        self.message = Some(message);
+                    }
                 }
             }
-            Reply::Frozen(boxed) => match *boxed {
-                (prepared, Ok(frozen)) => {
-                    self.publishing = Some((prepared, None));
-                    self.confirm_publish(frozen, cx)
+            Reply::Frozen(generation, result) if generation == self.publish_generation => {
+                match *result {
+                    Ok(frozen) => self.confirm_publish(frozen, cx),
+                    Err(message) => {
+                        if let Some(page) = &mut self.publishing {
+                            page.phase = PublishPhase::Editing;
+                            page.problem = Some(message);
+                        }
+                    }
                 }
-                (_, Err(message)) => {
-                    self.busy = None;
-                    self.publishing = None;
-                    self.message = Some(message);
+            }
+            Reply::DraftIcon(generation, result) if generation == self.publish_generation => {
+                if let Some(page) = &mut self.publishing
+                    && page.phase == PublishPhase::Editing
+                {
+                    match result {
+                        Ok((png, icon)) => {
+                            page.draft.icon_png = Some(png);
+                            page.icon = Some(icon);
+                            page.problem = None;
+                        }
+                        Err(error) => page.problem = Some(error),
+                    }
+                    self.persist_publish();
                 }
-            },
+            }
+            Reply::PermissionDeclared(generation, result)
+                if generation == self.publish_generation =>
+            {
+                if let Some(page) = &mut self.publishing {
+                    page.phase = PublishPhase::Editing;
+                    match result {
+                        Ok(()) => self.recheck_publish(cx),
+                        Err(error) => page.problem = Some(error),
+                    }
+                }
+            }
+            Reply::PublishProgress(generation, progress)
+                if generation == self.publish_generation =>
+            {
+                if let Some(page) = &mut self.publishing {
+                    page.phase = match progress {
+                        crate::publish::Progress::Uploading => PublishPhase::Uploading,
+                        crate::publish::Progress::Publishing => PublishPhase::Publishing,
+                    };
+                }
+            }
+            Reply::Published(generation, coordinate, result)
+                if generation == self.publish_generation =>
+            {
+                match result {
+                    Ok(_) => {
+                        self.publishing = None;
+                        self.just_published = Some(coordinate.clone());
+                        self.load_library();
+                        self.load_shelves();
+                        self.load_catalog();
+                        self.open_owner(&coordinate, cx);
+                    }
+                    Err(error) => {
+                        if let Some(page) = &mut self.publishing {
+                            page.phase = PublishPhase::Editing;
+                            page.problem = Some(error);
+                        }
+                    }
+                }
+            }
             Reply::IconUpdated(result) => {
                 let refreshed = result.is_ok();
                 self.message = Some(result.unwrap_or_else(|e| e));
@@ -1167,156 +1299,146 @@ impl StoreWindow {
         }
         self.catalog_items().into_iter().map(|l| l.slug).collect()
     }
-    /// Library › Yours › Publish…: the account and the folder are checked on
-    /// a worker, then the publish sheet asks for the version and listing.
     pub fn publish(&mut self, id: String, window: &Window, cx: &mut Context<Self>) {
         self.owner = crate::platform::ns_window(window);
-        self.publish_from_owner(id, cx);
-    }
-    /// Publish… for `id`, its sheet on the window the Store is in.
-    fn publish_from_owner(&mut self, id: String, cx: &mut Context<Self>) {
         if self.busy.is_some() || self.publishing.is_some() {
             return;
         }
-        self.busy = Some(id.clone());
+        let name = self
+            .yours
+            .iter()
+            .find(|item| item.id == id)
+            .map_or_else(|| id.clone(), |item| item.name.clone());
+        self.detail = None;
+        self.page = Page::MadeByYou;
         self.message = None;
+        self.publishing = Some(PublishPage::new(id, name));
+        self.prepare_publish(cx);
+    }
+
+    fn prepare_publish(&mut self, cx: &mut Context<Self>) {
+        let Some(page) = &mut self.publishing else {
+            return;
+        };
+        self.publish_generation += 1;
+        let generation = self.publish_generation;
+        let id = page.id.clone();
+        page.phase = PublishPhase::Preparing;
+        page.problem = None;
         let (account, profile) = (self.services.account.clone(), self.services.profile.clone());
         let healthy = crate::publish::healthy(self.services.kernel.as_ref(), &id);
         self.run(move |_| {
             let mut http = account();
-            Reply::Prepared(Box::new(crate::publish::prepare(
-                &mut http, &profile, &id, healthy,
-            )))
-        });
-        cx.notify();
-    }
-    fn publish_sheet(&mut self, draft: Draft, problem: Option<String>, cx: &mut Context<Self>) {
-        use crate::dialogs::{Button, DialogId, Field, NativePiece, Surface, WindowId};
-        let (Some(owner), Some((prepared, sheet))) = (self.owner.clone(), self.publishing.as_mut())
-        else {
-            return;
-        };
-        if let Some(old) = sheet.take() {
-            old.close();
-        }
-        let plan = &prepared.plan;
-        let text = |id: &str, label: &str, value: &str| {
-            Field::new(id, label, NativePiece::TextField, vec![value.into()])
-        };
-        let popup = |id: &str, label: &str, options: &[(&str, &str)], value: &str| Field {
-            selected: options.iter().position(|(v, _)| *v == value).unwrap_or(0),
-            ..Field::new(
-                id,
-                label,
-                NativePiece::PopUpButton,
-                options.iter().map(|(_, l)| (*l).into()).collect(),
-            )
-        };
-        let mut fields = vec![
-            text("version", "Version", &draft.version),
-            text("notes", "Release Notes", &draft.notes),
-        ];
-        if plan.first_publish {
-            fields.push(text("name", "Name", &draft.name));
-            fields.push(text("tagline", "Tagline", &draft.tagline));
-            fields.push(popup("category", "Kind", &CATEGORIES, &draft.category));
-            fields.push(popup(
-                "visibility",
-                "Visibility",
-                &VISIBILITY,
-                &draft.visibility,
-            ));
-        }
-        let mut surface = Surface::sheet(
-            DialogId("publish".into()),
-            WindowId("store".into()),
-            &if plan.first_publish {
-                format!("Publish {}", plan.coordinate)
-            } else {
-                format!("Publish an Update to {}", plan.coordinate)
-            },
-            fields,
-            "Publish…",
-        );
-        surface.line = Some(match &plan.last_version {
-            Some(last) => {
-                format!("The Store has {last}. People who installed it are offered this version.")
-            }
-            None => "It appears on the Store under your handle. Everyone can install it.".into(),
-        });
-        surface.buttons = vec![Button::cancel(false), Button::action("Publish…")];
-        surface.warning = problem;
-        let open = crate::sheets::OpenSheet::present(
-            crate::sheets::from_surface(&surface, &self.tokens),
-            &owner,
-            Some("version"),
-        );
-        let actions = open.actions.clone();
-        *sheet = Some(open);
-        cx.spawn(async move |this, cx| {
-            // Buttons only; a field also sends its id when editing ends.
-            while let Ok(action) = actions.recv().await {
-                if action == "apply" || action == "cancel" {
-                    let _ = this.update(cx, |v, cx| v.publish_action(&action, cx));
-                }
-            }
-        })
-        .detach();
-    }
-    fn publish_action(&mut self, action: &str, cx: &mut Context<Self>) {
-        let Some((prepared, Some(sheet))) = self.publishing.as_mut() else {
-            return;
-        };
-        if action == "cancel" {
-            sheet.close();
-            self.publishing = None;
-            cx.notify();
-            return;
-        }
-        let plan = &prepared.plan;
-        let mut draft = Draft::for_plan(plan);
-        draft.version = sheet.text("version");
-        draft.notes = sheet.text("notes");
-        if plan.first_publish {
-            draft.name = sheet.text("name");
-            draft.tagline = sheet.text("tagline");
-            draft.category = CATEGORIES[sheet
-                .popup("category")
-                .unwrap_or(0)
-                .min(CATEGORIES.len() - 1)]
-            .0
-            .into();
-            draft.visibility = VISIBILITY[sheet.popup("visibility").unwrap_or(0).min(1)]
-                .0
-                .into();
-            draft.icon_png = crate::publish::default_icon_png(prepared);
-        }
-        crate::publish::draft_reasons(prepared, &mut draft);
-        match draft.form(plan) {
-            Err(problems) => {
-                let text = problem_text(&problems[0], plan);
-                self.publish_sheet(draft, Some(text), cx);
-            }
-            Ok(form) => {
-                sheet.close();
-                let (Some((prepared, _)), now) = (self.publishing.take(), now_seconds()) else {
-                    return;
-                };
-                self.busy = Some(prepared.plan.local_id.clone());
-                self.run(move |_| {
-                    let frozen = crate::publish::freeze(&prepared, &form, now);
-                    Reply::Frozen(Box::new((prepared, frozen)))
+            let result =
+                crate::publish::prepare(&mut http, &profile, &id, healthy).map(|prepared| {
+                    let mut draft = Draft::for_plan(&prepared.plan);
+                    if prepared.plan.first_publish {
+                        draft.icon_png = crate::publish::default_icon_png(&prepared);
+                        draft.notes = prepared.plan.listing["about"]
+                            .as_str()
+                            .unwrap_or_default()
+                            .to_owned();
+                    }
+                    if let Some(saved) = crate::publish::read_draft(&profile, &id)
+                        && saved.last_version == prepared.plan.last_version
+                    {
+                        draft = saved.draft;
+                    }
+                    if !prepared.plan.first_publish {
+                        let listing = Draft::for_plan(&prepared.plan);
+                        draft.name = listing.name;
+                        draft.tagline = listing.tagline;
+                        draft.category = listing.category;
+                    }
+                    draft.visibility = "public".into();
+                    crate::publish::draft_reasons(&prepared, &mut draft);
+                    let icon = draft
+                        .icon_png
+                        .as_deref()
+                        .and_then(publish_page::decode_icon);
+                    (Arc::new(prepared), draft, icon)
                 });
-            }
-        }
+            Reply::Prepared(generation, Box::new(result))
+        });
         cx.notify();
     }
-    /// v1's confirmation names the frozen snapshot; Publish uploads exactly it.
+
+    fn close_publish(&mut self, cx: &mut Context<Self>) {
+        if self
+            .publishing
+            .as_ref()
+            .is_some_and(|page| !page.phase.closable())
+        {
+            return;
+        }
+        self.persist_publish();
+        self.publish_generation += 1;
+        self.publishing = None;
+        self.set_page(Page::MadeByYou, cx);
+        self.load_library();
+    }
+
+    fn persist_publish(&mut self) {
+        let Some(page) = &mut self.publishing else {
+            return;
+        };
+        let Some(prepared) = &page.prepared else {
+            return;
+        };
+        let draft = crate::publish::SavedDraft {
+            draft: page.draft.clone(),
+            last_version: prepared.plan.last_version.clone(),
+        };
+        page.saved = crate::publish::save_draft(&self.services.profile, &page.id, &draft).is_ok();
+    }
+
+    fn submit_publish(&mut self, cx: &mut Context<Self>) {
+        let Some(page) = &mut self.publishing else {
+            return;
+        };
+        if page.phase != PublishPhase::Editing {
+            return;
+        }
+        let Some(prepared) = page.prepared.clone() else {
+            return;
+        };
+        let Ok(mut form) = page.draft.form(&prepared.plan) else {
+            return;
+        };
+        if prepared.plan.first_publish {
+            if let Some(form) = form.as_object_mut() {
+                form.remove("notes");
+            }
+            let about = page.draft.notes.trim();
+            if !about.is_empty() {
+                form["listing"]["about"] = json!(about);
+            }
+        }
+        page.phase = PublishPhase::Freezing;
+        page.problem = None;
+        let generation = self.publish_generation;
+        self.run(move |_| {
+            Reply::Frozen(
+                generation,
+                Box::new(crate::publish::freeze(&prepared, &form, now_seconds())),
+            )
+        });
+        cx.notify();
+    }
+
+    /// Confirm the same frozen snapshot that will be uploaded.
     fn confirm_publish(&mut self, frozen: crate::publish::Frozen, cx: &mut Context<Self>) {
         use crate::alert::{Alert, Button};
-        let Some(owner) = self.owner.clone() else {
+        let Some(page) = &mut self.publishing else {
             return;
         };
+        let Some(owner) = self.owner.clone() else {
+            page.phase = PublishPhase::Editing;
+            page.problem = Some("Publishing needs an app window.".into());
+            return;
+        };
+        page.phase = PublishPhase::Confirming;
+        let generation = self.publish_generation;
         let (message, detail) = frozen.confirmation();
         let rx = Alert::new(
             message,
@@ -1329,30 +1451,122 @@ impl StoreWindow {
         .sheet(&owner);
         cx.spawn(async move |this, cx| {
             let publish = rx.recv().await == Ok(Some(true));
-            let _ = this.update(cx, |v, cx| v.upload(publish.then_some(frozen), cx));
+            let _ = this.update(cx, |v, cx| {
+                if generation == v.publish_generation {
+                    v.upload(publish.then_some(frozen), cx);
+                }
+            });
         })
         .detach();
     }
-    /// The confirmed upload (or its cancellation).
-    pub fn upload(&mut self, frozen: Option<crate::publish::Frozen>, cx: &mut Context<Self>) {
-        let Some((prepared, _)) = self.publishing.take() else {
+
+    fn upload(&mut self, frozen: Option<crate::publish::Frozen>, cx: &mut Context<Self>) {
+        let Some(page) = &mut self.publishing else {
             return;
         };
         let Some(frozen) = frozen else {
-            self.busy = None;
+            page.phase = PublishPhase::Editing;
             cx.notify();
             return;
         };
+        let Some(prepared) = page.prepared.clone() else {
+            return;
+        };
+        page.phase = PublishPhase::Uploading;
         let (account, profile) = (self.services.account.clone(), self.services.profile.clone());
+        let generation = self.publish_generation;
+        let tx = self.tx.clone();
+        let coordinate = frozen.coordinate.clone();
         self.run(move |_| {
             let mut http = account();
-            Reply::Done(
-                crate::publish::upload(&mut http, &profile, &prepared, frozen)
-                    .unwrap_or_else(|message| message),
-            )
+            let result = crate::publish::upload_with_progress(
+                &mut http,
+                &profile,
+                &prepared,
+                frozen,
+                |progress| {
+                    let _ = tx.send_blocking(Reply::PublishProgress(generation, progress));
+                },
+            );
+            if result.is_ok() {
+                crate::publish::remove_draft(&profile, &prepared.plan.local_id);
+            }
+            Reply::Published(generation, coordinate, result)
         });
         cx.notify();
     }
+
+    fn recheck_publish(&mut self, cx: &mut Context<Self>) {
+        if self
+            .publishing
+            .as_ref()
+            .is_none_or(|page| page.phase != PublishPhase::Editing)
+        {
+            return;
+        }
+        self.persist_publish();
+        self.prepare_publish(cx);
+    }
+
+    fn declare_publish_permission(&mut self, permission: String, cx: &mut Context<Self>) {
+        let Some(page) = &mut self.publishing else {
+            return;
+        };
+        if page.phase != PublishPhase::Editing {
+            return;
+        }
+        let Some(prepared) = page.prepared.clone() else {
+            return;
+        };
+        page.phase = PublishPhase::Preparing;
+        let generation = self.publish_generation;
+        self.run(move |_| {
+            Reply::PermissionDeclared(generation, prepared.declare_permission(&permission))
+        });
+        cx.notify();
+    }
+
+    fn choose_publish_icon(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if self
+            .publishing
+            .as_ref()
+            .is_none_or(|page| page.phase != PublishPhase::Editing)
+        {
+            return;
+        }
+        let Some(owner) = crate::platform::ns_window(window) else {
+            return;
+        };
+        let rx = crate::platform::choose_paths(
+            &owner,
+            false,
+            false,
+            &["png", "jpg", "jpeg"],
+            "Choose Icon",
+        );
+        let generation = self.publish_generation;
+        cx.spawn(async move |this, cx| {
+            if let Ok(mut paths) = rx.recv().await
+                && let Some(path) = paths.pop()
+            {
+                let _ = this.update(cx, |v, _| {
+                    v.run(move |_| {
+                        let result = std::fs::read(path)
+                            .map_err(|_| "Powermove couldn’t read that image file.".to_owned())
+                            .and_then(|bytes| crate::publish::prepare_icon_png(&bytes))
+                            .and_then(|png| {
+                                publish_page::decode_icon(&png)
+                                    .map(|image| (png, image))
+                                    .ok_or("Powermove couldn’t display that icon.".to_owned())
+                            });
+                        Reply::DraftIcon(generation, result)
+                    });
+                });
+            }
+        })
+        .detach();
+    }
+
     /// Library › Made by You › Change Icon…: pick a PNG/JPEG and update the
     /// existing Store listing via `PATCH /v1/repos/:handle/:slug`.
     pub fn change_icon(
@@ -1431,6 +1645,11 @@ impl StoreWindow {
             return;
         }
         if event.keystroke.key == "escape" {
+            if self.publishing.is_some() {
+                cx.stop_propagation();
+                self.close_publish(cx);
+                return;
+            }
             if self.detail.is_none() && self.embedded {
                 pm_shell::send_menu_command("closeTab");
             } else {
@@ -1449,7 +1668,6 @@ const CATEGORIES: [(&str, &str); 7] = [
     ("layers", "Layer"),
     ("tools", "Tool"),
 ];
-const VISIBILITY: [(&str, &str); 2] = [("public", "Public"), ("unlisted", "Unlisted")];
 fn install_pick(
     source: &store_install::Source,
     kernel: &dyn StoreAuthority,
@@ -1593,12 +1811,24 @@ pub fn yours(profile: &std::path::Path) -> Vec<Yours> {
             let manifest = found.manifest.as_ref().ok();
             let text = |v: Option<&Value>| v.and_then(Value::as_str).map(str::to_owned);
             let size_bytes = directory_size(&found.directory);
+            let record = &provenance[&found.id]["published"];
+            let version = text(manifest.and_then(|m| m.get("version"))).unwrap_or_default();
+            let published = text(record.get("version"));
+            let changed = record["publishedTreeSha"].as_str().map_or_else(
+                || published.as_ref().is_some_and(|last| last != &version),
+                |tree| crate::publish::local_tree_changed(profile, &found.id, tree),
+            );
             Yours {
                 name: text(manifest.and_then(|m| m.get("name"))).unwrap_or(found.id.clone()),
-                version: text(manifest.and_then(|m| m.get("version"))).unwrap_or_default(),
+                version,
                 size_bytes,
-                published: text(provenance[&found.id]["published"].get("version")),
-                coordinate: text(provenance[&found.id]["published"].get("coordinate")),
+                published,
+                coordinate: text(record.get("coordinate")),
+                category: manifest
+                    .map(crate::publish::category)
+                    .unwrap_or_default()
+                    .into(),
+                changed,
                 broken: found.manifest.as_ref().err().cloned(),
                 id: found.id,
             }
@@ -1703,98 +1933,60 @@ impl StoreWindow {
 
     fn skeleton(&self, kind: Skeleton, window: &Window) -> Div {
         let t = &self.tokens;
-        let bar = |width: f32, height| {
-            self.skeleton_block(div().w(relative(width)).h(px(height)), t.radius.sm)
+        let bar = |width: f32, role: Text| {
+            self.skeleton_block(
+                div().w(relative(width)).h(px(t.text(role).size)),
+                t.radius.sm,
+            )
         };
-        let heading = || bar(0.24, 16.).my(px(t.space.md));
-        let mut body = div().w_full().flex().flex_col().gap(px(t.space.md));
+        let column = div().w_full().flex().flex_col().gap(px(t.space.md));
         if kind == Skeleton::Detail {
-            let (width, across) = self.card_width(window);
-            let column = width * across as f32 + t.space.md * (across - 1) as f32;
-            let preview_height = (column - t.space.md).max(0.) * 9. / 32.;
-            return body
-                .child(bar(0.22, 16.))
-                .child(bar(0.9, 10.))
-                .child(bar(0.72, 10.))
-                .child(
-                    div()
-                        .flex()
-                        .gap(px(t.space.md))
-                        .pt(px(t.space.md))
-                        .children((0..2).map(|_| {
-                            self.skeleton_block(div().flex_1().h(px(preview_height)), t.radius.lg)
-                        })),
-                );
-        }
-
-        if kind == Skeleton::Catalogue {
-            return body.children((0..4).map(|_| {
-                let width = self.row_preview_width();
+            let width = self.content_width(window);
+            return column.child(
                 div()
                     .flex()
-                    .items_center()
-                    .p(px(t.space.sm))
-                    .gap(px(t.space.lg))
-                    .child(
-                        self.skeleton_block(
-                            div().w(px(width)).h(px(width * 9. / 16.)),
-                            t.radius.lg,
-                        ),
-                    )
+                    .gap(px(t.space.xl))
+                    .child(self.skeleton_block(div().flex_1().h(px(width * 9. / 24.)), t.radius.lg))
                     .child(
                         div()
-                            .flex_1()
+                            .w(relative(0.33))
                             .flex()
                             .flex_col()
                             .gap(px(t.space.md))
-                            .child(bar(0.36, t.text(Text::Label).size))
-                            .child(bar(0.62, t.text(Text::Caption).size)),
-                    )
-            }));
+                            .child(bar(0.55, Text::Label))
+                            .child(bar(0.95, Text::Caption))
+                            .child(bar(0.82, Text::Caption)),
+                    ),
+            );
         }
-        let (width, across) = self.card_width(window);
-        let card = || {
+        let width = if kind == Skeleton::Catalogue || self.page == Page::Installed {
+            self.row_preview_width()
+        } else {
+            t.metrics.control * 1.5
+        };
+        column.children((0..4).map(|_| {
             div()
                 .flex()
                 .items_center()
-                .flex_none()
-                .w(px(width))
-                .h(px(CARD_HEIGHT))
-                .p(px(CARD_PAD))
+                .p(px(t.space.sm))
                 .gap(px(t.space.lg))
-                .corner(t, t.radius.lg)
-                .bg(rgb(t.colors.panel))
-                .child(self.skeleton_block(div().size(px(TILE)), t.radius.md))
+                .child(self.skeleton_block(div().w(px(width)).h(px(width * 9. / 16.)), t.radius.lg))
                 .child(
                     div()
                         .flex_1()
                         .flex()
                         .flex_col()
                         .gap(px(t.space.sm))
-                        .child(bar(0.42, 12.))
-                        .child(bar(0.77, 10.)),
+                        .child(bar(0.36, Text::Label))
+                        .child(bar(0.62, Text::Caption)),
                 )
-        };
-        let rows = |count| {
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(t.space.md))
-                .children((0..count).map(|_| {
-                    div()
-                        .flex()
-                        .gap(px(t.space.md))
-                        .children((0..across).map(|_| card()))
-                }))
-        };
-        if kind != Skeleton::Catalogue {
-            body = body.child(heading());
-        }
-        body = body.child(rows(2));
-        if kind != Skeleton::Catalogue {
-            body = body.child(heading().mt(px(t.space.lg))).child(rows(1));
-        }
-        body
+        }))
+    }
+
+    fn content_width(&self, window: &Window) -> f32 {
+        let t = &self.tokens;
+        (f32::from(window.viewport_size().width) - t.settings.sidebar - 2. * t.space.xxl)
+            .clamp(0., t.metrics.store_column)
     }
 
     fn settling(
@@ -1855,152 +2047,9 @@ impl StoreWindow {
                     })),
             )
     }
-    /// v1.2.0's card (`st-item`): the art on a tile, then three tiers of
-    /// text (the name, one line of what it is, one quiet line of facts) and
-    /// one action at the trailing edge. The caller makes the card a target.
-    fn frame(
-        &self,
-        id: &str,
-        width: f32,
-        face: Face,
-        facts: Div,
-        action: AnyElement,
-    ) -> Stateful<Div> {
-        let t = &self.tokens;
-        let c = &t.colors;
-        let Face {
-            seed,
-            name,
-            line,
-            icon,
-        } = face;
-        let (from, to) = art(seed);
-        let tile_radius = t.radius.nested(t.radius.lg, t.space.xs);
-        let art_inset = (TILE - ART) / 2.;
-        let interaction = SpringConfig::new(14_400., 240., 1.);
-        let card = div()
-            .id(SharedString::from(id.to_owned()))
-            .flex()
-            .flex_none()
-            .w(px(width))
-            .h(px(CARD_HEIGHT))
-            .items_center()
-            .gap(px(t.space.lg))
-            .p(px(CARD_PAD))
-            .corner(t, t.radius.lg)
-            .bg(rgb(c.panel))
-            .hover_style(|style| {
-                style.bg(rgb(pm_design::mix(c.panel, c.text, t.translucency.hover)))
-            })
-            .when(!t.accessibility.reduce_motion, |card| {
-                card.transitions(|style| style.bg(interaction).w(interaction).h(interaction))
-            });
-        let tile = if let Some(image) = icon {
-            div()
-                .relative()
-                .flex_none()
-                .size(px(TILE))
-                .overflow_hidden()
-                .corner(t, tile_radius)
-                .bg(rgb(c.floating))
-                .child(
-                    img(ImageSource::Image(image))
-                        .size_full()
-                        .object_fit(ObjectFit::Cover),
-                )
-        } else {
-            div()
-                .flex_none()
-                .size(px(TILE))
-                .flex()
-                .items_center()
-                .justify_center()
-                .corner(t, tile_radius)
-                .bg(rgb(c.floating))
-                .child(
-                    div()
-                        .size(px(ART))
-                        .corner(t, (tile_radius - art_inset).max(t.space.hair))
-                        .bg(linear_gradient(
-                            135.,
-                            linear_color_stop(rgb(from), 0.),
-                            linear_color_stop(rgb(to), 1.),
-                        )),
-                )
-        };
-        card.child(tile)
-            .child(
-                div()
-                    .flex_1()
-                    .min_w(px(0.))
-                    .flex()
-                    .flex_col()
-                    .child(
-                        div()
-                            .truncate()
-                            .text_role(t, Text::Title)
-                            .child(name.to_owned()),
-                    )
-                    .children(line.map(|(text, ink)| {
-                        div()
-                            .truncate()
-                            .text_role(t, Text::Body)
-                            .text_color(rgb(ink))
-                            .child(text)
-                    }))
-                    .child(
-                        facts
-                            .flex()
-                            .items_center()
-                            .gap(px(t.space.xs))
-                            .min_w(px(0.))
-                            .pt(px(t.space.hair))
-                            .text_role(t, Text::Body)
-                            .text_color(rgb(c.faint)),
-                    ),
-            )
-            .child(action)
-    }
-    /// How wide a card is and how many share a row: two (one when the
-    /// column is narrow), as v1.2.0's grid.
-    fn card_width(&self, window: &Window) -> (f32, usize) {
-        let t = &self.tokens;
-        let column = (f32::from(window.viewport_size().width) - 2. * t.space.xxl)
-            .clamp(0., t.metrics.store_column);
-        let across = if column < NARROW { 1 } else { 2 };
-        let width = ((column - t.space.md * (across - 1) as f32) / across as f32).floor();
-        (width, across)
-    }
-    fn grid(&self, cards: Vec<(String, AnyElement)>, width: f32, across: usize) -> AnyElement {
-        let gap = self.tokens.space.md;
-        let rows = cards.len().div_ceil(across);
-        div()
-            .relative()
-            .h(px(
-                rows as f32 * CARD_HEIGHT + rows.saturating_sub(1) as f32 * gap
-            ))
-            .children(cards.into_iter().enumerate().map(|(i, (key, card))| {
-                div()
-                    .id(SharedString::from(key))
-                    .absolute()
-                    .left(px((i % across) as f32 * (width + gap)))
-                    .top(px((i / across) as f32 * (CARD_HEIGHT + gap)))
-                    .w(px(width))
-                    .h(px(CARD_HEIGHT))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .when(!self.tokens.accessibility.reduce_motion, |d| {
-                        let layout = SpringConfig::new(420., 31., 1.);
-                        d.transitions(|style| style.left(layout).top(layout))
-                    })
-                    .child(card)
-            }))
-            .into_any_element()
-    }
     fn status(&self, text: &str) -> Div {
         div()
-            .px(px(CARD_PAD))
+            .px(px(t.space.md))
             .pb(px(self.tokens.space.xl))
             .text_color(rgb(self.tokens.colors.secondary))
             .child(text.to_string())
@@ -2016,7 +2065,7 @@ impl StoreWindow {
             .gap(px(t.space.md))
             .h(px(t.metrics.row))
             .mb(px(t.space.md))
-            .pl(px(CARD_PAD))
+            .pl(px(t.space.md))
             .child(
                 div()
                     .id(SharedString::from(format!("store-head-{text}")))
@@ -2037,7 +2086,7 @@ impl StoreWindow {
             .flex()
             .items_center()
             .gap(px(t.space.xl))
-            .p(px(CARD_PAD))
+            .p(px(t.space.md))
             .corner(t, t.radius.lg)
             .bg(rgb(t.colors.panel))
             .child(
@@ -2058,13 +2107,6 @@ impl StoreWindow {
             .children(action)
     }
     /// A quiet text action at a section head's far edge.
-    fn head_action(&self, id: &str, label: &str, trail: Option<&str>) -> Stateful<Div> {
-        let id = id.to_owned();
-        self.kit()
-            .button(id.clone(), label.to_owned(), Button::Quiet, None, trail)
-            .debug_selector(move || id.clone())
-    }
-    /// A section: its head, then what it holds, then the room before the next.
     fn section(&self, head: Div, body: impl IntoElement) -> AnyElement {
         div()
             .flex()
@@ -2079,7 +2121,7 @@ impl StoreWindow {
             Page::Extensions => vec![self.extensions(window, cx).into_any_element()],
             Page::Installed => self.installed_rows(cx),
             Page::Updates => self.updates_rows(cx),
-            Page::MadeByYou => self.made_rows(window, cx),
+            Page::MadeByYou => self.made_rows(cx),
         }
     }
 
@@ -2098,7 +2140,7 @@ impl StoreWindow {
     }
 
     fn display_listings(&self) -> Vec<Listing> {
-        if self.catalog.state == CatalogState::Ready {
+        if self.catalog.state == CatalogState::Ready || self.catalog.next_cursor.is_some() {
             return self.catalog_items();
         }
         let query = self.query.trim().to_lowercase();
@@ -2193,6 +2235,11 @@ impl StoreWindow {
         );
         match self.catalog.state {
             CatalogState::Failed(_) if items.is_empty() => body = body.child(self.load_failed(cx)),
+            CatalogState::Failed(code) => {
+                body = body.child(self.status(&load_error(pm_services::ServiceError::message(
+                    code, GENERIC,
+                ))));
+            }
             CatalogState::Ready if items.is_empty() => {
                 body = body.child(
                     div()
@@ -2583,7 +2630,28 @@ impl StoreWindow {
             .p(px(t.settings.sidebar_inset))
             .gap(px(t.space.xs))
             .bg(rgb(c.panel_secondary))
-            .child(div().mb(px(t.space.md)).children(self.search.clone()))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(t.space.xs))
+                    .mb(px(t.space.md))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .children(self.search.clone())
+                            .when(self.search.is_none(), |d| {
+                                d.child(div().text_color(rgb(c.muted)).child("Search extensions"))
+                            }),
+                    )
+                    .child(
+                        div()
+                            .text_role(t, Text::Caption)
+                            .text_color(rgb(c.faint))
+                            .child("⌘K"),
+                    ),
+            )
             .child(nav(
                 Page::Extensions,
                 "store-extensions",
@@ -2825,6 +2893,7 @@ impl StoreWindow {
                     .debug_selector(move || selector.clone())
                     .aria_label(format!("{}: {}", menu.name, if on { "on" } else { "off" }))
                     .on_click(cx.listener(move |v, _, _, cx| {
+                        cx.stop_propagation();
                         let on = v.running(&flip);
                         v.turn(&flip, !on, cx);
                     }))
@@ -2945,6 +3014,20 @@ impl StoreWindow {
                         .known_listings()
                         .into_iter()
                         .find(|listing| Some(&listing.repo_id) == item.repo.as_ref());
+                    let trust = self.needs_trust(&item.id).then(|| {
+                        let item = (*item).clone();
+                        self.button(
+                            format!("store-trust-{}", item.id),
+                            "Trust…",
+                            self.busy.is_none(),
+                            false,
+                        )
+                        .on_click(cx.listener(move |v, _, window, cx| {
+                            cx.stop_propagation();
+                            v.confirm_trust(&item, window, cx);
+                        }))
+                        .into_any_element()
+                    });
                     let action = self.card_corner(
                         CardMenu {
                             id,
@@ -2955,7 +3038,7 @@ impl StoreWindow {
                             coordinate: None,
                             switch_in_menu: false,
                         },
-                        None,
+                        trust,
                         cx,
                     );
                     let problem = if item.broken {
@@ -3020,6 +3103,136 @@ impl StoreWindow {
             );
         }
         sections
+    }
+
+    fn setup_values(
+        &mut self,
+        item: &Installed,
+        declarations: &[pm_services::surfaces::store::SetupValue],
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::dialogs::{Button, DialogId, Field, NativePiece, Surface, WindowId};
+        if self.busy.is_some() || declarations.is_empty() {
+            return;
+        }
+        let Some(owner) = crate::platform::ns_window(window) else {
+            return;
+        };
+        let fields = declarations
+            .iter()
+            .map(|declaration| {
+                let mut field = Field::new(
+                    &declaration.key,
+                    &declaration.label,
+                    NativePiece::TextField,
+                    vec![String::new()],
+                );
+                field.secure = declaration.secret;
+                field.description = declaration.hint.clone();
+                field
+            })
+            .collect();
+        let mut surface = Surface::sheet(
+            DialogId("store-setup-values".into()),
+            WindowId("store".into()),
+            &format!("Set Up {}", item.name),
+            fields,
+            "Save",
+        );
+        surface.line = Some(
+            "Enter the optional values you want to change. Blank fields keep their current values."
+                .into(),
+        );
+        surface.buttons = vec![Button::cancel(false), Button::action("Save")];
+        let sheet = crate::sheets::OpenSheet::present(
+            crate::sheets::from_surface(&surface, &self.tokens),
+            &owner,
+            declarations
+                .first()
+                .map(|declaration| declaration.key.as_str()),
+        );
+        let actions = sheet.actions.clone();
+        let declarations = declarations.to_owned();
+        let id = item.id.clone();
+        cx.spawn(async move |this, cx| {
+            while let Ok(action) = actions.recv().await {
+                match action.as_str() {
+                    "apply" => {
+                        let values: Vec<_> = declarations
+                            .iter()
+                            .map(|declaration| {
+                                (declaration.key.clone(), sheet.text(&declaration.key))
+                            })
+                            .filter(|(_, value)| !value.is_empty())
+                            .collect();
+                        sheet.close();
+                        if !values.is_empty() {
+                            let _ = this.update(cx, |v, cx| {
+                                if v.busy.is_some() {
+                                    return;
+                                }
+                                v.busy = Some(id.clone());
+                                let profile = v.services.profile.clone();
+                                v.run(move |_| {
+                                    Reply::Done(
+                                        crate::extension_vars::save_store_values(
+                                            &profile, &id, values,
+                                        )
+                                        .map(|()| "Extension settings saved.".to_owned())
+                                        .unwrap_or_else(|error| error),
+                                    )
+                                });
+                                cx.notify();
+                            });
+                        }
+                        break;
+                    }
+                    "cancel" => {
+                        sheet.close();
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn confirm_trust(&mut self, item: &Installed, window: &Window, cx: &mut Context<Self>) {
+        use crate::alert::{Alert, Button};
+        if self.busy.is_some() {
+            return;
+        }
+        let Some(owner) = crate::platform::ns_window(window) else {
+            return;
+        };
+        let rx = Alert::new(
+            format!("Give {} full access?", item.name),
+            "This lets the extension run outside its sandbox with Powermove’s access. Only continue if you trust its maker.",
+            vec![Button::new("Cancel", false).default().cancel(), Button::new("Allow Full Access", true)],
+        ).sheet(&owner);
+        let id = item.id.clone();
+        cx.spawn(async move |this, cx| {
+            if rx.recv().await == Ok(Some(true)) {
+                let _ = this.update(cx, |v, cx| {
+                    if v.busy.is_some() {
+                        return;
+                    }
+                    v.busy = Some(id.clone());
+                    let profile = v.services.profile.clone();
+                    v.run(move |_| {
+                        Reply::Done(
+                            crate::publish::trust_store_extension(&profile, &id)
+                                .map(|()| "Full access allowed.".to_owned())
+                                .unwrap_or_else(|error| error),
+                        )
+                    });
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
     }
 
     fn needs_trust(&self, id: &str) -> bool {
@@ -3250,114 +3463,251 @@ impl StoreWindow {
         cx.notify();
     }
 
-    fn made_rows(&self, window: &Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let (width, across) = self.card_width(window);
-        let c = &self.tokens.colors;
-        // Made on this Mac: published from here (v1.2.0's Library › Made by You).
-        let made = if self.yours.is_empty() {
-            self.empty_card(
-                "Nothing Made Yet",
-                "Extensions you make on this Mac show up here.",
-                None,
-            )
-            .into_any_element()
-        } else {
-            let cards = self
-                .yours
-                .clone()
-                .into_iter()
-                .map(|item| {
-                    let key = format!("layout-yours-{}", item.id);
-                    if let Some(why) = &item.broken {
-                        return (key, self.broken_card(&item, why, width, cx));
+    fn made_rows(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let t = &self.tokens;
+        let c = &t.colors;
+        let title = self.heading("MADE BY YOU", None);
+        let rows = div()
+            .flex()
+            .flex_col()
+            .gap(px(t.space.sm))
+            .children(self.yours.iter().map(|item| {
+                let id = item.id.clone();
+                let disabled = self.busy.is_some() || self.publishing.is_some();
+                let (status, color, fill) = match (&item.broken, &item.published, item.changed) {
+                    (Some(_), _, _) => ("Can’t load", c.warning, Some(ink(c.warning, t.ink.tint))),
+                    (None, None, _) => (
+                        "Never published",
+                        c.accent_text,
+                        Some(rgb(c.accent_wash).into()),
+                    ),
+                    (None, Some(_), true) => {
+                        ("Update ready", c.secondary, Some(rgb(c.fill_strong).into()))
                     }
-                    let (status, label) = match &item.published {
-                        Some(published) if *published == item.version => {
-                            (format!("Published {published}"), "Publish Update…")
-                        }
-                        Some(published) => (
-                            format!("Published {published} · changed since"),
-                            "Publish Update…",
-                        ),
-                        None => ("Not on the Store".to_owned(), "Publish…"),
-                    };
-                    let id = item.id.clone();
-                    let busy = self.busy.as_deref() == Some(id.as_str());
-                    let publish = {
-                        let id = id.clone();
-                        self.button(
-                            format!("store-publish-{id}"),
-                            if busy { "Publishing…" } else { label },
-                            self.busy.is_none() && self.publishing.is_none(),
-                            false,
-                        )
-                        .on_click(
-                            cx.listener(move |v, _, window, cx| v.publish(id.clone(), window, cx)),
-                        )
+                    _ => ("Up to date", c.muted, None),
+                };
+                let actions = if item.broken.is_some() {
+                    self.broken_action(item, cx)
+                } else if item.published.is_some() && !item.changed && item.coordinate.is_some() {
+                    let coordinate = item.coordinate.clone().unwrap_or_default();
+                    self.link(format!("store-owner-{id}"), "View listing")
+                        .on_click(cx.listener(move |v, _, _, cx| v.open_owner(&coordinate, cx)))
                         .into_any_element()
-                    };
-                    // v1.2.0: Publish… holds the corner while there is
-                    // something to publish (On and Off are then in its
-                    // menu); published as it is, the corner is its switch.
-                    let unchanged = item.published.as_deref() == Some(item.version.as_str());
-                    let corner = self.card_corner(
+                } else {
+                    let id = id.clone();
+                    self.button(
+                        format!("store-publish-{id}"),
+                        if item.published.is_some() {
+                            "Update…"
+                        } else {
+                            "Publish…"
+                        },
+                        !disabled,
+                        item.published.is_none(),
+                    )
+                    .rounded_full()
+                    .on_click(
+                        cx.listener(move |v, _, window, cx| v.publish(id.clone(), window, cx)),
+                    )
+                    .into_any_element()
+                };
+                let row_id = format!("store-yours-{id}");
+                div()
+                    .id(row_id.clone())
+                    .debug_selector(move || row_id.clone())
+                    .flex()
+                    .items_center()
+                    .gap(px(t.space.md))
+                    .p(px(t.space.md))
+                    .corner(t, t.radius.lg)
+                    .bg(rgb(c.panel_secondary))
+                    .child(self.icon_well(
+                        &id,
+                        self.shelf_icon_by_coordinate(item.coordinate.as_deref()),
+                        t.metrics.control * 1.5,
+                    ))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_role(t, Text::Heading)
+                                    .child(item.name.clone()),
+                            )
+                            .child(div().truncate().text_color(rgb(c.muted)).child(format!(
+                                "{} · {}",
+                                kind_label(&item.category),
+                                format_size(item.size_bytes)
+                            ))),
+                    )
+                    .child(
+                        div()
+                            .id(format!("store-status-{id}"))
+                            .flex_none()
+                            .rounded_full()
+                            .px(px(t.space.sm))
+                            .py(px(t.space.xs))
+                            .text_role(t, Text::Caption)
+                            .text_color(rgb(color))
+                            .when_some(fill, |d, fill| d.bg(fill))
+                            .when_some(item.broken.clone(), |d, why| {
+                                d.tooltip(kit::tooltip(t, why))
+                            })
+                            .child(status),
+                    )
+                    .child(self.card_corner(
                         CardMenu {
-                            id: id.clone(),
+                            id,
                             name: item.name.clone(),
                             repo: None,
                             yours: true,
                             published: item.published.is_some(),
                             coordinate: item.coordinate.clone(),
-                            switch_in_menu: !unchanged,
+                            switch_in_menu: item.broken.is_none(),
                         },
-                        (!unchanged).then_some(publish),
+                        Some(actions),
                         cx,
-                    );
-                    let status_text = if item.size_bytes > 0 {
-                        format!("{status} · {}", format_size(item.size_bytes))
-                    } else {
-                        status
-                    };
-                    let card = self
-                        .frame(
-                            &format!("store-yours-{id}"),
-                            width,
-                            Face {
-                                seed: &format!("local:{id}"),
-                                name: &item.name,
-                                line: Some((format!("Version {}", item.version), c.muted)),
-                                icon: self.shelf_icon_by_coordinate(item.coordinate.as_deref()),
-                            },
-                            div().child(div().truncate().child(status_text)),
-                            corner,
+                    ))
+            }));
+        let (drop_fill, drop_edge) = (c.accent_wash, c.accent);
+        let drop = div()
+            .id("store-import-zone")
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap(px(t.space.sm))
+            .mt(px(t.space.xl))
+            .p(px(t.space.xxl))
+            .corner(t, t.radius.lg)
+            .border(px(t.metrics.border))
+            .border_dashed()
+            .border_color(rgb(c.separator))
+            .on_drag_over::<ExternalPaths>(move |style, _, _, _| {
+                style.bg(rgb(drop_fill)).border_color(rgb(drop_edge))
+            })
+            .on_drop(cx.listener(|v, paths: &ExternalPaths, _, cx| {
+                if let [folder] = paths.paths() {
+                    v.import_folder(folder.clone(), cx);
+                } else {
+                    v.message = Some("Choose one extension folder at a time.".into());
+                    cx.notify();
+                }
+            }))
+            .child(
+                self.kit()
+                    .symbol("folder", t.metrics.symbol_action, Weight::Medium, c.muted),
+            )
+            .child(
+                div()
+                    .text_role(t, Text::Label)
+                    .child("Drop an extension folder here"),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(t.space.xs))
+                    .text_color(rgb(c.muted))
+                    .child("or")
+                    .child(
+                        self.link("store-import-folder", "choose one")
+                            .on_click(cx.listener(|v, _, window, cx| v.choose_folder(window, cx))),
+                    )
+                    .child("from your Mac"),
+            );
+        let steps = div()
+            .flex()
+            .gap(px(t.space.xl))
+            .mt(px(t.space.xl))
+            .children(
+                [
+                    ("Check the listing", "Review the name and description."),
+                    (
+                        "Checks run on their own",
+                        "Powermove checks the code and its access.",
+                    ),
+                    ("Live in seconds", "Share the link once it’s published."),
+                ]
+                .into_iter()
+                .enumerate()
+                .map(|(i, (title, copy))| {
+                    div()
+                        .flex()
+                        .flex_1()
+                        .gap(px(t.space.xs))
+                        .child(
+                            div()
+                                .text_role(t, Text::Headline)
+                                .text_color(rgb(c.muted))
+                                .child((i + 1).to_string()),
                         )
-                        .into_any_element();
-                    (key, card)
-                })
-                .collect();
-            self.grid(cards, width, across)
-        };
-        vec![self.section(self.heading("Made by you", None), made)]
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .child(div().text_role(t, Text::Label).child(title))
+                                .child(div().text_color(rgb(c.muted)).child(copy)),
+                        )
+                }),
+            );
+        vec![
+            title.into_any_element(),
+            rows.into_any_element(),
+            drop.into_any_element(),
+            steps.into_any_element(),
+        ]
     }
-    /// A made-here extension whose manifest can't be loaded: the card says
-    /// why, and offers no Publish and no switch until it is fixed (its "…"
-    /// still shows it in Finder).
-    fn broken_card(
-        &self,
-        item: &Yours,
-        why: &str,
-        width: f32,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let c = &self.tokens.colors;
-        let id = item.id.clone();
-        let issues = why
+
+    fn choose_folder(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if self.busy.is_some() {
+            return;
+        }
+        let Some(owner) = crate::platform::ns_window(window) else {
+            return;
+        };
+        let rx = crate::platform::choose_paths(&owner, true, false, &[], "Choose Extension Folder");
+        cx.spawn(async move |this, cx| {
+            if let Ok(mut paths) = rx.recv().await
+                && let Some(path) = paths.pop()
+            {
+                let _ = this.update(cx, |v, cx| v.import_folder(path, cx));
+            }
+        })
+        .detach();
+    }
+
+    fn import_folder(&mut self, folder: PathBuf, cx: &mut Context<Self>) {
+        if self.busy.is_some() {
+            return;
+        }
+        self.busy = Some("import-folder".into());
+        self.message = None;
+        let profile = self.services.profile.clone();
+        self.run(move |_| {
+            Reply::Done(
+                crate::publish::import_folder(&profile, &folder)
+                    .map(|name| format!("{name} is ready in Made by you."))
+                    .unwrap_or_else(|error| error),
+            )
+        });
+        cx.notify();
+    }
+
+    fn broken_action(&self, item: &Yours, cx: &mut Context<Self>) -> AnyElement {
+        let issues = item
+            .broken
+            .as_deref()
+            .unwrap_or_default()
             .lines()
             .map(|line| format!("• {line}"))
             .collect::<Vec<_>>()
             .join("\n");
-        let details = self
-            .button(format!("store-issues-{id}"), "Details…", true, false)
+        self.button(format!("store-issues-{}", item.id), "Details…", true, false)
             .aria_label(format!("Manifest issues for {}", item.name))
             .on_click(cx.listener(move |_, _, window, _| {
                 if let Some(owner) = crate::platform::ns_window(window) {
@@ -3369,36 +3719,10 @@ impl StoreWindow {
                     .notice()
                     .sheet(&owner);
                 }
-            }));
-        let corner = self.card_corner(
-            CardMenu {
-                id: id.clone(),
-                name: item.name.clone(),
-                repo: None,
-                yours: true,
-                published: false,
-                coordinate: None,
-                switch_in_menu: false,
-            },
-            Some(details.into_any_element()),
-            cx,
-        );
-        self.frame(
-            &format!("store-yours-{id}"),
-            width,
-            Face {
-                seed: &format!("local:{id}"),
-                name: &item.name,
-                line: Some(("Needs attention".to_owned(), c.warning)),
-                icon: None,
-            },
-            div()
-                .text_color(rgb(c.warning))
-                .child(div().truncate().child(broken_status(why))),
-            corner,
-        )
-        .into_any_element()
+            }))
+            .into_any_element()
     }
+
     /// An extension's page (S076): its head (art, name, what it does, who
     /// made it, and the action at the trailing edge), then About and a card
     /// of facts and one of versions, each under a small label as v1.2.0's.
@@ -3521,6 +3845,9 @@ impl StoreWindow {
             }
             Load::Ready(detail) => detail,
         };
+        if let Some(owner_view) = self.owner_view(detail, cx) {
+            return vec![back.into_any_element(), owner_view.into_any_element()];
+        }
         // The one action, then Uninstall for an install.
         let action = self.action(detail);
         let installed = self
@@ -3532,7 +3859,7 @@ impl StoreWindow {
             DetailAction::Install | DetailAction::InstallAndSetUp | DetailAction::Update => {
                 self.services.source.is_some() && self.busy.is_none()
             }
-            DetailAction::TurnOn => self.busy.is_none(),
+            DetailAction::TurnOn | DetailAction::Trust | DetailAction::SetUp => self.busy.is_none(),
             _ => false,
         };
         let primary = matches!(
@@ -3557,7 +3884,20 @@ impl StoreWindow {
         let mut button = self
             .button("store-action", label, can_act, primary)
             .rounded_full();
-        if action == DetailAction::TurnOn && can_act {
+        if action == DetailAction::SetUp && can_act {
+            if let Some(item) = installed.clone() {
+                let declarations = detail.setup_values.clone();
+                button = button.on_click(cx.listener(move |v, _, window, cx| {
+                    v.setup_values(&item, &declarations, window, cx)
+                }));
+            }
+        } else if action == DetailAction::Trust && can_act {
+            if let Some(item) = installed.clone() {
+                button = button.on_click(
+                    cx.listener(move |v, _, window, cx| v.confirm_trust(&item, window, cx)),
+                );
+            }
+        } else if action == DetailAction::TurnOn && can_act {
             let id = installed
                 .as_ref()
                 .map(|item| item.id.clone())
@@ -3656,9 +3996,7 @@ impl StoreWindow {
                         cx.notify();
                     })),
                 )
-                .when(self.show_versions, |d| {
-                    d.child(self.version_rows(detail, cx))
-                })
+                .when(self.show_versions, |d| d.child(self.version_rows(detail)))
         });
         let mut details = div().flex().flex_col().child(
             div()
@@ -3697,10 +4035,21 @@ impl StoreWindow {
         if let Some(origin) = &listing.forked_from {
             details = details.child(self.detail_fact("Forked from", div().child(origin.clone())));
         }
+        if let Some(item) = installed.filter(|item| !item.broken && !self.needs_trust(&item.id))
+            && !detail.setup_values.is_empty()
+        {
+            let declarations = detail.setup_values.clone();
+            details = details.child(self.detail_fact(
+                "Setup values",
+                self.link("store-setup", "Set Up…").on_click(cx.listener(
+                    move |v, _, window, cx| {
+                        v.setup_values(&item, &declarations, window, cx);
+                    },
+                )),
+            ));
+        }
         let sidebar_width = t.metrics.value_column * 2.;
-        let width =
-            (f32::from(window.viewport_size().width) - t.settings.sidebar - 2. * t.space.xxl)
-                .clamp(0., t.metrics.store_column);
+        let width = self.content_width(window);
         let stack = width < sidebar_width * 2. + t.space.xxl;
         let preview_width = if stack {
             width
@@ -3875,7 +4224,7 @@ impl StoreWindow {
             )
     }
 
-    fn version_rows(&self, detail: &Detail, _cx: &mut Context<Self>) -> Div {
+    fn version_rows(&self, detail: &Detail) -> Div {
         let t = &self.tokens;
         div()
             .flex()
@@ -4057,6 +4406,7 @@ impl Render for StoreWindow {
         self.transitions
             .frame(loading.then_some(kind), &self.tokens, window);
         self.ensure_switches(window, cx);
+        self.ensure_publish_fields(window, cx);
         self.frame_kit = Some(Kit::new(
             &self.tokens,
             &self.motion,
@@ -4065,6 +4415,9 @@ impl Render for StoreWindow {
             cx,
         ));
         let t = self.tokens.clone();
+        if self.publishing.is_some() {
+            return self.render_publish_page(window, cx).into_any_element();
+        }
         let content = if let Some((listing, load)) = &self.detail {
             div().children(self.detail_view(listing, load, window, cx))
         } else {
@@ -4134,7 +4487,11 @@ impl Render for StoreWindow {
             .flex_1()
             .min_h(px(0.))
             .overflow_y_scroll()
-            .track_scroll(&self.scroll)
+            .track_scroll(if self.detail.is_some() {
+                &self.detail_scroll
+            } else {
+                &self.scroll
+            })
             // v1.2.0's page starts 48 pt down.
             .pt(px(t.space.section + t.space.xl))
             .pb(px(t.space.section * 2.))
@@ -4169,29 +4526,9 @@ impl Render for StoreWindow {
             .child(self.kit().settle())
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::on_key))
+            .into_any_element()
     }
 }
-/// A card's art seed, name, the line under it (text and ink), and optional icon.
-struct Face<'a> {
-    seed: &'a str,
-    name: &'a str,
-    line: Option<(String, u32)>,
-    icon: Option<Arc<Image>>,
-}
-/// v1.2.0's search field: 280 pt, narrower in a narrow window.
-const SEARCH: f32 = 280.;
-const SEARCH_ROOM: f32 = 320.;
-const SEARCH_LEAST: f32 = 160.;
-/// v1.2.0's card: 14 pt around a 44 pt tile holding 30 pt of art; one card
-/// to a row below 640 pt of column.
-const CARD_PAD: f32 = 14.;
-const CARD_HEIGHT: f32 = 84.;
-const TILE: f32 = 44.;
-const ART: f32 = 30.;
-const NARROW: f32 = 640.;
-/// An extension page's art, and the key column of its facts.
-const FACT_KEY: f32 = 120.;
-
 /// A listing's artwork when it has none: two hues fixed by its repository
 /// (v1.2.0's `artFor`), as a diagonal ramp.
 pub(crate) fn art(seed: &str) -> (u32, u32) {
@@ -4336,5 +4673,24 @@ mod redesign_tests {
         assert_eq!(kind_counts(&[listing, other]), [0, 0, 1, 0, 0, 0, 0]);
         assert_eq!(short_count(2_400), "2.4k");
         assert_eq!(short_count(1_000), "1k");
+    }
+}
+
+#[cfg(test)]
+impl StoreWindow {
+    pub(crate) fn store_capture_publish(&mut self, failed: bool, in_list: bool, progress: bool) {
+        self.page = Page::MadeByYou;
+        self.publishing = Some(PublishPage::fixture(
+            &self.services.profile,
+            failed,
+            in_list,
+            progress,
+        ));
+    }
+
+    pub(crate) fn store_capture_owner(&mut self, listing: Listing, cx: &mut Context<Self>) {
+        self.page = Page::MadeByYou;
+        self.just_published = Some(listing.coordinate());
+        self.open_detail(listing, cx);
     }
 }

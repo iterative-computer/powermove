@@ -56,6 +56,54 @@ pub(crate) fn values(
     values
 }
 
+/// Keychain keys for Store settings written on this Mac. The profile hash
+/// keeps Scratch and the normal library from sharing each other's values.
+fn store_account(profile: &Path, id: &str) -> String {
+    let profile = profile
+        .canonicalize()
+        .unwrap_or_else(|_| profile.to_owned());
+    let digest = blake3::hash(profile.as_os_str().as_encoded_bytes());
+    format!("store:{digest}:{id}")
+}
+
+pub(crate) fn store_values(
+    profile: &Path,
+    id: &str,
+    service: &str,
+    items: &Items,
+) -> BTreeMap<String, String> {
+    items(service, &store_account(profile, id))
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default()
+}
+
+pub(crate) fn save_store_values(
+    profile: &Path,
+    id: &str,
+    values: Vec<(String, String)>,
+) -> Result<(), String> {
+    static WRITES: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = WRITES
+        .lock()
+        .map_err(|_| "Powermove couldn’t save extension settings.")?;
+    let service = own_service();
+    let account = store_account(profile, id);
+    let read = crate::cloud::keychain::read(&service, &account)
+        .map_err(|_| "Powermove couldn’t open extension settings in Keychain.")?;
+    let mut saved: BTreeMap<String, String> = match read {
+        Some(bytes) => serde_json::from_slice(&bytes)
+            .map_err(|_| "Powermove couldn’t read extension settings.")?,
+        None => BTreeMap::new(),
+    };
+    saved.extend(values);
+    let bytes =
+        serde_json::to_vec(&saved).map_err(|_| "Powermove couldn’t read extension settings.")?;
+    crate::cloud::keychain::write(&service, &account, &bytes)
+        .map_err(|_| "Powermove couldn’t save extension settings in Keychain.")?;
+    pm_compat_runner::host::reload_all(id);
+    Ok(())
+}
+
 /// The env key the provenance file gives extension folder `id`.
 fn env_key(profile: &Path, id: &str) -> Option<String> {
     let text = std::fs::read_to_string(profile.join("extensions-provenance.json")).ok()?;

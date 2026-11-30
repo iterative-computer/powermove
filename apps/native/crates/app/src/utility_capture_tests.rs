@@ -4,6 +4,14 @@ pub(crate) fn capture<V: Render + 'static>(
     name: &str,
     make: impl FnOnce(&mut Window, &mut App) -> Entity<V>,
 ) {
+    capture_with_hover(name, None, make);
+}
+
+pub(crate) fn capture_with_hover<V: Render + 'static>(
+    name: &str,
+    hover: Option<&str>,
+    make: impl FnOnce(&mut Window, &mut App) -> Entity<V>,
+) {
     let Ok(dir) = std::env::var("PM_UTILITY_CAPTURE") else {
         return;
     };
@@ -32,6 +40,11 @@ pub(crate) fn capture<V: Render + 'static>(
     let m = t.metrics;
     let (w, h) = if name.starts_with("tasks") {
         (m.palette_width, m.palette_height)
+    } else if name.starts_with("store-redesign") {
+        (
+            m.store_column + t.settings.sidebar + t.space.xxl * 2.,
+            m.min_height + t.space.section * 4.,
+        )
     } else if name.starts_with("store") {
         (m.min_width, m.min_height)
     } else if name == "welcome" {
@@ -43,6 +56,21 @@ pub(crate) fn capture<V: Render + 'static>(
     for _ in 0..20 {
         cx.run_until_parked();
         std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    if let Some(selector) = hover {
+        let bounds = cx
+            .debug_bounds(window.into(), selector)
+            .unwrap()
+            .expect("hover target");
+        cx.simulate_event(
+            window.into(),
+            MouseMoveEvent {
+                position: bounds.center(),
+                ..Default::default()
+            },
+        );
+        cx.advance_clock(std::time::Duration::from_secs(1));
+        cx.run_until_parked();
     }
     cx.capture_screenshot(window.into())
         .unwrap()
@@ -101,13 +129,21 @@ impl Render for SettingsFrame {
 #[ignore = "writes synthetic review captures"]
 fn capture_delete_toast() {
     capture("delete-toast", |_, cx| {
-        let toast = cx.new(|cx| crate::action_toast::ToastView::new("Deleted Launch Film".into(), |_| {}, cx));
+        let toast = cx.new(|cx| {
+            crate::action_toast::ToastView::new("Deleted Launch Film".into(), |_| {}, cx)
+        });
         cx.new(|_| ToastFrame { toast })
     });
 }
-struct ToastFrame { toast: Entity<crate::action_toast::ToastView> }
+struct ToastFrame {
+    toast: Entity<crate::action_toast::ToastView>,
+}
 impl Render for ToastFrame {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        div().size_full().relative().bg(rgb(pm_shell::tokens().colors.panel)).child(self.toast.clone())
+        div()
+            .size_full()
+            .relative()
+            .bg(rgb(pm_shell::tokens().colors.panel))
+            .child(self.toast.clone())
     }
 }

@@ -620,6 +620,15 @@ pub struct Release {
     pub permissions: Option<Vec<String>>,
     pub link_hosts: Option<Vec<String>>,
 }
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct SetupValue {
+    pub key: String,
+    pub label: String,
+    #[serde(default)]
+    pub secret: bool,
+    pub hint: Option<String>,
+}
+
 /// A detail page: the listing, its about text and every release, newest first
 /// as the Store sends them.
 #[derive(Debug, Clone, PartialEq)]
@@ -631,6 +640,7 @@ pub struct Detail {
     pub link_hosts: Vec<String>,
     /// The latest release declares values a person sets up.
     pub declares_values: bool,
+    pub setup_values: Vec<SetupValue>,
     pub releases: Vec<Release>,
 }
 impl Detail {
@@ -671,6 +681,13 @@ impl Detail {
                 .and_then(|m| m.get("vars"))
                 .and_then(Value::as_array)
                 .is_some_and(|v| !v.is_empty()),
+            setup_values: manifest
+                .and_then(|m| m.get("vars"))
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|value| serde_json::from_value(value.clone()).ok())
+                .collect(),
             releases: releases
                 .iter()
                 .filter_map(|r| {

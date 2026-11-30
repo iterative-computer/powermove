@@ -26,8 +26,8 @@ pub struct Prepared {
     root: File,
     /// Its files as `prepare` read and checked them: what publishes.
     inputs: Vec<Input>,
-    /// The release the next one follows (repository, release, commit).
-    existing: Option<(String, String, Option<String>)>,
+    /// The repository and its latest commit, when updating a listing.
+    existing: Option<(String, Option<String>)>,
 }
 /// The frozen release a confirmation names.
 pub struct Frozen {
@@ -156,7 +156,12 @@ fn names(dir: &File) -> std::io::Result<Vec<(String, u8)>> {
 /// Every regular file under the held folder (links, dot names and
 /// `node_modules` are skipped; nothing is reached through a link).
 fn read_folder(root: &File) -> Result<Vec<Input>, String> {
-    fn walk(dir: &File, prefix: &str, out: &mut Vec<Input>) -> std::io::Result<()> {
+    fn walk(
+        dir: &File,
+        prefix: &str,
+        out: &mut Vec<Input>,
+        total: &mut usize,
+    ) -> std::io::Result<()> {
         for (entry, kind) in names(dir)? {
             if entry.starts_with('.') || entry == "node_modules" || kind == libc::DT_LNK {
                 continue;
@@ -173,23 +178,45 @@ fn read_folder(root: &File) -> Result<Vec<Input>, String> {
                     &open_at(dir, &c, libc::O_RDONLY | libc::O_DIRECTORY)?,
                     &format!("{path}/"),
                     out,
+                    total,
                 )?;
             } else if kind == libc::DT_REG {
                 // Opened without following a link, then checked by its
                 // descriptor: a file swapped for a link or a folder fails.
-                let mut file = open_at(dir, &c, libc::O_RDONLY | libc::O_NONBLOCK)?;
+                let file = open_at(dir, &c, libc::O_RDONLY | libc::O_NONBLOCK)?;
                 if !file.metadata()?.is_file() {
                     return Err(std::io::ErrorKind::InvalidInput.into());
                 }
                 let mut bytes = Vec::new();
-                file.read_to_end(&mut bytes)?;
+                file.take((publish_tree::MAX_FILE_BYTES + 1) as u64)
+                    .read_to_end(&mut bytes)?;
+                *total += bytes.len();
+                if bytes.len() > publish_tree::MAX_FILE_BYTES
+                    || *total > publish_tree::MAX_TREE_BYTES
+                    || out.len() == publish_tree::MAX_FILES
+                {
+                    let problem = if bytes.len() > publish_tree::MAX_FILE_BYTES {
+                        publish_tree::SnapshotProblem::FileTooLarge
+                    } else if out.len() == publish_tree::MAX_FILES {
+                        publish_tree::SnapshotProblem::TooManyFiles
+                    } else {
+                        publish_tree::SnapshotProblem::TreeTooLarge
+                    };
+                    return Err(std::io::Error::other(problem.text(&path)));
+                }
                 out.push(Input { path, bytes });
             }
         }
         Ok(())
     }
     let mut out = Vec::new();
-    walk(root, "", &mut out).map_err(|_| UNREADABLE.to_owned())?;
+    walk(root, "", &mut out, &mut 0).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::Other {
+            error.to_string()
+        } else {
+            UNREADABLE.into()
+        }
+    })?;
     out.sort_by(|a, b| a.path.cmp(&b.path));
     Ok(out)
 }
@@ -243,6 +270,49 @@ fn provenance(profile: &Path) -> Value {
         .and_then(|b| serde_json::from_slice(&b).ok())
         .unwrap_or_else(|| json!({}))
 }
+fn change_provenance(profile: &Path, change: impl FnOnce(&mut Value)) -> std::io::Result<()> {
+    use std::io::Write as _;
+    static WRITES: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = WRITES
+        .lock()
+        .map_err(|_| std::io::Error::other("extension provenance is busy"))?;
+    let path = profile.join("extensions-provenance.json");
+    let mut value = match std::fs::read(&path) {
+        Ok(bytes) => serde_json::from_slice::<Value>(&bytes)?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => json!({}),
+        Err(error) => return Err(error),
+    };
+    if !value.is_object() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "invalid extension provenance",
+        ));
+    }
+    change(&mut value);
+    let mut file = tempfile::NamedTempFile::new_in(profile)?;
+    serde_json::to_writer_pretty(&mut file, &value)?;
+    file.flush()?;
+    file.persist(path)?;
+    Ok(())
+}
+
+pub(crate) fn trust_store_extension(profile: &Path, id: &str) -> Result<(), String> {
+    if !pm_compat_runner::manifest::extension_id(id) {
+        return Err("That extension isn’t on this Mac.".into());
+    }
+    let folder = open_folder(profile, id)?;
+    open_at(
+        &folder,
+        &name(pm_compat_runner::store_host::STORE_MARKER).map_err(|_| UNREADABLE)?,
+        libc::O_RDONLY | libc::O_NONBLOCK,
+    )
+    .map_err(|_| "That Store extension isn’t on this Mac.")?;
+    change_provenance(profile, |record| record[id]["trusted"] = json!(true))
+        .map_err(|_| "Powermove couldn’t save your choice.".to_owned())?;
+    pm_compat_runner::host::reload_all(id);
+    Ok(())
+}
+
 fn bump(version: &str) -> String {
     let mut parts: Vec<u64> = version.split('.').filter_map(|p| p.parse().ok()).collect();
     if parts.len() != 3 {
@@ -321,15 +391,15 @@ pub fn prepare(
             .and_then(|r| r["commitSha"].as_str())
             .or(record["commitSha"].as_str())
             .map(str::to_owned);
-        (
-            d["repoId"].as_str().unwrap_or_default().to_owned(),
-            latest,
-            commit,
-        )
+        (d["repoId"].as_str().unwrap_or_default().to_owned(), commit)
     });
     let last_version = detail
         .as_ref()
-        .and_then(|d| d["latest"]["version"].as_str())
+        .and_then(|d| {
+            d["latest"]["version"]
+                .as_str()
+                .or_else(|| d["releases"][0]["version"].as_str())
+        })
         .map(str::to_owned);
     publish_tree::snapshot(&inputs).map_err(|(p, path)| p.text(&path))?;
     let checks = check(&inputs, &manifest);
@@ -342,8 +412,20 @@ pub fn prepare(
         },
         last_version,
         first_publish: detail.is_none(),
-        listing: json!({"name":manifest["name"],"tagline":manifest["description"].as_str().unwrap_or(""),
-            "category":category(&manifest)}),
+        listing: if let Some(detail) = &detail {
+            json!({"name":detail["name"],"tagline":detail["tagline"],"category":detail["category"],
+                "about":detail["about"],"licence":detail["licence"]})
+        } else {
+            let description = manifest["description"].as_str().unwrap_or("");
+            let tagline: String = description
+                .chars()
+                .scan(0, |count, ch| {
+                    *count += ch.len_utf16();
+                    (*count <= 160).then_some(ch)
+                })
+                .collect();
+            json!({"name":manifest["name"],"tagline":tagline,"category":category(&manifest),"about":description})
+        },
         blocked_findings: checks.blocked,
         permission_findings: checks.permissions,
         waivable_findings: checks.waivable,
@@ -367,6 +449,72 @@ pub fn prepare(
         existing,
     })
 }
+pub(crate) fn local_tree_changed(profile: &Path, id: &str, published_tree: &str) -> bool {
+    open_folder(profile, id)
+        .and_then(|root| read_folder(&root))
+        .and_then(|inputs| {
+            publish_tree::snapshot(&inputs).map_err(|(problem, path)| problem.text(&path))
+        })
+        .is_ok_and(|snapshot| snapshot.tree_sha != published_tree)
+}
+
+/// Admit a folder through the same bounded snapshot rules as publishing.
+pub(crate) fn import_folder(profile: &Path, selected: &Path) -> Result<String, String> {
+    use std::os::unix::ffi::OsStrExt;
+    let parent = selected.parent().ok_or(UNREADABLE)?;
+    let folder = selected.file_name().ok_or(UNREADABLE)?;
+    let parent = File::open(parent).map_err(|_| UNREADABLE)?;
+    let root = open_at(
+        &parent,
+        &CString::new(folder.as_bytes()).map_err(|_| UNREADABLE)?,
+        libc::O_RDONLY | libc::O_DIRECTORY,
+    )
+    .map_err(|_| UNREADABLE)?;
+    if open_at(
+        &root,
+        &name(pm_compat_runner::store_host::STORE_MARKER).map_err(|_| UNREADABLE)?,
+        libc::O_RDONLY,
+    )
+    .is_ok()
+    {
+        return Err("Only extensions made on this Mac can be published.".into());
+    }
+    let inputs = read_folder(&root)?;
+    let manifest = manifest_of(&inputs).ok_or("This folder needs a valid manifest.json.")?;
+    let manifest = pm_compat_runner::manifest::parse(&manifest)?;
+    let id = manifest["id"]
+        .as_str()
+        .ok_or("The extension needs an id in manifest.json.")?;
+    publish_tree::snapshot(&inputs).map_err(|(problem, path)| problem.text(&path))?;
+    let library = profile.join("extensions");
+    let install = || -> std::io::Result<()> {
+        std::fs::create_dir_all(&library)?;
+        let stage = tempfile::Builder::new()
+            .prefix(".store-import-")
+            .tempdir_in(&library)?;
+        let folder = stage.path().join(id);
+        std::fs::create_dir(&folder)?;
+        for input in inputs {
+            let path = folder.join(input.path);
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::write(path, input.bytes)?;
+        }
+        crate::project_extensions::rename_install(&folder, &library.join(id), false)
+    };
+    install().map_err(|error| {
+        if error.kind() == std::io::ErrorKind::AlreadyExists {
+            "An extension with that id is already on this Mac."
+        } else {
+            UNREADABLE
+        }
+        .to_owned()
+    })?;
+    pm_compat_runner::host::rescan_all();
+    Ok(manifest["name"].as_str().unwrap_or(id).to_owned())
+}
+
 /// A first listing's category, from what the manifest contributes.
 pub(crate) fn category(manifest: &Value) -> &'static str {
     let contributes = &manifest["contributes"];
@@ -424,7 +572,7 @@ pub fn freeze(prepared: &Prepared, form: &Value, now: u64) -> Result<Frozen, Str
     }
     let snap = publish_tree::snapshot(&inputs).map_err(|(p, path)| p.text(&path))?;
     let coordinate = prepared.plan.coordinate.clone();
-    let parent = prepared.existing.as_ref().and_then(|e| e.2.as_deref());
+    let parent = prepared.existing.as_ref().and_then(|e| e.1.as_deref());
     let commit = publish_tree::encode_commit(
         &snap.tree_sha,
         parent,
@@ -441,8 +589,15 @@ pub fn freeze(prepared: &Prepared, form: &Value, now: u64) -> Result<Frozen, Str
     });
     let mut body = form.clone();
     body["commitSha"] = json!(commit_sha);
-    if let Some((_, release, _)) = &prepared.existing {
-        body["basedOnReleaseId"] = json!(release);
+    if !prepared.plan.first_publish {
+        let plan = &prepared.plan.listing;
+        body["listing"] = json!({
+            "name": plan["name"], "tagline": plan["tagline"], "category": plan["category"],
+            "licence": plan["licence"].as_str().unwrap_or("MIT"),
+        });
+        if let Some(about) = plan["about"].as_str() {
+            body["listing"]["about"] = json!(about);
+        }
     }
     Ok(Frozen {
         coordinate,
@@ -456,17 +611,35 @@ pub fn freeze(prepared: &Prepared, form: &Value, now: u64) -> Result<Frozen, Str
         local_manifest,
     })
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Progress {
+    Uploading,
+    Publishing,
+}
+
 /// Uploads what the registry lacks, puts the release (again once if its
 /// objects were collected meanwhile), and records it on this Mac.
+#[cfg(test)]
 pub fn upload(
     http: &mut Http,
     profile: &Path,
     prepared: &Prepared,
     frozen: Frozen,
 ) -> Result<String, String> {
+    upload_with_progress(http, profile, prepared, frozen, |_| {})
+}
+
+pub(crate) fn upload_with_progress(
+    http: &mut Http,
+    profile: &Path,
+    prepared: &Prepared,
+    frozen: Frozen,
+    mut progress: impl FnMut(Progress),
+) -> Result<String, String> {
     let offline = |_| "Can’t reach the Store. Check your connection and try again.".to_owned();
     let mut release = None;
     for attempt in 0..2 {
+        progress(Progress::Uploading);
         let shas: Vec<&str> = frozen.objects.iter().map(|o| o.sha.as_str()).collect();
         let mut missing = std::collections::BTreeSet::new();
         for chunk in shas.chunks(1000) {
@@ -499,6 +672,7 @@ pub fn upload(
             "/v1/repos/{}/{}/releases",
             prepared.handle, prepared.plan.local_id
         );
+        progress(Progress::Publishing);
         match http.call("PUT", &path, Some(frozen.body.clone()), true) {
             Ok(answer) => {
                 release = Some(answer);
@@ -518,16 +692,14 @@ pub fn upload(
         .as_str()
         .unwrap_or_default()
         .to_owned();
-    let mut record = provenance(profile);
-    record[&prepared.plan.local_id]["published"] = json!({
-        "repoId": release["repo"]["repoId"], "releaseId": release_id,
-        "version": frozen.version, "commitSha": frozen.commit_sha,
-        "ownerPublisherId": prepared.publisher_id, "coordinate": frozen.coordinate,
-        "publishedTreeSha": frozen.tree_sha});
-    let _ = std::fs::write(
-        profile.join("extensions-provenance.json"),
-        serde_json::to_vec_pretty(&record).unwrap_or_default(),
-    );
+    let _ = change_provenance(profile, |record| {
+        record[&prepared.plan.local_id]["published"] = json!({
+            "repoId": release["repo"]["repoId"], "releaseId": release_id,
+            "version": frozen.version, "commitSha": frozen.commit_sha,
+            "ownerPublisherId": prepared.publisher_id, "coordinate": frozen.coordinate,
+            "publishedTreeSha": frozen.tree_sha
+        });
+    });
     // The published version goes back into manifest.json, unless it was
     // edited meanwhile (an edit wins).
     if let Some((before, after)) = frozen.local_manifest {
@@ -540,11 +712,11 @@ pub fn upload(
 }
 /// manifest.json in the held folder becomes `after` when it still reads
 /// `before`, through a temporary file renamed in that same folder.
-fn write_back_manifest(root: &File, before: &[u8], after: &[u8]) {
+fn write_back_manifest(root: &File, before: &[u8], after: &[u8]) -> bool {
     use std::io::Write;
     let (Ok(target), Ok(temporary)) = (name("manifest.json"), name(".manifest.json.publish"))
     else {
-        return;
+        return false;
     };
     let mut current = Vec::new();
     let unchanged = open_at(root, &target, libc::O_RDONLY | libc::O_NONBLOCK)
@@ -552,7 +724,7 @@ fn write_back_manifest(root: &File, before: &[u8], after: &[u8]) {
         .is_ok()
         && current == before;
     if !unchanged {
-        return;
+        return false;
     }
     // SAFETY: names are NUL-terminated; both are relative to the held folder.
     unsafe { libc::unlinkat(root.as_raw_fd(), temporary.as_ptr(), 0) };
@@ -562,16 +734,15 @@ fn write_back_manifest(root: &File, before: &[u8], after: &[u8]) {
         libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL,
     )
     .and_then(|mut f| f.write_all(after));
-    if written.is_ok() {
-        unsafe {
+    written.is_ok()
+        && unsafe {
             libc::renameat(
                 root.as_raw_fd(),
                 temporary.as_ptr(),
                 root.as_raw_fd(),
                 target.as_ptr(),
             )
-        };
-    }
+        } == 0
 }
 /// At most 64 parts and 24 MB per request (the registry's upload envelope).
 fn batches(parts: Vec<(String, Vec<u8>)>) -> Vec<Vec<(String, Vec<u8>)>> {
@@ -739,5 +910,167 @@ mod tests {
     #[test]
     fn prepare_icon_rejects_non_image_bytes() {
         assert!(prepare_icon_png(b"not an image").is_err());
+    }
+}
+
+/// Local drafts belong to this profile and follow the release they describe.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) struct SavedDraft {
+    pub draft: Draft,
+    pub last_version: Option<String>,
+}
+
+fn draft_path(profile: &Path, id: &str) -> Option<std::path::PathBuf> {
+    pm_compat_runner::manifest::extension_id(id)
+        .then(|| profile.join("store-drafts").join(format!("{id}.json")))
+}
+
+pub(crate) fn read_draft(profile: &Path, id: &str) -> Option<SavedDraft> {
+    serde_json::from_slice(&std::fs::read(draft_path(profile, id)?).ok()?).ok()
+}
+
+pub(crate) fn save_draft(profile: &Path, id: &str, draft: &SavedDraft) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let path = draft_path(profile, id).ok_or(std::io::ErrorKind::InvalidInput)?;
+    let parent = path.parent().ok_or(std::io::ErrorKind::InvalidInput)?;
+    std::fs::create_dir_all(parent)?;
+    let mut file = tempfile::NamedTempFile::new_in(parent)?;
+    serde_json::to_writer(&mut file, draft)?;
+    file.flush()?;
+    file.persist(path)?;
+    Ok(())
+}
+
+pub(crate) fn remove_draft(profile: &Path, id: &str) {
+    if let Some(path) = draft_path(profile, id) {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+impl Prepared {
+    pub(crate) fn file_count(&self) -> usize {
+        self.inputs.len()
+    }
+
+    pub(crate) fn source_line(&self, path: &str, line: u32) -> Option<String> {
+        let input = self.inputs.iter().find(|file| file.path == path)?;
+        let text = std::str::from_utf8(&input.bytes).ok()?;
+        Some(
+            text.lines()
+                .nth(line.checked_sub(1)? as usize)?
+                .trim()
+                .chars()
+                .take(200)
+                .collect(),
+        )
+    }
+
+    pub(crate) fn permissions(&self) -> Vec<String> {
+        manifest_of(&self.inputs)
+            .and_then(|manifest| {
+                Some(
+                    manifest["permissions"]
+                        .as_array()?
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_owned)
+                        .collect(),
+                )
+            })
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn declare_permission(&self, permission: &str) -> Result<(), String> {
+        if !matches!(permission, "clipboard" | "network" | "full-access") {
+            return Err("Open manifest.json to declare this permission.".into());
+        }
+        let input = self
+            .inputs
+            .iter()
+            .find(|input| input.path == "manifest.json")
+            .ok_or(UNREADABLE)?;
+        let mut manifest: Value = serde_json::from_slice(&input.bytes).map_err(|_| UNREADABLE)?;
+        let api = manifest["apiVersion"].as_u64().unwrap_or(1);
+        if api < 3 || permission == "full-access" {
+            return Err("Review this change in manifest.json before declaring it.".into());
+        }
+        if !manifest["permissions"].is_array() {
+            manifest["permissions"] = json!([]);
+        }
+        if let Some(permissions) = manifest["permissions"].as_array_mut()
+            && !permissions.iter().any(|value| value == permission)
+        {
+            permissions.push(json!(permission));
+        }
+        let updated = publish_tree::manifest_text(&manifest);
+        if write_back_manifest(&self.root, &input.bytes, updated.as_bytes()) {
+            pm_compat_runner::host::rescan_all();
+            Ok(())
+        } else {
+            Err("manifest.json has changed. Check again before declaring this permission.".into())
+        }
+    }
+}
+
+pub(crate) fn edit_listing(
+    http: &mut Http,
+    coordinate: &str,
+    listing: Value,
+) -> Result<(), String> {
+    http.call(
+        "PATCH",
+        &format!("/v1/repos/{coordinate}"),
+        Some(json!({"listing": listing})),
+        true,
+    )
+    .map(|_| ())
+    .map_err(|error| explain(&error.to_string()))
+}
+
+pub(crate) fn withdraw(http: &mut Http, coordinate: &str, version: &str) -> Result<(), String> {
+    http.call(
+        "POST",
+        &format!("/v1/repos/{coordinate}/releases/{version}/yank"),
+        Some(json!({})),
+        true,
+    )
+    .map(|_| ())
+    .map_err(|error| explain(&error.to_string()))
+}
+
+#[cfg(test)]
+pub(crate) fn store_publish_fixture(profile: &Path, needs_fix: bool) -> Prepared {
+    let plan = Plan {
+        local_id: "spectrum".into(),
+        coordinate: "fixture/spectrum".into(),
+        suggested_version: "1.0.0".into(),
+        last_version: None,
+        first_publish: true,
+        listing: json!({"name":"Spectrum", "tagline":"Split light into bands of colour.", "category":"effects"}),
+        blocked_findings: vec![],
+        permission_findings: if needs_fix {
+            vec![
+                json!({"path":"index.ts", "line":1, "needs":"network", "text":"Declare network access in manifest.json, or remove the network call."}),
+            ]
+        } else {
+            vec![]
+        },
+        waivable_findings: vec![],
+        sandbox: if needs_fix {
+            SandboxState::Failed
+        } else {
+            SandboxState::Passed
+        },
+    };
+    Prepared {
+        plan,
+        handle: "fixture".into(),
+        publisher_id: "synthetic".into(),
+        root: File::open(profile).unwrap(),
+        inputs: vec![Input {
+            path: "index.ts".into(),
+            bytes: b"// Extension fixture".to_vec(),
+        }],
+        existing: None,
     }
 }

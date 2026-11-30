@@ -1812,3 +1812,97 @@ fn store_window_fetches_and_caches_listing_icons_and_omits_new_shelf() {
         matches!(v.detail, Some((_, crate::store_window::Load::Ready(_))))
     });
 }
+
+#[::core::prelude::v1::test]
+#[ignore = "writes synthetic review captures"]
+fn capture_store_redesign() {
+    use crate::utility_capture_tests::{capture, capture_with_hover};
+    if std::env::var("PM_UTILITY_CAPTURE").is_err() {
+        return;
+    }
+    let f = fixture();
+    let profile = f.profile.path().canonicalize().unwrap();
+    let source = services(&f, true).source.unwrap();
+    store_install::install_from(
+        &source,
+        f.kernel.as_ref(),
+        &profile,
+        "native",
+        &store_install::Request {
+            release: GLOW_OLD,
+            repo: GLOW_REPO,
+            extension: "soft-glow",
+            version: "1.0.0",
+        },
+    )
+    .unwrap();
+    let made = profile.join("extensions/spectrum");
+    std::fs::create_dir_all(&made).unwrap();
+    std::fs::write(
+        made.join("manifest.json"),
+        r#"{"id":"spectrum","name":"Spectrum","author":"user","version":"1.0.0","apiVersion":3}"#,
+    )
+    .unwrap();
+    std::fs::write(made.join("index.ts"), "export default function() {}").unwrap();
+
+    for (name, page) in [
+        ("store-redesign-extensions", Page::Extensions),
+        ("store-redesign-installed", Page::Installed),
+        ("store-redesign-updates", Page::Updates),
+        ("store-redesign-made-by-you", Page::MadeByYou),
+    ] {
+        capture(name, |_, cx| {
+            cx.new(|cx| {
+                let mut view = StoreWindow::new(services(&f, true), pm_shell::tokens(), cx);
+                view.set_page(page, cx);
+                view
+            })
+        });
+    }
+
+    capture("store-redesign-filter-panels", |_, cx| {
+        cx.new(|cx| {
+            let mut view = StoreWindow::new(services(&f, true), pm_shell::tokens(), cx);
+            view.set_kind_filter(Some(2), cx);
+            view
+        })
+    });
+    for (name, hover, owner) in [
+        ("store-redesign-detail", None, false),
+        (
+            "store-redesign-sandbox-info",
+            Some("store-trust-info"),
+            false,
+        ),
+        ("store-redesign-owner", None, true),
+    ] {
+        capture_with_hover(name, hover, |_, cx| {
+            cx.new(|cx| {
+                let mut view = StoreWindow::new(services(&f, true), pm_shell::tokens(), cx);
+                let item =
+                    pm_services::surfaces::store::Listing::from_value(&listing(GLOW_REPO)).unwrap();
+                if owner {
+                    view.store_capture_owner(item, cx);
+                } else {
+                    view.open_detail(item, cx);
+                }
+                view
+            })
+        });
+    }
+
+    for (name, failed, in_list, progress) in [
+        ("store-redesign-publish-open", false, false, false),
+        ("store-redesign-publish-list-preview", false, true, false),
+        ("store-redesign-publish-check-expanded", true, false, false),
+        ("store-redesign-publishing", false, false, true),
+    ] {
+        capture(name, |_, cx| {
+            cx.new(|cx| {
+                let mut view = StoreWindow::new(services(&f, false), pm_shell::tokens(), cx);
+                view.store_capture_publish(failed, in_list, progress);
+                view
+            })
+        });
+    }
+}

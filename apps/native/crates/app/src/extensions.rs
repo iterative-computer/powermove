@@ -708,7 +708,12 @@ pub(crate) fn vars_source(profile: &std::path::Path) -> pm_compat_runner::VarsSo
                 .ok()
                 .flatten()
         };
-        crate::extension_vars::values(&profile, id, keys, &service, &items)
+        let mut values = crate::extension_vars::values(&profile, id, keys, &service, &items);
+        if !keys.is_empty() {
+            values.extend(crate::extension_vars::store_values(&profile, id, &service, &items)
+                .into_iter().filter(|(key, _)| keys.contains(key)));
+        }
+        values
     })
 }
 /// Window viewers and headless jobs decode the same realm snapshot.

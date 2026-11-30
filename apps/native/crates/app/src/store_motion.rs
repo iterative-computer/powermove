@@ -14,7 +14,6 @@ const SHIMMER_SECONDS: f32 = 1.6;
 
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum Skeleton {
-    Discover,
     Catalogue,
     Library,
     Detail,
@@ -26,7 +25,6 @@ pub(super) struct StoreMotion {
     placeholder: Option<Skeleton>,
     phase: f32,
     clock: Clock,
-    pub title: pm_shell::motion::RollingLabel,
 }
 
 impl Default for StoreMotion {
@@ -37,7 +35,6 @@ impl Default for StoreMotion {
             placeholder: None,
             phase: 0.,
             clock: Clock::default(),
-            title: Default::default(),
         }
     }
 }

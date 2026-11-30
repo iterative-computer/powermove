@@ -282,7 +282,7 @@ fn origin(directory: &Path, project: &str) -> std::io::Result<()> {
     fs::write(directory.join(ORIGIN), marker)
 }
 
-fn rename_install(source: &Path, destination: &Path, replace: bool) -> std::io::Result<()> {
+pub(crate) fn rename_install(source: &Path, destination: &Path, replace: bool) -> std::io::Result<()> {
     use std::{ffi::CString, os::unix::ffi::OsStrExt};
     let source = CString::new(source.as_os_str().as_bytes())?;
     let destination = CString::new(destination.as_os_str().as_bytes())?;
