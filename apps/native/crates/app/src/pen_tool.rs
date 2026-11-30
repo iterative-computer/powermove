@@ -465,6 +465,7 @@ impl GizmoSurface {
             return;
         }
         if mode_changed {
+            self.pen_conversion = None;
             self.host.vector_changed(cx);
         }
         if tool != Tool::Pen {
@@ -557,9 +558,14 @@ impl GizmoSurface {
                         .as_ref()
                         .filter(|p| p.preset)
                         .map(|pose| pose.layer.clone())
-                    && s.pen_conversion.as_ref() != Some(&(layer.clone(), revision))
                 {
-                    s.pen_conversion = Some((layer.clone(), revision));
+                    if s.pen_conversion.as_ref() == Some(&layer) {
+                        // Undo restores the preset. Leave editing so a read
+                        // cannot immediately convert the restored shape again.
+                        s.host.command("toolSelect", cx);
+                        return;
+                    }
+                    s.pen_conversion = Some(layer.clone());
                     let command = VectorCommand::ConvertShape {
                         layer_id: layer,
                         path_id: new_id("path"),
@@ -1089,6 +1095,7 @@ impl GizmoSurface {
 
     fn pen_snap(&mut self, at: [f64; 2], scale: f64, cx: &mut Context<Self>) -> [f64; 2] {
         if !self.snapping_enabled {
+            self.guides.clear();
             return at;
         }
         let targets = self.pen_snaps.as_deref().unwrap_or_default();
@@ -1099,7 +1106,9 @@ impl GizmoSurface {
             super::snap::DISTANCE / scale.max(0.02),
             [true; 2],
         );
-        if guides != self.guides && !guides.is_empty() {
+        let caught = guides.iter().map(|(_, target)| target);
+        let previous = self.guides.iter().map(|(_, target)| target);
+        if !guides.is_empty() && caught.ne(previous) {
             super::snap::haptic();
         }
         self.guides = guides;
@@ -1170,6 +1179,7 @@ impl GizmoSurface {
                 points, snap_from, ..
             } => {
                 let delta = if mods.platform {
+                    self.guides.clear();
                     delta
                 } else {
                     sub(
@@ -1403,12 +1413,13 @@ impl GizmoSurface {
     }
 
     pub(crate) fn has_path_key_selected(&self) -> bool {
-        self.active_animation().is_some_and(|(_, animation)| {
-            animation
-                .keys
-                .iter()
-                .any(|key| self.pen_keys.contains(&key.id))
-        })
+        self.pen_keys.len() == 1
+            && self.active_animation().is_some_and(|(_, animation)| {
+                animation
+                    .keys
+                    .iter()
+                    .any(|key| self.pen_keys.contains(&key.id))
+            })
     }
 
     fn morph_press(&self, at: [f64; 2], scale: f64) -> Option<PointerEdit> {
@@ -1917,7 +1928,11 @@ fn selected_vertices(pose: &PenPose, selection: &Selection) -> Vec<PointChange> 
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        DrawGesture, Drawing, Ghosts, Mirroring, PathMorph, PointChange, Selection, Side, Target,
+        Tool, Vertex, close_action, nearest_morph_point, overlay, pair_points, point_hit,
+        segment_hit, step_point,
+    };
 
     fn target(vertices: Vec<Vertex>) -> Target {
         Target {

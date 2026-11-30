@@ -4655,10 +4655,16 @@ fn vector_pen_finish_stays_ready_then_escape_returns_to_move(cx: &mut TestAppCon
     let kernel = s.rig.kernel.clone();
     let published = || kernel.published(PROJECT).unwrap().history.entries;
     let entries = published();
-    s.surface.update(&mut s.vcx, |g, cx| g.finish_pen(false, cx));
+    s.surface
+        .update(&mut s.vcx, |g, cx| g.finish_pen(false, cx));
     assert!(s.recorder.commands.borrow().is_empty());
-    assert_eq!(published(), entries, "finishing an open path has no undo entry");
-    s.surface.update(&mut s.vcx, |g, cx| g.finish_pen(false, cx));
+    assert_eq!(
+        published(),
+        entries,
+        "finishing an open path has no undo entry"
+    );
+    s.surface
+        .update(&mut s.vcx, |g, cx| g.finish_pen(false, cx));
     assert_eq!(s.recorder.commands.borrow().as_slice(), ["toolSelect"]);
     assert_eq!(published(), entries);
 }
@@ -4673,7 +4679,10 @@ fn vector_edit_points_insert_bend_and_cut_use_one_undo_step_each(cx: &mut TestAp
         s.refresh(cx);
     }
     s.surface.update(&mut s.vcx, |g, cx| g.finish_pen(true, cx));
-    assert_eq!(s.recorder.commands.borrow().last().map(String::as_str), Some("toolEditPoints"));
+    assert_eq!(
+        s.recorder.commands.borrow().last().map(String::as_str),
+        Some("toolEditPoints")
+    );
     let mode = |s: &mut Stage, cx: &mut TestAppContext, tool: Tool| {
         s.recorder.tool.set(Some(tool));
         s.refresh(cx);
@@ -4715,14 +4724,25 @@ fn vector_edit_points_key_then_nudge_adds_a_path_key(cx: &mut TestAppContext) {
     s.recorder.tool.set(Some(Tool::EditPoints));
     s.refresh(cx);
     let command = |s: &mut Stage, cx: &mut TestAppContext, command| {
-        s.surface.update(&mut s.vcx, |g, cx| g.point_key(command, cx));
+        s.surface
+            .update(&mut s.vcx, |g, cx| g.point_key(command, cx));
         s.refresh(cx);
     };
     command(&mut s, cx, PointKey::All);
     let key_values = |s: &Stage| {
         let layer = layer_value(&s.rig.kernel, "l0").unwrap();
-        let path = layer.get("masks").unwrap().as_array().unwrap()[0].get("path").unwrap();
-        path.get("p").unwrap().get("path").unwrap().get("kf").unwrap().as_array().unwrap().clone()
+        let path = layer.get("masks").unwrap().as_array().unwrap()[0]
+            .get("path")
+            .unwrap();
+        path.get("p")
+            .unwrap()
+            .get("path")
+            .unwrap()
+            .get("kf")
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .clone()
     };
     command(&mut s, cx, PointKey::Key);
     assert_eq!(key_values(&s).len(), 1);
@@ -4733,8 +4753,21 @@ fn vector_edit_points_key_then_nudge_adds_a_path_key(cx: &mut TestAppContext) {
     assert_eq!(keys.len(), 2);
     for index in 0..2 {
         let x = |key: usize| {
-            keys[key].get("v").unwrap().get("contours").unwrap().as_array().unwrap()[0]
-                .get("points").unwrap().as_array().unwrap()[index].get("x").unwrap().as_f64().unwrap()
+            keys[key]
+                .get("v")
+                .unwrap()
+                .get("contours")
+                .unwrap()
+                .as_array()
+                .unwrap()[0]
+                .get("points")
+                .unwrap()
+                .as_array()
+                .unwrap()[index]
+                .get("x")
+                .unwrap()
+                .as_f64()
+                .unwrap()
         };
         assert_eq!(x(1) - x(0), 10.);
     }
@@ -4755,7 +4788,8 @@ fn vector_pen_undo_removes_the_last_point_and_keeps_drawing(cx: &mut TestAppCont
     for at in [[300., 100.], [400., 100.], [500., 100.]] {
         click(&mut s, cx, at);
     }
-    s.surface.update(&mut s.vcx, |g, cx| g.point_key(PointKey::Undo, cx));
+    s.surface
+        .update(&mut s.vcx, |g, cx| g.point_key(PointKey::Undo, cx));
     s.refresh(cx);
     assert_eq!(s.surface.read_with(&s.vcx, |g, _| g.pen_paths()), [2]);
     click(&mut s, cx, [500., 200.]);
@@ -4765,31 +4799,153 @@ fn vector_pen_undo_removes_the_last_point_and_keeps_drawing(cx: &mut TestAppCont
 
 #[gpui::test]
 fn vector_pen_adds_a_path_without_replacing_a_shape_preset(cx: &mut TestAppContext) {
-    let project = project_of("shape").replace(r#""d":{"w":100,"h":100}"#, r##""d":{"shape":"rect","color":"#b0d0e8","w":100,"h":100}"##);
+    let project = project_of("shape").replace(
+        r#""d":{"w":100,"h":100}"#,
+        r##""d":{"shape":"rect","color":"#b0d0e8","w":100,"h":100}"##,
+    );
     let mut s = stage_on(cx, &project);
     s.recorder.tool.set(Some(Tool::Pen));
     let before = s.rig.kernel.published(PROJECT).unwrap().history.entries;
     let pos = s.point_of([330., 100.]);
     s.vcx.simulate_click(pos, Modifiers::none());
     s.refresh(cx);
-    assert!(s.recorder.reports.borrow().is_empty(), "{:?}", s.recorder.reports.borrow());
+    assert!(
+        s.recorder.reports.borrow().is_empty(),
+        "{:?}",
+        s.recorder.reports.borrow()
+    );
     let paths = s.surface.read_with(&s.vcx, |g, _| g.pen_paths());
-    assert_eq!(paths, [4, 1], "the original rectangle and the new path coexist");
-    assert_eq!(s.rig.kernel.published(PROJECT).unwrap().history.entries, before + 1);
+    assert_eq!(
+        paths,
+        [4, 1],
+        "the original rectangle and the new path coexist"
+    );
+    assert_eq!(
+        s.rig.kernel.published(PROJECT).unwrap().history.entries,
+        before + 1
+    );
     s.undo(cx);
     let layer = layer_value(&s.rig.kernel, "l0").unwrap();
-    assert!(layer.get("d").unwrap().get("paths").is_none_or(|paths| paths.as_array().unwrap().is_empty()));
+    assert!(
+        layer
+            .get("d")
+            .unwrap()
+            .get("paths")
+            .is_none_or(|paths| paths.as_array().unwrap().is_empty())
+    );
 }
 
 #[gpui::test]
 fn vector_edit_points_opens_the_outline_of_a_shape_preset(cx: &mut TestAppContext) {
-    let project = project_of("shape").replace(r#""d":{"w":100,"h":100}"#, r##""d":{"shape":"ellipse","color":"#b0d0e8","w":100,"h":100}"##);
+    let project = project_of("shape").replace(
+        r#""d":{"w":100,"h":100}"#,
+        r##""d":{"shape":"ellipse","color":"#b0d0e8","w":100,"h":100}"##,
+    );
     let mut s = stage_on(cx, &project);
     s.recorder.tool.set(Some(Tool::EditPoints));
     s.refresh(cx);
-    assert!(s.recorder.reports.borrow().is_empty(), "{:?}", s.recorder.reports.borrow());
+    assert!(
+        s.recorder.reports.borrow().is_empty(),
+        "{:?}",
+        s.recorder.reports.borrow()
+    );
     assert_eq!(s.surface.read_with(&s.vcx, |g, _| g.pen_paths()), [4]);
     let layer = layer_value(&s.rig.kernel, "l0").unwrap();
-    let path = layer.get("d").unwrap().get("paths").unwrap().as_array().unwrap().first().unwrap();
+    let path = layer
+        .get("d")
+        .unwrap()
+        .get("paths")
+        .unwrap()
+        .as_array()
+        .unwrap()
+        .first()
+        .unwrap();
     assert!(pen_geometry(path).is_some_and(closed_somewhere));
+    s.undo(cx);
+    assert_eq!(
+        s.recorder.commands.borrow().last().map(String::as_str),
+        Some("toolSelect")
+    );
+    let restored = layer_value(&s.rig.kernel, "l0").unwrap();
+    assert!(
+        restored
+            .get("d")
+            .unwrap()
+            .get("paths")
+            .is_none_or(|value| value.as_array().unwrap().is_empty())
+    );
+}
+
+#[gpui::test]
+fn vector_pen_continues_from_the_first_end_of_an_open_path(cx: &mut TestAppContext) {
+    let mut s = stage(cx);
+    s.recorder.tool.set(Some(Tool::Pen));
+    let click = |s: &mut Stage, cx: &mut TestAppContext, at| {
+        let pos = s.point_of(at);
+        s.vcx.simulate_click(pos, Modifiers::none());
+        s.refresh(cx);
+    };
+    click(&mut s, cx, [300., 100.]);
+    click(&mut s, cx, [400., 100.]);
+    s.surface
+        .update(&mut s.vcx, |g, cx| g.finish_pen(false, cx));
+    let entries = s.rig.kernel.published(PROJECT).unwrap().history.entries;
+    click(&mut s, cx, [300., 100.]);
+    assert_eq!(
+        s.rig.kernel.published(PROJECT).unwrap().history.entries,
+        entries
+    );
+    click(&mut s, cx, [250., 100.]);
+    let layer = layer_value(&s.rig.kernel, "l0").unwrap();
+    let path = layer.get("masks").unwrap().as_array().unwrap()[0]
+        .get("path")
+        .unwrap();
+    let x: Vec<_> = pen_points(path)
+        .unwrap()
+        .iter()
+        .map(|p| p.get("x").unwrap().as_f64().unwrap())
+        .collect();
+    assert_eq!(x, [50., 100., 200.]);
+    assert_eq!(
+        s.rig.kernel.published(PROJECT).unwrap().history.entries,
+        entries + 1
+    );
+}
+
+#[gpui::test]
+fn vector_edit_points_marquee_publishes_selection_and_empty_click_exits(cx: &mut TestAppContext) {
+    let mut s = stage(cx);
+    s.recorder.tool.set(Some(Tool::Pen));
+    for at in [[300., 100.], [400., 140.], [515., 235.]] {
+        let pos = s.point_of(at);
+        s.vcx.simulate_click(pos, Modifiers::none());
+        s.refresh(cx);
+    }
+    s.recorder.tool.set(Some(Tool::EditPoints));
+    s.refresh(cx);
+    let origin = s.point_of([275., 85.]);
+    s.drag(cx, origin, point(px(155.), px(85.)), Modifiers::none());
+    let fact = s.surface.read_with(&s.vcx, |g, _| g.vector_facts(true).0);
+    assert_eq!(fact["layer"], "l0");
+    assert_eq!(fact["points"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        fact["matrix"],
+        serde_json::json!([1., 0., 0., 1., 200., 150.])
+    );
+    let pos = s.point_of([300., 100.]);
+    let shift = Modifiers {
+        shift: true,
+        ..Modifiers::none()
+    };
+    s.vcx.simulate_click(pos, shift);
+    s.refresh(cx);
+    let fact = s.surface.read_with(&s.vcx, |g, _| g.vector_facts(true).0);
+    assert_eq!(fact["points"].as_array().unwrap().len(), 1);
+    let pos = s.point_of([60., 40.]);
+    s.vcx.simulate_click(pos, Modifiers::none());
+    s.refresh(cx);
+    assert_eq!(
+        s.recorder.commands.borrow().last().map(String::as_str),
+        Some("toolSelect")
+    );
 }

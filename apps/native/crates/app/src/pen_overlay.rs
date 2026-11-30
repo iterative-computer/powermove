@@ -506,7 +506,7 @@ impl GizmoSurface {
                         .child(mask),
                 );
             }
-            let narrow = self.bounds.size.width < px(640.);
+            let narrow = self.bounds.size.width < px(760.);
             if let Some(time) = self
                 .pen_added_key
                 .filter(|_| ghosts.is_some() && morph.is_none() && !narrow)
@@ -667,6 +667,7 @@ fn adjacent_keys(keys: &[PathKey], time: f64, show_next: bool) -> impl Iterator<
 
 fn pair_is_morph(a: &PathKey, b: &PathKey) -> bool {
     a.morph.is_some()
+        || a.geometry.name != b.geometry.name
         || a.contours.len() != b.contours.len()
         || a.contours.iter().zip(&b.contours).any(|(a, b)| {
             a.closed != b.closed
@@ -867,7 +868,7 @@ impl<'a> MorphPair<'a> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{PathKey, adjacent_keys};
 
     fn key(id: &str, time: f64) -> PathKey {
         PathKey {

@@ -265,3 +265,19 @@ pub(super) fn path_name(p: &pm_kernel::Published) -> String {
         .max();
     format!("Path {}", highest.unwrap_or(0).saturating_add(1))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{Prop, default_stroke};
+
+    #[test]
+    fn vector_pen_default_stroke_is_round_without_a_fill() {
+        let stroke = default_stroke();
+        assert_eq!(stroke.stroke_width, Some(6.));
+        assert_eq!(stroke.fill_enabled, Some(false));
+        let style = stroke.stroke_style.unwrap();
+        let round = Some(Prop::Static("round".into()));
+        assert_eq!(style.cap, round);
+        assert_eq!(style.join, round);
+    }
+}

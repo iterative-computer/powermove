@@ -601,7 +601,7 @@ pub struct GizmoSurface {
     pen_waiting: VecDeque<pen::PenInput>,
     pen_selection: Option<pen::Selection>,
     pen_target_request: Option<String>,
-    pen_conversion: Option<(String, u64)>,
+    pen_conversion: Option<String>,
     pen_ghosts: std::collections::BTreeMap<String, pen::Ghosts>,
     pen_space: bool,
     pen_snaps: Option<Vec<[f64; 2]>>,
