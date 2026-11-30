@@ -557,6 +557,17 @@ impl TimelineModel {
         }
     }
 
+    /// A layer picked in the viewer: its row comes into view (its groups
+    /// open) in whichever mode the timeline shows. A row already in view keeps
+    /// the scroll (`Scene::reveal_scroll`).
+    pub fn scroll_to_layer(&mut self, layer: String) {
+        if self.index.layer(&layer).is_none() {
+            return;
+        }
+        self.expand_ancestors(std::slice::from_ref(&layer));
+        self.reveal_serial += 1;
+        self.reveal_target = Some(RevealTarget::Layer(layer));
+    }
     /// Open the group chain even if the palette chose an already-selected layer.
     pub fn reveal_layer(&mut self, layer: String) {
         // Tracks show lanes and clips. The named layer has its own row in Layers.
