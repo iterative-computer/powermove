@@ -240,6 +240,9 @@ impl StoreWindow {
                     cx,
                 );
                 field.set_escape_cancels(true);
+                if key == Field::Notes {
+                    field.set_fill(true);
+                }
                 if key == Field::Version {
                     field.set_code(pm_design::MONO_FONT);
                 }
@@ -425,6 +428,8 @@ impl StoreWindow {
                     None,
                     Some("chevron.down"),
                 )
+                .w_full()
+                .justify_between()
                 .on_click(cx.listener(|v, _, window, cx| {
                     let current = v.publishing.as_ref().map(|p| p.draft.category.as_str());
                     let options = CATEGORIES
@@ -550,6 +555,10 @@ impl StoreWindow {
             .map(|field| field.clone().into_any_element())
             .unwrap_or_else(|| {
                 self.readonly_field(key.value(&page.draft), readonly)
+                    .when(key == Field::Version, |d| {
+                        d.font_family(pm_design::CODE_FONT)
+                    })
+                    .when(key == Field::Notes, |d| d.h_full().items_start())
                     .into_any_element()
             });
         div()
@@ -565,7 +574,11 @@ impl StoreWindow {
                     .child(title.to_owned())
                     .children(detail.map(|text| div().text_color(rgb(t.colors.muted)).child(text))),
             )
-            .child(control)
+            .child(
+                div()
+                    .when(key == Field::Notes, |d| d.h(px(t.metrics.field * 3.)))
+                    .child(control),
+            )
     }
 
     fn readonly_field(&self, text: &str, locked: bool) -> Stateful<Div> {
@@ -722,7 +735,11 @@ impl StoreWindow {
                     else { format!("{}.", lines.into_iter().map(|(line, _)| line).collect::<Vec<_>>().join(" · ")) }
                 }
                 (Check::Secrets, true, _) => "Remove possible keys or passwords from these files, or explain why a random string is safe.".into(),
-                (Check::Secrets, false, _) => format!("Checked {} files for keys and passwords.", prepared.file_count()),
+                (Check::Secrets, false, _) => {
+                    let count = prepared.file_count();
+                    let noun = if count == 1 { "file" } else { "files" };
+                    format!("Checked {count} {noun} for keys and passwords.")
+                }
             }
         };
         let id = format!("store-publish-check-{check:?}");
@@ -990,7 +1007,10 @@ impl StoreWindow {
                         )
                         .child(mock_get),
                 )
-                .child(self.preview_tile(&page.id, page.icon.clone(), content_width))
+                .child(
+                    self.preview_tile(&page.id, page.icon.clone(), content_width)
+                        .corner(t, t.radius.nested(t.radius.xl, t.space.lg)),
+                )
                 .child(
                     div()
                         .flex()

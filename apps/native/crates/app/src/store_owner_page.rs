@@ -30,7 +30,11 @@ impl StoreWindow {
                     format!(
                         "Live for everyone · {} · Published {}",
                         release.version,
-                        date.to_lowercase()
+                        if matches!(date.as_str(), "Today" | "Yesterday") {
+                            date.to_lowercase()
+                        } else {
+                            date
+                        }
                     )
                 }
             },

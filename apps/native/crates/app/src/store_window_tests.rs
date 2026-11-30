@@ -1857,6 +1857,7 @@ fn capture_store_redesign() {
         capture(name, |_, cx| {
             cx.new(|cx| {
                 let mut view = StoreWindow::new(services(&f, true), pm_shell::tokens(), cx);
+                view.store_capture_account();
                 view.set_page(page, cx);
                 view
             })
@@ -1866,6 +1867,7 @@ fn capture_store_redesign() {
     capture("store-redesign-filter-panels", |_, cx| {
         cx.new(|cx| {
             let mut view = StoreWindow::new(services(&f, true), pm_shell::tokens(), cx);
+            view.store_capture_account();
             view.set_kind_filter(Some(2), cx);
             view
         })
@@ -1882,6 +1884,7 @@ fn capture_store_redesign() {
         capture_with_hover(name, hover, |_, cx| {
             cx.new(|cx| {
                 let mut view = StoreWindow::new(services(&f, true), pm_shell::tokens(), cx);
+                view.store_capture_account();
                 let item =
                     pm_services::surfaces::store::Listing::from_value(&listing(GLOW_REPO)).unwrap();
                 if owner {

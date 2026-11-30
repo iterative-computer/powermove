@@ -181,6 +181,14 @@ fn kind_counts(items: &[Listing]) -> [usize; KINDS.len()] {
     counts
 }
 
+fn access_list(items: &[String]) -> String {
+    match items.split_last() {
+        Some((last, rest)) if !rest.is_empty() => format!("{} and {last}", rest.join(", ")),
+        Some((only, _)) => only.clone(),
+        None => String::new(),
+    }
+}
+
 fn short_count(count: u64) -> String {
     let (unit, suffix) = if count >= 1_000_000 {
         (1_000_000, "m")
@@ -386,6 +394,8 @@ pub struct StoreWindow {
     pub page: Page,
     pub query: String,
     search: Option<Entity<NativeControl>>,
+    #[cfg(test)]
+    capture_account: Option<&'static str>,
     pub focus: FocusHandle,
     pub shelves: Load<Vec<Shelf>>,
     catalog: Catalog,
@@ -490,6 +500,8 @@ impl StoreWindow {
             page: Page::Extensions,
             query: String::new(),
             search: None,
+            #[cfg(test)]
+            capture_account: None,
             focus: cx.focus_handle(),
             shelves,
             catalog: Catalog::default(),
@@ -2083,32 +2095,15 @@ impl StoreWindow {
             .text_color(rgb(self.tokens.colors.secondary))
             .child(text.to_string())
     }
-    /// A section's head: its name on the cards' text edge, and one quiet
-    /// action at the far edge.
-    fn heading(&self, text: &str, trailing: Option<AnyElement>) -> Div {
+    fn heading(&self, text: &str) -> Div {
         let t = &self.tokens;
         div()
-            .flex()
-            .flex_none()
-            .items_center()
-            .gap(px(t.space.md))
-            .h(px(t.metrics.row))
-            .mb(px(t.space.md))
-            .pl(px(t.space.md))
-            .child(
-                div()
-                    .id(SharedString::from(format!("store-head-{text}")))
-                    .flex_1()
-                    .min_w(px(0.))
-                    .truncate()
-                    .role(Role::Heading)
-                    .text_role(t, Text::Heading)
-                    .child(text.to_string()),
-            )
-            .children(trailing)
+            .px(px(t.space.sm))
+            .text_role(t, Text::Caption)
+            .text_color(rgb(t.colors.muted))
+            .child(text.to_owned())
     }
-    /// v1.2.0's empty section: a card saying what goes here, and the one
-    /// thing to do about it at its trailing edge.
+
     fn empty_card(&self, title: &str, body: &str, action: Option<AnyElement>) -> Div {
         let t = &self.tokens;
         div()
@@ -2549,7 +2544,7 @@ impl StoreWindow {
             .p(px(t.space.sm))
             .corner(t, t.radius.lg)
             .hover_style(|d| d.bg(rgb(c.fill)))
-            .child(tile)
+            .child(tile.corner(t, t.radius.nested(t.radius.lg, t.space.sm)))
             .child(
                 div()
                     .flex()
@@ -2619,6 +2614,9 @@ impl StoreWindow {
             Load::Ready(items) => items.as_slice(),
             _ => &[],
         };
+        let identity = crate::cloud::store_identity(cx);
+        #[cfg(test)]
+        let identity = identity.or_else(|| self.capture_account.map(str::to_owned));
         let updates = self.waiting_updates().count();
         let nav = |page, id: &'static str, label: &str, symbol: &str, count: Option<usize>| {
             let badge = page == Page::Updates;
@@ -2654,14 +2652,31 @@ impl StoreWindow {
             .p(px(Kit::SIDEBAR_INSET))
             .gap(px(t.space.xs))
             .when(!self.embedded, |d| d.bg(rgb(c.panel_secondary)))
-            .child(
-                div()
-                    .mb(px(t.space.md))
-                    .children(self.search.clone())
-                    .when(self.search.is_none(), |d| {
-                        d.child(div().text_color(rgb(c.muted)).child("Search extensions"))
-                    }),
-            )
+            .child(div().mb(px(t.space.md)).children(self.search.clone()).when(
+                self.search.is_none(),
+                |d| {
+                    d.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(t.space.xs))
+                            .h(px(t.metrics.control))
+                            .px(px(t.space.sm))
+                            .corner(t, t.radius.md)
+                            .bg(rgb(c.fill))
+                            .text_role(t, Text::Caption)
+                            .text_color(rgb(c.muted))
+                            .child(self.kit().symbol(
+                                "magnifyingglass",
+                                t.metrics.symbol_inline,
+                                Weight::Regular,
+                                c.muted,
+                            ))
+                            .child(div().flex_1().truncate().child("Search extensions"))
+                            .child(div().text_color(rgb(c.faint)).child("⌘K")),
+                    )
+                },
+            ))
             .child(nav(
                 Page::Extensions,
                 "store-extensions",
@@ -2703,7 +2718,7 @@ impl StoreWindow {
                 self.button("store-publish-start", "Publish an Extension", true, false)
                     .on_click(cx.listener(|v, _, _, cx| v.show_made_library(cx))),
             )
-            .children(crate::cloud::store_identity(cx).map(|handle| {
+            .children(identity.map(|handle| {
                 let initial = handle
                     .trim_start_matches('@')
                     .chars()
@@ -3060,6 +3075,9 @@ impl StoreWindow {
                         trust,
                         cx,
                     );
+                    let category = listing
+                        .as_ref()
+                        .map_or(item.category.as_str(), |listing| listing.category.as_str());
                     let problem = if item.broken {
                         Some("Can’t load")
                     } else if self.needs_trust(&item.id) {
@@ -3081,7 +3099,7 @@ impl StoreWindow {
                             .as_ref()
                             .map_or(item.tagline.as_str(), |listing| listing.tagline.as_str()),
                         div()
-                            .child(problem.unwrap_or(kind_label(&item.category)).to_owned())
+                            .child(problem.unwrap_or(kind_label(category)).to_owned())
                             .when(problem.is_some(), |d| d.text_color(rgb(t.colors.warning))),
                         false,
                         self.version_text(item.version.clone()),
@@ -3100,7 +3118,7 @@ impl StoreWindow {
         let mut sections = Vec::new();
         if !attention.is_empty() {
             sections.push(self.section(
-                self.heading("Needs attention", None),
+                self.heading("Needs attention"),
                 div().children(rows(&attention, cx)),
             ));
         }
@@ -3339,10 +3357,7 @@ impl StoreWindow {
             .flex_col()
             .gap(px(t.space.md))
             .children(items.into_iter().map(|item| self.update_card(item, cx)));
-        vec![self.section(
-            self.heading(&format!("Waiting for you · {count}"), None),
-            rows,
-        )]
+        vec![self.section(self.heading(&format!("WAITING FOR YOU · {count}")), rows)]
     }
 
     fn update_card(&self, item: &Installed, cx: &mut Context<Self>) -> Div {
@@ -3410,7 +3425,7 @@ impl StoreWindow {
             if added {
                 summary = summary.child(div().child(format!(
                     "This update asks for something new. It wants to {}.",
-                    item.update_facts.access.join(", ")
+                    access_list(&item.update_facts.access)
                 )));
             }
             if let Some(notes) = &item.update_facts.notes {
@@ -3492,7 +3507,7 @@ impl StoreWindow {
     fn made_rows(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let t = &self.tokens;
         let c = &t.colors;
-        let title = self.heading("MADE BY YOU", None);
+        let title = self.heading("MADE BY YOU");
         let rows = div()
             .flex()
             .flex_col()
@@ -4179,16 +4194,24 @@ impl StoreWindow {
         div().flex().flex_col().child(self.kit().separator()).child(
             div()
                 .flex()
-                .items_center()
-                .gap(px(t.space.lg))
+                .items_start()
+                .gap(px(t.space.sm))
                 .py(px(t.space.sm))
                 .child(
                     div()
-                        .flex_1()
+                        .flex_none()
+                        .w(relative(0.34))
                         .text_color(rgb(t.colors.muted))
                         .child(label.to_owned()),
                 )
-                .child(div().text_right().child(value)),
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .text_right()
+                        .whitespace_normal()
+                        .child(value),
+                ),
         )
     }
 
@@ -4706,6 +4729,10 @@ mod redesign_tests {
 
 #[cfg(test)]
 impl StoreWindow {
+    pub(crate) fn store_capture_account(&mut self) {
+        self.capture_account = Some("@fixture");
+    }
+
     pub(crate) fn store_capture_publish(&mut self, failed: bool, in_list: bool, progress: bool) {
         self.page = Page::MadeByYou;
         self.publishing = Some(PublishPage::fixture(
