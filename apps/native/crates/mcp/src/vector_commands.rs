@@ -11,7 +11,7 @@ use pm_kernel::{
 use pm_model::schema::{self, Codec};
 use serde_json::Value;
 
-pub(crate) const ACTIONS: &str = "addPath, append, prepend, editPoints, insert, delete, bend, cut, close, open, reverse, outlineStroke, key, setMorph, morphToLayer, morphToGeometry, setStyle, addAnimator, setAnimator, removeAnimator, reorderAnimator, setFollow, staggerChildren";
+pub(crate) const ACTIONS: &str = "convertShape, addPath, append, prepend, editPoints, insert, delete, bend, cut, close, open, reverse, outlineStroke, key, setMorph, morphToLayer, morphToGeometry, setStyle, addAnimator, setAnimator, removeAnimator, reorderAnimator, setFollow, staggerChildren";
 
 pub(crate) fn plan(c: &Value, layer_id: String, playhead: f64) -> Result<Command> {
     let input = &c["patch"];
@@ -26,6 +26,12 @@ pub(crate) fn plan(c: &Value, layer_id: String, playhead: f64) -> Result<Command
             .ok_or_else(|| Error::invalid(format!("{name} must be an array")))
     };
     Ok(match action {
+        "convertShape" => VectorCommand::ConvertShape {
+            layer_id,
+            path_id: path()?,
+            time,
+        }
+        .into(),
         "addPath" => MaskCommand::AddPath {
             layer_id,
             path_id: path()?,

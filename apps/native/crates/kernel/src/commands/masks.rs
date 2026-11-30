@@ -346,7 +346,7 @@ fn make_mask(id: &str, shape: MaskShape, side: f64) -> Value {
 }
 
 /// `makeVectorPath(api, name)`.
-fn make_vector_path(id: &str, name: &str) -> Value {
+pub(super) fn make_vector_path(id: &str, name: &str) -> Value {
     let mut p = Map::new();
     let nums = [
         ("x", 0.0),

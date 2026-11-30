@@ -965,15 +965,9 @@ impl<'d> Scope<'_, 'd> {
         layer: &'d Node,
         time: f64,
     ) -> JsResult<Option<PathGeometry>> {
-        if !node::is_str(node::member(Some(layer), "type"), "shape") {
-            return Ok(None);
-        }
-        let content = self.ev.resolve_drawn_content(self.comp, layer, time)?;
-        let shape = shape_content(&content);
-        Ok(pm_vector::shape_geometry(&shape).ok().map(|g| {
-            let path = Affine::translate((-shape.w / 2.0, -shape.h / 2.0)) * g.path;
-            pm_vector::edit::from_bez_path(&path)
-        }))
+        Ok(self
+            .parametric_path_values(layer, time, true)?
+            .and_then(|path| path.geometry))
     }
 }
 
@@ -995,11 +989,16 @@ pub fn has_vector_additions(layer: &Node) -> bool {
 }
 
 impl<'d> Scope<'_, 'd> {
-    pub(crate) fn parametric_path_values(
+    /// A preset's current editable outline, including the resolved fill and stroke.
+    pub fn parametric_path_values(
         &mut self,
         layer: &'d Node,
         time: f64,
+        centered: bool,
     ) -> JsResult<Option<EvaluatedPath>> {
+        if !node::is_str(node::member(Some(layer), "type"), "shape") {
+            return Ok(None);
+        }
         let content = self.ev.resolve_drawn_content(self.comp, layer, time)?;
         let shape = shape_content(&content);
         let Ok(draw) = pm_vector::shape_geometry(&shape) else {
@@ -1031,11 +1030,29 @@ impl<'d> Scope<'_, 'd> {
         } else {
             None
         };
-        let geometry = pm_vector::edit::from_bez_path(&draw.path);
+        let (x, y) = (-shape.w / 2.0, -shape.h / 2.0);
+        let (path, translation) = if centered {
+            let translation = Affine::translate((x, y));
+            for paint in [&mut style.fill, &mut style.stroke_paint]
+                .into_iter()
+                .flatten()
+            {
+                paint.transform = translation * paint.transform;
+            }
+            (translation * draw.path, (0.0, 0.0))
+        } else {
+            (draw.path, (x, y))
+        };
+        let mut geometry = pm_vector::edit::from_bez_path(&path);
+        for (c, contour) in geometry.contours.iter_mut().flatten().enumerate() {
+            for (i, point) in contour.points.iter_mut().flatten().enumerate() {
+                point.id = Some(JsString::from(format!("preset-{c}-{i}").as_str()));
+            }
+        }
         let mut values = crate::Content::new();
         for (key, v) in [
-            ("x", JsValue::Number(-shape.w / 2.0)),
-            ("y", JsValue::Number(-shape.h / 2.0)),
+            ("x", JsValue::Number(translation.0)),
+            ("y", JsValue::Number(translation.1)),
             ("fillEnabled", JsValue::Bool(fill_enabled)),
             (
                 "fill",
