@@ -352,3 +352,40 @@ pub fn physical_fallback(key: String, code: u16, shift: bool) -> String {
     }
     key
 }
+
+#[cfg(test)]
+mod vector_tests {
+    use super::*;
+
+    #[test]
+    fn vector_panel_shortcuts_yield_to_existing_commands_outside_the_panels() {
+        for (chord, panel, fallback) in [
+            ("m", "vector.morphMenu", "toggleLayerStrips"),
+            ("shift+a", "vector.addAnimator", "timeline.revealProperty:a"),
+            ("k", "vector.panelKeyPath", "shuttleStop"),
+        ] {
+            let key = Key {
+                token: 1,
+                chord: chord.into(),
+                field: false,
+                repeat: false,
+                up: false,
+                compat: false,
+            };
+            for handled in [true, false] {
+                let mut resolver = Resolver::new();
+                assert!(matches!(resolver.submit(key.clone()).as_slice(),
+                    [Effect::Dispatch { command, .. }] if command == panel));
+                let follow_up = resolver.resolve(key.token, handled);
+                if handled {
+                    assert_eq!(follow_up, vec![Effect::Consumed(key.token)]);
+                } else {
+                    assert!(matches!(follow_up.as_slice(),
+                        [Effect::Dispatch { command, .. }] if command == fallback));
+                }
+            }
+            let key = Key { field: true, ..key };
+            assert_eq!(Resolver::new().submit(key), vec![Effect::Replay(1)]);
+        }
+    }
+}
