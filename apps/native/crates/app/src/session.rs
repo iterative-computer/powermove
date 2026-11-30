@@ -5126,7 +5126,10 @@ impl Controller {
                     cx.defer(move |cx| gizmo.update(cx, |g, cx| g.finish_pen(false, cx)));
                     return true;
                 }
-                "vector.escape" if point_editing && !gizmo.read(cx).gesture_to_cancel() => {
+                "vector.escape" if point_editing => {
+                    cx.defer(move |cx| gizmo.update(cx, |g, cx| {
+                        g.cancel(cx);
+                    }));
                     self.host.borrow().send_command("toolSelect", vec![]);
                     return true;
                 }

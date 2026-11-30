@@ -3387,6 +3387,7 @@ impl ToolbarDelegate {
             tools.addArrangedSubview(&control);
             tools.addArrangedSubview(&group);
             group.setHidden(true);
+            tools.setFrameSize(tools.fittingSize());
             item.setView(Some(&tools));
             item.setLabel(&NSString::from_str("Tools"));
             return Some(item);
@@ -6058,6 +6059,16 @@ impl Host {
                 "Missing toolbar item: {id}"
             );
         }
+        let tool_item = self._toolbar.items().to_vec().into_iter()
+            .find(|item| item.itemIdentifier().to_string() == "tools").expect("Tools");
+        let (normal, vector) = toolbar_groups(&tool_item).expect("both tool groups");
+        for (command, index) in [("toolPen", 1), ("toolCut", 3), ("toolEditPoints", 0)] {
+            self.select_tool(command);
+            assert!(normal.isHidden() && !vector.isHidden());
+            assert_eq!(vector_segments(&vector).unwrap().selectedSegment(), index);
+        }
+        self.select_tool("toolSelect");
+        assert!(!normal.isHidden() && vector.isHidden());
         assert_eq!(
             self.layer.pixel_format(),
             metal::MTLPixelFormat::RGBA16Float
@@ -8069,6 +8080,9 @@ impl Host {
             normal.setSelectedSegment(active(&TOOLS).unwrap_or(-1));
             if let Some(control) = vector_segments(&vector) {
                 control.setSelectedSegment(index.unwrap_or(-1));
+            }
+            if let Some(view) = item.view() {
+                view.setFrameSize(view.fittingSize());
             }
         }
     }

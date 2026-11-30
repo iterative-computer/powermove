@@ -322,7 +322,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn pen_cursors_have_distinct_accent_marks() {
+    fn vector_pen_cursors_have_distinct_accent_marks() {
         let mut pngs = std::collections::HashSet::new();
         for mark in 0..4 {
             let png = pen_cursor_png(mark, 0x0066cc).expect("Pen cursor artwork");

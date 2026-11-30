@@ -474,16 +474,13 @@ impl GizmoSurface {
         self.pen_read_out = true;
         let ticket = self.pen_reading;
         let own_work = self.busy || !self.queue.is_empty() || self.pen_drag.is_some();
-        let (kernel, project, time, snaps, stroke_source) = (
-            self.kernel.clone(),
-            self.project.clone(),
-            self.host.time(cx),
-            tool.is_vector()
-                && self.snapping_enabled
-                && !self.host.playing(cx)
-                && (self.pen_snaps.is_none() || self.pen_time != self.host.time(cx)),
-            self.pen_stroke_source.clone(),
-        );
+        let kernel = self.kernel.clone();
+        let project = self.project.clone();
+        let time = self.host.time(cx);
+        let previous_revision = self.pen_revision;
+        let needs_snaps = self.pen_snaps.is_none() || self.pen_time != time;
+        let snap_enabled = tool.is_vector() && self.snapping_enabled && !self.host.playing(cx);
+        let stroke_source = self.pen_stroke_source.clone();
         cx.spawn(async move |this, cx| {
             let (pose, snap_points, selected_keys, stroke, revision) = cx
                 .background_executor()
@@ -492,7 +489,9 @@ impl GizmoSurface {
                         return (None, None, vec![], None, 0);
                     };
                     let pose = read_pen(&p, time);
-                    let snap_points = snaps.then(|| snap_points(&p, time));
+                    let snap_points = (snap_enabled
+                        && (needs_snaps || p.revision() != previous_revision))
+                        .then(|| snap_points(&p, time));
                     let keys = pose.as_ref().map_or_else(Vec::new, |pose| {
                         p.selection
                             .keys()

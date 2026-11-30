@@ -1045,15 +1045,22 @@ impl Controller {
             .map(|s| s.effective_quality)
             .filter(|q| *q > 0.)
             .unwrap_or(1.);
-        let editing_points = matches!(self.tool.as_str(), "toolEditPoints" | "toolBend" | "toolCut");
-        let (vector_edit, vector_ghosts) = self.builtins.gizmos.as_ref()
-            .map(|gizmo| gizmo.read(cx).vector_facts(editing_points)).unwrap_or_default();
-        let facts = json!({"vectorEdit":vector_edit,"vectorGhosts":vector_ghosts,"time":self.time(),"playing":playing,"looping":self.playback.looping,
+        let facts = json!({"time":self.time(),"playing":playing,"looping":self.playback.looping,
             "channels":crate::viewer2::CHANNELS.iter().find(|(m, _, _)| *m == self.channels).map_or("viewer.showRGB", |(_, _, c)| c),"effectiveQuality":effective,"layerFailures":failures,"studioRefineProgress":status.as_ref().and_then(|s|s.refine_progress),"studioExportEstimate":status.as_ref().map(|s|&s.export_estimate),"studioDenoiser":if pm_engine_service::studio::OIDN{"oidn"}else{"guided"},"focusPart":self.part_focus.as_ref().map(|(layer,slot,seq)|json!({"layer":layer,"slot":slot,"seq":seq})),"stage":self.view.stage,"timelineShown":self.timeline_shown,"light":self.host.borrow().tokens.scheme==pm_design::Scheme::Light,
             "mediaSettings":self.media_settings_fact(),"storageSettings":Value::Null,"skimming":self.skimming.on,"shortcuts":self.shortcuts_page,"settingsHeader":header,"settingsVersion":crate::updates::current_version(),"cloud":crate::cloud::fact(cx),"provider":crate::providers::fact(cx),"agentClients":crate::agent_clients::fact(cx),
             // The Agent panel is a popover while its own window is open, a docked panel otherwise.
             "agentPopover":self.builtins.opening_windows.contains("agent")
                 || self.builtins.windows.get("agent").is_some_and(|w| cx.windows().contains(w))});
+        let editing_points = matches!(self.tool.as_str(), "toolEditPoints" | "toolBend" | "toolCut");
+        let (vector_edit, vector_ghosts) = self
+            .builtins
+            .gizmos
+            .as_ref()
+            .map(|gizmo| gizmo.read(cx).vector_facts(editing_points))
+            .unwrap_or_default();
+        let mut facts = facts;
+        facts["vectorEdit"] = vector_edit;
+        facts["vectorGhosts"] = vector_ghosts;
         (facts, io)
     }
     /// Paused, panels follow the playhead. Playing, only Properties does
@@ -5221,10 +5228,14 @@ impl crate::gizmo::Host for ControllerDelegate {
         cx.defer(move |cx| {
             let _ = controller.update(cx, |v, cx| {
                 if let Some(viewer) = &v.viewer {
-                    let layer = v.builtins.gizmos.as_ref().and_then(|gizmo| gizmo.read(cx).point_edit_layer());
+                    let layer = v
+                        .builtins
+                        .gizmos
+                        .as_ref()
+                        .and_then(|gizmo| gizmo.read(cx).point_edit_layer());
                     let _ = viewer.point_edit_layer(layer);
                 }
-                v.update_builtins(cx);
+                v.update_view_builtins(cx);
             });
         });
     }
