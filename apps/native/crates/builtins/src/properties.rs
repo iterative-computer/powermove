@@ -8,6 +8,8 @@ use pm_panel_inspector::{
 };
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
+mod vector;
+
 #[derive(Default)]
 pub struct Properties {
     adapter: V4Adapter,
@@ -24,6 +26,17 @@ pub struct Properties {
     sequence: u64,
     /// The viewer's layers left out of the frame, `{layer id: reason}`.
     pub failures: Value,
+    pub vector_edit: Value,
+    vector_point_scope: Value,
+    vector_point_generation: u64,
+    pub vector_ghosts: Value,
+    pub svg_changed: Value,
+    vector_stagger_open: bool,
+    vector_stagger_frames: i32,
+    vector_stagger_order: String,
+    vector_stagger_seed: u64,
+    vector_picker: Option<Vec<Value>>,
+    vector_defaults: BTreeMap<String, Value>,
     /// Commands a row action asks the app to run (a sheet, another panel's
     /// view); the backend sends them on.
     pub(crate) commands: Vec<(String, Vec<Value>)>,
@@ -228,6 +241,10 @@ impl Properties {
             self.row_channels.clear();
             self.selection = model.selected_layers().to_vec();
             self.document = Some(model.document_id());
+            self.vector_stagger_open = false;
+            self.vector_stagger_frames = 2;
+            self.vector_stagger_order = "layer".into();
+            self.vector_stagger_seed = 0;
             self.sequence = self
                 .sequence
                 .checked_add(1)
@@ -235,6 +252,7 @@ impl Properties {
             self.key = format!("properties:{}:{}", model.document_id(), self.sequence);
         }
         self.part_names.clear();
+        self.vector_defaults.clear();
         let target = if let Some(id) = model.primary() {
             let layer = model.layer_node(id).map_err(|e| e.to_string())?;
             let kind = layer.get("type").and_then(node_string).unwrap_or("");
@@ -288,7 +306,10 @@ impl Properties {
         if let Some(layer) = model.primary().map(str::to_owned) {
             let kind = target["first"]["type"].as_str().unwrap_or_default();
             let audio = kind == "audio";
-            if model.selected_layers().len() == 1 && !audio && studio.is_none() {
+            let vector_sections = self.vector_sections(model, &layer, time)?;
+            let vector_shape = vector_sections.iter().any(|section| section["id"] == "vector-fill");
+            sections.extend(vector_sections);
+            if model.selected_layers().len() == 1 && !audio && studio.is_none() && !vector_shape {
                 sections.extend(self.transition_sections(model, &layer, time)?);
             }
             let mut content = vec![];
@@ -552,10 +573,10 @@ impl Properties {
                     content.push(row);
                 }
             }
-            if !content.is_empty() {
+            if !content.is_empty() && !vector_shape {
                 sections.push(json!({"id":"content","title":"Content","collapsed":self.collapsed.get("content").copied().unwrap_or(false),"rows":content}));
             }
-            if !trim_rows.is_empty() {
+            if !trim_rows.is_empty() && !vector_shape {
                 sections.push(json!({"id":"trim","title":"Trim Paths","collapsed":self.collapsed.get("trim").copied().unwrap_or(false),"rows":trim_rows}));
             }
             // Time (`RetimingSection.svelte`): the three buttons, then the
@@ -1400,12 +1421,16 @@ impl Properties {
             .flat_map(|section| {
                 let masks = section["masks"].as_array().into_iter().flatten();
                 let animators = section["animators"].as_array().into_iter().flatten();
+                let vector_animators = section["vectorAnimators"].as_array().into_iter().flatten();
+                let vector_disclosure = section["vectorDisclosure"]["rows"].as_array().into_iter().flatten();
                 section["rows"]
                     .as_array()
                     .into_iter()
                     .flatten()
                     .chain(masks.flat_map(|m| m["rows"].as_array().into_iter().flatten()))
                     .chain(animators.flat_map(|a| a["rows"].as_array().into_iter().flatten()))
+                    .chain(vector_animators.flat_map(|a| a["rows"].as_array().into_iter().flatten()))
+                    .chain(vector_disclosure)
             })
             .filter_map(|row| {
                 Some((
@@ -1414,7 +1439,11 @@ impl Properties {
                 ))
             })
             .collect();
-        Ok(json!({"target":target,"sections":sections,"playing":playing,"time":time}))
+        let mut snapshot = json!({"target":target,"sections":sections,"playing":playing,"time":time});
+        if let Some(items) = self.vector_picker.take() {
+            snapshot["vectorPicker"] = json!(items);
+        }
+        Ok(snapshot)
     }
     /// Position, rotation and scale with depth, in scene units and degrees.
     /// Lights and cameras move without scale. Cameras are rotation-only (no
@@ -3384,6 +3413,16 @@ impl Properties {
         value: pm_model::Value,
         time: f64,
     ) -> Result<Request, String> {
+        if let Some((address, _)) = self.handles.iter().find(|(_, h)| *h == handle)
+            && self.vector_defaults.contains_key(address)
+        {
+            return self.write_vector_default(model, caller, address, value, time);
+        }
+        if let Some(control) = self.handles.iter().find(|(_, h)| *h == handle)
+            .and_then(|(path, _)| path.strip_prefix("vector-control."))
+        {
+            return self.vector_write(model, caller, control, value, time);
+        }
         if let Some(control) = self
             .handles
             .iter()
@@ -3641,6 +3680,27 @@ impl Properties {
         intent: &Value,
         time: f64,
     ) -> Result<Option<Request>, String> {
+        if intent["type"] == "vector-action" {
+            return self.vector_intent(model, caller, intent, time);
+        }
+        if intent["type"] == "key" && intent["row"] == "vector-point.position" {
+            return self.key_vector_points(model, caller, time).map(Some);
+        }
+        if let Some(row) = intent["row"].as_str()
+            && let Some(default) = self.vector_defaults.get(row)
+            && (intent["type"] == "key" || intent["action"] == "add-key")
+        {
+            if intent["removeAnimation"] == true {
+                return Ok(None);
+            }
+            return self.key_vector_default(model, caller, row, default, time).map(Some);
+        }
+        if intent["type"] == "set-value"
+            && let Some(row) = intent["row"].as_str()
+            && let Some(response) = self.vector_view_value(model, row, &intent["value"])?
+        {
+            return Ok(response);
+        }
         if intent["type"] == "drop-effect" {
             let target = intent["target"].as_str().ok_or("Effect target")?;
             if model.primary() != Some(target) {

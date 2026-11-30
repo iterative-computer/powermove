@@ -32,11 +32,12 @@ function state(parts: PartsSectionData, rows: Row[] = []) {
   ];
   return value;
 }
-const transforms: Row[] = [
+const partAxes: [string, string, string[], string, number][] = [
   ["position", "Position", ["x", "y", "z"], "", 0.01],
   ["rotation", "Rotation", ["rx", "ry", "rz"], "°", 1],
   ["scale", "Scale", ["scale"], "%", 1],
-].map(([id, label, fields, unit, step]) => ({
+];
+const transforms: Row[] = partAxes.map(([id, label, fields, unit, step]) => ({
   id: `3d.part.0_0.${id}`,
   label,
   animation: "static",

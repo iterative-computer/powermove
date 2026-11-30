@@ -3593,6 +3593,48 @@ impl TimelineSurface {
             self.on_up(cx);
         }
     }
+
+    pub(crate) fn keyboard_focused(&self) -> bool {
+        self.focused
+    }
+
+    pub(crate) fn selected_morph_key(&self) -> Option<pm_panel_timeline::vector::PathKeyTarget> {
+        self.model.selected_path_key()
+    }
+
+    pub(crate) fn key_focused_path(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(command) = self.model.key_focused_path(self.delegate.time(cx)) else {
+            return false;
+        };
+        self.queue.push_back(Job::Apply(command));
+        self.pump(cx);
+        true
+    }
+
+    fn morph_drop_at(
+        &self,
+        moving: &[String],
+        position: Point<Pixels>,
+    ) -> Option<(pm_panel_timeline::vector::PathKeyTarget, Point<Pixels>)> {
+        let [source] = moving else { return None };
+        let (x, y) = self.local(position);
+        if x < self.view.layer_column || self.covered(x, y) { return None; }
+        let prepared;
+        let frame = if let Some(frame) = self.frame.as_deref() {
+            frame
+        } else {
+            prepared = self.scene.as_ref()?.prepare(self.viewport()?, &self.tokens).ok()?;
+            &prepared
+        };
+        let mark = frame.hit_op("key:", x, y, f64::from(self.tokens.metrics.gap))?;
+        let (row, key) = frame.hit_key(x, y, f64::from(self.tokens.metrics.gap))?;
+        let row = pm_panel_timeline::v4::parse_row(&row).ok()?;
+        let target = self.model.path_key_target(&row, &key)?;
+        self.model.can_drop_morph(source, &target).then_some((target,
+            point(px((mark.bounds.x + mark.bounds.width / 2.) as f32),
+                px((mark.bounds.y + mark.bounds.height / 2.) as f32)),
+        ))
+    }
     #[cfg(test)]
     pub fn row_drag_active(&self) -> bool {
         matches!(
@@ -3611,6 +3653,9 @@ impl TimelineSurface {
         let Gesture::Reorder { moving, .. } = &self.gesture else {
             return None;
         };
+        if self.morph_drop_at(moving, position).is_some() {
+            return None;
+        }
         let (x, y) = self.local(position);
         // Hit testing needs current geometry, not a cached paint frame:
         // edge scrolling deliberately invalidates that frame before we get here.
@@ -4883,7 +4928,12 @@ impl TimelineSurface {
             Gesture::LayerPress { .. } => return false,
             // One undo step ("Move layers"), through the model's drop.
             Gesture::Reorder { moving, drop, at } => {
-                if let Some(drop) = drop {
+                if let Some((target, _)) = self.morph_drop_at(&moving, at) {
+                    match self.model.morph_drop(&moving[0], &target) {
+                        Ok(plan) => self.queue.push_back(Job::Apply(plan)),
+                        Err(error) => self.delegate.report(error.to_string(), cx),
+                    }
+                } else if let Some(drop) = drop {
                     let time = self.delegate.time(cx);
                     match self.model.drop_layers(
                         &moving,
@@ -7008,6 +7058,22 @@ impl Render for TimelineSurface {
         });
         // v1's reorder cue: an accent line with a dot at its depth, or a
         // insertion line for a group, and what the drop will do.
+        let morph_drop = match &self.gesture {
+            Gesture::Reorder { moving, at, .. } => self.morph_drop_at(moving, *at),
+            _ => None,
+        }
+        .map(|(_, center)| {
+            let size = px(self.tokens.metrics.keyframe);
+            let edge = px(self.tokens.metrics.border);
+            div()
+                .absolute()
+                .left(center.x - size)
+                .top(center.y - size)
+                .size(size * 2.)
+                .rounded_full()
+                .border(edge)
+                .border_color(rgb(self.tokens.colors.accent))
+        });
         let reorder = match &self.gesture {
             Gesture::Reorder { drop: Some(d), .. } => Some(d.clone()),
             _ => None,
@@ -7892,6 +7958,7 @@ impl Render for TimelineSurface {
             .children(landing.into_iter().flatten())
             .children(empty_landing)
             .children(reorder.into_iter().flatten().flatten())
+            .children(morph_drop)
             .children(effect_row)
             .children(tip)
             .children(self.fallback_outline(cx))
@@ -8445,6 +8512,24 @@ fn paint(op: &Op, origin: Point<Pixels>, t: &Tokens, window: &mut Window, cx: &m
         .clip
         .map(|c| Bounds::new(at(c.x, c.y), size(px(c.width as f32), px(c.height as f32))));
     let draw = |window: &mut Window, cx: &mut App| match op.shape {
+        "vector-live" => {
+            let period = op.detail["period"].as_f64().unwrap_or(1.).max(1.);
+            let phase = op.detail["phase"].as_f64().unwrap_or_default();
+            let mut path = PathBuilder::stroke(px(op.stroke as f32));
+            let parts = (b.width / (period / 8.)).ceil().max(1.) as usize;
+            for part in 0..=parts {
+                let x = b.width * part as f64 / parts as f64;
+                let y = b.y + b.height / 2. * (1. + ((x + phase) / period * std::f64::consts::TAU).sin());
+                if part == 0 {
+                    path.move_to(at(b.x + x, y));
+                } else {
+                    path.line_to(at(b.x + x, y));
+                }
+            }
+            if let Ok(path) = path.build() {
+                window.paint_path(path, color);
+            }
+        }
         "stagger" => {
             let mut path = PathBuilder::fill();
             for (i, p) in op.detail["points"]

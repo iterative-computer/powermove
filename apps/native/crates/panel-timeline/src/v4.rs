@@ -763,6 +763,12 @@ pub fn project_window(
                     }
                 }
                 RowId::Property { layer_id, channel } => {
+                    if model.index.channel(layer_id, channel).is_some_and(|c| c.vector_live()) {
+                        return Ok(json!({
+                            "id": row_id(&row.id), "depth": row.depth, "kind": "heading",
+                            "layer": layer_id, "label": model.channel_label(layer_id, channel)
+                        }));
+                    }
                     value = json!({ "id": row_id(&row.id), "depth": row.depth });
                     value["kind"] = json!("property");
                     value["layer"] = json!(layer_id);
@@ -947,6 +953,11 @@ fn track_window(
                 let row = &model.rows()[*i];
                 match &row.id {
                     RowId::Path { layer_id, path } => path_heading(model, row, layer_id, path)?,
+                    RowId::Property { layer_id, channel }
+                        if model.index.channel(layer_id, channel).is_some_and(|c| c.vector_live()) => json!({
+                        "id": row_id(&row.id), "depth": row.depth, "kind": "heading",
+                        "layer": layer_id, "label": model.channel_label(layer_id, channel)
+                    }),
                     RowId::Property { layer_id, channel } => json!({
                         "id": row_id(&row.id), "depth": row.depth, "kind": "property",
                         "layer": layer_id, "path": channel, "selected": false,

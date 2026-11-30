@@ -173,6 +173,7 @@ mod gesture_publish;
 mod studio_panes;
 mod studio_estimate_probe;
 mod viewer2;
+mod vector_panels;
 mod viewer_overlays;
 mod waveforms;
 mod workspaces;

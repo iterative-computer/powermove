@@ -17,6 +17,7 @@ mod presets;
 pub mod text_animators;
 pub mod v4_effects;
 pub mod v4_properties;
+pub mod vector;
 mod view;
 
 pub use edit::{Binding, EditSession, PropertyAction, ServiceIntent};

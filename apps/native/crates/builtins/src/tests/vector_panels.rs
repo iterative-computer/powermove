@@ -1,0 +1,175 @@
+use super::*;
+use pm_kernel::{
+    Call, Command, WriteBody,
+    commands::vector::{PathEdit, VectorCommand},
+};
+use pm_panel_inspector::Inspector;
+
+fn setup() -> KernelActor {
+    let actor = KernelActor::spawn(KernelConfig::default());
+    let geometry = json!({"contours":[{"closed":false,"points":[
+        {"id":"p1","x":2,"y":4,"mirroring":"none","cornerRadius":0},
+        {"id":"p2","x":8,"y":4,"mirroring":"angle","cornerRadius":5}
+    ]}]});
+    let project = json!({
+        "id":"synthetic","compId":"root","name":"Vector inspector","w":320,"h":180,"fps":30,"dur":5,
+        "bg":"#000000","assets":{},"comps":{},"layers":[
+            {"id":"a","type":"shape","name":"Path","from":0,"dur":5,"on":true,
+                "p":{"opacity":{"v":100,"kf":[]}},"fx":[],
+                "d":{"shape":"path","paths":[{"id":"p","name":"Outline","p":{
+                    "path":{"v":geometry,"kf":[]},
+                    "fillEnabled":{"v":false,"kf":[]},"strokeWidth":{"v":6,"kf":[]},
+                    "stroke":{"v":"#abcdef","kf":[]},"strokeOpacity":{"v":100,"kf":[]}
+                }}],"shapeAnimators":[
+                    {"id":"repeat","kind":"repeater","copies":4,"x":40,"y":0,"rotation":0,
+                     "scale":100,"fadeStart":100,"fadeEnd":15,"delayFrames":2}
+                ]}},
+            {"id":"svg","type":"group","name":"Linked","from":0,"dur":5,"on":true,
+                "d":{"svgSource":{"path":"mark.svg","contentHash":"synthetic"},"importNotes":["Skipped a feature."]}}
+        ],
+    });
+    actor
+        .handle()
+        .open(
+            "synthetic",
+            OpenSource::Untitled(data::model(&project).unwrap()),
+        )
+        .wait()
+        .unwrap()
+        .unwrap();
+    select_layer(&actor.handle(), "a");
+    actor
+}
+
+fn section<'a>(snapshot: &'a Value, id: &str) -> &'a Value {
+    snapshot["sections"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|section| section["id"] == id)
+        .unwrap()
+}
+
+#[test]
+fn vector_panels_point_position_keys_whole_path_and_multi_edit_is_atomic() {
+    let actor = setup();
+    let kernel = actor.handle();
+    let mut inspector = Inspector::new(kernel.published("synthetic").unwrap(), Default::default());
+    let mut properties = properties::Properties::default();
+    properties.vector_edit = json!({"layer":"a","path":"p",
+        "matrix":[0,2,-3,0,100,200],"points":[{"contour":0,"id":"p1"},{"contour":0,"id":"p2"}]});
+    let snapshot = properties.snapshot(&mut inspector, 0.5, false).unwrap();
+    let point = section(&snapshot, "vector-point");
+    assert_eq!(point["title"], "2 points selected");
+    let pos = &point["rows"][0];
+    assert_eq!(pos["id"], "vector-point.position");
+    assert_eq!(pos["animation"], "static");
+    assert_eq!(pos["control"]["axes"][0]["value"], 88.);
+    assert_eq!(pos["control"]["axes"][0]["mixed"], false);
+    assert_eq!(pos["control"]["axes"][1]["value"], 204.);
+    assert_eq!(pos["control"]["axes"][1]["mixed"], true);
+    assert_eq!(point["rows"][1]["control"]["mixed"], true);
+
+    let key = properties
+        .intent(
+            &mut inspector,
+            Caller::native(),
+            &json!({"type":"key","row":"vector-point.position","removeAnimation":false}),
+            0.5,
+        )
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(&key.call, Call::Transact { body: WriteBody::Commands(commands), .. }
+        if matches!(&commands[..], [Command::Vector(VectorCommand::EditPath {
+            layer_id, path_id, time, edit: PathEdit::Key
+        })] if *time == 0.5 && layer_id == "a" && path_id == "p"))
+    );
+    kernel.call("synthetic", key).wait().unwrap().unwrap();
+
+    let mut inspector = Inspector::new(kernel.published("synthetic").unwrap(), Default::default());
+    let snapshot = properties.snapshot(&mut inspector, 0.5, false).unwrap();
+    let pos = &section(&snapshot, "vector-point")["rows"][0];
+    assert_eq!(pos["animation"], "key-at-playhead");
+    assert_eq!(
+        section(&snapshot, "vector-path")["rows"][0]["animation"],
+        "key-at-playhead"
+    );
+    let handle = pos["control"]["axes"][0]["binding"]["handle"]
+        .as_str()
+        .unwrap();
+    let edit = properties
+        .write(&mut inspector, Caller::native(), handle, 100.0.into(), 0.5)
+        .unwrap();
+    assert!(
+        matches!(&edit.call, Call::Transact { body: WriteBody::Commands(commands), .. }
+        if matches!(&commands[..], [Command::Vector(VectorCommand::EditPath {
+            edit: PathEdit::EditPoints(edits), ..
+        })] if edits.len() == 2 && edits[0].patch.x == Some(2.) && edits[1].patch.x == Some(8.)
+            && edits.iter().all(|edit| edit.patch.y == Some(0.))))
+    );
+}
+
+#[test]
+fn vector_panels_repeater_fade_has_two_independent_scrubs_and_linked_svg_has_no_notes_ui() {
+    let actor = setup();
+    let kernel = actor.handle();
+    let mut inspector = Inspector::new(kernel.published("synthetic").unwrap(), Default::default());
+    let mut properties = properties::Properties::default();
+    let snapshot = properties.snapshot(&mut inspector, 0., false).unwrap();
+    let card = &section(&snapshot, "vector-animators")["vectorAnimators"][0];
+    assert_eq!(card["repeater"], true);
+    let rows = card["rows"].as_array().unwrap();
+    let fade = rows
+        .iter()
+        .find(|row| row["id"] == "sa.repeat.fade")
+        .unwrap();
+    let axes = fade["control"]["axes"].as_array().unwrap();
+    assert_eq!(axes.len(), 2);
+    assert_eq!(
+        axes[0]["binding"]["channels"],
+        json!(["sa.repeat.fadeStart"])
+    );
+    assert_eq!(axes[1]["binding"]["channels"], json!(["sa.repeat.fadeEnd"]));
+    assert_eq!(axes[0]["value"], 100.);
+    assert_eq!(axes[1]["value"], 15.);
+    assert!(rows.iter().any(|row| row["id"] == "sa.repeat.delayFrames"));
+    let key = properties
+        .intent(
+            &mut inspector,
+            Caller::native(),
+            &json!({"type":"key","row":"sa.repeat.fade","removeAnimation":false}),
+            0.5,
+        )
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(&key.call, Call::Transact { body: WriteBody::Commands(commands), .. } if commands.len() == 2)
+    );
+
+    select_layer(&kernel, "svg");
+    let mut inspector = Inspector::new(kernel.published("synthetic").unwrap(), Default::default());
+    properties.svg_changed = json!({"svg":true});
+    let snapshot = properties.snapshot(&mut inspector, 0., false).unwrap();
+    assert_eq!(
+        section(&snapshot, "vector-source")["vectorSource"],
+        json!({"fileName":"mark.svg","changed":true})
+    );
+    assert!(!snapshot.to_string().contains("Skipped a feature."));
+    assert!(!snapshot.to_string().contains("Import notes"));
+    assert!(
+        properties
+            .intent(
+                &mut inspector,
+                Caller::native(),
+                &json!({"type":"vector-action","action":"update-svg"}),
+                0.
+            )
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        properties.commands.last().unwrap(),
+        &("vector.updateSvg".into(), vec![json!("svg")])
+    );
+}

@@ -1842,6 +1842,36 @@
     "loose": false
   },
   {
+    "id": "vector.morphMenu",
+    "chord": "m",
+    "command": "vector.morphMenu",
+    "args": [],
+    "priority": 85,
+    "in_fields": false,
+    "repeat": false,
+    "loose": false
+  },
+  {
+    "id": "vector.addAnimator",
+    "chord": "shift+a",
+    "command": "vector.addAnimator",
+    "args": [],
+    "priority": 85,
+    "in_fields": false,
+    "repeat": false,
+    "loose": false
+  },
+  {
+    "id": "vector.panelKeyPath",
+    "chord": "k",
+    "command": "vector.panelKeyPath",
+    "args": [],
+    "priority": 85,
+    "in_fields": false,
+    "repeat": false,
+    "loose": false
+  },
+  {
     "id": "K180",
     "chord": "a",
     "command": "timeline.revealProperty:a",
