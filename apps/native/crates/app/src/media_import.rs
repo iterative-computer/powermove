@@ -75,6 +75,10 @@ impl Controller {
                             return;
                         }
                         let place_at = (place && v.places_imports()).then(|| v.time());
+                        let mut plan = plan;
+                        if place && place_at.is_none() {
+                            v.place_svg_files(&mut plan.files, cx);
+                        }
                         v.bring(
                             plan,
                             place_at.map(|at| (at, None)),
@@ -248,11 +252,17 @@ impl Controller {
         }
         let place_at = self.places_imports().then(|| self.time());
         match media {
-            platform::PastedMedia::Files(paths) => {
+            platform::PastedMedia::Files(mut paths) => {
                 // Files that are no media (a copied document) are not a
                 // paste for the importer: the app's own clipboard has it.
                 if !pasted_files_hold_media(&paths) {
                     return false;
+                }
+                if place_at.is_none() {
+                    self.place_svg_files(&mut paths, cx);
+                    if paths.is_empty() {
+                        return true;
+                    }
                 }
                 self.import(
                     ImportRequest {
@@ -291,6 +301,24 @@ impl Controller {
         }
         true
     }
+    /// Explicit SVG imports land in the composition even when ordinary
+    /// media imports are sent to the Project panel by default.
+    fn place_svg_files(&mut self, paths: &mut Vec<PathBuf>, cx: &mut Context<Self>) {
+        let svg: Vec<_> = paths
+            .extract_if(.., |path| pm_builtins::media_import::is_svg_path(path))
+            .collect();
+        if !svg.is_empty() {
+            self.import(
+                ImportRequest {
+                    paths: svg,
+                    place_at: Some(self.time()),
+                    ..Default::default()
+                },
+                cx,
+            );
+        }
+    }
+
     /// Files dropped on the window: projects open, media lands at the playhead.
     pub(crate) fn import_dropped(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
         let place = self.places_imports().then(|| (self.time(), None));

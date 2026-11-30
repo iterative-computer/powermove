@@ -3322,6 +3322,7 @@ fn files_dropped_on_the_viewer_are_imported_there(cx: &mut TestAppContext) {
 fn svg_drop_uses_the_cursor_in_composition_pixels(cx: &mut TestAppContext) {
     let mut s = stage(cx);
     s.recorder.scale.set(Some(2.));
+    let origin = s.point_of([0., 0.]);
     let at = s.point_of([56., 78.]);
     let paths = vec![std::path::PathBuf::from("/media/Mark.SVG")];
     s.vcx.simulate_event(gpui::FileDropEvent::Entered {
@@ -3330,11 +3331,16 @@ fn svg_drop_uses_the_cursor_in_composition_pixels(cx: &mut TestAppContext) {
     });
     s.vcx
         .simulate_event(gpui::FileDropEvent::Pending { position: at });
+    s.vcx.run_until_parked();
+    let outline = bounds(&mut s.vcx, "svg-drop-target");
+    assert_eq!(outline.origin, origin);
+    assert_eq!(outline.size, gpui::size(px(1280.), px(720.)));
     s.vcx
         .simulate_event(gpui::FileDropEvent::Submit { position: at });
     s.vcx.run_until_parked();
     assert_eq!(*s.recorder.files.borrow(), paths);
     assert_eq!(s.recorder.svg_drop_point.get(), Some([56., 78.]));
+    assert!(s.vcx.debug_bounds("svg-drop-target").is_none());
 }
 
 #[gpui::test]
