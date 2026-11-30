@@ -70,6 +70,8 @@ pub struct WelcomeView {
     shake: (u64, f64),
     /// A long list of choices (the speech models) scrolls in its card.
     list_scroll: ScrollHandle,
+    /// Tab's stops on the step's invitations (`Frame::invites`), in order.
+    invite_focus: Vec<FocusHandle>,
 }
 impl WelcomeView {
     pub fn set_extension_slot(&mut self, render: ExtensionSlot, cx: &mut Context<Self>) {
@@ -111,6 +113,7 @@ impl WelcomeView {
             field_focus_until: 0.,
             shake: (0, 0.),
             list_scroll: ScrollHandle::new(),
+            invite_focus: vec![],
         }
     }
     /// A wave is carrying the card (`true`): its AppKit buttons paint their
@@ -182,6 +185,17 @@ impl WelcomeView {
             );
             control.set_build_snapshot(self.snapshot.map(crate::stage::snapshot_build));
             control.set_busy(busy);
+            // An invitation's mark, before its label, in the label's ink.
+            if let Some(mark) = self
+                .frame
+                .invites
+                .iter()
+                .find(|i| i.id == button.id)
+                .and_then(|i| crate::icons::glyph(&i.mark))
+                .and_then(|g| crate::native::glyph_image(g, INVITE_MARK.into(), &button.label))
+            {
+                control.set_leading_image(&mark);
+            }
             match size {
                 Size::Primary | Size::Wide if self.sheet => control.wide(wt().sheet_inner()),
                 // Continue with Google under the email: Continue's size.
@@ -253,6 +267,37 @@ impl WelcomeView {
             }
             // Back a step within the sign-in (the code to the email).
             "escape" if self.frame.sign_in.is_some() => self.act("escape", cx),
+            // Tab walks the invitations and back to the step; Space opens
+            // the one that has the keys. Return stays the default's.
+            "tab" if !self.frame.invites.is_empty() && self.frame.sign_in.is_none() => {
+                let count = self.frame.invites.len().min(self.invite_focus.len());
+                let at = self.invite_focus[..count]
+                    .iter()
+                    .position(|f| f.is_focused(window));
+                let stops = count + 1;
+                let here = at.map_or(0, |i| i + 1);
+                let next = if event.keystroke.modifiers.shift {
+                    (here + stops - 1) % stops
+                } else {
+                    (here + 1) % stops
+                };
+                match next {
+                    0 => window.focus(&self.focus, cx),
+                    n => window.focus(&self.invite_focus[n - 1], cx),
+                }
+                cx.notify();
+            }
+            "space" => {
+                if let Some(invite) = self
+                    .invite_focus
+                    .iter()
+                    .zip(&self.frame.invites)
+                    .find(|(f, _)| f.is_focused(window))
+                    .map(|(_, invite)| invite.id.clone())
+                {
+                    self.act(&invite, cx);
+                }
+            }
             "left" | "right" => {
                 let forward = event.keystroke.key == "right";
                 if let Some(id) = self.frame.stepped_choice(forward).map(str::to_owned) {
@@ -711,7 +756,7 @@ impl WelcomeView {
             let pill = choice
                 .pill
                 .clone()
-                .map(|label| self.pill(&format!("pill:{}", choice.id), &label, window, cx));
+                .map(|label| self.pill(&format!("pill:{}", choice.id), &label, None, window, cx));
             // A tag with a detail beside it (a speech model) sits after the
             // name, smaller, so the row keeps two lines: the name, then the
             // detail on one line. A tag alone (Powermove's agent) stands in
@@ -836,6 +881,7 @@ impl WelcomeView {
         &mut self,
         id: &str,
         label: &str,
+        mark: Option<&str>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -857,13 +903,68 @@ impl WelcomeView {
             .px(px(11.))
             .flex()
             .items_center()
+            .gap(px(4.))
             .rounded_full()
             .bg(rgba(alpha(t.colors.text, ink().edge)))
             .text_size(px(ts().sm))
             .font_weight(FontWeight::MEDIUM)
             .text_color(rgb(t.colors.text))
+            .children(mark.map(|mark| {
+                crate::symbol::symbol(mark, INVITE_MARK, Weight::Regular, t.colors.text, window)
+            }))
             .child(label.to_owned())
             .on_click(cx.listener(move |v, _, _, cx| v.act(&id, cx)))
+            .into_any_element()
+    }
+    /// The step's invitations (Discord, GitHub): one centred row of the
+    /// list's capsules, each with its mark. Tab gives each the keys in turn,
+    /// shown by the kit's focus ring round the capsule.
+    fn invites(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        while self.invite_focus.len() < self.frame.invites.len() {
+            self.invite_focus.push(cx.focus_handle());
+        }
+        // The kit's keyboard ring: neutral ink, outside the capsule, over
+        // the layout (the row keeps its height).
+        let (ring, width, gap) = self.tokens.focus_ring();
+        let out = px(-(width + gap));
+        let invites = self.frame.invites.clone();
+        div()
+            .id("welcome-invites")
+            .debug_selector(|| "welcome-invites".into())
+            .role(Role::Group)
+            .flex()
+            .flex_wrap()
+            .justify_center()
+            .gap(px(8.))
+            .children(invites.iter().enumerate().map(|(index, invite)| {
+                let focus = self.invite_focus[index].clone();
+                let focused = focus.is_focused(window);
+                let pill = self.pill(&invite.id, &invite.label, Some(&invite.mark), window, cx);
+                div()
+                    .id(SharedString::from(format!("invite-{}", invite.id)))
+                    .debug_selector({
+                        let id = invite.id.clone();
+                        move || format!("welcome-{id}")
+                    })
+                    .role(Role::Link)
+                    .aria_label(invite.label.clone())
+                    .track_focus(&focus)
+                    .relative()
+                    .child(pill)
+                    .when(focused, |d| {
+                        d.child(
+                            div()
+                                .absolute()
+                                .top(out)
+                                .bottom(out)
+                                .left(out)
+                                .right(out)
+                                .rounded_full()
+                                .border(px(width))
+                                .border_color(rgb(ring)),
+                        )
+                    })
+            }))
             .into_any_element()
     }
     /// The Welcome window on the stage, built as Arc's Create Account
@@ -916,10 +1017,17 @@ impl WelcomeView {
             window.request_animation_frame();
         }
         let spoken = frame.title.replace('\n', " ");
-        // The title, line and content, down to where the actions start.
+        // The title, line and content, down to where the actions start; a
+        // step with invitations keeps only the controls' gap above them (a
+        // long list, its note and the invitations all fit).
+        let room = if frame.invites.is_empty() {
+            wt().actions_room
+        } else {
+            CONTROLS_GAP
+        };
         let mut column = div()
             .w(px(wt().column))
-            .h(px((wt().actions_top - wt().actions_room) - wt().logo_top))
+            .h(px((wt().actions_top - room) - wt().logo_top))
             .flex()
             .flex_col()
             .items_center()
@@ -957,7 +1065,12 @@ impl WelcomeView {
                     .child(frame.line.clone()),
             );
         // The step's controls.
-        let mut controls = div().w_full().flex().flex_col().gap(px(12.)).text_left();
+        let mut controls = div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(CONTROLS_GAP))
+            .text_left();
         if let Some(sign_in) = sign_in {
             controls = controls.child(sign_in);
         }
@@ -1046,14 +1159,27 @@ impl WelcomeView {
                     .child(error.clone()),
             );
         }
-        if let Some(note) = &frame.note {
+        // The list's note, then the step's invitations under it, closer
+        // together than the controls: both fit above the actions.
+        let note = frame.note.as_ref().map(|note| {
+            div()
+                .debug_selector(|| "welcome-note".into())
+                .text_size(px(ts().sm))
+                .text_color(rgb(c.secondary))
+                .text_center()
+                .child(note.clone())
+        });
+        let invites = (!frame.invites.is_empty()).then(|| self.invites(window, cx));
+        if note.is_some() || invites.is_some() {
+            // The note belongs to the list; the invitations follow it closely.
+            const TIGHT: f32 = 8.;
             controls = controls.child(
                 div()
-                    .debug_selector(|| "welcome-note".into())
-                    .text_size(px(ts().sm))
-                    .text_color(rgb(c.secondary))
-                    .text_center()
-                    .child(note.clone()),
+                    .flex()
+                    .flex_col()
+                    .gap(px(TIGHT))
+                    .children(note)
+                    .children(invites),
             );
         }
         // The account step's other way in, the sign-in sheet's Continue with
@@ -1115,6 +1241,7 @@ impl WelcomeView {
             || frame.names.is_some()
             || frame.error.is_some()
             || frame.note.is_some()
+            || !frame.invites.is_empty()
             || frame.details.is_some();
         if has_controls {
             // Between the title and the actions: a list taller than the
@@ -2624,6 +2751,10 @@ fn alpha(rgb: u32, a: f32) -> u32 {
 }
 /// A list longer than this scrolls in its card (`list_max_height`).
 const LIST_ROWS_SHOWN: usize = 4;
+/// Between the stage's controls (the list, its note, the fields).
+const CONTROLS_GAP: f32 = 12.;
+/// An invitation's mark in its capsule (pt): the small control's label size.
+const INVITE_MARK: f32 = 12.;
 /// The sign-in sheet's size (its height follows its step).
 pub fn sheet_size() -> (f32, f32) {
     (wt().sheet_width, wt().sheet_height)

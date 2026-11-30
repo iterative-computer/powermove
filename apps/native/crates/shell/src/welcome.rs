@@ -150,6 +150,18 @@ pub struct Frame {
     /// website's pricing card. Its button sends `offer:get`, Maybe Later
     /// `offer:later`.
     pub offer: Option<Offer>,
+    /// Optional links under the step's controls (the last step's Discord
+    /// and GitHub): small capsules with their mark, sent as their `id`.
+    /// Never the step's action: Return still takes the default.
+    pub invites: Vec<Invite>,
+}
+/// A link offered beside a step, never in its way: its action, its label
+/// and the vendored mark drawn before it (`icons::glyph`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Invite {
+    pub id: String,
+    pub label: String,
+    pub mark: String,
 }
 /// A plan's card, as the website draws it: its name, price and period, one
 /// line on who it is for, its features, its button.
