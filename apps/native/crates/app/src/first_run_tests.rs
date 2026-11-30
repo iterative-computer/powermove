@@ -2012,6 +2012,8 @@ fn the_invitations_take_tab_and_space_and_return_stays_open_powermove() {
                     );
                     view.stage = true;
                     view.clock = Some(1.);
+                    // The stage paints this ground in the app: the capture shows it too.
+                    view.ground = true;
                     view
                 })
             })
