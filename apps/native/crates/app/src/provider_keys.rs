@@ -97,14 +97,19 @@ impl Net for SystemNet {
 /// The hosts `pm-agents` gets: the Keychain, the network (provider origins
 /// answered by local fakes in a development build that names them), this
 /// build's Keychain prefix, and the browser hop.
-pub fn attach(environment: &mut pm_agents::launch::Environment) -> Arc<pm_agents::account::Opener> {
-    // The app's one Keychain door: a development build named to the local
-    // fakes answers from their fake store instead (`cloud::keychain`).
-    environment.secrets = Some(Arc::new(Keychain));
+/// The network client every agent that talks to a server needs (Aero's
+/// Powermove inference too), whether or not the development switch is on.
+pub fn attach_network(environment: &mut pm_agents::launch::Environment) {
     environment.net = Some(pm_agents::edge::Reroute::from_env(
         &environment.vars,
         Arc::new(SystemNet),
     ));
+}
+pub fn attach(environment: &mut pm_agents::launch::Environment) -> Arc<pm_agents::account::Opener> {
+    // The app's one Keychain door: a development build named to the local
+    // fakes answers from their fake store instead (`cloud::keychain`).
+    environment.secrets = Some(Arc::new(Keychain));
+    attach_network(environment);
     environment.keychain_prefix =
         crate::platform::bundle_id().unwrap_or_else(|| "com.powermove.native.dev".into());
     let fake_browser = cfg!(debug_assertions)
