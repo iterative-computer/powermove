@@ -88,7 +88,11 @@ jobs:
           echo '--- feed requests'; cat "$RUNNER_TEMP/feed.log" 2>/dev/null || true
           echo '--- V1 log (updates)'; grep -iE "update|squirrel|download|error" "$RUNNER_TEMP/v1.log" | tail -40
           test -n "$staged" || { echo "V1 never finished downloading V2"; exit 1; }
-          sleep 10
+          # electron-updater's download is only half of it: Squirrel.Mac then fetches the zip through its proxy and
+          # stages it. Quitting before that leaves V1 in place (seen 2026-11-29), so wait for Squirrel's own line.
+          for i in $(seq 1 60); do grep -q "Download completed to:" "$RUNNER_TEMP/v1.log" && break; sleep 2; done
+          grep -q "Download completed to:" "$RUNNER_TEMP/v1.log" || { echo "Squirrel never staged V2"; exit 1; }
+          sleep 5
           osascript -e 'tell application id "com.zellzoi.powermove" to quit' || true
           for i in $(seq 1 30); do kill -0 "$pid" 2>/dev/null || break; sleep 2; done
           kill -0 "$pid" 2>/dev/null && { echo "V1 did not quit"; exit 1; } || echo "V1 quit"
