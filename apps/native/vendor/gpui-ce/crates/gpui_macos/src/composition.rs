@@ -172,12 +172,22 @@ pub(crate) fn open_paint(view: usize) -> u64 {
 pub(crate) fn last_paint(view: usize) -> Option<u64> {
     open_paint(view).checked_sub(1)
 }
+thread_local! {
+    /// GPUI views that presented a painted frame: their window is past the
+    /// turn that made and showed it (P-SLOT-JOIN).
+    static PRESENTED: RefCell<std::collections::HashSet<usize>> = RefCell::default();
+}
+/// Whether `view` has presented a painted frame.
+pub(crate) fn has_presented(view: usize) -> bool {
+    PRESENTED.with(|p| p.borrow().contains(&view))
+}
 /// A paint of `view` ended.
 pub(crate) fn painted(view: usize) {
     PAINTS.with(|p| *p.borrow_mut().entry(view).or_default() += 1);
 }
 pub(crate) fn forget_paints(view: usize) {
     PAINTS.with(|p| p.borrow_mut().remove(&view));
+    PRESENTED.with(|p| p.borrow_mut().remove(&view));
 }
 /// Whether presenting now would move a hosted view. Nothing is touched.
 pub(crate) fn pending(view: usize, painted: bool) -> bool {
@@ -298,6 +308,9 @@ pub(crate) fn accessibility(view: usize) -> Option<Vec<AccessibilityItem>> {
 /// one: text and control slots, placed from what a paint staged, are left
 /// as they are.
 pub(crate) fn present(view: usize, painted: bool) -> Option<Transaction> {
+    if painted {
+        PRESENTED.with(|p| p.borrow_mut().insert(view));
+    }
     let hook = HOSTS.with(|h| {
         h.borrow_mut()
             .get_mut(&view)

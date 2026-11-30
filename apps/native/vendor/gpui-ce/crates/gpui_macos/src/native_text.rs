@@ -151,6 +151,9 @@ struct State {
     /// Canvas: the context menu to show on the next run-loop turn, with the
     /// click that asked for it.
     menu: RefCell<Option<(Retained<NSMenu>, Retained<NSEvent>)>>,
+    /// Made before its window presented a frame: the wrapper joins the
+    /// window on the next main-queue turn (P-SLOT-JOIN).
+    joining: Cell<bool>,
 }
 impl State {
     fn emit(&self, event: TextEvent) {
@@ -1037,6 +1040,7 @@ impl NativeTextSlot {
             input_rect: Cell::new(None),
             stepper: RefCell::new(None),
             menu: RefCell::new(None),
+            joining: Cell::new(false),
         });
         if let Some(canvas) = &canvas {
             *canvas.ivars().borrow_mut() = Rc::downgrade(&state);
@@ -1055,35 +1059,28 @@ impl NativeTextSlot {
         // Writing Tools, dictation, emoji and Services use NSTextView's ordinary responder.
         // No input-context replacement or keyDown override is installed.
         if !standalone {
-            // In GPUI's view's parent: the window's content view, or the detail
-            // view of a split view hosting GPUI's view (P-EMBED).
-            if let Some(content) = unsafe { gpui.superview() } {
-                // As a hosted control: it keeps its distance from the window's
-                // top edge until the next paint places it.
-                let top = objc2_app_kit::NSAutoresizingMaskOptions::ViewMinYMargin;
-                state.wrapper.setAutoresizingMask(top);
-                content.addSubview_positioned_relativeTo(
-                    &state.wrapper,
-                    NSWindowOrderingMode::Above,
-                    None,
-                );
-                if let Some((host, _)) = &state.caret {
-                    host.setAutoresizingMask(top);
-                    content.addSubview_positioned_relativeTo(
-                        host,
-                        NSWindowOrderingMode::Above,
-                        Some(&state.wrapper),
-                    );
-                }
+            let key = gpui as *const NSView as usize;
+            // As a hosted control: it keeps its distance from the window's
+            // top edge until the next paint places it.
+            let top = objc2_app_kit::NSAutoresizingMaskOptions::ViewMinYMargin;
+            state.wrapper.setAutoresizingMask(top);
+            if let Some((host, _)) = &state.caret {
+                host.setAutoresizingMask(top);
             }
-            SLOTS.with(|slots| {
-                slots
-                    .borrow_mut()
-                    .entry(gpui as *const NSView as usize)
-                    .or_default()
-                    .push(Rc::downgrade(&state))
-            });
-            crate::composition_accessibility::changed(gpui as *const NSView as usize);
+            SLOTS.with(|slots| slots.borrow_mut().entry(key).or_default().push(Rc::downgrade(&state)));
+            if crate::composition::has_presented(key) {
+                state.join();
+            } else {
+                // Powermove P-SLOT-JOIN: a window's first draw runs in the
+                // turn that made and showed it (GPUI's `open_window`). On
+                // macOS 26 a view added to it then aborted in AppKit
+                // (NSDP_getComputedPropertyValue under addSubview). The
+                // wrapper waits for the next main-queue turn; the paint that
+                // follows places it.
+                state.joining.set(true);
+                dispatch2::DispatchQueue::main().exec_async(move || join_waiting(key));
+            }
+            crate::composition_accessibility::changed(key);
         }
         Self {
             state,
@@ -1446,11 +1443,78 @@ impl Drop for NativeTextSlot {
     }
 }
 impl State {
+    /// Puts the wrapper (and a canvas caret above it) in GPUI's view's
+    /// parent: the window's content view, or the detail view of a split view
+    /// hosting GPUI's view (P-EMBED).
+    fn join(&self) {
+        let Some(content) = (unsafe { self.gpui.superview() }) else {
+            return;
+        };
+        content.addSubview_positioned_relativeTo(&self.wrapper, NSWindowOrderingMode::Above, None);
+        if let Some((host, _)) = &self.caret {
+            content.addSubview_positioned_relativeTo(
+                host,
+                NSWindowOrderingMode::Above,
+                Some(&self.wrapper),
+            );
+        }
+    }
+    /// Gives the editor the keyboard the host asked for (`begin_editing`).
+    fn take_focus(&self) {
+        self.focus_pending.set(false);
+        let Some(w) = self.gpui.window() else {
+            return;
+        };
+        match &self.editor {
+            Editor::Multiline(v) => {
+                w.makeFirstResponder(Some(v));
+            }
+            Editor::Field(v) => {
+                if v.currentEditor().is_none() {
+                    unsafe {
+                        v.selectText(None);
+                    }
+                }
+                if v.currentEditor().is_none() {
+                    w.makeFirstResponder(Some(v));
+                }
+                if let Some(ed) = v.currentEditor() {
+                    configure_editor(&ed, !self.kind.number());
+                    if let Some((start, end)) = self.selection_pending.take() {
+                        ed.setSelectedRange(selection_range(start, end, ed.string().length()));
+                    } else {
+                        ed.setSelectedRange(NSRange::new(0, ed.string().length()));
+                    }
+                }
+            }
+        }
+    }
     fn stage(&self, geometry: Option<crate::slot_region::Placement>) {
         let paint = crate::composition::open_paint(Retained::as_ptr(&self.gpui) as usize);
         self.geometry
             .set(geometry.map(|placement| (paint, placement)));
     }
+}
+/// P-SLOT-JOIN: the slots of GPUI view `key` made before it presented a
+/// frame join the window, one main-queue turn after they were made. A slot in
+/// a scrolling region joins its container at the next present instead; the
+/// host is woken so a paint places it and gives it any keyboard asked for.
+fn join_waiting(key: usize) {
+    let slots = SLOTS.with(|slots| slots.borrow().get(&key).cloned().unwrap_or_default());
+    for state in slots.iter().filter_map(Weak::upgrade) {
+        if !state.joining.replace(false) {
+            continue;
+        }
+        let in_region = state.staged.get().is_some_and(|p| p.region.is_some());
+        if !in_region && unsafe { state.wrapper.superview() }.is_none() {
+            state.join();
+        }
+        let wake = state.wake.borrow().clone();
+        if let Some(wake) = wake {
+            wake();
+        }
+    }
+    crate::composition_accessibility::changed(key);
 }
 /// Applies staged text-slot geometry. Returns `Moved` when any slot's frame,
 /// clip or visibility changed this frame (P-120 transactional present).
@@ -1546,7 +1610,10 @@ fn place(key: usize, apply: bool) -> bool {
             Some(_) => visible,
             None => crate::composition::hosted_rect(&state.gpui, visible),
         };
-        if apply {
+        // A slot waiting to join (P-SLOT-JOIN) stays out of the window; its
+        // frame and visibility are kept for when it does.
+        let joining = state.joining.get();
+        if apply && !joining {
             let (adopted, placed) =
                 crate::slot_region::reparent(&state.gpui, &state.wrapper, parent.as_deref(), frame, !hidden);
             frame = placed;
@@ -1557,7 +1624,7 @@ fn place(key: usize, apply: bool) -> bool {
                     state.scroll_fade.clear(&state.wrapper);
                 }
             }
-        } else {
+        } else if !joining {
             moved |= crate::slot_region::misplaced(&state.gpui, &state.wrapper, parent.as_deref())
                 || (parent.is_some() && unsafe { state.wrapper.superview() }.is_none());
         }
@@ -1657,33 +1724,11 @@ fn place(key: usize, apply: bool) -> bool {
                 }
             }
         }
-        if !hidden && state.focus_pending.get() {
+        // The keyboard waits until the editor is in the window.
+        if !hidden && state.focus_pending.get() && !joining {
             moved = true;
             if apply {
-                state.focus_pending.set(false);
-                if let Some(w) = state.gpui.window() {
-                    if let Editor::Multiline(v) = &state.editor {
-                        w.makeFirstResponder(Some(v));
-                    }
-                    if let Editor::Field(v) = &state.editor {
-                        if v.currentEditor().is_none() {
-                            unsafe {
-                                v.selectText(None);
-                            }
-                        }
-                        if v.currentEditor().is_none() {
-                            w.makeFirstResponder(Some(v));
-                        }
-                        if let Some(ed) = v.currentEditor() {
-                            configure_editor(&ed, !state.kind.number());
-                            if let Some((start, end)) = state.selection_pending.take() {
-                                ed.setSelectedRange(selection_range(start, end, ed.string().length()));
-                            } else {
-                                ed.setSelectedRange(NSRange::new(0, ed.string().length()));
-                            }
-                        }
-                    }
-                }
+                state.take_focus();
             }
         }
     }
@@ -1806,12 +1851,124 @@ mod tests {
         );
     }
 
+    const JOIN_TEST: &str = "PM_TEXT_SLOT_JOIN_APPKIT_TEST";
+
+    /// P-SLOT-JOIN: a slot made in its window's first turn (GPUI's
+    /// `open_window` draws before it returns) is not added to the window
+    /// then; it joins on the next main-queue turn. macOS 26 aborted there.
+    #[test]
+    fn slot_made_before_first_present_joins_on_next_turn() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .env(JOIN_TEST, "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "AppKit test exited with {}:\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr),
+        );
+    }
+
     #[ctor::ctor(unsafe)]
     fn run_appkit_test_on_main_thread() {
-        if std::env::var_os(APPKIT_TEST).is_some() {
-            let result = std::panic::catch_unwind(|| autoreleasepool(|_| check_canvas_text()));
-            std::process::exit(i32::from(result.is_err()));
+        let check: fn() = if std::env::var_os(APPKIT_TEST).is_some() {
+            check_canvas_text
+        } else if std::env::var_os(JOIN_TEST).is_some() {
+            check_slots_join_after_first_turn
+        } else {
+            return;
+        };
+        let result = std::panic::catch_unwind(|| autoreleasepool(|_| check()));
+        std::process::exit(i32::from(result.is_err()));
+    }
+
+    /// Runs the main run loop (and with it the main queue) until `done`.
+    fn turn_until(done: impl Fn() -> bool) -> bool {
+        let mode = NSString::from_str("kCFRunLoopDefaultMode");
+        for _ in 0..50 {
+            if done() {
+                return true;
+            }
+            unsafe {
+                let run_loop: Retained<AnyObject> = msg_send![class!(NSRunLoop), mainRunLoop];
+                let until: Retained<AnyObject> =
+                    msg_send![class!(NSDate), dateWithTimeIntervalSinceNow: 0.02f64];
+                let _: bool = msg_send![&*run_loop, runMode: &*mode, beforeDate: &*until];
+            }
         }
+        done()
+    }
+
+    fn check_slots_join_after_first_turn() {
+        let mtm = MainThreadMarker::new().expect("AppKit test requires the main thread");
+        NSApplication::sharedApplication(mtm)
+            .setActivationPolicy(NSApplicationActivationPolicy::Prohibited);
+        let frame = NSRect::new(NSPoint::new(0., 0.), NSSize::new(400., 300.));
+        let window = unsafe {
+            NSWindow::initWithContentRect_styleMask_backing_defer(
+                NSWindow::alloc(mtm),
+                frame,
+                NSWindowStyleMask::Titled,
+                NSBackingStoreType::Buffered,
+                false,
+            )
+        };
+        unsafe { window.setReleasedWhenClosed(false) };
+        let content = window.contentView().expect("a content view");
+        let host = |mtm: MainThreadMarker| {
+            let gpui = NSView::initWithFrame(NSView::alloc(mtm), content.bounds());
+            content.addSubview(&gpui);
+            gpui
+        };
+        let gpui = host(mtm);
+        let key = Retained::as_ptr(&gpui) as usize;
+        let in_window = |slot: &NativeTextSlot| {
+            unsafe { slot.state.wrapper.superview() }.is_some_and(|p| std::ptr::eq(&*p, &*content))
+        };
+        let place = |slot: &NativeTextSlot| {
+            let at = NSRect::new(NSPoint::new(20., 20.), NSSize::new(160., 22.));
+            slot.stage(at, frame);
+            crate::composition::painted(key);
+            let _ = present(key);
+        };
+
+        // Made during the window's first draw, and asked for the keyboard.
+        let first = NativeTextSlot::new(&gpui, TextKind::Primary, "Name", "Title");
+        first.begin_editing();
+        assert!(!in_window(&first), "added in the turn that made the window");
+        // A present before it joins keeps it out and keeps the keyboard waiting.
+        place(&first);
+        assert!(!in_window(&first));
+        assert!(first.state.focus_pending.get());
+        assert!(!first.state.wrapper.isHidden(), "placed while waiting");
+
+        // The next main-queue turn adds it; the paint after gives it the keyboard.
+        assert!(turn_until(|| in_window(&first)), "never joined the window");
+        assert!(!first.state.joining.get());
+        place(&first);
+        assert!(!first.state.focus_pending.get());
+        let Editor::Field(field) = &first.state.editor else {
+            panic!("a single-line field");
+        };
+        assert!(field.currentEditor().is_some(), "the field has the keyboard");
+
+        // Once the window presented a frame, a new slot joins at once.
+        drop(crate::composition::present(key, true));
+        let later = NativeTextSlot::new(&gpui, TextKind::Primary, "Later", "");
+        assert!(in_window(&later));
+        assert!(!later.state.joining.get());
+
+        // A slot closed before its turn never joins.
+        let other = host(mtm);
+        let closed = NativeTextSlot::new(&other, TextKind::Multiline, "Closed", "");
+        let wrapper = closed.state.wrapper.clone();
+        drop(closed);
+        turn_until(|| false);
+        assert!(unsafe { wrapper.superview() }.is_none());
+
+        drop((first, later));
+        window.close();
     }
 
     fn check_canvas_text() {
