@@ -2759,10 +2759,7 @@ impl StoreWindow {
                 .collect();
             self.grid(cards, width, across)
         };
-        let create = self
-            .head_action("store-new-extension", "New Extension…", None)
-            .on_click(cx.listener(|v, _, window, cx| v.new_extension(window, cx)));
-        out.push(self.section(self.heading("Made by You", Some(create.into_any_element())), made));
+        out.push(self.section(self.heading("Made by You", None), made));
         out
     }
     /// A made-here extension whose manifest can't be loaded: the card says
