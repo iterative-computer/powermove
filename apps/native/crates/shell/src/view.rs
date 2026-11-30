@@ -1022,6 +1022,16 @@ impl Editor {
         }
         state
     }
+    /// `id`'s stack is folded to its header (as drawn: never the viewer,
+    /// nor a panel whose header is hidden).
+    fn folded(&self, id: &str) -> bool {
+        id != layout::VIEWER
+            && !self.hidden_panel_headers.contains(id)
+            && self
+                .layout
+                .find(id)
+                .is_some_and(|(d, g, _)| self.layout.docks[d].groups[g].collapsed)
+    }
     fn dock_visible(&self, id: &str) -> bool {
         self.layout.docks.iter().any(|d| {
             d.id == id && !d.collapsed
@@ -5011,8 +5021,15 @@ impl Editor {
         }
         if let Some(integration) = &self.integration {
             // Every panel on screen, built-in or an extension's: the viewer
-            // and the timeline are not native bodies but are shown.
-            let shown: Vec<&str> = self.panel_order.iter().map(String::as_str).collect();
+            // and the timeline are not native bodies but are shown. A panel
+            // folded to its header shows no body: nothing of it (the
+            // timeline's native playhead and timecode) stays below its header.
+            let shown: Vec<&str> = self
+                .panel_order
+                .iter()
+                .map(String::as_str)
+                .filter(|id| !self.folded(id))
+                .collect();
             integration.shown_panels(&shown, cx);
         }
         self.native_body_rects = native_panels.bodies.clone();
@@ -8327,6 +8344,79 @@ mod tests {
             .unwrap();
         cx.run_until_parked();
         assert_eq!(last(), [other]);
+    }
+    /// A timeline folded to its header (a double-click on it) has no body on
+    /// screen: the window no longer names it shown, so the app leaves none
+    /// of it (its native playhead and timecode) on the ground below the
+    /// header, and its row goes to the columns above. A person saw an empty
+    /// timeline with the time standing in it and took it for a broken one.
+    #[gpui::test]
+    fn a_folded_timeline_is_not_shown_and_gives_its_row_to_the_columns(cx: &mut TestAppContext) {
+        let frames = Rc::new(RefCell::new(vec![]));
+        let record = frames.clone();
+        let (view, cx) = cx.add_window_view(|_, cx| {
+            let mut e = Editor::new(
+                Tokens::new(pm_design::Scheme::Dark, Default::default()),
+                None,
+                cx,
+            );
+            e.integration = Some(Rc::new(Shown(record)));
+            e
+        });
+        cx.run_until_parked();
+        let last = || frames.borrow().last().cloned().expect("a frame");
+        assert!(last().iter().any(|id| id == "timeline"));
+        let (header, viewer) = view.read_with(cx, |v, _| {
+            (
+                v.panel_header_rect("timeline").unwrap(),
+                v.panel_rect("viewer").unwrap(),
+            )
+        });
+        // The header's own area, right of its title.
+        let at = gpui::point(px(header.x + header.w * 0.6), px(header.y + header.h / 2.));
+        for click_count in 1..=2 {
+            cx.simulate_event(gpui::MouseDownEvent {
+                position: at,
+                button: gpui::MouseButton::Left,
+                click_count,
+                ..Default::default()
+            });
+            cx.simulate_event(gpui::MouseUpEvent {
+                position: at,
+                button: gpui::MouseButton::Left,
+                click_count,
+                ..Default::default()
+            });
+        }
+        cx.run_until_parked();
+        let shown = last();
+        assert!(!shown.iter().any(|id| id == "timeline"), "{shown:?}");
+        assert!(shown.iter().any(|id| id == "viewer"), "{shown:?}");
+        view.read_with(cx, |v, _| {
+            let folded = v.panel_rect("timeline").unwrap();
+            assert_eq!(folded.h, v.tokens.metrics.header, "only its header");
+            let taller = v.panel_rect("viewer").unwrap();
+            assert!(taller.h > viewer.h + 100., "{viewer:?} -> {taller:?}");
+        });
+        // Dragging the row's splitter opens it again, at its size.
+        let band = view.read_with(cx, |v, _| {
+            let (dock, _, _) = v.layout.find("timeline").unwrap();
+            v.geometry
+                .dividers
+                .iter()
+                .find(|d| d.dock == dock && d.group.is_none())
+                .cloned()
+                .expect("the row's splitter")
+        });
+        view.update(cx, |v, cx| {
+            assert!(v.layout.expand_beside(&band));
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(last().iter().any(|id| id == "timeline"));
+        view.read_with(cx, |v, _| {
+            assert_eq!(v.panel_rect("viewer").unwrap().h, viewer.h)
+        });
     }
     #[gpui::test]
     fn the_agent_launcher_follows_the_active_workspace_tab(cx: &mut TestAppContext) {
