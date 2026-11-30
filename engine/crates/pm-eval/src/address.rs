@@ -103,6 +103,7 @@ pub fn content_fields(layer_type: &[u8]) -> &'static [&'static str] {
             "smoothing",
             "stroke",
             "strokeColor",
+            "fillEnabled",
             "points",
         ],
         b"image" => &["fit", "w", "h"],
@@ -332,15 +333,29 @@ fn collect_path<'a>(
     };
     // path.p (throws on null)
     let p = item_member(path, "p")?;
+    let modern = node::member(p, "path").is_some();
     for (k, prop) in entries_or_empty(p) {
+        if modern && matches!(k.as_str(), Some("closed")) {
+            continue;
+        }
         if node::is_property(prop.node()) {
             out.push(PropEntry {
                 key: cat(&[prefix, &s("."), &k]),
                 prop,
-                label: JsValue::String(k),
+                label: if k.as_str() == Some("path") {
+                    js("Path")
+                } else {
+                    JsValue::String(k)
+                },
                 group: group.clone(),
             });
         }
+    }
+    if let Item::Node(path) = path {
+        collect_vector_style(out, Some(path), &prefix.to_string_lossy(), &group);
+    }
+    if modern {
+        return Ok(());
     }
     let vertices = item_member(path, "vertices")?;
     for (index, vertex) in node::for_of_or_empty(vertices)?.iter().enumerate() {
@@ -359,6 +374,61 @@ fn collect_path<'a>(
         }
     }
     Ok(())
+}
+
+fn collect_record<'a>(
+    out: &mut Vec<PropEntry<'a>>,
+    record: Option<&'a Node>,
+    prefix: &str,
+    group: &JsValue,
+    fields: &[&str],
+) {
+    for (key, prop) in entries_or_empty(record) {
+        if key.as_str().is_some_and(|k| fields.contains(&k)) {
+            out.push(PropEntry {
+                key: s(&format!("{prefix}.{}", key.to_string_lossy())),
+                label: JsValue::String(key),
+                prop,
+                group: group.clone(),
+            });
+        }
+    }
+}
+
+fn collect_vector_style<'a>(
+    out: &mut Vec<PropEntry<'a>>,
+    owner: Option<&'a Node>,
+    prefix: &str,
+    group: &JsValue,
+) {
+    for (record, fields) in [
+        (
+            "strokeStyle",
+            ["cap", "join", "align", "miterLimit", "dashOffset"].as_slice(),
+        ),
+        (
+            "fillPaint",
+            [
+                "color", "opacity", "x1", "y1", "x2", "y2", "radius", "focalX", "focalY",
+            ]
+            .as_slice(),
+        ),
+        (
+            "strokePaint",
+            [
+                "color", "opacity", "x1", "y1", "x2", "y2", "radius", "focalX", "focalY",
+            ]
+            .as_slice(),
+        ),
+    ] {
+        collect_record(
+            out,
+            node::member(owner, record),
+            &format!("{prefix}.{record}"),
+            group,
+            fields,
+        );
+    }
 }
 
 /// `structuredProperties(layer)`.
@@ -412,6 +482,55 @@ pub fn structured_properties(layer: &Node) -> JsResult<Vec<PropEntry<'_>>> {
             }
         }
     }
+    collect_vector_style(&mut out, d, "c", &js("Shape style"));
+    for animator in node::array(node::member(d, "shapeAnimators")).unwrap_or_default() {
+        let id = node::string(node::member(Some(animator), "id"))
+            .and_then(JsString::as_str)
+            .unwrap_or_default();
+        let group = or_str(node::member(Some(animator), "kind"), "Shape animator");
+        collect_record(
+            &mut out,
+            Some(animator),
+            &format!("sa.{id}"),
+            &group,
+            &[
+                "enabled",
+                "start",
+                "end",
+                "offset",
+                "mode",
+                "amount",
+                "join",
+                "miterLimit",
+                "size",
+                "detail",
+                "speed",
+                "correlation",
+                "seed",
+                "radius",
+                "ridges",
+                "smooth",
+                "angle",
+                "centerX",
+                "centerY",
+                "copies",
+                "x",
+                "y",
+                "rotation",
+                "scale",
+                "fadeStart",
+                "fadeEnd",
+                "delayFrames",
+            ],
+        );
+    }
+    collect_record(
+        &mut out,
+        node::member(Some(layer), "followPath"),
+        "followPath",
+        &js("Follow path"),
+        &["progress", "orient"],
+    );
     Ok(out)
 }
 
@@ -464,10 +583,23 @@ pub fn layer3d_properties(layer: &Node) -> JsResult<Vec<PropEntry<'_>>> {
     let data = node::member(d, "data");
     let modeling = node::member(d, "modeling");
     let mut out = Vec::new();
-    let extrusion=node::member(d,"extrusion");
-    collect_kf(&mut out,node::member(extrusion,"p"),&s("geo"),&js("Geometry Options"));
-    for surface in ["front","bevel","side","back"] {
-        collect_kf(&mut out,node::member(node::member(node::member(extrusion,"surfaces"),surface),"properties"),&s(&format!("ms.{surface}")),&js("Surface Material"));
+    let extrusion = node::member(d, "extrusion");
+    collect_kf(
+        &mut out,
+        node::member(extrusion, "p"),
+        &s("geo"),
+        &js("Geometry Options"),
+    );
+    for surface in ["front", "bevel", "side", "back"] {
+        collect_kf(
+            &mut out,
+            node::member(
+                node::member(node::member(extrusion, "surfaces"), surface),
+                "properties",
+            ),
+            &s(&format!("ms.{surface}")),
+            &js("Surface Material"),
+        );
     }
     if role.is_none() && !node::truthy(modeling) {
         return Ok(out);
@@ -549,7 +681,8 @@ pub fn layer3d_properties(layer: &Node) -> JsResult<Vec<PropEntry<'_>>> {
                 &s("mi"),
                 &js("Part Materials"),
             );
-            for (index, part) in entries_or_empty(node::member(object, "sourceMaterialProperties")) {
+            for (index, part) in entries_or_empty(node::member(object, "sourceMaterialProperties"))
+            {
                 collect_kf(
                     &mut out,
                     part.node(),
@@ -695,9 +828,19 @@ pub fn is_scene_key(key: &[u8]) -> bool {
 
 /// `/^(g|mp|ta|ts)\./`.
 pub fn is_structured_key(key: &[u8]) -> bool {
-    [&b"g."[..], b"mp.", b"ta.", b"ts."]
-        .iter()
-        .any(|p| key.starts_with(p))
+    [
+        &b"g."[..],
+        b"mp.",
+        b"ta.",
+        b"ts.",
+        b"sa.",
+        b"followPath.",
+        b"c.strokeStyle.",
+        b"c.fillPaint.",
+        b"c.strokePaint.",
+    ]
+    .iter()
+    .any(|p| key.starts_with(p))
 }
 
 /// `/^(transitionIn|transitionOut)\.p\.([a-zA-Z][a-zA-Z0-9]*)$/`.
@@ -752,7 +895,47 @@ pub fn find_prop<'a>(layer: &'a Node, key: &JsString) -> JsResult<Got<'a>> {
         return Ok(found(scene_properties(layer)?));
     }
     if is_structured_key(k) {
-        return Ok(found(structured_properties(layer)?));
+        let matching = found(structured_properties(layer)?);
+        if !matching.is_nullish() {
+            return Ok(matching);
+        }
+        if let Some(key) = key.as_str() {
+            let mut parts = key.split('.');
+            let (kind, id) = (
+                parts.next().unwrap_or_default(),
+                parts.next().unwrap_or_default(),
+            );
+            let id_matches = |n: &&Node| node::is_str(node::member(Some(n), "id"), id);
+            let paths = node::member(node::member(Some(layer), "d"), "paths");
+            let path = match kind {
+                "g" => node::array(paths)
+                    .unwrap_or_default()
+                    .iter()
+                    .find(id_matches),
+                "mp" => node::array(node::member(Some(layer), "masks"))
+                    .unwrap_or_default()
+                    .iter()
+                    .find(id_matches)
+                    .and_then(|m| node::member(Some(m), "path")),
+                _ => None,
+            };
+            let p = match parts.next() {
+                Some("v") => {
+                    let id = parts.next().unwrap_or_default();
+                    let vertex = node::array(node::member(path, "vertices"))
+                        .unwrap_or_default()
+                        .iter()
+                        .find(|n| node::is_str(node::member(Some(n), "id"), id));
+                    node::member(node::member(vertex, "p"), parts.next().unwrap_or_default())
+                }
+                Some(field) => node::member(node::member(path, "p"), field),
+                None => None,
+            };
+            if node::is_property(p) {
+                return Ok(p.map_or(Got::Undefined, Got::Node));
+            }
+        }
+        return Ok(Got::Undefined);
     }
     let l = Some(layer);
     if let Some(p) = node::member(l, "p")
@@ -1051,9 +1234,11 @@ mod tests {
 
     #[test]
     fn finds_an_imported_models_part_material_overrides() {
-        let layer = n(r#"{"type":"3d","d":{"definition":"powermove.3d.object","data":{"object":{
+        let layer = n(
+            r#"{"type":"3d","d":{"definition":"powermove.3d.object","data":{"object":{
             "materialProperties":{"opacity":{"v":80,"kf":[]}},
-            "sourceMaterialProperties":{"8":{"roughness":{"v":0.06,"kf":[]}}}}}}}"#);
+            "sourceMaterialProperties":{"8":{"roughness":{"v":0.06,"kf":[]}}}}}}}"#,
+        );
         let get = |k: &str| find_prop(&layer, &JsString::from(k)).unwrap();
         assert!(get("mi.8.roughness").node().is_some());
         assert!(get("mi.opacity").node().is_some());

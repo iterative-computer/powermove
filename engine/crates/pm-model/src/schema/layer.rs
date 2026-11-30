@@ -349,6 +349,8 @@ record! {
         stroke_paint: super::VectorPaint = "strokePaint",
         stroke_style: super::VectorStroke = "strokeStyle",
         fill_rule: super::VectorFillRule = "fillRule",
+        fill_enabled: Prop<bool> = "fillEnabled",
+        shape_stack_edited: bool = "shapeStackEdited",
         shape_animators: Vec<super::ShapeAnimator> = "shapeAnimators",
         svg_source: super::SvgSource = "svgSource",
         svg_id: JsString = "svgId",

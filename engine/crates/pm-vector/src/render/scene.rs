@@ -10,6 +10,7 @@
 
 use kurbo::{Affine, BezPath, Cap, Join, Rect, Shape, Stroke};
 
+use crate::paint::{Paint, PaintKind};
 pub use crate::path::FillRule;
 use crate::path::PathLayer;
 use crate::render::color::{CanvasColor, StyleSlot};
@@ -26,6 +27,28 @@ pub enum ItemStyle {
     /// A stroke in the item's local space (transformed with the path, as
     /// Canvas2D strokes under the current transform).
     Stroke(Stroke),
+    Gradient {
+        coverage: Box<ItemStyle>,
+        gradient: Gradient,
+    },
+}
+
+impl ItemStyle {
+    pub fn coverage(&self) -> &Self {
+        match self {
+            Self::Gradient { coverage, .. } => coverage.coverage(),
+            plain => plain,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Gradient {
+    /// In local path space. A radial gradient uses a unit circle around
+    /// the origin. For a linear gradient the x coordinate is the ramp.
+    pub to_gradient: Affine,
+    pub focal: Option<kurbo::Point>,
+    pub stops: Vec<(f32, [f32; 4])>,
 }
 
 /// One fill or stroke with a solid paint.
@@ -50,7 +73,7 @@ impl CoverageItem {
             return None;
         }
         let base = (self.transform * &self.path).bounding_box();
-        let r = match &self.style {
+        let r = match self.style.coverage() {
             ItemStyle::Fill(_) => base,
             ItemStyle::Stroke(s) => {
                 let c = self.transform.as_coeffs();
@@ -69,6 +92,7 @@ impl CoverageItem {
                     half * joins.max(caps) * scale,
                 )
             }
+            ItemStyle::Gradient { .. } => unreachable!(),
         };
         let finite = r.x0.is_finite() && r.y0.is_finite() && r.x1.is_finite() && r.y1.is_finite();
         (finite && r.width() >= 0.0 && r.height() >= 0.0).then_some(r)
@@ -123,7 +147,7 @@ impl CoverageItem {
         // A single simple contour has winding magnitude one throughout its
         // interior. Its signed area is already the exact fill coverage, even
         // at a concave corner; polygon resolution only adds allocations.
-        if matches!(self.style, ItemStyle::Fill(_))
+        if matches!(self.style.coverage(), ItemStyle::Fill(_))
             && (simple_polygon(&scratch.flat) || convex(&scratch.flat))
         {
             return scratch.flat.clone();
@@ -139,7 +163,7 @@ impl CoverageItem {
     }
 
     fn flattened_into(&self, transform: Affine, out: &mut BezPath) -> FillRule {
-        let (local, rule) = match &self.style {
+        let (local, rule) = match self.style.coverage() {
             ItemStyle::Fill(rule) => (std::borrow::Cow::Borrowed(&self.path), *rule),
             ItemStyle::Stroke(stroke) => {
                 // Expand finely enough that the transformed outline stays
@@ -156,6 +180,7 @@ impl CoverageItem {
                 );
                 (std::borrow::Cow::Owned(outline), FillRule::NonZero)
             }
+            ItemStyle::Gradient { .. } => unreachable!(),
         };
         out.truncate(0);
         kurbo::flatten(
@@ -164,6 +189,89 @@ impl CoverageItem {
             |el| out.push(el),
         );
         rule
+    }
+
+    pub fn gradient(&self) -> Option<&Gradient> {
+        match &self.style {
+            ItemStyle::Gradient { gradient, .. } => Some(gradient),
+            _ => None,
+        }
+    }
+
+    fn with_paint(mut self, paint: Option<&Paint>, alpha: f64) -> Self {
+        let Some(paint) = paint else { return self };
+        let color = |text: &str, opacity: f64| {
+            let mut slot = StyleSlot::default();
+            slot.set(text);
+            rgba(slot.0.with_alpha_scale(opacity as f32))
+        };
+        if let PaintKind::Solid(text) = &paint.kind {
+            self.color = color(text, alpha * paint.opacity);
+            return self;
+        }
+        let stops = paint
+            .stops
+            .iter()
+            .map(|stop| {
+                (
+                    stop.position as f32,
+                    color(&stop.color, alpha * paint.opacity * stop.opacity),
+                )
+            })
+            .collect::<Vec<_>>();
+        self.color = stops.first().map_or([0.0; 4], |(_, rgba)| *rgba);
+        if stops.len() < 2 || paint.transform.determinant().abs() < 1e-12 {
+            return self;
+        }
+        let (normalize, focal) = match paint.kind {
+            PaintKind::Solid(_) => unreachable!(),
+            PaintKind::Linear { start, end } => {
+                let delta = end - start;
+                let length = delta.hypot2();
+                if length <= 1e-12 {
+                    return self;
+                }
+                let x = delta.x / length;
+                let y = delta.y / length;
+                (
+                    Affine::new([
+                        x,
+                        -y,
+                        y,
+                        x,
+                        -x * start.x - y * start.y,
+                        y * start.x - x * start.y,
+                    ]),
+                    None,
+                )
+            }
+            PaintKind::Radial {
+                center,
+                focal,
+                radius,
+            } => {
+                if radius <= 1e-8 {
+                    return self;
+                }
+                let mut r = (focal - center) / radius;
+                if r.hypot2() >= 0.999998 {
+                    r = r.normalize() * 0.999999;
+                }
+                (
+                    Affine::scale(radius.recip()) * Affine::translate(-center.to_vec2()),
+                    Some(r.to_point()),
+                )
+            }
+        };
+        self.style = ItemStyle::Gradient {
+            coverage: Box::new(self.style),
+            gradient: Gradient {
+                to_gradient: normalize * paint.transform.inverse(),
+                focal,
+                stops,
+            },
+        };
+        self
     }
 
     /// Premultiplied paint.
@@ -452,16 +560,22 @@ impl CoverageScene {
                 path: BezPath,
                 rule: FillRule,
                 color: [f32; 4],
+                paint: Option<(Paint, f64)>,
+                copy: Option<u32>,
             }
             let mut groups: Vec<FillGroup> = Vec::new();
             for draw in &layer.draws {
                 let Some(alpha) = draw.fill else { continue };
-                let path = &layer.traced[draw.path];
+                let path = layer.draw_path(draw);
                 if path.elements().is_empty() {
                     continue;
                 }
                 let key = draw.fill_group.as_deref().unwrap_or("0");
-                let group = if let Some(existing) = groups.iter_mut().find(|g| g.key == key) {
+                let copy =
+                    (draw.fill_paint.is_some() || draw.outline.is_some()).then_some(draw.copy);
+                let group = if let Some(existing) =
+                    groups.iter_mut().find(|g| g.key == key && g.copy == copy)
+                {
                     existing
                 } else {
                     let mut fill = StyleSlot::default();
@@ -471,63 +585,119 @@ impl CoverageScene {
                         path: BezPath::new(),
                         rule: draw.fill_rule.unwrap_or(layer.fill_rule),
                         color: rgba(fill.0.with_alpha_scale(alpha as f32)),
+                        paint: draw.fill_paint.clone().map(|mut paint| {
+                            paint.transform = draw.transform * paint.transform;
+                            (paint, alpha)
+                        }),
+                        copy,
                     });
                     groups.last_mut().unwrap()
                 };
-                for el in path.elements() {
-                    group.path.push(draw.transform * *el);
+                for el in closed_fill(path).iter() {
+                    group.path.push(draw.transform * el);
                 }
             }
             for group in groups {
-                self.items.push(CoverageItem {
-                    path: group.path,
-                    transform: layer_to_device,
-                    style: ItemStyle::Fill(group.rule),
-                    color: group.color,
-                });
+                let (paint, alpha) = group
+                    .paint
+                    .as_ref()
+                    .map_or((None, 1.0), |(p, a)| (Some(p), *a));
+                self.items.push(
+                    CoverageItem {
+                        path: group.path,
+                        transform: layer_to_device,
+                        style: ItemStyle::Fill(group.rule),
+                        color: group.color,
+                    }
+                    .with_paint(paint, alpha),
+                );
             }
             for draw in &layer.draws {
                 if let Some(s) = &draw.stroke {
-                    let path = &layer.traced[draw.path];
-                    let mut stroke = StyleSlot::default();
-                    stroke.set(strokes.get(draw.path).map_or("", String::as_str));
-                    self.items.push(CoverageItem {
-                        path: path.clone(),
-                        transform: layer_to_device * draw.transform,
-                        style: ItemStyle::Stroke(s.style.clone()),
-                        color: rgba(stroke.0.with_alpha_scale(s.alpha as f32)),
-                    });
+                    self.items
+                        .push(path_stroke_item(layer, draw, s, layer_to_device, strokes));
                 }
             }
             return;
         }
         for draw in &layer.draws {
-            let path = &layer.traced[draw.path];
+            let path = layer.draw_path(draw);
             // Each copy runs between save() and restore(): the styles start
             // from the defaults and an invalid string keeps black.
             let mut fill = StyleSlot::default();
             fill.set(fills.get(draw.path).map_or("", String::as_str));
-            let mut stroke = StyleSlot::default();
-            stroke.set(strokes.get(draw.path).map_or("", String::as_str));
             let transform = layer_to_device * draw.transform;
             if let Some(alpha) = draw.fill {
-                self.items.push(CoverageItem {
-                    path: path.clone(),
-                    transform,
-                    style: ItemStyle::Fill(draw.fill_rule.unwrap_or(layer.fill_rule)),
-                    color: rgba(fill.0.with_alpha_scale(alpha as f32)),
-                });
+                self.items.push(
+                    CoverageItem {
+                        path: closed_fill(path),
+                        transform,
+                        style: ItemStyle::Fill(draw.fill_rule.unwrap_or(layer.fill_rule)),
+                        color: rgba(fill.0.with_alpha_scale(alpha as f32)),
+                    }
+                    .with_paint(draw.fill_paint.as_ref(), alpha),
+                );
             }
             if let Some(s) = &draw.stroke {
-                self.items.push(CoverageItem {
-                    path: path.clone(),
-                    transform,
-                    style: ItemStyle::Stroke(s.style.clone()),
-                    color: rgba(stroke.0.with_alpha_scale(s.alpha as f32)),
-                });
+                self.items
+                    .push(path_stroke_item(layer, draw, s, layer_to_device, strokes));
             }
         }
     }
+}
+
+fn closed_fill(path: &BezPath) -> BezPath {
+    let mut result = BezPath::new();
+    for contour in crate::animator::contours(path) {
+        if matches!(contour.elements().last(), Some(kurbo::PathEl::ClosePath)) {
+            result.extend(contour);
+        }
+    }
+    if result.elements().is_empty() {
+        path.clone()
+    } else {
+        result
+    }
+}
+
+fn path_stroke_item(
+    layer: &PathLayer,
+    draw: &crate::path::PathDraw,
+    stroke: &crate::path::PathStroke,
+    layer_to_device: Affine,
+    colors: &[String],
+) -> CoverageItem {
+    let mut slot = StyleSlot::default();
+    slot.set(colors.get(draw.path).map_or("", String::as_str));
+    let path = layer.draw_path(draw);
+    let transform = layer_to_device * draw.transform;
+    let (path, style) = match stroke.align.as_ref() {
+        Some(
+            align
+            @ (pm_model::schema::StrokeAlign::Inside | pm_model::schema::StrokeAlign::Outside),
+        ) => {
+            let [a, b, c, d, _, _] = transform.as_coeffs();
+            let tolerance = FLATTEN_TOLERANCE / libm::hypot(a, b).max(libm::hypot(c, d)).max(1e-3);
+            (
+                super::outline::stroke_outline(
+                    path,
+                    &stroke.style,
+                    Some(align),
+                    draw.fill_rule.unwrap_or(layer.fill_rule),
+                    tolerance,
+                ),
+                ItemStyle::Fill(FillRule::NonZero),
+            )
+        }
+        _ => (path.clone(), ItemStyle::Stroke(stroke.style.clone())),
+    };
+    CoverageItem {
+        path,
+        transform,
+        style,
+        color: rgba(slot.0.with_alpha_scale(stroke.alpha as f32)),
+    }
+    .with_paint(draw.stroke_paint.as_ref(), stroke.alpha)
 }
 
 fn rgba(c: CanvasColor) -> [f32; 4] {

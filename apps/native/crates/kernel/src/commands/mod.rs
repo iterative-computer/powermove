@@ -112,6 +112,7 @@ pub mod vector;
 pub mod transition_edges;
 
 pub use captions::CaptionCommand;
+pub use vector::VectorCommand;
 pub use comps::CompCommand;
 pub use content::ContentCommand;
 pub use cx::{Cx, new_id};
@@ -235,6 +236,7 @@ pub enum Command {
     Comp(CompCommand),
     Effect(EffectCommand),
     Mask(MaskCommand),
+    Vector(VectorCommand),
     Text(TextCommand),
     Content(ContentCommand),
     Marker(MarkerCommand),
@@ -267,6 +269,7 @@ from_domain!(
     Comp(CompCommand),
     Effect(EffectCommand),
     Mask(MaskCommand),
+    Vector(VectorCommand),
     Text(TextCommand),
     Content(ContentCommand),
     Marker(MarkerCommand),
@@ -296,6 +299,7 @@ impl Command {
             Command::Comp(c) => c.label(),
             Command::Effect(c) => c.label(),
             Command::Mask(c) => c.label(),
+            Command::Vector(c) => c.label(),
             Command::Text(c) => c.label(),
             Command::Content(c) => c.label(),
             Command::Marker(c) => c.label(),
@@ -357,6 +361,7 @@ impl Command {
             Command::Comp(c) => c.plan(&mut cx)?,
             Command::Effect(c) => c.plan(&mut cx)?,
             Command::Mask(c) => c.plan(&mut cx)?,
+            Command::Vector(c) => c.plan(&mut cx)?,
             Command::Text(c) => c.plan(&mut cx)?,
             Command::Content(c) => c.plan(&mut cx)?,
             Command::Marker(c) => c.plan(&mut cx)?,

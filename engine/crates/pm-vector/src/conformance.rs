@@ -117,6 +117,7 @@ fn path_values(rng: &mut Rng) -> PathValues {
         repeat_y: rng.range(-50.0, 50.0),
         repeat_rotation: rng.range(-90.0, 90.0),
         vertices: (0..n).map(|_| vertex(rng)).collect(),
+        ..PathValues::default()
     }
 }
 

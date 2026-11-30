@@ -40,6 +40,7 @@ pub struct Scope<'a, 'd> {
     pub(crate) active_camera_dof: Option<(u64, Option<(f64, f64)>)>,
     /// Local matrices and group ancestry computed in this scope, when
     /// memoized ([`Scope::memoize_transforms`]).
+    pub(crate) follow_stack: Vec<usize>,
     pub(crate) local_memo: Option<LocalMemo<'d>>,
 }
 
@@ -123,6 +124,7 @@ impl<'a, 'd> Scope<'a, 'd> {
             view_camera: None,
             active_camera: None,
             active_camera_dof: None,
+            follow_stack: Vec::new(),
             local_memo: None,
         }
     }
@@ -136,6 +138,7 @@ impl<'a, 'd> Scope<'a, 'd> {
             view_camera: None,
             active_camera: None,
             active_camera_dof: None,
+            follow_stack: Vec::new(),
             local_memo: None,
         }
     }

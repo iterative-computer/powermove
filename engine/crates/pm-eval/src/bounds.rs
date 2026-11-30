@@ -122,12 +122,25 @@ pub struct EvaluatedPath {
     pub values: Content,
     /// Each vertex's `p` evaluated (`Number(...) || 0`).
     pub vertices: Vec<Vec<(JsString, f64)>>,
+    pub geometry: Option<pm_model::schema::PathGeometry>,
+    pub style: crate::vector::EvaluatedStyle,
 }
 
 impl EvaluatedPath {
     /// The geometry values `pm-vector` draws.
     pub fn path_values(&self) -> PathValues {
-        let n = |k: &str| content_get(&self.values, k).to_number();
+        let n = |k: &str| {
+            let v = content_get(&self.values, k);
+            if self.geometry.is_some() && matches!(v, JsValue::Undefined) {
+                match k {
+                    "scaleX" | "scaleY" | "fillOpacity" | "strokeOpacity" | "trimEnd" => 100.0,
+                    "copies" => 1.0,
+                    _ => 0.0,
+                }
+            } else {
+                v.to_number()
+            }
+        };
         let vertex = |v: &Vec<(JsString, f64)>| {
             let get = |k: &str| {
                 v.iter()
@@ -162,7 +175,9 @@ impl EvaluatedPath {
             scale_x: n("scaleX"),
             scale_y: n("scaleY"),
             closed: content_get(&self.values, "closed").truthy(),
-            fill_enabled: content_get(&self.values, "fillEnabled").truthy(),
+            fill_enabled: content_get(&self.values, "fillEnabled").truthy()
+                || (self.geometry.is_some()
+                    && !self.values.contains_key(&JsString::from("fillEnabled"))),
             fill_opacity: n("fillOpacity"),
             stroke_width: n("strokeWidth"),
             stroke_opacity: n("strokeOpacity"),
@@ -176,6 +191,15 @@ impl EvaluatedPath {
             fill_group,
             fill_rule,
             vertices: self.vertices.iter().map(vertex).collect(),
+            geometry: self.geometry.clone(),
+            stroke_style: self.style.stroke.clone(),
+            stroke_align: self.style.align.clone(),
+            fill_paint: self.style.fill.clone(),
+            stroke_paint: self.style.stroke_paint.clone(),
+            legacy_colors: Some(pm_vector::path::PathColors {
+                fill: content_get(&self.values, "fill").to_js_string().to_string_lossy(),
+                stroke: content_get(&self.values, "stroke").to_js_string().to_string_lossy(),
+            }),
         }
     }
 }
@@ -266,6 +290,11 @@ impl<'d> Scope<'_, 'd> {
                 ));
             }
             for (k, prop) in node::entries(p) {
+                if k.as_str() == Some("path")
+                    && node::truthy(node::member(prop.node(), "legacyVertices"))
+                {
+                    continue;
+                }
                 let v = self.eval_path_value(
                     layer,
                     prop.node(),
@@ -292,9 +321,42 @@ impl<'d> Scope<'_, 'd> {
                 "Cannot convert undefined or null to object",
             ));
         }
-        let vertices = if from_doc
-            && let Some(kept) = self.ev.kept_path_vertices(self.comp, layer, path)
+        let geometry = values
+            .get(&JsString::from("path"))
+            .and_then(crate::vector::decode_geometry);
+        if let Some(contour) = geometry
+            .as_ref()
+            .and_then(|g| g.contours.as_ref())
+            .and_then(|c| c.first())
         {
+            values.insert(
+                JsString::from("closed"),
+                JsValue::Bool(contour.closed == Some(true)),
+            );
+        }
+        let vertices = if let Some(geometry) = &geometry {
+            geometry
+                .contours
+                .iter()
+                .flatten()
+                .flat_map(|c| c.points.iter().flatten())
+                .map(|p| {
+                    let v = crate::vector::vertex(p);
+                    [
+                        ("x", v.x),
+                        ("y", v.y),
+                        ("inX", v.in_x),
+                        ("inY", v.in_y),
+                        ("outX", v.out_x),
+                        ("outY", v.out_y),
+                        ("cornerRadius", p.corner_radius.unwrap_or_default()),
+                    ]
+                    .into_iter()
+                    .map(|(key, v)| (JsString::from(key), v))
+                    .collect()
+                })
+                .collect()
+        } else if from_doc && let Some(kept) = self.ev.kept_path_vertices(self.comp, layer, path) {
             (*kept).clone()
         } else {
             let may_have_vert_err = if from_doc {
@@ -347,11 +409,39 @@ impl<'d> Scope<'_, 'd> {
             }
             vertices
         };
-        Ok(EvaluatedPath {
+        let width = values
+            .get(&JsString::from("strokeWidth"))
+            .map_or(f64::NAN, JsValue::to_number);
+        let style = self.vector_style(layer, Some(path), time, width)?;
+        let has_new_style = ["strokeStyle", "fillPaint", "strokePaint"]
+            .iter()
+            .any(|key| {
+                node::member(Some(path), key).is_some()
+                    || node::member(node::member(Some(layer), "d"), key).is_some()
+            });
+        let mut result = EvaluatedPath {
             id: node::js_value_opt(node::member(Some(path), "id")),
             values,
             vertices,
-        })
+            geometry,
+            style,
+        };
+        if has_new_style {
+            *fixed = false;
+        }
+        if result.geometry.is_none()
+            && node::array(node::member(Some(path), "vertices"))
+                .unwrap_or_default()
+                .iter()
+                .any(|v| node::member(Some(v), "cornerRadius").is_some())
+        {
+            *fixed = false;
+            let prefix = prefix
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("g.{}", result.id.to_js_string().to_string_lossy()));
+            result.geometry = Some(self.legacy_path_geometry(layer, path, &result, time, &prefix)?);
+        }
+        Ok(result)
     }
 
     /// The values `groupMatrix` reads (main 2b1fa379a): only `path.p`'s
@@ -383,6 +473,8 @@ impl<'d> Scope<'_, 'd> {
             id: node::js_value_opt(node::member(Some(path), "id")),
             values,
             vertices: Vec::new(),
+            geometry: None,
+            style: crate::vector::EvaluatedStyle::default(),
         })
     }
 
@@ -391,7 +483,7 @@ impl<'d> Scope<'_, 'd> {
         self.layer_paths_noting(layer, time, &mut true)
     }
 
-    fn layer_paths_noting(
+    pub(crate) fn layer_paths_noting(
         &mut self,
         layer: &'d Node,
         time: f64,
@@ -402,6 +494,12 @@ impl<'d> Scope<'_, 'd> {
         let mut out = Vec::new();
         for path in node::array(paths).unwrap_or(&[]) {
             out.push(self.path_values_noting(layer, path, time, None, fixed, true)?);
+        }
+        if out.is_empty() && node::is_str(node::member(Some(layer), "type"), "shape") {
+            if let Some(path) = self.parametric_path_values(layer, time)? {
+                out.push(path);
+                *fixed = false;
+            }
         }
         Ok(out)
     }
@@ -435,11 +533,11 @@ impl<'d> Scope<'_, 'd> {
         let stored = node::array(node::member(d, "paths")).unwrap_or(&[]);
         let nodes: Vec<PathNode> = evaluated
             .iter()
-            .zip(stored)
-            .map(|(e, s)| PathNode {
+            .enumerate()
+            .map(|(i, e)| PathNode {
                 id: e.id.to_js_string().to_string_lossy(),
                 parent: {
-                    let p = node::member(Some(s), "parent");
+                    let p = node::member(stored.get(i), "parent");
                     node::string(p).map(|s| s.to_string_lossy())
                 },
                 values: e.path_values(),
@@ -456,11 +554,14 @@ impl<'d> Scope<'_, 'd> {
         } else {
             pm_vector::path::FillRule::NonZero
         };
-        let geometry = std::sync::Arc::new((
-            evaluated,
-            matrices,
-            PathLayer::new_with_options(&nodes, compound, fill_rule),
-        ));
+        let mut paths = PathLayer::new_with_options(&nodes, compound, fill_rule);
+        if let Some(animated) = self.evaluate_vector_stack(layer, time, &paths, &nodes)? {
+            fixed = false;
+            paths = animated;
+        } else if nodes.iter().any(|node| node.values.stroke_style.is_some()) {
+            paths.refresh_bounds();
+        }
+        let geometry = std::sync::Arc::new((evaluated, matrices, paths));
         if fixed {
             self.ev
                 .keep_path_geometry(self.comp, layer, geometry.clone());
@@ -633,7 +734,7 @@ impl<'d> Scope<'_, 'd> {
         ) {
             return Ok(None);
         }
-        if ty == "shape" && has_paths(layer)? {
+        if ty == "shape" && (has_paths(layer)? || crate::vector::has_vector_additions(layer)) {
             let geometry = self.shared_path_geometry(layer, time)?;
             let (_, _, paths) = &*geometry;
             let b = paths.bounds;

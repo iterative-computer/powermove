@@ -114,6 +114,7 @@ record! {
 record! {
     /// Static value or key value of the Path channel, `p.path`.
     pub struct PathGeometry {
+        name: JsString = "name",
         contours: Vec<PathContour> = "contours",
     }
 }

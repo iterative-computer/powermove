@@ -2,7 +2,7 @@
 
 Shape paths live at `layer.d.paths`; mask paths live at `layer.masks[].path`.
 Both use the same schema. Paths keep their existing IDs, parent IDs, and
-transform channels. Addresses below use seconds in layer time.
+transform channels. Stored key times use seconds in layer time.
 
 | Field | Meaning and defaults |
 |---|---|
@@ -32,8 +32,17 @@ standard `{v, kf, expr}` channel.
 | `twist` | `angle` (degrees), `centerX`, `centerY` (px) |
 | `repeater` | `copies`, `x` and `y` (px), `rotation` (degrees), `scale` (%), `fadeStart` and `fadeEnd` (%), `delayFrames` |
 
-The model slice defines these storage fields. Engine evaluation, migration,
-and editing commands are being implemented on the same branch.
+## Older projects
+
+On open, legacy vertex channels are sampled at the union of their key
+times to make the Path track. The original curves and expressions stay in
+the document so older animation plays back exactly until the Path track is
+edited. Animator entries migrated from per-path trim and repeater channels
+also preserve the original playback until the stack is edited. File and
+library opens use the same migration.
+
+A linked SVG group can store its retained media ID in the existing
+`d.svgSourceAsset` field.
 
 ## Native commands
 
@@ -48,9 +57,11 @@ and a **composition time** in seconds. Contour and segment indices are
 zero-based, and point edits use both a contour index and a point ID. The
 public `PathEdit` enum covers Append (also prepend), EditPoints (batch),
 Insert, Delete (batch), Bend, Cut, SetClosed, Reverse, OutlineStroke, Key,
-SetMorph, and SetMorphTarget. A morph pair is identified by the time of its
+SetMorph, SetMorphGeometry, and SetMorphTarget. A morph pair is identified by the time of its
 earlier key. SetMorphTarget samples the named source layer and optional path
-at the playhead. New point and cut endpoint IDs come from the caller.
+at the playhead. SetMorphGeometry writes an already parsed shape. The
+optional geometry `name` labels the thumbnail. New point and cut endpoint
+IDs come from the caller.
 
 Style, animator, and follow-path fields that can hold keys use these addresses.
 
@@ -62,3 +73,30 @@ Style, animator, and follow-path fields that can hold keys use these addresses.
 | `c.strokeStyle.<field>`, `c.fillPaint.<field>`, `c.strokePaint.<field>` | Layer style |
 | `sa.<animatorId>.<field>` | Shape animator parameter |
 | `followPath.progress`, `followPath.orient` | Follow animation and tangent orientation |
+
+
+## MCP and Aero
+
+Send an `edit_vector` operation to `apply_commands` with `target`, `action`,
+optional `time` (composition seconds), and the applicable `pathId`,
+`animatorId`, or `patch`.
+
+| Actions | Patch |
+|---|---|
+| `addPath` | Optional `maskId`. On a non-shape layer the new path is a mask. |
+| `append`, `prepend` | `point` with its ID, position and optional handles, and optional `contour` |
+| `editPoints`, `delete` | `points: [{contour, pointId, patch}]`. Delete requires only IDs and contour indices. |
+| `insert`, `bend` | `contour`, `segment`, `t` (curve parameter), plus `pointId` for insert or `dx`, `dy` for bend |
+| `cut` | `contour`, `pointId`, and the new `duplicateId` |
+| `close`, `open`, `reverse`, `outlineStroke`, `key` | Optional `contour` for close and open |
+| `setMorph` | Outgoing pair settings |
+| `morphToLayer` | `sourceLayerId`, optional `sourcePathId` |
+| `morphToGeometry` | Whole Path geometry |
+| `setStyle` | `fillPaint`, `strokePaint`, `strokeStyle`, `fillRule`, `fillEnabled`, `strokeWidth` |
+| `addAnimator`, `setAnimator` | Animator record. Add initializes parameters by kind. |
+| `removeAnimator`, `reorderAnimator` | Reorder requires `index` |
+| `setFollow` | Follow binding, or `null` to clear |
+| `staggerChildren` | `frames`, `order` (`layer`, `fromCenter`, or `random`), and optional `seed` |
+
+Use `set_property`, `replace_keyframes`, and `set_easing` for the channel
+addresses listed above.

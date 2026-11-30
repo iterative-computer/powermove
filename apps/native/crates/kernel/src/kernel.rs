@@ -366,7 +366,7 @@ impl Kernel {
                 store
             }
             OpenSource::Library(lib) | OpenSource::LibraryWithFile { lib, .. } => {
-                let canonical = model::to_canonical(lib.project);
+                let canonical = crate::project_io::canonical_with_vectors(lib.project);
                 let open_comp = canonical
                     .get("compId")
                     .and_then(Value::as_str)

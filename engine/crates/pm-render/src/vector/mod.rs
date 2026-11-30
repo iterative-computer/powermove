@@ -18,7 +18,7 @@ use pm_model::Node;
 use pm_vector::kurbo::{Affine, Cap, Join, PathEl, Point};
 use pm_vector::path::{PathColors, PathLayer, PathNode};
 use pm_vector::render::scene::{CoverageScene, FillRule, ItemStyle, PixelRect};
-use pm_vector::shape::{ShapeColors, ShapeContent, ShapeKind, shape_geometry};
+use pm_vector::shape::{ShapeColors, ShapeContent, shape_geometry};
 use sha2::{Digest, Sha256};
 
 use crate::js;
@@ -131,7 +131,7 @@ fn hash_scene(h: &mut Sha256, scene: &CoverageScene) {
         for coefficient in item.transform.as_coeffs() {
             hash_f64(h, coefficient);
         }
-        match &item.style {
+        match item.style.coverage() {
             ItemStyle::Fill(FillRule::NonZero) => h.update([0]),
             ItemStyle::Fill(FillRule::EvenOdd) => h.update([1]),
             ItemStyle::Stroke(stroke) => {
@@ -156,6 +156,17 @@ fn hash_scene(h: &mut Sha256, scene: &CoverageScene) {
                 }
                 hash_f64(h, stroke.dash_offset);
             }
+            ItemStyle::Gradient { .. } => unreachable!(),
+        }
+        if let Some(gradient) = item.gradient() {
+            h.update([3, u8::from(gradient.focal.is_some())]);
+            for n in gradient.to_gradient.as_coeffs() { hash_f64(h, n); }
+            if let Some(focal) = gradient.focal { hash_point(h, focal); }
+            h.update((gradient.stops.len() as u64).to_le_bytes());
+            for (position, rgba) in &gradient.stops {
+                h.update(position.to_bits().to_le_bytes());
+                for n in rgba { h.update(n.to_bits().to_le_bytes()); }
+            }
         }
         for color in item.color {
             h.update(color.to_bits().to_le_bytes());
@@ -179,36 +190,9 @@ fn style_string(v: &JsValue) -> String {
     v.to_js_string().to_string_lossy()
 }
 
-fn number(d: &pm_eval::Content, key: &str) -> f64 {
-    js::get(d, key).to_number()
-}
-
 /// The evaluated shape content as numbers and strings.
 pub fn shape_content(d: &pm_eval::Content) -> (ShapeContent, ShapeColors) {
-    let shape = match js::get(d, "shape") {
-        JsValue::String(s) => ShapeKind::from_name(&s.to_string_lossy()),
-        _ => ShapeKind::Rect,
-    };
-    let corner = |k: &str| match js::get(d, k) {
-        JsValue::Undefined | JsValue::Null => None,
-        v => Some(v.to_number()),
-    };
-    let content = ShapeContent {
-        shape,
-        w: number(d, "w"),
-        h: number(d, "h"),
-        radius: number(d, "radius"),
-        independent_corners: js::get(d, "independentCorners").truthy(),
-        corner_radii: [
-            corner("radiusTL"),
-            corner("radiusTR"),
-            corner("radiusBR"),
-            corner("radiusBL"),
-        ],
-        smoothing: number(d, "smoothing"),
-        stroke: number(d, "stroke"),
-        points: number(d, "points"),
-    };
+    let content = pm_eval::vector::shape_content(d);
     let stroke_color = js::get(d, "strokeColor");
     let colors = ShapeColors {
         color: style_string(js::get(d, "color")),
@@ -256,7 +240,7 @@ pub(crate) fn shape_coverage<'d>(
 ) -> JsResult<Option<CoverageScene>> {
     let has_paths = node::array(node::member(node::member(Some(layer), "d"), "paths"))
         .is_some_and(|p| !p.is_empty());
-    if has_paths {
+    if has_paths || pm_eval::vector::has_vector_additions(layer) {
         let geometry = scope.shared_path_geometry(layer, time)?;
         return Ok(Some(paths_scene(
             &geometry.2,
@@ -299,7 +283,7 @@ pub fn extrusion_outlines<'d>(scope:&mut Scope<'_, 'd>,layer:&'d Node,time:f64,t
     use pm_text::render::scene::{PlacedPath,PathStyle,filled_contours_rule,contour_difference};
     let identity=[1.,0.,0.,1.,0.,0.];
     let has_paths=node::array(node::member(node::member(Some(layer),"d"),"paths")).is_some_and(|p|!p.is_empty());
-    let scene=if has_paths {
+    let scene=if has_paths || pm_eval::vector::has_vector_additions(layer) {
         let (_,colors,paths)=paths(scope,layer,time).map_err(|e|e.message)?;
         paths_scene(&paths,&colors,&identity)
     }else{
@@ -310,7 +294,7 @@ pub fn extrusion_outlines<'d>(scope:&mut Scope<'_, 'd>,layer:&'d Node,time:f64,t
     let mut paints=vec![];let mut stroke_contours=vec![];
     for item in scene.items {
         if item.color[3]<=0.{continue;}
-        let (style,even_odd,stroke)=match item.style{ItemStyle::Fill(rule)=>(PathStyle::Fill,rule==FillRule::EvenOdd,false),ItemStyle::Stroke(stroke)=>(PathStyle::Stroke(stroke),false,true)};
+        let (style,even_odd,stroke)=match item.style.coverage(){ItemStyle::Fill(rule)=>(PathStyle::Fill,*rule==FillRule::EvenOdd,false),ItemStyle::Stroke(stroke)=>(PathStyle::Stroke(stroke.clone()),false,true),ItemStyle::Gradient{..}=>unreachable!()};
         let placed=PlacedPath{path:std::sync::Arc::new(item.path),transform:item.transform,style};
         let contours=filled_contours_rule(&placed,Affine::IDENTITY,tolerance,even_odd);
         if stroke{stroke_contours.extend(contours.iter().flat_map(|s|s.iter().cloned()));}
@@ -358,10 +342,10 @@ pub fn paths<'d>(
     .unwrap_or(&[]);
     let nodes = evaluated
         .iter()
-        .zip(stored)
-        .map(|(e, s)| PathNode {
+        .enumerate()
+        .map(|(i, e)| PathNode {
             id: e.id.to_js_string().to_string_lossy(),
-            parent: pm_eval::node::string(pm_eval::node::member(Some(s), "parent"))
+            parent: pm_eval::node::string(pm_eval::node::member(stored.get(i), "parent"))
                 .map(|p| p.to_string_lossy()),
             values: e.path_values(),
         })
