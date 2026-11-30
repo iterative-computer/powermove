@@ -491,7 +491,8 @@ pub(crate) fn native_stills(out: std::path::PathBuf, device: metal::Device) -> a
             ("3-agent", Some(Step::Agent), "layers", None),
             ("3b-agent-signed-in", Some(Step::Agent), "layers", Some("ana@example.com")),
             ("4-speech-model", Some(Step::Transcription), "layers", None),
-            ("5-workspace", Some(Step::Workspace), "layers", None),
+            ("5-all-set", Some(Step::Workspace), "layers", None),
+            ("6-opening", Some(Step::Starting), "layers", None),
         ];
         cx.spawn(async move |cx| {
             for (name, step, timeline, powermove) in shots {

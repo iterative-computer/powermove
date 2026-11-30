@@ -70,6 +70,8 @@ pub struct WelcomeView {
     shake: (u64, f64),
     /// A long list of choices (the speech models) scrolls in its card.
     list_scroll: ScrollHandle,
+    /// Tab's stops on the tiles (`Frame::tiles`), in order.
+    tile_focus: Vec<FocusHandle>,
 }
 impl WelcomeView {
     pub fn set_extension_slot(&mut self, render: ExtensionSlot, cx: &mut Context<Self>) {
@@ -111,6 +113,7 @@ impl WelcomeView {
             field_focus_until: 0.,
             shake: (0, 0.),
             list_scroll: ScrollHandle::new(),
+            tile_focus: vec![],
         }
     }
     /// A wave is carrying the card (`true`): its AppKit buttons paint their
@@ -253,6 +256,37 @@ impl WelcomeView {
             }
             // Back a step within the sign-in (the code to the email).
             "escape" if self.frame.sign_in.is_some() => self.act("escape", cx),
+            // Tab walks the tiles and back to the step; Space presses the
+            // one that has the keys.
+            "tab" if self.frame.tiles => {
+                let stops = self.tile_focus.len() + 1;
+                let here = self
+                    .tile_focus
+                    .iter()
+                    .position(|f| f.is_focused(window))
+                    .map_or(0, |i| i + 1);
+                let next = if event.keystroke.modifiers.shift {
+                    (here + stops - 1) % stops
+                } else {
+                    (here + 1) % stops
+                };
+                match next {
+                    0 => window.focus(&self.focus, cx),
+                    n => window.focus(&self.tile_focus[n - 1], cx),
+                }
+                cx.notify();
+            }
+            "space" if self.frame.tiles => {
+                let pressed = self
+                    .tile_focus
+                    .iter()
+                    .position(|f| f.is_focused(window))
+                    .and_then(|i| self.frame.choices.get(i))
+                    .map(|c| format!("choose:{}", c.id));
+                if let Some(id) = pressed {
+                    self.act(&id, cx);
+                }
+            }
             "left" | "right" => {
                 let forward = event.keystroke.key == "right";
                 if let Some(id) = self.frame.stepped_choice(forward).map(str::to_owned) {
@@ -831,6 +865,90 @@ impl WelcomeView {
         }
         group.into_any_element()
     }
+    /// The choices as square tiles side by side, together the long list's
+    /// width: the onboarding's card surface and corner, the mark large and
+    /// the label under it; the whole tile is the button. The pointer washes
+    /// it as it washes a list row (twice while pressed); the keys show the
+    /// kit's focus ring round it, its corner concentric with the tile's.
+    fn tiles(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let t = self.tokens.clone();
+        let c = &t.colors;
+        let choices = self.frame.choices.clone();
+        self.tile_focus
+            .resize_with(choices.len(), || cx.focus_handle());
+        let radius = wt().list_radius;
+        let (ring, ring_width, ring_gap) = t.focus_ring();
+        let out = ring_width + ring_gap;
+        // The long list's width, less room for the ring inside the content
+        // (which clips what overhangs it).
+        let width = wt().column + 2. * wt().list_widen;
+        let count = choices.len().max(1) as f32;
+        let side = (width - 2. * out - TILE_GAP * (count - 1.)) / count;
+        let [rest, hover, pressed] =
+            [0., 1., 2.].map(|steps| alpha(c.text, ink().well + steps * ink().wash));
+        div()
+            .id("welcome-tiles")
+            .debug_selector(|| "welcome-tiles".into())
+            .role(Role::Group)
+            .w(px(width))
+            .ml(px(-wt().list_widen))
+            .p(px(out))
+            .flex()
+            .gap(px(TILE_GAP))
+            .children(choices.iter().enumerate().map(|(index, choice)| {
+                let focus = self.tile_focus[index].clone();
+                let focused = focus.is_focused(window);
+                let id = choice.id.clone();
+                let mark = choice.mark.as_deref().map(|name| {
+                    crate::symbol::symbol(name, TILE_MARK, Weight::Regular, c.text, window)
+                });
+                div()
+                    .id(SharedString::from(format!("tile-{}", choice.id)))
+                    .debug_selector({
+                        let id = id.clone();
+                        move || format!("tile-{id}")
+                    })
+                    .role(Role::Button)
+                    .aria_label(choice.label.clone())
+                    .track_focus(&focus)
+                    .relative()
+                    .flex_none()
+                    .size(px(side))
+                    .rounded(px(radius))
+                    .rounded_smoothing(t.radius.smoothing)
+                    .bg(rgba(rest))
+                    .hover_style(move |s| s.bg(rgba(hover)))
+                    .active_style(move |s| s.bg(rgba(pressed)))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(14.))
+                    .children(mark)
+                    .child(
+                        div()
+                            .text_size(px(ts().base))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(c.text))
+                            .child(choice.label.clone()),
+                    )
+                    .when(focused, |d| {
+                        d.child(
+                            div()
+                                .absolute()
+                                .top(px(-out))
+                                .bottom(px(-out))
+                                .left(px(-out))
+                                .right(px(-out))
+                                .rounded(px(t.radius.around(radius, out)))
+                                .border(px(ring_width))
+                                .border_color(rgb(ring)),
+                        )
+                    })
+                    .on_click(cx.listener(move |v, _, _, cx| v.act(&format!("choose:{id}"), cx)))
+            }))
+            .into_any_element()
+    }
     /// A row's capsule button: `id` is its action.
     fn pill(
         &mut self,
@@ -1010,7 +1128,11 @@ impl WelcomeView {
             controls = controls.child(self.steps(&kit, sliding.then(|| self.time())));
         }
         if !frame.choices.is_empty() {
-            controls = controls.child(self.choice_list(window, cx));
+            controls = controls.child(if frame.tiles {
+                self.tiles(window, cx)
+            } else {
+                self.choice_list(window, cx)
+            });
         }
         // A plan to buy takes the stage's other half (below): the column
         // keeps its list, and the whole card shows beside it.
@@ -2624,6 +2746,9 @@ fn alpha(rgb: u32, a: f32) -> u32 {
 }
 /// A list longer than this scrolls in its card (`list_max_height`).
 const LIST_ROWS_SHOWN: usize = 4;
+/// The tiles' gap and their marks' size (pt).
+const TILE_GAP: f32 = 10.;
+const TILE_MARK: f32 = 44.;
 /// The sign-in sheet's size (its height follows its step).
 pub fn sheet_size() -> (f32, f32) {
     (wt().sheet_width, wt().sheet_height)

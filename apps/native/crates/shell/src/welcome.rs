@@ -150,6 +150,11 @@ pub struct Frame {
     /// website's pricing card. Its button sends `offer:get`, Maybe Later
     /// `offer:later`.
     pub offer: Option<Offer>,
+    /// The choices as tiles side by side (the last step's Discord and
+    /// GitHub): each a square button with its mark large and its label
+    /// under it, sending `choose:<id>`. Tab gives each the keys in turn and
+    /// Space presses it; Return stays the default's.
+    pub tiles: bool,
 }
 /// A plan's card, as the website draws it: its name, price and period, one
 /// line on who it is for, its features, its button.

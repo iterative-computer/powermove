@@ -213,6 +213,9 @@ pub fn glyph(name: &str) -> Option<Glyph> {
         // Agent provider marks in the composer model picker.
         "provider.openai" => g(drawn!("provider-openai")),
         "provider.claude" => g(drawn!("provider-claude")),
+        // Onboarding's community links, monochrome.
+        "brand.discord" => g(pierre!("BrandDiscord")),
+        "brand.github" => g(pierre!("BrandGithub")),
         _ => None,
     }
 }
@@ -389,6 +392,8 @@ mod tests {
         "square.stack.3d.down.right",
         "provider.openai",
         "provider.claude",
+        "brand.discord",
+        "brand.github",
     ];
 
     /// Every mapped glyph parses, draws inside its square (nothing clipped

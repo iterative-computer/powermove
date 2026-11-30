@@ -20,8 +20,11 @@ they are. Turns and mirrors (align top, middle and bottom are align left, centre
 right turned 90°; the counter-clockwise arrow is `IconReload` mirrored) are applied
 when a glyph is drawn, not to the files.
 
-The Pierre name and logo are not used as ours; `IconPierre` and the `IconBrand*`
-marks are not included. The app's About window carries the notice
+The Pierre name and logo are not used as ours; `IconPierre` is not included, and of the
+`IconBrand*` marks only `IconBrandDiscord` and `IconBrandGithub` are (from `@pierre/icons`
+2.0.0-beta.6, unchanged): onboarding's last step links to Powermove's Discord server and
+GitHub repository with them, monochrome. They are Discord's and GitHub's marks, used only
+to name those links. The app's About window carries the notice
 (`apps/native/bundle/Credits.rtf`) and the bundle ships the licence text.
 
 ## `powermove/`
