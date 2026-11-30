@@ -154,6 +154,8 @@ fn a_new_user_gets_onboarding_and_no_migration() {
     flow.action("choose:claude");
     flow.action("continue");
     titled(&flow.frame(), "Speech to text");
+    flow.action("continue");
+    titled(&flow.frame(), "You’re all set");
     let effects = flow.action("continue");
     let [Effect::Enter(Some(choices))] = &effects[..] else {
         panic!("{effects:?}");
@@ -176,7 +178,15 @@ fn once_the_app_has_opened_no_first_run_window_shows_again() {
     let (_temp, home) = home();
     let mut flow = Flow::new(plan(&home));
     start(&mut flow);
-    for id in ["begin", "continue", "not_now", "choose:claude", "continue", "continue"] {
+    for id in [
+        "begin",
+        "continue",
+        "not_now",
+        "choose:claude",
+        "continue",
+        "continue",
+        "continue",
+    ] {
         flow.action(id);
     }
     assert!(
@@ -211,6 +221,8 @@ fn bringing_a_workspace_records_the_opt_in_and_back_reaches_welcome() {
         flow.action(action);
     }
     titled(&flow.frame(), "Speech to text");
+    flow.action("continue");
+    titled(&flow.frame(), "You’re all set");
     let effects = flow.action("continue");
     let [Effect::Enter(Some(choices))] = &effects[..] else {
         panic!("{effects:?}");
@@ -263,6 +275,8 @@ fn an_existing_user_gets_the_copy_then_the_intro_and_every_step_then_home() {
     titled(&flow.frame(), "Choose your agent");
     flow.action("continue");
     titled(&flow.frame(), "Speech to text");
+    flow.action("continue");
+    titled(&flow.frame(), "You’re all set");
     let effects = flow.action("continue");
     assert!(
         matches!(&effects[..], [Effect::Enter(Some(_))]),
@@ -297,6 +311,7 @@ fn a_quit_in_the_steps_after_the_copy_brings_them_back_until_they_finish() {
     flow.action("begin");
     flow.action("continue");
     flow.action("not_now");
+    flow.action("continue");
     flow.action("continue");
     let effects = flow.action("continue");
     let [Effect::Enter(Some(choices))] = &effects[..] else {
@@ -832,6 +847,7 @@ fn a_failed_library_stays_on_a_gate_and_retries_with_the_same_choices() {
     flow.action("continue");
     flow.action("not_now");
     flow.action("choose:claude");
+    flow.action("continue");
     flow.action("continue");
     let effects = flow.action("continue");
     let [Effect::Enter(Some(chosen))] = &effects[..] else {
@@ -1626,6 +1642,7 @@ fn chosen_speech_models_download_in_the_order_asked() {
         .map(|c| c.id.clone())
         .collect();
     assert_eq!(queued, [ids[0].clone(), ids[6].clone()]);
+    flow.action("continue");
     let effects = flow.action("continue");
     let [Effect::Enter(Some(choices))] = &effects[..] else {
         panic!("{effects:?}");
@@ -1850,39 +1867,69 @@ fn back_from_the_browser_cancels_google() {
     flow.action("back");
     titled(&flow.frame(), "Create your account");
 }
-#[test]
-fn the_last_steps_invitations_open_their_links_and_never_finish_onboarding() {
-    use pm_telemetry::events::StepAction;
+/// Speech to text, then the last step, through the real flow.
+fn on_the_last_step() -> (tempfile::TempDir, Flow) {
     let (temp, home) = home();
     let mut flow = Flow::new(plan(&home));
     start(&mut flow);
     for id in ["begin", "continue", "not_now", "continue"] {
         flow.action(id);
     }
+    titled(&flow.frame(), "Speech to text");
+    assert!(flow.action("continue").is_empty(), "Continue moves on");
+    titled(&flow.frame(), "You’re all set");
+    (temp, flow)
+}
+#[test]
+fn the_last_step_offers_the_community_and_back_returns_to_speech() {
+    let (_temp, mut flow) = on_the_last_step();
     let last = flow.frame();
-    titled(&last, "Speech to text");
-    // Optional: Continue stays the step's one action and Return's.
-    assert_eq!(last.default_action(), Some("continue"));
-    let invites: Vec<_> = last
-        .invites
+    assert_eq!(last.line, "Powermove is free and open source.");
+    // Two tiles: a mark and a label each, nothing else.
+    assert!(last.tiles);
+    let tiles: Vec<_> = last
+        .choices
         .iter()
-        .map(|i| (i.id.as_str(), i.label.as_str()))
+        .map(|c| (c.id.as_str(), c.mark.as_deref(), c.label.as_str()))
         .collect();
     assert_eq!(
-        invites,
+        tiles,
         [
-            ("invite:discord", "Join the Discord"),
-            ("invite:github_star", "Star Powermove on GitHub")
+            ("discord", Some("brand.discord"), "Join the Discord"),
+            ("github_star", Some("brand.github"), "Star on GitHub"),
         ]
     );
-    // Each click opens its link through the app's opener (a test build
-    // logs it) and leaves the person on the step.
+    assert!(
+        last.choices
+            .iter()
+            .all(|c| c.detail.is_none() && c.pill.is_none())
+    );
+    // Open Powermove is the one action, Return's, and the skip.
+    assert_eq!(last.default_action(), Some("continue"));
+    assert_eq!(last.buttons.len(), 1);
+    assert_eq!(last.buttons[0].label, "Open Powermove");
+    assert!(last.back.is_some());
+    flow.action("back");
+    titled(&flow.frame(), "Speech to text");
+    flow.action("continue");
+    let effects = flow.action("continue");
+    assert!(
+        matches!(&effects[..], [Effect::Enter(Some(_))]),
+        "{effects:?}"
+    );
+}
+#[test]
+fn the_last_steps_invitations_open_their_links_and_never_finish_onboarding() {
+    use pm_telemetry::events::StepAction;
+    let (temp, mut flow) = on_the_last_step();
+    // Each tile opens its link through the app's opener (a test build logs
+    // it) and leaves the person on the step.
     let log = temp.path().join("urls.log");
     // SAFETY: only this test reads or writes PM_FAKE_URL_LOG.
     unsafe { std::env::set_var("PM_FAKE_URL_LOG", &log) };
     for (id, url, expected) in [
-        ("invite:discord", DISCORD_URL, StepAction::Discord),
-        ("invite:github_star", GITHUB_URL, StepAction::GithubStar),
+        ("choose:discord", DISCORD_URL, StepAction::Discord),
+        ("choose:github_star", GITHUB_URL, StepAction::GithubStar),
     ] {
         let effects = flow.action(id);
         let [
@@ -1898,14 +1945,15 @@ fn the_last_steps_invitations_open_their_links_and_never_finish_onboarding() {
         assert_eq!((opened, action), (url, expected), "{id}");
         open_invite(opened, action, ms_on_step);
         assert!(flow.visible(), "{id}");
-        titled(&flow.frame(), "Speech to text");
+        titled(&flow.frame(), "You’re all set");
     }
     unsafe { std::env::remove_var("PM_FAKE_URL_LOG") };
     assert_eq!(
         fs::read_to_string(&log).unwrap(),
-        "https://discord.gg/5N7Pum4bEN\nhttps://github.com/iterative-computer/powermove\n"
+        "https://discord.gg/5N7Pum4bEN\n\
+         https://github.com/iterative-computer/powermove\n"
     );
-    // Continue finishes, and the star is kept for the app's own ask.
+    // Open Powermove finishes, and the star is kept for the app's own ask.
     let effects = flow.action("continue");
     let [Effect::Enter(Some(choices))] = &effects[..] else {
         panic!("{effects:?}");
@@ -1914,27 +1962,23 @@ fn the_last_steps_invitations_open_their_links_and_never_finish_onboarding() {
 }
 #[test]
 fn without_a_star_click_no_star_is_recorded() {
-    let (_temp, home) = home();
-    let mut flow = Flow::new(plan(&home));
-    start(&mut flow);
-    for id in ["begin", "continue", "not_now", "continue", "invite:discord"] {
-        flow.action(id);
-    }
+    let (_temp, mut flow) = on_the_last_step();
+    flow.action("choose:discord");
     let effects = flow.action("continue");
     let [Effect::Enter(Some(choices))] = &effects[..] else {
         panic!("{effects:?}");
     };
     assert!(choices.get(COMMUNITY_STARRED).is_none());
 }
-/// The last step by keyboard: Tab walks the two invitations and back to the
-/// step, Shift-Tab the other way, Space opens the one that has the keys, and
-/// Return is Continue's wherever the keys are.
+/// The last step by keyboard: Tab walks the two tiles and back to the step,
+/// Shift-Tab the other way, Space presses the one that has the keys, and
+/// Return is Open Powermove's wherever the keys are.
 #[test]
-fn the_invitations_take_tab_and_space_and_return_stays_continue() {
+fn the_invitations_take_tab_and_space_and_return_stays_open_powermove() {
     use gpui::{AppContext, HeadlessAppContext, KeyDownEvent, Keystroke, PlatformInput, px, size};
     use pm_design::{Accessibility, Scheme, Tokens};
     let frame = step_frame(
-        Onboard::Transcription,
+        Onboard::Workspace,
         &Choices::default(),
         &Default::default(),
         None,
@@ -1981,7 +2025,7 @@ fn the_invitations_take_tab_and_space_and_return_stays_continue() {
         })
         .unwrap();
         cx.run_until_parked();
-        let mut press = |key: &str| {
+        let press = |cx: &mut HeadlessAppContext, key: &str| {
             cx.update_window(window.into(), |_, window, cx| {
                 window.dispatch_event(
                     PlatformInput::KeyDown(KeyDownEvent {
@@ -1996,12 +2040,37 @@ fn the_invitations_take_tab_and_space_and_return_stays_continue() {
             .unwrap();
             cx.run_until_parked();
         };
+        // `PM_STAGE_SHOTS=<folder>` keeps the tiles with the keys on the
+        // first and the pointer over the second.
+        if let Some(dir) = std::env::var_os("PM_STAGE_SHOTS") {
+            let dir = std::path::PathBuf::from(dir);
+            fs::create_dir_all(&dir).unwrap();
+            press(&mut cx, "tab");
+            cx.update_window(window.into(), |_, window, cx| {
+                window.dispatch_event(
+                    PlatformInput::MouseMove(gpui::MouseMoveEvent {
+                        position: gpui::point(px(320.), px(300.)),
+                        pressed_button: None,
+                        modifiers: Default::default(),
+                    }),
+                    cx,
+                );
+                window.refresh();
+            })
+            .unwrap();
+            cx.run_until_parked();
+            cx.capture_screenshot(window.into())
+                .unwrap()
+                .save(dir.join("all-set-focus-and-hover.png"))
+                .unwrap();
+            press(&mut cx, "shift-tab");
+        }
         for key in [
             "tab",
-            "space", // Join the Discord
+            "space", // Discord
             "tab",
-            "space", // Star Powermove on GitHub
-            "enter", // Continue, though the keys were on GitHub
+            "space", // GitHub
+            "enter", // Open Powermove, though the keys were on GitHub
             "shift-tab",
             "space", // back round to GitHub
             "tab",
@@ -2009,17 +2078,17 @@ fn the_invitations_take_tab_and_space_and_return_stays_continue() {
             "space", // past the end to the step, round to Discord
             "enter",
         ] {
-            press(key);
+            press(&mut cx, key);
         }
     });
     assert_eq!(
         *acted.borrow(),
         [
-            "invite:discord",
-            "invite:github_star",
+            "choose:discord",
+            "choose:github_star",
             "continue",
-            "invite:github_star",
-            "invite:discord",
+            "choose:github_star",
+            "choose:discord",
             "continue"
         ]
     );
