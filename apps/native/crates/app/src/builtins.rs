@@ -2641,7 +2641,11 @@ impl Controller {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         // Ensure the accepted header and body refer to the same native publication.
+        // Only a drawn body places the timeline's native playhead and timecode:
+        // a header folded over no body leaves them out.
+        let place = self.builtins.timeline_place;
         let _ = self.builtin_panel(id, bounds, window, cx);
+        self.builtins.timeline_place = place;
         let view = self.builtins.views.get(id)?.clone();
         if !view.read(cx).has_header() {
             return None;

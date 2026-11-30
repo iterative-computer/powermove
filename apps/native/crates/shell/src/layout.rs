@@ -437,16 +437,14 @@ impl Layout {
         let rw = right.map_or(0., |(_, d)| width(d) * factor);
         let rg = if right.is_some() { gap } else { 0. };
         let bh = bottom.map_or(0., |(_, d)| {
-            d.size
-                .unwrap_or(DEFAULT_TIMELINE)
-                .max(dock_floor(d, t))
+            folded_band(d, t)
+                .unwrap_or(d.size.unwrap_or(DEFAULT_TIMELINE).max(dock_floor(d, t)))
                 .min((bounds.h - upper_least(bounds, t) - gap).max(0.))
         });
         let bg = if bottom.is_some() { gap } else { 0. };
         let th = top.map_or(0., |(_, d)| {
-            d.size
-                .unwrap_or(DEFAULT_TOP)
-                .max(dock_floor(d, t))
+            folded_band(d, t)
+                .unwrap_or(d.size.unwrap_or(DEFAULT_TOP).max(dock_floor(d, t)))
                 .min((bounds.h - bh - bg - upper_least(bounds, t) - gap).max(0.))
         });
         let tg = if top.is_some() { gap } else { 0. };
@@ -1650,7 +1648,14 @@ impl Layout {
 
     pub(crate) fn expand_visible_beside(&mut self, divider: &Divider, next: Option<usize>) -> bool {
         let Some(i) = divider.group else {
-            return false;
+            // A folded band's own splitter: its stacks open to its size.
+            return self.docks.get_mut(divider.dock).is_some_and(|d| {
+                is_band(&d.id)
+                    && d.groups.iter().all(|g| g.collapsed)
+                    && d.groups
+                        .iter_mut()
+                        .fold(false, |any, g| std::mem::take(&mut g.collapsed) | any)
+            });
         };
         let mut changed = false;
         if let Some(d) = self.docks.get_mut(divider.dock) {
@@ -1979,6 +1984,20 @@ fn upper_least(bounds: Rect, t: &Tokens) -> f32 {
     // The original app leaves `band_room` above the timeline's dock.
     let _ = bounds;
     t.metrics.band_room.max(t.metrics.min_panel)
+}
+/// A band dock (the timeline's row) whose stacks are all folded is only
+/// their headers: the columns above take the room, so a folded timeline
+/// reads as folded rather than as an empty panel. Its size is kept for
+/// when a stack opens again.
+fn folded_band(d: &Dock, t: &Tokens) -> Option<f32> {
+    (!d.groups.is_empty()
+        && d.groups
+            .iter()
+            .all(|g| g.collapsed && !g.tabs.iter().any(|id| id == VIEWER)))
+    .then(|| {
+        t.metrics.header * d.groups.len() as f32
+            + t.metrics.dock_gap * d.groups.len().saturating_sub(1) as f32
+    })
 }
 /// The least height of a dock: every group's least height and the gaps.
 fn dock_floor(d: &Dock, t: &Tokens) -> f32 {
