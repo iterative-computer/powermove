@@ -472,3 +472,167 @@ fn project_bundles_carry_no_history_or_installed_packages() {
         ["index.tsx", "manifest.json"]
     );
 }
+
+// ---- review w165 ----
+
+#[test]
+fn undoing_a_removal_brings_back_the_original_folder() {
+    let f = Fixture::new();
+    extension(&f.live(), "gone", "export const v = 1;");
+    let gone = f.live().join("gone");
+    fs::create_dir_all(gone.join(".git")).unwrap();
+    fs::write(gone.join(".git/config"), "[remote \"origin\"]\n").unwrap();
+    fs::create_dir_all(gone.join("node_modules/dep")).unwrap();
+    fs::write(gone.join("node_modules/dep/index.js"), "dep").unwrap();
+    let stage = f.stage("run-1");
+    fs::remove_dir_all(stage.staging.join("gone")).unwrap();
+    publish(&f.host, &stage, &[change("gone", "removed")]).unwrap();
+    assert!(!gone.exists());
+    restore(&f.host, "run-1", &person()).unwrap();
+    assert_eq!(
+        fs::read_to_string(gone.join(".git/config")).unwrap(),
+        "[remote \"origin\"]\n"
+    );
+    assert_eq!(
+        fs::read_to_string(gone.join("node_modules/dep/index.js")).unwrap(),
+        "dep"
+    );
+    assert_eq!(
+        fs::read_to_string(gone.join("index.tsx")).unwrap(),
+        "export const v = 1;"
+    );
+}
+
+#[test]
+fn recovery_waits_for_a_publication_held_by_another_process() {
+    use std::os::fd::AsRawFd;
+    let f = Fixture::new();
+    extension(&f.live(), "kept", "export const v = 1;");
+    let root = f.host.profile.join("extension-history");
+    fs::create_dir_all(&root).unwrap();
+    // Another process (a headless host) holds the profile lock mid-publication.
+    let held = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(root.join(".lock"))
+        .unwrap();
+    assert_eq!(unsafe { libc::flock(held.as_raw_fd(), libc::LOCK_EX) }, 0);
+    fs::write(
+        root.join(JOURNAL),
+        json!([{"id":"kept","key":"local~kept","before":null,"next":null,"existing":true}])
+            .to_string(),
+    )
+    .unwrap();
+    let staging = f.dir.path().join("stage");
+    let host = Host {
+        roots: f.host.roots.clone(),
+        profile: f.host.profile.clone(),
+        builtins: f.host.builtins.clone(),
+        reloads: StdMutex::default(),
+    };
+    let waiting = std::thread::spawn(move || {
+        prepare(&host, &staging, "project-a", "run-2", "Claude").is_ok()
+    });
+    std::thread::sleep(std::time::Duration::from_millis(400));
+    assert!(
+        root.join(JOURNAL).exists(),
+        "recovery ran under another holder"
+    );
+    assert!(!waiting.is_finished());
+    // The holder finishes its publication and lets go.
+    fs::remove_file(root.join(JOURNAL)).unwrap();
+    drop(held);
+    assert!(waiting.join().unwrap());
+    assert!(f.live().join("kept/index.tsx").exists());
+}
+
+fn builtin_timeline(f: &Fixture) {
+    let builtin = f.host.builtins.join("timeline");
+    fs::create_dir_all(&builtin).unwrap();
+    fs::write(
+        builtin.join("manifest.json"),
+        json!({"id":"timeline","name":"Timeline","version":"1.0.0","apiVersion":4,"entry":"index.tsx","author":"powermove"}).to_string(),
+    )
+    .unwrap();
+    fs::write(builtin.join("index.tsx"), "a\n").unwrap();
+}
+
+#[test]
+fn an_unchanged_fork_is_still_part_of_its_change_set() {
+    let f = Fixture::new();
+    builtin_timeline(&f);
+    let stage = f.stage("run-1");
+    fork(&f.host, "timeline", None, &stage.staging).unwrap();
+    publish(&f.host, &stage, &[change("timeline-fork", "created")]).unwrap();
+    assert!(f.live().join("timeline-fork").is_dir());
+    let undone = restore(&f.host, "run-1", &person()).unwrap();
+    assert_eq!(undone["changes"][0]["id"], "timeline-fork");
+    assert!(!f.live().join("timeline-fork").exists());
+}
+
+#[test]
+fn undo_of_several_extensions_is_all_or_nothing() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = Fixture::new();
+    extension(&f.live(), "aaa", "export const v = 1;");
+    extension(&f.live(), "bbb", "export const v = 1;");
+    let stage = f.stage("run-1");
+    fs::write(stage.staging.join("aaa/index.tsx"), "export const v = 2;").unwrap();
+    fs::write(stage.staging.join("bbb/index.tsx"), "export const v = 2;").unwrap();
+    publish(
+        &f.host,
+        &stage,
+        &[change("aaa", "updated"), change("bbb", "updated")],
+    )
+    .unwrap();
+    // bbb's folder can't be written, so its undo fails partway.
+    let bbb = f.live().join("bbb");
+    fs::set_permissions(&bbb, fs::Permissions::from_mode(0o555)).unwrap();
+    let result = restore(&f.host, "run-1", &person());
+    fs::set_permissions(&bbb, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(result.is_err());
+    assert_eq!(
+        fs::read_to_string(f.live().join("aaa/index.tsx")).unwrap(),
+        "export const v = 2;"
+    );
+    // Once it can, the same Undo finishes for both.
+    restore(&f.host, "run-1", &person()).unwrap();
+    for id in ["aaa", "bbb"] {
+        assert_eq!(
+            fs::read_to_string(f.live().join(id).join("index.tsx")).unwrap(),
+            "export const v = 1;"
+        );
+    }
+}
+
+#[test]
+fn a_quit_after_archiving_a_removed_folder_puts_the_original_back() {
+    let f = Fixture::new();
+    extension(&f.live(), "gone", "export const v = 1;");
+    let gone = f.live().join("gone");
+    fs::create_dir_all(gone.join(".git")).unwrap();
+    fs::write(gone.join(".git/config"), "mine").unwrap();
+    let history = f.host.history();
+    history
+        .record("local~gone", &gone, &person(), "Started")
+        .unwrap();
+    let before = history.head("local~gone").unwrap().unwrap().id;
+    // The journal named the archive place, then the folder moved, then the app quit.
+    fs::create_dir_all(f.live().join(".archive")).unwrap();
+    fs::rename(&gone, f.live().join(".archive/gone-1")).unwrap();
+    fs::write(
+        history.root().join(JOURNAL),
+        json!([{"id":"gone","key":"local~gone","before":before.to_string(),"next":null,
+            "existing":true,"archive":".archive/gone-1","message":"x"}])
+        .to_string(),
+    )
+    .unwrap();
+    f.stage("run-2");
+    assert_eq!(
+        fs::read_to_string(gone.join(".git/config")).unwrap(),
+        "mine"
+    );
+    assert!(!f.live().join(".archive/gone-1").exists());
+}

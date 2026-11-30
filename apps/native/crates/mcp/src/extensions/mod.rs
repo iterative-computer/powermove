@@ -25,6 +25,8 @@ use std::{
 const MAX_FILES: usize = 4_000;
 const MAX_BYTES: u64 = 32 * 1024 * 1024;
 const SNAPSHOT: &str = ".snapshot-";
+/// A committed change set's record in the backups older releases kept.
+const RECORD: &str = "change-set.json";
 /// The publication in progress, in the history folder.
 const JOURNAL: &str = ".publishing.json";
 pub const FORK_BASE: &str = ".forked-from";
@@ -332,11 +334,13 @@ pub fn preview_source(
     Ok(manifest)
 }
 
-/// Reads and recovers under the history lock too: a person's saved edits are
-/// never recorded halfway through a publication.
-fn guarded<T>(task: impl FnOnce() -> Result<T>) -> Result<T> {
+/// Recovery and every change to live extension folders run under the
+/// profile's lock (shared by every process and thread) and this process's
+/// live lock, so a person's saves, Store installs and another host's
+/// publication never interleave with them.
+fn guarded<T>(history: &History, task: impl FnOnce() -> Result<T>) -> Result<T> {
     locked(|| {
-        let _history = pm_ext_history::lock();
+        let _profile = history.lock().map_err(history_error)?;
         task()
     })
 }
@@ -355,8 +359,9 @@ pub fn prepare(
     let live = roots
         .last()
         .ok_or_else(|| invalid("No user extension folder."))?;
-    guarded(|| {
-        recover_locked(&host.history(), &roots)?;
+    let history = host.history();
+    guarded(&history, || {
+        recover_locked(&history, &roots)?;
         fs::create_dir_all(live)?;
         if staging.exists() {
             fs::remove_dir_all(staging)?;
@@ -389,8 +394,9 @@ pub fn resume(
     baseline: BTreeMap<String, String>,
 ) -> Result<Stage> {
     let roots = host.roots();
-    guarded(|| {
-        recover_locked(&host.history(), &roots)?;
+    let history = host.history();
+    guarded(&history, || {
+        recover_locked(&history, &roots)?;
         if !staging.is_dir() {
             return Err(invalid("The saved extension stage is missing."));
         }
@@ -441,8 +447,9 @@ pub fn publish(
     declared: &[Value],
 ) -> Result<Option<Value>> {
     let ids: Vec<&str> = declared.iter().filter_map(|c| c["id"].as_str()).collect();
+    let history = host.history();
     // App-owned scratch beside the histories: agent processes never get it.
-    let scratch = host.history().root().join(".publishing");
+    let scratch = history.root().join(".publishing");
     fs::create_dir_all(&scratch)?;
     let snapshot = scratch.join(fresh(&format!("{SNAPSHOT}{}-", stage.run)));
     let result = (|| {
@@ -461,7 +468,9 @@ pub fn publish(
             copy_tree(&dir, &copy.join(&id))?;
         }
         validate(host, &copy, declared)?;
-        guarded(|| promote(host, stage, &copy, &unchanged, declared))
+        guarded(&history, || {
+            promote(host, &history, stage, &copy, &unchanged, declared)
+        })
     })();
     let _ = fs::remove_dir_all(&snapshot);
     result
@@ -503,42 +512,55 @@ fn validate(host: &dyn ExtensionHost, copy: &Path, declared: &[Value]) -> Result
     Ok(())
 }
 
-/// One extension of a publication in progress, as its journal keeps it: what
-/// it was (`before`, a version) and what it becomes (`next`, a stored tree).
+type Oid = pm_ext_history::ObjectId;
+
+/// One extension of a publication or Undo, as its journal keeps it. Every
+/// place a folder will move to is in the journal before it moves.
 #[derive(Clone, Debug)]
 struct Step {
     id: String,
     key: String,
-    before: Option<pm_ext_history::ObjectId>,
-    next: Option<pm_ext_history::ObjectId>,
+    /// The newest version before (what a rollback returns to).
+    before: Option<Oid>,
+    /// The files it ends with; `None` moves its folder to `archive`.
+    next: Option<Oid>,
     /// The writable folder already had this extension.
     existing: bool,
-    /// Where a removed extension's folder went.
-    archived: Option<PathBuf>,
+    /// Where its folder goes when removed, relative to the writable folder.
+    archive: Option<String>,
+    /// An archived folder that comes back in place first (Undo of a removal),
+    /// so its `.git`, `node_modules` and unrecorded files return as they were.
+    revive: Option<String>,
+    message: String,
 }
 impl Step {
     fn json(&self) -> Value {
         json!({"id":self.id,"key":self.key,"before":self.before.map(|o| o.to_string()),
-            "next":self.next.map(|o| o.to_string()),"existing":self.existing,"archived":self.archived})
+            "next":self.next.map(|o| o.to_string()),"existing":self.existing,
+            "archive":self.archive,"revive":self.revive,"message":self.message})
     }
     fn parse(value: &Value) -> Option<Self> {
-        let oid = |v: &Value| {
-            v.as_str()
-                .and_then(|s| pm_ext_history::ObjectId::from_hex(s.as_bytes()).ok())
-        };
-        let id = value["id"]
-            .as_str()
-            .filter(|id| extension_id(id))?
-            .to_owned();
+        let oid = |v: &Value| v.as_str().and_then(|s| Oid::from_hex(s.as_bytes()).ok());
+        let place = |v: &Value| v.as_str().filter(|p| archived_place(p)).map(str::to_owned);
         Some(Self {
+            id: value["id"]
+                .as_str()
+                .filter(|id| extension_id(id))?
+                .to_owned(),
             key: value["key"].as_str()?.to_owned(),
             before: oid(&value["before"]),
             next: oid(&value["next"]),
             existing: value["existing"].as_bool()?,
-            archived: value["archived"].as_str().map(PathBuf::from),
-            id,
+            archive: place(&value["archive"]),
+            revive: place(&value["revive"]),
+            message: value["message"].as_str().unwrap_or_default().to_owned(),
         })
     }
+}
+/// A place inside the writable folder's archive, and nowhere else.
+fn archived_place(path: &str) -> bool {
+    path.strip_prefix(".archive/")
+        .is_some_and(|name| !name.is_empty() && !name.contains('/') && !name.starts_with('.'))
 }
 fn journal_path(history: &History) -> PathBuf {
     history.root().join(JOURNAL)
@@ -559,22 +581,29 @@ fn write_journal(history: &History, steps: &[Step]) -> Result<()> {
     fs::rename(temp, path)?;
     Ok(())
 }
-/// Moves `<root>/<id>` into `<root>/.archive/<id>-<seconds>` (dot folders are
-/// never loaded), as Settings › Delete does: nothing is deleted.
-fn archive(root: &Path, id: &str) -> Result<PathBuf> {
-    let archive = root.join(".archive");
-    fs::create_dir_all(&archive)?;
+/// A free place in `<root>/.archive` for `id` (dot folders are never loaded),
+/// relative to `root`, as Settings › Delete uses: nothing is deleted.
+fn plan_archive(root: &Path, id: &str, taken: &[Step]) -> Result<String> {
+    fs::create_dir_all(root.join(".archive"))?;
     let seconds = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
-    let mut place = archive.join(format!("{id}-{seconds}"));
-    let mut n = 1;
-    while fs::symlink_metadata(&place).is_ok() {
-        place = archive.join(format!("{id}-{seconds}-{n}"));
+    let mut n = 0;
+    loop {
+        let place = if n == 0 {
+            format!(".archive/{id}-{seconds}")
+        } else {
+            format!(".archive/{id}-{seconds}-{n}")
+        };
+        if fs::symlink_metadata(root.join(&place)).is_err()
+            && !taken
+                .iter()
+                .any(|s| s.archive.as_deref() == Some(place.as_str()))
+        {
+            return Ok(place);
+        }
         n += 1;
     }
-    fs::rename(root.join(id), &place)?;
-    Ok(place)
 }
 /// Gives `id` the files of `to` in the writable folder: in place when it is
 /// there (recorded files only), else as a new folder that appears whole.
@@ -608,6 +637,7 @@ fn record_effective(
     id: &str,
     author: &Author,
     message: &str,
+    always: bool,
 ) -> Result<()> {
     let live = roots.last().expect("a writable extension folder").join(id);
     let folder = folders(roots).get(id).cloned().unwrap_or(live);
@@ -615,40 +645,171 @@ fn record_effective(
         .store(key, &folder, &effective(roots, id)?)
         .map_err(history_error)?;
     history
-        .commit(key, &folder, tree, author, message)
+        .commit(key, &folder, tree, author, message, always)
         .map_err(history_error)?;
     Ok(())
 }
-fn tree_files(
-    history: &History,
-    key: &str,
-    version: Option<pm_ext_history::ObjectId>,
-) -> Result<Files> {
-    let Some(id) = version else {
-        return Ok(Files::new());
-    };
-    let tree = history
+fn version_of(history: &History, key: &str, id: Oid) -> Result<pm_ext_history::Version> {
+    history
         .log(key, usize::MAX)
         .map_err(history_error)?
         .into_iter()
         .find(|v| v.id == id)
-        .map(|v| v.tree)
-        .ok_or_else(|| invalid("The extension history lost a version."))?;
-    history.files(key, tree).map_err(history_error)
+        .ok_or_else(|| invalid("The extension history lost a version."))
 }
-fn tree_of(history: &History, key: &str, tree: Option<pm_ext_history::ObjectId>) -> Result<Files> {
-    tree.map_or(Ok(Files::new()), |tree| {
-        history.files(key, tree).map_err(history_error)
+fn tree_files(history: &History, key: &str, version: Option<Oid>) -> Result<Files> {
+    match version {
+        None => Ok(Files::new()),
+        Some(id) => history
+            .files(key, version_of(history, key, id)?.tree)
+            .map_err(history_error),
+    }
+}
+
+/// Carries out `steps` under the profile lock: journal first, then the
+/// folders, then one version each by `author` (always, so the change set
+/// names every extension it touched). Any failure puts every step back.
+fn execute(history: &History, roots: &[PathBuf], steps: &[Step], author: &Author) -> Result<()> {
+    let live = roots.last().expect("a writable extension folder");
+    write_journal(history, steps)?;
+    let result = (|| -> Result<()> {
+        for step in steps {
+            let target = live.join(&step.id);
+            match step.next {
+                Some(tree) => {
+                    if let Some(place) = &step.revive
+                        && !target.exists()
+                        && live.join(place).is_dir()
+                    {
+                        fs::rename(live.join(place), &target)?;
+                    }
+                    let to = history.files(&step.key, tree).map_err(history_error)?;
+                    let owned = if target.is_dir() {
+                        read_folder(&target)?
+                    } else {
+                        Files::new()
+                    };
+                    materialize(live, &step.id, &owned, &to)?;
+                }
+                None => {
+                    if target.exists() {
+                        let place = step.archive.as_ref().expect("a planned archive place");
+                        fs::rename(&target, live.join(place))?;
+                    }
+                }
+            }
+        }
+        for step in steps {
+            record_effective(
+                history,
+                roots,
+                &step.key,
+                &step.id,
+                author,
+                &step.message,
+                true,
+            )?;
+        }
+        Ok(())
+    })();
+    match result {
+        Ok(()) => {
+            fs::remove_file(journal_path(history))?;
+            Ok(())
+        }
+        Err(error) => {
+            // A failed rollback keeps the journal so the next holder retries it.
+            if rollback(history, live, steps).is_ok() {
+                let _ = fs::remove_file(journal_path(history));
+            }
+            Err(error)
+        }
+    }
+}
+/// Puts every step of an unfinished publication or Undo back, newest first,
+/// histories included. Nothing is deleted: a folder that should not be there
+/// goes to the archive. Safe to repeat.
+fn rollback(history: &History, live: &Path, steps: &[Step]) -> Result<()> {
+    fs::create_dir_all(live)?;
+    for step in steps.iter().rev() {
+        let target = live.join(&step.id);
+        match step.next {
+            None => {
+                if let Some(place) = &step.archive
+                    && live.join(place).is_dir()
+                    && !target.exists()
+                {
+                    fs::rename(live.join(place), &target)?;
+                }
+            }
+            Some(tree) if step.existing => {
+                let before = tree_files(history, &step.key, step.before)?;
+                let mut owned = before.clone();
+                owned.extend(history.files(&step.key, tree).map_err(history_error)?);
+                materialize(live, &step.id, &owned, &before)?;
+            }
+            Some(_) => {
+                let making = live.join(format!(".{}.publishing", step.id));
+                if making.exists() {
+                    // Made by this step alone, never anyone's folder.
+                    fs::remove_dir_all(making)?;
+                }
+                if target.is_dir() {
+                    let place = match &step.revive {
+                        Some(place) if !live.join(place).exists() => place.clone(),
+                        _ => plan_archive(live, &step.id, steps)?,
+                    };
+                    fs::rename(&target, live.join(place))?;
+                }
+            }
+        }
+        history
+            .reset(&step.key, step.before)
+            .map_err(history_error)?;
+    }
+    Ok(())
+}
+fn recover_locked(history: &History, roots: &[PathBuf]) -> Result<()> {
+    let path = journal_path(history);
+    let Ok(bytes) = fs::read(&path) else {
+        return Ok(());
+    };
+    let live = roots
+        .last()
+        .ok_or_else(|| invalid("No user extension folder."))?;
+    let steps: Vec<Step> = match serde_json::from_slice::<Value>(&bytes) {
+        Ok(Value::Array(steps)) => steps.iter().filter_map(Step::parse).collect(),
+        _ => return Err(invalid("An unfinished extension change could not be read.")),
+    };
+    rollback(history, live, &steps)?;
+    fs::remove_file(path)?;
+    Ok(())
+}
+/// Boot-time repair of an interrupted publication, Undo or update, before the
+/// extension host scans live folders. Leftover snapshots go too.
+pub fn recover_all(host: &dyn ExtensionHost) -> Result<()> {
+    let history = host.history();
+    guarded(&history, || {
+        recover_locked(&history, &host.roots())?;
+        history.finish_updates().map_err(history_error)?;
+        let scratch = history.root().join(".publishing");
+        if scratch.exists() {
+            fs::remove_dir_all(scratch)?;
+        }
+        Ok(())
     })
 }
 
 fn promote(
     host: &dyn ExtensionHost,
+    history: &History,
     stage: &Stage,
     copy: &Path,
     unchanged: &BTreeSet<String>,
     declared: &[Value],
 ) -> Result<Option<Value>> {
+    // Another host's unfinished change is settled before this one starts.
+    recover_locked(history, &stage.roots)?;
     let mut staged = hashes(&[copy.to_owned()])?;
     for id in unchanged {
         staged.insert(id.clone(), stage.baseline[id].clone());
@@ -726,10 +887,12 @@ fn promote(
             )));
         }
     }
-    let history = host.history();
     let installed = folders(&stage.roots);
-    let mut steps = Vec::new();
-    let mut next_files = BTreeMap::new();
+    let changes: Vec<Value> = declared
+        .iter()
+        .map(|c| json!({"id":c["id"],"action":c["action"],"summary":c["summary"]}))
+        .collect();
+    let mut steps: Vec<Step> = Vec::new();
     for id in &actual {
         let target = live.join(id);
         let key = match installed.get(id) {
@@ -740,154 +903,58 @@ fn promote(
         // the agent's version holds exactly what the agent changed.
         if installed.contains_key(id) {
             record_effective(
-                &history,
+                history,
                 &stage.roots,
                 &key,
                 id,
                 &Author::person(None),
                 "Edited on this Mac",
+                false,
             )?;
         }
         let before = history.head(&key).map_err(history_error)?.map(|v| v.id);
-        let next = if staged.contains_key(id) {
-            let files = read_folder(&copy.join(id))?;
-            let tree = history
-                .store(&key, &target, &files)
-                .map_err(history_error)?;
-            next_files.insert(id.clone(), files);
-            Some(tree)
-        } else {
-            None
+        let next = match staged.contains_key(id) {
+            true => Some(
+                history
+                    .store(&key, &target, &read_folder(&copy.join(id))?)
+                    .map_err(history_error)?,
+            ),
+            false => None,
         };
+        let archive = match next {
+            None => Some(plan_archive(live, id, &steps)?),
+            Some(_) => None,
+        };
+        let summary = changes
+            .iter()
+            .find(|c| c["id"] == id.as_str())
+            .and_then(|c| c["summary"].as_str())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("Changed by an agent");
+        let existing = target.is_dir();
+        let mut message = format!(
+            "{summary}\n\nChange-Set: {}\nAction: {}\nFolder: {}\n",
+            stage.run,
+            action(id),
+            if existing { "existing" } else { "new" }
+        );
+        if let Some(place) = &archive {
+            message.push_str(&format!("Archived: {place}\n"));
+        }
         steps.push(Step {
             id: id.clone(),
             key,
             before,
             next,
-            existing: target.is_dir(),
-            archived: None,
+            existing,
+            archive,
+            revive: None,
+            message,
         });
     }
-    let changes: Vec<Value> = declared
-        .iter()
-        .map(|c| json!({"id":c["id"],"action":c["action"],"summary":c["summary"]}))
-        .collect();
-    write_journal(&history, &steps)?;
-    let author = Author::agent(&stage.author);
-    let result = (|| -> Result<()> {
-        for index in 0..steps.len() {
-            let target = live.join(&steps[index].id);
-            if steps[index].next.is_some() {
-                let owned = if steps[index].existing {
-                    read_folder(&target)?
-                } else {
-                    Files::new()
-                };
-                materialize(
-                    live,
-                    &steps[index].id,
-                    &owned,
-                    &next_files[&steps[index].id],
-                )?;
-            } else {
-                // Journal where it goes before it moves, so recovery finds it.
-                let place = archive(live, &steps[index].id)?;
-                steps[index].archived = Some(place);
-                write_journal(&history, &steps)?;
-            }
-        }
-        for step in &steps {
-            let change = changes.iter().find(|c| c["id"] == step.id.as_str());
-            let summary = change
-                .and_then(|c| c["summary"].as_str())
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or("Changed by an agent");
-            let message = format!(
-                "{summary}\n\nChange-Set: {}\nAction: {}\nFolder: {}\n",
-                stage.run,
-                action(&step.id),
-                if step.existing { "existing" } else { "new" }
-            );
-            record_effective(
-                &history,
-                &stage.roots,
-                &step.key,
-                &step.id,
-                &author,
-                &message,
-            )?;
-        }
-        Ok(())
-    })();
-    if let Err(error) = result {
-        // A failed rollback keeps the journal so the next start retries it.
-        if rollback(&history, live, &steps).is_ok() {
-            let _ = fs::remove_file(journal_path(&history));
-        }
-        return Err(error);
-    }
-    fs::remove_file(journal_path(&history))?;
+    execute(history, &stage.roots, &steps, &Author::agent(&stage.author))?;
     host.reload(&actual);
     Ok(Some(record_json(&stage.run, &stage.project, &changes)))
-}
-/// Undo an unfinished publication: every extension it touched goes back to
-/// its version before, and so does its history.
-fn rollback(history: &History, live: &Path, steps: &[Step]) -> Result<()> {
-    fs::create_dir_all(live)?;
-    for step in steps {
-        let target = live.join(&step.id);
-        let before = tree_files(history, &step.key, step.before)?;
-        if step.existing {
-            if let Some(archived) = step.archived.as_ref().filter(|a| a.is_dir())
-                && !target.exists()
-            {
-                fs::rename(archived, &target)?;
-            }
-            let mut owned = before.clone();
-            owned.extend(tree_of(history, &step.key, step.next)?);
-            materialize(live, &step.id, &owned, &before)?;
-        } else {
-            let making = live.join(format!(".{}.publishing", step.id));
-            if making.exists() {
-                fs::remove_dir_all(making)?;
-            }
-            if target.exists() {
-                fs::remove_dir_all(&target)?;
-            }
-        }
-        history
-            .reset(&step.key, step.before)
-            .map_err(history_error)?;
-    }
-    Ok(())
-}
-fn recover_locked(history: &History, roots: &[PathBuf]) -> Result<()> {
-    let path = journal_path(history);
-    let Ok(bytes) = fs::read(&path) else {
-        return Ok(());
-    };
-    let live = roots
-        .last()
-        .ok_or_else(|| invalid("No user extension folder."))?;
-    if let Ok(Value::Array(steps)) = serde_json::from_slice::<Value>(&bytes) {
-        let steps: Vec<Step> = steps.iter().filter_map(Step::parse).collect();
-        rollback(history, live, &steps)?;
-    }
-    fs::remove_file(path)?;
-    Ok(())
-}
-/// Boot-time repair of an interrupted publication, before the extension host
-/// scans live folders. Leftover snapshots go too.
-pub fn recover_all(host: &dyn ExtensionHost) -> Result<()> {
-    let history = host.history();
-    guarded(|| {
-        recover_locked(&history, &host.roots())?;
-        let scratch = history.root().join(".publishing");
-        if scratch.exists() {
-            fs::remove_dir_all(scratch)?;
-        }
-        Ok(())
-    })
 }
 
 /// The newest version of a history that is not undone (an undone change set
@@ -924,9 +991,10 @@ pub fn newest_change_set(host: &dyn ExtensionHost) -> Result<Option<String>> {
     }
     Ok(best.map(|(_, set)| set))
 }
-/// Put back what a change set replaced, as a new version by `author`. Only
-/// the newest publication can be undone, so a later edit is never silently
-/// discarded.
+/// Put back what a change set replaced, as one new version each by `author`,
+/// all or nothing. Only the newest publication can be undone, so a later edit
+/// is never silently discarded. A removed extension's own folder comes back
+/// from the archive, with everything in it.
 pub fn restore(host: &dyn ExtensionHost, change_set: &str, author: &Author) -> Result<Value> {
     if change_set.is_empty()
         || change_set.len() > 160
@@ -942,21 +1010,20 @@ pub fn restore(host: &dyn ExtensionHost, change_set: &str, author: &Author) -> R
         .ok_or_else(|| invalid("No user extension folder."))?
         .clone();
     let history = host.history();
-    let changes = guarded(|| {
+    let changes = guarded(&history, || {
         recover_locked(&history, &roots)?;
         let mut found = Vec::new();
         let mut undone = false;
         for key in history.keys() {
             let log = history.log(&key, 200).map_err(history_error)?;
             let (top, undone_sets) = newest(&log);
-            let undone_here = undone_sets.contains(&change_set);
             let Some(at) = log
                 .iter()
                 .position(|v| v.trailer("Change-Set") == Some(change_set))
             else {
                 continue;
             };
-            if undone_here {
+            if undone_sets.contains(&change_set) {
                 undone = true;
                 continue;
             }
@@ -975,7 +1042,7 @@ pub fn restore(host: &dyn ExtensionHost, change_set: &str, author: &Author) -> R
                     "Newer extension changes exist. Restore newer change sets first.",
                 ));
             }
-            found.push((key, id, log[at].clone()));
+            found.push((key, id, log[0].id, log[at].clone()));
         }
         if found.is_empty() {
             return Err(invalid(if undone {
@@ -984,24 +1051,44 @@ pub fn restore(host: &dyn ExtensionHost, change_set: &str, author: &Author) -> R
                 "Invalid extension change set."
             }));
         }
-        let message = format!("Undid an agent change\n\nRestores: {change_set}\n");
-        for (key, id, head) in &found {
-            if head.trailer("Folder") == Some("new") {
-                archive(&live, id)?;
+        let mut steps: Vec<Step> = Vec::new();
+        for (key, id, head, change) in &found {
+            let existing = live.join(id).is_dir();
+            let mut message = format!("Undid an agent change\n\nRestores: {change_set}\n");
+            let (next, archive, revive) = if change.trailer("Folder") == Some("new") {
+                let place = plan_archive(&live, id, &steps)?;
+                message.push_str(&format!("Archived: {place}\n"));
+                (None, Some(place), None)
             } else {
-                let parent = tree_files(&history, key, head.parent)?;
-                materialize(
-                    &live,
-                    id,
-                    &tree_of(&history, key, Some(head.tree))?,
-                    &parent,
-                )?;
-            }
-            record_effective(&history, &roots, key, id, author, &message)?;
+                let tree = match change.parent {
+                    Some(parent) => version_of(&history, key, parent)?.tree,
+                    None => history
+                        .store(key, &live.join(id), &Files::new())
+                        .map_err(history_error)?,
+                };
+                let revive = change
+                    .trailer("Archived")
+                    .filter(|p| archived_place(p))
+                    .map(str::to_owned);
+                (Some(tree), None, revive)
+            };
+            steps.push(Step {
+                id: id.clone(),
+                key: key.clone(),
+                before: Some(*head),
+                next,
+                existing,
+                archive,
+                revive,
+                message,
+            });
         }
+        execute(&history, &roots, &steps, author)?;
         Ok(found
             .iter()
-            .map(|(_, id, head)| json!({"id":id,"action":head.trailer("Action").unwrap_or("updated")}))
+            .map(|(_, id, _, change)| {
+                json!({"id":id,"action":change.trailer("Action").unwrap_or("updated")})
+            })
             .collect::<Vec<_>>())
     })?;
     let ids: Vec<String> = changes
@@ -1010,6 +1097,123 @@ pub fn restore(host: &dyn ExtensionHost, change_set: &str, author: &Author) -> R
         .collect();
     host.reload(&ids);
     Ok(json!({"id":change_set,"changes":changes,"restored":true}))
+}
+
+/// Storage maintenance for the backups older releases kept in
+/// `agent-change-history` (no longer written): committed change sets age out;
+/// unfinished ones are left for a person to recover.
+pub fn tidy_history(
+    history: &Path,
+    now: std::time::SystemTime,
+    limit: u64,
+    idle: impl Fn() -> bool,
+) -> Result<u64> {
+    let is_dir = |path: &Path| fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir());
+    if !is_dir(history) {
+        return Ok(0);
+    }
+    let mut runs = Vec::new();
+    for project in fs::read_dir(history)? {
+        let project = project?.path();
+        if !is_dir(&project) {
+            continue;
+        }
+        for entry in fs::read_dir(project)? {
+            if !idle() {
+                return Ok(0);
+            }
+            let entry = entry?;
+            let path = entry.path();
+            let id = entry.file_name();
+            let Some(id) = id.to_str() else { continue };
+            let retired = id.strip_prefix(".expired-");
+            let expected = retired.unwrap_or(id);
+            if expected.is_empty() || expected.starts_with('.') || !entry.file_type()?.is_dir() {
+                continue;
+            }
+            let marker = path.join(RECORD);
+            if !fs::symlink_metadata(&marker).is_ok_and(|meta| meta.is_file()) {
+                continue;
+            }
+            let Ok(record) = serde_json::from_slice::<Value>(&fs::read(marker)?) else {
+                continue;
+            };
+            if record["version"] != 1 || record["id"].as_str() != Some(expected) {
+                continue;
+            }
+            let bytes = history_bytes(&path, &idle)?;
+            if !idle() {
+                return Ok(0);
+            }
+            runs.push((
+                entry.metadata()?.modified()?,
+                path,
+                bytes,
+                retired.is_some(),
+            ));
+        }
+    }
+    runs.sort_unstable_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
+    let cutoff = runs.len().saturating_sub(200);
+    let mut total = runs.iter().map(|run| run.2).sum::<u64>();
+    let mut freed: u64 = 0;
+    for (rank, (modified, path, bytes, retired)) in runs.into_iter().enumerate() {
+        if !idle() {
+            break;
+        }
+        if !retired
+            && total <= limit
+            && (rank >= cutoff
+                || now.duration_since(modified).unwrap_or_default()
+                    < std::time::Duration::from_secs(30 * 24 * 60 * 60))
+        {
+            continue;
+        }
+        let captured = if retired {
+            path
+        } else {
+            let name = path.file_name().expect("history entry has a name");
+            let captured = path.with_file_name(format!(".expired-{}", name.to_string_lossy()));
+            let moved = locked(|| {
+                if !idle() || !is_dir(&path) || fs::symlink_metadata(&captured).is_ok() {
+                    return Ok(false);
+                }
+                fs::rename(&path, &captured)?;
+                Ok(true)
+            })?;
+            if !moved {
+                continue;
+            }
+            captured
+        };
+        if !idle() {
+            break;
+        }
+        fs::remove_dir_all(&captured)?;
+        total = total.saturating_sub(bytes);
+        freed = freed.saturating_add(bytes);
+    }
+    Ok(freed)
+}
+
+fn history_bytes(root: &Path, idle: &impl Fn() -> bool) -> Result<u64> {
+    let mut bytes: u64 = 0;
+    let mut pending = vec![root.to_owned()];
+    while let Some(path) = pending.pop() {
+        for entry in fs::read_dir(path)? {
+            let entry = entry?;
+            if !idle() {
+                return Ok(0);
+            }
+            let metadata = fs::symlink_metadata(entry.path())?;
+            if metadata.is_dir() {
+                pending.push(entry.path());
+            } else if metadata.is_file() {
+                bytes = bytes.saturating_add(metadata.len());
+            }
+        }
+    }
+    Ok(bytes)
 }
 
 // ---- forks -------------------------------------------------------------------
@@ -1129,7 +1333,7 @@ pub fn fork(
     if let Some(live) = host.roots().last() {
         let history = host.history();
         let key = pm_ext_history::key(&dest, &fork_id);
-        let _guard = pm_ext_history::lock();
+        let _lock = history.lock().map_err(history_error)?;
         let tree = history
             .store(&key, &live.join(&fork_id), &read_folder(&dest)?)
             .map_err(history_error)?;
@@ -1140,6 +1344,7 @@ pub fn fork(
                 tree,
                 &Author::app(),
                 &format!("Started from the built-in {forked_from}"),
+                false,
             )
             .map_err(history_error)?;
     }
