@@ -239,6 +239,14 @@ impl SessionFolder {
         head.acked_seq = head.acked_seq.min(before);
     }
 
+    /// Bytes of journal events stored after the newest checkpoint.
+    pub fn tail_bytes(&self) -> usize {
+        self.head
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .tail_bytes
+    }
+
     /// Stores a checkpoint covering every event through `at_seq`, only if
     /// that is the last event stored and the core has been told it is
     /// durable (header, "Checkpoints"). True if stored.
