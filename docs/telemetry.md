@@ -33,7 +33,7 @@ range), number of displays and their largest scale, language and region codes.
 |---|---|
 | `app_launched` | cold or warm launch, time to the first window and to the first usable frame, first run, whether the last session ended without quitting |
 | `app_quit` | session length in minutes, clean quit |
-| `onboarding_step`, `onboarding_finished` | onboarding step ids and what you did, time spent, whether the v1 library came over and how many projects and extensions |
+| `onboarding_step`, `onboarding_finished` | onboarding step ids and what you did (including opening the Discord or GitHub link on the last step), time spent, whether the v1 library came over and how many projects and extensions |
 | `project_opened`, `project_created`, `project_saved` | how it was opened, how long it took; layer, composition and effect counts, duration, resolution and frame rate as ranges; whether it has 3D; save time and file size as a range |
 | `command_invoked` | the built-in command's id and how you ran it (menu, shortcut, palette, toolbar, context menu); an extension's commands count as "other" |
 | `panel_opened`, `tool_selected`, `effect_added`, `layer_added` | built-in ids; a Store extension by its Store id; your own extensions only as "local" |
@@ -41,6 +41,7 @@ range), number of displays and their largest scale, language and region codes.
 | `agent_run_finished` | which harness, the model if it is a known public model (else "custom"), effort, result, duration, turns, tool calls and tokens when the harness reports them (never the prompt or any message) |
 | `store_extension_installed`, `store_extension_removed` | the Store extension's id |
 | `settings_changed` | theme, tabs or windows, and telemetry being turned back on |
+| `star_ask` | the GitHub-star notice after a finished export: whether it was the first or second ask, and whether it was shown, starred or dismissed |
 | `perf_summary` | every 5 minutes: frame-time percentiles and slow-frame counts per activity (paused, playing, scrubbing, dragging, scrolling), playback frame rate achieved and aimed for, peak memory and GPU memory, thermal state, battery |
 | `hang` | the app stopped responding for more than 2 seconds: how long, as a range; the last command's id, whether playback was running, what the front window showed (a project, Home, the Store, Settings), the project's layer count range and whether it has 3D, and whether the main thread itself still answered (no stack) |
 | exceptions | a crash or panic: its type from a fixed list (a panic: where in Powermove's code, never its message), and the stack as offsets and function names in Powermove's own executable; other frames are anonymous |

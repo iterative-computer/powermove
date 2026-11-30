@@ -36,6 +36,7 @@ pub enum Event {
     StoreExtensionInstalled(StoreExtension),
     StoreExtensionRemoved(StoreExtension),
     SettingsChanged(SettingsChanged),
+    StarAsk(StarAsk),
     /// Built by the telemetry thread every 5 minutes and on quit.
     PerfSummary(Box<PerfSummary>),
     /// Built by the hang watchdog.
@@ -63,6 +64,7 @@ impl Event {
             Event::StoreExtensionInstalled(_) => "store_extension_installed",
             Event::StoreExtensionRemoved(_) => "store_extension_removed",
             Event::SettingsChanged(_) => "settings_changed",
+            Event::StarAsk(_) => "star_ask",
             Event::PerfSummary(_) => "perf_summary",
             Event::Hang(_) => "hang",
         }
@@ -128,6 +130,10 @@ pub enum StepAction {
     Completed,
     Skipped,
     Back,
+    /// The last step's Join the Discord.
+    Discord,
+    /// The last step's Star Powermove on GitHub.
+    GithubStar,
 }
 
 /// Onboarding step names are the onboarding's own fixed ids (PM-703).
@@ -356,6 +362,22 @@ pub enum SettingsChanged {
     /// Sent when sharing is turned back on (never when it is turned off:
     /// nothing is sent after that).
     Telemetry(bool),
+}
+
+/// `star_ask`: the GitHub-star notice after a finished export, which ask it
+/// was (1 or 2) and what the person did with it.
+#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
+pub struct StarAsk {
+    pub action: StarAction,
+    pub ask: u8,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum StarAction {
+    Shown,
+    Starred,
+    Dismissed,
 }
 
 /// Frame pacing and memory over the last five minutes (or since the last
@@ -676,6 +698,16 @@ mod tests {
         assert_eq!(
             s["properties"],
             serde_json::json!({"key":"theme","value":"dark"})
+        );
+        let star = serde_json::to_value(Event::StarAsk(StarAsk {
+            action: StarAction::Dismissed,
+            ask: 2,
+        }))
+        .unwrap();
+        assert_eq!(star["event"], "star_ask");
+        assert_eq!(
+            star["properties"],
+            serde_json::json!({"action":"dismissed","ask":2})
         );
         let p = serde_json::to_value(PanelOpened {
             panel_id: Origin::LOCAL,

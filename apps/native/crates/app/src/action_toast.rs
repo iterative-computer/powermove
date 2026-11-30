@@ -6,11 +6,17 @@ use pm_shell::symbol::Weight;
 use pm_surface::kit::ActionToast;
 use std::time::{Duration, Instant};
 
+/// A toast button: its label and what it does.
+type Answer = (&'static str, Box<dyn Fn(&mut App)>);
+
 pub(crate) struct ToastView {
     toast: Option<ActionToast<()>>,
     icon: Option<&'static str>,
     action: Option<Box<dyn Fn(&mut App)>>,
     action_label: &'static str,
+    /// A second, quiet answer ("Not now"); the toast then sits in the
+    /// window's trailing corner instead of its bottom centre.
+    decline: Option<Answer>,
     hovered: bool,
     motion: pm_shell::motion::Motion<u64>,
 }
@@ -55,10 +61,25 @@ impl ToastView {
         Self::build(icon, message, None, cx)
     }
 
+    /// A question with two answers, in the window's trailing corner, for
+    /// `life` (hover holds it). Letting it go answers neither.
+    pub(crate) fn ask(
+        message: String,
+        (action_label, action): (&'static str, impl Fn(&mut App) + 'static),
+        (decline_label, decline): (&'static str, impl Fn(&mut App) + 'static),
+        life: Duration,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut toast = Self::build(None, message, Some((action_label, Box::new(action))), cx);
+        toast.decline = Some((decline_label, Box::new(decline)));
+        toast.toast = toast.toast.map(|t| t.lasting(life));
+        toast
+    }
+
     fn build(
         icon: Option<&'static str>,
         message: String,
-        action: Option<(&'static str, Box<dyn Fn(&mut App)>)>,
+        action: Option<Answer>,
         cx: &mut Context<Self>,
     ) -> Self {
         cx.spawn(async move |this, cx| {
@@ -91,6 +112,7 @@ impl ToastView {
             icon,
             action,
             action_label,
+            decline: None,
             hovered: false,
             motion: Default::default(),
         }
@@ -121,7 +143,31 @@ impl Render for ToastView {
                 }
             }))
         });
-        let pill = if let Some(icon) = self.icon {
+        let decline_btn = self.decline.as_ref().map(|(label, _)| {
+            kit.button("toast-decline", *label, Button::Quiet, None, None)
+                .on_click(cx.listener(|v, _, _, cx| {
+                    if v.toast.take().is_some() {
+                        if let Some((_, decline)) = &v.decline {
+                            decline(cx);
+                        }
+                        cx.notify();
+                    }
+                }))
+        });
+        let corner = decline_btn.is_some();
+        let pill = if let Some(decline) = decline_btn {
+            let t = &kit.t;
+            let answers = div()
+                .id("toast-answers")
+                .flex()
+                .items_center()
+                .gap(px(t.space.sm))
+                .children(action_btn)
+                .child(decline);
+            // The quiet decline button carries its own inset on the right:
+            // the message gets the same, so both edges read alike.
+            kit.action_toast(message, answers).pl(px(t.space.md * 2.))
+        } else if let Some(icon) = self.icon {
             let t = &kit.t;
             div()
                 .id("action-toast")
@@ -164,7 +210,8 @@ impl Render for ToastView {
             .left(px(0.))
             .w_full()
             .flex()
-            .justify_center()
+            .when(corner, |d| d.justify_end().pr(px(24.)))
+            .when(!corner, |d| d.justify_center())
             .child(
                 pill.role(Role::Status)
                     .on_hover(cx.listener(|v, hovered: &bool, _, cx| {

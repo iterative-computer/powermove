@@ -50,7 +50,10 @@ pub fn receive(urls: Vec<String>, cx: &mut App) {
             continue;
         }
         // Back from Stripe Checkout or the Portal (the billing return page).
-        if crate::cloud::billing_return(&raw).is_some() {
+        if let Some(status) = crate::cloud::billing_return(&raw) {
+            if status == "success" {
+                prefer_aero(cx);
+            }
             crate::cloud::billing_returned(cx);
             continue;
         }
@@ -705,3 +708,41 @@ mod tests {
     }
 }
 
+/// A plan was just bought: Aerolite's credits run only Aero, so new agent
+/// threads start on Aero from now on (the person can still pick another).
+/// Without it a buyer signed in to Codex or Claude Code stayed there.
+fn prefer_aero(cx: &mut App) {
+    let editors = cx.default_global::<Entries>().editors.clone();
+    let Some(kernel) = editors
+        .iter()
+        .find_map(|(editor, _)| editor.upgrade())
+        .map(|editor| editor.read(cx).kernel.clone())
+    else {
+        return;
+    };
+    drop(kernel.state_transaction(aero_setting()));
+}
+fn aero_setting() -> pm_kernel::state::StateTransaction {
+    pm_kernel::state::StateTransaction {
+        expected_revision: None,
+        ops: vec![pm_kernel::state::StateOp::Setting {
+            key: "agentProvider".into(),
+            value: Some("aero".into()),
+        }],
+    }
+}
+
+#[cfg(test)]
+mod prefer_aero_tests {
+    /// The setting a purchase writes is the one onboarding writes (a chosen
+    /// `aero` wins over a Codex or Claude Code sign-in: `default_provider`).
+    #[test]
+    fn a_purchase_points_new_threads_at_aero() {
+        let t = super::aero_setting();
+        let [pm_kernel::state::StateOp::Setting { key, value }] = t.ops.as_slice() else {
+            panic!("one setting");
+        };
+        assert_eq!(key, "agentProvider");
+        assert_eq!(value.as_ref().and_then(|v| v.as_str()), Some("aero"));
+    }
+}

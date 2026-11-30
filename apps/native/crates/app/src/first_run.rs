@@ -239,6 +239,13 @@ pub enum Effect {
     /// Back from the browser: a late return link finds nothing waiting
     /// (`cloud::cancel_google`).
     CancelGoogle,
+    /// One of the last step's invitations: the link in the browser (the
+    /// app's opener), and the click in `onboarding_step`.
+    Invite {
+        url: &'static str,
+        action: pm_telemetry::events::StepAction,
+        ms_on_step: u64,
+    },
     /// Bring in the recent work the person asked for, before the library opens.
     BringIn,
     /// Open without it: the request is withdrawn.
@@ -269,9 +276,15 @@ pub(crate) struct Choices {
     /// The speech models to download once the library is open, one after
     /// another in the order asked for; none unless the person asks.
     pub speech: Vec<String>,
-    /// `import` (bring the After Effects workspace) or `fresh`.
-    pub workspace: String,
+    /// Star Powermove on GitHub was clicked: kept as the `communityStarred`
+    /// setting, so the app never asks for a star again.
+    pub starred: bool,
 }
+/// Powermove's community, offered on onboarding's last step.
+pub(crate) const DISCORD_URL: &str = "https://discord.gg/5N7Pum4bEN";
+pub(crate) const GITHUB_URL: &str = "https://github.com/iterative-computer/powermove";
+/// The setting a GitHub star click leaves (a later star ask reads it).
+pub(crate) const COMMUNITY_STARRED: &str = "communityStarred";
 /// Aero's plan as the account's billing has it: not read yet (or signed
 /// out), Free with the plan the backend offers (its id, name and price), or
 /// on a plan.
@@ -342,7 +355,7 @@ impl Default for Choices {
             offer_later: false,
             // Nothing downloads unless the person asks.
             speech: vec![],
-            workspace: "import".into(),
+            starred: false,
         }
     }
 }
@@ -377,6 +390,8 @@ pub struct Flow {
     /// window of the first run ever shows again (a later sign-in or billing
     /// change still reaches the flow).
     entered: bool,
+    /// The onboarding step on screen and since when (telemetry's time on it).
+    step_since: Option<(Onboard, std::time::Instant)>,
 }
 // The account step's sign-in is `sign_in::SignInFlow`, the same as the
 // sign-in sheet's.
@@ -410,6 +425,7 @@ impl Flow {
             extensions: None,
             recent: None,
             entered: false,
+            step_since: None,
             plan,
         }
     }
@@ -428,6 +444,7 @@ impl Flow {
             return vec![Effect::Run(Run::Ordinary)];
         }
         if self.plan.onboard {
+            ONBOARDED.store(true, std::sync::atomic::Ordering::Relaxed);
             self.onboarding = Some(Onboarding::new(true));
             return vec![];
         }
@@ -514,6 +531,7 @@ impl Flow {
         // The copy brought the original app's onboarding marker; the steps
         // the launch planned still follow (`Plan::onboard`).
         if self.plan.onboard {
+            ONBOARDED.store(true, std::sync::atomic::Ordering::Relaxed);
             self.onboarding = Some(Onboarding::new(true));
             return vec![];
         }
@@ -871,6 +889,29 @@ impl Flow {
         let Some(onboarding) = self.onboarding.as_mut() else {
             return vec![];
         };
+        // The last step's tiles: each opens its link, never a step forward.
+        if onboarding.step == Onboard::Workspace
+            && let Some(invite) = id.strip_prefix("choose:")
+        {
+            use pm_telemetry::events::StepAction;
+            let (url, action) = match invite {
+                "discord" => (DISCORD_URL, StepAction::Discord),
+                "github_star" => {
+                    self.choices.starred = true;
+                    (GITHUB_URL, StepAction::GithubStar)
+                }
+                _ => return vec![],
+            };
+            let ms_on_step = self
+                .step_since
+                .filter(|(step, _)| *step == onboarding.step)
+                .map_or(0, |(_, since)| since.elapsed().as_millis() as u64);
+            return vec![Effect::Invite {
+                url,
+                action,
+                ms_on_step,
+            }];
+        }
         if let Some(choice) = id.strip_prefix("choose:") {
             match onboarding.step {
                 Onboard::Timeline => self.choices.timeline = choice.into(),
@@ -881,7 +922,6 @@ impl Flow {
                 // A queued model's row: a press takes the download back
                 // (its Download pill asks for it).
                 Onboard::Transcription => self.choices.speech.retain(|id| id != choice),
-                Onboard::Workspace => self.choices.workspace = choice.into(),
                 _ => {}
             }
             return vec![];
@@ -944,17 +984,9 @@ impl Flow {
             "not_now" if onboarding.step == Onboard::Account => {
                 let _ = onboarding.advance();
             }
-            // The last step's Continue finishes onboarding (After Effects
-            // workspace import is scrapped for now).
-            "continue"
-                if matches!(
-                    onboarding.step,
-                    Onboard::Transcription | Onboard::Workspace
-                ) =>
-            {
-                if onboarding.step == Onboard::Transcription {
-                    let _ = onboarding.advance();
-                }
+            // The last step's Open Powermove finishes onboarding; the
+            // invitations above it are optional.
+            "continue" if onboarding.step == Onboard::Workspace => {
                 return self.onboarding_action("fresh");
             }
             "continue" => {
@@ -983,6 +1015,9 @@ impl Flow {
                 });
                 if !self.choices.speech.is_empty() {
                     raw["speechModels"] = self.choices.speech.clone().into();
+                }
+                if self.choices.starred {
+                    raw[COMMUNITY_STARRED] = true.into();
                 }
                 match Chosen::parse(raw.clone()).and_then(|choice| onboarding.begin(choice)) {
                     Ok(_) => {
@@ -1015,7 +1050,12 @@ impl Flow {
             _ => return vec![],
         }
         if self.onboarding.is_some() {
-            return self.onboarding_action(id);
+            let effects = self.onboarding_action(id);
+            let step = self.onboarding.as_ref().map(|o| o.step);
+            if step != self.step_since.map(|(s, _)| s) {
+                self.step_since = step.map(|s| (s, std::time::Instant::now()));
+            }
+            return effects;
         }
         if self.recent.is_some() {
             return self.recent_action(id);
@@ -1430,7 +1470,36 @@ pub(crate) fn step_frame(
                 ..Frame::default()
             })
         }
-        Onboard::Workspace | Onboard::Starting | Onboard::Complete => Frame {
+        // The last step (where the After Effects workspace import was, now
+        // scrapped): done, Powermove's community on offer, then the app.
+        // Open Powermove is the skip: both tiles are optional.
+        Onboard::Workspace => Frame {
+            surface: "S110".into(),
+            back: Some("Back to Speech to Text".into()),
+            title: "You’re all set".into(),
+            outline: Some(steps_outline(Some(4))),
+            line: "Powermove is free and open source.".into(),
+            // Two tiles, the whole tile the button: the mark and one label.
+            choices: [
+                ("discord", "Join the Discord", "brand.discord"),
+                ("github_star", "Star on GitHub", "brand.github"),
+            ]
+            .map(|(id, label, mark)| Choice {
+                id: id.into(),
+                label: label.into(),
+                mark: Some(mark.into()),
+                ..Choice::default()
+            })
+            .to_vec(),
+            chosen: None,
+            tiles: true,
+            preview: Some("welcome".into()),
+            buttons: vec![Button::new("continue", "Open Powermove")],
+            default: Some("continue".into()),
+            error,
+            ..Frame::default()
+        },
+        Onboard::Starting | Onboard::Complete => Frame {
             surface: "S110".into(),
             title: "Opening Powermove".into(),
             outline: Some(steps_outline(Some(4))),
@@ -2152,6 +2221,11 @@ impl Driver {
                 Effect::DeclineExtensions => {
                     crate::extension_transfer::decline(&self.library.plan.profile)
                 }
+                Effect::Invite {
+                    url,
+                    action,
+                    ms_on_step,
+                } => open_invite(url, action, ms_on_step),
                 Effect::BringIn => {
                     if let Some(config) = self.library.plan.config.clone() {
                         spawn_bring_in(config, self.tx.clone());
@@ -2310,6 +2384,19 @@ impl Library {
                         ..Default::default()
                     });
             }
+            // Starred on the last step: the setting is written once the
+            // library is open (it has no store before).
+            if choices[COMMUNITY_STARRED] == true {
+                let _pending = self
+                    .kernel
+                    .state_transaction(pm_kernel::state::StateTransaction {
+                        expected_revision: None,
+                        ops: vec![pm_kernel::state::StateOp::Setting {
+                            key: COMMUNITY_STARRED.into(),
+                            value: Some(pm_model::Value::Bool(true)),
+                        }],
+                    });
+            }
             write_marker(&self.plan.profile, &choices)?;
             // The speech models the person chose download while they work,
             // one after another.
@@ -2389,6 +2476,19 @@ fn attach_with_handoff(kernel: &pm_kernel::KernelHandle, profile: &Path) -> Resu
         }
     }
 }
+/// One of the last step's invitations: its link through the app's opener
+/// (a development or lane build logs it to `PM_FAKE_URL_LOG` instead), and
+/// the click as that step's `onboarding_step`.
+pub(crate) fn open_invite(url: &str, action: pm_telemetry::events::StepAction, ms_on_step: u64) {
+    crate::platform::open_url(url);
+    pm_telemetry::capture(pm_telemetry::Event::OnboardingStep(
+        pm_telemetry::events::OnboardingStep {
+            step: "all_set",
+            action,
+            ms_on_step,
+        },
+    ));
+}
 /// The choices ask to bring the After Effects workspace (v1's
 /// `workspaceImport`).
 pub fn requests_workspace(choices: &serde_json::Value) -> bool {
@@ -2405,6 +2505,12 @@ pub(crate) fn note_workspace_request(on: bool) {
 /// The first-run request for the workspace transfer, taken once.
 pub fn take_workspace_request() -> bool {
     WORKSPACE_REQUEST.with(|r| r.replace(false))
+}
+static ONBOARDED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// This launch ran onboarding: its first session, which the star notice
+/// leaves alone.
+pub(crate) fn onboarded_this_launch() -> bool {
+    ONBOARDED.load(std::sync::atomic::Ordering::Relaxed)
 }
 static CHIME_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// The original scene's sound, once, with the animation. Reduce Motion is silent.
