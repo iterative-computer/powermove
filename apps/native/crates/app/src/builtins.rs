@@ -657,25 +657,26 @@ impl Controller {
             pm_mcp::catalog::names(),
             pm_mcp::catalog::composition_names(),
         );
-        if cfg!(feature = "aero-trial")
+        // The development switch: Settings › Providers (keys of the person's
+        // own) and the fake model. Shipping builds leave it off.
+        let switch = cfg!(feature = "aero-trial")
             || (cfg!(debug_assertions)
                 && (environment
                     .vars
                     .get("PM_AERO_DEV")
                     .is_some_and(|value| value == "1")
-                    || self.mcp.profile.join("aero-dev").is_file()))
-        {
-            environment.aero = Some(crate::mcp::aero_launcher());
-            // Aero runs only on Powermove inference: the Powermove account.
-            environment.powermove = crate::cloud::aero_account(cx);
-        }
-        self.builtins.providers = environment.aero.is_some();
+                    || self.mcp.profile.join("aero-dev").is_file()));
+        // Aero ships: it runs only on Powermove inference, the Powermove
+        // account's Aerolite plan.
+        environment.aero = Some(crate::mcp::aero_launcher());
+        environment.powermove = crate::cloud::aero_account(cx);
+        self.builtins.providers = switch;
         environment.compatible = Some(Arc::new(crate::providers::Chat {
             profile: self.mcp.profile.clone(),
         }));
         // Settings › Providers' Keychain and network only with the switch on:
         // with it off, nothing new is read or fetched (P1-5).
-        let open = if environment.aero.is_some() {
+        let open = if switch {
             crate::provider_keys::attach(&mut environment)
         } else {
             Arc::new(pm_agents::account::open_in_browser)
