@@ -13,6 +13,7 @@ macos-sandbox = ["pm-runtime-v8/macos-sandbox", "pm-compat-runner/macos-sandbox"
 pm-acceptance = { path = ".." }
 pm-compat-runner = { path = "../../compat-runner" }
 pm-mcp = { path = "../../mcp" }
+pm-ext-history = { path = "../../ext-history" }
 pm-runtime-v8 = { path = "../../runtime-v8" }
 pm-services = { path = "../../services" }
 pm-promedia = { path = "../../promedia" }

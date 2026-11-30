@@ -3,7 +3,7 @@ use std::sync::Mutex as StdMutex;
 
 struct Host {
     roots: Vec<PathBuf>,
-    history: PathBuf,
+    profile: PathBuf,
     builtins: PathBuf,
     reloads: StdMutex<Vec<Vec<String>>>,
 }
@@ -11,8 +11,8 @@ impl ExtensionHost for Host {
     fn roots(&self) -> Vec<PathBuf> {
         self.roots.clone()
     }
-    fn history(&self) -> PathBuf {
-        self.history.clone()
+    fn history(&self) -> History {
+        History::new(&self.profile)
     }
     fn builtins(&self) -> Option<PathBuf> {
         Some(self.builtins.clone())
@@ -59,14 +59,21 @@ impl Fixture {
         let root = dir.path();
         let host = Host {
             roots: vec![root.join("shipped-app"), root.join("live")],
-            history: root.join("history"),
+            profile: root.join("profile"),
             builtins: root.join("builtins"),
             reloads: StdMutex::default(),
         };
         Self { dir, host }
     }
     fn stage(&self, run: &str) -> Stage {
-        prepare(&self.host, &self.dir.path().join("stage"), "project-a", run).unwrap()
+        prepare(
+            &self.host,
+            &self.dir.path().join("stage"),
+            "project-a",
+            run,
+            "Claude",
+        )
+        .unwrap()
     }
     fn live(&self) -> PathBuf {
         self.host.roots[1].clone()
@@ -80,6 +87,9 @@ fn extension(dir: &Path, id: &str, body: &str) {
     )
     .unwrap();
     fs::write(dir.join(id).join("index.tsx"), body).unwrap();
+}
+fn person() -> Author {
+    Author::person(None)
 }
 fn change(id: &str, action: &str) -> Value {
     json!({"id":id,"action":action,"summary":"synthetic"})
@@ -96,7 +106,11 @@ fn publication_promotes_exactly_the_declared_changes_and_undo_restores_them() {
 
     let error = publish(&f.host, &stage, &[change("panel-a", "created")]).unwrap_err();
     assert!(error.message.starts_with("The agent change report did not match its staged files. Nothing was applied. Actual staged extension changes: [{\"id\":\"kept\",\"action\":\"updated\"},{\"id\":\"panel-a\",\"action\":\"created\"}]"), "{}", error.message);
-    assert!(error.message.contains("publish_extensions"), "{}", error.message);
+    assert!(
+        error.message.contains("publish_extensions"),
+        "{}",
+        error.message
+    );
     let error = publish(
         &f.host,
         &stage,
@@ -129,28 +143,47 @@ fn publication_promotes_exactly_the_declared_changes_and_undo_restores_them() {
         *f.host.reloads.lock().unwrap(),
         [vec!["kept".to_owned(), "panel-a".to_owned()]]
     );
-    assert_eq!(change_sets(&stage.history)[0]["id"], "run-1");
+    // Each extension's history holds the agent's version on top of the
+    // person's, so it answers "what did the agent change?".
+    let history = f.host.history();
+    let kept = history.log("local~kept", 10).unwrap();
+    assert_eq!(kept.len(), 2);
+    assert_eq!(kept[0].author, "Claude via Powermove");
+    assert_eq!(kept[0].trailer("Change-Set"), Some("run-1"));
+    assert_eq!(kept[0].trailer("Action"), Some("updated"));
+    assert_eq!(kept[1].author, "You");
+    let added = history.head("local~panel-a").unwrap().unwrap();
+    assert_eq!(added.author, "Claude via Powermove");
+    assert_eq!(added.trailer("Folder"), Some("new"));
 
     // A second run publishes on top; only the newest can be undone first.
     let next = f.stage("run-2");
     fs::remove_dir_all(next.staging.join("panel-a")).unwrap();
     publish(&f.host, &next, &[change("panel-a", "removed")]).unwrap();
     assert!(!f.live().join("panel-a").exists());
-    let error = restore(&f.host, "project-a", "run-1").unwrap_err();
+    let error = restore(&f.host, "run-1", &person()).unwrap_err();
     assert_eq!(
         error.message,
         "Newer extension changes exist. Restore newer change sets first."
     );
-    restore(&f.host, "project-a", "run-2").unwrap();
+    restore(&f.host, "run-2", &person()).unwrap();
     assert!(f.live().join("panel-a/index.tsx").exists());
-    restore(&f.host, "project-a", "run-1").unwrap();
+    restore(&f.host, "run-1", &person()).unwrap();
     assert!(!f.live().join("panel-a").exists());
     assert_eq!(
         fs::read_to_string(f.live().join("kept/index.tsx")).unwrap(),
         "export const v = 1;"
     );
-    assert!(restore(&f.host, "project-a", "run-1").is_err());
-    assert!(change_sets(&stage.history).is_empty());
+    assert_eq!(
+        restore(&f.host, "run-1", &person()).unwrap_err().message,
+        "This extension change was already undone."
+    );
+    let kept = history.log("local~kept", 10).unwrap();
+    assert_eq!(kept[0].author, "You");
+    assert_eq!(kept[0].trailer("Restores"), Some("run-1"));
+    assert_eq!(kept[0].tree, kept[2].tree);
+    // Undo never deletes: the removed folders wait in the archive.
+    assert!(f.live().join(".archive").is_dir());
 }
 
 #[test]
@@ -197,7 +230,8 @@ fn validation_failures_and_conflicts_publish_nothing() {
     );
     assert!(f.host.reloads.lock().unwrap().is_empty());
     // Snapshots are app-owned scratch and never outlive a call.
-    assert!(fs::read_dir(&stage.history).unwrap().next().is_none());
+    let scratch = f.host.history().root().join(".publishing");
+    assert!(fs::read_dir(scratch).unwrap().next().is_none());
 }
 
 #[test]
@@ -215,7 +249,7 @@ fn an_update_shadows_the_shipped_app_folder_and_undo_brings_it_back() {
         fs::read_to_string(f.live().join("old-tool/index.tsx")).unwrap(),
         "export const v = 'native';"
     );
-    restore(&f.host, "project-a", "run-1").unwrap();
+    restore(&f.host, "run-1", &person()).unwrap();
     assert!(!f.live().join("old-tool").exists());
     assert!(f.host.roots[0].join("old-tool").exists());
     let stage = f.stage("run-2");
@@ -231,27 +265,58 @@ fn an_update_shadows_the_shipped_app_folder_and_undo_brings_it_back() {
 #[test]
 fn an_interrupted_promotion_rolls_back_before_the_next_stage() {
     let f = Fixture::new();
+    let kept = f.live().join("kept");
     extension(&f.live(), "kept", "export const v = 1;");
-    let pending = f.host.history.join("project-a/.pending-run-9-x");
-    fs::create_dir_all(pending.join("before")).unwrap();
-    fs::create_dir_all(pending.join("next")).unwrap();
-    // The crash happened after `kept` moved to `before` and the new copy moved in.
-    fs::rename(f.live().join("kept"), pending.join("before/kept")).unwrap();
+    fs::create_dir_all(kept.join("node_modules/dep")).unwrap();
+    fs::write(kept.join("node_modules/dep/index.js"), "dep").unwrap();
+    let history = f.host.history();
+    history
+        .record("local~kept", &kept, &person(), "Started")
+        .unwrap();
+    let before = history.head("local~kept").unwrap().unwrap().id;
+    // The app quit after `kept` took its new files and `added` appeared, and
+    // after kept's new version was recorded, but before the journal went.
     extension(&f.live(), "kept", "export const v = 2;");
+    fs::write(kept.join("extra.ts"), "new").unwrap();
+    let next = history
+        .record("local~kept", &kept, &Author::agent("Claude"), "x")
+        .unwrap()
+        .unwrap();
+    let next_tree = history.head("local~kept").unwrap().unwrap().tree;
+    assert_ne!(next, before);
     extension(&f.live(), "added", "export const v = 1;");
+    let added = history
+        .store(
+            "local~added",
+            &f.live().join("added"),
+            &pm_ext_history::read_folder(&f.live().join("added")).unwrap(),
+        )
+        .unwrap();
     fs::write(
-        pending.join(RECORD),
-        json!({"changes":[change("kept","updated"),change("added","created")]}).to_string(),
+        history.root().join(JOURNAL),
+        json!([
+            {"id":"kept","key":"local~kept","before":before.to_string(),"next":next_tree.to_string(),"existing":true},
+            {"id":"added","key":"local~added","before":null,"next":added.to_string(),"existing":false}
+        ])
+        .to_string(),
     )
     .unwrap();
     let stage = f.stage("run-1");
     assert_eq!(
-        fs::read_to_string(f.live().join("kept/index.tsx")).unwrap(),
+        fs::read_to_string(kept.join("index.tsx")).unwrap(),
         "export const v = 1;"
     );
+    assert!(!kept.join("extra.ts").exists());
+    assert_eq!(
+        fs::read_to_string(kept.join("node_modules/dep/index.js")).unwrap(),
+        "dep"
+    );
     assert!(!f.live().join("added").exists());
-    assert!(!pending.exists());
+    assert!(!history.root().join(JOURNAL).exists());
+    assert_eq!(history.head("local~kept").unwrap().unwrap().id, before);
     assert_eq!(stage.baseline.keys().collect::<Vec<_>>(), ["kept"]);
+    // The stage never copies installed packages or a developer's repository.
+    assert!(!stage.staging.join("kept/node_modules").exists());
 }
 
 #[test]
@@ -284,6 +349,24 @@ fn forks_copy_a_pristine_base_and_rebases_merge_upstream_changes() {
     assert!(fork(&f.host, "timeline", None, &stage.staging).is_err());
     fs::write(dir.join("index.tsx"), "a\nB\nc\nd\ne\n").unwrap();
     publish(&f.host, &stage, &[change("timeline-fork", "created")]).unwrap();
+    // Powermove's starting point, then exactly the agent's edit on top.
+    let history = f.host.history();
+    let log = history.log("local~timeline-fork", 10).unwrap();
+    assert_eq!(log.len(), 2);
+    assert_eq!(log[1].author, "Powermove");
+    assert_eq!(log[1].message, "Started from the built-in timeline@1.0.0");
+    assert_eq!(log[0].author, "Claude via Powermove");
+    let start = history.files("local~timeline-fork", log[1].tree).unwrap();
+    let now = history.files("local~timeline-fork", log[0].tree).unwrap();
+    let changed: Vec<_> = now
+        .keys()
+        .filter(|k| start.get(*k) != now.get(*k))
+        .collect();
+    assert_eq!(changed, ["index.tsx"]);
+    assert_eq!(
+        newest_change_set(&f.host).unwrap().as_deref(),
+        Some("run-1")
+    );
 
     // The app ships timeline 1.1.0: one clean upstream edit, one conflicting file.
     fs::write(builtin.join("manifest.json"), manifest("1.1.0")).unwrap();
@@ -367,4 +450,25 @@ fn internal_editor_can_fork_and_publish_builtin_properties() {
         )
         .unwrap();
     assert!(live.join("panel-properties-fork/manifest.json").is_file());
+}
+
+#[test]
+fn project_bundles_carry_no_history_or_installed_packages() {
+    let f = Fixture::new();
+    extension(&f.live(), "kept", "export const v = 1;");
+    let kept = f.live().join("kept");
+    fs::create_dir_all(kept.join(".git/refs")).unwrap();
+    fs::write(kept.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+    fs::create_dir_all(kept.join("node_modules/dep")).unwrap();
+    fs::write(kept.join("node_modules/dep/index.js"), "x").unwrap();
+    let history = f.host.history();
+    history
+        .record("local~kept", &kept, &person(), "Started")
+        .unwrap();
+    assert!(!history.root().starts_with(&kept));
+    let files = project_tree(&kept).unwrap();
+    assert_eq!(
+        files.keys().collect::<Vec<_>>(),
+        ["index.tsx", "manifest.json"]
+    );
 }

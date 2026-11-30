@@ -220,8 +220,8 @@ impl pm_mcp::extensions::ExtensionHost for Extensions {
     fn roots(&self) -> Vec<std::path::PathBuf> {
         vec![self.0.join("live")]
     }
-    fn history(&self) -> std::path::PathBuf {
-        self.0.join("history")
+    fn history(&self) -> pm_ext_history::History {
+        pm_ext_history::History::new(&self.0.join("history"))
     }
     fn builtins(&self) -> Option<std::path::PathBuf> {
         None
@@ -474,7 +474,7 @@ impl pm_mcp::extensions::ExtensionHost for RenewalFailure {
             <Extensions as pm_mcp::extensions::ExtensionHost>::roots(&self.inner)
         }
     }
-    fn history(&self) -> std::path::PathBuf {
+    fn history(&self) -> pm_ext_history::History {
         <Extensions as pm_mcp::extensions::ExtensionHost>::history(&self.inner)
     }
     fn builtins(&self) -> Option<std::path::PathBuf> {

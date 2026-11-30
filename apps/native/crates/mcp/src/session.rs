@@ -1744,6 +1744,7 @@ impl McpSession {
                     &root.join("extensions"),
                     project,
                     &format!("{run_id}-1"),
+                    agent_name(self.agent_token.as_deref()),
                 )?)
             }
             _ => None,
@@ -2236,6 +2237,17 @@ fn rollback(session: &mut Active, host: &mut Automation, id: &str, writer: u32) 
     Ok(())
 }
 
+/// The agent whose extension versions a run records, by its launch grant.
+pub(crate) fn agent_name(token: Option<&str>) -> &'static str {
+    use pm_agents::Provider;
+    match token.and_then(pm_agents::launch::grants::provider) {
+        Some(Provider::Claude) => "Claude",
+        Some(Provider::Chatgpt) => "Codex",
+        Some(Provider::Aero) => "Aero",
+        Some(Provider::Compatible) | None => "An agent",
+    }
+}
+
 /// Main's publish_extensions: validate and promote, reload the app, then
 /// continue from the promoted baseline with a new run-private stage.
 fn publish(
@@ -2261,9 +2273,6 @@ fn publish(
             .map_err(|_| Error::unavailable("Extension recovery receipts"))?;
         if let Some(receipt) = host.completion_receipt_mut(owner) {
             receipt.extensions.push(id.into());
-            receipt
-                .extension_projects
-                .insert(id.into(), stage.project.clone());
             for change in &declared {
                 if let Some(id) = change["id"].as_str() {
                     let action = change["action"].as_str().unwrap_or("updated");
@@ -2282,7 +2291,13 @@ fn publish(
     }
     session.publications += 1;
     let run = format!("{}-{}", session.run, session.publications);
-    let next = crate::extensions::prepare(extensions, &stage.staging, &stage.project, &run)?;
+    let next = crate::extensions::prepare(
+        extensions,
+        &stage.staging,
+        &stage.project,
+        &run,
+        &stage.author,
+    )?;
     let staging = next.staging.clone();
     session.stage = Some(next);
     Ok(
