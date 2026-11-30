@@ -53,7 +53,14 @@ pub(crate) fn capture_with_hover<V: Render + 'static>(
         (m.settings_width, m.settings_height)
     };
     let window = cx.open_window(size(px(w), px(h)), make).unwrap();
-    for _ in 0..20 {
+    let store_redesign = name.starts_with("store-redesign");
+    for _ in 0..if store_redesign { 60 } else { 20 } {
+        if store_redesign {
+            cx.update_window(window.into(), |_, window, cx| {
+                window.simulate_next_frame(cx)
+            })
+            .unwrap();
+        }
         cx.run_until_parked();
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
@@ -70,6 +77,11 @@ pub(crate) fn capture_with_hover<V: Render + 'static>(
             },
         );
         cx.advance_clock(std::time::Duration::from_secs(1));
+        cx.run_until_parked();
+        cx.update_window(window.into(), |_, window, cx| {
+            window.simulate_next_frame(cx)
+        })
+        .unwrap();
         cx.run_until_parked();
     }
     cx.capture_screenshot(window.into())

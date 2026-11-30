@@ -171,29 +171,144 @@ impl StoreWindow {
                     .child(update.rounded_full())
                     .child(menu),
             );
-        let stats = div()
-            .flex()
-            .pb(px(t.space.md))
-            .child(self.owner_stat("Installs", listing.install_count))
-            .children(listing.fork_count.map(|count| {
-                div()
-                    .flex()
-                    .flex_1()
-                    .child(div().w(px(t.metrics.border)).bg(rgb(c.separator)))
-                    .child(self.owner_stat("Forks", count).pl(px(t.space.xl)))
-            }));
+        let stats =
+            div()
+                .flex()
+                .pb(px(t.space.md))
+                .child(self.owner_stat("Installs", listing.install_count))
+                .children(listing.fork_count.map(|count| {
+                    div()
+                        .flex()
+                        .flex_1()
+                        .child(div().w(px(t.metrics.border)).bg(rgb(c.separator)))
+                        .child(self.owner_stat("Forks", count).pl(px(t.space.xl)).children(
+                            (count > 0).then(|| {
+                                let repo = listing.repo_id.clone();
+                                self.link(
+                                    "store-owner-forks",
+                                    if self.owner_forks.is_some() {
+                                        "Hide forks"
+                                    } else {
+                                        "See what they changed"
+                                    },
+                                )
+                                .on_click(cx.listener(
+                                    move |v, _, _, cx| v.load_owner_forks(repo.clone(), cx),
+                                ))
+                            }),
+                        ))
+                }));
         Some(div().flex().flex_col().gap(px(t.space.xl))
             .children(banner)
             .children(self.message_line(cx))
             .child(head)
             .child(self.kit().separator())
             .child(stats)
+            .children(self.owner_forks_view(cx))
             .child(self.kit().separator())
             .child(div().flex().flex_col().gap(px(t.space.sm))
                 .child(div().text_role(t, Text::Heading).child("Versions"))
                 .children(detail.releases.iter().map(|release| self.owner_release(listing, release, cx)))
                 .child(div().text_role(t, Text::Caption).text_color(rgb(c.muted))
                     .child("Withdrawing a version stops new installs. People who have it keep it."))))
+    }
+
+    fn owner_forks_view(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let t = &self.tokens;
+        let body = match self.owner_forks.as_ref()? {
+            Load::Loading => self.status("Looking for public forks…"),
+            Load::Failed(error) => self.status(error),
+            Load::Ready(forks) if forks.is_empty() => {
+                self.status("No public forks are available to compare.")
+            }
+            Load::Ready(forks) => div()
+                .flex()
+                .flex_col()
+                .gap(px(t.space.sm))
+                .children(forks.iter().map(|fork| {
+                    let fork = fork.clone();
+                    self.link(
+                        format!("store-compare-{}", fork.repo_id),
+                        format!("{} · {}", fork.name, fork.handle),
+                    )
+                    .on_click(cx.listener(move |v, _, _, cx| v.compare_fork(&fork, cx)))
+                }))
+                .children(
+                    self.fork_changes
+                        .as_ref()
+                        .map(|(_, changes)| match changes {
+                            Load::Loading => self.status("Comparing files…"),
+                            Load::Failed(error) => self.status(error),
+                            Load::Ready(files) if files.is_empty() => {
+                                self.status("No files changed.")
+                            }
+                            Load::Ready(files) => {
+                                div().flex().flex_col().children(files.iter().map(|file| {
+                                    self.detail_fact(
+                                        &file.path,
+                                        div().child(match file.status.as_str() {
+                                            "added" => "Added",
+                                            "removed" => "Removed",
+                                            _ => "Changed",
+                                        }),
+                                    )
+                                }))
+                            }
+                        }),
+                ),
+        };
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(t.space.sm))
+                .child(div().text_role(t, Text::Heading).child("Public forks"))
+                .child(body),
+        )
+    }
+
+    fn load_owner_forks(&mut self, repo: String, cx: &mut Context<Self>) {
+        self.source_generation += 1;
+        self.fork_changes = None;
+        if self.owner_forks.take().is_some() {
+            cx.notify();
+            return;
+        }
+        self.owner_forks = Some(Load::Loading);
+        let generation = self.source_generation;
+        self.run(move |client| {
+            Reply::OwnerForks(
+                generation,
+                client
+                    .and_then(|mut client| find_public_forks(&mut client, &repo))
+                    .map_err(load_error),
+            )
+        });
+        cx.notify();
+    }
+
+    fn compare_fork(&mut self, fork: &Listing, cx: &mut Context<Self>) {
+        let (Some(origin), Some((release, ..))) = (&fork.forked_from, &fork.latest) else {
+            return;
+        };
+        let (base, release, repo) = (
+            origin.release_id.clone(),
+            release.clone(),
+            fork.repo_id.clone(),
+        );
+        self.source_generation += 1;
+        self.fork_changes = Some((repo.clone(), Load::Loading));
+        let generation = self.source_generation;
+        self.run(move |client| {
+            Reply::ForkChanges(
+                generation,
+                repo,
+                client
+                    .and_then(|mut c| c.compare_source(&base, &release))
+                    .map_err(load_error),
+            )
+        });
+        cx.notify();
     }
 
     fn owner_stat(&self, label: &str, count: u64) -> Div {
@@ -436,6 +551,37 @@ impl StoreWindow {
             Reply::OwnerChanged(generation, listing, result)
         });
         cx.notify();
+    }
+}
+
+/// The public catalog carries fork lineage. Hidden or removed forks are
+/// counted by the registry, but can't appear in a public comparison.
+fn find_public_forks(client: &mut Client, origin: &str) -> pm_services::Result<Vec<Listing>> {
+    let mut forks = Vec::new();
+    let mut seen = HashSet::new();
+    let mut cursor = None;
+    loop {
+        let page = client.search(pm_services::store::Search {
+            limit: Some(50),
+            cursor,
+            ..Default::default()
+        })?;
+        forks.extend(
+            page.items
+                .iter()
+                .filter_map(Listing::from_value)
+                .filter(|listing| {
+                    listing
+                        .forked_from
+                        .as_ref()
+                        .is_some_and(|fork| fork.repo_id == origin)
+                        && listing.latest.is_some()
+                }),
+        );
+        cursor = page.next_cursor.filter(|next| seen.insert(next.clone()));
+        if cursor.is_none() {
+            return Ok(forks);
+        }
     }
 }
 

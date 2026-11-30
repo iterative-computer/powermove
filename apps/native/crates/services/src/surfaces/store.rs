@@ -526,6 +526,15 @@ pub fn format_size(bytes: u64) -> String {
 
 /// A storefront card or search result, from a listing the client admitted.
 #[derive(Debug, Clone, PartialEq)]
+pub struct ForkOrigin {
+    pub repo_id: String,
+    pub release_id: String,
+    pub handle: String,
+    pub slug: String,
+    pub version: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct Listing {
     pub repo_id: String,
     pub handle: String,
@@ -544,7 +553,7 @@ pub struct Listing {
     pub install_count: u64,
     pub fork_count: Option<u64>,
     pub licence: Option<String>,
-    pub forked_from: Option<String>,
+    pub forked_from: Option<ForkOrigin>,
 }
 impl Listing {
     pub fn from_value(value: &Value) -> Option<Self> {
@@ -583,12 +592,14 @@ impl Listing {
             fork_count: value.get("forkCount").and_then(Value::as_u64),
             licence: text("licence"),
             forked_from: value.get("forkedFrom").and_then(|origin| {
-                Some(format!(
-                    "{}/{} · {}",
-                    origin.get("handle")?.as_str()?,
-                    origin.get("slug")?.as_str()?,
-                    origin.get("version")?.as_str()?
-                ))
+                let field = |key| origin.get(key).and_then(Value::as_str).map(str::to_owned);
+                Some(ForkOrigin {
+                    repo_id: field("repoId")?,
+                    release_id: field("releaseId")?,
+                    handle: field("handle")?,
+                    slug: field("slug")?,
+                    version: field("version")?,
+                })
             }),
         })
     }

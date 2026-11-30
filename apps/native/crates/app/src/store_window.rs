@@ -9,6 +9,7 @@
 mod owner_page;
 #[path = "store_publish_page.rs"]
 mod publish_page;
+use pm_services::store::SourceChange;
 use publish_page::{PublishPage, PublishPhase};
 
 use crate::store_motion::{Skeleton, StoreMotion};
@@ -341,6 +342,8 @@ enum Reply {
     Detail(u64, Box<Result<Detail, String>>),
     OwnerListing(u64, Result<Listing, String>),
     OwnerChanged(u64, Listing, Result<String, String>),
+    OwnerForks(u64, Result<Vec<Listing>, String>),
+    ForkChanges(u64, String, Result<Vec<SourceChange>, String>),
     SourcePaths(u64, Result<Vec<String>, String>),
     SourceFile(u64, String, Result<String, String>),
     /// What is installed, what was made here, a note, and whether the Store
@@ -393,6 +396,8 @@ pub struct StoreWindow {
     publishing: Option<PublishPage>,
     publish_generation: u64,
     just_published: Option<String>,
+    owner_forks: Option<Load<Vec<Listing>>>,
+    fork_changes: Option<(String, Load<Vec<SourceChange>>)>,
     owner: Option<objc2::rc::Retained<objc2_app_kit::NSWindow>>,
     /// The extension or repository an install, update or uninstall is running for.
     pub busy: Option<String>,
@@ -494,6 +499,8 @@ impl StoreWindow {
             publishing: None,
             publish_generation: 0,
             just_published: None,
+            owner_forks: None,
+            fork_changes: None,
             owner: None,
             slot_owner: None,
             busy: None,
@@ -816,6 +823,8 @@ impl StoreWindow {
             self.just_published = None;
         }
         self.show_versions = false;
+        self.owner_forks = None;
+        self.fork_changes = None;
         self.source_paths = None;
         self.source_file = None;
         self.source_generation += 1;
@@ -1134,6 +1143,22 @@ impl StoreWindow {
                 match result {
                     Ok(listing) => self.open_detail(listing, cx),
                     Err(error) => self.message = Some(error),
+                }
+            }
+            Reply::OwnerForks(generation, result)
+                if generation == self.source_generation && self.owner_forks.is_some() =>
+            {
+                self.owner_forks = Some(result.map_or_else(Load::Failed, Load::Ready));
+            }
+            Reply::ForkChanges(generation, repo, result)
+                if generation == self.source_generation =>
+            {
+                if self
+                    .fork_changes
+                    .as_ref()
+                    .is_some_and(|(selected, _)| selected == &repo)
+                {
+                    self.fork_changes = Some((repo, result.map_or_else(Load::Failed, Load::Ready)));
                 }
             }
             Reply::OwnerChanged(generation, listing, result) => {
@@ -4033,7 +4058,13 @@ impl StoreWindow {
             );
         }
         if let Some(origin) = &listing.forked_from {
-            details = details.child(self.detail_fact("Forked from", div().child(origin.clone())));
+            details = details.child(self.detail_fact(
+                "Forked from",
+                div().child(format!(
+                    "{}/{} · {}",
+                    origin.handle, origin.slug, origin.version
+                )),
+            ));
         }
         if let Some(item) = installed.filter(|item| !item.broken && !self.needs_trust(&item.id))
             && !detail.setup_values.is_empty()
@@ -4138,7 +4169,7 @@ impl StoreWindow {
     fn version_text(&self, version: String) -> Div {
         div()
             .text_role(&self.tokens, Text::Caption)
-            .font_family(pm_design::MONO_FONT)
+            .font_family(pm_design::CODE_FONT)
             .text_color(rgb(self.tokens.colors.muted))
             .child(version)
     }
@@ -4213,15 +4244,10 @@ impl StoreWindow {
             }))
             .child(
                 self.kit()
-                    .icon_button(
-                        "store-trust-info",
-                        "info.circle",
-                        "Extension permissions",
-                        false,
-                    )
+                    .icon_button("store-trust-info", "info.circle", tip.clone(), false)
                     .debug_selector(|| "store-trust-info".into())
-                    .aria_description(tip.clone())
-                    .tooltip(kit::tooltip(t, tip)),
+                    .aria_label("Extension permissions")
+                    .aria_description(tip),
             )
     }
 
@@ -4349,7 +4375,7 @@ impl StoreWindow {
                         .child(self.version_text(path.clone()))
                         .child(
                             div()
-                                .font_family(pm_design::MONO_FONT)
+                                .font_family(pm_design::CODE_FONT)
                                 .child(contents.to_owned()),
                         )
                 })),

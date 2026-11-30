@@ -97,6 +97,13 @@ struct Versions {
     items: Vec<VersionMetadata>,
 }
 
+/// The Store's read-only comparison of the files in two releases.
+#[derive(Debug, Clone, Deserialize)]
+pub struct SourceChange {
+    pub path: String,
+    pub status: String,
+}
+
 impl<T: StoreTransport> StoreClient<T> {
     pub fn new(origin: &str, transport: T) -> Result<Self> {
         let origin = Url::parse(origin)?;
@@ -245,6 +252,21 @@ impl<T: StoreTransport> StoreClient<T> {
         }
         Ok(detail)
     }
+    pub fn compare_source(&mut self, base: &str, head: &str) -> Result<Vec<SourceChange>> {
+        #[derive(Deserialize)]
+        struct Compare {
+            files: Vec<SourceChange>,
+        }
+        uuid(base)?;
+        uuid(head)?;
+        let compare: Compare = self.request(
+            "/v1/store/compare",
+            vec![("base", base.to_owned()), ("head", head.to_owned())],
+            None,
+        )?;
+        Ok(compare.files)
+    }
+
     /// Paths in the public source tree for a release.
     pub fn source_paths(&mut self, release: &str) -> Result<Vec<String>> {
         #[derive(Deserialize)]

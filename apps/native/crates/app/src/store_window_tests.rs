@@ -75,7 +75,10 @@ const RELEASES: [Release; 3] = [
 ];
 fn files(release: &Release) -> Vec<(String, Vec<u8>)> {
     let (_, _, id, name, version, _) = *release;
-    let manifest = json!({"id":id,"name":name,"version":version,"apiVersion":3,"permissions":[]});
+    let network = release.0 == GLOW_NEW;
+    let manifest = json!({"id":id,"name":name,"version":version,"apiVersion":3,
+        "permissions": if network { vec!["network"] } else { Vec::new() },
+        "links": if network { vec!["https://preview.example"] } else { Vec::new() }});
     let source = if id == "soft-glow" {
         "export default function(api: any){api.effects.register({id:'glow',label:'Soft Glow',group:'Stylize',params:[{k:'amount',label:'Amount',min:0,max:1,def:0.5}],frag:'o = src(v_uv) * (1.0 + u_amount);'});}"
     } else {
@@ -135,7 +138,7 @@ fn signed(release: &Release) -> (SignedRelease, Vec<u8>) {
 }
 fn summary(release: &Release) -> Value {
     let size = archive(&files(release)).len();
-    json!({"id":release.0,"version":release.4,"publishedAt":release.5,"apiVersion":3,"sizeBytes":size,"yankedAt":null})
+    json!({"id":release.0,"version":release.4,"publishedAt":release.5,"apiVersion":3,"sizeBytes":size,"fileCount":2,"yankedAt":null})
 }
 fn listing(repo: &str) -> Value {
     let latest = RELEASES.iter().rev().find(|r| r.1 == repo).unwrap();
@@ -176,7 +179,7 @@ fn detail(repo: &str) -> Value {
             });
             release["manifest"] = json!({"id":r.2,"name":r.3,"version":r.4,"apiVersion":3,
                 "contributes":[if repo == GLOW_REPO {"effects"} else {"commands"}],
-                "vars":[],"permissions":[],"links":[],"forkedFrom":null,
+                "vars":[],"permissions": if r.0 == GLOW_NEW { vec!["network"] } else { Vec::new() },"links": if r.0 == GLOW_NEW { vec!["https://preview.example"] } else { Vec::new() },"forkedFrom":null,
                 "description":"Synthetic fixture extension."});
             release
         })
@@ -1113,7 +1116,7 @@ fn an_update_answered_with_an_older_signed_release_is_refused_and_keeps_the_inst
     account.lock().unwrap().replay = Some((GLOW_NEW, GLOW_OLD));
     let mut cx = TestAppContext::single();
     let (view, cx) = open(&mut cx, services(&f, true));
-    view.update(cx, |v, cx| v.set_page(Page::Installed, cx));
+    view.update(cx, |v, cx| v.set_page(Page::Updates, cx));
     settle(&view, cx, "update notice", |v| {
         matches!(&v.library, crate::store_window::Load::Ready(items)
             if items.len() == 1 && items[0].update.as_ref().is_some_and(|u| u.0 == "1.1.0"))

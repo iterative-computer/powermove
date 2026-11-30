@@ -829,6 +829,9 @@ impl Colors {
 pub const TEXT_FONT: &str = ".SystemUIFont";
 pub const DISPLAY_FONT: &str = "SF Pro Display";
 pub const MONO_FONT: &str = "SF Mono";
+/// The installed monospaced face for rendered code and version labels.
+/// AppKit text editors use this as the fallback for SF Mono.
+pub const CODE_FONT: &str = "Menlo";
 
 /// A theme patch named a field pm-design does not have, or gave it an unusable value.
 #[derive(Clone, Debug, PartialEq, Eq)]
