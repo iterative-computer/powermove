@@ -483,20 +483,18 @@ pub(crate) fn native_stills(out: std::path::PathBuf, device: metal::Device) -> a
                 );
             }
         });
-        // (still, step, the timeline chosen, the Powermove account signed
-        // in, a speech model queued)
+        // (still, step, the timeline chosen, the Powermove account signed in)
         let shots = [
-            ("1-welcome", None, "layers", None, false),
-            ("2-timeline-layers", Some(Step::Timeline), "layers", None, false),
-            ("2b-timeline-tracks", Some(Step::Timeline), "tracks", None, false),
-            ("3-agent", Some(Step::Agent), "layers", None, false),
-            ("3b-agent-signed-in", Some(Step::Agent), "layers", Some("ana@example.com"), false),
-            ("4-speech-model", Some(Step::Transcription), "layers", None, false),
-            ("4b-speech-model-queued", Some(Step::Transcription), "layers", None, true),
-            ("5-workspace", Some(Step::Workspace), "layers", None, false),
+            ("1-welcome", None, "layers", None),
+            ("2-timeline-layers", Some(Step::Timeline), "layers", None),
+            ("2b-timeline-tracks", Some(Step::Timeline), "tracks", None),
+            ("3-agent", Some(Step::Agent), "layers", None),
+            ("3b-agent-signed-in", Some(Step::Agent), "layers", Some("ana@example.com")),
+            ("4-speech-model", Some(Step::Transcription), "layers", None),
+            ("5-workspace", Some(Step::Workspace), "layers", None),
         ];
         cx.spawn(async move |cx| {
-            for (name, step, timeline, powermove, queued) in shots {
+            for (name, step, timeline, powermove) in shots {
                 if let Some(step) = step {
                     let tokens = tokens.clone();
                     let _ = cx.update(|cx| {
@@ -505,12 +503,6 @@ pub(crate) fn native_stills(out: std::path::PathBuf, device: metal::Device) -> a
                                 step,
                                 &crate::first_run::Choices {
                                     timeline: timeline.into(),
-                                    speech: pm_transcribe::store::catalog()
-                                        .into_iter()
-                                        .filter(|_| queued)
-                                        .take(1)
-                                        .map(|m| m.id)
-                                        .collect(),
                                     ..Default::default()
                                 },
                                 &Default::default(),
