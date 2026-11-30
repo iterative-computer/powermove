@@ -1300,6 +1300,30 @@ mod tests {
     }
 
     #[test]
+    fn point_position_diamond_keys_the_evaluated_path_once() {
+        let mut store = path_store();
+        let before = data(&store, "l");
+        run(&mut store, PathEdit::Key, 0.5);
+        let after = data(&store, "l");
+        let channel = path_channel(&after);
+        let keys = track::keys_of(channel);
+        assert_eq!(keys.len(), 3);
+        assert_eq!(keys[1].get("t").and_then(Value::as_f64), Some(0.5));
+        let geometry = PathGeometry::decode(keys[1].get("v").unwrap().clone()).unwrap();
+        let contours = geometry.contours.unwrap();
+        let points = contours[0].points.as_ref().unwrap();
+        assert_eq!((points[0].x, points[0].y), (Some(0.0), Some(15.0)));
+        assert_eq!((points[1].x, points[1].y), (Some(60.0), Some(15.0)));
+        let channels = channels::keyed(&after);
+        assert!(channels.iter().any(|(name, _)| name == "g.p.path"));
+        assert!(channels.iter().all(|(name, _)| !name.starts_with("g.p.v.")));
+        run(&mut store, PathEdit::Key, 0.5);
+        assert_eq!(after, data(&store, "l"));
+        store.undo().unwrap();
+        assert_eq!(before, data(&store, "l"));
+    }
+
+    #[test]
     fn moving_a_point_between_keys_creates_one_path_key() {
         let mut store = path_store();
         run(
