@@ -427,14 +427,28 @@ struct Opened {
     follow_ups: Vec<(String, String)>,
 }
 
-/// Waits for the session `request` to open.
-fn wait_open(
+/// `fx_core.h`: at most 8 images and 8 MiB per `stage_images` call.
+const MAX_STAGE_BATCH: usize = 8;
+const MAX_STAGE_BATCH_BYTES: usize = 8 << 20;
+/// Compact an existing un-checkpointed tail on reopen before starting a new
+/// turn, so a legacy thread near the 4 MiB ceiling recovers on Try Again.
+const CHECKPOINT_ON_OPEN_BYTES: usize = 256 << 10;
+const CHECKPOINT_TIMEOUT: Duration = Duration::from_secs(5);
+
+enum OpenStep {
+    Opened(Opened),
+    ImagesNeeded(Vec<String>),
+}
+
+/// Waits for one `open` request to finish: either opened, or asking the host
+/// to stage stored images from the session folder.
+fn wait_open_step(
     runtime: &mut Runtime,
     edge: &Model,
     request: u64,
     (model, effort): (&str, &str),
     deadline: Instant,
-) -> Result<Opened, String> {
+) -> Result<OpenStep, String> {
     let remote = runtime.remote();
     let mut opened = Opened::default();
     while Instant::now() < deadline {
@@ -470,10 +484,13 @@ fn wait_open(
                     if !resumable {
                         opened.open_turn = None;
                     }
-                    return Ok(opened);
+                    return Ok(OpenStep::Opened(opened));
                 }
-                pm_aero_core::Event::ImagesNeeded { .. } => {
-                    return Err("Aero's saved session names images it no longer has.".into());
+                pm_aero_core::Event::ImagesNeeded {
+                    request: r, names, ..
+                } if r == request => {
+                    let missing: Vec<String> = names.iter().map(str::to_owned).collect();
+                    return Ok(OpenStep::ImagesNeeded(missing));
                 }
                 pm_aero_core::Event::RequestDone {
                     request: done,
@@ -491,6 +508,138 @@ fn wait_open(
         wait_ready(runtime);
     }
     Err("Aero timed out opening the session.".into())
+}
+
+/// Waits for a non-journaled session `request` to open (`evaluate`).
+fn wait_open(
+    runtime: &mut Runtime,
+    edge: &Model,
+    request: u64,
+    model_effort: (&str, &str),
+    deadline: Instant,
+) -> Result<Opened, String> {
+    match wait_open_step(runtime, edge, request, model_effort, deadline)? {
+        OpenStep::Opened(opened) => Ok(opened),
+        OpenStep::ImagesNeeded(_) => {
+            Err("Aero's saved session names images it no longer has.".into())
+        }
+    }
+}
+
+/// Waits for a `stage_images` request to complete.
+fn wait_request_done(
+    runtime: &mut Runtime,
+    request: u64,
+    deadline: Instant,
+) -> Result<(), String> {
+    while Instant::now() < deadline {
+        for event in runtime.events.drain().map_err(|e| e.to_string())? {
+            match event {
+                pm_aero_core::Event::RequestDone {
+                    request: done,
+                    outcome: Ok(_),
+                    ..
+                } if done == request => return Ok(()),
+                pm_aero_core::Event::RequestDone {
+                    request: done,
+                    outcome: Err(error),
+                    message,
+                } if done == request => {
+                    return Err(format!(
+                        "Aero couldn't stage saved images: {error}. {message}"
+                    ));
+                }
+                pm_aero_core::Event::Exited { message, .. } => return Err(message.into()),
+                _ => {}
+            }
+        }
+        wait_ready(runtime);
+    }
+    Err("Aero timed out staging saved images.".into())
+}
+
+/// Opens a journaled session, staging any stored images from `scope/images/`
+/// in bounded batches when the core asks for them (`ImagesNeeded`).
+fn open_journaled(
+    runtime: &mut Runtime,
+    edge: &Model,
+    scope: &Path,
+    args: &OpenArgs<'_>,
+    model_effort: (&str, &str),
+    deadline: Instant,
+) -> Result<Opened, String> {
+    let err = |e: pm_aero_core::Error| e.to_string();
+    let mut request = runtime.open(args).map_err(err)?;
+    for _ in 0..4 {
+        match wait_open_step(runtime, edge, request, model_effort, deadline)? {
+            OpenStep::Opened(opened) => return Ok(opened),
+            OpenStep::ImagesNeeded(names) => {
+                if names.is_empty() {
+                    return Err("Aero's saved session names images it no longer has.".into());
+                }
+                let mut loaded = Vec::with_capacity(names.len());
+                for name in names {
+                    let bytes = SessionFolder::image(scope, &name).map_err(|_| {
+                        "Aero's saved session names images it no longer has.".to_owned()
+                    })?;
+                    loaded.push((name, bytes));
+                }
+                let mut index = 0;
+                while index < loaded.len() {
+                    let mut batch: Vec<(&str, &[u8])> = Vec::new();
+                    let mut bytes = 0usize;
+                    while index < loaded.len() && batch.len() < MAX_STAGE_BATCH {
+                        let (name, data) = &loaded[index];
+                        if !batch.is_empty() && bytes + data.len() > MAX_STAGE_BATCH_BYTES {
+                            break;
+                        }
+                        bytes += data.len();
+                        batch.push((name.as_str(), data.as_slice()));
+                        index += 1;
+                    }
+                    let staged = runtime.stage_images(&batch).map_err(err)?;
+                    wait_request_done(runtime, staged, deadline)?;
+                }
+                request = runtime.open(args).map_err(err)?;
+            }
+        }
+    }
+    Err("Aero's saved session names images it no longer has.".into())
+}
+
+/// Takes a best-effort journal checkpoint while the session is quiet,
+/// resetting the folder's un-checkpointed tail back to zero.
+fn checkpoint_session(runtime: &mut Runtime, writer: &JournalWriter, deadline: Instant) {
+    if writer.folder().tail_bytes() == 0 {
+        return;
+    }
+    let Ok(request) = runtime.checkpoint() else {
+        return;
+    };
+    let until = deadline.min(Instant::now() + CHECKPOINT_TIMEOUT);
+    while Instant::now() < until {
+        let Ok(events) = runtime.events.drain() else {
+            return;
+        };
+        for event in events {
+            match event {
+                pm_aero_core::Event::Checkpoint {
+                    request: r,
+                    at_seq,
+                    bytes,
+                } if r == request => {
+                    if !bytes.is_empty() {
+                        let _ = writer.folder().save_checkpoint(at_seq, bytes);
+                    }
+                    return;
+                }
+                pm_aero_core::Event::RequestDone { request: r, .. } if r == request => return,
+                pm_aero_core::Event::Exited { .. } => return,
+                _ => {}
+            }
+        }
+        wait_ready(runtime);
+    }
 }
 
 fn wait_ready(runtime: &Runtime) {
@@ -550,8 +699,8 @@ fn drive(
         }
         StoreError::Io(error) => format!("Aero's session storage failed: {error}"),
     })?;
+    let stored = folder.take_stored();
     let writer = JournalWriter::start(folder).map_err(|e| e.to_string())?;
-    let stored = SessionFolder::load(scope).map_err(|e| e.to_string())?;
     let mut session = open(scope)?;
     let halt = Arc::new(AtomicBool::new(false));
     session.halt(halt.clone());
@@ -592,26 +741,37 @@ fn drive(
     )
     .map_err(err)?;
     writer.bind(runtime.remote());
-    let opening = runtime
-        .open(&OpenArgs {
-            session_id: if stored.journal_json.is_empty() {
-                id
-            } else {
-                ""
-            },
-            journal_json: &stored.journal_json,
-            checkpoint: &stored.checkpoint,
-            inputs_durable: true,
-            image_store: false,
-        })
-        .map_err(err)?;
-    let opened = wait_open(&mut runtime, &options.model, opening, (model_name, effort), deadline)?;
+    let open_args = OpenArgs {
+        session_id: if stored.journal_json.is_empty() && stored.checkpoint.is_empty() {
+            id
+        } else {
+            ""
+        },
+        journal_json: &stored.journal_json,
+        checkpoint: &stored.checkpoint,
+        inputs_durable: true,
+        image_store: true,
+    };
+    let opened = open_journaled(
+        &mut runtime,
+        &options.model,
+        scope,
+        &open_args,
+        (model_name, effort),
+        deadline,
+    )?;
     // A turn the person stopped is never resumed, even when the host went
     // away before the core stored its end.
     let resumable = opened
         .open_turn
         .as_deref()
         .is_some_and(|turn| journal.stopped().as_deref() != Some(turn));
+    if !resumable
+        && opened.follow_ups.is_empty()
+        && writer.folder().tail_bytes() >= CHECKPOINT_ON_OPEN_BYTES
+    {
+        checkpoint_session(&mut runtime, &writer, deadline);
+    }
     let emit = |event| {
         events
             .send(event)
@@ -920,11 +1080,16 @@ fn drive(
                 Ok(value) => (value, false),
                 Err(error) => (ToolResult::text(error), true),
             };
-            let image_refs: Vec<_> = result
-                .images
-                .iter()
-                .map(|(mime, data)| pm_aero_core::Image { mime, data })
-                .collect();
+            // Store every tool image under its SHA-256 name before handing it
+            // to the image-store journal (fx_core.h, "Images").
+            let mut image_refs = Vec::with_capacity(result.images.len());
+            for (mime, data) in &result.images {
+                writer
+                    .folder()
+                    .put_image(data)
+                    .map_err(|e| format!("Aero couldn't save a captured image: {e}"))?;
+                image_refs.push(pm_aero_core::Image { mime, data });
+            }
             let id = format!("{}/{}", call.turn(), call.model_call_id());
             outputs.insert(id, crate::trace::truncate(&result.text, 1000));
             answer_tool(call, &result.text, &image_refs, failed)?;
@@ -1051,6 +1216,7 @@ fn drive(
         // The next waiting input: a returned steer, a recovered follow-up,
         // or the person's prompt after a resumed turn.
         if completed && let Some((message, next)) = pending.pop_front() {
+            checkpoint_session(&mut runtime, &writer, deadline);
             text.clear();
             tool_tx
                 .send(Work::Begin)
@@ -1122,8 +1288,11 @@ fn drive(
         // A tool that never settled: dropping forwards teardown to a worker,
         // so its lease retires without blocking the caller's Stop.
         drop(runtime);
+        writer.stop();
     } else {
+        checkpoint_session(&mut runtime, &writer, Instant::now() + CHECKPOINT_TIMEOUT);
         runtime.close();
+        writer.stop();
         let _ = session_worker
             .join()
             .map_err(|_| "Aero's tool worker panicked.")??;
@@ -1134,6 +1303,7 @@ fn drive(
 #[cfg(test)]
 mod limits_tests {
     use super::*;
+    use std::sync::atomic::AtomicUsize;
 
     #[test]
     fn a_turn_on_a_real_model_is_not_held_to_the_development_limits() {
@@ -1144,5 +1314,360 @@ mod limits_tests {
         assert!(live.steps >= 400, "{}", live.steps);
         assert_eq!(live.continuations, dev.continuations);
         assert!(!live.skip_gate && !live.skip_review);
+    }
+
+    fn synthetic_png(seed: u8, total_len: usize) -> Vec<u8> {
+        // Real 1x1 RGBA PNG, padded after IEND so libfx accepts the image and
+        // each capture has a distinct SHA-256 hash.
+        const PIXEL_PNG: &[u8] = &[
+            137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1,
+            8, 6, 0, 0, 0, 31, 21, 196, 137, 0, 0, 0, 13, 73, 68, 65, 84, 120, 156, 99, 0, 1, 0, 0,
+            5, 0, 1, 13, 10, 45, 180, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
+        ];
+        let mut out = PIXEL_PNG.to_vec();
+        out.resize(total_len.max(PIXEL_PNG.len()), seed);
+        out
+    }
+
+    fn finish_run(handle: Handle) -> RunResult {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while Instant::now() < deadline {
+            match handle.try_event() {
+                Ok(Event::Completed { result, .. }) => return result,
+                Ok(_) => {}
+                Err(mpsc::TryRecvError::Empty) => thread::sleep(Duration::from_millis(5)),
+                Err(mpsc::TryRecvError::Disconnected) => panic!("Aero run closed without result"),
+            }
+        }
+        panic!("Aero run timed out");
+    }
+
+    fn aero_request(run: &str, prompt: &str, workspace: PathBuf) -> Request {
+        Request {
+            run: run.into(),
+            prompt: prompt.into(),
+            provider: crate::Provider::Aero,
+            model: Some("fake/model".into()),
+            effort: None,
+            access: Access::Project,
+            approval: crate::ApprovalMode::Auto,
+            computer_consent: false,
+            workspace,
+            images: vec![],
+            role: None,
+            files: vec![],
+            project: Some("project-1".into()),
+        }
+    }
+
+    /// Regression test for the 4 MiB session journal error: a multi-capture
+    /// turn whose tool images exceed 4 MiB as inline base64 succeeds via the
+    /// image store, writes a checkpoint resetting the journal tail to 0, and
+    /// reopens cleanly on a follow-up turn (staging stored images across
+    /// batches).
+    #[test]
+    fn image_store_and_checkpoints_keep_heavy_visual_sessions_under_the_4_mib_limit() {
+        if !pm_aero_core::available() {
+            return;
+        }
+        struct VisualSession {
+            captures: usize,
+        }
+        impl Session for VisualSession {
+            fn context(&mut self) -> Result<Value, String> {
+                Ok(json!({"composition":{"revision":1},"layers":[]}))
+            }
+            fn call(
+                &mut self,
+                _tool: &str,
+                _input: &str,
+                _approve: &mut dyn FnMut(&str) -> bool,
+            ) -> Result<ToolResult, String> {
+                self.captures += 1;
+                // 400 KiB raw -> ~533 KiB base64 each; 10 captures would be
+                // >5.3 MiB inline (far past MAX_TAIL_BYTES = 4 MiB).
+                let png = synthetic_png(self.captures as u8, 400 * 1024);
+                Ok(ToolResult {
+                    text: format!("Captured frame {}", self.captures),
+                    images: vec![("image/png".into(), png)],
+                })
+            }
+            fn failures(&mut self) -> Vec<Failure> {
+                vec![]
+            }
+            fn finish(&mut self) -> Result<(), String> {
+                Ok(())
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "pm-aero-visual-journal-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let scope = dir.join("session");
+        let workspace = dir.join("work");
+        std::fs::create_dir_all(&workspace).unwrap();
+
+        // Turn 1: 10 distinct 400 KiB tool-result PNGs (>5.3 MiB base64 inline).
+        let steps = Arc::new(AtomicUsize::new(0));
+        let counter = steps.clone();
+        let options = Options {
+            model: Model::fake(move |_| {
+                let step = counter.fetch_add(1, Ordering::SeqCst);
+                if step < 10 {
+                    Reply::Tool {
+                        name: "look".into(),
+                        args: json!({"op": "frames", "args": {"step": step}}),
+                    }
+                } else {
+                    Reply::Text("Inspected all 10 frames.".into())
+                }
+            }),
+            skip_gate: true,
+            ..Options::development()
+        };
+        let handle = start(
+            aero_request("run-1", "inspect three videos", workspace.clone()),
+            "sess-visual".into(),
+            scope.clone(),
+            options,
+            |_| Ok(Box::new(VisualSession { captures: 0 })),
+        );
+        match finish_run(handle) {
+            RunResult::Success { text, .. } => assert_eq!(text, "Inspected all 10 frames."),
+            RunResult::Failure { error, .. } => panic!("turn 1 failed: {error}"),
+        }
+
+        // Checkpoint was written and reset the un-checkpointed tail to 0.
+        let stored = SessionFolder::load(&scope).expect("load session after turn 1");
+        assert!(
+            !stored.checkpoint.is_empty(),
+            "turn 1 should checkpoint the session"
+        );
+        assert!(
+            stored.journal_json.is_empty(),
+            "journal tail after checkpoint should be empty, got {} bytes",
+            stored.journal_json.len()
+        );
+        let stored_images: Vec<String> = std::fs::read_dir(scope.join("images"))
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(stored_images.len(), 10, "all 10 PNGs stored in images/");
+        let raw_events = std::fs::read_to_string(scope.join("events")).unwrap();
+        assert!(
+            raw_events.len() < 256 * 1024,
+            "events journal stayed compact with image_store ({} bytes for 4 MiB of PNGs)",
+            raw_events.len()
+        );
+        for name in &stored_images {
+            assert!(
+                raw_events.contains(name),
+                "journal names stored image {name} instead of inlining base64"
+            );
+        }
+
+        // Turn 2: reopens from checkpoint + stages stored images from images/.
+        let options2 = Options {
+            model: Model::fake(|_| Reply::Text("Continued from checkpoint.".into())),
+            skip_gate: true,
+            ..Options::development()
+        };
+        let handle2 = start(
+            aero_request("run-2", "now add captions", workspace),
+            "sess-visual".into(),
+            scope.clone(),
+            options2,
+            |_| Ok(Box::new(VisualSession { captures: 10 })),
+        );
+        match finish_run(handle2) {
+            RunResult::Success { text, .. } => assert_eq!(text, "Continued from checkpoint."),
+            RunResult::Failure { error, .. } => panic!("turn 2 failed: {error}"),
+        }
+
+        let stored2 = SessionFolder::load(&scope).expect("load session after turn 2");
+        assert!(!stored2.checkpoint.is_empty());
+        assert!(stored2.journal_json.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A session folder written by v2.0.7 (image_store = false, no checkpoint,
+    /// inline base64 images near the 4 MiB ceiling) reopens cleanly with
+    /// image_store = true, checkpoints its old tail before the retry prompt
+    /// starts, and completes a heavy follow-up turn.
+    #[test]
+    fn legacy_uncheckpointed_inline_image_session_compacts_on_reopen_and_accepts_retry() {
+        if !pm_aero_core::available() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "pm-aero-legacy-reopen-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let scope = dir.join("session");
+        let workspace = dir.join("work");
+        std::fs::create_dir_all(&workspace).unwrap();
+
+        // Seed a v2.0.7-style session: image_store = false, no checkpoint,
+        // large inline image in the journal (> 256 KiB CHECKPOINT_ON_OPEN_BYTES).
+        {
+            let folder = SessionFolder::open(&scope).unwrap();
+            let writer = JournalWriter::start(folder).unwrap();
+            let (tx, calls) = mpsc::channel();
+            let tool = [Tool {
+                name: "look",
+                description: "Render pixels.",
+                input_schema_json: INPUT_SCHEMA,
+                idempotent: true,
+                writes: false,
+            }];
+            let model = Model::fake({
+                let n = Arc::new(AtomicUsize::new(0));
+                move |_| {
+                    if n.fetch_add(1, Ordering::SeqCst) == 0 {
+                        Reply::Tool {
+                            name: "look".into(),
+                            args: json!({"op": "frames"}),
+                        }
+                    } else {
+                        Reply::Text("old turn done".into())
+                    }
+                }
+            });
+            let mut runtime = Runtime::create(
+                &Config {
+                    model: "fake/model",
+                    endpoint_url: model.endpoint(),
+                    home: scope.to_str().unwrap(),
+                    workspace_root: scope.to_str().unwrap(),
+                    tools: &tool,
+                    ..Config::default()
+                },
+                Arc::new(Mailbox {
+                    calls: tx,
+                    journal: writer.clone(),
+                }),
+            )
+            .unwrap();
+            writer.bind(runtime.remote());
+            let open_req = runtime
+                .open(&OpenArgs {
+                    session_id: "legacy-sess",
+                    inputs_durable: true,
+                    image_store: false,
+                    ..OpenArgs::default()
+                })
+                .unwrap();
+            let deadline = Instant::now() + Duration::from_secs(30);
+            wait_open(&mut runtime, &model, open_req, ("fake/model", ""), deadline).unwrap();
+            let _ = runtime.prompt("old prompt", "legacy-1").unwrap();
+            let remote = runtime.remote();
+            let mut ended = None;
+            while Instant::now() < deadline && ended.is_none() {
+                if let Some(fetch) = runtime.fetches.take().unwrap() {
+                    if fetch.purpose == pm_aero_core::Purpose::Catalog {
+                        model::catalog(&model, remote, fetch.fetch, fetch.url, "fake/model", "");
+                    } else {
+                        let (id, url, body) =
+                            (fetch.fetch, fetch.url.to_owned(), fetch.body.to_vec());
+                        let headers: Vec<_> = fetch
+                            .headers()
+                            .map(|(k, v)| (k.to_owned(), v.to_owned()))
+                            .collect();
+                        let m = model.clone();
+                        thread::spawn(move || {
+                            model::deliver(&m, remote, id, &url, &headers, &body)
+                        });
+                    }
+                }
+                for cb in calls.try_iter() {
+                    match cb {
+                        Callback::Tool(call) => {
+                            let png = synthetic_png(99, 250 * 1024);
+                            let imgs = [pm_aero_core::Image {
+                                mime: "image/png",
+                                data: &png,
+                            }];
+                            answer_tool(call, "inline frame", &imgs, false).unwrap();
+                        }
+                        Callback::Hook(q) => answer_hook(q, HookAnswer::Allow).unwrap(),
+                    }
+                }
+                for event in runtime.events.drain().unwrap() {
+                    if let pm_aero_core::Event::TurnEnd { reason, .. } = event {
+                        ended = Some(reason);
+                    }
+                }
+                wait_ready(&runtime);
+            }
+            assert_eq!(ended, Some(StopReason::EndTurn), "legacy turn finished");
+            runtime.close();
+            writer.stop();
+        }
+
+        let before = SessionFolder::load(&scope).unwrap();
+        assert!(before.checkpoint.is_empty(), "legacy session has no checkpoint");
+        assert!(
+            before.journal_json.len() >= CHECKPOINT_ON_OPEN_BYTES,
+            "legacy tail is large ({} bytes)",
+            before.journal_json.len()
+        );
+
+        // Reopen with the fixed aero::start (image_store = true + open compaction).
+        struct OneImageSession;
+        impl Session for OneImageSession {
+            fn context(&mut self) -> Result<Value, String> {
+                Ok(json!({"composition":{"revision":1},"layers":[]}))
+            }
+            fn call(
+                &mut self,
+                _tool: &str,
+                _input: &str,
+                _approve: &mut dyn FnMut(&str) -> bool,
+            ) -> Result<ToolResult, String> {
+                Ok(ToolResult {
+                    text: "fresh frame".into(),
+                    images: vec![("image/png".into(), synthetic_png(1, 500 * 1024))],
+                })
+            }
+            fn failures(&mut self) -> Vec<Failure> {
+                vec![]
+            }
+            fn finish(&mut self) -> Result<(), String> {
+                Ok(())
+            }
+        }
+        let step = Arc::new(AtomicUsize::new(0));
+        let handle = start(
+            aero_request("retry-1", "try again on same thread", workspace),
+            "legacy-sess".into(),
+            scope.clone(),
+            Options {
+                model: Model::fake(move |_| {
+                    if step.fetch_add(1, Ordering::SeqCst) == 0 {
+                        Reply::Tool {
+                            name: "look".into(),
+                            args: json!({"op": "frames"}),
+                        }
+                    } else {
+                        Reply::Text("Recovered legacy thread.".into())
+                    }
+                }),
+                skip_gate: true,
+                ..Options::development()
+            },
+            |_| Ok(Box::new(OneImageSession)),
+        );
+        match finish_run(handle) {
+            RunResult::Success { text, .. } => assert_eq!(text, "Recovered legacy thread."),
+            RunResult::Failure { error, .. } => panic!("retry failed: {error}"),
+        }
+        let after = SessionFolder::load(&scope).unwrap();
+        assert!(!after.checkpoint.is_empty(), "legacy session is now checkpointed");
+        assert!(after.journal_json.is_empty(), "tail reset to 0 after retry");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
