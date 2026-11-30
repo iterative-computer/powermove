@@ -1061,37 +1061,6 @@ impl Prepared {
             })
             .unwrap_or_default()
     }
-
-    pub(crate) fn declare_permission(&self, permission: &str) -> Result<(), String> {
-        if !matches!(permission, "clipboard" | "network" | "full-access") {
-            return Err("Open manifest.json to declare this permission.".into());
-        }
-        let input = self
-            .inputs
-            .iter()
-            .find(|input| input.path == "manifest.json")
-            .ok_or(UNREADABLE)?;
-        let mut manifest: Value = serde_json::from_slice(&input.bytes).map_err(|_| UNREADABLE)?;
-        let api = manifest["apiVersion"].as_u64().unwrap_or(1);
-        if api < 3 || permission == "full-access" {
-            return Err("Review this change in manifest.json before declaring it.".into());
-        }
-        if !manifest["permissions"].is_array() {
-            manifest["permissions"] = json!([]);
-        }
-        if let Some(permissions) = manifest["permissions"].as_array_mut()
-            && !permissions.iter().any(|value| value == permission)
-        {
-            permissions.push(json!(permission));
-        }
-        let updated = publish_tree::manifest_text(&manifest);
-        if write_back_manifest(&self.root, &input.bytes, updated.as_bytes()) {
-            pm_compat_runner::host::rescan_all();
-            Ok(())
-        } else {
-            Err("manifest.json has changed. Check again before declaring this permission.".into())
-        }
-    }
 }
 
 pub(crate) fn edit_listing(

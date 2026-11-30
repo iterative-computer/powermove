@@ -2061,6 +2061,8 @@ fn publish_unifies_failed_checks_and_opens_dismissible_agent_sidebar(cx: &mut Te
     // hiding passing check rows and collapsing details until expanded.
     assert!(cx.debug_bounds("store-publish-issues").is_some());
     assert!(cx.debug_bounds("store-fix-with-agent").is_some());
+    assert!(cx.debug_bounds("store-declare-permission").is_none());
+    assert!(cx.debug_bounds("store-publish-recheck").is_none());
     assert!(cx.debug_bounds("store-publish-issues-details").is_none());
     assert!(cx.debug_bounds("store-publish-check-Sandbox").is_none());
     assert!(cx.debug_bounds("store-publish-check-Access").is_none());

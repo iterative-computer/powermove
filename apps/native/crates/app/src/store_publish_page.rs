@@ -373,11 +373,15 @@ impl StoreWindow {
     }
 
     pub(super) fn close_publish_agent(&mut self, cx: &mut Context<Self>) {
-        if let Some(page) = &mut self.publishing {
-            page.agent_open = false;
-        }
+        let was_open = self
+            .publishing
+            .as_mut()
+            .is_some_and(|page| std::mem::replace(&mut page.agent_open, false));
         self.transitions
             .set_agent_sidebar(false, self.tokens.accessibility.reduce_motion);
+        if was_open && self.slot_owner.is_some() {
+            self.recheck_publish(cx);
+        }
         cx.notify();
     }
 
@@ -1114,10 +1118,6 @@ impl StoreWindow {
             );
         }
 
-        let declarable = plan
-            .permission_findings
-            .iter()
-            .find_map(|finding| finding["needs"].as_str().map(str::to_owned));
         let actions = div()
             .flex()
             .items_center()
@@ -1135,34 +1135,6 @@ impl StoreWindow {
                     .debug_selector(|| "store-fix-with-agent".into())
                     .h(px(t.metrics.field))
                     .on_click(cx.listener(|v, _, _, cx| v.open_publish_agent(cx))),
-            )
-            .children(declarable.map(|permission| {
-                self.kit()
-                    .button(
-                        "store-declare-permission",
-                        "Declare it",
-                        Button::Quiet,
-                        None,
-                        None,
-                    )
-                    .debug_selector(|| "store-declare-permission".into())
-                    .h(px(t.metrics.field))
-                    .on_click(cx.listener(move |v, _, _, cx| {
-                        v.declare_publish_permission(permission.clone(), cx)
-                    }))
-            }))
-            .child(
-                self.kit()
-                    .button(
-                        "store-publish-recheck",
-                        "Check again",
-                        Button::Quiet,
-                        None,
-                        None,
-                    )
-                    .debug_selector(|| "store-publish-recheck".into())
-                    .h(px(t.metrics.field))
-                    .on_click(cx.listener(|v, _, _, cx| v.recheck_publish(cx))),
             );
 
         div()

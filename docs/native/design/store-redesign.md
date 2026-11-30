@@ -130,12 +130,12 @@ Footer (pinned at the bottom of the left column):
 - Check rows: **Runs in the sandbox**, **Access**, **Secrets** — each with status icon
   (spinner while checking, ok) and one plain-language line when passing.
 - When one or more checks fail, they unify into one compact error card (passing rows hidden;
-  issue details and mono `file:line` snippets expand on click) with a primary **Fix with Agent**
-  button, optional one-click **Declare it** for undeclared permissions, and **Check again**.
-  Possible secret waivers keep their "Why it's safe" input inside the card.
+  issue details and mono `file:line` snippets expand on click) with a single **Fix with Agent**
+  button. Possible secret waivers keep their "Why it's safe" input inside the card.
 - Clicking **Fix with Agent** animates in a dismissible right-hand Agent sidebar hosting the
   editor's Agent panel and composer (with model, reasoning effort, and access pickers),
-  pre-filled with a concise prompt fixing the issue(s) without sending automatically.
+  pre-filled with a concise prompt fixing the issue(s) without sending automatically. Closing
+  the sidebar re-runs the checks.
 - Licence line ("Shared under the MIT licence, so anyone can install and fork it. You can edit
   the listing or take it down later.") and the primary button **Publish 1.0** (accent).
   While blocked: disabled, label "Fix N thing(s) to publish", and the draft label reads

@@ -364,7 +364,6 @@ enum Reply {
     ),
     Frozen(u64, Box<Result<crate::publish::Frozen, String>>),
     DraftIcon(u64, Result<(String, Arc<Image>), String>),
-    PermissionDeclared(u64, Result<(), String>),
     PublishProgress(u64, crate::publish::Progress),
     Published(u64, String, Result<String, String>),
     IconUpdated(Result<String, String>),
@@ -1270,17 +1269,6 @@ impl StoreWindow {
                     self.persist_publish();
                 }
             }
-            Reply::PermissionDeclared(generation, result)
-                if generation == self.publish_generation =>
-            {
-                if let Some(page) = &mut self.publishing {
-                    page.phase = PublishPhase::Editing;
-                    match result {
-                        Ok(()) => self.recheck_publish(cx),
-                        Err(error) => page.problem = Some(error),
-                    }
-                }
-            }
             Reply::PublishProgress(generation, progress)
                 if generation == self.publish_generation =>
             {
@@ -1552,24 +1540,6 @@ impl StoreWindow {
         }
         self.persist_publish();
         self.prepare_publish(cx);
-    }
-
-    fn declare_publish_permission(&mut self, permission: String, cx: &mut Context<Self>) {
-        let Some(page) = &mut self.publishing else {
-            return;
-        };
-        if page.phase != PublishPhase::Editing {
-            return;
-        }
-        let Some(prepared) = page.prepared.clone() else {
-            return;
-        };
-        page.phase = PublishPhase::Preparing;
-        let generation = self.publish_generation;
-        self.run(move |_| {
-            Reply::PermissionDeclared(generation, prepared.declare_permission(&permission))
-        });
-        cx.notify();
     }
 
     fn choose_publish_icon(&mut self, window: &Window, cx: &mut Context<Self>) {
