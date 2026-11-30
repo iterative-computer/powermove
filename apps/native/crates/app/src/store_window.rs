@@ -22,9 +22,9 @@ use pm_services::{
     ServiceErrorCode,
     store::{InstalledRelease, StoreClient, StoreTransport},
     surfaces::store::{
-        Catalog, CatalogQuery, CatalogState, Detail, DetailAction, Health, ItemFacts, ItemGroup,
-        KINDS, Listing, detail_action, format_size, includes_text, kind_label, permission_lines,
-        relative_date, requires_text,
+        Catalog, CatalogQuery, CatalogState, Compatibility, Detail, DetailAction, Health,
+        ItemFacts, ItemGroup, KINDS, Listing, compatibility, detail_action, format_size,
+        includes_text, kind_label, permission_lines, relative_date,
     },
 };
 use pm_shell::{
@@ -385,6 +385,7 @@ pub struct StoreWindow {
     all_listings: Vec<Listing>,
     sort_anchor: Rc<RefCell<Option<Bounds<Pixels>>>>,
     show_versions: bool,
+    show_trust_info: bool,
     source_paths: Option<Load<Vec<String>>>,
     source_file: Option<(String, Load<String>)>,
     source_generation: u64,
@@ -491,6 +492,7 @@ impl StoreWindow {
             all_listings: Vec::new(),
             sort_anchor: Default::default(),
             show_versions: false,
+            show_trust_info: false,
             source_paths: None,
             source_file: None,
             source_generation: 0,
@@ -798,6 +800,7 @@ impl StoreWindow {
         self.just_published = None;
         self.generation += 1;
         self.detail = None;
+        self.show_trust_info = false;
         self.message = None;
         cx.notify();
     }
@@ -835,6 +838,7 @@ impl StoreWindow {
             self.just_published = None;
         }
         self.show_versions = false;
+        self.show_trust_info = false;
         self.owner_forks = None;
         self.fork_changes = None;
         self.source_paths = None;
@@ -890,6 +894,7 @@ impl StoreWindow {
 
     pub fn back(&mut self, cx: &mut Context<Self>) {
         if self.detail.take().is_some() {
+            self.show_trust_info = false;
             self.just_published = None;
             self.transitions
                 .navigate(-1., self.tokens.accessibility.reduce_motion);
@@ -2098,7 +2103,6 @@ impl StoreWindow {
     fn heading(&self, text: &str) -> Div {
         let t = &self.tokens;
         div()
-            .px(px(t.space.sm))
             .text_role(t, Text::Caption)
             .text_color(rgb(t.colors.muted))
             .child(text.to_owned())
@@ -2726,14 +2730,28 @@ impl StoreWindow {
                     .unwrap_or('?')
                     .to_uppercase()
                     .to_string();
-                let published: Vec<_> = self
+                let publisher = handle.trim_start_matches('@');
+                let published: HashSet<_> = self
                     .yours
                     .iter()
                     .filter_map(|item| item.coordinate.as_deref())
+                    .chain(self.just_published.as_deref())
+                    .filter(|coordinate| {
+                        coordinate
+                            .split_once('/')
+                            .is_some_and(|(name, _)| name == publisher)
+                    })
                     .collect();
                 let known = self.known_listings();
+                let detail = self.detail.as_ref().and_then(|(_, detail)| match detail {
+                    Load::Ready(detail) => Some(&detail.listing),
+                    _ => None,
+                });
                 let installs: Option<u64> = published.iter().try_fold(0u64, |sum, coordinate| {
-                    let item = known.iter().find(|item| item.coordinate() == *coordinate)?;
+                    let item = detail
+                        .into_iter()
+                        .chain(known.iter())
+                        .find(|item| item.coordinate() == *coordinate)?;
                     Some(sum.saturating_add(item.install_count))
                 });
                 let mut summary = format!("{} published", published.len());
@@ -2760,12 +2778,12 @@ impl StoreWindow {
                             .flex()
                             .flex_col()
                             .child(div().truncate().child(handle))
-                            .child(
+                            .children((!published.is_empty()).then(|| {
                                 div()
                                     .text_role(t, Text::Caption)
                                     .text_color(rgb(c.muted))
-                                    .child(summary),
-                            ),
+                                    .child(summary)
+                            })),
                     )
             }))
     }
@@ -2934,13 +2952,22 @@ impl StoreWindow {
                     .into_any_element()
             }
         };
-        let open = self.card_menu.as_ref().is_some_and(|m| m.id == id);
+        div()
+            .flex()
+            .items_center()
+            .gap(px(self.tokens.space.xs))
+            .child(corner)
+            .child(self.card_more(menu, format!("store-more-{id}"), cx))
+            .into_any_element()
+    }
+
+    fn card_more(&self, menu: CardMenu, selector: String, cx: &mut Context<Self>) -> Stateful<Div> {
+        let open = self.card_menu.as_ref().is_some_and(|m| m.id == menu.id);
         let anchors = self.card_anchors.clone();
-        let at = id.clone();
-        let selector = format!("store-more-{id}");
-        let more = kit
+        let at = menu.id.clone();
+        self.kit()
             .icon_button(
-                format!("store-more-{id}"),
+                selector.clone(),
                 "ellipsis",
                 format!("More actions for {}", menu.name),
                 open,
@@ -2962,14 +2989,7 @@ impl StoreWindow {
             .on_click(cx.listener(move |v, _, window, cx| {
                 cx.stop_propagation();
                 v.open_card_menu(menu.clone(), window, cx);
-            }));
-        div()
-            .flex()
-            .items_center()
-            .gap(px(self.tokens.space.xs))
-            .child(corner)
-            .child(more)
-            .into_any_element()
+            }))
     }
     /// A card's "…" menu: the system's, hanging from its button, Uninstall…
     /// after a separator.
@@ -3889,7 +3909,7 @@ impl StoreWindow {
         if let Some(owner_view) = self.owner_view(detail, cx) {
             return vec![back.into_any_element(), owner_view.into_any_element()];
         }
-        // The one action, then Uninstall for an install.
+        // Keep installed extensions’ secondary actions in the system menu.
         let action = self.action(detail);
         let installed = self
             .installed(listing)
@@ -3969,18 +3989,24 @@ impl StoreWindow {
         let mut actions = div()
             .flex()
             .flex_none()
-            .flex_col()
-            .items_end()
-            .gap(px(t.space.md))
+            .items_center()
+            .justify_end()
+            .gap(px(t.space.xs))
             .child(button);
         if let Some(item) = &installed {
-            let (id, name, repo) = (item.id.clone(), item.name.clone(), item.repo.clone());
-            actions = actions.child(
-                self.button("store-uninstall", "Uninstall…", self.busy.is_none(), false)
-                    .on_click(cx.listener(move |v, _, window, cx| {
-                        v.confirm_uninstall(id.clone(), name.clone(), repo.clone(), window, cx)
-                    })),
-            );
+            actions = actions.child(self.card_more(
+                CardMenu {
+                    id: item.id.clone(),
+                    name: item.name.clone(),
+                    repo: item.repo.clone(),
+                    yours: false,
+                    published: false,
+                    coordinate: None,
+                    switch_in_menu: true,
+                },
+                "store-detail-more".into(),
+                cx,
+            ));
         }
         head = head.child(actions.opacity(self.transitions.fade() * shown));
         let mut out = Vec::new();
@@ -4048,12 +4074,12 @@ impl StoreWindow {
             details = details
                 .child(self.detail_fact("Adds", div().child(includes_text(&detail.contributes))));
         }
-        details = details.child(self.detail_fact(
-            "Works with",
-            div().child(requires_text(
-                listing.latest.as_ref().and_then(|latest| latest.2),
-            )),
-        ));
+        let compatibility = match compatibility(listing.latest.as_ref().and_then(|latest| latest.2))
+        {
+            Compatibility::SupportedLegacy | Compatibility::NativeV4 => "This version",
+            _ => "A newer version of Powermove",
+        };
+        details = details.child(self.detail_fact("Works with", div().child(compatibility)));
         if let Some(licence) = &listing.licence {
             details = details.child(self.detail_fact("Licence", div().child(licence.clone())));
         }
@@ -4062,7 +4088,9 @@ impl StoreWindow {
             let label = if self.source_paths.is_some() {
                 "Hide source".into()
             } else {
-                format!("Read {} files", release.file_count.unwrap_or_default())
+                let count = release.file_count.unwrap_or_default();
+                let noun = if count == 1 { "file" } else { "files" };
+                format!("Read {count} {noun}")
             };
             details = details.child(
                 self.detail_fact(
@@ -4135,7 +4163,7 @@ impl StoreWindow {
             .flex_col()
             .gap(px(t.space.xl))
             .when(!stack, |d| d.flex_none().w(px(sidebar_width)))
-            .child(self.trust_line(detail))
+            .child(self.trust_line(detail, cx))
             .children(whats_new)
             .child(details);
         out.push(
@@ -4194,7 +4222,7 @@ impl StoreWindow {
         div().flex().flex_col().child(self.kit().separator()).child(
             div()
                 .flex()
-                .items_start()
+                .items_center()
                 .gap(px(t.space.sm))
                 .py(px(t.space.sm))
                 .child(
@@ -4209,13 +4237,13 @@ impl StoreWindow {
                         .flex_1()
                         .min_w(px(0.))
                         .text_right()
-                        .whitespace_normal()
+                        .truncate()
                         .child(value),
                 ),
         )
     }
 
-    fn trust_line(&self, detail: &Detail) -> Div {
+    fn trust_line(&self, detail: &Detail, cx: &mut Context<Self>) -> Div {
         let t = &self.tokens;
         let c = &t.colors;
         let permissions = permission_lines(&detail.listing.permissions);
@@ -4234,9 +4262,28 @@ impl StoreWindow {
         if lines.is_empty() {
             lines.push("This extension asks for no extra permissions.".into());
         }
-        lines.push("Checked on every version before it went live.".into());
-        let tip = lines.join("\n");
+        let checked = "Checked on every version before it went live.";
+        let description = format!("{} {checked}", lines.join(" "));
+        let popover = self.show_trust_info.then(|| {
+            let surface = self
+                .kit()
+                .menu()
+                .debug_selector(|| "store-trust-popover".into())
+                .w(px(t.settings.help_width))
+                .gap(px(t.space.xs))
+                .p(px(t.space.md))
+                .corner(t, t.radius.xl)
+                .children(lines.into_iter().map(|sentence| div().child(sentence)))
+                .child(div().text_color(rgb(c.muted)).child(checked));
+            div()
+                .absolute()
+                .left(px(t.metrics.control + t.space.sm))
+                .top_full()
+                .pt(px(t.space.xs))
+                .child(deferred(anchored().snap_to_window().child(surface)).priority(1))
+        });
         div()
+            .relative()
             .flex()
             .items_center()
             .gap(px(t.space.sm))
@@ -4267,11 +4314,24 @@ impl StoreWindow {
             }))
             .child(
                 self.kit()
-                    .icon_button("store-trust-info", "info.circle", tip.clone(), false)
+                    .button(
+                        "store-trust-info",
+                        "",
+                        Button::Quiet,
+                        Some("info.circle"),
+                        None,
+                    )
+                    .size(px(t.metrics.control))
+                    .p(px(0.))
                     .debug_selector(|| "store-trust-info".into())
                     .aria_label("Extension permissions")
-                    .aria_description(tip),
+                    .aria_description(description)
+                    .on_hover(cx.listener(|v, hovered: &bool, _, cx| {
+                        v.show_trust_info = *hovered;
+                        cx.notify();
+                    })),
             )
+            .children(popover)
     }
 
     fn version_rows(&self, detail: &Detail) -> Div {

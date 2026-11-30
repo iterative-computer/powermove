@@ -429,6 +429,7 @@ impl StoreWindow {
                     Some("chevron.down"),
                 )
                 .w_full()
+                .h(px(t.metrics.field))
                 .justify_between()
                 .on_click(cx.listener(|v, _, window, cx| {
                     let current = v.publishing.as_ref().map(|p| p.draft.category.as_str());
@@ -453,6 +454,7 @@ impl StoreWindow {
                 .into_any_element()
         } else {
             self.readonly_field(kind_label(&page.draft.category), !plan.first_publish)
+                .w_full()
                 .into_any_element()
         };
         let version = self
@@ -512,7 +514,12 @@ impl StoreWindow {
                             .items_start()
                             .flex_1()
                             .gap(px(t.space.xs))
-                            .child(div().text_color(rgb(c.secondary)).child("Kind"))
+                            .child(
+                                div()
+                                    .text_role(t, Text::Caption)
+                                    .text_color(rgb(c.secondary))
+                                    .child("Kind"),
+                            )
                             .child(kind),
                     )
                     .child(version),
@@ -647,7 +654,8 @@ impl StoreWindow {
             .flex_none()
             .flex_col()
             .max_h(relative(0.52))
-            .p(px(t.space.xl))
+            .px(px(t.space.xxl))
+            .py(px(t.space.xl))
             .gap(px(t.space.md))
             .child(
                 div()
@@ -764,11 +772,17 @@ impl StoreWindow {
                         self.kit()
                             .symbol(symbol, t.metrics.symbol_inline, Weight::Semibold, color)
                     }),
-            )
-            .child(div().text_role(t, Text::Label).child(title));
+            );
         let has_waivers = check == Check::Secrets && !plan.waivable_findings.is_empty();
         if (failures == 0 && !has_waivers) || checking {
             return heading
+                .child(
+                    div()
+                        .flex_none()
+                        .w(px(t.metrics.value_column))
+                        .text_role(t, Text::Label)
+                        .child(title),
+                )
                 .child(
                     div()
                         .flex_1()
@@ -783,6 +797,7 @@ impl StoreWindow {
             .role(Role::Button)
             .aria_label(title)
             .cursor_pointer()
+            .child(div().text_role(t, Text::Label).child(title))
             .child(div().flex_1())
             .child(self.kit().symbol(
                 if collapsed {
@@ -816,10 +831,6 @@ impl StoreWindow {
             .when(!collapsed, |d| {
                 d.child(div().text_color(rgb(c.secondary)).child(summary))
                     .child(self.publish_findings(check, page, prepared, cx))
-                    .child(
-                        self.link(format!("store-recheck-{check:?}"), "Check again")
-                            .on_click(cx.listener(|v, _, _, cx| v.recheck_publish(cx))),
-                    )
             })
             .into_any_element()
     }
@@ -838,35 +849,81 @@ impl StoreWindow {
             Check::Secrets => plan.blocked_findings.as_slice(),
             Check::Sandbox => &[],
         };
-        let mut body = div()
+        let waivers = if check == Check::Secrets {
+            plan.waivable_findings.as_slice()
+        } else {
+            &[]
+        };
+        let retry = || {
+            self.kit()
+                .button(
+                    format!("store-recheck-{check:?}"),
+                    "Check again",
+                    Button::Quiet,
+                    None,
+                    None,
+                )
+                .h(px(t.metrics.field))
+        };
+        div()
             .flex()
             .flex_col()
             .gap(px(t.space.sm))
-            .children(findings.iter().map(|finding| {
+            .children(findings.iter().enumerate().map(|(index, finding)| {
                 let path = finding["path"].as_str().unwrap_or_default();
                 let line = finding["line"]
                     .as_u64()
                     .and_then(|line| u32::try_from(line).ok())
                     .unwrap_or(0);
                 let permission = finding["needs"].as_str().map(str::to_owned);
-                let mut row = self.finding_location(page, prepared, path, line, check, cx);
-                if let Some(reason) = finding["text"].as_str() {
-                    row = row.child(
+                let (location, show_code) =
+                    self.finding_location(page, prepared, path, line, check, cx);
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(t.space.xs))
+                    .child(location)
+                    .children(finding["text"].as_str().map(|reason| {
                         div()
                             .text_color(rgb(t.colors.secondary))
-                            .child(reason.to_owned()),
-                    );
-                }
-                row.children(permission.map(|permission| {
-                    self.link(format!("store-declare-{path}-{line}"), "Declare it")
-                        .on_click(cx.listener(move |v, _, _, cx| {
-                            v.declare_publish_permission(permission.clone(), cx)
-                        }))
-                }))
-            }));
-        if check == Check::Secrets {
-            body = body.children(plan.waivable_findings.iter().map(|finding| {
-                self.finding_location(page, prepared, &finding.path, finding.line, check, cx)
+                            .child(reason.to_owned())
+                    }))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(t.space.xs))
+                            .children(permission.map(|permission| {
+                                self.kit()
+                                    .button(
+                                        format!("store-declare-{path}-{line}"),
+                                        "Declare it",
+                                        Button::Neutral,
+                                        None,
+                                        None,
+                                    )
+                                    .h(px(t.metrics.field))
+                                    .on_click(cx.listener(move |v, _, _, cx| {
+                                        v.declare_publish_permission(permission.clone(), cx)
+                                    }))
+                            }))
+                            .children(show_code)
+                            .children((index + 1 == findings.len() && waivers.is_empty()).then(
+                                || {
+                                    retry()
+                                        .on_click(cx.listener(|v, _, _, cx| v.recheck_publish(cx)))
+                                },
+                            )),
+                    )
+            }))
+            .children(waivers.iter().enumerate().map(|(index, finding)| {
+                let (location, show_code) =
+                    self.finding_location(page, prepared, &finding.path, finding.line, check, cx);
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(t.space.xs))
+                    .child(location)
                     .child(self.publish_field(
                         page,
                         Field::Waiver(finding.key()),
@@ -874,9 +931,22 @@ impl StoreWindow {
                         None,
                         page.phase == PublishPhase::Editing,
                     ))
-            }));
-        }
-        body
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(t.space.xs))
+                            .children(show_code)
+                            .children((index + 1 == waivers.len()).then(|| {
+                                retry().on_click(cx.listener(|v, _, _, cx| v.recheck_publish(cx)))
+                            })),
+                    )
+            }))
+            .children((findings.is_empty() && waivers.is_empty()).then(|| {
+                div()
+                    .flex()
+                    .child(retry().on_click(cx.listener(|v, _, _, cx| v.recheck_publish(cx))))
+            }))
     }
 
     fn finding_location(
@@ -887,27 +957,36 @@ impl StoreWindow {
         line: u32,
         check: Check,
         cx: &mut Context<Self>,
-    ) -> Div {
+    ) -> (Div, Option<Stateful<Div>>) {
         let t = &self.tokens;
         let location = format!("{path}:{line}");
         let key = format!("{check:?}-{location}");
         let shown = page.visible_lines.contains(&key);
-        let source = shown.then(|| prepared.source_line(path, line)).flatten();
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(t.space.xs))
-            .child(self.version_text(location))
-            .children(source.map(|source| self.version_text(source)))
-            .child(
-                self.link(
+        let source = prepared.source_line(path, line);
+        let code = source.as_ref().filter(|_| shown).map_or_else(
+            || location.clone(),
+            |source| format!("{location}  {source}"),
+        );
+        let inset = div()
+            .px(px(t.space.sm))
+            .py(px(t.space.xs))
+            .corner(t, t.radius.nested(t.radius.xl, t.space.sm))
+            .bg(rgb(t.colors.window))
+            .child(self.version_text(code).truncate());
+        let toggle = source.map(|_| {
+            self.kit()
+                .button(
                     format!("store-show-code-{key}"),
                     if shown {
                         "Hide the code"
                     } else {
                         "Show the code"
                     },
+                    Button::Quiet,
+                    None,
+                    None,
                 )
+                .h(px(t.metrics.field))
                 .on_click(cx.listener(move |v, _, _, cx| {
                     if let Some(page) = &mut v.publishing {
                         if !page.visible_lines.remove(&key) {
@@ -915,8 +994,9 @@ impl StoreWindow {
                         }
                         cx.notify();
                     }
-                })),
-            )
+                }))
+        });
+        (inset, toggle)
     }
 
     fn publish_preview(

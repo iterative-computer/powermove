@@ -846,6 +846,19 @@ fn browse_open_an_extension_and_install_it_with_a_click() {
     settle(&view, cx, "detail", |v| {
         v.detail.as_ref().is_some_and(|(_, load)| ready(load))
     });
+    let info = cx.debug_bounds("store-trust-info").expect("trust info");
+    assert!(cx.debug_bounds("store-trust-popover").is_none());
+    cx.simulate_mouse_move(info.center(), None, Modifiers::default());
+    cx.run_until_parked();
+    let popover = cx
+        .debug_bounds("store-trust-popover")
+        .expect("permission popover");
+    assert!(popover.top() >= info.bottom());
+    assert!(popover.left() < info.left());
+    let back = cx.debug_bounds("store-back").expect("breadcrumb");
+    cx.simulate_mouse_move(back.center(), None, Modifiers::default());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("store-trust-popover").is_none());
     // Version history shows every release, newest first.
     click(cx, "store-version-history");
     assert!(cx.debug_bounds("store-version-1.1.0").is_some());
@@ -875,8 +888,14 @@ fn browse_open_an_extension_and_install_it_with_a_click() {
         "library",
         |v| matches!(&v.library, crate::store_window::Load::Ready(items) if items.len() == 1),
     );
-    // The page now reads Installed, with Uninstall beside it.
-    assert!(cx.debug_bounds("store-uninstall").is_some());
+    // Installed and its secondary actions share the same header row.
+    let action = cx.debug_bounds("store-action").expect("primary action");
+    let menu = cx
+        .debug_bounds("store-detail-more")
+        .expect("secondary menu");
+    assert_eq!(menu.center().y, action.center().y);
+    assert!(menu.left() >= action.right());
+    assert!(cx.debug_bounds("store-uninstall").is_none());
     click(cx, "store-back");
     assert!(view.read_with(cx, |v, _| v.detail.is_none()));
 }
@@ -1671,7 +1690,7 @@ fn locally_installed_extension_shows_installed_and_blocks_reinstall() {
     );
     assert!(!action.enabled());
     assert!(
-        cx.debug_bounds("store-uninstall").is_none(),
+        cx.debug_bounds("store-detail-more").is_none(),
         "local extensions must not expose Store Uninstall"
     );
 
@@ -1748,7 +1767,7 @@ fn already_installed_store_extension_blocks_reinstall() {
         pm_services::surfaces::store::DetailAction::Installed
     );
     assert!(!action.enabled());
-    assert!(cx.debug_bounds("store-uninstall").is_some());
+    assert!(cx.debug_bounds("store-detail-more").is_some());
 
     // Direct install of the same already-installed release is refused immediately.
     view.update(cx, |v, cx| {

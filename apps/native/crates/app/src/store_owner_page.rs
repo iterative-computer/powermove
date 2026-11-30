@@ -352,27 +352,37 @@ impl StoreWindow {
                             .child(release.notes.clone().unwrap_or_default()),
                     )
                     .child(self.version_text(relative_date(&release.published_at, today())))
-                    .children(if release.withdrawn {
-                        Some(
-                            div()
-                                .text_color(rgb(t.colors.muted))
-                                .child("Withdrawn")
-                                .into_any_element(),
-                        )
-                    } else {
-                        Some(
-                            self.button(
-                                format!("store-withdraw-{version}"),
-                                "Withdraw",
-                                self.busy.is_none(),
-                                false,
-                            )
-                            .on_click(cx.listener(move |v, _, window, cx| {
-                                v.confirm_withdraw(&listing, &version, window, cx)
-                            }))
-                            .into_any_element(),
-                        )
-                    }),
+                    .child(
+                        div()
+                            .flex()
+                            .flex_none()
+                            .justify_end()
+                            .w(px(t.metrics.value_column))
+                            .child(if release.withdrawn {
+                                div()
+                                    .text_color(rgb(t.colors.muted))
+                                    .child("Withdrawn")
+                                    .into_any_element()
+                            } else {
+                                let enabled = self.busy.is_none();
+                                self.kit()
+                                    .button(
+                                        format!("store-withdraw-{version}"),
+                                        "Withdraw",
+                                        Button::Quiet,
+                                        None,
+                                        None,
+                                    )
+                                    .text_color(rgb(t.colors.muted))
+                                    .aria_disabled(!enabled)
+                                    .when(enabled, |d| {
+                                        d.on_click(cx.listener(move |v, _, window, cx| {
+                                            v.confirm_withdraw(&listing, &version, window, cx)
+                                        }))
+                                    })
+                                    .into_any_element()
+                            }),
+                    ),
             )
             .child(self.kit().separator())
     }
