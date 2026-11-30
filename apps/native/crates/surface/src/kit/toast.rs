@@ -12,6 +12,11 @@ impl<A> ActionToast<A> {
     pub fn new(message: String, action: A, now: Instant) -> Self {
         Self { message, action, remaining: Duration::from_secs(6), updated: now, hovered: false }
     }
+    /// A toast with more to read (a question with two answers) stays longer.
+    pub fn lasting(mut self, life: Duration) -> Self {
+        self.remaining = life;
+        self
+    }
     pub fn update(&mut self, now: Instant, hovered: bool) -> bool {
         if !self.hovered {
             self.remaining = self.remaining.saturating_sub(now.saturating_duration_since(self.updated));
@@ -31,6 +36,14 @@ mod tests {
         let mut toast = ActionToast::new("Deleted Clip".into(), (), now);
         assert!(!toast.update(now + Duration::from_secs(5), false));
         assert!(toast.update(now + Duration::from_secs(6), false));
+    }
+    #[test]
+    fn a_lasting_toast_expires_after_its_own_life() {
+        let now = Instant::now();
+        let mut toast =
+            ActionToast::new("Enjoying?".into(), (), now).lasting(Duration::from_secs(8));
+        assert!(!toast.update(now + Duration::from_secs(7), false));
+        assert!(toast.update(now + Duration::from_secs(8), false));
     }
     #[test]
     fn hover_preserves_remaining_time() {

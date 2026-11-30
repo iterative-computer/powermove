@@ -428,6 +428,7 @@ impl Flow {
             return vec![Effect::Run(Run::Ordinary)];
         }
         if self.plan.onboard {
+            ONBOARDED.store(true, std::sync::atomic::Ordering::Relaxed);
             self.onboarding = Some(Onboarding::new(true));
             return vec![];
         }
@@ -514,6 +515,7 @@ impl Flow {
         // The copy brought the original app's onboarding marker; the steps
         // the launch planned still follow (`Plan::onboard`).
         if self.plan.onboard {
+            ONBOARDED.store(true, std::sync::atomic::Ordering::Relaxed);
             self.onboarding = Some(Onboarding::new(true));
             return vec![];
         }
@@ -2405,6 +2407,12 @@ pub(crate) fn note_workspace_request(on: bool) {
 /// The first-run request for the workspace transfer, taken once.
 pub fn take_workspace_request() -> bool {
     WORKSPACE_REQUEST.with(|r| r.replace(false))
+}
+static ONBOARDED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// This launch ran onboarding: its first session, which the star notice
+/// leaves alone.
+pub(crate) fn onboarded_this_launch() -> bool {
+    ONBOARDED.load(std::sync::atomic::Ordering::Relaxed)
 }
 static CHIME_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// The original scene's sound, once, with the animation. Reduce Motion is silent.

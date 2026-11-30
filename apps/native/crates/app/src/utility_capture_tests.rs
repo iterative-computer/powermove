@@ -105,6 +105,22 @@ fn capture_delete_toast() {
         cx.new(|_| ToastFrame { toast })
     });
 }
+#[::core::prelude::v1::test]
+#[ignore = "writes synthetic review captures"]
+fn capture_star_notice() {
+    capture("star-notice", |_, cx| {
+        let toast = cx.new(|cx| {
+            crate::action_toast::ToastView::ask(
+                crate::star_nudge::MESSAGE.into(),
+                ("Star on GitHub", |_: &mut App| {}),
+                ("Not now", |_: &mut App| {}),
+                std::time::Duration::from_secs(8),
+                cx,
+            )
+        });
+        cx.new(|_| ToastFrame { toast })
+    });
+}
 struct ToastFrame { toast: Entity<crate::action_toast::ToastView> }
 impl Render for ToastFrame {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
