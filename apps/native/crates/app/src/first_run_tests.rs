@@ -1850,3 +1850,177 @@ fn back_from_the_browser_cancels_google() {
     flow.action("back");
     titled(&flow.frame(), "Create your account");
 }
+#[test]
+fn the_last_steps_invitations_open_their_links_and_never_finish_onboarding() {
+    use pm_telemetry::events::StepAction;
+    let (temp, home) = home();
+    let mut flow = Flow::new(plan(&home));
+    start(&mut flow);
+    for id in ["begin", "continue", "not_now", "continue"] {
+        flow.action(id);
+    }
+    let last = flow.frame();
+    titled(&last, "Speech to text");
+    // Optional: Continue stays the step's one action and Return's.
+    assert_eq!(last.default_action(), Some("continue"));
+    let invites: Vec<_> = last
+        .invites
+        .iter()
+        .map(|i| (i.id.as_str(), i.label.as_str()))
+        .collect();
+    assert_eq!(
+        invites,
+        [
+            ("invite:discord", "Join the Discord"),
+            ("invite:github_star", "Star Powermove on GitHub")
+        ]
+    );
+    // Each click opens its link through the app's opener (a test build
+    // logs it) and leaves the person on the step.
+    let log = temp.path().join("urls.log");
+    // SAFETY: only this test reads or writes PM_FAKE_URL_LOG.
+    unsafe { std::env::set_var("PM_FAKE_URL_LOG", &log) };
+    for (id, url, expected) in [
+        ("invite:discord", DISCORD_URL, StepAction::Discord),
+        ("invite:github_star", GITHUB_URL, StepAction::GithubStar),
+    ] {
+        let effects = flow.action(id);
+        let [
+            Effect::Invite {
+                url: opened,
+                action,
+                ms_on_step,
+            },
+        ] = effects[..]
+        else {
+            panic!("{id}: {effects:?}");
+        };
+        assert_eq!((opened, action), (url, expected), "{id}");
+        open_invite(opened, action, ms_on_step);
+        assert!(flow.visible(), "{id}");
+        titled(&flow.frame(), "Speech to text");
+    }
+    unsafe { std::env::remove_var("PM_FAKE_URL_LOG") };
+    assert_eq!(
+        fs::read_to_string(&log).unwrap(),
+        "https://discord.gg/5N7Pum4bEN\nhttps://github.com/iterative-computer/powermove\n"
+    );
+    // Continue finishes, and the star is kept for the app's own ask.
+    let effects = flow.action("continue");
+    let [Effect::Enter(Some(choices))] = &effects[..] else {
+        panic!("{effects:?}");
+    };
+    assert_eq!(choices[COMMUNITY_STARRED], true);
+}
+#[test]
+fn without_a_star_click_no_star_is_recorded() {
+    let (_temp, home) = home();
+    let mut flow = Flow::new(plan(&home));
+    start(&mut flow);
+    for id in ["begin", "continue", "not_now", "continue", "invite:discord"] {
+        flow.action(id);
+    }
+    let effects = flow.action("continue");
+    let [Effect::Enter(Some(choices))] = &effects[..] else {
+        panic!("{effects:?}");
+    };
+    assert!(choices.get(COMMUNITY_STARRED).is_none());
+}
+/// The last step by keyboard: Tab walks the two invitations and back to the
+/// step, Shift-Tab the other way, Space opens the one that has the keys, and
+/// Return is Continue's wherever the keys are.
+#[test]
+fn the_invitations_take_tab_and_space_and_return_stays_continue() {
+    use gpui::{AppContext, HeadlessAppContext, KeyDownEvent, Keystroke, PlatformInput, px, size};
+    use pm_design::{Accessibility, Scheme, Tokens};
+    let frame = step_frame(
+        Onboard::Transcription,
+        &Choices::default(),
+        &Default::default(),
+        None,
+        None,
+    );
+    let acted = Rc::new(RefCell::new(Vec::<String>::new()));
+    objc2::rc::autoreleasepool(|_| {
+        let tokens = Tokens::new(Scheme::Dark, Accessibility::default());
+        let m = tokens.metrics;
+        let mut cx = HeadlessAppContext::with_platform(
+            Arc::new(
+                gpui_parley::ParleyTextSystem::new(gpui_parley::SystemFonts::Load)
+                    .with_automatic_optical_sizing(),
+            ),
+            Arc::new(()),
+            || {
+                Some(Box::new(
+                    gpui_apple::metal_renderer::MetalHeadlessRenderer::new(),
+                ))
+            },
+        );
+        let record = acted.clone();
+        let window = cx
+            .open_window(size(px(m.welcome_width), px(m.welcome_height)), |_, cx| {
+                cx.new(|cx| {
+                    let mut view = pm_shell::welcome_view::WelcomeView::new(
+                        tokens.clone(),
+                        frame,
+                        Rc::new(move |id, _| record.borrow_mut().push(id.to_owned())),
+                        cx,
+                    );
+                    view.stage = true;
+                    view.clock = Some(1.);
+                    view
+                })
+            })
+            .unwrap();
+        cx.update_window(window.into(), |view, window, cx| {
+            let view = view
+                .downcast::<pm_shell::welcome_view::WelcomeView>()
+                .unwrap();
+            view.update(cx, |v, cx| v.hold_focus(window, cx));
+            window.refresh();
+        })
+        .unwrap();
+        cx.run_until_parked();
+        let mut press = |key: &str| {
+            cx.update_window(window.into(), |_, window, cx| {
+                window.dispatch_event(
+                    PlatformInput::KeyDown(KeyDownEvent {
+                        keystroke: Keystroke::parse(key).unwrap(),
+                        is_held: false,
+                        prefer_character_input: false,
+                    }),
+                    cx,
+                );
+                window.refresh();
+            })
+            .unwrap();
+            cx.run_until_parked();
+        };
+        for key in [
+            "tab",
+            "space", // Join the Discord
+            "tab",
+            "space", // Star Powermove on GitHub
+            "enter", // Continue, though the keys were on GitHub
+            "shift-tab",
+            "space", // back round to GitHub
+            "tab",
+            "tab",
+            "space", // past the end to the step, round to Discord
+            "enter",
+        ] {
+            press(key);
+        }
+    });
+    assert_eq!(
+        *acted.borrow(),
+        [
+            "invite:discord",
+            "invite:github_star",
+            "continue",
+            "invite:github_star",
+            "invite:discord",
+            "continue"
+        ]
+    );
+}
