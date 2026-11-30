@@ -17,8 +17,12 @@ fn the_keymap_is_a_setting_that_is_stored_and_read_back() {
             "openProjectsIn",
             "shareUsageData",
             "homeAeroliteOfferDismissed",
+            "communityStarred",
+            "starNudge",
         ]
     );
+    assert!(is_setting("communityStarred"));
+    assert!(is_setting("starNudge"));
     assert!(is_setting("shareUsageData"));
     assert!(is_setting("homeAeroliteOfferDismissed"));
     assert!(is_setting("keymap"));
