@@ -305,11 +305,9 @@ function AlignmentStrip({
 function Field({
   row,
   session,
-  fitSegmentLabels,
 }: {
   row: Row;
   session: InspectorSession;
-  fitSegmentLabels?: boolean;
   key?: string;
 }) {
   const control = row.control;
@@ -383,7 +381,10 @@ function Field({
       <text
         style={{
           color: token("colors.muted"),
-          fontSize: token("typography.label"),
+          fontSize: token(
+            row.pathNavigation ? "typography.minimum" : "typography.label",
+          ),
+          ...(row.pathNavigation ? { whiteSpace: "nowrap" } : {}),
         }}
       >
         {control.value}
@@ -409,15 +410,23 @@ function Field({
           multiline={control.multiline}
         />
       );
-    case "choice":
+    case "choice": {
+      const autoMatching =
+        row.id === "vector-control.morph.matching" && control.value === "auto" && !control.mixed;
+      const matchingOption = autoMatching
+        ? control.options.find((option) => typeof option !== "string" && option.v === "auto")
+        : undefined;
       return (
         <PopUpButton
           {...bound}
+          display={autoMatching ? "Auto" : undefined}
+          title={typeof matchingOption === "string" ? undefined : matchingOption?.label}
           value={control.value}
           options={control.options}
           rows={control.rows}
         />
       );
+    }
     case "font":
       // Font search/menu is a host request, never substitute an ordinary menu.
       return (
@@ -484,7 +493,6 @@ function Field({
       return (
         <SegmentedControl
           {...common}
-          fitContent={fitSegmentLabels}
           disabled={bound.disabled}
           mixed={control.mixed}
           value={control.value}
@@ -530,7 +538,13 @@ function KeyframeMark({
             : "diamond"
       }
       style={{
-        ...(compact ? { flexShrink: 0 } : {}),
+        ...(compact
+          ? {
+              flexShrink: 0,
+              minWidth: token("metrics.symbol_inline"),
+              width: token("metrics.symbol_inline"),
+            }
+          : {}),
         symbolSize: token("metrics.symbol_inline"),
         color: token(
           row.animation === "static" ? "colors.muted" : "colors.accent",
@@ -562,29 +576,22 @@ function Property({
   row,
   session,
   partTransform,
+  compact,
 }: {
   row: Row;
   session: InspectorSession;
   partTransform?: boolean;
+  compact?: boolean;
   key?: string;
 }) {
-  if (
-    row.control.kind === "segmented" &&
-    ["vector-control.point.mirroring", "vector-control.morph.matching"].includes(
-      row.id,
-    )
-  ) {
-    return (
-      <div
-        id={`row:${row.id}`}
-        style={{ ...column, ...vectorInset, gap: token("metrics.pill_inset") }}
-      >
-        <text style={caption}>{row.label}</text>
-        <Field row={row} session={session} fitSegmentLabels />
-      </div>
-    );
-  }
   const disabled = !!row.locked || !!row.disabled;
+  const vectorLabel =
+    !!row.pathNavigation || !!row.stepper ||
+    row.id.startsWith("vector-control.point.") ||
+    row.id.startsWith("vector-control.morph.") ||
+    row.id === "vector-control.ghosts";
+  const compactValue =
+    compact || row.stepper || row.id === "vector-control.point.cornerRadius";
   const requestMenu = (event: SurfaceEvent) =>
     session.nativeRequest({
       type: "row-menu",
@@ -631,6 +638,14 @@ function Property({
     >
       <InspectorRow
         label={row.label}
+        labelStyle={row.id === "vector-point.position"
+          ? { display: "none" }
+          : compact || vectorLabel
+            ? { fontSize: token("typography.minimum") }
+            : undefined}
+        metadata={compactValue
+          ? { compactValue: row.control.kind === "choice" ? "menu" : "field" }
+          : undefined}
         // The label is its own tooltip when it is cut; the row says only
         // why it cannot be edited.
         title={row.locked ? "Locked layers can’t be edited." : undefined}
@@ -643,10 +658,16 @@ function Property({
                 paddingTop: token("metrics.pill_inset"),
                 paddingBottom: token("metrics.pill_inset"),
               }
-            : undefined
+            : compact
+              ? { paddingLeft: token("metrics.gap"), paddingRight: token("metrics.gap") }
+              : vectorLabel
+                ? { paddingRight: token("space.xs") }
+                : undefined
         }
         leading={
-          row.pathNavigation || row.keyTrailing ? undefined : (mark ?? gutter)
+          row.pathNavigation || row.keyTrailing
+            ? undefined
+            : (mark ?? (compact || vectorLabel ? undefined : gutter))
         }
         trailing={
           row.pathNavigation || row.keyTrailing ? (
@@ -1298,8 +1319,8 @@ function MorphTile({ shape }: { shape: MorphShape }) {
       style={{
         ...horizontal,
         ...well,
-        gap: token("metrics.gap"),
-        padding: token("metrics.gap"),
+        gap: token("metrics.pill_inset"),
+        padding: token("space.xs"),
         flexGrow: 1,
         overflow: "hidden",
       }}
@@ -1308,8 +1329,8 @@ function MorphTile({ shape }: { shape: MorphShape }) {
         role="presentation"
         metadata={{ vectorThumbnail: shape.contours }}
         style={{
-          width: token("metrics.control"),
-          height: token("metrics.control"),
+          width: token("metrics.symbol_action"),
+          height: token("metrics.symbol_action"),
           flexShrink: 0,
         }}
       />
@@ -1325,7 +1346,7 @@ function MorphTile({ shape }: { shape: MorphShape }) {
           {shape.name}
         </text>
         <text style={{ ...caption, whiteSpace: "nowrap" }}>
-          {shape.points} points
+          {`${shape.points} points`}
         </text>
       </div>
     </div>
@@ -1349,6 +1370,7 @@ function RepeaterTiming({
     row: Row,
     axis: Extract<Row["control"], { axes: unknown }>["axes"][number],
     label: string,
+    percent = false,
   ) => (
     <NumberField
       id={`value:${row.id}:${label}`}
@@ -1362,7 +1384,15 @@ function RepeaterTiming({
       precision={0}
       min={axis.min}
       max={axis.max}
-      style={{ flexGrow: 1, flexBasis: 0, minWidth: token("metrics.hit") }}
+      style={{
+        flexGrow: 1,
+        flexBasis: token(percent ? "space.section" : "metrics.field"),
+        minWidth: token(percent ? "metrics.control" : "metrics.symbol_action"),
+        paddingLeft: token("metrics.border"),
+        paddingRight: token("metrics.border"),
+        fontSize: token("typography.minimum"),
+        overflow: "hidden",
+      }}
     />
   );
   const inlineLabel = {
@@ -1379,14 +1409,12 @@ function RepeaterTiming({
       style={{
         ...horizontal,
         flexWrap: "nowrap",
-        gap: token("metrics.pill_inset"),
-        padding: token("metrics.pill_inset"),
       }}
     >
       <text style={inlineLabel}>Fade</text>
-      {field(fade, start, "Fade start")}
+      {field(fade, start, "Fade start", true)}
       <text id={`repeater-fade-arrow:${fade.id}`} style={inlineLabel}>→</text>
-      {field(fade, end, "Fade end")}
+      {field(fade, end, "Fade end", true)}
       <KeyframeMark row={fade} session={session} compact />
       <text style={inlineLabel}>Delay</text>
       {field(delay, frames, "Delay")}
@@ -1413,7 +1441,7 @@ function AnimatorRows({
       {animator.rows
         .filter((row) => row !== fade && row !== delay)
         .map((row) => (
-          <Property key={row.id} row={row} session={session} />
+          <Property key={row.id} row={row} session={session} compact />
         ))}
       {fade && delay ? (
         <RepeaterTiming fade={fade} delay={delay} session={session} />

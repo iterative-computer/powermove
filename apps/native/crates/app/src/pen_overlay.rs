@@ -669,17 +669,7 @@ fn adjacent_keys(keys: &[PathKey], time: f64, show_next: bool) -> impl Iterator<
 }
 
 fn pair_is_morph(a: &PathKey, b: &PathKey) -> bool {
-    a.morph.is_some()
-        || a.geometry.name != b.geometry.name
-        || a.contours.len() != b.contours.len()
-        || a.contours.iter().zip(&b.contours).any(|(a, b)| {
-            a.closed != b.closed
-                || a.vertices.len() != b.vertices.len()
-                || a.vertices
-                    .iter()
-                    .zip(&b.vertices)
-                    .any(|(a, b)| a.id != b.id)
-        })
+    a.morph.is_some() || a.geometry.differs_as_morph_target(&b.geometry)
 }
 
 fn key_label(key: &PathKey) -> String {

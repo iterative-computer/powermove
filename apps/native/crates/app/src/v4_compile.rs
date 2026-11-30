@@ -869,19 +869,27 @@ fn compile(
         }
         Some("label") => compiled.sheet = compiled.sheet.flex_1(),
         Some("value") => {
+            let row = node
+                .parent
+                .and_then(|p| surface.node(p))
+                .filter(|row| Component::of(row) == Some(Component::InspectorRow));
+            let minimum = match row
+                .and_then(|row| row.props.get("metadata")?.get("compactValue")?.as_str())
+            {
+                Some("field") => t.metrics.value_column / 2.,
+                Some("menu") => t.metrics.value_column * 0.75,
+                _ => t.metrics.value_column,
+            };
             compiled.sheet = compiled
                 .sheet
                 .flex_1()
                 .flex_row()
                 .items_center()
-                .min_w(px(t.metrics.value_column))
+                .min_w(px(minimum))
                 .gap(px(t.metrics.inner_radius));
             // A row whose panel caps its value column (`valueMostToken`, a
             // metric) keeps label and control together on a wide panel.
-            let most = node
-                .parent
-                .and_then(|p| surface.node(p))
-                .filter(|row| Component::of(row) == Some(Component::InspectorRow))
+            let most = row
                 .and_then(|row| row.props.get("metadata")?.get("valueMostToken")?.as_str())
                 .filter(|name| name.starts_with("metrics."))
                 .and_then(|name| table.number(&serde_json::json!({ "token": name })));

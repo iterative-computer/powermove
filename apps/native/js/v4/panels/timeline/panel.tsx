@@ -946,11 +946,24 @@ const TimelineRow = memo(
           style={{
             ...line,
             height: t("metrics.property_row"),
-            paddingLeft: `${published.depth * 16 + 12}px`,
+            paddingLeft: t("metrics.inset"),
           }}
         >
+          {Array.from({ length: Math.min(4, published.depth) }, (_, depth) => (
+            <div
+              key={depth}
+              role="presentation"
+              style={{ width: t("metrics.timeline_indent"), flexShrink: 0 }}
+            />
+          ))}
           <text
-            style={{ color: t("colors.muted"), fontSize: t("typography.body") }}
+            style={{
+              color: t("colors.muted"),
+              fontSize: t("typography.body"),
+              overflow: "hidden",
+              textOverflow: "ellipsis",
+              whiteSpace: "nowrap",
+            }}
           >
             {published.label}
           </text>

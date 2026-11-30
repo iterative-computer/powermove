@@ -5511,6 +5511,25 @@ fn g6_pointer_split_in_both_modes_is_one_undo_and_stays_selected(cx: &mut TestAp
 }
 
 #[gpui::test]
+fn vector_live_animator_heading_paints_in_the_retained_outline(cx: &mut TestAppContext) {
+    let mut project: serde_json::Value =
+        serde_json::from_str(&crate::v4_view_tests::project_json(1)).unwrap();
+    project["layers"][0]["collapsed"] = false.into();
+    project["layers"][0]["p"]["rotation"] =
+        serde_json::json!({"v":0,"kf":[{"i":"rot","t":0,"v":0}]});
+    project["layers"][0]["d"]["shapeAnimators"] =
+        serde_json::json!([{"id":"wiggle","kind":"wiggle","size":9}]);
+    let mut stage = stage_project(cx, project.to_string());
+    stage.idle(cx);
+    let row = pm_panel_timeline::v4::row_id(&pm_panel_timeline::RowId::Property {
+        layer_id: "l0".into(),
+        channel: "sa.wiggle.$live".into(),
+    });
+    let semantic = Box::leak(format!("timeline:heading:{row}").into_boxed_str());
+    assert!(stage.vcx.debug_bounds(semantic).is_some());
+}
+
+#[gpui::test]
 fn timeline_header_starts_with_play_in_both_modes(cx: &mut TestAppContext) {
     let mut stage = stage(cx, 2);
     for mode in ["layers", "tracks"] {

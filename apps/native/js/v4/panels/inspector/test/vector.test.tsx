@@ -86,20 +86,20 @@ test("Point Position's one trailing diamond drives the Path key action", async (
   }
 });
 
-test("long vector segment labels use the full row and keep their choices", async () => {
+test("Mirroring and Matching use the native popup with typed choices", async () => {
   const state = snapshot();
   const rows: Row[] = [
     {
       id: "vector-control.point.mirroring",
       label: "Mirroring",
       control: {
-        kind: "segmented",
+        kind: "choice",
         binding: binding("mirroring"),
         value: "angleAndLength",
         options: [
-          { id: "none", label: "None" },
-          { id: "angle", label: "Angle" },
-          { id: "angleAndLength", label: "Angle & length" },
+          { v: "none", label: "None" },
+          { v: "angle", label: "Angle" },
+          { v: "angleAndLength", label: "Angle and length" },
         ],
       },
     },
@@ -107,36 +107,54 @@ test("long vector segment labels use the full row and keep their choices", async
       id: "vector-control.morph.matching",
       label: "Matching",
       control: {
-        kind: "segmented",
+        kind: "choice",
         binding: binding("matching"),
         value: "auto",
         options: [
-          { id: "auto", label: "Auto · added 6 points" },
-          { id: "manual", label: "Manual" },
+          { v: "auto", label: "Auto (6 points added)" },
+          { v: "manual", label: "Manual" },
         ],
       },
     },
   ];
   state.sections = [
-    { id: "vector-morph", title: "Morph", collapsed: false, rows },
+    {
+      id: "vector-morph",
+      title: "Morph",
+      collapsed: false,
+      rows,
+      morph: {
+        from: { name: "Circle", points: 4, contours: [] },
+        to: { name: "Star", points: 10, contours: [] },
+      },
+    },
   ];
   const f = fixture(state);
   const p = new Probe();
   await f.session.start();
   try {
     await p.render(<InspectorPanel session={f.session} />);
-    for (const row of rows) {
-      const container = p.node(`row:${row.id}`);
-      const group = p.node(`value:${row.id}`);
-      expect(group.parent).toBe(container.id);
-      const options = Object.values(p.result.nodes).filter(
-        (node) => node.parent === group.id && node.props.role === "radio",
-      );
-      expect(options.length).toBe(row.id.endsWith("matching") ? 2 : 3);
-      for (const option of options) {
-        expect(option.props.style).toMatchObject({ flexShrink: 0 });
-      }
-    }
+    const matching = p.node(`value:${rows[1].id}`);
+    expect(matching.props).toMatchObject({
+      options: [
+        { v: "auto", label: "Auto (6 points added)" },
+        { v: "manual", label: "Manual" },
+      ],
+      title: "Auto (6 points added)",
+    });
+    const results = p.native(
+      { control: { type: "select", id: `value:${rows[0].id}`, index: 1 } },
+      { control: { type: "select", id: `value:${rows[1].id}`, index: 1 } },
+    );
+    expect(
+      results.flatMap((result) => result.edits).filter((edit) => edit.type === "write"),
+    ).toEqual([
+      { type: "write", binding: "mirroring", value: "angle" },
+      { type: "write", binding: "matching", value: "manual" },
+    ]);
+    const texts = Object.values(p.result.nodes).map((node) => node.text);
+    expect(texts).toContain("4 points");
+    expect(texts).toContain("10 points");
     expect(p.result.wireDiagnostics).toEqual([]);
   } finally {
     await p.dispose();

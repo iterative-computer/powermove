@@ -2087,6 +2087,7 @@ mod tests {
         let group = &layers[0];
         assert_eq!(group["name"], "icon");
         assert_eq!(group["type"], "group");
+        assert_eq!(group["collapsed"], true);
         assert_eq!(group["from"], 1.);
         assert_eq!(group["p"]["position.x"]["v"], 123.);
         assert_eq!(group["p"]["position.y"]["v"], 234.);

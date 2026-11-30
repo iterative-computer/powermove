@@ -788,7 +788,7 @@ pub fn plan(bytes: &[u8], place: Placement<'_>) -> Result<(ImportedSvg, Command)
         motion_blur: None,
         visible: None,
         shy: None,
-        collapsed: Some(false),
+        collapsed: Some(true),
         track: place.track,
         time: place.at,
     };

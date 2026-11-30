@@ -79,6 +79,11 @@ fn vector_panels_point_position_keys_whole_path_and_multi_edit_is_atomic() {
     assert_eq!(pos["control"]["axes"][1]["value"], 204.);
     assert_eq!(pos["control"]["axes"][1]["mixed"], true);
     assert_eq!(point["rows"][1]["control"]["mixed"], true);
+    assert_eq!(point["rows"][1]["control"]["kind"], "choice");
+    assert_eq!(
+        point["rows"][1]["control"]["options"][2]["label"],
+        "Angle and length"
+    );
 
     let key = properties
         .intent(
@@ -179,7 +184,7 @@ fn vector_panels_point_position_keys_whole_path_and_multi_edit_is_atomic() {
     let snapshot = properties.snapshot(&mut inspector, 0.5, false).unwrap();
     assert_eq!(
         section(&snapshot, "vector-point")["title"],
-        "Point 2 of 2 · Tab for next"
+        "Point 2 of 2"
     );
     assert!(
         properties
@@ -268,6 +273,10 @@ fn vector_panels_show_selected_morph_controls_before_paint() {
             .windows(3)
             .any(|ids| ids == ["vector-path", "vector-morph", "vector-fill"])
     );
+    let matching = &section(&snapshot, "vector-morph")["rows"][2]["control"];
+    assert_eq!(matching["kind"], "choice");
+    assert_eq!(matching["options"][0]["label"], "Auto (1 point added)");
+    assert_eq!(section(&snapshot, "vector-path")["rows"][1]["label"], "Ghosts");
 }
 
 #[test]
@@ -344,6 +353,7 @@ fn vector_panels_controls_build_typed_commands_and_ghosts_stay_view_only() {
     let snapshot = properties.snapshot(&mut inspector, 0., false).unwrap();
     let path = section(&snapshot, "vector-path");
     assert_eq!(path["vectorActions"][1]["id"], "close");
+    assert_eq!(path["rows"].as_array().unwrap().len(), 1);
     assert!(
         section(&snapshot, "vector-fill")["rows"]
             .as_array()

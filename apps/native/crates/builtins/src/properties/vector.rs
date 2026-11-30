@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 const MIRROR: &[(&str, &str)] = &[
     ("none", "None"),
     ("angle", "Angle"),
-    ("angleAndLength", "Angle & length"),
+    ("angleAndLength", "Angle and length"),
 ];
 const GHOSTS: &[(&str, &str)] = &[("off", "Off"), ("previous", "Previous"), ("both", "Both")];
 const ALIGN: &[(&str, &str)] = &[
@@ -537,7 +537,7 @@ impl Properties {
             .as_ref()
             .map_or(0, |value| points(value).count());
         let title = match selected.as_slice() {
-            [(index, _, _)] => format!("Point {} of {total} · Tab for next", index + 1),
+            [(index, _, _)] => format!("Point {} of {total}", index + 1),
             [] => return None,
             points => format!("{} points selected", points.len()),
         };
@@ -562,7 +562,7 @@ impl Properties {
             rows.push(self.vector_control(
                 "point.mirroring",
                 "Mirroring",
-                Input::Segments(MIRROR),
+                Input::Choice(MIRROR),
                 value(&mirror),
                 is_mixed,
                 locked,
@@ -659,16 +659,19 @@ impl Properties {
         let path_row = json!({"id":id,"label":"Path","locked":locked, "pathNavigation":nav,
             "animation":if current.is_some() {"key-at-playhead"} else if total > 0 {"animated"} else {"static"},
             "control":{"kind":"status","value":value}});
-        let ghosts = self.vector_ghosts[layer].as_str().unwrap_or("off");
-        let ghosts = self.vector_control(
-            "ghosts",
-            "Ghosts",
-            Input::Segments(GHOSTS),
-            json!(ghosts),
-            false,
-            false,
-        );
-        let mut section = self.vector_section("vector-path", "Path", vec![path_row, ghosts]);
+        let mut rows = vec![path_row];
+        if total > 0 {
+            let ghosts = self.vector_ghosts[layer].as_str().unwrap_or("off");
+            rows.push(self.vector_control(
+                "ghosts",
+                "Ghosts",
+                Input::Segments(GHOSTS),
+                json!(ghosts),
+                false,
+                false,
+            ));
+        }
+        let mut section = self.vector_section("vector-path", "Path", rows);
         let node = model.layer_node(layer).map_err(|e| e.to_string())?;
         let paths: Vec<_> = path_reads(node)
             .into_iter()
@@ -987,15 +990,15 @@ impl Properties {
             self.vector_control(
                 "morph.matching",
                 "Matching",
-                Input::Segments(&[("auto", "Auto"), ("manual", "Manual")]),
+                Input::Choice(&[("auto", "Auto"), ("manual", "Manual")]),
                 value(&settings.matching.unwrap_or(MorphMatching::Auto)),
                 false,
                 locked,
             ),
         ];
-        if added > 0 && rows[2]["control"]["value"] == "auto" {
-            rows[2]["control"]["options"][0]["label"] =
-                json!(format!("Auto · added {added} points"));
+        if added > 0 {
+            let unit = if added == 1 { "point" } else { "points" };
+            rows[2]["control"]["options"][0]["label"] = json!(format!("Auto ({added} {unit} added)"));
         }
         let mut section = self.vector_section("vector-morph", "Morph", rows);
         let from_name = model
@@ -1181,8 +1184,8 @@ fn animator_parameters(kind: &str) -> Vec<(&'static str, &'static str, Input, Va
             ("copies", "Copies", positive("", 1., 1.), json!(3)),
             ("x", "Offset X", num("px", 1.), json!(30)),
             ("y", "Offset Y", num("px", 1.), json!(0)),
-            ("rotation", "Offset rotation", num("°", 1.), json!(0)),
-            ("scale", "Offset scale", positive("%", 1., 0.), json!(100)),
+            ("rotation", "Rotation", num("°", 1.), json!(0)),
+            ("scale", "Scale", positive("%", 1., 0.), json!(100)),
             ("fadeStart", "Fade start", PERCENT, json!(100)),
             ("fadeEnd", "Fade end", PERCENT, json!(100)),
             ("delayFrames", "Delay", num("fr", 1.), json!(0)),

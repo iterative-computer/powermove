@@ -1181,8 +1181,11 @@ impl TimelineModel {
     }
 
     pub fn property_visible(&self, layer: &str, channel: &Channel) -> bool {
+        if channel.vector_path() && channel.keys.is_empty() {
+            return false;
+        }
         (self.reveal.layers.get(layer).is_none_or(|reveal| reveal.paths.is_none())
-            && (channel.vector_path() || channel.vector_live()))
+            && channel.vector_live())
             || self.reveal.visible(layer, channel)
             || self
                 .editing_property
@@ -1207,9 +1210,8 @@ impl TimelineModel {
                 layer.channels.iter().any(|channel| {
                     layer.channel_available(&channel.path)
                         && (!channel.keys.is_empty()
-                            || channel.vector_path()
-                            || channel.vector_live()
                             || (explicitly_open
+                                && !channel.vector_live()
                                 && self.property_visible(id, channel)
                                 && !self.reveal.retained_empty.contains(&(id.into(), channel.path.clone()))))
                 })

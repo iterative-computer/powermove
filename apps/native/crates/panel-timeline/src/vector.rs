@@ -143,11 +143,15 @@ mod tests {
             {"id":"a","type":"shape","from":1,"dur":6,"collapsed":false,
              "d":{"paths":[{"id":"outline","vertices":[{"id":"v1","p":{"x":{"v":0,"kf":[{"i":"old","t":1,"v":10}]}}}],
                "p":{"path":{"v":{"contours":[{"closed":false,"points":[]}]},"kf":[
-                 {"i":"from","t":1,"v":{"contours":[{"closed":false,"points":[]}]}},
+                 {"i":"motion","t":0.5,"v":{"contours":[{"closed":false,"points":[{"id":"p","x":2}]}]}},
+                 {"i":"from","t":1,"v":{"contours":[{"closed":false,"points":[{"id":"p","x":4}]}]}},
                  {"i":"to","t":3,"v":{"contours":[{"closed":true,"points":[]}]}}
                ]}}}],
                "shapeAnimators":[{"id":"w","kind":"wiggle","size":{"v":10,"kf":[{"i":"size","t":2,"v":30}]}}]}},
             {"id":"source","type":"shape","from":0,"dur":8},
+            {"id":"static","type":"shape","from":0,"dur":8,"collapsed":false,
+             "d":{"paths":[{"id":"open","p":{"path":{"v":{"contours":[{"closed":false,"points":[]}]}}}}],
+               "shapeAnimators":[{"id":"w","kind":"wiggle","size":10}]}},
             {"id":"text","type":"text","from":0,"dur":8}
           ]
         }"#).unwrap();
@@ -169,6 +173,18 @@ mod tests {
         );
         model.rebuild_rows();
         model
+    }
+
+    #[test]
+    fn static_path_and_unkeyed_animator_do_not_enable_timeline_disclosure() {
+        let model = model();
+        let layer = model.index.layer("static").unwrap();
+        let path = layer.channel("g.open.path").unwrap();
+        assert!(!model.property_visible("static", path));
+        assert!(!model.layer_disclosable("static"));
+        assert!(model.layer_disclosable("a"));
+        assert!(!model.rows().iter().any(|row| matches!(&row.id,
+            RowId::Property { layer_id, channel } if layer_id == "static" && channel == "g.open.path")));
     }
 
     #[test]
@@ -233,6 +249,11 @@ mod tests {
             .iter()
             .position(|op| op.id.starts_with("morph:"))
             .unwrap();
+        assert_eq!(
+            frame.ops.iter().filter(|op| op.id.starts_with("morph:")).count(),
+            1,
+            "moving a corresponding point should not draw a morph band"
+        );
         let key = frame
             .ops
             .iter()

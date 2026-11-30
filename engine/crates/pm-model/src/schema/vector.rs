@@ -119,6 +119,24 @@ record! {
     }
 }
 
+impl PathGeometry {
+    /// Whether two keys describe distinct shapes. Moving existing points or
+    /// handles on the same outline is ordinary Path animation.
+    pub fn differs_as_morph_target(&self, other: &Self) -> bool {
+        let from = self.contours.as_deref().unwrap_or_default();
+        let to = other.contours.as_deref().unwrap_or_default();
+        self.name != other.name
+            || from.len() != to.len()
+            || from.iter().zip(to).any(|(from, to)| {
+                let a = from.points.as_deref().unwrap_or_default();
+                let b = to.points.as_deref().unwrap_or_default();
+                from.closed.unwrap_or_default() != to.closed.unwrap_or_default()
+                    || a.len() != b.len()
+                    || a.iter().zip(b).any(|(a, b)| a.id != b.id)
+            })
+    }
+}
+
 string_enum! {
     pub enum MorphDirection {
         Clockwise = "clockwise",
@@ -222,7 +240,22 @@ record! {
 #[cfg(test)]
 mod tests {
     use super::super::{Channel, ChannelValue, Codec, Layer};
+    use super::PathGeometry;
     use crate::json::parse;
+
+    #[test]
+    fn path_motion_keeps_the_outline_identity() {
+        let shape = |json| PathGeometry::decode(parse(json).unwrap()).unwrap();
+        let from = shape(r#"{"contours":[{"points":[{"id":"p","x":0}]}]}"#);
+        let moved = shape(r#"{"contours":[{"points":[{"id":"p","x":10,"outX":3}]}]}"#);
+        let other_point = shape(r#"{"contours":[{"points":[{"id":"q","x":10}]}]}"#);
+        let named_shape = shape(r#"{"name":"Target","contours":[{"points":[{"id":"p","x":10}]}]}"#);
+        let closed_shape = shape(r#"{"contours":[{"closed":true,"points":[{"id":"p","x":10}]}]}"#);
+        assert!(!from.differs_as_morph_target(&moved));
+        assert!(from.differs_as_morph_target(&other_point));
+        assert!(from.differs_as_morph_target(&named_shape));
+        assert!(from.differs_as_morph_target(&closed_shape));
+    }
 
     #[test]
     fn path_keys_preserve_geometry_morph_and_unknown_fields() {

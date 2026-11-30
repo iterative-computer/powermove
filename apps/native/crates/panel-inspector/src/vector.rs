@@ -46,11 +46,12 @@ pub fn path_keys<'a>(
             .is_some_and(&selected)
     };
     let is_morph = |pair: &[&Keyframe]| {
-        pair[0].t != pair[1].t
-            && pair[0].v != pair[1].v
-            && pair
-                .iter()
-                .all(|key| matches!(key.v, Some(ChannelValue::Path(_))))
+        let [from, to] = pair else { return false };
+        let (Some(ChannelValue::Path(a)), Some(ChannelValue::Path(b))) = (&from.v, &to.v)
+        else {
+            return false;
+        };
+        from.t != to.t && (from.morph.is_some() || a.differs_as_morph_target(b))
     };
     let pairs = || keys.windows(2).filter(|pair| is_morph(pair));
     let morph = pairs()
@@ -109,6 +110,19 @@ pub fn path_point(matrix: [f64; 6], [x, y]: [f64; 2]) -> Option<[f64; 2]> {
 mod tests {
     use super::*;
     use pm_model::{json::parse, schema::Codec};
+
+    #[test]
+    fn point_motion_does_not_open_morph_controls() {
+        let input = r#"{"v":{"contours":[]},"kf":[
+            {"i":"a","t":0,"v":{"contours":[{"points":[{"id":"p","x":1}]}]}},
+            {"i":"b","t":1,"v":{"contours":[{"points":[{"id":"p","x":2}]}]}}
+        ]}"#;
+        let track = Channel::decode(parse(input).unwrap()).unwrap();
+        assert!(path_keys(&track, 0., 0., |id| id == "a").morph.is_none());
+        let explicit = input.replace(r#""i":"a""#, r#""i":"a","morph":{"startPoint":0}"#);
+        let track = Channel::decode(parse(&explicit).unwrap()).unwrap();
+        assert!(path_keys(&track, 0., 0., |id| id == "a").morph.is_some());
+    }
 
     #[test]
     fn key_navigation_uses_layer_time_and_a_selected_morph_pair() {

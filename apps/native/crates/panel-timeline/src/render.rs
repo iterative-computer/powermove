@@ -513,18 +513,23 @@ struct MorphSpan {
 
 fn vector_row(layer: &crate::Layer, channel: &crate::Channel) -> Option<VectorRow> {
     if channel.vector_path() {
-        let mut keys: Vec<_> = channel.keys.iter().collect();
-        keys.sort_by(|a, b| a.time.total_cmp(&b.time));
-        Some(VectorRow::MorphPairs(keys.windows(2).filter_map(|pair| {
-            let [from, to] = pair else { return None };
-            (from.time < to.time && from.value.get("contours") != to.value.get("contours"))
-                .then(|| MorphSpan {
-                    from: from.id.clone(),
-                    to: to.id.clone(),
-                    start: layer.from + from.time,
-                    end: layer.from + to.time,
-                })
-        }).collect()))
+        use pm_model::schema::{Codec, PathGeometry};
+        let mut keys: Vec<_> = channel.keys.iter()
+            .map(|key| (key, PathGeometry::decode(key.value.clone()).ok()))
+            .collect();
+        keys.sort_by(|(a, _), (b, _)| a.time.total_cmp(&b.time));
+        let pairs = keys.windows(2).filter_map(|pair| {
+            let [(from, Some(a)), (to, Some(b))] = pair else { return None };
+            let morph = from.stored.get("morph").is_some_and(|settings|
+                matches!(settings.kind(), pm_model::NodeKind::Object(_)));
+            (from.time < to.time && (morph || a.differs_as_morph_target(b))).then(|| MorphSpan {
+                from: from.id.clone(),
+                to: to.id.clone(),
+                start: layer.from + from.time,
+                end: layer.from + to.time,
+            })
+        }).collect();
+        Some(VectorRow::MorphPairs(pairs))
     } else if channel.vector_live() {
         Some(VectorRow::Live { from: layer.from, to: layer.from + layer.duration })
     } else {

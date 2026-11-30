@@ -137,6 +137,12 @@ impl TimelineOutline {
     }
 }
 
+fn outline_row_id(node: &NodeView) -> Option<&str> {
+    let id = node.semantic.as_ref()?;
+    id.strip_prefix("timeline:row:")
+        .or_else(|| id.strip_prefix("timeline:heading:"))
+}
+
 impl Outline {
     pub fn bind_surface(&self, surface: WeakEntity<crate::timeline_surface::TimelineSurface>) {
         *self.surface.borrow_mut() = Some(surface);
@@ -4584,8 +4590,7 @@ impl SurfaceView {
         } else { None };
         for child in node.children.iter().take(shown).filter(|child| {
             retained_rows.as_ref().is_none_or(|rows| {
-                self.prepared.node(**child).and_then(|node| node.semantic.as_ref())
-                    .and_then(|id| id.strip_prefix("timeline:row:"))
+                self.prepared.node(**child).and_then(outline_row_id)
                     .is_some_and(|id| rows.contains(id))
             })
         }) {
@@ -5772,10 +5777,7 @@ impl SurfaceView {
         if !parent.outline_retained && parent.outline_first.is_none() {
             return element;
         }
-        let Some(row) = node.semantic.as_ref().and_then(|s| {
-            s.strip_prefix("timeline:row:")
-                .or_else(|| s.strip_prefix("timeline:heading:"))
-        }) else {
+        let Some(row) = outline_row_id(node) else {
             return element;
         };
         let outline = &self.natives.outline;
