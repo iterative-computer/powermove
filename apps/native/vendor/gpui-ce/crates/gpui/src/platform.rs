@@ -3344,6 +3344,9 @@ pub enum CursorStyle {
     /// Powermove timeline scissors, with the cut at the glyph centre.
     Split,
 
+    /// A cursor registered with the native platform by the application.
+    Custom(u64),
+
     /// A closed hand cursor
     /// corresponds to the CSS cursor value `grabbing`
     ClosedHand,

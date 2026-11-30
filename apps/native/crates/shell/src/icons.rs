@@ -161,6 +161,8 @@ pub fn glyph(name: &str) -> Option<Glyph> {
         "square.on.circle" => g(drawn!("shape")),
         // The Pen tool draws paths: a nib, not Pierre's pencil (rename).
         "pencil.tip" => g(drawn!("pen")),
+        "vector.bend" => g(drawn!("bend")),
+        "scissors" => g(drawn!("cut")),
         "textformat" => g(pierre!("Type")),
         "square" | "square.fill" => g(drawn!("rectangle")),
         "app" => g(pierre!("Squircle")),
@@ -289,9 +291,45 @@ pub fn tinted_bgra(glyph: Glyph, side: u32, color: u32, degrees: f32) -> Option<
     )
 }
 
+/// The cursor's nib uses the same pen silhouette as the toolbar. Each
+/// variant pairs it with a small mark in the supplied design accent.
+pub fn pen_cursor_png(mark: u8, accent: u32) -> Option<Vec<u8>> {
+    let modifier = match mark {
+        1 => r#"<circle cx="18" cy="15" r="2.4"/>"#,
+        2 => r#"<path d="M15.5 15h5m-2.5-2.5v5"/>"#,
+        3 => r#"<path d="m16 17.5 4-5"/>"#,
+        _ => "",
+    };
+    let artwork = format!(
+        r##"<svg width="23" height="23" viewBox="0 0 23 23" xmlns="http://www.w3.org/2000/svg">
+        <g transform="translate(8.8 3.3) rotate(42)">
+        <path d="M1 0h6v2.8H1zM0 4h8v1.5C8 8 6.4 11 4 14 1.6 11 0 8 0 5.5z" fill="white" stroke="black" stroke-width="1.2" stroke-linejoin="round"/>
+        <path d="M4 8.1v4.4" stroke="black" stroke-width="1.2"/>
+        <circle cx="4" cy="7.65" r="1.25" fill="black"/>
+        </g>
+        <g fill="none" stroke="#{accent:06x}" stroke-width="1.6" stroke-linecap="round">{modifier}</g>
+        </svg>"##,
+        accent = accent & 0xff_ffff,
+    );
+    let tree = usvg::Tree::from_str(&artwork, &usvg::Options::default()).ok()?;
+    let mut pixmap = tiny_skia::Pixmap::new(69, 69)?;
+    resvg::render(&tree, tiny_skia::Transform::from_scale(3., 3.), &mut pixmap.as_mut());
+    pixmap.encode_png().ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pen_cursors_have_distinct_accent_marks() {
+        let mut pngs = std::collections::HashSet::new();
+        for mark in 0..4 {
+            let png = pen_cursor_png(mark, 0x0066cc).expect("Pen cursor artwork");
+            assert!(pngs.insert(png), "cursor marker {mark} has its own artwork");
+        }
+        assert_ne!(pen_cursor_png(1, 0x0022cc), pen_cursor_png(1, 0x22cc00));
+    }
 
     /// Every mapped symbol the main surfaces draw.
     const MAPPED: &[&str] = &[
@@ -338,6 +376,8 @@ mod tests {
         "scope",
         "square.on.circle",
         "pencil.tip",
+        "vector.bend",
+        "scissors",
         "textformat",
         "square",
         "square.fill",
