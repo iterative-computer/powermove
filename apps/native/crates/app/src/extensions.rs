@@ -2789,6 +2789,11 @@ impl Controller {
                 set["id"].as_str().unwrap_or_default(),
             ) {
                 Ok(record) => {
+                    pm_mcp::extensions::record_restore(
+                        &extensions,
+                        &record,
+                        &pm_ext_history::Author::person(None),
+                    );
                     let names: Vec<&str> = record["changes"]
                         .as_array()
                         .into_iter()

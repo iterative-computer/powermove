@@ -96,7 +96,11 @@ fn publication_promotes_exactly_the_declared_changes_and_undo_restores_them() {
 
     let error = publish(&f.host, &stage, &[change("panel-a", "created")]).unwrap_err();
     assert!(error.message.starts_with("The agent change report did not match its staged files. Nothing was applied. Actual staged extension changes: [{\"id\":\"kept\",\"action\":\"updated\"},{\"id\":\"panel-a\",\"action\":\"created\"}]"), "{}", error.message);
-    assert!(error.message.contains("publish_extensions"), "{}", error.message);
+    assert!(
+        error.message.contains("publish_extensions"),
+        "{}",
+        error.message
+    );
     let error = publish(
         &f.host,
         &stage,

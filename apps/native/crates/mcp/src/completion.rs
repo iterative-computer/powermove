@@ -408,7 +408,7 @@ impl Automation {
                         .extensions
                         .as_ref()
                         .ok_or_else(|| Error::unavailable("Extension recovery"))?;
-                    crate::extensions::restore(host.as_ref(), journals.get(set).map(String::as_str).unwrap_or(project), set).map_err(|mut error| {
+                    crate::extensions::restore(host.as_ref(), journals.get(set).map(String::as_str).unwrap_or(project), set).inspect(|record| crate::extensions::record_restore(host.as_ref(), record, &pm_ext_history::Author::person(None))).map_err(|mut error| {
                         if self.completions[run].extensions.len() < sets.len() {
                             error.message = format!("Some extension changes were restored before recovery stopped: {}. Project edits were preserved.",error.message);
                         }

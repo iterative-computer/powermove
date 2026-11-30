@@ -28,6 +28,7 @@ dev-cloud-origin = [
 [dependencies]
 pm-fx-defs = { path = "../../../../engine/crates/pm-fx-defs" }
 pm-mcp = { path = "../mcp" }
+pm-ext-history = { path = "../ext-history" }
 pm-export = { path = "../../../../engine/crates/pm-export" }
 url = "2.5"
 pm-shell = { path = "../shell" }

@@ -220,6 +220,8 @@ pub(crate) fn connect_engine_with_executable(
     if let Err(error) = pm_mcp::extensions::recover_all(&extensions) {
         eprintln!("Extension change recovery failed: {error}");
     }
+    // Then every extension's history: first versions, then the person's saves.
+    crate::extension_history::start(tools.host.profile.clone());
     automation.extensions = Some(Arc::new(extensions));
     automation.store_reads = Some(Arc::new(StoreHttp));
     Ok(jobs)

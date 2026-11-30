@@ -287,6 +287,18 @@ fn commit(
     let repo = request.repo;
     let id = statement.extension.as_str().to_owned();
     let root = profile.join("extensions");
+    // History observes only: edits made on this Mac to the release being
+    // replaced are a version before; the release is the Store's version after.
+    let history = pm_ext_history::History::new(profile);
+    let roots = [root.clone()];
+    if folder_present {
+        let _ = history.record_extensions(
+            &roots,
+            &[(id.clone(), "Edited on this Mac".into())],
+            &pm_ext_history::Author::person(None),
+            false,
+        );
+    }
     let staging = root.join(format!(".{id}.install"));
     let write = || -> std::io::Result<()> {
         let _ = fs::remove_dir_all(&staging);
@@ -315,7 +327,29 @@ fn commit(
         Ok(())
     };
     write().map_err(|e| Error::Host(e.to_string()))?;
+    let _ = history.record_extensions(
+        &roots,
+        &[(
+            id.clone(),
+            format!(
+                "Installed {} from the Store\n\nRelease: {}\nVersion: {}\n",
+                request.version, statement.release_id, request.version
+            ),
+        )],
+        &pm_ext_history::Author::store(),
+        true,
+    );
     Ok(id)
+}
+/// After a person deleted `id` (its folder went to the archive), its history
+/// records that it is gone. Observes only.
+fn record_deleted(profile: &Path, id: &str) {
+    let _ = pm_ext_history::History::new(profile).record_extensions(
+        &[profile.join("extensions")],
+        &[(id.to_owned(), "Deleted".into())],
+        &pm_ext_history::Author::person(None),
+        false,
+    );
 }
 
 /// Moves `<root>/<id>` into `<root>/.archive/<id>-<seconds>` (dot folders are
@@ -362,6 +396,7 @@ pub fn uninstall(kernel: &dyn StoreAuthority, profile: &Path, id: &str) -> Resul
             .map_err(refusal)?;
     }
     archive_folder(&root, id).map_err(|e| Error::Host(e.to_string()))?;
+    record_deleted(profile, id);
     Ok(())
 }
 
@@ -377,7 +412,10 @@ pub fn archive(kernel: &dyn StoreAuthority, profile: &Path, id: &str) -> Result<
         return uninstall(kernel, profile, id);
     }
     match archive_folder(&root, id) {
-        Ok(Some(_)) => Ok(()),
+        Ok(Some(_)) => {
+            record_deleted(profile, id);
+            Ok(())
+        }
         Ok(None) => Err(Error::Host("That extension isn’t on this Mac.".into())),
         Err(e) => Err(Error::Host(e.to_string())),
     }
@@ -820,6 +858,59 @@ mod tests {
         )
         .unwrap();
         assert!(folder.join("index.ts").exists());
+    }
+    #[test]
+    fn store_releases_and_deletion_are_recorded_after_they_happen() {
+        let root = tempfile::tempdir().unwrap();
+        let profile = root.path().canonicalize().unwrap();
+        let kernel = Mutex::new(Kernel::new(KernelConfig::default()));
+        let mut trust = TrustStore::default();
+        let key = SigningKey::from_bytes(&[7; 32]).verifying_key();
+        trust
+            .trust("synthetic-publisher".into(), "synthetic-key".into(), key)
+            .unwrap();
+        let (first, bytes) = signed("1.0.0", "release-one", b"export default 1");
+        install_verified(
+            &kernel,
+            &profile,
+            "synthetic",
+            &request("release-one", "1.0.0"),
+            &first,
+            &bytes,
+            &trust,
+        )
+        .unwrap();
+        let folder = profile.join("extensions/synthetic-store");
+        fs::write(folder.join("notes.txt"), "mine").unwrap();
+        let (second, bytes) = signed("1.1.0", "release-two", b"export default 2");
+        install_verified(
+            &kernel,
+            &profile,
+            "synthetic",
+            &request("release-two", "1.1.0"),
+            &second,
+            &bytes,
+            &trust,
+        )
+        .unwrap();
+        let history = pm_ext_history::History::new(&profile);
+        let key = pm_ext_history::key(&folder, "synthetic-store");
+        assert!(key.starts_with("store-"), "{key}");
+        let log = history.log(&key, 10).unwrap();
+        let who: Vec<_> = log.iter().map(|v| v.author.as_str()).collect();
+        assert_eq!(who, ["Powermove Store", "You", "Powermove Store"]);
+        assert_eq!(log[0].trailer("Version"), Some("1.1.0"));
+        assert_eq!(
+            history.files(&key, log[1].tree).unwrap()["notes.txt"].data,
+            b"mine"
+        );
+        uninstall(&kernel, &profile, "synthetic-store").unwrap();
+        let head = history.head(&key).unwrap().unwrap();
+        assert_eq!(
+            (head.author.as_str(), head.message.as_str()),
+            ("You", "Deleted")
+        );
+        assert!(history.files(&key, head.tree).unwrap().is_empty());
     }
     #[test]
     fn installs_refuse_a_release_id_that_is_not_a_uuid() {
