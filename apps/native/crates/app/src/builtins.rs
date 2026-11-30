@@ -2717,6 +2717,59 @@ impl Controller {
         })
         .detach();
     }
+    /// Prepares the embedded Agent panel with a pre-filled draft prompt (without
+    /// sending) for the Store publish sidebar so the user can choose model,
+    /// reasoning effort, and access before sending.
+    pub(crate) fn open_store_agent_with_prompt(&mut self, prompt: String, cx: &mut Context<Self>) {
+        self.close_agent(cx);
+        self.start_builtins(cx);
+        let Some(runtime) = self.builtins.runtime.clone() else {
+            return;
+        };
+        let (mut facts, facts_io) = self.facts_deferred(cx);
+        let prepared = cx.background_executor().spawn(async move {
+            facts_io.resolve(&mut facts);
+            runtime.update_facts(facts);
+            if let Ok(ticket) = runtime.show("agent") {
+                let _ = ticket.await;
+            }
+            let mut result = runtime.draft_agent_prompt(&prompt);
+            for _ in 0..50 {
+                if result.is_ok() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                if let Ok(ticket) = runtime.show("agent") {
+                    let _ = ticket.await;
+                }
+                result = runtime.draft_agent_prompt(&prompt);
+            }
+            result
+        });
+        cx.spawn(async move |this, cx| {
+            let _ = prepared.await;
+            let _ = this.update(cx, |v, cx| {
+                v.drain_builtins(cx);
+                if let Some(view) = v.builtins.views.get("agent").cloned() {
+                    view.update(cx, |view, cx| {
+                        view.focus_when_ready("agent-composer-text", cx)
+                    });
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+    /// Renders the live editor Agent panel body for the Store's dismissible
+    /// Agent sidebar.
+    pub(crate) fn store_agent_panel(
+        &mut self,
+        bounds: pm_shell::layout::Rect,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        self.builtin_panel("agent", bounds, window, cx)
+    }
     pub(crate) fn sync_agent_button(&self, cx: &App) {
         self.host.borrow().set_agent_button_context(
             self.session.is_some(),

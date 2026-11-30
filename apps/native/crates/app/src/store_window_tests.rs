@@ -1930,4 +1930,153 @@ fn capture_store_redesign() {
             })
         });
     }
+
+    let agent_profile = tempfile::tempdir().unwrap();
+    let fake_provider = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../builtins/fixtures/fake-provider.py");
+    let bundled = agent_profile.path().join("Resources/codex/bin");
+    std::fs::create_dir_all(&bundled).unwrap();
+    std::fs::copy(&fake_provider, bundled.join("codex")).unwrap();
+    let agent_actor = pm_kernel::KernelActor::spawn(pm_kernel::KernelConfig::default());
+    let mut agent_builtins =
+        pm_builtins::Builtins::application(agent_actor.handle(), || {}, None).unwrap();
+    agent_builtins.set_agent_environment(
+        pm_agents::launch::Environment {
+            profile: agent_profile.path().to_path_buf(),
+            resources: Some(agent_profile.path().join("Resources")),
+            app_version: "test".into(),
+            executable: std::path::PathBuf::from("/bin/false"),
+            vars: std::collections::BTreeMap::from([
+                ("PATH".into(), std::env::var("PATH").unwrap_or_default()),
+                ("PM_FAKE_PROVIDER".into(), "ok".into()),
+                (
+                    "CLAUDE_BINARY".into(),
+                    fake_provider.to_string_lossy().into_owned(),
+                ),
+            ]),
+            tools: vec!["get_project_state".into()],
+            composition_tools: vec!["get_project_state".into()],
+            compatible: None,
+            aero: None,
+            powermove: None,
+            secrets: None,
+            net: None,
+            keychain_prefix: String::new(),
+        },
+        Arc::new(|_| Ok(())),
+    );
+    let wait_eval = |ticket: pm_runtime_v8::Ticket<pm_runtime_v8::Evaluation>| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        loop {
+            if let Some(res) = ticket.try_take() {
+                res.unwrap();
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "agent mount timed out"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    };
+    wait_eval(agent_builtins.mount("agent").unwrap());
+    wait_eval(agent_builtins.show("agent").unwrap());
+    let agent_runtime = Arc::new(agent_builtins);
+    let sample_prompt = "Fix the publish check issues in my \"Spectrum\" extension (spectrum):\n- Doesn’t run in the sandbox yet — make sure it loads and runs cleanly.\n- Undeclared network access at index.ts:1 — declare it in manifest.json or remove the call.";
+    // Wait briefly for account checks so model + reasoning pickers populate.
+    let account_deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        if agent_runtime.take_publications().into_iter().any(|p| {
+            p.panel == "agent"
+                && p.surface.nodes().values().any(|n| {
+                    n.props.get("id").and_then(serde_json::Value::as_str) == Some("agent-effort")
+                })
+        }) {
+            break;
+        }
+        if std::time::Instant::now() >= account_deadline {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    agent_runtime.draft_agent_prompt(sample_prompt).unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let agent_pub = loop {
+        if let Some(publication) = agent_runtime
+            .take_publications()
+            .into_iter()
+            .rev()
+            .find(|p| {
+                p.panel == "agent"
+                    && p.surface.nodes().values().any(|n| {
+                        n.props.get("id").and_then(serde_json::Value::as_str)
+                            == Some("agent-composer-text")
+                            && n.props.get("value").and_then(serde_json::Value::as_str)
+                                == Some(sample_prompt)
+                    })
+            })
+        {
+            break publication;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "agent sidebar publication"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    };
+    capture("store-redesign-publish-agent-sidebar", move |window, cx| {
+        let tokens = pm_shell::tokens();
+        let agent_view = cx.new(|cx| {
+            crate::v4_view::SurfaceView::new(
+                agent_runtime,
+                agent_pub,
+                tokens.clone(),
+                crate::v4_view::Natives::default(),
+                window,
+                cx,
+            )
+        });
+        cx.new(|cx| {
+            let mut view = StoreWindow::new(services(&f, false), tokens, cx);
+            view.store_capture_publish_agent(agent_view, cx);
+            view
+        })
+    });
+}
+
+#[gpui::test]
+fn publish_unifies_failed_checks_and_opens_dismissible_agent_sidebar(cx: &mut TestAppContext) {
+    let f = fixture();
+    let (view, cx) = open(cx, services(&f, false));
+    view.update(cx, |v, cx| {
+        let mut tokens = pm_shell::tokens();
+        tokens.accessibility.reduce_motion = true;
+        v.set_tokens(tokens, cx);
+        v.store_capture_publish(true, false, false);
+        cx.notify();
+    });
+    cx.run_until_parked();
+
+    // Multiple failed checks are unified into one concise error card with Fix with Agent.
+    assert!(cx.debug_bounds("store-publish-issues").is_some());
+    assert!(cx.debug_bounds("store-fix-with-agent").is_some());
+    assert!(cx.debug_bounds("store-publish-check-Sandbox").is_none());
+    assert!(cx.debug_bounds("store-publish-check-Access").is_none());
+    assert!(cx.debug_bounds("store-publish-check-Secrets").is_some());
+    assert!(!view.read_with(cx, |v, _| v.store_publish_agent_open()));
+
+    // Clicking Fix with Agent opens the dismissible Agent sidebar and drafts a prompt.
+    click(cx, "store-fix-with-agent");
+    assert!(view.read_with(cx, |v, _| v.store_publish_agent_open()));
+    let prompt = view
+        .read_with(cx, |v, _| v.store_publish_agent_prompt().map(str::to_owned))
+        .expect("drafted agent prompt");
+    assert!(prompt.contains("Spectrum"));
+    assert!(prompt.contains("index.ts:1"));
+    assert!(cx.debug_bounds("store-publish-agent-sidebar").is_some());
+
+    // Clicking the sidebar close button dismisses only the Agent sidebar.
+    click(cx, "store-agent-sidebar-close");
+    assert!(!view.read_with(cx, |v, _| v.store_publish_agent_open()));
+    assert!(cx.debug_bounds("store-publish-issues").is_some());
 }

@@ -9,6 +9,7 @@ use std::time::Instant;
 /// timing with a non-bouncing spring so a new destination can take over.
 const PAGE_TRAVEL: f32 = 24.;
 const PAGE_SECONDS: f64 = 0.2;
+const SIDEBAR_SECONDS: f64 = 0.24;
 const SETTLE_SECONDS: f64 = 0.18;
 const SHIMMER_SECONDS: f32 = 1.6;
 
@@ -22,6 +23,7 @@ pub(super) enum Skeleton {
 pub(super) struct StoreMotion {
     page: Animated<2>,
     fade: Animated,
+    agent_sidebar: Animated,
     placeholder: Option<Skeleton>,
     phase: f32,
     clock: Clock,
@@ -32,6 +34,7 @@ impl Default for StoreMotion {
         Self {
             page: Animated::new([0., 1.], Spring::SNAP, 0.005),
             fade: Animated::unit(1.),
+            agent_sidebar: Animated::unit(0.),
             placeholder: None,
             phase: 0.,
             clock: Clock::default(),
@@ -40,6 +43,16 @@ impl Default for StoreMotion {
 }
 
 impl StoreMotion {
+    pub fn set_agent_sidebar(&mut self, open: bool, reduced: bool) {
+        let target = if open { 1. } else { 0. };
+        if reduced {
+            self.agent_sidebar.snap([target]);
+        } else {
+            self.agent_sidebar
+                .to(target, Spring::settling(SIDEBAR_SECONDS));
+        }
+    }
+
     pub fn navigate(&mut self, direction: f32, reduced: bool) {
         self.placeholder = None;
         self.fade.snap([1.]);
@@ -62,8 +75,11 @@ impl StoreMotion {
         let reduced = t.accessibility.reduce_motion;
         if reduced {
             self.page.snap([0., 1.]);
+            let sidebar_target = self.agent_sidebar.target[0];
+            self.agent_sidebar.snap([sidebar_target]);
         }
         let mut moving = self.page.step(dt);
+        moving |= self.agent_sidebar.step(dt);
         if let Some(kind) = loading {
             if self.placeholder != Some(kind) {
                 self.phase = 0.;
@@ -109,5 +125,9 @@ impl StoreMotion {
 
     pub fn phase(&self) -> f32 {
         self.phase
+    }
+
+    pub fn agent_sidebar(&self) -> f32 {
+        self.agent_sidebar.get().clamp(0., 1.)
     }
 }

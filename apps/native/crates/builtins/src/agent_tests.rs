@@ -3176,3 +3176,35 @@ fn clicking_sent_or_draft_attachment_opens_quick_look_with_sibling_items() {
     );
     panel.panels.close();
 }
+
+#[test]
+fn draft_agent_prompt_prefills_composer_without_sending() {
+    let profile = tempfile::tempdir().unwrap();
+    let actor = actor();
+    let mut panel = Agent::mount(&actor, environment(profile.path(), "ok"));
+    let prompt = "Fix the publish check issues in my \"Spectrum\" extension.";
+    panel.panels.draft_agent_prompt(prompt).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if panel.surface().surface.nodes().values().any(|n| {
+            n.props.get("id").and_then(Value::as_str) == Some("agent-composer-text")
+                && n.props.get("value").and_then(Value::as_str) == Some(prompt)
+        }) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "composer did not publish draft prompt"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    let agent = panel.agent();
+    let state = agent.lock().unwrap();
+    let active = state.panel.active_id();
+    let session = state.panel.session(active).unwrap();
+    assert_eq!(session.draft.text(), prompt);
+    assert!(session.run.is_none(), "draft prompt must not auto-send");
+    assert!(session.composer_epoch() >= 1);
+    drop(state);
+    panel.panels.close();
+}

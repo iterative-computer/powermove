@@ -1,7 +1,6 @@
 use super::*;
 use pm_services::surfaces::publishing::{FieldProblem, Plan, SandboxState};
 use pm_shell::text::{TextEvent, TextField, TextKind};
-use std::collections::HashSet;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum PublishPhase {
@@ -119,11 +118,14 @@ pub(super) struct PublishPage {
     pub(super) problem: Option<String>,
     pub(super) fields: HashMap<Field, Entity<TextField>>,
     pub(super) saved: bool,
+    pub(super) agent_open: bool,
+    pub(super) agent_prompt: Option<String>,
+    #[cfg(test)]
+    pub(super) test_agent_view: Option<Entity<crate::v4_view::SurfaceView>>,
     opened_at: std::time::Instant,
     list_preview: bool,
     segments: Option<Entity<NativeControl>>,
-    collapsed: HashSet<Check>,
-    visible_lines: HashSet<String>,
+    issues_collapsed: bool,
 }
 
 impl PublishPage {
@@ -138,13 +140,78 @@ impl PublishPage {
             problem: None,
             fields: HashMap::new(),
             saved: false,
+            agent_open: false,
+            agent_prompt: None,
+            #[cfg(test)]
+            test_agent_view: None,
             opened_at: std::time::Instant::now(),
             list_preview: false,
             segments: None,
-            collapsed: HashSet::new(),
-            visible_lines: HashSet::new(),
+            issues_collapsed: false,
         }
     }
+}
+
+pub(super) fn publish_fix_prompt(
+    name: &str,
+    id: &str,
+    plan: &Plan,
+    problems: &[FieldProblem],
+) -> String {
+    let mut items = Vec::new();
+    if Check::Sandbox.failures(plan, problems) > 0 {
+        items.push("Doesn’t run in the sandbox yet — make sure it loads and runs cleanly.".into());
+    }
+    for finding in &plan.permission_findings {
+        let path = finding["path"].as_str().unwrap_or_default();
+        let line = finding["line"].as_u64().unwrap_or(0);
+        let location = if !path.is_empty() && line > 0 {
+            format!(" at {path}:{line}")
+        } else if !path.is_empty() {
+            format!(" in {path}")
+        } else {
+            String::new()
+        };
+        if let Some(needs) = finding["needs"].as_str() {
+            items.push(format!(
+                "Undeclared {needs} access{location} — declare it in manifest.json or remove the call."
+            ));
+        } else if let Some(text) = finding["text"].as_str() {
+            items.push(format!("{text}{location}"));
+        } else {
+            items.push(format!(
+                "Undeclared access{location} — declare it in manifest.json or remove the call."
+            ));
+        }
+    }
+    for finding in &plan.blocked_findings {
+        let path = finding["path"].as_str().unwrap_or_default();
+        let line = finding["line"].as_u64().unwrap_or(0);
+        let location = if !path.is_empty() && line > 0 {
+            format!(" at {path}:{line}")
+        } else {
+            String::new()
+        };
+        items.push(format!(
+            "Possible secret{location} — remove it or replace it with a runtime setting."
+        ));
+    }
+    let noun = if items.len() == 1 { "issue" } else { "issues" };
+    let label = name.trim();
+    let target = if label.is_empty() {
+        format!("my `{id}` extension")
+    } else {
+        format!("my \"{label}\" extension ({id})")
+    };
+    if items.is_empty() {
+        return format!("Fix the publish check issues in {target}.");
+    }
+    let list = items
+        .into_iter()
+        .map(|item| format!("- {item}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    format!("Fix the publish check {noun} in {target}:\n{list}")
 }
 
 pub(super) fn decode_icon(png: &str) -> Option<Arc<Image>> {
@@ -262,13 +329,56 @@ impl StoreWindow {
                             cx.notify();
                         }
                     }
-                    TextEvent::Cancelled | TextEvent::Key("escape") => v.close_publish(cx),
+                    TextEvent::Cancelled | TextEvent::Key("escape") => {
+                        if v.publishing.as_ref().is_some_and(|p| p.agent_open) {
+                            v.close_publish_agent(cx);
+                        } else {
+                            v.close_publish(cx);
+                        }
+                    }
                     _ => {}
                 },
             )
             .detach();
             page.fields.insert(key, field);
         }
+    }
+
+    pub(super) fn open_publish_agent(&mut self, cx: &mut Context<Self>) {
+        let prompt = {
+            let Some(page) = &mut self.publishing else {
+                return;
+            };
+            let name = if page.draft.name.trim().is_empty() {
+                page.name.clone()
+            } else {
+                page.draft.name.clone()
+            };
+            let prompt = if let Some(prepared) = &page.prepared {
+                let problems = page.draft.problems(&prepared.plan);
+                publish_fix_prompt(&name, &page.id, &prepared.plan, &problems)
+            } else {
+                format!("Fix the publish check issues in my \"{name}\" extension.")
+            };
+            page.agent_open = true;
+            page.agent_prompt = Some(prompt.clone());
+            prompt
+        };
+        self.transitions
+            .set_agent_sidebar(true, self.tokens.accessibility.reduce_motion);
+        if let Some(owner) = self.slot_owner.as_ref().and_then(WeakEntity::upgrade) {
+            owner.update(cx, |v, cx| v.open_store_agent_with_prompt(prompt, cx));
+        }
+        cx.notify();
+    }
+
+    pub(super) fn close_publish_agent(&mut self, cx: &mut Context<Self>) {
+        if let Some(page) = &mut self.publishing {
+            page.agent_open = false;
+        }
+        self.transitions
+            .set_agent_sidebar(false, self.tokens.accessibility.reduce_motion);
+        cx.notify();
     }
 
     pub(super) fn render_publish_page(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
@@ -315,8 +425,22 @@ impl StoreWindow {
                 ),
             );
         let body = if let Some(prepared) = &page.prepared {
-            let width = f32::from(window.viewport_size().width);
-            let form_width = (width * 0.44).max(t.settings.sidebar + t.space.section);
+            let viewport = window.viewport_size();
+            let width = f32::from(viewport.width);
+            let top_chrome = t.metrics.toolbar
+                + if self.embedded { 0. } else { t.metrics.toolbar }
+                + t.metrics.border;
+            let body_height = (f32::from(viewport.height) - top_chrome).max(0.);
+            let sidebar_progress = self.transitions.agent_sidebar();
+            let target_agent_width = (width * 0.34)
+                .clamp(360., t.metrics.agent_width)
+                .min((width * 0.45).max(320.));
+            let agent_width = target_agent_width * sidebar_progress;
+            let available = (width - agent_width).max(0.);
+            let form_ratio = 0.44 + 0.04 * sidebar_progress;
+            let form_width = (available * form_ratio)
+                .max(t.settings.sidebar + t.space.section)
+                .min((available * 0.56).max(t.settings.sidebar));
             let plan = &prepared.plan;
             let problems = page.draft.problems(plan);
             let editable = page.phase == PublishPhase::Editing;
@@ -328,6 +452,16 @@ impl StoreWindow {
                 .p(px(t.space.xxl))
                 .child(self.publish_form(page, plan, &problems, editable, cx));
             let footer = self.publish_checks(page, prepared, &problems, cx);
+            let agent_sidebar = (page.agent_open || agent_width > 0.5).then(|| {
+                self.publish_agent_sidebar(
+                    page,
+                    agent_width,
+                    target_agent_width,
+                    body_height,
+                    window,
+                    cx,
+                )
+            });
             div()
                 .flex()
                 .flex_1()
@@ -343,7 +477,8 @@ impl StoreWindow {
                         .child(footer),
                 )
                 .child(div().w(px(t.metrics.border)).bg(rgb(c.separator)))
-                .child(self.publish_preview(page, prepared, width - form_width, cx))
+                .child(self.publish_preview(page, prepared, available - form_width, cx))
+                .children(agent_sidebar)
         } else {
             div().flex_1().flex().items_center().justify_center().child(
                 div()
@@ -625,9 +760,35 @@ impl StoreWindow {
         let t = &self.tokens;
         let c = &t.colors;
         let plan = &prepared.plan;
-        let checks = Check::ALL
-            .into_iter()
-            .map(|check| self.publish_check(check, page, prepared, problems, cx));
+        let checking = page.phase == PublishPhase::Preparing;
+        let mut rows: Vec<AnyElement> = Vec::new();
+        if checking {
+            rows.extend(
+                Check::ALL
+                    .into_iter()
+                    .map(|check| self.publish_passing_check(check, page, prepared, true)),
+            );
+        } else {
+            let mut failed = Vec::new();
+            let mut passing = Vec::new();
+            for check in Check::ALL {
+                let needs_attention = check.failures(plan, problems) > 0
+                    || (check == Check::Secrets && !plan.waivable_findings.is_empty());
+                if needs_attention {
+                    failed.push(check);
+                } else {
+                    passing.push(check);
+                }
+            }
+            if !failed.is_empty() {
+                rows.push(self.publish_unified_issues(page, prepared, problems, &failed, cx));
+            }
+            rows.extend(
+                passing
+                    .into_iter()
+                    .map(|check| self.publish_passing_check(check, page, prepared, false)),
+            );
+        }
         let extra = Check::ALL
             .into_iter()
             .map(|check| check.failures(plan, problems).saturating_sub(1))
@@ -663,7 +824,7 @@ impl StoreWindow {
                     .flex_1()
                     .min_h(px(0.))
                     .overflow_y_scroll()
-                    .child(div().flex().flex_col().gap(px(t.space.xs)).children(checks)),
+                    .child(div().flex().flex_col().gap(px(t.space.xs)).children(rows)),
             )
             .child(
                 div()
@@ -703,47 +864,49 @@ impl StoreWindow {
         }
     }
 
-    fn publish_check(
+    fn publish_passing_check(
         &self,
         check: Check,
         page: &PublishPage,
         prepared: &crate::publish::Prepared,
-        problems: &[FieldProblem],
-        cx: &mut Context<Self>,
+        checking: bool,
     ) -> AnyElement {
         let t = &self.tokens;
         let c = &t.colors;
         let plan = &prepared.plan;
-        let failures = check.failures(plan, problems);
-        let checking = page.phase == PublishPhase::Preparing;
         let full = check == Check::Sandbox && plan.sandbox == SandboxState::FullAccess;
-        let (symbol, color) = if failures > 0 {
-            ("xmark", c.danger)
-        } else if full {
+        let (symbol, color) = if full {
             ("exclamationmark", c.warning)
         } else {
             ("checkmark", c.success)
         };
-        let title = match (check, failures > 0, full) {
-            (Check::Sandbox, true, _) => "Doesn’t run in the sandbox yet",
-            (Check::Sandbox, false, true) => "Needs full access",
-            _ => check.title(),
+        let title = if full {
+            "Needs full access"
+        } else {
+            check.title()
         };
         let summary = if checking {
             "Checking…".into()
         } else {
-            match (check, failures > 0, full) {
-                (Check::Sandbox, true, _) => "Turn this extension on and make sure it runs before you publish it.".into(),
-                (Check::Sandbox, false, true) => "This extension declares full access.".into(),
-                (Check::Sandbox, false, false) => "This extension ran on this Mac.".into(),
-                (Check::Access, true, _) => "The code uses access that isn’t declared in manifest.json.".into(),
-                (Check::Access, false, _) => {
+            match check {
+                Check::Sandbox if full => "This extension declares full access.".into(),
+                Check::Sandbox => "This extension ran on this Mac.".into(),
+                Check::Access => {
                     let lines = permission_lines(&prepared.permissions());
-                    if lines.is_empty() { "No extra permissions declared.".into() }
-                    else { format!("{}.", lines.into_iter().map(|(line, _)| line).collect::<Vec<_>>().join(" · ")) }
+                    if lines.is_empty() {
+                        "No extra permissions declared.".into()
+                    } else {
+                        format!(
+                            "{}.",
+                            lines
+                                .into_iter()
+                                .map(|(line, _)| line)
+                                .collect::<Vec<_>>()
+                                .join(" · ")
+                        )
+                    }
                 }
-                (Check::Secrets, true, _) => "Remove possible keys or passwords from these files, or explain why a random string is safe.".into(),
-                (Check::Secrets, false, _) => {
+                Check::Secrets => {
                     let count = prepared.file_count();
                     let noun = if count == 1 { "file" } else { "files" };
                     format!("Checked {count} {noun} for keys and passwords.")
@@ -751,7 +914,7 @@ impl StoreWindow {
             }
         };
         let id = format!("store-publish-check-{check:?}");
-        let heading = div()
+        div()
             .id(id.clone())
             .debug_selector(move || id.clone())
             .flex()
@@ -772,31 +935,83 @@ impl StoreWindow {
                         self.kit()
                             .symbol(symbol, t.metrics.symbol_inline, Weight::Semibold, color)
                     }),
-            );
-        let has_waivers = check == Check::Secrets && !plan.waivable_findings.is_empty();
-        if (failures == 0 && !has_waivers) || checking {
-            return heading
-                .child(
-                    div()
-                        .flex_none()
-                        .w(px(t.metrics.value_column))
-                        .text_role(t, Text::Label)
-                        .child(title),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w(px(0.))
-                        .text_color(rgb(c.muted))
-                        .child(summary),
-                )
-                .into_any_element();
-        }
-        let collapsed = page.collapsed.contains(&check);
-        let heading = heading
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .w(px(t.metrics.value_column))
+                    .text_role(t, Text::Label)
+                    .child(title),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .text_color(rgb(c.muted))
+                    .child(summary),
+            )
+            .into_any_element()
+    }
+
+    fn publish_unified_issues(
+        &self,
+        page: &PublishPage,
+        prepared: &crate::publish::Prepared,
+        problems: &[FieldProblem],
+        failed: &[Check],
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let t = &self.tokens;
+        let c = &t.colors;
+        let plan = &prepared.plan;
+        let total_failures: usize = failed
+            .iter()
+            .map(|check| check.failures(plan, problems))
+            .sum();
+        let has_failure = total_failures > 0;
+        let (symbol, color) = if has_failure {
+            ("xmark", c.danger)
+        } else {
+            ("checkmark", c.success)
+        };
+        let title = if failed.len() > 1 {
+            format!("{} checks need a fix", failed.len())
+        } else {
+            match failed.first().copied() {
+                Some(Check::Sandbox) => "Doesn’t run in the sandbox yet".into(),
+                Some(Check::Access) => "Undeclared access in manifest.json".into(),
+                Some(Check::Secrets) if !plan.blocked_findings.is_empty() => {
+                    "Possible secret found".into()
+                }
+                _ => "Secrets need a short note".into(),
+            }
+        };
+        let collapsed = page.issues_collapsed;
+        let heading = div()
+            .id("store-publish-issues-toggle")
+            .debug_selector(|| "store-publish-issues-toggle".into())
             .role(Role::Button)
-            .aria_label(title)
+            .aria_label(title.clone())
             .cursor_pointer()
+            .flex()
+            .items_center()
+            .gap(px(t.space.sm))
+            .child(
+                div()
+                    .flex_none()
+                    .size(px(t.metrics.symbol_toolbar))
+                    .rounded_full()
+                    .bg(ink(color, t.ink.tint))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(self.kit().symbol(
+                        symbol,
+                        t.metrics.symbol_inline,
+                        Weight::Semibold,
+                        color,
+                    )),
+            )
             .child(div().text_role(t, Text::Label).child(title))
             .child(div().flex_1())
             .child(self.kit().symbol(
@@ -809,121 +1024,84 @@ impl StoreWindow {
                 Weight::Medium,
                 c.muted,
             ))
-            .on_click(cx.listener(move |v, _, _, cx| {
+            .on_click(cx.listener(|v, _, _, cx| {
                 if let Some(page) = &mut v.publishing {
-                    if !page.collapsed.remove(&check) {
-                        page.collapsed.insert(check);
-                    }
+                    page.issues_collapsed = !page.issues_collapsed;
                     cx.notify();
                 }
             }));
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(t.space.sm))
-            .p(px(t.space.sm))
-            .corner(t, t.radius.nested(t.radius.xl, t.space.xs))
-            .bg(ink(
-                if failures > 0 { c.danger } else { c.success },
-                t.translucency.hover,
-            ))
-            .child(heading)
-            .when(!collapsed, |d| {
-                d.child(div().text_color(rgb(c.secondary)).child(summary))
-                    .child(self.publish_findings(check, page, prepared, cx))
-            })
-            .into_any_element()
-    }
 
-    fn publish_findings(
-        &self,
-        check: Check,
-        page: &PublishPage,
-        prepared: &crate::publish::Prepared,
-        cx: &mut Context<Self>,
-    ) -> Div {
-        let t = &self.tokens;
-        let plan = &prepared.plan;
-        let findings = match check {
-            Check::Access => plan.permission_findings.as_slice(),
-            Check::Secrets => plan.blocked_findings.as_slice(),
-            Check::Sandbox => &[],
-        };
-        let waivers = if check == Check::Secrets {
-            plan.waivable_findings.as_slice()
-        } else {
-            &[]
-        };
-        let retry = || {
-            self.kit()
-                .button(
-                    format!("store-recheck-{check:?}"),
-                    "Check again",
-                    Button::Quiet,
-                    None,
-                    None,
+        let mut detail_items: Vec<AnyElement> = Vec::new();
+        if failed.contains(&Check::Sandbox) {
+            let line = if failed.len() == 1 {
+                "Turn this extension on and make sure it runs before you publish it."
+            } else {
+                "Sandbox — turn this extension on and make sure it runs."
+            };
+            detail_items.push(
+                div()
+                    .text_color(rgb(c.secondary))
+                    .child(line)
+                    .into_any_element(),
+            );
+        }
+        for finding in &plan.permission_findings {
+            let path = finding["path"].as_str().unwrap_or_default();
+            let line = finding["line"]
+                .as_u64()
+                .and_then(|line| u32::try_from(line).ok())
+                .unwrap_or(0);
+            let reason = if let Some(needs) = finding["needs"].as_str() {
+                format!(
+                    "Access — undeclared {needs} access. Declare it in manifest.json or remove the call."
                 )
-                .h(px(t.metrics.field))
-        };
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(t.space.sm))
-            .children(findings.iter().enumerate().map(|(index, finding)| {
-                let path = finding["path"].as_str().unwrap_or_default();
-                let line = finding["line"]
-                    .as_u64()
-                    .and_then(|line| u32::try_from(line).ok())
-                    .unwrap_or(0);
-                let permission = finding["needs"].as_str().map(str::to_owned);
-                let (location, show_code) =
-                    self.finding_location(page, prepared, path, line, check, cx);
+            } else {
+                finding["text"]
+                    .as_str()
+                    .unwrap_or("Access — undeclared access in manifest.json.")
+                    .to_owned()
+            };
+            detail_items.push(
                 div()
                     .flex()
                     .flex_col()
                     .gap(px(t.space.xs))
-                    .child(location)
-                    .children(finding["text"].as_str().map(|reason| {
-                        div()
-                            .text_color(rgb(t.colors.secondary))
-                            .child(reason.to_owned())
-                    }))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(t.space.xs))
-                            .children(permission.map(|permission| {
-                                self.kit()
-                                    .button(
-                                        format!("store-declare-{path}-{line}"),
-                                        "Declare it",
-                                        Button::Neutral,
-                                        None,
-                                        None,
-                                    )
-                                    .h(px(t.metrics.field))
-                                    .on_click(cx.listener(move |v, _, _, cx| {
-                                        v.declare_publish_permission(permission.clone(), cx)
-                                    }))
-                            }))
-                            .children(show_code)
-                            .children((index + 1 == findings.len() && waivers.is_empty()).then(
-                                || {
-                                    retry()
-                                        .on_click(cx.listener(|v, _, _, cx| v.recheck_publish(cx)))
-                                },
-                            )),
+                    .child(div().text_color(rgb(c.secondary)).child(reason))
+                    .children(
+                        (!path.is_empty()).then(|| self.finding_code_inset(prepared, path, line)),
                     )
-            }))
-            .children(waivers.iter().enumerate().map(|(index, finding)| {
-                let (location, show_code) =
-                    self.finding_location(page, prepared, &finding.path, finding.line, check, cx);
+                    .into_any_element(),
+            );
+        }
+        for finding in &plan.blocked_findings {
+            let path = finding["path"].as_str().unwrap_or_default();
+            let line = finding["line"]
+                .as_u64()
+                .and_then(|line| u32::try_from(line).ok())
+                .unwrap_or(0);
+            let reason = finding["text"]
+                .as_str()
+                .unwrap_or("Secrets — remove possible keys or passwords before publishing.")
+                .to_owned();
+            detail_items.push(
                 div()
                     .flex()
                     .flex_col()
                     .gap(px(t.space.xs))
-                    .child(location)
+                    .child(div().text_color(rgb(c.secondary)).child(reason))
+                    .children(
+                        (!path.is_empty()).then(|| self.finding_code_inset(prepared, path, line)),
+                    )
+                    .into_any_element(),
+            );
+        }
+        for finding in &plan.waivable_findings {
+            detail_items.push(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(t.space.xs))
+                    .child(self.finding_code_inset(prepared, &finding.path, finding.line))
                     .child(self.publish_field(
                         page,
                         Field::Waiver(finding.key()),
@@ -931,72 +1109,217 @@ impl StoreWindow {
                         None,
                         page.phase == PublishPhase::Editing,
                     ))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(t.space.xs))
-                            .children(show_code)
-                            .children((index + 1 == waivers.len()).then(|| {
-                                retry().on_click(cx.listener(|v, _, _, cx| v.recheck_publish(cx)))
-                            })),
+                    .into_any_element(),
+            );
+        }
+
+        let declarable = plan
+            .permission_findings
+            .iter()
+            .find_map(|finding| finding["needs"].as_str().map(str::to_owned));
+        let actions = div()
+            .flex()
+            .items_center()
+            .gap(px(t.space.xs))
+            .pt(px(t.space.xs))
+            .child(
+                self.kit()
+                    .button(
+                        "store-fix-with-agent",
+                        "Fix with Agent",
+                        Button::Neutral,
+                        Some("sparkles"),
+                        None,
                     )
+                    .debug_selector(|| "store-fix-with-agent".into())
+                    .h(px(t.metrics.field))
+                    .on_click(cx.listener(|v, _, _, cx| v.open_publish_agent(cx))),
+            )
+            .children(declarable.map(|permission| {
+                self.kit()
+                    .button(
+                        "store-declare-permission",
+                        "Declare it",
+                        Button::Quiet,
+                        None,
+                        None,
+                    )
+                    .debug_selector(|| "store-declare-permission".into())
+                    .h(px(t.metrics.field))
+                    .on_click(cx.listener(move |v, _, _, cx| {
+                        v.declare_publish_permission(permission.clone(), cx)
+                    }))
             }))
-            .children((findings.is_empty() && waivers.is_empty()).then(|| {
-                div()
-                    .flex()
-                    .child(retry().on_click(cx.listener(|v, _, _, cx| v.recheck_publish(cx))))
-            }))
+            .child(
+                self.kit()
+                    .button(
+                        "store-publish-recheck",
+                        "Check again",
+                        Button::Quiet,
+                        None,
+                        None,
+                    )
+                    .debug_selector(|| "store-publish-recheck".into())
+                    .h(px(t.metrics.field))
+                    .on_click(cx.listener(|v, _, _, cx| v.recheck_publish(cx))),
+            );
+
+        div()
+            .id("store-publish-issues")
+            .debug_selector(|| "store-publish-issues".into())
+            .flex()
+            .flex_col()
+            .gap(px(t.space.sm))
+            .p(px(t.space.sm))
+            .corner(t, t.radius.nested(t.radius.xl, t.space.xs))
+            .bg(ink(
+                if has_failure { c.danger } else { c.success },
+                t.translucency.hover,
+            ))
+            .child(heading)
+            .when(!collapsed, |d| {
+                d.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(t.space.xs))
+                        .children(detail_items),
+                )
+                .child(actions)
+            })
+            .into_any_element()
     }
 
-    fn finding_location(
+    fn finding_code_inset(
         &self,
-        page: &PublishPage,
         prepared: &crate::publish::Prepared,
         path: &str,
         line: u32,
-        check: Check,
-        cx: &mut Context<Self>,
-    ) -> (Div, Option<Stateful<Div>>) {
+    ) -> Div {
         let t = &self.tokens;
-        let location = format!("{path}:{line}");
-        let key = format!("{check:?}-{location}");
-        let shown = page.visible_lines.contains(&key);
-        let source = prepared.source_line(path, line);
-        let code = source.as_ref().filter(|_| shown).map_or_else(
+        let location = if line > 0 {
+            format!("{path}:{line}")
+        } else {
+            path.to_owned()
+        };
+        let code = prepared.source_line(path, line).map_or_else(
             || location.clone(),
             |source| format!("{location}  {source}"),
         );
-        let inset = div()
+        div()
             .px(px(t.space.sm))
             .py(px(t.space.xs))
             .corner(t, t.radius.nested(t.radius.xl, t.space.sm))
             .bg(rgb(t.colors.window))
-            .child(self.version_text(code).truncate());
-        let toggle = source.map(|_| {
-            self.kit()
-                .button(
-                    format!("store-show-code-{key}"),
-                    if shown {
-                        "Hide the code"
-                    } else {
-                        "Show the code"
-                    },
-                    Button::Quiet,
-                    None,
-                    None,
-                )
-                .h(px(t.metrics.field))
-                .on_click(cx.listener(move |v, _, _, cx| {
-                    if let Some(page) = &mut v.publishing {
-                        if !page.visible_lines.remove(&key) {
-                            page.visible_lines.insert(key.clone());
-                        }
-                        cx.notify();
-                    }
-                }))
+            .child(self.version_text(code).truncate())
+    }
+
+    fn publish_agent_sidebar(
+        &self,
+        page: &PublishPage,
+        animated_width: f32,
+        target_width: f32,
+        body_height: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let t = &self.tokens;
+        let c = &t.colors;
+        let rect = pm_shell::layout::Rect {
+            x: 0.,
+            y: 0.,
+            w: target_width,
+            h: body_height,
+        };
+        let panel_body = self
+            .slot_owner
+            .as_ref()
+            .and_then(WeakEntity::upgrade)
+            .and_then(|owner| owner.update(cx, |v, cx| v.store_agent_panel(rect, window, cx)));
+        #[cfg(test)]
+        let panel_body = panel_body.or_else(|| {
+            page.test_agent_view.as_ref().map(|view| {
+                let inner_h = (body_height - t.metrics.header).max(0.);
+                div()
+                    .relative()
+                    .w_full()
+                    .h(px(inner_h))
+                    .flex()
+                    .flex_col()
+                    .overflow_hidden()
+                    .child(view.clone())
+                    .into_any_element()
+            })
         });
-        (inset, toggle)
+        let header = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(t.space.xs))
+            .h(px(t.metrics.header))
+            .px(px(t.space.md))
+            .child(self.kit().symbol(
+                "sparkles",
+                t.metrics.symbol_inline,
+                Weight::Medium,
+                c.accent_text,
+            ))
+            .child(div().text_role(t, Text::Label).child("Agent"))
+            .child(div().flex_1())
+            .child(
+                self.kit()
+                    .button(
+                        "store-agent-sidebar-close",
+                        "",
+                        Button::Quiet,
+                        Some("xmark"),
+                        None,
+                    )
+                    .size(px(t.metrics.control))
+                    .p(px(0.))
+                    .debug_selector(|| "store-agent-sidebar-close".into())
+                    .aria_label("Close Agent")
+                    .on_click(cx.listener(|v, _, _, cx| v.close_publish_agent(cx))),
+            );
+        let body = panel_body.unwrap_or_else(|| {
+            div()
+                .flex_1()
+                .min_h(px(0.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_color(rgb(c.muted))
+                .child("Starting Agent…")
+                .into_any_element()
+        });
+        div()
+            .flex()
+            .flex_none()
+            .h_full()
+            .child(div().w(px(t.metrics.border)).bg(rgb(c.separator)))
+            .child(
+                div()
+                    .id("store-publish-agent-sidebar")
+                    .debug_selector(|| "store-publish-agent-sidebar".into())
+                    .flex()
+                    .flex_none()
+                    .w(px(animated_width))
+                    .h_full()
+                    .overflow_hidden()
+                    .bg(rgb(c.panel))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_none()
+                            .w(px(target_width))
+                            .h_full()
+                            .child(header)
+                            .child(self.kit().separator())
+                            .child(body),
+                    ),
+            )
+            .into_any_element()
     }
 
     fn publish_preview(
@@ -1036,7 +1359,6 @@ impl StoreWindow {
                 name,
                 &draft.tagline,
                 div().child(meta),
-                false,
                 div(),
                 mock_get.into_any_element(),
             )
@@ -1096,6 +1418,7 @@ impl StoreWindow {
                         .flex()
                         .items_center()
                         .gap(px(t.space.sm))
+                        .min_w(px(0.))
                         .text_color(rgb(c.muted))
                         .child(self.kit().symbol(
                             "checkmark.shield",
@@ -1103,7 +1426,7 @@ impl StoreWindow {
                             Weight::Semibold,
                             color,
                         ))
-                        .child(trust),
+                        .child(div().flex_1().min_w(px(0.)).child(trust)),
                 )
                 .into_any_element()
         };
@@ -1138,27 +1461,15 @@ impl StoreWindow {
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(t.space.sm))
+                    .justify_end()
                     .pb(px(t.space.lg))
-                    .child(
-                        div()
-                            .text_role(t, Text::Caption)
-                            .text_color(rgb(c.muted))
-                            .child("LIVE PREVIEW"),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .text_role(t, Text::Caption)
-                            .text_color(rgb(c.muted))
-                            .child("Updates as you type"),
-                    )
                     .child(segments),
             )
             .child(
                 div()
                     .p(px(t.space.lg))
                     .corner(t, t.radius.xl)
+                    .overflow_hidden()
                     .bg(rgb(c.window))
                     .border_color(rgb(c.separator))
                     .border(px(t.metrics.border))
@@ -1182,9 +1493,6 @@ impl PublishPage {
         } else {
             PublishPhase::Editing
         };
-        if failed {
-            page.visible_lines.insert("Access-index.ts:1".into());
-        }
         page
     }
 }
@@ -1202,4 +1510,8 @@ fn store_publish_check_count_controls_submission() {
     assert_eq!(Check::Secrets.failures(plan, &problems), 0);
     assert!(PublishPhase::Editing.closable());
     assert!(!PublishPhase::Publishing.closable());
+    let prompt = publish_fix_prompt("Spectrum", "spectrum", plan, &problems);
+    assert!(prompt.contains("Spectrum"));
+    assert!(prompt.contains("sandbox"));
+    assert!(prompt.contains("index.ts:1"));
 }

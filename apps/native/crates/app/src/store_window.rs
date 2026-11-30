@@ -1419,6 +1419,7 @@ impl StoreWindow {
         self.persist_publish();
         self.publish_generation += 1;
         self.publishing = None;
+        self.transitions.set_agent_sidebar(false, true);
         self.set_page(Page::MadeByYou, cx);
         self.load_library();
     }
@@ -1690,6 +1691,11 @@ impl StoreWindow {
             return;
         }
         if event.keystroke.key == "escape" {
+            if self.publishing.as_ref().is_some_and(|p| p.agent_open) {
+                cx.stop_propagation();
+                self.close_publish_agent(cx);
+                return;
+            }
             if self.publishing.is_some() {
                 cx.stop_propagation();
                 self.close_publish(cx);
@@ -2412,9 +2418,6 @@ impl StoreWindow {
         let action_id = format!("{id}-action");
         let item = listing.clone();
         let slug = item.slug.clone();
-        let featured = matches!(&self.shelves, Load::Ready(shelves) if shelves.iter().any(|s| {
-            s.id == "featured" && s.listings.iter().any(|l| l.repo_id == listing.repo_id)
-        }));
         let action = self.listing_action(listing, false);
         let label = match action {
             DetailAction::Install => "Get",
@@ -2513,7 +2516,6 @@ impl StoreWindow {
                             )),
                     )
                 }),
-            featured,
             div().child(format!("{} installs", short_count(listing.install_count))),
             action,
         )
@@ -2533,7 +2535,6 @@ impl StoreWindow {
         name: &str,
         tagline: &str,
         meta: Div,
-        featured: bool,
         count: Div,
         action: AnyElement,
     ) -> Stateful<Div> {
@@ -2558,26 +2559,9 @@ impl StoreWindow {
                     .gap(px(t.space.hair))
                     .child(
                         div()
-                            .flex()
-                            .items_center()
-                            .gap(px(t.space.sm))
-                            .child(
-                                div()
-                                    .truncate()
-                                    .text_role(t, Text::Heading)
-                                    .child(name.to_owned()),
-                            )
-                            .when(featured, |d| {
-                                d.child(
-                                    div()
-                                        .rounded_full()
-                                        .px(px(t.space.xs))
-                                        .bg(rgb(c.accent_wash))
-                                        .text_role(t, Text::Caption)
-                                        .text_color(rgb(c.accent_text))
-                                        .child("PICK"),
-                                )
-                            }),
+                            .truncate()
+                            .text_role(t, Text::Heading)
+                            .child(name.to_owned()),
                     )
                     .when(!tagline.is_empty(), |d| {
                         d.child(
@@ -3121,7 +3105,6 @@ impl StoreWindow {
                         div()
                             .child(problem.unwrap_or(kind_label(category)).to_owned())
                             .when(problem.is_some(), |d| d.text_color(rgb(t.colors.warning))),
-                        false,
                         self.version_text(item.version.clone()),
                         action,
                     )
@@ -4795,12 +4778,43 @@ impl StoreWindow {
 
     pub(crate) fn store_capture_publish(&mut self, failed: bool, in_list: bool, progress: bool) {
         self.page = Page::MadeByYou;
+        self.transitions.set_agent_sidebar(false, true);
         self.publishing = Some(PublishPage::fixture(
             &self.services.profile,
             failed,
             in_list,
             progress,
         ));
+    }
+
+    pub(crate) fn store_capture_publish_agent(
+        &mut self,
+        view: Entity<crate::v4_view::SurfaceView>,
+        cx: &mut Context<Self>,
+    ) -> String {
+        self.store_capture_publish(true, false, false);
+        self.open_publish_agent(cx);
+        self.transitions.set_agent_sidebar(true, true);
+        let prompt = self
+            .publishing
+            .as_ref()
+            .and_then(|p| p.agent_prompt.clone())
+            .unwrap_or_default();
+        if let Some(page) = &mut self.publishing {
+            page.test_agent_view = Some(view);
+        }
+        cx.notify();
+        prompt
+    }
+
+    pub(crate) fn store_publish_agent_open(&self) -> bool {
+        self.publishing.as_ref().is_some_and(|p| p.agent_open)
+    }
+
+    pub(crate) fn store_publish_agent_prompt(&self) -> Option<&str> {
+        self.publishing
+            .as_ref()
+            .and_then(|p| p.agent_prompt.as_deref())
     }
 
     pub(crate) fn store_capture_owner(&mut self, listing: Listing, cx: &mut Context<Self>) {

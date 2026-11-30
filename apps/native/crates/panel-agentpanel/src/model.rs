@@ -596,6 +596,21 @@ impl Panel {
         s.slash.changed();
         Ok(&mut s.draft)
     }
+    /// Replaces a thread's composer draft from the host (without sending) and
+    /// advances `composer_epoch` so the open composer view adopts the new text.
+    pub fn set_draft_text(&mut self, id: &str, text: &str, now: u64) -> Result<()> {
+        let s = self
+            .sessions
+            .get_mut(id)
+            .ok_or_else(|| Error::UnknownId(id.into()))?;
+        if s.applying {
+            return Err(Error::Busy);
+        }
+        s.slash.changed();
+        s.draft.set_text(text, now)?;
+        s.composer_epoch += 1;
+        Ok(())
+    }
     pub(crate) fn session_mut(&mut self, id: &str) -> Result<&mut Session> {
         self.sessions
             .get_mut(id)

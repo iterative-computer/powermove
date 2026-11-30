@@ -47,8 +47,7 @@ Publish pull-down.
   Name) using the system pop-up/menu.
 - Rows (full content width, row hover = subtle filled background, no dividers):
   - 160×90 preview tile (radius per tokens).
-  - Name (row title), optional **PICK** tag when the listing is in the server's featured
-    shelf; tagline; meta line "Kind · maker" + verified seal.
+  - Name (row title); tagline; meta line "Kind · maker" + verified seal.
   - Installs column, right-aligned, fixed width ("2.4k installs").
   - Action slot, fixed width, right-aligned: **Get** (secondary pill; the hovered row's Get uses
     the accent), "✓ Installed", **Update**, **Turn On**, or a progress label while busy
@@ -129,12 +128,14 @@ Left column (form, scrolls):
 
 Footer (pinned at the bottom of the left column):
 - Check rows: **Runs in the sandbox**, **Access**, **Secrets** — each with status icon
-  (spinner while checking, ok, problem) and one plain-language line.
-- A failing check expands in place into a problem card: title ("Doesn't run in the sandbox
-  yet"), a plain explanation, the code location in mono ("render.js:42 readFile(…)") when the
-  check reports one, and actions **Fix with Agent** (only if the app can hand the problem to
-  the agent today) and **Show the code**. Undeclared permissions get **Declare it**; possible
-  secrets keep today's remove / "Why it's safe" waiver.
+  (spinner while checking, ok) and one plain-language line when passing.
+- When one or more checks fail, they unify into one concise error card listing each issue
+  with its mono code location (`file:line`) when available, a primary **Fix with Agent**
+  button, optional one-click **Declare it** for undeclared permissions, and **Check again**.
+  Possible secret waivers keep their "Why it's safe" input inside the card.
+- Clicking **Fix with Agent** animates in a dismissible right-hand Agent sidebar hosting the
+  editor's Agent panel and composer (with model, reasoning effort, and access pickers),
+  pre-filled with a concise prompt fixing the issue(s) without sending automatically.
 - Licence line ("Shared under the MIT licence, so anyone can install and fork it. You can edit
   the listing or take it down later.") and the primary button **Publish 1.0** (accent).
   While blocked: disabled, label "Fix N thing(s) to publish", and the licence line becomes
@@ -143,7 +144,7 @@ Footer (pinned at the bottom of the left column):
   the human check (first publish) and native confirmation stay as the platform requires.
 
 Right column (preview, darker field):
-- "LIVE PREVIEW · Updates as you type" + segmented control: Your page | In the list.
+- Segmented control: Your page | In the list.
 - Your page: the extension page header + preview tile as it will look, bound live to the form
   fields; trust line reflects the check state (problem → "Sandbox check needs a fix. Nobody
   sees this page until it passes.").

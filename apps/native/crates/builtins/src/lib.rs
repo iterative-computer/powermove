@@ -912,6 +912,44 @@ impl Builtins {
         link.touch();
         Ok(effect.is_some())
     }
+    /// Opens a fresh Agent thread with `prompt` pre-filled in the composer
+    /// (without sending), so the user can pick model, reasoning effort, and
+    /// access before sending. Call it off the main thread.
+    pub fn draft_agent_prompt(&self, prompt: &str) -> std::result::Result<(), String> {
+        let closed = || "Open the Agent panel first.".to_owned();
+        let failed = |e: pm_panel_agentpanel::Error| format!("{e:?}");
+        let (agent, link) = {
+            let backend = self.backend("agent").map_err(|_| closed())?;
+            let backend = backend.shared();
+            let agent = backend.native.agent.clone().ok_or_else(closed)?;
+            (agent, backend.native.agent_link.clone())
+        };
+        let now = agent_host::now_ms();
+        {
+            let mut state = agent.shared();
+            let thread = state
+                .panel
+                .new_thread(&pm_kernel::new_id("agent-thread"), now)
+                .map_err(failed)?;
+            state
+                .panel
+                .set_draft_text(&thread, prompt, now)
+                .map_err(failed)?;
+            state
+                .panel
+                .save(
+                    &mut models::KernelStore::new(
+                        self.broker.kernel.clone(),
+                        self.broker.application,
+                    ),
+                    now,
+                )
+                .map_err(failed)?;
+        }
+        link.touch();
+        link.publish_now();
+        Ok(())
+    }
     /// Main's orchestrator tools for the run named by `agentRunId` (its MCP
     /// session's `--agent-run`): subagent tasks and run watches, through this
     /// window's Agent panel runs. Call it off the main thread.
