@@ -132,6 +132,7 @@ fn scene(c: &Value) -> Option<((u32, u32), CoverageScene)> {
                         out_y: q.get("outY").map_or(0.0, num),
                     })
                     .collect(),
+                ..PathValues::default()
             },
         });
         colors.push(PathColors {

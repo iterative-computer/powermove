@@ -917,7 +917,7 @@ fn editable_path_paints_linear_dashed_stroke_and_radial_even_odd_fill() {
     let d = json!({
         "fillRule":"evenodd",
         "paths":[{
-            "id":"badge","p":{"path":{"v":geometry,"kf":[]},"strokeWidth":{"v":6},"fillEnabled":{"v":true}},
+            "id":"badge","p":{"path":ch(geometry),"strokeWidth":ch(json!(6)),"fillEnabled":ch(json!(true))},
             "strokeStyle":{"cap":"butt","join":"bevel","dashArray":[12,8]},
             "fillPaint":{"kind":"radial","x1":0,"y1":0,"radius":90,"stops":[{"position":0,"color":"#ffffff"},{"position":1,"color":"#0000ff"}]},
             "strokePaint":{"kind":"linear","x1":-90,"x2":90,"stops":[{"position":0,"color":"#ff0000"},{"position":1,"color":"#00ff00"}]}
