@@ -74,7 +74,9 @@ Section order: Layer header · (Edit points only) Point · Path · Fill · Strok
 Transform · Effects. Animatable rows carry the standard keyframe diamond in the trailing slot.
 
 - **Point** (only in Edit points, accent-washed background): "Point 3 of 5" + ⇥ hint; X / Y
-  (composition px); Mirroring segmented control `None | Angle | Angle & length`; Corner radius
+  (composition px) **with a keyframe diamond** — point position is keyframable: clicking it keys
+  the point's position at the current time (stored as a Path keyframe; the Path row can expand
+  into per-point position rows for per-point timing); Mirroring segmented control `None | Angle | Angle & length`; Corner radius
   (per point, rounds that corner). Multi-select shows mixed values.
 - **Path**: one row "Path" with diamond, "keyframe n of m", ‹ › to jump between keys. Ghosts
   segmented `Off | Previous | Both` (per layer, view-only). Actions: `Close` (or `Open`),
@@ -95,7 +97,8 @@ Transform · Effects. Animatable rows carry the standard keyframe diamond in the
 - **Source** (groups that came from an SVG, frame 3b): file tile "mark.svg · Linked · watching
   for changes", `Update from file`, `Ungroup`, note "Updating keeps your keyframes. Shapes are
   matched by their SVG id."
-- **Import notes**: count badge (warning colour) + bullet list of what didn't map 1:1.
+- **No Import notes UI** (owner decision 2026-11-29). Elements that don't map are skipped; the
+  list is kept in data and returned to agents/MCP, never shown as a panel section or toast count.
 
 ## 5. Animating paths (frame 4)
 
@@ -141,6 +144,9 @@ Procedural, live, stackable modifiers evaluated in the engine in stack order:
 | Twist | Angle °, Centre |
 | Repeater | Copies, Offset (x, y, rotation, scale), Fade start → end %, Delay (frames per copy) |
 
+Repeater card layout: Fade renders on ONE line as `Fade 100% → 15%` (two scrub values, arrow in
+the UI font, never wrapping); Delay sits beside it.
+
 - Wiggle is time-driven and deterministic per seed (same frame → same shape, export-safe).
 - Timeline: live animators show a thin green wave line on their row ("live, no keys needed");
   keyed parameters show normal keys.
@@ -160,20 +166,20 @@ Procedural, live, stackable modifiers evaluated in the engine in stack order:
 - Drop target overlay while dragging over the viewer: dashed accent outline of the composition
   plus a raised card "Drop to add <file> as editable shapes" / "Hold ⌥ to add it as a flat image
   instead".
-- Toast after import: "<file> → a group of N editable shapes[, gradient kept]" · "k notes" ·
-  `Use as image` (one-click replace, one undo step).
+- Toast after import: "<file> → a group of N editable shapes[, gradient kept]" ·
+  `Use as image` (one-click replace, one undo step). No notes count.
 - Mapped: path, rect (incl. rx/ry), circle, ellipse, line, polyline, polygon, g, use/defs
   (inlined), transforms (kept on the group/layer, not baked, where representable), fill and
   stroke colour + opacity, linear and radial gradients (fill and stroke), stroke width,
   caps, joins, miter limit, dash array + offset, fill-rule (even-odd), clip-path → mask on the
   layer, `<style>` CSS classes and inline style attributes, opacity, display/visibility.
-- Not mapped → an import note (never silent): text (note suggests outlining), filters
+- Not mapped → recorded in the group's import report (data + agent/MCP result only, no UI): text (note suggests outlining), filters
   (drop shadow → Drop Shadow effect when possible, else note), patterns, masks with luminance,
   embedded images, animations (SMIL).
 - The group keeps a **source link** (path + content hash). The app watches the file; when it
   changes, the Source section shows "Changed on disk". `Update from file` re-imports and swaps
   geometry/paint per child matched by SVG id, keeping all keyframes and animators. Unmatched new
-  ids are added; removed ids are reported in import notes and kept (hidden) until the user
+  ids are added; removed ids are listed in the import report and kept (hidden) until the user
   deletes them.
 
 ## 9. Shortcuts (frame 5)
