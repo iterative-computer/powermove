@@ -216,6 +216,18 @@ impl PathContext {
             .collect()
     }
 
+    fn point(&self, reference: &str) -> Option<(usize, usize, &PathPoint)> {
+        let (contour, id) = reference.split_once('.')?;
+        let contour: usize = contour.parse().ok()?;
+        points(self.geometry.as_ref()?)
+            .enumerate()
+            .find_map(|(index, (stored_contour, point))| {
+                (stored_contour == contour
+                    && point.id.as_ref().and_then(|id| id.as_str()) == Some(id))
+                .then_some((index, stored_contour, point))
+            })
+    }
+
     fn selected_contour(&self, fact: &Value) -> usize {
         if self.editing {
             self.selected_points(fact)
@@ -343,8 +355,10 @@ impl Properties {
         if scope != self.vector_point_scope {
             self.vector_point_scope = scope;
             self.vector_point_generation += 1;
-            self.handles
-                .retain(|id, _| !id.starts_with("vector-control.point."));
+            self.handles.retain(|id, _| {
+                !id.starts_with("vector-control.point.")
+                    && !id.starts_with("vector-control.path-point.")
+            });
         }
         self.vector_edit = selection.clone();
     }
@@ -527,41 +541,21 @@ impl Properties {
             [] => "Point".into(),
             points => format!("{} points selected", points.len()),
         };
-        let coordinates = |matrix, axis: usize| {
-            mixed(selected.iter().map(|(_, _, point)| {
-                composition_point(
-                    matrix,
-                    [point.x.unwrap_or_default(), point.y.unwrap_or_default()],
-                )[axis]
-            }))
-        };
         let mut rows = Vec::new();
         if !selected.is_empty() {
-            let control = if let Some(matrix) = matrix(&self.vector_edit)
-                && let (Some((x, mixed_x)), Some((y, mixed_y))) =
-                    (coordinates(matrix, 0), coordinates(matrix, 1))
-            {
-                let disabled = path_point(matrix, [x, y]).is_none();
-                let axes = [("point.x", "X", x, mixed_x), ("point.y", "Y", y, mixed_y)].map(
-                    |(id, axis, value, mixed)| json!({
-                        "axis":axis,"unit":"px","value":value,"step":1,"precision":2,"mixed":mixed,
-                        "disabled":disabled,"binding":self.point_lease(&format!("vector-control.{id}")),
-                    }),
-                );
-                json!({"kind":"number","axes":axes})
-            } else {
-                json!({"kind":"status","value":"—"})
-            };
             let at_key = context.channel.as_ref().is_some_and(|channel| {
                 path_keys(channel, time, context.layer_start, |_| false)
                     .current
                     .is_some()
             });
-            rows.push(json!({
-                "id":"vector-point.position","label":"Position","keyTrailing":true,"pointPosition":true,
-                "locked":locked,"animation":if at_key {"key-at-playhead"} else {"static"},
-                "control":control,
-            }));
+            rows.push(self.point_position_row(
+                at_key,
+                locked,
+                "vector-point.position",
+                "Position",
+                "point",
+                &selected,
+            ));
         }
         if let Some((mirror, is_mixed)) = mixed(
             selected
@@ -592,6 +586,45 @@ impl Properties {
             ));
         }
         self.vector_section("vector-point", &title, rows)
+    }
+
+    fn point_position_row(
+        &mut self,
+        at_key: bool,
+        locked: bool,
+        id: &str,
+        label: &str,
+        binding: &str,
+        selected: &[(usize, usize, &PathPoint)],
+    ) -> Value {
+        let coordinates = |matrix, axis: usize| {
+            mixed(selected.iter().map(|(_, _, point)| {
+                composition_point(
+                    matrix,
+                    [point.x.unwrap_or_default(), point.y.unwrap_or_default()],
+                )[axis]
+            }))
+        };
+        let control = if let Some(matrix) = matrix(&self.vector_edit)
+            && let (Some((x, mixed_x)), Some((y, mixed_y))) =
+                (coordinates(matrix, 0), coordinates(matrix, 1))
+        {
+            let disabled = path_point(matrix, [x, y]).is_none();
+            let axes = [("x", "X", x, mixed_x), ("y", "Y", y, mixed_y)].map(
+                |(id, axis, value, mixed)| json!({
+                    "axis":axis,"unit":"px","value":value,"step":1,"precision":2,"mixed":mixed,
+                    "disabled":disabled,"binding":self.point_lease(&format!("vector-control.{binding}.{id}")),
+                }),
+            );
+            json!({"kind":"number","axes":axes})
+        } else {
+            json!({"kind":"status","value":"—"})
+        };
+        json!({
+            "id":id,"label":label,"keyTrailing":true,"pointPosition":true,
+            "locked":locked,"animation":if at_key {"key-at-playhead"} else {"static"},
+            "control":control,
+        })
     }
 
     fn vector_path(
@@ -690,6 +723,31 @@ impl Properties {
             })
         {
             actions.push(action("morph-picker", "Morph to…"));
+        }
+        if context.editing
+            && let Some(geometry) = &context.geometry
+        {
+            let id = "vector-path-positions";
+            let collapsed = self.collapsed.get(id).copied().unwrap_or(true);
+            let mut rows = Vec::new();
+            if !collapsed {
+                for (index, (contour, point)) in points(geometry).enumerate() {
+                    let Some(point_id) = point.id.as_ref().and_then(|id| id.as_str()) else {
+                        continue;
+                    };
+                    let reference = format!("{contour}.{point_id}");
+                    rows.push(self.point_position_row(
+                        current.is_some(),
+                        locked,
+                        &format!("vector-path.position.{reference}"),
+                        &format!("Point {}", index + 1),
+                        &format!("path-point.{reference}"),
+                        &[(index, contour, point)],
+                    ));
+                }
+            }
+            section["vectorDisclosure"] = self.vector_section(id, "Point positions", rows);
+            section["vectorDisclosure"]["collapsed"] = json!(collapsed);
         }
         section["vectorActions"] = json!(actions);
         Ok(section)
@@ -1314,13 +1372,16 @@ impl Properties {
         model: &mut Inspector,
         caller: Caller,
         time: f64,
+        point: Option<&str>,
     ) -> Result<Request, String> {
         let layer_id = self.vector_layer(model)?;
         let context = PathContext::read(self, model, &layer_id, time).ok_or("Choose a path")?;
-        if !context.editing
-            || context.selected_points(&self.vector_edit).is_empty()
-            || !model.editable(&layer_id)
-        {
+        let empty = if let Some(point) = point {
+            context.point(point).is_none()
+        } else {
+            context.selected_points(&self.vector_edit).is_empty()
+        };
+        if !context.editing || empty || !model.editable(&layer_id) {
             return Err("Select editable points to key their position".into());
         }
         Ok(transaction(
@@ -1640,11 +1701,21 @@ impl Properties {
                 .filter(|v| v.is_finite())
                 .ok_or("Enter a number")
         };
-        let command = if let Some(field) = control.strip_prefix("point.") {
+        let direct = control
+            .strip_prefix("path-point.")
+            .and_then(|row| row.rsplit_once('.'));
+        let point_field = control
+            .strip_prefix("point.")
+            .map(|field| (None, field))
+            .or_else(|| direct.map(|(reference, field)| (Some(reference), field)));
+        let command = if let Some((reference, field)) = point_field {
             if !context.editing {
                 return Err("Enter Edit points first".into());
             }
-            let selected = context.selected_points(&self.vector_edit);
+            let selected = match reference {
+                Some(reference) => context.point(reference).into_iter().collect(),
+                None => context.selected_points(&self.vector_edit),
+            };
             let matrix = matrix(&self.vector_edit);
             let mut edits = Vec::new();
             for (_, contour, point) in selected {

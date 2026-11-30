@@ -138,7 +138,7 @@ mod tests {
 
     fn model() -> TimelineModel {
         let root = pm_model::json::parse(r#"{
-          "id":"p","compId":"c","w":100,"h":100,"fps":30,"dur":8,"comps":{},"assets":{},
+          "id":"p","w":100,"h":100,"fps":30,"dur":8,"comps":{},"assets":{},
           "layers":[
             {"id":"a","type":"shape","from":1,"dur":6,"collapsed":false,
              "d":{"paths":[{"id":"outline","vertices":[{"id":"v1","p":{"x":{"v":0,"kf":[{"i":"old","t":1,"v":10}]}}}],
@@ -161,6 +161,7 @@ mod tests {
         };
         let mut model = TimelineModel::default();
         model.index = Arc::new(TimelineIndex::from_snapshot(&snapshot));
+        assert!(model.index.has_composition());
         model.selection = Selection::from_parts(
             vec!["a".into()],
             vec!["to".into()],

@@ -123,6 +123,44 @@ fn vector_panels_point_position_keys_whole_path_and_multi_edit_is_atomic() {
     let position = &section(&after_undo, "vector-point")["rows"][0];
     assert_eq!(position["control"]["axes"][0]["value"], 88.);
     assert_eq!(position["animation"], "key-at-playhead");
+    assert_eq!(
+        section(&after_undo, "vector-path")["vectorDisclosure"]["collapsed"],
+        true
+    );
+    properties
+        .intent(
+            &mut inspector,
+            Caller::native(),
+            &json!({
+                "type":"collapse","section":"vector-path-positions","collapsed":false,
+            }),
+            0.5,
+        )
+        .unwrap();
+    let expanded = properties.snapshot(&mut inspector, 0.5, false).unwrap();
+    let positions = section(&expanded, "vector-path")["vectorDisclosure"]["rows"]
+        .as_array()
+        .unwrap();
+    assert_eq!(positions.len(), 2);
+    assert_eq!(positions[1]["id"], "vector-path.position.0.p2");
+    let one_point_handle = positions[1]["control"]["axes"][0]["binding"]["handle"]
+        .as_str()
+        .unwrap();
+    let one_point = properties
+        .write(
+            &mut inspector,
+            Caller::native(),
+            one_point_handle,
+            100.0.into(),
+            0.5,
+        )
+        .unwrap();
+    assert!(
+        matches!(&one_point.call, Call::Transact { body: WriteBody::Commands(commands), .. }
+        if matches!(&commands[..], [Command::Vector(VectorCommand::EditPath {
+            edit: PathEdit::EditPoints(edits), ..
+        })] if edits.len() == 1 && edits[0].point_id == "p2"))
+    );
     let old_handle = position["control"]["axes"][0]["binding"]["handle"]
         .as_str()
         .unwrap();

@@ -3686,8 +3686,11 @@ impl Properties {
         if intent["type"] == "vector-action" {
             return self.vector_intent(model, caller, intent, time);
         }
-        if intent["type"] == "key" && intent["row"] == "vector-point.position" {
-            return self.key_vector_points(model, caller, time).map(Some);
+        if intent["type"] == "key" && let Some(row) = intent["row"].as_str() {
+            let point = row.strip_prefix("vector-path.position.");
+            if row == "vector-point.position" || point.is_some() {
+                return self.key_vector_points(model, caller, time, point).map(Some);
+            }
         }
         if (intent["type"] == "key" && intent["removeAnimation"] != true
             || intent["action"] == "add-key")

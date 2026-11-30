@@ -265,7 +265,7 @@ fn copied_geometry(
     use pm_eval::{Comp, Evaluator, Scope, node};
     use pm_model::schema::PathGeometry;
     let root = published.snapshot.root().ok_or("Open a composition")?;
-    let open = pm_kernel::model::open_comp_id(root).ok_or("Open a composition")?;
+    let open = pm_kernel::model::render_comp_id(root).ok_or("Open a composition")?;
     let loc = pm_kernel::model::find_layer(root, &target.layer).ok_or("Path layer was removed")?;
     let comp = Comp::in_root(root, loc.comp_id.as_deref().unwrap_or(&open), 0)
         .map_err(|e| e.to_string())?;
