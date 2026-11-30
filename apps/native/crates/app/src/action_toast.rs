@@ -164,7 +164,9 @@ impl Render for ToastView {
                 .gap(px(t.space.sm))
                 .children(action_btn)
                 .child(decline);
-            kit.action_toast(message, answers)
+            // The quiet decline button carries its own inset on the right:
+            // the message gets the same, so both edges read alike.
+            kit.action_toast(message, answers).pl(px(t.space.md * 2.))
         } else if let Some(icon) = self.icon {
             let t = &kit.t;
             div()
