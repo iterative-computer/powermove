@@ -17,15 +17,15 @@ use gix::{
 use std::{
     collections::BTreeMap,
     fs,
-    io::Write,
+    os::fd::AsRawFd,
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
-    sync::{Mutex, MutexGuard},
     time::{Duration, Instant},
 };
 
 mod apply;
 pub use apply::apply;
+mod update;
 
 /// The profile folder that holds every extension's history.
 pub const FOLDER: &str = "extension-history";
@@ -34,11 +34,18 @@ pub const STORE_MARKER: &str = ".powermove-store.json";
 const BRANCH: &str = "refs/heads/main";
 /// Files larger than this are build or media output, not source.
 const MAX_FILE: u64 = 32 * 1024 * 1024;
+/// An extension bigger than this is not recorded (it is still loaded).
+const MAX_TOTAL: u64 = 256 * 1024 * 1024;
+/// Entries a change check looks at per extension before it stops.
+const MAX_ENTRIES: usize = 20_000;
 
 /// Names that are never recorded and never touched, at any depth: a
-/// developer's own repository, installed packages and Finder litter.
+/// developer's own repository, installed packages and Finder litter. Compared
+/// ignoring case, as this Mac's filesystem does (`.GIT` is `.git`).
 pub fn ignored(name: &str) -> bool {
-    matches!(name, ".git" | "node_modules" | ".DS_Store")
+    [".git", "node_modules", ".ds_store"]
+        .iter()
+        .any(|n| name.eq_ignore_ascii_case(n))
 }
 
 #[derive(Debug)]
@@ -54,17 +61,16 @@ impl From<std::io::Error> for Error {
         Self(e.to_string())
     }
 }
-fn fail(e: impl std::fmt::Display) -> Error {
-    Error(e.to_string())
+/// History storage errors never reach people or agents in its own words.
+fn fail(_: impl std::fmt::Display) -> Error {
+    Error("The extension's history couldn't be read or saved. Nothing was changed.".into())
 }
 pub type Result<T> = std::result::Result<T, Error>;
 
-/// Every history write in this process goes through one lock, so a person's
-/// saved edits are never recorded halfway through an agent's publication.
-static LOCK: Mutex<()> = Mutex::new(());
-pub fn lock() -> MutexGuard<'static, ()> {
-    LOCK.lock().unwrap_or_else(|e| e.into_inner())
-}
+/// Held while extension folders or their histories change: one per profile,
+/// across every process (the app, a headless host) and thread, so recovery,
+/// publication, Undo, Store installs and recorded saves never interleave.
+pub struct Lock(#[allow(dead_code)] fs::File);
 
 /// Who made a change.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -118,7 +124,7 @@ pub type Files = BTreeMap<String, File>;
 /// The source files of `folder`: ignored names, links, special files and
 /// oversized files are left out. A missing folder has no files.
 pub fn read_folder(folder: &Path) -> Result<Files> {
-    fn walk(dir: &Path, prefix: &str, out: &mut Files) -> Result<()> {
+    fn walk(dir: &Path, prefix: &str, out: &mut Files, total: &mut u64) -> Result<()> {
         let mut entries = fs::read_dir(dir)?.collect::<std::io::Result<Vec<_>>>()?;
         entries.sort_by_key(|e| e.file_name());
         for entry in entries {
@@ -131,8 +137,14 @@ pub fn read_folder(folder: &Path) -> Result<Files> {
             let path = format!("{prefix}{name}");
             let meta = fs::symlink_metadata(entry.path())?;
             if meta.is_dir() {
-                walk(&entry.path(), &format!("{path}/"), out)?;
+                walk(&entry.path(), &format!("{path}/"), out, total)?;
             } else if meta.is_file() && meta.len() <= MAX_FILE {
+                *total += meta.len();
+                if *total > MAX_TOTAL || out.len() >= MAX_ENTRIES {
+                    return Err(Error(
+                        "This extension is too large to keep a history of.".into(),
+                    ));
+                }
                 let data = fs::read(entry.path())?;
                 let executable = meta.permissions().mode() & 0o111 != 0;
                 out.insert(path, File { data, executable });
@@ -142,7 +154,7 @@ pub fn read_folder(folder: &Path) -> Result<Files> {
     }
     let mut out = Files::new();
     match fs::symlink_metadata(folder) {
-        Ok(meta) if meta.is_dir() => walk(folder, "", &mut out)?,
+        Ok(meta) if meta.is_dir() => walk(folder, "", &mut out, &mut 0)?,
         Ok(_) => return Err(Error("The extension folder is not a folder.".into())),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(e.into()),
@@ -154,13 +166,17 @@ pub fn read_folder(folder: &Path) -> Result<Files> {
 /// modes; no contents), to notice a saved edit without reading every file.
 pub fn stamp(folder: &Path) -> u64 {
     use std::hash::{Hash, Hasher};
-    fn walk(dir: &Path, hasher: &mut std::collections::hash_map::DefaultHasher) {
+    fn walk(dir: &Path, hasher: &mut std::collections::hash_map::DefaultHasher, left: &mut usize) {
         let Ok(entries) = fs::read_dir(dir) else {
             return;
         };
         let mut entries: Vec<_> = entries.flatten().collect();
         entries.sort_by_key(|e| e.file_name());
         for entry in entries {
+            if *left == 0 {
+                return;
+            }
+            *left -= 1;
             let name = entry.file_name();
             if ignored(&name.to_string_lossy()) {
                 continue;
@@ -173,12 +189,12 @@ pub fn stamp(folder: &Path) -> u64 {
             meta.permissions().mode().hash(hasher);
             meta.modified().ok().hash(hasher);
             if meta.is_dir() {
-                walk(&entry.path(), hasher);
+                walk(&entry.path(), hasher, left);
             }
         }
     }
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    walk(folder, &mut hasher);
+    walk(folder, &mut hasher, &mut MAX_ENTRIES.clone());
     hasher.finish()
 }
 
@@ -240,6 +256,24 @@ impl History {
     fn dir(&self, key: &str) -> PathBuf {
         self.root.join(key)
     }
+    /// Takes the profile's lock, waiting for another holder. Not re-entrant.
+    pub fn lock(&self) -> Result<Lock> {
+        fs::create_dir_all(&self.root)?;
+        let file = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(self.root.join(".lock"))?;
+        // SAFETY: flock on a descriptor this function owns.
+        while unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } != 0 {
+            let error = std::io::Error::last_os_error();
+            if error.kind() != std::io::ErrorKind::Interrupted {
+                return Err(error.into());
+            }
+        }
+        Ok(Lock(file))
+    }
     /// Every history this profile has, by key.
     pub fn keys(&self) -> Vec<String> {
         let mut keys: Vec<String> = fs::read_dir(&self.root)
@@ -265,14 +299,14 @@ impl History {
     /// (the app quit during it) is made again: it is built in a hidden folder
     /// and only renamed into place once whole.
     fn repo(&self, key: &str, folder: &Path) -> Result<gix::Repository> {
-        if let Some(repo) = self.open(key).ok().flatten() {
+        if let Some(repo) = self.open(key)? {
             self.point_at(&repo, folder)?;
             return Ok(repo);
         }
         let dir = self.dir(key);
-        if dir.exists() {
-            // Unopenable: whatever is there was never finished.
-            fs::remove_dir_all(&dir)?;
+        if fs::symlink_metadata(&dir).is_ok() {
+            // An existing history is never replaced, whatever state it is in.
+            return Err(fail("unreadable history"));
         }
         fs::create_dir_all(&self.root)?;
         let making = self.root.join(format!(".{key}.making"));
@@ -351,8 +385,9 @@ impl History {
         let repo = self.repo(key, folder)?;
         write_tree(&repo, files)
     }
-    /// Records `tree` as the newest version unless it already is. Returns the
-    /// new version's id.
+    /// Records `tree` as the newest version unless it already is (`always`
+    /// records it anyway: a publication or Undo names every extension it
+    /// touched). Returns the new version's id.
     pub fn commit(
         &self,
         key: &str,
@@ -360,10 +395,12 @@ impl History {
         tree: ObjectId,
         author: &Author,
         message: &str,
+        always: bool,
     ) -> Result<Option<ObjectId>> {
         let repo = self.repo(key, folder)?;
         let parent = head_id(&repo)?;
-        if let Some(parent) = parent
+        if !always
+            && let Some(parent) = parent
             && version(&repo, parent)?.tree == tree
         {
             return Ok(None);
@@ -401,7 +438,7 @@ impl History {
     ) -> Result<Option<ObjectId>> {
         let files = read_folder(folder)?;
         let tree = self.store(key, folder, &files)?;
-        self.commit(key, folder, tree, author, message)
+        self.commit(key, folder, tree, author, message, false)
     }
     /// Moves the newest version back to `to` (`None`: no versions), used only
     /// to roll back a publication that never finished.
@@ -598,7 +635,13 @@ pub fn sync(
     for (id, folder) in folders(roots) {
         report.extensions += 1;
         let key = key(&folder, &id);
-        let _guard = lock();
+        let _guard = match history.lock() {
+            Ok(guard) => guard,
+            Err(e) => {
+                report.failed.push((id, e.0));
+                continue;
+            }
+        };
         let (author, message) = match history.head(&key) {
             Ok(None) => first,
             _ => edit,
@@ -611,23 +654,6 @@ pub fn sync(
     }
     report.elapsed = started.elapsed();
     report
-}
-
-/// Writes `data` to `path` through a temporary sibling, so a reader never sees
-/// half a file.
-pub(crate) fn write_atomic(path: &Path, file: &File) -> std::io::Result<()> {
-    let parent = path.parent().expect("a file in a folder");
-    fs::create_dir_all(parent)?;
-    let name = path.file_name().expect("a file name").to_string_lossy();
-    let temp = parent.join(format!(".{name}.pm-writing"));
-    {
-        let mut out = fs::File::create(&temp)?;
-        out.write_all(&file.data)?;
-        out.sync_all()?;
-    }
-    let mode = if file.executable { 0o755 } else { 0o644 };
-    fs::set_permissions(&temp, fs::Permissions::from_mode(mode))?;
-    fs::rename(temp, path)
 }
 
 #[cfg(test)]

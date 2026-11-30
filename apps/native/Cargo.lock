@@ -6032,6 +6032,7 @@ name = "pm-ext-history"
 version = "0.1.0"
 dependencies = [
  "gix",
+ "libc",
  "serde_json",
  "tempfile",
 ]

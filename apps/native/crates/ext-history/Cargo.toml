@@ -10,6 +10,7 @@ publish = false
 # Object database, trees, commits and refs only: no worktree, index, network or transport.
 gix = { version = "0.90", default-features = false, features = ["sha1"] }
 serde_json = "1"
+libc = "0.2"
 
 [dev-dependencies]
 tempfile = "3"
