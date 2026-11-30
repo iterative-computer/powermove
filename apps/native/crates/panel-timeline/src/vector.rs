@@ -200,8 +200,8 @@ mod tests {
 
     struct Presenter;
     impl ModelPresenter for Presenter {
-        fn accessibility_label(&self, _: &RowId) -> String {
-            String::new()
+        fn accessibility_label(&self, row: &RowId) -> String {
+            crate::v4::row_id(row)
         }
         fn layer_label(&self, _: &crate::Layer) -> Label {
             Label::Orange
