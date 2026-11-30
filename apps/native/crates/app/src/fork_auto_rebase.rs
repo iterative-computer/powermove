@@ -7,6 +7,7 @@
 //!   or agent intervention.
 //! - True overlapping-line conflicts leave the live fork untouched so it keeps
 //!   running seamlessly on the backward-compatible v4 API instead of breaking.
+use pm_ext_history::{Author, History};
 use pm_mcp::extensions::{FORK_BASE, extension_id, merge_text};
 use serde_json::{Map, Value, json};
 use std::{
@@ -45,7 +46,7 @@ pub fn ensure_rebased_async(profile: PathBuf) {
                 }
             }
             let roots = crate::extensions::roots(&profile);
-            let report = auto_rebase_all(&roots, &builtins);
+            let report = auto_rebase_all(&roots, &builtins, &History::new(&profile));
             for (fork_id, origin) in &report.rebased {
                 eprintln!(
                     "extensions: automatically rebased fork {fork_id} onto updated {origin}"
@@ -66,7 +67,7 @@ pub fn ensure_rebased_async(profile: PathBuf) {
 
 /// Scans `roots` for user forks whose `.forked-from/` differs from the shipped
 /// `builtins` directory and atomically 3-way merges any clean updates.
-pub fn auto_rebase_all(roots: &[PathBuf], builtins: &Path) -> Report {
+pub fn auto_rebase_all(roots: &[PathBuf], builtins: &Path, history: &History) -> Report {
     let mut report = Report::default();
     let mut seen = BTreeSet::new();
     // Iterate in reverse so the winning (writable) root takes precedence.
@@ -88,7 +89,7 @@ pub fn auto_rebase_all(roots: &[PathBuf], builtins: &Path) -> Report {
             if !user_dir.join(FORK_BASE).join("manifest.json").is_file() {
                 continue;
             }
-            match auto_rebase_one(&user_dir, &fork_id, builtins) {
+            match auto_rebase_one(&user_dir, &fork_id, builtins, history) {
                 Ok(Some(RebaseOutcome::Rebased(origin))) => {
                     report.rebased.push((fork_id, origin));
                 }
@@ -126,7 +127,7 @@ fn read_tree(root: &Path, skip: Option<&str>) -> Result<Tree, String> {
         for entry in entries.flatten() {
             let name = entry.file_name();
             let name_str = name.to_string_lossy();
-            if skip.is_some_and(|s| s == name_str.as_ref()) {
+            if skip.is_some_and(|s| s == name_str.as_ref()) || pm_ext_history::ignored(&name_str) {
                 continue;
             }
             let path = entry.path();
@@ -159,18 +160,6 @@ fn read_tree(root: &Path, skip: Option<&str>) -> Result<Tree, String> {
     Ok(out)
 }
 
-fn write_tree(dest: &Path, tree: &Tree) -> Result<(), String> {
-    fs::create_dir_all(dest).map_err(|e| e.to_string())?;
-    for (rel, data) in &tree.files {
-        let path = dest.join(rel);
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-        }
-        fs::write(&path, data).map_err(|e| e.to_string())?;
-    }
-    Ok(())
-}
-
 fn manifest_map(data: Option<&Vec<u8>>) -> Result<Map<String, Value>, String> {
     let bytes = data.ok_or("missing manifest.json")?;
     match serde_json::from_slice::<Value>(bytes) {
@@ -193,6 +182,7 @@ fn auto_rebase_one(
     user_dir: &Path,
     fork_id: &str,
     builtins: &Path,
+    history: &History,
 ) -> Result<Option<RebaseOutcome>, String> {
     let base_dir = user_dir.join(FORK_BASE);
     let user = read_tree(user_dir, Some(FORK_BASE))?;
@@ -318,41 +308,49 @@ fn auto_rebase_one(
     );
     let _ = pm_compat_runner::manifest::parse(&Value::Object(manifest.clone()))?;
 
-    // Atomic swap: stage -> backup old -> promote staged -> delete backup.
-    let parent = user_dir.parent().ok_or("fork has no parent dir")?;
-    let pid = std::process::id();
-    let staged = parent.join(format!(".rebase-stage-{fork_id}-{pid}"));
-    let backup = parent.join(format!(".rebase-backup-{fork_id}-{pid}"));
-    let _ = fs::remove_dir_all(&staged);
-    let _ = fs::remove_dir_all(&backup);
-
-    let mut out_tree = Tree { files };
-    out_tree.files.remove("manifest.json");
-    if let Err(err) = (|| -> Result<(), String> {
-        write_tree(&staged, &out_tree)?;
-        write_tree(&staged.join(FORK_BASE), &current)?;
-        let manifest_bytes = format!(
-            "{}\n",
-            serde_json::to_string_pretty(&Value::Object(manifest)).map_err(|e| e.to_string())?
-        );
-        fs::write(staged.join("manifest.json"), manifest_bytes).map_err(|e| e.to_string())?;
-        Ok(())
-    })() {
-        let _ = fs::remove_dir_all(&staged);
-        return Err(err);
+    // In place, recorded files only: a developer's `.git` and `node_modules`
+    // stay. The person's edits are a version first, so the update is undoable;
+    // the manifest goes last, so an interrupted update reads as not done.
+    let existing = pm_ext_history::read_folder(user_dir).map_err(|e| e.0)?;
+    let file = |path: &str, data: Vec<u8>| pm_ext_history::File {
+        executable: existing.get(path).is_some_and(|f| f.executable),
+        data,
+    };
+    let mut target: pm_ext_history::Files = files
+        .into_iter()
+        .filter(|(rel, _)| rel != "manifest.json")
+        .map(|(rel, data)| (rel.clone(), file(&rel, data)))
+        .collect();
+    for (rel, data) in current.files {
+        let rel = format!("{FORK_BASE}/{rel}");
+        target.insert(rel.clone(), file(&rel, data));
     }
-
-    fs::rename(user_dir, &backup).map_err(|e| {
-        let _ = fs::remove_dir_all(&staged);
-        e.to_string()
-    })?;
-    if let Err(err) = fs::rename(&staged, user_dir) {
-        // Restore original fork immediately if promotion fails.
-        let _ = fs::rename(&backup, user_dir);
-        let _ = fs::remove_dir_all(&staged);
-        return Err(err.to_string());
-    }
-    let _ = fs::remove_dir_all(&backup);
+    let manifest_bytes = format!(
+        "{}\n",
+        serde_json::to_string_pretty(&Value::Object(manifest)).map_err(|e| e.to_string())?
+    );
+    let _guard = pm_ext_history::lock();
+    let key = pm_ext_history::key(user_dir, fork_id);
+    history
+        .record(&key, user_dir, &Author::person(None), "Edited on this Mac")
+        .map_err(|e| e.0)?;
+    let mut owned = existing.clone();
+    owned.remove("manifest.json");
+    pm_ext_history::apply(user_dir, &owned, &target).map_err(|e| e.0)?;
+    let mut whole = target.clone();
+    whole.insert(
+        "manifest.json".into(),
+        file("manifest.json", manifest_bytes.into_bytes()),
+    );
+    pm_ext_history::apply(user_dir, &target, &whole).map_err(|e| e.0)?;
+    history
+        .record(
+            &key,
+            user_dir,
+            &Author::app(),
+            &format!("Updated to the shipped {origin} {current_version}"),
+        )
+        .map_err(|e| e.0)?;
     Ok(Some(RebaseOutcome::Rebased(format!(
         "{origin}@{current_version}"
     ))))
@@ -415,8 +413,10 @@ mod tests {
         write(&shipped, "manifest.json", &builtin_manifest("timeline", "1.1.0"));
         write(&shipped, "index.tsx", new_shipped);
         write(&shipped, "helper.ts", "export const v = 2;\n");
+        // A developer's own repository in the fork stays as it is.
+        write(&fork.join(".git"), "config", "[remote \"origin\"]\n");
 
-        let report = auto_rebase_all(&[root.clone()], &builtins);
+        let report = auto_rebase_all(&[root.clone()], &builtins, &History::new(tmp.path()));
         assert_eq!(
             report.rebased,
             vec![("timeline-custom".into(), "timeline@1.1.0".into())]
@@ -441,8 +441,21 @@ mod tests {
             new_shipped
         );
 
+        assert_eq!(
+            fs::read_to_string(fork.join(".git/config")).unwrap(),
+            "[remote \"origin\"]\n"
+        );
+        // The update is Powermove's version, on top of the person's.
+        let log = History::new(tmp.path())
+            .log("local~timeline-custom", 10)
+            .unwrap();
+        assert_eq!(log.len(), 2);
+        assert_eq!(log[0].author, "Powermove");
+        assert_eq!(log[0].message, "Updated to the shipped timeline 1.1.0");
+        assert_eq!(log[1].author, "You");
+
         // Second run is a clean O(1) no-op.
-        let second = auto_rebase_all(&[root], &builtins);
+        let second = auto_rebase_all(&[root], &builtins, &History::new(tmp.path()));
         assert!(second.rebased.is_empty());
         assert!(second.conflicts.is_empty());
     }
@@ -462,7 +475,7 @@ mod tests {
         write(&shipped, "manifest.json", &builtin_manifest("timeline", "1.1.0"));
         write(&shipped, "index.tsx", "const a = 99;\n");
 
-        let report = auto_rebase_all(&[root], &builtins);
+        let report = auto_rebase_all(&[root], &builtins, &History::new(tmp.path()));
         assert!(report.rebased.is_empty());
         assert_eq!(
             report.conflicts,
