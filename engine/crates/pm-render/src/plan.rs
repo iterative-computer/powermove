@@ -358,6 +358,7 @@ pub struct Build<'r> {
     /// Interactive viewer group focus: only this group and its descendants
     /// draw at the top composition level (`precomp_depth == 0`).
     focus_group: Option<String>,
+    point_edit_layer: Option<String>,
 }
 
 use crate::pass_facts::PassFacts;
@@ -495,6 +496,7 @@ pub struct BuildOptions {
     pub compat_probe_only: bool,
     /// Interactive viewer group focus (`RenderRequest::focus_group`).
     pub focus_group: Option<String>,
+    pub point_edit_layer: Option<String>,
 }
 
 /// A bounded source-local material canvas, without its receiving model.
@@ -643,6 +645,7 @@ pub(crate) fn build_reusing<'r>(
                 read_ahead: options.read_ahead,
                 camera_preview: options3d.plane_camera.is_some(),
                 focus_group: options.focus_group.clone(),
+                point_edit_layer: options.point_edit_layer.clone(),
             },
             !options.final_output && options.sampling == crate::sampling::Sampling::Playback
                 && options3d.plane_camera.is_some(),
@@ -688,6 +691,7 @@ pub(crate) fn build_reusing<'r>(
         plane_draw: None,
         raster_projection: None,
         focus_group: options.focus_group,
+        point_edit_layer: options.point_edit_layer,
     };
     let mut scope = Scope::new(ev, root_comp, project);
     scope.view_camera = b.options3d.plane_camera;
@@ -1001,16 +1005,23 @@ pub(crate) fn comp_pass<'d>(
                 && (facts.group_outside(layer, at)
                     || (statically_disabled(layer) && facts.has_group_span(layer)))
         };
+        let point_edit = point_edit_target(scope, b);
         let compute = |s: &mut Scope<'_, 'd>, groups: &mut Vec<&'d Node>| {
             s.compositing_layers_with(&all, &facts.owners, parent_id.as_ref(), &mut |s, l| {
                 groups.push(l);
                 if early_boundary(l, time) {
                     return Ok(true);
                 }
+                if let Some(selected) = point_edit
+                    && point_edit_branch_opacity(s, selected, l)? < 1.
+                {
+                    return Ok(true);
+                }
                 s.group_creates_compositing_boundary(l, time, blur_on, &known)
             })
         };
         let result = if b.can_reuse_draws()
+            && point_edit.is_none()
             && b.matte_depth == 0
             && let Some(reuse) = b.reuse.as_deref_mut().filter(|r| r.geometry_active)
         {
@@ -1238,6 +1249,43 @@ fn group_contains_id<'d>(
     Ok(false)
 }
 
+/// Dim an unselected branch once, even when it contains a nested group.
+fn point_edit_opacity<'d>(
+    scope: &mut Scope<'_, 'd>,
+    b: &Build<'_>,
+    layer: &'d Node,
+) -> JsResult<f64> {
+    let Some(selected) = point_edit_target(scope, b) else { return Ok(1.); };
+    point_edit_branch_opacity(scope, selected, layer)
+}
+
+fn point_edit_target<'d>(scope: &mut Scope<'_, 'd>, b: &Build<'_>) -> Option<&'d Node> {
+    if b.precomp_depth != 0 || b.matte_depth != 0 || b.material.is_some() {
+        return None;
+    }
+    let id = b.point_edit_layer.as_deref()?;
+    let &(index, _) = scope.layer_index().strings.get(&JsString::from(id))?;
+    scope.layers().get(index)
+}
+
+fn point_edit_branch_opacity<'d>(
+    scope: &mut Scope<'_, 'd>, selected: &'d Node, layer: &'d Node,
+) -> JsResult<f64> {
+    if std::ptr::eq(selected, layer) {
+        return Ok(1.);
+    }
+    let keep = scope.group_ancestors(selected)?;
+    if keep.iter().any(|&group| std::ptr::eq(group, layer)) {
+        return Ok(1.);
+    }
+    for group in scope.group_ancestors(layer)? {
+        if !keep.iter().any(|&ancestor| std::ptr::eq(ancestor, group)) {
+            return Ok(1.);
+        }
+    }
+    Ok(0.3)
+}
+
 /// The draws of one pass entry, or `None` when it draws nothing.
 #[allow(clippy::too_many_arguments)]
 fn draw_layer<'d>(
@@ -1310,7 +1358,8 @@ fn draw_layer<'d>(
     let material_root = b
         .material
         .is_some_and(|m| m.in_comp(scope.comp) && m.owns(layer));
-    let alpha = if material_root {
+    let edit_opacity = point_edit_opacity(scope, b, layer)?;
+    let alpha = edit_opacity * if material_root {
         1.
     } else {
         js::clamp(scope.num(layer, "opacity", time)? / 100.0, 0.0, 1.0)
@@ -1607,7 +1656,7 @@ fn draw_layer<'d>(
                 1.
             } else {
                 js::clamp(scope.num(layer, "opacity", at)? / 100., 0., 1.)
-            } / n as f64;
+            } * edit_opacity / n as f64;
             draws.push(Draw {
                 layer: id.clone(),
                 matrix: mul(&world, &[e.width, 0., 0., e.height, e.x, e.y]),
@@ -5245,6 +5294,36 @@ mod tests {
         }
         fn gradient() -> Value {
             json!({"id": "gr", "type": "gradient", "on": true, "p": {}})
+        }
+
+        #[test]
+        fn point_edit_opacity_dims_each_unselected_branch_once() {
+            let alpha = {
+                let solid = |id, group| layer(
+                    id, "solid", json!({"w": 40, "h": 30, "color": "#fff"}), 0., group, json!([]),
+                );
+                let layers = [
+                    solid("selected", Some("owner")),
+                    solid("sibling", Some("owner")),
+                    layer("owner", "group", json!({}), 0., None, json!([])),
+                    layer("other", "group", json!({}), 0., None, json!([])),
+                    solid("child", Some("other")),
+                ];
+                let root = pm_model::json::parse(&json!({
+                    "id":"p", "compId":"c", "w":320, "h":180, "fps":30, "dur":1,
+                    "comps":{}, "layers": layers
+                }).to_string()).unwrap();
+                let document = pm_model::Document::new(Some(pm_model::canonical::canonical_project(root)), 1);
+                let comp = Comp::resolve(&document, "c").unwrap();
+                let mut evaluator = Evaluator::new();
+                let mut scope = Scope::new(&mut evaluator, &comp, &comp);
+                let selected = &scope.layers()[0];
+                let alpha: Vec<_> = scope.layers().iter().map(|layer| {
+                    point_edit_branch_opacity(&mut scope, selected, layer).unwrap()
+                }).collect();
+                alpha
+            };
+            assert_eq!(alpha, [1., 0.3, 1., 0.3, 1.]);
         }
 
         #[test]
