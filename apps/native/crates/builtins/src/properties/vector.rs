@@ -478,15 +478,15 @@ impl Properties {
         let path = PathContext::read(self, model, layer, time);
         let preset = kind == "shape" && data.and_then(|d| d.get("shape")).is_some();
         if let Some(context) = &path {
-            if context.editing {
-                sections.push(self.vector_points(context, locked, time));
+            if context.editing && let Some(point) = self.vector_points(context, locked, time) {
+                sections.push(point);
             }
             sections.push(self.vector_path(model, layer, time, context)?);
-            if context.path.address.starts_with("g.") {
-                sections.extend(self.vector_style(model, layer, time, context)?);
-            }
             if let Some(morph) = self.vector_morph(model, layer, time, context) {
                 sections.push(morph);
+            }
+            if context.path.address.starts_with("g.") {
+                sections.extend(self.vector_style(model, layer, time, context)?);
             }
         } else if preset {
             let mut section = self.vector_section("vector-path", "Path", vec![]);
@@ -530,33 +530,30 @@ impl Properties {
         Ok(sections)
     }
 
-    fn vector_points(&mut self, context: &PathContext, locked: bool, time: f64) -> Value {
+    fn vector_points(&mut self, context: &PathContext, locked: bool, time: f64) -> Option<Value> {
         let selected = context.selected_points(&self.vector_edit);
         let total = context
             .geometry
             .as_ref()
             .map_or(0, |value| points(value).count());
         let title = match selected.as_slice() {
-            [(index, _, _)] => format!("Point {} of {total}  ·  ⇥", index + 1),
-            [] => "Point".into(),
+            [(index, _, _)] => format!("Point {} of {total} · Tab for next", index + 1),
+            [] => return None,
             points => format!("{} points selected", points.len()),
         };
-        let mut rows = Vec::new();
-        if !selected.is_empty() {
-            let at_key = context.channel.as_ref().is_some_and(|channel| {
-                path_keys(channel, time, context.layer_start, |_| false)
-                    .current
-                    .is_some()
-            });
-            rows.push(self.point_position_row(
-                at_key,
-                locked,
-                "vector-point.position",
-                "Position",
-                "point",
-                &selected,
-            ));
-        }
+        let at_key = context.channel.as_ref().is_some_and(|channel| {
+            path_keys(channel, time, context.layer_start, |_| false)
+                .current
+                .is_some()
+        });
+        let mut rows = vec![self.point_position_row(
+            at_key,
+            locked,
+            "vector-point.position",
+            "Position",
+            "point",
+            &selected,
+        )];
         if let Some((mirror, is_mixed)) = mixed(
             selected
                 .iter()
@@ -585,7 +582,7 @@ impl Properties {
                 locked,
             ));
         }
-        self.vector_section("vector-point", &title, rows)
+        Some(self.vector_section("vector-point", &title, rows))
     }
 
     fn point_position_row(

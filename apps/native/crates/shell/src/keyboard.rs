@@ -359,10 +359,23 @@ mod vector_tests {
 
     #[test]
     fn vector_panel_shortcuts_yield_to_existing_commands_outside_the_panels() {
-        for (chord, panel, fallback) in [
-            ("m", "vector.morphMenu", "toggleLayerStrips"),
-            ("shift+a", "vector.addAnimator", "timeline.revealProperty:a"),
-            ("k", "vector.panelKeyPath", "shuttleStop"),
+        for (chord, first, fallbacks) in [
+            (
+                "m",
+                "vector.morphMenu",
+                &["vector.canvasMorphMenu", "toggleLayerStrips"][..],
+            ),
+            ("shift+a", "vector.addAnimator", &["timeline.revealProperty:a"][..]),
+            (
+                "k",
+                "vector.panelKeyPath",
+                &["vector.keyPath", "shuttleStop", "nextVisibleEvent"][..],
+            ),
+            ("tab", "vector.stepPoint", &["composition.flowchart"][..]),
+            ("escape", "blurField", &["vector.escape", "deselect"][..]),
+            ("enter", "text.editSelected", &["vector.enter", "renameLayer"][..]),
+            ("alt+left", "vector.jumpKey", &["nudgeKeyframes"][..]),
+            ("alt+right", "vector.jumpKey", &["nudgeKeyframes"][..]),
         ] {
             let key = Key {
                 token: 1,
@@ -375,17 +388,24 @@ mod vector_tests {
             for handled in [true, false] {
                 let mut resolver = Resolver::new();
                 assert!(matches!(resolver.submit(key.clone()).as_slice(),
-                    [Effect::Dispatch { command, .. }] if command == panel));
-                let follow_up = resolver.resolve(key.token, handled);
+                    [Effect::Dispatch { command, .. }] if command == first));
                 if handled {
-                    assert_eq!(follow_up, vec![Effect::Consumed(key.token)]);
+                    assert_eq!(resolver.resolve(key.token, true), vec![Effect::Consumed(key.token)]);
                 } else {
-                    assert!(matches!(follow_up.as_slice(),
-                        [Effect::Dispatch { command, .. }] if command == fallback));
+                    for &fallback in fallbacks {
+                        assert!(matches!(resolver.resolve(key.token, false).as_slice(),
+                            [Effect::Dispatch { command, .. }] if command == fallback));
+                    }
                 }
             }
-            let key = Key { field: true, ..key };
-            assert_eq!(Resolver::new().submit(key), vec![Effect::Replay(1)]);
+            let field = Resolver::new().submit(Key { field: true, ..key });
+            match chord {
+                "tab" => assert!(matches!(field.as_slice(),
+                    [Effect::Dispatch { command, .. }] if command == "composition.flowchart")),
+                "escape" => assert!(matches!(field.as_slice(),
+                    [Effect::Dispatch { command, .. }] if command == "blurField")),
+                _ => assert_eq!(field, vec![Effect::Replay(1)]),
+            }
         }
     }
 }

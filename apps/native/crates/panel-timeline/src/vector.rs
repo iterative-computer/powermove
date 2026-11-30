@@ -268,4 +268,22 @@ mod tests {
                 .any(|op| !op.decorative && op.id.contains("sa.w.size"))
         );
     }
+
+    #[test]
+    fn wiggle_heading_has_selection_and_lock_state_in_both_outlines() {
+        let mut model = model();
+        for mode in [crate::TimelineMode::Layers, crate::TimelineMode::Tracks] {
+            model.mode = mode;
+            let window = crate::v4::project_window(&model, 0, 64).unwrap();
+            let heading = window["window"]["rows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["label"] == "Wiggle Path · live, no keys needed")
+                .expect("Wiggle heading");
+            assert_eq!(heading["kind"], "heading");
+            assert_eq!(heading["locked"], false);
+            assert_eq!(heading["selected"], false);
+        }
+    }
 }

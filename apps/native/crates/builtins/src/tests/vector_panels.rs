@@ -56,6 +56,15 @@ fn vector_panels_point_position_keys_whole_path_and_multi_edit_is_atomic() {
     let kernel = actor.handle();
     let mut inspector = Inspector::new(kernel.published("synthetic").unwrap(), Default::default());
     let mut properties = properties::Properties::default();
+    properties.vector_selection(&json!({"layer":"a","path":"p","points":[]}));
+    let unselected = properties.snapshot(&mut inspector, 0.5, false).unwrap();
+    assert!(
+        unselected["sections"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|section| section["id"] != "vector-point")
+    );
     let edit_selection = json!({"layer":"a","path":"p",
         "matrix":[0,2,-3,0,100,200],"points":[{"contour":0,"id":"p1"},{"contour":0,"id":"p2"}]});
     properties.vector_selection(&edit_selection);
@@ -167,6 +176,11 @@ fn vector_panels_point_position_keys_whole_path_and_multi_edit_is_atomic() {
     let mut new_selection = edit_selection;
     new_selection["points"] = json!([{"contour":0,"id":"p2"}]);
     properties.vector_selection(&new_selection);
+    let snapshot = properties.snapshot(&mut inspector, 0.5, false).unwrap();
+    assert_eq!(
+        section(&snapshot, "vector-point")["title"],
+        "Point 2 of 2 · Tab for next"
+    );
     assert!(
         properties
             .write(
@@ -177,6 +191,82 @@ fn vector_panels_point_position_keys_whole_path_and_multi_edit_is_atomic() {
                 0.5
             )
             .is_err()
+    );
+}
+
+#[test]
+fn vector_panels_show_selected_morph_controls_before_paint() {
+    use pm_model::schema::{Codec, PathGeometry};
+
+    let actor = setup();
+    let kernel = actor.handle();
+    let target = PathGeometry::decode(
+        data::model(&json!({
+            "contours":[{"closed":true,"points":[
+                {"id":"a","x":0,"y":0},{"id":"b","x":10,"y":5},{"id":"c","x":0,"y":10}
+            ]}]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let command = |time, edit| {
+        VectorCommand::EditPath {
+            layer_id: "a".into(),
+            path_id: "p".into(),
+            time,
+            edit,
+        }
+        .into()
+    };
+    kernel
+        .call(
+            "synthetic",
+            Request::new(
+                Caller::native(),
+                Call::Transact {
+                    label: None,
+                    expected_revision: None,
+                    body: WriteBody::Commands(vec![
+                        command(0., PathEdit::Key),
+                        command(1., PathEdit::SetMorphGeometry { geometry: target }),
+                    ]),
+                },
+            ),
+        )
+        .wait()
+        .unwrap()
+        .unwrap();
+    let mut inspector = Inspector::new(kernel.published("synthetic").unwrap(), Default::default());
+    let layer = data::wire(&inspector.layer("a").unwrap());
+    let key = layer["d"]["paths"][0]["p"]["path"]["kf"][0]["i"]
+        .as_str()
+        .unwrap();
+    kernel
+        .call(
+            "synthetic",
+            Request::new(
+                Caller::native(),
+                pm_kernel::SelectionCall::LayerKeys(vec![("a".into(), key.into())]),
+            ),
+        )
+        .wait()
+        .unwrap()
+        .unwrap();
+
+    let mut inspector = Inspector::new(kernel.published("synthetic").unwrap(), Default::default());
+    let snapshot = properties::Properties::default()
+        .snapshot(&mut inspector, 0.5, false)
+        .unwrap();
+    let sections: Vec<_> = snapshot["sections"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|section| section["id"].as_str())
+        .collect();
+    assert!(
+        sections
+            .windows(3)
+            .any(|ids| ids == ["vector-path", "vector-morph", "vector-fill"])
     );
 }
 

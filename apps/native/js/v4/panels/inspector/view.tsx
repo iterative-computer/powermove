@@ -305,9 +305,11 @@ function AlignmentStrip({
 function Field({
   row,
   session,
+  fitSegmentLabels,
 }: {
   row: Row;
   session: InspectorSession;
+  fitSegmentLabels?: boolean;
   key?: string;
 }) {
   const control = row.control;
@@ -482,6 +484,7 @@ function Field({
       return (
         <SegmentedControl
           {...common}
+          fitContent={fitSegmentLabels}
           disabled={bound.disabled}
           mixed={control.mixed}
           value={control.value}
@@ -565,6 +568,22 @@ function Property({
   partTransform?: boolean;
   key?: string;
 }) {
+  if (
+    row.control.kind === "segmented" &&
+    ["vector-control.point.mirroring", "vector-control.morph.matching"].includes(
+      row.id,
+    )
+  ) {
+    return (
+      <div
+        id={`row:${row.id}`}
+        style={{ ...column, ...vectorInset, gap: token("metrics.pill_inset") }}
+      >
+        <text style={caption}>{row.label}</text>
+        <Field row={row} session={session} fitSegmentLabels />
+      </div>
+    );
+  }
   const disabled = !!row.locked || !!row.disabled;
   const requestMenu = (event: SurfaceEvent) =>
     session.nativeRequest({
@@ -1305,7 +1324,9 @@ function MorphTile({ shape }: { shape: MorphShape }) {
         >
           {shape.name}
         </text>
-        <text style={caption}>{shape.points} points</text>
+        <text style={{ ...caption, whiteSpace: "nowrap" }}>
+          {shape.points} points
+        </text>
       </div>
     </div>
   );

@@ -3115,7 +3115,7 @@
     "chord": "m",
     "command": "vector.canvasMorphMenu",
     "args": [],
-    "priority": 110,
+    "priority": 86,
     "in_fields": false,
     "repeat": false,
     "loose": false
@@ -3125,7 +3125,7 @@
     "chord": "escape",
     "command": "vector.escape",
     "args": [],
-    "priority": 110,
+    "priority": 86,
     "in_fields": false,
     "repeat": false,
     "loose": false
@@ -3135,7 +3135,7 @@
     "chord": "enter",
     "command": "vector.enter",
     "args": [],
-    "priority": 110,
+    "priority": 86,
     "in_fields": false,
     "repeat": false,
     "loose": false
@@ -3147,7 +3147,7 @@
     "args": [
       1
     ],
-    "priority": 110,
+    "priority": -1,
     "in_fields": false,
     "repeat": false,
     "loose": false
@@ -3169,7 +3169,7 @@
     "chord": "k",
     "command": "vector.keyPath",
     "args": [],
-    "priority": 110,
+    "priority": 86,
     "in_fields": false,
     "repeat": false,
     "loose": false
@@ -3181,7 +3181,7 @@
     "args": [
       -1
     ],
-    "priority": 110,
+    "priority": 86,
     "in_fields": false,
     "repeat": false,
     "loose": false
@@ -3193,7 +3193,7 @@
     "args": [
       1
     ],
-    "priority": 110,
+    "priority": 86,
     "in_fields": false,
     "repeat": false,
     "loose": false

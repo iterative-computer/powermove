@@ -86,6 +86,64 @@ test("Point Position's one trailing diamond drives the Path key action", async (
   }
 });
 
+test("long vector segment labels use the full row and keep their choices", async () => {
+  const state = snapshot();
+  const rows: Row[] = [
+    {
+      id: "vector-control.point.mirroring",
+      label: "Mirroring",
+      control: {
+        kind: "segmented",
+        binding: binding("mirroring"),
+        value: "angleAndLength",
+        options: [
+          { id: "none", label: "None" },
+          { id: "angle", label: "Angle" },
+          { id: "angleAndLength", label: "Angle & length" },
+        ],
+      },
+    },
+    {
+      id: "vector-control.morph.matching",
+      label: "Matching",
+      control: {
+        kind: "segmented",
+        binding: binding("matching"),
+        value: "auto",
+        options: [
+          { id: "auto", label: "Auto · added 6 points" },
+          { id: "manual", label: "Manual" },
+        ],
+      },
+    },
+  ];
+  state.sections = [
+    { id: "vector-morph", title: "Morph", collapsed: false, rows },
+  ];
+  const f = fixture(state);
+  const p = new Probe();
+  await f.session.start();
+  try {
+    await p.render(<InspectorPanel session={f.session} />);
+    for (const row of rows) {
+      const container = p.node(`row:${row.id}`);
+      const group = p.node(`value:${row.id}`);
+      expect(group.parent).toBe(container.id);
+      const options = Object.values(p.result.nodes).filter(
+        (node) => node.parent === group.id && node.props.role === "radio",
+      );
+      expect(options.length).toBe(row.id.endsWith("matching") ? 2 : 3);
+      for (const option of options) {
+        expect(option.props.style).toMatchObject({ flexShrink: 0 });
+      }
+    }
+    expect(p.result.wireDiagnostics).toEqual([]);
+  } finally {
+    await p.dispose();
+    await f.session.dispose();
+  }
+});
+
 test("Repeater Fade uses two scrub fields and a UI arrow in the same row as Delay", async () => {
   const state = snapshot();
   state.sections = [

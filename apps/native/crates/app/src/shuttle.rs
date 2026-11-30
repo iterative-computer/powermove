@@ -130,13 +130,16 @@ mod tests {
     }
 
     #[test]
-    fn the_shuttle_keys_are_tried_before_the_keys_other_meanings() {
+    fn the_shuttle_keys_are_tried_before_timeline_navigation() {
         let names = |chord: &str, repeat: bool| -> Vec<String> {
             offered(chord, repeat).into_iter().map(|(c, _)| c).collect()
         };
         // Stopped, the shuttle declines and the shipped meaning runs.
         assert_eq!(names("j", false), ["shuttleBackward", "prevVisibleEvent"]);
-        assert_eq!(names("k", false), ["shuttleStop", "nextVisibleEvent"]);
+        assert_eq!(
+            names("k", false),
+            ["vector.panelKeyPath", "vector.keyPath", "shuttleStop", "nextVisibleEvent"]
+        );
         assert_eq!(
             names("l", false),
             ["shuttleForward", "timeline.revealProperty:l"]
