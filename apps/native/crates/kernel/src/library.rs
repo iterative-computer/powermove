@@ -81,12 +81,16 @@ pub const STATIC_KEYS: [&str; 42] = [
 /// Open Projects In).
 /// Native-only settings (no v1 key). `shareUsageData`: Settings › Privacy.
 /// `homeAeroliteOfferDismissed`: Home sidebar's Aerolite offer card stays
-/// hidden once dismissed.
-pub const NATIVE_KEYS: [&str; 4] = [
+/// hidden once dismissed. `communityStarred`: the person starred Powermove on
+/// GitHub (onboarding or the star notice); `starNudge`: the star notice's
+/// export count and asks.
+pub const NATIVE_KEYS: [&str; 6] = [
     "keymap",
     "openProjectsIn",
     "shareUsageData",
     "homeAeroliteOfferDismissed",
+    "communityStarred",
+    "starNudge",
 ];
 
 /// `DYNAMIC_PREFIXES` at v1.2.0.
