@@ -335,7 +335,14 @@ impl SvgDocument {
     }
 
     pub fn from_data(data: &[u8]) -> Result<SvgDocument> {
-        let tree = usvg::Tree::from_data(&utf8_source(data), &options())
+        Self::from_data_with_stylesheet(data, None)
+    }
+
+    /// Resolve an additional stylesheet through the same restricted SVG parser.
+    pub fn from_data_with_stylesheet(data: &[u8], stylesheet: Option<String>) -> Result<Self> {
+        let mut options = options();
+        options.style_sheet = stylesheet;
+        let tree = usvg::Tree::from_data(&utf8_source(data), &options)
             .map_err(|e| MediaError::Image(format!("SVG: {e}")))?;
         Ok(SvgDocument { tree })
     }

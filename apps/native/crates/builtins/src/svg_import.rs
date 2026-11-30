@@ -97,7 +97,6 @@ pub(crate) fn parse(bytes: &[u8]) -> Result<Svg, String> {
         mapped: HashSet::new(),
     };
     let mut edits = vec![];
-    let mut display_edits = vec![];
     let has_display = text.contains("display");
     let id_selector = xml
         .descendants()
@@ -141,28 +140,6 @@ pub(crate) fn parse(bytes: &[u8]) -> Result<Svg, String> {
             tag,
             "g" | "use" | "path" | "rect" | "circle" | "ellipse" | "line" | "polyline" | "polygon"
         );
-        if has_display
-            && (geometry || node == root)
-            && !node.ancestors().any(|n| {
-                matches!(
-                    n.tag_name().name(),
-                    "clipPath" | "mask" | "filter" | "pattern"
-                )
-            })
-        {
-            let style_override = if let Some(style) = node.attribute_node("style") {
-                (
-                    style.range_value().end,
-                    ";display:inline!important".to_owned(),
-                )
-            } else {
-                (
-                    tag_end(node, text)?,
-                    " style=\"display:inline!important\"".to_owned(),
-                )
-            };
-            display_edits.push(style_override);
-        }
         if !geometry {
             continue;
         }
@@ -225,23 +202,22 @@ pub(crate) fn parse(bytes: &[u8]) -> Result<Svg, String> {
             " xmlns=\"http://www.w3.org/2000/svg\"".to_owned(),
         ));
     }
-    let original = edited_source(text, edits.clone());
-    let original = SvgDocument::from_data(original.as_bytes()).map_err(|e| e.to_string())?;
+    let markup = edited_source(text, edits);
+    let original = SvgDocument::from_data(markup.as_bytes()).map_err(|e| e.to_string())?;
     let size = original.size();
-    let mut layers = if display_edits.is_empty() {
-        importer.children(original.tree().root(), "")
-    } else {
+    let mut layers = if has_display {
         // SVG display:none removes nodes from usvg's rendered tree. Resolve a
         // second tree with display enabled, then keep the original visibility.
         let mut displayed = HashSet::new();
         collect_ids(original.tree().root(), &mut displayed);
         importer.displayed = Some(displayed);
-        edits.extend(display_edits);
-        let all = edited_source(text, edits);
-        match SvgDocument::from_data(all.as_bytes()) {
+        let inspect_hidden = Some("* { display: inline !important; }".to_owned());
+        match SvgDocument::from_data_with_stylesheet(markup.as_bytes(), inspect_hidden) {
             Ok(all) => importer.children(all.tree().root(), ""),
             Err(_) => importer.children(original.tree().root(), ""),
         }
+    } else {
+        importer.children(original.tree().root(), "")
     };
     let mut missing: Vec<_> = importer
         .source
@@ -1169,7 +1145,7 @@ mod tests {
     fn preserves_hidden_geometry_from_css_attributes_and_groups() {
         let svg = parse(
             br#"<svg width="100" height="80">
-          <style>.hidden { display: none }</style>
+          <style>.hidden { display: none !important }</style>
           <rect id="painted" width="10" height="15"/>
           <rect id="class-hidden" class="hidden" width="10" height="15"/>
           <rect id="attr-hidden" display="none" width="10" height="15"/>
@@ -1179,7 +1155,17 @@ mod tests {
         </svg>"#,
         )
         .unwrap();
-        let layer = |name| svg.layers.iter().find(|layer| layer.name == name).unwrap();
+        let layer = |name| {
+            svg.layers
+                .iter()
+                .find(|layer| layer.name == name)
+                .unwrap_or_else(|| {
+                    panic!(
+                        "missing {name} from {:?}",
+                        svg.layers.iter().map(|l| &l.name).collect::<Vec<_>>()
+                    )
+                })
+        };
         assert!(layer("painted").visible);
         assert!(!layer("class-hidden").visible);
         assert!(!layer("attr-hidden").visible);

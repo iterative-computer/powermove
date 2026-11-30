@@ -55,6 +55,7 @@ pub(crate) fn overlay(
     };
     Some(
         div()
+            .debug_selector(|| "svg-drop-target".into())
             .absolute()
             .left(offset.x)
             .top(offset.y)
