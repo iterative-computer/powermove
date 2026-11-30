@@ -143,12 +143,19 @@ objects and refs only) in `<profile>/extension-history/<owner>~<id>`, with the
 extension folder as its work tree. Nothing is written inside an extension folder,
 so Store uploads, `.pmv` bundles and the watcher never see it; `.git`,
 `node_modules` and `.DS_Store` are never recorded or touched, so a developer's
-own clone stays theirs. A background thread (`extension_history.rs`) gives each
-extension its first version at launch and records the person's saved edits;
+own clone stays theirs; names compare ignoring case, as APFS does. Every
+change to extension folders or histories holds the profile lock
+(`extension-history/.lock`, flock, shared by every process). A background
+thread (`extension_history.rs`) gives each extension its first version at
+launch and records the person's saved edits;
 agents (`Claude via Powermove`…), Store releases (one per version) and
 Powermove (a fork's starting point, automatic updates) record their own. A
-publication's versions carry `Change-Set`/`Action`/`Folder` trailers, and Undo
-writes the version before back in place as a new version with `Restores`.
+publication's versions carry `Change-Set`/`Action`/`Folder`/`Archived` trailers.
+Publication and Undo run one journal (`.publishing.json`) that names every
+archive place before a folder moves and rolls everything back on failure; Undo
+of a removal moves the archived folder itself back. Fork updates use a
+roll-forward journal (`.updating-*.json`). The backups older releases kept in
+`agent-change-history` are no longer written; storage maintenance ages them out.
 
 Built-in panels mount through `panels/<id>/mount.tsx` and the `BuiltinEnv`
 contract (`src/builtin.ts`). The build writes each built-in's source as an

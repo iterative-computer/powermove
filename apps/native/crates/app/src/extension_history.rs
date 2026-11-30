@@ -1,14 +1,15 @@
 //! Every extension's local history (`pm_ext_history`), kept on one background
-//! thread per profile. At launch it retires the old `agent-change-history`
-//! backups, gives every extension without history its first version exactly as
-//! it is, and from then on records each edit the person saves (in any editor)
-//! as their version. Agents, the Store and Powermove record their own versions
+//! thread per profile. Its first pass gives every extension without history
+//! its first version exactly as it is; from then on it records each edit the
+//! person saves (in any editor) as their version. The backups older releases
+//! kept in `agent-change-history` are left as they are (storage maintenance
+//! ages them out). Agents, the Store and Powermove record their own versions
 //! where they write. Nothing here is shown, and no extension file is written.
 use pm_ext_history::{Author, History};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
-    path::{Path, PathBuf},
+    path::PathBuf,
     sync::Mutex,
     time::Duration,
 };
@@ -37,22 +38,19 @@ pub(crate) fn start(profile: PathBuf) {
                 libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_UTILITY, 0);
             }
             let roots = crate::extensions::roots(&profile);
-            retire_legacy(&profile, roots.last().expect("a writable extension folder"));
             let history = History::new(&profile);
             let (app, you) = (Author::app(), Author::person(None));
-            pm_ext_history::sync(&history, &roots, (&app, FIRST), (&you, EDITED));
-            let mut seen: BTreeMap<String, u64> = pm_ext_history::folders(&roots)
-                .into_iter()
-                .map(|(id, folder)| (id, pm_ext_history::stamp(&folder)))
-                .collect();
+            let mut seen = BTreeMap::new();
             loop {
-                std::thread::sleep(POLL);
                 keep(&history, &roots, &mut seen, (&app, FIRST), (&you, EDITED));
+                std::thread::sleep(POLL);
             }
         });
 }
 
-/// Records each extension whose files changed since `seen`.
+/// Records each extension whose files changed since `seen`. The stamp is
+/// taken before the files are read and kept only once they are recorded, so
+/// a save during a pass, or a pass that failed, is taken up next time.
 fn keep(
     history: &History,
     roots: &[PathBuf],
@@ -68,7 +66,9 @@ fn keep(
             continue;
         }
         let key = pm_ext_history::key(&folder, &id);
-        let _guard = pm_ext_history::lock();
+        let Ok(_guard) = history.lock() else {
+            continue;
+        };
         let (author, message) = match history.head(&key) {
             Ok(None) => first,
             _ => edit,
@@ -77,61 +77,6 @@ fn keep(
             seen.insert(id, stamp);
         }
     }
-}
-
-/// The backups agent publications kept before extensions had history (and
-/// the shipped app's copy that first launch brought along, which nothing here
-/// restores from). An unfinished publication in them is undone first, as the
-/// old recovery did (its previous folders go back in place); then they go.
-fn retire_legacy(profile: &Path, live: &Path) {
-    let _ = fs::remove_dir_all(profile.join("Agent Change History"));
-    let legacy = profile.join("agent-change-history");
-    let Ok(projects) = fs::read_dir(&legacy) else {
-        return;
-    };
-    let _guard = pm_ext_history::lock();
-    let mut finished = true;
-    for project in projects.flatten() {
-        for entry in fs::read_dir(project.path()).into_iter().flatten().flatten() {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if name.starts_with(".pending-") && legacy_rollback(&entry.path(), live).is_err() {
-                finished = false;
-            }
-        }
-    }
-    if finished {
-        let _ = fs::remove_dir_all(legacy);
-    }
-}
-fn legacy_rollback(pending: &Path, live: &Path) -> std::io::Result<()> {
-    let Some(record) = fs::read(pending.join("change-set.json"))
-        .ok()
-        .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
-    else {
-        return Ok(());
-    };
-    for change in record["changes"].as_array().into_iter().flatten() {
-        let Some(id) = change["id"]
-            .as_str()
-            .filter(|id| pm_ext_history::extension_id(id))
-        else {
-            continue;
-        };
-        let target = live.join(id);
-        let previous = pending.join("before").join(id);
-        if previous.is_dir() {
-            if target.exists() {
-                fs::remove_dir_all(&target)?;
-            }
-            fs::rename(&previous, &target)?;
-        } else if change["action"] != "removed"
-            && !pending.join("next").join(id).exists()
-            && target.exists()
-        {
-            fs::remove_dir_all(&target)?;
-        }
-    }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -166,27 +111,65 @@ mod tests {
     }
 
     #[test]
-    fn old_backups_go_after_an_unfinished_publication_is_undone() {
+    fn the_old_backups_and_a_folder_recovery_restored_are_left_alone() {
         let profile = tempfile::tempdir().unwrap();
         let live = profile.path().join("extensions");
+        // A previous launch already put `kept` back from its backup, then quit
+        // before the backup record went.
         let pending = profile.path().join("agent-change-history/p/.pending-run-x");
-        fs::create_dir_all(pending.join("before/kept")).unwrap();
-        fs::write(pending.join("before/kept/index.ts"), "old").unwrap();
-        fs::create_dir_all(live.join("kept")).unwrap();
-        fs::write(live.join("kept/index.ts"), "new").unwrap();
-        fs::create_dir_all(live.join("added")).unwrap();
+        fs::create_dir_all(pending.join("before")).unwrap();
         fs::write(
             pending.join("change-set.json"),
-            r#"{"changes":[{"id":"kept","action":"updated"},{"id":"added","action":"created"}]}"#,
+            r#"{"changes":[{"id":"kept","action":"updated"}]}"#,
         )
         .unwrap();
-        fs::create_dir_all(profile.path().join("agent-change-history/p/run-1/before")).unwrap();
-        retire_legacy(profile.path(), &live);
-        assert_eq!(
-            fs::read_to_string(live.join("kept/index.ts")).unwrap(),
-            "old"
+        fs::create_dir_all(profile.path().join("agent-change-history/p/run-1/before/x")).unwrap();
+        fs::create_dir_all(live.join("kept/.git")).unwrap();
+        fs::write(live.join("kept/.git/config"), "mine").unwrap();
+        fs::write(live.join("kept/index.ts"), "restored").unwrap();
+        let (app, you) = (Author::app(), Author::person(None));
+        let roots = crate::extensions::roots(profile.path());
+        keep(
+            &History::new(profile.path()),
+            &roots,
+            &mut BTreeMap::new(),
+            (&app, FIRST),
+            (&you, EDITED),
         );
-        assert!(!live.join("added").exists());
-        assert!(!profile.path().join("agent-change-history").exists());
+        assert_eq!(
+            fs::read_to_string(live.join("kept/.git/config")).unwrap(),
+            "mine"
+        );
+        assert!(
+            profile
+                .path()
+                .join("agent-change-history/p/run-1/before/x")
+                .is_dir()
+        );
+        assert!(pending.join("change-set.json").is_file());
+    }
+
+    #[test]
+    fn a_pass_that_failed_is_retried() {
+        let profile = tempfile::tempdir().unwrap();
+        let roots = crate::extensions::roots(profile.path());
+        let tool = roots[1].join("tool");
+        fs::create_dir_all(&tool).unwrap();
+        fs::write(tool.join("index.ts"), "a").unwrap();
+        let history = History::new(profile.path());
+        history
+            .record("local~tool", &tool, &Author::app(), "Started")
+            .unwrap();
+        let config = history.root().join("local~tool/config");
+        let good = fs::read(&config).unwrap();
+        fs::write(&config, "[core\n").unwrap();
+        fs::write(tool.join("index.ts"), "b").unwrap();
+        let (app, you) = (Author::app(), Author::person(None));
+        let mut seen = BTreeMap::new();
+        keep(&history, &roots, &mut seen, (&app, FIRST), (&you, EDITED));
+        assert!(seen.is_empty());
+        fs::write(&config, good).unwrap();
+        keep(&history, &roots, &mut seen, (&app, FIRST), (&you, EDITED));
+        assert_eq!(history.head("local~tool").unwrap().unwrap().message, EDITED);
     }
 }
