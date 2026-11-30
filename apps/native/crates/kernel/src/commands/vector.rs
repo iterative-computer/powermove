@@ -1363,7 +1363,7 @@ mod tests {
         model::layer_at(root, &loc).unwrap().to_value()
     }
 
-    fn path_channel(layer: &Value) -> &Value {
+    fn path_properties(layer: &Value) -> &Value {
         layer
             .get("d")
             .unwrap()
@@ -1373,8 +1373,10 @@ mod tests {
             .unwrap()[0]
             .get("p")
             .unwrap()
-            .get("path")
-            .unwrap()
+    }
+
+    fn path_channel(layer: &Value) -> &Value {
+        path_properties(layer).get("path").unwrap()
     }
 
     fn run(store: &mut DocumentStore, edit: PathEdit, time: f64) {
@@ -1453,12 +1455,13 @@ mod tests {
             Some(true)
         );
         assert_eq!(evaluate(&store, true, 0.5), between);
-        let fill_keys = track::keys_of(&converted["paths"][0]["p"]["fill"]);
+        let fill_keys = track::keys_of(path_properties(&converted).get("fill").unwrap());
+        let source_keys = track::keys_of(original.get("d").unwrap().get("color").unwrap());
         assert_eq!(fill_keys.len(), 2);
-        for (copy, source) in fill_keys.iter().zip(track::keys_of(&original["color"])) {
-            assert_ne!(copy["i"], source["i"]);
-            assert_eq!(copy["t"], source["t"]);
-            assert_eq!(copy["v"], source["v"]);
+        for (copy, source) in fill_keys.iter().zip(source_keys) {
+            assert_ne!(copy.get("i"), source.get("i"));
+            assert_eq!(copy.get("t"), source.get("t"));
+            assert_eq!(copy.get("v"), source.get("v"));
         }
         store.undo().unwrap();
         assert_eq!(data(&store, "l"), original);
