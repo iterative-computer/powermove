@@ -282,6 +282,8 @@ enum Job {
     RebuildPresentation,
     Disclosure(String),
     SelectLayer(String, Mods),
+    /// A layer picked in the viewer comes into view.
+    ScrollToLayer(String),
     PaletteSelectLayer {
         layer: String,
         document: u64,
@@ -2589,6 +2591,11 @@ impl TimelineSurface {
             self.clamp_time();
         }
         self.changed(true, cx);
+    }
+    /// A layer picked in the viewer: the timeline scrolls to its row.
+    pub fn scroll_to_layer(&mut self, layer: String, cx: &mut Context<Self>) {
+        self.queue.push_back(Job::ScrollToLayer(layer));
+        self.pump(cx);
     }
     /// `TimelineService.reveal`: open `layer` and show `keys` too.
     pub fn reveal(&mut self, layer: String, keys: Vec<String>, cx: &mut Context<Self>) {
@@ -6037,6 +6044,12 @@ async fn run(client: &mut TimelineClient, job: Job) -> Result<Vec<HostEffect>, S
                 })
                 .await
                 .map_err(text)
+        }
+        Job::ScrollToLayer(layer) => {
+            client.sync().map_err(text)?;
+            client.model.scroll_to_layer(layer);
+            client.publish_view_if_changed().await.map_err(text)?;
+            Ok(vec![])
         }
         Job::PaletteSelectLayer { layer, document, composition } => {
             client.sync().map_err(text)?;

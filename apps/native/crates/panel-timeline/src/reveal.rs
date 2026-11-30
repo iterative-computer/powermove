@@ -437,6 +437,32 @@ mod layer_reveal_tests {
         assert_eq!(model.reveal_target, Some(RevealTarget::Layer("target".into())));
     }
 
+    /// A layer picked in the viewer is revealed in the timeline without
+    /// switching Tracks to Layers; an unknown layer changes nothing.
+    #[test]
+    fn a_viewer_pick_scrolls_the_timeline_to_the_layer_in_its_mode() {
+        let root = pm_model::Node::parse_bytes(
+            br#"{"id":"project","dur":10,"layers":[{"id":"a","type":"solid"},{"id":"b","type":"solid"}]}"#,
+            0,
+        )
+        .unwrap();
+        let snapshot = pm_kernel::Snapshot {
+            doc_id: 1,
+            revision: 0,
+            document: Arc::new(pm_model::Document::from_root(Some(root), 0)),
+        };
+        let mut model = TimelineModel::default();
+        model.index = Arc::new(crate::TimelineIndex::from_snapshot(&snapshot));
+        model.mode = crate::TimelineMode::Tracks;
+        model.rebuild_rows();
+        model.scroll_to_layer("missing".into());
+        assert_eq!(model.reveal_serial, 0);
+        model.scroll_to_layer("b".into());
+        assert_eq!(model.reveal_serial, 1);
+        assert_eq!(model.reveal_target, Some(RevealTarget::Layer("b".into())));
+        assert_eq!(model.mode, crate::TimelineMode::Tracks);
+    }
+
     #[test]
     fn adding_keyframe_to_collapsed_layer_does_not_reopen_stale_sibling_paths() {
         let actor = pm_kernel::KernelActor::spawn(pm_kernel::KernelConfig::default());

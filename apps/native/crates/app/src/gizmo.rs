@@ -218,6 +218,8 @@ pub trait Host: 'static {
     /// An effect from the Effects panel dropped on the viewer: the selected
     /// layer takes it.
     fn drop_effect(&self, _drop: crate::timeline_surface::EffectDrop, _cx: &mut App) {}
+    /// A layer picked with a click in the viewer: the timeline scrolls to it.
+    fn reveal_in_timeline(&self, _layer: &str, _cx: &mut App) {}
     fn playing(&self, cx: &App) -> bool;
     fn frame(&self, bounds: Bounds<Pixels>, cx: &App) -> Option<ViewFrame>;
     fn tool(&self, cx: &App) -> Tool;
@@ -2369,6 +2371,12 @@ impl GizmoSurface {
                 };
                 s.poses = Arc::new(poses);
                 s.draw(cx);
+                // A layer picked here (not added with Shift): its timeline
+                // row comes into view, as After Effects' timeline follows a
+                // pick in the composition panel.
+                if let Some(layer) = &target {
+                    s.host.reveal_in_timeline(layer, cx);
+                }
                 // A press on empty canvas that is still held draws a marquee;
                 // one already released was a click that clears.
                 if empty && held.is_none() && !press.shift {
