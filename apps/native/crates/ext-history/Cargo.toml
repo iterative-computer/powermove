@@ -1,0 +1,15 @@
+[package]
+name = "pm-ext-history"
+description = "Local history for every extension folder (git objects through gix, kept outside the folder)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+# Object database, trees, commits and refs only: no worktree, index, network or transport.
+gix = { version = "0.90", default-features = false, features = ["sha1"] }
+serde_json = "1"
+
+[dev-dependencies]
+tempfile = "3"
