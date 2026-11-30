@@ -153,13 +153,7 @@ impl Controller {
             };
             let _ = owner.update(cx, |controller, cx| {
                 if item["svg"] == true {
-                    controller.host.borrow().send_command(
-                        "vector.morphSvg",
-                        vec![json!({
-                            "document": document, "layer": target.layer, "path": target.path,
-                            "channel": target.channel, "key": target.key, "time": target.time,
-                        })],
-                    );
+                    controller.pick_svg_morph(document, target.clone(), cx);
                 } else if let Some(source) = item["id"].as_str() {
                     controller.commit_morph_target(
                         document,
@@ -174,6 +168,40 @@ impl Controller {
             });
         });
         true
+    }
+
+    fn pick_svg_morph(&mut self, document: u64, target: PathKeyTarget, cx: &mut Context<Self>) {
+        let picked = crate::platform::choose_paths(
+            &self.host.borrow().window,
+            false,
+            false,
+            &["svg"],
+            "Use as Morph Target",
+        );
+        cx.spawn(async move |owner, cx| {
+            let Some(path) = picked
+                .recv()
+                .await
+                .ok()
+                .and_then(|paths| paths.into_iter().next())
+            else {
+                return;
+            };
+            let geometry = cx
+                .background_executor()
+                .spawn(async move { pm_builtins::svg_import::morph_geometry(&path) })
+                .await;
+            let _ = owner.update(cx, |controller, cx| match geometry {
+                Ok(geometry) => controller.commit_morph_target(
+                    document,
+                    &target,
+                    PathEdit::SetMorphGeometry { geometry },
+                    cx,
+                ),
+                Err(error) => controller.note(error, cx),
+            });
+        })
+        .detach();
     }
 
     pub(crate) fn commit_morph_target(

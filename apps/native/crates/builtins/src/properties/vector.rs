@@ -14,7 +14,6 @@ use pm_panel_inspector::vector::{composition_point, mixed, path_keys, path_point
 use pm_panel_inspector::{Binding, Inspector, PropertyId};
 use serde_json::{Value, json};
 
-const IDENTITY: [f64; 6] = [1., 0., 0., 1., 0., 0.];
 const MIRROR: &[(&str, &str)] = &[
     ("none", "None"),
     ("angle", "Angle"),
@@ -156,11 +155,14 @@ impl PathContext {
         let layer_start = member(node, "from").as_f64().unwrap_or_default();
         let paths = path_reads(node);
         let fact = &properties.vector_edit;
-        let editing = fact["layer"].as_str() == Some(layer);
-        let path = editing
+        let editing = (fact["layer"].as_str() == Some(layer))
             .then(|| fact["path"].as_str())
             .flatten()
-            .and_then(|id| paths.iter().find(|p| p.id == id || p.address == id))
+            .and_then(|id| {
+                let address = id.strip_suffix(".path").unwrap_or(id);
+                paths.iter().find(|p| p.id == id || p.address == address)
+            });
+        let path = editing
             .or_else(|| {
                 let channel = model.published().selection.channel()?;
                 paths.iter().find(|p| {
@@ -185,7 +187,7 @@ impl PathContext {
             });
         Some(Self {
             path,
-            editing,
+            editing: editing.is_some(),
             layer_start,
             geometry,
             channel,
@@ -225,12 +227,11 @@ impl PathContext {
     }
 }
 
-fn matrix(fact: &Value) -> [f64; 6] {
-    let result = fact["matrix"].as_array().and_then(|items| {
+fn matrix(fact: &Value) -> Option<[f64; 6]> {
+    fact["matrix"].as_array().and_then(|items| {
         let items: Vec<_> = items.iter().map(Value::as_f64).collect::<Option<_>>()?;
         items.try_into().ok()
-    });
-    result.unwrap_or(IDENTITY)
+    })
 }
 
 fn selected_morph<'a>(
@@ -295,6 +296,48 @@ fn action(id: &str, label: &str) -> Value {
 }
 
 impl Properties {
+    pub(super) fn show_vector_easing(
+        &mut self,
+        model: &mut Inspector,
+        caller: Caller,
+        address: &str,
+        time: f64,
+    ) -> Result<Request, String> {
+        let layer = self.vector_layer(model)?;
+        let context = PathContext::read(self, model, &layer, time).ok_or("Choose a path")?;
+        if address.strip_suffix(".path") != Some(context.path.address.as_str()) {
+            return Err("The selected path changed".into());
+        }
+        let channel = context.channel.ok_or("Add keys to edit Path easing")?;
+        let ids: Vec<_> = channel
+            .kf
+            .into_iter()
+            .flatten()
+            .filter_map(|key| key.i?.as_str().map(str::to_owned))
+            .collect();
+        if ids.is_empty() {
+            return Err("Add keys to edit Path easing".into());
+        }
+        let selection = &model.published().selection;
+        let selected: Vec<_> = ids
+            .iter()
+            .filter(|id| selection.key_selected(&layer, id))
+            .cloned()
+            .collect();
+        let keys = if selected.is_empty() { ids } else { selected };
+        self.commands.push(("panel:show:easing".into(), vec![]));
+        Ok(Request::new(
+            caller,
+            pm_kernel::SelectionCall::Batch(vec![
+                pm_kernel::SelectionCall::LayerKeys(
+                    keys.into_iter().map(|id| (layer.clone(), id)).collect(),
+                ),
+                pm_kernel::SelectionCall::Channel(Some(address.into())),
+            ])
+            .user(),
+        ))
+    }
+
     pub(crate) fn vector_selection(&mut self, selection: &Value) {
         let scope = json!([selection["layer"], selection["path"], selection["points"]]);
         if scope != self.vector_point_scope {
@@ -419,6 +462,7 @@ impl Properties {
             sections.push(section);
         }
         let path = PathContext::read(self, model, layer, time);
+        let preset = kind == "shape" && data.and_then(|d| d.get("shape")).is_some();
         if let Some(context) = &path {
             if context.editing {
                 sections.push(self.vector_points(context, locked, time));
@@ -430,8 +474,12 @@ impl Properties {
             if let Some(morph) = self.vector_morph(model, layer, time, context) {
                 sections.push(morph);
             }
+        } else if preset {
+            let mut section = self.vector_section("vector-path", "Path", vec![]);
+            section["vectorActions"] = json!([action("edit-path", "Edit path")]);
+            sections.push(section);
         }
-        if kind == "group" || (kind == "shape" && path.is_some()) {
+        if kind == "group" || kind == "shape" && (path.is_some() || preset) {
             sections.push(self.vector_animators(
                 model,
                 layer,
@@ -479,8 +527,7 @@ impl Properties {
             [] => "Point".into(),
             points => format!("{} points selected", points.len()),
         };
-        let matrix = matrix(&self.vector_edit);
-        let coordinates = |axis: usize| {
+        let coordinates = |matrix, axis: usize| {
             mixed(selected.iter().map(|(_, _, point)| {
                 composition_point(
                     matrix,
@@ -489,16 +536,22 @@ impl Properties {
             }))
         };
         let mut rows = Vec::new();
-        if let (Some((x, mixed_x)), Some((y, mixed_y))) = (coordinates(0), coordinates(1)) {
-            let unavailable = locked || path_point(matrix, [x, y]).is_none();
-            let axes = [("point.x", "X", x, mixed_x), ("point.y", "Y", y, mixed_y)].map(
-                |(id, axis, value, mixed)| {
-                    json!({
+        if !selected.is_empty() {
+            let control = if let Some(matrix) = matrix(&self.vector_edit)
+                && let (Some((x, mixed_x)), Some((y, mixed_y))) =
+                    (coordinates(matrix, 0), coordinates(matrix, 1))
+            {
+                let disabled = path_point(matrix, [x, y]).is_none();
+                let axes = [("point.x", "X", x, mixed_x), ("point.y", "Y", y, mixed_y)].map(
+                    |(id, axis, value, mixed)| json!({
                         "axis":axis,"unit":"px","value":value,"step":1,"precision":2,"mixed":mixed,
-                        "binding":self.point_lease(&format!("vector-control.{id}")),
-                    })
-                },
-            );
+                        "disabled":disabled,"binding":self.point_lease(&format!("vector-control.{id}")),
+                    }),
+                );
+                json!({"kind":"number","axes":axes})
+            } else {
+                json!({"kind":"status","value":"—"})
+            };
             let at_key = context.channel.as_ref().is_some_and(|channel| {
                 path_keys(channel, time, context.layer_start, |_| false)
                     .current
@@ -506,8 +559,8 @@ impl Properties {
             });
             rows.push(json!({
                 "id":"vector-point.position","label":"Position","keyTrailing":true,"pointPosition":true,
-                "locked":unavailable,"animation":if at_key {"key-at-playhead"} else {"static"},
-                "control":{"kind":"number","axes":axes},
+                "locked":locked,"animation":if at_key {"key-at-playhead"} else {"static"},
+                "control":control,
             }));
         }
         if let Some((mirror, is_mixed)) = mixed(
@@ -619,8 +672,10 @@ impl Properties {
                 if closed { "Open" } else { "Close" },
             ),
             action("reverse", "Reverse"),
-            action("outline", "Outline stroke"),
         ];
+        if context.path.address.starts_with("g.") {
+            actions.push(action("outline", "Outline stroke"));
+        }
         if !context.editing {
             actions.insert(0, action("edit-path", "Edit path"));
         }
@@ -888,8 +943,14 @@ impl Properties {
                 json!(format!("Auto · added {added} points"));
         }
         let mut section = self.vector_section("vector-morph", "Morph", rows);
+        let from_name = model
+            .layer_node(layer)
+            .ok()
+            .and_then(|layer| layer.get("name"))
+            .and_then(node_string)
+            .unwrap_or("From");
         section["morph"] = json!({
-            "from": thumbnail(from_shape, "From"),
+            "from": thumbnail(from_shape, from_name),
             "to": thumbnail(to_shape, "To"),
         });
         Some(section)
@@ -1156,6 +1217,36 @@ fn vector_default_patch(address: &str, proposed: &Value) -> Option<(String, Vect
 }
 
 impl Properties {
+    pub(super) fn key_legacy_vector_path(
+        &self,
+        model: &mut Inspector,
+        caller: Caller,
+        address: &str,
+        time: f64,
+    ) -> Result<Option<Request>, String> {
+        let Some(layer_id) = model.primary().map(str::to_owned) else {
+            return Ok(None);
+        };
+        let Some(context) = PathContext::read(self, model, &layer_id, time) else {
+            return Ok(None);
+        };
+        if context.channel.is_some() || address.strip_suffix(".path") != Some(&context.path.address)
+        {
+            return Ok(None);
+        }
+        self.vector_layer(model)?;
+        Ok(Some(transaction(
+            model,
+            caller,
+            VectorCommand::EditPath {
+                layer_id,
+                path_id: context.path.id,
+                time,
+                edit: PathEdit::Key,
+            },
+        )))
+    }
+
     pub(super) fn write_vector_default(
         &self,
         model: &Inspector,
@@ -1386,6 +1477,10 @@ impl Properties {
             )));
         }
         let path = PathContext::read(self, model, &layer_id, time);
+        if action == "edit-path" && kind == "shape" && path.is_none() {
+            self.commands.push(("vector.enter".into(), vec![]));
+            return Ok(None);
+        }
         let command = match action {
             "morph.startPoint" => {
                 let context = path.ok_or("Choose a path")?;
@@ -1410,7 +1505,6 @@ impl Properties {
                 let choice = value.as_str().ok_or("Choose an animator")?;
                 if let Some(new_kind) = choice.strip_prefix("add:")
                     && kind == "shape"
-                    && path.is_some()
                 {
                     let kind = ShapeAnimatorKind::decode(new_kind.into())
                         .map_err(|_| "Unknown animator")?;
@@ -1563,6 +1657,7 @@ impl Properties {
                 let mut patch = PathPoint::default();
                 match field {
                     "x" | "y" => {
+                        let matrix = matrix.ok_or("The point position is not available yet")?;
                         let mut composition = composition_point(
                             matrix,
                             [point.x.unwrap_or_default(), point.y.unwrap_or_default()],

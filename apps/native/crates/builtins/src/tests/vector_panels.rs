@@ -56,8 +56,9 @@ fn vector_panels_point_position_keys_whole_path_and_multi_edit_is_atomic() {
     let kernel = actor.handle();
     let mut inspector = Inspector::new(kernel.published("synthetic").unwrap(), Default::default());
     let mut properties = properties::Properties::default();
-    properties.vector_edit = json!({"layer":"a","path":"p",
+    let edit_selection = json!({"layer":"a","path":"p",
         "matrix":[0,2,-3,0,100,200],"points":[{"contour":0,"id":"p1"},{"contour":0,"id":"p2"}]});
+    properties.vector_selection(&edit_selection);
     let snapshot = properties.snapshot(&mut inspector, 0.5, false).unwrap();
     let point = section(&snapshot, "vector-point");
     assert_eq!(point["title"], "2 points selected");
@@ -107,6 +108,37 @@ fn vector_panels_point_position_keys_whole_path_and_multi_edit_is_atomic() {
             edit: PathEdit::EditPoints(edits), ..
         })] if edits.len() == 2 && edits[0].patch.x == Some(2.) && edits[1].patch.x == Some(8.)
             && edits.iter().all(|edit| edit.patch.y == Some(0.))))
+    );
+    kernel.call("synthetic", edit).wait().unwrap().unwrap();
+    kernel
+        .call(
+            "synthetic",
+            Request::new(Caller::native(), pm_kernel::HistoryCall::Undo),
+        )
+        .wait()
+        .unwrap()
+        .unwrap();
+    let mut inspector = Inspector::new(kernel.published("synthetic").unwrap(), Default::default());
+    let after_undo = properties.snapshot(&mut inspector, 0.5, false).unwrap();
+    let position = &section(&after_undo, "vector-point")["rows"][0];
+    assert_eq!(position["control"]["axes"][0]["value"], 88.);
+    assert_eq!(position["animation"], "key-at-playhead");
+    let old_handle = position["control"]["axes"][0]["binding"]["handle"]
+        .as_str()
+        .unwrap();
+    let mut new_selection = edit_selection;
+    new_selection["points"] = json!([{"contour":0,"id":"p2"}]);
+    properties.vector_selection(&new_selection);
+    assert!(
+        properties
+            .write(
+                &mut inspector,
+                Caller::native(),
+                old_handle,
+                40.0.into(),
+                0.5
+            )
+            .is_err()
     );
 }
 
@@ -172,4 +204,154 @@ fn vector_panels_repeater_fade_has_two_independent_scrubs_and_linked_svg_has_no_
         properties.commands.last().unwrap(),
         &("vector.updateSvg".into(), vec![json!("svg")])
     );
+}
+
+#[test]
+fn vector_panels_controls_build_typed_commands_and_ghosts_stay_view_only() {
+    use pm_kernel::commands::vector::{StaggerOrder, VectorStylePatch};
+    let actor = setup();
+    let kernel = actor.handle();
+    let mut inspector = Inspector::new(kernel.published("synthetic").unwrap(), Default::default());
+    let mut properties = properties::Properties::default();
+    let snapshot = properties.snapshot(&mut inspector, 0., false).unwrap();
+    let path = section(&snapshot, "vector-path");
+    assert_eq!(path["vectorActions"][1]["id"], "close");
+    assert!(
+        section(&snapshot, "vector-fill")["rows"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    let stroke = section(&snapshot, "vector-stroke");
+    assert_eq!(stroke["vectorDisclosure"]["collapsed"], true);
+    assert_eq!(stroke["vectorDisclosure"]["rows"][2]["animation"], "static");
+
+    let action =
+        |properties: &mut properties::Properties, inspector: &mut Inspector, command, value| {
+            properties
+                .intent(
+                    inspector,
+                    Caller::native(),
+                    &json!({
+                        "type":"vector-action","action":command,"value":value,
+                    }),
+                    0.,
+                )
+                .unwrap()
+        };
+    let vector = |request: Request| {
+        let Call::Transact {
+            body: WriteBody::Commands(commands),
+            ..
+        } = request.call
+        else {
+            panic!("Expected a document transaction");
+        };
+        let [Command::Vector(command)] = commands.as_slice() else {
+            panic!("Expected one Vector command");
+        };
+        command.clone()
+    };
+    for (label, expected) in [
+        (
+            "close",
+            PathEdit::SetClosed {
+                contour: 0,
+                closed: true,
+            },
+        ),
+        ("reverse", PathEdit::Reverse),
+        ("outline", PathEdit::OutlineStroke),
+    ] {
+        let edit = action(&mut properties, &mut inspector, label, Value::Null).unwrap();
+        assert!(
+            matches!(vector(edit), VectorCommand::EditPath { edit, path_id, .. }
+            if edit == expected && path_id == "p")
+        );
+    }
+    let fill = action(&mut properties, &mut inspector, "add-fill", Value::Null).unwrap();
+    assert!(matches!(
+        vector(fill),
+        VectorCommand::SetStyle {
+            patch: VectorStylePatch {
+                fill_enabled: Some(true),
+                ..
+            },
+            ..
+        }
+    ));
+    let dash = &stroke["vectorDisclosure"]["rows"][0]["control"]["axes"][0]["binding"]["handle"];
+    let dash = properties
+        .write(
+            &mut inspector,
+            Caller::native(),
+            dash.as_str().unwrap(),
+            8.0.into(),
+            0.,
+        )
+        .unwrap();
+    assert!(
+        matches!(vector(dash), VectorCommand::SetStyle { patch: VectorStylePatch {
+        stroke_style: Some(style), .. }, .. } if style.dash_array == Some(vec![8., 0.]))
+    );
+    assert!(
+        properties
+            .intent(
+                &mut inspector,
+                Caller::native(),
+                &json!({
+                    "type":"set-value","row":"vector-control.ghosts","value":"both",
+                }),
+                0.
+            )
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        properties.commands.pop().unwrap(),
+        ("vector.setGhosts".into(), vec![json!("a"), json!("both")])
+    );
+
+    let add = action(&mut properties, &mut inspector, "menu", json!("add:wiggle")).unwrap();
+    assert!(
+        matches!(vector(add), VectorCommand::AddAnimator { animator, .. }
+        if animator.kind == Some(pm_model::schema::ShapeAnimatorKind::Wiggle))
+    );
+    let remove = action(
+        &mut properties,
+        &mut inspector,
+        "remove-animator",
+        json!("repeat"),
+    )
+    .unwrap();
+    assert!(
+        matches!(vector(remove), VectorCommand::RemoveAnimator { animator_id, .. } if animator_id == "repeat")
+    );
+
+    select_layer(&kernel, "svg");
+    let mut inspector = Inspector::new(kernel.published("synthetic").unwrap(), Default::default());
+    properties.snapshot(&mut inspector, 0., false).unwrap();
+    assert!(action(&mut properties, &mut inspector, "menu", json!("stagger")).is_none());
+    assert!(action(&mut properties, &mut inspector, "stagger.frames", json!(1)).is_none());
+    properties
+        .intent(
+            &mut inspector,
+            Caller::native(),
+            &json!({
+                "type":"set-value","row":"vector-control.stagger.order","value":"random",
+            }),
+            0.,
+        )
+        .unwrap();
+    assert!(action(&mut properties, &mut inspector, "stagger.seed", json!(4)).is_none());
+    let stagger = action(
+        &mut properties,
+        &mut inspector,
+        "apply-stagger",
+        Value::Null,
+    )
+    .unwrap();
+    assert!(matches!(vector(stagger), VectorCommand::StaggerChildren {
+        layer_id, frames: 3, order: StaggerOrder::Random { seed: 4 }
+    } if layer_id == "svg"));
 }

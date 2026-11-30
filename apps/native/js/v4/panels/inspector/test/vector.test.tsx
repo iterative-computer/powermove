@@ -115,10 +115,10 @@ test("Repeater Fade uses two scrub fields and a UI arrow in the same row as Dela
       flexDirection: "row",
       flexWrap: "nowrap",
     });
-    const children = row.children.map((id) => p.result.nodes[String(id)]);
-    const arrow = children.find((node) => node.text === "→");
-    expect(arrow?.props.style).toMatchObject({ whiteSpace: "nowrap" });
-    expect(arrow?.props.style).not.toHaveProperty("fontVariantNumeric");
+    const arrow = p.node("repeater-fade-arrow:sa.r.fade");
+    expect(arrow.parent).toBe(row.id);
+    expect(arrow.props.style).toMatchObject({ whiteSpace: "nowrap" });
+    expect(arrow.props.style).not.toHaveProperty("fontVariantNumeric");
     for (const [id, handle, value] of [
       ["value:sa.r.fade:Fade start", "fade-start", 100],
       ["value:sa.r.fade:Fade end", "fade-end", 15],

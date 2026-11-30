@@ -323,23 +323,41 @@ function Field({
   if (fields)
     return (
       <>
-        {fields.map((axis, index) => (
-          <NumberField
-            key={axis.axis ?? index}
-            id={`value:${row.id}:${axis.axis ?? index}`}
-            label={axis.axis ? `${row.label} ${axis.axis}` : row.label}
-            binding={axis.binding.handle}
-            value={axis.value}
-            mixed={axis.mixed}
-            disabled={disabled(axis.binding, axis.disabled)}
-            unit={axis.unit}
-            step={axis.step}
-            precision={axis.precision}
-            min={axis.min}
-            max={axis.max}
-            style={style}
-          />
-        ))}
+        {fields.map((axis, index) => {
+          const field = (
+            <NumberField
+              key={axis.axis ?? index}
+              id={`value:${row.id}:${axis.axis ?? index}`}
+              label={axis.axis ? `${row.label} ${axis.axis}` : row.label}
+              binding={axis.binding.handle}
+              value={axis.value}
+              mixed={axis.mixed}
+              disabled={disabled(axis.binding, axis.disabled)}
+              unit={axis.unit}
+              step={axis.step}
+              precision={axis.precision}
+              min={axis.min}
+              max={axis.max}
+              style={style}
+            />
+          );
+          return row.pointPosition ? (
+            <div
+              key={axis.axis ?? index}
+              style={{
+                ...horizontal,
+                flexGrow: 1,
+                minWidth: token("metrics.hit"),
+                gap: token("metrics.pill_inset"),
+              }}
+            >
+              <text style={caption}>{axis.axis}</text>
+              {field}
+            </div>
+          ) : (
+            field
+          );
+        })}
         {control.kind === "point" ? (
           <Action
             id={`pad:${row.id}`}
@@ -553,12 +571,26 @@ function Property({
       type: "row-menu",
       anchor: event.currentTarget,
       row: row.id,
-      items: partTransform
-        ? rowMenu(row).filter(
-            ({ action }) =>
-              action === "add-key" || action === "remove-animation",
-          )
-        : rowMenu(row),
+      items: row.pathNavigation
+        ? rowMenu(row)
+            .filter(
+              ({ action }) =>
+                action === "add-key" ||
+                action === "remove-animation" ||
+                action === "show-graph" ||
+                action.startsWith("ease:"),
+            )
+            .map((item) =>
+              item.action === "show-graph"
+                ? { ...item, label: "Edit Easing…" }
+                : item,
+            )
+        : partTransform
+          ? rowMenu(row).filter(
+              ({ action }) =>
+                action === "add-key" || action === "remove-animation",
+            )
+          : rowMenu(row),
     });
   const mark = row.animation ? (
     <KeyframeMark row={row} session={session} partTransform={partTransform} />
@@ -567,7 +599,15 @@ function Property({
     <div
       id={`row:${row.id}`}
       onPointerDown={(event) => {
-        if (event.button === 2 && !row.pointPosition) requestMenu(event);
+        if (
+          event.button === 2 &&
+          !row.pointPosition &&
+          !row.stepper &&
+          !row.id.startsWith("vector-control.") &&
+          row.control.kind !== "gradient"
+        ) {
+          requestMenu(event);
+        }
       }}
     >
       <InspectorRow
@@ -1205,7 +1245,7 @@ function VectorSource({
           attr={{ symbol: "doc" }}
           style={{ color: token("colors.secondary") }}
         />
-        <div style={{ ...column, minWidth: 0 }}>
+        <div style={{ ...column, overflow: "hidden" }}>
           <text
             title={source.fileName}
             style={{
@@ -1242,7 +1282,7 @@ function MorphTile({ shape }: { shape: MorphShape }) {
         gap: token("metrics.gap"),
         padding: token("metrics.gap"),
         flexGrow: 1,
-        minWidth: 0,
+        overflow: "hidden",
       }}
     >
       <div
@@ -1254,7 +1294,7 @@ function MorphTile({ shape }: { shape: MorphShape }) {
           flexShrink: 0,
         }}
       />
-      <div style={{ ...column, minWidth: 0 }}>
+      <div style={{ ...column, overflow: "hidden" }}>
         <text
           title={shape.name}
           style={{
@@ -1324,7 +1364,7 @@ function RepeaterTiming({
     >
       <text style={inlineLabel}>Fade</text>
       {field(fade, start, "Fade start")}
-      <text style={inlineLabel}>→</text>
+      <text id={`repeater-fade-arrow:${fade.id}`} style={inlineLabel}>→</text>
       {field(fade, end, "Fade end")}
       <KeyframeMark row={fade} session={session} compact />
       <text style={inlineLabel}>Delay</text>
@@ -1386,6 +1426,7 @@ function VectorAnimatorStack({
           data-pm-drop="files"
           style={{
             ...well,
+            borderRadius: token("metrics.panel_radius"),
             ...column,
             ...(insert === index
               ? {

@@ -1364,6 +1364,9 @@ impl Properties {
                 if target["first"]["acceptsEffects"].as_bool() == Some(true) {
                     sections.push(json!({"id":"effects","title":"Effects","collapsed":self.collapsed.get("effects").copied().unwrap_or(false),"rows":[]}));
                 }
+                if vector_shape {
+                    sections.extend(self.transition_sections(model, &layer, time)?);
+                }
                 sections.push(json!({"id":"masks","title":"Masks","collapsed":self.collapsed.get("masks").copied().unwrap_or(false),"rows":[],"action":"mask","masks":masks}));
             }
             if !layer_rows.is_empty() {
@@ -3686,6 +3689,13 @@ impl Properties {
         if intent["type"] == "key" && intent["row"] == "vector-point.position" {
             return self.key_vector_points(model, caller, time).map(Some);
         }
+        if (intent["type"] == "key" && intent["removeAnimation"] != true
+            || intent["action"] == "add-key")
+            && let Some(address) = intent["row"].as_str().filter(|row| row.ends_with(".path"))
+            && let Some(request) = self.key_legacy_vector_path(model, caller, address, time)?
+        {
+            return Ok(Some(request));
+        }
         if let Some(row) = intent["row"].as_str()
             && let Some(default) = self.vector_defaults.get(row)
             && (intent["type"] == "key" || intent["action"] == "add-key")
@@ -4274,6 +4284,12 @@ impl Properties {
                 })],
             ));
             return Ok(None);
+        }
+        if intent["type"] == "row-action" && intent["action"] == "show-graph"
+            && row.ends_with(".path")
+            && matches!(row.split_once('.'), Some(("g" | "mp", _)))
+        {
+            return self.show_vector_easing(model, caller, row, time).map(Some);
         }
         let action = if intent["type"] == "key" {
             if intent["removeAnimation"] == true {
