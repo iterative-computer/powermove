@@ -125,7 +125,7 @@ pub(super) struct PublishPage {
     opened_at: std::time::Instant,
     list_preview: bool,
     segments: Option<Entity<NativeControl>>,
-    issues_collapsed: bool,
+    issues_expanded: bool,
 }
 
 impl PublishPage {
@@ -147,7 +147,7 @@ impl PublishPage {
             opened_at: std::time::Instant::now(),
             list_preview: false,
             segments: None,
-            issues_collapsed: false,
+            issues_expanded: false,
         }
     }
 }
@@ -782,12 +782,13 @@ impl StoreWindow {
             }
             if !failed.is_empty() {
                 rows.push(self.publish_unified_issues(page, prepared, problems, &failed, cx));
+            } else {
+                rows.extend(
+                    passing
+                        .into_iter()
+                        .map(|check| self.publish_passing_check(check, page, prepared, false)),
+                );
             }
-            rows.extend(
-                passing
-                    .into_iter()
-                    .map(|check| self.publish_passing_check(check, page, prepared, false)),
-            );
         }
         let extra = Check::ALL
             .into_iter()
@@ -806,7 +807,7 @@ impl StoreWindow {
             format!("Publish {}", page.draft.version.trim())
         };
         let licence = if blocked > 0 && page.saved {
-            "Your draft is saved, so you can close this and come back."
+            "Saved draft"
         } else {
             "Shared under the MIT licence, so anyone can install and fork it. You can edit the listing or take it down later."
         };
@@ -986,7 +987,7 @@ impl StoreWindow {
                 _ => "Secrets need a short note".into(),
             }
         };
-        let collapsed = page.issues_collapsed;
+        let expanded = page.issues_expanded || !plan.waivable_findings.is_empty();
         let heading = div()
             .id("store-publish-issues-toggle")
             .debug_selector(|| "store-publish-issues-toggle".into())
@@ -1015,10 +1016,10 @@ impl StoreWindow {
             .child(div().text_role(t, Text::Label).child(title))
             .child(div().flex_1())
             .child(self.kit().symbol(
-                if collapsed {
-                    "chevron.right"
-                } else {
+                if expanded {
                     "chevron.down"
+                } else {
+                    "chevron.right"
                 },
                 t.metrics.symbol_inline,
                 Weight::Medium,
@@ -1026,7 +1027,7 @@ impl StoreWindow {
             ))
             .on_click(cx.listener(|v, _, _, cx| {
                 if let Some(page) = &mut v.publishing {
-                    page.issues_collapsed = !page.issues_collapsed;
+                    page.issues_expanded = !page.issues_expanded;
                     cx.notify();
                 }
             }));
@@ -1121,7 +1122,7 @@ impl StoreWindow {
             .flex()
             .items_center()
             .gap(px(t.space.xs))
-            .pt(px(t.space.xs))
+            .when(expanded, |d| d.pt(px(t.space.xs)))
             .child(
                 self.kit()
                     .button(
@@ -1177,16 +1178,18 @@ impl StoreWindow {
                 t.translucency.hover,
             ))
             .child(heading)
-            .when(!collapsed, |d| {
+            .when(expanded, |d| {
                 d.child(
                     div()
+                        .id("store-publish-issues-details")
+                        .debug_selector(|| "store-publish-issues-details".into())
                         .flex()
                         .flex_col()
                         .gap(px(t.space.xs))
                         .children(detail_items),
                 )
-                .child(actions)
             })
+            .child(actions)
             .into_any_element()
     }
 

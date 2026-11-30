@@ -2057,13 +2057,19 @@ fn publish_unifies_failed_checks_and_opens_dismissible_agent_sidebar(cx: &mut Te
     });
     cx.run_until_parked();
 
-    // Multiple failed checks are unified into one concise error card with Fix with Agent.
+    // Multiple failed checks are unified into one compact error card with Fix with Agent,
+    // hiding passing check rows and collapsing details until expanded.
     assert!(cx.debug_bounds("store-publish-issues").is_some());
     assert!(cx.debug_bounds("store-fix-with-agent").is_some());
+    assert!(cx.debug_bounds("store-publish-issues-details").is_none());
     assert!(cx.debug_bounds("store-publish-check-Sandbox").is_none());
     assert!(cx.debug_bounds("store-publish-check-Access").is_none());
-    assert!(cx.debug_bounds("store-publish-check-Secrets").is_some());
+    assert!(cx.debug_bounds("store-publish-check-Secrets").is_none());
     assert!(!view.read_with(cx, |v, _| v.store_publish_agent_open()));
+
+    // Expanding the card reveals the issue details.
+    click(cx, "store-publish-issues-toggle");
+    assert!(cx.debug_bounds("store-publish-issues-details").is_some());
 
     // Clicking Fix with Agent opens the dismissible Agent sidebar and drafts a prompt.
     click(cx, "store-fix-with-agent");
