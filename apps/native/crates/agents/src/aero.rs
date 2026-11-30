@@ -141,7 +141,7 @@ fn tools(access: Access) -> Vec<Tool<'static>> {
         ),
         (
             "edit",
-            "Edit at a named revision: commands, strips, video, 3d, selection.",
+            "Edit at a named revision: commands, strips, video, 3d, selection, import_svg (path, svgMode), update_svg (layerId).",
             true,
         ),
         (

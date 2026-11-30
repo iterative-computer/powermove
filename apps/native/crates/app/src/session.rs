@@ -359,6 +359,7 @@ pub struct Controller {
     /// The revision [`RAW_ERROR_NOTE`] was shown at ([`Self::settle_message`]).
     raw_note_at: Option<u64>,
     pub(crate) action_toast: Option<Entity<crate::action_toast::ToastView>>,
+    pub(crate) svg_sources: crate::svg_source::Watch,
     pub path: Option<PathBuf>,
     pub recent: Vec<(String, String)>,
     /// What the shell reads from the project on every frame, kept per
@@ -1719,6 +1720,7 @@ impl Controller {
             message: "No project".into(),
             raw_note_at: None,
             action_toast: None,
+            svg_sources: Default::default(),
             path: None,
             recent: vec![],
             frame_facts: Default::default(),
@@ -2373,6 +2375,7 @@ impl Controller {
             self.message.clear();
         }
         self.published = Some(p);
+        self.watch_svg_sources(cx);
         if document_changed {
             self.reconcile_missing_definitions();
         }
@@ -2850,6 +2853,16 @@ impl Controller {
         revision: Option<u64>,
         cx: &mut Context<Self>,
     ) {
+        self.run_layer_plan_with_svg(plan, revision, None, cx);
+    }
+
+    pub(crate) fn run_layer_plan_with_svg(
+        &mut self,
+        plan: crate::layer_commands::Plan,
+        revision: Option<u64>,
+        svg: Option<pm_builtins::svg_import::ImportedSvg>,
+        cx: &mut Context<Self>,
+    ) {
         let Some(call) = crate::layer_commands::transaction(&plan, revision) else {
             if let Some(ids) = plan.select {
                 self.call(
@@ -2866,6 +2879,7 @@ impl Controller {
             .zip(self.published.clone())
             .map(|(ids, p)| (crate::layer_commands::key_count(&p, &ids), ids));
         let project = session.project.clone();
+        let document = self.published.as_ref().map(|p| p.snapshot.doc_id);
         let pending = self
             .kernel
             .call(&session.project, Request::new(Caller::native(), call));
@@ -2888,6 +2902,9 @@ impl Controller {
                             crate::layer_commands::transition_notice(&published, &transitions)
                     {
                         v.note(message, cx);
+                    }
+                    if let (Some(svg), Some(document)) = (&svg, document) {
+                        v.show_svg_import_toast(svg, document, cx);
                     }
                     // Simplify Keyframes says what it did, as the shipped app.
                     if let Some((before, ids)) = counted
@@ -4806,6 +4823,12 @@ impl Controller {
                 "command",
                 &serde_json::json!({ "name": &cmd.name, "args": &cmd.args }),
             );
+        }
+        if cmd.name == "vector.updateSvg" {
+            if let Some(layer) = cmd.args.first().and_then(serde_json::Value::as_str) {
+                self.update_linked_svg(layer.to_owned(), cx);
+            }
+            return true;
         }
         if cmd.name == crate::v4_quote::CITE_COMMAND {
             return self

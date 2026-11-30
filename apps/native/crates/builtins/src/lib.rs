@@ -49,6 +49,8 @@ mod data;
 pub mod delivery;
 pub mod figma;
 pub mod media_import;
+#[cfg(target_os = "macos")]
+pub mod svg_import;
 mod models;
 mod properties;
 mod publication;

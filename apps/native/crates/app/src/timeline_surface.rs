@@ -47,6 +47,7 @@ pub enum Dropped {
     },
     /// What the Project panel is dragging.
     ProjectItems,
+    ProjectItemsAsImage,
 }
 /// The Effects panel's id (`js/v4/app/panels.json`): its rows drag effects
 /// onto layers.
@@ -7275,14 +7276,19 @@ impl Render for TimelineSurface {
                 cx.stop_propagation();
                 let what = Dropped::Files {
                     paths: paths.paths().to_vec(),
-                    alt: window.modifiers().alt,
+                    alt: crate::platform::drop_option_held(window),
                 };
                 s.drop_media(what, window.mouse_position(), cx);
             }))
             .on_drop(cx.listener(|s, drag: &crate::v4_view::PanelDrag, window, cx| {
                 if drag.panel == pm_builtins::PROJECT_PANEL {
                     cx.stop_propagation();
-                    s.drop_media(Dropped::ProjectItems, window.mouse_position(), cx);
+                    let what = if window.modifiers().alt {
+                        Dropped::ProjectItemsAsImage
+                    } else {
+                        Dropped::ProjectItems
+                    };
+                    s.drop_media(what, window.mouse_position(), cx);
                 } else if drag.panel == EFFECTS_PANEL
                     && let Some(definition) = &drag.item
                 {

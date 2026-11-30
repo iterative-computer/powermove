@@ -351,6 +351,23 @@ pub enum PastedMedia {
 pub fn pasteboard_media() -> Option<PastedMedia> {
     read_media(&paste_board())
 }
+pub(crate) fn pasteboard_svg() -> Option<String> {
+    svg_text_on(&paste_board())
+}
+
+fn svg_text_on(board: &NSPasteboard) -> Option<String> {
+    let text = board
+        .stringForType(unsafe { NSPasteboardTypeString })?
+        .to_string();
+    pm_builtins::svg_import::is_markup(&text).then_some(text)
+}
+
+/// Finder drags synthesize GPUI mouse events without modifier flags. Read
+/// AppKit's live Option state even when Finder still owns keyboard focus.
+pub(crate) fn drop_option_held(window: &gpui::Window) -> bool {
+    window.modifiers().alt || NSEvent::modifierFlags_class().contains(NSEventModifierFlags::Option)
+}
+
 pub(crate) enum AgentPaste {
     Files(Vec<PathBuf>),
     Image { board: String, change_count: isize },
@@ -457,7 +474,7 @@ pub fn has_pasteboard_content() -> bool {
 }
 fn content_on(board: &NSPasteboard) -> bool {
     let (files_or_images, html) = advertised(board);
-    files_or_images || html && figma_html(board)
+    files_or_images || html && figma_html(board) || svg_text_on(board).is_some()
 }
 
 /// The same answer for the menus' state, which is asked on every frame the
@@ -470,7 +487,7 @@ pub fn has_pasteboard_content_per_frame() -> bool {
 }
 fn content_per_frame_on(board: Retained<NSPasteboard>) -> bool {
     thread_local! {
-        static KNOWN: std::cell::RefCell<Option<(Retained<NSPasteboard>, isize, (bool, bool))>> =
+        static KNOWN: std::cell::RefCell<Option<(Retained<NSPasteboard>, isize, (bool, bool, bool))>> =
             const { std::cell::RefCell::new(None) };
     }
     let count = board.changeCount();
@@ -480,12 +497,17 @@ fn content_per_frame_on(board: Retained<NSPasteboard>) -> bool {
             .filter(|(b, c, _)| Retained::as_ptr(b) == Retained::as_ptr(&board) && *c == count)
             .map(|(_, _, types)| *types)
     });
-    let (files_or_images, html) = known.unwrap_or_else(|| {
-        let types = advertised(&board);
+    let (files_or_images, html, svg) = known.unwrap_or_else(|| {
+        let (files_or_images, html) = advertised(&board);
+        let types = (
+            files_or_images,
+            html,
+            !files_or_images && svg_text_on(&board).is_some(),
+        );
         KNOWN.with(|k| *k.borrow_mut() = Some((board.clone(), count, types)));
         types
     });
-    files_or_images || html && figma_html(&board)
+    files_or_images || html && figma_html(&board) || svg
 }
 
 /// Whether the pasteboard advertises a file, a PNG or a TIFF, and HTML.
@@ -1177,6 +1199,21 @@ mod paste_tests {
         board.clearContents();
         board
     }
+    #[test]
+    fn svg_markup_enables_paste_without_enabling_it_for_ordinary_text() {
+        let board = board("svg");
+        let kind = unsafe { NSPasteboardTypeString };
+        board.setString_forType(&NSString::from_str("ordinary text"), kind);
+        assert!(!super::content_on(&board));
+        assert!(!super::content_per_frame_on(board.clone()));
+        board.clearContents();
+        let svg = "<?xml version=\"1.0\"?> <svg width=\"10\" height=\"10\"/>";
+        board.setString_forType(&NSString::from_str(svg), kind);
+        assert_eq!(super::svg_text_on(&board).as_deref(), Some(svg));
+        assert!(super::content_on(&board));
+        assert!(super::content_per_frame_on(board));
+    }
+
     /// PM-698 review: a writer that keeps the pasteboard can replace its HTML
     /// without the change count moving. The menus' per-frame answer keeps only
     /// which types are there, so Paste follows a Figma copy both ways.

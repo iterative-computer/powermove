@@ -12,7 +12,7 @@ use super::{ImageBackend, ImageColor, ImageFormat, Rgba, StillImage, pool_rgba};
 use crate::error::{MediaError, Result};
 use crate::pool::FramePool;
 use pm_protocol::color::{AlphaMode, Transfer};
-use resvg::{tiny_skia, usvg};
+pub use resvg::{tiny_skia, usvg};
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
 
@@ -112,7 +112,8 @@ fn transform_point(t: tiny_skia::Transform, p: tiny_skia::Point, cx: f64, cy: f6
     (x - cx, y - cy)
 }
 
-fn extract_subpaths(
+/// Convert the path segments to editable cubic contours in the requested coordinate space.
+pub fn extract_subpaths(
     data: &tiny_skia::Path,
     t: tiny_skia::Transform,
     cx: f64,
@@ -337,6 +338,11 @@ impl SvgDocument {
         let tree = usvg::Tree::from_data(&utf8_source(data), &options())
             .map_err(|e| MediaError::Image(format!("SVG: {e}")))?;
         Ok(SvgDocument { tree })
+    }
+
+    /// The resolved tree for clients that need hierarchy and authored paint.
+    pub fn tree(&self) -> &usvg::Tree {
+        &self.tree
     }
 
     /// The intrinsic size in CSS pixels (width and height, or the viewBox).

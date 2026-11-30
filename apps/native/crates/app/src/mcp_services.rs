@@ -1528,6 +1528,28 @@ fn media_type(path: &Path) -> Option<(&'static str, String)> {
 }
 use pm_kernel::media_archive::sampled_fingerprint as fingerprint;
 impl MediaImporter for EngineJobs {
+    fn update_svg(
+        &self,
+        frozen: &FrozenProject,
+        layer: &str,
+        writer: u32,
+    ) -> Result<pm_mcp::services::SvgUpdate> {
+        let published = self.published(frozen)?;
+        pm_builtins::svg_import::update_from_file(
+            &self.kernel,
+            &frozen.project_id,
+            &published,
+            &self.profile,
+            layer,
+            pm_kernel::Caller::realm(writer, 1, pm_kernel::Origin::Mcp),
+        )
+        .map(|outcome| pm_mcp::services::SvgUpdate {
+            revision: outcome.revision,
+            notes: outcome.notes,
+        })
+        .map_err(Error::invalid)
+    }
+
     fn import(&self, request: &MediaImport) -> Result<ImportedMedia> {
         let path = &request.path;
         if !path.is_absolute() {
@@ -1642,7 +1664,7 @@ impl MediaImporter for EngineJobs {
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_default();
-        let imported = |status, asset: String, revision| ImportedMedia {
+        let imported = |status, asset: String, revision, layer, svg_report| ImportedMedia {
             status,
             asset,
             name: name.clone(),
@@ -1654,8 +1676,59 @@ impl MediaImporter for EngineJobs {
             fingerprint: fingerprint.clone(),
             revision,
             note: None,
+            layer,
+            svg_report,
         };
         let published = self.published(&request.frozen)?;
+        let placement =
+            |asset: &str| -> Result<Option<(String, pm_kernel::Command, Option<Vec<String>>)>> {
+                let Some(options) = &request.svg else {
+                    return Ok(None);
+                };
+                if !pm_builtins::media_import::is_svg_path(path) {
+                    return Ok(None);
+                }
+                let root = published
+                    .snapshot
+                    .root()
+                    .ok_or_else(|| Error::invalid("Open a project first."))?;
+                let comp = options
+                    .comp
+                    .clone()
+                    .or_else(|| published.snapshot.open_comp());
+                let node = pm_kernel::model::comp_node(root, comp.as_deref())
+                    .ok_or_else(|| Error::invalid("The target composition was removed."))?;
+                let number = |key: &str, fallback| {
+                    node.get(key)
+                        .and_then(|n| n.to_value().as_f64())
+                        .unwrap_or(fallback)
+                };
+                let place = pm_builtins::svg_import::Placement {
+                    file: &name,
+                    source: Some(path),
+                    asset,
+                    at: options.at,
+                    duration: (number("dur", 5.) - options.at).max(1. / number("fps", 30.)),
+                    center: (number("w", 1920.) / 2., number("h", 1080.) / 2.),
+                    index: None,
+                    track: None,
+                    comp,
+                    update: None,
+                };
+                let bytes = std::fs::read(original.path()).map_err(failed)?;
+                if options.image {
+                    let size = pm_media::image::svg::SvgDocument::from_data(&bytes)
+                        .map_err(failed)?
+                        .size();
+                    pm_builtins::svg_import::flat_image(asset, &name, size, &place)
+                        .map(|(layer, command)| Some((layer, command, None)))
+                        .map_err(Error::invalid)
+                } else {
+                    pm_builtins::svg_import::plan(&bytes, place)
+                        .map(|(notice, command)| Some((notice.layer, command, Some(notice.notes))))
+                        .map_err(Error::invalid)
+                }
+            };
         let same_bytes = |entry: &pm_kernel::project_io::MediaEntry| {
             use pm_kernel::project_io::MediaSource::{Embedded, File, Memory};
             match &entry.source {
@@ -1670,10 +1743,42 @@ impl MediaImporter for EngineJobs {
                 same_bytes(entry) && project["assets"][entry.id.to_string()].is_object()
             })
         {
+            let asset = entry.id.to_string();
+            let Some((layer, command, report)) = placement(&asset)? else {
+                return Ok(imported(
+                    "already_imported",
+                    asset,
+                    request.frozen.revision,
+                    None,
+                    None,
+                ));
+            };
+            let reply = self
+                .kernel
+                .call(
+                    &request.frozen.project_id,
+                    pm_kernel::Request::new(
+                        pm_kernel::Caller::realm(request.writer, 1, pm_kernel::Origin::Mcp),
+                        pm_kernel::Call::Transact {
+                            label: Some("Import SVG".into()),
+                            expected_revision: Some(published.revision()),
+                            body: pm_kernel::WriteBody::Commands(vec![command]),
+                        },
+                    )
+                    .with_document(published.snapshot.doc_id),
+                )
+                .wait()
+                .ok_or_else(|| Error::unavailable("The app is closing."))?
+                .map_err(Error::kernel)?;
+            if let pm_kernel::Reply::Throw(error) = &reply.reply {
+                return Err(Error::kernel(error));
+            }
             return Ok(imported(
                 "already_imported",
-                entry.id.to_string(),
-                request.frozen.revision,
+                asset,
+                reply.revision,
+                Some(layer),
+                report,
             ));
         }
         let id = request
@@ -1736,13 +1841,19 @@ impl MediaImporter for EngineJobs {
         if request.replace.is_none() && matches!(kind, "video" | "audio") {
             metadata["timing"] = json!(pm_media::clip::ClipTiming::imported());
         }
-        let revision = self.admit(request, &published, &id, &metadata, original, previous)?;
+        let (layer, place, report) = placement(&id)?
+            .map_or((None, vec![], None), |(layer, command, report)| {
+                (Some(layer), vec![command], report)
+            });
+        let revision = self.admit(
+            request, &published, &id, &metadata, original, previous, place,
+        )?;
         let status = if request.replace.is_some() {
             "replaced"
         } else {
             "imported"
         };
-        Ok(imported(status, id, revision))
+        Ok(imported(status, id, revision, layer, report))
     }
 }
 impl EngineJobs {
@@ -1785,6 +1896,8 @@ impl EngineJobs {
             fingerprint: fingerprint.clone(),
             revision,
             note: chosen.missing.clone(),
+            layer: None,
+            svg_report: None,
         };
         let published = self.published(&request.frozen)?;
         // The same frames at the same rate are the same manifest bytes.
@@ -1813,7 +1926,15 @@ impl EngineJobs {
             .map(|entry| archive.retain_entry(entry))
             .transpose()
             .map_err(failed)?;
-        let revision = self.admit(request, &published, &id, &metadata, original, previous)?;
+        let revision = self.admit(
+            request,
+            &published,
+            &id,
+            &metadata,
+            original,
+            previous,
+            vec![],
+        )?;
         let status = if request.replace.is_some() {
             "replaced"
         } else {
@@ -1833,6 +1954,7 @@ impl EngineJobs {
         metadata: &serde_json::Value,
         original: pm_kernel::media_archive::Original,
         previous: Option<pm_kernel::media_archive::Original>,
+        place: Vec<pm_kernel::Command>,
     ) -> Result<u64> {
         let catalog =
             pm_panel_media::Catalog::published(published).map_err(|e| failed(format!("{e:?}")))?;
@@ -1873,7 +1995,7 @@ impl EngineJobs {
                         original,
                         previous,
                     }],
-                    vec![],
+                    place,
                 ),
             )
             .wait()
@@ -1943,6 +2065,8 @@ impl EngineJobs {
             fingerprint,
             revision: ack.revision,
             note: None,
+            layer: None,
+            svg_report: None,
         })
     }
 }
@@ -3501,6 +3625,7 @@ mod relink_tests {
                 expected_fingerprint: None,
                 writer: 1,
                 sequence: None,
+                svg: None,
             })
         };
         let mut table = String::from("LUT_3D_SIZE 2\n");
@@ -3602,6 +3727,7 @@ mod relink_tests {
                     expected_fingerprint: None,
                     writer: 1,
                     sequence: None,
+                    svg: None,
                 })
                 .unwrap();
             assert_eq!(replaced.status, "replaced");

@@ -88,6 +88,69 @@ impl Drop for Client {
 }
 
 #[test]
+fn app_headless_imports_and_updates_svg_layers() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("mark.svg");
+    std::fs::write(
+        &path,
+        br#"<svg width="100" height="80">
+            <g id="frame"><rect id="mark" width="20" height="30"/></g>
+            <circle id="retired" cx="12" cy="12" r="10"/>
+            <text id="type">Outline me</text>
+        </svg>"#,
+    )
+    .unwrap();
+    let mut client = Client::new(&root.path().join("profile"), None);
+    client.rpc("initialize", json!({}));
+    client.tool("create_project", json!({"name":"Synthetic SVG import"}));
+    client.tool(
+        "start_session",
+        json!({"prompt":"Exercise SVG import and source refresh"}),
+    );
+    let group = client.tool("import_media_to_timeline", json!({"path":path,"at":1}));
+    assert!(group["layerId"].is_string());
+    assert!(
+        group["importReport"]["notes"][0]
+            .as_str()
+            .unwrap()
+            .contains("Outline the text")
+    );
+
+    std::fs::write(
+        &path,
+        br#"<svg width="100" height="80">
+            <g id="frame"><rect id="mark" width="32" height="30"/></g>
+            <circle id="added" cx="12" cy="12" r="10"/>
+        </svg>"#,
+    )
+    .unwrap();
+    let updated = client.tool("update_svg_from_file", json!({"layerId":group["layerId"]}));
+    assert_eq!(updated["status"], "updated");
+    assert!(
+        updated["importReport"]["notes"][0]
+            .as_str()
+            .unwrap()
+            .contains("retired")
+    );
+    let unchanged = client.tool("update_svg_from_file", json!({"layerId":group["layerId"]}));
+    assert_eq!(unchanged["status"], "up_to_date");
+    assert_eq!(unchanged["revision"], updated["revision"]);
+
+    let flat = client.tool(
+        "import_media_to_timeline",
+        json!({"path":path,"at":2,"svgMode":"image"}),
+    );
+    assert!(flat["layerId"].is_string());
+    assert_ne!(flat["layerId"], group["layerId"]);
+    assert!(flat.get("importReport").is_none());
+    let timeline = client.tool("get_timeline", json!({})).to_string();
+    assert!(timeline.contains(flat["layerId"].as_str().unwrap()));
+    assert!(timeline.contains(group["layerId"].as_str().unwrap()));
+    client.tool("finish_session", json!({"commit":true}));
+    client.finish();
+}
+
+#[test]
 fn app_headless_clean_reopen_handles_stale_connection_and_torn_lock() {
     let root = tempfile::tempdir().unwrap();
     let profile = root.path().join("profile");
