@@ -1182,7 +1182,8 @@ impl Evaluator {
         }) else {
             return Ok(JsValue::Null);
         };
-        if node::truthy(node::member(Some(p), "legacyVertices"))
+        if (node::truthy(node::member(Some(p), "legacyVertices"))
+            || node::truthy(node::member(Some(p), "legacyShape")))
             && let Some(layer) = layer
             && let Some(prefix) = key.as_str().and_then(|s| s.strip_suffix(".path"))
             && let Some(path) = crate::vector::path_by_prefix(layer, prefix)

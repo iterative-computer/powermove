@@ -148,6 +148,7 @@ pub(crate) fn materialize(layer: &mut Value, channel: &str) -> Option<Vec<Step>>
         && let Some(prop) = get_mut(layer, &path).and_then(Value::as_object_mut)
     {
         prop.remove("legacyVertices");
+        prop.remove("legacyShape");
     }
     if let Some(k) = channel.strip_prefix("c.")
         && can_animate_content(layer, k)

@@ -65,6 +65,14 @@ IDs come from the caller. The Point X / Y diamond calls `PathEdit::Key` at the
 playhead. The Path row and Point diamond read the same key. Editing a point’s
 coordinates on an animated path adds or updates the whole Path key.
 
+A preset rectangle, ellipse, polygon, or star can enter point editing with
+`VectorCommand::ConvertShape { layer_id, path_id, time }`. To draw on an
+existing preset, include the conversion and `MaskCommand::AddPath` in the
+same transaction with separate path IDs. The converted outline keeps samples
+at the union of the preset's geometry key times, including size and radius.
+It uses the original preset curves until the first Path edit. Undo restores
+the preset with its original controls.
+
 Style, animator, and follow-path fields that can hold keys use these addresses.
 
 | Address | Property |
@@ -85,6 +93,7 @@ optional `time` (composition seconds), and the applicable `pathId`,
 
 | Actions | Patch |
 |---|---|
+| `convertShape` | Uses the supplied `pathId` to convert a preset into an editable outline. |
 | `addPath` | Optional `maskId`. On a non-shape layer the new path is a mask. |
 | `append`, `prepend` | `point` with its ID, position and optional handles, and optional `contour` |
 | `editPoints`, `delete` | `points: [{contour, pointId, patch}]`. Delete requires only IDs and contour indices. |

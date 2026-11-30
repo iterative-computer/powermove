@@ -79,6 +79,11 @@ pub enum StaggerOrder {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum VectorCommand {
+    ConvertShape {
+        layer_id: String,
+        path_id: String,
+        time: f64,
+    },
     EditPath {
         layer_id: String,
         path_id: String,
@@ -142,6 +147,7 @@ use crate::{
 impl VectorCommand {
     pub fn label(&self) -> String {
         match self {
+            Self::ConvertShape { .. } => "Convert shape to path",
             Self::EditPath { edit, .. } => match edit {
                 PathEdit::Append { .. } => "Draw path point",
                 PathEdit::EditPoints(_) => "Edit path points",
@@ -172,7 +178,8 @@ impl VectorCommand {
 
     pub(super) fn plan(&self, cx: &mut Cx<'_>) -> Result<(), CommandError> {
         let layer_id = match self {
-            Self::EditPath { layer_id, .. }
+            Self::ConvertShape { layer_id, .. }
+            | Self::EditPath { layer_id, .. }
             | Self::SetStyle { layer_id, .. }
             | Self::AddAnimator { layer_id, .. }
             | Self::SetAnimator { layer_id, .. }
@@ -183,6 +190,9 @@ impl VectorCommand {
         };
         let (loc, mut layer) = cx.layer_mut_checked(layer_id)?;
         match self {
+            Self::ConvertShape { path_id, time, .. } => {
+                convert_shape(cx, &loc, &mut layer, path_id, *time)?;
+            }
             Self::EditPath {
                 path_id,
                 time,
@@ -345,6 +355,117 @@ fn node_at<'d>(mut node: &'d Node, steps: &[Step]) -> Option<&'d Node> {
     Some(node)
 }
 
+fn convert_shape(
+    cx: &Cx<'_>,
+    loc: &LayerLoc,
+    layer: &mut Value,
+    path_id: &str,
+    time: f64,
+) -> Result<(), CommandError> {
+    values::finite(time, "time")?;
+    if path_id.is_empty() || path_id.contains('.') {
+        return Err(invalid("Choose a path ID without a period."));
+    }
+    let d = shape_content(layer)?;
+    if d.get("paths")
+        .and_then(Value::as_array)
+        .is_some_and(|paths| !paths.is_empty())
+    {
+        return Err(invalid("The shape already contains editable paths."));
+    }
+    let geometry_fields = [
+        "shape",
+        "w",
+        "h",
+        "radius",
+        "independentCorners",
+        "radiusTL",
+        "radiusTR",
+        "radiusBR",
+        "radiusBL",
+        "smoothing",
+        "points",
+    ];
+    // Alias the independent paint channels so adding a path also keeps
+    // the existing preset's animated colors and stroke width.
+    let line = d.get("shape").and_then(Value::as_str) == Some("line");
+    let paint_channels: Vec<_> = [
+        ("strokeWidth", "stroke"),
+        ("fillEnabled", "fillEnabled"),
+        ("fill", "color"),
+        ("stroke", if line { "color" } else { "strokeColor" }),
+    ]
+    .into_iter()
+    .filter_map(|(prop, field)| {
+        d.get(field)
+            .filter(|value| !track::keys_of(value).is_empty())
+            .map(|value| (prop, value.clone()))
+    })
+    .collect();
+    let mut times: Vec<_> = geometry_fields
+        .iter()
+        .filter_map(|field| d.get(field))
+        .flat_map(track::keys_of)
+        .filter_map(|key| {
+            key.get("t")
+                .and_then(Value::as_f64)
+                .filter(|t| t.is_finite())
+        })
+        .collect();
+    times.sort_by(f64::total_cmp);
+    times.dedup_by(|a, b| *a == *b);
+
+    let (comp, project, source_layer) = source_scope(cx.root(), loc)?;
+    let mut ev =
+        Evaluator::new().with_expressions(std::sync::Arc::new(pm_wasm::expr::PmExpressions));
+    let mut scope = Scope::new(&mut ev, &comp, &project);
+    let outline = scope
+        .parametric_path_values(source_layer, time, true)
+        .map_err(|e| invalid(&e.message))?
+        .ok_or_else(|| invalid("This shape has no editable outline."))?;
+    let mut path = super::masks::make_vector_path(path_id, "Path");
+    let path = values::obj(&mut path);
+    let props = object_member(path, "p");
+    for name in ["strokeWidth", "fillEnabled", "fill", "stroke"] {
+        if let Some(value) = outline
+            .values
+            .get(&JsString::from(name))
+            .and_then(pm_eval::JsValue::to_json)
+        {
+            props.insert(name, values::property(value));
+        }
+    }
+    for (name, channel) in paint_channels {
+        props.insert(name, channel);
+    }
+    let geometry = outline
+        .geometry
+        .as_ref()
+        .ok_or_else(|| invalid("This shape has no editable outline."))?;
+    let from = layer
+        .get("from")
+        .and_then(Value::as_f64)
+        .unwrap_or_default();
+    let mut channel = values::property(geometry.encode());
+    for t in times {
+        if let Some(sample) = scope
+            .parametric_path_geometry(source_layer, from + t)
+            .map_err(|e| invalid(&e.message))?
+        {
+            track::keys_mut(&mut channel).push(track::legacy_key(
+                t,
+                sample.encode(),
+                "linear",
+                new_id("k"),
+            ));
+        }
+    }
+    values::obj(&mut channel).insert("legacyShape", Value::Bool(true));
+    props.insert("path", channel);
+    shape_content(layer)?.insert("paths", Value::Array(vec![Value::Object(path.clone())]));
+    Ok(())
+}
+
 fn edit_path(
     cx: &Cx<'_>,
     loc: &LayerLoc,
@@ -377,7 +498,9 @@ fn edit_path(
             .map_err(|e| invalid(&e.message))?;
     }
     let mut channel = channel.unwrap_or_else(|| values::property(at_time.encode()));
-    let was_legacy = values::obj(&mut channel).remove("legacyVertices").is_some();
+    let channel_fields = values::obj(&mut channel);
+    let was_legacy = channel_fields.remove("legacyVertices").is_some()
+        | channel_fields.remove("legacyShape").is_some();
     let selected_key = || {
         let frame = values::snap(local, fps).max(0.0);
         track::keys_of(&channel).iter().position(|key| {
@@ -1264,6 +1387,86 @@ mod tests {
                 Origin::Interface,
             )
             .unwrap();
+    }
+
+    #[test]
+    fn converting_a_preset_and_adding_a_path_preserves_size_and_radius_animation() {
+        let mut store = store(
+            r#"[{"id":"l","type":"shape","from":0,"dur":3,"d":{
+            "shape":"rect","h":80,"color":"blue",
+            "w":{"v":60,"kf":[{"t":0,"v":60,"hold":true},{"t":1,"v":140}]},
+            "radius":{"v":0,"kf":[{"t":0.25,"v":0},{"t":1.25,"v":16}]}
+        }}]"#,
+        );
+        let evaluate = |store: &DocumentStore, converted: bool, t| {
+            let root = store.root().unwrap();
+            let loc = model::find_layer(root, "l").unwrap();
+            let (comp, project, layer) = source_scope(root, &loc).unwrap();
+            let mut ev = Evaluator::new();
+            let mut scope = Scope::new(&mut ev, &comp, &project);
+            if converted {
+                let path = pm_eval::node::member(pm_eval::node::member(Some(layer), "d"), "paths")
+                    .unwrap();
+                let path = &pm_eval::node::array(Some(path)).unwrap()[0];
+                scope.editable_path(layer, path, t, "g.p").unwrap()
+            } else {
+                scope.parametric_path_geometry(layer, t).unwrap().unwrap()
+            }
+        };
+        let original = data(&store, "l");
+        let between = evaluate(&store, false, 0.5);
+        store
+            .transact(
+                "Draw on shape",
+                Origin::Interface,
+                &[
+                    VectorCommand::ConvertShape {
+                        layer_id: "l".into(),
+                        path_id: "p".into(),
+                        time: 0.5,
+                    }
+                    .into(),
+                    super::super::MaskCommand::AddPath {
+                        layer_id: "l".into(),
+                        path_id: "new".into(),
+                        mask_id: None,
+                    }
+                    .into(),
+                ],
+            )
+            .unwrap();
+        let converted = data(&store, "l");
+        let channel = path_channel(&converted);
+        assert_eq!(
+            track::keys_of(channel)
+                .iter()
+                .map(|k| k.get("t").unwrap().as_f64().unwrap())
+                .collect::<Vec<_>>(),
+            [0.0, 0.25, 1.0, 1.25]
+        );
+        assert_eq!(
+            channel.get("legacyShape").and_then(Value::as_bool),
+            Some(true)
+        );
+        assert_eq!(evaluate(&store, true, 0.5), between);
+        store.undo().unwrap();
+        assert_eq!(data(&store, "l"), original);
+        store.redo().unwrap();
+        run(
+            &mut store,
+            PathEdit::EditPoints(vec![PointEdit {
+                contour: 0,
+                point_id: "preset-0-0".into(),
+                patch: PathPoint {
+                    x: Some(13.0),
+                    ..PathPoint::default()
+                },
+            }]),
+            0.5,
+        );
+        let authored = data(&store, "l");
+        assert!(path_channel(&authored).get("legacyShape").is_none());
+        assert_eq!(track::keys_of(path_channel(&authored)).len(), 5);
     }
 
     #[test]

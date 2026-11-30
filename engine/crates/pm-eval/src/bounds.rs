@@ -197,8 +197,12 @@ impl EvaluatedPath {
             fill_paint: self.style.fill.clone(),
             stroke_paint: self.style.stroke_paint.clone(),
             legacy_colors: Some(pm_vector::path::PathColors {
-                fill: content_get(&self.values, "fill").to_js_string().to_string_lossy(),
-                stroke: content_get(&self.values, "stroke").to_js_string().to_string_lossy(),
+                fill: content_get(&self.values, "fill")
+                    .to_js_string()
+                    .to_string_lossy(),
+                stroke: content_get(&self.values, "stroke")
+                    .to_js_string()
+                    .to_string_lossy(),
             }),
         }
     }
@@ -283,6 +287,12 @@ impl<'d> Scope<'_, 'd> {
         };
         let mut values = Content::new();
         let p = node::get_checked(Some(path), b"p")?;
+        let preset = if node::truthy(node::member(node::member(p.node(), "path"), "legacyShape")) {
+            *fixed = false;
+            self.parametric_path_values(layer, time, true)?
+        } else {
+            None
+        };
         if let Got::Node(p) = &p {
             if node::is_nullish(Some(p)) {
                 return Err(JsThrow::type_error(
@@ -291,7 +301,8 @@ impl<'d> Scope<'_, 'd> {
             }
             for (k, prop) in node::entries(p) {
                 if k.as_str() == Some("path")
-                    && node::truthy(node::member(prop.node(), "legacyVertices"))
+                    && (preset.is_some()
+                        || node::truthy(node::member(prop.node(), "legacyVertices")))
                 {
                     continue;
                 }
@@ -321,9 +332,14 @@ impl<'d> Scope<'_, 'd> {
                 "Cannot convert undefined or null to object",
             ));
         }
-        let geometry = values
-            .get(&JsString::from("path"))
-            .and_then(crate::vector::decode_geometry);
+        let geometry = preset
+            .as_ref()
+            .and_then(|p| p.geometry.clone())
+            .or_else(|| {
+                values
+                    .get(&JsString::from("path"))
+                    .and_then(crate::vector::decode_geometry)
+            });
         if let Some(contour) = geometry
             .as_ref()
             .and_then(|g| g.contours.as_ref())
@@ -412,7 +428,22 @@ impl<'d> Scope<'_, 'd> {
         let width = values
             .get(&JsString::from("strokeWidth"))
             .map_or(f64::NAN, JsValue::to_number);
-        let style = self.vector_style(layer, Some(path), time, width)?;
+        let mut style = self.vector_style(layer, Some(path), time, width)?;
+        if let Some(preset) = preset {
+            if node::member(Some(path), "strokeStyle").is_none() {
+                style.stroke = preset.style.stroke.map(|mut stroke| {
+                    stroke.width = width.max(0.0);
+                    stroke
+                });
+                style.align = preset.style.align;
+            }
+            if node::member(Some(path), "fillPaint").is_none() {
+                style.fill = preset.style.fill;
+            }
+            if node::member(Some(path), "strokePaint").is_none() {
+                style.stroke_paint = preset.style.stroke_paint;
+            }
+        }
         let has_new_style = ["strokeStyle", "fillPaint", "strokePaint"]
             .iter()
             .any(|key| {
@@ -496,7 +527,7 @@ impl<'d> Scope<'_, 'd> {
             out.push(self.path_values_noting(layer, path, time, None, fixed, true)?);
         }
         if out.is_empty() && node::is_str(node::member(Some(layer), "type"), "shape") {
-            if let Some(path) = self.parametric_path_values(layer, time)? {
+            if let Some(path) = self.parametric_path_values(layer, time, false)? {
                 out.push(path);
                 *fixed = false;
             }
