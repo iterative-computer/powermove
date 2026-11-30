@@ -1046,6 +1046,7 @@ impl Controller {
             .filter(|q| *q > 0.)
             .unwrap_or(1.);
         let facts = json!({"time":self.time(),"playing":playing,"looping":self.playback.looping,
+            "svgChanged": self.svg_changed_on_disk(),
             "channels":crate::viewer2::CHANNELS.iter().find(|(m, _, _)| *m == self.channels).map_or("viewer.showRGB", |(_, _, c)| c),"effectiveQuality":effective,"layerFailures":failures,"studioRefineProgress":status.as_ref().and_then(|s|s.refine_progress),"studioExportEstimate":status.as_ref().map(|s|&s.export_estimate),"studioDenoiser":if pm_engine_service::studio::OIDN{"oidn"}else{"guided"},"focusPart":self.part_focus.as_ref().map(|(layer,slot,seq)|json!({"layer":layer,"slot":slot,"seq":seq})),"stage":self.view.stage,"timelineShown":self.timeline_shown,"light":self.host.borrow().tokens.scheme==pm_design::Scheme::Light,
             "mediaSettings":self.media_settings_fact(),"storageSettings":Value::Null,"skimming":self.skimming.on,"shortcuts":self.shortcuts_page,"settingsHeader":header,"settingsVersion":crate::updates::current_version(),"cloud":crate::cloud::fact(cx),"provider":crate::providers::fact(cx),"agentClients":crate::agent_clients::fact(cx),
             // The Agent panel is a popover while its own window is open, a docked panel otherwise.
@@ -4959,11 +4960,30 @@ impl crate::gizmo::Host for ControllerDelegate {
             v.place_project_items(at, Some(0), cx);
         });
     }
+    fn drop_project_svg(&self, alt: bool, point: Option<[f64; 2]>, cx: &mut App) {
+        let _ = self.0.update(cx, |v, cx| {
+            let at = v.time();
+            let svg =
+                crate::media_import::svg_drop_placement(alt, point.map(|[x, y]| (x, y)), None);
+            v.place_project_items_at(at, Some(0), svg, cx);
+        });
+    }
     fn drop_effect(&self, drop: crate::timeline_surface::EffectDrop, cx: &mut App) {
         let _ = self.0.update(cx, |v, cx| v.drop_effect(drop, cx));
     }
     fn drop_files(&self, paths: Vec<std::path::PathBuf>, alt: bool, cx: &mut App) {
         let _ = self.0.update(cx, |v, cx| v.drop_on_viewer(paths, alt, cx));
+    }
+    fn drop_files_at(
+        &self,
+        paths: Vec<std::path::PathBuf>,
+        alt: bool,
+        point: Option<[f64; 2]>,
+        cx: &mut App,
+    ) {
+        let _ = self.0.update(cx, |v, cx| {
+            v.drop_on_viewer_at(paths, alt, point.map(|[x, y]| (x, y)), cx)
+        });
     }
     fn time(&self, cx: &App) -> f64 {
         self.0.upgrade().map_or(0., |c| c.read(cx).time())

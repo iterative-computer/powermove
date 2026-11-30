@@ -69,6 +69,7 @@ fn uses(v: &Value, asset: &str) -> bool {
         Value::Object(o) => {
             v["asset"] == asset
                 || v["assetId"] == asset
+                || v["svgSourceAsset"] == asset
                 || v["maps"]
                     .as_object()
                     .is_some_and(|m| m.values().any(|v| v == asset))

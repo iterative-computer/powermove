@@ -212,9 +212,21 @@ pub trait Host: 'static {
     /// The Project panel's dragged items dropped on the viewer: placed at
     /// the playhead, on top of the stack.
     fn drop_project_items(&self, _cx: &mut App) {}
+    fn drop_project_svg(&self, _alt: bool, _point: Option<[f64; 2]>, cx: &mut App) {
+        self.drop_project_items(cx);
+    }
     /// Files from Finder dropped on the viewer: imported, and placed at the
     /// playhead on top of the stack (`alt`: a folder keeps its files apart).
     fn drop_files(&self, _paths: Vec<std::path::PathBuf>, _alt: bool, _cx: &mut App) {}
+    fn drop_files_at(
+        &self,
+        paths: Vec<std::path::PathBuf>,
+        alt: bool,
+        _point: Option<[f64; 2]>,
+        cx: &mut App,
+    ) {
+        self.drop_files(paths, alt, cx);
+    }
     /// An effect from the Effects panel dropped on the viewer: the selected
     /// layer takes it.
     fn drop_effect(&self, _drop: crate::timeline_surface::EffectDrop, _cx: &mut App) {}
@@ -4134,6 +4146,13 @@ impl Render for GizmoSurface {
         // Media held over the viewer: an accent ring where it will land.
         let accent = rgb(self.tokens.colors.accent);
         let ring = px(self.tokens.metrics.border * 2.);
+        let svg_drop = crate::svg_drop::overlay(
+            || self.host.frame(self.bounds, cx),
+            self.bounds,
+            &self.tokens,
+            window,
+            cx,
+        );
         div()
             .id("viewer-gizmos")
             .size_full()
@@ -4149,16 +4168,31 @@ impl Render for GizmoSurface {
                 s.studio_fly_modifiers(event.modifiers);
             }))
             .cursor(self.cursor)
-            .on_drag_over::<ExternalPaths>(move |style, _, _, _| {
-                style.border(ring).border_color(accent)
+            .children(svg_drop)
+            .on_drag_over::<ExternalPaths>(move |style, paths, _, _| {
+                if crate::svg_drop::filename(paths).is_some() {
+                    style
+                } else {
+                    style.border(ring).border_color(accent)
+                }
             })
             .on_drop(cx.listener(|s, paths: &ExternalPaths, window, cx| {
                 cx.stop_propagation();
-                s.host
-                    .drop_files(paths.paths().to_vec(), window.modifiers().alt, cx);
+                let point = crate::svg_drop::filename(paths).and_then(|_| {
+                    s.host
+                        .frame(s.bounds, cx)
+                        .map(|frame| s.to_comp(window.mouse_position(), frame))
+                });
+                s.host.drop_files_at(
+                    paths.paths().to_vec(),
+                    crate::platform::drop_option_held(window),
+                    point,
+                    cx,
+                );
             }))
             .on_drag_over::<crate::v4_view::PanelDrag>(move |style, drag, _, _| {
-                if drag.panel == pm_builtins::PROJECT_PANEL
+                if (drag.panel == pm_builtins::PROJECT_PANEL
+                    && crate::svg_drop::project_filename(drag).is_none())
                     || drag.panel == crate::timeline_surface::EFFECTS_PANEL
                 {
                     style.border(ring).border_color(accent)
@@ -4166,28 +4200,34 @@ impl Render for GizmoSurface {
                     style
                 }
             })
-            .on_drop(cx.listener(|s, drag: &crate::v4_view::PanelDrag, _, cx| {
-                if drag.panel == pm_builtins::PROJECT_PANEL {
-                    cx.stop_propagation();
-                    s.host.drop_project_items(cx);
-                } else if drag.panel == crate::timeline_surface::EFFECTS_PANEL
-                    && let Some(definition) = &drag.item
-                {
-                    cx.stop_propagation();
-                    s.host.drop_effect(
-                        crate::timeline_surface::EffectDrop {
-                            panel: drag.panel.clone(),
-                            definition: definition.to_string(),
-                            label: drag.label.to_string(),
-                            layer: None,
-                            edge: None,
-                            across: None,
-                            at: None,
-                        },
-                        cx,
-                    );
-                }
-            }))
+            .on_drop(
+                cx.listener(|s, drag: &crate::v4_view::PanelDrag, window, cx| {
+                    if drag.panel == pm_builtins::PROJECT_PANEL {
+                        cx.stop_propagation();
+                        let point = s
+                            .host
+                            .frame(s.bounds, cx)
+                            .map(|frame| s.to_comp(window.mouse_position(), frame));
+                        s.host.drop_project_svg(window.modifiers().alt, point, cx);
+                    } else if drag.panel == crate::timeline_surface::EFFECTS_PANEL
+                        && let Some(definition) = &drag.item
+                    {
+                        cx.stop_propagation();
+                        s.host.drop_effect(
+                            crate::timeline_surface::EffectDrop {
+                                panel: drag.panel.clone(),
+                                definition: definition.to_string(),
+                                label: drag.label.to_string(),
+                                layer: None,
+                                edge: None,
+                                across: None,
+                                at: None,
+                            },
+                            cx,
+                        );
+                    }
+                }),
+            )
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|s, event: &MouseDownEvent, window, cx| {

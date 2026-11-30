@@ -1,7 +1,10 @@
 //! Import Media. Probing and byte retention run on the caller's worker. The
 //! kernel admits `RetainedAsset` receipts and any placed layers as one
 //! transaction: one Undo step, and no asset without its layer.
-use crate::{Builtins, RetainedAsset};
+use crate::{
+    Builtins, RetainedAsset,
+    svg_import::{self, ImportedSvg, SvgMode},
+};
 use pm_kernel::{
     Caller, Command, KernelError, LayerCommand, Published, Reply, Request, SelectionCall,
     TransactionError, media_archive::Archive,
@@ -93,6 +96,11 @@ fn extension(path: &Path) -> String {
     path.extension()
         .map(|e| e.to_string_lossy().to_ascii_lowercase())
         .unwrap_or_default()
+}
+
+pub fn is_svg_path(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("svg"))
 }
 fn kind(path: &Path) -> Option<&'static str> {
     let extension = extension(path);
@@ -341,6 +349,14 @@ pub struct ImportRequest {
     /// The Tracks timeline: placed files lie end to end from `place_at`
     /// instead of on top of each other ([`TrackRun`]).
     pub track_run: Option<TrackRun>,
+    pub svg: SvgPlacement,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SvgPlacement {
+    pub mode: SvgMode,
+    pub center: Option<(f64, f64)>,
+    pub at: Option<f64>,
 }
 /// How far an import has come: files read of the total, and the file
 /// being read. Shared with whoever shows it; the import only writes.
@@ -786,6 +802,7 @@ pub struct Outcome {
     pub relinked: Vec<String>,
     /// Files already in the project as an item that plays: used again.
     pub reused: Vec<String>,
+    pub svg: Vec<ImportedSvg>,
 }
 impl Outcome {
     pub fn summary(&self) -> String {
@@ -919,12 +936,13 @@ impl Builtins {
                 .and_then(|facts| known(&known_now, &originals, &facts).map(|k| (k, facts.name)))
             {
                 Some((Known::Missing(id), name)) => relink.push((id, path, name)),
-                Some((Known::Present(id), name)) => reuse.push((id, name)),
+                Some((Known::Present(id), name)) => reuse.push((id, path, name)),
                 None => fresh.push(path),
             }
         }
         let (place_at, place_index, still) = (request.place_at, request.place_index, request.still);
         let run = request.track_run.clone();
+        let svg = request.svg;
         let mut outcome = if fresh.is_empty() {
             Outcome::default()
         } else {
@@ -953,8 +971,12 @@ impl Builtins {
                 Err(error) => outcome.failed.push((name, error)),
             }
         }
-        for (id, name) in reuse {
+        let mut svg_sources = std::collections::HashMap::new();
+        for (id, path, name) in reuse {
             if !outcome.assets.contains(&id) {
+                if is_svg_path(&path) {
+                    svg_sources.insert(id.clone(), path);
+                }
                 outcome.assets.push(id.clone());
                 placed.push(id);
             }
@@ -970,7 +992,18 @@ impl Builtins {
                 Some(_) => self.run_end(&outcome.assets, at)?,
                 None => at,
             };
-            self.place_known(&placed, at, place_index, still, run.as_ref())?;
+            if !outcome.cancelled {
+                outcome.svg.extend(self.place_known(
+                    document,
+                    &placed,
+                    at,
+                    place_index,
+                    still,
+                    run.as_ref(),
+                    svg,
+                    &svg_sources,
+                )?);
+            }
         }
         Ok(outcome)
     }
@@ -991,7 +1024,7 @@ impl Builtins {
             .filter(|l| {
                 number(l, "from") >= at - 1e-6
                     && l.get("d")
-                        .and_then(|d| d.get("asset"))
+                        .and_then(|d| d.get("asset").or_else(|| d.get("svgSourceAsset")))
                         .and_then(Value::as_str)
                         .is_some_and(|a| assets.iter().any(|x| x == a))
             })
@@ -1000,27 +1033,46 @@ impl Builtins {
     }
     /// Items already in the project, placed as an import places its new ones,
     /// in one Undo step, and selected.
+    #[allow(clippy::too_many_arguments)]
     fn place_known(
         &self,
+        document: u64,
         assets: &[String],
         at: f64,
         index: Option<usize>,
         still: Option<f64>,
         run: Option<&TrackRun>,
-    ) -> Result<(), String> {
+        svg: SvgPlacement,
+        svg_sources: &std::collections::HashMap<String, PathBuf>,
+    ) -> Result<Vec<ImportedSvg>, String> {
         let project = &self.broker.project;
         let published = self.broker.kernel.published(project).ok_or(SWITCHED)?;
-        let records = published
+        if published.snapshot.doc_id != document {
+            return Err(SWITCHED.into());
+        }
+        let mut records = published
             .snapshot
             .root()
             .and_then(|r| r.get("assets"))
             .map(|a| a.to_value())
             .unwrap_or(Value::Null);
+        if let Some(records) = records.as_object_mut() {
+            for (id, path) in svg_sources {
+                let Some(record) = records.get_mut(id.as_str()).and_then(Value::as_object_mut)
+                else {
+                    continue;
+                };
+                record.insert("sourcePath", Value::from(path.to_string_lossy().as_ref()));
+                if let Some(file) = path.file_name() {
+                    record.insert("name", Value::from(file.to_string_lossy().as_ref()));
+                }
+            }
+        }
         let items: Vec<(&str, &Value)> = assets
             .iter()
             .filter_map(|id| Some((id.as_str(), records.get(id)?)))
             .collect();
-        let (layers, commands) = placement(
+        let (layers, commands, notices) = placement(
             &published,
             &items,
             &std::collections::HashMap::new(),
@@ -1029,6 +1081,7 @@ impl Builtins {
             None,
             still,
             run,
+            svg,
         )
         .ok_or("Open a project first")?;
         let call = pm_kernel::Call::Transact {
@@ -1039,7 +1092,7 @@ impl Builtins {
         match self
             .broker
             .kernel
-            .call(project, Request::new(Caller::native(), call))
+            .call(project, Request::new(Caller::native(), call).with_document(document))
             .wait()
         {
             Some(Ok(ack)) => {
@@ -1054,9 +1107,9 @@ impl Builtins {
         let _ = self
             .broker
             .kernel
-            .call(project, Request::new(Caller::native(), selection))
+            .call(project, Request::new(Caller::native(), selection).with_document(document))
             .wait();
-        Ok(())
+        Ok(notices)
     }
     /// One import as asked: each file a new item, or `replace`'s new file.
     fn import_once(
@@ -1300,7 +1353,7 @@ impl Builtins {
             None => items.iter().map(|item| item.id.to_string()).collect(),
         };
         let (mut attempt, mut waits) = (0, 0);
-        let layers = loop {
+        let (layers, notices) = loop {
             attempt += 1;
             let published = self.broker.kernel.published(&project).ok_or(SWITCHED)?;
             if published.snapshot.doc_id != document {
@@ -1310,7 +1363,7 @@ impl Builtins {
                 .map_err(|_| "The project's media could not be read")?
                 .stamp;
             let model_only = request.place_at.is_none() && !request.models && !request.add_3d;
-            let (layers, place) = match request
+            let (layers, place, notices) = match request
                 .place_at
                 .or_else(|| model_only.then_some(0.))
                 .filter(|_| request.replace.is_none())
@@ -1337,10 +1390,11 @@ impl Builtins {
                         request.placed_as.as_ref(),
                         request.still,
                         request.track_run.as_ref(),
+                        request.svg,
                     )
                     .ok_or(SWITCHED)?
                 }
-                None => (vec![], vec![]),
+                None => (vec![], vec![], vec![]),
             };
             let reply = self
                 .admit_media(
@@ -1373,7 +1427,7 @@ impl Builtins {
                 }
                 Ok(Reply::Throw(_)) if stale && attempt < ADMIT_ATTEMPTS => {}
                 Ok(Reply::Throw(error)) => return Err(error.to_string()),
-                Ok(_) => break layers,
+                Ok(_) => break (layers, notices),
                 Err(_) if stale && attempt < ADMIT_ATTEMPTS => {}
                 Err(error) => return Err(error.to_string()),
             }
@@ -1395,6 +1449,7 @@ impl Builtins {
             let request = Request::new(Caller::native(), selection);
             let _ = self.broker.kernel.call(&project, request).wait();
         }
+        outcome.svg = notices;
         outcome.imported = names;
         outcome.assets = assets;
         if let (Some(relinked), Some(sequence)) = (&relinked, &sequence)
@@ -1427,6 +1482,27 @@ pub fn place_items(
     index: Option<usize>,
     still: Option<f64>,
 ) -> Result<(Vec<String>, Vec<Command>), String> {
+    let (layers, commands, _) = place_items_with_svg(
+        published,
+        assets,
+        compositions,
+        at,
+        index,
+        still,
+        SvgPlacement::default(),
+    )?;
+    Ok((layers, commands))
+}
+
+pub fn place_items_with_svg(
+    published: &Published,
+    assets: &[String],
+    compositions: &[String],
+    at: f64,
+    index: Option<usize>,
+    still: Option<f64>,
+    svg: SvgPlacement,
+) -> Result<(Vec<String>, Vec<Command>, Vec<ImportedSvg>), String> {
     let root = published.snapshot.root().ok_or("Open a project first")?;
     let records = root
         .get("assets")
@@ -1436,7 +1512,7 @@ pub fn place_items(
         .iter()
         .filter_map(|id| Some((id.as_str(), records.get(id)?)))
         .collect();
-    let (mut layers, mut commands) = placement(
+    let (mut layers, mut commands, notices) = placement(
         published,
         &items,
         &std::collections::HashMap::new(),
@@ -1445,6 +1521,7 @@ pub fn place_items(
         None,
         still,
         None,
+        svg,
     )
     .ok_or("Open a project first")?;
     let open = published.snapshot.open_comp();
@@ -1494,7 +1571,7 @@ pub fn place_items(
     if layers.is_empty() {
         return Err("Nothing here can be placed on the timeline".into());
     }
-    Ok((layers, commands))
+    Ok((layers, commands, notices))
 }
 
 /// Project panel ▸ New Comp from Selection (v1 `PM.Comps.fromAsset`): a
@@ -1538,7 +1615,7 @@ pub fn comp_from_asset(
             background: None,
         },
     };
-    let (layers, mut commands) = placement(
+    let (layers, mut commands, _) = placement(
         published,
         &[(asset, &record)],
         &std::collections::HashMap::new(),
@@ -1547,11 +1624,17 @@ pub fn comp_from_asset(
         None,
         None,
         None,
+        SvgPlacement {
+            center: field("w").zip(field("h")).map(|(w, h)| (w / 2., h / 2.)),
+            ..Default::default()
+        },
     )
     .ok_or("Open a project first")?;
     for command in &mut commands {
-        if let Command::Layer(LayerCommand::Add(add)) = command {
-            add.comp = Some(comp_id.clone());
+        match command {
+            Command::Layer(LayerCommand::Add(add)) => add.comp = Some(comp_id.clone()),
+            Command::Layer(LayerCommand::Svg(block)) => block.comp = Some(comp_id.clone()),
+            _ => {}
         }
     }
     commands.insert(0, Command::Comp(create));
@@ -1569,11 +1652,7 @@ fn is_svg_asset(published: &Published, id: &str, asset: &Value) -> bool {
     if asset
         .get("name")
         .and_then(Value::as_str)
-        .is_some_and(|name| {
-            Path::new(name)
-                .extension()
-                .is_some_and(|e| e.eq_ignore_ascii_case("svg"))
-        })
+        .is_some_and(|name| is_svg_path(Path::new(name)))
     {
         return true;
     }
@@ -1739,7 +1818,8 @@ fn placement(
     placed_as: Option<&PlacedAs>,
     still: Option<f64>,
     run: Option<&TrackRun>,
-) -> Option<(Vec<String>, Vec<Command>)> {
+    svg: SvgPlacement,
+) -> Option<(Vec<String>, Vec<Command>, Vec<ImportedSvg>)> {
     let root = published.snapshot.root()?;
     let open = published.snapshot.open_comp();
     let composition = pm_kernel::model::comp_node(root, open.as_deref()).unwrap_or(root);
@@ -1788,7 +1868,10 @@ fn placement(
     }
     let mut commands: Vec<Command> = vec![];
     let mut layers = vec![];
+    let mut notices = vec![];
+    let mut added_rows = 0;
     for (n, &(id, asset)) in items.iter().enumerate() {
+        let stack_index = Some(index.unwrap_or_default() + added_rows);
         let field = |key: &str| asset.get(key).and_then(Value::as_f64).filter(|n| *n > 0.);
         let kind = asset.get("kind").and_then(Value::as_str).unwrap_or("image");
         if kind == "model" {
@@ -1833,8 +1916,53 @@ fn placement(
             layers.push(layer);
             continue;
         }
-        let start = starts[n];
-        let svg_shape = (kind == "image" && is_svg_asset(published, id, asset))
+        let is_svg = kind == "image" && is_svg_asset(published, id, asset);
+        let start = if is_svg {
+            svg.at.unwrap_or(starts[n])
+        } else {
+            starts[n]
+        };
+        let file = asset.get("name").and_then(Value::as_str).unwrap_or("SVG");
+        if is_svg && placed_as.is_none()
+            && let Some(bytes) = read_svg_bytes(published, id, asset, retained_paths)
+        {
+            let place = svg_import::Placement {
+                file,
+                source: asset.get("sourcePath").and_then(Value::as_str).map(Path::new),
+                asset: id,
+                at: start,
+                duration: length(asset, start),
+                center: svg.center.unwrap_or((w / 2., h / 2.)),
+                index: stack_index,
+                track: lanes[0],
+                comp: open.clone(),
+                update: None,
+            };
+            match svg.mode {
+                SvgMode::Editable => {
+                    if let Ok((notice, command)) = svg_import::plan(&bytes, place) {
+                        if let Command::Layer(LayerCommand::Svg(block)) = &command {
+                            added_rows += block.layers.len();
+                        }
+                        layers.push(notice.layer.clone());
+                        notices.push(notice);
+                        commands.push(command);
+                        continue;
+                    }
+                }
+                SvgMode::Image => {
+                    if let Ok(doc) = pm_media::image::svg::SvgDocument::from_data(&bytes)
+                        && let Ok((layer, command)) = svg_import::flat_image(id, file, doc.size(), &place)
+                    {
+                        added_rows += 1;
+                        layers.push(layer);
+                        commands.push(command);
+                        continue;
+                    }
+                }
+            }
+        }
+        let svg_shape = (is_svg && placed_as.is_some())
             .then(|| read_svg_bytes(published, id, asset, retained_paths))
             .flatten()
             .and_then(|bytes| svg_shape_content(&bytes, placed_as.and_then(|p| p.fit)));
@@ -1892,9 +2020,21 @@ fn placement(
                 from: run.map(|_| start),
                 duration: Some(length(asset, start)),
                 content,
-                properties: Map::new(),
+                properties: if is_svg {
+                    let (x, y) = svg.center.unwrap_or((w / 2., h / 2.));
+                    let mut p = Map::new();
+                    p.insert("position.x", Value::from(x));
+                    p.insert("position.y", Value::from(y));
+                    p
+                } else {
+                    Map::new()
+                },
                 color: None,
-                index: index.map(|i| i + n),
+                index: if is_svg || added_rows > n {
+                    stack_index
+                } else {
+                    index.map(|i| i + n)
+                },
                 parent: None,
                 blend: None,
                 motion_blur: None,
@@ -1902,26 +2042,115 @@ fn placement(
                 shy: None,
                 collapsed: None,
                 track: lanes[usize::from(kind == "audio")],
-                time: at,
+                time: if is_svg { start } else { at },
             }))
             .into(),
         );
+        added_rows += 1;
     }
-    Some((layers, commands))
+    Some((layers, commands, notices))
 }
 
 #[cfg(test)]
 mod tests {
     #[test]
-    fn svg_import_and_placement_creates_shape_layer_not_image() {
+    fn svg_places_an_editable_group_at_the_drop_point_and_keeps_file_size() {
         let f = fixture();
-        let svg = write(
+        let path = write(&f.root, "icon.svg", br##"<svg xmlns="http://www.w3.org/2000/svg" width="120" height="80">
+            <g id="logo" transform="translate(10 12)">
+                <rect x="10" y="10" width="40" height="30" fill="#ff3366"/>
+                <path id="ring" fill="#22cc88" fill-rule="evenodd" d="M60 10H110V70H60Z M75 25H95V55H75Z"/>
+            </g>
+        </svg>"##);
+        let outcome = f
+            .runtime
+            .import_media(
+                document(&f),
+                &f.root,
+                ImportRequest {
+                    paths: vec![path.clone()],
+                    place_at: Some(1.),
+                    svg: SvgPlacement {
+                        center: Some((123., 234.)),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                &AtomicBool::new(false),
+            )
+            .unwrap();
+        assert_eq!(outcome.imported, ["icon.svg"]);
+        assert_eq!(outcome.svg[0].shapes, 2);
+        let published = f.actor.handle().published("p").unwrap();
+        let layers = svg_layers(&published);
+        assert_eq!(layers.len(), 4);
+        let group = &layers[0];
+        assert_eq!(group["name"], "icon");
+        assert_eq!(group["type"], "group");
+        assert_eq!(group["from"], 1.);
+        assert_eq!(group["p"]["position.x"]["v"], 123.);
+        assert_eq!(group["p"]["position.y"]["v"], 234.);
+        assert_eq!(group["p"]["anchor.x"]["v"], 60.);
+        assert_eq!(group["d"]["svgWidth"], 120.);
+        assert_eq!(group["d"]["svgHeight"], 80.);
+        assert_eq!(
+            group["d"]["svgSource"]["path"],
+            path.canonicalize().unwrap().to_str().unwrap()
+        );
+        assert_eq!(layers[1]["name"], "logo");
+        assert_eq!(layers[1]["p"]["position.x"]["v"], 10.);
+        assert_eq!(layers[1]["group"], group["id"]);
+        assert_eq!(layers[2]["group"], layers[1]["id"]);
+        assert_eq!(layers[2]["d"]["paths"][0]["p"]["fillRule"], "evenodd");
+        assert_eq!(layers[2]["d"]["paths"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            layers[2]["d"]["paths"][0]["p"]["path"]["v"]["contours"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+        assert_eq!(layers[3]["name"], "Rect 1");
+        assert_eq!(layers[3]["d"]["paths"][0]["p"]["fill"]["v"], "#ff3366");
+
+        let (_, commands) = place_items(&published, &outcome.assets, &[], 1., None, None).unwrap();
+        assert!(
+            matches!(&commands[..], [Command::Layer(LayerCommand::Svg(block))] if block.layers.len() == 4)
+        );
+
+        // Reusing identical retained bytes still links the group to the file
+        // the person actually chose this time.
+        let copied_file = write(&f.root, "copy.svg", &std::fs::read(&path).unwrap());
+        let reused = f.runtime.import_media(
+            document(&f),
+            &f.root,
+            ImportRequest {
+                paths: vec![copied_file.clone()],
+                originals: [(outcome.assets[0].clone(), path)].into(),
+                place_at: Some(2.),
+                ..Default::default()
+            },
+            &AtomicBool::new(false),
+        ).unwrap();
+        assert_eq!(reused.assets, outcome.assets);
+        let layers = svg_layers(&f.actor.handle().published("p").unwrap());
+        let copy = layers.iter().find(|layer| layer["name"] == "copy").unwrap();
+        assert_eq!(
+            copy["d"]["svgSource"]["path"],
+            copied_file.canonicalize().unwrap().to_str().unwrap()
+        );
+        assert_eq!(copy["from"], 2.);
+    }
+
+    #[test]
+    fn svg_flat_image_can_be_imported_directly_or_replaces_the_group_in_one_undo() {
+        let f = fixture();
+        let path = write(
             &f.root,
             "icon.svg",
-            br##"<svg xmlns="http://www.w3.org/2000/svg" width="120" height="80" viewBox="0 0 120 80">
-              <rect x="10" y="10" width="40" height="30" fill="#ff3366"/>
-              <path fill="#22cc88" fill-rule="evenodd" d="M 60 10 H 110 V 70 H 60 Z M 75 25 H 95 V 55 H 75 Z"/>
-            </svg>"##,
+            br#"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="30">
+            <rect id="mark" width="12" height="18"/>
+        </svg>"#,
         );
         let outcome = f
             .runtime
@@ -1929,47 +2158,267 @@ mod tests {
                 document(&f),
                 &f.root,
                 ImportRequest {
-                    paths: vec![svg],
-                    place_at: Some(0.),
+                    paths: vec![path.clone()],
+                    place_at: Some(1.),
                     ..Default::default()
                 },
                 &AtomicBool::new(false),
             )
             .unwrap();
-        assert_eq!(outcome.imported, ["icon.svg"]);
-        let published = f.actor.handle().published("p").unwrap();
-        let root_node = published.snapshot.root().unwrap();
-        let open = published.snapshot.open_comp();
-        let comp = pm_kernel::model::comp_node(root_node, open.as_deref()).unwrap_or(root_node);
-        let comp_wire = crate::data::wire(&comp.to_value());
-        let layers = comp_wire["layers"].as_array().expect("layers");
+        let kernel = f.actor.handle();
+        let before = kernel.published("p").unwrap();
+        let group = &outcome.svg[0].layer;
+        let request = Request::new(
+            Caller::native(),
+            pm_kernel::Call::Transact {
+                label: Some("Use SVG as Image".into()),
+                expected_revision: Some(before.revision()),
+                body: pm_kernel::WriteBody::Commands(vec![
+                    LayerCommand::UseSvgImage {
+                        layer: group.clone(),
+                        image: "flat".into(),
+                        time: 1.,
+                    }
+                    .into(),
+                ]),
+            },
+        );
+        let ack = kernel.call("p", request).wait().unwrap().unwrap();
+        assert!(!matches!(ack.reply, Reply::Throw(_)), "{:?}", ack.reply);
+        let layers = svg_layers(&kernel.published("p").unwrap());
         assert_eq!(layers.len(), 1);
-        let layer = &layers[0];
-        assert_eq!(layer["type"].as_str(), Some("shape"));
-        assert_eq!(layer["d"]["w"].as_f64(), Some(120.));
-        assert_eq!(layer["d"]["h"].as_f64(), Some(80.));
-        assert_eq!(layer["d"]["compound"].as_bool(), Some(true));
-        let paths = layer["d"]["paths"].as_array().expect("vector paths");
-        assert_eq!(paths.len(), 3);
-        assert_eq!(paths[0]["p"]["fill"]["v"].as_str(), Some("#ff3366"));
+        assert_eq!(layers[0]["type"], "image");
+        assert_eq!(layers[0]["p"]["anchor.x"]["v"], 0.);
+        assert_eq!(layers[0]["from"], 1.);
+        let ack = kernel
+            .call(
+                "p",
+                Request::new(Caller::native(), pm_kernel::HistoryCall::Undo),
+            )
+            .wait()
+            .unwrap()
+            .unwrap();
+        assert!(!matches!(ack.reply, Reply::Throw(_)));
+        assert_eq!(
+            svg_layers(&kernel.published("p").unwrap()),
+            svg_layers(&before)
+        );
+        let direct = f
+            .runtime
+            .import_media(
+                document(&f),
+                &f.root,
+                ImportRequest {
+                    paths: vec![path],
+                    place_at: Some(2.),
+                    svg: SvgPlacement {
+                        mode: SvgMode::Image,
+                        center: Some((75., 30.)),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                &AtomicBool::new(false),
+            )
+            .unwrap();
+        assert!(direct.svg.is_empty());
+        let layers = svg_layers(&kernel.published("p").unwrap());
+        assert_eq!(layers[0]["type"], "image");
+        assert_eq!(layers[0]["from"], 2.);
+        assert_eq!(layers[0]["p"]["position.x"]["v"], 75.);
+    }
 
-        // Dragging the already-imported SVG asset from the Project panel also
-        // creates a shape layer, not an image layer.
-        let (_, commands) =
-            place_items(&published, &outcome.assets, &[], 1.0, None, None).unwrap();
-        assert_eq!(commands.len(), 1);
-        match &commands[0] {
-            Command::Layer(LayerCommand::Add(add)) => {
-                assert_eq!(add.layer_type, "shape");
-                assert!(
-                    add.content
-                        .get("paths")
-                        .and_then(Value::as_array)
-                        .is_some_and(|p| p.len() == 3)
-                );
-            }
-            other => panic!("expected AddLayer for SVG, got {other:?}"),
-        }
+    #[test]
+    fn pasted_svg_keeps_an_image_source_without_a_file_link() {
+        let f = fixture();
+        let staged = tempfile::tempdir_in(&f.root).unwrap();
+        let file = write(
+            staged.path(),
+            "Pasted SVG.svg",
+            br#"<svg width="20" height="30">
+          <rect width="12" height="18"/>
+        </svg>"#,
+        );
+        let outcome = f
+            .runtime
+            .import_media(
+                document(&f),
+                &f.root,
+                ImportRequest {
+                    paths: vec![file.clone()],
+                    place_at: Some(1.),
+                    staged: Some(staged),
+                    ..Default::default()
+                },
+                &AtomicBool::new(false),
+            )
+            .unwrap();
+        assert!(!file.exists());
+        assert_eq!(outcome.svg.len(), 1);
+        assert_eq!(outcome.svg[0].shapes, 1);
+        let published = f.actor.handle().published("p").unwrap();
+        let layers = svg_layers(&published);
+        assert_eq!(layers[0]["type"], "group");
+        assert_eq!(layers[0]["d"]["svgSourceAsset"], outcome.assets[0]);
+        assert!(layers[0]["d"].get("svgSource").is_none());
+        assert!(published.media.get(&outcome.assets[0]).is_some());
+    }
+
+    #[test]
+    fn svg_update_matches_ids_and_keeps_keyframes_and_animators() {
+        let f = fixture();
+        let file = write(
+            &f.root,
+            "linked.svg",
+            br##"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="80">
+            <rect id="mark" width="12" height="14" fill="#123456"/>
+            <circle id="retired" cx="10" cy="10" r="4"/>
+        </svg>"##,
+        );
+        let outcome = f
+            .runtime
+            .import_media(
+                document(&f),
+                &f.root,
+                ImportRequest {
+                    paths: vec![file.clone()],
+                    place_at: Some(1.),
+                    ..Default::default()
+                },
+                &AtomicBool::new(false),
+            )
+            .unwrap();
+        let kernel = f.actor.handle();
+        let before = kernel.published("p").unwrap();
+        let group = &outcome.svg[0].layer;
+        let mark = svg_layers(&before)
+            .into_iter()
+            .find(|layer| layer["name"] == "mark")
+            .unwrap();
+        let mark_id = mark["id"].as_str().unwrap();
+        use pm_kernel::commands::vector::{PathEdit, VectorCommand};
+        use pm_model::schema::{ShapeAnimator, ShapeAnimatorKind};
+
+        let commands = vec![
+            VectorCommand::EditPath {
+                layer_id: mark_id.to_owned(),
+                path_id: mark["d"]["paths"][0]["id"].as_str().unwrap().to_owned(),
+                time: 2.,
+                edit: PathEdit::Key,
+            }.into(),
+            VectorCommand::AddAnimator {
+                layer_id: mark_id.to_owned(),
+                animator: ShapeAnimator {
+                    id: Some("svg-trim".into()),
+                    kind: Some(ShapeAnimatorKind::Trim),
+                    ..Default::default()
+                },
+            }.into(),
+        ];
+        let ack = kernel
+            .call(
+                "p",
+                Request::new(
+                    Caller::native(),
+                    pm_kernel::Call::Transact {
+                        label: Some("Animate SVG".into()),
+                        expected_revision: Some(before.revision()),
+                        body: pm_kernel::WriteBody::Commands(commands),
+                    },
+                ),
+            )
+            .wait()
+            .unwrap()
+            .unwrap();
+        assert!(!matches!(ack.reply, Reply::Throw(_)), "{:?}", ack.reply);
+        let before = kernel.published("p").unwrap();
+        let old_hash = svg_layers(&before)[0]["d"]["svgSource"]["contentHash"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(!svg_import::changed_on_disk(&file, &old_hash));
+        std::fs::write(
+            &file,
+            br##"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="80">
+            <g id="frame"><rect id="mark" width="30" height="35" fill="#abcdef"/></g>
+            <rect id="added" width="8" height="9"/>
+        </svg>"##,
+        )
+        .unwrap();
+        assert!(svg_import::changed_on_disk(&file, &old_hash));
+        let updated =
+            svg_import::update_from_file(&kernel, "p", &before, &f.root, group, Caller::native())
+                .unwrap();
+        assert!(updated.notes.iter().any(|note| note.contains("retired")));
+        let after = kernel.published("p").unwrap();
+        assert_eq!(after.revision(), updated.revision);
+        let layers = svg_layers(&after);
+        let source = &layers[0]["d"]["svgSource"];
+        assert_eq!(layers[0]["id"], group.as_str());
+        assert!(!svg_import::changed_on_disk(
+            &file,
+            source["contentHash"].as_str().unwrap()
+        ));
+        let mark = layers.iter().find(|layer| layer["id"] == mark_id).unwrap();
+        let frame = layers
+            .iter()
+            .find(|layer| layer["name"] == "frame")
+            .unwrap();
+        assert_eq!(mark["group"], frame["id"]);
+        assert_eq!(mark["d"]["paths"][0]["p"]["fill"]["v"], "#abcdef");
+        let before_layers = svg_layers(&before);
+        let old = before_layers.iter().find(|layer| layer["id"] == mark_id).unwrap();
+        let old_channel = &old["d"]["paths"][0]["p"]["path"];
+        let new_channel = &mark["d"]["paths"][0]["p"]["path"];
+        assert_eq!(old_channel["kf"].as_array().unwrap().len(), 1);
+        assert_eq!(new_channel["kf"], old_channel["kf"]);
+        assert_eq!(new_channel["v"]["contours"][0]["points"][1]["x"], 30.);
+        assert_eq!(mark["d"]["shapeAnimators"], old["d"]["shapeAnimators"]);
+        assert!(
+            layers
+                .iter()
+                .any(|layer| layer["name"] == "added" && layer["on"] == true)
+        );
+        assert!(
+            layers
+                .iter()
+                .any(|layer| layer["name"] == "retired" && layer["on"] == false)
+        );
+        assert!(
+            layers[0]["d"]["importNotes"][0]
+                .as_str()
+                .unwrap()
+                .contains("removed")
+        );
+        assert_eq!(
+            svg_import::update_from_file(&kernel, "p", &after, &f.root, group, Caller::native())
+                .unwrap()
+                .revision,
+            updated.revision
+        );
+        let ack = kernel
+            .call(
+                "p",
+                Request::new(Caller::native(), pm_kernel::HistoryCall::Undo),
+            )
+            .wait()
+            .unwrap()
+            .unwrap();
+        assert!(!matches!(ack.reply, Reply::Throw(_)));
+        assert_eq!(
+            svg_layers(&kernel.published("p").unwrap()),
+            svg_layers(&before)
+        );
+    }
+
+    fn svg_layers(published: &Published) -> Vec<serde_json::Value> {
+        let root = published.snapshot.root().unwrap();
+        let comp =
+            pm_kernel::model::comp_node(root, published.snapshot.open_comp().as_deref()).unwrap();
+        crate::data::wire(&comp.to_value())["layers"]
+            .as_array()
+            .unwrap()
+            .clone()
     }
 
     #[test]

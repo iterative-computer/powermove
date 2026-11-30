@@ -189,6 +189,13 @@ pub struct VideoExportRequest {
 /// cancellation/draining. Caption export is pure text and needs no subprocess.
 /// A worker copies an original into durable media and admits it through the kernel.
 #[derive(Clone, Debug)]
+pub struct SvgPlacement {
+    pub at: f64,
+    pub comp: Option<String>,
+    pub image: bool,
+}
+
+#[derive(Clone, Debug)]
 pub struct MediaImport {
     pub frozen: FrozenProject,
     pub path: PathBuf,
@@ -199,6 +206,7 @@ pub struct MediaImport {
     /// An image sequence (`path` its folder or one of its files) at this
     /// frame rate, as File ▸ Import Image Sequence imports it.
     pub sequence: Option<f64>,
+    pub svg: Option<SvgPlacement>,
 }
 #[derive(Clone, Debug)]
 pub struct ImportedMedia {
@@ -214,9 +222,20 @@ pub struct ImportedMedia {
     pub revision: u64,
     /// What else the import found (an image sequence's missing frames).
     pub note: Option<String>,
+    pub layer: Option<String>,
+    pub svg_report: Option<Vec<String>>,
+}
+pub struct SvgUpdate {
+    pub revision: u64,
+    pub notes: Vec<String>,
 }
 pub trait MediaImporter: Send + Sync {
     fn import(&self, request: &MediaImport) -> Result<ImportedMedia>;
+    fn update_svg(&self, _frozen: &FrozenProject, _layer: &str, _writer: u32) -> Result<SvgUpdate> {
+        Err(crate::Error::unavailable(
+            "The app's linked SVG service is unavailable.",
+        ))
+    }
 }
 /// Speech to text on this Mac, as the app's transcription service.
 pub trait Speech: Send + Sync {
