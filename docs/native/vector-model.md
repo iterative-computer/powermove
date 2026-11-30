@@ -34,3 +34,31 @@ standard `{v, kf, expr}` channel.
 
 The model slice defines these storage fields. Engine evaluation, migration,
 and editing commands are being implemented on the same branch.
+
+## Native commands
+
+Use `pm_kernel::commands::vector::VectorCommand` inside the existing transaction
+registry. `MaskCommand::AddPath` creates a shape or mask path, then
+`VectorCommand::EditPath` edits it. The first click can put both commands in
+one transaction. Use `VectorCommand::SetStyle` with `VectorStylePatch` for
+new pen settings (round cap and join, width 6, and fill disabled).
+
+`EditPath { layer_id, path_id, time, edit }` takes a shape or mask **path ID**,
+and a **composition time** in seconds. Contour and segment indices are
+zero-based, and point edits use both a contour index and a point ID. The
+public `PathEdit` enum covers Append (also prepend), EditPoints (batch),
+Insert, Delete (batch), Bend, Cut, SetClosed, Reverse, OutlineStroke, Key,
+SetMorph, and SetMorphTarget. A morph pair is identified by the time of its
+earlier key. SetMorphTarget samples the named source layer and optional path
+at the playhead. New point and cut endpoint IDs come from the caller.
+
+Style, animator, and follow-path fields that can hold keys use these addresses.
+
+| Address | Property |
+|---|---|
+| `g.<pathId>.path`, `mp.<maskId>.path` | Path |
+| `g.<pathId>.strokeStyle.<field>` | Path stroke style |
+| `g.<pathId>.fillPaint.<field>`, `g.<pathId>.strokePaint.<field>` | Path paint |
+| `c.strokeStyle.<field>`, `c.fillPaint.<field>`, `c.strokePaint.<field>` | Layer style |
+| `sa.<animatorId>.<field>` | Shape animator parameter |
+| `followPath.progress`, `followPath.orient` | Follow animation and tangent orientation |
