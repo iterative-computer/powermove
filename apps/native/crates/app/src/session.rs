@@ -5027,7 +5027,7 @@ impl Controller {
                 runtime.set_active_tool(None);
                 runtime.emit_event("tool", &serde_json::json!({ "tool": self.tool }));
             }
-            // The Pen tool shows the selection's paths; others hide them.
+            // The vector tools show the selection's paths.
             if let Some(gizmos) = self.builtins.gizmos.clone() {
                 gizmos.update(cx, |g, cx| g.refresh(cx));
             }
@@ -5067,6 +5067,71 @@ impl Controller {
                 _ => self.hide_home(cx),
             }
             return true;
+        }
+        let point_editing = matches!(self.tool.as_str(), "toolEditPoints" | "toolBend" | "toolCut");
+        let canvas = self.host.borrow().composition_canvas_focused();
+        if !self.home_visible && let Some(gizmo) = self.builtins.gizmos.clone() {
+            use crate::gizmo::PointKey;
+            let step = || cmd.args.first().and_then(serde_json::Value::as_i64).unwrap_or(1).signum();
+            let action = match cmd.name.as_str() {
+                "vector.stepPoint" if point_editing && canvas => Some(PointKey::Step(step())),
+                "vector.keyPath" if point_editing && canvas => Some(PointKey::Key),
+                "vector.jumpKey" if point_editing && canvas => Some(PointKey::Jump(step())),
+                "vector.ghosts" if point_editing && canvas => Some(PointKey::Ghosts),
+                "selectAll" | "contextSelectAll" if point_editing && canvas => Some(PointKey::All),
+                "delete" if point_editing && canvas => Some(PointKey::Delete),
+                "nudgeSelection" if point_editing && canvas => Some(PointKey::Nudge(
+                    [0, 1].map(|i| cmd.args.get(i).and_then(serde_json::Value::as_f64).unwrap_or_default())
+                )),
+                "undo" | "contextUndo" if self.tool == "toolPen" && gizmo.read(cx).pen_drawing() => Some(PointKey::Undo),
+                _ => None,
+            };
+            if let Some(action) = action {
+                cx.defer(move |cx| gizmo.update(cx, |g, cx| g.point_key(action, cx)));
+                return true;
+            }
+            match cmd.name.as_str() {
+                "vector.canvasMorphMenu" if canvas && gizmo.read(cx).has_path_key_selected() =>
+                {
+                    self.host.borrow().send_command("vector.morphMenu", vec![]);
+                    return true;
+                }
+                "vector.setGhosts" => {
+                    if let [layer, mode] = cmd.args.as_slice()
+                        && let (Some(layer), Some(mode)) = (layer.as_str(), mode.as_str())
+                    {
+                        return gizmo.update(cx, |g, cx| g.set_pen_ghosts(layer.into(), mode, cx));
+                    }
+                }
+                "vector.enter" => {
+                    if self.tool == "toolPen" {
+                        cx.defer(move |cx| gizmo.update(cx, |g, cx| g.finish_pen(true, cx)));
+                        return true;
+                    }
+                    if self.published.as_ref().is_some_and(|published| {
+                        let [id] = published.selection.layers() else { return false };
+                        published.snapshot.root().is_some_and(|root| {
+                            pm_kernel::model::list_layers(root, None).iter().any(|layer|
+                                layer.id == *id && layer.kind == "shape" && !layer.effectively_locked)
+                        })
+                    }) {
+                        if let Some(path) = cmd.args.first().and_then(serde_json::Value::as_str) {
+                            gizmo.update(cx, |g, _| g.request_pen_path(path.to_owned()));
+                        }
+                        self.host.borrow().send_command("toolEditPoints", vec![]);
+                        return true;
+                    }
+                }
+                "vector.escape" if self.tool == "toolPen" => {
+                    cx.defer(move |cx| gizmo.update(cx, |g, cx| g.finish_pen(false, cx)));
+                    return true;
+                }
+                "vector.escape" if point_editing && !gizmo.read(cx).gesture_to_cancel() => {
+                    self.host.borrow().send_command("toolSelect", vec![]);
+                    return true;
+                }
+                _ => {}
+            }
         }
         if matches!(cmd.name.as_str(), "deselect" | "cancel") && self.cancel_gesture(cx) {
             return true;

@@ -24,6 +24,7 @@ mod marquee;
 mod effect_handles;
 #[path = "pen_tool.rs"]
 pub mod pen;
+pub(crate) use pen::PointKey;
 #[path = "snap.rs"]
 mod snap;
 #[path = "fly.rs"]
@@ -44,9 +45,22 @@ pub enum Tool {
     Anchor,
     Shape,
     Pen,
+    EditPoints,
+    Bend,
+    Cut,
     Text,
     Other,
 }
+impl Tool {
+    fn edits_points(self) -> bool {
+        matches!(self, Self::EditPoints | Self::Bend | Self::Cut)
+    }
+
+    fn is_vector(self) -> bool {
+        self == Self::Pen || self.edits_points()
+    }
+}
+
 /// Viewer navigation the pointer asks for.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Navigate {
@@ -256,6 +270,8 @@ pub trait Host: 'static {
     fn pause(&self, _: &mut App) {}
     /// A shell command (the tool returning to Select).
     fn command(&self, _: &str, _: &mut App) {}
+    fn vector_changed(&self, _: &mut App) {}
+    fn vector_seek(&self, _: f64, _: &mut App) {}
     /// The native editor an on-canvas text session types into.
     fn text_input(&self, _: &str, _: &mut Window, _: &mut App) -> Option<Rc<dyn text::TextInput>> {
         None
@@ -438,6 +454,8 @@ enum Job {
     /// `true`: supersedes the previous step (absolute, from-start values).
     Step(Vec<Command>, bool),
     Finish(bool),
+    Undo,
+    Vector(pen::VectorWrite),
     /// A one-step edit outside any gesture, then the layer to select.
     Transact(&'static str, Vec<Command>, Option<String>),
     /// Select one layer, or nothing (not an edit).
@@ -452,6 +470,8 @@ impl Job {
             Job::Begin(_) => "begin",
             Job::Step(..) => "step",
             Job::Finish(_) => "finish",
+            Job::Undo => "undo",
+            Job::Vector(_) => "vector",
             Job::Transact(..) => "transact",
             Job::Select(_) | Job::SelectLayers(_) => "select",
         }
@@ -572,14 +592,25 @@ pub struct GizmoSurface {
     text_read_out: bool,
     text_read_again: bool,
     /// The layer and open path new clicks extend.
-    pen_active: Option<(String, String)>,
+    pen_active: Option<pen::Drawing>,
     /// A pen read that includes the Pen's own last press has landed.
     pen_ready: bool,
+    pen_editing: bool,
     /// Presses, moves and releases that came before that read, replayed in
     /// order when it lands.
     pen_waiting: VecDeque<pen::PenInput>,
-    /// Path and vertex whose tangents show.
-    pen_selected: Option<(String, String)>,
+    pen_selection: Option<pen::Selection>,
+    pen_target_request: Option<String>,
+    pen_ghosts: std::collections::BTreeMap<String, pen::Ghosts>,
+    pen_space: bool,
+    pen_snaps: Option<Vec<[f64; 2]>>,
+    pen_keys: Vec<String>,
+    pen_stroke: Option<pm_kernel::commands::vector::VectorStylePatch>,
+    pen_stroke_source: Option<(String, String)>,
+    pen_time: f64,
+    pen_added_key: Option<f64>,
+    pen_revision: u64,
+    pen_point_history: Option<pen::PointHistory>,
     pen_drag: Option<pen::PenDrag>,
     pen_pointer: Option<[f64; 2]>,
     /// A Select-tool drag from empty canvas.
@@ -1272,8 +1303,20 @@ impl GizmoSurface {
             text_read_again: false,
             pen_active: None,
             pen_ready: false,
+            pen_editing: false,
             pen_waiting: VecDeque::new(),
-            pen_selected: None,
+            pen_selection: None,
+            pen_target_request: None,
+            pen_ghosts: Default::default(),
+            pen_space: false,
+            pen_snaps: None,
+            pen_keys: vec![],
+            pen_stroke: None,
+            pen_stroke_source: None,
+            pen_time: 0.,
+            pen_added_key: None,
+            pen_revision: 0,
+            pen_point_history: None,
             pen_drag: None,
             pen_pointer: None,
             marquee: None,
@@ -1645,7 +1688,7 @@ impl GizmoSurface {
         let Some(frame) = self.host.frame(self.bounds, cx) else {
             return;
         };
-        let editing = self.text_session().is_some();
+        let editing = self.text_session().is_some() || self.host.tool(cx).is_vector();
         let poses = self.view_poses();
         let (mut lines, mut marks) = overlay(
             if self.controls && !editing && !self.studio_flying() {
@@ -1769,6 +1812,7 @@ impl GizmoSurface {
     }
     /// Space went down over the viewer: the hand, until it comes up.
     pub fn arm_space(&mut self, cx: &mut Context<Self>) {
+        if self.pen_space_down() { return; }
         self.space_hand = true;
         self.space_panned = false;
         self.set_cursor(CursorStyle::OpenHand, cx);
@@ -1776,7 +1820,7 @@ impl GizmoSurface {
     /// Space came up: the tool returns; true when the hand panned (then the
     /// key does not play).
     pub fn release_space(&mut self, window: &Window, cx: &mut Context<Self>) -> bool {
-        let panned = std::mem::take(&mut self.space_panned);
+        let panned = self.pen_space_up() | std::mem::take(&mut self.space_panned);
         self.space_hand = false;
         self.panning = None;
         // Deferred like `refresh`: this runs from the controller's own
@@ -1871,7 +1915,10 @@ impl GizmoSurface {
             Tool::Zoom if self.hover_alt => CursorStyle::ZoomOut,
             Tool::Zoom => CursorStyle::ZoomIn,
             Tool::Rotate => CursorStyle::Rotate,
-            Tool::Anchor | Tool::Shape | Tool::Pen => CursorStyle::Crosshair,
+            Tool::Anchor | Tool::Shape => CursorStyle::Crosshair,
+            Tool::Pen => self.pen_cursor_style(at, frame.scale),
+            Tool::EditPoints | Tool::Bend | Tool::Cut => self.point_cursor(at, frame.scale, tool),
+            Tool::Select if self.over_morph_control(at, frame.scale) => CursorStyle::PointingHand,
             Tool::Select if self.studio_cursor(at, frame).is_some() => {
                 self.studio_cursor(at, frame).unwrap()
             }
@@ -1917,7 +1964,9 @@ impl GizmoSurface {
     /// follow it (a pick overlay over the editor takes every move).
     pub fn clear_hover(&mut self, cx: &mut Context<Self>) {
         self.hover_at = None;
+        self.pen_pointer = None;
         self.unhover(cx);
+        cx.notify();
     }
     fn unhover(&mut self, cx: &mut Context<Self>) {
         self.hover_next = None;
@@ -2046,6 +2095,9 @@ impl GizmoSurface {
             tool = Tool::Select;
         }
         self.host.focus_canvas(window, cx);
+        if tool == Tool::Select && self.move_morph_down(event, at, frame.scale, cx) {
+            return;
+        }
         // In a 3D composition the window's Hand and Zoom tools move the
         // editor view (orbit, ⇧ pan; dolly), as they navigate a 2D one.
         let view_tool = (self.studio.active() && matches!(tool, Tool::Hand | Tool::Zoom))
@@ -2111,7 +2163,7 @@ impl GizmoSurface {
                 );
                 return;
             }
-            Tool::Pen => {
+            Tool::Pen | Tool::EditPoints | Tool::Bend | Tool::Cut => {
                 self.pen_down(event, at, frame.scale, cx);
                 return;
             }
@@ -2199,6 +2251,13 @@ impl GizmoSurface {
                 })
                 .await;
             match action {
+                Some(DoubleClick::EditPoints(id)) => {
+                    let _ = this.update(cx, |s, cx| {
+                        s.queue.push_back(Job::SelectLayers(vec![id]));
+                        s.pump(cx);
+                        s.host.command("toolEditPoints", cx);
+                    });
+                }
                 Some(DoubleClick::Select(id)) => {
                     let _ = this.update(cx, |s, cx| {
                         s.queue.push_back(Job::SelectLayers(vec![id]));
@@ -2977,66 +3036,74 @@ impl GizmoSurface {
         let (started, kind) = (std::time::Instant::now(), job.kind());
         let camera_transact = matches!(&job, Job::Transact("Fly Camera" | "Move Camera", ..));
         crate::interaction_work::submit!(cx, async move |this, cx| {
-            let result = cx
+            let (result, point_history) = cx
                 .background_executor()
                 .spawn(async move {
-                    let call: Call = match (job, gesture) {
-                        (job @ (Job::Select(_) | Job::SelectLayers(_)), _) => {
-                            let ids = match job {
-                                Job::Select(id) => id.into_iter().collect(),
-                                Job::SelectLayers(ids) => ids,
-                                _ => vec![],
-                            };
-                            let select = SelectionCall::Layers { ids, add: false };
-                            return kernel
-                                .call(&project, Request::new(Caller::native(), select.user()))
-                                .await
-                                .ok_or("Kernel closed")?
-                                .map_err(|e| e.to_string());
-                        }
-                        (Job::Transact(label, commands, select), _) => {
-                            let selection = select.map_or_else(
-                                || SelectionCall::Batch(vec![]),
-                                |id| SelectionCall::Layers {
-                                    ids: vec![id],
-                                    add: false,
-                                },
-                            );
-                            let call = Call::TransactWithSelection {
-                                label: Some(label.into()),
-                                body: WriteBody::Commands(commands),
-                                expected_revision: None,
-                                selection,
-                            };
-                            return kernel
-                                .call(&project, Request::new(Caller::native(), call))
-                                .await
-                                .ok_or("Kernel closed")?
-                                .map_err(|e| e.to_string());
-                        }
-                        (Job::Begin(label), _) => GestureCall::Begin {
-                            label: label.into(),
-                        }
-                        .into(),
-                        (Job::Step(commands, replace), Some(gesture)) => GestureCall::Step {
-                            gesture,
-                            body: WriteBody::Commands(commands),
-                            replace,
-                        }
-                        .into(),
-                        (Job::Finish(true), Some(gesture)) => {
-                            GestureCall::Commit { gesture }.into()
-                        }
-                        (Job::Finish(false), Some(gesture)) => {
-                            GestureCall::Cancel { gesture }.into()
-                        }
-                        _ => return Err::<Ack, String>("Gesture was refused".into()),
+                    let job = match job {
+                        Job::Vector(write) => return pen::write_vector(&kernel, &project, write).await,
+                        other => other,
                     };
-                    kernel
-                        .call(&project, Request::new(Caller::native(), call))
-                        .await
-                        .ok_or("Kernel closed")?
-                        .map_err(|e| e.to_string())
+                    let result = async {
+                        let call: Call = match (job, gesture) {
+                            (job @ (Job::Select(_) | Job::SelectLayers(_)), _) => {
+                                let ids = match job {
+                                    Job::Select(id) => id.into_iter().collect(),
+                                    Job::SelectLayers(ids) => ids,
+                                    _ => vec![],
+                                };
+                                let select = SelectionCall::Layers { ids, add: false };
+                                return kernel
+                                    .call(&project, Request::new(Caller::native(), select.user()))
+                                    .await
+                                    .ok_or("Kernel closed")?
+                                    .map_err(|e| e.to_string());
+                            }
+                            (Job::Transact(label, commands, select), _) => {
+                                let selection = select.map_or_else(
+                                    || SelectionCall::Batch(vec![]),
+                                    |id| SelectionCall::Layers {
+                                        ids: vec![id],
+                                        add: false,
+                                    },
+                                );
+                                let call = Call::TransactWithSelection {
+                                    label: Some(label.into()),
+                                    body: WriteBody::Commands(commands),
+                                    expected_revision: None,
+                                    selection,
+                                };
+                                return kernel
+                                    .call(&project, Request::new(Caller::native(), call))
+                                    .await
+                                    .ok_or("Kernel closed")?
+                                    .map_err(|e| e.to_string());
+                            }
+                            (Job::Undo, _) => Call::History(pm_kernel::HistoryCall::EditorUndo { seal_left_open: false }),
+                            (Job::Begin(label), _) => GestureCall::Begin {
+                                label: label.into(),
+                            }
+                            .into(),
+                            (Job::Step(commands, replace), Some(gesture)) => GestureCall::Step {
+                                gesture,
+                                body: WriteBody::Commands(commands),
+                                replace,
+                            }
+                            .into(),
+                            (Job::Finish(true), Some(gesture)) => {
+                                GestureCall::Commit { gesture }.into()
+                            }
+                            (Job::Finish(false), Some(gesture)) => {
+                                GestureCall::Cancel { gesture }.into()
+                            }
+                            _ => return Err::<Ack, String>("Gesture was refused".into()),
+                        };
+                        kernel
+                            .call(&project, Request::new(Caller::native(), call))
+                            .await
+                            .ok_or("Kernel closed")?
+                            .map_err(|e| e.to_string())
+                    }.await;
+                    (result, None)
                 })
                 .await;
             crate::diag::line(
@@ -3044,6 +3111,9 @@ impl GizmoSurface {
             );
             let _ = this.update(cx, |s, cx| {
                 s.busy = false;
+                if kind == "vector" || kind == "undo" {
+                    s.pen_point_history = point_history;
+                }
                 // A gesture that has finished (or never began) has no id to
                 // step: a later gesture's steps must never reach a committed
                 // one, which would leave the later one empty in the history
@@ -3096,8 +3166,9 @@ impl GizmoSurface {
                 // Reconcile any reads deferred during the drag, even when
                 // release did not change the document or the kernel refused it.
                 // The Pen also needs a read when its own work has landed.
-                if kind == "finish"
+                if matches!(kind, "finish" | "vector")
                     || released_camera_commit
+                    || (!s.busy && !s.pen_ready && s.host.tool(cx).is_vector())
                     || (!s.busy && s.queue.is_empty() && !s.pen_waiting.is_empty())
                 {
                     s.refresh(cx);
@@ -3131,7 +3202,7 @@ impl GizmoSurface {
     /// The latest pose read finished; an empty selection is a completed read too.
     #[cfg(test)]
     pub fn refresh_complete(&self) -> bool {
-        !self.refreshing && !self.effect_out && self.completed_read == self.latest
+        !self.refreshing && !self.effect_out && !self.pen_read_out && self.completed_read == self.latest
     }
     #[cfg(test)]
     pub fn idle(&self) -> bool {
@@ -3857,6 +3928,7 @@ enum DoubleClick {
     },
     /// Edit the text layer's text, all of it selected.
     Text(String),
+    EditPoints(String),
     /// Open the precomp's composition.
     Open(String),
 }
@@ -3932,6 +4004,9 @@ fn double_click_action(p: &pm_kernel::Published, press: Press) -> Option<DoubleC
     }
     if text {
         return Some(DoubleClick::Text(hit));
+    }
+    if info.kind == "shape" && !info.effectively_locked {
+        return Some(DoubleClick::EditPoints(hit));
     }
     if info.kind == "precomp" {
         let loc = pm_kernel::model::find_layer(root, &hit)?;
@@ -4245,7 +4320,7 @@ impl Render for GizmoSurface {
                         let _ = this.update(cx, |s, cx| {
                             if let Some(frame) = s.host.frame(s.bounds, cx) {
                                 s.effects_paint(frame, window, cx);
-                                s.pen_paint(frame, window);
+                                s.pen_paint(frame, window, cx);
                                 s.marquee_paint(frame, window);
                                 s.guides_paint(frame, window);
                                 s.text_paint(frame, window);
@@ -4318,6 +4393,7 @@ impl Render for GizmoSurface {
                 )
                 .size_full(),
             )
+            .children(self.vector_chips(cx))
             .children(self.effects_picker_element(cx))
     }
 }

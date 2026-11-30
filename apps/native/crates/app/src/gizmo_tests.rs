@@ -1638,11 +1638,19 @@ fn return_edits_the_selected_text_and_undo_reverts_it(cx: &mut TestAppContext) {
     );
 }
 
+fn pen_geometry(path: &pm_model::Value) -> Option<&pm_model::Value> {
+    path.get("p")?.get("path")?.get("v")
+}
+
+fn pen_points(path: &pm_model::Value) -> Option<&[pm_model::Value]> {
+    Some(pen_geometry(path)?.get("contours")?.as_array()?.first()?.get("points")?.as_array()?)
+}
+
 /// The Pen tool on a selected image: clicks draw a mask path (a drag pulls
 /// out mirrored tangents), a click on the first vertex closes it, and each
 /// press is its own undo step.
 #[gpui::test]
-fn the_pen_draws_a_closed_mask_path_on_the_selected_layer(cx: &mut TestAppContext) {
+fn vector_pen_draws_a_closed_mask_path_on_the_selected_layer(cx: &mut TestAppContext) {
     let mut s = stage(cx);
     s.recorder.tool.set(Some(Tool::Pen));
     let press =
@@ -1673,47 +1681,33 @@ fn the_pen_draws_a_closed_mask_path_on_the_selected_layer(cx: &mut TestAppContex
             surface.read_with(cx, |g, _| g.pen_vertices() == vertices)
         });
     }
+    let before_close = s.rig.kernel.published(PROJECT).unwrap().history.entries;
     press(&mut s, cx, [300., 100.], None);
     let kernel = s.rig.kernel.clone();
     let closed = move |kernel: &pm_kernel::KernelHandle| {
-        layer_value(kernel, "l0").and_then(|l| {
-            l.get("masks")?
-                .as_array()?
-                .first()?
-                .get("path")?
-                .get("p")?
-                .get("closed")?
-                .get("v")
-                .cloned()
-        }) == Some(pm_model::Value::Bool(true))
+        layer_value(kernel, "l0").is_some_and(|layer| {
+            let path = layer.get("masks").unwrap().as_array().unwrap()[0].get("path").unwrap();
+            pen_geometry(path).is_some_and(closed_somewhere)
+        })
     };
-    settle(cx, move |_| closed(&kernel));
+    let surface = s.surface.clone();
+    settle(cx, move |cx| closed(&kernel) && surface.read_with(cx, |g, _| g.idle()));
+    assert_eq!(s.recorder.commands.borrow().last().map(String::as_str), Some("toolEditPoints"));
+    assert_eq!(s.rig.kernel.published(PROJECT).unwrap().history.entries, before_close);
     let layer = layer_value(&s.rig.kernel, "l0").unwrap();
-    let path = layer.get("masks").unwrap().as_array().unwrap()[0]
-        .get("path")
-        .unwrap()
-        .clone();
-    let v = path.get("vertices").unwrap().as_array().unwrap();
+    let path = layer.get("masks").unwrap().as_array().unwrap()[0].get("path").unwrap();
+    let v = pen_points(path).unwrap();
     assert_eq!(v.len(), 3);
-    let x = |i: usize, k: &str| v[i].get("p")?.get(k)?.get("v")?.as_f64();
-    assert_eq!(
-        x(0, "x"),
-        Some(100.),
-        "layer space: the image sits at 200,150 with anchor 0"
-    );
+    let x = |i: usize, k: &str| v[i].get(k)?.as_f64();
+    assert_eq!(x(0, "x"), Some(100.), "the image origin is 200,150");
     assert_eq!(x(1, "outX"), Some(30.));
     assert_eq!(x(1, "inX"), Some(-30.));
-    // Undo reopens the path, then removes the third vertex.
-    let undo = || Request::new(Caller::native(), Call::History(HistoryCall::Undo));
-    s.rig.kernel.call(PROJECT, undo()).wait().unwrap().unwrap();
+    assert_eq!(v[1].get("mirroring").and_then(pm_model::Value::as_str), Some("angleAndLength"));
+    // Closing folds into the last placed point.
+    s.undo(cx);
     assert!(!closed(&s.rig.kernel));
-    s.rig.kernel.call(PROJECT, undo()).wait().unwrap().unwrap();
     let layer = layer_value(&s.rig.kernel, "l0").unwrap();
-    let path = layer.get("masks").unwrap().as_array().unwrap()[0]
-        .get("path")
-        .unwrap()
-        .clone();
-    assert_eq!(path.get("vertices").unwrap().as_array().unwrap().len(), 2);
+    assert_eq!(pen_points(layer.get("masks").unwrap().as_array().unwrap()[0].get("path").unwrap()).unwrap().len(), 2);
 }
 
 /// The Star variant draws a star shape layer named for it, even over a
@@ -2042,7 +2036,7 @@ fn solving_local_transforms_round_trips_and_keeps_mirrors() {
 /// The first Pen click with nothing selected makes a path layer, its path
 /// and vertex as one undo step; the next click extends that same path.
 #[gpui::test]
-fn the_first_pen_click_makes_a_path_layer_in_one_undo_step(cx: &mut TestAppContext) {
+fn vector_pen_first_click_makes_a_path_layer_in_one_undo_step(cx: &mut TestAppContext) {
     let mut s = stage(cx);
     let clear = SelectionCall::Layers {
         ids: vec![],
@@ -2097,6 +2091,17 @@ fn the_first_pen_click_makes_a_path_layer_in_one_undo_step(cx: &mut TestAppConte
         surface.read_with(cx, |g, _| g.pen_paths() == [2])
     });
     assert_eq!(count(&s), before + 1);
+    let published = s.rig.kernel.published(PROJECT).unwrap();
+    let id = published.selection.primary().unwrap();
+    let layer = layer_value(&s.rig.kernel, id).unwrap();
+    assert_eq!(layer.get("name").and_then(pm_model::Value::as_str), Some("Path 1"));
+    assert_eq!(channel(&layer, false, "anchor.x"), Some(450.));
+    assert_eq!(channel(&layer, false, "anchor.y"), Some(300.));
+    assert_eq!(channel(&layer, false, "position.x"), Some(450.));
+    let path = layer.get("d").unwrap().get("paths").unwrap().as_array().unwrap().first().unwrap();
+    let width = path.get("p").and_then(|p| p.get("strokeWidth")?.get("v")?.as_f64());
+    assert_eq!(width, Some(6.));
+    drop(published);
     let created = s.rig.kernel.published(PROJECT).unwrap().selection.clone();
     assert_eq!(
         s.rig.kernel.published(PROJECT).unwrap().history.entries,
@@ -2126,7 +2131,7 @@ fn the_first_pen_click_makes_a_path_layer_in_one_undo_step(cx: &mut TestAppConte
 /// are four corner vertices on one new path layer: none is lost, none makes
 /// a layer of its own, and no tangent follows the pointer afterwards.
 #[gpui::test]
-fn quick_pen_clicks_each_place_a_corner_vertex(cx: &mut TestAppContext) {
+fn vector_pen_quick_clicks_each_place_a_corner_vertex(cx: &mut TestAppContext) {
     let mut s = stage(cx);
     let clear = SelectionCall::Layers {
         ids: vec![],
@@ -2159,7 +2164,7 @@ fn quick_pen_clicks_each_place_a_corner_vertex(cx: &mut TestAppContext) {
         Some(
             paths
                 .iter()
-                .map(|path| path.get("vertices").and_then(|v| v.as_array()).cloned())
+                .map(|path| pen_points(path).map(<[_]>::to_vec))
                 .collect::<Option<Vec<_>>>()?,
         )
     };
@@ -2173,7 +2178,7 @@ fn quick_pen_clicks_each_place_a_corner_vertex(cx: &mut TestAppContext) {
     for v in &paths[0] {
         for k in ["inX", "inY", "outX", "outY"] {
             assert_eq!(
-                v.get("p").and_then(|p| p.get(k)?.get("v")?.as_f64()),
+                v.get(k).and_then(pm_model::Value::as_f64),
                 Some(0.),
                 "a click is a corner: {k}"
             );
@@ -2184,7 +2189,7 @@ fn quick_pen_clicks_each_place_a_corner_vertex(cx: &mut TestAppContext) {
 /// added, its new layer not yet selected) keeps the open path: the next
 /// click adds to it instead of starting a second path.
 #[gpui::test]
-fn a_read_during_a_held_pen_click_keeps_the_open_path(cx: &mut TestAppContext) {
+fn vector_pen_read_during_a_held_click_keeps_the_open_path(cx: &mut TestAppContext) {
     let mut s = stage(cx);
     let clear = SelectionCall::Layers {
         ids: vec![],
@@ -2202,8 +2207,7 @@ fn a_read_during_a_held_pen_click_keeps_the_open_path(cx: &mut TestAppContext) {
     let first = s.point_of([300., 100.]);
     s.vcx
         .simulate_mouse_down(first, MouseButton::Left, Modifiers::none());
-    // Held: its vertex lands, then a read lands before the release, as a
-    // document change makes one in the app.
+    // A document read can land while the point is still a local preview.
     let surface = s.surface.clone();
     settle(cx, move |cx| surface.read_with(cx, |g, _| g.idle()));
     s.surface.update(&mut s.vcx, |g, cx| g.refresh(cx));
@@ -2228,7 +2232,7 @@ fn a_read_during_a_held_pen_click_keeps_the_open_path(cx: &mut TestAppContext) {
         Some(
             paths
                 .iter()
-                .map(|path| path.get("vertices").and_then(|v| v.as_array()).map(Vec::len))
+                .map(|path| pen_points(path).map(<[_]>::len))
                 .collect::<Option<Vec<_>>>()?,
         )
     };
@@ -2242,7 +2246,7 @@ fn a_read_during_a_held_pen_click_keeps_the_open_path(cx: &mut TestAppContext) {
 /// A new path layer's path closes on a click on its first vertex, as a
 /// mask path does.
 #[gpui::test]
-fn a_click_on_the_first_vertex_closes_a_new_path_layer(cx: &mut TestAppContext) {
+fn vector_pen_click_on_the_first_vertex_closes_a_new_path_layer(cx: &mut TestAppContext) {
     let mut s = stage(cx);
     let clear = SelectionCall::Layers {
         ids: vec![],
@@ -4638,3 +4642,123 @@ fn double_clicking_group_in_viewer_focuses_it_and_empty_canvas_exits(cx: &mut Te
 }
 #[path = "drag_latency_viewer_tests.rs"]
 mod drag_latency_metrics;
+
+#[gpui::test]
+fn vector_pen_finish_stays_ready_then_escape_returns_to_move(cx: &mut TestAppContext) {
+    let mut s = stage(cx);
+    s.recorder.tool.set(Some(Tool::Pen));
+    for at in [[300., 100.], [400., 100.]] {
+        let pos = s.point_of(at);
+        s.vcx.simulate_click(pos, Modifiers::none());
+        s.refresh(cx);
+    }
+    let kernel = s.rig.kernel.clone();
+    let published = || kernel.published(PROJECT).unwrap().history.entries;
+    let entries = published();
+    s.surface.update(&mut s.vcx, |g, cx| g.finish_pen(false, cx));
+    assert!(s.recorder.commands.borrow().is_empty());
+    assert_eq!(published(), entries, "finishing an open path has no undo entry");
+    s.surface.update(&mut s.vcx, |g, cx| g.finish_pen(false, cx));
+    assert_eq!(s.recorder.commands.borrow().as_slice(), ["toolSelect"]);
+    assert_eq!(published(), entries);
+}
+
+#[gpui::test]
+fn vector_edit_points_insert_bend_and_cut_use_one_undo_step_each(cx: &mut TestAppContext) {
+    let mut s = stage(cx);
+    s.recorder.tool.set(Some(Tool::Pen));
+    for at in [[300., 100.], [400., 100.], [500., 100.]] {
+        let pos = s.point_of(at);
+        s.vcx.simulate_click(pos, Modifiers::none());
+        s.refresh(cx);
+    }
+    s.surface.update(&mut s.vcx, |g, cx| g.finish_pen(true, cx));
+    assert_eq!(s.recorder.commands.borrow().last().map(String::as_str), Some("toolEditPoints"));
+    let mode = |s: &mut Stage, cx: &mut TestAppContext, tool: Tool| {
+        s.recorder.tool.set(Some(tool));
+        s.refresh(cx);
+    };
+    let click = |s: &mut Stage, cx: &mut TestAppContext, at| {
+        let pos = s.point_of(at);
+        s.vcx.simulate_click(pos, Modifiers::none());
+        s.refresh(cx);
+    };
+    let history = |s: &Stage| s.rig.kernel.published(PROJECT).unwrap().history.entries;
+    let paths = |s: &Stage| s.surface.read_with(&s.vcx, |g, _| g.pen_paths());
+    let before = history(&s);
+    mode(&mut s, cx, Tool::EditPoints);
+    click(&mut s, cx, [350., 100.]);
+    assert_eq!(paths(&s), [4]);
+    assert_eq!(history(&s), before + 1);
+    mode(&mut s, cx, Tool::Bend);
+    let from = s.point_of([375., 100.]);
+    s.drag(cx, from, point(px(0.), px(24.)), Modifiers::none());
+    assert_eq!(history(&s), before + 2);
+    mode(&mut s, cx, Tool::Cut);
+    click(&mut s, cx, [400., 100.]);
+    assert_eq!(paths(&s), [3, 2]);
+    assert_eq!(history(&s), before + 3);
+    s.undo(cx);
+    assert_eq!(paths(&s), [4]);
+}
+
+#[gpui::test]
+fn vector_edit_points_key_then_nudge_adds_a_path_key(cx: &mut TestAppContext) {
+    use crate::gizmo::PointKey;
+    let mut s = stage(cx);
+    s.recorder.tool.set(Some(Tool::Pen));
+    for at in [[300., 100.], [400., 100.]] {
+        let pos = s.point_of(at);
+        s.vcx.simulate_click(pos, Modifiers::none());
+        s.refresh(cx);
+    }
+    s.recorder.tool.set(Some(Tool::EditPoints));
+    s.refresh(cx);
+    let command = |s: &mut Stage, cx: &mut TestAppContext, command| {
+        s.surface.update(&mut s.vcx, |g, cx| g.point_key(command, cx));
+        s.refresh(cx);
+    };
+    command(&mut s, cx, PointKey::All);
+    let key_values = |s: &Stage| {
+        let layer = layer_value(&s.rig.kernel, "l0").unwrap();
+        let path = layer.get("masks").unwrap().as_array().unwrap()[0].get("path").unwrap();
+        path.get("p").unwrap().get("path").unwrap().get("kf").unwrap().as_array().unwrap().clone()
+    };
+    command(&mut s, cx, PointKey::Key);
+    assert_eq!(key_values(&s).len(), 1);
+    s.recorder.time.set(Some(0.75));
+    s.refresh(cx);
+    command(&mut s, cx, PointKey::Nudge([10., 1.]));
+    let keys = key_values(&s);
+    assert_eq!(keys.len(), 2);
+    for index in 0..2 {
+        let x = |key: usize| {
+            keys[key].get("v").unwrap().get("contours").unwrap().as_array().unwrap()[0]
+                .get("points").unwrap().as_array().unwrap()[index].get("x").unwrap().as_f64().unwrap()
+        };
+        assert_eq!(x(1) - x(0), 10.);
+    }
+    s.undo(cx);
+    assert_eq!(key_values(&s).len(), 1);
+}
+
+#[gpui::test]
+fn vector_pen_undo_removes_the_last_point_and_keeps_drawing(cx: &mut TestAppContext) {
+    use crate::gizmo::PointKey;
+    let mut s = stage(cx);
+    s.recorder.tool.set(Some(Tool::Pen));
+    let click = |s: &mut Stage, cx: &mut TestAppContext, at| {
+        let pos = s.point_of(at);
+        s.vcx.simulate_click(pos, Modifiers::none());
+        s.refresh(cx);
+    };
+    for at in [[300., 100.], [400., 100.], [500., 100.]] {
+        click(&mut s, cx, at);
+    }
+    s.surface.update(&mut s.vcx, |g, cx| g.point_key(PointKey::Undo, cx));
+    s.refresh(cx);
+    assert_eq!(s.surface.read_with(&s.vcx, |g, _| g.pen_paths()), [2]);
+    click(&mut s, cx, [500., 200.]);
+    assert_eq!(s.surface.read_with(&s.vcx, |g, _| g.pen_paths()), [3]);
+    assert!(s.recorder.commands.borrow().is_empty());
+}

@@ -1045,7 +1045,10 @@ impl Controller {
             .map(|s| s.effective_quality)
             .filter(|q| *q > 0.)
             .unwrap_or(1.);
-        let facts = json!({"time":self.time(),"playing":playing,"looping":self.playback.looping,
+        let editing_points = matches!(self.tool.as_str(), "toolEditPoints" | "toolBend" | "toolCut");
+        let (vector_edit, vector_ghosts) = self.builtins.gizmos.as_ref()
+            .map(|gizmo| gizmo.read(cx).vector_facts(editing_points)).unwrap_or_default();
+        let facts = json!({"vectorEdit":vector_edit,"vectorGhosts":vector_ghosts,"time":self.time(),"playing":playing,"looping":self.playback.looping,
             "channels":crate::viewer2::CHANNELS.iter().find(|(m, _, _)| *m == self.channels).map_or("viewer.showRGB", |(_, _, c)| c),"effectiveQuality":effective,"layerFailures":failures,"studioRefineProgress":status.as_ref().and_then(|s|s.refine_progress),"studioExportEstimate":status.as_ref().map(|s|&s.export_estimate),"studioDenoiser":if pm_engine_service::studio::OIDN{"oidn"}else{"guided"},"focusPart":self.part_focus.as_ref().map(|(layer,slot,seq)|json!({"layer":layer,"slot":slot,"seq":seq})),"stage":self.view.stage,"timelineShown":self.timeline_shown,"light":self.host.borrow().tokens.scheme==pm_design::Scheme::Light,
             "mediaSettings":self.media_settings_fact(),"storageSettings":Value::Null,"skimming":self.skimming.on,"shortcuts":self.shortcuts_page,"settingsHeader":header,"settingsVersion":crate::updates::current_version(),"cloud":crate::cloud::fact(cx),"provider":crate::providers::fact(cx),"agentClients":crate::agent_clients::fact(cx),
             // The Agent panel is a popover while its own window is open, a docked panel otherwise.
@@ -4988,6 +4991,9 @@ impl crate::gizmo::Host for ControllerDelegate {
             "toolShape" => Tool::Shape,
             "toolText" => Tool::Text,
             "toolPen" => Tool::Pen,
+            "toolEditPoints" => Tool::EditPoints,
+            "toolBend" => Tool::Bend,
+            "toolCut" => Tool::Cut,
             _ => Tool::Other,
         }
     }
@@ -5209,6 +5215,21 @@ impl crate::gizmo::Host for ControllerDelegate {
     }
     fn command(&self, name: &str, cx: &mut App) {
         crate::timeline_surface::Delegate::command(self, name, cx);
+    }
+    fn vector_changed(&self, cx: &mut App) {
+        let controller = self.0.clone();
+        cx.defer(move |cx| {
+            let _ = controller.update(cx, |v, cx| {
+                if let Some(viewer) = &v.viewer {
+                    let layer = v.builtins.gizmos.as_ref().and_then(|gizmo| gizmo.read(cx).point_edit_layer());
+                    let _ = viewer.point_edit_layer(layer);
+                }
+                v.update_builtins(cx);
+            });
+        });
+    }
+    fn vector_seek(&self, seconds: f64, cx: &mut App) {
+        let _ = self.0.update(cx, |v, _| v.seek(seconds));
     }
     fn text_input(
         &self,
