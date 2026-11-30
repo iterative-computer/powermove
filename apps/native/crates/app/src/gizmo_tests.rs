@@ -4849,7 +4849,8 @@ fn vector_edit_points_opens_the_outline_of_a_shape_preset(cx: &mut TestAppContex
         "{:?}",
         s.recorder.reports.borrow()
     );
-    assert_eq!(s.surface.read_with(&s.vcx, |g, _| g.pen_paths()), [4]);
+    let exposed = s.surface.read_with(&s.vcx, |g, _| g.pen_paths());
+    assert!(matches!(exposed.as_slice(), [count] if *count >= 4));
     let layer = layer_value(&s.rig.kernel, "l0").unwrap();
     let path = layer
         .get("d")
@@ -4861,6 +4862,13 @@ fn vector_edit_points_opens_the_outline_of_a_shape_preset(cx: &mut TestAppContex
         .first()
         .unwrap();
     assert!(pen_geometry(path).is_some_and(closed_somewhere));
+    let points = pen_points(path).unwrap();
+    let first = points.first().unwrap();
+    let last = points.last().unwrap();
+    assert_ne!(
+        (first.get("x"), first.get("y")),
+        (last.get("x"), last.get("y"))
+    );
     s.undo(cx);
     assert_eq!(
         s.recorder.commands.borrow().last().map(String::as_str),

@@ -148,13 +148,16 @@ impl GizmoSurface {
             }
             Some(target)
         });
+        let replaced = placement
+            .as_ref()
+            .map(|target| (target.path.clone(), target.contour));
         let paints = targets
             .iter()
             .enumerate()
             .filter(|(_, target)| {
-                placement
-                    .as_ref()
-                    .is_none_or(|p| p.path != target.path || p.contour != target.contour)
+                replaced.as_ref().is_none_or(|(path, contour)| {
+                    *path != target.path || *contour != target.contour
+                })
             })
             .map(|(i, target)| (Some(i), preview_path(target, preview)))
             .chain(placement.into_iter().map(|target| (None, target)));

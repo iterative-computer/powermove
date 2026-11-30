@@ -9,6 +9,7 @@ use pm_vector::{
     animator::Animator,
     kurbo::{Affine, Cap, Join, Point, Stroke},
     paint::{Paint, PaintKind, Stop},
+    shape::ShapeKind,
 };
 
 use crate::{JsResult, JsValue, Scope, bounds::EvaluatedPath, node};
@@ -1031,7 +1032,7 @@ impl<'d> Scope<'_, 'd> {
             None
         };
         let (x, y) = (-shape.w / 2.0, -shape.h / 2.0);
-        let (path, translation) = if centered {
+        let (mut path, translation) = if centered {
             let translation = Affine::translate((x, y));
             for paint in [&mut style.fill, &mut style.stroke_paint]
                 .into_iter()
@@ -1043,6 +1044,11 @@ impl<'d> Scope<'_, 'd> {
         } else {
             (draw.path, (x, y))
         };
+        // The raster ellipse returns to its first point without a ClosePath.
+        // Its editable outline needs one vertex at the seam with both handles.
+        if centered && shape.shape == ShapeKind::Ellipse {
+            path.close_path();
+        }
         let mut geometry = pm_vector::edit::from_bez_path(&path);
         for (c, contour) in geometry.contours.iter_mut().flatten().enumerate() {
             for (i, point) in contour.points.iter_mut().flatten().enumerate() {
