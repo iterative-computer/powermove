@@ -1442,13 +1442,13 @@ fn words_signed_out_publish_offers_sign_in_in_an_app_window() {
 }
 
 #[::core::prelude::v1::test]
-fn words_made_by_you_has_a_new_extension_action() {
+fn words_made_by_you_has_no_new_extension_action() {
     let f = fixture();
     let mut cx = TestAppContext::single();
     let (view, cx) = open(&mut cx, services(&f, false));
     view.update(cx, |v, cx| v.set_page(Page::Library, cx));
     settle(&view, cx, "library", |v| ready(&v.library));
-    assert!(cx.debug_bounds("store-new-extension").is_some());
+    assert!(cx.debug_bounds("store-new-extension").is_none());
 }
 
 #[::core::prelude::v1::test]

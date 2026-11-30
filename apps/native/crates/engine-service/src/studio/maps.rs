@@ -52,6 +52,8 @@ pub(super) fn screen(
 pub(super) struct BoundMaps {
     pub color: bool,
     pub emissive: bool,
+    pub roughness: bool,
+    pub metalness: bool,
 }
 
 impl DocumentSource {
@@ -148,8 +150,14 @@ impl DocumentSource {
                     gpu.maps[1] = index;
                 }
                 "normal" => gpu.maps[3] = index,
-                "roughness" => gpu.maps2[0] = index,
-                "metalness" => gpu.maps2[1] = index,
+                "roughness" => {
+                    bound.roughness = true;
+                    gpu.maps2[0] = index;
+                }
+                "metalness" => {
+                    bound.metalness = true;
+                    gpu.maps2[1] = index;
+                }
                 "ao" => gpu.maps2[2] = index,
                 _ => return Err("Unknown Studio material map".into()),
             }
