@@ -3607,6 +3607,8 @@ impl Host {
         for item in self._toolbar.items().to_vec() {
             self.apply_toolbar_appearance(&item);
         }
+        // Panels is out of the bar while hidden: only this brings it back.
+        self.sync_panel_library();
         self.order_extension_toolbar();
     }
 
@@ -3701,7 +3703,11 @@ impl Host {
             }
         }
         let hidden = match target.as_str() {
-            "tools" | "add" | "export" | "panelLibrary" => self.aside(),
+            "tools" | "add" | "export" => self.aside(),
+            "panelLibrary" => {
+                self.sync_panel_library();
+                return;
+            }
             "tasks" => task.is_none(),
             "agent" => {
                 if let Some(button) = agent_launcher_button(&self._toolbar) {
@@ -3734,6 +3740,13 @@ impl Host {
                 order.insert(index, strip);
             }
         }
+        // Panels is out of the bar on Home: the rest keep their order.
+        order.retain(|id| {
+            matches!(*id, FLEXIBLE | SPACE)
+                || items
+                    .iter()
+                    .any(|item| item.itemIdentifier().to_string() == *id)
+        });
         let flex = unsafe { NSToolbarFlexibleSpaceItemIdentifier }.to_string();
         let space = unsafe { NSToolbarSpaceItemIdentifier }.to_string();
         for (index, name) in order.iter().enumerate() {
@@ -5015,9 +5028,16 @@ impl Host {
             Some(tx.clone()),
         );
         let delegate = ToolbarDelegate::new(mtm, target.clone(), t.clone());
+        // One identifier per window: AppKit repeats an insert or a remove in
+        // every toolbar that shares an identifier, and each window adds and
+        // removes its own items (Panels on Home, extension strips).
+        static TOOLBARS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let toolbar = NSToolbar::initWithIdentifier(
             NSToolbar::alloc(mtm),
-            &NSString::from_str("pm.native.main"),
+            &NSString::from_str(&format!(
+                "pm.native.main.{}",
+                TOOLBARS.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            )),
         );
         toolbar.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
         toolbar.setDisplayMode(NSToolbarDisplayMode::IconOnly);
@@ -6879,13 +6899,51 @@ impl Host {
         for item in self._toolbar.items().to_vec() {
             let name = item.itemIdentifier().to_string();
             // The tabs stay, as in v1's title bar on Home.
-            if matches!(name.as_str(), "tools" | "add" | "export" | "panelLibrary") {
+            if matches!(name.as_str(), "tools" | "add" | "export") {
                 item.setHidden(
                     aside || toolbar_hidden(&self._delegate.ivars().mods.borrow(), &name),
                 );
             }
         }
+        self.sync_panel_library();
         self.sync_agent_button();
+    }
+    /// Panels leaves the toolbar while Home or a page shows (or an extension
+    /// hides it) and comes back before Settings with the editor. It shares
+    /// one Liquid Glass group with Settings, and a hidden member can still
+    /// size that group (reported on 2.0.5: Settings off-centre in a wider
+    /// pill on Home). The item is the delegate's cached one, so it returns
+    /// as it left.
+    fn sync_panel_library(&self) {
+        let toolbar = &self._toolbar;
+        let shown =
+            !self.aside() && !toolbar_hidden(&self._delegate.ivars().mods.borrow(), "panelLibrary");
+        let items = toolbar.items();
+        let index_of = |name: &str| {
+            items
+                .iter()
+                .position(|item| item.itemIdentifier().to_string() == name)
+        };
+        match (shown, index_of("panelLibrary")) {
+            (false, Some(index)) => toolbar.removeItemAtIndex(index as isize),
+            (true, None) => {
+                let at = index_of("settings").unwrap_or(items.len());
+                toolbar.insertItemWithItemIdentifier_atIndex(
+                    objc2_foundation::ns_string!("panelLibrary"),
+                    at as isize,
+                );
+                if let Some(item) = toolbar
+                    .items()
+                    .iter()
+                    .find(|item| item.itemIdentifier().to_string() == "panelLibrary")
+                {
+                    item.setHidden(false);
+                    self.apply_toolbar_appearance(&item);
+                }
+                self.order_extension_toolbar();
+            }
+            _ => {}
+        }
     }
     /// The width of the sidebar column under Home or the page showing.
     pub fn sidebar_width(&self) -> f32 {

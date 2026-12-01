@@ -90,6 +90,50 @@ fn main() {
         assert_eq!(Retained::as_ptr(&item.image().unwrap()), Retained::as_ptr(&idle_image));
         host.update_tokens(original);
     }
+    /// Home takes Panels out of the toolbar (a hidden member still sized the
+    /// Liquid Glass group it shares with Settings, so Settings sat off-centre
+    /// in a wider pill); the editor puts the same item back before Settings.
+    fn home_toolbar(host: &mut Host) {
+        let toolbar = host.window.toolbar().unwrap();
+        let ids = || -> Vec<String> {
+            toolbar
+                .items()
+                .iter()
+                .map(|item| item.itemIdentifier().to_string())
+                .collect()
+        };
+        let panels = || {
+            toolbar
+                .items()
+                .iter()
+                .find(|item| item.itemIdentifier().to_string() == "panelLibrary")
+        };
+        let editor = ids();
+        assert!(
+            editor.ends_with(&["panelLibrary".into(), "settings".into()]),
+            "{editor:?}"
+        );
+        let item = panels().unwrap();
+        host.set_home(true);
+        let home = ids();
+        assert!(panels().is_none(), "{home:?}");
+        assert_eq!(home.last().map(String::as_str), Some("settings"));
+        host.set_home(false);
+        assert_eq!(ids(), editor);
+        let back = panels().unwrap();
+        assert_eq!(Retained::as_ptr(&back), Retained::as_ptr(&item));
+        assert!(!back.isHidden());
+        // An extension that hides Panels takes it out in the editor too.
+        let hide = pm_shell::ExtensionToolbarMod {
+            target: "panelLibrary".into(),
+            hidden: Some(true),
+            ..Default::default()
+        };
+        host.set_extension_toolbar_mods(&[hide]);
+        assert!(panels().is_none());
+        host.set_extension_toolbar_mods(&[]);
+        assert_eq!(ids(), editor);
+    }
     /// The commands the menu bar offers now: every row the shell answers for
     /// (its tag is the row's place in `menu::menus`, separators counted).
     fn offered() -> BTreeSet<String> {
@@ -178,6 +222,7 @@ fn main() {
                 let wait = |ms| cx.background_executor().timer(Duration::from_millis(ms));
                 wait(800).await;
                 export_toolbar(&mut host.borrow_mut());
+                home_toolbar(&mut host.borrow_mut());
                 // Nothing over the editor: the project's commands are offered
                 // (else the checks below would prove nothing).
                 let open = offered();
