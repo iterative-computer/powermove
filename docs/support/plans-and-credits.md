@@ -55,7 +55,8 @@ Extra usage is a second set of credits, kept apart from your plan's monthly cred
 
 - It never expires. It stays on your account from month to month, and stays even if you cancel Aerolite.
 - Aero uses it only after the month's plan credits run out.
-- Aero can use it only while you have an active Aerolite plan. Without a plan, or while a payment has failed, it waits on your account until Aerolite is active again.
+- Aero can use it only while you have an active, paid Aerolite plan. Without a plan, while a payment has failed, or for a month whose payment was refunded, it waits on your account until Aerolite is active and paid again.
+- If a payment for extra usage is refunded or disputed, your extra usage is paused until the team has looked at it. Settings › Account says "Extra usage is paused while we look at a payment. Contact support."
 
 Extra usage comes from two places: credits you buy (see "How do I add extra usage?"), and credits the support team gives you, for example after a run that failed.
 
