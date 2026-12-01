@@ -2,11 +2,12 @@ import { and, desc, eq, inArray, sql } from 'drizzle-orm';
 import { defineConfig, p } from '@mediansh/agent-tools';
 import type { Data } from '../../db/client';
 import { aeroBlocks, creditLedger } from '../../db/schema';
-import { billingState, extraBalance, grantExtra, lockBalance } from '../../billing/ledger';
+import { billingState, extraBalance, grantExtra, lockBalance, resumeExtra } from '../../billing/ledger';
 import { creditUnit } from '../../aero/pricing';
 import { UNKNOWN, accountOf, audit, callKey } from '../visitor';
 
-/* Aero credits: where this period's went, a goodwill grant of extra usage, and lifting a review pause. */
+/* Aero credits: where this period's went, a goodwill grant of extra usage, adjusting extra usage by hand and
+   resuming it after a refund or dispute paused it, and lifting a review pause. */
 
 /** The most one grant may add: 20,000 credits ($100). */
 const MAX_GOODWILL = 20_000;
@@ -82,6 +83,52 @@ export function creditTools(data: Data, env: CloudflareBindings) {
             return { ok: true as const, status: added ? 'updated' : 'unchanged', credits: granted, extraUsage: { remaining: left } };
           });
           return { known: true, ...result };
+        },
+      },
+      adjustExtraUsage: {
+        description: 'Add or take back the signed-in customer’s extra usage by hand, in whole credits (positive adds, negative takes back; at most 20,000 either way, never below zero), with the reason. Use it to settle a refunded or disputed extra usage payment (accountStatus shows extraUsage.paused and the payment), then resumeExtraUsage. A teammate approves this.',
+        risk: 'high',
+        input: {
+          credits: p.number('Whole credits: positive adds, negative takes back. -20,000 to 20,000, not 0.'),
+          reason: p.string('Why, in a few words (for example: refund of a $5 extra usage payment, 1,000 credits unspent).'),
+        },
+        async execute({ credits, reason }, context) {
+          if (!Number.isInteger(credits) || credits === 0 || Math.abs(credits) > MAX_GOODWILL) throw new Error(`Adjust by -${MAX_GOODWILL.toLocaleString('en-US')} to ${MAX_GOODWILL.toLocaleString('en-US')} whole credits, not 0.`);
+          const why = typeof reason === 'string' ? reason.trim().slice(0, 200) : '';
+          if (!why) throw new Error('Say why.');
+          const unit = creditUnit(env);
+          if (unit === null) return { known: true, ok: false, reason: 'pricing_unavailable' };
+          const account = await accountOf(data.db, context);
+          if (!account) return UNKNOWN;
+          const key = callKey(context, 'adjust');
+          const result = await data.tx(async (tx) => {
+            await lockBalance(tx, account.id);
+            const left = () => extraBalance(tx, account.id, unit).then(b => Math.max(0, Math.floor(b.remainingNano / unit)));
+            const [done] = await tx.select({ id: creditLedger.id }).from(creditLedger).where(eq(creditLedger.idempotencyKey, key)).limit(1);
+            if (done) return { ok: true as const, status: 'unchanged', extraUsage: { remaining: await left() } };
+            // Never below zero: a take-back larger than what is left (held credits count as used) is refused.
+            if (credits < 0 && -credits > await left()) return { ok: false as const, reason: 'not_enough_extra_usage', extraUsage: { remaining: await left() } };
+            await grantExtra(tx, { userId: account.id, key, credits });
+            await audit(tx, account.id, 'support_adjust_extra_usage', `${credits > 0 ? '+' : ''}${credits} extra usage credits: ${why}`, context);
+            return { ok: true as const, status: 'updated', extraUsage: { remaining: await left() } };
+          });
+          return { known: true, ...result };
+        },
+      },
+      resumeExtraUsage: {
+        description: 'Resume the signed-in customer’s extra usage after a refund or dispute of an extra usage payment paused it (accountStatus says extraUsage.paused). Settle the payment with adjustExtraUsage first. A teammate approves this.',
+        risk: 'high',
+        input: {},
+        async execute(_input, context) {
+          const account = await accountOf(data.db, context);
+          if (!account) return UNKNOWN;
+          const resolved = await data.tx(async (tx) => {
+            await lockBalance(tx, account.id);
+            const count = await resumeExtra(tx, account.id, `median:${context.approvedBy ?? 'visitor'}`);
+            if (count) await audit(tx, account.id, 'support_resume_extra_usage', `${count} paused payment(s) resolved`, context);
+            return count;
+          });
+          return { known: true, ok: true, status: resolved ? 'updated' : 'unchanged' };
         },
       },
       unblockAero: {

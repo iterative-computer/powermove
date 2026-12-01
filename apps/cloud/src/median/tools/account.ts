@@ -4,7 +4,7 @@ import type { Data } from '../../db/client';
 import { account as accounts, session } from '../../db/auth-schema';
 import { aeroBlocks, publishers } from '../../db/schema';
 import { createAuth } from '../../auth';
-import { billingState } from '../../billing/ledger';
+import { billingState, extraPauses } from '../../billing/ledger';
 import { creditUnit } from '../../aero/pricing';
 import { UNKNOWN, accountOf } from '../visitor';
 
@@ -14,7 +14,7 @@ export function accountTools(data: Data, env: CloudflareBindings) {
   return defineConfig({
     tools: {
       accountStatus: {
-        description: 'The signed-in customer’s Powermove Account: email, handle, how they sign in, how many devices are signed in, their plan (Free or Aerolite) and its status (active, past_due, canceled), whether it cancels at period end, the period end date, this period’s plan credits (included, used, remaining), extra usage (credits left that never expire; usable only with an active plan), and whether Aero is paused on the account for review. Call it first for any account, plan, credits or billing question.',
+        description: 'The signed-in customer’s Powermove Account: email, handle, how they sign in, how many devices are signed in, their plan (Free or Aerolite) and its status (active, past_due, canceled), whether it cancels at period end, the period end date, this period’s plan credits (included, used, remaining), extra usage (left; usable now; paused by a refunded or disputed payment, and which), whether Aero is paused on the account for review. Call it first for any account, plan, credits or billing question.',
         risk: 'low',
         input: {},
         async execute(_input, context) {
@@ -37,7 +37,7 @@ export function accountTools(data: Data, env: CloudflareBindings) {
             periodStart: state.period?.start ?? null,
             periodEnd: state.period?.end ?? null,
             credits: state.credits,
-            extraUsage: state.extra,
+            extraUsage: { ...state.extra, pausedFor: (await extraPauses(data.db, found.id)).map(p => ({ payment: p.payment, reason: p.reason, at: p.at.toISOString() })) },
             aeroPausedForReview: Boolean(blocked),
             plansForSale: state.plans,
           };

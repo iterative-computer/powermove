@@ -2,8 +2,8 @@ import { and, eq, sql } from 'drizzle-orm';
 import type Stripe from 'stripe';
 import type { Data } from '../db/client';
 import { user } from '../db/auth-schema';
-import { checkoutSessions, stripeCustomers } from '../db/schema';
-import { currentSubscription, lockBalance, publicStatus } from './ledger';
+import { checkoutSessions, extraUsageOffers, stripeCustomers } from '../db/schema';
+import { currentSubscription, extraPaused, lockBalance, periodPaid, publicStatus } from './ledger';
 import { type Plan, planById, type PlanId } from './plans';
 import { PACK, packPrice } from './packs';
 import { stripeClient } from './stripe';
@@ -80,11 +80,14 @@ export async function checkoutUrl(data: Data, env: CloudflareBindings, userId: s
 }
 
 /** A one-time Checkout for extra usage packs (the person picks how many on Stripe's page), for an account with an
-    active plan only (`plan_required` otherwise: extra usage is spent only alongside a plan). Every paid Checkout is
-    its own purchase, so none is reused; the credits come only from the verified webhook. */
+    active plan whose period is paid only (`plan_required` otherwise: extra usage is spent only alongside a paid plan),
+    and not while its extra usage is paused (`extra_usage_paused`). Every paid Checkout is its own purchase, so none
+    is reused; the offer (price, credits per unit) is recorded with the session, and the credits come only from the
+    verified webhook. */
 export async function extraUsageCheckoutUrl(data: Data, env: CloudflareBindings, userId: string, fallbackOrigin: string): Promise<string> {
   const sub = await currentSubscription(data.db, userId);
-  if (!sub || publicStatus(sub.status) !== 'active') throw new V2Error(409, 'plan_required');
+  if (!sub || publicStatus(sub.status) !== 'active' || !await periodPaid(data.db, userId, { start: sub.currentPeriodStart, end: sub.currentPeriodEnd })) throw new V2Error(409, 'plan_required');
+  if (await extraPaused(data.db, userId)) throw new V2Error(409, 'extra_usage_paused');
   const price = packPrice(env);
   if (!price) throw new V2Error(503, 'billing_unavailable');
   const stripe = stripeClient(env);
@@ -98,10 +101,12 @@ export async function extraUsageCheckoutUrl(data: Data, env: CloudflareBindings,
     tax_id_collection: { enabled: true },
     customer_update: { address: 'auto', name: 'auto' },
     payment_intent_data: { description: 'Powermove extra usage' },
+    metadata: { extra_usage_credits_per_unit: String(PACK.credits) },
     success_url: returnUrl(env, fallbackOrigin, 'extra'),
     cancel_url: returnUrl(env, fallbackOrigin, 'cancel'),
   }, { idempotencyKey: `extra-checkout:${userId}:${crypto.randomUUID()}` });
   if (!session.url) throw new V2Error(502, 'billing_unavailable');
+  await data.db.insert(extraUsageOffers).values({ sessionId: session.id, userId, priceId: price, creditsPerUnit: PACK.credits }).onConflictDoNothing();
   return session.url;
 }
 

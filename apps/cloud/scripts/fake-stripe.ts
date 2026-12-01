@@ -42,7 +42,7 @@ export interface FakeStripe {
   /** The quantity a person picks on a Checkout page whose line item is adjustable. */
   setQuantity(sessionId: string, quantity: number): void;
   /** Refunds, or disputes, a paid one-time Checkout's payment. */
-  refundPayment(sessionId: string): Promise<void>;
+  refundPayment(sessionId: string, amount?: number): Promise<void>;
   disputePayment(sessionId: string): Promise<void>;
   /** Sends an event of any shape, signed (a test's own event). */
   emit(type: string, object: Obj): Promise<void>;
@@ -222,8 +222,9 @@ export function startFakeStripe(options: FakeStripeOptions = {}): FakeStripe {
     const start = Math.max(now(), item.current_period_start + 1), end = addMonth(start);
     item.current_period_start = start; item.current_period_end = end;
     const invoice = invoiceFor(sub, 'subscription_cycle', { start, end }, item.price.unit_amount, 'open');
-    await emit('invoice.payment_failed', invoice);
+    // As Stripe: the subscription is past due by the time either event is sent.
     sub.status = 'past_due';
+    await emit('invoice.payment_failed', invoice);
     await emit('customer.subscription.updated', sub);
   }
 
@@ -254,8 +255,11 @@ export function startFakeStripe(options: FakeStripeOptions = {}): FakeStripe {
     if (!charge) throw new Error('no payment for that invoice');
     return charge;
   };
-  async function refundCharge(charge: Obj) {
-    Object.assign(charge, { refunded: true, amount_refunded: charge.amount });
+  /** Refunds `amount` cents of a charge (all of what is left by default); Stripe sends charge.refunded for a
+      partial refund too, with `refunded` true only once all of it is. */
+  async function refundCharge(charge: Obj, amount = charge.amount - charge.amount_refunded) {
+    charge.amount_refunded = Math.min(charge.amount, charge.amount_refunded + amount);
+    charge.refunded = charge.amount_refunded >= charge.amount;
     await emit('charge.refunded', charge);
   }
   async function refund(invoiceId: string) { await refundCharge(chargeOf(invoiceId)); }
@@ -473,7 +477,7 @@ export function startFakeStripe(options: FakeStripeOptions = {}): FakeStripe {
       if (!item || range?.enabled !== 'true' || quantity < Number(range.minimum ?? 1) || quantity > Number(range.maximum ?? 99)) throw new Error('quantity not adjustable to that');
       item.quantity = String(quantity);
     },
-    refundPayment: (sessionId) => refundCharge(paymentOf(sessionId)), disputePayment: (sessionId) => disputeCharge(paymentOf(sessionId)),
+    refundPayment: (sessionId, amount) => refundCharge(paymentOf(sessionId), amount), disputePayment: (sessionId) => disputeCharge(paymentOf(sessionId)),
     voidInvoice: (invoiceId) => closeInvoice(invoiceId, 'void'), markUncollectible: (invoiceId) => closeInvoice(invoiceId, 'uncollectible'), emit,
     redeliver: async (eventId) => { const event = state.events.find(entry => entry.id === eventId); if (!event) throw new Error('no such event'); return send(event); },
     stop: async () => { await server.stop(true); },

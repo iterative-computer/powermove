@@ -1,13 +1,15 @@
 /* Extra usage: the second credit pool, bought in packs or granted by support, that never expires. Spent after the
-   plan's credits, only while a plan is active; a refund or dispute takes back what is left of a pack. */
+   plan's credits, only while a paid plan is active; a refund or dispute of it pauses extra spending until a
+   teammate resolves it, and takes nothing back by itself. */
 import { expect, test } from 'bun:test';
 import { and, eq, ne } from 'drizzle-orm';
 import { withData } from './db';
 import { billing, buyPack, frames, fxReduce, periodOf, priceId, stack, subscribe, type Stack } from './billing-helpers';
-import { aeroBlocks, creditLedger } from '../src/db/schema';
+import { creditLedger, extraUsageOffers, extraUsagePauses } from '../src/db/schema';
 import { CREDIT_NANO_USD } from './pricing';
 import { HOLD_TTL_MS } from '../src/aero/meter';
-import { migrateGoodwill, sweepHolds } from '../src/billing/ledger';
+import { migrateGoodwill, resumeExtra, sweepHolds } from '../src/billing/ledger';
+import { FAKE_WEBHOOK_SECRET } from '../scripts/fake-stripe';
 import type { Data } from '../src/db/client';
 
 const LUNA_BILL = 4 * 100 + 3 * 10 + 1 * 500;
@@ -28,6 +30,12 @@ async function leavePlan(data: Data, s: Stack, nano: number) {
 /** Spends `nano` of extra usage in one request of the current period. */
 async function spendExtra(data: Data, s: Stack, nano: number) {
   await data.db.insert(creditLedger).values({ userId: s.user.id, kind: 'spend', idempotencyKey: `request:${s.user.id}:extra-${++ids}`, credits: 0, costNanoUsd: nano, extraNanoUsd: nano, model: 'openai/gpt-6-luna', ...await current(s) });
+}
+/** A Stripe-Signature for a test's own event. */
+async function sign(payload: string, timestamp = Math.floor(Date.now() / 1000)) {
+  const key = await crypto.subtle.importKey('raw', new TextEncoder().encode(FAKE_WEBHOOK_SECRET), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+  const mac = await crypto.subtle.sign('HMAC', key, new TextEncoder().encode(`${timestamp}.${payload}`));
+  return `t=${timestamp},v1=${Array.from(new Uint8Array(mac), b => b.toString(16).padStart(2, '0')).join('')}`;
 }
 const grants = (data: Data, s: Stack) => data.db.select().from(creditLedger).where(and(eq(creditLedger.userId, s.user.id), eq(creditLedger.kind, 'grant'), eq(creditLedger.pool, 'extra')));
 
@@ -53,11 +61,12 @@ test('buying extra usage: a one-time Checkout with tax and an adjustable pack co
       expect(session.automatic_tax).toEqual({ enabled: true });
       expect(session.billing_address_collection).toBe('required');
       expect(session.allow_promotion_codes).toBe(false);
-      expect(session.metadata).toEqual({});
+      // The offer is recorded with the session (and named in its metadata, which nothing trusts).
+      expect(session.metadata).toEqual({ extra_usage_credits_per_unit: '1000' });
       expect(success).toBe('https://cloud.trypowermove.com/v2/billing/return?status=extra');
       expect(session.cancel_url).toBe('https://cloud.trypowermove.com/v2/billing/return?status=cancel');
       const state = await billing(s);
-      expect(state.extra).toEqual({ remaining: 2000, usable: true });
+      expect(state.extra).toEqual({ remaining: 2000, usable: true, paused: false });
       // The plan's own credits are untouched.
       expect(state.credits).toEqual({ included: 1000, used: 0, remaining: 1000 });
       expect(await grants(data, s)).toMatchObject([{ credits: 2000, idempotencyKey: `extra-pack:${paymentIntent}`, periodStart: null, periodEnd: null }]);
@@ -100,7 +109,7 @@ test('spend order: plan credits first, a request that crosses into extra usage i
       expect(crossing).toMatchObject({ kind: 'spend', usageSource: 'reported', costNanoUsd: LUNA_BILL, extraNanoUsd: LUNA_BILL - 500 });
       let state = await billing(s);
       expect(state.credits).toEqual({ included: 1000, used: 1000, remaining: 0 });
-      expect(state.extra).toEqual({ remaining: Math.floor((1000 * CREDIT_NANO_USD - (LUNA_BILL - 500)) / CREDIT_NANO_USD), usable: true });
+      expect(state.extra).toEqual({ remaining: Math.floor((1000 * CREDIT_NANO_USD - (LUNA_BILL - 500)) / CREDIT_NANO_USD), usable: true, paused: false });
 
       // Plan credits gone: the whole request is extra usage.
       s.ai.queue.push(luna);
@@ -110,7 +119,7 @@ test('spend order: plan credits first, a request that crosses into extra usage i
       // Both pools empty: 402, and nothing is held.
       await spendExtra(data, s, 1000 * CREDIT_NANO_USD - (LUNA_BILL - 500) - LUNA_BILL);
       state = await billing(s);
-      expect(state.extra).toEqual({ remaining: 0, usable: true });
+      expect(state.extra).toEqual({ remaining: 0, usable: true, paused: false });
       const refused = await chat(s, 'empty');
       expect(refused.status).toBe(402);
       expect(await refused.json() as unknown).toEqual({ error: { code: 'credits_exhausted' } });
@@ -186,20 +195,20 @@ test('a cancelled plan keeps extra usage but can’t spend it; a failed payment 
       const { subscriptionId } = await subscribe(s);
       await buyPack(s);
       await s.stripe.failRenewal(subscriptionId);
-      expect((await billing(s)).extra).toEqual({ remaining: 1000, usable: false });
+      expect((await billing(s)).extra).toEqual({ remaining: 1000, usable: false, paused: false });
       const unpaid = await chat(s, 'past-due');
       expect(unpaid.status).toBe(402);
       expect(await unpaid.json() as unknown).toEqual({ error: { code: 'payment_failed' } });
       await s.stripe.end(subscriptionId);
       const state = await billing(s);
       expect(state.plan).toBeNull();
-      expect(state.extra).toEqual({ remaining: 1000, usable: false });
+      expect(state.extra).toEqual({ remaining: 1000, usable: false, paused: false });
       expect((await chat(s, 'no-plan')).status).toBe(402);
       // Packs need a plan.
       expect((await s.request('/v2/billing/extra-usage/checkout', { method: 'POST' })).status).toBe(409);
 
       await subscribe(s);
-      expect((await billing(s)).extra).toEqual({ remaining: 1000, usable: true });
+      expect((await billing(s)).extra).toEqual({ remaining: 1000, usable: true, paused: false });
       await leavePlan(data, s, 0);
       s.ai.queue.push(luna);
       fxReduce(await frames(await chat(s, 'resubscribed')));
@@ -207,43 +216,52 @@ test('a cancelled plan keeps extra usage but can’t spend it; a failed payment 
     } finally { await s.stop(); }
   }));
 
-test('a refund or dispute takes back what is left of its pack, never below zero; spent credits pause the account for review', async () =>
+test('a refund (partial or full, once or twice) or a dispute (opened, won or lost) of extra usage takes nothing back: it pauses extra spending only, and plan credits keep working', async () =>
   withData(async (data) => {
     const s = await stack(data);
     try {
       await subscribe(s);
-      // Refunded unspent: all of it goes, once.
-      const first = await buyPack(s);
-      await s.stripe.refundPayment(first.sessionId);
-      expect((await billing(s)).extra.remaining).toBe(0);
+      const pack = await buyPack(s);
+      await s.stripe.refundPayment(pack.sessionId, 100);
+      let state = await billing(s);
+      expect(state.extra).toEqual({ remaining: 1000, usable: false, paused: true });
+      // A second (partial, then the rest) refund and a replay change nothing more: the balance stays, one pause per event.
+      await s.stripe.refundPayment(pack.sessionId);
       const refund = s.stripe.state.events.filter(event => event.type === 'charge.refunded').at(-1)!;
       expect(await s.stripe.redeliver(refund.id)).toBe(200);
-      expect(await data.db.select().from(aeroBlocks)).toHaveLength(0);
+      const pauses = await data.db.select().from(extraUsagePauses);
+      expect(pauses.map(p => [p.paymentIntentId, p.reason, p.resolvedAt])).toEqual([[pack.paymentIntent, 'charge.refunded', null], [pack.paymentIntent, 'charge.refunded', null]]);
+      expect((await billing(s)).extra.remaining).toBe(1000);
+      expect(await grants(data, s)).toMatchObject([{ credits: 1000 }]);
 
-      // Other extra usage covers what was spent: the whole pack still goes, no review.
-      await data.db.insert(creditLedger).values({ userId: s.user.id, kind: 'grant', pool: 'extra', idempotencyKey: 'goodwill:support-1', credits: 500 });
+      // Plan credits keep working, plan only.
+      s.ai.queue.push(luna);
+      fxReduce(await frames(await chat(s, 'plan-while-paused')));
+      expect(await rowFor(data, s, 'plan-while-paused')).toMatchObject({ kind: 'spend', costNanoUsd: LUNA_BILL, extraNanoUsd: 0 });
+      // With the plan's credits gone, the paused extra usage isn't spent: 402 extra_usage_paused.
+      await leavePlan(data, s, 0);
+      const refused = await chat(s, 'extra-while-paused');
+      expect(refused.status).toBe(402);
+      expect(await refused.json() as unknown).toEqual({ error: { code: 'extra_usage_paused' } });
+      // No new pack while paused.
+      const buy = await s.request('/v2/billing/extra-usage/checkout', { method: 'POST' });
+      expect(buy.status).toBe(409);
+      expect(await buy.json() as unknown).toEqual({ error: { code: 'extra_usage_paused' } });
+
+      // A dispute of another pack, then Stripe closing it won or lost: balances never move.
+      await resumeExtra(data.db, s.user.id, 'test');
       const second = await buyPack(s);
-      await spendExtra(data, s, 300 * CREDIT_NANO_USD);
       await s.stripe.disputePayment(second.sessionId);
-      expect((await billing(s)).extra.remaining).toBe(200);
-      expect(await data.db.select().from(aeroBlocks)).toHaveLength(0);
-
-      // Spent past what is left: only the unspent part goes (never below zero) and the account is paused for review.
-      const third = await buyPack(s, 2);
-      await spendExtra(data, s, 1_500 * CREDIT_NANO_USD);
-      expect((await billing(s)).extra.remaining).toBe(700);
-      await s.stripe.refundPayment(third.sessionId);
-      expect((await billing(s)).extra.remaining).toBe(0);
-      const [pack] = await data.db.select().from(creditLedger).where(eq(creditLedger.idempotencyKey, `extra-pack:${third.paymentIntent}`));
-      expect(pack).toMatchObject({ credits: 2000, reversedCredits: 700 });
-      const blocks = await data.db.select().from(aeroBlocks);
-      expect(blocks).toHaveLength(1);
-      expect(blocks[0]!.reason).toContain('1300');
-      expect((await chat(s, 'paused')).status).toBe(403);
+      state = await billing(s);
+      expect(state.extra).toEqual({ remaining: 2000, usable: false, paused: true });
+      const charge = [...s.stripe.state.charges.values()].find(c => c.payment_intent === second.paymentIntent)!;
+      for (const status of ['won', 'lost']) await s.stripe.emit('charge.dispute.closed', { id: 'dp_test', object: 'dispute', charge: charge.id, payment_intent: second.paymentIntent, status });
+      expect((await billing(s)).extra).toEqual({ remaining: 2000, usable: false, paused: true });
+      expect(s.stripe.deliveries.every(delivery => delivery.status === 200)).toBe(true);
     } finally { await s.stop(); }
   }));
 
-test('a refund that lands before its pack’s grant: the grant never comes', async () =>
+test('a refund that lands before its pack is fulfilled still pauses, and the fulfillment still credits', async () =>
   withData(async (data) => {
     const s = await stack(data);
     try {
@@ -254,28 +272,121 @@ test('a refund that lands before its pack’s grant: the grant never comes', asy
       expect(s.stripe.deliveries.at(-1)).toMatchObject({ type: 'checkout.session.completed', status: 500 });
       s.stripe.failRequests(null);
       await s.stripe.refundPayment(sessionId);
+      expect((await billing(s)).extra).toEqual({ remaining: 0, usable: false, paused: true });
       const completed = s.stripe.state.events.filter(event => event.type === 'checkout.session.completed').at(-1)!;
       expect(await s.stripe.redeliver(completed.id)).toBe(200);
-      expect((await billing(s)).extra.remaining).toBe(0);
-      expect(await grants(data, s)).toHaveLength(0);
+      expect((await billing(s)).extra).toEqual({ remaining: 1000, usable: false, paused: true });
     } finally { await s.stop(); }
   }));
 
-test('refunding a plan invoice revokes that period’s plan credits only, never extra usage', async () =>
+test('a fully refunded plan period unlocks no extra usage, and sells none; the extra usage waits for a paid period', async () =>
+  withData(async (data) => {
+    const s = await stack(data);
+    try {
+      const { subscriptionId } = await subscribe(s);
+      await buyPack(s);
+      const invoice = [...s.stripe.state.invoices.values()][0]!;
+      await s.stripe.refund(invoice.id);
+      const state = await billing(s);
+      expect(state.status).toBe('active');
+      expect(state.credits.remaining).toBe(0);
+      expect(state.extra).toEqual({ remaining: 1000, usable: false, paused: false });
+      const refused = await chat(s, 'refunded-period');
+      expect(refused.status).toBe(402);
+      expect(await rowFor(data, s, 'refunded-period')).toBeUndefined();
+      expect((await s.request('/v2/billing/extra-usage/checkout', { method: 'POST' })).status).toBe(409);
+      // The next paid period spends it again.
+      await s.stripe.renew(subscriptionId);
+      expect((await billing(s)).extra).toEqual({ remaining: 1000, usable: true, paused: false });
+    } finally { await s.stop(); }
+  }));
+
+test('a payment failure delivered after the payment that cleared it leaves the plan paid', async () =>
+  withData(async (data) => {
+    const s = await stack(data);
+    try {
+      const { subscriptionId } = await subscribe(s);
+      await s.stripe.renew(subscriptionId);
+      const paid = [...s.stripe.state.invoices.values()].at(-1)!;
+      // A stale failure of that same invoice (it was retried and paid), sent late: Stripe has it paid and the plan
+      // active, so nothing changes.
+      await s.stripe.emit('invoice.payment_failed', { ...paid, status: 'open', amount_paid: 0 });
+      expect((await billing(s)).status).toBe('active');
+      // (The fake's renewal period starts a second ahead.)
+      await Bun.sleep(1100);
+      s.ai.queue.push(luna);
+      expect((await chat(s, 'after-stale-failure')).status).toBe(200);
+      // And an older subscription snapshot sent after it doesn't reopen anything either.
+      const older = { ...s.stripe.state.subscriptions.get(subscriptionId)!, status: 'past_due' };
+      const event = { id: 'evt_old', object: 'event', api_version: '2026-11-18.endive', created: Math.floor(Date.now() / 1000) - 3600, type: 'customer.subscription.updated', livemode: false, data: { object: older } };
+      const r = await s.app.request('/v2/stripe/webhook', { method: 'POST', headers: { 'content-type': 'application/json', 'stripe-signature': await sign(JSON.stringify(event)) }, body: JSON.stringify(event) }, s.env);
+      expect(r.status).toBe(200);
+      expect((await billing(s)).status).toBe('active');
+      // A real failure still counts.
+      await s.stripe.failRenewal(subscriptionId);
+      expect((await billing(s)).status).toBe('past_due');
+    } finally { await s.stop(); }
+  }));
+
+test('a paid Checkout credits the offer it was opened with, even after the pack price changes', async () =>
+  withData(async (data) => {
+    const s = await stack(data);
+    try {
+      await subscribe(s);
+      const r = await s.request('/v2/billing/extra-usage/checkout', { method: 'POST' });
+      const sessionId = ((await r.json()) as { url: string }).url.split('/').at(-1)!;
+      expect(s.stripe.state.sessions.get(sessionId)!.metadata).toEqual({ extra_usage_credits_per_unit: '1000' });
+      expect(await data.db.select().from(extraUsageOffers)).toMatchObject([{ sessionId, userId: s.user.id, creditsPerUnit: 1000 }]);
+      // The environment's price is rotated while the page is open.
+      s.env.STRIPE_PRICE_EXTRA_USAGE = 'price_rotated';
+      s.stripe.setQuantity(sessionId, 3);
+      await s.stripe.pay(sessionId);
+      expect((await billing(s)).extra.remaining).toBe(3000);
+    } finally { await s.stop(); }
+  }));
+
+test('overlapping requests: plan credits a slow request releases repay the extra usage a faster one drew', async () =>
   withData(async (data) => {
     const s = await stack(data);
     try {
       await subscribe(s);
       await buyPack(s);
-      const invoice = [...s.stripe.state.invoices.values()][0]!;
-      await s.stripe.refund(invoice.id);
-      const state = await billing(s);
-      expect(state.credits.remaining).toBe(0);
-      expect(state.extra).toEqual({ remaining: 1000, usable: true });
+      // 30,000 nano-USD of plan credits left, all of it held by a slow request still running.
+      await leavePlan(data, s, 30_000);
+      const slow = `request:${s.user.id}:req-extra-slow`;
+      await data.db.insert(creditLedger).values({ userId: s.user.id, kind: 'hold', idempotencyKey: slow, credits: 0, model: 'openai/gpt-6-luna', holdNanoUsd: 30_000, extraNanoUsd: 0, holdExpiresAt: new Date(Date.now() + HOLD_TTL_MS), ...await current(s) });
+      // A fast request meanwhile can only draw extra usage.
+      s.ai.queue.push(luna);
+      fxReduce(await frames(await chat(s, 'fast')));
+      expect(await rowFor(data, s, 'fast')).toMatchObject({ costNanoUsd: LUNA_BILL, extraNanoUsd: LUNA_BILL });
+      // The slow one settles far below its hold, releasing plan credits.
+      await data.db.update(creditLedger).set({ kind: 'spend', costNanoUsd: LUNA_BILL }).where(eq(creditLedger.idempotencyKey, slow));
+      // The next settlement repays the fast request's extra usage from them: plan first, whatever the order.
+      s.ai.queue.push(luna);
+      fxReduce(await frames(await chat(s, 'next')));
+      expect(await rowFor(data, s, 'fast')).toMatchObject({ extraNanoUsd: 0 });
+      expect(await rowFor(data, s, 'next')).toMatchObject({ extraNanoUsd: 0 });
+      expect((await billing(s)).extra.remaining).toBe(1000);
+      expect((await billing(s)).credits.used).toBe(1000);
     } finally { await s.stop(); }
   }));
 
-test('old goodwill grants move their unspent part into extra usage, once; plan invoice grants stay', async () =>
+test('Credits This Month counts plan credits only: the days add up to its used, extra usage apart', async () =>
+  withData(async (data) => {
+    const s = await stack(data);
+    try {
+      await subscribe(s);
+      await buyPack(s);
+      await leavePlan(data, s, 0);
+      await spendExtra(data, s, 50 * CREDIT_NANO_USD);
+      const state = await billing(s);
+      expect(state.credits).toEqual({ included: 1000, used: 1000, remaining: 0 });
+      expect(state.daily.reduce((sum: number, d: { credits: number }) => sum + d.credits, 0)).toBe(1000);
+      expect(state.extra.remaining).toBe(950);
+    } finally { await s.stop(); }
+  }));
+
+test('old goodwill grants move their unspent part into extra usage, once; accounts with a running request wait for a rerun; plan invoice grants stay', async () =>
   withData(async (data) => {
     const s = await stack(data);
     try {
@@ -290,13 +401,20 @@ test('old goodwill grants move their unspent part into extra usage, once; plan i
         // This period: 10,000 goodwill on top of the plan's 1,000, with 400 spent: all of the goodwill is unspent.
         { userId: s.user.id, kind: 'grant', idempotencyKey: 'goodwill:big-call', credits: 10_000, ...period },
         { userId: s.user.id, kind: 'spend', idempotencyKey: `request:${s.user.id}:now`, credits: 0, costNanoUsd: 400 * CREDIT_NANO_USD, ...period },
+        // A request still running, holding 1,200 credits.
+        { userId: s.user.id, kind: 'hold', idempotencyKey: `request:${s.user.id}:running`, credits: 0, holdNanoUsd: 1_200 * CREDIT_NANO_USD, holdExpiresAt: new Date(Date.now() + HOLD_TTL_MS), ...period },
       ]);
+      // While it runs, the account is skipped and listed; nothing moves.
+      expect(await migrateGoodwill(data, CREDIT_NANO_USD)).toEqual({ moved: [], skipped: [s.user.id] });
+      // It settles at nothing: the rerun moves all that is unspent.
+      await data.db.update(creditLedger).set({ kind: 'spend', costNanoUsd: 0 }).where(eq(creditLedger.idempotencyKey, `request:${s.user.id}:running`));
       expect((await billing(s)).credits).toEqual({ included: 11_000, used: 400, remaining: 10_600 });
-      const moved = await migrateGoodwill(data, CREDIT_NANO_USD);
+      const { moved, skipped } = await migrateGoodwill(data, CREDIT_NANO_USD);
+      expect(skipped).toEqual([]);
       expect(moved.map(row => [row.key, row.moved]).sort()).toEqual([['goodwill:big-call', 10_000], ['goodwill:old-call', 200]]);
       const state = await billing(s);
       expect(state.credits).toEqual({ included: 1000, used: 400, remaining: 600 });
-      expect(state.extra).toEqual({ remaining: 10_200, usable: true });
+      expect(state.extra).toEqual({ remaining: 10_200, usable: true, paused: false });
       const rows = await data.db.select({ key: creditLedger.idempotencyKey, credits: creditLedger.credits, pool: creditLedger.pool }).from(creditLedger)
         .where(and(eq(creditLedger.userId, s.user.id), eq(creditLedger.kind, 'grant')));
       expect(Object.fromEntries(rows.map(row => [row.key, [row.pool, row.credits]]))).toMatchObject({
@@ -304,7 +422,7 @@ test('old goodwill grants move their unspent part into extra usage, once; plan i
         'extra-from:goodwill:old-call': ['extra', 200], 'extra-from:goodwill:big-call': ['extra', 10_000],
       });
       // Again: nothing moves.
-      expect(await migrateGoodwill(data, CREDIT_NANO_USD)).toEqual([]);
+      expect(await migrateGoodwill(data, CREDIT_NANO_USD)).toEqual({ moved: [], skipped: [] });
       expect((await billing(s)).extra.remaining).toBe(10_200);
     } finally { await s.stop(); }
   }));

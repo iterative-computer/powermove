@@ -1,5 +1,5 @@
 {
-  "id": "5d6aef12-afc1-4c9b-9b7f-195275df6f42",
+  "id": "c7d19d50-8bb2-4179-a872-b3105bd59edb",
   "prevId": "762f87e7-0392-4fa0-b4cf-a601a6987f3a",
   "version": "7",
   "dialect": "postgresql",
@@ -459,13 +459,6 @@
           "primaryKey": false,
           "notNull": false
         },
-        "reversed_credits": {
-          "name": "reversed_credits",
-          "type": "integer",
-          "primaryKey": false,
-          "notNull": true,
-          "default": 0
-        },
         "created_at": {
           "name": "created_at",
           "type": "timestamp with time zone",
@@ -541,11 +534,7 @@
       "checkConstraints": {
         "credit_ledger_credits_nonnegative": {
           "name": "credit_ledger_credits_nonnegative",
-          "value": "credits >= 0"
-        },
-        "credit_ledger_reversed_within": {
-          "name": "credit_ledger_reversed_within",
-          "value": "reversed_credits >= 0 and reversed_credits <= credits"
+          "value": "credits >= 0 or (pool = 'extra' and kind = 'grant')"
         },
         "credit_ledger_extra_within": {
           "name": "credit_ledger_extra_within",
@@ -740,6 +729,150 @@
             "id"
           ],
           "onDelete": "no action",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {},
+      "isRLSEnabled": false
+    },
+    "public.extra_usage_offers": {
+      "name": "extra_usage_offers",
+      "schema": "",
+      "columns": {
+        "session_id": {
+          "name": "session_id",
+          "type": "text",
+          "primaryKey": true,
+          "notNull": true
+        },
+        "user_id": {
+          "name": "user_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "price_id": {
+          "name": "price_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "credits_per_unit": {
+          "name": "credits_per_unit",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "created_at": {
+          "name": "created_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        }
+      },
+      "indexes": {},
+      "foreignKeys": {
+        "extra_usage_offers_user_id_user_id_fk": {
+          "name": "extra_usage_offers_user_id_user_id_fk",
+          "tableFrom": "extra_usage_offers",
+          "tableTo": "user",
+          "columnsFrom": [
+            "user_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "cascade",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {},
+      "isRLSEnabled": false
+    },
+    "public.extra_usage_pauses": {
+      "name": "extra_usage_pauses",
+      "schema": "",
+      "columns": {
+        "event_id": {
+          "name": "event_id",
+          "type": "text",
+          "primaryKey": true,
+          "notNull": true
+        },
+        "user_id": {
+          "name": "user_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "payment_intent_id": {
+          "name": "payment_intent_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "reason": {
+          "name": "reason",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "created_at": {
+          "name": "created_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        },
+        "resolved_at": {
+          "name": "resolved_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "resolved_by": {
+          "name": "resolved_by",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        }
+      },
+      "indexes": {
+        "extra_usage_pauses_user_idx": {
+          "name": "extra_usage_pauses_user_idx",
+          "columns": [
+            {
+              "expression": "user_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        }
+      },
+      "foreignKeys": {
+        "extra_usage_pauses_user_id_user_id_fk": {
+          "name": "extra_usage_pauses_user_id_user_id_fk",
+          "tableFrom": "extra_usage_pauses",
+          "tableTo": "user",
+          "columnsFrom": [
+            "user_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "cascade",
           "onUpdate": "no action"
         }
       },
