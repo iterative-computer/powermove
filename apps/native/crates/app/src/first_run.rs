@@ -89,12 +89,19 @@ impl Plan {
         // Until this app's own onboarding finishes (its marker, never the
         // original app's, which comes across with a copied library): a
         // copy, or a quit in the middle of the steps, still leads to them.
-        // The hub cache variables count only for this process's own home.
+        // The hub cache variables count only for this process's own home,
+        // which a development build never looks in (only a review's scratch
+        // home, `PM_NATIVE_REVIEW_SPEECH_HOME`).
         let own = home.as_deref() == std::env::var_os("HOME").as_deref();
-        let speech_places = home.clone().and_then(|home| {
+        let speech_home = match own && cfg!(debug_assertions) {
+            true => std::env::var_os("PM_NATIVE_REVIEW_SPEECH_HOME"),
+            false => home.clone(),
+        };
+        let real = own && !cfg!(debug_assertions);
+        let speech_places = speech_home.and_then(|home| {
             pm_transcribe::found::Places::with_env(|name| match name {
                 "HOME" => Some(home.clone()),
-                _ if own => std::env::var_os(name),
+                _ if real => std::env::var_os(name),
                 _ => None,
             })
         });

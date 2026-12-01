@@ -26,12 +26,21 @@ pub fn install(profile: &Path) {
         let root = profile.join("models").join("transcription");
         match Store::open(&root, catalog(), Arc::new(pm_builtins::speech::changed)) {
             // Models Handy or Hex already downloaded are offered too.
-            Ok(store) => pm_builtins::speech::install(
-                store.finding(pm_transcribe::found::Places::from_env()),
-            ),
+            Ok(store) => pm_builtins::speech::install(store.finding(speech_places())),
             Err(e) => eprintln!("[transcription] models unavailable: {e}"),
         }
     });
+}
+/// Where other apps' speech models are looked for: this user's home. A
+/// development build looks only in a review's scratch home
+/// (`PM_NATIVE_REVIEW_SPEECH_HOME`), never the real one: a lane app can't be
+/// given another `HOME`.
+fn speech_places() -> Option<pm_transcribe::found::Places> {
+    if !cfg!(debug_assertions) {
+        return pm_transcribe::found::Places::from_env();
+    }
+    let home = std::env::var_os("PM_NATIVE_REVIEW_SPEECH_HOME")?;
+    pm_transcribe::found::Places::with_env(|name| (name == "HOME").then(|| home.clone()))
 }
 pub fn store() -> Option<&'static Store> {
     pm_builtins::speech::store()
