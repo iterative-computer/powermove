@@ -73,13 +73,6 @@ impl EditTool {
         (Self::Slip, "slip"),
         (Self::Slide, "slide"),
     ];
-    /// The tools the timeline's tool picker lists, as Timeline ▸ Tools does:
-    /// each with its title and key. Roll has no key of its own (⌥-drag a cut).
-    pub const PICKER: [(Self, &'static str, &'static str); 3] = [
-        (Self::Selection, "Selection", "V"),
-        (Self::Roll, "Roll — or ⌥-drag a cut", ""),
-        (Self::Split, "Split", "C"),
-    ];
     /// The tool's name in its command (`ripple`).
     pub fn name(self) -> &'static str {
         Self::ALL

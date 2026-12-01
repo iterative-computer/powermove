@@ -38,8 +38,8 @@ pub(crate) struct Recorder {
     /// How often the panel said the time under it moved (scroll, zoom, size).
     pub moved: std::cell::Cell<usize>,
     pub view_facts: std::cell::Cell<usize>,
-    /// How often the editor heard the edit tool change.
-    pub tool_changes: std::cell::Cell<usize>,
+    /// The edit tools the editor heard the timeline change to.
+    pub tool_changes: RefCell<Vec<pm_panel_timeline::EditTool>>,
     /// Effects dropped from the Effects panel.
     pub effect_drops: RefCell<Vec<crate::timeline_surface::EffectDrop>>,
     /// Finder files and Project items dropped on the timeline.
@@ -54,8 +54,8 @@ impl Delegate for Recording {
         self.0.audio_gain_previews.borrow_mut().push(message);
     }
     fn audio_peaks(&self, _: &App) -> Option<([f64; 2], i64, bool)> { *self.0.audio.borrow() }
-    fn edit_tool_changed(&self, _: &mut App) {
-        self.0.tool_changes.set(self.0.tool_changes.get() + 1);
+    fn edit_tool_changed(&self, tool: pm_panel_timeline::EditTool, _: &mut App) {
+        self.0.tool_changes.borrow_mut().push(tool);
     }
     // G3_VIEW_SNAPSHOT_BEGIN
     fn tracks_view(&self, view: std::sync::Arc<pm_panel_timeline::TimelineModel>, _: &mut App) {

@@ -105,31 +105,6 @@ pub fn parse_row(id: &str) -> Result<RowId, Error> {
 /// The app commands the timeline's empty state offers (v1's buttons).
 pub const RUN_COMMANDS: [&str; 5] = ["newText", "newShape", "newSolid", "newNull", "import"];
 
-/// The tool picker's menu: the picker's tools with their keys, the `active`
-/// one checked. A tool only another keymap reaches (Ripple, Slip, Slide)
-/// is listed, checked, below them while it is the active one.
-pub fn tool_picker_rows(active: crate::EditTool) -> Vec<Value> {
-    let row = |tool: crate::EditTool, label: &str, chord: &str| {
-        json!({
-            "id": tool.command(),
-            "label": label,
-            "chord": chord,
-            "checked": tool == active,
-            "intent": {"type": "tool", "tool": tool.name()},
-        })
-    };
-    let mut rows: Vec<Value> = crate::EditTool::PICKER
-        .iter()
-        .map(|(tool, label, chord)| row(*tool, label, chord))
-        .collect();
-    if !crate::EditTool::PICKER.iter().any(|(t, ..)| *t == active) {
-        let name = active.name();
-        let label = format!("{}{}", name[..1].to_uppercase(), &name[1..]);
-        rows.extend([Value::Null, row(active, &label, "")]);
-    }
-    rows
-}
-
 fn string<'a>(v: &'a Value, key: &'static str) -> Result<&'a str, Error> {
     v.get(key)
         .and_then(Value::as_str)
@@ -668,16 +643,6 @@ pub async fn dispatch(
             }
             Plan {
                 effects: vec![HostEffect::Run(command.into())],
-                ..Plan::default()
-            }
-        }
-        // The tool picker's rows: the app's own `timeline.tool:*` commands,
-        // as the keys and Timeline ▸ Tools run them.
-        "tool" => {
-            let tool = crate::EditTool::from_name(string(intent, "tool")?)
-                .ok_or(Error::InvalidIntent("tool"))?;
-            Plan {
-                effects: vec![HostEffect::Run(tool.command())],
                 ..Plan::default()
             }
         }

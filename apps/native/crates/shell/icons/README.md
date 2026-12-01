@@ -48,7 +48,7 @@ bars, knockouts by mask, no thinner strokes or outlines.
   command-line tool, an app).
 - `pen.svg`: the Pen tool's nib (filled, with its slit and point); Pierre's pencil means
   rename.
-- `blade.svg`, `trim.svg`: the timeline's tool picker. Split is a razor blade at 45° (its
+- `blade.svg`, `trim.svg`: the timeline's edit tools on the toolbar's Select segment. Split is a razor blade at 45° (its
   slot and end notches knocked out); the trim tools share an edit line with a triangle
   each side.
 - `plus.svg`: drawn full size in a 2 px line; Pierre's plus (10 of 16 px, 1.5 px) reads

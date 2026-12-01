@@ -237,20 +237,12 @@ fn append_menu(
         if let Some(tooltip) = option.get("tooltip").and_then(Value::as_str) {
             item.setToolTip(Some(&NSString::from_str(tooltip)));
         }
-        // The row's own key (one a panel answers itself, as the timeline's
-        // V and C), else the key the menu bar shows for its command.
+        // The key the menu bar shows for the row's command.
         if let Some((key, flags)) = option
-            .get("chord")
+            .get("id")
             .and_then(Value::as_str)
             .filter(|c| !c.is_empty())
-            .map(str::to_owned)
-            .or_else(|| {
-                option
-                    .get("id")
-                    .and_then(Value::as_str)
-                    .filter(|c| !c.is_empty())
-                    .and_then(pm_shell::menu::chord_for)
-            })
+            .and_then(pm_shell::menu::chord_for)
             .map(|chord| pm_shell::menu::accelerator(&chord))
         {
             item.setKeyEquivalent(&NSString::from_str(&key));

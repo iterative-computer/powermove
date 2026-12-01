@@ -28,7 +28,7 @@ impl Inputs {
                 "frameLoading",
                 "frameFailed",
             ],
-            "timeline" => &["playing", "editTool"],
+            "timeline" => &["playing"],
             "layer-effects" | "color" | "assets" | "fxbrowser" | "easing" => &[],
             _ => return None,
         };
