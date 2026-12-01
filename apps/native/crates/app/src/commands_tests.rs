@@ -769,6 +769,59 @@ fn timeline_tools_menu_and_shortcuts_switch_tools_in_both_modes(cx: &mut TestApp
     }
 }
 
+/// The header's tool picker shows the tool at once however it changes (C and
+/// V, the picker's own rows, Escape), before the model behind the timeline
+/// is rebuilt, and the editor hears each change (it republishes the header).
+#[gpui::test]
+fn the_tool_shows_at_once_by_key_picker_row_and_escape(cx: &mut TestAppContext) {
+    use pm_panel_timeline::{EditTool, KeyInput, resolve_key, v4::tool_picker_rows};
+
+    let mut s = stage_project(cx, crate::v4_view_tests::strips_json());
+    s.idle(cx);
+    let active = |s: &Stage| s.surface.read_with(&s.vcx, |t, _| t.edit_tool());
+    let heard = |s: &mut Stage| {
+        s.vcx.run_until_parked();
+        s.recorder.tool_changes.get()
+    };
+    press(&mut s, cx, "c");
+    assert_eq!(active(&s), EditTool::Split, "C, before any rebuild");
+    assert_eq!(heard(&mut s), 1);
+    let v = resolve_key(&KeyInput {
+        key: "v",
+        modifiers: Default::default(),
+        repeat: false,
+        in_field: false,
+    })
+    .unwrap();
+    run(&mut s, cx, v.command, &[]);
+    assert_eq!(active(&s), EditTool::Selection, "V");
+    assert_eq!(heard(&mut s), 2);
+    // A picker row names the command the app runs for it.
+    for (index, tool) in [
+        (1, EditTool::Roll),
+        (2, EditTool::Split),
+        (0, EditTool::Selection),
+    ] {
+        let rows = tool_picker_rows(active(&s));
+        run(&mut s, cx, rows[index]["id"].as_str().unwrap(), &[]);
+        assert_eq!(active(&s), tool, "{}", rows[index]["label"]);
+    }
+    assert_eq!(heard(&mut s), 5);
+    // Choosing the tool already shown says nothing new.
+    run(&mut s, cx, "timeline.tool:selection", &[]);
+    assert_eq!(heard(&mut s), 5);
+    press(&mut s, cx, "c");
+    assert!(s.surface.update(&mut s.vcx, |t, cx| t.cancel(cx)));
+    assert_eq!(active(&s), EditTool::Selection, "Escape");
+    s.idle(cx);
+    assert_eq!(
+        active(&s),
+        EditTool::Selection,
+        "the builds that follow keep it"
+    );
+    assert_eq!(heard(&mut s), 7);
+}
+
 /// Option-Command-H (After Effects) holds the selected keyframes and lets
 /// them go again.
 #[gpui::test]

@@ -73,13 +73,27 @@ impl EditTool {
         (Self::Slip, "slip"),
         (Self::Slide, "slide"),
     ];
-    /// The tool's command (`timeline.tool:ripple`).
-    pub fn command(self) -> String {
-        let name = Self::ALL
+    /// The tools the timeline's tool picker lists, as Timeline ▸ Tools does:
+    /// each with its title and key. Roll has no key of its own (⌥-drag a cut).
+    pub const PICKER: [(Self, &'static str, &'static str); 3] = [
+        (Self::Selection, "Selection", "V"),
+        (Self::Roll, "Roll — or ⌥-drag a cut", ""),
+        (Self::Split, "Split", "C"),
+    ];
+    /// The tool's name in its command (`ripple`).
+    pub fn name(self) -> &'static str {
+        Self::ALL
             .iter()
             .find(|(t, _)| *t == self)
-            .map_or("", |(_, n)| n);
-        format!("timeline.tool:{name}")
+            .map_or("", |(_, n)| n)
+    }
+    /// The tool a command name stands for (`split`).
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.iter().find(|(_, n)| *n == name).map(|(t, _)| *t)
+    }
+    /// The tool's command (`timeline.tool:ripple`).
+    pub fn command(self) -> String {
+        format!("timeline.tool:{}", self.name())
     }
 }
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
