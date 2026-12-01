@@ -47,7 +47,10 @@ pub enum ScriptFailure {
     /// It did not compile: the message names `script.ts:line:column`.
     Compile(String),
     /// It threw; `line` is the author's line when known.
-    Threw { message: String, line: Option<u32> },
+    Threw {
+        message: String,
+        line: Option<u32>,
+    },
     Timeout,
     Memory,
     /// Its run stopped (the person pressed Stop, or the run ended).
@@ -70,7 +73,9 @@ impl std::fmt::Display for ScriptFailure {
             Self::Timeout => f.write_str("The script ran past its time limit and was stopped."),
             Self::Memory => f.write_str("The script ran out of memory and was stopped."),
             Self::Stopped => f.write_str("The run stopped, so the script was stopped."),
-            Self::Busy => f.write_str("There is no memory free for a script right now. Try again in a moment."),
+            Self::Busy => f.write_str(
+                "There is no memory free for a script right now. Try again in a moment.",
+            ),
         }
     }
 }
@@ -325,7 +330,10 @@ fn evaluate(
                 let key = v8::String::new(s, "stack")?;
                 Some(object.get(s, key.into())?.to_rust_string_lossy(s))
             });
-            return Err(Thrown::Error(message, stack.as_deref().and_then(stack_line)));
+            return Err(Thrown::Error(
+                message,
+                stack.as_deref().and_then(stack_line),
+            ));
         }
         // Only host tools are awaited and they answer at once, so a promise
         // still pending waits on something that never comes.
@@ -430,7 +438,7 @@ fn host_call(s: &mut v8::PinScope, a: v8::FunctionCallbackArguments, mut rv: v8:
             s.terminate_execution();
             return;
         }
-        if !state.tools.iter().any(|tool| *tool == name) {
+        if !state.tools.contains(&name) {
             drop(state);
             throw(s, &format!("pm.{name} is not available in scripts."));
             return;
@@ -474,7 +482,10 @@ fn host_call(s: &mut v8::PinScope, a: v8::FunctionCallbackArguments, mut rv: v8:
     match result {
         Ok(value) => match v8::String::new(s, &value.to_string()) {
             Some(text) => rv.set(text.into()),
-            None => throw(s, &format!("pm.{name} returned more than a script can hold.")),
+            None => throw(
+                s,
+                &format!("pm.{name} returned more than a script can hold."),
+            ),
         },
         Err(message) => throw(s, &format!("pm.{name}: {message}")),
     }
@@ -527,7 +538,10 @@ mod tests {
             "type T = { a: number };\nconst t: T = { a: 1 };\nawait pm.echo(t);\ntext('before');\nawait pm.fail({});\ntext('after');",
             &ScriptLimits::default(),
         );
-        assert_eq!(run.calls, [("echo".to_owned(), true), ("fail".to_owned(), false)]);
+        assert_eq!(
+            run.calls,
+            [("echo".to_owned(), true), ("fail".to_owned(), false)]
+        );
         assert_eq!(run.logs, ["before"]);
         match run.failure {
             Some(ScriptFailure::Threw { message, line }) => {
@@ -573,7 +587,9 @@ mod tests {
             &[],
             &ScriptLimits::default(),
             &mut call,
-            Some(Box::new(move || started.elapsed() > Duration::from_millis(200))),
+            Some(Box::new(move || {
+                started.elapsed() > Duration::from_millis(200)
+            })),
         );
         assert_eq!(run.failure, Some(ScriptFailure::Stopped));
     }
@@ -584,7 +600,10 @@ mod tests {
             heap_bytes: 32 * MIB,
             ..Default::default()
         };
-        let (run, _) = go("const keep = []; while (true) keep.push(new Array(1e5).fill(1.5));", &limits);
+        let (run, _) = go(
+            "const keep = []; while (true) keep.push(new Array(1e5).fill(1.5));",
+            &limits,
+        );
         assert_eq!(run.failure, Some(ScriptFailure::Memory));
         // The next script runs normally.
         let (run, _) = go("return 1", &ScriptLimits::default());
@@ -597,9 +616,15 @@ mod tests {
             output_bytes: 100,
             ..Default::default()
         };
-        let (run, _) = go("for (let i = 0; i < 100; i++) text('line ' + i); return 'x'.repeat(500);", &limits);
+        let (run, _) = go(
+            "for (let i = 0; i < 100; i++) text('line ' + i); return 'x'.repeat(500);",
+            &limits,
+        );
         assert!(run.truncated);
-        assert_eq!(run.logs.last().map(String::as_str), Some("[output truncated]"));
+        assert_eq!(
+            run.logs.last().map(String::as_str),
+            Some("[output truncated]")
+        );
         let logged: usize = run.logs.iter().map(|l| l.len() + 1).sum::<usize>();
         assert!(logged < 100 + 30, "{logged}");
         assert!(run.value.unwrap().len() <= 100);
@@ -611,9 +636,14 @@ mod tests {
             max_calls: 2,
             ..Default::default()
         };
-        let (run, seen) = go("await pm.echo({}); await pm.echo({}); await pm.echo({});", &limits);
+        let (run, seen) = go(
+            "await pm.echo({}); await pm.echo({}); await pm.echo({});",
+            &limits,
+        );
         assert_eq!(seen.len(), 2);
-        assert!(matches!(run.failure, Some(ScriptFailure::Threw { ref message, .. }) if message.contains("at most 2")));
+        assert!(
+            matches!(run.failure, Some(ScriptFailure::Threw { ref message, .. }) if message.contains("at most 2"))
+        );
         let (run, _) = go("return typeof pm.secret", &ScriptLimits::default());
         assert_eq!(run.value.as_deref(), Some(r#""undefined""#));
     }

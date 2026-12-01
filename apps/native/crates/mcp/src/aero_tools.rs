@@ -657,7 +657,9 @@ impl Tools {
         if !matches!(op, "run" | "types") {
             return Err(Error::invalid("Choose script op run or types."));
         }
-        if op == "run" && args.get("types").is_some() || op == "types" && args.get("script").is_some() {
+        if op == "run" && args.get("types").is_some()
+            || op == "types" && args.get("script").is_some()
+        {
             return Err(Error::invalid("op run takes script; op types takes types."));
         }
         let mut script = match self.session.plan_script(args, Some(self.halt.clone()))? {
@@ -688,9 +690,7 @@ impl Tools {
             "edit_3d" => ("edit", "3d"),
             "select_layers" => ("edit", "selection"),
             _ => {
-                return Err(Error::invalid(format!(
-                    "Aero scripts can't call {name}."
-                )));
+                return Err(Error::invalid(format!("Aero scripts can't call {name}.")));
             }
         };
         // A script's edits build on what it just read: the current revision.
@@ -1470,7 +1470,11 @@ mod tests {
             "for (const name of ['One', 'Two', 'Three']) {\n  await pm.apply_commands({commands: [{type: 'set_layer', target: 'keeper', patch: {name}}]});\n}\nreturn (await pm.get_project_state({indexOnly: true})).layerCount;",
             "label":"Rename"}}).to_string();
         let refused = tools.call("script", &script, &mut |_| false).unwrap_err();
-        assert!(refused.message.contains("Unknown Aero tool"), "{}", refused.message);
+        assert!(
+            refused.message.contains("Unknown Aero tool"),
+            "{}",
+            refused.message
+        );
         assert!(!pm_agents::aero::Session::scripts(&mut tools));
         {
             let mut host = fixture.host.lock().unwrap();
@@ -1495,12 +1499,24 @@ mod tests {
             view.snapshot.layers(None)[0].name.clone()
         };
         assert_eq!(name(&fixture.host), "Three");
-        fixture.host.lock().unwrap()
-            .undo(&fixture.project, pm_kernel::Origin::Interface, 7).unwrap();
+        fixture
+            .host
+            .lock()
+            .unwrap()
+            .undo(&fixture.project, pm_kernel::Origin::Interface, 7)
+            .unwrap();
         assert_eq!(name(&fixture.host), "Keep");
         // Calls Aero has no op for stay out of reach.
-        let ran = tools.call("script", &json!({"op":"run","args":{"script":"await pm.generate_captions({layerIds: ['keeper']})"}}).to_string(), &mut |_| false).unwrap();
-        assert!(ran["error"].as_str().unwrap().contains("Aero scripts can't call generate_captions"), "{ran}");
+        let blocked = json!({"op":"run","args":{
+            "script":"await pm.generate_captions({layerIds: ['keeper']})"}});
+        let ran = tools
+            .call("script", &blocked.to_string(), &mut |_| false)
+            .unwrap();
+        let error = ran["error"].as_str().unwrap();
+        assert!(
+            error.contains("Aero scripts can't call generate_captions"),
+            "{ran}"
+        );
     }
 
     /// P1-3: another editor writes the same value between Aero's write and

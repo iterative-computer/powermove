@@ -43,9 +43,9 @@ pub fn spec() -> Value {
         "name": TOOL,
         "description": format!(
             "Run one TypeScript script that calls many Powermove tools and returns only a summary. Use it for many edits at once or for computing over data (transcripts, silences, layers, keyframes): e.g. read silences with media_waveform, compute the cuts, apply them with edit_video, and return \"removed 47 gaps\". For one simple edit, call the tool directly. \
-In the script, `await pm.<tool>(args)` calls a tool with the same arguments as a direct call and returns its result (an Error is thrown when it fails); `text(...)` logs a line; `return` a small value. Top-level await and return work. No network, files, timers or modules. \
-Tools: {}. Pass types with tool names (and no script) to get their TypeScript declarations. \
-Limits: {}s, 128 MB, 2000 tool calls, 16 KB of output. All the script's project changes are one Undo step. On an error, the result says which calls completed; changes made before it stay applied (one Undo step).",
+    In the script, `await pm.<tool>(args)` calls a tool with the same arguments as a direct call and returns its result (an Error is thrown when it fails); `text(...)` logs a line; `return` a small value. Top-level await and return work. No network, files, timers or modules. \
+    Tools: {}. Pass types with tool names (and no script) to get their TypeScript declarations. \
+    Limits: {}s, 128 MB, 2000 tool calls, 16 KB of output. All the script's project changes are one Undo step. On an error, the result says which calls completed; changes made before it stay applied (one Undo step).",
             SCRIPT_TOOLS.join(", "),
             DEFAULT_SECONDS
         ),
@@ -73,7 +73,10 @@ pub fn declarations(names: &[String]) -> String {
         };
         if let Some(description) = spec["description"].as_str() {
             let first = description.split(". ").next().unwrap_or(description);
-            out.push_str(&format!("  /** {} */\n", first.trim_end_matches('.').replace("*/", "*\\/")));
+            out.push_str(&format!(
+                "  /** {} */\n",
+                first.trim_end_matches('.').replace("*/", "*\\/")
+            ));
         }
         out.push_str(&format!(
             "  {name}(args: {}): Promise<any>;\n",
@@ -90,7 +93,11 @@ pub fn ts_type(schema: &Value, depth: usize) -> String {
         return "any".into();
     }
     if let Some(values) = schema["enum"].as_array() {
-        return values.iter().map(Value::to_string).collect::<Vec<_>>().join(" | ");
+        return values
+            .iter()
+            .map(Value::to_string)
+            .collect::<Vec<_>>()
+            .join(" | ");
     }
     if let Some(constant) = schema.get("const") {
         return constant.to_string();
@@ -111,7 +118,9 @@ pub fn ts_type(schema: &Value, depth: usize) -> String {
             "boolean" => "boolean".into(),
             "null" => "null".into(),
             "array" => {
-                let item = schema.get("items").map_or("any".into(), |items| ts_type(items, depth + 1));
+                let item = schema
+                    .get("items")
+                    .map_or("any".into(), |items| ts_type(items, depth + 1));
                 if item.contains(' ') {
                     format!("({item})[]")
                 } else {
@@ -148,7 +157,11 @@ fn object(schema: &Value, depth: usize) -> String {
     let mut fields: Vec<String> = properties
         .iter()
         .map(|(key, value)| {
-            let optional = if required.contains(&key.as_str()) { "" } else { "?" };
+            let optional = if required.contains(&key.as_str()) {
+                ""
+            } else {
+                "?"
+            };
             let key = if key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
                 key.clone()
             } else {
@@ -182,16 +195,29 @@ mod tests {
         for name in &all {
             let schema = &catalog::spec(name).unwrap()["inputSchema"];
             for (key, property) in schema["properties"].as_object().into_iter().flatten() {
-                assert!(declared.contains(&format!("{key}?: ")) || declared.contains(&format!("{key}: ")), "{name}.{key}");
+                assert!(
+                    declared.contains(&format!("{key}?: "))
+                        || declared.contains(&format!("{key}: ")),
+                    "{name}.{key}"
+                );
                 for value in property["enum"].as_array().into_iter().flatten() {
-                    assert!(declared.contains(&value.to_string()), "{name}.{key} {value}");
+                    assert!(
+                        declared.contains(&value.to_string()),
+                        "{name}.{key} {value}"
+                    );
                 }
             }
         }
         let video = declarations(&["edit_video".into()]);
-        assert!(video.contains(r#"operation: "insert" | "split" | "trim""#), "{video}");
+        assert!(
+            video.contains(r#"operation: "insert" | "split" | "trim""#),
+            "{video}"
+        );
         assert!(video.contains("layerId?: string;"));
-        assert!(!video.contains("[key: string]"), "additionalProperties false");
+        assert!(
+            !video.contains("[key: string]"),
+            "additionalProperties false"
+        );
     }
 
     #[test]
@@ -203,7 +229,14 @@ mod tests {
         }
         assert!(!description.contains("REPL"));
         assert!(!SCRIPT_TOOLS.contains(&TOOL));
-        for lifecycle in ["start_session", "finish_session", "rollback_changes", "publish_extensions", "run_command", "interact_panel"] {
+        for lifecycle in [
+            "start_session",
+            "finish_session",
+            "rollback_changes",
+            "publish_extensions",
+            "run_command",
+            "interact_panel",
+        ] {
             assert!(!SCRIPT_TOOLS.contains(&lifecycle), "{lifecycle}");
         }
     }

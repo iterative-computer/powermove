@@ -2,7 +2,7 @@
 //! calls (same access, grant, staging and co-edit rules), and its project
 //! changes become one Undo step.
 use super::*;
-use crate::script::{self, DEFAULT_SECONDS, SCRIPT_TOOLS};
+use crate::script::{self, DEFAULT_SECONDS};
 use pm_runtime_v8::{ScriptFailure, ScriptLimits, ScriptRun};
 use std::time::Duration;
 
@@ -91,10 +91,15 @@ impl McpSession {
         };
         // The watchdog ends the script when its run ends (Stop, or the run's
         // grant expires).
-        let grants = self.host.lock().ok().and_then(|host| host.agent_grants.clone());
+        let grants = self
+            .host
+            .lock()
+            .ok()
+            .and_then(|host| host.agent_grants.clone());
         let token = self.agent_token.clone();
         let stop: Box<dyn Fn() -> bool + Send> = Box::new(move || {
-            halt.as_ref().is_some_and(|halt| halt.load(std::sync::atomic::Ordering::Acquire))
+            halt.as_ref()
+                .is_some_and(|halt| halt.load(std::sync::atomic::Ordering::Acquire))
                 || token
                     .as_deref()
                     .zip(grants.as_ref())
@@ -108,7 +113,9 @@ impl McpSession {
             had_transaction,
             start,
             limits: ScriptLimits {
-                wall: Duration::from_secs(args["timeoutSeconds"].as_u64().unwrap_or(DEFAULT_SECONDS)),
+                wall: Duration::from_secs(
+                    args["timeoutSeconds"].as_u64().unwrap_or(DEFAULT_SECONDS),
+                ),
                 ..ScriptLimits::default()
             },
             stop: Some(stop),
@@ -124,7 +131,8 @@ impl McpSession {
             changed = now != before;
             if changed {
                 // Refused only when the person undid meanwhile: their Undo wins.
-                host.squash_segments(id, &mark, &format!("Agent · {}", script.label)).ok();
+                host.squash_segments(id, &mark, &format!("Agent · {}", script.label))
+                    .ok();
                 drop(host);
                 if !script.had_transaction
                     && let Some(tx) = self.active.as_mut().and_then(|s| s.transaction.as_mut())
@@ -180,7 +188,9 @@ fn outcome(run: ScriptRun, changed: bool, label: &str) -> Value {
         if matches!(failure, ScriptFailure::Compile(_)) {
             result["note"] = json!("Nothing ran.");
         } else if changed {
-            result["note"] = json!("Changes made before the error stay applied, as one Undo step. Read the project before retrying.");
+            result["note"] = json!(
+                "Changes made before the error stay applied, as one Undo step. Read the project before retrying."
+            );
         }
     }
     result
@@ -204,8 +214,16 @@ fn summary(calls: &[(String, bool)]) -> String {
     }
     seen.iter()
         .map(|(name, count, failed)| {
-            let times = if *count > 1 { format!(" ×{count}") } else { String::new() };
-            let failed = if *failed > 0 { format!(" ({failed} failed)") } else { String::new() };
+            let times = if *count > 1 {
+                format!(" ×{count}")
+            } else {
+                String::new()
+            };
+            let failed = if *failed > 0 {
+                format!(" ({failed} failed)")
+            } else {
+                String::new()
+            };
             format!("{name}{times}{failed}")
         })
         .collect::<Vec<_>>()
@@ -228,9 +246,15 @@ mod tests {
             std::fs::create_dir_all(&root).unwrap();
             let root = root.canonicalize().unwrap();
             let mut host = Automation::new(root.clone(), root.join("exports")).unwrap();
-            let created = host.create_project(&json!({"name":"Synthetic script"})).unwrap();
+            let created = host
+                .create_project(&json!({"name":"Synthetic script"}))
+                .unwrap();
             let project = created["projectId"].as_str().unwrap().to_owned();
-            Self { root, host: Arc::new(Mutex::new(host)), project }
+            Self {
+                root,
+                host: Arc::new(Mutex::new(host)),
+                project,
+            }
         }
         fn scripts(&self, on: bool) {
             let mut host = self.host.lock().unwrap();
@@ -255,7 +279,11 @@ mod tests {
         }
         fn layers(&self) -> usize {
             let host = self.host.lock().unwrap();
-            host.view(&self.project).unwrap().snapshot.layers(None).len()
+            host.view(&self.project)
+                .unwrap()
+                .snapshot
+                .layers(None)
+                .len()
         }
         fn revision(&self) -> u64 {
             self.host.lock().unwrap().revision(&self.project).unwrap()
@@ -277,12 +305,20 @@ mod tests {
         let f = Fixture::new();
         let mut session = f.session("project");
         let listed = |session: &McpSession| {
-            session.tools().as_array().unwrap().iter().any(|t| t["name"] == script::TOOL)
+            session
+                .tools()
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|t| t["name"] == script::TOOL)
         };
         assert!(!listed(&session));
         let refused = session.call(script::TOOL, json!({"script":"return 1"}));
         assert_eq!(refused["isError"], true);
-        assert_eq!(refused["content"][0]["text"], "Unknown Powermove tool: run_script");
+        assert_eq!(
+            refused["content"][0]["text"],
+            "Unknown Powermove tool: run_script"
+        );
         f.scripts(true);
         assert!(listed(&session));
         let ran = session.call(script::TOOL, json!({"script":"return 1 + 1"}));
@@ -290,7 +326,10 @@ mod tests {
         assert_eq!(result(&ran)["value"], 2);
         f.scripts(false);
         assert!(!listed(&session));
-        assert_eq!(session.call(script::TOOL, json!({"script":"return 1"}))["isError"], true);
+        assert_eq!(
+            session.call(script::TOOL, json!({"script":"return 1"}))["isError"],
+            true
+        );
     }
 
     #[test]
@@ -300,7 +339,10 @@ mod tests {
         let mut session = f.session("editor");
         let before = f.revision();
         // A direct call is refused...
-        let direct = session.call("apply_commands", json!({"commands":[{"type":"add_layer","layerType":"solid"}]}));
+        let direct = session.call(
+            "apply_commands",
+            json!({"commands":[{"type":"add_layer","layerType":"solid"}]}),
+        );
         assert_eq!(direct["isError"], true);
         let refusal = direct["content"][0]["text"].as_str().unwrap().to_owned();
         // ...and so is the same call from a script, with the same words.
@@ -312,14 +354,26 @@ mod tests {
         let out = result(&ran);
         assert_eq!(out["ok"], false);
         assert!(out["error"].as_str().unwrap().contains(&refusal), "{out}");
-        assert_eq!(out["error"].as_str().unwrap().split(':').next(), Some("Line 3"));
+        assert_eq!(
+            out["error"].as_str().unwrap().split(':').next(),
+            Some("Line 3")
+        );
         assert_eq!(out["calls"], "get_project_state, apply_commands (1 failed)");
         assert_eq!(out["changed"], false);
         assert_eq!(f.revision(), before);
         // Tools outside the script set are refused even when the session has them.
         let mut editor = f.session("project");
-        let ran = editor.call(script::TOOL, json!({"script":"await pm.finish_session({commit: true})"}));
-        assert!(result(&ran)["error"].as_str().unwrap().contains("pm.finish_session is not a function"), "{ran}");
+        let ran = editor.call(
+            script::TOOL,
+            json!({"script":"await pm.finish_session({commit: true})"}),
+        );
+        assert!(
+            result(&ran)["error"]
+                .as_str()
+                .unwrap()
+                .contains("pm.finish_session is not a function"),
+            "{ran}"
+        );
     }
 
     #[test]
@@ -327,7 +381,10 @@ mod tests {
         let f = Fixture::new();
         f.scripts(true);
         let mut session = f.session("project");
-        let ran = session.call(script::TOOL, json!({"script":THREE_SOLIDS,"label":"Add three solids"}));
+        let ran = session.call(
+            script::TOOL,
+            json!({"script":THREE_SOLIDS,"label":"Add three solids"}),
+        );
         assert_eq!(ran["isError"], false, "{ran}");
         let out = result(&ran);
         assert_eq!(out["value"], 3);
@@ -336,7 +393,11 @@ mod tests {
         assert_eq!(out["calls"], "apply_commands ×3, get_project_state");
         assert_eq!(f.layers(), 3);
         let writer = 7;
-        f.host.lock().unwrap().undo(&f.project, Origin::Interface, writer).unwrap();
+        f.host
+            .lock()
+            .unwrap()
+            .undo(&f.project, Origin::Interface, writer)
+            .unwrap();
         assert_eq!(f.layers(), 0, "one Undo takes back the whole script");
         // The session's own finish keeps working after a script.
         let mut session = f.session("project");
@@ -344,7 +405,11 @@ mod tests {
         let finished = session.call("finish_session", json!({"commit": true}));
         assert_eq!(finished["isError"], false, "{finished}");
         assert_eq!(f.layers(), 3);
-        f.host.lock().unwrap().undo(&f.project, Origin::Interface, writer).unwrap();
+        f.host
+            .lock()
+            .unwrap()
+            .undo(&f.project, Origin::Interface, writer)
+            .unwrap();
         assert_eq!(f.layers(), 0);
     }
 
@@ -365,7 +430,11 @@ mod tests {
         assert_eq!(out["changed"], true);
         assert!(out["note"].as_str().unwrap().contains("one Undo step"));
         assert_eq!(f.layers(), 2);
-        f.host.lock().unwrap().undo(&f.project, Origin::Interface, 7).unwrap();
+        f.host
+            .lock()
+            .unwrap()
+            .undo(&f.project, Origin::Interface, 7)
+            .unwrap();
         assert_eq!(f.layers(), 0);
     }
 
@@ -384,10 +453,10 @@ mod tests {
 
     #[test]
     fn the_call_summary_counts_and_flags_failures() {
-        let calls = [("a", true), ("b", true), ("b", true), ("b", false)]
-            .map(|(n, ok)| (n.to_owned(), ok));
+        let calls =
+            [("a", true), ("b", true), ("b", true), ("b", false)].map(|(n, ok)| (n.to_owned(), ok));
         assert_eq!(summary(&calls), "a, b ×3 (1 failed)");
         assert_eq!(summary(&[]), "none");
-        assert!(SCRIPT_TOOLS.contains(&"edit_video"));
+        assert!(script::SCRIPT_TOOLS.contains(&"edit_video"));
     }
 }

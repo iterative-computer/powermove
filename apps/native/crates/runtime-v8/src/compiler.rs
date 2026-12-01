@@ -261,13 +261,11 @@ pub fn strip_typescript(source: &str, filename: &str) -> Result<String> {
 /// [`strip_typescript`], plus where each output position came from: sorted
 /// `(output line, output column, source line)`, all zero-based, so an error
 /// in the output names the line the author wrote.
-pub fn strip_typescript_mapped(
-    source: &str,
-    filename: &str,
-) -> Result<(String, Vec<(u32, u32, u32)>)> {
+pub fn strip_typescript_mapped(source: &str, filename: &str) -> Result<Transpiled> {
     transpile(source, filename, true)
 }
-type Transpiled = (String, Vec<(u32, u32, u32)>);
+/// Module text and its line map (see [`strip_typescript_mapped`]).
+pub type Transpiled = (String, Vec<(u32, u32, u32)>);
 fn transpile(source: &str, filename: &str, mapped: bool) -> Result<Transpiled> {
     use oxc_allocator::Allocator;
     use oxc_parser::Parser;
@@ -321,7 +319,9 @@ fn transpile(source: &str, filename: &str, mapped: bool) -> Result<Transpiled> {
         source_map_path: mapped.then(|| std::path::PathBuf::from(filename)),
         ..Default::default()
     };
-    let built = oxc_codegen::Codegen::new().with_options(options).build(&program);
+    let built = oxc_codegen::Codegen::new()
+        .with_options(options)
+        .build(&program);
     let mut lines: Vec<_> = built
         .map
         .iter()

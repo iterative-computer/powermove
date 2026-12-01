@@ -151,10 +151,12 @@ fn run(args: &[String]) -> Result<i32, String> {
                     .map(|s| {
                         let (key, value) = s
                             .split_once('=')
-                            .filter(|(k, _)| !k.is_empty() && k.chars().all(|c| c.is_ascii_alphanumeric()))
+                            .filter(|(k, _)| {
+                                !k.is_empty() && k.chars().all(|c| c.is_ascii_alphanumeric())
+                            })
                             .ok_or("--setting takes key=json")?;
-                        let value = serde_json::from_str(value)
-                            .map_err(|_| "--setting takes key=json")?;
+                        let value =
+                            serde_json::from_str(value).map_err(|_| "--setting takes key=json")?;
                         Ok((key.to_owned(), value))
                     })
                     .collect::<Result<_, &str>>()?,
