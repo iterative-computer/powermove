@@ -40,6 +40,10 @@ pub(crate) struct Recorder {
     pub view_facts: std::cell::Cell<usize>,
     /// How often the editor heard the edit tool change.
     pub tool_changes: std::cell::Cell<usize>,
+    /// The surface's shared edit tool, read as the editor's facts read it.
+    pub edit_tool: RefCell<Option<Rc<std::cell::Cell<pm_panel_timeline::EditTool>>>>,
+    /// The edit tool the editor read when each ruler scrub ended.
+    pub tools_at_scrub_end: RefCell<Vec<pm_panel_timeline::EditTool>>,
     /// Effects dropped from the Effects panel.
     pub effect_drops: RefCell<Vec<crate::timeline_surface::EffectDrop>>,
     /// Finder files and Project items dropped on the timeline.
@@ -97,6 +101,10 @@ impl Delegate for Recording {
     }
     fn scrubbing(&self, on: bool, _: &mut App) {
         self.0.scrubs.borrow_mut().push(on);
+        // The editor publishes its facts here, inside the surface's update.
+        if let (false, Some(tool)) = (on, self.0.edit_tool.borrow().as_ref()) {
+            self.0.tools_at_scrub_end.borrow_mut().push(tool.get());
+        }
     }
     fn view_facts(&self, _: serde_json::Value, _: &mut App) {
         self.0.view_facts.set(self.0.view_facts.get() + 1);
@@ -3147,6 +3155,28 @@ fn ruler_press_and_drag_scrubs_frame_exact_without_editing(cx: &mut TestAppConte
     // The app hears the scrub start before its first seek and end on
     // release (PM-310: only Properties follows each frame meanwhile).
     assert_eq!(*s.recorder.scrubs.borrow(), [true, false]);
+}
+/// 2.0.9 aborted on a ruler click: a scrub's end reaches the editor from
+/// inside the timeline's own update, and the editor's facts read the edit
+/// tool by reading the timeline. They read the surface's shared tool instead.
+#[gpui::test]
+fn a_ruler_scrub_end_tells_the_editor_the_tool_without_reading_the_timeline(
+    cx: &mut TestAppContext,
+) {
+    use pm_panel_timeline::EditTool;
+    let mut s = stage(cx, 1);
+    let cell = s.surface.read_with(&s.vcx, |t, _| t.edit_tool_cell());
+    *s.recorder.edit_tool.borrow_mut() = Some(cell);
+    s.surface.update(&mut s.vcx, |t, cx| {
+        t.command("timeline.tool:roll", 0., None, false, cx)
+    });
+    s.idle(cx);
+    let origin = s.origin();
+    let column = s.surface.read_with(&s.vcx, |t, _| t.layer_column()) as f32;
+    let at = origin + point(px(column + 100.), px(tokens().metrics.ruler / 2.));
+    s.drag(cx, at, at + point(px(40.), px(0.)), Modifiers::none());
+    assert_eq!(*s.recorder.scrubs.borrow(), [true, false]);
+    assert_eq!(*s.recorder.tools_at_scrub_end.borrow(), [EditTool::Roll]);
 }
 /// PM-310 scrub: a ruler scrub seeks only when the pointer reaches another
 /// frame. Zoomed in, a frame is many points wide and most moves stay in one:

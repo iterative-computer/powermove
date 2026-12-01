@@ -372,6 +372,10 @@ pub struct Host {
     /// Mirrors `TimelineSurface::has_expanded_properties` so `follow_playback`
     /// never re-entrantly borrows `TimelineSurface` during ruler scrubs.
     timeline_expanded_properties: Option<Rc<std::cell::Cell<bool>>>,
+    /// The timeline's edit tool, for the facts: a scrub or a gesture asks
+    /// for them from inside the timeline's own update, where reading the
+    /// `TimelineSurface` aborts the app (2.0.9's crash).
+    timeline_edit_tool: Option<Rc<std::cell::Cell<pm_panel_timeline::EditTool>>>,
     /// Where the shell last placed the timeline panel, and its header height;
     /// `None` while it isn't drawn. The native playhead and timecode follow it.
     pub timeline_place: Option<(pm_shell::layout::Rect, f32)>,
@@ -565,6 +569,7 @@ impl Controller {
                 .insert("timeline".into(), surface.clone().into());
             self.builtins.timeline_expanded_properties =
                 Some(surface.read(cx).expanded_properties_flag());
+            self.builtins.timeline_edit_tool = Some(surface.read(cx).edit_tool_cell());
             self.builtins.timeline = Some(surface);
             let host = Rc::new(ControllerDelegate(cx.entity().downgrade()));
             let (kernel, tokens) = (self.kernel.clone(), self.host.borrow().tokens.clone());
@@ -1053,11 +1058,9 @@ impl Controller {
         // The timeline header's tool picker shows the tool the timeline uses.
         facts["editTool"] = json!(
             self.builtins
-                .timeline
+                .timeline_edit_tool
                 .as_ref()
-                .map_or(pm_panel_timeline::EditTool::Selection, |t| t
-                    .read(cx)
-                    .edit_tool())
+                .map_or(pm_panel_timeline::EditTool::Selection, |tool| tool.get())
                 .name()
         );
         facts["vectorEdit"] = vector_edit;
