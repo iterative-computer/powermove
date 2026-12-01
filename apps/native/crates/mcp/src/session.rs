@@ -1164,10 +1164,18 @@ impl McpSession {
                 } else if name == "import_media_to_timeline" && imported.kind == "model" {
                     drop(host);
                     let layer = pm_kernel::new_id("layer");
-                    place(self, "edit_3d", json!({"operation":"add_object","id":layer,"name":imported.name,"object":{"source":{"assetId":imported.asset},"useSourceMaterials":true}}))?;
+                    place(
+                        self,
+                        "edit_3d",
+                        json!({"operation":"add_object","id":layer,"name":imported.name,"object":{"source":{"assetId":imported.asset},"useSourceMaterials":true}}),
+                    )?;
                     let at = args["at"].as_f64().unwrap_or(0.);
                     let duration = (project["dur"].as_f64().unwrap_or(5.) - at).max(0.1);
-                    place(self, "apply_commands", json!({"label":"Place 3D Model","commands":[{"type":"set_layer","target":layer,"patch":{"from":at,"duration":duration}}]}))?;
+                    place(
+                        self,
+                        "apply_commands",
+                        json!({"label":"Place 3D Model","commands":[{"type":"set_layer","target":layer,"patch":{"from":at,"duration":duration}}]}),
+                    )?;
                     result["layerId"] = json!(layer);
                 } else if name == "import_media_to_timeline" {
                     let at = args["at"].as_f64().unwrap_or(0.);
