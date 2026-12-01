@@ -1027,6 +1027,21 @@ fn media_nonfinal_outcomes_keep_truthful_status_and_full_original_output() {
         )
         .is_none()
     );
+    // Aero's grouped tools: look transcribe and edit captions answer the
+    // same way; any other look or edit output is left alone.
+    for tool in ["look", "edit"] {
+        assert_eq!(
+            media_outcome(
+                tool,
+                &json!("{\"status\":\"model-required\",\"message\":\"No speech model\"}")
+            ),
+            Some(json!({"state":"needs-model"}))
+        );
+        assert!(
+            media_outcome(tool, &json!("{\"status\":\"transcribing\",\"progress\":0.4}"))
+                .is_none()
+        );
+    }
     let mut trace = Trace::default();
     trace.receive(&json!({"kind":"tool-start","itemId":"x","toolName":"transcribe_media","label":"Transcribing"}),0).unwrap();
     trace.receive(&json!({"kind":"tool-end","itemId":"x","isError":true,"output":"{\"status\":\"model-required\"}"}),1).unwrap();

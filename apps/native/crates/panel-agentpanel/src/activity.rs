@@ -567,6 +567,8 @@ impl TranscriptIndex {
 /// may still be pending, and model-required is a recoverable outcome, not a
 /// completed transcript or an unexplained failure: the view offers Settings ›
 /// Transcription on it. Captions need a model too. Keep labels with the view.
+/// Aero reaches them as `look transcribe` and `edit captions`: only its
+/// model-required answer is read there.
 pub fn media_outcome(tool: &str, output: &Value) -> Option<Value> {
     let tool = tool.trim().to_lowercase();
     let short = if tool.starts_with("mcp__") {
@@ -574,7 +576,8 @@ pub fn media_outcome(tool: &str, output: &Value) -> Option<Value> {
     } else {
         &tool
     };
-    if short != "transcribe_media" && short != "generate_captions" {
+    let aero = matches!(short, "look" | "edit");
+    if short != "transcribe_media" && short != "generate_captions" && !aero {
         return None;
     }
     let text = output.as_str()?;
@@ -592,7 +595,7 @@ pub fn media_outcome(tool: &str, output: &Value) -> Option<Value> {
     if status == "model-required" {
         return Some(json!({"state":"needs-model"}));
     }
-    if status != "transcribing" || short != "transcribe_media" {
+    if aero || status != "transcribing" || short != "transcribe_media" {
         return None;
     }
     let mut value = json!({"state":"pending"});
