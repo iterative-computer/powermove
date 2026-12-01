@@ -869,6 +869,36 @@ mod tests {
         );
     }
 
+    /// The probe (2026-11-30): Parakeet Unified EN on two minutes of a real,
+    /// unscripted press briefing writes no filler word at all in 349 words,
+    /// so filler words alone find nothing there; the hesitations come from
+    /// the waveform (voice with no word in it), below.
+    #[test]
+    fn parakeet_writes_no_fillers_on_the_probe_clip() {
+        let probe: Value =
+            serde_json::from_str(include_str!("fixtures/parakeet-briefing-words.json")).unwrap();
+        let words: Vec<Word> = probe["words"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|w| Word {
+                text: w[0].as_str().unwrap().into(),
+                start: w[1].as_f64().unwrap(),
+                end: w[2].as_f64().unwrap(),
+                confidence: None,
+            })
+            .collect();
+        assert_eq!(words.len(), 349);
+        let mut t = transcript();
+        t.segments = vec![Segment {
+            text: String::new(),
+            start: 0.,
+            end: 120.,
+            words,
+        }];
+        assert_eq!(filler_words(&t), vec![]);
+    }
+
     /// Voice with no word in it is a hesitation the model left out; a word,
     /// a breath far under the speech, and a long passage are not.
     #[test]
