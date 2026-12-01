@@ -163,8 +163,40 @@ pub(crate) struct Script {
 impl Script {
     pub(crate) fn run(&mut self, call: &mut pm_runtime_v8::Call<'_>) -> ScriptRun {
         let tools = script::script_tools();
-        pm_runtime_v8::run_script(&self.source, &tools, &self.limits, call, self.stop.take())
+        let mut data = |name: &str, args: Value| call(name, args).map(script_value);
+        pm_runtime_v8::run_script(
+            &self.source,
+            &tools,
+            &self.limits,
+            &mut data,
+            self.stop.take(),
+        )
     }
+}
+
+/// What a script gets back: media tools answer with MCP content parts
+/// (`[{type:"text",text:"{…}"}, {type:"image",…}]`); a script gets the data in
+/// the text part, with how many images it left out.
+fn script_value(value: Value) -> Value {
+    let Some(parts) = value
+        .as_array()
+        .filter(|parts| !parts.is_empty() && parts.iter().all(|part| part["type"].is_string()))
+    else {
+        return value;
+    };
+    let images = parts.iter().filter(|part| part["type"] == "image").count();
+    let texts: Vec<&str> = parts
+        .iter()
+        .filter_map(|part| part["text"].as_str())
+        .collect();
+    let mut data = match texts.as_slice() {
+        [one] => serde_json::from_str(one).unwrap_or_else(|_| json!({"text": one})),
+        _ => json!({"text": texts.join("\n")}),
+    };
+    if images > 0 && data.is_object() {
+        data["imagesOmitted"] = json!(images);
+    }
+    data
 }
 
 fn outcome(run: ScriptRun, changed: bool, label: &str) -> Value {
@@ -449,6 +481,17 @@ mod tests {
         assert!(declarations.contains("edit_video(args: {"));
         let unknown = session.call(script::TOOL, json!({"types":["start_session"]}));
         assert_eq!(unknown["isError"], true);
+    }
+
+    #[test]
+    fn media_results_reach_scripts_as_their_data() {
+        let parts = json!([{"type":"text","text":"{\"silences\":[[1,2]]}"},{"type":"image","data":"x","mimeType":"image/png"}]);
+        assert_eq!(
+            script_value(parts),
+            json!({"silences":[[1,2]],"imagesOmitted":1})
+        );
+        assert_eq!(script_value(json!([1, 2])), json!([1, 2]));
+        assert_eq!(script_value(json!({"layers":[]})), json!({"layers":[]}));
     }
 
     #[test]
