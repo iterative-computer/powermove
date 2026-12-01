@@ -5518,6 +5518,26 @@ impl TimelineSurface {
             None => self.set_skimmer(None, cx),
         }
     }
+    /// Development builds' review: the pointer on row `row`'s name, or on
+    /// its bar at `seconds` (`None`: it left), through the hover handler.
+    #[cfg(debug_assertions)]
+    pub fn review_row(&mut self, row: Option<(usize, Option<f64>)>, cx: &mut Context<Self>) {
+        let Some((row, seconds)) = row else {
+            self.set_skimmer(None, cx);
+            self.set_hover_layer(None, cx);
+            return;
+        };
+        let Some(top) = self.scene.as_ref().and_then(|s| s.scroll_for(&s.navigate_first(row)?)) else {
+            return;
+        };
+        let m = self.tokens.metrics;
+        let y = m.ruler as f64 + top - self.view.scroll_y + m.track_row as f64 / 2.;
+        let x = seconds.map_or(self.view.layer_column / 2., |t| {
+            self.view.layer_column + (t - self.view.scroll_time) * self.view.pps
+        });
+        self.pointer = None;
+        self.hover(self.bounds.origin + point(px(x as f32), px(y as f32)), cx);
+    }
     /// View ▸ Skimming changed, or the controller dropped the skimmer
     /// (Space with the pointer elsewhere): hide it unless the pointer still
     /// skims here.

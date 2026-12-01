@@ -125,6 +125,21 @@ pub fn receive(urls: Vec<String>, cx: &mut App) {
             }
             continue;
         }
+        // `review/row/<n>` puts the pointer on row n's name, `review/row/<n>/<seconds>`
+        // on its bar, `review/row/none` takes it off: a background review
+        // cannot hover the window.
+        #[cfg(debug_assertions)]
+        if let Some(rest) = raw.strip_prefix("powermove://review/row/") {
+            let mut parts = rest.split('/');
+            let row = parts.next().and_then(|r| r.parse::<usize>().ok());
+            let seconds = parts.next().and_then(|t| t.parse::<f64>().ok());
+            for controller in editors(cx) {
+                if let Some(timeline) = controller.read(cx).builtins.timeline.clone() {
+                    timeline.update(cx, |t, cx| t.review_row(row.map(|r| (r, seconds)), cx));
+                }
+            }
+            continue;
+        }
         #[cfg(debug_assertions)]
         if let Some(rest) = raw.strip_prefix("powermove://review/skim/") {
             let editors = cx.default_global::<Entries>().editors.clone();
