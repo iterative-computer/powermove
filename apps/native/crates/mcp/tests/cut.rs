@@ -356,3 +356,27 @@ fn a_cut_keeps_crossfades_paired() {
         }
     }
 }
+
+/// A clip that ends a little before the composition (0.4 s here) still
+/// leaves no dead space: the composition shortens by the time cut and keeps
+/// its 0.4 s tail.
+#[test]
+fn a_cut_shortens_the_composition_when_the_clip_ended_last() {
+    let f = Fixture::new();
+    let mut s = f.session();
+    f.clip(&mut s, 0., 19.6);
+    let result = ok(s.call(
+        "edit_video",
+        json!({"operation":"cut","layerId":"clip","ranges":[[2,4]]}),
+    ));
+    assert_eq!(result["clip"]["compositionDuration"], 18.0, "{result}");
+    assert_eq!(f.read()["dur"], 18.0);
+    let end = ids_of(&f, "video")
+        .iter()
+        .map(|l| {
+            let (from, dur, _) = timing(l);
+            from + dur
+        })
+        .fold(0., f64::max);
+    assert!((end - 17.6).abs() < 1e-6, "{end}");
+}

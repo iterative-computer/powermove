@@ -735,8 +735,9 @@ fn pieces(
 /// its id); a crossfade stays paired with the piece that now has that edge.
 /// Every later layer closes up by the time cut before its start, as
 /// Shift-Delete does (a layer that overlaps a cut stays, so do locked ones,
-/// and a group carries its members). A clip that ran to the composition's
-/// end shortens it, never past content that stayed.
+/// and a group carries its members). When what moved ended last, the
+/// composition shortens by the time cut (its tail kept), never past content
+/// that stayed.
 fn cut(p: &Value, index: usize, a: &Value, fps: f64, comp_dur: f64) -> Result<Plan> {
     let pairs = |v: &Value| -> Option<Vec<(f64, f64)>> {
         v.as_array()?
@@ -943,9 +944,22 @@ fn cut(p: &Value, index: usize, a: &Value, fps: f64, comp_dur: f64) -> Result<Pl
             scratch.snapshot().document.to_value().unwrap(),
         ))
     };
-    // A clip that ran to the end shortens the composition by what was cut,
-    // never past the end of whatever is still there.
+    // When what moved (the cut clips and what closes up behind them) ended
+    // last, the composition shortens by what was cut, keeping any tail it
+    // had after them and never past the end of whatever stayed.
     let frame = 1. / fps;
+    let end_of = |l: &Value| l["from"].as_f64().unwrap_or(0.) + l["dur"].as_f64().unwrap_or(0.);
+    let in_motion = |l: &Value| {
+        l["id"].as_str().is_some_and(|lid| cut_ids.contains(lid)) || moves(l) || carried(l)
+    };
+    let last = |keep: bool| {
+        layers
+            .iter()
+            .filter(|l| in_motion(l) == keep)
+            .map(end_of)
+            .fold(0., f64::max)
+    };
+    let moved_last = last(true) >= last(false) - frame + 1e-6;
     let content_end = realize(&scratch)["layers"]
         .as_array()
         .into_iter()
@@ -953,7 +967,7 @@ fn cut(p: &Value, index: usize, a: &Value, fps: f64, comp_dur: f64) -> Result<Pl
         .map(|l| l["from"].as_f64().unwrap_or(0.) + l["dur"].as_f64().unwrap_or(0.))
         .fold(0., f64::max);
     let dur = (comp_dur - removed).max(content_end);
-    let shorter = end >= comp_dur - frame + 1e-6 && dur < comp_dur - 1e-6 && dur >= frame;
+    let shorter = moved_last && dur < comp_dur - 1e-6 && dur >= frame;
     if shorter {
         let work = p["work"]
             .as_array()
