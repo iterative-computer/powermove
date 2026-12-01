@@ -46,6 +46,10 @@ pub trait Session: Send {
     /// turn): what the last turn's own edits introduced is no longer this
     /// turn's to repair. Gate continuations are the same turn.
     fn begin(&mut self) {}
+    /// Settings › Experimental › Agent Scripts is on: Aero gets `script`.
+    fn scripts(&mut self) -> bool {
+        false
+    }
 }
 
 /// Why the completion gate still fails. The person is told only `kind`,
@@ -124,7 +128,8 @@ pub fn permission(access: Access, tool: &str, op: &str) -> Permission {
         "extension" if matches!(op, "publish" | "remove") => Approve,
         "panel" if matches!(op, "begin" | "build" | "interact") => Approve,
         "undo" if op == "extension" => Approve,
-        "extension" | "edit" | "files" | "panel" | "undo" | "plan" | "review" => Allow,
+        // A script's every call is checked again as the op it maps to.
+        "extension" | "edit" | "files" | "panel" | "undo" | "plan" | "review" | "script" => Allow,
         _ => Deny,
     }
 }
@@ -132,7 +137,10 @@ pub fn permission(access: Access, tool: &str, op: &str) -> Permission {
 const INSTRUCTIONS: &str = include_str!("aero/instructions.md");
 const INPUT_SCHEMA: &str = r#"{"type":"object","properties":{"op":{"type":"string"},"revision":{"type":"integer"},"args":{"type":"object"}},"required":["op"],"additionalProperties":false}"#;
 
-fn tools(access: Access) -> Vec<Tool<'static>> {
+/// Aero's `script` tool (Settings › Experimental › Agent Scripts).
+const SCRIPT: &str = "Run one TypeScript script that makes many edits or computes over data (silences, transcripts, layers, keyframes) and returns a short summary; for one simple edit use edit. op run: revision (the one you planned on, as for edit) and args {script, label?, timeoutSeconds?}; scripted edits are refused if the project changed since the script last read or wrote it. In the script, await pm.get_project_state / get_timeline / list_media (project layer, timeline, media), pm.media_waveform (look waveform), pm.apply_commands / edit_layer_strips / edit_video / edit_3d / select_layers (edit commands, strips, video, 3d, selection) with that op's args; text(...) logs; return a small value. Every call is checked like the op itself; all changes are one Undo step. op types: args {types:[names]} returns their TypeScript declarations.";
+
+fn tools(access: Access, scripts: bool) -> Vec<Tool<'static>> {
     [
         (
             "project",
@@ -186,6 +194,7 @@ fn tools(access: Access) -> Vec<Tool<'static>> {
         ),
     ]
     .into_iter()
+    .chain(scripts.then_some(("script", SCRIPT, true)))
     .filter(|(name, _, _)| access != Access::Editor || ["project", "look", "docs"].contains(name))
     .map(|(name, description, writes)| Tool {
         name,
@@ -714,7 +723,7 @@ fn drive(
     } else {
         INSTRUCTIONS.into()
     };
-    let registry = tools(request.access);
+    let registry = tools(request.access, session.scripts());
     let (tx, callbacks) = mpsc::channel();
     let model_name = options.model.name(request.model.as_deref().unwrap_or("fake/model"));
     let effort = request.effort.as_deref().unwrap_or("");

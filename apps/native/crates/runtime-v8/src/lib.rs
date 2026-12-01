@@ -8,6 +8,8 @@ pub use store::*;
 mod host;
 mod modules;
 mod runtime;
+mod script;
+pub use script::*;
 mod vm;
 pub use cache::{CacheKey, CodeCache, SnapshotKind};
 pub use host::*;

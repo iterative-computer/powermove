@@ -25,6 +25,14 @@ use std::{
 const TRANSCRIBE_WAIT: Duration = Duration::from_secs(80);
 const CAPTIONS_WAIT: Duration = Duration::from_secs(60);
 const PAGE_CHARS: usize = 12_000;
+/// How long a call waits for its job. A script's call (`_waitMs`, set by the
+/// session, never by the agent) waits less, so Stop and the script's time
+/// limit reach the script between its calls.
+fn wait_limit(args: &Value, most: Duration) -> Duration {
+    args["_waitMs"]
+        .as_u64()
+        .map_or(most, |ms| Duration::from_millis(ms).min(most))
+}
 
 /// One background job and its eventual answer.
 struct Job<T> {
@@ -307,7 +315,7 @@ impl pm_mcp::services::Speech for AgentSpeech {
             })
         };
         let header = json!({"asset":{"id":asset,"name":name},"layer":layer});
-        match job.wait(TRANSCRIBE_WAIT) {
+        match job.wait(wait_limit(args, TRANSCRIBE_WAIT)) {
             None => Ok(
                 json!({"status":"transcribing","asset":{"id":asset},"progress":job.progress(),
                 "note":"Transcription is still running in Powermove. Call transcribe_media again with the same arguments to get the transcript; it keeps going in the meantime."}),
@@ -324,7 +332,7 @@ impl pm_mcp::services::Speech for AgentSpeech {
     }
     fn captions(&self, frozen: &FrozenProject, args: &Value, owner: u32) -> Result<Value> {
         let wait = |id: &str, job: &Arc<CaptionJob>| -> Result<Value> {
-            match job.wait(CAPTIONS_WAIT) {
+            match job.wait(wait_limit(args, CAPTIONS_WAIT)) {
                 None => Ok(
                     json!({"jobId":id,"status":"running","progress":job.progress(),
                     "message":"Still transcribing. Call generate_captions with this jobId to keep waiting; do not start another generation."}),
@@ -426,6 +434,17 @@ impl pm_mcp::services::Speech for AgentSpeech {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_scripts_call_waits_at_most_what_the_session_gives_it() {
+        let most = Duration::from_secs(80);
+        assert_eq!(super::wait_limit(&json!({}), most), most);
+        assert_eq!(
+            super::wait_limit(&json!({"_waitMs": 1500}), most),
+            Duration::from_millis(1500)
+        );
+        assert_eq!(super::wait_limit(&json!({"_waitMs": 900_000}), most), most);
+    }
+
     use super::*;
     use pm_transcribe::pipeline::{Segment, Word};
     fn transcript() -> Transcript {

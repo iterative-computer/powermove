@@ -11,6 +11,7 @@ use std::{
 };
 
 mod hold;
+mod script;
 #[path = "aero_tools.rs"]
 pub mod aero_tools;
 use hold::PendingHold;
@@ -135,6 +136,9 @@ pub struct McpSession {
     panel_lease: Option<crate::panel_lease::Lease>,
     aero_project: Option<String>,
     aero_revision: Option<u64>,
+    /// While a script runs: when its time is up. Its calls wait at most
+    /// until then, and nothing it asked for lands after.
+    script_deadline: Option<std::time::Instant>,
 }
 fn attach_hold_note(name: &str, result: &mut Value, pending: &mut Option<Value>) {
     let Some(note) = pending.take() else {
@@ -207,6 +211,7 @@ impl McpSession {
             aero_project: None,
             aero_revision: None,
             rolled_back: false,
+            script_deadline: None,
         }
     }
     /// Whether this session's close rolled its edits back (the run ended
@@ -215,7 +220,11 @@ impl McpSession {
         std::mem::take(&mut self.rolled_back)
     }
     pub fn tools(&self) -> Value {
-        json!(catalog::served_tools())
+        let mut tools = catalog::served_tools();
+        if self.scripts_enabled() {
+            tools.push(crate::script::spec());
+        }
+        json!(tools)
     }
     pub(crate) fn note_eval_playhead(&mut self, time: f64) {
         if let Some(active) = &mut self.active {
@@ -246,6 +255,9 @@ impl McpSession {
         result
     }
     fn call_tool(&mut self, name: &str, args: Value) -> Value {
+        if name == crate::script::TOOL {
+            return self.call_script(&args);
+        }
         if name == "project_memory" && self.pending.is_none() {
             return match self.project_memory(&args) {
                 Ok(value) => crate::success_model(&value),
@@ -1036,7 +1048,7 @@ impl McpSession {
                     .ok_or_else(|| Error::unavailable(catalog::backing(name)))?;
                 let frozen = host.freeze(&id)?;
                 drop(host);
-                speech.transcribe(&frozen, args)
+                speech.transcribe(&frozen, &self.script_wait(args))
             }
             "generate_captions" => {
                 let speech = host
@@ -1045,9 +1057,14 @@ impl McpSession {
                     .ok_or_else(|| Error::unavailable(catalog::backing(name)))?;
                 let frozen = host.freeze(&id)?;
                 drop(host);
-                let mut result = speech.captions(&frozen, args, self.writer)?;
+                let mut result = speech.captions(&frozen, &self.script_wait(args), self.writer)?;
                 if result["status"] != "done" {
                     return Ok(result);
+                }
+                if self.script_late() {
+                    return Err(Error::conflict(
+                        "The script's time ran out before the captions were added, so they were not added.",
+                    ));
                 }
                 // The captions land in this run's transaction, as one step.
                 let command = result["command"].take();

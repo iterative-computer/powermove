@@ -206,6 +206,10 @@ pub fn validate(name: &str, args: &Value) -> Result<()> {
         &spec(name).ok_or_else(|| Error::invalid(format!("Unknown tool: {name}")))?["inputSchema"];
     validate_value(schema, args, "arguments")
 }
+/// Arguments against a tool listing's own schema (one outside the catalog).
+pub fn validate_schema(schema: &Value, args: &Value) -> Result<()> {
+    validate_value(schema, args, "arguments")
+}
 fn validate_value(s: &Value, v: &Value, path: &str) -> Result<()> {
     let bad = || Error::invalid(format!("Invalid {path}"));
     if let Some(variants) = s["oneOf"].as_array()

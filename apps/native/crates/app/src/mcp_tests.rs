@@ -2346,3 +2346,41 @@ fn locked_library_attach_reports_clean_user_facing_message() {
     second.shutdown();
     first.shutdown();
 }
+
+/// A running script holds no project fence: opening or closing a project
+/// (an exclusive operation) waits at most for one of its calls.
+#[test]
+fn a_running_script_holds_no_project_fence() {
+    let f = Fixture::new();
+    f.host
+        .kernel
+        .state_transaction(pm_kernel::state::StateTransaction {
+            ops: vec![pm_kernel::state::StateOp::Setting {
+                key: pm_mcp::script::SETTING.into(),
+                value: Some(model(&json!(true))),
+            }],
+            ..Default::default()
+        })
+        .wait()
+        .unwrap()
+        .unwrap();
+    let mut connection = f.connection();
+    connection
+        .invoke(
+            "start_session",
+            json!({"prompt":"Script","access":"project","context":"project"}),
+        )
+        .unwrap();
+    let script = std::thread::spawn(move || {
+        connection.invoke(
+            "run_script",
+            json!({"script":"const s = await pm.get_project_state({indexOnly: true}); const t = Date.now(); while (Date.now() - t < 1500) {} return s.layerCount"}),
+        )
+    });
+    std::thread::sleep(std::time::Duration::from_millis(600));
+    let operation = f.host.try_operation();
+    assert!(operation.is_some(), "the script held the project fence");
+    drop(operation);
+    let ran = script.join().unwrap().unwrap();
+    assert_eq!(ran["isError"], false, "{ran}");
+}

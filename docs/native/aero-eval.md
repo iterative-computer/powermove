@@ -85,7 +85,7 @@ runs the harness (Codex and Claude Code attach with `--powermove-mcp
 extensions, runs panel probes, grades, and writes `run.json` and
 `artifacts.json`. Evidence is collected and kept even when the harness or the
 replay failed. `--ablate` passes the subsystems to switch off to Aero (topics,
-completion-gate, self-check, evaluator); `--cohort` names the batch.
+completion-gate, self-check, evaluator); `--cohort` names the batch. `--setting key=json` seeds a profile setting into every run (`agentScripts=true` turns on Settings › Experimental › Agent Scripts).
 
 ### Isolation
 
