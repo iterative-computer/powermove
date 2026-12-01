@@ -28,6 +28,8 @@ pub struct ScriptLimits {
     pub output_bytes: usize,
     pub max_calls: usize,
     pub max_source_bytes: usize,
+    /// ArrayBuffer and other memory outside the V8 heap.
+    pub external_bytes: usize,
 }
 impl Default for ScriptLimits {
     fn default() -> Self {
@@ -36,7 +38,8 @@ impl Default for ScriptLimits {
             heap_bytes: 128 * MIB,
             output_bytes: 16 * 1024,
             max_calls: 2000,
-            max_source_bytes: 256 * 1024,
+            max_source_bytes: 64 * 1024,
+            external_bytes: 64 * MIB,
         }
     }
 }
@@ -98,8 +101,10 @@ pub struct ScriptRun {
 /// its result or an error message the script sees as a thrown `Error`.
 pub type Call<'a> = dyn FnMut(&str, Value) -> std::result::Result<Value, String> + 'a;
 
+/// The script thread's way to ask the calling thread for a tool call.
+type Asker = dyn FnMut(&str, Value) -> std::result::Result<Value, String> + Send;
 struct State {
-    call: *mut Call<'static>,
+    call: Box<Asker>,
     tools: Vec<String>,
     deadline: Instant,
     limits: ScriptLimits,
@@ -111,12 +116,94 @@ struct State {
 struct Guard {
     handle: v8::IsolateHandle,
     exceeded: AtomicBool,
+    external_bytes: usize,
     reservation: Reservation,
+}
+/// How often the watchdog looks at the clock, the run and external memory.
+const WATCH: Duration = Duration::from_millis(5);
+/// The deepest bracket nesting a script may have, and the compiler's stack:
+/// measured to hold this nesting and every bracket-free chain (`!!…`, `a ? b
+/// : …`, `else if …`, `x => …`, `**`) a 64 KB script can write.
+const MAX_NESTING: usize = 256;
+const SCRIPT_STACK: usize = 64 * MIB;
+
+/// The 1-based line where brackets (`(`, `[`, `{`, `${`) first nest deeper
+/// than [`MAX_NESTING`], outside strings and comments.
+fn too_deep(source: &str) -> Option<usize> {
+    let bytes = source.as_bytes();
+    let (mut depth, mut line, mut at) = (0usize, 1usize, 0usize);
+    // Open template literals, each with the bracket depth its `${` began at.
+    let mut templates: Vec<usize> = Vec::new();
+    let mut in_template = false;
+    while at < bytes.len() {
+        let c = bytes[at];
+        if c == b'\n' {
+            line += 1;
+        }
+        if in_template {
+            match c {
+                b'\\' => at += 1,
+                b'`' => in_template = false,
+                b'$' if bytes.get(at + 1) == Some(&b'{') => {
+                    templates.push(depth);
+                    depth += 1;
+                    in_template = false;
+                    at += 1;
+                }
+                _ => {}
+            }
+            at += 1;
+            if depth > MAX_NESTING {
+                return Some(line);
+            }
+            continue;
+        }
+        match c {
+            b'"' | b'\'' => {
+                at += 1;
+                while at < bytes.len() && bytes[at] != c && bytes[at] != b'\n' {
+                    at += if bytes[at] == b'\\' { 2 } else { 1 };
+                }
+            }
+            b'`' => in_template = true,
+            b'/' if bytes.get(at + 1) == Some(&b'/') => {
+                while at < bytes.len() && bytes[at] != b'\n' {
+                    at += 1;
+                }
+                continue;
+            }
+            b'/' if bytes.get(at + 1) == Some(&b'*') => {
+                at += 2;
+                while at + 1 < bytes.len() && !(bytes[at] == b'*' && bytes[at + 1] == b'/') {
+                    line += usize::from(bytes[at] == b'\n');
+                    at += 1;
+                }
+                at += 1;
+            }
+            b'(' | b'[' | b'{' => {
+                depth += 1;
+                if depth > MAX_NESTING {
+                    return Some(line);
+                }
+            }
+            b')' | b']' => depth = depth.saturating_sub(1),
+            b'}' => {
+                depth = depth.saturating_sub(1);
+                if templates.last() == Some(&depth) {
+                    templates.pop();
+                    in_template = true;
+                }
+            }
+            _ => {}
+        }
+        at += 1;
+    }
+    None
 }
 
 /// Runs `source` (TypeScript; top-level `await` and `return` allowed) with
-/// `pm.<tool>(args)` for each of `tools`, answered by `call`. `stop` is polled
-/// by the watchdog: true ends the script.
+/// `pm.<tool>(args)` for each of `tools`, answered by `call` on the calling
+/// thread. `stop` is polled by the watchdog: true ends the script.
 pub fn run_script(
     source: &str,
     tools: &[String],
@@ -132,6 +219,60 @@ pub fn run_script(
         )));
         return run;
     }
+    if let Some(line) = too_deep(source) {
+        run.failure = Some(ScriptFailure::Compile(format!(
+            "script.ts:{line}: brackets nest more than {MAX_NESTING} deep"
+        )));
+        return run;
+    }
+    // The compiler and V8 recurse per nesting level: the script runs on its
+    // own thread, with a stack that holds the deepest script the limits
+    // above allow, and asks this thread for each tool call.
+    let (ask, asked) = mpsc::channel::<(String, Value)>();
+    let (answer, answers) = mpsc::channel::<std::result::Result<Value, String>>();
+    let ask: Box<Asker> = Box::new(move |name: &str, args: Value| {
+        ask.send((name.to_owned(), args))
+            .map_err(|_| "The tool host stopped.".to_owned())?;
+        answers
+            .recv()
+            .unwrap_or_else(|_| Err("The tool host stopped.".to_owned()))
+    });
+    std::thread::scope(|scope| {
+        let worker = std::thread::Builder::new()
+            .name("pm-agent-script".into())
+            .stack_size(SCRIPT_STACK)
+            .spawn_scoped(scope, move || execute(source, tools, limits, ask, stop));
+        let Ok(worker) = worker else {
+            run.failure = Some(ScriptFailure::Busy);
+            return run;
+        };
+        for (name, args) in asked {
+            let result =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| call(&name, args)))
+                    .unwrap_or_else(|_| Err("The tool failed unexpectedly.".into()));
+            if answer.send(result).is_err() {
+                break;
+            }
+        }
+        worker.join().unwrap_or_else(|_| ScriptRun {
+            failure: Some(ScriptFailure::Threw {
+                message: "The script runner failed.".into(),
+                line: None,
+            }),
+            ..ScriptRun::default()
+        })
+    })
+}
+
+/// Compiles and runs one script on the script thread.
+fn execute(
+    source: &str,
+    tools: &[String],
+    limits: &ScriptLimits,
+    call: Box<Asker>,
+    stop: Option<Box<dyn Fn() -> bool + Send>>,
+) -> ScriptRun {
+    let mut run = ScriptRun::default();
     // The body on the wrapper's first line keeps the author's line numbers.
     let wrapped = format!("async function __main() {{{source}\n}}");
     let (code, map) = match crate::strip_typescript_mapped(&wrapped, "script.ts") {
@@ -156,15 +297,14 @@ pub fn run_script(
     let guard = Box::new(Guard {
         handle: isolate.thread_safe_handle(),
         exceeded: AtomicBool::new(false),
+        external_bytes: limits.external_bytes,
         reservation,
     });
+    let guard_ptr = &*guard as *const Guard as usize;
     isolate.add_near_heap_limit_callback(near_limit, &*guard as *const Guard as *mut c_void);
     let timed_out = Arc::new(AtomicBool::new(false));
     let stopped = Arc::new(AtomicBool::new(false));
     let deadline = Instant::now() + limits.wall;
-    // SAFETY: the pointer is used only by `host_call` while this function's
-    // isolate runs, and the isolate is disposed before `call` goes out of scope.
-    let call: *mut Call<'static> = unsafe { std::mem::transmute(call as *mut Call<'_>) };
     isolate.set_slot(Mutex::new(State {
         call,
         tools: tools.to_vec(),
@@ -187,11 +327,14 @@ pub fn run_script(
                     handle.terminate_execution();
                     return;
                 }
-                let wait = (deadline - now).min(Duration::from_millis(100));
+                let wait = (deadline - now).min(WATCH);
                 match finished.recv_timeout(wait) {
                     Err(mpsc::RecvTimeoutError::Timeout) => {}
                     _ => return,
                 }
+                // Memory outside the heap (ArrayBuffers) is measured on the
+                // isolate's own thread, between its JavaScript steps.
+                handle.request_interrupt(check_external, guard_ptr as *mut c_void);
                 if stop.as_ref().is_some_and(|stop| stop()) {
                     stopped.store(true, Ordering::Release);
                     handle.terminate_execution();
@@ -245,6 +388,34 @@ const PRELUDE: &str = r#"
 "use strict";
 delete globalThis.SharedArrayBuffer;
 delete globalThis.Atomics;
+delete globalThis.WebAssembly;
+{
+  // One allocation past the limit of memory outside the heap is refused here;
+  // the watchdog ends a script whose many allocations add up past it.
+  const cap = __external;
+  const refuse = () => { throw new RangeError(`A script keeps at most ${cap / 1048576} MB in buffers.`); };
+  const guard = (C, size) => {
+    const P = new Proxy(C, { construct(t, a, n) { if (size(a) > cap) refuse(); return Reflect.construct(t, a, n === P ? t : n); } });
+    C.prototype.constructor = P;
+    return P;
+  };
+  const AB = ArrayBuffer;
+  globalThis.ArrayBuffer = guard(AB, (a) => Math.max(Number(a[0]) || 0, Number(a[1]?.maxByteLength) || 0));
+  for (const key of ["transfer", "transferToFixedLength"]) {
+    const f = AB.prototype[key];
+    if (f) AB.prototype[key] = function (n) { if ((Number(n) || 0) > cap) refuse(); return f.call(this, n); };
+  }
+  for (const name of ["Int8Array", "Uint8Array", "Uint8ClampedArray", "Int16Array", "Uint16Array", "Int32Array",
+    "Uint32Array", "Float16Array", "Float32Array", "Float64Array", "BigInt64Array", "BigUint64Array"]) {
+    const T = globalThis[name];
+    if (!T) continue;
+    globalThis[name] = guard(T, (a) => {
+      const n = typeof a[0] === "object" && a[0] !== null && !(a[0] instanceof AB) ? a[0].length : a[0];
+      return (Number(n) || 0) * T.BYTES_PER_ELEMENT;
+    });
+  }
+}
+delete globalThis.__external;
 const __show = (v) => typeof v === "string" ? v : (() => { try { return JSON.stringify(v); } catch { return String(v); } })();
 const __out = (...a) => __text(a.map(__show).join(" "));
 globalThis.text = __out;
@@ -278,6 +449,13 @@ fn evaluate(
     };
     let key = v8::String::new(s, "__tools").unwrap();
     let value = v8::String::new(s, &tools).unwrap();
+    global.set(s, key.into(), value.into());
+    let external = {
+        let state = s.get_slot::<Mutex<State>>().unwrap();
+        state.lock().unwrap().limits.external_bytes as f64
+    };
+    let key = v8::String::new(s, "__external").unwrap();
+    let value = v8::Number::new(s, external);
     global.set(s, key.into(), value.into());
     let program = format!("{PRELUDE}\n{code}\n__main();");
     let prelude_lines = PRELUDE.matches('\n').count() as u32 + 1;
@@ -424,33 +602,6 @@ fn host_text(s: &mut v8::PinScope, a: v8::FunctionCallbackArguments, _: v8::Retu
 fn host_call(s: &mut v8::PinScope, a: v8::FunctionCallbackArguments, mut rv: v8::ReturnValue) {
     let name = a.get(0).to_rust_string_lossy(s);
     let args = a.get(1).to_rust_string_lossy(s);
-    let call = {
-        let state = s.get_slot::<Mutex<State>>().unwrap();
-        let state = state.lock().unwrap();
-        if state.stopped.load(Ordering::Acquire) || state.timed_out.load(Ordering::Acquire) {
-            drop(state);
-            s.terminate_execution();
-            return;
-        }
-        if Instant::now() >= state.deadline {
-            state.timed_out.store(true, Ordering::Release);
-            drop(state);
-            s.terminate_execution();
-            return;
-        }
-        if !state.tools.contains(&name) {
-            drop(state);
-            throw(s, &format!("pm.{name} is not available in scripts."));
-            return;
-        }
-        if state.run.calls.len() >= state.limits.max_calls {
-            let max = state.limits.max_calls;
-            drop(state);
-            throw(s, &format!("A script makes at most {max} tool calls."));
-            return;
-        }
-        state.call
-    };
     let args = match serde_json::from_str(&args) {
         Ok(args) => args,
         Err(_) => {
@@ -458,17 +609,32 @@ fn host_call(s: &mut v8::PinScope, a: v8::FunctionCallbackArguments, mut rv: v8:
             return;
         }
     };
-    // SAFETY: see `run_script`; no other borrow of the closure is live, since
-    // V8 calls back into this function only from the script's own thread.
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
-        (*call)(&name, args)
-    }));
     let state = s.get_slot::<Mutex<State>>().unwrap();
     let mut state = state.lock().unwrap();
-    let result = match result {
-        Ok(result) => result,
-        Err(_) => Err("The tool failed unexpectedly.".into()),
-    };
+    if state.stopped.load(Ordering::Acquire) || state.timed_out.load(Ordering::Acquire) {
+        drop(state);
+        s.terminate_execution();
+        return;
+    }
+    if Instant::now() >= state.deadline {
+        state.timed_out.store(true, Ordering::Release);
+        drop(state);
+        s.terminate_execution();
+        return;
+    }
+    if !state.tools.contains(&name) {
+        drop(state);
+        throw(s, &format!("pm.{name} is not available in scripts."));
+        return;
+    }
+    if state.run.calls.len() >= state.limits.max_calls {
+        let max = state.limits.max_calls;
+        drop(state);
+        throw(s, &format!("A script makes at most {max} tool calls."));
+        return;
+    }
+    // The calling thread answers; this script thread waits for it.
+    let result = (state.call)(&name, args);
     state.run.calls.push((name.clone(), result.is_ok()));
     let past = Instant::now() >= state.deadline;
     if past {
@@ -491,6 +657,17 @@ fn host_call(s: &mut v8::PinScope, a: v8::FunctionCallbackArguments, mut rv: v8:
     }
 }
 
+/// Interrupt: memory outside the heap past its limit ends the script.
+unsafe extern "C" fn check_external(mut raw: v8::UnsafeRawIsolatePtr, data: *mut c_void) {
+    // SAFETY: V8 runs this on the isolate's thread while it lives; the guard
+    // outlives the isolate.
+    let isolate = unsafe { v8::Isolate::ref_from_raw_isolate_ptr_mut(&mut raw) };
+    let guard = unsafe { &*(data as *const Guard) };
+    if isolate.get_heap_statistics().external_memory() > guard.external_bytes {
+        guard.exceeded.store(true, Ordering::Release);
+        isolate.terminate_execution();
+    }
+}
 unsafe extern "C" fn near_limit(data: *mut c_void, current: usize, _initial: usize) -> usize {
     // SAFETY: the guard outlives the callback, which is removed before it drops.
     let guard = unsafe { &*(data as *const Guard) };
@@ -646,6 +823,88 @@ mod tests {
         );
         let (run, _) = go("return typeof pm.secret", &ScriptLimits::default());
         assert_eq!(run.value.as_deref(), Some(r#""undefined""#));
+    }
+
+    /// Deep nesting never overflows the caller's stack: brackets past the
+    /// limit are refused, and the deepest bracket-free chains a script can
+    /// write compile, on a caller with a small stack.
+    #[test]
+    fn deep_nesting_is_refused_or_compiled_without_overflowing() {
+        let small = std::thread::Builder::new().stack_size(512 * 1024);
+        let result = small
+            .spawn(|| {
+                let parens = format!("return {}1{};", "(".repeat(30_000), ")".repeat(30_000));
+                let (deep, _) = go(&parens, &ScriptLimits::default());
+                let nots = format!("return {}1;", "!".repeat(60_000));
+                let (chain, _) = go(&nots, &ScriptLimits::default());
+                let fine = format!("return {}1;", "!".repeat(2000));
+                let (fine, _) = go(&fine, &ScriptLimits::default());
+                let quoted = format!("return \"{}\".length;", "(".repeat(1000));
+                let (string, _) = go(&quoted, &ScriptLimits::default());
+                (deep.failure, chain.failure, string.value, fine.value)
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+        match result.0 {
+            Some(ScriptFailure::Compile(message)) => {
+                assert!(message.contains("nest more than 256"), "{message}")
+            }
+            other => panic!("{other:?}"),
+        }
+        // V8's own stack guard answers what compiles but is too deep to run.
+        assert!(
+            matches!(result.1, Some(ScriptFailure::Threw { ref message, .. }) if message.contains("Maximum call stack")),
+            "{:?}",
+            result.1
+        );
+        assert_eq!(result.3.as_deref(), Some("true"));
+        // Brackets inside strings are text, not nesting.
+        assert_eq!(result.2.as_deref(), Some("1000"));
+        let long = "x".repeat(70 * 1024);
+        let (run, _) = go(&long, &ScriptLimits::default());
+        assert!(
+            matches!(run.failure, Some(ScriptFailure::Compile(ref m)) if m.contains("longer than 64 KB"))
+        );
+    }
+
+    #[test]
+    fn memory_outside_the_heap_is_capped() {
+        // One buffer past the limit is refused at once.
+        let (run, _) = go(
+            "const b = new Float64Array(64 * 1024 * 1024); return b.length;",
+            &ScriptLimits::default(),
+        );
+        assert!(
+            matches!(run.failure, Some(ScriptFailure::Threw { ref message, .. }) if message.contains("at most 64 MB")),
+            "{:?}",
+            run.failure
+        );
+        let (run, _) = go(
+            "new ArrayBuffer(1).constructor(1e10)",
+            &ScriptLimits::default(),
+        );
+        assert!(run.failure.is_some());
+        let (run, _) = go(
+            "return new Uint8Array(8).buffer.transfer(2 ** 31).byteLength",
+            &ScriptLimits::default(),
+        );
+        assert!(
+            matches!(run.failure, Some(ScriptFailure::Threw { .. })),
+            "{:?}",
+            run.failure
+        );
+        // Many buffers within the limit each, past it together, end the script.
+        let (run, _) = go(
+            "const keep = []; for (let i = 0; i < 64; i++) { const b = new Uint8Array(32 * 1024 * 1024); b.fill(1); keep.push(b); } return keep.length;",
+            &ScriptLimits::default(),
+        );
+        assert_eq!(run.failure, Some(ScriptFailure::Memory));
+        let (run, _) = go(
+            "return [typeof WebAssembly, new Uint8Array([1, 2]).length, new Uint8Array(4) instanceof Uint8Array]",
+            &ScriptLimits::default(),
+        );
+        assert_eq!(run.value.as_deref(), Some(r#"["undefined",2,true]"#));
     }
 
     #[test]

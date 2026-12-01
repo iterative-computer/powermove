@@ -45,7 +45,7 @@ pub fn spec() -> Value {
             "Run one TypeScript script that calls many Powermove tools and returns only a summary. Use it for many edits at once or for computing over data (transcripts, silences, layers, keyframes): e.g. read silences with media_waveform, compute the cuts, apply them with edit_video, and return \"removed 47 gaps\". For one simple edit, call the tool directly. \
     In the script, `await pm.<tool>(args)` calls a tool with the same arguments as a direct call and returns its result (an Error is thrown when it fails); `text(...)` logs a line; `return` a small value. Top-level await and return work. No network, files, timers or modules. \
     Tools: {}. Pass types with tool names (and no script) to get their TypeScript declarations. \
-    Limits: {}s, 128 MB, 2000 tool calls, 16 KB of output. All the script's project changes are one Undo step. On an error, the result says which calls completed; changes made before it stay applied (one Undo step).",
+    Limits: {}s, 64 KB of source, 128 MB of heap and 64 MB of buffers, 2000 tool calls, 16 KB of output. All the script's project changes are one Undo step. On an error, the result says which calls completed; changes made before it stay applied (one Undo step).",
             SCRIPT_TOOLS.join(", "),
             DEFAULT_SECONDS
         ),
@@ -53,7 +53,7 @@ pub fn spec() -> Value {
             "type": "object",
             "additionalProperties": false,
             "properties": {
-                "script": {"type": "string", "minLength": 1, "maxLength": 262144, "description": "TypeScript: the body of an async function."},
+                "script": {"type": "string", "minLength": 1, "maxLength": 65536, "description": "TypeScript: the body of an async function."},
                 "types": {"type": "array", "items": {"type": "string", "enum": SCRIPT_TOOLS}, "uniqueItems": true, "description": "Tool names whose declarations to return instead of running a script."},
                 "timeoutSeconds": {"type": "integer", "minimum": 1, "maximum": MAX_SECONDS, "description": format!("Wall time limit; default {DEFAULT_SECONDS}.")},
                 "label": {"type": "string", "maxLength": 80, "description": "The Undo step's name."}
