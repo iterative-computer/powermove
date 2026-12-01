@@ -554,7 +554,8 @@ impl TranscriptIndex {
 
 /// Source: shared/media-tools.ts:278–290. A successful transcription tool call
 /// may still be pending, and model-required is a recoverable outcome, not a
-/// completed transcript or an unexplained failure. Keep labels with the view.
+/// completed transcript or an unexplained failure: the view offers Settings ›
+/// Transcription on it. Captions need a model too. Keep labels with the view.
 pub fn media_outcome(tool: &str, output: &Value) -> Option<Value> {
     let tool = tool.trim().to_lowercase();
     let short = if tool.starts_with("mcp__") {
@@ -562,7 +563,7 @@ pub fn media_outcome(tool: &str, output: &Value) -> Option<Value> {
     } else {
         &tool
     };
-    if short != "transcribe_media" {
+    if short != "transcribe_media" && short != "generate_captions" {
         return None;
     }
     let text = output.as_str()?;
@@ -580,7 +581,7 @@ pub fn media_outcome(tool: &str, output: &Value) -> Option<Value> {
     if status == "model-required" {
         return Some(json!({"state":"needs-model"}));
     }
-    if status != "transcribing" {
+    if status != "transcribing" || short != "transcribe_media" {
         return None;
     }
     let mut value = json!({"state":"pending"});

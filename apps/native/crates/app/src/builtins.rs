@@ -2069,7 +2069,15 @@ impl Controller {
         }
         // The Export sheet's checks finished on their worker: its new state
         // is published, then drained as any other publication.
-        if let Some(Ok(ticket)) = runtime.publish_finished_checks() {
+        // So did a speech model download or clone: an open Settings shows it.
+        for ticket in [
+            runtime.publish_finished_checks(),
+            runtime.publish_speech_changes(),
+        ]
+        .into_iter()
+        .flatten()
+        .flatten()
+        {
             cx.spawn(async move |this, cx| {
                 let _ = ticket.await;
                 let _ = this.update(cx, |v, cx| v.drain_builtins(cx));
@@ -3739,7 +3747,10 @@ impl Controller {
                             }
                             _ => false,
                         });
-                    if plans {
+                    if request.input["section"] == "transcription" {
+                        // A tool needs a speech model: where they download.
+                        self.builtins.settings_page = Some("transcription".into());
+                    } else if plans {
                         self.builtins.settings_page = Some("account".into());
                     } else if self.builtins.providers {
                         self.builtins.settings_page = Some("providers".into());

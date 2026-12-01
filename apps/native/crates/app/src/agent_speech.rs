@@ -81,12 +81,16 @@ impl<T: Clone + Send + 'static> Job<T> {
         answer.clone()
     }
 }
+/// No model can serve the call. The text starts with `{"status":"model-required"`
+/// whichever harness relays it (Aero, Codex, Claude Code), so the agent panel
+/// marks the step and puts an Open Transcription Settings button on it.
 fn model_required(what: &str) -> Error {
+    let message = format!(
+        "No speech model that can {what} is on this Mac yet. Tell the user plainly that you need one: the Open Transcription Settings button on this step opens Settings › Transcription, where they can download it (or use a copy another app already has). Ask them to tell you when it is ready, then call again. Do not retry before then."
+    );
     Error {
         code: MODEL_MISSING.into(),
-        message: format!(
-            "No speech model that can {what} is downloaded yet. Tell the user to download one in Settings › Transcription, and call again once the download finishes. Do not retry before then."
-        ),
+        message: json!({"status":"model-required","message":message}).to_string(),
         backing: None,
     }
 }
@@ -447,6 +451,30 @@ mod tests {
 
     use super::*;
     use pm_transcribe::pipeline::{Segment, Word};
+    /// The no-model answer, as every harness relays it (bare, or after an
+    /// `Error: ` prefix), is what the panel turns into its Settings button.
+    #[test]
+    fn no_model_reads_as_needs_model_in_the_panel() {
+        use pm_panel_agentpanel::activity::media_outcome;
+        let error = model_required("time each word");
+        assert_eq!(error.code, MODEL_MISSING);
+        let answer: Value = serde_json::from_str(&error.message).unwrap();
+        assert!(
+            answer["message"]
+                .as_str()
+                .unwrap()
+                .contains("Open Transcription Settings")
+        );
+        for tool in ["transcribe_media", "mcp__powermove__generate_captions"] {
+            for text in [error.message.clone(), format!("Error: {}", error.message)] {
+                assert_eq!(
+                    media_outcome(tool, &json!(text)),
+                    Some(json!({"state":"needs-model"})),
+                    "{tool}: {text}"
+                );
+            }
+        }
+    }
     fn transcript() -> Transcript {
         let w = |t: &str, s: f64, e: f64| Word {
             text: t.into(),

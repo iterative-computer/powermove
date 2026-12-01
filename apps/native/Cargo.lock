@@ -6805,6 +6805,7 @@ version = "0.1.0"
 name = "pm-transcribe"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "libloading",
  "serde",
  "serde_json",

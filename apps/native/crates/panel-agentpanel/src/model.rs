@@ -412,6 +412,8 @@ pub enum EffectKind {
     SelectProvider(String),
     NewThread,
     OpenSettings,
+    /// Settings › Transcription: a tool needs a speech model.
+    OpenSpeechSettings,
     /// Checkout for Aero's plan, in the browser.
     Subscribe,
     ChooseFiles,
@@ -2457,6 +2459,10 @@ impl Panel {
     pub fn host_settings(&mut self, thread: &str) -> Result<Effect> {
         let target = self.target(thread)?;
         Ok(self.effect(target, EffectKind::OpenSettings))
+    }
+    pub fn host_speech_settings(&mut self, thread: &str) -> Result<Effect> {
+        let target = self.target(thread)?;
+        Ok(self.effect(target, EffectKind::OpenSpeechSettings))
     }
     /// Aero on Free: Checkout for the plan the account can buy.
     pub fn host_subscribe(&mut self, thread: &str) -> Result<Effect> {

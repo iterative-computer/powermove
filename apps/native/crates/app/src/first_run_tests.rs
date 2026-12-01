@@ -2103,3 +2103,35 @@ fn the_invitations_take_tab_and_space_and_return_stays_open_powermove() {
         ]
     );
 }
+/// Onboarding looks for models other apps keep under the plan's own home
+/// (never this process's real one), on a worker, and the speech step offers
+/// a copy Hex has. A sparse file of the right size stands in for the model:
+/// the offer needs its name and size; the store checks its bytes later.
+#[test]
+fn onboarding_finds_a_model_hex_keeps_under_its_home() {
+    let (_temp, home) = home();
+    let plan = plan(&home);
+    assert!(plan.onboard);
+    let catalog = pm_transcribe::store::catalog();
+    let parakeet = &catalog[0].files[0];
+    let folder = home.join("Library/Application Support/hex/models");
+    fs::create_dir_all(&folder).unwrap();
+    let file = fs::File::create(folder.join(&parakeet.name)).unwrap();
+    file.set_len(parakeet.size).unwrap();
+    let flow = Flow::new(plan);
+    let started = Instant::now();
+    while flow.choices.found.get().is_none() {
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "never finished"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(
+        flow.choices.found.get().unwrap(),
+        &std::collections::BTreeMap::from([(catalog[0].id.clone(), "Hex")])
+    );
+    let none = Default::default();
+    let frame = step_frame(Onboard::Transcription, &flow.choices, &none, None, None);
+    assert_eq!(frame.choices[0].pill.as_deref(), Some("Use Hex’s Copy"));
+}

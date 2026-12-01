@@ -476,6 +476,9 @@ fn dispatch_composer(
             }
             effect
         }
+        "openSettings" if action["section"] == "transcription" => {
+            Some(panel.host_speech_settings(thread)?)
+        }
         "openSettings" => Some(panel.host_settings(thread)?),
         "subscribe" => Some(panel.host_subscribe(thread)?),
         "submit" => {

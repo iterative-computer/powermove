@@ -2271,7 +2271,9 @@ function Tools({
 }) {
   // A live group stays open while the run works; it settles closed once the
   // run moves on. A person's own toggle wins.
-  const auto = live || r.details.some((d) => d.task && d.status === "error");
+  const auto =
+    live ||
+    r.details.some((d) => (d.task && d.status === "error") || d.needsModel);
   const open = local.open[r.key] ?? auto;
   const headerless = r.toolCount === 0;
   const details = (
@@ -2488,6 +2490,18 @@ function ToolLine({
           />
         )}
       </div>
+      {/* Its own line, so the step keeps its words in a narrow panel. */}
+      {d.needsModel && (
+        <div style={{ ...row, paddingLeft: t("metrics.hit") }}>
+          <UI.PushButton
+            label="Open Transcription Settings"
+            title="Download a speech model in Settings › Transcription"
+            onClick={() =>
+              send({ type: "openSettings", section: "transcription" })
+            }
+          />
+        </div>
+      )}
       {d.task && d.status === "running" && !open && d.progress && (
         <text style={{ ...faint, ...shrink, paddingLeft: t("metrics.hit") }}>
           {d.progress}

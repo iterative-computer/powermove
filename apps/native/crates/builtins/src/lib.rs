@@ -312,6 +312,8 @@ pub struct Builtins {
     /// User forks running in place of a built-in (`replace`): the fork's id
     /// and module graph by panel, so a parked fork starts again as itself.
     forks: Mutex<BTreeMap<String, (String, Value)>>,
+    /// The speech store's revision Settings last published (`publish_speech_changes`).
+    speech_published: std::sync::atomic::AtomicU64,
 }
 type DropLookup = fn(&[std::path::PathBuf]) -> Option<Arc<dyn media_import::ReceivedMedia>>;
 
@@ -1602,6 +1604,8 @@ impl Builtins {
             panel_replacements: Mutex::default(),
             extension_realms: Mutex::default(),
             forks: Mutex::default(),
+            // A Settings mounted from here on reads the store as it is.
+            speech_published: crate::speech::revision().into(),
         })
     }
     /// Ticket is awaited off the UI handler. First publication is delivered only
@@ -2243,6 +2247,20 @@ impl Builtins {
                 realm.eval_latest(StateChannel::Publication, "__pmBuiltin.publish()")
             })
         })
+    }
+    /// Speech model downloads and clones end on a worker, which only wakes
+    /// the host: Settings › Transcription is published again here, once per
+    /// store change, so an open window shows the progress and the model In
+    /// Use without some other change. The host calls it on every wake.
+    pub fn publish_speech_changes(&self) -> Option<Result<Ticket<Evaluation>>> {
+        let revision = crate::speech::revision();
+        let last = self
+            .speech_published
+            .swap(revision, std::sync::atomic::Ordering::AcqRel);
+        (last != revision)
+            .then(|| self.realms.shared().get("settings").cloned())
+            .flatten()
+            .map(|realm| realm.eval_latest(StateChannel::Publication, "__pmBuiltin.publish()"))
     }
     pub fn take_publications(&self) -> Vec<Publication> {
         std::mem::take(&mut *self.broker.publications.shared())

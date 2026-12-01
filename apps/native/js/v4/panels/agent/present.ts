@@ -226,6 +226,8 @@ export interface ToolDetail {
   span: string;
   task?: Obj;
   progress?: string;
+  /** A transcription tool found no speech model: offer Settings › Transcription. */
+  needsModel?: boolean;
 }
 export interface ToolsRow {
   kind: "tools";
@@ -363,6 +365,7 @@ function groupedToolRow(work: Step[]): ToolsRow {
         family: toolFamily(v.toolName),
         span: each,
         ...(task ? { task, progress: str(task.progress) } : {}),
+        ...(v.outcome === "needs-model" ? { needsModel: true } : {}),
       };
     })
     .filter((d) => !!d.label);
@@ -606,10 +609,13 @@ function fold(
     reply.push({ ...last, key: `${last.key}:reply`, steps: split.reply });
   } else return null;
   work.unshift(...body.slice(0, end));
-  // Visual replies are deliverables: they stay in view.
+  // Visual replies are deliverables: they stay in view. So does a step that
+  // needs a speech model: its Open Transcription Settings is the way on.
   const artifacts = work.filter(
     (m) =>
-      Array.isArray(m.value.visualReplies) && m.value.visualReplies.length > 0,
+      (Array.isArray(m.value.visualReplies) &&
+        m.value.visualReplies.length > 0) ||
+      m.steps.some((step) => step.value.outcome === "needs-model"),
   );
   for (let i = work.length - 1; i >= 0; i--)
     if (artifacts.includes(work[i]!)) work.splice(i, 1);

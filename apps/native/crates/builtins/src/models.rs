@@ -2657,6 +2657,9 @@ impl Backend {
                     let mut store = KernelStore::new(self.kernel.clone(), self.application);
                     let operation = match &effect.kind {
                         EffectKind::OpenSettings => Some(("agent.settings", Value::Null)),
+                        EffectKind::OpenSpeechSettings => {
+                            Some(("agent.settings", json!({"section":"transcription"})))
+                        }
                         EffectKind::Subscribe => Some(("agent.subscribe", Value::Null)),
                         EffectKind::Shell(ShellAction::Open) => Some(("agent.open", Value::Null)),
                         EffectKind::Shell(ShellAction::Close) => Some(("agent.close", Value::Null)),
