@@ -292,12 +292,14 @@ fn commit(
     let history = pm_ext_history::History::new(profile);
     let roots = [root.clone()];
     if folder_present {
-        let _ = history.record_extensions(
-            &roots,
-            &[(id.clone(), "Edited on this Mac".into())],
-            &pm_ext_history::Author::person(None),
-            false,
-        );
+        pm_ext_history::quietly(|| {
+            history.record_extensions(
+                &roots,
+                &[(id.clone(), "Edited on this Mac".into())],
+                &pm_ext_history::Author::person(None),
+                false,
+            )
+        });
     }
     let staging = root.join(format!(".{id}.install"));
     let write = || -> std::io::Result<()> {
@@ -327,29 +329,33 @@ fn commit(
         Ok(())
     };
     write().map_err(|e| Error::Host(e.to_string()))?;
-    let _ = history.record_extensions(
-        &roots,
-        &[(
-            id.clone(),
-            format!(
-                "Installed {} from the Store\n\nRelease: {}\nVersion: {}\n",
-                request.version, statement.release_id, request.version
-            ),
-        )],
-        &pm_ext_history::Author::store(),
-        true,
-    );
+    pm_ext_history::quietly(|| {
+        history.record_extensions(
+            &roots,
+            &[(
+                id.clone(),
+                format!(
+                    "Installed {} from the Store\n\nRelease: {}\nVersion: {}\n",
+                    request.version, statement.release_id, request.version
+                ),
+            )],
+            &pm_ext_history::Author::store(),
+            true,
+        )
+    });
     Ok(id)
 }
 /// After a person deleted `id` (its folder went to the archive), its history
 /// records that it is gone. Observes only.
 fn record_deleted(profile: &Path, id: &str) {
-    let _ = pm_ext_history::History::new(profile).record_extensions(
-        &[profile.join("extensions")],
-        &[(id.to_owned(), "Deleted".into())],
-        &pm_ext_history::Author::person(None),
-        false,
-    );
+    pm_ext_history::quietly(|| {
+        pm_ext_history::History::new(profile).record_extensions(
+            &[profile.join("extensions")],
+            &[(id.to_owned(), "Deleted".into())],
+            &pm_ext_history::Author::person(None),
+            false,
+        )
+    });
 }
 
 /// Moves `<root>/<id>` into `<root>/.archive/<id>-<seconds>` (dot folders are
