@@ -4,6 +4,7 @@ import type { Data } from '../../db/client';
 import { aeroBlocks, creditLedger } from '../../db/schema';
 import { billingState, extraBalance, grantExtra, lockBalance, resumeExtra } from '../../billing/ledger';
 import { creditUnit } from '../../aero/pricing';
+import { PACK } from '../../billing/packs';
 import { UNKNOWN, accountOf, audit, callKey } from '../visitor';
 
 /* Aero credits: where this period's went, a goodwill grant of extra usage, adjusting extra usage by hand and
@@ -51,7 +52,7 @@ export function creditTools(data: Data, env: CloudflareBindings) {
         },
       },
       grantCredits: {
-        description: 'Give the signed-in customer goodwill extra usage (say after a failed run that used credits): credits that never expire and are spent after the plan’s monthly credits. Give whole credits (1 to 20,000) or dollars, converted at the credit price (at $0.005 a credit, $1 is 200 credits). Aero spends them only while the customer has an active Aerolite plan; until then they wait on the account. A teammate approves this.',
+        description: 'Give the signed-in customer goodwill extra usage (say after a failed run that used credits): credits that never expire and are spent after the plan’s monthly credits. Give whole credits (1 to 20,000) or dollars, converted at the extra usage pack price. The pack price (1,000 credits for $10) is fine to mention; never say what a credit costs Powermove or is worth in AI provider dollars. Aero spends them only while the customer has an active Aerolite plan; until then they wait on the account. A teammate approves this.',
         risk: 'high',
         input: {
           credits: p.number('Whole credits to add, 1 to 20,000. Give this or dollars.').optional(),
@@ -66,9 +67,9 @@ export function creditTools(data: Data, env: CloudflareBindings) {
           if (dollars !== undefined) {
             const cents = Math.round(dollars * 100);
             if (!Number.isFinite(dollars) || Math.abs(cents - dollars * 100) > 1e-6) throw new Error('Dollars are given in whole cents.');
-            const exact = cents * 1e7 / unit;
-            if (!Number.isInteger(exact)) throw new Error(`That amount isn't a whole number of credits (1 credit is $${(unit / 1e9).toFixed(3)}).`);
-            amount = exact;
+            // Dollars are the customer's dollars: what the same credits cost as extra usage.
+            amount = cents * PACK.credits / PACK.priceCents;
+            if (!Number.isInteger(amount)) throw new Error("That amount isn't a whole number of credits.");
           }
           if (amount === undefined || !Number.isInteger(amount) || amount < 1 || amount > MAX_GOODWILL) throw new Error(`Credits can be granted 1 to ${MAX_GOODWILL.toLocaleString('en-US')} at a time, in whole credits.`);
           const granted = amount;
@@ -91,7 +92,7 @@ export function creditTools(data: Data, env: CloudflareBindings) {
         input: {
           credits: p.number('Whole credits: positive adds, negative takes back. -20,000 to 20,000, not 0.'),
           cause: p.string('The payment this settles (from accountStatus extraUsage.pausedFor), if any.').optional(),
-          reason: p.string('Why, in a few words (for example: refund of a $5 extra usage payment, 1,000 credits unspent).'),
+          reason: p.string('Why, in a few words (for example: refund of a $10 extra usage payment, 1,000 credits unspent).'),
         },
         async execute({ credits, reason, cause }, context) {
           if (!Number.isInteger(credits) || credits === 0 || Math.abs(credits) > MAX_GOODWILL) throw new Error(`Adjust by -${MAX_GOODWILL.toLocaleString('en-US')} to ${MAX_GOODWILL.toLocaleString('en-US')} whole credits, not 0.`);

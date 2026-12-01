@@ -49,7 +49,7 @@ Update your card in Manage Billing…. When Stripe takes the payment, the new mo
 
 ## How do I buy extra usage?
 
-Choose Add Extra Usage… in Settings › Account, under Extra Usage. It needs an active Aerolite plan. Stripe Checkout opens in your browser, with packs of 1,000 credits for $5 (plus any tax), 1 to 20 packs at a time. It is a one-time payment, and the receipt comes from Stripe. Extra usage never expires. See "Plans and credits".
+Choose Add Extra Usage… in Settings › Account, under Extra Usage. It needs an active Aerolite plan. Stripe Checkout opens in your browser, with packs of 1,000 credits for $10 (plus any tax), 1 to 20 packs at a time. It is a one-time payment, and the receipt comes from Stripe. Extra usage never expires. See "Plans and credits".
 
 If your plan isn't active and paid, the app says "Extra usage needs an active Aerolite plan."
 
