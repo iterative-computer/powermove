@@ -763,6 +763,23 @@ fn set_scene_parameter(
 
 /// `blankComp(settings)` + `create`.
 pub(super) fn create(cx: &mut Cx<'_>, comp_id: &str, s: &NewComp) -> Result<(), CommandError> {
+    let invalid = |message: &str| Err(CommandError::Invalid(message.into()));
+    let outside = |v: Option<f64>, min: f64, max: f64| v.is_some_and(|v| !(min..=max).contains(&v));
+    if comp_id.is_empty() {
+        return invalid("A composition needs an id.");
+    }
+    if outside(s.width, 16.0, 16384.0) || outside(s.height, 16.0, 16384.0) {
+        return invalid("A composition is 16 to 16384 pixels wide and high.");
+    }
+    if outside(s.fps, 1.0, 240.0) {
+        return invalid("A composition's frame rate is 1 to 240 frames per second.");
+    }
+    if outside(s.duration, 1.0 / s.fps.unwrap_or(240.0), f64::MAX) {
+        return invalid("A composition lasts at least one frame.");
+    }
+    if s.background.as_deref().is_some_and(|bg| !hex_color(bg)) {
+        return invalid("A composition's background is a #RRGGBB colour.");
+    }
     if comp_ids(cx).iter().any(|c| c == comp_id) {
         return Err(CommandError::Invalid(format!(
             "Composition id already exists: {comp_id}"
@@ -844,6 +861,15 @@ fn clone_layers(layers: &[Value]) -> Vec<Value> {
     let map = |id: Option<&str>| {
         id.and_then(|id| ids.iter().find(|(s, _)| s == id).map(|(_, n)| n.clone()))
     };
+    // A/V pairs among the copies get links of their own.
+    let mut links: Vec<(String, String)> = vec![];
+    for l in layers {
+        if let Some(link) = l.get("editLink").and_then(|k| values::text(k, "id"))
+            && !links.iter().any(|(old, _)| old == link)
+        {
+            links.push((link.to_owned(), new_id_for("link")));
+        }
+    }
     layers
         .iter()
         .zip(&ids)
@@ -857,6 +883,28 @@ fn clone_layers(layers: &[Value]) -> Vec<Value> {
                         .map(|s| values::s(&s))
                         .unwrap_or(Value::Null);
                     m.insert(f, v);
+                }
+            }
+            // A crossfade pairs the copies, never a clip of the original.
+            for edge in ["transitionIn", "transitionOut"] {
+                if let Some(t) = m.get_mut(edge).filter(|t| t.as_object().is_some()) {
+                    match map(values::text(t, "paired")) {
+                        Some(peer) => {
+                            values::obj(t).insert("paired", values::s(&peer));
+                        }
+                        None if values::text(t, "paired").is_some() => {
+                            *t = Value::Null;
+                        }
+                        None => {}
+                    }
+                }
+            }
+            if let Some(link) = m.get_mut("editLink").filter(|k| k.as_object().is_some()) {
+                let fresh = values::text(link, "id")
+                    .and_then(|id| links.iter().find(|(old, _)| old == id))
+                    .map(|(_, new)| new.clone());
+                if let Some(fresh) = fresh {
+                    values::obj(link).insert("id", values::s(&fresh));
                 }
             }
             if let Some(fx) = m.get_mut("fx").and_then(Value::as_array_mut) {

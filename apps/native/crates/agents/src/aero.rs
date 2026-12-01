@@ -124,13 +124,62 @@ pub fn permission(access: Access, tool: &str, op: &str) -> Permission {
     match tool {
         "project" | "docs" => Allow,
         "look" if op != "effect_lab" || access != Access::Editor => Allow,
+        // As over MCP: a caption file is inspection; a render is not.
+        "export" if op == "captions" => Allow,
         _ if access == Access::Editor => Deny,
         "extension" if matches!(op, "publish" | "remove") => Approve,
         "panel" if matches!(op, "begin" | "build" | "interact") => Approve,
         "undo" if op == "extension" => Approve,
         // A script's every call is checked again as the op it maps to.
-        "extension" | "edit" | "files" | "panel" | "undo" | "plan" | "review" | "script" => Allow,
+        "extension" | "edit" | "files" | "panel" | "undo" | "plan" | "review" | "export"
+        | "script" => Allow,
         _ => Deny,
+    }
+}
+
+#[cfg(test)]
+mod permission_tests {
+    use super::{Permission::*, *};
+
+    /// The editing jobs' ops follow MCP's access rules: Editor runs reach
+    /// what MCP inspection reaches (transcripts, the check, caption text);
+    /// Project runs also edit, import, caption and export, without asking.
+    #[test]
+    fn editing_job_ops_follow_mcp_access() {
+        let table = [
+            ("look", "transcribe", Allow, Allow),
+            ("look", "probe", Allow, Allow),
+            ("project", "check", Allow, Allow),
+            ("project", "scene", Allow, Allow),
+            ("export", "captions", Allow, Allow),
+            ("export", "video", Deny, Allow),
+            ("export", "status", Deny, Allow),
+            ("edit", "captions", Deny, Allow),
+            ("edit", "import", Deny, Allow),
+            ("edit", "command", Deny, Allow),
+            ("edit", "video", Deny, Allow),
+        ];
+        for (tool, op, editor, project) in table {
+            assert!(
+                permission(Access::Editor, tool, op) == editor,
+                "{tool} {op} editor"
+            );
+            assert!(
+                permission(Access::Project, tool, op) == project,
+                "{tool} {op} project"
+            );
+        }
+        let listed = |access| {
+            tools(access, false)
+                .iter()
+                .map(|t| t.name)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            listed(Access::Editor),
+            ["project", "look", "export", "docs"]
+        );
+        assert!(listed(Access::Project).contains(&"export"));
     }
 }
 
@@ -138,24 +187,32 @@ const INSTRUCTIONS: &str = include_str!("aero/instructions.md");
 const INPUT_SCHEMA: &str = r#"{"type":"object","properties":{"op":{"type":"string"},"revision":{"type":"integer"},"args":{"type":"object"}},"required":["op"],"additionalProperties":false}"#;
 
 /// Aero's `script` tool (Settings › Experimental › Agent Scripts).
-const SCRIPT: &str = "Run one TypeScript script that makes many edits or computes over data (silences, transcripts, layers, keyframes) and returns a short summary; for one simple edit use edit. op run: revision (the one you planned on, as for edit) and args {script, label?, timeoutSeconds?}; scripted edits are refused if the project changed since the script last read or wrote it. In the script, await pm.get_project_state / get_timeline / list_media (project layer, timeline, media), pm.media_waveform (look waveform), pm.apply_commands / edit_layer_strips / edit_video / edit_3d / select_layers (edit commands, strips, video, 3d, selection) with that op's args; text(...) logs; return a small value. Every call is checked like the op itself; all changes are one Undo step. op types: args {types:[names]} returns their TypeScript declarations.";
+const SCRIPT: &str = "Run one TypeScript script that makes many edits or computes over data (silences, transcripts, layers, keyframes) and returns a short summary; for one simple edit use edit. op run: revision (the one you planned on, as for edit) and args {script, label?, timeoutSeconds?}; scripted edits are refused if the project changed since the script last read or wrote it. In the script, await pm.get_project_state / get_timeline / list_media / check_project / get_3d_scene (project layer, timeline, media, check, scene), pm.media_waveform / probe_media / transcribe_media (look waveform, probe, transcribe), pm.apply_commands / edit_layer_strips / edit_video / edit_3d / select_layers / import_media_to_timeline / generate_captions (edit commands, strips, video, 3d, selection, import, captions) with that op's args; transcribe and captions answer within seconds, so call again while their status is transcribing or running; exports, panels and extensions stay direct calls; text(...) logs; return a small value. Every call is checked like the op itself; all changes are one Undo step. op types: args {types:[names]} returns their TypeScript declarations.";
 
 fn tools(access: Access, scripts: bool) -> Vec<Tool<'static>> {
     [
         (
             "project",
-            "Inspect project: summary, timeline, layer, media, markers.",
+            "Inspect project: summary, timeline, layer, media, markers, scene (3D), check (blank spans, hidden layers, offline media).",
             false,
         ),
         (
             "edit",
-            "Edit at a named revision: commands, strips, video, 3d, selection, import_svg (path, svgMode), update_svg (layerId).",
+            "Edit at a named revision: commands, strips, video (cut: layerId + ranges, one rippled Undo), 3d, selection, \
+             import (path: video, audio, image, SVG or model; at), update_svg (layerId), \
+             captions (layerIds, style; jobId to keep waiting), command (a menu command id, args).",
             true,
         ),
         (
             "look",
-            "Render real pixels: frames, sample, contact_sheet, waveform, panel, effect_lab.",
+            "Render real pixels: frames, sample, contact_sheet, waveform, panel, effect_lab; \
+             probe (media facts), transcribe (layerId: composition-time transcript; query).",
             false,
+        ),
+        (
+            "export",
+            "Deliver: video (MP4 or ProRes; jobId to keep waiting), status (jobId), captions (layerId: SRT or VTT text).",
+            true,
         ),
         (
             "files",
@@ -195,7 +252,9 @@ fn tools(access: Access, scripts: bool) -> Vec<Tool<'static>> {
     ]
     .into_iter()
     .chain(scripts.then_some(("script", SCRIPT, true)))
-    .filter(|(name, _, _)| access != Access::Editor || ["project", "look", "docs"].contains(name))
+    .filter(|(name, _, _)| {
+        access != Access::Editor || ["project", "look", "docs", "export"].contains(name)
+    })
     .map(|(name, description, writes)| Tool {
         name,
         description,
@@ -536,11 +595,7 @@ fn wait_open(
 }
 
 /// Waits for a `stage_images` request to complete.
-fn wait_request_done(
-    runtime: &mut Runtime,
-    request: u64,
-    deadline: Instant,
-) -> Result<(), String> {
+fn wait_request_done(runtime: &mut Runtime, request: u64, deadline: Instant) -> Result<(), String> {
     while Instant::now() < deadline {
         for event in runtime.events.drain().map_err(|e| e.to_string())? {
             match event {
@@ -725,7 +780,9 @@ fn drive(
     };
     let registry = tools(request.access, session.scripts());
     let (tx, callbacks) = mpsc::channel();
-    let model_name = options.model.name(request.model.as_deref().unwrap_or("fake/model"));
+    let model_name = options
+        .model
+        .name(request.model.as_deref().unwrap_or("fake/model"));
     let effort = request.effort.as_deref().unwrap_or("");
     let mut runtime = Runtime::create(
         &Config {
@@ -1105,12 +1162,22 @@ fn drive(
         }
         if let Some(fetch) = runtime.fetches.take().map_err(err)? {
             if fetch.purpose == pm_aero_core::Purpose::Catalog {
-                model::catalog(&options.model, remote, fetch.fetch, fetch.url, model_name, effort);
+                model::catalog(
+                    &options.model,
+                    remote,
+                    fetch.fetch,
+                    fetch.url,
+                    model_name,
+                    effort,
+                );
             } else {
                 let model = options.model.clone();
                 let id = fetch.fetch;
                 let url = fetch.url.to_owned();
-                let headers: Vec<_> = fetch.headers().map(|(k, v)| (k.to_owned(), v.to_owned())).collect();
+                let headers: Vec<_> = fetch
+                    .headers()
+                    .map(|(k, v)| (k.to_owned(), v.to_owned()))
+                    .collect();
                 let body = fetch.body.to_vec();
                 fetch_workers.retain(|worker: &thread::JoinHandle<()>| !worker.is_finished());
                 fetch_workers.push(thread::spawn(move || {
@@ -1276,7 +1343,8 @@ fn drive(
                     if reason == "cancelled" {
                         "Stopped.".into()
                     } else {
-                        "Aero reached its time limit for one turn. Send a message to continue.".into()
+                        "Aero reached its time limit for one turn. Send a message to continue."
+                            .into()
                     },
                 ));
                 break;
@@ -1409,10 +1477,8 @@ mod limits_tests {
             }
         }
 
-        let dir = std::env::temp_dir().join(format!(
-            "pm-aero-visual-journal-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("pm-aero-visual-journal-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let scope = dir.join("session");
         let workspace = dir.join("work");
@@ -1511,10 +1577,8 @@ mod limits_tests {
         if !pm_aero_core::available() {
             return;
         }
-        let dir = std::env::temp_dir().join(format!(
-            "pm-aero-legacy-reopen-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("pm-aero-legacy-reopen-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let scope = dir.join("session");
         let workspace = dir.join("work");
@@ -1618,7 +1682,10 @@ mod limits_tests {
         }
 
         let before = SessionFolder::load(&scope).unwrap();
-        assert!(before.checkpoint.is_empty(), "legacy session has no checkpoint");
+        assert!(
+            before.checkpoint.is_empty(),
+            "legacy session has no checkpoint"
+        );
         assert!(
             before.journal_json.len() >= CHECKPOINT_ON_OPEN_BYTES,
             "legacy tail is large ({} bytes)",
@@ -1675,7 +1742,10 @@ mod limits_tests {
             RunResult::Failure { error, .. } => panic!("retry failed: {error}"),
         }
         let after = SessionFolder::load(&scope).unwrap();
-        assert!(!after.checkpoint.is_empty(), "legacy session is now checkpointed");
+        assert!(
+            !after.checkpoint.is_empty(),
+            "legacy session is now checkpointed"
+        );
         assert!(after.journal_json.is_empty(), "tail reset to 0 after retry");
         let _ = std::fs::remove_dir_all(&dir);
     }

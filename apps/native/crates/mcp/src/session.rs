@@ -139,6 +139,9 @@ pub struct McpSession {
     /// While a script runs: when its time is up. Its calls wait at most
     /// until then, and nothing it asked for lands after.
     script_deadline: Option<std::time::Instant>,
+    /// Aero's `edit captions`: a finished caption job hands back its
+    /// command, which Aero writes as its own checked edit.
+    aero_captions: bool,
 }
 fn attach_hold_note(name: &str, result: &mut Value, pending: &mut Option<Value>) {
     let Some(note) = pending.take() else {
@@ -210,6 +213,7 @@ impl McpSession {
             panel_lease: None,
             aero_project: None,
             aero_revision: None,
+            aero_captions: false,
             rolled_back: false,
             script_deadline: None,
         }
@@ -1047,8 +1051,21 @@ impl McpSession {
                     .clone()
                     .ok_or_else(|| Error::unavailable(catalog::backing(name)))?;
                 let frozen = host.freeze(&id)?;
+                // output:true writes into the session's own workspace.
+                let mut args = args.clone();
+                let workspace = session
+                    .workspace
+                    .as_ref()
+                    .map(|root| root.join("artifacts"))
+                    .or_else(|| {
+                        let token = self.agent_token.as_deref()?;
+                        host.agent_workspace.as_ref()?(token)
+                    });
+                if let Some(dir) = workspace.filter(|_| args["output"] == true) {
+                    args["_outputDir"] = json!(dir);
+                }
                 drop(host);
-                speech.transcribe(&frozen, &self.script_wait(args))
+                speech.transcribe(&frozen, &self.script_wait(&args))
             }
             "generate_captions" => {
                 let speech = host
@@ -1058,7 +1075,7 @@ impl McpSession {
                 let frozen = host.freeze(&id)?;
                 drop(host);
                 let mut result = speech.captions(&frozen, &self.script_wait(args), self.writer)?;
-                if result["status"] != "done" {
+                if result["status"] != "done" || self.aero_captions {
                     return Ok(result);
                 }
                 if self.script_late() {
@@ -1147,15 +1164,35 @@ impl McpSession {
                 if let Some(report) = &imported.svg_report {
                     result["importReport"] = json!({"notes": report});
                 }
+                // The placement follows the import: it runs at the revision
+                // the asset registration left (an Aero edit names the one
+                // before it), and the reply names the revision it leaves.
+                let aero = self.aero_revision.is_some();
+                let mut place = |this: &mut Self, tool: &str, edit: Value| -> Result<()> {
+                    if aero {
+                        this.aero_revision = result["revision"].as_u64();
+                    }
+                    let placed = this.dispatch(tool, &edit)?;
+                    result["revision"] = placed["revision"].clone();
+                    Ok(())
+                };
                 if let Some(layer) = imported.layer {
                     result["layerId"] = json!(layer);
                 } else if name == "import_media_to_timeline" && imported.kind == "model" {
                     drop(host);
                     let layer = pm_kernel::new_id("layer");
-                    self.dispatch("edit_3d", &json!({"operation":"add_object","id":layer,"name":imported.name,"object":{"source":{"assetId":imported.asset},"useSourceMaterials":true}}))?;
+                    place(
+                        self,
+                        "edit_3d",
+                        json!({"operation":"add_object","id":layer,"name":imported.name,"object":{"source":{"assetId":imported.asset},"useSourceMaterials":true}}),
+                    )?;
                     let at = args["at"].as_f64().unwrap_or(0.);
                     let duration = (project["dur"].as_f64().unwrap_or(5.) - at).max(0.1);
-                    self.dispatch("apply_commands", &json!({"label":"Place 3D Model","commands":[{"type":"set_layer","target":layer,"patch":{"from":at,"duration":duration}}]}))?;
+                    place(
+                        self,
+                        "apply_commands",
+                        json!({"label":"Place 3D Model","commands":[{"type":"set_layer","target":layer,"patch":{"from":at,"duration":duration}}]}),
+                    )?;
                     result["layerId"] = json!(layer);
                 } else if name == "import_media_to_timeline" {
                     let at = args["at"].as_f64().unwrap_or(0.);
@@ -1166,7 +1203,7 @@ impl McpSession {
                             if let Some(comp) = args.get("compositionId") {
                                 commands["compositionId"] = comp.clone();
                             }
-                            self.dispatch("apply_commands", &commands)?;
+                            place(self, "apply_commands", commands)?;
                             result["layerId"] = json!(layer);
                         }
                         None => {
@@ -1353,10 +1390,29 @@ impl McpSession {
                     None
                 };
                 let video = if name == "edit_video" {
+                    // A cut keeps off the words of a finished transcript of
+                    // the clip when the call names none.
+                    let heard = (args["operation"] == "cut" && args.get("words").is_none())
+                        .then(|| {
+                            let speech = host.speech.clone()?;
+                            speech.words(
+                                &host.freeze(&id).ok()?,
+                                args["compositionId"].as_str(),
+                                args["layerId"].as_str()?,
+                            )
+                        })
+                        .flatten();
+                    let mut cut = None;
+                    if let Some(words) = heard {
+                        let mut with = args.clone();
+                        with["words"] =
+                            json!(words.iter().map(|(a, b)| [a, b]).collect::<Vec<_>>());
+                        cut = Some(with);
+                    }
                     Some(crate::video::plan(
                         &p,
                         &id,
-                        args,
+                        cut.as_ref().unwrap_or(args),
                         host.media_registry.as_deref(),
                     )?)
                 } else {

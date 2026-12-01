@@ -22,6 +22,22 @@
     },
     "task_cancel": {
       "note": "You can also pass an export jobId as taskId to request cancellation. Read export_status to confirm a terminal outcome."
+    },
+    "edit_video": {
+      "note": "cut removes several ranges of one clip in a single edit and one Undo: {operation:\"cut\", layerId, ranges:[[start,end],...]} in composition seconds (the times media_waveform compositionSilences and transcribe_media with layerId return). Ranges closer than a frame merge; a range outside the clip is refused. The kept pieces close up (ripple) and every later layer moves back by the time cut before it; a clip that reached the composition's end shortens the composition. An edge inside a word moves to the word's edge, from words ([text,start,end] or [start,end]) or, when none are given, a finished transcript of the clip.",
+      "properties": {
+        "operation": { "type": "string", "enum": ["insert", "split", "trim", "move", "speed", "remove", "separate_audio", "audio", "slip", "cut"] },
+        "ranges": { "type": "array", "minItems": 1, "maxItems": 2000, "items": { "type": "array", "minItems": 2, "maxItems": 3 }, "description": "cut: [start, end] composition-second ranges to remove from the clip." },
+        "words": { "type": "array", "maxItems": 20000, "items": { "type": "array", "minItems": 2, "maxItems": 3 }, "description": "cut: word spans ([text, start, end] or [start, end], composition seconds) no cut edge may fall inside." }
+      }
+    },
+    "transcribe_media": {
+      "note": "query returns only the segments whose text contains it (case-insensitive), with context segments around each (default 1). output:true writes the whole transcript with word times to a JSON file in the session workspace and returns its path and counts instead of the text.",
+      "properties": {
+        "query": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "context": { "type": "integer", "minimum": 0, "maximum": 5 },
+        "output": { "type": "boolean" }
+      }
     }
   },
   "tools": [

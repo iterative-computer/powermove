@@ -2157,6 +2157,84 @@ fn a_read_before_the_editor_hears_its_ack_is_stamped_with_that_edit() {
     }
 }
 
+/// Aero's edit import of a PNG registers the asset and places it as one
+/// edit that reports success at the revision it left; importing the same
+/// file again places a second layer and succeeds too (w177 review 2).
+#[test]
+fn aero_imports_media_and_reports_what_it_did() {
+    let fixture = Fixture::new();
+    crate::mcp_services::connect_engine(&fixture.tools, Default::default(), Default::default())
+        .unwrap();
+    let png = fixture.host.profile.join("plate.png");
+    std::fs::write(
+        &png,
+        crate::mcp_services::png(&[200, 40, 40, 255].repeat(16 * 16), 16, 16).unwrap(),
+    )
+    .unwrap();
+    let mut tools = aero_tools(&fixture, "import");
+    for expected in 1..=2 {
+        let revision = fixture.host.kernel.published("test").unwrap().revision();
+        let input = json!({"op":"import","revision":revision,
+            "args":{"path":png.to_str().unwrap(),"at":0}})
+        .to_string();
+        let imported = tools.call("edit", &input, &mut |_| true).unwrap();
+        let now = fixture.host.kernel.published("test").unwrap().revision();
+        assert_eq!(imported["revision"].as_u64(), Some(now), "{imported}");
+        assert_eq!(layers(&fixture), expected, "{imported}");
+    }
+}
+
+/// generate_captions with compositionId finds the clips of that
+/// composition, not the open one's (w177 review 5): with no speech model in
+/// this process it gets as far as asking for one.
+#[test]
+fn captions_find_the_clips_of_the_named_composition() {
+    let fixture = Fixture::new();
+    crate::mcp_services::connect_engine(&fixture.tools, Default::default(), Default::default())
+        .unwrap();
+    fixture.ui(Call::Transact {
+        label: Some("Media".into()),
+        body: WriteBody::Commands(vec![
+            pm_kernel::MediaCommand::AddAsset {
+                asset_id: "talk".into(),
+                asset: model(
+                    &json!({"id":"talk","name":"Talk","kind":"video","dur":10,"w":320,"h":180,
+                "persisted":true,"sourcePath":"/synthetic/talk.mp4"}),
+                ),
+            }
+            .into(),
+        ]),
+        expected_revision: None,
+    });
+    let mut c = fixture.connection();
+    start(&mut c);
+    c.dispatch(
+        "apply_commands",
+        &json!({"commands":[
+        {"type":"add_composition","id":"cutdown","duration":10}]}),
+    )
+    .unwrap();
+    c.dispatch(
+        "apply_commands",
+        &json!({"compositionId":"cutdown","commands":[
+        {"type":"add_layer","id":"clip","layerType":"video","from":0,"duration":5,
+         "content":{"asset":"talk","trim":0,"speed":1}}]}),
+    )
+    .unwrap();
+    let error = c
+        .dispatch(
+            "generate_captions",
+            &json!({"compositionId":"cutdown","layerIds":["clip"]}),
+        )
+        .unwrap_err();
+    assert_eq!(
+        error.code,
+        crate::transcription::MODEL_MISSING,
+        "{}",
+        error.message
+    );
+}
+
 /// P1-5: the project is reopened (a new document under the same id) while
 /// an Aero run is bound to the old one: its next edit is a terminal
 /// conflict and the new document is untouched.
