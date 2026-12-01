@@ -2739,6 +2739,47 @@ fn hovering_outlines_what_a_click_would_select(cx: &mut TestAppContext) {
     s.vcx
         .simulate_mouse_up(at, MouseButton::Left, Modifiers::none());
 }
+/// A timeline row under the pointer outlines its layer as a viewer hover
+/// does: a group's bounds, a layer inside it, nothing on the selection,
+/// nothing once the time leaves the layer, and nothing when the pointer
+/// leaves the rows.
+#[gpui::test]
+fn a_hovered_timeline_row_outlines_its_layer(cx: &mut TestAppContext) {
+    let mut s = stage_on(cx, &grouped());
+    let row = |s: &mut Stage, cx: &mut TestAppContext, layer: Option<&str>| {
+        let layer = layer.map(str::to_owned);
+        s.surface
+            .update(&mut s.vcx, |g, cx| g.timeline_hover(layer, cx));
+        let surface = s.surface.clone();
+        settle(cx, move |cx| surface.read_with(cx, |s, _| s.idle()));
+        s.surface.read_with(&s.vcx, |g, _| g.hovered())
+    };
+    let before = s.recorder.lines.borrow().len();
+    assert_eq!(row(&mut s, cx, Some("g")), Some("g".into()));
+    assert_eq!(
+        s.recorder.lines.borrow().len(),
+        before + 4,
+        "the outline is drawn"
+    );
+    assert_eq!(row(&mut s, cx, Some("l1")), Some("l1".into()));
+    // l0 is selected by the stage: its own outline is enough.
+    assert_eq!(row(&mut s, cx, Some("l0")), None);
+    assert_eq!(row(&mut s, cx, Some("l1")), Some("l1".into()));
+    // Past the layer's end (2 s) it is not on screen: nothing.
+    s.recorder.time.set(Some(3.));
+    s.refresh(cx);
+    let surface = s.surface.clone();
+    settle(cx, move |cx| {
+        surface.read_with(cx, |s, _| s.idle() && s.hovered().is_none())
+    });
+    s.recorder.time.set(None);
+    s.refresh(cx);
+    let surface = s.surface.clone();
+    settle(cx, move |cx| {
+        surface.read_with(cx, |s, _| s.idle() && s.hovered().is_some())
+    });
+    assert_eq!(row(&mut s, cx, None), None);
+}
 /// A double-click on an imported model picks the part under the pointer:
 /// the model alone is selected and Properties is asked to reveal that
 /// part's material slot (viewer.ts dblclick → scene3d.pickPart).

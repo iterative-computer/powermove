@@ -435,6 +435,13 @@ struct Press {
     /// `startMove(... click)`).
     inside: bool,
 }
+/// What a hover outlines: the layer a click at a point would select, or a
+/// layer named outright (its timeline row is under the pointer).
+#[derive(Clone)]
+enum HoverAsk {
+    At(Press),
+    Layer(String, f64),
+}
 enum Job {
     Begin(&'static str),
     /// `true`: supersedes the previous step (absolute, from-start values).
@@ -509,7 +516,10 @@ pub struct GizmoSurface {
     hover_box: Option<(String, [[f64; 2]; 4])>,
     /// A hover pick is out; the latest pointer waits here meanwhile.
     hover_out: bool,
-    hover_next: Option<Press>,
+    hover_next: Option<HoverAsk>,
+    /// The layer whose timeline row the pointer is over: outlined as a
+    /// viewer hover is, following the time while it skims.
+    timeline_row: Option<String>,
     /// ⌘/Ctrl held at the last pointer move: the hover reaches the leaf.
     hover_deep: bool,
     /// ⌥ held: the Zoom tool zooms out (its cursor says so).
@@ -1224,6 +1234,7 @@ impl GizmoSurface {
             hover_box: None,
             hover_out: false,
             hover_next: None,
+            timeline_row: None,
             hover_deep: false,
             hover_alt: false,
             hover_at: None,
@@ -1300,6 +1311,9 @@ impl GizmoSurface {
                 }
                 if !live_outline {
                     s.reread(cx);
+                }
+                if s.timeline_row.is_some() {
+                    s.ask_timeline_row(cx);
                 }
                 s.text_reread(cx);
                 s.pen_reread(cx);
@@ -1859,7 +1873,7 @@ impl GizmoSurface {
                 time: self.host.time(cx),
                 inside: false,
             };
-            self.hover_pick(press, cx);
+            self.hover_pick(HoverAsk::At(press), cx);
         } else {
             self.unhover(cx);
         }
@@ -1927,11 +1941,31 @@ impl GizmoSurface {
             self.draw(cx);
         }
     }
-    /// What a click at `press` would select, outlined unless it is already
-    /// selected. One query at a time; the latest pointer goes next.
-    fn hover_pick(&mut self, press: Press, cx: &mut Context<Self>) {
+    /// The pointer moved onto the timeline row of `layer` (`None`: off every
+    /// row): that layer is outlined as a viewer hover is.
+    pub fn timeline_hover(&mut self, layer: Option<String>, cx: &mut Context<Self>) {
+        if self.timeline_row != layer {
+            self.timeline_row = layer;
+            self.ask_timeline_row(cx);
+        }
+    }
+    /// Outlines the hovered timeline row's layer at the time now; nothing
+    /// while playing (the gizmos stay down) or over a gesture.
+    fn ask_timeline_row(&mut self, cx: &mut Context<Self>) {
+        match self.timeline_row.clone() {
+            Some(id) if !self.host.playing(cx) && self.drag.is_none() => {
+                let time = self.host.time(cx);
+                self.hover_pick(HoverAsk::Layer(id, time), cx);
+            }
+            _ => self.unhover(cx),
+        }
+    }
+    /// What a click at `press` would select (or the layer asked for),
+    /// outlined unless it is already selected. One query at a time; the
+    /// latest ask goes next.
+    fn hover_pick(&mut self, ask: HoverAsk, cx: &mut Context<Self>) {
         if self.hover_out {
-            self.hover_next = Some(press);
+            self.hover_next = Some(ask);
             return;
         }
         self.hover_out = true;
@@ -1942,11 +1976,15 @@ impl GizmoSurface {
                 .background_executor()
                 .spawn(async move {
                     let p = kernel.published(&project)?;
-                    let id = pick_target(&p, press)??;
+                    let (id, time) = match ask {
+                        HoverAsk::At(press) => (pick_target(&p, press)??, press.time),
+                        HoverAsk::Layer(id, time) => (id, time),
+                    };
                     if p.selection.layers().contains(&id) {
                         return None;
                     }
-                    Some((id.clone(), outline(&p, &id, press.time)?))
+                    let corners = outline(&p, &id, time)?;
+                    Some((id, corners))
                 })
                 .await;
             let _ = this.update(cx, |s, cx| {
