@@ -41,6 +41,9 @@ const SAMPLE_EVERY: Duration = Duration::from_secs(10);
 const FOLD: Duration = Duration::from_secs(1);
 /// The longest a quit waits for the last events to leave.
 const QUIT_WAIT: Duration = Duration::from_millis(1500);
+/// How long a panicking thread waits for its record to reach the outbox: a
+/// panic in an AppKit callback aborts the app as soon as the hook returns.
+const PANIC_WAIT: Duration = Duration::from_millis(300);
 const HANG_MS: u64 = 2000;
 /// Crash reports sent per launch (the rest wait for the next).
 const CRASHES_PER_LAUNCH: usize = 10;
@@ -60,8 +63,9 @@ enum Msg {
     Event(Event, i64, u64),
     Launched(u64, u64, i64, u64),
     Identify(String, u64),
-    /// Raw return addresses and a scrubbed location, from the panic hook.
-    Panic(Vec<u64>, Option<(String, u32)>, i64, u64),
+    /// Raw return addresses and a scrubbed location, from the panic hook,
+    /// which waits on the sender until the record is on disk.
+    Panic(Vec<u64>, Option<(String, u32)>, i64, u64, SyncSender<()>),
     HangBegan(Box<hang::Context>, i64, u64),
     HangEnded(&'static str, i64, u64),
     StoreInstalled(String, bool, i64, u64),
@@ -430,8 +434,9 @@ impl Worker {
                 self.add(event, at, g);
             }
             Msg::Identify(id, g) if self.current(g) => self.identify(id),
-            Msg::Panic(addrs, location, at, g) if self.current(g) => {
-                self.panic(addrs, location, at)
+            Msg::Panic(addrs, location, at, g, written) if self.current(g) => {
+                self.panic(addrs, location, at);
+                let _ = written.try_send(());
             }
             Msg::HangBegan(context, at, g) if self.current(g) => {
                 let hang = context.hang("unrecovered", self.main.as_ref());
@@ -600,7 +605,17 @@ impl Worker {
             props.insert("$exception_panic_line".into(), line.into());
         }
         let record = self.record("$exception", props, at);
-        self.keep(record);
+        // On disk at once: a panic that aborts the app (any on the main
+        // thread, under AppKit) ends the process before a send, and the next
+        // launch sends what the outbox holds (2.0.9's crash left nothing).
+        if !self.may_write()
+            || self
+                .outbox
+                .write(&Outbox::batch_name("panic"), std::slice::from_ref(&record))
+                .is_err()
+        {
+            self.keep(record);
+        }
         self.next_send = Instant::now();
     }
 
@@ -852,10 +867,11 @@ fn client() -> Option<posthog::Client> {
     Some(posthog::client(options))
 }
 
-/// Runs inside every panic before the previous hook, and never blocks: up
-/// to 64 return addresses (no lock, no symbol lookup, no file) and the
-/// panic's location if it is a repository path, offered to the worker once
-/// without waiting. Never the panic's message.
+/// Runs inside every panic before the previous hook: up to 64 return
+/// addresses (no lock, no symbol lookup, no file) and the panic's location if
+/// it is a repository path, offered to the worker once; it waits at most
+/// [`PANIC_WAIT`] for the worker to write it (never on the worker's own
+/// thread). Never the panic's message.
 fn install_panic_hook() {
     static IN_PANIC: AtomicBool = AtomicBool::new(false);
     let previous = std::panic::take_hook();
@@ -877,12 +893,17 @@ fn install_panic_hook() {
             let location = info
                 .location()
                 .and_then(|l| exception::panic_file(l.file()).map(|f| (f, l.line())));
-            send(Msg::Panic(
+            let (written, on_disk) = sync_channel(1);
+            let sent = send(Msg::Panic(
                 addrs[..n].to_vec(),
                 location,
                 now_ms(),
                 generation(),
+                written,
             ));
+            if sent && std::thread::current().name() != Some("pm-telemetry") {
+                let _ = on_disk.recv_timeout(PANIC_WAIT);
+            }
             IN_PANIC.store(false, Relaxed);
         }
         previous(info);
