@@ -5,12 +5,13 @@ import { user } from '../db/auth-schema';
 import { checkoutSessions, stripeCustomers } from '../db/schema';
 import { currentSubscription, lockBalance, publicStatus } from './ledger';
 import { type Plan, planById, type PlanId } from './plans';
+import type { Pack } from './packs';
 import { stripeClient } from './stripe';
 import { V2Error } from '../v2-error';
 
 /** The return page Checkout and the Portal send the browser back to, on the Worker's own origin (APP_ORIGIN: under
     wrangler dev the request's host is the production route, so it can't come from the request). */
-export const returnUrl = (env: CloudflareBindings, fallbackOrigin: string, status: 'success' | 'cancel' | 'portal') =>
+export const returnUrl = (env: CloudflareBindings, fallbackOrigin: string, status: 'success' | 'cancel' | 'portal' | 'extra') =>
   `${env.APP_ORIGIN ?? fallbackOrigin}/v2/billing/return?status=${status}`;
 
 /** The account's Stripe customer, created once and keyed to the user. */
@@ -76,6 +77,32 @@ export async function checkoutUrl(data: Data, env: CloudflareBindings, userId: s
       .onConflictDoUpdate({ target: checkoutSessions.userId, set: { sessionId: session.id, url: session.url, expiresAt, createdAt: new Date() } });
     return session.url;
   });
+}
+
+/** A one-time Checkout for an extra usage pack, for an account with an active plan only (`plan_required`
+    otherwise: extra usage is spent only alongside a plan). Every paid Checkout is its own pack, so none is reused;
+    the credits come only from the verified webhook. */
+export async function extraUsageCheckoutUrl(data: Data, env: CloudflareBindings, userId: string, pack: Pack, fallbackOrigin: string): Promise<string> {
+  const sub = await currentSubscription(data.db, userId);
+  if (!sub || publicStatus(sub.status) !== 'active') throw new V2Error(409, 'plan_required');
+  const price = env[pack.envPrice];
+  if (!price) throw new V2Error(503, 'billing_unavailable');
+  const stripe = stripeClient(env);
+  const customer = await customerFor(data, stripe, userId);
+  const session = await stripe.checkout.sessions.create({
+    mode: 'payment',
+    customer,
+    line_items: [{ price, quantity: 1 }],
+    automatic_tax: { enabled: true },
+    billing_address_collection: 'required',
+    tax_id_collection: { enabled: true },
+    customer_update: { address: 'auto', name: 'auto' },
+    payment_intent_data: { description: `Powermove extra usage: ${pack.credits.toLocaleString('en-US')} credits` },
+    success_url: returnUrl(env, fallbackOrigin, 'extra'),
+    cancel_url: returnUrl(env, fallbackOrigin, 'cancel'),
+  }, { idempotencyKey: `extra-checkout:${userId}:${crypto.randomUUID()}` });
+  if (!session.url) throw new V2Error(502, 'billing_unavailable');
+  return session.url;
 }
 
 /** A Stripe Customer Portal session for the account's own customer, or `no_billing_account`. */

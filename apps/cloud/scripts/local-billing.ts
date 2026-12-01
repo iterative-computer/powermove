@@ -48,7 +48,7 @@ const billingVars: Record<string, string> = {
 const setup = await run(['bun', 'scripts/stripe-setup.ts'], { STRIPE_SECRET_KEY: FAKE_SECRET_KEY, STRIPE_API_BASE: stripe.url });
 process.stdout.write(setup);
 // The Worker takes plans only by exact price id: hand it the ids stripe-setup printed.
-for (const match of setup.matchAll(/^(STRIPE_PRICE_AEROLITE|STRIPE_PRICE_AERO)=(price_\w+)/gm)) billingVars[match[1]!] = match[2]!;
+for (const match of setup.matchAll(/^(STRIPE_PRICE_AEROLITE|STRIPE_PRICE_AERO|STRIPE_PRICE_EXTRA_\d+)=(price_\w+)/gm)) billingVars[match[1]!] = match[2]!;
 
 // .dev.vars plus this stack's values, in a file of its own (wrangler reads one env file).
 const base = await readFile(resolve(cloud, '.dev.vars'), 'utf8');

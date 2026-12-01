@@ -25,6 +25,10 @@ interface CloudflareBindings {
   STRIPE_PRICE_AEROLITE?: string;
   COMP_COUPONS?: string;
   STRIPE_PRICE_AERO?: string;
+  /** Extra usage packs' exact price ids (src/billing/packs.ts); a pack without one isn't sold. */
+  STRIPE_PRICE_EXTRA_1000?: string;
+  STRIPE_PRICE_EXTRA_2000?: string;
+  STRIPE_PRICE_EXTRA_5000?: string;
   /** Development only: the local fake Stripe (loopback hosts only). */
   STRIPE_API_BASE?: string;
   /* Aero inference. Secrets: OPENAI_API_KEY, ANTHROPIC_API_KEY. Base URLs point at the local simulator. */

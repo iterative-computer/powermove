@@ -2,7 +2,9 @@ import type Stripe from 'stripe';
 import { and, asc, eq, inArray, lte, sql } from 'drizzle-orm';
 import type { Data, Db } from '../db/client';
 import { checkoutSessions, stripeCustomers, stripeEvents, subscriptions } from '../db/schema';
-import { grantedFor, lockBalance, recordGrant, reverseInvoice } from './ledger';
+import { grantExtra, grantedFor, lockBalance, packKey, recordGrant, reverseInvoice, reversePack } from './ledger';
+import { packForPrice } from './packs';
+import { creditUnit } from '../aero/pricing';
 import { planById, planForPrice } from './plans';
 import { idOf, invoiceSubscriptionId, stripeClient, subscriptionPeriod } from './stripe';
 import type { Emit } from '../telemetry';
@@ -12,7 +14,7 @@ import type { Emit } from '../telemetry';
    only ever the exact configured price id. Records that disagree (a subscription of another customer, an invoice
    of another subscription) are ignored. */
 export const HANDLED = new Set([
-  'checkout.session.completed', 'checkout.session.expired',
+  'checkout.session.completed', 'checkout.session.expired', 'checkout.session.async_payment_succeeded',
   'customer.subscription.created', 'customer.subscription.updated', 'customer.subscription.deleted',
   'invoice.paid', 'invoice.payment_failed', 'invoice.voided', 'invoice.marked_uncollectible',
   'charge.refunded', 'charge.dispute.created',
@@ -85,11 +87,13 @@ async function prepare(env: CloudflareBindings, db: Db, event: Stripe.Event, pen
   const at = new Date(event.created * 1000);
   switch (event.type) {
     case 'checkout.session.completed':
+    case 'checkout.session.async_payment_succeeded':
     case 'checkout.session.expired': {
       const session = event.data.object;
       const customerId = idOf(session.customer), subscriptionId = idOf(session.subscription);
       const clear = async (tx: Db) => { await tx.delete(checkoutSessions).where(eq(checkoutSessions.sessionId, session.id)); };
-      if (event.type === 'checkout.session.expired' || session.mode !== 'subscription' || !customerId || !subscriptionId) return clear;
+      if (session.mode === 'payment') return event.type === 'checkout.session.expired' ? null : preparePack(env, session, pending);
+      if (event.type !== 'checkout.session.completed' || session.mode !== 'subscription' || !customerId || !subscriptionId) return clear;
       // Read the subscription now: Checkout's events can arrive in any order, and this one is enough to go active.
       const sub = await stripeClient(env).subscriptions.retrieve(subscriptionId);
       if (idOf(sub.customer) !== customerId) return clear;
@@ -142,17 +146,21 @@ async function prepare(env: CloudflareBindings, db: Db, event: Stripe.Event, pen
       if (!invoice.id) return null;
       return async (tx) => reverse(tx, invoice.id!, idOf(invoice.customer), event, pending);
     }
-    case 'charge.refunded': {
-      const found = await invoiceOfCharge(env, event.data.object);
-      if (!found) return null;
-      return async (tx) => reverse(tx, found.invoiceId, found.customerId, event, pending);
-    }
+    case 'charge.refunded':
     case 'charge.dispute.created': {
-      const chargeId = idOf(event.data.object.charge as string | { id: string });
-      if (!chargeId) return null;
-      const found = await invoiceOfCharge(env, await stripeClient(env).charges.retrieve(chargeId));
-      if (!found) return null;
-      return async (tx) => reverse(tx, found.invoiceId, found.customerId, event, pending);
+      let charge: Stripe.Charge;
+      if (event.type === 'charge.refunded') charge = event.data.object;
+      else {
+        const chargeId = idOf(event.data.object.charge as string | { id: string });
+        if (!chargeId) return null;
+        charge = await stripeClient(env).charges.retrieve(chargeId);
+      }
+      const found = await invoiceOfCharge(env, charge);
+      if (found) return async (tx) => reverse(tx, found.invoiceId, found.customerId, event, pending);
+      // No invoice: a one-time payment, an extra usage pack if one was bought with it.
+      const intent = idOf(charge.payment_intent as string | { id: string } | null);
+      if (!intent) return null;
+      return async (tx) => reverseExtra(tx, env, intent, idOf(charge.customer as string | { id: string } | null), event, pending);
     }
     default:
       return null;
@@ -164,6 +172,37 @@ async function reverse(tx: Db, invoiceId: string, customerId: string | null, eve
   if (!userId) return null;
   await lockBalance(tx, userId);
   if (await reverseInvoice(tx, { invoiceId, userId, reason: event.type, eventId: event.id })) pending.push({ event: 'credits_reversed', userId, properties: { reason: event.type, invoice_id: invoiceId } });
+  return null;
+}
+
+/** A paid pack Checkout: its credits from its line items' exact configured pack prices, granted once per payment
+    intent. Only a session that took the money (payment_status paid) of a customer the Worker created grants. */
+async function preparePack(env: CloudflareBindings, session: Stripe.Checkout.Session, pending: Pending): Promise<Apply | null> {
+  const customerId = idOf(session.customer), intent = idOf(session.payment_intent as string | { id: string } | null);
+  if (session.payment_status !== 'paid' || !customerId || !intent) return null;
+  const items = await stripeClient(env).checkout.sessions.listLineItems(session.id, { limit: 10 });
+  const credits = items.data.reduce((total, item) => total + (packForPrice(env, item.price)?.credits ?? 0) * (item.quantity ?? 0), 0);
+  if (credits <= 0) return null;
+  return async (tx) => {
+    const userId = await ownerOf(tx, customerId);
+    if (!userId) return null;
+    await lockBalance(tx, userId);
+    if (await grantExtra(tx, { userId, key: packKey(intent), credits, paymentIntentId: intent })) {
+      pending.push({ event: 'extra_usage_purchased', userId, properties: { credits, amount_cents: session.amount_total ?? null } });
+    }
+    return null;
+  };
+}
+
+async function reverseExtra(tx: Db, env: CloudflareBindings, intent: string, customerId: string | null, event: Stripe.Event, pending: Pending) {
+  const userId = await ownerOf(tx, customerId);
+  if (!userId) return null;
+  const unit = creditUnit(env);
+  // Without pricing the unspent part can't be worked out: fail, so Stripe retries the event.
+  if (unit === null) throw new Error('billing: pack reversal needs AERO_PRICING');
+  await lockBalance(tx, userId);
+  const result = await reversePack(tx, { paymentIntentId: intent, userId, reason: event.type, eventId: event.id }, unit);
+  if (result.reversed > 0 || result.spent > 0) pending.push({ event: 'extra_usage_reversed', userId, properties: { reason: event.type, credits_reversed: result.reversed, credits_already_spent: result.spent } });
   return null;
 }
 

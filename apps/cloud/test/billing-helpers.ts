@@ -36,6 +36,7 @@ export async function stack(data: Data, email = 'jude@example.com', options: { c
     STRIPE_SECRET_KEY: FAKE_SECRET_KEY, STRIPE_WEBHOOK_SECRET: FAKE_WEBHOOK_SECRET, STRIPE_API_BASE: stripe.url,
     // The exact price ids, as production configures them (the Worker never resolves a plan by lookup key).
     STRIPE_PRICE_AEROLITE: priceId(stripe, 'powermove_aerolite_monthly'), STRIPE_PRICE_AERO: priceId(stripe, 'powermove_aero_monthly'),
+    STRIPE_PRICE_EXTRA_1000: priceId(stripe, 'powermove_extra_1000'), STRIPE_PRICE_EXTRA_2000: priceId(stripe, 'powermove_extra_2000'), STRIPE_PRICE_EXTRA_5000: priceId(stripe, 'powermove_extra_5000'),
     OPENAI_API_KEY: 'simulator', ANTHROPIC_API_KEY: 'simulator',
     AERO_OPENAI_BASE_URL: `${ai.url}/openai/v1`, AERO_ANTHROPIC_BASE_URL: `${ai.url}/anthropic/v1`,
   };
@@ -60,6 +61,16 @@ export async function subscribe(s: Stack, plan: 'aerolite' | 'aero' = 'aerolite'
   const success = await s.stripe.pay(sessionId);
   const subscriptionId = s.stripe.state.sessions.get(sessionId)!.subscription as string;
   return { url, sessionId, success, subscriptionId };
+}
+
+/** Buys an extra usage pack through Checkout and the fake's Pay button. */
+export async function buyPack(s: Stack, pack: 'extra_1000' | 'extra_2000' | 'extra_5000' = 'extra_1000') {
+  const r = await s.request('/v2/billing/extra-usage/checkout', { json: { pack } });
+  if (r.status !== 200) throw new Error(`extra usage checkout ${r.status} ${await r.text()}`);
+  const { url } = await r.json() as { url: string };
+  const sessionId = url.split('/').at(-1)!;
+  const success = await s.stripe.pay(sessionId);
+  return { url, sessionId, success, paymentIntent: s.stripe.state.sessions.get(sessionId)!.payment_intent as string };
 }
 
 export async function billing(s: Stack) { return await (await s.request('/v2/billing')).json() as any; }

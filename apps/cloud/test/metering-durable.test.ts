@@ -68,8 +68,8 @@ test('a period that has ended admits nothing until its renewal arrives; a call c
       fxReduce(await frames(r));
       const row = (await rowFor(data, s, 'req-straddle-0001'))!;
       expect(row).toMatchObject({ kind: 'spend', usageSource: 'reported' });
-      expect(row.periodStart.getTime()).toBe(first.periodStart.getTime());
-      expect(row.periodEnd.getTime()).toBe(first.periodEnd.getTime());
+      expect(row.periodStart!.getTime()).toBe(first.periodStart.getTime());
+      expect(row.periodEnd!.getTime()).toBe(first.periodEnd.getTime());
       expect((await billing(s)).credits).toEqual({ included: 1000, used: 0, remaining: 1000 });
     } finally { await s.stop(); }
   }));

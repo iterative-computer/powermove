@@ -87,8 +87,8 @@ test('2. invoice.paid grants only for a paid invoice that took money, from its e
       const rows = await grants(data, s.user.id);
       expect(rows).toHaveLength(2);
       expect(rows[1]).toMatchObject({ credits: 1000 });
-      expect(rows[1]!.periodStart.getTime()).toBe(linePeriod.start * 1000);
-      expect(rows[1]!.periodEnd.getTime()).toBe(linePeriod.end * 1000);
+      expect(rows[1]!.periodStart!.getTime()).toBe(linePeriod.start * 1000);
+      expect(rows[1]!.periodEnd!.getTime()).toBe(linePeriod.end * 1000);
     } finally { await s.stop(); }
   }));
 

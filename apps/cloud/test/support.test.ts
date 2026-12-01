@@ -1,4 +1,5 @@
 import { expect, test } from 'bun:test';
+import { CREDIT_NANO_USD } from './pricing';
 import { and, eq } from 'drizzle-orm';
 import { medianSecret, medianSiteSigningKey, publicKeyFromMedianKey } from '@mediansh/agent-tools';
 import { withData } from './db';
@@ -130,22 +131,31 @@ test('billing workflow: checkout, history, cancel at period end, resume, and a r
     } finally { await s.stop(); }
   }));
 
-test('credits: goodwill only on a paid period, once per call, bounded; the review pause lifts once', async () =>
+test('credits: goodwill is extra usage, once per call, bounded, in credits or dollars; the review pause lifts once', async () =>
   withData(async (data) => {
     const s = await supported(data);
     try {
-      expect((await call(s, 'grantCredits', { credits: 50, reason: 'failed_run' }, as(s), { approvedBy: 'Jude' })).result).toEqual({ known: true, ok: false, reason: 'no_active_period' });
+      // Extra usage needs no plan to be granted: it waits on the account until there is one.
+      expect((await call(s, 'grantCredits', { credits: 50, reason: 'failed_run' }, as(s), { approvedBy: 'Jude' })).result).toEqual({ known: true, ok: true, status: 'updated', credits: 50, extraUsage: { remaining: 50 } });
+      expect((await call(s, 'accountStatus', {}, as(s))).result.extraUsage).toEqual({ remaining: 50, usable: false });
       await subscribe(s);
       const id = crypto.randomUUID();
-      const granted = (await call(s, 'grantCredits', { credits: 50, reason: 'failed_run' }, as(s), { toolCallId: id, approvedBy: 'Jude' })).result;
-      expect(granted).toMatchObject({ known: true, ok: true, status: 'updated', balance: { included: 1050, used: 0, remaining: 1050 } });
-      expect((await call(s, 'grantCredits', { credits: 50, reason: 'failed_run' }, as(s), { toolCallId: id, approvedBy: 'Jude' })).result).toMatchObject({ status: 'unchanged', balance: { included: 1050 } });
-      expect((await call(s, 'grantCredits', { credits: 5000, reason: 'goodwill' }, as(s))).error?.code).toBe('execution_failed');
-      expect((await call(s, 'grantCredits', { credits: 1.5, reason: 'goodwill' }, as(s))).error?.code).toBe('execution_failed');
+      const granted = (await call(s, 'grantCredits', { credits: 20_000, reason: 'failed_run' }, as(s), { toolCallId: id, approvedBy: 'Jude' })).result;
+      expect(granted).toEqual({ known: true, ok: true, status: 'updated', credits: 20_000, extraUsage: { remaining: 20_050 } });
+      expect((await call(s, 'grantCredits', { credits: 20_000, reason: 'failed_run' }, as(s), { toolCallId: id, approvedBy: 'Jude' })).result).toMatchObject({ status: 'unchanged', extraUsage: { remaining: 20_050 } });
+      // Dollars at the credit price ($2.50 is 2,500 credits under the test pricing's $0.001, 500 at production's $0.005).
+      const fromDollars = 2.5e9 / CREDIT_NANO_USD;
+      expect((await call(s, 'grantCredits', { dollars: 2.5, reason: 'goodwill' }, as(s))).result).toMatchObject({ status: 'updated', credits: fromDollars, extraUsage: { remaining: 20_050 + fromDollars } });
+      for (const input of [{ credits: 20_001 }, { credits: 0 }, { credits: 1.5 }, { dollars: 1_000 }, { dollars: 0.001 }, { credits: 5, dollars: 1 }, {}]) {
+        expect((await call(s, 'grantCredits', { ...input, reason: 'goodwill' }, as(s))).error?.code).toBe('execution_failed');
+      }
       expect((await call(s, 'grantCredits', { credits: 5, reason: 'goodwill' }, as(s), { toolCallId: '' })).error?.code).toBe('execution_failed');
-      expect((await call(s, 'accountStatus', {}, as(s))).result.credits).toEqual({ included: 1050, used: 0, remaining: 1050 });
+      // The plan's credits are untouched: goodwill is its own pool.
+      const status = (await call(s, 'accountStatus', {}, as(s))).result;
+      expect(status.credits).toEqual({ included: 1000, used: 0, remaining: 1000 });
+      expect(status.extraUsage).toEqual({ remaining: 20_050 + fromDollars, usable: true });
       const usage = (await call(s, 'aeroUsage', {}, as(s))).result;
-      expect(usage).toMatchObject({ known: true, plan: 'Aerolite', credits: { included: 1050 }, days: [], requests: [] });
+      expect(usage).toMatchObject({ known: true, plan: 'Aerolite', credits: { included: 1000 }, extraUsage: { remaining: 20_050 + fromDollars, usable: true }, days: [], requests: [] });
 
       await data.db.insert(aeroBlocks).values({ userId: s.user.id, reason: 'spend over hold' });
       expect((await call(s, 'accountStatus', {}, as(s))).result.aeroPausedForReview).toBe(true);
