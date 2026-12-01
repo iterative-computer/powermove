@@ -2601,8 +2601,9 @@ impl Backend {
                     )
                     .map_err(|e| format!("{e:?}"))?;
                     // A queued message sent now reaches the turn as a word
-                    // mid-turn where its harness takes one; elsewhere the turn
-                    // restarts with it (`run_effect`'s continuation path).
+                    // mid-turn where its harness takes one (or, while it
+                    // can't this instant, waits in the queue again); only a
+                    // running `codex exec` turn restarts with it.
                     let effect = match effect {
                         Some(mut effect)
                             if action["type"] == "queueSend"
@@ -2614,11 +2615,11 @@ impl Backend {
                                     }
                                 ) =>
                         {
-                            if effect
+                            if !effect
                                 .target
                                 .run
                                 .as_deref()
-                                .is_some_and(|run| state.runs.live_steerable(run))
+                                .is_some_and(|run| state.runs.restarts_to_steer(run))
                             {
                                 state
                                     .panel

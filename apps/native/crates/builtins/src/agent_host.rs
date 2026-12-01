@@ -639,8 +639,8 @@ pub fn steering(state: &AgentState, thread: &str) -> Value {
         .and_then(|s| s.run.as_ref())
     {
         Some(run) if run.stopping => Value::Null,
-        Some(run) if state.runs.live_steerable(&run.id) => "live".into(),
-        Some(run) if state.runs.steerable(&run.id) => "restart".into(),
+        Some(run) if state.runs.restarts_to_steer(&run.id) => "restart".into(),
+        Some(run) if state.runs.steerable(&run.id) => "live".into(),
         _ => Value::Null,
     }
 }

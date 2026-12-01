@@ -1434,6 +1434,7 @@ fn queued_send_now_steers_a_live_turn() {
     let queued = panel.queue_text("t", "Make it blue", 11).unwrap();
     let message = queued.message_id().unwrap().to_owned();
     assert!(runs.live_steerable("run"));
+    assert!(!runs.restarts_to_steer("run"));
     let mut now = panel
         .send_queued_now("t", &message, "run", "direction", 12)
         .unwrap();
@@ -1484,6 +1485,7 @@ fn queued_send_now_restarts_a_turn_that_cannot_be_steered_live() {
         .unwrap()
         .to_owned();
     assert!(!runs.live_steerable("run"));
+    assert!(runs.restarts_to_steer("run"));
     let now = panel
         .send_queued_now("t", &message, "run", "direction", 12)
         .unwrap();
