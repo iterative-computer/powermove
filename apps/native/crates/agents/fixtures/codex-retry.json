@@ -170,6 +170,10 @@
       }
     },
     {
+      "kind": "progress",
+      "value": "Inspecting the project"
+    },
+    {
       "kind": "in",
       "value": {
         "method": "item/agentMessage/delta",
