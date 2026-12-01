@@ -693,7 +693,10 @@ fn view_menu_snapping_toggles_tracks_snapping(cx: &mut TestAppContext) {
     run(&mut s, cx, "timeline.toggleMode", &[]);
     let menus = pm_shell::menu::menus();
     let (_, view) = menus.iter().find(|(title, _)| *title == "View").unwrap();
-    let snapping = view.iter().find(|item| item.label == "Snapping").unwrap();
+    let snapping = view
+        .iter()
+        .find(|item| item.label == "Timeline Snapping")
+        .unwrap();
     let toggles = |s: &Stage| s.surface.read_with(&s.vcx, |t, _| t.toggles());
     assert_eq!(toggles(&s), (true, true));
     run(&mut s, cx, &snapping.command, &snapping.args);

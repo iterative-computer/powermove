@@ -1461,7 +1461,7 @@ mod tests {
 
 const GUIDE_TOGGLES: [(&str, Action); 2] = [
     ("Lock Guides", Action::LockGuides),
-    ("Snapping", Action::Snapping),
+    ("Viewer Snapping", Action::Snapping),
 ];
 fn guide_checked(action: Action, locked: bool, snapping: bool) -> bool {
     match action {
@@ -1479,7 +1479,10 @@ mod guide_menu_tests {
             GUIDE_TOGGLES[0],
             ("Lock Guides", Action::LockGuides)
         ));
-        assert!(matches!(GUIDE_TOGGLES[1], ("Snapping", Action::Snapping)));
+        assert!(matches!(
+            GUIDE_TOGGLES[1],
+            ("Viewer Snapping", Action::Snapping)
+        ));
         for locked in [false, true] {
             for snapping in [false, true] {
                 assert_eq!(guide_checked(GUIDE_TOGGLES[0].1, locked, snapping), locked);
