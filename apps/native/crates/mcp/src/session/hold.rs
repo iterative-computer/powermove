@@ -257,6 +257,7 @@ impl McpSession {
             panel_lease: None,
             aero_project: None,
             aero_revision: None,
+            aero_captions: false,
             rolled_back: false,
         };
         let (send, receive) = mpsc::channel();

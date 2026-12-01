@@ -120,12 +120,46 @@ pub fn permission(access: Access, tool: &str, op: &str) -> Permission {
     match tool {
         "project" | "docs" => Allow,
         "look" if op != "effect_lab" || access != Access::Editor => Allow,
+        // As over MCP: a caption file is inspection; a render is not.
+        "export" if op == "captions" => Allow,
         _ if access == Access::Editor => Deny,
         "extension" if matches!(op, "publish" | "remove") => Approve,
         "panel" if matches!(op, "begin" | "build" | "interact") => Approve,
         "undo" if op == "extension" => Approve,
-        "extension" | "edit" | "files" | "panel" | "undo" | "plan" | "review" => Allow,
+        "extension" | "edit" | "files" | "panel" | "undo" | "plan" | "review" | "export" => Allow,
         _ => Deny,
+    }
+}
+
+#[cfg(test)]
+mod permission_tests {
+    use super::{Permission::*, *};
+
+    /// The editing jobs' ops follow MCP's access rules: Editor runs reach
+    /// what MCP inspection reaches (transcripts, the check, caption text);
+    /// Project runs also edit, import, caption and export, without asking.
+    #[test]
+    fn editing_job_ops_follow_mcp_access() {
+        let table = [
+            ("look", "transcribe", Allow, Allow),
+            ("look", "probe", Allow, Allow),
+            ("project", "check", Allow, Allow),
+            ("project", "scene", Allow, Allow),
+            ("export", "captions", Allow, Allow),
+            ("export", "video", Deny, Allow),
+            ("export", "status", Deny, Allow),
+            ("edit", "captions", Deny, Allow),
+            ("edit", "import", Deny, Allow),
+            ("edit", "command", Deny, Allow),
+            ("edit", "video", Deny, Allow),
+        ];
+        for (tool, op, editor, project) in table {
+            assert!(permission(Access::Editor, tool, op) == editor, "{tool} {op} editor");
+            assert!(permission(Access::Project, tool, op) == project, "{tool} {op} project");
+        }
+        let listed = |access| tools(access).iter().map(|t| t.name).collect::<Vec<_>>();
+        assert_eq!(listed(Access::Editor), ["project", "look", "export", "docs"]);
+        assert!(listed(Access::Project).contains(&"export"));
     }
 }
 
@@ -136,18 +170,26 @@ fn tools(access: Access) -> Vec<Tool<'static>> {
     [
         (
             "project",
-            "Inspect project: summary, timeline, layer, media, markers.",
+            "Inspect project: summary, timeline, layer, media, markers, scene (3D), check (blank spans, hidden layers, offline media).",
             false,
         ),
         (
             "edit",
-            "Edit at a named revision: commands, strips, video, 3d, selection, import_svg (path, svgMode), update_svg (layerId).",
+            "Edit at a named revision: commands, strips, video (cut: layerId + ranges, one rippled Undo), 3d, selection, \
+             import (path: video, audio, image, SVG or model; at), update_svg (layerId), \
+             captions (layerIds, style; jobId to keep waiting), command (a menu command id, args).",
             true,
         ),
         (
             "look",
-            "Render real pixels: frames, sample, contact_sheet, waveform, panel, effect_lab.",
+            "Render real pixels: frames, sample, contact_sheet, waveform, panel, effect_lab; \
+             probe (media facts), transcribe (layerId: composition-time transcript; fillers, query, output).",
             false,
+        ),
+        (
+            "export",
+            "Deliver: video (MP4 or ProRes; jobId to keep waiting), status (jobId), captions (layerId: SRT or VTT text).",
+            true,
         ),
         (
             "files",
@@ -186,7 +228,9 @@ fn tools(access: Access) -> Vec<Tool<'static>> {
         ),
     ]
     .into_iter()
-    .filter(|(name, _, _)| access != Access::Editor || ["project", "look", "docs"].contains(name))
+    .filter(|(name, _, _)| {
+        access != Access::Editor || ["project", "look", "docs", "export"].contains(name)
+    })
     .map(|(name, description, writes)| Tool {
         name,
         description,

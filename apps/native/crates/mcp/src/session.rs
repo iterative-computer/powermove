@@ -135,6 +135,9 @@ pub struct McpSession {
     panel_lease: Option<crate::panel_lease::Lease>,
     aero_project: Option<String>,
     aero_revision: Option<u64>,
+    /// Aero's `edit captions`: a finished caption job hands back its
+    /// command, which Aero writes as its own checked edit.
+    aero_captions: bool,
 }
 fn attach_hold_note(name: &str, result: &mut Value, pending: &mut Option<Value>) {
     let Some(note) = pending.take() else {
@@ -206,6 +209,7 @@ impl McpSession {
             panel_lease: None,
             aero_project: None,
             aero_revision: None,
+            aero_captions: false,
             rolled_back: false,
         }
     }
@@ -1046,7 +1050,7 @@ impl McpSession {
                 let frozen = host.freeze(&id)?;
                 drop(host);
                 let mut result = speech.captions(&frozen, args, self.writer)?;
-                if result["status"] != "done" {
+                if result["status"] != "done" || self.aero_captions {
                     return Ok(result);
                 }
                 // The captions land in this run's transaction, as one step.

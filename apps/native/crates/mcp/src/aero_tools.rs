@@ -268,21 +268,13 @@ impl Tools {
             "undo" => self.undo(input.op, &input.args),
             "docs" => docs(input.op, &input.args),
             "plan" => self.plan(input.op, &input.args),
+            "export" => self.export(input.op, &input.args),
             _ => Err(Error::invalid("Unknown Aero tool. Read docs with op list.")),
         }
     }
 
     fn project(&mut self, op: &str, args: &Value) -> Result<Value> {
-        let backing = match op {
-            "summary" | "layer" | "markers" => "get_project_state",
-            "timeline" => "get_timeline",
-            "media" => "list_media",
-            _ => {
-                return Err(Error::invalid(
-                    "Choose project op summary, timeline, layer, media or markers.",
-                ));
-            }
-        };
+        let backing = route("project", op)?;
         // A view reads the document in several steps while the editor may
         // write. Its data belongs to a revision only when the revision is
         // the same right before and right after it (revisions only grow).
@@ -313,7 +305,7 @@ impl Tools {
                 "The project kept changing while Aero read it. Read it again in a moment.",
             ));
         };
-        if op == "media" && !result.is_object() {
+        if !result.is_object() {
             result = json!({"items":result});
         }
         if op == "markers" {
@@ -323,31 +315,22 @@ impl Tools {
         Ok(result)
     }
 
-    fn edit(&mut self, input: Input<'_>) -> Result<Value> {
-        let backing = match input.op {
-            "commands" => "apply_commands",
-            "strips" => "edit_layer_strips",
-            "video" => "edit_video",
-            "3d" => "edit_3d",
-            "selection" => "select_layers",
-            "import_svg" => "import_media_to_timeline",
-            "update_svg" => "update_svg_from_file",
-            _ => {
-                return Err(Error::invalid(
-                    "Choose edit op commands, strips, video, 3d, selection, import_svg, or update_svg.",
-                ));
+    fn edit(&mut self, mut input: Input<'_>) -> Result<Value> {
+        let mut backing = route("edit", input.op)?;
+        let media = matches!(input.op, "import" | "update_svg");
+        let mut captions = None;
+        if input.revision.is_some() && input.op == "captions" {
+            // Transcription runs before the edit: only the finished captions
+            // are written, as one checked edit at the named revision.
+            match self.captions(input.revision, &input.args)? {
+                Ok((args, done)) => {
+                    input.args = args;
+                    backing = "apply_commands";
+                    captions = Some(done);
+                }
+                Err(running) => return Ok(running),
             }
-        };
-        if input.op == "import_svg"
-            && !input.args["path"].as_str().is_some_and(|path| {
-                Path::new(path)
-                    .extension()
-                    .is_some_and(|ext| ext.eq_ignore_ascii_case("svg"))
-            })
-        {
-            return Err(Error::invalid("Provide a local .svg file path."));
         }
-        let media = matches!(input.op, "import_svg" | "update_svg");
         let expected = input.revision.ok_or_else(|| {
             Error::invalid(
                 "Edit needs a revision. Read project state and use the revision you planned on.",
@@ -542,6 +525,9 @@ impl Tools {
                     merge(&mut own.issues, added);
                 }
                 result["revision"] = json!(revision);
+                if let Some(Value::Object(done)) = captions {
+                    result.as_object_mut().map(|fields| fields.extend(done));
+                }
                 Ok(result)
             }
             // Whatever was found meanwhile may be the other writer's: only
@@ -561,6 +547,43 @@ impl Tools {
                 Err(error)
             }
         }
+    }
+
+    /// `edit captions` before its write: the transcription job, waited on
+    /// outside any edit. While it runs, its progress (the model keeps
+    /// waiting with the jobId); once done, the `edit commands` arguments
+    /// that add the captions, and what the reply reports about them.
+    #[allow(clippy::type_complexity)]
+    fn captions(
+        &mut self,
+        revision: Option<u64>,
+        args: &Value,
+    ) -> Result<std::result::Result<(Value, Value), Value>> {
+        self.halted()?;
+        self.bound()?;
+        let document = self.active()?.document;
+        let actual = Automation::fenced(&self.session.host, document)?.revision(&self.project)?;
+        if Some(actual) != revision {
+            return Err(Error::conflict(format!(
+                "The project is at revision {actual}. Read its current state and retry."
+            )));
+        }
+        self.session.aero_captions = true;
+        let job = self.session.dispatch("generate_captions", args);
+        self.session.aero_captions = false;
+        let mut job = job?;
+        if job["status"] != "done" {
+            return Ok(Err(job));
+        }
+        let command = job["command"].take();
+        let mut edit = json!({"commands":[command.clone()],
+            "label":args["label"].as_str().unwrap_or("Generate Captions")});
+        if let Some(comp) = args.get("compositionId") {
+            edit["compositionId"] = comp.clone();
+        }
+        let done = json!({"status":"done","layerId":command["id"],
+            "cues":job["cues"],"language":job["language"]});
+        Ok(Ok((edit, done)))
     }
 
     /// The composition an edit with `args` lands in, resolved as edit
@@ -643,19 +666,15 @@ impl Tools {
     }
 
     fn look(&mut self, op: &str, args: &Value) -> Result<Value> {
-        let backing = match op {
-            "frames" => "render_frames",
-            "sample" => "sample_media_frames",
-            "contact_sheet" => "media_contact_sheet",
-            "waveform" => "media_waveform",
-            "panel" => "capture_panel",
-            "effect_lab" => "render_effect_lab",
-            _ => {
-                return Err(Error::invalid(
-                    "Choose look op frames, sample, contact_sheet, waveform, panel or effect_lab.",
-                ));
-            }
-        };
+        self.session.dispatch(route("look", op)?, args)
+    }
+
+    fn export(&mut self, op: &str, args: &Value) -> Result<Value> {
+        let backing = route("export", op)?;
+        if op == "video" {
+            self.halted()?;
+            self.bound()?;
+        }
         self.session.dispatch(backing, args)
     }
 
@@ -745,11 +764,7 @@ impl Tools {
                 }
                 Ok(result)
             }
-            "fork" => self.session.dispatch("fork_builtin_extension", args),
-            "rebase" => self.session.dispatch("stage_fork_rebase", args),
-            _ => Err(Error::invalid(
-                "Choose extension op check, publish, remove, fork or rebase.",
-            )),
+            _ => self.session.dispatch(route("extension", op)?, args),
         }
     }
 
@@ -773,19 +788,7 @@ impl Tools {
     }
 
     fn panel(&mut self, op: &str, args: &Value) -> Result<Value> {
-        let backing = match op {
-            "open" => "open_panel",
-            "read" => "get_panel_state",
-            "interact" => "interact_panel",
-            "capture" => "capture_panel",
-            "begin" => "panel_begin",
-            "build" => "panel_build",
-            _ => {
-                return Err(Error::invalid(
-                    "Choose panel op open, read, interact, capture, begin or build.",
-                ));
-            }
-        };
+        let backing = route("panel", op)?;
         let mut result = self.session.dispatch(backing, args)?;
         if op == "build" && args["event"] == "ready" {
             result["capture"] = self
@@ -1039,6 +1042,70 @@ impl Tools {
         self.session.finish(true)?;
         Ok(())
     }
+}
+
+/// Each forwarding op of Aero's grouped tools, as (tool, op, the MCP tool
+/// whose body it runs). `edit captions` runs `generate_captions`, then writes
+/// its captions with `apply_commands`; `extension publish/remove` add the
+/// staged health and probe checks; `extension check` compiles without an MCP
+/// tool; `files`, `undo`, `docs` and `plan` are Aero's own.
+pub(crate) const ROUTES: &[(&str, &str, &str)] = &[
+    ("project", "summary", "get_project_state"),
+    ("project", "layer", "get_project_state"),
+    ("project", "markers", "get_project_state"),
+    ("project", "timeline", "get_timeline"),
+    ("project", "media", "list_media"),
+    ("project", "check", "check_project"),
+    ("project", "scene", "get_3d_scene"),
+    ("edit", "commands", "apply_commands"),
+    ("edit", "strips", "edit_layer_strips"),
+    ("edit", "video", "edit_video"),
+    ("edit", "3d", "edit_3d"),
+    ("edit", "selection", "select_layers"),
+    ("edit", "import", "import_media_to_timeline"),
+    ("edit", "update_svg", "update_svg_from_file"),
+    ("edit", "captions", "generate_captions"),
+    ("edit", "command", "run_command"),
+    ("look", "frames", "render_frames"),
+    ("look", "sample", "sample_media_frames"),
+    ("look", "contact_sheet", "media_contact_sheet"),
+    ("look", "waveform", "media_waveform"),
+    ("look", "panel", "capture_panel"),
+    ("look", "effect_lab", "render_effect_lab"),
+    ("look", "transcribe", "transcribe_media"),
+    ("look", "probe", "probe_media"),
+    ("export", "video", "export_video"),
+    ("export", "status", "export_status"),
+    ("export", "captions", "export_captions"),
+    ("panel", "open", "open_panel"),
+    ("panel", "read", "get_panel_state"),
+    ("panel", "interact", "interact_panel"),
+    ("panel", "capture", "capture_panel"),
+    ("panel", "begin", "panel_begin"),
+    ("panel", "build", "panel_build"),
+    ("extension", "publish", "publish_extensions"),
+    ("extension", "remove", "publish_extensions"),
+    ("extension", "fork", "fork_builtin_extension"),
+    ("extension", "rebase", "stage_fork_rebase"),
+];
+
+/// The MCP tool `tool`'s `op` runs, or the ops it has.
+fn route(tool: &str, op: &str) -> Result<&'static str> {
+    ROUTES
+        .iter()
+        .find(|(t, o, _)| *t == tool && *o == op)
+        .map(|(_, _, backing)| *backing)
+        .ok_or_else(|| {
+            let mut ops: Vec<&str> = ROUTES
+                .iter()
+                .filter(|(t, _, _)| *t == tool)
+                .map(|(_, o, _)| *o)
+                .collect();
+            if tool == "extension" {
+                ops.insert(0, "check");
+            }
+            Error::invalid(format!("Choose {tool} op {}.", ops.join(", ")))
+        })
 }
 
 /// Blank-frame findings: they carry time ranges, not a layer.
@@ -1540,5 +1607,190 @@ mod tests {
         assert_eq!(found[0]["layerId"], "title");
         // Only the newly blank tenth, never the older blank second.
         assert_eq!(found[1]["ranges"], json!([[2.0, 2.1]]));
+    }
+
+    /// Every tool in the MCP catalog (the pinned main catalog with its
+    /// native replacements, and the native tools) is reachable through one
+    /// of Aero's grouped tools, or left out below on purpose, with why. A
+    /// tool added to the catalog fails here until it is routed or excluded.
+    #[test]
+    fn every_catalog_tool_is_routed_through_aero_or_excluded_on_purpose() {
+        const EXCLUDED: &[(&str, &str)] = &[
+            // Aero works inside the one project its session is bound to:
+            // choosing, creating, saving or packaging projects is the person's.
+            ("list_projects", "project choice is the person's"),
+            ("create_project", "project choice is the person's"),
+            ("open_project", "project choice is the person's"),
+            ("manage_project", "project choice is the person's"),
+            ("save_project", "saving is the person's; Aero edits stay in Undo"),
+            ("export_project", "packaging a project file is the person's"),
+            // Aero's session is opened and closed by the harness, and `undo
+            // session` restores its edits.
+            ("start_session", "the harness opens Aero's session"),
+            ("finish_session", "the harness ends Aero's session"),
+            ("rollback_changes", "undo session takes the turn's edits back"),
+            // Delegation and threads belong to provider runs (Claude Code,
+            // Codex); an Aero turn is one model with its own review tool.
+            ("orchestrator_capabilities", "delegation is for provider runs"),
+            ("delegate_task", "delegation is for provider runs"),
+            ("task_status", "delegation is for provider runs"),
+            ("task_cancel", "delegation is for provider runs; Stop ends an Aero turn"),
+            ("task_send", "delegation is for provider runs"),
+            ("thread_launch", "threads are for provider runs"),
+            ("thread_list", "threads are for provider runs"),
+            ("thread_read", "threads are for provider runs"),
+            ("thread_send", "threads are for provider runs"),
+            ("thread_watch", "threads are for provider runs"),
+            ("thread_unwatch", "threads are for provider runs"),
+            ("thread_cancel", "threads are for provider runs"),
+            ("publish_visual_reply", "the Agent panel shows Aero's captures itself"),
+            ("project_memory", "Aero keeps its working notes in its plan"),
+            // The media library beyond placing footage (library-only import,
+            // relink, folders) stays with the person; edit import places it.
+            ("import_media", "edit import brings media in and places it"),
+            ("replace_media", "relinking media is the person's"),
+            ("manage_media", "media folders are the person's"),
+            // Extension authoring runs through files and extension check,
+            // which compile and activate in a scratch tree.
+            ("inspect_creative_workspace", "Aero reads its stage with files"),
+            ("inspect_creative_extension", "Aero reads its stage with files"),
+            ("validate_effect", "extension check compiles and activates it"),
+            // Window layout and pointer-level driving are the person's; Aero
+            // works panels by their stable control ids.
+            ("get_panel_layout", "window layout is the person's"),
+            ("set_panel_layout", "window layout is the person's"),
+            ("get_workspace_state", "window layout is the person's"),
+            ("computer_use_panel", "panel interact works by control id"),
+            // An agent run's run_command refuses edits (menu commands are the
+            // person's while co-editing), so a command list offers nothing to
+            // run; route it beside edit command once that changes.
+            ("list_commands", "agent runs can't run edit commands"),
+            // The Store acts on the person's account.
+            ("store_search", "the Store is the person's account"),
+            ("store_extension", "the Store is the person's account"),
+            ("store_source", "the Store is the person's account"),
+            ("store_library", "the Store is the person's account"),
+            ("store_install", "the Store is the person's account"),
+            ("store_update", "the Store is the person's account"),
+            ("store_uninstall", "the Store is the person's account"),
+            ("store_publish_prepare", "the Store is the person's account"),
+            ("store_publish", "the Store is the person's account"),
+        ];
+        let names = crate::catalog::names();
+        let routed: std::collections::HashSet<&str> =
+            ROUTES.iter().map(|(_, _, tool)| *tool).collect();
+        let missing: Vec<&String> = names
+            .iter()
+            .filter(|name| {
+                !routed.contains(name.as_str()) && !EXCLUDED.iter().any(|(e, _)| e == name)
+            })
+            .collect();
+        assert!(
+            missing.is_empty(),
+            "Route these through an Aero tool (ROUTES) or exclude them with a reason: {missing:?}"
+        );
+        for (name, why) in EXCLUDED {
+            assert!(!why.is_empty());
+            assert!(names.iter().any(|n| n == name), "{name} left the catalog");
+            assert!(!routed.contains(name), "{name} is routed and excluded");
+        }
+        for (tool, op, backing) in ROUTES {
+            assert!(names.iter().any(|n| n == backing), "{tool} {op}: {backing}");
+            assert_eq!(route(tool, op).unwrap(), *backing);
+        }
+    }
+
+    /// A speech service standing in for the app's: it echoes what reached
+    /// it, and finishes a caption job on its second call.
+    struct Speech;
+    impl crate::services::Speech for Speech {
+        fn transcribe(&self, _: &crate::services::FrozenProject, args: &Value) -> Result<Value> {
+            Ok(json!({"timeBase":"composition","heard":args}))
+        }
+        fn captions(&self, _: &crate::services::FrozenProject, args: &Value, _: u32) -> Result<Value> {
+            if args.get("jobId").is_none() {
+                return Ok(json!({"status":"running","jobId":"captions-1","progress":0.5}));
+            }
+            Ok(json!({"status":"done","cues":1,"language":"en","command":{
+                "type":"add_captions","id":"subs","name":"Captions","from":0,
+                "cues":[{"start":0.5,"end":1.5,"text":"Hello there"}]}}))
+        }
+    }
+
+    fn call(tools: &mut Tools, tool: &str, op: &str, revision: Option<u64>, args: Value) -> Result<Value> {
+        let input = json!({"op":op,"revision":revision,"args":args}).to_string();
+        tools.call(tool, &input, &mut |_| true)
+    }
+
+    /// Each new op reaches its MCP tool's body: transcription, captions (one
+    /// checked edit, one Undo), the project check, caption export, and the
+    /// host-backed tools (import, command, export), which answer as their
+    /// MCP tools do when this headless host lacks the capability.
+    #[test]
+    fn aero_ops_forward_to_their_mcp_tools() {
+        let fixture = fixture();
+        fixture.host.lock().unwrap().speech = Some(Arc::new(Speech));
+        let mut tools = tools(&fixture);
+        let revision = fixture.revision;
+
+        let heard = call(&mut tools, "look", "transcribe", None,
+            json!({"layerId":"keeper","fillers":true,"query":"hello"})).unwrap();
+        assert_eq!(heard["heard"]["fillers"], true, "{heard}");
+        assert_eq!(heard["heard"]["query"], "hello");
+
+        let check = call(&mut tools, "project", "check", None, json!({})).unwrap();
+        assert!(check["issues"].is_array() && check["revision"] == json!(revision), "{check}");
+
+        // Captions: the first call waits on the job and writes nothing.
+        let running = call(&mut tools, "edit", "captions", Some(revision),
+            json!({"layerIds":["keeper"],"style":"boxed"})).unwrap();
+        assert_eq!(running["status"], "running");
+        assert_eq!(fixture.host.lock().unwrap().revision(&fixture.project).unwrap(), revision);
+        let done = call(&mut tools, "edit", "captions", Some(revision),
+            json!({"jobId":"captions-1"})).unwrap();
+        assert_eq!((&done["status"], &done["layerId"], &done["cues"]), (&json!("done"), &json!("subs"), &json!(1)), "{done}");
+        let layers = |f: &Fixture| f.host.lock().unwrap().read_document(&f.project).unwrap()["layers"]
+            .as_array().unwrap().iter().map(|l| l["id"].as_str().unwrap().to_owned()).collect::<Vec<_>>();
+        assert!(layers(&fixture).contains(&"subs".to_owned()));
+
+        let srt = call(&mut tools, "export", "captions", None,
+            json!({"layerId":"subs","format":"srt"})).unwrap();
+        assert!(srt.to_string().contains("Hello there"), "{srt}");
+
+        // One Undo takes the captions back.
+        fixture.host.lock().unwrap().undo(&fixture.project, pm_kernel::Origin::Interface, 0).unwrap();
+        assert_eq!(layers(&fixture), vec!["keeper".to_owned()]);
+
+        // Host-backed tools this headless host lacks: forwarded, refused as
+        // their MCP tools refuse, never "Choose ... op".
+        let now = fixture.host.lock().unwrap().revision(&fixture.project).unwrap();
+        for (tool, op, revision, args) in [
+            ("edit", "import", Some(now), json!({"path":"/synthetic/clip.mov","at":0})),
+            ("edit", "command", Some(now), json!({"command":"rippleDelete"})),
+        ] {
+            let error = call(&mut tools, tool, op, revision, args).unwrap_err();
+            assert!(!error.message.starts_with("Choose"), "{tool} {op}: {}", error.message);
+        }
+    }
+
+    /// Editor access reaches what MCP inspection reaches: transcription,
+    /// the check and caption text, never edits, captions, import or export.
+    #[test]
+    fn editor_access_reaches_only_what_mcp_inspection_reaches() {
+        let fixture = fixture();
+        fixture.host.lock().unwrap().speech = Some(Arc::new(Speech));
+        let scope = fixture.profile.path().join("aero-editor");
+        fs::create_dir_all(&scope).unwrap();
+        let mut tools = Tools::open(fixture.host.clone(), &fixture.project, None, &scope,
+            pm_agents::Access::Editor, None).unwrap();
+        let revision = fixture.revision;
+        assert!(call(&mut tools, "look", "transcribe", None, json!({"layerId":"keeper"})).is_ok());
+        assert!(call(&mut tools, "project", "check", None, json!({})).is_ok());
+        for (tool, op) in [("edit", "captions"), ("edit", "import"), ("edit", "command"),
+            ("edit", "video"), ("export", "video"), ("export", "status")] {
+            let error = call(&mut tools, tool, op, Some(revision), json!({})).unwrap_err();
+            assert!(error.message.contains("outside this run's Access"), "{tool} {op}: {}", error.message);
+        }
+        assert_eq!(fixture.host.lock().unwrap().revision(&fixture.project).unwrap(), revision);
     }
 }
