@@ -4802,6 +4802,51 @@ impl Editor {
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()),
                 );
             }
+            // A folded panel says so: an unfold button at the header's
+            // trailing edge (a double-click on the header does the same).
+            // It opens toward the room: up from the bottom row, down
+            // elsewhere. Open panels show nothing here.
+            if collapsed {
+                let pushed = (!has_custom && !is_viewer) || (has_custom && multi);
+                let bottom = self.layout.docks.get(p.dock).is_some_and(|d| d.id == "bottom");
+                let unfold_id = id.clone();
+                let label = format!("Unfold {}", panels.title(&id));
+                header = header.child(
+                    div()
+                        .id(format!("unfold-{}-{}", p.dock, p.group))
+                        .debug_selector({
+                            let id = id.clone();
+                            move || format!("unfold-{id}")
+                        })
+                        .role(Role::Button)
+                        .aria_label(label.clone())
+                        .tab_index(0)
+                        .when(!pushed, |d| d.ml_auto())
+                        .flex_none()
+                        .size(px(m.hit))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(m.control_radius))
+                        .when(!dragging, |d| d.tooltip(tooltip(&t, &label))
+                            .hover_style(|s| s.bg(rgb(c.hover))))
+                        .child(crate::symbol::symbol(
+                            if bottom { "chevron.up" } else { "chevron.down" },
+                            m.symbol_inline,
+                            crate::symbol::Weight::Medium,
+                            c.secondary,
+                            w,
+                        ))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if this.layout.toggle_collapsed(&unfold_id) {
+                                this.slides.armed = true;
+                                this.save();
+                            }
+                            cx.notify();
+                        })),
+                );
+            }
             if !dragging && let Some((highlighted, start)) = &self.header_wash {
                 let progress = start.elapsed().as_secs_f32() / 1.2;
                 if highlighted == &id && progress < 1. && !t.accessibility.reduce_motion {
@@ -8345,6 +8390,71 @@ mod tests {
         cx.run_until_parked();
         assert_eq!(last(), [other]);
     }
+    /// Review capture: a folded timeline with its unfold button, dark and
+    /// light (`PM_FOLD_CAPTURE=<folder>`; ignored by default).
+    #[test]
+    #[ignore = "writes review captures"]
+    fn capture_folded_timeline() {
+        use gpui::AppContext as _;
+        let Some(dir) = std::env::var_os("PM_FOLD_CAPTURE") else { return };
+        let dir = std::path::PathBuf::from(dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for (name, scheme) in [("dark", pm_design::Scheme::Dark), ("light", pm_design::Scheme::Light)] {
+            objc2::rc::autoreleasepool(|_| {
+                let mut cx = gpui::HeadlessAppContext::with_platform(
+                    std::sync::Arc::new(gpui_parley::ParleyTextSystem::new(gpui_parley::SystemFonts::Load)),
+                    std::sync::Arc::new(()),
+                    || Some(Box::new(gpui_apple::metal_renderer::MetalHeadlessRenderer::new())),
+                );
+                let w = cx
+                    .open_window(gpui::size(px(1440.), px(900.)), |_, cx| {
+                        cx.new(|cx| Editor::new(Tokens::new(scheme, Default::default()), None, cx))
+                    })
+                    .unwrap();
+                cx.run_until_parked();
+                w.update(&mut cx, |v, _, cx| {
+                    v.layout.toggle_collapsed("timeline");
+                    cx.notify();
+                })
+                .unwrap();
+                cx.run_until_parked();
+                cx.capture_screenshot(w.into())
+                    .unwrap()
+                    .save(dir.join(format!("folded-{name}.png")))
+                    .unwrap();
+            });
+        }
+    }
+
+    /// A folded panel shows an unfold button at its header's trailing edge
+    /// (and an open one none); clicking it opens the panel again.
+    #[gpui::test]
+    fn a_folded_panel_shows_an_unfold_button_that_opens_it(cx: &mut TestAppContext) {
+        let (view, cx) = cx.add_window_view(|_, cx| {
+            Editor::new(Tokens::new(pm_design::Scheme::Dark, Default::default()), None, cx)
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("unfold-timeline").is_none(), "open: no button");
+        view.update(cx, |v, cx| {
+            assert!(v.layout.toggle_collapsed("timeline"));
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let button = cx.debug_bounds("unfold-timeline").expect("folded: the button");
+        let header = view.read_with(cx, |v, _| v.panel_header_rect("timeline").unwrap());
+        assert!(
+            f32::from(button.origin.x) > header.x + header.w * 0.8,
+            "at the trailing edge: {button:?} in {header:?}"
+        );
+        cx.simulate_click(button.center(), gpui::Modifiers::default());
+        cx.run_until_parked();
+        view.read_with(cx, |v, _| {
+            let (dock, group, _) = v.layout.find("timeline").unwrap();
+            assert!(!v.layout.docks[dock].groups[group].collapsed, "unfolded");
+        });
+        assert!(cx.debug_bounds("unfold-timeline").is_none());
+    }
+
     /// A timeline folded to its header (a double-click on it) has no body on
     /// screen: the window no longer names it shown, so the app leaves none
     /// of it (its native playhead and timecode) on the ground below the
