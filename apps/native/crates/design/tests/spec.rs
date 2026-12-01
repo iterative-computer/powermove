@@ -561,7 +561,16 @@ const ROLES: &[(&str, &str)] = &[
         "Gizmo stroke and keyline width over the image",
     ),
     ("metrics.rotation_stem", "Rotation handle stem length"),
-    ("metrics.anchor_mark", "Anchor point crosshair circle"),
+    (
+        "metrics.rotate_reach",
+        "Turn zone past a transform box corner",
+    ),
+    ("metrics.anchor_mark", "Anchor point ring"),
+    ("metrics.gizmo_halo", "Transform box halo opacity"),
+    (
+        "metrics.gizmo_halo_radius",
+        "Transform box halo blur radius",
+    ),
     ("metrics.tangent_end", "Bézier tangent end circle"),
     ("metrics.checker", "Transparency checkerboard square"),
     (

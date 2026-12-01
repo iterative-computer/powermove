@@ -104,7 +104,7 @@ Every token needs a role sentence in `crates/design/tests/spec.rs`.
 | `metrics.agent_height` | Agent popover height when the window has room | 680 | 680 | 680 | 680 |
 | `metrics.agent_width` | Default agent panel width | 440 | 440 | 440 | 440 |
 | `metrics.align_well` | Least width of an alignment well: three cells at the least hit target | 72 | 72 | 72 | 72 |
-| `metrics.anchor_mark` | Anchor point crosshair circle | 11 | 11 | 11 | 11 |
+| `metrics.anchor_mark` | Anchor point ring | 9 | 9 | 9 | 9 |
 | `metrics.band_least` | Least height of the timeline's dock | 120 | 120 | 120 | 120 |
 | `metrics.band_room` | Height the timeline's dock leaves above it | 160 | 160 | 160 | 160 |
 | `metrics.border` | Separator thickness (Increase Contrast doubles it) | 1 | 1 | 2 | 2 |
@@ -157,6 +157,8 @@ Every token needs a role sentence in `crates/design/tests/spec.rs`.
 | `metrics.field_menu_width` | Field menu width | 300 | 300 | 300 | 300 |
 | `metrics.form_row` | Minimum Settings row height | 40 | 40 | 40 | 40 |
 | `metrics.gap` | Gap between panels and to the window edge | 6 | 6 | 6 | 6 |
+| `metrics.gizmo_halo` | Transform box halo opacity | 0.55 | 0.55 | 0.85 | 0.85 |
+| `metrics.gizmo_halo_radius` | Transform box halo blur radius | 1.5 | 1.5 | 1.5 | 1.5 |
 | `metrics.gizmo_handle` | Transform handle and path vertex square | 7 | 7 | 7 | 7 |
 | `metrics.gizmo_keyline` | Gizmo stroke and keyline width over the image | 1 | 1 | 1 | 1 |
 | `metrics.grade_field` | Room for a colour wheel master's number beside its strip | 72 | 72 | 72 | 72 |
@@ -211,6 +213,7 @@ Every token needs a role sentence in `crates/design/tests/spec.rs`.
 | `metrics.popover_radius` | Corner of popovers Powermove frames itself (agent popover) | 16 | 16 | 16 | 16 |
 | `metrics.popover_width` | Default popover width | 260 | 260 | 260 | 260 |
 | `metrics.property_row` | Timeline property sub-row | 28 | 28 | 28 | 28 |
+| `metrics.rotate_reach` | Turn zone past a transform box corner | 14 | 14 | 14 | 14 |
 | `metrics.rotation_stem` | Rotation handle stem length | 18 | 18 | 18 | 18 |
 | `metrics.row` | Inspector and list row height | 28 | 28 | 28 | 28 |
 | `metrics.ruler` | Timeline ruler height | 24 | 24 | 24 | 24 |

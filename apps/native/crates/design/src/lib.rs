@@ -470,8 +470,15 @@ pub struct Metrics {
     pub gizmo_keyline: f32,
     /// Rotation handle stem length.
     pub rotation_stem: f32,
-    /// Anchor point crosshair circle.
+    /// How far past a corner handle's grab the pointer turns the box.
+    pub rotate_reach: f32,
+    /// Anchor point ring (its cross reaches two keylines past it).
     pub anchor_mark: f32,
+    /// Opacity of the soft black halo under the transform box, its handles
+    /// and anchor, so the light marks read on white footage.
+    pub gizmo_halo: f32,
+    /// That halo's blur radius.
+    pub gizmo_halo_radius: f32,
     /// Bézier tangent end circle.
     pub tangent_end: f32,
     /// Transparency checkerboard square.
@@ -1053,7 +1060,14 @@ impl Tokens {
                 gizmo_handle: 7.,
                 gizmo_keyline: 1.,
                 rotation_stem: 18.,
-                anchor_mark: 11.,
+                rotate_reach: 14.,
+                anchor_mark: 9.,
+                gizmo_halo: if accessibility.increase_contrast {
+                    0.85
+                } else {
+                    0.55
+                },
+                gizmo_halo_radius: 1.5,
                 tangent_end: 6.,
                 checker: 8.,
                 pasteboard_opacity: 0.35,
