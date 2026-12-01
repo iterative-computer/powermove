@@ -166,9 +166,36 @@ const ACTION_RULES: [RegExp, string][] = [
   [/^(image|render|draw|screenshot)/, "generated images"],
   [/^computer/, "operated the computer"],
 ];
+/** Tools named exactly, as a person says what they did (Aero's ops run as
+ * these names, so its rows read the same as MCP's). They outrank the
+ * family words ("read 1 file") a prefix like read_ or list_ would give. */
+const NAMED: Record<string, string> = {
+  render_effect_lab: "previewed an effect",
+  get_timeline: "read the timeline",
+  get_3d_scene: "read the 3D scene",
+  list_effects: "listed effects",
+  list_extensions: "listed extensions",
+  check_extension: "checked an extension",
+  publish_extensions: "published extensions",
+  fork_builtin_extension: "forked a built-in extension",
+  stage_fork_rebase: "rebased an extension",
+  read_docs: "read the docs",
+  read_extension_files: "read extension files",
+  edit_extension_files: "edited extension files",
+  update_plan: "updated the plan",
+  undo_extension_change: "undid an extension change",
+  edit_layer_strips: "edited timeline strips",
+  edit_3d: "edited the 3D scene",
+  select_layers: "selected layers",
+  update_svg_from_file: "updated an SVG layer",
+  run_command: "ran a menu command",
+  panel_begin: "started a panel",
+  panel_build: "built a panel",
+};
 export function toolAction(toolName?: unknown): string {
   const name = short(toolName);
   if (!name) return "used a tool";
+  if (Object.hasOwn(NAMED, name)) return NAMED[name];
   for (const [pattern, action] of ACTION_RULES)
     if (pattern.test(name)) return action;
   return `used ${name.replace(/[_-]+/g, " ")}`;
@@ -228,7 +255,12 @@ export function toolVerb(step: Obj): string {
   if (known) return known[running ? 0 : 1];
   const name = short(step.toolName);
   const generic = !label || label.toLowerCase() === name.replace(/[_-]+/g, " ");
-  if (!running && generic && DOINGS.has(toolFamily(step.toolName)) && !THREAD_LABELS[name])
+  if (
+    !running &&
+    generic &&
+    (DOINGS.has(toolFamily(step.toolName)) || Object.hasOwn(NAMED, name)) &&
+    !THREAD_LABELS[name]
+  )
     return capital(toolAction(step.toolName));
   return settledLabel(step);
 }
@@ -251,6 +283,8 @@ export function workSummary(steps: Obj[], failures = true): string {
     const composition = COMPOSITION_EDITS.test(short(v.toolName));
     const key = composition
       ? "composition"
+      : Object.hasOwn(NAMED, short(v.toolName))
+        ? toolAction(v.toolName)
       : family === "run" || family === "read" || family === "edit"
         ? family
         : family === "search"
@@ -261,7 +295,7 @@ export function workSummary(steps: Obj[], failures = true): string {
               ? "needs a transcription model"
               : toolAction(v.toolName);
     counts.set(key, (counts.get(key) ?? 0) + 1);
-    if (family === "edit" && !composition && v.status !== "error")
+    if (family === "edit" && !composition && key === "edit" && v.status !== "error")
       for (const f of str(v.detail).split(/,\s*/))
         if (f.trim()) files.add(basename(f.trim()));
     if (composition && v.status !== "error")
