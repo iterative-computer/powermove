@@ -1058,7 +1058,7 @@ mod cut_tests {
     }
 
     /// Aligning to frames never pulls an edge back into the word a cut
-    /// takes: a filler at 0.45–0.6 s goes whole.
+    /// takes: a word cut at 0.45–0.6 s goes whole.
     #[test]
     fn frame_alignment_keeps_off_the_word_it_cuts() {
         let (cut, _) = cut_spans(&[(0.45, 0.6)], &[(0.45, 0.6)], 0., 10., 30.).unwrap();

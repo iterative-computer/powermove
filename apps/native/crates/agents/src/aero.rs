@@ -192,7 +192,7 @@ fn tools(access: Access) -> Vec<Tool<'static>> {
         (
             "look",
             "Render real pixels: frames, sample, contact_sheet, waveform, panel, effect_lab; \
-             probe (media facts), transcribe (layerId: composition-time transcript; fillers, query).",
+             probe (media facts), transcribe (layerId: composition-time transcript; query).",
             false,
         ),
         (

@@ -226,23 +226,6 @@ pub fn page(
     out
 }
 
-/// The level of what the clip of `asset` plays, by source second.
-fn voice_envelope(
-    published: &Published,
-    asset: &str,
-    path: &std::path::Path,
-) -> Option<(Vec<f64>, f64)> {
-    let record = published.snapshot.root()?.get("assets")?.get(asset);
-    let streams = pm_audio::graph::selected_streams(record);
-    let (envelope, rate) = pm_audio::waveform::clip_envelope(
-        path,
-        &streams,
-        pm_audio::graph::clip_timing(record),
-        100.,
-    )
-    .ok()?;
-    Some((envelope.into_iter().map(f64::from).collect(), rate))
-}
 /// `transcribe_media` output:true: the whole transcript with word times, as
 /// JSON in the session's workspace (`_outputDir`, which the session sets);
 /// the reply names the file and counts what it holds.
@@ -379,80 +362,6 @@ struct Heard {
     end: Option<f64>,
     job: Arc<TranscriptJob>,
 }
-/// Words people say while thinking, as transcripts write them.
-const FILLERS: &[&str] = &[
-    "um", "umm", "uh", "uhh", "uhm", "er", "erm", "ah", "ahh", "eh", "hmm", "hm", "mm", "mmm",
-];
-/// A transcript word without case or punctuation.
-fn bare(word: &str) -> String {
-    word.chars()
-        .filter(|c| c.is_alphanumeric())
-        .flat_map(char::to_lowercase)
-        .collect()
-}
-/// The filler words of `transcript`, in source seconds.
-pub fn filler_words(transcript: &Transcript) -> Vec<(String, f64, f64)> {
-    transcript
-        .segments
-        .iter()
-        .flat_map(|s| &s.words)
-        .filter(|w| FILLERS.contains(&bare(&w.text).as_str()))
-        .map(|w| (w.text.trim().to_owned(), w.start, w.end))
-        .collect()
-}
-/// Spans of `range` (source seconds) where the voice is up but no word of
-/// the transcript falls: hesitations a model leaves out of its text. Voice
-/// is any level within 30 dB of the span's peak, with breaks under 120 ms
-/// bridged; each span runs 0.2–2.5 s after taking out the words, padded
-/// by 80 ms each side. `envelope[i]` is the level at source second
-/// `i / rate`.
-pub fn unworded_voice(
-    envelope: &[f64],
-    rate: f64,
-    words: &[(f64, f64)],
-    range: (f64, f64),
-) -> Vec<(f64, f64)> {
-    let at = |t: f64| ((t * rate).max(0.) as usize).min(envelope.len());
-    let (first, last) = (at(range.0), at(range.1));
-    if last <= first {
-        return vec![];
-    }
-    let span = &envelope[first..last];
-    let peak = span.iter().copied().fold(0., f64::max);
-    if peak <= 0. {
-        return vec![];
-    }
-    let floor = (peak * 10f64.powf(-30. / 20.)).max(10f64.powf(-60. / 20.));
-    let mut voiced: Vec<(f64, f64)> = vec![];
-    for (i, level) in span.iter().enumerate() {
-        if *level < floor {
-            continue;
-        }
-        let t = (first + i) as f64 / rate;
-        match voiced.last_mut() {
-            Some(last) if t - last.1 < 0.12 => last.1 = t + 1. / rate,
-            _ => voiced.push((t, t + 1. / rate)),
-        }
-    }
-    let mut out = vec![];
-    for (a, b) in voiced {
-        let mut pieces = vec![(a, b)];
-        for &(w0, w1) in words {
-            let (w0, w1) = (w0 - 0.08, w1 + 0.08);
-            pieces = pieces
-                .into_iter()
-                .flat_map(|(x, y)| [(x, y.min(w0)), (x.max(w1), y)])
-                .filter(|(x, y)| y > x)
-                .collect();
-        }
-        out.extend(
-            pieces
-                .into_iter()
-                .filter(|(x, y)| (0.2..=2.5).contains(&(y - x))),
-        );
-    }
-    out
-}
 pub struct AgentSpeech {
     kernel: KernelHandle,
     profile: PathBuf,
@@ -539,10 +448,9 @@ impl pm_mcp::services::Speech for AgentSpeech {
             None => window,
         };
         let language = args["language"].as_str().map(str::to_owned);
-        // Cut work (fillers, word times) runs on a model that times each word
-        // when one is installed, whatever model is active.
-        let fillers = args["fillers"] == true;
-        let word_timed = (fillers || args["format"] == "words") && Self::ready(true);
+        // Word times run on a model that times each word when one is
+        // installed, whatever model is active.
+        let word_timed = args["format"] == "words" && Self::ready(true);
         let model = transcription::store()
             .and_then(|s| s.model_for(word_timed))
             .map(|(m, _)| m.id)
@@ -588,60 +496,7 @@ impl pm_mcp::services::Speech for AgentSpeech {
                 if args["output"] == true {
                     return write(&transcript, clip.as_ref(), args, header);
                 }
-                let mut out = page(&transcript, clip.as_ref(), args, header);
-                if fillers {
-                    let map = |a: f64, b: f64| match &clip {
-                        Some(clip) => to_composition(clip, a, b),
-                        None => Some((round(a), round(b))),
-                    };
-                    let mut found: Vec<(String, f64, f64)> = filler_words(&transcript)
-                        .into_iter()
-                        .filter_map(|(text, a, b)| map(a, b).map(|(a, b)| (text, a, b)))
-                        .collect();
-                    let words: Vec<(f64, f64)> = transcript
-                        .segments
-                        .iter()
-                        .flat_map(|s| &s.words)
-                        .filter(|w| !FILLERS.contains(&bare(&w.text).as_str()))
-                        .map(|w| (w.start, w.end))
-                        .collect();
-                    let range = match &clip {
-                        Some(clip) => {
-                            let [a, b] = clip.visible_source_range();
-                            (a, b)
-                        }
-                        None => (start.unwrap_or(0.), end.unwrap_or(transcript.duration)),
-                    };
-                    match voice_envelope(&published, &asset, &path) {
-                        Some((envelope, rate)) => {
-                            found.extend(
-                                unworded_voice(&envelope, rate, &words, range)
-                                    .into_iter()
-                                    .filter_map(|(a, b)| {
-                                        map(a, b).map(|(a, b)| ("(voice)".to_owned(), a, b))
-                                    }),
-                            );
-                            found.sort_by(|x, y| x.1.total_cmp(&y.1));
-                        }
-                        None => {
-                            out["fillersNote"] = json!(
-                                "The clip's audio couldn't be read, so only filler words from the transcript are listed."
-                            );
-                        }
-                    }
-                    if transcript.timing != "word" {
-                        out["fillersNote"] = json!(
-                            "The speech model in use does not time each word, so filler times are estimates. A word-timed model (Settings › Transcription) gives exact ones."
-                        );
-                    }
-                    out["fillers"] = json!(
-                        found
-                            .iter()
-                            .map(|(t, a, b)| json!([t, a, b]))
-                            .collect::<Vec<_>>()
-                    );
-                }
-                Ok(out)
+                Ok(page(&transcript, clip.as_ref(), args, header))
             }
             Some(Err(failure)) => {
                 self.transcripts
@@ -905,17 +760,16 @@ mod tests {
         assert!(write(&transcript(), None, &json!({"output":true}), json!({})).is_err());
     }
 
-    /// A reversed or impossible source window is refused before any work,
-    /// and the voice scan of an empty window finds nothing (w177 review 11).
+    /// A reversed or impossible source window is refused before any work
+    /// (w177 review 11).
     #[test]
-    fn a_reversed_window_is_refused_and_never_sliced() {
+    fn a_reversed_window_is_refused() {
         assert!(source_window(&json!({"start":5,"end":1})).is_err());
         assert!(source_window(&json!({"start":-1})).is_err());
         assert_eq!(
             source_window(&json!({"start":1,"end":5})).unwrap(),
             (Some(1.), Some(5.))
         );
-        assert_eq!(unworded_voice(&[0.5; 800], 100., &[], (5., 1.)), vec![]);
     }
 
     /// output never writes through a link planted at its file name, never
@@ -949,88 +803,6 @@ mod tests {
                     .is_symlink()
             );
         }
-    }
-
-    /// Filler words come from the transcript whatever their case or
-    /// punctuation; "uh-huh" and real words are not fillers.
-    #[test]
-    fn filler_words_are_found_in_the_transcript() {
-        let w = |t: &str, s: f64| Word {
-            text: t.into(),
-            start: s,
-            end: s + 0.3,
-            confidence: None,
-        };
-        let mut t = transcript();
-        t.segments[0].words = vec![
-            w("Um,", 1.),
-            w("so", 1.4),
-            w("uh...", 2.),
-            w("ERM", 3.),
-            w("uh-huh", 4.),
-            w("umbrella", 5.),
-        ];
-        let found: Vec<_> = filler_words(&t)
-            .into_iter()
-            .map(|(t, s, _)| (t, s))
-            .collect();
-        assert_eq!(
-            found,
-            vec![("Um,".into(), 1.), ("uh...".into(), 2.), ("ERM".into(), 3.)]
-        );
-    }
-
-    /// The probe (2026-11-30): Parakeet Unified EN on two minutes of a real,
-    /// unscripted press briefing writes no filler word at all in 349 words,
-    /// so filler words alone find nothing there; the hesitations come from
-    /// the waveform (voice with no word in it), below.
-    #[test]
-    fn parakeet_writes_no_fillers_on_the_probe_clip() {
-        let probe: Value =
-            serde_json::from_str(include_str!("fixtures/parakeet-briefing-words.json")).unwrap();
-        let words: Vec<Word> = probe["words"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|w| Word {
-                text: w[0].as_str().unwrap().into(),
-                start: w[1].as_f64().unwrap(),
-                end: w[2].as_f64().unwrap(),
-                confidence: None,
-            })
-            .collect();
-        assert_eq!(words.len(), 349);
-        let mut t = transcript();
-        t.segments = vec![Segment {
-            text: String::new(),
-            start: 0.,
-            end: 120.,
-            words,
-        }];
-        assert_eq!(filler_words(&t), vec![]);
-    }
-
-    /// Voice with no word in it is a hesitation the model left out; a word,
-    /// a breath far under the speech, and a long passage are not.
-    #[test]
-    fn voice_without_words_is_found_in_the_envelope() {
-        let rate = 100.;
-        let mut envelope = vec![0.001; 800];
-        let mut fill = |a: f64, b: f64, level: f64| {
-            for slot in &mut envelope[(a * rate) as usize..(b * rate) as usize] {
-                *slot = level;
-            }
-        };
-        fill(1.0, 1.5, 0.5); // a word
-        fill(2.0, 2.4, 0.3); // "mm", untranscribed
-        fill(3.0, 3.5, 0.01); // a breath, 34 dB under the speech
-        fill(4.0, 7.5, 0.4); // a long unworded passage (music, crosstalk)
-        let found = unworded_voice(&envelope, rate, &[(1.0, 1.5)], (0., 8.));
-        assert_eq!(found.len(), 1, "{found:?}");
-        assert!(
-            (found[0].0 - 2.0).abs() < 0.02 && (found[0].1 - 2.4).abs() < 0.02,
-            "{found:?}"
-        );
     }
 
     #[test]

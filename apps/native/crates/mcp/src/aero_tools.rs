@@ -1797,10 +1797,10 @@ mod tests {
             "look",
             "transcribe",
             None,
-            json!({"layerId":"keeper","fillers":true,"query":"hello"}),
+            json!({"layerId":"keeper","output":true,"query":"hello"}),
         )
         .unwrap();
-        assert_eq!(heard["heard"]["fillers"], true, "{heard}");
+        assert_eq!(heard["heard"]["output"], true, "{heard}");
         assert_eq!(heard["heard"]["query"], "hello");
 
         let check = call(&mut tools, "project", "check", None, json!({})).unwrap();
