@@ -950,7 +950,8 @@ impl Backend {
             "lowCredits": low,
             "outOfCredits": out.map(|b| json!({
                 "resets": b.resets().map(pm_agents::inference::short_day),
-                "extraUsage": b.extra_pack.is_some() && b.status == Some(pm_agents::inference::Status::Active),
+                "extraUsage": b.extra_pack.is_some() && b.status == Some(pm_agents::inference::Status::Active)
+                    && !b.extra.is_some_and(|e| e.paused),
                 "upgrade": b.upgrade().map(|p| p.name.clone())}))});
         let needs_answer = session.needs_answer();
         // A docked panel fills its dock under the dock's own title; the

@@ -1670,9 +1670,15 @@ pub(crate) fn billing_rows(billing: &Value, busy: bool) -> Vec<Value> {
             None => "Never expires. Aero uses it after this month’s credits.".to_owned(),
         });
         balance["reading"] = json!(true);
-        if extra_left > 0 && extra["usable"] != true {
+        if extra["paused"] == true {
             balance["error"] =
-                json!("Aero can use extra usage again once your payment goes through.");
+                json!("Extra usage is paused while we look at a payment. Contact support.");
+        } else if extra_left > 0 && extra["usable"] != true {
+            balance["error"] = json!(if billing["status"] == "past_due" {
+                "Aero can use extra usage again once your payment goes through."
+            } else {
+                "Aero can use extra usage again once your plan is paid."
+            });
         } else if count("remaining") == 0 && extra_usable {
             balance["value"] = json!("In use");
         }
@@ -2182,7 +2188,9 @@ mod cloud_tests {
         let pack = json!({"credits":1000,"priceCents":500,"maxQuantity":20});
         // On Aerolite: its own group under the month's credits, with the button.
         let lite = billing_rows(
-            &ready(json!({"extra":{"remaining":1250,"usable":true},"extraPack":pack})),
+            &ready(
+                json!({"extra":{"remaining":1250,"usable":true,"paused":false},"extraPack":pack}),
+            ),
             false,
         );
         let extra = &lite[3];
@@ -2199,7 +2207,7 @@ mod cloud_tests {
         assert_eq!(extra["reading"], true);
         // None yet: still offered.
         let none = billing_rows(
-            &ready(json!({"extra":{"remaining":0,"usable":true},"extraPack":pack})),
+            &ready(json!({"extra":{"remaining":0,"usable":true,"paused":false},"extraPack":pack})),
             false,
         );
         assert_eq!(none[3]["label"], "0 credits left");
@@ -2209,7 +2217,7 @@ mod cloud_tests {
         let on_extra = billing_rows(
             &ready(
                 json!({"credits":{"included":1000,"used":1000,"remaining":0},
-                "extra":{"remaining":1250,"usable":true},"extraPack":pack}),
+                "extra":{"remaining":1250,"usable":true,"paused":false},"extraPack":pack}),
             ),
             false,
         );
@@ -2220,7 +2228,7 @@ mod cloud_tests {
         let out = billing_rows(
             &ready(
                 json!({"credits":{"included":1000,"used":1000,"remaining":0},
-                "extra":{"remaining":0,"usable":true},"extraPack":pack}),
+                "extra":{"remaining":0,"usable":true,"paused":false},"extraPack":pack}),
             ),
             false,
         );
@@ -2230,7 +2238,7 @@ mod cloud_tests {
         // A failed payment: it waits, and nothing can be bought.
         let due = billing_rows(
             &ready(
-                json!({"status":"past_due","extra":{"remaining":1250,"usable":false},"extraPack":null}),
+                json!({"status":"past_due","extra":{"remaining":1250,"usable":false,"paused":false},"extraPack":null}),
             ),
             false,
         );
@@ -2240,10 +2248,34 @@ mod cloud_tests {
             due[3]["error"],
             "Aero can use extra usage again once your payment goes through."
         );
+        // A refunded or disputed payment paused it: support resolves it, and
+        // nothing can be bought meanwhile (the app offers no pack).
+        let paused = billing_rows(
+            &ready(
+                json!({"extra":{"remaining":1250,"usable":false,"paused":true},"extraPack":null}),
+            ),
+            false,
+        );
+        assert_eq!(paused[3]["control"], "status");
+        assert_eq!(
+            paused[3]["error"],
+            "Extra usage is paused while we look at a payment. Contact support."
+        );
+        // An active plan whose period isn't paid (its invoice refunded).
+        let unpaid = billing_rows(
+            &ready(
+                json!({"extra":{"remaining":1250,"usable":false,"paused":false},"extraPack":null}),
+            ),
+            false,
+        );
+        assert_eq!(
+            unpaid[3]["error"],
+            "Aero can use extra usage again once your plan is paid."
+        );
         // Checkout open in the browser: a quiet line with Cancel.
         let waiting = billing_rows(
             &ready(
-                json!({"extra":{"remaining":0,"usable":true},"extraPack":pack,
+                json!({"extra":{"remaining":0,"usable":true,"paused":false},"extraPack":pack,
                 "waiting":"extra-usage/checkout"}),
             ),
             false,
@@ -2260,7 +2292,7 @@ mod cloud_tests {
         // Without a plan, kept extra usage waits for one.
         let free = billing_rows(
             &ready(json!({"subscribed":false,"plan":null,"status":"canceled",
-                "extra":{"remaining":1250,"usable":false},"extraPack":null})),
+                "extra":{"remaining":1250,"usable":false,"paused":false},"extraPack":null})),
             false,
         );
         assert_eq!(free[1]["label"], "1,250 credits left");

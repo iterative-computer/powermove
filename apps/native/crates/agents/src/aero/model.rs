@@ -394,13 +394,17 @@ fn deliver_live(
     Err("The provider refused the refreshed credential.".into())
 }
 
-/// Aero's words for a 402: a failed payment (`payment_failed`) points to the
-/// card, anything else (`credits_exhausted`, older backends) is spent credits:
+/// Aero's words for a 402: paused extra usage (`extra_usage_paused`, the plan's
+/// credits gone and extra usage waiting on a refunded or disputed payment)
+/// points to support, a failed payment (`payment_failed`) to the card,
+/// anything else (`credits_exhausted`, older backends) is spent credits:
 /// the backend refuses only when both the plan's credits and extra usage are
 /// gone, so the words name both and where to add more.
 pub(crate) fn unpaid_words(body: &[u8]) -> &'static str {
     let value: Value = serde_json::from_slice(body).unwrap_or_default();
-    if value["error"]["code"] == "payment_failed" {
+    if value["error"]["code"] == "extra_usage_paused" {
+        "Extra usage is paused while we look at a payment. Contact support."
+    } else if value["error"]["code"] == "payment_failed" {
         "Your Aerolite payment didn’t go through, so Aero can’t run. Update your card in Settings › Account › Manage Billing…"
     } else {
         "You’re out of Aerolite credits and extra usage. Your credits come back when your plan resets, or add more in Settings › Account › Add Extra Usage…"
@@ -782,6 +786,10 @@ pub fn evaluate(
 mod tests {
     #[test]
     fn a_failed_payment_points_to_the_card_and_anything_else_is_spent_credits() {
+        assert_eq!(
+            super::unpaid_words(br#"{"error":{"code":"extra_usage_paused"}}"#),
+            "Extra usage is paused while we look at a payment. Contact support."
+        );
         let failed = super::unpaid_words(br#"{"error":{"code":"payment_failed"}}"#);
         assert_eq!(
             failed,

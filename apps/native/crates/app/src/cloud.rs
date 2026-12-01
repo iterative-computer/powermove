@@ -1176,8 +1176,9 @@ fn billing_fact(billed: &Billed) -> Value {
         // Extra usage: what is left (it never expires), whether Aero can
         // spend it now, and the pack Add Extra Usage… buys (only on an active
         // plan, the only one that can buy it).
-        "extra":billing.extra.map(|e| json!({"remaining":e.remaining,"usable":e.usable})),
-        "extraPack":billing.extra_pack.filter(|_| billing.status == Some(Status::Active))
+        "extra":billing.extra.map(|e| json!({"remaining":e.remaining,"usable":e.usable,"paused":e.paused})),
+        "extraPack":billing.extra_pack.filter(|_| billing.status == Some(Status::Active)
+            && !billing.extra.is_some_and(|e| e.paused))
             .map(|p| json!({"credits":p.credits,"priceCents":p.price_cents,"maxQuantity":p.max_quantity})),
         "waiting":billed.waiting,"error":billed.error})
 }
@@ -1332,7 +1333,7 @@ mod review {
         if state == "free" {
             return json!({"plan":null,"status":null,"cancelAtPeriodEnd":false,
                 "credits":{"included":0,"used":0,"remaining":0},"period":null,"daily":[],"plans":plans,
-                "extra":{"remaining":extra,"usable":false},
+                "extra":{"remaining":extra,"usable":false,"paused":false},
                 "extraUsagePack":{"credits":1000,"priceCents":500,"maxQuantity":20}});
         }
         let aero = state == "aero";
@@ -1368,7 +1369,7 @@ mod review {
             "credits":{"included":included,"used":used,"remaining":included - used},
             "period":{"start":"2026-11-25T00:00:00Z","end":"2026-12-25T00:00:00Z"},
             "daily":daily,"plans":plans,
-            "extra":{"remaining":extra,"usable":state != "past_due"},
+            "extra":{"remaining":extra,"usable":state != "past_due","paused":false},
             "extraUsagePack":{"credits":1000,"priceCents":500,"maxQuantity":20}})
     }
     static HANDLE: Mutex<String> = Mutex::new(String::new());

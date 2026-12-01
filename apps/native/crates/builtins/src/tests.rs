@@ -5067,7 +5067,7 @@ fn add_extra_usage_reaches_the_app_only_while_a_pack_is_offered() {
         "plan":{"id":"aerolite","name":"Aerolite","priceCents":999},"status":"active",
         "cancelAtPeriodEnd":false,"credits":{"included":1000,"used":1000,"remaining":0},
         "resets":"Dec 25","periodDays":30,"daily":[],"plans":[],"upgrade":null,
-        "extra":{"remaining":0,"usable":true},
+        "extra":{"remaining":0,"usable":true,"paused":false},
         "extraPack":{"credits":1000,"priceCents":500,"maxQuantity":20},"waiting":null,"error":null});
     backend.native.facts = json!({"cloud":{"revision":4,"signedIn":true,"identity":"@maker",
         "email":"person@example.com","rememberInstalls":false,"billing":billing}});

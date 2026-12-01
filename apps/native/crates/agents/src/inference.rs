@@ -89,12 +89,15 @@ pub struct PlanOffer {
     pub credits: u64,
 }
 /// Extra usage: credits that never expire, kept across periods and spent
-/// after the plan's. Aero spends them only while the plan is active
-/// (`usable`); without one they wait on the account.
+/// after the plan's. Aero spends them only while the plan is active and paid
+/// and they aren't paused (`usable`); without that they wait on the account.
+/// `paused`: a payment of them was refunded or disputed and support hasn't
+/// resolved it yet.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Extra {
     pub remaining: u64,
     pub usable: bool,
+    pub paused: bool,
 }
 /// The extra usage pack Settings › Account's Add Extra Usage… buys: Stripe
 /// Checkout lets the person take 1 to `max_quantity` of it. (`u32`s keep
@@ -435,6 +438,9 @@ pub fn parse_billing(status: u16, body: &[u8]) -> Result<BillingAnswer, String> 
             usable: extra["usable"]
                 .as_bool()
                 .ok_or("billing is missing extra.usable")?,
+            paused: extra["paused"]
+                .as_bool()
+                .ok_or("billing is missing extra.paused")?,
         }),
     };
     let small = |v: &Value, name: &str| {
@@ -1236,12 +1242,13 @@ mod tests {
                 &format!(r#"{extra},"extraUsagePack":{{"credits":1000,"priceCents":500,"maxQuantity":20}},"plans":["#),
             ))
         };
-        let b = with(r#""extra":{"remaining":1250,"usable":true}"#);
+        let b = with(r#""extra":{"remaining":1250,"usable":true,"paused":false}"#);
         assert_eq!(
             b.extra,
             Some(Extra {
                 remaining: 1250,
-                usable: true
+                usable: true,
+                paused: false
             })
         );
         assert_eq!(
@@ -1268,10 +1275,11 @@ mod tests {
         spent.extra = Some(Extra {
             remaining: 0,
             usable: true,
+            paused: false,
         });
         assert!(spent.out_of_credits());
-        // Extra usage that can't be spent (no active plan) doesn't count.
-        let waiting = with(r#""extra":{"remaining":1250,"usable":false}"#);
+        // Extra usage that can't be spent (no active, paid plan, or paused) doesn't count.
+        let waiting = with(r#""extra":{"remaining":1250,"usable":false,"paused":true}"#);
         assert_eq!(waiting.extra_left(), 0);
         let mut waiting = waiting;
         waiting.remaining = 0;
@@ -1283,6 +1291,7 @@ mod tests {
                 "extra.remaining",
             ),
             (r#""extra":{"remaining":5}"#, "extra.usable"),
+            (r#""extra":{"remaining":5,"usable":true}"#, "extra.paused"),
         ] {
             let body = AEROLITE.replace(r#""plans":["#, &format!(r#"{bad},"plans":["#));
             assert_eq!(
