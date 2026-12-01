@@ -134,6 +134,9 @@ pub trait Delegate: 'static {
     fn view_moved(&self, _cx: &mut App) {}
     /// The skimmer moved to `seconds` (`None`: it left the timeline).
     fn skim(&self, _seconds: Option<f64>, _cx: &mut App) {}
+    /// The pointer moved onto the row of `layer` (its name or its bar;
+    /// `None`: off every layer row): the viewer outlines that layer.
+    fn hover_layer(&self, _layer: Option<String>, _cx: &mut App) {}
     /// A ruler scrub starts (`true`) or ends: during it the app publishes
     /// only what follows the time frame by frame.
     fn scrubbing(&self, _on: bool, _cx: &mut App) {}
@@ -579,6 +582,9 @@ pub struct TimelineSurface {
     /// The clip under the pointer and the pointer's x in the panel: its strip
     /// draws hovered, with the trim grip inside the nearer edge.
     hover_clip: Option<(String, f64)>,
+    /// The layer whose row (name or bar) is under the pointer, as the
+    /// delegate last heard it.
+    hover_layer: Option<String>,
     bounds: Bounds<Pixels>,
     /// The panel's whole body: `bounds` (the ruler and the rows) and the
     /// bottom bar under them.
@@ -763,6 +769,7 @@ impl TimelineSurface {
             skim_playhead: None,
             quiet_skim: false,
             hover_clip: None,
+            hover_layer: None,
             // As the scene and the panel's model start: the shell's first
             // word (unfocused, at the first layout) is then a change, and
             // both hear it.
@@ -5069,6 +5076,7 @@ impl TimelineSurface {
         } else {
             self.pointer = None;
             self.set_skimmer(None, cx);
+            self.set_hover_layer(None, cx);
         }
         // ⌘, ⌥ or Control with the wheel zooms the time (v1, as a trackpad
         // pinch reads).
@@ -5770,6 +5778,31 @@ impl TimelineSurface {
         if hover_clip_changed {
             self.invalidate_audio();
         }
+        let layer = clip.map(|(id, _)| id).or_else(|| self.name_row_layer(x, y));
+        self.set_hover_layer(layer, cx);
+    }
+    /// The layer whose name is at `(x, y)` in the layer column.
+    fn name_row_layer(&self, x: f64, y: f64) -> Option<String> {
+        let ruler = self.tokens.metrics.ruler as f64;
+        if x >= self.view.layer_column || y < ruler || self.graph_region().is_some_and(|r| y >= r.y) {
+            return None;
+        }
+        let row = self.scene.as_ref()?.row_at(y - ruler + self.view.scroll_y)?;
+        match pm_panel_timeline::v4::parse_row(&row.id).ok()? {
+            pm_panel_timeline::RowId::Layer(id) => Some(id),
+            _ => None,
+        }
+    }
+    fn set_hover_layer(&mut self, layer: Option<String>, cx: &mut Context<Self>) {
+        if self.hover_layer != layer {
+            self.hover_layer = layer.clone();
+            self.delegate.hover_layer(layer, cx);
+        }
+    }
+    /// The layer whose row the pointer is over, as the viewer heard it (tests).
+    #[cfg(test)]
+    pub fn hovered_layer(&self) -> Option<String> {
+        self.hover_layer.clone()
     }
     /// v1's graph cursors (timeline.ts onMove), in the order a press takes
     /// them (`press_graph`): a transform grip's resize, a crosshair on a
@@ -6939,6 +6972,7 @@ impl Render for TimelineSurface {
                     s.cancel_pointer_gesture(cx);
                     s.pointer = None;
                     s.set_skimmer(None, cx);
+                    s.set_hover_layer(None, cx);
                 }
             }));
         }
@@ -7788,11 +7822,13 @@ impl Render for TimelineSurface {
                                     if !window.is_window_active() {
                                         s.pointer = None;
                                         s.set_skimmer(None, cx);
+                                        s.set_hover_layer(None, cx);
                                     } else if s.bounds.contains(&e.position) && !s.over_bar(e.position, cx) {
                                         s.hover(e.position, cx);
                                     } else {
                                         if s.model.edit_tool == EditTool::Split { s.pointer = None; cx.notify(); }
                                         s.set_skimmer(None, cx);
+                                        s.set_hover_layer(None, cx);
                                     }
                                 });
                             }
@@ -7804,6 +7840,7 @@ impl Render for TimelineSurface {
                                     s.pointer = None;
                                     if s.model.edit_tool == EditTool::Split { cx.notify(); }
                                     s.set_skimmer(None, cx);
+                                    s.set_hover_layer(None, cx);
                                 });
                             }
                         });
