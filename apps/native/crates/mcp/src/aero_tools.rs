@@ -1935,8 +1935,7 @@ mod tests {
     }
 
     /// Aero's edit video cut is one checked edit: the clip closes up, the
-    /// composition (which the clip filled) gets shorter, the check finds no
-    /// new blank frames, and one Undo restores everything.
+    /// check finds no new blank frames, and one Undo restores everything.
     #[test]
     fn aero_cuts_ranges_in_one_checked_edit_and_one_undo() {
         let fixture = fixture();
@@ -1984,7 +1983,9 @@ mod tests {
         )
         .unwrap();
         assert_eq!(cut["clip"]["cut"], json!([[1.0, 2.0]]), "{cut}");
-        assert_eq!(read()["dur"], 3.0);
+        // The solid under the clip still runs to 4 s, so the composition
+        // keeps its length.
+        assert_eq!(read()["dur"], 4.0);
         fixture
             .host
             .lock()

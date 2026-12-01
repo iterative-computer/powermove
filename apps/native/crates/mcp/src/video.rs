@@ -308,7 +308,7 @@ pub fn plan(
         }
         clip["layerId"] = l["id"].clone();
         match op {
-            "cut" => return cut(p, index, a, fps, comp_dur, rate, trim),
+            "cut" => return cut(p, index, a, fps, comp_dur),
             "move" => {
                 let at = n(a, "from", 0.)?;
                 if at + dur > comp_dur + 1e-6 {
@@ -506,8 +506,8 @@ pub fn plan(
 /// `[from, end]` removes, and how many range edges moved off a word. Every
 /// range must lie inside the clip. An edge inside a word moves to that
 /// word's nearer edge (a tie takes the word); edges then move to whole
-/// frames of the clip, inward unless that lands inside the word the cut
-/// takes, so no edge falls mid-word; ranges closer than a frame merge, and
+/// frames of the clip that fall outside every word, the nearest inward one
+/// first (or the range is refused); ranges closer than a frame merge, and
 /// a sliver under a frame left at the clip's end goes too.
 pub fn cut_spans(
     ranges: &[(f64, f64)],
@@ -550,26 +550,57 @@ pub fn cut_spans(
             _ => near.push((a, b)),
         }
     }
-    // To whole frames: inward, unless that lands inside a word (the word
-    // the cut takes), then outward.
+    // To whole frames of the clip, never inside a word: the nearest frame
+    // inward (a smaller cut keeps the words around it), else the nearest
+    // outward (the cut takes the word it began in, whole).
     let inside = |t: f64| words.iter().any(|(w0, w1)| t > w0 + 1e-3 && t < w1 - 1e-3);
-    let up = |t: f64| (from + ((t - from) * fps - EPS).ceil() / fps).min(end);
-    let down = |t: f64| (from + ((t - from) * fps + EPS).floor() / fps).max(from);
+    let at = |k: f64| from + k / fps;
+    let last = ((end - from) * fps + EPS).floor();
     let mut spans = vec![];
-    for (a, b) in near {
-        let a = if a <= from + EPS {
-            from
-        } else if inside(up(a)) && !inside(down(a)) {
-            down(a)
+    for (ra, rb) in near {
+        // Frames inside the range, nearest the edge first; none: the range
+        // is under a frame and goes.
+        let first = if ra <= from + EPS {
+            0.
         } else {
-            up(a)
+            ((ra - from) * fps - EPS).ceil()
         };
-        let b = if b >= end - EPS {
-            end
-        } else if inside(down(b)) && !inside(up(b)) {
-            up(b)
+        let stop = if rb >= end - EPS {
+            last
         } else {
-            down(b)
+            ((rb - from) * fps + EPS).floor()
+        };
+        if stop <= first {
+            continue;
+        }
+        let edge = |exact: bool,
+                    inward: &mut dyn Iterator<Item = f64>,
+                    outward: &mut dyn Iterator<Item = f64>| {
+            if exact {
+                return Some(None);
+            }
+            inward
+                .chain(outward)
+                .map(at)
+                .find(|t| !inside(*t))
+                .map(Some)
+        };
+        let a = edge(
+            ra <= from + EPS,
+            &mut (0..).map(|i| first + i as f64).take_while(|k| *k < stop),
+            &mut (1..).map(|i| first - i as f64).take_while(|k| *k >= 0.),
+        )
+        .map(|t| t.unwrap_or(from));
+        let b = edge(
+            rb >= end - EPS,
+            &mut (0..).map(|i| stop - i as f64).take_while(|k| *k > first),
+            &mut (1..).map(|i| stop + i as f64).take_while(|k| *k <= last),
+        )
+        .map(|t| t.unwrap_or(end));
+        let (Some(a), Some(b)) = (a, b) else {
+            return Err(Error::invalid(format!(
+                "No frame boundary near the range [{ra}, {rb}] falls between words. Widen or move it."
+            )));
         };
         if b - a >= frame - EPS {
             spans.push((a, b));
@@ -591,21 +622,118 @@ pub fn cut_spans(
     Ok((merged, moved))
 }
 
+/// A clip a cut can retime: constant speed, no remapping. Its rate and
+/// source In.
+fn plain_timing(l: &Value) -> Result<(f64, f64)> {
+    let d = &l["d"];
+    for key in ["trim", "speed", "sourceTime", "timeRemap"] {
+        if animated(&d[key])
+            || key == "timeRemap"
+                && value(&d[key]) != &Value::Null
+                && value(&d[key]) != &json!(false)
+                && value(&d[key]) != &json!(0)
+        {
+            return Err(Error::invalid(
+                "This clip has animated timing or time remapping. Use property/keyframe commands to edit its timing explicitly.",
+            ));
+        }
+    }
+    let rate = if l["type"] == "video" {
+        scalar(&d["speed"], 1.)
+    } else {
+        1.
+    };
+    if rate <= 0. {
+        return Err(Error::invalid(
+            "This clip needs explicit time-remapping edits.",
+        ));
+    }
+    Ok((rate, scalar(&d["trim"], 0.)))
+}
+
+/// One clip cut by `spans` (composition seconds): its kept pieces, each
+/// placed where the ripple puts it, as (piece, start, stop) in clip order.
+/// The first piece keeps the clip's id; a piece keeps the clip's incoming or
+/// outgoing transition only where it keeps that edge.
+fn pieces(
+    l: &Value,
+    layers: &[Value],
+    spans: &[(f64, f64)],
+    shift: &dyn Fn(f64) -> f64,
+) -> Result<Vec<(Value, f64, f64)>> {
+    let (rate, trim) = plain_timing(l)?;
+    let from = l["from"].as_f64().unwrap_or(0.);
+    let end = from + l["dur"].as_f64().unwrap_or(0.);
+    let mut kept = vec![];
+    let mut at = from;
+    for &(a, b) in spans {
+        let (a, b) = (a.clamp(from, end), b.clamp(from, end));
+        if a > at + 1e-6 {
+            kept.push((at, a));
+        }
+        at = at.max(b);
+    }
+    if end > at + 1e-6 {
+        kept.push((at, end));
+    }
+    let base = regex::Regex::new(r" \d+$")
+        .unwrap()
+        .replace(l["name"].as_str().unwrap_or(""), "")
+        .into_owned();
+    let count = layers
+        .iter()
+        .filter(|l| l["name"].as_str().unwrap_or("").starts_with(&base))
+        .count();
+    let audio = l["type"] == "audio";
+    Ok(kept
+        .into_iter()
+        .enumerate()
+        .map(|(i, (start, stop))| {
+            let offset = start - from;
+            let mut piece = l.clone();
+            if i > 0 {
+                piece["id"] = json!(pm_kernel::new_id("L"));
+                piece["name"] = json!(format!("{base} {}", count + i));
+                keys(&mut piece, |k| k["i"] = json!(pm_kernel::new_id("k")));
+            }
+            keys(&mut piece, |k| {
+                k["t"] = json!(k["t"].as_f64().unwrap_or(0.) - offset)
+            });
+            piece["from"] = json!(start - shift(start));
+            piece["dur"] = json!(stop - start);
+            piece["d"]["trim"] = prop(trim + offset * rate);
+            if start > from + 1e-6 {
+                piece["transitionIn"] = Value::Null;
+                if audio {
+                    piece["d"]["fadeIn"] = prop(0.);
+                }
+            }
+            if stop < end - 1e-6 {
+                piece["transitionOut"] = Value::Null;
+                if audio {
+                    piece["d"]["fadeOut"] = prop(0.);
+                }
+            }
+            if piece["editLink"].is_object() {
+                // A link's sync phase is where source 0 would sit.
+                piece["editLink"]["phase"] =
+                    json!(piece["from"].as_f64().unwrap() - (trim + offset * rate) / rate);
+            }
+            (piece, start, stop)
+        })
+        .collect())
+}
+
 /// `edit_video` cut: removes `ranges` of the clip at `index` and closes
-/// every gap in one write. The clip's kept pieces stay on its place in the
-/// stack (the first keeps its id); every later layer closes up by the time
-/// cut before its start, as Shift-Delete does (a layer that overlaps a cut
-/// stays, so do locked ones, and a group carries its members). A clip that
-/// ran to the composition's end leaves it shorter by what was cut.
-fn cut(
-    p: &Value,
-    index: usize,
-    a: &Value,
-    fps: f64,
-    comp_dur: f64,
-    rate: f64,
-    trim: f64,
-) -> Result<Plan> {
+/// every gap in one write. A clip linked to audio (or video) loses the same
+/// time with it, and every link still joins one video and one audio piece.
+/// The kept pieces stay on the clip's place in the stack (the first keeps
+/// its id); a crossfade stays paired with the piece that now has that edge.
+/// Every later layer closes up by the time cut before its start, as
+/// Shift-Delete does (a layer that overlaps a cut stays, so do locked ones,
+/// and a group carries its members). A clip that ran to the composition's
+/// end shortens it, never past content that stayed.
+fn cut(p: &Value, index: usize, a: &Value, fps: f64, comp_dur: f64) -> Result<Plan> {
     let pairs = |v: &Value| -> Option<Vec<(f64, f64)>> {
         v.as_array()?
             .iter()
@@ -642,91 +770,134 @@ fn cut(
             .map(|(a, b)| b - a)
             .sum()
     };
-    // What stays of the clip, in its own time before the ripple.
-    let mut kept = vec![];
-    let mut at = from;
-    for &(a, b) in &spans {
-        if a > at + 1e-6 {
-            kept.push((at, a));
-        }
-        at = b;
+    // The other half of a linked audio/video pair is cut with it.
+    let link = l["editLink"]["id"].as_str();
+    let partner = link.and_then(|link| {
+        layers
+            .iter()
+            .find(|o| o["id"] != id.as_str() && o["editLink"]["id"] == link)
+    });
+    if let Some(partner) = partner
+        && (protected(partner, layers, &mut HashSet::new())
+            || partner["locked_intent"]
+                .as_object()
+                .is_some_and(|o| o.values().any(|v| v != &json!(false) && !v.is_null())))
+    {
+        return Err(Error::invalid(
+            "The clip's linked partner is locked or has protected hand edits. Unlock or unlink it first.",
+        ));
     }
-    if end > at + 1e-6 {
-        kept.push((at, end));
+    let cut_ids: HashSet<String> = std::iter::once(id.clone())
+        .chain(partner.and_then(|p| p["id"].as_str()).map(str::to_owned))
+        .collect();
+    let mut cut_layers: Vec<(Value, Vec<(Value, f64, f64)>)> = vec![];
+    for clip in std::iter::once(l).chain(partner) {
+        cut_layers.push((clip.clone(), pieces(clip, layers, &spans, &shift)?));
+    }
+    // Pair the pieces again, one video with one audio by the time they
+    // share: the first pair keeps the link, the others get their own, and
+    // a piece left alone is unlinked.
+    if cut_layers.len() == 2 {
+        let (head, tail) = cut_layers.split_at_mut(1);
+        let (own, other) = (&mut head[0].1, &mut tail[0].1);
+        let mut taken = vec![false; other.len()];
+        let mut first = true;
+        for (piece, start, stop) in own.iter_mut() {
+            let best = other
+                .iter()
+                .enumerate()
+                .filter(|(j, _)| !taken[*j])
+                .map(|(j, (_, s, e))| (j, stop.min(*e) - start.max(*s)))
+                .filter(|(_, overlap)| *overlap > 1e-6)
+                .max_by(|x, y| x.1.total_cmp(&y.1));
+            match best {
+                Some((j, _)) => {
+                    taken[j] = true;
+                    let id = if first {
+                        piece["editLink"]["id"].clone()
+                    } else {
+                        json!(pm_kernel::new_id("link"))
+                    };
+                    first = false;
+                    piece["editLink"]["id"] = id.clone();
+                    other[j].0["editLink"]["id"] = id;
+                }
+                None => piece["editLink"] = Value::Null,
+            }
+        }
+        for (j, (piece, _, _)) in other.iter_mut().enumerate() {
+            if !taken[j] {
+                piece["editLink"] = Value::Null;
+            }
+        }
     }
     let mut next = p.clone();
-    let mut piece_ids = vec![];
-    if kept.is_empty() {
-        let mut scratch = DocumentStore::new_untitled(model(p));
-        scratch
-            .execute(
-                LayerCommand::Delete {
-                    layer_ids: vec![id.clone()],
-                }
-                .into(),
-                Origin::Mcp,
-            )
-            .map_err(Error::kernel)?;
-        next = json_value(&pm_model::canonical::realize_project(
-            scratch.snapshot().document.to_value().unwrap(),
-        ));
-    } else {
-        let base = regex::Regex::new(r" \d+$")
-            .unwrap()
-            .replace(l["name"].as_str().unwrap_or(""), "")
-            .into_owned();
-        let count = layers
-            .iter()
-            .filter(|l| l["name"].as_str().unwrap_or("").starts_with(&base))
-            .count();
-        let kind = l["type"].as_str().unwrap_or("");
-        for (i, &(start, stop)) in kept.iter().enumerate() {
-            let offset = start - from;
-            let mut piece = l.clone();
-            if i > 0 {
-                piece["id"] = json!(pm_kernel::new_id("L"));
-                piece["name"] = json!(format!("{base} {}", count + i));
-                keys(&mut piece, |k| k["i"] = json!(pm_kernel::new_id("k")));
-            }
-            keys(&mut piece, |k| {
-                k["t"] = json!(k["t"].as_f64().unwrap_or(0.) - offset)
-            });
-            piece["from"] = json!(start - shift(start));
-            piece["dur"] = json!(stop - start);
-            piece["d"]["trim"] = prop(trim + offset * rate);
-            if start > from + 1e-6 {
-                piece["transitionIn"] = Value::Null;
-                if kind == "audio" {
-                    piece["d"]["fadeIn"] = prop(0.);
-                }
-            }
-            if stop < end - 1e-6 {
-                piece["transitionOut"] = Value::Null;
-                if kind == "audio" {
-                    piece["d"]["fadeOut"] = prop(0.);
-                }
-            }
-            piece_ids.push(piece["id"].clone());
-            if i == 0 {
-                next["layers"][index] = piece;
-            } else {
-                next["layers"].as_array_mut().unwrap().insert(index, piece);
+    // Neighbours paired by a crossfade follow the piece that now holds the
+    // edge, or lose their half when the cut took it.
+    let mut paired: Vec<(String, &str, Value)> = vec![];
+    for (clip, kept) in &cut_layers {
+        if let Some(neighbour) = clip["transitionOut"]["paired"].as_str() {
+            let keeps = kept
+                .last()
+                .filter(|(piece, _, _)| piece["transitionOut"].is_object())
+                .map(|(piece, _, _)| piece["id"].clone());
+            paired.push((
+                neighbour.into(),
+                "transitionIn",
+                keeps.unwrap_or(Value::Null),
+            ));
+        }
+        if let Some(neighbour) = clip["transitionIn"]["paired"].as_str()
+            && !kept
+                .first()
+                .is_some_and(|(piece, _, _)| piece["transitionIn"].is_object())
+        {
+            paired.push((neighbour.into(), "transitionOut", Value::Null));
+        }
+    }
+    let list = next["layers"].as_array_mut().unwrap();
+    for (neighbour, edge, to) in paired {
+        if let Some(layer) = list.iter_mut().find(|l| l["id"] == neighbour.as_str()) {
+            if to.is_null() {
+                layer[edge] = Value::Null;
+            } else if layer[edge].is_object() {
+                layer[edge]["paired"] = to;
             }
         }
     }
-    // The ripple, by the kernel's own layer move: the clip's groups hold it,
-    // so they stay; a moving group carries its members.
+    // The pieces replace their clip in the stack, later pieces above, as
+    // successive splits leave them.
+    let mut gone = vec![];
+    let mut placed = vec![];
+    for layer in list.drain(..) {
+        let found = layer["id"]
+            .as_str()
+            .and_then(|lid| cut_layers.iter().find(|(c, _)| c["id"] == lid));
+        match found {
+            Some((clip, kept)) if kept.is_empty() => {
+                gone.push(clip["id"].as_str().unwrap().to_owned());
+                placed.push(layer);
+            }
+            Some((_, kept)) => placed.extend(kept.iter().rev().map(|(piece, _, _)| piece.clone())),
+            None => placed.push(layer),
+        }
+    }
+    *list = placed;
+    // The ripple, by the kernel's own layer move: the clips' groups hold
+    // them, so they stay; a moving group carries its members.
     let mut holding = HashSet::new();
-    let mut group = l["group"].as_str();
-    while let Some(g) = group.filter(|g| holding.insert(g.to_string())) {
-        group = layers
-            .iter()
-            .find(|l| l["id"] == g)
-            .and_then(|l| l["group"].as_str());
+    for clip in std::iter::once(l).chain(partner) {
+        let mut group = clip["group"].as_str();
+        while let Some(g) = group.filter(|g| holding.insert(g.to_string())) {
+            group = layers
+                .iter()
+                .find(|l| l["id"] == g)
+                .and_then(|l| l["group"].as_str());
+        }
     }
     let moves = |l: &Value| {
         let lid = l["id"].as_str().unwrap_or("");
-        lid != id
+        !cut_ids.contains(lid)
             && !holding.contains(lid)
             && !protected(l, layers, &mut HashSet::new())
             && shift(l["from"].as_f64().unwrap_or(0.)) > 0.
@@ -754,49 +925,71 @@ fn cut(
             None => by_delta.push((delta, vec![lid])),
         }
     }
-    let shorter = end >= comp_dur - 1. / fps + 1e-6;
-    if !by_delta.is_empty() || shorter {
-        let mut scratch = DocumentStore::new_untitled(model(&next));
-        for (delta, layer_ids) in by_delta {
-            scratch
-                .execute(TimingCommand::Move { layer_ids, delta }.into(), Origin::Mcp)
-                .map_err(Error::kernel)?;
-        }
-        if shorter {
-            let dur = comp_dur - removed;
-            let work = p["work"]
-                .as_array()
-                .and_then(|w| Some((w.first()?.as_f64()?, w.get(1)?.as_f64()?)))
-                .map(|(a, b)| (a.min(dur - 1. / fps).max(0.), b.min(dur)))
-                .filter(|(a, b)| b > a)
-                .unwrap_or((0., dur));
-            scratch
-                .execute(
-                    CompCommand::Set {
-                        patch: Box::new(CompPatch {
-                            duration: Some(dur),
-                            work_area: Some(work),
-                            ..Default::default()
-                        }),
-                    }
-                    .into(),
-                    Origin::Mcp,
-                )
-                .map_err(Error::kernel)?;
-        }
-        next = json_value(&pm_model::canonical::realize_project(
-            scratch.snapshot().document.to_value().unwrap(),
-        ));
+    let mut scratch = DocumentStore::new_untitled(model(&next));
+    let mut run =
+        |command: pm_kernel::Command| scratch.execute(command, Origin::Mcp).map_err(Error::kernel);
+    if !gone.is_empty() {
+        run(LayerCommand::Delete { layer_ids: gone }.into())?;
     }
-    let clip = json!({
-        "layerId": if kept.is_empty() { Value::Null } else { json!(id) },
-        "pieceIds": piece_ids,
+    for (delta, layer_ids) in by_delta {
+        run(TimingCommand::Move { layer_ids, delta }.into())?;
+    }
+    let realize = |scratch: &DocumentStore| {
+        json_value(&pm_model::canonical::realize_project(
+            scratch.snapshot().document.to_value().unwrap(),
+        ))
+    };
+    // A clip that ran to the end shortens the composition by what was cut,
+    // never past the end of whatever is still there.
+    let frame = 1. / fps;
+    let content_end = realize(&scratch)["layers"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|l| l["from"].as_f64().unwrap_or(0.) + l["dur"].as_f64().unwrap_or(0.))
+        .fold(0., f64::max);
+    let dur = (comp_dur - removed).max(content_end);
+    let shorter = end >= comp_dur - frame + 1e-6 && dur < comp_dur - 1e-6 && dur >= frame;
+    if shorter {
+        let work = p["work"]
+            .as_array()
+            .and_then(|w| Some((w.first()?.as_f64()?, w.get(1)?.as_f64()?)))
+            .map(|(a, b)| (a.min(dur - frame).max(0.), b.min(dur)))
+            .filter(|(a, b)| b > a)
+            .unwrap_or((0., dur));
+        scratch
+            .execute(
+                CompCommand::Set {
+                    patch: Box::new(CompPatch {
+                        duration: Some(dur),
+                        work_area: Some(work),
+                        ..Default::default()
+                    }),
+                }
+                .into(),
+                Origin::Mcp,
+            )
+            .map_err(Error::kernel)?;
+    }
+    let next = realize(&scratch);
+    let ids = |kept: &[(Value, f64, f64)]| {
+        kept.iter()
+            .map(|(p, _, _)| p["id"].clone())
+            .collect::<Vec<_>>()
+    };
+    let mut clip = json!({
+        "layerId": if cut_layers[0].1.is_empty() { Value::Null } else { json!(id) },
+        "pieceIds": ids(&cut_layers[0].1),
         "cut": spans.iter().map(|(a, b)| [round3(*a), round3(*b)]).collect::<Vec<_>>(),
         "removedSeconds": round3(removed),
         "wordsChecked": words.len(),
         "movedOffWords": moved,
-        "compositionDuration": round3(if shorter { comp_dur - removed } else { comp_dur }),
+        "compositionDuration": round3(if shorter { dur } else { comp_dur }),
     });
+    if let Some((partner, kept)) = cut_layers.get(1) {
+        clip["linkedLayerId"] = partner["id"].clone();
+        clip["linkedPieceIds"] = json!(ids(kept));
+    }
     Ok(Plan {
         body: media::body(p, &next)?,
         clip,
@@ -870,6 +1063,21 @@ mod cut_tests {
             .map(|(a, b)| (round3(a), round3(b)))
             .collect();
         assert_eq!(cut, vec![(0.433, 0.6)]);
+    }
+
+    /// Two words with no frame boundary between them: an edge at their
+    /// junction moves to the nearest frame outside both, keeping the words.
+    #[test]
+    fn frame_alignment_never_lands_inside_a_word() {
+        let words = [(0.95, 1.02), (1.02, 1.10)];
+        let (cut, _) = cut_spans(&[(1.02, 2.)], &words, 0., 10., 30.).unwrap();
+        for (a, b) in &cut {
+            for (w0, w1) in words {
+                assert!(!(*a > w0 + 1e-3 && *a < w1 - 1e-3), "{a} inside {w0}–{w1}");
+                assert!(!(*b > w0 + 1e-3 && *b < w1 - 1e-3), "{b} inside {w0}–{w1}");
+            }
+        }
+        assert_eq!(round3(cut[0].0), 1.1);
     }
 
     #[test]

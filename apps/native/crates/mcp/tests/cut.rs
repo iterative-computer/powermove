@@ -210,3 +210,149 @@ fn a_transcript_keeps_cut_edges_off_words() {
     // A tie takes the word.
     assert_eq!(given["clip"]["cut"], json!([[0.4, 1]]));
 }
+
+fn ids_of(f: &Fixture, kind: &str) -> Vec<Value> {
+    f.read()["layers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|l| l["type"] == kind)
+        .cloned()
+        .collect()
+}
+
+/// A linked video and audio pair is cut as a pair: the audio loses the same
+/// ranges, and every link still joins one video piece and one audio piece.
+#[test]
+fn a_cut_cuts_the_linked_audio_and_keeps_pairs() {
+    let f = Fixture::new();
+    let mut s = f.session();
+    f.clip(&mut s, 0., 10.);
+    ok(s.call("apply_commands", json!({"commands":[
+        {"type":"add_layer","id":"sound","layerType":"audio","name":"Talk audio","from":0,"duration":10,
+         "content":{"asset":"a","trim":1}}]})));
+    ok(s.call("finish_session", json!({"commit":true})));
+    f.commands(vec![
+        pm_kernel::commands::ProLinkCommand::Link {
+            video_id: "clip".into(),
+            audio_id: "sound".into(),
+            link_id: "pair".into(),
+        }
+        .into(),
+    ]);
+    let mut s = f.session();
+    ok(s.call(
+        "edit_video",
+        json!({"operation":"cut","layerId":"clip","ranges":[[2,4]]}),
+    ));
+    let spans = |kind: &str| {
+        let mut v: Vec<_> = ids_of(&f, kind).iter().map(timing).collect();
+        v.sort_by(|a, b| a.0.total_cmp(&b.0));
+        v
+    };
+    assert_eq!(spans("video"), vec![(0., 2., 1.), (2., 6., 5.)]);
+    assert_eq!(spans("audio"), vec![(0., 2., 1.), (2., 6., 5.)]);
+    let mut links = std::collections::BTreeMap::<String, Vec<String>>::new();
+    for l in ids_of(&f, "video").iter().chain(&ids_of(&f, "audio")) {
+        let link = l["editLink"]["id"]
+            .as_str()
+            .expect("every piece stays linked");
+        links
+            .entry(link.into())
+            .or_default()
+            .push(l["type"].as_str().unwrap().into());
+    }
+    assert_eq!(links.len(), 2, "{links:?}");
+    for members in links.values() {
+        let mut members = members.clone();
+        members.sort();
+        assert_eq!(members, ["audio", "video"], "{links:?}");
+    }
+}
+
+/// The composition never gets shorter than content the cut did not move: a
+/// locked title at the end keeps its frames.
+#[test]
+fn a_cut_never_shortens_past_content_that_stays() {
+    let f = Fixture::new();
+    let mut s = f.session();
+    f.clip(&mut s, 0., 20.);
+    ok(s.call(
+        "apply_commands",
+        json!({"commands":[
+        {"type":"add_layer","id":"title","layerType":"solid","from":18,"duration":2},
+        {"type":"set_layer","target":"title","patch":{"locked":true}}]}),
+    ));
+    ok(s.call(
+        "edit_video",
+        json!({"operation":"cut","layerId":"clip","ranges":[[2,6]]}),
+    ));
+    assert_eq!(f.read()["dur"], 20.0);
+    assert_eq!(f.layer("title")["from"], 18.0);
+}
+
+/// Cutting the whole clip that fills the composition removes it and leaves
+/// the composition as long as it was.
+#[test]
+fn cutting_a_whole_clip_that_fills_the_composition_removes_it() {
+    let f = Fixture::new();
+    let mut s = f.session();
+    f.clip(&mut s, 0., 20.);
+    ok(s.call(
+        "edit_video",
+        json!({"operation":"cut","layerId":"clip","ranges":[[0,20]]}),
+    ));
+    assert!(ids_of(&f, "video").is_empty());
+    assert_eq!(f.read()["dur"], 20.0);
+}
+
+/// A crossfade into the next clip stays paired with whichever piece now
+/// ends the clip; when the cut takes that end, the neighbour's half goes.
+#[test]
+fn a_cut_keeps_crossfades_paired() {
+    for (range, kept) in [(json!([[3, 4]]), true), (json!([[9, 10]]), false)] {
+        let f = Fixture::new();
+        let mut s = f.session();
+        f.clip(&mut s, 0., 10.);
+        ok(s.call("apply_commands", json!({"commands":[
+            {"type":"add_layer","id":"next","layerType":"video","name":"Next","from":10,"duration":5,
+             "content":{"asset":"a","trim":12,"speed":1,"embeddedAudio":false}}]})));
+        ok(s.call("finish_session", json!({"commit":true})));
+        {
+            let mut host = f.host.lock().unwrap();
+            let project = host.read_document(&f.id).unwrap();
+            let raw = json!({"type":"set_transition","layer":"clip","edge":"out","pairedWith":"next",
+                "transition":{"type":"crossfade","dur":0.5}});
+            let cleaned = pm_mcp::commands::clean_commands(&[raw]).unwrap();
+            let state = pm_kernel::state::StateSnapshot::seeded();
+            let batch =
+                pm_mcp::commands::plan_with_definitions(&project, &[], &cleaned, 0., Some(&state))
+                    .unwrap();
+            let revision = host.revision(&f.id).unwrap();
+            host.apply_commands(&f.id, batch.commands, "Crossfade", Origin::Mcp, revision, 7)
+                .unwrap();
+        }
+        assert_eq!(f.layer("next")["transitionIn"]["paired"], "clip");
+        let mut s = f.session();
+        let cut = ok(s.call(
+            "edit_video",
+            json!({"operation":"cut","layerId":"clip","ranges":range}),
+        ));
+        let last = cut["clip"]["pieceIds"]
+            .as_array()
+            .unwrap()
+            .last()
+            .unwrap()
+            .clone();
+        let next = f.layer("next");
+        if kept {
+            assert_eq!(
+                f.layer(last.as_str().unwrap())["transitionOut"]["paired"],
+                "next"
+            );
+            assert_eq!(next["transitionIn"]["paired"], last, "{next}");
+        } else {
+            assert!(next["transitionIn"].is_null(), "{next}");
+        }
+    }
+}
