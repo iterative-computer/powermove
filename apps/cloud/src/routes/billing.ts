@@ -1,6 +1,6 @@
 import { Hono, type Context } from 'hono';
 import type { Env } from '../env';
-import { billingState } from '../billing/ledger';
+import { billingState, lockBalance, repayExtra, spendingPeriod } from '../billing/ledger';
 import { isForSale } from '../billing/plans';
 import { checkoutUrl, extraUsageCheckoutUrl, portalUrl } from '../billing/checkout';
 import { packForSale } from '../billing/packs';
@@ -8,6 +8,17 @@ import { creditUnit } from '../aero/pricing';
 import { consume } from '../abuse';
 import { icons, page } from '../page';
 import { V2Error } from '../v2-error';
+
+/** Reading the balance makes any repayment a settlement couldn't (plan credits free while extra usage paid for
+    them), under the account's lock. Best effort: the read never fails for it. */
+async function repayOnRead(data: Env['Variables']['data'], userId: string, unit: number | null) {
+  if (unit === null) return;
+  await data.tx(async (tx) => {
+    await lockBalance(tx, userId);
+    const current = await spendingPeriod(tx, userId);
+    if (current) await repayExtra(tx, userId, current.period, unit);
+  }).catch(error => console.error('billing: repay on read', (error as Error)?.name));
+}
 
 function signedIn(c: Context<Env>): string {
   const session = c.var.session;
@@ -24,6 +35,7 @@ export const billing = new Hono<Env>()
   .get('/', async (c) => {
     const userId = signedIn(c);
     c.header('Cache-Control', 'no-store');
+    await repayOnRead(c.var.data, userId, creditUnit(c.env));
     return c.json({ ...await billingState(c.var.data.db, userId, creditUnit(c.env)), extraUsagePack: packForSale(c.env) });
   })
   .post('/checkout', async (c) => {

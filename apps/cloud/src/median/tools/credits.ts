@@ -86,13 +86,14 @@ export function creditTools(data: Data, env: CloudflareBindings) {
         },
       },
       adjustExtraUsage: {
-        description: 'Add or take back the signed-in customer’s extra usage by hand, in whole credits (positive adds, negative takes back; at most 20,000 either way, never below zero), with the reason. Use it to settle a refunded or disputed extra usage payment (accountStatus shows extraUsage.paused and the payment), then resumeExtraUsage. A teammate approves this.',
+        description: 'Add or take back the signed-in customer’s extra usage by hand, in whole credits (positive adds, negative takes back; at most 20,000 either way, never below zero), with the reason. Use it to settle a refunded or disputed extra usage payment (name it as the cause; accountStatus lists pauses and adjustments by payment), then resumeExtraUsage. A teammate approves this.',
         risk: 'high',
         input: {
           credits: p.number('Whole credits: positive adds, negative takes back. -20,000 to 20,000, not 0.'),
+          cause: p.string('The payment this settles (from accountStatus extraUsage.pausedFor), if any.').optional(),
           reason: p.string('Why, in a few words (for example: refund of a $5 extra usage payment, 1,000 credits unspent).'),
         },
-        async execute({ credits, reason }, context) {
+        async execute({ credits, reason, cause }, context) {
           if (!Number.isInteger(credits) || credits === 0 || Math.abs(credits) > MAX_GOODWILL) throw new Error(`Adjust by -${MAX_GOODWILL.toLocaleString('en-US')} to ${MAX_GOODWILL.toLocaleString('en-US')} whole credits, not 0.`);
           const why = typeof reason === 'string' ? reason.trim().slice(0, 200) : '';
           if (!why) throw new Error('Say why.');
@@ -108,27 +109,32 @@ export function creditTools(data: Data, env: CloudflareBindings) {
             if (done) return { ok: true as const, status: 'unchanged', extraUsage: { remaining: await left() } };
             // Never below zero: a take-back larger than what is left (held credits count as used) is refused.
             if (credits < 0 && -credits > await left()) return { ok: false as const, reason: 'not_enough_extra_usage', extraUsage: { remaining: await left() } };
-            await grantExtra(tx, { userId: account.id, key, credits });
-            await audit(tx, account.id, 'support_adjust_extra_usage', `${credits > 0 ? '+' : ''}${credits} extra usage credits: ${why}`, context);
+            const paid = typeof cause === 'string' && cause.trim() ? cause.trim().slice(0, 100) : null;
+            await grantExtra(tx, { userId: account.id, key, credits, cause: paid });
+            await audit(tx, account.id, 'support_adjust_extra_usage', `${credits > 0 ? '+' : ''}${credits} extra usage credits${paid ? ` for ${paid}` : ''}: ${why}`, context);
             return { ok: true as const, status: 'updated', extraUsage: { remaining: await left() } };
           });
           return { known: true, ...result };
         },
       },
       resumeExtraUsage: {
-        description: 'Resume the signed-in customer’s extra usage after a refund or dispute of an extra usage payment paused it (accountStatus says extraUsage.paused). Settle the payment with adjustExtraUsage first. A teammate approves this.',
+        description: 'Resume the signed-in customer’s extra usage after a refund or dispute paused it. Name the payments (accountStatus extraUsage.pausedFor) to resume, comma-separated, or "all" for every pause open now. Settle each payment with adjustExtraUsage first. A pause that comes later is never resumed by this call, even if it is sent again. A teammate approves this.',
         risk: 'high',
-        input: {},
-        async execute(_input, context) {
+        input: { payments: p.string('Payment ids from accountStatus extraUsage.pausedFor, comma-separated, or "all" for every pause open now.') },
+        async execute({ payments }, context) {
+          const named = typeof payments === 'string' ? payments.trim() : '';
+          if (!named) throw new Error('Name the payments to resume, or "all".');
+          const which = named === 'all' ? 'all' as const : named.split(',').map(id => id.trim()).filter(Boolean);
           const account = await accountOf(data.db, context);
           if (!account) return UNKNOWN;
-          const resolved = await data.tx(async (tx) => {
+          const call = callKey(context, 'resume');
+          const result = await data.tx(async (tx) => {
             await lockBalance(tx, account.id);
-            const count = await resumeExtra(tx, account.id, `median:${context.approvedBy ?? 'visitor'}`);
-            if (count) await audit(tx, account.id, 'support_resume_extra_usage', `${count} paused payment(s) resolved`, context);
-            return count;
+            const done = await resumeExtra(tx, account.id, { payments: which, by: `median:${context.approvedBy ?? 'visitor'}`, call });
+            if (done.resolved.length) await audit(tx, account.id, 'support_resume_extra_usage', `resumed ${done.resolved.join(', ')}`, context);
+            return done;
           });
-          return { known: true, ok: true, status: resolved ? 'updated' : 'unchanged' };
+          return { known: true, ok: true, status: result.resolved.length ? 'updated' : 'unchanged', resumed: result.resolved };
         },
       },
       unblockAero: {

@@ -1,4 +1,4 @@
-import { and, desc, eq, gte, isNull, lt, notInArray, sql } from 'drizzle-orm';
+import { and, desc, eq, gte, inArray, isNull, lt, notInArray, sql } from 'drizzle-orm';
 import type { Db } from '../db/client';
 import { billingReversals, creditLedger, extraUsagePauses, subscriptions } from '../db/schema';
 import { PLANS, isPlanId, planById } from './plans';
@@ -170,6 +170,15 @@ export async function periodPaid(db: Db, userId: string, period: Period): Promis
   return Boolean(paid);
 }
 
+/** Whether a plan invoice paid (or comped) a period starting at `from` or later, and wasn't reversed. */
+export async function paidSince(db: Db, userId: string, from: Date): Promise<boolean> {
+  const [paid] = await db.select({ id: creditLedger.id }).from(creditLedger).where(and(
+    eq(creditLedger.userId, userId), isPlanGrant, sql`${creditLedger.idempotencyKey} like 'invoice:%'`,
+    gte(creditLedger.periodStart, from), isNull(creditLedger.revokedAt),
+  )).limit(1);
+  return Boolean(paid);
+}
+
 /** Whether the account's extra usage is paused: a refunded or disputed payment of it that no one has resolved yet. */
 export async function extraPaused(db: Db, userId: string): Promise<boolean> {
   const [open] = await db.select({ id: extraUsagePauses.eventId }).from(extraUsagePauses)
@@ -265,8 +274,8 @@ export const packKey = (paymentIntentId: string) => `extra-pack:${paymentIntentI
 
 /** Adds extra usage (or takes it back, a support adjustment's negative credits), once per key: a bought pack or a
     support grant. */
-export async function grantExtra(db: Db, grant: { userId: string; key: string; credits: number }): Promise<boolean> {
-  const rows = await db.insert(creditLedger).values({ userId: grant.userId, kind: 'grant', pool: 'extra', idempotencyKey: grant.key, credits: grant.credits })
+export async function grantExtra(db: Db, grant: { userId: string; key: string; credits: number; cause?: string | null }): Promise<boolean> {
+  const rows = await db.insert(creditLedger).values({ userId: grant.userId, kind: 'grant', pool: 'extra', idempotencyKey: grant.key, credits: grant.credits, cause: grant.cause ?? null })
     .onConflictDoNothing({ target: creditLedger.idempotencyKey }).returning({ id: creditLedger.id });
   return rows.length === 1;
 }
@@ -278,17 +287,37 @@ export async function pauseExtra(db: Db, pause: { eventId: string; userId: strin
   return rows.length === 1;
 }
 
-/** Resolves every open pause of an account's extra usage. Returns how many. */
-export async function resumeExtra(db: Db, userId: string, by: string): Promise<number> {
-  const rows = await db.update(extraUsagePauses).set({ resolvedAt: sql`now()`, resolvedBy: by })
-    .where(and(eq(extraUsagePauses.userId, userId), isNull(extraUsagePauses.resolvedAt))).returning({ id: extraUsagePauses.eventId });
-  return rows.length;
+/** Resolves the account's pauses a teammate names (their payments, or every pause open now), once per support call:
+    a replayed call (the same `call`) resolves nothing, whatever paused since. Returns the payments resolved and
+    whether this call had already run. */
+export async function resumeExtra(db: Db, userId: string, which: { payments: string[] | 'all'; by: string; call: string }): Promise<{ resolved: string[]; replay: boolean }> {
+  const [done] = await db.select({ id: extraUsagePauses.eventId }).from(extraUsagePauses)
+    .where(and(eq(extraUsagePauses.userId, userId), eq(extraUsagePauses.resolvedCall, which.call))).limit(1);
+  if (done) return { resolved: [], replay: true };
+  const rows = await db.update(extraUsagePauses).set({ resolvedAt: sql`now()`, resolvedBy: which.by, resolvedCall: which.call })
+    .where(and(eq(extraUsagePauses.userId, userId), isNull(extraUsagePauses.resolvedAt),
+      which.payments === 'all' ? undefined : inArray(extraUsagePauses.paymentIntentId, which.payments.length ? which.payments : [''])))
+    .returning({ payment: extraUsagePauses.paymentIntentId });
+  return { resolved: [...new Set(rows.map(row => row.payment ?? ''))], replay: false };
 }
 
-/** The open pauses of an account's extra usage: which payment, why, since when. */
+/** The open pauses of an account's extra usage: which payment, which Stripe event, why, since when. */
 export async function extraPauses(db: Db, userId: string) {
-  return db.select({ payment: extraUsagePauses.paymentIntentId, reason: extraUsagePauses.reason, at: extraUsagePauses.createdAt }).from(extraUsagePauses)
+  return db.select({ payment: extraUsagePauses.paymentIntentId, event: extraUsagePauses.eventId, reason: extraUsagePauses.reason, at: extraUsagePauses.createdAt }).from(extraUsagePauses)
     .where(and(eq(extraUsagePauses.userId, userId), isNull(extraUsagePauses.resolvedAt))).orderBy(extraUsagePauses.createdAt);
+}
+
+/** Support's adjustments of an account's extra usage, with the payment each settles. */
+export async function extraAdjustments(db: Db, userId: string) {
+  return db.select({ cause: creditLedger.cause, credits: creditLedger.credits, at: creditLedger.createdAt }).from(creditLedger)
+    .where(and(eq(creditLedger.userId, userId), eq(creditLedger.pool, 'extra'), sql`${creditLedger.idempotencyKey} like 'adjust:%'`)).orderBy(creditLedger.createdAt);
+}
+
+/** Whether a payment of extra usage was ever refunded or disputed (resolved or not). */
+export async function everPaused(db: Db, userId: string, paymentIntentId: string): Promise<boolean> {
+  const [row] = await db.select({ id: extraUsagePauses.eventId }).from(extraUsagePauses)
+    .where(and(eq(extraUsagePauses.userId, userId), eq(extraUsagePauses.paymentIntentId, paymentIntentId))).limit(1);
+  return Boolean(row);
 }
 
 /** Moves the unspent part of old support goodwill grants (made when goodwill was plan credits, keys `goodwill:…`)

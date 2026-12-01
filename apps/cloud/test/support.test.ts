@@ -74,7 +74,7 @@ test('account tools refuse without a verified visitor and read only that visitor
     const s = await supported(data);
     try {
       for (const tool of ['accountStatus', 'billingHistory', 'aeroUsage', 'myExtensions', 'billingPortalLink', 'startCheckout', 'signOutEverywhere', 'cancelSubscription', 'grantCredits', 'adjustExtraUsage', 'resumeExtraUsage', 'unblockAero']) {
-        const input = tool === 'grantCredits' ? { credits: 10, reason: 'goodwill' } : tool === 'adjustExtraUsage' ? { credits: 10, reason: 'test' } : tool === 'cancelSubscription' ? { reason: 'other' } : {};
+        const input = tool === 'grantCredits' ? { credits: 10, reason: 'goodwill' } : tool === 'adjustExtraUsage' ? { credits: 10, reason: 'test' } : tool === 'resumeExtraUsage' ? { payments: 'all' } : tool === 'cancelSubscription' ? { reason: 'other' } : {};
         expect((await call(s, tool, input)).result).toEqual({ known: false });
         // An id the page claimed but nobody signed is no one.
         expect((await call(s, tool, input, { externalId: s.user.id, verified: false })).result).toEqual({ known: false });
@@ -137,7 +137,7 @@ test('credits: goodwill is extra usage, once per call, bounded, in credits or do
     try {
       // Extra usage needs no plan to be granted: it waits on the account until there is one.
       expect((await call(s, 'grantCredits', { credits: 50, reason: 'failed_run' }, as(s), { approvedBy: 'Jude' })).result).toEqual({ known: true, ok: true, status: 'updated', credits: 50, extraUsage: { remaining: 50 } });
-      expect((await call(s, 'accountStatus', {}, as(s))).result.extraUsage).toEqual({ remaining: 50, usable: false, paused: false, pausedFor: [] });
+      expect((await call(s, 'accountStatus', {}, as(s))).result.extraUsage).toEqual({ remaining: 50, usable: false, paused: false, pausedFor: [], adjustments: [] });
       await subscribe(s);
       const id = crypto.randomUUID();
       const granted = (await call(s, 'grantCredits', { credits: 20_000, reason: 'failed_run' }, as(s), { toolCallId: id, approvedBy: 'Jude' })).result;
@@ -153,7 +153,7 @@ test('credits: goodwill is extra usage, once per call, bounded, in credits or do
       // The plan's credits are untouched: goodwill is its own pool.
       const status = (await call(s, 'accountStatus', {}, as(s))).result;
       expect(status.credits).toEqual({ included: 1000, used: 0, remaining: 1000 });
-      expect(status.extraUsage).toEqual({ remaining: 20_050 + fromDollars, usable: true, paused: false, pausedFor: [] });
+      expect(status.extraUsage).toEqual({ remaining: 20_050 + fromDollars, usable: true, paused: false, pausedFor: [], adjustments: [] });
       const usage = (await call(s, 'aeroUsage', {}, as(s))).result;
       expect(usage).toMatchObject({ known: true, plan: 'Aerolite', credits: { included: 1000 }, extraUsage: { remaining: 20_050 + fromDollars, usable: true, paused: false }, days: [], requests: [] });
 
@@ -176,19 +176,31 @@ test('a refunded extra usage payment: accountStatus shows the pause and the paym
       expect(paused).toMatchObject({ remaining: 1000, usable: false, paused: true, pausedFor: [{ payment: pack.paymentIntent, reason: 'charge.refunded' }] });
       // The teammate takes back the refunded, unspent pack.
       const id = crypto.randomUUID();
-      expect((await call(s, 'adjustExtraUsage', { credits: -1000, reason: 'refund of an unspent $5 pack' }, as(s), { toolCallId: id, approvedBy: 'Jude' })).result).toEqual({ known: true, ok: true, status: 'updated', extraUsage: { remaining: 0 } });
-      expect((await call(s, 'adjustExtraUsage', { credits: -1000, reason: 'refund of an unspent $5 pack' }, as(s), { toolCallId: id, approvedBy: 'Jude' })).result).toEqual({ known: true, ok: true, status: 'unchanged', extraUsage: { remaining: 0 } });
+      const settle = { credits: -1000, reason: 'refund of an unspent $5 pack', cause: pack.paymentIntent };
+      expect((await call(s, 'adjustExtraUsage', settle, as(s), { toolCallId: id, approvedBy: 'Jude' })).result).toEqual({ known: true, ok: true, status: 'updated', extraUsage: { remaining: 0 } });
+      expect((await call(s, 'adjustExtraUsage', settle, as(s), { toolCallId: id, approvedBy: 'Jude' })).result).toEqual({ known: true, ok: true, status: 'unchanged', extraUsage: { remaining: 0 } });
       // Never below zero; whole, bounded, explained.
       expect((await call(s, 'adjustExtraUsage', { credits: -1, reason: 'more' }, as(s), { approvedBy: 'Jude' })).result).toEqual({ known: true, ok: false, reason: 'not_enough_extra_usage', extraUsage: { remaining: 0 } });
       for (const input of [{ credits: 0, reason: 'x' }, { credits: 1.5, reason: 'x' }, { credits: 20_001, reason: 'x' }, { credits: 5, reason: ' ' }]) {
         expect((await call(s, 'adjustExtraUsage', input, as(s))).error?.code).toBe('execution_failed');
       }
       expect((await call(s, 'adjustExtraUsage', { credits: 250, reason: 'goodwill after the refund' }, as(s), { approvedBy: 'Jude' })).result).toMatchObject({ status: 'updated', extraUsage: { remaining: 250 } });
-      expect((await call(s, 'resumeExtraUsage', {}, as(s), { approvedBy: 'Jude' })).result).toEqual({ known: true, ok: true, status: 'updated' });
-      expect((await call(s, 'resumeExtraUsage', {}, as(s), { approvedBy: 'Jude' })).result).toEqual({ known: true, ok: true, status: 'unchanged' });
-      expect((await call(s, 'accountStatus', {}, as(s))).result.extraUsage).toEqual({ remaining: 250, usable: true, paused: false, pausedFor: [] });
+      expect((await call(s, 'resumeExtraUsage', { payments: ' ' }, as(s))).error?.code).toBe('execution_failed');
+      // Resume every pause open now (one call, its id kept).
+      const resume = crypto.randomUUID();
+      expect((await call(s, 'resumeExtraUsage', { payments: 'all' }, as(s), { toolCallId: resume, approvedBy: 'Jude' })).result).toEqual({ known: true, ok: true, status: 'updated', resumed: [pack.paymentIntent] });
+      expect((await call(s, 'accountStatus', {}, as(s))).result.extraUsage).toMatchObject({ remaining: 250, usable: true, paused: false, pausedFor: [], adjustments: [{ payment: pack.paymentIntent, credits: -1000 }, { payment: null, credits: 250 }] });
+      // A later refund pauses again; the earlier resume, sent again, never clears it.
+      const second = await buyPack(s);
+      await s.stripe.refundPayment(second.sessionId);
+      expect((await call(s, 'resumeExtraUsage', { payments: 'all' }, as(s), { toolCallId: resume, approvedBy: 'Jude' })).result).toEqual({ known: true, ok: true, status: 'unchanged', resumed: [] });
+      expect((await call(s, 'accountStatus', {}, as(s))).result.extraUsage).toMatchObject({ paused: true, pausedFor: [{ payment: second.paymentIntent, reason: 'charge.refunded' }] });
+      // Naming another payment resumes nothing; naming this one resumes it.
+      expect((await call(s, 'resumeExtraUsage', { payments: pack.paymentIntent }, as(s), { approvedBy: 'Jude' })).result).toMatchObject({ status: 'unchanged', resumed: [] });
+      expect((await call(s, 'resumeExtraUsage', { payments: `${second.paymentIntent}` }, as(s), { approvedBy: 'Jude' })).result).toMatchObject({ status: 'updated', resumed: [second.paymentIntent] });
+      expect((await call(s, 'accountStatus', {}, as(s))).result.extraUsage).toMatchObject({ paused: false, pausedFor: [] });
       const log = await data.db.select({ action: moderationLog.action }).from(moderationLog).where(eq(moderationLog.userId, s.user.id));
-      expect(log.map(l => l.action)).toEqual(['support_adjust_extra_usage', 'support_adjust_extra_usage', 'support_resume_extra_usage']);
+      expect(log.map(l => l.action)).toEqual(['support_adjust_extra_usage', 'support_adjust_extra_usage', 'support_resume_extra_usage', 'support_resume_extra_usage']);
     } finally { await s.stop(); }
   }));
 

@@ -247,6 +247,8 @@ export class Meter {
       const [{ running }] = await tx.select({ running: sql<number>`count(*)::int` }).from(creditLedger)
         .where(and(eq(creditLedger.userId, userId), eq(creditLedger.kind, 'hold'), sql`${creditLedger.holdExpiresAt} > clock_timestamp()`)) as [{ running: number }];
       if (running >= MAX_IN_FLIGHT) throw new V2Error(429, 'too_many_calls', 5);
+      // A repayment a settlement couldn't make (plan credits free while extra usage paid for them) is made now.
+      await repayExtra(tx, userId, now.period, this.options.pricing.creditNanoUsd);
       const pools = await available(tx, userId, now.period, this.options.pricing.creditNanoUsd);
       const { planNano, extraNano } = pools;
       const cap = Math.min(desired, Math.floor((planNano + extraNano - bound * rates.input) / rates.output));

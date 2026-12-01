@@ -3,7 +3,7 @@ import type Stripe from 'stripe';
 import type { Data } from '../db/client';
 import { user } from '../db/auth-schema';
 import { checkoutSessions, extraUsageOffers, stripeCustomers } from '../db/schema';
-import { currentSubscription, extraPaused, lockBalance, periodPaid, publicStatus } from './ledger';
+import { currentSubscription, extraPaused, lockBalance, periodPaid, publicStatus, spendingPeriod } from './ledger';
 import { type Plan, planById, type PlanId } from './plans';
 import { PACK, packPrice } from './packs';
 import { stripeClient } from './stripe';
@@ -85,8 +85,9 @@ export async function checkoutUrl(data: Data, env: CloudflareBindings, userId: s
     is reused; the offer (price, credits per unit) is recorded with the session, and the credits come only from the
     verified webhook. */
 export async function extraUsageCheckoutUrl(data: Data, env: CloudflareBindings, userId: string, fallbackOrigin: string): Promise<string> {
-  const sub = await currentSubscription(data.db, userId);
-  if (!sub || publicStatus(sub.status) !== 'active' || !await periodPaid(data.db, userId, { start: sub.currentPeriodStart, end: sub.currentPeriodEnd })) throw new V2Error(409, 'plan_required');
+  // The same check as spending: a period live now by the database clock, active, and paid.
+  const current = await spendingPeriod(data.db, userId);
+  if (!current || !await periodPaid(data.db, userId, current.period)) throw new V2Error(409, 'plan_required');
   if (await extraPaused(data.db, userId)) throw new V2Error(409, 'extra_usage_paused');
   const price = packPrice(env);
   if (!price) throw new V2Error(503, 'billing_unavailable');

@@ -5,7 +5,7 @@ import { expect, test } from 'bun:test';
 import { and, eq, ne } from 'drizzle-orm';
 import { withData } from './db';
 import { billing, buyPack, frames, fxReduce, periodOf, priceId, stack, subscribe, type Stack } from './billing-helpers';
-import { creditLedger, extraUsageOffers, extraUsagePauses } from '../src/db/schema';
+import { creditLedger, extraUsageOffers, extraUsagePauses, subscriptions } from '../src/db/schema';
 import { CREDIT_NANO_USD } from './pricing';
 import { HOLD_TTL_MS } from '../src/aero/meter';
 import { migrateGoodwill, resumeExtra, sweepHolds } from '../src/billing/ledger';
@@ -194,6 +194,8 @@ test('a cancelled plan keeps extra usage but can’t spend it; a failed payment 
     try {
       const { subscriptionId } = await subscribe(s);
       await buyPack(s);
+      // A renewal fails a month later, never in the paid event's second (where the paid state wins a tie).
+      await Bun.sleep(1100);
       await s.stripe.failRenewal(subscriptionId);
       expect((await billing(s)).extra).toEqual({ remaining: 1000, usable: false, paused: false });
       const unpaid = await chat(s, 'past-due');
@@ -249,7 +251,7 @@ test('a refund (partial or full, once or twice) or a dispute (opened, won or los
       expect(await buy.json() as unknown).toEqual({ error: { code: 'extra_usage_paused' } });
 
       // A dispute of another pack, then Stripe closing it won or lost: balances never move.
-      await resumeExtra(data.db, s.user.id, 'test');
+      await resumeExtra(data.db, s.user.id, { payments: 'all', by: 'test', call: 'test-resume-1' });
       const second = await buyPack(s);
       await s.stripe.disputePayment(second.sessionId);
       state = await billing(s);
@@ -424,5 +426,117 @@ test('old goodwill grants move their unspent part into extra usage, once; accoun
       // Again: nothing moves.
       expect(await migrateGoodwill(data, CREDIT_NANO_USD)).toEqual({ moved: [], skipped: [] });
       expect((await billing(s)).extra.remaining).toBe(10_200);
+    } finally { await s.stop(); }
+  }));
+
+test('a stalled payment failure, read before a payment stored in the same Stripe second, never makes a paid plan past due', async () =>
+  withData(async (data) => {
+    const s = await stack(data);
+    try {
+      const { subscriptionId } = await subscribe(s);
+      const paid = [...s.stripe.state.invoices.values()][0]!;
+      // Stripe as a stalled handler saw it: the subscription past due and the invoice open (both since paid).
+      const sub = s.stripe.state.subscriptions.get(subscriptionId)!;
+      sub.status = 'past_due';
+      s.stripe.state.invoices.get(paid.id)!.status = 'open';
+      await s.stripe.emit('invoice.payment_failed', { ...paid, status: 'open', amount_paid: 0 });
+      expect((await billing(s)).status).toBe('active');
+      // A past-due snapshot of the same second loses to the paid state; a newer one wins.
+      const send = async (created: number) => {
+        const event = { id: `evt_snap_${created}`, object: 'event', api_version: '2026-11-18.endive', created, type: 'customer.subscription.updated', livemode: false, data: { object: { ...sub } } };
+        return (await s.app.request('/v2/stripe/webhook', { method: 'POST', headers: { 'content-type': 'application/json', 'stripe-signature': await sign(JSON.stringify(event)) }, body: JSON.stringify(event) }, s.env)).status;
+      };
+      const [stored] = await data.db.select({ at: subscriptions.stripeUpdatedAt }).from(subscriptions).where(eq(subscriptions.id, subscriptionId));
+      expect(await send(Math.floor(stored!.at.getTime() / 1000))).toBe(200);
+      expect((await billing(s)).status).toBe('active');
+      expect(await send(Math.floor(stored!.at.getTime() / 1000) + 5)).toBe(200);
+      expect((await billing(s)).status).toBe('past_due');
+    } finally { await s.stop(); }
+  }));
+
+test('a pack refunded before it is fulfilled, resumed meanwhile, is paused again when its credits arrive', async () =>
+  withData(async (data) => {
+    const s = await stack(data);
+    try {
+      await subscribe(s);
+      s.stripe.failRequests(/line_items/);
+      const { sessionId, paymentIntent } = await buyPack(s);
+      s.stripe.failRequests(null);
+      await s.stripe.refundPayment(sessionId);
+      // Support resumes before the credits exist (nothing to settle yet).
+      expect(await resumeExtra(data.db, s.user.id, { payments: 'all', by: 'test', call: 'early' })).toEqual({ resolved: [paymentIntent], replay: false });
+      expect((await billing(s)).extra).toEqual({ remaining: 0, usable: true, paused: false });
+      const completed = s.stripe.state.events.filter(event => event.type === 'checkout.session.completed').at(-1)!;
+      expect(await s.stripe.redeliver(completed.id)).toBe(200);
+      // The refunded payment's credits arrive paused.
+      expect((await billing(s)).extra).toEqual({ remaining: 1000, usable: false, paused: true });
+    } finally { await s.stop(); }
+  }));
+
+test('only a payment of a recorded extra usage Checkout pauses extra usage; another one-time charge refunded does nothing', async () =>
+  withData(async (data) => {
+    const s = await stack(data);
+    try {
+      await subscribe(s);
+      await buyPack(s);
+      const customer = [...s.stripe.state.customers.values()][0]!.id;
+      s.stripe.state.charges.set('ch_unrelated', { id: 'ch_unrelated', object: 'charge', amount: 2000, amount_refunded: 0, currency: 'usd', customer, payment_intent: 'pi_unrelated', paid: true, refunded: false, livemode: false, created: Math.floor(Date.now() / 1000) });
+      await s.stripe.emit('charge.refunded', { ...s.stripe.state.charges.get('ch_unrelated')!, refunded: true, amount_refunded: 2000 });
+      await s.stripe.emit('charge.dispute.created', { id: 'dp_unrelated', object: 'dispute', amount: 2000, charge: 'ch_unrelated', payment_intent: 'pi_unrelated', status: 'needs_response' });
+      expect((await billing(s)).extra).toEqual({ remaining: 1000, usable: true, paused: false });
+      expect(await data.db.select().from(extraUsagePauses)).toEqual([]);
+    } finally { await s.stop(); }
+  }));
+
+test('no pack is sold once the paid period has ended, before its renewal arrives', async () =>
+  withData(async (data) => {
+    const s = await stack(data);
+    try {
+      const { subscriptionId } = await subscribe(s);
+      await data.db.update(subscriptions).set({ currentPeriodEnd: new Date(Date.now() - 1000) }).where(eq(subscriptions.id, subscriptionId));
+      const r = await s.request('/v2/billing/extra-usage/checkout', { method: 'POST' });
+      expect(r.status).toBe(409);
+      expect(await r.json() as unknown).toEqual({ error: { code: 'plan_required' } });
+    } finally { await s.stop(); }
+  }));
+
+test('a repayment a settlement missed is made at the next balance read and the next request', async () =>
+  withData(async (data) => {
+    const s = await stack(data);
+    try {
+      await subscribe(s);
+      await buyPack(s);
+      // A settled request drew extra usage while plan credits are free (its settlement's repayment failed).
+      await spendExtra(data, s, 200 * CREDIT_NANO_USD);
+      const drawn = `request:${s.user.id}:extra-${ids}`;
+      let state = await billing(s);
+      expect(state.extra.remaining).toBe(1000);
+      expect(state.credits).toEqual({ included: 1000, used: 200, remaining: 800 });
+      const [row] = await data.db.select().from(creditLedger).where(eq(creditLedger.idempotencyKey, drawn));
+      expect(row!.extraNanoUsd).toBe(0);
+      // Again: nothing more moves (it is cumulative, not a delta).
+      state = await billing(s);
+      expect(state.extra.remaining).toBe(1000);
+      // And at a request's reservation.
+      await spendExtra(data, s, 100 * CREDIT_NANO_USD);
+      const later = `request:${s.user.id}:extra-${ids}`;
+      s.ai.queue.push(luna);
+      fxReduce(await frames(await chat(s, 'repays')));
+      const [repaid] = await data.db.select().from(creditLedger).where(eq(creditLedger.idempotencyKey, later));
+      expect(repaid!.extraNanoUsd).toBe(0);
+    } finally { await s.stop(); }
+  }));
+
+test('a paid extra usage session the Worker never recorded an offer for is refused loudly, never credited', async () =>
+  withData(async (data) => {
+    const s = await stack(data);
+    try {
+      await subscribe(s);
+      const customer = [...s.stripe.state.customers.values()][0]!.id;
+      const session = { id: 'cs_no_offer', object: 'checkout.session', mode: 'payment', customer, status: 'complete', payment_status: 'paid', payment_intent: 'pi_no_offer', amount_total: 500, metadata: {}, line_items: [{ price: priceId(s.stripe, 'powermove_extra_usage_1000'), quantity: '1' }] };
+      s.stripe.state.sessions.set(session.id, session);
+      await s.stripe.emit('checkout.session.completed', session);
+      expect(s.stripe.deliveries.at(-1)).toMatchObject({ type: 'checkout.session.completed', status: 500 });
+      expect((await billing(s)).extra.remaining).toBe(0);
     } finally { await s.stop(); }
   }));

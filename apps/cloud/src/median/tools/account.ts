@@ -4,7 +4,7 @@ import type { Data } from '../../db/client';
 import { account as accounts, session } from '../../db/auth-schema';
 import { aeroBlocks, publishers } from '../../db/schema';
 import { createAuth } from '../../auth';
-import { billingState, extraPauses } from '../../billing/ledger';
+import { billingState, extraAdjustments, extraPauses } from '../../billing/ledger';
 import { creditUnit } from '../../aero/pricing';
 import { UNKNOWN, accountOf } from '../visitor';
 
@@ -37,7 +37,11 @@ export function accountTools(data: Data, env: CloudflareBindings) {
             periodStart: state.period?.start ?? null,
             periodEnd: state.period?.end ?? null,
             credits: state.credits,
-            extraUsage: { ...state.extra, pausedFor: (await extraPauses(data.db, found.id)).map(p => ({ payment: p.payment, reason: p.reason, at: p.at.toISOString() })) },
+            extraUsage: {
+              ...state.extra,
+              pausedFor: (await extraPauses(data.db, found.id)).map(p => ({ payment: p.payment, event: p.event, reason: p.reason, at: p.at.toISOString() })),
+              adjustments: (await extraAdjustments(data.db, found.id)).map(a => ({ payment: a.cause, credits: a.credits, at: a.at.toISOString() })),
+            },
             aeroPausedForReview: Boolean(blocked),
             plansForSale: state.plans,
           };

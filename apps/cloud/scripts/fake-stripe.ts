@@ -424,6 +424,11 @@ export function startFakeStripe(options: FakeStripeOptions = {}): FakeStripe {
         await emit('checkout.session.expired', session);
         return Response.json(session);
       }
+      if (path === '/v1/checkout/sessions' && method === 'GET') {
+        const intent = url.searchParams.get('payment_intent');
+        const data = [...state.sessions.values()].filter(session => session.object === 'checkout.session' && (!intent || session.payment_intent === intent));
+        return Response.json(list(data, path));
+      }
       if ((match = path.match(/^\/v1\/checkout\/sessions\/(cs_\w+)\/line_items$/)) && method === 'GET') {
         const session = state.sessions.get(match[1]!);
         if (!session) return error(404, 'no such session');

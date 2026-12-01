@@ -1,5 +1,5 @@
 {
-  "id": "c7d19d50-8bb2-4179-a872-b3105bd59edb",
+  "id": "5d87fabc-6703-4ba6-8633-a7f91cb2afda",
   "prevId": "762f87e7-0392-4fa0-b4cf-a601a6987f3a",
   "version": "7",
   "dialect": "postgresql",
@@ -459,6 +459,12 @@
           "primaryKey": false,
           "notNull": false
         },
+        "cause": {
+          "name": "cause",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
         "created_at": {
           "name": "created_at",
           "type": "timestamp with time zone",
@@ -839,6 +845,12 @@
         },
         "resolved_by": {
           "name": "resolved_by",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "resolved_call": {
+          "name": "resolved_call",
           "type": "text",
           "primaryKey": false,
           "notNull": false
