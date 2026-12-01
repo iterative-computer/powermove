@@ -11,6 +11,7 @@ use std::{
 };
 
 mod hold;
+mod script;
 #[path = "aero_tools.rs"]
 pub mod aero_tools;
 use hold::PendingHold;
@@ -215,7 +216,11 @@ impl McpSession {
         std::mem::take(&mut self.rolled_back)
     }
     pub fn tools(&self) -> Value {
-        json!(catalog::served_tools())
+        let mut tools = catalog::served_tools();
+        if self.scripts_enabled() {
+            tools.push(crate::script::spec());
+        }
+        json!(tools)
     }
     pub(crate) fn note_eval_playhead(&mut self, time: f64) {
         if let Some(active) = &mut self.active {
@@ -246,6 +251,9 @@ impl McpSession {
         result
     }
     fn call_tool(&mut self, name: &str, args: Value) -> Value {
+        if name == crate::script::TOOL {
+            return self.call_script(&args);
+        }
         if name == "project_memory" && self.pending.is_none() {
             return match self.project_memory(&args) {
                 Ok(value) => crate::success_model(&value),

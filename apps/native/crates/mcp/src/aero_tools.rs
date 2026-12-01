@@ -268,6 +268,9 @@ impl Tools {
             "undo" => self.undo(input.op, &input.args),
             "docs" => docs(input.op, &input.args),
             "plan" => self.plan(input.op, &input.args),
+            "script" if self.session.scripts_enabled() => {
+                self.script(input.op, &input.args, approve)
+            }
             _ => Err(Error::invalid("Unknown Aero tool. Read docs with op list.")),
         }
     }
@@ -640,6 +643,65 @@ impl Tools {
         }
         self.own = own;
         out
+    }
+
+    /// `script`: the script's `pm.<tool>` calls run as the Aero ops they
+    /// name, through [`Tools::call`], so each is permitted, revision-checked
+    /// and project-checked as that op is; the whole script is one Undo step.
+    fn script(
+        &mut self,
+        op: &str,
+        args: &Value,
+        approve: &mut dyn FnMut(&str) -> bool,
+    ) -> Result<Value> {
+        if !matches!(op, "run" | "types") {
+            return Err(Error::invalid("Choose script op run or types."));
+        }
+        if op == "run" && args.get("types").is_some() || op == "types" && args.get("script").is_some() {
+            return Err(Error::invalid("op run takes script; op types takes types."));
+        }
+        let mut script = match self.session.plan_script(args, Some(self.halt.clone()))? {
+            super::script::Plan::Answer(value) => return Ok(value),
+            super::script::Plan::Run(script) => script,
+        };
+        let run = script.run(&mut |name, args| {
+            self.script_call(name, args, approve)
+                .map_err(|error| error.message)
+        });
+        self.session.settle_script(script, run)
+    }
+
+    fn script_call(
+        &mut self,
+        name: &str,
+        args: Value,
+        approve: &mut dyn FnMut(&str) -> bool,
+    ) -> Result<Value> {
+        let (tool, op) = match name {
+            "get_project_state" => ("project", "layer"),
+            "get_timeline" => ("project", "timeline"),
+            "list_media" => ("project", "media"),
+            "media_waveform" => ("look", "waveform"),
+            "apply_commands" => ("edit", "commands"),
+            "edit_layer_strips" => ("edit", "strips"),
+            "edit_video" => ("edit", "video"),
+            "edit_3d" => ("edit", "3d"),
+            "select_layers" => ("edit", "selection"),
+            _ => {
+                return Err(Error::invalid(format!(
+                    "Aero scripts can't call {name}."
+                )));
+            }
+        };
+        // A script's edits build on what it just read: the current revision.
+        let revision = if tool == "edit" {
+            let document = self.active()?.document;
+            Some(Automation::fenced(&self.session.host, document)?.revision(&self.project)?)
+        } else {
+            None
+        };
+        let input = json!({"op": op, "revision": revision, "args": args}).to_string();
+        Tools::call(self, tool, &input, approve)
     }
 
     fn look(&mut self, op: &str, args: &Value) -> Result<Value> {
@@ -1324,6 +1386,9 @@ impl pm_agents::aero::Session for Tools {
     fn begin(&mut self) {
         self.own.clear();
     }
+    fn scripts(&mut self) -> bool {
+        self.session.scripts_enabled()
+    }
     fn finish(&mut self) -> std::result::Result<(), String> {
         Tools::finish(self).map_err(|e| e.to_string())
     }
@@ -1392,6 +1457,50 @@ mod tests {
             {"type":"set_layer","target":"keeper","patch":{"name":name}}
         ]}})
         .to_string()
+    }
+
+    /// Settings › Experimental › Agent Scripts: Aero's script runs each call
+    /// as the op it names (permission, revision and project checks), and the
+    /// whole script is one Undo step.
+    #[test]
+    fn an_aero_script_edits_through_its_ops_as_one_undo_step() {
+        let fixture = fixture();
+        let mut tools = tools(&fixture);
+        let script = json!({"op":"run","args":{"script":
+            "for (const name of ['One', 'Two', 'Three']) {\n  await pm.apply_commands({commands: [{type: 'set_layer', target: 'keeper', patch: {name}}]});\n}\nreturn (await pm.get_project_state({indexOnly: true})).layerCount;",
+            "label":"Rename"}}).to_string();
+        let refused = tools.call("script", &script, &mut |_| false).unwrap_err();
+        assert!(refused.message.contains("Unknown Aero tool"), "{}", refused.message);
+        assert!(!pm_agents::aero::Session::scripts(&mut tools));
+        {
+            let mut host = fixture.host.lock().unwrap();
+            host.kernel_mut()
+                .state_transaction(pm_kernel::state::StateTransaction {
+                    ops: vec![pm_kernel::state::StateOp::Setting {
+                        key: crate::script::SETTING.into(),
+                        value: Some(crate::model(&json!(true))),
+                    }],
+                    ..Default::default()
+                })
+                .unwrap();
+        }
+        assert!(pm_agents::aero::Session::scripts(&mut tools));
+        let ran = tools.call("script", &script, &mut |_| false).unwrap();
+        assert_eq!(ran["ok"], true, "{ran}");
+        assert_eq!(ran["value"], 1);
+        assert_eq!(ran["calls"], "apply_commands ×3, get_project_state");
+        let name = |host: &Arc<Mutex<Automation>>| {
+            let host = host.lock().unwrap();
+            let view = host.view(&fixture.project).unwrap();
+            view.snapshot.layers(None)[0].name.clone()
+        };
+        assert_eq!(name(&fixture.host), "Three");
+        fixture.host.lock().unwrap()
+            .undo(&fixture.project, pm_kernel::Origin::Interface, 7).unwrap();
+        assert_eq!(name(&fixture.host), "Keep");
+        // Calls Aero has no op for stay out of reach.
+        let ran = tools.call("script", &json!({"op":"run","args":{"script":"await pm.generate_captions({layerIds: ['keeper']})"}}).to_string(), &mut |_| false).unwrap();
+        assert!(ran["error"].as_str().unwrap().contains("Aero scripts can't call generate_captions"), "{ran}");
     }
 
     /// P1-3: another editor writes the same value between Aero's write and

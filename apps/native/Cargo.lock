@@ -6168,6 +6168,7 @@ dependencies = [
  "pm-kernel",
  "pm-model",
  "pm-panel-studio3d",
+ "pm-runtime-v8",
  "pm-scene3d",
  "regex",
  "serde",
