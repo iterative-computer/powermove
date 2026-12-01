@@ -395,13 +395,15 @@ fn deliver_live(
 }
 
 /// Aero's words for a 402: a failed payment (`payment_failed`) points to the
-/// card, anything else (`credits_exhausted`, older backends) is spent credits.
+/// card, anything else (`credits_exhausted`, older backends) is spent credits:
+/// the backend refuses only when both the plan's credits and extra usage are
+/// gone, so the words name both and where to add more.
 pub(crate) fn unpaid_words(body: &[u8]) -> &'static str {
     let value: Value = serde_json::from_slice(body).unwrap_or_default();
     if value["error"]["code"] == "payment_failed" {
         "Your Aerolite payment didn’t go through, so Aero can’t run. Update your card in Settings › Account › Manage Billing…"
     } else {
-        "You’re out of Aerolite credits. They come back when your plan resets."
+        "You’re out of Aerolite credits and extra usage. Your credits come back when your plan resets, or add more in Settings › Account › Add Extra Usage…"
     }
 }
 
@@ -792,7 +794,7 @@ mod tests {
         ] {
             assert_eq!(
                 super::unpaid_words(body),
-                "You’re out of Aerolite credits. They come back when your plan resets."
+                "You’re out of Aerolite credits and extra usage. Your credits come back when your plan resets, or add more in Settings › Account › Add Extra Usage…"
             );
         }
     }

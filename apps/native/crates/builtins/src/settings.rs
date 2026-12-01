@@ -1158,6 +1158,7 @@ impl Backend {
                             | "account.portal"
                             | "account.checkout-cancel"
                             | "account.billing-refresh"
+                            | "account.extra-usage"
                     )
                 ) =>
             {
@@ -1167,6 +1168,13 @@ impl Backend {
                     Some("account.portal") => "cloudPortal".to_owned(),
                     Some("account.checkout-cancel") => "cloudCheckoutCancel".to_owned(),
                     Some("account.billing-refresh") => "cloudBilling".to_owned(),
+                    // Only when the account's billing offers extra usage.
+                    Some("account.extra-usage") => {
+                        if !self.native.facts["cloud"]["billing"]["extraPack"].is_object() {
+                            return Err("Extra usage isn’t offered.".into());
+                        }
+                        "cloudExtraUsage".to_owned()
+                    }
                     // Only a plan the account's billing offers is checked out.
                     Some("account.subscribe") => {
                         let plan = action["plan"].as_str().unwrap_or_default();
@@ -1473,6 +1481,7 @@ pub(crate) fn cloud_rows(cloud: &Value) -> Vec<Value> {
 pub(crate) fn billing_rows(billing: &Value, busy: bool) -> Vec<Value> {
     const PLAN: &str = "Plan";
     const CREDITS: &str = "Credits This Month";
+    const EXTRA: &str = "Extra Usage";
     let row = |id: &str, group: &str, label: &str, control: &str| {
         json!({"id":format!("account.{id}"),"section":"account","group":group,
             "label":label,"control":control,"disabled":busy})
@@ -1570,6 +1579,15 @@ pub(crate) fn billing_rows(billing: &Value, busy: bool) -> Vec<Value> {
             }
             rows.push(choose);
         }
+        // Extra usage kept from before (it never expires): it waits for a plan.
+        let extra = billing["extra"]["remaining"].as_u64().unwrap_or(0);
+        if extra > 0 {
+            let mut kept = row("extra", EXTRA, &credits_left(extra), "status");
+            kept["detail"] =
+                json!("Extra usage never expires. Aero uses it while you have an Aerolite plan.");
+            kept["reading"] = json!(true);
+            rows.push(kept);
+        }
         return rows;
     }
     let plan = &billing["plan"];
@@ -1608,7 +1626,12 @@ pub(crate) fn billing_rows(billing: &Value, busy: bool) -> Vec<Value> {
     );
     left["value"] = json!(format!("Resets {resets}"));
     left["meter"] = json!({"used": count("used"), "included": count("included")});
-    if count("remaining") == 0 {
+    // Extra usage Aero can spend now carries on after this month's credits.
+    let extra = &billing["extra"];
+    let extra_left = extra["remaining"].as_u64().unwrap_or(0);
+    let extra_usable = extra["usable"] == true && extra_left > 0;
+    let out = count("remaining") == 0 && !extra_usable;
+    if out {
         left["error"] = json!(format!("You’re out of credits until {resets}."));
     }
     rows.push(left);
@@ -1620,9 +1643,7 @@ pub(crate) fn billing_rows(billing: &Value, busy: bool) -> Vec<Value> {
     daily["days"] = billing["daily"].clone();
     daily["slots"] = billing["periodDays"].clone();
     rows.push(daily);
-    if count("remaining") == 0
-        && let Some(upgrade) = billing["upgrade"].as_object()
-    {
+    if out && let Some(upgrade) = billing["upgrade"].as_object() {
         let label = format!(
             "{} · {} credits a month",
             upgrade["name"].as_str().unwrap_or_default(),
@@ -1634,7 +1655,53 @@ pub(crate) fn billing_rows(billing: &Value, busy: bool) -> Vec<Value> {
             "Upgrade…",
         ));
     }
+    // Extra Usage: what is left (it never expires) and Add Extra Usage…,
+    // Stripe Checkout for packs (only on an active plan; the backend says).
+    if extra.is_object() {
+        let pack = &billing["extraPack"];
+        let mut balance = row("extra", EXTRA, &credits_left(extra_left), "status");
+        let price = pack["priceCents"].as_u64().zip(pack["credits"].as_u64());
+        balance["detail"] = json!(match price {
+            Some((cents, credits)) => format!(
+                "Never expires. Aero uses it after this month’s credits. {} for {} credits.",
+                dollars(cents),
+                pm_agents::inference::grouped(credits)
+            ),
+            None => "Never expires. Aero uses it after this month’s credits.".to_owned(),
+        });
+        balance["reading"] = json!(true);
+        if extra_left > 0 && extra["usable"] != true {
+            balance["error"] =
+                json!("Aero can use extra usage again once your payment goes through.");
+        } else if count("remaining") == 0 && extra_usable {
+            balance["value"] = json!("In use");
+        }
+        if billing["waiting"] == "extra-usage/checkout" {
+            rows.push(balance);
+            rows.push(action(
+                row(
+                    "extra-waiting",
+                    EXTRA,
+                    "Waiting for checkout in your browser…",
+                    "action",
+                ),
+                "account.checkout-cancel",
+                "Cancel",
+            ));
+        } else if pack.is_object() {
+            let mut add = action(balance, "account.extra-usage", "Add Extra Usage…");
+            add["control"] = json!("action");
+            rows.push(add);
+        } else {
+            rows.push(balance);
+        }
+    }
     rows
+}
+/// `1,250 credits left`.
+fn credits_left(credits: u64) -> String {
+    let noun = if credits == 1 { "credit" } else { "credits" };
+    format!("{} {noun} left", pm_agents::inference::grouped(credits))
 }
 /// Settings › Agents › API or Local Model, from the app's `provider` fact:
 /// what is connected (never the key), then Set Up… / Change… and Disconnect.
@@ -2104,6 +2171,103 @@ mod cloud_tests {
         assert_eq!(
             ids(&top),
             ["account.plan", "account.credits", "account.daily"]
+        );
+    }
+    /// Settings › Account's Extra Usage: what is left, that it never
+    /// expires, Add Extra Usage… while a pack is offered, and that it waits
+    /// for a plan without one.
+    #[test]
+    fn extra_usage_shows_its_balance_and_add_extra_usage() {
+        use super::billing_rows;
+        let pack = json!({"credits":1000,"priceCents":500,"maxQuantity":20});
+        // On Aerolite: its own group under the month's credits, with the button.
+        let lite = billing_rows(
+            &ready(json!({"extra":{"remaining":1250,"usable":true},"extraPack":pack})),
+            false,
+        );
+        let extra = &lite[3];
+        assert_eq!(extra["id"], "account.extra");
+        assert_eq!(extra["group"], "Extra Usage");
+        assert_eq!(extra["label"], "1,250 credits left");
+        assert_eq!(extra["control"], "action");
+        assert_eq!(extra["action"], "account.extra-usage");
+        assert_eq!(extra["actionLabel"], "Add Extra Usage…");
+        assert_eq!(
+            extra["detail"],
+            "Never expires. Aero uses it after this month’s credits. $5 for 1,000 credits."
+        );
+        assert_eq!(extra["reading"], true);
+        // None yet: still offered.
+        let none = billing_rows(
+            &ready(json!({"extra":{"remaining":0,"usable":true},"extraPack":pack})),
+            false,
+        );
+        assert_eq!(none[3]["label"], "0 credits left");
+        assert_eq!(none[3]["actionLabel"], "Add Extra Usage…");
+        // The month's credits gone but extra usage left: not out (no error,
+        // no upgrade), and the extra usage is in use.
+        let on_extra = billing_rows(
+            &ready(
+                json!({"credits":{"included":1000,"used":1000,"remaining":0},
+                "extra":{"remaining":1250,"usable":true},"extraPack":pack}),
+            ),
+            false,
+        );
+        assert!(on_extra[1].get("error").is_none());
+        assert!(on_extra.iter().all(|r| r["id"] != "account.upgrade"));
+        assert_eq!(on_extra[3]["value"], "In use");
+        // Both gone: out until the reset, the upgrade, and Add Extra Usage….
+        let out = billing_rows(
+            &ready(
+                json!({"credits":{"included":1000,"used":1000,"remaining":0},
+                "extra":{"remaining":0,"usable":true},"extraPack":pack}),
+            ),
+            false,
+        );
+        assert_eq!(out[1]["error"], "You’re out of credits until Dec 25.");
+        assert_eq!(out[3]["id"], "account.upgrade");
+        assert_eq!(out[4]["action"], "account.extra-usage");
+        // A failed payment: it waits, and nothing can be bought.
+        let due = billing_rows(
+            &ready(
+                json!({"status":"past_due","extra":{"remaining":1250,"usable":false},"extraPack":null}),
+            ),
+            false,
+        );
+        assert_eq!(due[3]["control"], "status");
+        assert!(due[3].get("action").is_none());
+        assert_eq!(
+            due[3]["error"],
+            "Aero can use extra usage again once your payment goes through."
+        );
+        // Checkout open in the browser: a quiet line with Cancel.
+        let waiting = billing_rows(
+            &ready(
+                json!({"extra":{"remaining":0,"usable":true},"extraPack":pack,
+                "waiting":"extra-usage/checkout"}),
+            ),
+            false,
+        );
+        assert_eq!(waiting[3]["control"], "status");
+        assert_eq!(waiting[4]["label"], "Waiting for checkout in your browser…");
+        assert_eq!(waiting[4]["action"], "account.checkout-cancel");
+        // A backend before extra usage: no group at all.
+        assert!(
+            billing_rows(&ready(json!({})), false)
+                .iter()
+                .all(|r| r["group"] != "Extra Usage")
+        );
+        // Without a plan, kept extra usage waits for one.
+        let free = billing_rows(
+            &ready(json!({"subscribed":false,"plan":null,"status":"canceled",
+                "extra":{"remaining":1250,"usable":false},"extraPack":null})),
+            false,
+        );
+        assert_eq!(free[1]["label"], "1,250 credits left");
+        assert_eq!(free[1]["control"], "status");
+        assert_eq!(
+            free[1]["detail"],
+            "Extra usage never expires. Aero uses it while you have an Aerolite plan."
         );
     }
 }

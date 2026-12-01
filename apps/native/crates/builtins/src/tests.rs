@@ -5052,6 +5052,52 @@ fn powermove_account_rows_and_actions_reach_the_app_through_settings() {
         assert!(backend.native.platform.is_empty());
     }
 }
+/// Settings › Account › Add Extra Usage…: the button reaches the app's
+/// Checkout command only while the account's billing offers a pack.
+#[test]
+fn add_extra_usage_reaches_the_app_only_while_a_pack_is_offered() {
+    let actor = actor();
+    let identity = pm_surface::host_api::Identity {
+        realm: "settings".into(),
+        generation: 1,
+        project: "synthetic".into(),
+    };
+    let mut backend = data::Backend::new(actor.handle(), identity, "settings", false).unwrap();
+    let billing = json!({"state":"ready","subscribed":true,
+        "plan":{"id":"aerolite","name":"Aerolite","priceCents":999},"status":"active",
+        "cancelAtPeriodEnd":false,"credits":{"included":1000,"used":1000,"remaining":0},
+        "resets":"Dec 25","periodDays":30,"daily":[],"plans":[],"upgrade":null,
+        "extra":{"remaining":0,"usable":true},
+        "extraPack":{"credits":1000,"priceCents":500,"maxQuantity":20},"waiting":null,"error":null});
+    backend.native.facts = json!({"cloud":{"revision":4,"signedIn":true,"identity":"@maker",
+        "email":"person@example.com","rememberInstalls":false,"billing":billing}});
+    let publication = backend.settings_snapshot().unwrap();
+    let row = publication["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["id"] == "account.extra")
+        .cloned()
+        .unwrap();
+    assert_eq!(row["actionLabel"], "Add Extra Usage…");
+    let press = json!({"revision":publication["revision"],
+        "action":{"type":"row","id":"account.extra","action":"account.extra-usage"}});
+    backend.native.platform.clear();
+    backend.native_command("panel.settings", &press).unwrap();
+    assert_eq!(
+        backend.native.platform,
+        [("command".to_owned(), json!({ "name": "cloudExtraUsage" }))]
+    );
+    // No pack offered (a failed payment, or extra usage not sold): refused.
+    backend.native.facts["cloud"]["billing"]["extraPack"] = Value::Null;
+    backend.native.facts["cloud"]["revision"] = json!(5);
+    let publication = backend.settings_snapshot().unwrap();
+    let press = json!({"revision":publication["revision"],
+        "action":{"type":"row","id":"account.extra","action":"account.extra-usage"}});
+    backend.native.platform.clear();
+    assert!(backend.native_command("panel.settings", &press).is_err());
+    assert!(backend.native.platform.is_empty());
+}
 /// Settings › General › Timeline › Hover to Scrub: the app's skimming choice
 /// (View ▸ Skimming), on until turned off, shown with or without a project,
 /// written through the app, and republished when the menu changes it.
