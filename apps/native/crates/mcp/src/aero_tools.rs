@@ -1793,4 +1793,37 @@ mod tests {
         }
         assert_eq!(fixture.host.lock().unwrap().revision(&fixture.project).unwrap(), revision);
     }
+
+    /// Aero's edit video cut is one checked edit: the clip closes up, the
+    /// composition (which the clip filled) gets shorter, the check finds no
+    /// new blank frames, and one Undo restores everything.
+    #[test]
+    fn aero_cuts_ranges_in_one_checked_edit_and_one_undo() {
+        let fixture = fixture();
+        {
+            let mut host = fixture.host.lock().unwrap();
+            let revision = host.revision(&fixture.project).unwrap();
+            host.apply_commands(&fixture.project, vec![pm_kernel::MediaCommand::AddAsset{
+                asset_id:"a".into(),
+                asset:pm_model::json::parse(r#"{"id":"a","name":"Talk","kind":"video","dur":30,"w":640,"h":360,"persisted":true,"sourcePath":"/synthetic/talk.mp4"}"#).unwrap()}.into()],
+                "Synthetic fixture", pm_kernel::Origin::Mcp, revision, 1).unwrap();
+        }
+        let mut seed = McpSession::new(fixture.host.clone());
+        seed.dispatch("start_session", &json!({"prompt":"Seed"})).unwrap();
+        seed.dispatch("apply_commands", &json!({"commands":[{"type":"add_layer","id":"talk",
+            "layerType":"video","name":"Talk","from":0,"duration":4,
+            "content":{"asset":"a","trim":0,"speed":1,"embeddedAudio":false}}]})).unwrap();
+        seed.finish(true).unwrap();
+        let read = || fixture.host.lock().unwrap().read_document(&fixture.project).unwrap();
+        let before = read();
+        let revision = fixture.host.lock().unwrap().revision(&fixture.project).unwrap();
+        let mut tools = tools(&fixture);
+        let cut = call(&mut tools, "edit", "video", Some(revision),
+            json!({"operation":"cut","layerId":"talk","ranges":[[1,1.5],[1.51,2]]})).unwrap();
+        assert_eq!(cut["clip"]["cut"], json!([[1.0, 2.0]]), "{cut}");
+        assert_eq!(read()["dur"], 3.0);
+        fixture.host.lock().unwrap().undo(&fixture.project, pm_kernel::Origin::Interface, 0).unwrap();
+        let after = read();
+        assert_eq!((&after["layers"], &after["dur"]), (&before["layers"], &before["dur"]));
+    }
 }

@@ -246,6 +246,12 @@ pub trait Speech: Send + Sync {
     /// transcribes, then `{status:"done", command}` with the `add_captions`
     /// command the session applies in its own transaction.
     fn captions(&self, snapshot: &FrozenProject, args: &Value, owner: u32) -> Result<Value>;
+    /// The word spans (composition seconds) of a finished transcript of what
+    /// layer `layer` plays now, so a cut keeps off them; None when none is
+    /// ready.
+    fn words(&self, _snapshot: &FrozenProject, _layer: &str) -> Option<Vec<(f64, f64)>> {
+        None
+    }
 }
 /// Reads the durable agent thread archive, whose format the app owns.
 pub trait ThreadArchive: Send + Sync {
