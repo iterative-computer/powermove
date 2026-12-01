@@ -261,6 +261,20 @@ pub struct OpenArgs<'a> {
     pub inputs_durable: bool,
     /// The host stores every image under [`image_name`] before handing it in.
     pub image_store: bool,
+    /// With `image_store`: the newest images the session keeps.
+    pub image_window: ImageWindow,
+}
+
+/// The newest images a session with an image store keeps, outside the open
+/// turn's, which are always kept (`fx_core.h`, `fx_session_open_args`).
+/// Older images keep only their names; a request carries a short note in
+/// their place. Zero picks the core's default (4096 images, 512 MiB), which
+/// is also the most it keeps.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ImageWindow {
+    pub images: u64,
+    /// Raw (not base64) image bytes.
+    pub bytes: u64,
 }
 
 /// What a runtime is made with. Empty strings and zero limits pick the
@@ -1777,6 +1791,8 @@ impl Runtime {
                 },
                 len: args.checkpoint.len(),
             },
+            image_window_images: args.image_window.images,
+            image_window_bytes: args.image_window.bytes,
         };
         let mut request = 0u64;
         // SAFETY: raw and request are valid for the call; the core copies.
@@ -2098,7 +2114,7 @@ mod tests {
         assert_eq!(size_of::<sys::fx_host>(), 40);
         assert_eq!(size_of::<sys::fx_config>(), 176);
         assert_eq!(size_of::<sys::fx_runtime_info>(), 32);
-        assert_eq!(size_of::<sys::fx_session_open_args>(), 56);
+        assert_eq!(size_of::<sys::fx_session_open_args>(), 72);
         assert_eq!(size_of::<sys::fx_event>(), 160);
         assert_eq!(size_of::<sys::fx_usage>(), 56);
         assert_eq!(size_of::<sys::fx_fetch_request>(), 104);

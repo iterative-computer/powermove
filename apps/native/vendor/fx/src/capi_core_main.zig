@@ -212,7 +212,15 @@ pub const SessionOpenArgs = extern struct {
     session_id: Str,
     journal_json: Str,
     checkpoint: Bytes,
+    /// V3: the newest images the session keeps with an image store, 0 for
+    /// the core's default (`session_codec.ImageWindow`).
+    image_window_images: u64 = 0,
+    image_window_bytes: u64 = 0,
 };
+
+/// The header's FX_SESSION_OPEN_ARGS_SIZE_V2: a host built before the image
+/// window passes this much.
+const session_open_args_size_v2: usize = 56;
 
 pub const Image = extern struct {
     mime: Str,
@@ -288,7 +296,8 @@ comptime {
     std.debug.assert(@sizeOf(Host) == 40);
     std.debug.assert(@sizeOf(Config) == 176);
     std.debug.assert(@sizeOf(RuntimeInfo) == 32);
-    std.debug.assert(@sizeOf(SessionOpenArgs) == 56);
+    std.debug.assert(@offsetOf(SessionOpenArgs, "image_window_images") == session_open_args_size_v2);
+    std.debug.assert(@sizeOf(SessionOpenArgs) == 72);
     std.debug.assert(@sizeOf(Event) == 160);
     std.debug.assert(@sizeOf(FetchRequest) == 104);
     std.debug.assert(@sizeOf(ToolDesc) == 56);
@@ -3089,7 +3098,7 @@ fn outU64(address: usize) ?*u64 {
 
 export fn fx_session_open(handle: u64, args_ptr: ?*align(1) const SessionOpenArgs, request_out: ?*align(1) u64) callconv(.c) Status {
     const request = outU64(@intFromPtr(request_out)) orelse return FX_E_INVALID;
-    const args = readSized(SessionOpenArgs, args_ptr, @sizeOf(SessionOpenArgs)) catch |err| return sizedStatus(err);
+    const args = readSized(SessionOpenArgs, args_ptr, session_open_args_size_v2) catch |err| return sizedStatus(err);
     return hostCall(handle, .{ args, request }, sessionOpenBody);
 }
 
@@ -3104,15 +3113,18 @@ fn sessionOpenBody(runtime: ?*Runtime, a: anytype) Status {
     if (args.flags & ~(FX_OPEN_INPUTS_DURABLE | FX_OPEN_IMAGE_STORE) != 0) return FX_E_UNSUPPORTED;
     const journal = args.journal_json.slice() orelse return FX_E_INVALID;
     const checkpoint = args.checkpoint.slice() orelse return FX_E_INVALID;
-    // A journal, a checkpoint and the store flags need a journaled session.
+    // A journal, a checkpoint and the store flags need a journaled session;
+    // an image window needs an image store.
     if (!self.journaled and (journal.len > 0 or checkpoint.len > 0 or args.flags != 0)) return FX_E_INVALID;
+    const windowed = args.image_window_images != 0 or args.image_window_bytes != 0;
+    if (windowed and args.flags & FX_OPEN_IMAGE_STORE == 0) return FX_E_INVALID;
     if (journal.len > core.agent_checkpoint.max_checkpoint_bytes or checkpoint.len > core.agent_checkpoint.max_checkpoint_bytes) return FX_E_TOO_LARGE;
     if (self.session == .opening or self.session == .open) return FX_E_STATE;
     // The journal and the checkpoint cross as raw bytes beside the frame.
     var attachments: Attachments = .{};
     var params: ?[]u8 = null;
     if (self.journaled) {
-        params = journalOpenParams(self, journal, checkpoint, args.flags, &attachments) catch |err| {
+        params = journalOpenParams(self, journal, checkpoint, args, &attachments) catch |err| {
             self.dropAttachments(attachments.slice());
             return switch (err) {
                 error.OutOfMemory => FX_E_OOM,
@@ -3159,16 +3171,25 @@ fn sessionOpenBody(runtime: ?*Runtime, a: anytype) Status {
 }
 
 /// libfx/journal_open's params after the session id: `"inputsDurable":..,
-/// "imageStore":..,"journalAttachment":N,"snapshotAttachment":N`, without
-/// braces. Attaches the journal and the checkpoint.
-fn journalOpenParams(self: *Runtime, journal: []const u8, checkpoint: []const u8, flags: u32, attachments: *Attachments) error{ OutOfMemory, TooLarge, Busy, Failed }![]u8 {
+/// "imageStore":..,"imageWindow":{..},"journalAttachment":N,
+/// "snapshotAttachment":N`, without braces. Attaches the journal and the
+/// checkpoint. The window names only the limits the host set; libfx keeps
+/// its default for the others and caps each at it.
+fn journalOpenParams(self: *Runtime, journal: []const u8, checkpoint: []const u8, args: SessionOpenArgs, attachments: *Attachments) error{ OutOfMemory, TooLarge, Busy, Failed }![]u8 {
     var out: std.Io.Writer.Allocating = .init(alloc_c);
     defer out.deinit();
     const w = &out.writer;
     w.print("\"inputsDurable\":{s},\"imageStore\":{s}", .{
-        if (flags & FX_OPEN_INPUTS_DURABLE != 0) "true" else "false",
-        if (flags & FX_OPEN_IMAGE_STORE != 0) "true" else "false",
+        if (args.flags & FX_OPEN_INPUTS_DURABLE != 0) "true" else "false",
+        if (args.flags & FX_OPEN_IMAGE_STORE != 0) "true" else "false",
     }) catch return error.OutOfMemory;
+    if (args.image_window_images != 0 or args.image_window_bytes != 0) {
+        w.writeAll(",\"imageWindow\":{") catch return error.OutOfMemory;
+        if (args.image_window_images != 0) w.print("\"images\":{d}", .{args.image_window_images}) catch return error.OutOfMemory;
+        if (args.image_window_images != 0 and args.image_window_bytes != 0) w.writeAll(",") catch return error.OutOfMemory;
+        if (args.image_window_bytes != 0) w.print("\"bytes\":{d}", .{args.image_window_bytes}) catch return error.OutOfMemory;
+        w.writeAll("}") catch return error.OutOfMemory;
+    }
     const parts = [_]struct { []const u8, []const u8 }{ .{ "journalAttachment", journal }, .{ "snapshotAttachment", checkpoint } };
     for (parts) |part| {
         if (part[1].len == 0) continue;

@@ -2,8 +2,8 @@
 //! survives `kill -9` of its host mid-turn. A new runtime opens it, reports
 //! the open turn and the call that may have half-run, resumes without running
 //! that call again, and dedups a retried id; a checkpoint reopens it; an
-//! image store's images are staged when the journal names them; a second
-//! writer is fenced.
+//! image store's images are staged when the journal names them, only those
+//! its image window keeps; a second writer is fenced.
 
 mod support;
 
@@ -16,7 +16,8 @@ use std::time::{Duration, Instant};
 
 use pm_aero_core::journal::{JournalWriter, SessionFolder, StoreError};
 use pm_aero_core::{
-    Host, Image, Input, JournalAppend, OpenArgs, Runtime, StopReason, Tool, ToolLease, sys,
+    Host, Image, ImageWindow, Input, JournalAppend, OpenArgs, Runtime, StopReason, Tool,
+    ToolLease, sys,
 };
 use support::{
     Driver, Model, Reply, Seen, VISION_CATALOG, config, on_worker, sse_text, sse_tool_calls,
@@ -448,6 +449,151 @@ fn a_journal_naming_stored_images_opens_once_they_are_staged() {
         let request = driver.runtime.open(&args).expect("open again");
         let event = opened(&mut driver, request);
         assert!(matches!(event, Seen::Opened { turns: 1, .. }), "{event:?}");
+        driver.runtime.close();
+        host.writer.stop();
+        let _ = std::fs::remove_dir_all(&dir);
+    });
+}
+
+/// A distinct valid PNG: the pixel, padded after IEND with `seed`.
+fn pixel(seed: u8) -> Vec<u8> {
+    let mut png = include_bytes!("support/pixel.png").to_vec();
+    png.extend(std::iter::repeat_n(seed, 64));
+    png
+}
+
+fn base64_of(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in bytes.chunks(3) {
+        let n = (chunk[0] as u32) << 16
+            | (*chunk.get(1).unwrap_or(&0) as u32) << 8
+            | *chunk.get(2).unwrap_or(&0) as u32;
+        for i in 0..4 {
+            out.push(if i <= chunk.len() {
+                TABLE[(n >> (18 - 6 * i) & 63) as usize] as char
+            } else {
+                '='
+            });
+        }
+    }
+    out
+}
+
+/// The image window the host sets keeps the newest images of the history and
+/// every image of the running turn; an older one leaves the request with a
+/// note in its place. Reopened, the session asks only for the images its
+/// window keeps, and continues.
+#[test]
+fn the_image_window_keeps_the_newest_images_live_and_on_reopen() {
+    if std::env::var(CHILD).is_ok() {
+        return;
+    }
+    on_worker(|| {
+        if !pm_aero_core::available() {
+            return;
+        }
+        let dir = scratch("window");
+        let window = ImageWindow {
+            images: 2,
+            bytes: 0,
+        };
+        let bodies = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen = bodies.clone();
+        let model: Model = Arc::new(move |call| {
+            seen.lock().unwrap().push(call.body.clone());
+            Reply::Sse(sse_text("seen"))
+        });
+        let (mut driver, host) = start(&dir, model.clone(), None);
+        let request = driver
+            .runtime
+            .open(&OpenArgs {
+                image_store: true,
+                inputs_durable: true,
+                image_window: window,
+                ..OpenArgs::default()
+            })
+            .expect("open");
+        assert!(matches!(opened(&mut driver, request), Seen::Opened { .. }));
+        let images: Vec<Vec<u8>> = (1..=5).map(pixel).collect();
+        let names: Vec<String> = images
+            .iter()
+            .map(|png| host.writer.folder().put_image(png).expect("store"))
+            .collect();
+        for (index, png) in images[..4].iter().enumerate() {
+            let image = [Image {
+                mime: "image/png",
+                data: png,
+            }];
+            let turn = driver
+                .runtime
+                .prompt_input(
+                    &Input {
+                        text: "and this one?",
+                        images: &image,
+                    },
+                    &format!("m-{index}"),
+                )
+                .expect("prompt");
+            assert_eq!(turn_end(&mut driver, turn), StopReason::EndTurn);
+        }
+        let last = bodies.lock().unwrap().last().cloned().unwrap();
+        let sent = |body: &str, png: &[u8]| body.contains(&base64_of(png));
+        // History [1, 2, 3] keeps 2 and 3; the running turn's 4 always goes.
+        assert!(!sent(&last, &images[0]), "the oldest image left the request");
+        assert!(sent(&last, &images[1]) && sent(&last, &images[2]) && sent(&last, &images[3]));
+        assert!(
+            last.contains("is no longer in this session"),
+            "a note stands in for the image that left"
+        );
+        let settle = Instant::now() + Duration::from_millis(300);
+        while Instant::now() < settle {
+            driver.pump(10);
+        }
+        driver.runtime.close();
+        host.writer.stop();
+        drop(host);
+
+        // Reopened with the window: it asks for the two it keeps, 3 and 4.
+        let stored = SessionFolder::load(&dir).expect("load");
+        let (mut driver, host) = start(&dir, model, None);
+        let args = OpenArgs {
+            journal_json: &stored.journal_json,
+            checkpoint: &stored.checkpoint,
+            image_store: true,
+            inputs_durable: true,
+            image_window: window,
+            ..OpenArgs::default()
+        };
+        let request = driver.runtime.open(&args).expect("open");
+        let Seen::ImagesNeeded { names: mut needed, .. } = opened(&mut driver, request) else {
+            panic!("the reopen needs the window's images: {:#?}", driver.seen)
+        };
+        needed.sort();
+        let mut kept = vec![names[2].clone(), names[3].clone()];
+        kept.sort();
+        assert_eq!(needed, kept, "only the images the window keeps are staged");
+        let batch: Vec<(String, Vec<u8>)> = needed
+            .iter()
+            .map(|name| (name.clone(), SessionFolder::image(&dir, name).unwrap()))
+            .collect();
+        let batch: Vec<(&str, &[u8])> = batch.iter().map(|(n, b)| (n.as_str(), b.as_slice())).collect();
+        let staged = driver.runtime.stage_images(&batch).expect("stage");
+        driver.until(20, |e| matches!(e, Seen::RequestDone { request, .. } if *request == staged));
+        let request = driver.runtime.open(&args).expect("open again");
+        assert!(matches!(opened(&mut driver, request), Seen::Opened { turns: 4, .. }));
+        let image = [Image {
+            mime: "image/png",
+            data: &images[4],
+        }];
+        let turn = driver
+            .runtime
+            .prompt_input(&Input { text: "and now?", images: &image }, "m-5")
+            .expect("prompt after reopen");
+        assert_eq!(turn_end(&mut driver, turn), StopReason::EndTurn);
+        let last = bodies.lock().unwrap().last().cloned().unwrap();
+        assert!(!sent(&last, &images[1]), "the window moved on after the reopen");
+        assert!(sent(&last, &images[2]) && sent(&last, &images[3]) && sent(&last, &images[4]));
         driver.runtime.close();
         host.writer.stop();
         let _ = std::fs::remove_dir_all(&dir);
