@@ -591,8 +591,18 @@ typedef struct fx_session_open_args {
   fx_str session_id;     /* FX_MAX_SESSION_ID; empty: the core makes one */
   fx_str journal_json;   /* stored journal events after the checkpoint, a JSON array, oldest first; may be empty */
   fx_bytes checkpoint;   /* the stored checkpoint's bytes, or empty */
+  /* V3. The image window, with FX_OPEN_IMAGE_STORE only (else FX_E_INVALID):
+   * the session keeps its newest images, at most image_window_images of
+   * them holding at most image_window_bytes raw bytes; older ones keep only
+   * their names, and a request carries a short note in their place. The open
+   * turn's images are always kept, outside the window. An open applies it to
+   * a reopened journal too, so it stages only the images the window keeps.
+   * 0 picks the core's default (4096 images, 512 MiB), the most it keeps. */
+  uint64_t image_window_images;
+  uint64_t image_window_bytes;
 } fx_session_open_args;
 #define FX_SESSION_OPEN_ARGS_SIZE_V2 56u
+#define FX_SESSION_OPEN_ARGS_SIZE_V3 72u
 
 /* WORKER. Opens the runtime's one session. Everything args names is copied.
  * Terminal event for *request: FX_EVENT_SESSION_OPENED,
