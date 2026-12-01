@@ -581,16 +581,19 @@ releaseDate: '2026-11-27T09:30:00.000Z'
         binary = self.root / "powermove-native"
         binary.write_bytes(bytes.fromhex("cffaedfe") + b"synthetic native binary")
         binary.chmod(0o755)
-        with patch.object(package, "macos"), patch.dict(os.environ, {}, clear=True):
+        with patch.object(package, "macos"), patch.dict(os.environ, {}, clear=True), \
+                patch.object(package, "has_rust_line_tables", return_value=True):
             calls = []
             out_fallback = self.root / "symbols-fallback"
             package.symbols(binary, out_fallback, "2.0.6", "2.0.6", run=calls.append)
             self.assertEqual(len(calls), 1)
             self.assertEqual(calls[0][0], "dsymutil")
 
-            packed = self.root / "powermove-native.dSYM"
+            # Cargo links the packed dSYM beside the binary from deps/.
+            packed = self.root / "deps/powermove_native-0123.dSYM"
             (packed / "Contents/Resources/DWARF").mkdir(parents=True)
             (packed / "Contents/Resources/DWARF/powermove-native").write_bytes(b"packed dwarf")
+            (self.root / "powermove-native.dSYM").symlink_to(packed)
             calls.clear()
             out_packed = self.root / "symbols-packed"
             package.symbols(binary, out_packed, "2.0.6", "2.0.6", run=calls.append)
@@ -599,6 +602,17 @@ releaseDate: '2026-11-27T09:30:00.000Z'
                 (out_packed / "powermove-native.dSYM/Contents/Resources/DWARF/powermove-native").read_bytes(),
                 b"packed dwarf",
             )
+
+    def test_symbols_refuses_a_dsym_without_rust_line_tables(self):
+        binary = self.root / "powermove-native"
+        binary.write_bytes(bytes.fromhex("cffaedfe") + b"synthetic native binary")
+        binary.chmod(0o755)
+        with patch.object(package, "macos"), patch.dict(os.environ, {}, clear=True), \
+                patch.object(package, "has_rust_line_tables", return_value=False):
+            with self.assertRaisesRegex(ValueError, "no Rust line tables"):
+                package.symbols(binary, self.root / "symbols", "2.0.6", "2.0.6", run=lambda _: None)
+            package.symbols(binary, self.root / "symbols-debug", "2.0.6", "2.0.6",
+                            run=lambda _: None, line_tables=False)
 
     def test_default_bundle_does_not_embed_codex_or_claude_runtimes(self):
         # Verified directly on PackagingTests helper conventions via package.bundle.
