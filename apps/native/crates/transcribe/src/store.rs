@@ -8,7 +8,10 @@
 //!
 //! A model becomes visible only by renaming its finished partial folder into
 //! place. Downloads run the system curl (no configuration, no credentials) on
-//! a worker; `status` never waits on them.
+//! a worker; `status` never waits on them. A file another app already has
+//! ([`crate::found`]) is cloned in place of its download and checked the same
+//! way: its own SHA-256, on our clone.
+use crate::found::{self, Places};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -21,7 +24,7 @@ use std::{
         Arc, Condvar, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
@@ -109,7 +112,17 @@ struct State {
     partial: BTreeMap<String, u64>,
     /// Why the last automatic choice of active model wasn't saved.
     settings_error: Option<String>,
+    /// Models another app already has, by id: the app's name.
+    found: BTreeMap<String, &'static str>,
+    /// Copies that failed verification: never offered again.
+    rejected: BTreeSet<PathBuf>,
+    /// When the other apps' folders were last looked at (`None`: never, or
+    /// a look is under way).
+    scanned: Option<Instant>,
+    scanning: bool,
 }
+/// How long a look at the other apps' folders stands before `status` looks again.
+const RESCAN: Duration = Duration::from_secs(20);
 /// The models folder. Clone freely; all clones share one state.
 #[derive(Clone)]
 pub struct Store {
@@ -119,6 +132,8 @@ pub struct Store {
     /// Signalled under `state` whenever a download worker finishes.
     finished: Arc<Condvar>,
     changed: Arc<dyn Fn() + Send + Sync>,
+    /// Where other apps keep models; `None` looks nowhere.
+    places: Arc<Option<Places>>,
 }
 fn size_of(path: &Path) -> Option<u64> {
     std::fs::metadata(path)
@@ -144,6 +159,7 @@ impl Store {
             })),
             finished: Arc::new(Condvar::new()),
             changed,
+            places: Arc::new(None),
         };
         let unopened =
             |e: std::io::Error| format!("The transcription models folder couldn’t be opened: {e}");
@@ -189,6 +205,59 @@ impl Store {
         }
         drop(state);
         Ok(store)
+    }
+    /// Also offers the models other apps keep in `places` (looked at on a
+    /// worker, now and whenever `status` finds the last look stale).
+    pub fn finding(mut self, places: Option<Places>) -> Self {
+        self.places = Arc::new(places);
+        self.rescan();
+        self
+    }
+    /// Looks at the other apps' folders on a worker; `changed` runs after.
+    fn rescan(&self) {
+        if self.places.is_none() {
+            return;
+        }
+        {
+            let mut state = self.state.lock().unwrap();
+            if state.scanning {
+                return;
+            }
+            state.scanning = true;
+        }
+        let store = self.clone();
+        let spawned = std::thread::Builder::new()
+            .name("pm-transcription-find".into())
+            .spawn(move || {
+                let rejected = store.state.lock().unwrap().rejected.clone();
+                let found: BTreeMap<String, &'static str> = store
+                    .models
+                    .iter()
+                    .filter_map(|m| Some((m.id.clone(), store.find(m, &rejected)?.app)))
+                    .collect();
+                let mut state = store.state.lock().unwrap();
+                let moved = state.found != found;
+                state.found = found;
+                state.scanning = false;
+                state.scanned = Some(Instant::now());
+                drop(state);
+                if moved {
+                    (store.changed)();
+                }
+            });
+        if spawned.is_err() {
+            self.state.lock().unwrap().scanning = false;
+        }
+    }
+    /// Another app's copy of every file `model` needs (the first file's app).
+    fn find(&self, model: &Model, rejected: &BTreeSet<PathBuf>) -> Option<found::Found> {
+        let places = self.places.as_ref().as_ref()?;
+        let mut first = None;
+        for file in &model.files {
+            let found = places.find(file, rejected)?;
+            first.get_or_insert(found);
+        }
+        first
     }
     pub fn root(&self) -> &Path {
         &self.root
@@ -268,6 +337,13 @@ impl Store {
     }
     /// Main's `TranscriptionStatus`: every catalog model and its state.
     pub fn status(&self) -> Value {
+        let stale = {
+            let state = self.state.lock().unwrap();
+            state.scanned.is_some_and(|at| at.elapsed() > RESCAN)
+        };
+        if stale {
+            self.rescan();
+        }
         let state = self.state.lock().unwrap();
         let mut storage = 0;
         let models: Vec<Value> = self
@@ -297,6 +373,9 @@ impl Store {
                         storage += partial;
                         info["downloadedBytes"] = json!(partial);
                         info["progress"] = json!((partial as f64 / size.max(1) as f64).min(1.));
+                    }
+                    if let Some(app) = state.found.get(&m.id) {
+                        info["foundIn"] = json!(app);
                     }
                 }
                 info
@@ -513,6 +592,8 @@ impl Store {
         self.reselect(&mut state);
         drop(state);
         (self.changed)();
+        // Another app's copy may be on offer again.
+        self.rescan();
         removed.map_err(|e| format!("The model couldn’t be removed: {e}"))
     }
     fn fetch(
@@ -525,8 +606,22 @@ impl Store {
         std::fs::create_dir_all(&partial).map_err(|e| e.to_string())?;
         let have = self.partial_size(model);
         received.store(have, Ordering::Relaxed);
-        let needed = model.size().saturating_sub(have);
-        if free_bytes(&self.root).is_some_and(|free| free < needed + DISK_HEADROOM) {
+        let rejected = self.state.lock().unwrap().rejected.clone();
+        let places = self.places.as_ref().as_ref();
+        let found: BTreeMap<&str, found::Found> = model
+            .files
+            .iter()
+            .filter(|f| size_of(&partial.join(&f.name)) != Some(f.size))
+            .filter_map(|f| Some((f.name.as_str(), places?.find(f, &rejected)?)))
+            .collect();
+        // A clone takes no space; only what comes over the network needs room.
+        let local: u64 = found
+            .keys()
+            .filter_map(|n| model.files.iter().find(|f| f.name == *n))
+            .map(|f| f.size)
+            .sum();
+        let needed = model.size().saturating_sub(have).saturating_sub(local);
+        if needed > 0 && free_bytes(&self.root).is_some_and(|free| free < needed + DISK_HEADROOM) {
             return Err(format!(
                 "Not enough disk space. {} needs {} free.",
                 model.name,
@@ -536,10 +631,16 @@ impl Store {
         let mut before = 0;
         for file in &model.files {
             let done = partial.join(&file.name);
+            let part = partial.join(format!("{}.part", file.name));
             if size_of(&done) != Some(file.size) {
-                let part = partial.join(format!("{}.part", file.name));
-                self.fetch_file(file, &part, received, before, cancel)?;
-                std::fs::rename(&part, &done).map_err(|e| e.to_string())?;
+                if let Some(found) = found.get(file.name.as_str()) {
+                    self.adopt(model, file, found, &done, received, before, cancel)?;
+                    // What arrived of an earlier download is ours and not needed now.
+                    let _ = std::fs::remove_file(&part);
+                } else {
+                    self.fetch_file(file, &part, received, before, cancel)?;
+                    std::fs::rename(&part, &done).map_err(|e| e.to_string())?;
+                }
             }
             before += file.size;
             received.store(before, Ordering::Relaxed);
@@ -560,6 +661,57 @@ impl Store {
         let target = self.model_dir(&model.id);
         let _ = std::fs::remove_dir_all(&target);
         std::fs::rename(&partial, &target).map_err(|e| e.to_string())
+    }
+    /// Clones another app's copy into `done` (beside it first) and checks the
+    /// clone. A copy that doesn't match is never offered again, and only our
+    /// clone is removed.
+    #[allow(clippy::too_many_arguments)]
+    fn adopt(
+        &self,
+        model: &Model,
+        file: &File,
+        found: &found::Found,
+        done: &Path,
+        received: &AtomicU64,
+        before: u64,
+        cancel: &AtomicBool,
+    ) -> Result<(), String> {
+        let staged = done.with_file_name(format!("{}.found", file.name));
+        let _ = std::fs::remove_file(&staged);
+        let unusable = |why: String| {
+            format!(
+                "{}’s copy of {} couldn’t be used ({why}). Download it instead.",
+                found.app, model.name
+            )
+        };
+        if let Err(e) = found::take(&found.path, &staged) {
+            let _ = std::fs::remove_file(&staged);
+            self.reject(&found.path);
+            return Err(unusable(e.to_string()));
+        }
+        let progress = |n: u64| {
+            received.store(before + n, Ordering::Relaxed);
+            (self.changed)();
+        };
+        match verify_with(file, &staged, cancel, progress) {
+            Ok(()) => std::fs::rename(&staged, done).map_err(|e| e.to_string()),
+            Err(e) if e == CANCELLED => Err(e),
+            Err(_) => {
+                self.reject(&found.path);
+                Err(format!(
+                    "{}’s copy of {} isn’t the same model. Download it instead.",
+                    found.app, model.name
+                ))
+            }
+        }
+    }
+    fn reject(&self, path: &Path) {
+        let mut state = self.state.lock().unwrap();
+        state.rejected.insert(path.to_owned());
+        state.found.clear();
+        state.scanned = None;
+        drop(state);
+        self.rescan();
     }
     fn fetch_file(
         &self,
@@ -644,7 +796,18 @@ impl Store {
     }
 }
 fn verify(file: &File, part: &Path, cancel: &AtomicBool) -> Result<(), String> {
+    verify_with(file, part, cancel, |_| {})
+}
+/// Its size and SHA-256 are the catalog's, or `part` (always ours) is removed.
+/// `progress` hears the bytes read, at most every 64 MiB.
+fn verify_with(
+    file: &File,
+    part: &Path,
+    cancel: &AtomicBool,
+    progress: impl Fn(u64),
+) -> Result<(), String> {
     let mut hash = Sha256::new();
+    let mut read = 0u64;
     let mut input = std::fs::File::open(part).map_err(|e| e.to_string())?;
     let mut buf = vec![0; 1 << 20];
     loop {
@@ -656,6 +819,10 @@ fn verify(file: &File, part: &Path, cancel: &AtomicBool) -> Result<(), String> {
             break;
         }
         hash.update(&buf[..n]);
+        read += n as u64;
+        if read % (64 << 20) < n as u64 {
+            progress(read);
+        }
     }
     if size_of(part) != Some(file.size) || format!("{:x}", hash.finalize()) != file.sha256 {
         let _ = std::fs::remove_file(part);
@@ -925,6 +1092,201 @@ mod tests {
                 .unwrap()
                 .starts_with("Transcription settings couldn’t be saved")
         );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    /// Bytes of `path` no other file shares (APFS `ATTR_CMNEXT_PRIVATESIZE`):
+    /// none for a fresh clone, all of them for a copy.
+    fn private_bytes(path: &Path) -> u64 {
+        use std::os::unix::ffi::OsStrExt;
+        #[repr(C)]
+        struct Request {
+            bitmapcount: u16,
+            reserved: u16,
+            common: u32,
+            volume: u32,
+            dir: u32,
+            file: u32,
+            extended: u32,
+        }
+        #[repr(C, packed(4))]
+        struct Reply {
+            length: u32,
+            returned: [u32; 5],
+            private: u64,
+        }
+        let mut request = Request {
+            bitmapcount: 5,
+            reserved: 0,
+            common: 0x8000_0000, // ATTR_CMN_RETURNED_ATTRS
+            volume: 0,
+            dir: 0,
+            file: 0,
+            extended: 0x0000_0008, // ATTR_CMNEXT_PRIVATESIZE
+        };
+        let mut reply = Reply {
+            length: 0,
+            returned: [0; 5],
+            private: u64::MAX,
+        };
+        let c = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+        // SAFETY: the buffers are ours and sized as passed.
+        let done = unsafe {
+            libc::getattrlist(
+                c.as_ptr(),
+                (&raw mut request).cast(),
+                (&raw mut reply).cast(),
+                std::mem::size_of::<Reply>(),
+                0x0000_0020, // FSOPT_ATTR_CMN_EXTENDED
+            )
+        };
+        assert_eq!(done, 0, "{}", std::io::Error::last_os_error());
+        let returned = reply.returned;
+        assert_eq!(returned[4] & 8, 8, "private size not reported");
+        reply.private
+    }
+    /// What a person sees of another app's file: its bytes, size, time and mode.
+    fn fingerprint(path: &Path) -> (String, u64, std::time::SystemTime, u32) {
+        use std::os::unix::fs::PermissionsExt;
+        let meta = std::fs::metadata(path).unwrap();
+        (
+            format!("{:x}", Sha256::digest(std::fs::read(path).unwrap())),
+            meta.len(),
+            meta.modified().unwrap(),
+            meta.permissions().mode(),
+        )
+    }
+    fn hex_home(root: &Path, model: &Model, bytes: &[u8]) -> (PathBuf, PathBuf) {
+        let home = root.join("home");
+        let folder = home.join("Library/Application Support/hex/models");
+        std::fs::create_dir_all(&folder).unwrap();
+        let theirs = folder.join(&model.files[0].name);
+        std::fs::write(&theirs, bytes).unwrap();
+        (home, theirs)
+    }
+    fn places_in(home: &Path) -> Option<Places> {
+        let home = home.to_owned();
+        Places::with_env(move |name| (name == "HOME").then(|| home.clone().into()))
+    }
+    fn wait_found(store: &Store) -> Value {
+        for _ in 0..500 {
+            let status = store.status();
+            if status["models"][0]["foundIn"].is_string() {
+                return status;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("never found: {}", store.status());
+    }
+    /// A model Hex already has is offered, then cloned (sharing its blocks)
+    /// and checked; Hex's file stays exactly as it was, through our delete too.
+    #[test]
+    fn another_apps_model_is_cloned_and_verified_and_left_alone() {
+        let root = scratch("found-clone");
+        let bytes: Vec<u8> = (0..8u32 << 20).map(|i| (i * 7 % 251) as u8).collect();
+        let mut model = fixture(&root, &bytes);
+        // Never fetched: the URL leads nowhere.
+        model.files[0].url = format!("file://{}/nowhere.gguf", root.display());
+        let (home, theirs) = hex_home(&root, &model, &bytes);
+        let before = fingerprint(&theirs);
+        let store = Store::open(&root.join("models"), vec![model.clone()], Arc::new(|| {}))
+            .unwrap()
+            .finding(places_in(&home));
+        let status = wait_found(&store);
+        assert_eq!(status["models"][0]["foundIn"], "Hex");
+        assert_eq!(status["models"][0]["state"], "absent");
+        store.download(&model.id).unwrap();
+        wait(&store, &model.id);
+        let status = store.status();
+        assert_eq!(status["models"][0]["state"], "ready", "{status}");
+        assert_eq!(status["activeModelId"], json!(model.id));
+        assert!(status["models"][0]["foundIn"].is_null());
+        let ours = root
+            .join("models")
+            .join(&model.id)
+            .join(&model.files[0].name);
+        assert_eq!(std::fs::read(&ours).unwrap(), bytes);
+        assert_eq!(private_bytes(&ours), 0, "a clone shares every block");
+        assert!(
+            !ours
+                .with_file_name(format!("{}.found", model.files[0].name))
+                .exists()
+        );
+        assert_eq!(fingerprint(&theirs), before);
+        // Deleting ours touches only ours, and Hex's is on offer again.
+        store.remove(&model.id).unwrap();
+        assert!(!ours.exists());
+        assert_eq!(fingerprint(&theirs), before);
+        assert_eq!(wait_found(&store)["models"][0]["foundIn"], "Hex");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    /// Same name and size but other bytes: refused after the check, only our
+    /// clone removed, never offered again; Download then uses the network.
+    #[test]
+    fn another_apps_file_that_doesnt_match_is_refused() {
+        let root = scratch("found-mismatch");
+        let bytes = vec![3u8; 1 << 20];
+        let model = fixture(&root, &bytes);
+        let (home, theirs) = hex_home(&root, &model, &vec![4u8; 1 << 20]);
+        let before = fingerprint(&theirs);
+        let store = Store::open(&root.join("models"), vec![model.clone()], Arc::new(|| {}))
+            .unwrap()
+            .finding(places_in(&home));
+        wait_found(&store);
+        store.download(&model.id).unwrap();
+        wait(&store, &model.id);
+        let status = store.status();
+        assert_eq!(status["models"][0]["state"], "error", "{status}");
+        assert_eq!(
+            status["models"][0]["error"],
+            format!(
+                "Hex’s copy of {} isn’t the same model. Download it instead.",
+                model.name
+            )
+        );
+        assert_eq!(fingerprint(&theirs), before);
+        assert!(!root.join("models").join(&model.id).exists());
+        let partial = root.join("models/.partial").join(&model.id);
+        assert!(
+            !partial
+                .join(format!("{}.found", model.files[0].name))
+                .exists()
+        );
+        // Not offered again; Retry downloads it.
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(store.status()["models"][0]["foundIn"].is_null());
+        store.download(&model.id).unwrap();
+        wait(&store, &model.id);
+        assert_eq!(store.status()["models"][0]["state"], "ready");
+        assert_eq!(fingerprint(&theirs), before);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    /// The clone helper: a clone on one volume, and never a write to the source.
+    #[test]
+    fn taking_a_file_clones_it() {
+        let root = scratch("take");
+        let from = root.join("theirs.gguf");
+        let bytes: Vec<u8> = (0..4u32 << 20).map(|i| (i % 253) as u8).collect();
+        std::fs::write(&from, &bytes).unwrap();
+        let link = root.join("link.gguf");
+        std::os::unix::fs::symlink(&from, &link).unwrap();
+        let before = fingerprint(&from);
+        assert_eq!(
+            found::take(&link, &root.join("ours.gguf")).unwrap(),
+            found::Taken::Cloned
+        );
+        assert_eq!(std::fs::read(root.join("ours.gguf")).unwrap(), bytes);
+        assert!(
+            !std::fs::symlink_metadata(root.join("ours.gguf"))
+                .unwrap()
+                .is_symlink()
+        );
+        assert_eq!(private_bytes(&root.join("ours.gguf")), 0);
+        // A copy, by contrast, owns its blocks.
+        std::fs::write(root.join("copy.gguf"), &bytes).unwrap();
+        assert!(private_bytes(&root.join("copy.gguf")) >= bytes.len() as u64);
+        // Never over an existing file.
+        assert!(found::take(&link, &root.join("ours.gguf")).is_err());
+        assert_eq!(fingerprint(&from), before);
         std::fs::remove_dir_all(root).unwrap();
     }
     #[test]
