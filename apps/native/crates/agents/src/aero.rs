@@ -1196,7 +1196,12 @@ fn drive(
                                 .model
                                 .take_failure()
                                 .or_else(|| diagnostic.take().map(|code: String| plain(&code)))
-                                .unwrap_or_else(|| format!("Aero ended the turn: {reason:?}")),
+                                .unwrap_or_else(|| match reason {
+                                    StopReason::Refusal => {
+                                        "The model declined to continue this turn. Try rephrasing your request.".into()
+                                    }
+                                    _ => format!("Aero ended the turn: {reason:?}"),
+                                }),
                         ),
                     });
                 }
@@ -1668,6 +1673,127 @@ mod limits_tests {
         let after = SessionFolder::load(&scope).unwrap();
         assert!(!after.checkpoint.is_empty(), "legacy session is now checkpointed");
         assert!(after.journal_json.is_empty(), "tail reset to 0 after retry");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    /// w181: a request Powermove inference refuses (400 `invalid_request`,
+    /// as a thread past the cloud's image limit was) ends the turn with
+    /// Powermove's words and its reason: never the core's raw
+    /// "HTTP 400: {…}" as the reply, never "Aero ended the turn: Refusal".
+    /// Try Again on the same session then runs.
+    #[test]
+    fn a_refused_request_ends_the_turn_in_words_and_try_again_runs() {
+        if !pm_aero_core::available() {
+            return;
+        }
+        #[derive(Debug)]
+        struct Cloud(AtomicUsize);
+        impl crate::edge::Net for Cloud {
+            fn stream(
+                &self,
+                _: &crate::edge::NetRequest<'_>,
+                _: &AtomicBool,
+                on: &mut dyn FnMut(crate::edge::Chunk<'_>) -> Result<(), String>,
+            ) -> Result<(), String> {
+                if self.0.fetch_add(1, Ordering::SeqCst) == 0 {
+                    on(crate::edge::Chunk::Status(400))?;
+                    return on(crate::edge::Chunk::Data(
+                        br#"{"error":{"code":"invalid_request","reason":"image_too_large"}}"#,
+                    ));
+                }
+                on(crate::edge::Chunk::Status(200))?;
+                on(crate::edge::Chunk::Data(concat!(
+                    "data: {\"id\":\"c\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"Done again.\"},\"finish_reason\":null}]}\n\n",
+                    "data: {\"id\":\"c\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":1,\"total_tokens\":2}}\n\n",
+                    "data: [DONE]\n\n"
+                ).as_bytes()))
+            }
+        }
+        struct Quiet;
+        impl Session for Quiet {
+            fn context(&mut self) -> Result<Value, String> {
+                Ok(json!({"composition":{"revision":1},"layers":[]}))
+            }
+            fn call(
+                &mut self,
+                _: &str,
+                _: &str,
+                _: &mut dyn FnMut(&str) -> bool,
+            ) -> Result<ToolResult, String> {
+                Err("no tools in this test".into())
+            }
+            fn failures(&mut self) -> Vec<Failure> {
+                vec![]
+            }
+            fn finish(&mut self) -> Result<(), String> {
+                Ok(())
+            }
+        }
+        let cloud = Arc::new(Cloud(AtomicUsize::new(0)));
+        let model = || {
+            let base = "https://cloud.test/v2/aero";
+            Model::live(model::Live {
+                provider: "aero".into(),
+                configured: json!({"aero": {"protocol":"openai-chat-completions","base_url":base,
+                    "auth":{"type":"none"},"tool_choice_mode":"omit",
+                    "model_metadata":{"openai/gpt-6.2-sol":{"supports_tool_use":true,"supports_vision":true}}}})
+                .to_string(),
+                model: "openai/gpt-6.2-sol".into(),
+                net: cloud.clone(),
+                current: Arc::new(|| true),
+                credentials: Arc::new(|_| {
+                    Ok(("https://cloud.test".into(), vec![("authorization".into(), "Bearer session-0123456789".into())]))
+                }),
+            })
+        };
+        let dir = std::env::temp_dir().join(format!("pm-aero-refused-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (scope, workspace) = (dir.join("session"), dir.join("work"));
+        std::fs::create_dir_all(&workspace).unwrap();
+        let run = |id: &str, prompt: &str| {
+            let options = Options {
+                skip_gate: true,
+                ..Options::live(model())
+            };
+            let handle = start(
+                aero_request(id, prompt, workspace.clone()),
+                "sess-refused".into(),
+                scope.clone(),
+                options,
+                |_| Ok(Box::new(Quiet)),
+            );
+            let mut seen = Vec::new();
+            let deadline = Instant::now() + Duration::from_secs(30);
+            loop {
+                assert!(Instant::now() < deadline, "Aero run timed out");
+                match handle.try_event() {
+                    Ok(Event::Completed { result, .. }) => return (result, seen),
+                    Ok(event) => seen.push(format!("{event:?}")),
+                    Err(mpsc::TryRecvError::Empty) => thread::sleep(Duration::from_millis(5)),
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        panic!("Aero run closed without result")
+                    }
+                }
+            }
+        };
+        let (result, seen) = run("run-1", "make it quicker");
+        match result {
+            RunResult::Failure { error, .. } => assert_eq!(
+                error,
+                "Powermove couldn’t send this turn to the model (invalid request: image_too_large). Try again; if it happens again, start a new thread."
+            ),
+            RunResult::Success { text, .. } => panic!("a refused request succeeded: {text}"),
+        }
+        for event in &seen {
+            assert!(
+                !event.contains("HTTP 400") && !event.contains("Refusal"),
+                "{event}"
+            );
+        }
+        let (again, _) = run("run-2", "make it quicker");
+        match again {
+            RunResult::Success { text, .. } => assert_eq!(text, "Done again."),
+            RunResult::Failure { error, .. } => panic!("Try Again failed: {error}"),
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
