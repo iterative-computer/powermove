@@ -1660,15 +1660,8 @@ pub(crate) fn billing_rows(billing: &Value, busy: bool) -> Vec<Value> {
     if extra.is_object() {
         let pack = &billing["extraPack"];
         let mut balance = row("extra", EXTRA, &credits_left(extra_left), "status");
-        let price = pack["priceCents"].as_u64().zip(pack["credits"].as_u64());
-        balance["detail"] = json!(match price {
-            Some((cents, credits)) => format!(
-                "Never expires. Aero uses it after this month’s credits. {} for {} credits.",
-                dollars(cents),
-                pm_agents::inference::grouped(credits)
-            ),
-            None => "Never expires. Aero uses it after this month’s credits.".to_owned(),
-        });
+        // No price here: what a credit is worth is never shown; Checkout shows the pack's price.
+        balance["detail"] = json!("Never expires. Aero uses it after this month’s credits.");
         balance["reading"] = json!(true);
         if extra["paused"] == true {
             balance["error"] =
@@ -2202,7 +2195,7 @@ mod cloud_tests {
         assert_eq!(extra["actionLabel"], "Add Extra Usage…");
         assert_eq!(
             extra["detail"],
-            "Never expires. Aero uses it after this month’s credits. $5 for 1,000 credits."
+            "Never expires. Aero uses it after this month’s credits."
         );
         assert_eq!(extra["reading"], true);
         // None yet: still offered.
