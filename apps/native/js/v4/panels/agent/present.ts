@@ -704,12 +704,15 @@ function fold(
     if (artifacts.includes(work[i]!)) work.splice(i, 1);
   reply.unshift(...artifacts);
   if (!work.length) return null;
+  // Stopped, whatever followed it (an error card, a message sent again).
+  const stopped = work.some((m) => m.stopped === true);
   const durations = body
     .filter((m) => m.role === "trace" && m.durationMs !== undefined)
     .map((m) => m.durationMs!);
   return {
     work,
     reply,
+    ...(stopped ? { stopped: true } : {}),
     ...(durations.length ? { durationMs: Math.max(...durations) } : {}),
   };
 }

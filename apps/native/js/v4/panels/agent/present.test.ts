@@ -292,4 +292,9 @@ test("a stopped turn folds whole behind “Stopped after”", () => {
   if (work.kind !== "work") throw new Error("work");
   expect(work.label).toBe("Stopped after 8s");
   expect(work.summary).toBe("Ran 1 command");
+  // An error after it (a later send that failed) doesn't unsay the stop.
+  const after = entries(
+    withRows([...rows, step("history:e", { role: "assistant", error: true, text: "Overloaded" })]).snapshot,
+  );
+  expect(after.find((e) => e.kind === "work")).toMatchObject({ label: "Stopped after 8s" });
 });
