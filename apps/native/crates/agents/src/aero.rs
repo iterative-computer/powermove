@@ -50,6 +50,11 @@ pub trait Session: Send {
     fn scripts(&mut self) -> bool {
         false
     }
+    /// The Powermove tool a call runs (`edit` with op `commands` runs
+    /// `apply_commands`), so the Agent panel words it as that tool.
+    fn routed(&self, _tool: &str, _input: &str) -> Option<String> {
+        None
+    }
 }
 
 /// Why the completion gate still fails. The person is told only `kind`,
@@ -479,7 +484,8 @@ struct Approval {
     title: String,
     answer: SyncSender<bool>,
 }
-type WorkerAnswer = (ToolLease, Result<ToolResult, String>);
+/// A finished call, its result and the Powermove tool it ran.
+type WorkerAnswer = (ToolLease, Result<ToolResult, String>, Option<String>);
 
 enum Work {
     Tool(ToolLease),
@@ -888,6 +894,7 @@ fn drive(
                 }
             };
             let name = tool.name();
+            let routed = session.routed(name, tool.input_json());
             let item = format!("aero-approval-{}", tool.call());
             let mut approve = |title: &str| {
                 let (answer, rx) = mpsc::sync_channel(1);
@@ -928,7 +935,7 @@ fn drive(
                 }
                 result
             });
-            if answer_tx.send((tool, result)).is_err() {
+            if answer_tx.send((tool, result, routed)).is_err() {
                 break;
             }
         }
@@ -1140,8 +1147,14 @@ fn drive(
                 approval = Some(question);
             }
         }
-        for (call, result) in answers.try_iter() {
+        for (call, result, routed) in answers.try_iter() {
             in_flight -= 1;
+            // The row reads as the Powermove tool the call ran.
+            if let Some(name) = routed {
+                let id = format!("{}/{}", call.turn(), call.model_call_id());
+                trace(json!({"kind":"tool-start","itemId":id,"toolName":name,
+                    "label":crate::trace::label(&name)}))?;
+            }
             let (result, failed) = match result {
                 Ok(value) => (value, false),
                 Err(error) => (ToolResult::text(error), true),

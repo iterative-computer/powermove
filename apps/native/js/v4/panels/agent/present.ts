@@ -136,7 +136,9 @@ const ACTION_RULES: [RegExp, string][] = [
   [/^get_project_state$/, "inspected the project"],
   [/^list_media$/, "inspected project media"],
   [/^replace_media$/, "replaced media"],
-  [/^import_media$/, "imported media"],
+  [/^import_media(_to_timeline)?$/, "imported media"],
+  [/^export_video$/, "exported a video"],
+  [/^export_status$/, "checked an export"],
   [/^manage_media$/, "managed project media"],
   [/^get_panel_layout$/, "checked the panel layout"],
   [/^open_panel$/, "opened a panel"],
@@ -240,13 +242,16 @@ const searchesWeb = (toolName: unknown) =>
 export function workSummary(steps: Obj[], failures = true): string {
   const counts = new Map<string, number>();
   const files = new Set<string>();
+  const layers = new Set<string>();
   let failed = 0;
   for (const v of steps) {
     if (v.kind !== "tool") continue;
     if (v.status === "error") failed++;
     const family = toolFamily(v.toolName);
-    const key =
-      family === "run" || family === "read" || family === "edit"
+    const composition = COMPOSITION_EDITS.test(short(v.toolName));
+    const key = composition
+      ? "composition"
+      : family === "run" || family === "read" || family === "edit"
         ? family
         : family === "search"
           ? searchesWeb(v.toolName) ? "web" : "search"
@@ -256,9 +261,11 @@ export function workSummary(steps: Obj[], failures = true): string {
               ? "needs a transcription model"
               : toolAction(v.toolName);
     counts.set(key, (counts.get(key) ?? 0) + 1);
-    if (family === "edit" && v.status !== "error")
+    if (family === "edit" && !composition && v.status !== "error")
       for (const f of str(v.detail).split(/,\s*/))
         if (f.trim()) files.add(basename(f.trim()));
+    if (composition && v.status !== "error")
+      for (const id of editedLayers(v.output)) layers.add(id);
   }
   const parts = [...counts].map(([key, n]) => {
     const many = (one: string, other: string) => (n === 1 ? one : other);
@@ -271,6 +278,12 @@ export function workSummary(steps: Obj[], failures = true): string {
         const f = files.size || n;
         return f === 1 ? "edited 1 file" : `edited ${f} files`;
       }
+      case "composition":
+        return layers.size === 0
+          ? "edited the composition"
+          : layers.size === 1
+            ? "edited 1 layer"
+            : `edited ${layers.size} layers`;
       case "web":
         return many("searched the web", `searched the web ${n} times`);
       case "search":
@@ -281,6 +294,20 @@ export function workSummary(steps: Obj[], failures = true): string {
   });
   if (failed && failures) parts.push(`${failed} failed`);
   return capital(parts.join(" · "));
+}
+
+/** Powermove's edits of the composition, worded as layers, not files. */
+const COMPOSITION_EDITS = /^(apply_commands|edit_layer_strips|edit_3d)$/;
+/** The layers an edit's reply names as changed or new. */
+function editedLayers(output: unknown): string[] {
+  try {
+    const reply = JSON.parse(str(output)) as Obj;
+    return [reply.changedLayerIds, reply.newIds]
+      .flatMap((ids) => (Array.isArray(ids) ? ids : []))
+      .filter((id): id is string => typeof id === "string");
+  } catch {
+    return [];
+  }
 }
 
 /** A tool's own words once it settles (a transcription still pending…). */

@@ -1051,6 +1051,16 @@ fn media_nonfinal_outcomes_keep_truthful_status_and_full_original_output() {
     assert_eq!(trace.rows.get("x").unwrap().value["status"], "done");
     assert_eq!(trace.rows.get("x").unwrap().value["outcome"], "needs-model");
 }
+/// Aero names the Powermove tool a grouped call ran once it knows it: the
+/// row takes that name and label (PM-763).
+#[test]
+fn a_later_tool_start_renames_the_call() {
+    let mut trace = Trace::default();
+    trace.receive(&json!({"kind":"tool-start","itemId":"e","toolName":"edit","label":"Edit"}), 0).unwrap();
+    trace.receive(&json!({"kind":"tool-start","itemId":"e","toolName":"apply_commands","label":"Apply commands"}), 1).unwrap();
+    let row = &trace.rows.get("e").unwrap().value;
+    assert_eq!((&row["toolName"], &row["label"]), (&json!("apply_commands"), &json!("Apply commands")));
+}
 #[test]
 fn single_choice_can_be_toggled_off_and_typed_answer_is_combined() {
     use pm_panel_agentpanel::questions::QuestionDraft;

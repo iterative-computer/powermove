@@ -10,6 +10,7 @@ import {
   modelDisplayName,
   slashCopy,
   workDuration,
+  workSummary,
   threadName,
   nestedThreads,
   threadPath,
@@ -314,4 +315,32 @@ test("folded, a turn keeps the person's steers in view, in order", () => {
   if (work?.kind !== "work") throw new Error("work");
   expect(work.said.map((m) => m.value.text)).toEqual(["Keep the logo still", "Then export a draft"]);
   expect(work.summary).toBe("Ran 3 commands");
+});
+
+test("composition edits read as layers and the composition, never files (PM-763)", () => {
+  const tool = (toolName: string, output?: unknown, detail = "") => ({
+    kind: "tool",
+    toolName,
+    label: "Edit",
+    detail,
+    status: "done",
+    ...(output === undefined ? {} : { output: JSON.stringify(output) }),
+  });
+  // An Aero turn: its calls are relabeled as the Powermove tools they ran.
+  expect(
+    workSummary([
+      tool("apply_commands", { changedLayerIds: ["a", "b"], newIds: [] }),
+      tool("apply_commands", { changedLayerIds: ["b"], newIds: ["c"] }),
+      tool("transcribe_media"),
+      tool("export_video"),
+    ]),
+  ).toBe("Edited 3 layers · transcribed speech · exported a video");
+  expect(workSummary([tool("mcp__powermove__apply_commands", "not json")])).toBe(
+    "Edited the composition",
+  );
+  expect(workSummary([tool("apply_commands", { changedLayerIds: ["a"], newIds: [] })])).toBe(
+    "Edited 1 layer",
+  );
+  // A harness's file edit is still a file edit.
+  expect(workSummary([tool("Edit", undefined, "src/a.ts")])).toBe("Edited 1 file");
 });

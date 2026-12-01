@@ -206,6 +206,10 @@ impl Trace {
                 self.finish_thought(now)?;
                 if self.rows.get(id).is_some() {
                     self.rows.update(id, |v| {
+                        // A harness that learns which tool a call ran names it.
+                        if let Some(name) = event.get("toolName") {
+                            v["toolName"] = name.clone();
+                        }
                         if let Some(label) = event.get("label") {
                             v["label"] = label.clone();
                         }

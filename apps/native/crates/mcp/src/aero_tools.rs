@@ -1469,6 +1469,10 @@ const TOPICS: &[(&str, &str, &str)] = &[
 ];
 
 impl pm_agents::aero::Session for Tools {
+    fn routed(&self, tool: &str, input: &str) -> Option<String> {
+        let input: Input<'_> = serde_json::from_str(input).ok()?;
+        route(tool, input.op).ok().map(str::to_owned)
+    }
     fn context(&mut self) -> std::result::Result<Value, String> {
         Tools::context(self).map_err(|e| e.to_string())
     }
@@ -1885,6 +1889,24 @@ mod tests {
         assert_eq!(found[0]["layerId"], "title");
         // Only the newly blank tenth, never the older blank second.
         assert_eq!(found[1]["ranges"], json!([[2.0, 2.1]]));
+    }
+
+    /// A grouped call is named as the Powermove tool it runs, so the Agent
+    /// panel words it as that tool (PM-763); an op with no tool has none.
+    #[test]
+    fn a_call_is_named_as_the_tool_it_runs() {
+        use pm_agents::aero::Session;
+        let fixture = fixture();
+        let tools = tools(&fixture);
+        let named = |tool: &str, op: &str| tools.routed(tool, &json!({"op":op}).to_string());
+        assert_eq!(named("edit", "commands").as_deref(), Some("apply_commands"));
+        assert_eq!(
+            named("look", "transcribe").as_deref(),
+            Some("transcribe_media")
+        );
+        assert_eq!(named("export", "video").as_deref(), Some("export_video"));
+        assert_eq!(named("plan", "add"), None);
+        assert_eq!(tools.routed("edit", "not json"), None);
     }
 
     /// Every tool in the MCP catalog (the pinned main catalog with its
