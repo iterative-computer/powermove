@@ -3191,15 +3191,25 @@ fn a_ruler_scrub_with_split_active_reads_the_tool_without_the_timeline(cx: &mut 
         t.command("timeline.tool:split", 0., None, false, cx)
     });
     s.idle(cx);
-    assert_eq!(*s.recorder.tool_changes.borrow(), [EditTool::Split], "the slot hears Split");
+    assert_eq!(
+        *s.recorder.tool_changes.borrow(),
+        [EditTool::Split],
+        "the slot hears Split"
+    );
     let origin = s.origin();
     let column = s.surface.read_with(&s.vcx, |t, _| t.layer_column()) as f32;
     let at = origin + point(px(column + 100.), px(tokens().metrics.ruler / 2.));
     s.drag(cx, at, at + point(px(40.), px(0.)), Modifiers::none());
     assert_eq!(*s.recorder.scrubs.borrow(), [true, false]);
     assert_eq!(*s.recorder.tools_at_scrub_end.borrow(), [EditTool::Split]);
-    assert!(!s.recorder.seeks.borrow().is_empty(), "the scrub moved the time");
-    assert_eq!(s.surface.read_with(&s.vcx, |t, _| t.edit_tool()), EditTool::Split);
+    assert!(
+        !s.recorder.seeks.borrow().is_empty(),
+        "the scrub moved the time"
+    );
+    assert_eq!(
+        s.surface.read_with(&s.vcx, |t, _| t.edit_tool()),
+        EditTool::Split
+    );
 }
 /// PM-310 scrub: a ruler scrub seeks only when the pointer reaches another
 /// frame. Zoomed in, a frame is many points wide and most moves stay in one:
