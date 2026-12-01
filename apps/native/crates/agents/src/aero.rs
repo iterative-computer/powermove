@@ -56,6 +56,11 @@ pub trait Session: Send {
     fn routed(&self, _tool: &str, _input: &str) -> Option<String> {
         None
     }
+    /// The call's row in a person's words when its name alone can't say it
+    /// ("Previewed the Color Wheels effect").
+    fn label(&self, _tool: &str, _input: &str) -> Option<String> {
+        None
+    }
 }
 
 /// Why the completion gate still fails. The person is told only `kind`,
@@ -199,7 +204,8 @@ fn tools(access: Access, scripts: bool) -> Vec<Tool<'static>> {
     [
         (
             "project",
-            "Inspect project: summary, timeline, layer, media, markers, scene (3D), check (blank spans, hidden layers, offline media).",
+            "Inspect project: summary, timeline, layer, media, markers, scene (3D), check (blank spans, hidden layers, offline media), \
+             effects (the effect ids add_effect takes; args.group narrows, args.id gives one effect's parameters and ranges).",
             false,
         ),
         (
@@ -213,6 +219,9 @@ fn tools(access: Access, scripts: bool) -> Vec<Tool<'static>> {
             "look",
             "Render real pixels: frames, sample, contact_sheet, waveform, panel, effect_lab \
              (each image comes back as a handle; args.view: true attaches them at once); \
+             effect_lab args {effectId, width, height, parameterSets: [{key: value}], \
+             backdrop: {type: \"composition\", compositionId, time} for the footage, or solid {color}, \
+             checker {tileSize, colors}, gradient {colors}, image {path}}; \
              view (args.images: handles) attaches stored images; \
              probe (media facts), transcribe (layerId: composition-time transcript; query).",
             false,
@@ -229,7 +238,7 @@ fn tools(access: Access, scripts: bool) -> Vec<Tool<'static>> {
         ),
         (
             "extension",
-            "Check, publish, fork, rebase or remove an extension.",
+            "List installed extensions, or check, publish, fork, rebase or remove one (files list shows the stage).",
             true,
         ),
         (
@@ -491,7 +500,13 @@ struct Approval {
     answer: SyncSender<bool>,
 }
 /// A finished call, its result and the Powermove tool it ran.
-type WorkerAnswer = (ToolLease, Result<ToolResult, String>, Option<String>);
+/// A call's lease, its result, and the tool it ran as (with the row's
+/// label when the session words it itself).
+type WorkerAnswer = (
+    ToolLease,
+    Result<ToolResult, String>,
+    Option<(Option<String>, String)>,
+);
 
 enum Work {
     Tool(ToolLease),
@@ -909,7 +924,9 @@ fn drive(
             let name = tool.name();
             let (view, input) = images::wants_view(tool.input_json());
             let input = input.as_str();
-            let routed = session.routed(name, input);
+            let routed = session
+                .routed(name, input)
+                .map(|tool| (session.label(name, input), tool));
             let item = format!("aero-approval-{}", tool.call());
             let mut approve = |title: &str| {
                 let (answer, rx) = mpsc::sync_channel(1);
@@ -1191,10 +1208,10 @@ fn drive(
         for (call, result, routed) in answers.try_iter() {
             in_flight -= 1;
             // The row reads as the Powermove tool the call ran.
-            if let Some(name) = routed {
+            if let Some((label, name)) = routed {
                 let id = format!("{}/{}", call.turn(), call.model_call_id());
-                trace(json!({"kind":"tool-start","itemId":id,"toolName":name,
-                    "label":crate::trace::label(&name)}))?;
+                let label = label.unwrap_or_else(|| crate::trace::label(&name));
+                trace(json!({"kind":"tool-start","itemId":id,"toolName":name,"label":label}))?;
             }
             let (result, failed) = match result {
                 Ok(value) => (value, false),
