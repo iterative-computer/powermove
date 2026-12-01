@@ -327,16 +327,8 @@ impl Backend {
         crate::trace(json!({"properties": "sections", "ms": crate::ms(started.elapsed())}));
         snapshot
     }
-    /// The timeline's edit tool, as the editor's timeline reports it.
-    fn edit_tool(&self) -> pm_panel_timeline::EditTool {
-        self.native.facts["editTool"]
-            .as_str()
-            .and_then(pm_panel_timeline::EditTool::from_name)
-            .unwrap_or_default()
-    }
     pub(crate) fn timeline_frame(&mut self, request: &Value) -> Result<Value, String> {
         self.sync()?;
-        let edit_tool = self.edit_tool();
         let time = self.time();
         let playing = self.native.facts["playing"].as_bool().unwrap_or(false);
         let p = self.published().ok_or("closed")?;
@@ -545,7 +537,6 @@ impl Backend {
         frame["window"]["retained"] = json!(retained.is_some());
         let (timecode, spoken) = timecode(time, fps);
         frame["playing"] = json!(playing);
-        frame["editTool"] = json!(edit_tool.name());
         frame["timecode"] = json!(timecode);
         frame["spokenTime"] = json!(spoken);
         if self.native.timeline_editor == Some(TimelineEditor::Time) {
@@ -1188,13 +1179,9 @@ impl Backend {
             return self.inspector_snapshot().map(Some);
         }
         if matches!(query, Query::Time) {
-            let mut transport = json!({"time":self.time(),"playing":self.native.facts["playing"]});
-            // The timeline reads its frame again when this moves: its header
-            // shows the edit tool, which changes with no document revision.
-            if self.panel_id == "timeline" {
-                transport["editTool"] = json!(self.edit_tool().name());
-            }
-            return Ok(Some(transport));
+            return Ok(Some(
+                json!({"time":self.time(),"playing":self.native.facts["playing"]}),
+            ));
         }
         if self.panel_id == "assets" && matches!(query, Query::Project) {
             let p = self.published().ok_or("closed")?;
@@ -1446,11 +1433,6 @@ impl Backend {
     /// Rows for a native menu the Timeline header opens, and the intent each
     /// row sends back. Graph options come from the model's own menu.
     fn timeline_menu(&mut self, args: &Value) -> Result<Value, String> {
-        if args["type"] == "toolPicker" {
-            return Ok(json!(pm_panel_timeline::v4::tool_picker_rows(
-                self.edit_tool()
-            )));
-        }
         if args["type"] == "tabContext" {
             let id = args["id"].as_str().ok_or("composition id")?;
             if id.starts_with("group:") {

@@ -141,9 +141,6 @@ export interface TimelineFrame {
   toolbarDensity?: "compact" | "comfortable";
   view: View;
   playing: boolean;
-  /** The edit tool clip drags and clicks use (`selection`, `split`,
-   * `roll`, or `ripple`, `slip`, `slide` from another keymap). */
-  editTool?: string;
   snapping: boolean;
   /** Hide Shy Layers is on; `shyLayers`: the composition has a shy layer. */
   hideShy?: boolean;
@@ -184,8 +181,6 @@ export type Intent =
   | { type: "snap" }
   | { type: "hideShy" }
   | { type: "graphOptions" }
-  | { type: "toolPicker" }
-  | { type: "tool"; tool: string }
   | { type: "timeEdit" }
   | { type: "tab"; id: string; close: boolean }
   | { type: "tabMenu"; id: string; action: string }

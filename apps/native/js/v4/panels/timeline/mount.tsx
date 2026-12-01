@@ -22,7 +22,6 @@ export async function mount(env: BuiltinEnv): Promise<Mounted> {
           await platform("timeline.effect", { kind: "command", name: "open" });
         } else if (
           intent.type === "graphOptions" ||
-          intent.type === "toolPicker" ||
           intent.type === "tabContext" ||
           (intent.type === "switch" && intent.name === "parent")
         ) {

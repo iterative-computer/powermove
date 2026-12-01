@@ -61,16 +61,13 @@ Left to right; leading inset `m.inset`, items separated by `m.gap`.
 | Separator | `m.symbol_panel`-tall vertical hairline, `m.border` `c.separator`, `m.gap` either side. Shown only when tabs follow. |
 | Composition tabs | One tab per open composition (v1.2.0 `comp-tabs.ts`). Tab: label `t.body`, `c.secondary`; active tab `c.text` with a 2 pt `c.accent_text` underline inset `m.inset − m.inner_radius` from each tab edge, bottom-aligned to the header. Height `m.header`. Max tab width `m.toolbar_title_width + m.hit + m.inset` (196 pt); longer names truncate with `…` and a tooltip. Close glyph `xmark` at `m.symbol_inline` at the **leading** edge of the tab (Mac convention), hit `m.hit`, shown on hover, on the active tab and on keyboard focus; hidden (and not focusable) when only one composition is open. Tabs scroll horizontally (no scrollbar; overflow fades with a 16 pt `c.panel` gradient edge — the only gradient allowed in the timeline). |
 | Spacer | flexible |
-| Tool picker | borderless toolbar item at `m.control` high, `m.pill_radius`: the active edit tool's glyph at `m.symbol_panel` (Selection the toolbar's arrow, Split a razor blade, the trim tools an edit line between two handles), then the pop-up chevrons at `m.symbol_inline`. Any tool but Selection lights it: `c.accent_wash` ground, `c.accent_text` glyph. A press opens an `NSMenu`: `Selection V`, `Roll — or ⌥-drag a cut`, `Split C`, the active tool checked. Follows V, C and Escape at once. Tooltip `<Tool> Tool (<key>)`. |
 | Mode control | GPUI segmented control (README §2 tab group recipe), labels `Layers` · `Tracks`, `t.minimum` `t.medium_weight`. Tooltips `Use layer timeline (After Effects)` / `Use track timeline (Premiere)`. |
 | View control | GPUI segmented control, three icon segments at `m.symbol_inline`: Dope Sheet (`chart.bar.doc.horizontal`), Dope Sheet and Graph (`rectangle.split.1x2`), Graph Editor (custom `bezier` symbol). Selected segment per README; **not** an accent fill (v1.2.0 filled the active view in accent — dropped, accent is a mark). Tooltips `Dope Sheet`, `Dope Sheet and Graph`, `Graph Editor (⇧F3)`. |
 | Graph options | borderless icon button `ellipsis.circle`, shown only when view ≠ Dope Sheet. Opens an `NSMenu`: `Value Graph` ✓ / `Speed Graph` ✓ (radio), separator, `Merge Selected Curves` ✓ (disabled with < 2 curves), `Fit Selected Curves` (disabled with no graph). Tooltip `Graph Options`. |
 | Trailing inset | README §2 trailing rule |
 
 Play and current time start at the header's content inset in Layers and Tracks.
-Selection, Roll, and Split are in the tool picker and **Timeline → Tools**. While Split is active, a 1 pt
-accent line over the bar under the pointer, with its timecode, shows where a click cuts: snapped as the cut is,
-to the playhead, a marker, a key or a bar's edge within reach, else to the pointer's frame.
+Selection, Roll, and Split are in **Timeline → Tools**. The menu marks the active tool.
 In Tracks mode, use **View → Snapping** to toggle clip snapping. Hold Shift to temporarily invert it.
 
 ### Layer column (`m.layer_column` default, `c.panel_secondary`)
