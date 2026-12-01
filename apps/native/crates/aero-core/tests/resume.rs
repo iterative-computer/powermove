@@ -16,8 +16,8 @@ use std::time::{Duration, Instant};
 
 use pm_aero_core::journal::{JournalWriter, SessionFolder, StoreError};
 use pm_aero_core::{
-    Host, Image, ImageWindow, Input, JournalAppend, OpenArgs, Runtime, StopReason, Tool,
-    ToolLease, sys,
+    Host, Image, ImageWindow, Input, JournalAppend, OpenArgs, Runtime, StopReason, Tool, ToolLease,
+    sys,
 };
 use support::{
     Driver, Model, Reply, Seen, VISION_CATALOG, config, on_worker, sse_text, sse_tool_calls,
@@ -540,7 +540,10 @@ fn the_image_window_keeps_the_newest_images_live_and_on_reopen() {
         let last = bodies.lock().unwrap().last().cloned().unwrap();
         let sent = |body: &str, png: &[u8]| body.contains(&base64_of(png));
         // History [1, 2, 3] keeps 2 and 3; the running turn's 4 always goes.
-        assert!(!sent(&last, &images[0]), "the oldest image left the request");
+        assert!(
+            !sent(&last, &images[0]),
+            "the oldest image left the request"
+        );
         assert!(sent(&last, &images[1]) && sent(&last, &images[2]) && sent(&last, &images[3]));
         assert!(
             last.contains("is no longer in this session"),
@@ -566,7 +569,10 @@ fn the_image_window_keeps_the_newest_images_live_and_on_reopen() {
             ..OpenArgs::default()
         };
         let request = driver.runtime.open(&args).expect("open");
-        let Seen::ImagesNeeded { names: mut needed, .. } = opened(&mut driver, request) else {
+        let Seen::ImagesNeeded {
+            names: mut needed, ..
+        } = opened(&mut driver, request)
+        else {
             panic!("the reopen needs the window's images: {:#?}", driver.seen)
         };
         needed.sort();
@@ -577,22 +583,40 @@ fn the_image_window_keeps_the_newest_images_live_and_on_reopen() {
             .iter()
             .map(|name| (name.clone(), SessionFolder::image(&dir, name).unwrap()))
             .collect();
-        let batch: Vec<(&str, &[u8])> = batch.iter().map(|(n, b)| (n.as_str(), b.as_slice())).collect();
+        let batch: Vec<(&str, &[u8])> = batch
+            .iter()
+            .map(|(n, b)| (n.as_str(), b.as_slice()))
+            .collect();
         let staged = driver.runtime.stage_images(&batch).expect("stage");
-        driver.until(20, |e| matches!(e, Seen::RequestDone { request, .. } if *request == staged));
+        driver.until(
+            20,
+            |e| matches!(e, Seen::RequestDone { request, .. } if *request == staged),
+        );
         let request = driver.runtime.open(&args).expect("open again");
-        assert!(matches!(opened(&mut driver, request), Seen::Opened { turns: 4, .. }));
+        assert!(matches!(
+            opened(&mut driver, request),
+            Seen::Opened { turns: 4, .. }
+        ));
         let image = [Image {
             mime: "image/png",
             data: &images[4],
         }];
         let turn = driver
             .runtime
-            .prompt_input(&Input { text: "and now?", images: &image }, "m-5")
+            .prompt_input(
+                &Input {
+                    text: "and now?",
+                    images: &image,
+                },
+                "m-5",
+            )
             .expect("prompt after reopen");
         assert_eq!(turn_end(&mut driver, turn), StopReason::EndTurn);
         let last = bodies.lock().unwrap().last().cloned().unwrap();
-        assert!(!sent(&last, &images[1]), "the window moved on after the reopen");
+        assert!(
+            !sent(&last, &images[1]),
+            "the window moved on after the reopen"
+        );
         assert!(sent(&last, &images[2]) && sent(&last, &images[3]) && sent(&last, &images[4]));
         driver.runtime.close();
         host.writer.stop();

@@ -328,6 +328,7 @@ fn start(
         report: Some(Arc::new(move |value| {
             let _ = notes.send(value);
         })),
+        ..Options::development()
     };
     let skip_self_check = skip("self-check");
     let run = request.run_id;
