@@ -46,6 +46,106 @@ def stream(turn):
         time.sleep(0.003)
 
 
+# A long turn for on-screen review (`Work:`): reasoning, commands, edits and
+# a search arrive one by one; a steer mid-turn is read at the next step and
+# answered there; an interrupt ends it at once.
+WORK = [
+    ('think', 'Reading the project to see what the title sequence uses.'),
+    ('cmd', 'ls -la Assets/Titles', 'intro.mov\nlower-third.mov\nlogo.png', 0),
+    ('mcp', 'get_project_state', 'Composition "Intro" · 6 layers · 12 s'),
+    ('cmd', "rg -n 'fade' scripts/titles.ts", 'scripts/titles.ts:14:  fadeIn(0.4)\nscripts/titles.ts:31:  fadeOut(0.6)', 0),
+    ('file', ['scripts/titles.ts']),
+    ('cmd', 'bun test titles', 'error: expected 0.4 to equal 0.5\n    at titles.test.ts:12:5\n\n1 fail', 1),
+    ('think', 'The test pins the old fade length. Updating it to the new timing.'),
+    ('file', ['scripts/titles.test.ts']),
+    ('cmd', 'bun test titles', '3 pass\n0 fail', 0),
+    ('search', 'ease out curve for title fades'),
+    ('mcp', 'render_frames', 'Rendered 4 frames of "Intro"'),
+]
+STEERS = []
+WORK_STOP = threading.Event()
+WORKING = threading.Event()
+
+
+def work(turn, prompt):
+    WORKING.set()
+    try:
+        working(turn)
+    finally:
+        WORKING.clear()
+
+
+def working(turn):
+    step = float(os.environ.get('PM_FAKE_STEP', '1.4'))
+    n = 0
+
+    def item(kind, body):
+        nonlocal n
+        n += 1
+        return {'id': f'w{n}', 'type': kind, **body}
+
+    def wait(seconds):
+        return WORK_STOP.wait(seconds)
+
+    def think(words):
+        nonlocal n
+        rid = f'r{n}'
+        n += 1
+        for word in words.split(' '):
+            emit({'method': 'item/reasoning/summaryTextDelta', 'params': {**turn, 'itemId': rid, 'delta': word + ' '}})
+            if wait(0.04):
+                return True
+        return wait(step * 0.6)
+
+    heard = []
+    for entry in WORK:
+        while STEERS:
+            note = STEERS.pop(0)
+            heard.append(note)
+            if think('You asked: ' + note + ' Adjusting the plan for that.'):
+                return
+        kind = entry[0]
+        if kind == 'think':
+            if think(entry[1]):
+                return
+            continue
+        if kind == 'cmd':
+            it = item('commandExecution', {'command': entry[1]})
+            emit({'method': 'item/started', 'params': {**turn, 'item': {**it, 'status': 'inProgress'}}})
+            if wait(step):
+                return
+            emit({'method': 'item/completed', 'params': {**turn, 'item': {**it, 'status': 'failed' if entry[3] else 'completed',
+                'aggregatedOutput': entry[2], 'exitCode': entry[3]}}})
+        elif kind == 'mcp':
+            it = item('mcpToolCall', {'server': 'powermove', 'tool': entry[1], 'arguments': {}})
+            emit({'method': 'item/started', 'params': {**turn, 'item': {**it, 'status': 'inProgress'}}})
+            if wait(step):
+                return
+            emit({'method': 'item/completed', 'params': {**turn, 'item': {**it, 'status': 'completed', 'result': entry[2]}}})
+        elif kind == 'file':
+            changes = [{'path': p, 'kind': 'update'} for p in entry[1]]
+            it = item('fileChange', {'changes': changes})
+            emit({'method': 'item/started', 'params': {**turn, 'item': {**it, 'status': 'inProgress'}}})
+            if wait(step * 0.5):
+                return
+            emit({'method': 'item/completed', 'params': {**turn, 'item': {**it, 'status': 'completed'}}})
+        elif kind == 'search':
+            it = item('webSearch', {'query': entry[1]})
+            emit({'method': 'item/started', 'params': {**turn, 'item': {**it, 'status': 'inProgress'}}})
+            if wait(step):
+                return
+            emit({'method': 'item/completed', 'params': {**turn, 'item': {**it, 'status': 'completed'}}})
+        if wait(step * 0.3):
+            return
+    heard += STEERS
+    text = 'Updated the title fades to 0.5 s and fixed the test that pinned the old timing. All 3 title tests pass.'
+    if heard:
+        text += ' I also took your note into account: ' + ' / '.join(heard)
+    emit({'method': 'item/agentMessage/delta', 'params': {**turn, 'itemId': 'answer', 'delta': text}})
+    emit({'method': 'item/completed', 'params': {**turn, 'item': {'id': 'answer', 'type': 'agentMessage', 'text': text}}})
+    emit({'method': 'turn/completed', 'params': {'threadId': 'thread', 'turn': {'id': 'turn', 'status': 'completed', 'error': None}}})
+
+
 def claude_auth(step):
     if step == 'status':
         emit({'loggedIn': signed_in(), 'email': 'user@example.invalid', 'subscriptionType': 'pro'})
@@ -132,6 +232,14 @@ def codex():
                     'questions': [{'id': 'pin', 'question': 'What is the PIN?', 'isSecret': True}]}})
             elif mode == 'stream':
                 threading.Thread(target=stream, args=(turn,), daemon=True).start()
+            elif last.startswith('Work:'):
+                threading.Thread(target=work, args=(turn, prompt), daemon=True).start()
+            elif last.startswith('Fail:') and not os.path.exists(flag('failed')):
+                # Fails once, as an overloaded service does; Try Again works.
+                open(flag('failed'), 'w').close()
+                time.sleep(0.8)
+                emit({'method': 'turn/completed', 'params': {'threadId': 'thread', 'turn': {'id': 'turn', 'status': 'failed',
+                    'error': {'message': 'The model is overloaded right now. Please try again in a moment.'}}}})
             elif mode != 'hold' and not last.startswith('Hold:'):
                 if mode == 'slow':
                     release = os.environ.get('PM_FAKE_CHILD_RELEASE')
@@ -163,11 +271,16 @@ def codex():
                 with open(log, 'a') as file:
                     file.write('steer ' + text + '\n')
             emit({'id': request['id'], 'result': {'turnId': request['params'].get('expectedTurnId')}})
+            if WORKING.is_set():
+                # A working turn reads it at its next step.
+                STEERS.append(text.split('\n')[-1])
+                continue
             reply = 'Steered: ' + text.split('\n')[-1]
             emit({'method': 'item/agentMessage/delta', 'params': {**turn, 'itemId': 'steered', 'delta': reply}})
             emit({'method': 'item/completed', 'params': {**turn, 'item': {'id': 'steered', 'type': 'agentMessage', 'text': reply}}})
         elif method == 'turn/interrupt':
             STREAMING.clear()
+            WORK_STOP.set()
             emit({'id': request['id'], 'result': {}})
             emit({'method': 'turn/completed', 'params': {'threadId': 'thread', 'turn': {'id': 'turn', 'status': 'interrupted', 'error': None}}})
 
