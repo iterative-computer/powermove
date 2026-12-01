@@ -47,6 +47,9 @@ pub struct Plan {
     pub profile: PathBuf,
     pub launch: Launch,
     pub onboard: bool,
+    /// Where other apps (Handy, Hex) keep speech models, under the same home:
+    /// the speech step offers their copies.
+    pub speech_places: Option<pm_transcribe::found::Places>,
 }
 impl Plan {
     /// Migration keeps its isolated-profile rules. Original-app discovery also
@@ -57,6 +60,7 @@ impl Plan {
         home: Option<std::ffi::OsString>,
     ) -> Option<Self> {
         let support = home
+            .clone()
             .filter(|home| !home.is_empty())
             .map(|home| PathBuf::from(home).join(APPLICATION_SUPPORT));
         let isolated = profile.is_some();
@@ -85,12 +89,22 @@ impl Plan {
         // Until this app's own onboarding finishes (its marker, never the
         // original app's, which comes across with a copied library): a
         // copy, or a quit in the middle of the steps, still leads to them.
+        // The hub cache variables count only for this process's own home.
+        let own = home.as_deref() == std::env::var_os("HOME").as_deref();
+        let speech_places = home.clone().and_then(|home| {
+            pm_transcribe::found::Places::with_env(|name| match name {
+                "HOME" => Some(home.clone()),
+                _ if own => std::env::var_os(name),
+                _ => None,
+            })
+        });
         Some(Self {
             onboard: (!isolated || review) && !onboarding_completed(&profile),
             config,
             original,
             profile,
             launch,
+            speech_places,
         })
     }
     fn original_source(
@@ -279,6 +293,10 @@ pub(crate) struct Choices {
     /// Star Powermove on GitHub was clicked: kept as the `communityStarred`
     /// setting, so the app never asks for a star again.
     pub starred: bool,
+    /// Speech models another app on this Mac has (id: the app), once a look
+    /// on a worker has finished: the speech step offers those copies.
+    pub found:
+        std::sync::Arc<std::sync::OnceLock<std::collections::BTreeMap<String, &'static str>>>,
 }
 /// Powermove's community, offered on onboarding's last step.
 pub(crate) const DISCORD_URL: &str = "https://discord.gg/5N7Pum4bEN";
@@ -356,6 +374,7 @@ impl Default for Choices {
             // Nothing downloads unless the person asks.
             speech: vec![],
             starred: false,
+            found: Default::default(),
         }
     }
 }
@@ -403,10 +422,22 @@ impl Flow {
             model.electron_owner_local =
                 electron_owner(&config.electron_profile) == ElectronOwner::Local;
         }
+        let choices = Choices::default();
+        if plan.onboard
+            && let Some(places) = plan.speech_places.clone()
+        {
+            let found = choices.found.clone();
+            let _ = std::thread::Builder::new()
+                .name("pm-onboarding-speech-find".into())
+                .spawn(move || {
+                    let catalog = pm_transcribe::store::catalog();
+                    let _ = found.set(places.scan(&catalog, &Default::default()));
+                });
+        }
         Self {
             model,
             onboarding: None,
-            choices: Choices::default(),
+            choices,
             accounts: Default::default(),
             review: false,
             // Development builds: the account step as if signed in, for
@@ -1434,28 +1465,46 @@ pub(crate) fn step_frame(
             // downloads unless asked.
             let mut catalog = pm_transcribe::store::catalog();
             catalog.sort_by_key(|m| !m.recommended);
+            // A model Handy or Hex already has offers that copy instead of
+            // its download (cloned and checked when Powermove opens).
+            let found = |id: &str| choices.found.get().and_then(|f| f.get(id)).copied();
             let rows: Vec<Choice> = catalog
                 .into_iter()
                 .map(|model| {
                     let queued = choices.speech.contains(&model.id);
-                    let facts = pm_builtins::speech::facts(&serde_json::json!({
+                    let mut facts = pm_builtins::speech::facts(&serde_json::json!({
                         "size": model.size(),
                         "languages": model.languages,
                         "languageCodes": model.language_codes,
                         "wordTimestamps": model.word_timestamps,
                         "timing": model.timing,
                     }));
+                    let app = found(&model.id);
+                    if let Some(app) = app {
+                        facts = format!("{facts} · Already in {app}");
+                    }
                     Choice {
                         badge: model.recommended.then(|| "Recommended".into()),
-                        pill: (!queued).then(|| "Download".into()),
+                        pill: (!queued).then(|| match app {
+                            Some(app) => format!("Use {app}’s Copy"),
+                            None => "Download".into(),
+                        }),
                         // Short, so the model's name keeps its line.
-                        status: queued.then(|| "Queued".into()),
+                        status: queued.then(|| match app {
+                            Some(app) => format!("From {app}"),
+                            None => "Queued".into(),
+                        }),
                         ..row(&model.id, &model.name, &facts)
                     }
                 })
                 .collect();
-            let note = (!choices.speech.is_empty())
-                .then(|| "Downloads start when Powermove opens, one at a time.".to_owned());
+            let note = (!choices.speech.is_empty()).then(|| {
+                if choices.speech.iter().all(|id| found(id).is_some()) {
+                    "Ready when Powermove opens, with nothing to download.".to_owned()
+                } else {
+                    "Downloads start when Powermove opens, one at a time.".to_owned()
+                }
+            });
             continuing(Frame {
                 surface: "S109".into(),
                 back: Some("Back to Agent Choice".into()),
@@ -2809,6 +2858,43 @@ mod step_frame_tests {
             );
             assert_eq!(row.pill.is_some(), !queued, "{}", row.id);
         }
+        assert_eq!(
+            frame.note.as_deref(),
+            Some("Downloads start when Powermove opens, one at a time.")
+        );
+    }
+
+    /// A model Handy already has offers its copy in place of the download:
+    /// the pill says so, a press queues it like a download (the store clones
+    /// and checks it when Powermove opens), and nothing waits on the network.
+    #[test]
+    fn the_speech_step_offers_another_apps_copy() {
+        let mut choices = Choices::default();
+        let found =
+            std::collections::BTreeMap::from([("parakeet-unified-en-0.6b".to_owned(), "Handy")]);
+        choices.found = std::sync::Arc::new(std::sync::OnceLock::from(found));
+        let none = Default::default();
+        let frame = step_frame(Onboard::Transcription, &choices, &none, None, None);
+        let parakeet = &frame.choices[0];
+        assert_eq!(parakeet.id, "parakeet-unified-en-0.6b");
+        assert_eq!(parakeet.pill.as_deref(), Some("Use Handy’s Copy"));
+        let detail = parakeet.detail.as_deref().unwrap();
+        assert!(detail.ends_with(" · Already in Handy"), "{detail}");
+        let pills: Vec<_> = frame.choices[1..]
+            .iter()
+            .map(|c| c.pill.as_deref())
+            .collect();
+        assert!(pills.iter().all(|p| *p == Some("Download")), "{pills:?}");
+        choices.speech = vec!["parakeet-unified-en-0.6b".into()];
+        let frame = step_frame(Onboard::Transcription, &choices, &none, None, None);
+        assert_eq!(frame.choices[0].status.as_deref(), Some("From Handy"));
+        assert_eq!(
+            frame.note.as_deref(),
+            Some("Ready when Powermove opens, with nothing to download.")
+        );
+        choices.speech.push("cohere-transcribe-03-2026".into());
+        let frame = step_frame(Onboard::Transcription, &choices, &none, None, None);
+        assert_eq!(frame.choices[1].status.as_deref(), Some("Queued"));
         assert_eq!(
             frame.note.as_deref(),
             Some("Downloads start when Powermove opens, one at a time.")

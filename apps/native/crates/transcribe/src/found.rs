@@ -18,9 +18,9 @@
 //! no extra space) into its own folder and checks the clone's SHA-256 before
 //! it becomes a model. Nothing here writes, moves or deletes outside our own
 //! folder; another app's files are only read.
-use crate::store::File;
+use crate::store::{File, Model};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     ffi::{OsStr, OsString},
     path::{Path, PathBuf},
 };
@@ -35,7 +35,7 @@ pub struct Found {
 }
 
 /// Where to look: a home folder and the hub cache variables, read once.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Places {
     home: PathBuf,
     hf_hub_cache: Option<PathBuf>,
@@ -127,6 +127,29 @@ impl Places {
             .into_iter()
             .find(|(_, path)| usable(path))
             .map(|(app, path)| Found { app, path })
+    }
+}
+
+impl Places {
+    /// Another app's copy of every file `model` needs (named for the first).
+    pub fn model(&self, model: &Model, skip: &BTreeSet<PathBuf>) -> Option<Found> {
+        let mut first = None;
+        for file in &model.files {
+            let found = self.find(file, skip)?;
+            first.get_or_insert(found);
+        }
+        first
+    }
+    /// The models in `models` another app has, by id: the app's name.
+    pub fn scan(
+        &self,
+        models: &[Model],
+        skip: &BTreeSet<PathBuf>,
+    ) -> BTreeMap<String, &'static str> {
+        models
+            .iter()
+            .filter_map(|m| Some((m.id.clone(), self.model(m, skip)?.app)))
+            .collect()
     }
 }
 

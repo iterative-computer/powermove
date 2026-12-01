@@ -513,6 +513,29 @@ test("AX contract has labelled groups, native sidebar, search/list first focus a
   root.dispose();
   f.model.dispose();
 });
+test("a speech model another app has offers its copy, through Download", async () => {
+  const f = fixture({
+    speech: [
+      {
+        id: "m",
+        name: "Fixture speech",
+        size: "Fixture size · Already in Handy",
+        state: "available",
+        foundIn: "Handy",
+      },
+    ],
+  });
+  f.model.show();
+  f.model.select("transcription");
+  const { root } = recorder();
+  await root.render(<SettingsPanel model={f.model} bindings={bindings} />);
+  expect(() => find(root, "Download", "push-button")).toThrow();
+  await event(root, find(root, "Use Handy’s Copy", "push-button").id, "click");
+  await Promise.resolve();
+  expect(f.actions).toEqual([{ type: "speech", id: "m", action: "download" }]);
+  root.dispose();
+  f.model.dispose();
+});
 for (const state of ["available", "downloading", "installed", "error"] as const)
   test(`transcription ${state} wire/AX state`, async () => {
     const f = fixture({

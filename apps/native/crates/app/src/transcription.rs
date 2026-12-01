@@ -25,7 +25,10 @@ pub fn install(profile: &Path) {
     ONCE.call_once(|| {
         let root = profile.join("models").join("transcription");
         match Store::open(&root, catalog(), Arc::new(pm_builtins::speech::changed)) {
-            Ok(store) => pm_builtins::speech::install(store),
+            // Models Handy or Hex already downloaded are offered too.
+            Ok(store) => pm_builtins::speech::install(
+                store.finding(pm_transcribe::found::Places::from_env()),
+            ),
             Err(e) => eprintln!("[transcription] models unavailable: {e}"),
         }
     });
