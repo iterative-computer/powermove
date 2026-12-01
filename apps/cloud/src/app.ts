@@ -22,7 +22,7 @@ import { billing } from './routes/billing';
 import { stripeWebhook } from './routes/stripe-webhook';
 import { aero } from './routes/aero';
 import { medianTools, support } from './routes/support';
-import { V2Error } from './v2-error';
+import { V2Error, v2Body } from './v2-error';
 import { productionProblems } from './production';
 import { rateAuth } from './routes/session';
 export const MIN_DESKTOP_VERSION = '0.0.0';
@@ -89,10 +89,10 @@ export function createApp(deps: {
     await next();
   });
   app.onError((err, c) => {
-    // v2 answers with a code only: `{"error": {"code": "..."}}`, never the backend's own text.
+    // v2 answers with a code (and maybe a reason): `{"error": {"code": "..."}}`, never the backend's own text.
     if (err instanceof V2Error) {
       if (err.retryAfter !== undefined) c.header('Retry-After', String(err.retryAfter));
-      return c.json({ error: { code: err.code } }, err.status);
+      return c.json(v2Body(err), err.status);
     }
     if (c.req.path.startsWith('/v2/')) {
       if (err instanceof ApiError) {
