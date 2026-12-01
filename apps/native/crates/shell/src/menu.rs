@@ -286,6 +286,10 @@ static APP: std::sync::OnceLock<(&'static str, bool)> = std::sync::OnceLock::new
 pub fn set_app(name: &'static str, updates: bool) {
     let _ = APP.set((name, updates));
 }
+/// The app's name (Powermove, or Powermove Preview).
+pub fn app_name() -> &'static str {
+    APP.get().map_or("Powermove", |(name, _)| name)
+}
 pub fn menus() -> Vec<(&'static str, Vec<Item>)> {
     let (app, updates) = APP.get().copied().unwrap_or(("Powermove", true));
     let eq = equivalents();
@@ -310,7 +314,7 @@ pub fn menus() -> Vec<(&'static str, Vec<Item>)> {
     let k = Item::command;
     vec![
         (
-            "Powermove",
+            app,
             [
                 Item::role(&format!("About {app}"), "orderFrontStandardAboutPanel:", ""),
                 Item::command("Check for Updates…", "checkForUpdates", ""),
