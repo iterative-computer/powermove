@@ -997,6 +997,22 @@ fn media_nonfinal_outcomes_keep_truthful_status_and_full_original_output() {
         ),
         Some(json!({"state":"needs-model"}))
     );
+    // Captions need a model too (Codex names the tool bare, Claude Code
+    // prefixes the server); a running caption job is not a transcription.
+    assert_eq!(
+        media_outcome(
+            "mcp__powermove__generate_captions",
+            &json!("{\"status\":\"model-required\",\"message\":\"No speech model\"}")
+        ),
+        Some(json!({"state":"needs-model"}))
+    );
+    assert!(
+        media_outcome(
+            "generate_captions",
+            &json!("{\"status\":\"transcribing\",\"progress\":0.4}")
+        )
+        .is_none()
+    );
     assert_eq!(
         media_outcome(
             "transcribe_media",

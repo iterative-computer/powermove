@@ -73,12 +73,16 @@ impl<T: Clone + Send + 'static> Job<T> {
         answer.clone()
     }
 }
+/// No model can serve the call. The text starts with `{"status":"model-required"`
+/// whichever harness relays it (Aero, Codex, Claude Code), so the agent panel
+/// marks the step and puts an Open Transcription Settings button on it.
 fn model_required(what: &str) -> Error {
+    let message = format!(
+        "No speech model that can {what} is on this Mac yet. Tell the user plainly that you need one: the Open Transcription Settings button on this step opens Settings › Transcription, where they can download it (or use a copy another app already has). Ask them to tell you when it is ready, then call again. Do not retry before then."
+    );
     Error {
         code: MODEL_MISSING.into(),
-        message: format!(
-            "No speech model that can {what} is downloaded yet. Tell the user to download one in Settings › Transcription, and call again once the download finishes. Do not retry before then."
-        ),
+        message: json!({"status":"model-required","message":message}).to_string(),
         backing: None,
     }
 }

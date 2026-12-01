@@ -183,6 +183,8 @@ export type Action =
         | "undoResult"
         | "connect";
     }
+  /** Settings › Transcription, from a step that needs a speech model. */
+  | { type: "openSettings"; section: "transcription" }
   /** Try Again: the request before this failed turn (or the last one). */
   | { type: "retry"; id?: string }
   | {

@@ -1827,6 +1827,38 @@ test("saved cancelled tasks keep their status and omit generated output", async 
   }
 });
 
+test("a transcription step with no speech model opens Settings › Transcription", async () => {
+  const { root } = mount();
+  const actions: unknown[] = [];
+  const publication = withRows([
+    {
+      id: "history:speech",
+      commandId: "",
+      chosen: {},
+      open: false,
+      value: {
+        kind: "tool",
+        id: "speech",
+        toolName: "mcp__powermove__generate_captions",
+        status: "done",
+        outcome: "needs-model",
+        output: '{"status":"model-required","message":"No speech model"}',
+      },
+    },
+  ]);
+  try {
+    await root.render(
+      <AgentView publication={publication} send={(a) => actions.push(a)} />,
+    );
+    // The settled group stays open so the way forward shows.
+    expect(has(root, "Needs a transcription model")).toBe(true);
+    await root.drive(byLabel(root, "Open Transcription Settings").id, "click");
+    expect(actions).toEqual([{ type: "openSettings", section: "transcription" }]);
+  } finally {
+    root.dispose();
+  }
+});
+
 test("a rendered result keeps the change card without placeholder prose", async () => {
   const { root } = mount();
   const publication = withRows([

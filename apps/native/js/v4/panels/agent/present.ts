@@ -226,6 +226,8 @@ export interface ToolDetail {
   span: string;
   task?: Obj;
   progress?: string;
+  /** A transcription tool found no speech model: offer Settings › Transcription. */
+  needsModel?: boolean;
 }
 export interface ToolsRow {
   kind: "tools";
@@ -363,6 +365,7 @@ function groupedToolRow(work: Step[]): ToolsRow {
         family: toolFamily(v.toolName),
         span: each,
         ...(task ? { task, progress: str(task.progress) } : {}),
+        ...(v.outcome === "needs-model" ? { needsModel: true } : {}),
       };
     })
     .filter((d) => !!d.label);

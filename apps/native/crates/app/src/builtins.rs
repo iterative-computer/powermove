@@ -3739,7 +3739,10 @@ impl Controller {
                             }
                             _ => false,
                         });
-                    if plans {
+                    if request.input["section"] == "transcription" {
+                        // A tool needs a speech model: where they download.
+                        self.builtins.settings_page = Some("transcription".into());
+                    } else if plans {
                         self.builtins.settings_page = Some("account".into());
                     } else if self.builtins.providers {
                         self.builtins.settings_page = Some("providers".into());
