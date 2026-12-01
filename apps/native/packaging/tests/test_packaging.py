@@ -592,7 +592,7 @@ releaseDate: '2026-11-27T09:30:00.000Z'
             # Cargo links the packed dSYM beside the binary from deps/.
             packed = self.root / "deps/powermove_native-0123.dSYM"
             (packed / "Contents/Resources/DWARF").mkdir(parents=True)
-            (packed / "Contents/Resources/DWARF/powermove-native").write_bytes(b"packed dwarf")
+            (packed / "Contents/Resources/DWARF/powermove_native-0123").write_bytes(b"packed dwarf")
             (self.root / "powermove-native.dSYM").symlink_to(packed)
             calls.clear()
             out_packed = self.root / "symbols-packed"
