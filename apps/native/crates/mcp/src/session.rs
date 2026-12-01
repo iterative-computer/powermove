@@ -1147,15 +1147,27 @@ impl McpSession {
                 if let Some(report) = &imported.svg_report {
                     result["importReport"] = json!({"notes": report});
                 }
+                // The placement follows the import: it runs at the revision
+                // the asset registration left (an Aero edit names the one
+                // before it), and the reply names the revision it leaves.
+                let aero = self.aero_revision.is_some();
+                let mut place = |this: &mut Self, tool: &str, edit: Value| -> Result<()> {
+                    if aero {
+                        this.aero_revision = result["revision"].as_u64();
+                    }
+                    let placed = this.dispatch(tool, &edit)?;
+                    result["revision"] = placed["revision"].clone();
+                    Ok(())
+                };
                 if let Some(layer) = imported.layer {
                     result["layerId"] = json!(layer);
                 } else if name == "import_media_to_timeline" && imported.kind == "model" {
                     drop(host);
                     let layer = pm_kernel::new_id("layer");
-                    self.dispatch("edit_3d", &json!({"operation":"add_object","id":layer,"name":imported.name,"object":{"source":{"assetId":imported.asset},"useSourceMaterials":true}}))?;
+                    place(self, "edit_3d", json!({"operation":"add_object","id":layer,"name":imported.name,"object":{"source":{"assetId":imported.asset},"useSourceMaterials":true}}))?;
                     let at = args["at"].as_f64().unwrap_or(0.);
                     let duration = (project["dur"].as_f64().unwrap_or(5.) - at).max(0.1);
-                    self.dispatch("apply_commands", &json!({"label":"Place 3D Model","commands":[{"type":"set_layer","target":layer,"patch":{"from":at,"duration":duration}}]}))?;
+                    place(self, "apply_commands", json!({"label":"Place 3D Model","commands":[{"type":"set_layer","target":layer,"patch":{"from":at,"duration":duration}}]}))?;
                     result["layerId"] = json!(layer);
                 } else if name == "import_media_to_timeline" {
                     let at = args["at"].as_f64().unwrap_or(0.);
@@ -1166,7 +1178,7 @@ impl McpSession {
                             if let Some(comp) = args.get("compositionId") {
                                 commands["compositionId"] = comp.clone();
                             }
-                            self.dispatch("apply_commands", &commands)?;
+                            place(self, "apply_commands", commands)?;
                             result["layerId"] = json!(layer);
                         }
                         None => {

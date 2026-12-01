@@ -1724,6 +1724,28 @@ mod tests {
             assert!(names.iter().any(|n| n == backing), "{tool} {op}: {backing}");
             assert_eq!(route(tool, op).unwrap(), *backing);
         }
+        // Every route is reached through Tools::call: an argument no tool
+        // takes gets past Aero's dispatch to the tool body, which refuses it.
+        let fixture = fixture();
+        let mut tools = tools(&fixture);
+        for (tool, op, _) in ROUTES {
+            let revision = fixture
+                .host
+                .lock()
+                .unwrap()
+                .revision(&fixture.project)
+                .unwrap();
+            let input =
+                json!({"op":op,"revision":revision,"args":{"unreachable":true}}).to_string();
+            let refused = tools.call(tool, &input, &mut |_| true).err();
+            let message = refused.map(|e| e.message).unwrap_or_default();
+            assert!(
+                !message.starts_with("Unknown Aero tool")
+                    && !message.starts_with(&format!("Choose {tool} op"))
+                    && !message.contains("outside this run's Access"),
+                "{tool} {op} is declared but Aero never dispatches it: {message}"
+            );
+        }
     }
 
     /// A speech service standing in for the app's: it echoes what reached
