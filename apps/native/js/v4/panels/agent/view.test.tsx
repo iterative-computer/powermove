@@ -1794,9 +1794,12 @@ test("saved stop and empty completion placeholders stay out of the transcript", 
     expect(transcript).toContain(messages[1]!.text);
     expect(transcript).toContain(messages[6]!.text);
     expect(transcript).toContain(messages[7]!.text);
+    // A later turn answered it: only the thread's latest outcome retries.
     expect(
       root.inspect().nodes.filter((n) => n.props.label === "Try Again"),
-    ).toHaveLength(1);
+    ).toHaveLength(0);
+    // A stop ends its turn on a quiet line, never an error.
+    expect(root.inspect().nodes.filter((n) => n.props.label === "Stopped")).toHaveLength(1);
   } finally {
     root.dispose();
   }
@@ -2775,6 +2778,23 @@ test("mid-turn, Queue beside “Return steers this turn” sends the words after
   await root.render(<AgentView publication={{ ...p }} send={(a) => void actions.push(a)} />);
   expect(has(root, "Queue")).toBe(false);
   expect(root.inspect().nodes.some((n) => n.text === "Return queues it for after this turn")).toBe(true);
+  assertWire(commits);
+  await root.dispose();
+});
+test("a failed send followed by its error card: the card alone says it and offers Try Again", async () => {
+  const { root, commits } = mount();
+  const actions: Action[] = [];
+  const p = withRows([
+    { id: "history:message-0", commandId: "", chosen: {}, open: false,
+      value: { role: "user", text: "Render the intro", delivery: "failed" } },
+    { id: "history:message-1", commandId: "", chosen: {}, open: false,
+      value: { role: "assistant", error: true, text: "The model is overloaded right now. Please try again in a moment." } },
+  ]);
+  await root.render(<AgentView publication={p} send={(a) => void actions.push(a)} />);
+  expect(root.inspect().nodes.some((n) => n.text === "Couldn’t send")).toBe(false);
+  expect(has(root, "Retry")).toBe(false);
+  await root.drive(byLabel(root, "Try Again").id, "click");
+  expect(actions).toEqual([{ type: "retry", id: "history:message-1" }]);
   assertWire(commits);
   await root.dispose();
 });

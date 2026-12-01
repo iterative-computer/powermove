@@ -25,6 +25,7 @@ import {
   activity,
   effortLabel,
   entries,
+  messages,
   markdown,
   plain,
   presentError,
@@ -1693,12 +1694,15 @@ function UserMessageView({
   send,
   pending,
   retry,
+  told,
 }: {
   key?: string | number;
   m: Message;
   send: Send;
   pending?: boolean;
   retry?: () => void;
+  /** Its failure is the error card right after it, which has Try Again. */
+  told?: boolean;
 }) {
   const text = str(m.value.text);
   const files = Array.isArray(m.value.attachments) ? m.value.attachments : [];
@@ -1706,7 +1710,7 @@ function UserMessageView({
   const delivery =
     m.value.delivery === "steering"
       ? "Steering"
-      : m.value.delivery === "failed"
+      : m.value.delivery === "failed" && !told
         ? "Couldn’t send"
         : null;
   const shown =
@@ -1782,16 +1786,8 @@ function UserMessageView({
             {delivery &&
               (retry ? (
                 <div style={{ ...row, gap: t("metrics.gap") }}>
-                  <text style={quiet}>{delivery} ·</text>
-                  <button
-                    role="button"
-                    label="Retry"
-                    tabIndex={0}
-                    style={quiet}
-                    onClick={retry}
-                  >
-                    Retry
-                  </button>
+                  <text style={{ ...faint, whiteSpace: "nowrap" }}>{delivery}</text>
+                  <QueueAction label="Retry" title="Send it again" onClick={retry} />
                 </div>
               ) : (
                 <text style={quiet}>{delivery}</text>
@@ -1805,7 +1801,7 @@ function UserMessageView({
 const UserMessage = memo(
   UserMessageView,
   (a, b) =>
-    a.pending === b.pending && a.retry === b.retry &&
+    a.pending === b.pending && a.retry === b.retry && a.told === b.told &&
     JSON.stringify(a.m) === JSON.stringify(b.m),
 );
 const MEDIA_KIND: Record<string, string> = {
@@ -1817,15 +1813,35 @@ function AssistantMessageView({
   m,
   s,
   send,
+  latest,
 }: {
   key?: string | number;
   m: Message;
   s: Snapshot;
   send: Send;
+  /** The thread's latest outcome (an error here offers Try Again). */
+  latest?: boolean;
 }) {
   const v = m.value;
   const text = str(v.text);
   const working = s.runId !== null;
+  if (v.stopped === true)
+    return (
+      <div
+        role="listitem"
+        label="Stopped"
+        metadata={{ rowId: m.rowId }}
+        style={{ ...row, height: t("metrics.hit") }}
+      >
+        <div style={glyphColumn}>
+          <div
+            metadata={{ symbol: "stop.fill" }}
+            style={{ color: t("colors.muted"), symbolSize: t("metrics.symbol_inline") }}
+          />
+        </div>
+        <text style={faint}>Stopped</text>
+      </div>
+    );
   if (v.error === true)
     return (
       <div
@@ -1837,7 +1853,8 @@ function AssistantMessageView({
         <ErrorNotice
           id={`error-${m.key}`}
           raw={text}
-          retry={() => send({ type: "retry", id: m.rowId })}
+          // Only the thread's latest outcome offers Try Again.
+          {...(latest ? { retry: () => send({ type: "retry", id: m.rowId }) } : {})}
           retryDisabled={working}
         />
       </div>
@@ -2815,6 +2832,18 @@ function Conversation({
   retryLocal?: { id: string; run: () => void };
 }) {
   const list = entries(s);
+  // An error card after a failed send tells its failure (with Try Again),
+  // so the bubble doesn't say it again; only the latest outcome retries.
+  const said = messages(s).filter((m) => m.value.delivery !== "queued");
+  const told = new Set<string>();
+  let latestError: string | undefined;
+  said.forEach((m, i) => {
+    if (m.role === "user") latestError = undefined;
+    if (m.role === "assistant" && m.value.error === true) latestError = m.rowId;
+    const next = said[i + 1];
+    if (m.role === "user" && next?.role === "assistant" && next.value.error === true)
+      told.add(m.rowId);
+  });
   const render = (e: Entry): ComponentChildren => {
     if (e.kind === "working") {
       if (starting === "waiting") return null;
@@ -2900,14 +2929,15 @@ function Conversation({
   const item = (m: Message, pending = false) =>
     m.role === "user" ? (
       <UserMessage key={m.key} m={m} send={send} pending={pending}
-        retry={m.value.delivery !== "failed" || s.runId !== null
+        told={told.has(m.rowId)}
+        retry={m.value.delivery !== "failed" || s.runId !== null || told.has(m.rowId)
           ? undefined
           : retryLocal?.id === m.rowId
             ? retryLocal.run
             : () => send({ type: "retry", id: m.rowId })}
       />
     ) : m.role === "assistant" ? (
-      <AssistantMessage key={m.key} m={m} s={s} send={send} />
+      <AssistantMessage key={m.key} m={m} s={s} send={send} latest={m.rowId === latestError} />
     ) : (
       <Trail key={m.key} m={m} s={s} send={send} local={local} />
     );

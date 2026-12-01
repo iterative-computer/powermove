@@ -1212,6 +1212,18 @@ impl Panel {
     pub fn submit(&mut self, id: &str, run_id: &str, request_id: &str, now: u64) -> Result<Effect> {
         self.submit_inner(id, run_id, request_id, now, None)
     }
+    /// Send the composer's words as `message` again (a send that failed):
+    /// the same row, moved to the end, rather than a second bubble.
+    pub(crate) fn resubmit(
+        &mut self,
+        id: &str,
+        run_id: &str,
+        request_id: &str,
+        now: u64,
+        message: &str,
+    ) -> Result<Effect> {
+        self.submit_inner(id, run_id, request_id, now, Some(message))
+    }
     fn submit_inner(
         &mut self,
         id: &str,

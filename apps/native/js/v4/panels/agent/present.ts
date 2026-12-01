@@ -527,6 +527,12 @@ export type Entry =
   | { kind: "working"; key: string; label: string };
 
 // These messages were saved as errors by earlier desktop versions.
+const stopPlaceholders = new Set([
+  "The run was stopped.",
+  "Stopped.",
+  "The Codex run was cancelled.",
+  "The Claude run was cancelled.",
+]);
 const savedCompletionPlaceholders = new Set([
   "The run was stopped.",
   "The task was stopped.",
@@ -606,8 +612,20 @@ export function messages(s: Snapshot): Message[] {
       role === "assistant" &&
       v.error === true &&
       savedCompletionPlaceholders.has(str(v.text).trim())
-    )
+    ) {
+      // A turn the person stopped ends on that, quietly (not an error).
+      if (stopPlaceholders.has(str(v.text).trim()))
+        out.push({
+          key: row.id,
+          rowId: row.id,
+          role: "assistant",
+          value: { stopped: true },
+          steps: [],
+          steering: false,
+          live: false,
+        });
       continue;
+    }
     out.push({
       key: row.id,
       rowId: row.id,
