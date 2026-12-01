@@ -33,6 +33,8 @@ pub struct Target {
     pub dur: f64,
     /// Constant-rate: `trim` and `speed` give its timing without sampling.
     pub linear: Option<(f64, f64)>,
+    /// The composition it plays in (None: the open one).
+    pub comp: Option<String>,
 }
 fn animated(v: &Value) -> bool {
     v.is_object()
@@ -69,6 +71,7 @@ pub fn targets(comp: &Value, ids: &[String]) -> Vec<Target> {
                 from: l["from"].as_f64().unwrap_or(0.),
                 dur: l["dur"].as_f64().unwrap_or(0.).max(0.),
                 linear: (!varying).then(|| (number(&d["trim"], 0.), speed)),
+                comp: None,
             }
         })
         .collect()
@@ -82,12 +85,33 @@ pub fn open_comp(published: &Published) -> Option<(String, Value)> {
         serde_json::from_str(&pm_model::json::to_canonical_string(&node.to_value())).ok()?;
     Some((published.snapshot.render_comp(), comp))
 }
+/// The composition an agent names by `compositionId` (the root's id or a
+/// nested one's; without one, the open composition), as the id the
+/// kernel's queries take and its wire JSON.
+pub fn composition(published: &Published, wanted: Option<&str>) -> Option<(String, Value)> {
+    let Some(id) = wanted else {
+        let open = published
+            .snapshot
+            .open_comp()
+            .unwrap_or_else(|| published.snapshot.render_comp());
+        return open_comp(published).map(|(_, comp)| (open, comp));
+    };
+    let root = published.snapshot.root()?;
+    let node = match pm_kernel::model::comp_node(root, Some(id)) {
+        Some(node) => node,
+        None if root.get("compId").and_then(crate::node_string) == Some(id) => root,
+        None => return None,
+    };
+    let comp = serde_json::from_str(&pm_model::json::to_canonical_string(&node.to_value())).ok()?;
+    Some((id.to_owned(), comp))
+}
 /// The clip's composition → source map: two samples when constant, else the
 /// kernel's `sourceTime` at 120 per second (today's sampling rate).
 pub fn clip_timing(published: &Published, target: &Target) -> Result<ClipTiming, Failure> {
-    let comp = published
-        .snapshot
-        .open_comp()
+    let comp = target
+        .comp
+        .clone()
+        .or_else(|| published.snapshot.open_comp())
         .unwrap_or_else(|| published.snapshot.render_comp());
     if let Some((trim, speed)) = target.linear {
         return Ok(ClipTiming::linear(target.from, target.dur, trim, speed));

@@ -297,11 +297,13 @@ fn write(
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
         .collect();
-    std::fs::create_dir_all(&dir)?;
-    let path = dir.join(format!("transcript-{name}.json"));
     let body = json!({"timeBase":time_base,"modelId":transcript.model_id,"language":transcript.language,
         "wordTiming":timing,"wordFormat":"[text, start, end]","segments":segments});
-    std::fs::write(&path, body.to_string())?;
+    let path = create_new(
+        &dir,
+        &format!("transcript-{name}"),
+        body.to_string().as_bytes(),
+    )?;
     let mut out = header;
     out["path"] = json!(path);
     out["timeBase"] = json!(time_base);
@@ -311,6 +313,59 @@ fn write(
     out["note"] =
         json!("The file is JSON: segments of {start, end, text, words: [text, start, end]}.");
     Ok(out)
+}
+
+/// `transcribe_media`'s source window for an asset (`start`/`end`, source
+/// seconds), checked once: finite, not negative, and in order.
+fn source_window(args: &Value) -> Result<(Option<f64>, Option<f64>)> {
+    let bound = |key: &str| match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v
+            .as_f64()
+            .filter(|t| t.is_finite() && *t >= 0.)
+            .map(Some)
+            .ok_or_else(|| Error::invalid(format!("{key} must be a time of 0 seconds or more."))),
+    };
+    let (start, end) = (bound("start")?, bound("end")?);
+    if let (Some(a), Some(b)) = (start, end)
+        && b <= a
+    {
+        return Err(Error::invalid("end must come after start."));
+    }
+    Ok((start, end))
+}
+/// Writes `bytes` to a new file `<stem>.json` in `dir` (or `<stem>-2.json`
+/// and on when taken), never through a link and never over a file that is
+/// there: the file is created, not opened.
+fn create_new(dir: &std::path::Path, stem: &str, bytes: &[u8]) -> Result<PathBuf> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::create_dir_all(dir)?;
+    for n in 1..1000 {
+        let name = if n == 1 {
+            format!("{stem}.json")
+        } else {
+            format!("{stem}-{n}.json")
+        };
+        let path = dir.join(name);
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .mode(0o600)
+            .open(&path)
+        {
+            Ok(mut file) => {
+                file.write_all(bytes)?;
+                return Ok(path);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Err(Error::invalid(
+        "The workspace already holds too many transcripts of this media.",
+    ))
 }
 
 type TranscriptJob = Job<Transcript>;
@@ -359,6 +414,9 @@ pub fn unworded_voice(
 ) -> Vec<(f64, f64)> {
     let at = |t: f64| ((t * rate).max(0.) as usize).min(envelope.len());
     let (first, last) = (at(range.0), at(range.1));
+    if last <= first {
+        return vec![];
+    }
     let span = &envelope[first..last];
     let peak = span.iter().copied().fold(0., f64::max);
     if peak <= 0. {
@@ -429,6 +487,7 @@ impl AgentSpeech {
 }
 impl pm_mcp::services::Speech for AgentSpeech {
     fn transcribe(&self, frozen: &FrozenProject, args: &Value) -> Result<Value> {
+        let window = source_window(args)?;
         if !Self::ready(false) {
             return Err(model_required("transcribe speech"));
         }
@@ -477,7 +536,7 @@ impl pm_mcp::services::Speech for AgentSpeech {
                 let [a, b] = clip.visible_source_range();
                 (Some(a).filter(|a| *a > 0.), Some(b).filter(|b| *b > a))
             }
-            None => (args["start"].as_f64(), args["end"].as_f64()),
+            None => window,
         };
         let language = args["language"].as_str().map(str::to_owned);
         // Cut work (fillers, word times) runs on a model that times each word
@@ -593,10 +652,16 @@ impl pm_mcp::services::Speech for AgentSpeech {
             }
         }
     }
-    fn words(&self, frozen: &FrozenProject, layer: &str) -> Option<Vec<(f64, f64)>> {
+    fn words(
+        &self,
+        frozen: &FrozenProject,
+        composition: Option<&str>,
+        layer: &str,
+    ) -> Option<Vec<(f64, f64)>> {
         let published = self.published(frozen).ok()?;
-        let (_, comp) = captions_generate::open_comp(&published)?;
-        let target = captions_generate::targets(&comp, &[layer.into()]).pop()?;
+        let (id, comp) = captions_generate::composition(&published, composition)?;
+        let mut target = captions_generate::targets(&comp, &[layer.into()]).pop()?;
+        target.comp = Some(id);
         let clip = captions_generate::clip_timing(&published, &target).ok()?;
         let path = captions_generate::originals(&published, &self.profile).remove(&target.asset)?;
         let [a, b] = clip.visible_source_range();
@@ -697,9 +762,12 @@ impl pm_mcp::services::Speech for AgentSpeech {
             .filter_map(|v| v.as_str().map(str::to_owned))
             .collect();
         let published = self.published(frozen)?;
-        let (_, comp) = captions_generate::open_comp(&published)
-            .ok_or_else(|| Error::invalid("Open a composition first."))?;
-        let targets = captions_generate::targets(&comp, &ids);
+        let (id, comp) = captions_generate::composition(&published, args["compositionId"].as_str())
+            .ok_or_else(|| Error::invalid("Choose a composition from get_project_state."))?;
+        let mut targets = captions_generate::targets(&comp, &ids);
+        for target in &mut targets {
+            target.comp = Some(id.clone());
+        }
         if ids.is_empty() || targets.len() != ids.len() {
             return Err(Error::invalid(
                 "generate_captions needs audio or video layer IDs with media, from get_project_state.",
@@ -835,6 +903,52 @@ mod tests {
             serde_json::from_slice(&std::fs::read(out["path"].as_str().unwrap()).unwrap()).unwrap();
         assert_eq!(file["segments"][0]["words"][1], json!(["there.", 4.5, 5.]));
         assert!(write(&transcript(), None, &json!({"output":true}), json!({})).is_err());
+    }
+
+    /// A reversed or impossible source window is refused before any work,
+    /// and the voice scan of an empty window finds nothing (w177 review 11).
+    #[test]
+    fn a_reversed_window_is_refused_and_never_sliced() {
+        assert!(source_window(&json!({"start":5,"end":1})).is_err());
+        assert!(source_window(&json!({"start":-1})).is_err());
+        assert_eq!(
+            source_window(&json!({"start":1,"end":5})).unwrap(),
+            (Some(1.), Some(5.))
+        );
+        assert_eq!(unworded_voice(&[0.5; 800], 100., &[], (5., 1.)), vec![]);
+    }
+
+    /// output never writes through a link planted at its file name, never
+    /// replaces an earlier transcript, and stays in the workspace (w177
+    /// review 4).
+    #[test]
+    fn output_creates_new_files_and_never_follows_links() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = dir.path().join("outside.txt");
+        std::fs::write(&outside, "keep").unwrap();
+        let workspace = dir.path().join("artifacts");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::os::unix::fs::symlink(&outside, workspace.join("transcript-a1.json")).unwrap();
+        let args = json!({"output":true,"_outputDir":workspace});
+        let header = json!({"asset":{"id":"a1"},"layer":null});
+        let first = write(&transcript(), None, &args, header.clone()).unwrap();
+        let second = write(&transcript(), None, &args, header).unwrap();
+        assert_eq!(std::fs::read_to_string(&outside).unwrap(), "keep");
+        let (first, second) = (
+            first["path"].as_str().unwrap(),
+            second["path"].as_str().unwrap(),
+        );
+        assert_ne!(first, second);
+        for path in [first, second] {
+            let path = std::path::Path::new(path);
+            assert_eq!(path.parent().unwrap(), workspace);
+            assert!(
+                !std::fs::symlink_metadata(path)
+                    .unwrap()
+                    .file_type()
+                    .is_symlink()
+            );
+        }
     }
 
     /// Filler words come from the transcript whatever their case or

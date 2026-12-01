@@ -179,7 +179,7 @@ impl Speech for Heard {
     fn captions(&self, _: &FrozenProject, _: &Value, _: u32) -> Result<Value> {
         unreachable!()
     }
-    fn words(&self, _: &FrozenProject, layer: &str) -> Option<Vec<(f64, f64)>> {
+    fn words(&self, _: &FrozenProject, _: Option<&str>, layer: &str) -> Option<Vec<(f64, f64)>> {
         (layer == "clip").then(|| vec![(1.9, 2.3), (3.2, 3.6)])
     }
 }

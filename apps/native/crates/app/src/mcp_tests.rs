@@ -2184,6 +2184,57 @@ fn aero_imports_media_and_reports_what_it_did() {
     }
 }
 
+/// generate_captions with compositionId finds the clips of that
+/// composition, not the open one's (w177 review 5): with no speech model in
+/// this process it gets as far as asking for one.
+#[test]
+fn captions_find_the_clips_of_the_named_composition() {
+    let fixture = Fixture::new();
+    crate::mcp_services::connect_engine(&fixture.tools, Default::default(), Default::default())
+        .unwrap();
+    fixture.ui(Call::Transact {
+        label: Some("Media".into()),
+        body: WriteBody::Commands(vec![
+            pm_kernel::MediaCommand::AddAsset {
+                asset_id: "talk".into(),
+                asset: model(
+                    &json!({"id":"talk","name":"Talk","kind":"video","dur":10,"w":320,"h":180,
+                "persisted":true,"sourcePath":"/synthetic/talk.mp4"}),
+                ),
+            }
+            .into(),
+        ]),
+        expected_revision: None,
+    });
+    let mut c = fixture.connection();
+    start(&mut c);
+    c.dispatch(
+        "apply_commands",
+        &json!({"commands":[
+        {"type":"add_composition","id":"cutdown","duration":10}]}),
+    )
+    .unwrap();
+    c.dispatch(
+        "apply_commands",
+        &json!({"compositionId":"cutdown","commands":[
+        {"type":"add_layer","id":"clip","layerType":"video","from":0,"duration":5,
+         "content":{"asset":"talk","trim":0,"speed":1}}]}),
+    )
+    .unwrap();
+    let error = c
+        .dispatch(
+            "generate_captions",
+            &json!({"compositionId":"cutdown","layerIds":["clip"]}),
+        )
+        .unwrap_err();
+    assert_eq!(
+        error.code,
+        crate::transcription::MODEL_MISSING,
+        "{}",
+        error.message
+    );
+}
+
 /// P1-5: the project is reopened (a new document under the same id) while
 /// an Aero run is bound to the old one: its next edit is a terminal
 /// conflict and the new document is untouched.

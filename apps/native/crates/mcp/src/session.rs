@@ -1370,7 +1370,11 @@ impl McpSession {
                     let heard = (args["operation"] == "cut" && args.get("words").is_none())
                         .then(|| {
                             let speech = host.speech.clone()?;
-                            speech.words(&host.freeze(&id).ok()?, args["layerId"].as_str()?)
+                            speech.words(
+                                &host.freeze(&id).ok()?,
+                                args["compositionId"].as_str(),
+                                args["layerId"].as_str()?,
+                            )
                         })
                         .flatten();
                     let mut cut = None;
