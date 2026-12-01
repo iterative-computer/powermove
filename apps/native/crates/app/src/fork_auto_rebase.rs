@@ -49,7 +49,7 @@ pub fn ensure_rebased_async(profile: PathBuf) {
             // each fork's update is Powermove's version after.
             let history = pm_ext_history::History::new(&profile);
             let (app, you) = (pm_ext_history::Author::app(), pm_ext_history::Author::person(None));
-            pm_ext_history::sync(&history, &roots, (&app, "History started"), (&you, "Edited on this Mac"));
+            pm_ext_history::quietly(|| pm_ext_history::sync(&history, &roots, (&app, "History started"), (&you, "Edited on this Mac")));
             let report = auto_rebase_all(&roots, &builtins);
             let updated: Vec<_> = report
                 .rebased
@@ -59,7 +59,7 @@ pub fn ensure_rebased_async(profile: PathBuf) {
                     (fork.clone(), format!("Updated to the shipped {shipped}"))
                 })
                 .collect();
-            let _ = history.record_extensions(&roots, &updated, &app, false);
+            pm_ext_history::quietly(|| history.record_extensions(&roots, &updated, &app, false));
             for (fork_id, origin) in &report.rebased {
                 eprintln!(
                     "extensions: automatically rebased fork {fork_id} onto updated {origin}"

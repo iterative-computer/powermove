@@ -64,7 +64,9 @@ pub fn record_versions(
     always: bool,
 ) {
     if let Some(history) = host.recorder() {
-        let _ = history.record_extensions(&host.roots(), changes, author, always);
+        pm_ext_history::quietly(|| {
+            history.record_extensions(&host.roots(), changes, author, always)
+        });
     }
 }
 /// The versions an agent publication records: before it, the person's
@@ -1135,21 +1137,23 @@ pub fn fork(
     // stage, which is only read), so the agent's version on top holds exactly
     // what the agent changed.
     if let (Some(history), Some(live)) = (host.recorder(), host.roots().last()) {
-        let folder = live.join(&fork_id);
-        let key = pm_ext_history::key(&dest, &fork_id);
-        if let Ok(_lock) = history.lock()
-            && let Ok(files) = pm_ext_history::read_folder(&dest)
-            && let Ok(tree) = history.store(&key, &folder, &files)
-        {
-            let _ = history.commit(
-                &key,
-                &folder,
-                tree,
-                &pm_ext_history::Author::app(),
-                &format!("Started from the built-in {forked_from}"),
-                false,
-            );
-        }
+        pm_ext_history::quietly(|| {
+            let folder = live.join(&fork_id);
+            let key = pm_ext_history::key(&dest, &fork_id);
+            if let Ok(_lock) = history.lock()
+                && let Ok(files) = pm_ext_history::read_folder(&dest)
+                && let Ok(tree) = history.store(&key, &folder, &files)
+            {
+                let _ = history.commit(
+                    &key,
+                    &folder,
+                    tree,
+                    &pm_ext_history::Author::app(),
+                    &format!("Started from the built-in {forked_from}"),
+                    false,
+                );
+            }
+        });
     }
     Ok(
         json!({"dir":dest,"forkId":fork_id,"files":tree.files.keys().collect::<Vec<_>>(),

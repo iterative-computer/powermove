@@ -11,11 +11,14 @@ use std::{
     fs,
     path::PathBuf,
     sync::Mutex,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 /// How often saved edits are looked for (a metadata walk, no file reads).
 const POLL: Duration = Duration::from_secs(3);
+/// How long a folder that couldn't be recorded (too large, unreadable, a
+/// damaged history) waits before it is read again, unless it changes.
+const RETRY: Duration = Duration::from_secs(10 * 60);
 const FIRST: &str = "History started";
 const EDITED: &str = "Edited on this Mac";
 
@@ -40,9 +43,18 @@ pub(crate) fn start(profile: PathBuf) {
             let roots = crate::extensions::roots(&profile);
             let history = History::new(&profile);
             let (app, you) = (Author::app(), Author::person(None));
-            let mut seen = BTreeMap::new();
+            let (mut seen, mut failed) = (BTreeMap::new(), BTreeMap::new());
             loop {
-                keep(&history, &roots, &mut seen, (&app, FIRST), (&you, EDITED));
+                pm_ext_history::quietly(|| {
+                    keep(
+                        &history,
+                        &roots,
+                        &mut seen,
+                        &mut failed,
+                        (&app, FIRST),
+                        (&you, EDITED),
+                    )
+                });
                 std::thread::sleep(POLL);
             }
         });
@@ -50,19 +62,28 @@ pub(crate) fn start(profile: PathBuf) {
 
 /// Records each extension whose files changed since `seen`. The stamp is
 /// taken before the files are read and kept only once they are recorded, so
-/// a save during a pass, or a pass that failed, is taken up next time.
+/// a save during a pass is taken up next time. A pass that failed is tried
+/// again when the folder changes, or after `RETRY`, never on every poll.
 fn keep(
     history: &History,
     roots: &[PathBuf],
     seen: &mut BTreeMap<String, u64>,
+    failed: &mut BTreeMap<String, (u64, Instant)>,
     first: (&Author, &str),
     edit: (&Author, &str),
 ) {
     let folders = pm_ext_history::folders(roots);
     seen.retain(|id, _| folders.contains_key(id));
+    failed.retain(|id, _| folders.contains_key(id));
     for (id, folder) in folders {
         let stamp = pm_ext_history::stamp(&folder);
         if seen.get(&id) == Some(&stamp) {
+            continue;
+        }
+        if failed
+            .get(&id)
+            .is_some_and(|(at, when)| *at == stamp && when.elapsed() < RETRY)
+        {
             continue;
         }
         let key = pm_ext_history::key(&folder, &id);
@@ -74,7 +95,10 @@ fn keep(
             _ => edit,
         };
         if history.record(&key, &folder, author, message).is_ok() {
+            failed.remove(&id);
             seen.insert(id, stamp);
+        } else {
+            failed.insert(id, (stamp, Instant::now()));
         }
     }
 }
@@ -96,11 +120,32 @@ mod tests {
         let history = History::new(profile.path());
         let (app, you) = (Author::app(), Author::person(None));
         let mut seen = BTreeMap::new();
-        keep(&history, &roots, &mut seen, (&app, FIRST), (&you, EDITED));
-        keep(&history, &roots, &mut seen, (&app, FIRST), (&you, EDITED));
+        keep(
+            &history,
+            &roots,
+            &mut seen,
+            &mut BTreeMap::new(),
+            (&app, FIRST),
+            (&you, EDITED),
+        );
+        keep(
+            &history,
+            &roots,
+            &mut seen,
+            &mut BTreeMap::new(),
+            (&app, FIRST),
+            (&you, EDITED),
+        );
         assert_eq!(history.log("local~tool", 10).unwrap().len(), 1);
         fs::write(tool.join("index.ts"), "export {}").unwrap();
-        keep(&history, &roots, &mut seen, (&app, FIRST), (&you, EDITED));
+        keep(
+            &history,
+            &roots,
+            &mut seen,
+            &mut BTreeMap::new(),
+            (&app, FIRST),
+            (&you, EDITED),
+        );
         let log = history.log("local~tool", 10).unwrap();
         assert_eq!(
             log.iter()
@@ -132,6 +177,7 @@ mod tests {
         keep(
             &History::new(profile.path()),
             &roots,
+            &mut BTreeMap::new(),
             &mut BTreeMap::new(),
             (&app, FIRST),
             (&you, EDITED),
@@ -166,10 +212,84 @@ mod tests {
         fs::write(tool.join("index.ts"), "b").unwrap();
         let (app, you) = (Author::app(), Author::person(None));
         let mut seen = BTreeMap::new();
-        keep(&history, &roots, &mut seen, (&app, FIRST), (&you, EDITED));
+        keep(
+            &history,
+            &roots,
+            &mut seen,
+            &mut BTreeMap::new(),
+            (&app, FIRST),
+            (&you, EDITED),
+        );
         assert!(seen.is_empty());
         fs::write(&config, good).unwrap();
-        keep(&history, &roots, &mut seen, (&app, FIRST), (&you, EDITED));
+        keep(
+            &history,
+            &roots,
+            &mut seen,
+            &mut BTreeMap::new(),
+            (&app, FIRST),
+            (&you, EDITED),
+        );
         assert_eq!(history.head("local~tool").unwrap().unwrap().message, EDITED);
+    }
+
+    #[test]
+    fn a_folder_that_cant_be_recorded_is_not_read_on_every_poll() {
+        let profile = tempfile::tempdir().unwrap();
+        let roots = crate::extensions::roots(profile.path());
+        let tool = roots[1].join("tool");
+        fs::create_dir_all(&tool).unwrap();
+        fs::write(tool.join("index.ts"), "a").unwrap();
+        let history = History::new(profile.path());
+        history
+            .record("local~tool", &tool, &Author::app(), "Started")
+            .unwrap();
+        let config = history.root().join("local~tool/config");
+        let good = fs::read(&config).unwrap();
+        fs::write(&config, "[core\n").unwrap();
+        fs::write(tool.join("index.ts"), "b").unwrap();
+        let (app, you) = (Author::app(), Author::person(None));
+        let (mut seen, mut failed) = (BTreeMap::new(), BTreeMap::new());
+        keep(
+            &history,
+            &roots,
+            &mut seen,
+            &mut failed,
+            (&app, FIRST),
+            (&you, EDITED),
+        );
+        assert!(failed.contains_key("tool"));
+        // Repaired, but unchanged and inside the wait: not read again yet.
+        fs::write(&config, &good).unwrap();
+        keep(
+            &history,
+            &roots,
+            &mut seen,
+            &mut failed,
+            (&app, FIRST),
+            (&you, EDITED),
+        );
+        assert!(seen.is_empty());
+        // A save is taken up at once.
+        fs::write(tool.join("index.ts"), "cc").unwrap();
+        keep(
+            &history,
+            &roots,
+            &mut seen,
+            &mut failed,
+            (&app, FIRST),
+            (&you, EDITED),
+        );
+        assert!(failed.is_empty());
+        assert_eq!(history.head("local~tool").unwrap().unwrap().message, EDITED);
+    }
+
+    #[test]
+    fn quietly_keeps_a_panic_away_from_the_change() {
+        assert_eq!(pm_ext_history::quietly(|| 1), Some(1));
+        assert_eq!(
+            pm_ext_history::quietly(|| -> u8 { panic!("history") }),
+            None
+        );
     }
 }

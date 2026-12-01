@@ -117,6 +117,12 @@ pub struct File {
 /// An extension's source files by relative path.
 pub type Files = BTreeMap<String, File>;
 
+/// Runs a history step so that nothing in it, not even a panic, reaches the
+/// change it observes. History is best effort; the change always wins.
+pub fn quietly<T>(step: impl FnOnce() -> T) -> Option<T> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(step)).ok()
+}
+
 /// The source files of `folder`: ignored names, links, special files and
 /// oversized files are left out. A missing folder has no files.
 pub fn read_folder(folder: &Path) -> Result<Files> {
