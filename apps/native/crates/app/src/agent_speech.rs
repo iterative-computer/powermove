@@ -432,6 +432,30 @@ impl pm_mcp::services::Speech for AgentSpeech {
 mod tests {
     use super::*;
     use pm_transcribe::pipeline::{Segment, Word};
+    /// The no-model answer, as every harness relays it (bare, or after an
+    /// `Error: ` prefix), is what the panel turns into its Settings button.
+    #[test]
+    fn no_model_reads_as_needs_model_in_the_panel() {
+        use pm_panel_agentpanel::activity::media_outcome;
+        let error = model_required("time each word");
+        assert_eq!(error.code, MODEL_MISSING);
+        let answer: Value = serde_json::from_str(&error.message).unwrap();
+        assert!(
+            answer["message"]
+                .as_str()
+                .unwrap()
+                .contains("Open Transcription Settings")
+        );
+        for tool in ["transcribe_media", "mcp__powermove__generate_captions"] {
+            for text in [error.message.clone(), format!("Error: {}", error.message)] {
+                assert_eq!(
+                    media_outcome(tool, &json!(text)),
+                    Some(json!({"state":"needs-model"})),
+                    "{tool}: {text}"
+                );
+            }
+        }
+    }
     fn transcript() -> Transcript {
         let w = |t: &str, s: f64, e: f64| Word {
             text: t.into(),

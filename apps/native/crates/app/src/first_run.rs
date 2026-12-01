@@ -2682,6 +2682,7 @@ mod step_frame_tests {
             profile: PathBuf::from("/tmp/pm-unused"),
             launch: Launch::Fresh,
             onboard: true,
+            speech_places: None,
         });
         flow.start();
         for action in ["begin", "continue", "not_now"] {
