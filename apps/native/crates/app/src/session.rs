@@ -1103,7 +1103,9 @@ impl Controller {
             if snapping {
                 on.insert("timeline.toggleSnapping".to_owned());
             }
-            on.insert(timeline.read(cx).edit_tool().command());
+            if let Some(tool) = &v.builtins.timeline_edit_tool {
+                on.insert(tool.get().command());
+            }
             if timeline.read(cx).graph_merged() {
                 on.insert("graph.merge".to_owned());
             }

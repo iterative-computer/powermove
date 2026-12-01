@@ -650,8 +650,9 @@ pub struct TimelineSurface {
     split_preview_hidden: bool,
     /// The edit tool on screen: set on the main thread at once
     /// (`show_tool`), ahead of the model's own copy, which a queued command
-    /// updates after any build already under way.
-    tool: EditTool,
+    /// updates after any build already under way. Shared with the editor
+    /// (`edit_tool_cell`), which reads it while this surface may be leased.
+    tool: Rc<std::cell::Cell<EditTool>>,
     /// Where media being dragged over the timeline would land (window
     /// position), for the insertion line.
     media_over: Option<Point<Pixels>>,
@@ -790,7 +791,7 @@ impl TimelineSurface {
             activation: None,
             split_modifiers: None,
             split_preview_hidden: false,
-            tool: EditTool::Selection,
+            tool: Rc::new(std::cell::Cell::new(EditTool::Selection)),
             media_over: None,
             effect_over: None,
             late: None,
@@ -1132,7 +1133,12 @@ impl TimelineSurface {
     }
     /// The edit tool a clip drag uses (View menu checkmarks).
     pub fn edit_tool(&self) -> pm_panel_timeline::EditTool {
-        self.tool
+        self.tool.get()
+    }
+    /// The edit tool, for the editor to read while this surface may be
+    /// leased (a scrub or a gesture tells the editor from inside an update).
+    pub fn edit_tool_cell(&self) -> Rc<std::cell::Cell<EditTool>> {
+        self.tool.clone()
     }
     /// View ▸ Hide Shy Layers is on.
     pub fn hides_shy(&self) -> bool {
@@ -1165,7 +1171,7 @@ impl TimelineSurface {
     pub fn cancel(&mut self, cx: &mut Context<Self>) -> bool {
         let cancelled = self.cancel_pointer_gesture(cx);
         self.suppress_left_up |= cancelled;
-        if self.tool != EditTool::Split {
+        if self.tool.get() != EditTool::Split {
             return cancelled;
         }
         self.command("timeline.tool:selection", 0., None, false, cx);
@@ -1174,10 +1180,10 @@ impl TimelineSurface {
     /// Shows `tool` now (cursor, cut line, the toolbar's Select segment) and tells the
     /// editor; the model behind the timeline takes it with the queued command.
     fn show_tool(&mut self, tool: EditTool, cx: &mut Context<Self>) {
-        if self.tool == tool {
+        if self.tool.get() == tool {
             return;
         }
-        self.tool = tool;
+        self.tool.set(tool);
         let delegate = self.delegate.clone();
         cx.defer(move |cx| delegate.edit_tool_changed(tool, cx));
         cx.notify();
@@ -3274,7 +3280,7 @@ impl TimelineSurface {
         if x < column && !self.key_at(x, y) {
             return;
         }
-        if self.tool == pm_panel_timeline::EditTool::Split
+        if self.tool.get() == pm_panel_timeline::EditTool::Split
             && y >= self.tokens.metrics.ruler as f64 {
             self.split_preview_hidden = true;
             cx.notify();
@@ -3497,7 +3503,7 @@ impl TimelineSurface {
             let tracks = self.model.mode == TimelineMode::Tracks;
             // A chosen edit tool works in both modes; in Tracks the
             // modifiers reach the same edits with the Selection tool.
-            let tool = self.tool;
+            let tool = self.tool.get();
             let spec = match edge {
                 _ if tool == EditTool::Slip => Spec::Slip,
                 _ if tool == EditTool::Slide => Spec::Slide,
@@ -5781,7 +5787,7 @@ impl TimelineSurface {
     /// it, the time it cuts at and that time's x in the panel. The line,
     /// its timecode and the click all read it here.
     pub fn split_preview(&self, cx: &App) -> Option<(String, f64, f64)> {
-        if self.tool != EditTool::Split || self.split_preview_hidden {
+        if self.tool.get() != EditTool::Split || self.split_preview_hidden {
             return None;
         }
         let (x, y) = self.local(self.pointer?);
@@ -5811,7 +5817,7 @@ impl TimelineSurface {
         if self.pointer != Some(position) { self.split_preview_hidden = false; }
         self.pointer = Some(position);
         let (x, y) = self.local(position);
-        if self.tool == pm_panel_timeline::EditTool::Split {
+        if self.tool.get() == pm_panel_timeline::EditTool::Split {
             self.set_skimmer(None, cx);
             cx.notify();
         } else if moved {
@@ -5856,7 +5862,7 @@ impl TimelineSurface {
             cx.notify();
         }
         let m = self.tokens.metrics;
-        let cursor = if self.tool == pm_panel_timeline::EditTool::Split && self.split_clip_at(x, y).is_some()
+        let cursor = if self.tool.get() == pm_panel_timeline::EditTool::Split && self.split_clip_at(x, y).is_some()
             && (x - self.view.layer_column).abs() > m.hit as f64 / 4. {
             CursorStyle::Split
         } else if let Some(cursor) = self.graph_cursor(x, y) {
@@ -7148,7 +7154,7 @@ impl Render for TimelineSurface {
         }
         if self.split_modifiers.is_none() {
             self.split_modifiers = Some(cx.observe_window_modifiers(window, |s, _, cx| {
-                if s.tool == EditTool::Split && s.pointer.is_some() { cx.notify(); }
+                if s.tool.get() == EditTool::Split && s.pointer.is_some() { cx.notify(); }
             }));
         }
         let this = cx.entity().downgrade();
@@ -7178,7 +7184,7 @@ impl Render for TimelineSurface {
         let region = self.graph_region();
         let column = self.view.layer_column;
         let decorations = self.decorations.clone();
-        let hover_clip = (self.tool != EditTool::Split).then(|| self.hover_clip.clone()).flatten();
+        let hover_clip = (self.tool.get() != EditTool::Split).then(|| self.hover_clip.clone()).flatten();
         let skimmer = self.skimmer_at();
         // The readout can stand in the ruler. As for the skimmer, omit a
         // tick label it would partially cover instead of cutting its text.
@@ -7198,7 +7204,7 @@ impl Render for TimelineSurface {
         let weak = this.clone();
         if let Some(pointer) = self.pointer {
             let (x, y) = self.local(pointer);
-            if self.tool == EditTool::Split
+            if self.tool.get() == EditTool::Split
                 && (x - self.view.layer_column).abs() > self.tokens.metrics.hit as f64 / 4.
                 && (self.split_clip_at(x, y).is_some() || self.frame.is_none() && self.hover_clip.is_some()) {
                 self.cursor = CursorStyle::Split;
@@ -7983,7 +7989,7 @@ impl Render for TimelineSurface {
                                     } else if s.bounds.contains(&e.position) && !s.over_bar(e.position, cx) {
                                         s.hover(e.position, cx);
                                     } else {
-                                        if s.tool == EditTool::Split { s.pointer = None; cx.notify(); }
+                                        if s.tool.get() == EditTool::Split { s.pointer = None; cx.notify(); }
                                         s.set_skimmer(None, cx);
                                         s.set_hover_layer(None, cx);
                                     }
@@ -7995,7 +8001,7 @@ impl Render for TimelineSurface {
                             if phase == DispatchPhase::Capture {
                                 let _ = exited.update(cx, |s, cx| {
                                     s.pointer = None;
-                                    if s.tool == EditTool::Split { cx.notify(); }
+                                    if s.tool.get() == EditTool::Split { cx.notify(); }
                                     s.set_skimmer(None, cx);
                                     s.set_hover_layer(None, cx);
                                 });
