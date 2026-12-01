@@ -1,7 +1,7 @@
 //! Owner-pinned main catalog with the two owner-selected Studio 3D contracts.
 //! Tagged data stays available as compatibility evidence.
 use crate::{Error, Result};
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::sync::OnceLock;
 
 pub fn catalog() -> &'static Value {
@@ -215,7 +215,8 @@ pub fn validate_schema(schema: &Value, args: &Value) -> Result<()> {
     validate_value(schema, args, "arguments")
 }
 fn validate_value(s: &Value, v: &Value, path: &str) -> Result<()> {
-    let bad = || Error::invalid(format!("Invalid {path}"));
+    // The error says what the schema takes, so the next call can be right.
+    let bad = || Error::invalid(format!("Invalid {path}: expected {}", expected(s)));
     if let Some(variants) = s["oneOf"].as_array()
         && variants
             .iter()
@@ -223,6 +224,14 @@ fn validate_value(s: &Value, v: &Value, path: &str) -> Result<()> {
             .count()
             != 1
     {
+        // An object naming one variant's `type` gets that variant's error.
+        if let Some(kind) = v.get("type").filter(|t| t.is_string())
+            && let Some(variant) = variants
+                .iter()
+                .find(|s| s["properties"]["type"]["enum"] == json!([kind]))
+        {
+            validate_value(variant, v, path)?;
+        }
         return Err(bad());
     }
     let matches = |t: &str| match t {
@@ -264,7 +273,10 @@ fn validate_value(s: &Value, v: &Value, path: &str) -> Result<()> {
             if let Some(child) = s["properties"].get(k) {
                 validate_value(child, value, &format!("{path}.{k}"))?;
             } else if s["additionalProperties"] == false {
-                return Err(Error::invalid(format!("Unknown {path}.{k}")));
+                return Err(Error::invalid(format!(
+                    "Unknown {path}.{k}: expected {}",
+                    expected(s)
+                )));
             }
         }
     }
@@ -304,6 +316,61 @@ fn validate_value(s: &Value, v: &Value, path: &str) -> Result<()> {
         return Err(bad());
     }
     Ok(())
+}
+
+/// A schema in a line: `{type: "solid", color}` for an object (optional
+/// keys end in `?`), `one of …` for variants and enums, else the type and
+/// its bounds.
+fn expected(s: &Value) -> String {
+    if let Some(variants) = s["oneOf"].as_array() {
+        let each = variants.iter().map(expected).collect::<Vec<_>>();
+        return format!("one of {}", each.join(" | "));
+    }
+    if let Some(values) = s["enum"].as_array() {
+        let each = values.iter().map(Value::to_string).collect::<Vec<_>>();
+        return format!("one of {}", each.join(", "));
+    }
+    if let Some(properties) = s["properties"].as_object() {
+        let required = s["required"].as_array().cloned().unwrap_or_default();
+        let fields = properties
+            .iter()
+            .map(|(k, p)| match p["enum"].as_array().map(Vec::as_slice) {
+                Some([only]) => format!("{k}: {only}"),
+                _ if required.contains(&json!(k)) => k.clone(),
+                _ => format!("{k}?"),
+            })
+            .collect::<Vec<_>>();
+        return format!("{{{}}}", fields.join(", "));
+    }
+    let kind = match &s["type"] {
+        Value::String(t) => t.clone(),
+        Value::Array(ts) => ts
+            .iter()
+            .filter_map(Value::as_str)
+            .collect::<Vec<_>>()
+            .join(" or "),
+        _ => "a value".into(),
+    };
+    let mut out = kind;
+    let bound = |a: &str, b: &str| match (s[a].as_f64(), s[b].as_f64()) {
+        (Some(lo), Some(hi)) => Some(format!("{lo} to {hi}")),
+        (Some(lo), None) => Some(format!("at least {lo}")),
+        (None, Some(hi)) => Some(format!("at most {hi}")),
+        (None, None) => None,
+    };
+    if let Some(range) = bound("minimum", "maximum") {
+        out += &format!(" from {range}");
+    }
+    if let Some(range) = bound("minLength", "maxLength") {
+        out += &format!(" of {range} characters");
+    }
+    if let Some(range) = bound("minItems", "maxItems") {
+        out += &format!(" with {range} items");
+    }
+    if let Some(pattern) = s["pattern"].as_str() {
+        out += &format!(" matching {pattern}");
+    }
+    out
 }
 
 /// Tools with concrete bodies/adapters. HOST_BACKED tools need an injected
