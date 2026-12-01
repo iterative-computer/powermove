@@ -784,19 +784,12 @@ impl Client {
         if method_is(m, "item/reasoning/textDelta")
             || method_is(m, "item/reasoning/summaryTextDelta")
         {
+            // A delta is a fragment of a thought ("what", "that."): the
+            // thought row streams it; the run's step comes from whole things.
             e.trace(
                 &id,
                 json!({"kind":"thought","text":crate::trace::fragment(&p["delta"])}),
             );
-            if method_is(m, "item/reasoning/summaryTextDelta") {
-                e.progress(
-                    &id,
-                    text(p, "delta")
-                        .split_whitespace()
-                        .collect::<Vec<_>>()
-                        .join(" "),
-                );
-            }
             return;
         }
         if method_is(m, "item/started") || method_is(m, "item/completed") {

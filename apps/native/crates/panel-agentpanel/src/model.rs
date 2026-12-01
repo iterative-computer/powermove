@@ -251,6 +251,63 @@ impl Session {
     pub fn has_queued_messages(&self) -> bool {
         !self.queued_messages.is_empty()
     }
+    /// What the run is doing, whole, for the toolbar and the launcher: the
+    /// call in flight ("Running bun test titles"), else the host's own
+    /// progress line, else the newest finished thought sentence; empty
+    /// when there is nothing whole to say yet.
+    pub fn live_step(&self) -> String {
+        let rows: Vec<&Value> = self.trace.rows.values().collect();
+        if let Some(tool) = rows
+            .iter()
+            .rev()
+            .find(|r| r["kind"] == "tool" && r["status"] == "running")
+        {
+            let label = tool["label"].as_str().unwrap_or_default().trim();
+            let verb = match label.to_lowercase().as_str() {
+                "run" => "Running",
+                "edit" => "Editing",
+                "read" => "Reading",
+                "write" => "Writing",
+                "search" => "Searching",
+                "search web" => "Searching the web for",
+                "list" => "Listing",
+                "fetch" => "Fetching",
+                _ => label,
+            };
+            let detail = tool["subjectName"]
+                .as_str()
+                .or(tool["detail"].as_str())
+                .filter(|d| Some(*d) != tool["toolName"].as_str())
+                .unwrap_or_default();
+            let detail = detail.split_whitespace().collect::<Vec<_>>().join(" ");
+            return [verb, detail.as_str()]
+                .iter()
+                .filter(|s| !s.is_empty())
+                .copied()
+                .collect::<Vec<_>>()
+                .join(" ");
+        }
+        if !self.activity.is_empty() {
+            return self.activity.clone();
+        }
+        let thought = rows
+            .iter()
+            .rev()
+            .find(|r| r["kind"] == "thought")
+            .and_then(|r| r["label"].as_str())
+            .unwrap_or_default();
+        let flat = thought.split_whitespace().collect::<Vec<_>>().join(" ");
+        // Only a sentence that has ended: never words still arriving.
+        flat.char_indices()
+            .filter(|(i, c)| {
+                matches!(c, '.' | '!' | '?')
+                    && flat[i + 1..].chars().next().is_none_or(char::is_whitespace)
+            })
+            .map(|(i, _)| i)
+            .next()
+            .map(|end| flat[..=end].to_owned())
+            .unwrap_or_default()
+    }
     /// The queue as the panel lists it above the composer, in sending order.
     pub fn queued(&self) -> Vec<Value> {
         self.queued_messages
@@ -1061,6 +1118,14 @@ impl Panel {
     }
 
     /// Session-local notices: opening the panel acknowledges finished work.
+    /// The thread's last run was stopped by the person (and none runs now).
+    pub fn last_run_stopped(&self, id: &str) -> bool {
+        self.session(id).is_ok_and(|s| s.run.is_none())
+            && self
+                .archive
+                .thread(id)
+                .is_some_and(|record| record["lastRunStatus"] == "cancelled")
+    }
     pub fn toolbar_notice(&self) -> (bool, bool) {
         let failed = self
             .sessions

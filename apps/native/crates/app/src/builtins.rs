@@ -2143,7 +2143,8 @@ impl Controller {
         // A requested popover is not acknowledged until its window exists.
         let shown = self.builtins.agent_shown || self.builtins.windows.get("agent")
             .is_some_and(|window| cx.windows().contains(window));
-        let (working, attention, elapsed, background, unread, failed) = runtime.agent_status_with_notice(shown);
+        let (working, attention, elapsed, background, unread, failed, stopped) =
+            runtime.agent_status_with_notice(shown);
         let was_working = std::mem::replace(&mut self.builtins.agent_working, working);
         let undo_document = self.session.as_ref()
             .and_then(|s| self.kernel.published(&s.project))
@@ -2163,6 +2164,7 @@ impl Controller {
                 attention,
                 unread,
                 failed,
+                stopped,
                 elapsed: elapsed.map(|ms| format!("{}:{:02}", ms / 60_000, ms / 1000 % 60)),
                 background,
                 progress,

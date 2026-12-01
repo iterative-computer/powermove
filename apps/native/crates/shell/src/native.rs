@@ -4215,6 +4215,8 @@ pub struct AgentStatus {
     pub attention: bool,
     pub unread: bool,
     pub failed: bool,
+    /// The run in view's last turn was stopped by the person.
+    pub stopped: bool,
     /// `m:ss` of the run in view, for the tooltip.
     pub elapsed: Option<String>,
     pub background: usize,
@@ -4234,6 +4236,8 @@ impl AgentStatus {
             "Agent needs your answer".into()
         } else if self.failed {
             "Agent run failed".into()
+        } else if self.stopped && !self.working {
+            "Agent run stopped".into()
         } else if self.unread {
             "Agent finished · unread reply".into()
         } else if self.working {

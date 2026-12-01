@@ -1521,3 +1521,46 @@ fn queued_send_now_restarts_a_turn_that_cannot_be_steered_live() {
     assert_eq!(session.conversation.last().unwrap().id, message);
     assert_eq!(session.conversation.last().unwrap().value["steering"], true);
 }
+
+/// The toolbar's step is whole: the call in flight, else a finished thought
+/// sentence; never the words of a thought still arriving.
+#[test]
+fn the_live_step_is_the_call_in_flight_or_a_finished_sentence() {
+    let (_store, mut panel, _first) = setup();
+    let event = |panel: &mut Panel, sequence, value: Value| {
+        panel
+            .receive(
+                "t",
+                "run",
+                sequence,
+                pm_panel_agentpanel::model::Update::Trace(value),
+                20,
+            )
+            .unwrap();
+    };
+    let step = |panel: &Panel| panel.session("t").unwrap().live_step();
+    event(
+        &mut panel,
+        1,
+        json!({"kind":"thought","text":"Reading the project to"}),
+    );
+    assert_eq!(step(&panel), "");
+    event(
+        &mut panel,
+        2,
+        json!({"kind":"thought","text":" see what it uses. Then"}),
+    );
+    assert_eq!(step(&panel), "Reading the project to see what it uses.");
+    event(
+        &mut panel,
+        3,
+        json!({"kind":"tool-start","itemId":"c","toolName":"bash","label":"Run","detail":"bun test titles"}),
+    );
+    assert_eq!(step(&panel), "Running bun test titles");
+    event(
+        &mut panel,
+        4,
+        json!({"kind":"tool-end","itemId":"c","isError":false}),
+    );
+    assert_eq!(step(&panel), "Reading the project to see what it uses.");
+}
