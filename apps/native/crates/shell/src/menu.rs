@@ -155,7 +155,12 @@ pub fn tools() -> Vec<Item> {
 pub const TIMELINE_TOOLS: [(&str, &str, &str, &str); 3] = [
     ("timeline.tool:selection", "Selection", "V", "cursorarrow"),
     ("timeline.tool:split", "Split", "C", "timeline.blade"),
-    ("timeline.tool:roll", "Roll — or ⌥-drag a cut", "", "timeline.trim"),
+    (
+        "timeline.tool:roll",
+        "Roll — or ⌥-drag a cut",
+        "",
+        "timeline.trim",
+    ),
 ];
 pub fn timeline_tools() -> Vec<Item> {
     TIMELINE_TOOLS

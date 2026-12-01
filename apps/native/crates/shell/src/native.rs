@@ -3791,13 +3791,24 @@ impl Host {
                 .or(base.image.as_deref()),
         );
         if let Some((control, _)) = toolbar_groups(&item) {
-            let (_, glyph, name) = TOOLS[0];
-            let fallback = toolbar_symbol(glyph, name, &self.tokens);
-            control.set_segment_image(0, icon.as_deref().unwrap_or(&fallback), name);
+            let (glyph, name) = self.timeline_tool.borrow().clone();
+            let fallback = toolbar_symbol(glyph, &name, &self.tokens);
+            control.set_segment_image(SELECT_SEGMENT, icon.as_deref().unwrap_or(&fallback), &name);
             control.setAccessibilityLabel(Some(&item.label()));
             control.setToolTip(tip.as_deref());
-            control.setLabel_forSegment(title.as_deref().unwrap_or(objc2_foundation::ns_string!("")), 0);
-            control.setWidth_forSegment(if title.is_some() { 0. } else { TOOL_SEGMENT }, 0);
+            control.setLabel_forSegment(
+                title.as_deref().unwrap_or(objc2_foundation::ns_string!("")),
+                SELECT_SEGMENT,
+            );
+            // Select keeps the room its chevron needs, as Shape does.
+            control.setWidth_forSegment(
+                if title.is_some() {
+                    0.
+                } else {
+                    TOOL_SEGMENT + SEGMENT_MENU_INDICATOR
+                },
+                SELECT_SEGMENT,
+            );
             control.sizeToFit();
         }
         if target == "title"
@@ -4970,6 +4981,9 @@ pub struct Host {
     pub extension_toolbar_context: Cell<bool>,
     pub canvas_focus: Cell<bool>,
     vector_points: Cell<bool>,
+    /// The Select segment's symbol and title for the timeline's edit tool
+    /// (`select_timeline_tool`), kept for when the toolbar is redrawn.
+    timeline_tool: RefCell<(&'static str, String)>,
     pub studio_flying: Rc<Cell<bool>>,
     flowchart: Option<flowchart::Popover>,
     /// The Agent composer's chooser while it is open (PM-727).
@@ -5225,6 +5239,7 @@ impl Host {
             extension_toolbar_context: Cell::new(false),
             canvas_focus: Cell::new(false),
             vector_points: Cell::new(false),
+            timeline_tool: RefCell::new((TOOLS[0].1, TOOLS[0].2.to_owned())),
             studio_flying: Rc::new(Cell::new(false)),
             flowchart: None,
             chooser: None,
@@ -6149,10 +6164,22 @@ impl Host {
             normal.widthForSegment(SHAPE_SEGMENT)
         );
         assert!(normal.showsMenuIndicatorForSegment(SELECT_SEGMENT));
-        for (tool, title) in [("split", "Select: Split (C)"), ("roll", "Select: Roll"), ("selection", "Select (V)")] {
+        for (tool, title) in [
+            ("split", "Select: Split (C)"),
+            ("roll", "Select: Roll"),
+            ("selection", "Select (V)"),
+        ] {
             self.select_timeline_tool(tool);
-            let image = normal.imageForSegment(SELECT_SEGMENT).expect("Select symbol");
-            assert_eq!(image.accessibilityDescription().map(|d| d.to_string()).as_deref(), Some(title));
+            let image = normal
+                .imageForSegment(SELECT_SEGMENT)
+                .expect("Select symbol");
+            assert_eq!(
+                image
+                    .accessibilityDescription()
+                    .map(|d| d.to_string())
+                    .as_deref(),
+                Some(title)
+            );
             let checked: Vec<String> = normal
                 .menuForSegment(SELECT_SEGMENT)
                 .expect("timeline tools menu")
@@ -6163,7 +6190,10 @@ impl Host {
                 .map(|i| i.title().to_string())
                 .collect();
             assert_eq!(checked.len(), 1, "{tool}");
-            assert!(checked[0].to_lowercase().starts_with(tool), "{tool}: {checked:?}");
+            assert!(
+                checked[0].to_lowercase().starts_with(tool),
+                "{tool}: {checked:?}"
+            );
         }
         assert_eq!(
             self.layer.pixel_format(),
@@ -8206,7 +8236,15 @@ impl Host {
         let (label, glyph) = menu::TIMELINE_TOOLS
             .iter()
             .find(|(c, ..)| *c == command)
-            .map_or(("", "timeline.trim"), |(_, label, _, glyph)| (*label, *glyph));
+            .map_or(("", "timeline.trim"), |(_, label, _, glyph)| {
+                (*label, *glyph)
+            });
+        let title = match tool {
+            "selection" => TOOLS[SELECT_SEGMENT as usize].2.to_owned(),
+            "split" => "Select: Split (C)".to_owned(),
+            _ if label.is_empty() => format!("Select: {}{}", tool[..1].to_uppercase(), &tool[1..]),
+            _ => format!("Select: {}", label.split(" —").next().unwrap_or(label)),
+        };
         for item in self._toolbar.items().to_vec() {
             if item.itemIdentifier().to_string() != "tools" {
                 continue;
@@ -8227,15 +8265,26 @@ impl Host {
                     });
                 }
             }
-            let title = match tool {
-                "selection" => TOOLS[SELECT_SEGMENT as usize].2.to_owned(),
-                "split" => "Select: Split (C)".to_owned(),
-                _ if label.is_empty() => format!("Select: {}{}", tool[..1].to_uppercase(), &tool[1..]),
-                _ => format!("Select: {}", label.split(" —").next().unwrap_or(label)),
-            };
             let image = toolbar_symbol(glyph, &title, &self.tokens);
             control.set_segment_image(SELECT_SEGMENT, &image, &title);
             control.setToolTip_forSegment(Some(&NSString::from_str(&title)), SELECT_SEGMENT);
+        }
+        *self.timeline_tool.borrow_mut() = (glyph, title);
+    }
+    /// Development reviews (`review/toolmenu/<segment>`): opens a tool
+    /// segment's variants menu as a press on its chevron does; it closes by
+    /// itself after `PM_REVIEW_MENU_SECONDS` (3 s).
+    #[cfg(debug_assertions)]
+    pub fn review_tool_menu(&self, segment: isize) {
+        for item in self._toolbar.items().to_vec() {
+            if item.itemIdentifier().to_string() == "tools"
+                && let Some((control, _)) = toolbar_groups(&item)
+            {
+                let index = objc2_foundation::NSNumber::new_isize(segment);
+                let _: () = unsafe {
+                    msg_send![&control, performSelector: sel!(reviewVariants:), withObject: &*index, afterDelay: 0f64]
+                };
+            }
         }
     }
     pub fn select_tool(&self, command: &str) {

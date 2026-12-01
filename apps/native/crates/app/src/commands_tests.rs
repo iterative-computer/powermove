@@ -774,8 +774,8 @@ fn timeline_tools_menu_and_shortcuts_switch_tools_in_both_modes(cx: &mut TestApp
 /// the timeline is rebuilt: the editor hears each change, and only changes.
 #[gpui::test]
 fn the_tool_shows_at_once_by_key_toolbar_row_and_escape(cx: &mut TestAppContext) {
-    use pm_panel_timeline::{EditTool, KeyInput, resolve_key};
     use EditTool::{Roll, Selection, Split};
+    use pm_panel_timeline::{EditTool, KeyInput, resolve_key};
 
     let mut s = stage_project(cx, crate::v4_view_tests::strips_json());
     s.idle(cx);
@@ -798,7 +798,11 @@ fn the_tool_shows_at_once_by_key_toolbar_row_and_escape(cx: &mut TestAppContext)
     assert_eq!(active(&s), Selection, "V");
     // The segment menu's rows (and Timeline ▸ Tools) run these commands.
     for (command, tool) in [("timeline.tool:roll", Roll), ("timeline.tool:split", Split)] {
-        assert!(pm_shell::menu::TIMELINE_TOOLS.iter().any(|(c, ..)| *c == command));
+        assert!(
+            pm_shell::menu::TIMELINE_TOOLS
+                .iter()
+                .any(|(c, ..)| *c == command)
+        );
         run(&mut s, cx, command, &[]);
         assert_eq!(active(&s), tool, "{command}");
     }
