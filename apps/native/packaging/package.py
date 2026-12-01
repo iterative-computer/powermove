@@ -648,6 +648,10 @@ def symbols(executable, destination, version, build, run=run, line_tables=True):
         # symbols from the shipped Mach-O; Cargo links it beside the binary from
         # deps/. A dsymutil of the stripped binary would hold no line tables.
         shutil.copytree(packed.resolve(), target)
+        # Its DWARF file carries Cargo's hashed name; tools expect the executable's.
+        for dwarf in (target / "Contents/Resources/DWARF").iterdir():
+            if dwarf.name != executable.name:
+                dwarf.rename(dwarf.with_name(executable.name))
     else:
         run(["dsymutil", executable, "-o", target])
     if line_tables and not has_rust_line_tables(target):
