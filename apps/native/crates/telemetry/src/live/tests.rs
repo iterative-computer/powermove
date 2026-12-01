@@ -184,8 +184,11 @@ fn consent_offline_panic_and_opt_out_end_to_end() {
     assert!(Outbox::new(p).pending(false).is_empty());
     assert!(names(&seen).contains(&"tool_selected".to_owned()));
 
-    // Sol P1: the panic hook doesn't wait, look up symbols or write files;
-    // Sol P0: its message never leaves, only its type and location.
+    // Sol P1: the panic hook doesn't look up symbols or write files, and
+    // waits briefly only for the worker to keep the record on disk, where a
+    // panic that aborts the app (2.0.9, under AppKit) still finds it at the
+    // next launch; Sol P0: its message never leaves, only its type and
+    // location.
     let began = Instant::now();
     let _ = std::thread::Builder::new()
         .name("Jane Secret Thread".into())
@@ -197,8 +200,9 @@ fn consent_offline_panic_and_opt_out_end_to_end() {
         "{:?}",
         began.elapsed()
     );
-    assert_eq!(outbox_files(p), 0);
+    assert_eq!(outbox_files(p), 1, "on disk before any send");
     flush();
+    assert_eq!(outbox_files(p), 0, "sent, then removed");
     let exception = seen
         .lock()
         .unwrap()
