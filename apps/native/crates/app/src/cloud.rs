@@ -1173,6 +1173,13 @@ fn billing_fact(billed: &Billed) -> Value {
         "daily":billing.daily.iter().map(|(day, credits)| json!([short_day(*day), credits])).collect::<Vec<_>>(),
         "plans":billing.plans.iter().map(|p| json!({"id":p.id,"name":p.name,"priceCents":p.price_cents,"credits":p.credits})).collect::<Vec<_>>(),
         "upgrade":billing.upgrade().map(|p| json!({"id":p.id,"name":p.name,"credits":p.credits})),
+        // Extra usage: what is left (it never expires), whether Aero can
+        // spend it now, and the pack Add Extra Usage… buys (only on an active
+        // plan, the only one that can buy it).
+        "extra":billing.extra.map(|e| json!({"remaining":e.remaining,"usable":e.usable,"paused":e.paused})),
+        "extraPack":billing.extra_pack.filter(|_| billing.status == Some(Status::Active)
+            && !billing.extra.is_some_and(|e| e.paused))
+            .map(|p| json!({"credits":p.credits,"priceCents":p.price_cents,"maxQuantity":p.max_quantity})),
         "waiting":billed.waiting,"error":billed.error})
 }
 /// Every editor republishes its built-ins, so Settings shows the change.
@@ -1301,20 +1308,33 @@ mod review {
     use std::sync::Mutex;
     static EMAIL: Mutex<String> = Mutex::new(String::new());
     /// The review account's billing: free, aerolite, aero, cancelling,
-    /// past_due or out (`PM_NATIVE_REVIEW_BILLING`, or a review link).
+    /// past_due, out, or extra (out of plan credits, on extra usage)
+    /// (`PM_NATIVE_REVIEW_BILLING`, or a review link).
     static BILLING: std::sync::LazyLock<Mutex<String>> = std::sync::LazyLock::new(|| {
         Mutex::new(std::env::var("PM_NATIVE_REVIEW_BILLING").unwrap_or_else(|_| "free".into()))
     });
+    /// Extra usage the review account bought (Add Extra Usage… adds a pack).
+    static EXTRA: std::sync::LazyLock<Mutex<u64>> = std::sync::LazyLock::new(|| {
+        Mutex::new(if *BILLING.lock().unwrap() == "extra" {
+            1250
+        } else {
+            0
+        })
+    });
     pub fn set_billing(state: &str) {
         *BILLING.lock().unwrap() = state.to_owned();
+        *EXTRA.lock().unwrap() = if state == "extra" { 1250 } else { 0 };
     }
     /// `GET /v2/billing` for a review state, shaped as the contract says.
     fn billing(state: &str) -> Value {
         // As the backend: Aerolite is the one plan offered (Aero isn't yet).
         let plans = json!([{"id":"aerolite","name":"Aerolite","priceCents":999,"credits":1000}]);
+        let extra = *EXTRA.lock().unwrap();
         if state == "free" {
             return json!({"plan":null,"status":null,"cancelAtPeriodEnd":false,
-                "credits":{"included":0,"used":0,"remaining":0},"period":null,"daily":[],"plans":plans});
+                "credits":{"included":0,"used":0,"remaining":0},"period":null,"daily":[],"plans":plans,
+                "extra":{"remaining":extra,"usable":false,"paused":false},
+                "extraUsagePack":{"credits":1000,"priceCents":500,"maxQuantity":20}});
         }
         let aero = state == "aero";
         let (id, name, price, included) = if aero {
@@ -1326,7 +1346,7 @@ mod review {
             .iter()
             .map(|c| if aero { c * 3 } else { *c })
             .collect();
-        if state == "out" {
+        if state == "out" || state == "extra" {
             let before: u64 = spent[..spent.len() - 1].iter().sum();
             *spent.last_mut().unwrap() = included - before;
         }
@@ -1348,7 +1368,9 @@ mod review {
             "cancelAtPeriodEnd":state == "cancelling",
             "credits":{"included":included,"used":used,"remaining":included - used},
             "period":{"start":"2026-11-25T00:00:00Z","end":"2026-12-25T00:00:00Z"},
-            "daily":daily,"plans":plans})
+            "daily":daily,"plans":plans,
+            "extra":{"remaining":extra,"usable":state != "past_due","paused":false},
+            "extraUsagePack":{"credits":1000,"priceCents":500,"maxQuantity":20}})
     }
     static HANDLE: Mutex<String> = Mutex::new(String::new());
     pub(super) use super::Memory;
@@ -1388,7 +1410,10 @@ mod review {
                 Some("111111") => fail(ServiceErrorCode::NotFound, "api:gone"),
                 _ => fail(ServiceErrorCode::PermissionDenied, "api:unauthorized"),
             },
-            ("GET", "/v2/billing") => Ok(billing(&BILLING.lock().unwrap())),
+            ("GET", "/v2/billing") => {
+                let state = BILLING.lock().unwrap().clone();
+                Ok(billing(&state))
+            }
             // Checkout "paid" at once (as its webhook would land before the
             // browser comes back); the Portal changes nothing.
             ("POST", "/v2/billing/checkout") => {
@@ -1401,6 +1426,14 @@ mod review {
                 }
                 *BILLING.lock().unwrap() = plan.clone();
                 Ok(json!({"url": format!("https://checkout.stripe.com/c/pay/cs_review_{plan}")}))
+            }
+            // Extra usage "paid" at once: one pack.
+            ("POST", "/v2/billing/extra-usage/checkout") => {
+                if matches!(BILLING.lock().unwrap().as_str(), "free" | "past_due") {
+                    return fail(ServiceErrorCode::InvalidInput, "api:plan_required");
+                }
+                *EXTRA.lock().unwrap() += 1000;
+                Ok(json!({"url": "https://checkout.stripe.com/c/pay/cs_review_extra"}))
             }
             ("POST", "/v2/billing/portal") => {
                 Ok(json!({"url": "https://billing.stripe.com/p/session/review"}))
@@ -1745,6 +1778,13 @@ pub(crate) fn contact_support_with(cx: &mut App, open: impl FnOnce(&str) + 'stat
 pub fn manage_billing(cx: &mut App) {
     open_billing_page("portal", None, cx);
 }
+/// The extra usage Checkout's page (`POST /v2/billing/extra-usage/checkout`).
+pub(crate) const EXTRA_USAGE: &str = "extra-usage/checkout";
+/// Add Extra Usage…: Stripe Checkout for extra usage packs opens in the
+/// browser (the person picks how many there), and the page waits for it.
+pub fn add_extra_usage(cx: &mut App) {
+    open_billing_page(EXTRA_USAGE, None, cx);
+}
 fn open_billing_page(page: &'static str, plan: Option<String>, cx: &mut App) {
     if !cx.has_global::<Cloud>() {
         return;
@@ -1807,6 +1847,7 @@ fn billing_error(code: &str) -> &'static str {
         "api:has_plan" => "You already have a plan. Manage it with Manage Billing.",
         "api:no_billing_account" => "There’s no billing to manage yet. Choose a plan first.",
         "api:rate_limited" => "Too many tries. Wait a moment and try again.",
+        "api:plan_required" => "Extra usage needs an active Aerolite plan.",
         _ => "Billing couldn’t open. Try again.",
     }
 }
@@ -1840,8 +1881,9 @@ fn billing_url(raw: &str) -> Option<String> {
         && url.port().is_some();
     (plain && (stripe || local)).then(|| url.to_string())
 }
-/// `powermove://billing/return?status=success|cancel|portal`: Checkout
-/// paid or cancelled, or the Portal closed, when the link is exactly that.
+/// `powermove://billing/return?status=success|cancel|portal|extra`:
+/// Checkout paid or cancelled, the Portal closed, or extra usage bought,
+/// when the link is exactly that.
 pub fn billing_return(raw: &str) -> Option<&'static str> {
     let url = url::Url::parse(raw).ok()?;
     if url.scheme() != "powermove"
@@ -1862,18 +1904,33 @@ pub fn billing_return(raw: &str) -> Option<&'static str> {
         "success" => Some("success"),
         "cancel" => Some("cancel"),
         "portal" => Some("portal"),
+        "extra" => Some("extra"),
         _ => None,
     }
 }
 /// The browser came back from Checkout or the Portal: stop waiting, read
-/// the plan again, and Settings › Account comes forward.
-pub fn billing_returned(cx: &mut App) {
+/// the plan again, and Settings › Account comes forward. Extra usage is
+/// credited by Stripe's webhook, which can land a moment after the browser
+/// returns: the plan is read again a few times while it may still be on
+/// its way.
+pub fn billing_returned(status: &str, cx: &mut App) {
     if cx.has_global::<Cloud>() {
         let billed = &mut cx.global_mut::<Cloud>().billing;
         billed.waiting = None;
         billed.page = None;
         refresh_billing(cx);
         changed(cx);
+        if status == "extra" {
+            cx.spawn(async move |cx| {
+                for seconds in [2, 5, 10] {
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_secs(seconds))
+                        .await;
+                    cx.update(refresh_billing);
+                }
+            })
+            .detach();
+        }
     }
     crate::settings_window::show_page("account", cx);
 }
@@ -2059,7 +2116,7 @@ mod billing_tests {
 
     #[test]
     fn the_billing_return_link_is_exactly_success_or_cancel() {
-        for status in ["success", "cancel", "portal"] {
+        for status in ["success", "cancel", "portal", "extra"] {
             let link = format!("powermove://billing/return?status={status}");
             assert_eq!(billing_return(&link), Some(status));
         }

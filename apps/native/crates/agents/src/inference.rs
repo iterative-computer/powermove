@@ -88,6 +88,26 @@ pub struct PlanOffer {
     pub price_cents: u64,
     pub credits: u64,
 }
+/// Extra usage: credits that never expire, kept across periods and spent
+/// after the plan's. Aero spends them only while the plan is active and paid
+/// and they aren't paused (`usable`); without that they wait on the account.
+/// `paused`: a payment of them was refunded or disputed and support hasn't
+/// resolved it yet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Extra {
+    pub remaining: u64,
+    pub usable: bool,
+    pub paused: bool,
+}
+/// The extra usage pack Settings › Account's Add Extra Usage… buys: Stripe
+/// Checkout lets the person take 1 to `max_quantity` of it. (`u32`s keep
+/// [`BillingAnswer`] small.)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ExtraPack {
+    pub credits: u32,
+    pub price_cents: u32,
+    pub max_quantity: u32,
+}
 /// The subscription's state, as Stripe has it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Status {
@@ -111,6 +131,10 @@ pub struct Billing {
     /// Credits spent each day of the period so far, zero days included.
     pub daily: Vec<(Day, u64)>,
     pub plans: Vec<PlanOffer>,
+    /// None from a backend before extra usage shipped.
+    pub extra: Option<Extra>,
+    /// None when extra usage isn't sold (or before it shipped).
+    pub extra_pack: Option<ExtraPack>,
 }
 /// What `GET /v2/billing` said.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -307,7 +331,9 @@ pub fn standing(env: &Environment) -> Standing {
 
 /// `GET /v2/billing`'s answer (the contract's billing section). Every
 /// field is checked; an answer that leaves one out is refused, never
-/// filled with a default.
+/// filled with a default. Extra usage (`extra`, `extraUsagePack`) is newer:
+/// a backend without it is read as having none, but a malformed one is
+/// refused.
 pub fn parse_billing(status: u16, body: &[u8]) -> Result<BillingAnswer, String> {
     match status {
         200 => {}
@@ -405,6 +431,30 @@ pub fn parse_billing(status: u16, body: &[u8]) -> Result<BillingAnswer, String> 
             })
         })
         .collect::<Result<Vec<_>, String>>()?;
+    let extra = match value.get("extra") {
+        None | Some(Value::Null) => None,
+        Some(extra) => Some(Extra {
+            remaining: count(&extra["remaining"], "extra.remaining")?,
+            usable: extra["usable"]
+                .as_bool()
+                .ok_or("billing is missing extra.usable")?,
+            paused: extra["paused"]
+                .as_bool()
+                .ok_or("billing is missing extra.paused")?,
+        }),
+    };
+    let small = |v: &Value, name: &str| {
+        count(v, name)
+            .and_then(|n| u32::try_from(n).map_err(|_| format!("billing is missing {name}")))
+    };
+    let extra_pack = match value.get("extraUsagePack") {
+        None | Some(Value::Null) => None,
+        Some(pack) => Some(ExtraPack {
+            credits: small(&pack["credits"], "extraUsagePack.credits")?,
+            price_cents: small(&pack["priceCents"], "extraUsagePack.priceCents")?,
+            max_quantity: small(&pack["maxQuantity"], "extraUsagePack.maxQuantity")?,
+        }),
+    };
     Ok(BillingAnswer::Billing(Billing {
         plan,
         status,
@@ -415,6 +465,8 @@ pub fn parse_billing(status: u16, body: &[u8]) -> Result<BillingAnswer, String> 
         period,
         daily,
         plans,
+        extra,
+        extra_pack,
     }))
 }
 /// `YYYY-MM-DD`.
@@ -520,11 +572,20 @@ impl Billing {
     pub fn subscribed(&self) -> bool {
         self.plan.is_some() && self.status != Some(Status::Canceled)
     }
+    /// Extra usage Aero can spend now: its credits while the plan is active.
+    pub fn extra_left(&self) -> u64 {
+        self.extra.filter(|e| e.usable).map_or(0, |e| e.remaining)
+    }
+    /// Nothing left to spend: this period's credits and extra usage.
+    pub fn out_of_credits(&self) -> bool {
+        self.remaining == 0 && self.extra_left() == 0
+    }
     /// Low-credit warning at 80% (`Warning`) and 95% (`Critical`) used.
-    /// Returns `None` when no credits are included, below 80%, or already at 0
-    /// (zero remaining is shown as out-of-credits instead).
+    /// Returns `None` when no credits are included, below 80%, already at 0
+    /// (zero remaining is shown as out-of-credits instead), or when extra
+    /// usage carries on after them.
     pub fn low_credits(&self) -> Option<LowCredits> {
-        if self.included == 0 || self.remaining == 0 {
+        if self.included == 0 || self.remaining == 0 || self.extra_left() > 0 {
             return None;
         }
         let used = self.included.saturating_sub(self.remaining);
@@ -565,6 +626,12 @@ impl Billing {
         }
         if let Some(day) = self.resets() {
             facts.push(("Resets".into(), short_day(day)));
+        }
+        if let Some(extra) = self.extra.filter(|e| e.remaining > 0) {
+            facts.push((
+                "Extra Usage".into(),
+                format!("{} credits", grouped(extra.remaining)),
+            ));
         }
         facts
     }
@@ -1118,6 +1185,8 @@ mod tests {
             period: Some(((2026, 11, 25), (2026, 12, 25))),
             daily: vec![],
             plans: vec![],
+            extra: None,
+            extra_pack: None,
         };
         assert_eq!(billing(0, 0).low_credits(), None);
         assert_eq!(billing(1000, 1000).low_credits(), None);
@@ -1160,5 +1229,184 @@ mod tests {
         );
         // Zero remaining is handled by outOfCredits instead of lowCredits.
         assert_eq!(billing(1000, 0).low_credits(), None);
+    }
+
+    #[test]
+    fn extra_usage_is_read_when_sent_and_counts_only_with_an_active_plan() {
+        // A backend before extra usage: none, and nothing else changes.
+        let before = billing(AEROLITE);
+        assert_eq!((before.extra, before.extra_pack), (None, None));
+        let with = |extra: &str| {
+            billing(&AEROLITE.replace(
+                r#""plans":["#,
+                &format!(r#"{extra},"extraUsagePack":{{"credits":1000,"priceCents":500,"maxQuantity":20}},"plans":["#),
+            ))
+        };
+        let b = with(r#""extra":{"remaining":1250,"usable":true,"paused":false}"#);
+        assert_eq!(
+            b.extra,
+            Some(Extra {
+                remaining: 1250,
+                usable: true,
+                paused: false
+            })
+        );
+        assert_eq!(
+            b.extra_pack,
+            Some(ExtraPack {
+                credits: 1000,
+                price_cents: 500,
+                max_quantity: 20
+            })
+        );
+        assert_eq!(
+            b.facts().last().unwrap(),
+            &("Extra Usage".to_owned(), "1,250 credits".to_owned())
+        );
+        // Plan credits gone but extra usage left: not out, and no low-credit
+        // warning (Aero carries on).
+        let mut spent = b.clone();
+        spent.remaining = 0;
+        assert!(!spent.out_of_credits());
+        spent.remaining = 30;
+        assert_eq!(spent.low_credits(), None);
+        // Both gone: out.
+        spent.remaining = 0;
+        spent.extra = Some(Extra {
+            remaining: 0,
+            usable: true,
+            paused: false,
+        });
+        assert!(spent.out_of_credits());
+        // Extra usage that can't be spent (no active, paid plan, or paused) doesn't count.
+        let waiting = with(r#""extra":{"remaining":1250,"usable":false,"paused":true}"#);
+        assert_eq!(waiting.extra_left(), 0);
+        let mut waiting = waiting;
+        waiting.remaining = 0;
+        assert!(waiting.out_of_credits());
+        // A malformed extra section is refused, not defaulted.
+        for (bad, missing) in [
+            (
+                r#""extra":{"remaining":-1,"usable":true}"#,
+                "extra.remaining",
+            ),
+            (r#""extra":{"remaining":5}"#, "extra.usable"),
+            (r#""extra":{"remaining":5,"usable":true}"#, "extra.paused"),
+        ] {
+            let body = AEROLITE.replace(r#""plans":["#, &format!(r#"{bad},"plans":["#));
+            assert_eq!(
+                parse_billing(200, body.as_bytes()),
+                Err(format!("billing is missing {missing}"))
+            );
+        }
+    }
+
+    #[test]
+    fn missing_network_client_fails_with_unavailable_and_attached_client_reaches_aerolite() {
+        #[derive(Debug)]
+        struct Signed;
+        impl PowermoveAccount for Signed {
+            fn session(&self) -> Option<Session> {
+                Some(Session {
+                    origin: "https://cloud.trypowermove.com".into(),
+                    token: "session-token".into(),
+                })
+            }
+        }
+        #[derive(Debug)]
+        struct MockCloud(std::sync::Mutex<Vec<(String, String)>>);
+        impl Net for MockCloud {
+            fn stream(
+                &self,
+                request: &NetRequest<'_>,
+                _: &std::sync::atomic::AtomicBool,
+                on: &mut dyn FnMut(crate::edge::Chunk<'_>) -> Result<(), String>,
+            ) -> Result<(), String> {
+                assert!(
+                    request
+                        .headers
+                        .iter()
+                        .any(|(k, v)| k == "authorization" && v == "Bearer session-token")
+                );
+                assert!(
+                    request
+                        .headers
+                        .iter()
+                        .any(|(k, v)| k == "x-powermove-client" && v.starts_with("desktop/"))
+                );
+                self.0
+                    .lock()
+                    .unwrap()
+                    .push((request.method.into(), request.url.into()));
+                let body = match request.url {
+                    "https://cloud.trypowermove.com/v2/billing" => AEROLITE.as_bytes(),
+                    "https://cloud.trypowermove.com/v2/aero/models" => {
+                        br#"{"data":[{"id":"openai/gpt-6.2-sol","name":"GPT-6.2 Sol","efforts":["low","medium","high"],"defaultEffort":"medium","default":true,"context":1050000}]}"#
+                    }
+                    other => return Err(format!("unexpected url {other}")),
+                };
+                on(crate::edge::Chunk::Status(200))?;
+                on(crate::edge::Chunk::Data(body))
+            }
+        }
+        // Without a network client (the v2.0.6 / unmerged-main regression),
+        // both standing and live_in report the exact unavailable error.
+        let without_net = Environment {
+            powermove: Some(Arc::new(Signed)),
+            net: None,
+            ..Environment::default()
+        };
+        assert_eq!(
+            standing(&without_net),
+            Standing::Unreachable("Powermove's network client is unavailable.".into())
+        );
+        assert_eq!(
+            live_in(&without_net, "pm/openai/gpt-6.2-sol", "medium", Some("thread-12345678"))
+                .err()
+                .as_deref(),
+            Some("Powermove's network client is unavailable.")
+        );
+
+        // With the network client attached, standing reads billing + models
+        // and live_in produces a ready Powermove inference edge.
+        let cloud = Arc::new(MockCloud(Default::default()));
+        let with_net = Environment {
+            powermove: Some(Arc::new(Signed)),
+            net: Some(cloud.clone()),
+            ..Environment::default()
+        };
+        match standing(&with_net) {
+            Standing::Ready { billing, models } => {
+                assert!(billing.subscribed());
+                assert_eq!(billing.plan.as_ref().unwrap().id, "aerolite");
+                assert_eq!(models.len(), 1);
+                assert_eq!(models[0].id, "pm/openai/gpt-6.2-sol");
+            }
+            other => panic!("expected Standing::Ready, got {other:?}"),
+        }
+        let seen = cloud.0.lock().unwrap().clone();
+        assert_eq!(
+            seen,
+            vec![
+                ("GET".into(), "https://cloud.trypowermove.com/v2/billing".into()),
+                ("GET".into(), "https://cloud.trypowermove.com/v2/aero/models".into()),
+            ]
+        );
+        let live =
+            live_in(&with_net, "pm/openai/gpt-6.2-sol", "medium", Some("thread-12345678")).unwrap();
+        assert_eq!(live.provider, "aero");
+        assert_eq!(live.model, "openai/gpt-6.2-sol");
+        let (origin, headers) = (live.credentials)(None).unwrap();
+        assert_eq!(origin, "https://cloud.trypowermove.com");
+        assert!(
+            headers
+                .iter()
+                .any(|(k, v)| k == "authorization" && v == "Bearer session-token")
+        );
+        assert!(
+            headers
+                .iter()
+                .any(|(k, v)| k == "x-powermove-thread" && v == "thread-12345678")
+        );
     }
 }

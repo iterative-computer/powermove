@@ -3069,7 +3069,7 @@ function Composer({
     const rank = (heading: string) => order.indexOf(heading) >>> 0;
     for (const heading of [...groups.keys()].sort((a, b) => rank(a) - rank(b)))
       options.push({ kind: "heading", label: heading, value: "", icon: headingIcon(heading) }, ...groups.get(heading)!);
-    // Out of credits: until when, and the bigger plan (Settings › Account).
+    // Out of credits: until when, extra usage and the bigger plan (Settings › Account).
     const spent = harness === "aero" ? n.aero?.outOfCredits : null;
     if (spent) {
       options.push({
@@ -3077,6 +3077,7 @@ function Composer({
         label: spent.resets ? `Out of credits until ${spent.resets}.` : "Out of credits this month.",
         value: "",
       });
+      if (spent.extraUsage) options.push({ kind: "action", label: "Add Extra Usage…", value: "providers:" });
       if (spent.upgrade) options.push({ kind: "action", label: `Upgrade to ${spent.upgrade}…`, value: "providers:" });
     }
     options.push({ kind: "add", label: "Providers…", value: "providers:" });

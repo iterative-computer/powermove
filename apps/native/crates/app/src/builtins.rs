@@ -3667,7 +3667,7 @@ impl Controller {
                         .is_some_and(|a| match a.aero() {
                             pm_agents::inference::Standing::Free(_) => true,
                             pm_agents::inference::Standing::Ready { billing, .. } => {
-                                billing.remaining == 0
+                                billing.out_of_credits()
                             }
                             _ => false,
                         });
