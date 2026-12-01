@@ -301,6 +301,64 @@ function toolbarGap(frame: TimelineFrame) {
   );
 }
 
+/** Each edit tool's glyph and name. The trim tools (Roll, and Ripple, Slip
+ * and Slide from other keymaps) share one glyph. */
+const TOOLS: Record<string, [symbol: string, name: string, key: string]> = {
+  selection: ["cursorarrow", "Selection", "V"],
+  split: ["timeline.blade", "Split", "C"],
+  roll: ["timeline.trim", "Roll", "⌥-drag a cut"],
+  ripple: ["timeline.trim", "Ripple", ""],
+  slip: ["timeline.trim", "Slip", ""],
+  slide: ["timeline.trim", "Slide", ""],
+};
+/** The timeline's tool picker: the active edit tool's glyph and the pop-up
+ * chevron; a press lists the tools with their keys (a native menu). Any
+ * tool but Selection lights it in the accent, so Split is plain at a
+ * glance. */
+function ToolPicker({ tool, send }: { tool: string; send: Send }) {
+  const [symbol, name, key] = TOOLS[tool] ?? TOOLS.selection;
+  const lit = tool !== "selection";
+  return (
+    <UI.ToolbarItem
+      id="timeline:tool"
+      label="Timeline Tool"
+      title={`${name} Tool${key ? ` (${key})` : ""}`}
+      value={name}
+      aria-haspopup="menu"
+      metadata={{ editTool: tool }}
+      onClick={(event) => {
+        event.stopPropagation();
+        send({ type: "toolPicker" });
+      }}
+      style={{
+        ...line,
+        gap: t("metrics.pill_inset"),
+        height: t("metrics.control"),
+        paddingLeft: t("metrics.pill_inset"),
+        paddingRight: t("metrics.pill_inset"),
+        borderRadius: t("metrics.pill_radius"),
+        ...(lit ? { background: t("colors.accent_wash") } : {}),
+      }}
+    >
+      <div
+        metadata={{ symbol }}
+        style={{
+          color: t(lit ? "colors.accent_text" : "colors.secondary"),
+          symbolSize: t("metrics.symbol_panel"),
+          flexShrink: 0,
+        }}
+      />
+      <div
+        metadata={{ symbol: "chevron.up.chevron.down" }}
+        style={{
+          color: t(lit ? "colors.accent_text" : "colors.muted"),
+          symbolSize: t("metrics.symbol_inline"),
+          flexShrink: 0,
+        }}
+      />
+    </UI.ToolbarItem>
+  );
+}
 /** v1's tab row: one tab per open composition (the active one in the text
  * ink on the kit's selected ground, a raised neutral cell: the accent marks
  * the playhead alone), and the Layers / Tracks switch at its end. */
@@ -345,7 +403,8 @@ function Header({ frame: f, send }: { frame: TimelineFrame; send: Send }) {
           ))}
       </div>
       {f.hasComposition && (
-        <div style={line}>
+        <div style={{ ...line, gap: toolbarGap(f) }}>
+          <ToolPicker tool={f.editTool ?? "selection"} send={send} />
           <UI.SegmentedControl
             id="timeline:mode"
             label="Timeline mode"

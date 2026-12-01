@@ -97,10 +97,12 @@ test("Scale gives both full percentage wells and the link space in one row", asy
 test("one track-area focus stop, non-focusable rows, conditional graph menu and tabs", async () => {
   const { root, commits } = recorder();
   await root.render(<TimelinePanel frame={frame()} send={() => {}} />);
-  // The tab row has tabs and their menus, then Layers / Tracks; the head over
-  // the layer column (play, time, graph switch), then the tracks.
+  // The tab row has tabs and their menus, then the tool picker and Layers /
+  // Tracks; the head over the layer column (play, time, graph switch), then
+  // the tracks.
   expect(focusIds(root, replay(commits).at(-1).focusOrder)).toEqual([
     "timeline:tab:launch",
+    "timeline:tool",
     "P0-0:Layers",
     "timeline:play",
     "timeline:time",

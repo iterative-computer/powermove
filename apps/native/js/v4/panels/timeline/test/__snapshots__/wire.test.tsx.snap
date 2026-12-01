@@ -288,6 +288,88 @@ exports[`timeline: accepted six-op trees (provisional placeholders, not visual a
                 {
                   "children": [
                     {
+                      "props": {
+                        "metadata": {
+                          "symbol": "cursorarrow",
+                        },
+                        "style": {
+                          "color": {
+                            "token": "colors.secondary",
+                          },
+                          "flexShrink": 0,
+                          "symbolSize": {
+                            "token": "metrics.symbol_panel",
+                          },
+                        },
+                      },
+                      "type": "div",
+                    },
+                    {
+                      "props": {
+                        "metadata": {
+                          "symbol": "chevron.up.chevron.down",
+                        },
+                        "style": {
+                          "color": {
+                            "token": "colors.muted",
+                          },
+                          "flexShrink": 0,
+                          "symbolSize": {
+                            "token": "metrics.symbol_inline",
+                          },
+                        },
+                      },
+                      "type": "div",
+                    },
+                  ],
+                  "props": {
+                    "aria-haspopup": "menu",
+                    "data-pm-component": "toolbar-item",
+                    "id": "timeline:tool",
+                    "label": "Timeline Tool",
+                    "metadata": {
+                      "editTool": "selection",
+                    },
+                    "style": {
+                      "alignItems": "center",
+                      "borderRadius": {
+                        "token": "metrics.pill_radius",
+                      },
+                      "color": {
+                        "token": "colors.secondary",
+                      },
+                      "display": "flex",
+                      "flexDirection": "row",
+                      "gap": {
+                        "token": "metrics.pill_inset",
+                      },
+                      "height": {
+                        "token": "metrics.control",
+                      },
+                      "minHeight": {
+                        "token": "metrics.hit",
+                      },
+                      "minWidth": {
+                        "token": "metrics.hit",
+                      },
+                      "paddingLeft": {
+                        "token": "metrics.pill_inset",
+                      },
+                      "paddingRight": {
+                        "token": "metrics.pill_inset",
+                      },
+                      "symbolSize": {
+                        "token": "metrics.symbol_toolbar",
+                      },
+                    },
+                    "title": "Selection Tool (V)",
+                    "value": "Selection",
+                  },
+                  "type": "button",
+                },
+                {
+                  "children": [
+                    {
                       "children": [
                         {
                           "props": {},
@@ -443,6 +525,9 @@ exports[`timeline: accepted six-op trees (provisional placeholders, not visual a
                   "alignItems": "center",
                   "display": "flex",
                   "flexDirection": "row",
+                  "gap": {
+                    "token": "metrics.gap",
+                  },
                 },
               },
               "type": "div",
@@ -23894,6 +23979,88 @@ exports[`timeline: accepted six-op trees (provisional placeholders, not visual a
                 {
                   "children": [
                     {
+                      "props": {
+                        "metadata": {
+                          "symbol": "cursorarrow",
+                        },
+                        "style": {
+                          "color": {
+                            "token": "colors.secondary",
+                          },
+                          "flexShrink": 0,
+                          "symbolSize": {
+                            "token": "metrics.symbol_panel",
+                          },
+                        },
+                      },
+                      "type": "div",
+                    },
+                    {
+                      "props": {
+                        "metadata": {
+                          "symbol": "chevron.up.chevron.down",
+                        },
+                        "style": {
+                          "color": {
+                            "token": "colors.muted",
+                          },
+                          "flexShrink": 0,
+                          "symbolSize": {
+                            "token": "metrics.symbol_inline",
+                          },
+                        },
+                      },
+                      "type": "div",
+                    },
+                  ],
+                  "props": {
+                    "aria-haspopup": "menu",
+                    "data-pm-component": "toolbar-item",
+                    "id": "timeline:tool",
+                    "label": "Timeline Tool",
+                    "metadata": {
+                      "editTool": "selection",
+                    },
+                    "style": {
+                      "alignItems": "center",
+                      "borderRadius": {
+                        "token": "metrics.pill_radius",
+                      },
+                      "color": {
+                        "token": "colors.secondary",
+                      },
+                      "display": "flex",
+                      "flexDirection": "row",
+                      "gap": {
+                        "token": "metrics.pill_inset",
+                      },
+                      "height": {
+                        "token": "metrics.control",
+                      },
+                      "minHeight": {
+                        "token": "metrics.hit",
+                      },
+                      "minWidth": {
+                        "token": "metrics.hit",
+                      },
+                      "paddingLeft": {
+                        "token": "metrics.pill_inset",
+                      },
+                      "paddingRight": {
+                        "token": "metrics.pill_inset",
+                      },
+                      "symbolSize": {
+                        "token": "metrics.symbol_toolbar",
+                      },
+                    },
+                    "title": "Selection Tool (V)",
+                    "value": "Selection",
+                  },
+                  "type": "button",
+                },
+                {
+                  "children": [
+                    {
                       "children": [
                         {
                           "props": {},
@@ -24049,6 +24216,9 @@ exports[`timeline: accepted six-op trees (provisional placeholders, not visual a
                   "alignItems": "center",
                   "display": "flex",
                   "flexDirection": "row",
+                  "gap": {
+                    "token": "metrics.gap",
+                  },
                 },
               },
               "type": "div",
@@ -26693,6 +26863,88 @@ exports[`timeline: accepted six-op trees (provisional placeholders, not visual a
                 {
                   "children": [
                     {
+                      "props": {
+                        "metadata": {
+                          "symbol": "cursorarrow",
+                        },
+                        "style": {
+                          "color": {
+                            "token": "colors.secondary",
+                          },
+                          "flexShrink": 0,
+                          "symbolSize": {
+                            "token": "metrics.symbol_panel",
+                          },
+                        },
+                      },
+                      "type": "div",
+                    },
+                    {
+                      "props": {
+                        "metadata": {
+                          "symbol": "chevron.up.chevron.down",
+                        },
+                        "style": {
+                          "color": {
+                            "token": "colors.muted",
+                          },
+                          "flexShrink": 0,
+                          "symbolSize": {
+                            "token": "metrics.symbol_inline",
+                          },
+                        },
+                      },
+                      "type": "div",
+                    },
+                  ],
+                  "props": {
+                    "aria-haspopup": "menu",
+                    "data-pm-component": "toolbar-item",
+                    "id": "timeline:tool",
+                    "label": "Timeline Tool",
+                    "metadata": {
+                      "editTool": "selection",
+                    },
+                    "style": {
+                      "alignItems": "center",
+                      "borderRadius": {
+                        "token": "metrics.pill_radius",
+                      },
+                      "color": {
+                        "token": "colors.secondary",
+                      },
+                      "display": "flex",
+                      "flexDirection": "row",
+                      "gap": {
+                        "token": "metrics.pill_inset",
+                      },
+                      "height": {
+                        "token": "metrics.control",
+                      },
+                      "minHeight": {
+                        "token": "metrics.hit",
+                      },
+                      "minWidth": {
+                        "token": "metrics.hit",
+                      },
+                      "paddingLeft": {
+                        "token": "metrics.pill_inset",
+                      },
+                      "paddingRight": {
+                        "token": "metrics.pill_inset",
+                      },
+                      "symbolSize": {
+                        "token": "metrics.symbol_toolbar",
+                      },
+                    },
+                    "title": "Selection Tool (V)",
+                    "value": "Selection",
+                  },
+                  "type": "button",
+                },
+                {
+                  "children": [
+                    {
                       "children": [
                         {
                           "props": {},
@@ -26848,6 +27100,9 @@ exports[`timeline: accepted six-op trees (provisional placeholders, not visual a
                   "alignItems": "center",
                   "display": "flex",
                   "flexDirection": "row",
+                  "gap": {
+                    "token": "metrics.gap",
+                  },
                 },
               },
               "type": "div",
