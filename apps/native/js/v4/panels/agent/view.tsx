@@ -2489,7 +2489,10 @@ function ToolLine({
             onClick={() => send({ type: "stopTask", id: d.rowId })}
           />
         )}
-        {d.needsModel && (
+      </div>
+      {/* Its own line, so the step keeps its words in a narrow panel. */}
+      {d.needsModel && (
+        <div style={{ ...row, paddingLeft: t("metrics.hit") }}>
           <UI.PushButton
             label="Open Transcription Settings"
             title="Download a speech model in Settings › Transcription"
@@ -2497,8 +2500,8 @@ function ToolLine({
               send({ type: "openSettings", section: "transcription" })
             }
           />
-        )}
-      </div>
+        </div>
+      )}
       {d.task && d.status === "running" && !open && d.progress && (
         <text style={{ ...faint, ...shrink, paddingLeft: t("metrics.hit") }}>
           {d.progress}

@@ -1827,22 +1827,43 @@ test("saved cancelled tasks keep their status and omit generated output", async 
   }
 });
 
-test("a transcription step with no speech model opens Settings › Transcription", async () => {
+test("a finished turn whose transcription needs a speech model keeps Open Transcription Settings in view", async () => {
   const { root } = mount();
   const actions: unknown[] = [];
+  const trace = { id: "t", durationMs: 1_000, steering: false };
   const publication = withRows([
     {
-      id: "history:speech",
-      commandId: "",
+      id: "history:u",
+      commandId: "history:u",
       chosen: {},
       open: false,
+      value: { role: "user", text: "Add captions to the interview." },
+    },
+    {
+      id: "history:t/step-0:speech",
+      commandId: "history:t/step-0:speech",
+      chosen: {},
+      open: false,
+      trace,
       value: {
-        kind: "tool",
         id: "speech",
+        kind: "tool",
         toolName: "mcp__powermove__generate_captions",
         status: "done",
         outcome: "needs-model",
         output: '{"status":"model-required","message":"No speech model"}',
+        startedAt: 1000,
+        endedAt: 1400,
+      },
+    },
+    {
+      id: "history:a",
+      commandId: "history:a",
+      chosen: {},
+      open: false,
+      value: {
+        role: "assistant",
+        text: "I need a speech model first. Press Open Transcription Settings to download one.",
       },
     },
   ]);
@@ -1850,7 +1871,7 @@ test("a transcription step with no speech model opens Settings › Transcription
     await root.render(
       <AgentView publication={publication} send={(a) => actions.push(a)} />,
     );
-    // The settled group stays open so the way forward shows.
+    // Nothing to expand: the step and its button stay in view.
     expect(has(root, "Needs a transcription model")).toBe(true);
     await root.drive(byLabel(root, "Open Transcription Settings").id, "click");
     expect(actions).toEqual([{ type: "openSettings", section: "transcription" }]);
