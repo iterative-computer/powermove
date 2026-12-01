@@ -13,6 +13,7 @@ pub const SETTING: &str = "agentScripts";
 /// What a script may call: reads, media analysis and edits that land in the
 /// run's own session. Project switching, sessions, extensions, panels, threads,
 /// the Store and exports stay direct tool calls.
+/// Project memory stays a direct call: its notes are not part of Undo.
 pub const SCRIPT_TOOLS: &[&str] = &[
     "get_project_state",
     "get_timeline",
@@ -22,7 +23,6 @@ pub const SCRIPT_TOOLS: &[&str] = &[
     "probe_media",
     "media_waveform",
     "transcribe_media",
-    "project_memory",
     "select_layers",
     "apply_commands",
     "edit_layer_strips",
@@ -43,9 +43,9 @@ pub fn spec() -> Value {
         "name": TOOL,
         "description": format!(
             "Run one TypeScript script that calls many Powermove tools and returns only a summary. Use it for many edits at once or for computing over data (transcripts, silences, layers, keyframes): e.g. read silences with media_waveform, compute the cuts, apply them with edit_video, and return \"removed 47 gaps\". For one simple edit, call the tool directly. \
-    In the script, `await pm.<tool>(args)` calls a tool with the same arguments as a direct call and returns its result (an Error is thrown when it fails); `text(...)` logs a line; `return` a small value. Top-level await and return work. No network, files, timers or modules. \
+    In the script, `await pm.<tool>(args)` calls a tool with the same arguments as a direct call and returns its result (an Error is thrown when it fails); `text(...)` logs a line; `return` a small value. Top-level await and return work. No network, files, timers or modules. transcribe_media and generate_captions answer within a few seconds in a script: call again while their status is transcribing or running. \
     Tools: {}. Pass types with tool names (and no script) to get their TypeScript declarations. \
-    Limits: {}s, 64 KB of source, 128 MB of heap and 64 MB of buffers, 2000 tool calls, 16 KB of output. All the script's project changes are one Undo step. On an error, the result says which calls completed; changes made before it stay applied (one Undo step).",
+    Limits: {}s, 64 KB of source, 128 MB of heap and 64 MB of buffers, 2000 tool calls, 16 KB of output. The script's project changes become one Undo step (the result's undo says when they could not), and a session's edits join into one step when it finishes. On an error, the result says which calls completed; changes made before it stay applied.",
             SCRIPT_TOOLS.join(", "),
             DEFAULT_SECONDS
         ),

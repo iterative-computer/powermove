@@ -13,6 +13,8 @@ use std::{
 
 /// The bound project was closed, or reopened as another document.
 const GONE: &str = "The project this Aero session works on was closed or replaced, so nothing more was changed. Ask the user to reopen it and start a new turn.";
+/// Settings › Experimental › Agent Scripts was turned off.
+const SCRIPTS_OFF: &str = "Agent Scripts is off in Settings › Experimental. Use the other tools.";
 /// The person pressed Stop: nothing new starts.
 const HALTED: &str = "The turn was stopped before this tool changed anything.";
 /// Another writer changed the project while an edit ran: the edit is not
@@ -58,6 +60,10 @@ pub struct Tools {
     /// writer, a project closed mid-edit).
     #[cfg(test)]
     pub(crate) after_write: Option<AfterWrite>,
+    /// Runs before each of a script's calls (tests: the person edits
+    /// between two scripted edits).
+    #[cfg(test)]
+    pub(crate) before_script_call: Option<AfterWrite>,
 }
 
 /// A composition's findings the turn's own edits introduced, and the
@@ -169,6 +175,8 @@ impl Tools {
             halt: Arc::new(AtomicBool::new(false)),
             #[cfg(test)]
             after_write: None,
+            #[cfg(test)]
+            before_script_call: None,
         })
     }
 
@@ -269,8 +277,10 @@ impl Tools {
             "docs" => docs(input.op, &input.args),
             "plan" => self.plan(input.op, &input.args),
             "script" if self.session.scripts_enabled() => {
-                self.script(input.op, &input.args, approve)
+                self.script(input.op, input.revision, &input.args, approve)
             }
+            // The tool list is fixed for the run; the switch is checked per call.
+            "script" => Err(Error::invalid(SCRIPTS_OFF)),
             _ => Err(Error::invalid("Unknown Aero tool. Read docs with op list.")),
         }
     }
@@ -651,6 +661,7 @@ impl Tools {
     fn script(
         &mut self,
         op: &str,
+        revision: Option<u64>,
         args: &Value,
         approve: &mut dyn FnMut(&str) -> bool,
     ) -> Result<Value> {
@@ -662,23 +673,47 @@ impl Tools {
         {
             return Err(Error::invalid("op run takes script; op types takes types."));
         }
+        // Like a direct edit, a script's edits name the revision they were
+        // planned on: the one the model read before writing the script,
+        // then whatever the script itself reads or writes.
+        let mut planned = match (op, revision) {
+            ("run", None) => {
+                return Err(Error::invalid(
+                    "A script needs a revision. Read the project and pass the revision you planned on.",
+                ));
+            }
+            (_, revision) => revision,
+        };
         let mut script = match self.session.plan_script(args, Some(self.halt.clone()))? {
             super::script::Plan::Answer(value) => return Ok(value),
             super::script::Plan::Run(script) => script,
         };
         let run = script.run(&mut |name, args| {
-            self.script_call(name, args, approve)
+            self.script_call(name, args, &mut planned, approve)
                 .map_err(|error| error.message)
         });
-        self.session.settle_script(script, run)
+        let result = self.session.settle_script(script, run)?;
+        // A failed script is a failed tool call, with what completed.
+        if result["ok"] == false {
+            return Err(Error::invalid(result.to_string()));
+        }
+        Ok(result)
     }
 
     fn script_call(
         &mut self,
         name: &str,
         args: Value,
+        planned: &mut Option<u64>,
         approve: &mut dyn FnMut(&str) -> bool,
     ) -> Result<Value> {
+        if !self.session.scripts_enabled() {
+            return Err(Error::invalid(SCRIPTS_OFF));
+        }
+        #[cfg(test)]
+        if let Some(hook) = self.before_script_call.as_mut() {
+            hook(&self.session.host);
+        }
         let (tool, op) = match name {
             "get_project_state" => ("project", "layer"),
             "get_timeline" => ("project", "timeline"),
@@ -693,15 +728,16 @@ impl Tools {
                 return Err(Error::invalid(format!("Aero scripts can't call {name}.")));
             }
         };
-        // A script's edits build on what it just read: the current revision.
-        let revision = if tool == "edit" {
-            let document = self.active()?.document;
-            Some(Automation::fenced(&self.session.host, document)?.revision(&self.project)?)
-        } else {
-            None
-        };
+        let revision = if tool == "edit" { *planned } else { None };
         let input = json!({"op": op, "revision": revision, "args": args}).to_string();
-        Tools::call(self, tool, &input, approve)
+        let mut result = Tools::call(self, tool, &input, approve)?;
+        if let Some(settled) = self.session.settle_hold() {
+            result = settled;
+        }
+        if let Some(revision) = result["revision"].as_u64() {
+            *planned = Some(revision);
+        }
+        Ok(result)
     }
 
     fn look(&mut self, op: &str, args: &Value) -> Result<Value> {
@@ -1466,12 +1502,12 @@ mod tests {
     fn an_aero_script_edits_through_its_ops_as_one_undo_step() {
         let fixture = fixture();
         let mut tools = tools(&fixture);
-        let script = json!({"op":"run","args":{"script":
+        let script = json!({"op":"run","revision":fixture.revision,"args":{"script":
             "for (const name of ['One', 'Two', 'Three']) {\n  await pm.apply_commands({commands: [{type: 'set_layer', target: 'keeper', patch: {name}}]});\n}\nreturn (await pm.get_project_state({indexOnly: true})).layerCount;",
             "label":"Rename"}}).to_string();
         let refused = tools.call("script", &script, &mut |_| false).unwrap_err();
         assert!(
-            refused.message.contains("Unknown Aero tool"),
+            refused.message.contains("Agent Scripts is off"),
             "{}",
             refused.message
         );
@@ -1507,16 +1543,86 @@ mod tests {
             .unwrap();
         assert_eq!(name(&fixture.host), "Keep");
         // Calls Aero has no op for stay out of reach.
-        let blocked = json!({"op":"run","args":{
-            "script":"await pm.generate_captions({layerIds: ['keeper']})"}});
-        let ran = tools
-            .call("script", &blocked.to_string(), &mut |_| false)
+        let revision = fixture
+            .host
+            .lock()
+            .unwrap()
+            .revision(&fixture.project)
             .unwrap();
-        let error = ran["error"].as_str().unwrap();
+        let blocked = json!({"op":"run","revision":revision,"args":{
+            "script":"await pm.generate_captions({layerIds: ['keeper']})"}});
+        // A failed script is a failed tool call (the harness marks it failed).
+        let error = tools
+            .call("script", &blocked.to_string(), &mut |_| false)
+            .unwrap_err()
+            .message;
         assert!(
             error.contains("Aero scripts can't call generate_captions"),
             "{ran}"
         );
+    }
+
+    /// A scripted edit names the revision the script planned on: when the
+    /// person edits between two scripted edits, the second is refused as a
+    /// direct edit at a stale revision would be.
+    #[test]
+    fn a_scripted_edit_after_the_persons_edit_is_refused_as_stale() {
+        let fixture = fixture();
+        let mut tools = tools(&fixture);
+        scripts_on(&fixture);
+        let mut calls = 0;
+        tools.before_script_call = Some(Box::new(move |host| {
+            calls += 1;
+            if calls == 2 {
+                let mut person = McpSession::new(host.clone());
+                person
+                    .dispatch("start_session", &json!({"prompt":"The editor"}))
+                    .unwrap();
+                person
+                    .dispatch("apply_commands", &json!({"commands":[
+                        {"type":"add_layer","id":"theirs","name":"Theirs","layerType":"solid","from":0,"duration":4}]}))
+                    .unwrap();
+                person.finish(true).unwrap();
+            }
+        }));
+        let script = json!({"op":"run","revision":fixture.revision,"args":{"script":
+            "await pm.apply_commands({commands: [{type: 'set_layer', target: 'keeper', patch: {name: 'One'}}]});\nawait pm.apply_commands({commands: [{type: 'set_layer', target: 'keeper', patch: {name: 'Two'}}]});"}});
+        let error = tools
+            .call("script", &script.to_string(), &mut |_| false)
+            .unwrap_err()
+            .message;
+        assert!(
+            error.contains("Line 2") && error.contains("changed from revision"),
+            "{error}"
+        );
+        let host = fixture.host.lock().unwrap();
+        let layers = host.view(&fixture.project).unwrap().snapshot.layers(None);
+        assert!(layers.iter().any(|l| l.name == "One"));
+        assert!(!layers.iter().any(|l| l.name == "Two"));
+        // A script without the revision it planned on is refused.
+        drop(host);
+        let unplanned = json!({"op":"run","args":{"script":"return 1"}});
+        assert!(
+            tools
+                .call("script", &unplanned.to_string(), &mut |_| false)
+                .is_err()
+        );
+    }
+
+    fn scripts_on(fixture: &Fixture) {
+        fixture
+            .host
+            .lock()
+            .unwrap()
+            .kernel_mut()
+            .state_transaction(pm_kernel::state::StateTransaction {
+                ops: vec![pm_kernel::state::StateOp::Setting {
+                    key: crate::script::SETTING.into(),
+                    value: Some(crate::model(&json!(true))),
+                }],
+                ..Default::default()
+            })
+            .unwrap();
     }
 
     /// P1-3: another editor writes the same value between Aero's write and

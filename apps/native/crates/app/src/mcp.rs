@@ -84,71 +84,74 @@ pub struct Connection {
     session: McpSession,
 }
 impl Connection {
-    /// UI open/close and session-changing MCP requests take the exclusive
-    /// fence; inspection, capture, panel, and render tools take a shared fence
-    /// so parallel agent calls and subagents never reject each other with
-    /// "A project operation is in progress".
     fn admit(&self, name: &str, wait: bool) -> Result<Option<Operation>> {
-        const UNFENCED: [&str; 9] = [
-            "export_video",
-            "apply_commands",
-            "edit_layer_strips",
-            "edit_video",
-            "edit_3d",
-            "list_projects",
-            "store_search",
-            "store_extension",
-            "store_source",
-        ];
-        const EXCLUSIVE: [&str; 4] = [
-            "open_project",
-            "create_project",
-            "manage_project",
-            "save_project",
-        ];
-        let acquire = || {
-            if EXCLUSIVE.contains(&name) {
-                self.host.try_operation()
-            } else {
-                self.host.try_shared_operation()
-            }
-        };
-        let operation = if UNFENCED.contains(&name) {
-            None
-        } else if let Some(op) = acquire() {
-            Some(op)
-        } else if wait
-            && !self.host.closing.load(Ordering::Acquire)
-            && !self.host.is_awaiting_recovery()
-        {
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-            let mut acquired = None;
-            while std::time::Instant::now() < deadline {
-                if self.host.closing.load(Ordering::Acquire) || self.host.is_awaiting_recovery() {
-                    break;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(25));
-                if let Some(op) = acquire() {
-                    acquired = Some(op);
-                    break;
-                }
-            }
-            Some(acquired.ok_or_else(|| self.host.fenced())?)
-        } else {
-            Some(acquire().ok_or_else(|| self.host.fenced())?)
-        };
-        if self.host.closing.load(Ordering::Acquire) {
-            return Err(Error::conflict(
-                "The app is closing. Finish or cancel the close first.",
-            ));
-        }
-        Ok(operation)
+        admit(&self.host, name, wait)
     }
     #[cfg(test)]
     pub fn dispatch(&mut self, name: &str, args: &Value) -> Result<Value> {
         let _operation = self.admit(name, false)?;
         self.session.dispatch(name, args)
     }
+}
+/// UI open/close and session-changing MCP requests take the exclusive
+/// fence; inspection, capture, panel, and render tools take a shared fence
+/// so parallel agent calls and subagents never reject each other with
+/// "A project operation is in progress". `run_script` takes none itself:
+/// each of its calls is admitted here as a direct call is, so opening or
+/// closing a project waits for one call, never for the whole script.
+fn admit(host: &Host, name: &str, wait: bool) -> Result<Option<Operation>> {
+    const UNFENCED: [&str; 10] = [
+        "run_script",
+        "export_video",
+        "apply_commands",
+        "edit_layer_strips",
+        "edit_video",
+        "edit_3d",
+        "list_projects",
+        "store_search",
+        "store_extension",
+        "store_source",
+    ];
+    const EXCLUSIVE: [&str; 4] = [
+        "open_project",
+        "create_project",
+        "manage_project",
+        "save_project",
+    ];
+    let acquire = || {
+        if EXCLUSIVE.contains(&name) {
+            host.try_operation()
+        } else {
+            host.try_shared_operation()
+        }
+    };
+    let operation = if UNFENCED.contains(&name) {
+        None
+    } else if let Some(op) = acquire() {
+        Some(op)
+    } else if wait && !host.closing.load(Ordering::Acquire) && !host.is_awaiting_recovery() {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let mut acquired = None;
+        while std::time::Instant::now() < deadline {
+            if host.closing.load(Ordering::Acquire) || host.is_awaiting_recovery() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+            if let Some(op) = acquire() {
+                acquired = Some(op);
+                break;
+            }
+        }
+        Some(acquired.ok_or_else(|| host.fenced())?)
+    } else {
+        Some(acquire().ok_or_else(|| host.fenced())?)
+    };
+    if host.closing.load(Ordering::Acquire) {
+        return Err(Error::conflict(
+            "The app is closing. Finish or cancel the close first.",
+        ));
+    }
+    Ok(operation)
 }
 impl ToolConnection for Connection {
     fn bind_agent_run(&mut self, run: &str) {
@@ -160,6 +163,13 @@ impl ToolConnection for Connection {
     fn invoke(&mut self, name: &str, args: Value) -> Result<Value> {
         if name != "finish_session" {
             self.session.wait_for_pause()?;
+        }
+        if name == pm_mcp::script::TOOL {
+            let host = self.host.clone();
+            return Ok(self.session.call_script_with(&args, |session, name, args| {
+                let _operation = admit(&host, name, true)?;
+                session.script_call(name, args)
+            }));
         }
         Ok(match self.admit(name, true) {
             Ok(_operation) => self.session.call(name, args),

@@ -1119,3 +1119,95 @@ fn undo_during_an_open_agent_turn_takes_back_the_agents_edits_first() {
     drop(actor);
     std::fs::remove_dir_all(root).unwrap();
 }
+
+fn scripts_on(host: &Arc<Mutex<Automation>>) {
+    let app = host.lock().unwrap().coedit_host().unwrap();
+    app.kernel
+        .state_transaction(pm_kernel::state::StateTransaction {
+            ops: vec![pm_kernel::state::StateOp::Setting {
+                key: pm_mcp::script::SETTING.into(),
+                value: Some(pm_model::json::parse("true").unwrap()),
+            }],
+            ..Default::default()
+        })
+        .wait()
+        .unwrap()
+        .unwrap();
+}
+
+/// A scripted write the person's drag holds is dropped when the script's
+/// time runs out: it never lands after the script.
+#[test]
+fn a_held_scripted_write_never_lands_after_the_script() {
+    use pm_kernel::{Caller, GestureCall, Reply, Request};
+    let (root, host, actor, mut session, id) = attached_fixture();
+    scripts_on(&host);
+    let kernel = actor.handle();
+    let ack = kernel
+        .call(
+            &id,
+            Request::new(
+                Caller::native(),
+                GestureCall::Begin {
+                    label: "User drag".into(),
+                },
+            ),
+        )
+        .wait()
+        .unwrap()
+        .unwrap();
+    let Reply::Gesture(gesture) = ack.reply else {
+        panic!("expected gesture");
+    };
+    let ran = session.call(
+        "run_script",
+        json!({"script":"await pm.apply_commands({commands: [{type: 'set_property', target: 'L', path: 'opacity', value: 40}]});","timeoutSeconds":1}),
+    );
+    // The script is over; now the person lets go.
+    kernel
+        .call(
+            &id,
+            Request::new(Caller::native(), GestureCall::Commit { gesture }),
+        )
+        .wait()
+        .unwrap()
+        .unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(600));
+    let opacity =
+        host.lock().unwrap().read_document(&id).unwrap()["layers"][0]["p"]["opacity"]["v"].clone();
+    assert_ne!(opacity, 40, "a held write landed after the script: {ran}");
+    session.finish(true).unwrap();
+    drop(session);
+    drop(host);
+    drop(actor);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// Pause holds each of a script's calls, as it holds a direct call.
+#[test]
+fn pause_holds_a_scripts_calls() {
+    use std::time::Duration;
+    let (root, host, actor, session, id) = attached_fixture();
+    scripts_on(&host);
+    let app = host.lock().unwrap().coedit_host().unwrap();
+    assert!(app.toggle_pause(&id));
+    let worker = std::thread::spawn(move || {
+        let mut session = session;
+        let ran = session.call(
+            "run_script",
+            json!({"script":"return (await pm.get_project_state({indexOnly: true})).layerCount","timeoutSeconds":20}),
+        );
+        (session, ran)
+    });
+    std::thread::sleep(Duration::from_millis(800));
+    assert!(!worker.is_finished(), "a paused run's script went on");
+    app.resume_project(&id);
+    let (mut session, ran) = worker.join().unwrap();
+    assert_eq!(ran["isError"], false, "{ran}");
+    session.finish(true).unwrap();
+    drop(session);
+    drop(host);
+    drop(app);
+    drop(actor);
+    std::fs::remove_dir_all(root).unwrap();
+}
