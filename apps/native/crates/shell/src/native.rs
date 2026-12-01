@@ -3383,7 +3383,7 @@ impl ToolbarDelegate {
             // Holding Select lists the timeline's edit tools, with their keys
             // shown (the timeline answers them; the menu never matches them).
             let menu = NSMenu::new(mtm);
-            for (command, label, key, glyph) in menu::TIMELINE_TOOLS {
+            for (command, label, key, glyph, tip) in menu::TIMELINE_TOOLS {
                 let item = unsafe {
                     NSMenuItem::initWithTitle_action_keyEquivalent(
                         NSMenuItem::alloc(mtm),
@@ -3398,6 +3398,9 @@ impl ToolbarDelegate {
                     item.setTarget(Some(target));
                 }
                 item.setImage(Some(&menu_symbol(glyph, label)));
+                if !tip.is_empty() {
+                    item.setToolTip(Some(&NSString::from_str(tip)));
+                }
                 item.setState(if glyph == "cursorarrow" {
                     NSControlStateValueOn
                 } else {
@@ -8236,14 +8239,14 @@ impl Host {
         let (label, glyph) = menu::TIMELINE_TOOLS
             .iter()
             .find(|(c, ..)| *c == command)
-            .map_or(("", "timeline.trim"), |(_, label, _, glyph)| {
+            .map_or(("", "timeline.trim"), |(_, label, _, glyph, _)| {
                 (*label, *glyph)
             });
         let title = match tool {
             "selection" => TOOLS[SELECT_SEGMENT as usize].2.to_owned(),
             "split" => "Select: Split (C)".to_owned(),
             _ if label.is_empty() => format!("Select: {}{}", tool[..1].to_uppercase(), &tool[1..]),
-            _ => format!("Select: {}", label.split(" —").next().unwrap_or(label)),
+            _ => format!("Select: {label}"),
         };
         for item in self._toolbar.items().to_vec() {
             if item.itemIdentifier().to_string() != "tools" {
@@ -13063,7 +13066,12 @@ pub fn install_menus() {
                 "timelineTools" => {
                     let tools = NSMenu::new(mtm);
                     for (i, t) in menu::timeline_tools().iter().enumerate() {
-                        tools.addItem(&row(&t.label, &t.chord, timeline_tools_start + i));
+                        let item = row(&t.label, &t.chord, timeline_tools_start + i);
+                        let tip = menu::TIMELINE_TOOLS[i].4;
+                        if !tip.is_empty() {
+                            item.setToolTip(Some(&NSString::from_str(tip)));
+                        }
+                        tools.addItem(&item);
                     }
                     delegate(&tools, MenuKind::DisplayOnly);
                     item.setSubmenu(Some(&tools));
