@@ -142,6 +142,7 @@ impl Window {
         value["draft"] = json!({"sent":session.composer_epoch,"citations":session.draft.citations(),"text":text,"selection":[selection.start,selection.end],"armed":session.draft.armed()});
         value["nextMessageId"] = json!(format!("history:message-{}", session.next_message));
         value["starting"] = json!(session.starting);
+        value["queue"] = json!(session.queued());
         value["rows"] = json!({"count":count,"range":[range.start,range.end],"items":items});
         let mut threads = panel.summaries();
         value["threadTitle"] = json!(
@@ -445,12 +446,20 @@ fn dispatch_composer(
                 composing: optional_boolean(key, "composing")?,
                 code_229: false,
             };
-            let draft =
-                if composer && key.name == "Enter" && !key.shift && !key.repeat && !key.composing {
-                    Some(set_submission_text(panel, thread, text, now)?)
-                } else {
-                    None
-                };
+            let submits = key.name == "Enter" && !key.shift && !key.repeat && !key.composing;
+            // Return while a queued message is in the composer saves it in place.
+            if submits && panel.session(thread)?.editing.is_some() {
+                if composer {
+                    set_submission_text(panel, thread, text, now)?;
+                }
+                panel.save_queued_edit(thread, now)?;
+                return Ok(None);
+            }
+            let draft = if composer && submits {
+                Some(set_submission_text(panel, thread, text, now)?)
+            } else {
+                None
+            };
             let outcome = panel.route_composer_key(
                 thread,
                 &key,
@@ -478,6 +487,13 @@ fn dispatch_composer(
         }
         "openSettings" => Some(panel.host_settings(thread)?),
         "subscribe" => Some(panel.host_subscribe(thread)?),
+        "submit" if panel.session(thread)?.editing.is_some() => {
+            if composer {
+                set_submission_text(panel, thread, action["text"].as_str(), now)?;
+            }
+            panel.save_queued_edit(thread, now)?;
+            None
+        }
         "submit" => {
             let draft = if composer {
                 Some(set_submission_text(
@@ -500,6 +516,31 @@ fn dispatch_composer(
             Some(effect)
         }
         "stop" => Some(panel.stop(thread)?),
+        // The queue above the composer: each message can be taken back,
+        // edited in the composer (saved in its place) or sent now.
+        "queueRemove" => {
+            panel.remove_queued(thread, string(action, "id")?, now)?;
+            None
+        }
+        "queueEdit" => {
+            panel.edit_queued(thread, string(action, "id")?)?;
+            None
+        }
+        "queueSave" => {
+            panel.save_queued_edit(thread, now)?;
+            None
+        }
+        "queueCancel" => {
+            panel.cancel_queued_edit(thread)?;
+            None
+        }
+        "queueSend" => Some(panel.send_queued_now(
+            thread,
+            string(action, "id")?,
+            context.run,
+            context.request,
+            now,
+        )?),
         "newThread" => {
             panel.new_thread(context.new_thread, now)?;
             None

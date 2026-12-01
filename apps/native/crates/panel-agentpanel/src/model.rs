@@ -83,6 +83,9 @@ pub struct Session {
     pub draft: Draft,
     pub(crate) composer_epoch: u64,
     queued_messages: VecDeque<String>,
+    /// The queued message whose words are in the composer for an edit: it
+    /// keeps its place in the queue and holds the queue until it is saved.
+    pub(crate) editing: Option<String>,
     pub conversation: Rows,
     pub trace: Trace,
     pub run: Option<Run>,
@@ -184,6 +187,7 @@ impl Session {
             draft: restored_draft,
             composer_epoch: 0,
             queued_messages,
+            editing: None,
             conversation,
             trace,
             run: None,
@@ -246,6 +250,27 @@ impl Session {
     }
     pub fn has_queued_messages(&self) -> bool {
         !self.queued_messages.is_empty()
+    }
+    /// The queue as the panel lists it above the composer, in sending order.
+    pub fn queued(&self) -> Vec<Value> {
+        self.queued_messages
+            .iter()
+            .filter_map(|id| {
+                let row = self.conversation.get(id)?;
+                Some(json!({
+                    "id": id,
+                    "text": row.value["text"].as_str().unwrap_or_default(),
+                    "attachments": row.value["attachments"].as_array().map_or(0, Vec::len),
+                    "editing": self.editing.as_deref() == Some(id.as_str()),
+                }))
+            })
+            .collect()
+    }
+    fn queued_position(&self, message: &str) -> Result<usize> {
+        self.queued_messages
+            .iter()
+            .position(|id| id == message)
+            .ok_or_else(|| Error::UnknownId(message.into()))
     }
     pub fn disclosure_open(&self, id: &str, live_group: bool) -> bool {
         self.disclosures.get(id).copied().unwrap_or_else(|| {
@@ -1363,7 +1388,24 @@ impl Panel {
             .front()
             .cloned()
             .ok_or(Error::Stale)?;
-        let row = session.conversation.get(&message).ok_or(Error::Stale)?;
+        let draft = self.queued_draft(id, &message)?;
+        let saved = std::mem::replace(&mut self.session_mut(id)?.draft, draft);
+        let result = self.submit_inner(id, run, request, now, Some(&message));
+        self.session_mut(id)?.draft = saved;
+        let effect = result?;
+        if matches!(effect.kind, EffectKind::Send { .. }) {
+            self.session_mut(id)?.queued_messages.pop_front();
+        }
+        Ok(effect)
+    }
+
+    /// A queued message's words and attachments, as the composer holds them.
+    fn queued_draft(&self, id: &str, message: &str) -> Result<Draft> {
+        let row = self
+            .session(id)?
+            .conversation
+            .get(message)
+            .ok_or(Error::Stale)?;
         let mut draft = Draft::from_legacy(
             row.value["text"].as_str().unwrap_or_default(),
             row.value["attachments"]
@@ -1373,13 +1415,112 @@ impl Panel {
         if let Some(citations) = row.value["citations"].as_array() {
             draft.set_citations(citations.clone())?;
         }
+        Ok(draft)
+    }
+    /// Take a queued message back before it is sent.
+    pub fn remove_queued(&mut self, id: &str, message: &str, now: u64) -> Result<()> {
+        let session = self.session_mut(id)?;
+        let at = session.queued_position(message)?;
+        session.queued_messages.remove(at);
+        session.conversation.remove(message)?;
+        if session.editing.as_deref() == Some(message) {
+            session.editing = None;
+            session.draft.clear_after_send();
+            session.composer_epoch += 1;
+        }
+        self.defer_save(now);
+        Ok(())
+    }
+    /// Put a queued message's words in the composer to change them. It keeps
+    /// its place, and the queue waits for it, until the edit is saved or
+    /// cancelled. A composer holding other words refuses (nothing is lost).
+    pub fn edit_queued(&mut self, id: &str, message: &str) -> Result<()> {
+        let session = self.session(id)?;
+        session.queued_position(message)?;
+        if session.editing.is_some()
+            || !session.draft.text().is_empty()
+            || session.draft.sendable()
+            || !session.draft.citations().is_empty()
+        {
+            return Err(Error::Busy);
+        }
+        let mut draft = self.queued_draft(id, message)?;
+        let end = draft.text().encode_utf16().count();
+        draft.select_text(end..end)?;
+        let session = self.session_mut(id)?;
+        session.draft = draft;
+        session.editing = Some(message.into());
+        session.composer_epoch += 1;
+        Ok(())
+    }
+    /// The composer's words replace the queued message being edited, in its place.
+    pub fn save_queued_edit(&mut self, id: &str, now: u64) -> Result<()> {
+        let resolve_attachments = self.resolve_attachments_at_send;
+        let session = self.session(id)?;
+        let message = session.editing.clone().ok_or(Error::Stale)?;
+        if !session.draft.sendable() {
+            return Err(Error::Busy);
+        }
+        if let Some(file) = session
+            .draft
+            .attachments()
+            .find(|f| !(f.payload_available() || resolve_attachments && f.stored()))
+        {
+            return Err(Error::MissingPayload(file.id().into()));
+        }
+        let (text, attachments) = session.draft.legacy();
+        let citations = session.draft.citations().to_vec();
+        let session = self.session_mut(id)?;
+        session.conversation.update(&message, |row| {
+            row["text"] = json!(text);
+            row["attachments"] = json!(attachments);
+            row["citations"] = json!(citations);
+        })?;
+        session.editing = None;
+        session.draft.clear_after_send();
+        session.composer_epoch += 1;
+        self.defer_save(now);
+        Ok(())
+    }
+    /// Leave an edit: the queued message keeps its words, the composer empties.
+    pub fn cancel_queued_edit(&mut self, id: &str) -> Result<()> {
+        let session = self.session_mut(id)?;
+        if session.editing.take().is_some() {
+            session.draft.clear_after_send();
+            session.composer_epoch += 1;
+        }
+        Ok(())
+    }
+    /// Send a queued message now. With a turn running it goes into that turn
+    /// (`Send { steer: true }`: the host steers where the harness reads a word
+    /// mid-turn, else restarts the turn with it); idle, it is the next turn.
+    pub fn send_queued_now(
+        &mut self,
+        id: &str,
+        message: &str,
+        run: &str,
+        request: &str,
+        now: u64,
+    ) -> Result<Effect> {
+        let session = self.session(id)?;
+        let at = session.queued_position(message)?;
+        if session.editing.as_deref() == Some(message) || session.needs_answer() {
+            return Err(Error::Busy);
+        }
+        if session.run.is_none() {
+            let session = self.session_mut(id)?;
+            let first = session.queued_messages.remove(at).ok_or(Error::Stale)?;
+            session.queued_messages.push_front(first);
+            return self.submit_queued(id, run, request, now);
+        }
+        let draft = self.queued_draft(id, message)?;
         let saved = std::mem::replace(&mut self.session_mut(id)?.draft, draft);
-        let result = self.submit_inner(id, run, request, now, Some(&message));
+        let result = self.submit_inner(id, run, request, now, Some(message));
         self.session_mut(id)?.draft = saved;
         let effect = result?;
-        if matches!(effect.kind, EffectKind::Send { .. }) {
-            self.session_mut(id)?.queued_messages.pop_front();
-        }
+        self.session_mut(id)?
+            .queued_messages
+            .retain(|queued| queued != message);
         Ok(effect)
     }
 
@@ -1393,6 +1534,7 @@ impl Panel {
             .iter()
             .filter(|(_, session)| {
                 session.has_queued_messages()
+                    && session.editing.is_none()
                     && session.run.is_none()
                     && !session.composer_disabled()
                     && (session.settings.access != Access::Computer || session.computer_consent)

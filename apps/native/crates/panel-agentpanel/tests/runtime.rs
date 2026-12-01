@@ -1298,3 +1298,226 @@ fn rejected_live_direction_stays_queued_in_original_order() {
     assert_eq!(next.message_id(), Some(first_message));
     assert_ne!(next.message_id(), second.message_id());
 }
+
+/// The queue above the composer, through the panel's own actions: order,
+/// an edit saved in place (Return in the composer), removal, the queue held
+/// while an edit is open, then one turn per message, in order.
+#[test]
+fn queue_keeps_order_edits_in_place_removes_and_drains_in_order() {
+    let (_store, mut panel, _first) = setup();
+    let catalogs = |_| Default::default();
+    let act = |panel: &mut Panel, action: Value, now: u64| {
+        pm_panel_agentpanel::v4::dispatch(
+            panel,
+            "t",
+            &action,
+            pm_panel_agentpanel::v4::Context {
+                run: "run",
+                request: "request",
+                new_thread: "unused",
+                now,
+                popover_open: false,
+                catalogs: &catalogs,
+            },
+        )
+    };
+    let queue = |panel: &mut Panel, text: &str, now| {
+        panel
+            .queue_text("t", text, now)
+            .unwrap()
+            .message_id()
+            .unwrap()
+            .to_owned()
+    };
+    let (a, b, c) = (
+        queue(&mut panel, "First", 11),
+        queue(&mut panel, "Second", 12),
+        queue(&mut panel, "Third", 13),
+    );
+    let listed = |panel: &Panel| {
+        panel
+            .session("t")
+            .unwrap()
+            .queued()
+            .iter()
+            .map(|q| {
+                (
+                    q["id"].as_str().unwrap().to_owned(),
+                    q["text"].as_str().unwrap().to_owned(),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        listed(&panel)
+            .iter()
+            .map(|(id, _)| id.as_str())
+            .collect::<Vec<_>>(),
+        [a.as_str(), b.as_str(), c.as_str()]
+    );
+    // Edit: its words go to the composer; it keeps its place.
+    act(&mut panel, json!({"type":"queueEdit","id":b}), 14).unwrap();
+    let session = panel.session("t").unwrap();
+    assert_eq!(session.draft.text(), "Second");
+    assert_eq!(session.queued()[1]["editing"], true);
+    // Only one edit at a time: the composer's words are never thrown away.
+    assert!(matches!(
+        act(&mut panel, json!({"type":"queueEdit","id":c}), 14),
+        Err(Error::Busy)
+    ));
+    // The turn ends while the edit is open: the queue waits for it.
+    panel
+        .receive(
+            "t",
+            "run",
+            1,
+            pm_panel_agentpanel::model::Update::Complete {
+                text: "Done".into(),
+                error: false,
+                cancelled: false,
+            },
+            15,
+        )
+        .unwrap();
+    assert!(panel.queued_thread(|_| true).is_none());
+    // Return in the composer saves the edit in place, not a new message.
+    panel
+        .draft_mut("t")
+        .unwrap()
+        .set_text("Second, shorter", 16)
+        .unwrap();
+    assert!(matches!(
+        act(&mut panel, json!({"type":"submit"}), 16),
+        Ok(None)
+    ));
+    assert!(panel.session("t").unwrap().draft.text().is_empty());
+    assert_eq!(
+        listed(&panel),
+        [
+            (a.clone(), "First".into()),
+            (b.clone(), "Second, shorter".into()),
+            (c.clone(), "Third".into())
+        ]
+    );
+    assert_eq!(panel.queued_thread(|_| true).as_deref(), Some("t"));
+    // Remove takes it back from the conversation too.
+    act(&mut panel, json!({"type":"queueRemove","id":a}), 17).unwrap();
+    assert!(panel.session("t").unwrap().conversation.get(&a).is_none());
+    // One turn per message, in order, with the edited words.
+    let next = panel.submit_queued("t", "next", "r2", 18).unwrap();
+    assert_eq!(next.message_id(), Some(b.as_str()));
+    assert!(
+        matches!(next.kind, EffectKind::Send { steer: false, ref text, .. } if text == "Second, shorter")
+    );
+    assert_eq!(listed(&panel), [(c, "Third".into())]);
+}
+
+/// Send now on a queued message, with a turn running on a harness that reads
+/// a word mid-turn (Claude Code): it reaches that same run, which answers it.
+#[test]
+fn queued_send_now_steers_a_live_turn() {
+    let temp = Temp::new();
+    let (mut store, mut panel, effect) = setup();
+    let mut runs = ProviderRuns::default();
+    runs.start(&mut panel, &mut store, &effect, 10, || {
+        Ok(peer(&temp, "claude-tool-steer"))
+    })
+    .unwrap();
+    drain(&mut runs, &mut panel, &mut store, |p| {
+        p.session("t")
+            .unwrap()
+            .trace
+            .rows
+            .values()
+            .any(|row| row["kind"] == "tool")
+    });
+    let queued = panel.queue_text("t", "Make it blue", 11).unwrap();
+    let message = queued.message_id().unwrap().to_owned();
+    assert!(runs.live_steerable("run"));
+    let mut now = panel
+        .send_queued_now("t", &message, "run", "direction", 12)
+        .unwrap();
+    assert!(matches!(now.kind, EffectKind::Send { steer: true, .. }));
+    assert!(panel.session("t").unwrap().queued().is_empty());
+    panel.track_live_direction(&mut now).unwrap();
+    let row = &panel.session("t").unwrap().conversation.last().unwrap();
+    assert_eq!(row.id, message);
+    assert_eq!(row.value["delivery"], "steering");
+    assert_eq!(row.value["steering"], true);
+    runs.steer_live(&mut panel, &now, 12, "Make it blue".into(), vec![])
+        .unwrap();
+    drain(&mut runs, &mut panel, &mut store, |p| {
+        p.session("t").unwrap().run.is_none()
+    });
+    let settled = runs.take_settled();
+    assert_eq!(
+        settled[0].1,
+        RunResult::success("Blue answer".into(), Access::Editor)
+    );
+}
+
+/// Send now where the harness can't take a word mid-turn (`codex exec`):
+/// never a silent drop; the turn restarts with the original brief and it.
+#[test]
+fn queued_send_now_restarts_a_turn_that_cannot_be_steered_live() {
+    let temp = Temp::new();
+    let (mut store, mut panel, effect) = setup();
+    let handle = transport::spawn(
+        spec(&temp, "idle"),
+        Machine::CodexExec {
+            client: pm_agents::codex_exec::Client::new(
+                "run".into(),
+                Authority::new(Access::Project, ApprovalMode::Auto, false).unwrap(),
+                0,
+            ),
+            output: temp.0.join("result"),
+        },
+        vec![],
+    );
+    let mut runs = ProviderRuns::default();
+    runs.start(&mut panel, &mut store, &effect, 10, || Ok(handle))
+        .unwrap();
+    let message = panel
+        .queue_text("t", "Make it blue", 11)
+        .unwrap()
+        .message_id()
+        .unwrap()
+        .to_owned();
+    assert!(!runs.live_steerable("run"));
+    let now = panel
+        .send_queued_now("t", &message, "run", "direction", 12)
+        .unwrap();
+    assert!(!now.live_or_queue());
+    let prompt = runs.continued_request("run", "Make it blue").unwrap();
+    assert!(prompt.contains("ORIGINAL REQUEST\nOriginal brief"));
+    assert!(prompt.contains("NEW DIRECTION\nMake it blue"));
+    let restarted = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let called = restarted.clone();
+    let restart_spec = spec(&temp, "idle");
+    runs.steer(
+        &mut panel,
+        &mut store,
+        &now,
+        12,
+        "Make it blue".into(),
+        vec![],
+        Box::new(move || {
+            called.store(true, Ordering::SeqCst);
+            Ok(transport::spawn(
+                restart_spec,
+                Machine::Claude(claude::Client::new(
+                    "run".into(),
+                    Authority::new(Access::Editor, ApprovalMode::Auto, false).unwrap(),
+                    0,
+                )),
+                vec![],
+            ))
+        }),
+    )
+    .unwrap();
+    assert!(restarted.load(Ordering::SeqCst));
+    let session = panel.session("t").unwrap();
+    assert!(session.queued().is_empty());
+    assert_eq!(session.conversation.last().unwrap().id, message);
+    assert_eq!(session.conversation.last().unwrap().value["steering"], true);
+}

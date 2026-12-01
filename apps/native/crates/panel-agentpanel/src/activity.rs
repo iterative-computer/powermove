@@ -63,6 +63,14 @@ impl Rows {
     pub(crate) fn position(&self, id: &str) -> Option<usize> {
         self.index.get(id).copied()
     }
+    pub(crate) fn remove(&mut self, id: &str) -> Result<Row> {
+        let at = self.index.remove(id).ok_or(Error::Stale)?;
+        let row = self.order.remove(at);
+        for (index, row) in self.order.iter().enumerate().skip(at) {
+            self.index.insert(row.id.clone(), index);
+        }
+        Ok(row)
+    }
     pub(crate) fn move_to_end(&mut self, id: &str) -> Result<()> {
         let at = *self.index.get(id).ok_or(Error::Stale)?;
         let row = self.order.remove(at);
@@ -226,6 +234,9 @@ impl Trace {
                     v["endedAt"] = json!(now);
                     if let Some(output) = event.get("output") {
                         v["output"] = output.clone();
+                    }
+                    if let Some(code) = event.get("exitCode") {
+                        v["exitCode"] = code.clone();
                     }
                     if let Some(outcome) = event.get("outcome") {
                         v["outcome"] = outcome.clone();
