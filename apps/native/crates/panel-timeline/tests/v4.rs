@@ -1073,6 +1073,47 @@ fn the_graph_menu_fits_the_curves_shown() {
 }
 
 #[test]
+fn the_tool_picker_lists_the_tools_with_their_keys_and_runs_the_tool_command() {
+    let rows = v4::tool_picker_rows(EditTool::Split);
+    let row = |i: usize| {
+        (
+            rows[i]["label"].as_str().unwrap(),
+            rows[i]["chord"].as_str().unwrap(),
+            rows[i]["checked"] == true,
+        )
+    };
+    assert_eq!(
+        (0..rows.len()).map(row).collect::<Vec<_>>(),
+        [
+            ("Selection", "V", false),
+            ("Roll — or ⌥-drag a cut", "", false),
+            ("Split", "C", true)
+        ]
+    );
+    assert_eq!(rows[2]["id"], "timeline.tool:split");
+    // A tool only another keymap reaches is listed, checked, below them.
+    let rows = v4::tool_picker_rows(EditTool::Ripple);
+    assert!(rows[..3].iter().all(|r| r["checked"] == false));
+    assert!(rows[3].is_null());
+    assert_eq!(
+        (rows[4]["label"].as_str(), rows[4]["checked"].as_bool()),
+        (Some("Ripple"), Some(true))
+    );
+
+    let (_actor, mut c) = client();
+    for row in v4::tool_picker_rows(EditTool::Selection) {
+        let effects = dispatch(&mut c, row["intent"].clone()).unwrap();
+        assert!(
+            matches!(&effects[..], [HostEffect::Run(name)] if *name == row["id"]),
+            "{effects:?}"
+        );
+    }
+    // The model behind the panel does not switch: the editor's timeline does.
+    assert_eq!(c.model.edit_tool, EditTool::Selection);
+    assert!(dispatch(&mut c, json!({"type":"tool","tool":"blade"})).is_err());
+}
+
+#[test]
 fn option_disclosure_hides_and_shows_all_layers() {
     let (_actor, mut c) = client();
     for open in [true, false, true] {
