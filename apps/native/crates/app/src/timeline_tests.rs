@@ -1391,24 +1391,37 @@ fn hovering_a_layer_row_tells_the_viewer_which_layer(cx: &mut TestAppContext) {
     let mut s = stage(cx, 2);
     let (first, second) = s.surface.read_with(&s.vcx, |t, _| {
         let scene = t.scene().unwrap();
-        let layer = |row| match pm_panel_timeline::v4::parse_row(&scene.navigate_first(row).unwrap()) {
-            Ok(pm_panel_timeline::RowId::Layer(id)) => id,
-            other => panic!("{other:?}"),
-        };
+        let layer =
+            |row| match pm_panel_timeline::v4::parse_row(&scene.navigate_first(row).unwrap()) {
+                Ok(pm_panel_timeline::RowId::Layer(id)) => id,
+                other => panic!("{other:?}"),
+            };
         (layer(0), layer(1))
     });
     let bar = s.at(0, 1.);
     s.vcx.simulate_mouse_move(bar, None, Modifiers::none());
-    s.vcx.simulate_mouse_move(bar + point(px(6.), px(0.)), None, Modifiers::none());
+    s.vcx
+        .simulate_mouse_move(bar + point(px(6.), px(0.)), None, Modifiers::none());
     s.idle(cx);
-    assert_eq!(*s.recorder.hovers.borrow(), [Some(first.clone())], "the bar, heard once");
+    assert_eq!(
+        *s.recorder.hovers.borrow(),
+        [Some(first.clone())],
+        "the bar, heard once"
+    );
     // The second row's name, in the layer column.
     let origin = s.origin();
     let name = point(origin.x + px(40.), s.at(1, 1.).y);
     s.vcx.simulate_mouse_move(name, None, Modifiers::none());
     s.idle(cx);
-    assert_eq!(s.recorder.hovers.borrow().last(), Some(&Some(second.clone())), "the name");
-    assert_eq!(s.surface.read_with(&s.vcx, |t, _| t.hovered_layer()), Some(second));
+    assert_eq!(
+        s.recorder.hovers.borrow().last(),
+        Some(&Some(second.clone())),
+        "the name"
+    );
+    assert_eq!(
+        s.surface.read_with(&s.vcx, |t, _| t.hovered_layer()),
+        Some(second)
+    );
     // Off the panel (the bottom bar under the rows): nothing is outlined.
     let below = bounds(&mut s.vcx, "timeline:surface").bottom_left() + point(px(40.), px(3.));
     s.vcx.simulate_mouse_move(below, None, Modifiers::none());

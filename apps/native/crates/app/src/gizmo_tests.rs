@@ -2763,14 +2763,19 @@ fn a_hovered_timeline_row_outlines_its_layer(cx: &mut TestAppContext) {
     let mut s = stage_on(cx, &grouped());
     let row = |s: &mut Stage, cx: &mut TestAppContext, layer: Option<&str>| {
         let layer = layer.map(str::to_owned);
-        s.surface.update(&mut s.vcx, |g, cx| g.timeline_hover(layer, cx));
+        s.surface
+            .update(&mut s.vcx, |g, cx| g.timeline_hover(layer, cx));
         let surface = s.surface.clone();
         settle(cx, move |cx| surface.read_with(cx, |s, _| s.idle()));
         s.surface.read_with(&s.vcx, |g, _| g.hovered())
     };
     let before = s.recorder.lines.borrow().len();
     assert_eq!(row(&mut s, cx, Some("g")), Some("g".into()));
-    assert_eq!(s.recorder.lines.borrow().len(), before + 4, "the outline is drawn");
+    assert_eq!(
+        s.recorder.lines.borrow().len(),
+        before + 4,
+        "the outline is drawn"
+    );
     assert_eq!(row(&mut s, cx, Some("l1")), Some("l1".into()));
     // l0 is selected by the stage: its own outline is enough.
     assert_eq!(row(&mut s, cx, Some("l0")), None);
@@ -2779,11 +2784,15 @@ fn a_hovered_timeline_row_outlines_its_layer(cx: &mut TestAppContext) {
     s.recorder.time.set(Some(3.));
     s.refresh(cx);
     let surface = s.surface.clone();
-    settle(cx, move |cx| surface.read_with(cx, |s, _| s.idle() && s.hovered().is_none()));
+    settle(cx, move |cx| {
+        surface.read_with(cx, |s, _| s.idle() && s.hovered().is_none())
+    });
     s.recorder.time.set(None);
     s.refresh(cx);
     let surface = s.surface.clone();
-    settle(cx, move |cx| surface.read_with(cx, |s, _| s.idle() && s.hovered().is_some()));
+    settle(cx, move |cx| {
+        surface.read_with(cx, |s, _| s.idle() && s.hovered().is_some())
+    });
     assert_eq!(row(&mut s, cx, None), None);
 }
 /// A double-click on an imported model picks the part under the pointer:

@@ -5527,7 +5527,11 @@ impl TimelineSurface {
             self.set_hover_layer(None, cx);
             return;
         };
-        let Some(top) = self.scene.as_ref().and_then(|s| s.scroll_for(&s.navigate_first(row)?)) else {
+        let Some(top) = self
+            .scene
+            .as_ref()
+            .and_then(|s| s.scroll_for(&s.navigate_first(row)?))
+        else {
             return;
         };
         let m = self.tokens.metrics;
@@ -5804,10 +5808,14 @@ impl TimelineSurface {
     /// The layer whose name is at `(x, y)` in the layer column.
     fn name_row_layer(&self, x: f64, y: f64) -> Option<String> {
         let ruler = self.tokens.metrics.ruler as f64;
-        if x >= self.view.layer_column || y < ruler || self.graph_region().is_some_and(|r| y >= r.y) {
+        if x >= self.view.layer_column || y < ruler || self.graph_region().is_some_and(|r| y >= r.y)
+        {
             return None;
         }
-        let row = self.scene.as_ref()?.row_at(y - ruler + self.view.scroll_y)?;
+        let row = self
+            .scene
+            .as_ref()?
+            .row_at(y - ruler + self.view.scroll_y)?;
         match pm_panel_timeline::v4::parse_row(&row.id).ok()? {
             pm_panel_timeline::RowId::Layer(id) => Some(id),
             _ => None,
