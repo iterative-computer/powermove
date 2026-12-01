@@ -153,7 +153,13 @@ pub fn tools() -> Vec<Item> {
 /// timeline answers, glyph, the row's tooltip. Timeline ▸ Tools and the
 /// toolbar's Select segment list them.
 pub const TIMELINE_TOOLS: [(&str, &str, &str, &str, &str); 3] = [
-    ("timeline.tool:selection", "Selection", "V", "cursorarrow", ""),
+    (
+        "timeline.tool:selection",
+        "Selection",
+        "V",
+        "cursorarrow",
+        "",
+    ),
     ("timeline.tool:split", "Split", "C", "timeline.blade", ""),
     (
         "timeline.tool:roll",
