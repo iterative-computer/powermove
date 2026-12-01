@@ -1,5 +1,4 @@
 import { expect, test } from 'bun:test';
-import { CREDIT_NANO_USD } from './pricing';
 import { and, eq } from 'drizzle-orm';
 import { medianSecret, medianSiteSigningKey, publicKeyFromMedianKey } from '@mediansh/agent-tools';
 import { withData } from './db';
@@ -143,8 +142,8 @@ test('credits: goodwill is extra usage, once per call, bounded, in credits or do
       const granted = (await call(s, 'grantCredits', { credits: 20_000, reason: 'failed_run' }, as(s), { toolCallId: id, approvedBy: 'Jude' })).result;
       expect(granted).toEqual({ known: true, ok: true, status: 'updated', credits: 20_000, extraUsage: { remaining: 20_050 } });
       expect((await call(s, 'grantCredits', { credits: 20_000, reason: 'failed_run' }, as(s), { toolCallId: id, approvedBy: 'Jude' })).result).toMatchObject({ status: 'unchanged', extraUsage: { remaining: 20_050 } });
-      // Dollars at the credit price ($2.50 is 2,500 credits under the test pricing's $0.001, 500 at production's $0.005).
-      const fromDollars = 2.5e9 / CREDIT_NANO_USD;
+      // Dollars at the extra usage price, whatever the internal credit cost: $2.50 is 250 credits.
+      const fromDollars = 250;
       expect((await call(s, 'grantCredits', { dollars: 2.5, reason: 'goodwill' }, as(s))).result).toMatchObject({ status: 'updated', credits: fromDollars, extraUsage: { remaining: 20_050 + fromDollars } });
       for (const input of [{ credits: 20_001 }, { credits: 0 }, { credits: 1.5 }, { dollars: 1_000 }, { dollars: 0.001 }, { credits: 5, dollars: 1 }, {}]) {
         expect((await call(s, 'grantCredits', { ...input, reason: 'goodwill' }, as(s))).error?.code).toBe('execution_failed');

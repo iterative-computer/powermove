@@ -24,7 +24,7 @@ You do not need a plan to edit, export, use extensions, or use Claude Code or Co
 
 ## What is a credit?
 
-Credits measure how much Aero uses. One credit is $0.005 of the AI provider's list price, so 1,000 credits is about $5 of AI usage at list price.
+Credits measure how much Aero uses. Aerolite includes 1,000 a month, and extra usage adds more.
 
 Each Aero request uses credits based on the model and how much text it reads and writes. Reused (cached) context costs fewer credits than new context. Bigger models and higher effort settings use more.
 
@@ -64,7 +64,7 @@ Extra usage comes from two places: credits you buy (see "How do I add extra usag
 
 1. Open Settings › Account. You need an active Aerolite plan.
 2. Under Extra Usage, choose Add Extra Usage….
-3. Stripe Checkout opens in your browser. Extra usage comes in packs of 1,000 credits for $5 (plus any tax). Choose how many packs you want there, from 1 to 20.
+3. Stripe Checkout opens in your browser. Extra usage comes in packs of 1,000 credits for $10 (plus any tax). Choose how many packs you want there, from 1 to 20.
 4. Pay. The page says "Extra usage purchased" and sends you back to Powermove.
 
 The credits usually show in Settings › Account within a few seconds. If they don't, open Settings › Account again after a moment.

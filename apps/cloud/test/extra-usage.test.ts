@@ -49,7 +49,7 @@ test('buying extra usage: a one-time Checkout with tax and an adjustable pack co
       expect(await early.json() as unknown).toEqual({ error: { code: 'plan_required' } });
       await subscribe(s);
       // The pack as the app offers it.
-      expect((await billing(s)).extraUsagePack).toEqual({ credits: 1000, priceCents: 500, maxQuantity: 20 });
+      expect((await billing(s)).extraUsagePack).toEqual({ credits: 1000, priceCents: 1000, maxQuantity: 20 });
       expect((await s.request('/v2/billing/extra-usage/checkout', { method: 'POST' }, {})).status).toBe(401);
 
       const { sessionId, success, paymentIntent } = await buyPack(s, 2);
