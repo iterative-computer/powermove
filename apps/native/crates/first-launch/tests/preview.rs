@@ -34,23 +34,38 @@ fn fixture() -> Fixture {
     };
     write(owner.join("Cut.pmv"), b"{\"project\":\"cut\"}");
     write(media.join("clip.mov"), b"not really a movie");
-    let meta = json!({"file": {"path": owner.join("Cut.pmv"), "dev": "1", "ino": "2", "savedHash": "h"}});
-    write(main.join("store/projectMeta.cut.json"), meta.to_string().as_bytes());
+    let meta =
+        json!({"file": {"path": owner.join("Cut.pmv"), "dev": "1", "ino": "2", "savedHash": "h"}});
+    write(
+        main.join("store/projectMeta.cut.json"),
+        meta.to_string().as_bytes(),
+    );
     let project = json!({"media": [media.join("clip.mov"), main.join("Media Store/a.mov")]});
-    write(main.join("store/project.lib.json"), project.to_string().as_bytes());
+    write(
+        main.join("store/project.lib.json"),
+        project.to_string().as_bytes(),
+    );
     write(main.join("store/library.lock"), b"");
     write(main.join("store/settings.theme.json"), b"\"dark\"");
     write(main.join("Media Store/a.mov"), b"owned media");
-    write(main.join("extensions/ext/manifest.json"), b"{\"id\":\"ext\"}");
+    write(
+        main.join("extensions/ext/manifest.json"),
+        b"{\"id\":\"ext\"}",
+    );
     write(main.join("ext-history/ext.json"), b"[]");
     write(main.join("cloud/secrets"), b"session");
     write(main.join("codex-runtime/auth.json"), b"codex login");
     write(main.join("journals/x.journal"), b"in flight");
-    write(main.join("first-launch-checkpoint/profile/Local State"), b"encrypted");
+    write(
+        main.join("first-launch-checkpoint/profile/Local State"),
+        b"encrypted",
+    );
     let elsewhere = root.join("Proxies");
     write(
         main.join("Pro Media/settings.json"),
-        json!({"location": elsewhere, "size": "half"}).to_string().as_bytes(),
+        json!({"location": elsewhere, "size": "half"})
+            .to_string()
+            .as_bytes(),
     );
     Fixture {
         _temp: temp,
@@ -73,7 +88,10 @@ fn snapshot(root: &Path) -> BTreeMap<PathBuf, (Option<Vec<u8>>, i64, i64)> {
             if m.is_dir() {
                 stack.push(path);
             } else {
-                out.insert(path.clone(), (fs::read(&path).ok(), m.mtime(), m.mtime_nsec()));
+                out.insert(
+                    path.clone(),
+                    (fs::read(&path).ok(), m.mtime(), m.mtime_nsec()),
+                );
             }
         }
     }
@@ -90,13 +108,19 @@ fn the_copy_brings_the_library_and_never_sign_ins_or_the_session_in_flight() {
     let record = preview::copy_from_main(&f.main, &f.preview).unwrap();
     let p = &f.preview;
     // Library, settings, extensions and their history came across.
-    assert_eq!(fs::read(p.join("store/settings.theme.json")).unwrap(), b"\"dark\"");
+    assert_eq!(
+        fs::read(p.join("store/settings.theme.json")).unwrap(),
+        b"\"dark\""
+    );
     assert!(p.join("extensions/ext/manifest.json").is_file());
     assert!(p.join("ext-history/ext.json").is_file());
     // The project file is a clone in Preview's own folder, and the library
     // entry names it, with the clone's file identity.
     let clone = p.join("Projects/Cut.pmv");
-    assert_eq!(fs::read(&clone).unwrap(), fs::read(f.owner.join("Cut.pmv")).unwrap());
+    assert_eq!(
+        fs::read(&clone).unwrap(),
+        fs::read(f.owner.join("Cut.pmv")).unwrap()
+    );
     let meta = read(p.join("store/projectMeta.cut.json"));
     assert_eq!(meta["file"]["path"], json!(clone));
     let stat = fs::metadata(&clone).unwrap();
@@ -109,9 +133,15 @@ fn the_copy_brings_the_library_and_never_sign_ins_or_the_session_in_flight() {
     let project = read(p.join("store/project.lib.json"));
     assert_eq!(project["media"][0], json!(f.media.join("clip.mov")));
     assert_eq!(project["media"][1], json!(p.join("Media Store/a.mov")));
-    assert_eq!(fs::read(p.join("Media Store/a.mov")).unwrap(), b"owned media");
+    assert_eq!(
+        fs::read(p.join("Media Store/a.mov")).unwrap(),
+        b"owned media"
+    );
     // Proxies and renders go to Preview's own folder, not the main app's.
-    assert_eq!(read(p.join("Pro Media/settings.json"))["location"], Value::Null);
+    assert_eq!(
+        read(p.join("Pro Media/settings.json"))["location"],
+        Value::Null
+    );
     // Never: sign-ins, the main app's lock, its unsaved work in flight,
     // the original app's encrypted import.
     for gone in [
@@ -132,9 +162,15 @@ fn the_copy_brings_the_library_and_never_sign_ins_or_the_session_in_flight() {
     assert!(preview::needs_copy(p));
     preview::copy_from_main(&f.main, p).unwrap();
     assert!(!preview::needs_copy(p));
-    assert_eq!(fs::read(p.join("cloud/secrets")).unwrap(), b"preview session");
+    assert_eq!(
+        fs::read(p.join("cloud/secrets")).unwrap(),
+        b"preview session"
+    );
     assert!(!p.join("store/preview-only.json").exists());
-    assert_eq!(fs::read(p.join("Projects/Cut.pmv")).unwrap(), b"{\"project\":\"cut\"}");
+    assert_eq!(
+        fs::read(p.join("Projects/Cut.pmv")).unwrap(),
+        b"{\"project\":\"cut\"}"
+    );
     // The main app, its project and its media: byte for byte, time for time.
     assert_eq!([&f.main, &f.owner, &f.media].map(|p| snapshot(p)), before);
 }
@@ -155,9 +191,19 @@ fn guard_child() {
             .collect()
     };
     if spec["guard"] == true {
-        Guard::for_preview(&paths("profiles"), &paths("preview")[0], &[])
-            .apply()
+        let guard = Guard::for_preview(&paths("profiles"), &paths("preview")[0], &[]);
+        guard.apply().unwrap();
+        // A process Preview starts already runs under the guard: applying
+        // it again finds it in force.
+        guard.apply().unwrap();
+        // A child of a guarded process: in force already, and still refused.
+        let child = Command::new("/bin/sh")
+            .args(["-c", "echo x >> \"$0\"; echo $?"])
+            .arg(paths("writes")[0].clone())
+            .output()
             .unwrap();
+        println!("CHILD {}", String::from_utf8_lossy(&child.stdout).trim());
+        assert_eq!(std::env::var(preview::GUARDED).as_deref(), Ok("1"));
     }
     let outcome: Vec<bool> = paths("writes")
         .iter()
@@ -172,7 +218,8 @@ fn guard_child() {
     println!("OUTCOME {}", serde_json::to_string(&outcome).unwrap());
 }
 fn guarded_writes(guard: bool, f: &Fixture, writes: &[PathBuf]) -> Vec<bool> {
-    let spec = json!({"guard": guard, "profiles": [f.main], "preview": [f.preview], "writes": writes});
+    let spec =
+        json!({"guard": guard, "profiles": [f.main], "preview": [f.preview], "writes": writes});
     let out = Command::new(std::env::current_exe().unwrap())
         .args(["--exact", "guard_child", "--nocapture", "--test-threads=1"])
         .env("PM_PREVIEW_GUARD_SPEC", spec.to_string())
@@ -196,7 +243,8 @@ fn the_guard_refuses_every_write_to_the_main_app_and_allows_preview_its_own() {
         f.main.join("store/new.json"),
         f.main.join("extensions/ext/manifest.json"),
         f.owner.join("Cut.pmv"),
-        f.owner.join(".Cut.pmv.0b7c2c2e-2f0e-4c39-9d5b-1d8d4c3b2a10.tmp"),
+        f.owner
+            .join(".Cut.pmv.0b7c2c2e-2f0e-4c39-9d5b-1d8d4c3b2a10.tmp"),
         f.owner.join("Cut.pmvlock"),
     ];
     let own_writes = vec![
@@ -207,6 +255,15 @@ fn the_guard_refuses_every_write_to_the_main_app_and_allows_preview_its_own() {
     let before = [&f.main, &f.owner].map(|p| snapshot(p));
     let all: Vec<_> = main_writes.iter().chain(&own_writes).cloned().collect();
     let guarded = guarded_writes(true, &f, &all);
+    // A child the guarded process started was refused the same write.
+    let spec = json!({"guard": true, "profiles": [f.main], "preview": [f.preview], "writes": all});
+    let out = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "guard_child", "--nocapture", "--test-threads=1"])
+        .env("PM_PREVIEW_GUARD_SPEC", spec.to_string())
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("CHILD 1"), "{stdout}");
     assert_eq!(
         guarded,
         [vec![false; main_writes.len()], vec![true; own_writes.len()]].concat(),

@@ -471,8 +471,8 @@ fn rewrite(bytes: &[u8], map: &[Mapping]) -> Option<Vec<u8>> {
             .filter(|&j| bytes[found..].starts_with(&map[j].from))
             .collect();
         candidates.sort_by_key(|&j| std::cmp::Reverse(map[j].from.len()));
-        let starts = found > 0 && bytes[found - 1] == b'"'
-            || bytes[..found].ends_with(b"\"file://");
+        let starts =
+            found > 0 && bytes[found - 1] == b'"' || bytes[..found].ends_with(b"\"file://");
         if starts {
             for j in candidates {
                 let end = found + map[j].from.len();
@@ -520,6 +520,8 @@ fn own_media_storage(staging: &Path, source: &Path) -> Result<()> {
 /// process Preview starts inherits it, except the Store helper, which
 /// confines itself (no writes at all) and can't do that inside another
 /// sandbox.
+/// Set in a guarded process's environment: its children run under the rule.
+pub const GUARDED: &str = "PM_PREVIEW_GUARDED";
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Guard {
     /// Folders nothing under may change (the main and original profiles).
@@ -552,7 +554,11 @@ impl Guard {
                 guard.unguarded.push(real);
             }
         }
-        for list in [&mut guard.folders, &mut guard.projects, &mut guard.unguarded] {
+        for list in [
+            &mut guard.folders,
+            &mut guard.projects,
+            &mut guard.unguarded,
+        ] {
             list.sort();
             list.dedup();
         }
@@ -593,7 +599,11 @@ impl Guard {
         }
         text
     }
-    /// Applies the rule to this process for the rest of its life.
+    /// Applies the rule to this process for the rest of its life. A process
+    /// Preview started (an agent's MCP connection) already runs under it
+    /// (the rule and [`GUARDED`] pass to every child), and a process can't
+    /// take a second sandbox: there it is in force already. Any other
+    /// sandbox is refused.
     #[cfg(target_os = "macos")]
     pub fn apply(&self) -> Result<()> {
         use std::ffi::CStr;
@@ -601,6 +611,16 @@ impl Guard {
         unsafe extern "C" {
             fn sandbox_init(profile: *const i8, flags: u64, error: *mut *mut i8) -> i32;
             fn sandbox_free_error(error: *mut i8);
+            fn sandbox_check(pid: i32, operation: *const i8, kind: i32, ...) -> i32;
+        }
+        // SAFETY: a null operation asks only whether this process is sandboxed.
+        let sandboxed = unsafe { sandbox_check(libc::getpid(), std::ptr::null(), 0) } == 1;
+        if sandboxed {
+            ensure!(
+                std::env::var_os(GUARDED).is_some_and(|v| v == "1"),
+                "Powermove Preview can’t protect Powermove’s library inside another sandbox"
+            );
+            return Ok(());
         }
         let profile = CString::new(self.profile()).context("guard holds a NUL byte")?;
         let mut error = std::ptr::null_mut();
@@ -618,6 +638,9 @@ impl Guard {
             };
             bail!("Powermove Preview couldn’t protect Powermove’s library: {reason}");
         }
+        // SAFETY: set once at startup, before this process starts any thread
+        // that reads the environment; children inherit it with the rule.
+        unsafe { std::env::set_var(GUARDED, "1") };
         Ok(())
     }
 }
@@ -730,6 +753,8 @@ mod tests {
         assert!(text.contains("(deny file-write* (subpath \"/m/prof\"))"));
         assert!(text.contains("(literal \"/o/My \\\"Cut\\\".pmv\")"));
         assert!(text.contains("\\\\.pmvlock"));
-        assert!(text.contains("(allow process-exec (literal \"/App/MacOS/pm-store-helper\") (with no-sandbox))"));
+        assert!(text.contains(
+            "(allow process-exec (literal \"/App/MacOS/pm-store-helper\") (with no-sandbox))"
+        ));
     }
 }
