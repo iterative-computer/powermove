@@ -67,4 +67,13 @@ fn compositions_are_added_and_duplicated_by_command() {
     let copied = layers("cutdown");
     assert_eq!(copied.len(), 1);
     assert_ne!(copied[0], "title", "a duplicate's layers get new ids");
+    for bad in [
+        json!({"type":"add_composition","id":""}),
+        json!({"type":"add_composition","width":0}),
+        json!({"type":"add_composition","fps":0}),
+        json!({"type":"add_composition","duration":-1}),
+    ] {
+        let refused = s.call("apply_commands", json!({"commands":[bad]}));
+        assert_eq!(refused["isError"], true, "{bad}: {refused}");
+    }
 }
