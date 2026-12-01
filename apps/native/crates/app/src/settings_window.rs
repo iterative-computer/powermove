@@ -245,6 +245,7 @@ mod facts_io_tests {
             generated: Some(42),
             electron: None,
             cache_limit: 0,
+            preview: None,
         };
         let mut facts = json!({"storageSettings": null,
             "settingsHeader": {"path": null, "poster": null, "projects": []}});

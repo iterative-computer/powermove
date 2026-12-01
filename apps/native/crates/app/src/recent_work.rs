@@ -13,9 +13,16 @@ use std::{
 
 /// The background check found work the library hasn't brought in.
 static NEWER: AtomicBool = AtomicBool::new(false);
-/// The person chose Restart and Bring In for this profile: a clean quit opens
-/// Powermove again.
-static RELAUNCH: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+/// The person chose a restart (Restart and Bring In, or Preview's Restart and
+/// Copy) for this profile: a clean quit opens Powermove again. With it, how a
+/// cancelled quit withdraws the request.
+static RELAUNCH: std::sync::Mutex<Option<(PathBuf, Withdraw)>> = std::sync::Mutex::new(None);
+type Withdraw = fn(&std::path::Path);
+/// A clean quit opens this same Powermove again; a cancelled one calls
+/// `withdraw` with `profile`.
+pub fn relaunch_after_quit(profile: PathBuf, withdraw: Withdraw) {
+    *RELAUNCH.lock().unwrap() = Some((profile, withdraw));
+}
 
 /// Home's line: the original app has work this library hasn't brought in.
 pub fn newer() -> bool {
@@ -100,8 +107,8 @@ pub fn relaunch_if_requested() {
 /// The quit stopped (a Save question answered Cancel): no restart, and the
 /// next launch opens as usual.
 pub fn quit_cancelled() {
-    if let Some(profile) = RELAUNCH.lock().unwrap().take() {
-        later::cancel_request(&profile);
+    if let Some((profile, withdraw)) = RELAUNCH.lock().unwrap().take() {
+        withdraw(&profile);
     }
 }
 
@@ -131,7 +138,7 @@ impl crate::session::Controller {
                 });
                 return;
             }
-            *RELAUNCH.lock().unwrap() = Some(profile);
+            relaunch_after_quit(profile, later::cancel_request);
             let _ = cx.update(crate::lifecycle::begin_quit);
         })
         .detach();
@@ -158,7 +165,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().canonicalize().unwrap();
         later::request(&root).unwrap();
-        *RELAUNCH.lock().unwrap() = Some(root.clone());
+        relaunch_after_quit(root.clone(), later::cancel_request);
         quit_cancelled();
         assert!(!later::requested(&root));
         assert!(RELAUNCH.lock().unwrap().is_none());

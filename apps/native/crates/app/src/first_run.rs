@@ -62,13 +62,19 @@ impl Plan {
         let isolated = profile.is_some();
         let defaults = support.as_deref().map(pm_first_launch::default_paths);
         let profile = profile.or_else(|| defaults.as_ref().map(|c| c.native_profile.clone()))?;
+        // Powermove Preview never brings anything in from the original app:
+        // its library is a copy of Powermove's (`crate::preview`).
+        let preview = pm_first_launch::preview::identity().preview;
         let original = Self::original_source(
             &profile,
             electron.clone(),
             defaults.as_ref(),
-            std::env::var_os("PM_NATIVE_NO_ORIGINAL").as_deref() == Some(std::ffi::OsStr::new("1")),
+            preview
+                || std::env::var_os("PM_NATIVE_NO_ORIGINAL").as_deref()
+                    == Some(std::ffi::OsStr::new("1")),
         );
         let config = match (electron, isolated) {
+            _ if preview => None,
             (Some(electron_profile), _) => Some(Config {
                 electron_profile,
                 native_profile: profile.clone(),

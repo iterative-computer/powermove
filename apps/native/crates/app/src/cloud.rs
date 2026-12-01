@@ -75,7 +75,8 @@ impl Keychain {
         let mut keychain = Self::named("Powermove Cloud", "session");
         // Settings › Extensions › Sign-Ins from the Original App. Release builds
         // only: a development build never reads or touches a real account.
-        if !cfg!(debug_assertions) {
+        // Never in Powermove Preview: those items belong to the main app.
+        if !cfg!(debug_assertions) && !pm_first_launch::preview::identity().preview {
             keychain.migrated = Some(profile.to_owned());
         }
         keychain
