@@ -2798,3 +2798,25 @@ test("a failed send followed by its error card: the card alone says it and offer
   assertWire(commits);
   await root.dispose();
 });
+test("a folded turn keeps the person's steer bubbles; opened, each shows once, in place", async () => {
+  const { root, commits } = mount();
+  const trace = (id: string) => ({ id, durationMs: 9_000, steering: id === "t1" });
+  const row = (id: string, value: Row["value"], tr?: Row["trace"]): Row => ({
+    id, commandId: id, chosen: {}, open: false, value, ...(tr ? { trace: tr } : {}),
+  });
+  const p = withRows([
+    row("history:u", { role: "user", text: "Go" }),
+    row("history:t1/step-0:c", { kind: "tool", toolName: "bash", label: "Run", detail: "ls", status: "done" }, trace("t1")),
+    row("history:s1", { role: "user", text: "Keep the logo still", steering: true }),
+    row("history:t2/step-0:c", { kind: "tool", toolName: "bash", label: "Run", detail: "rg", status: "done" }, trace("t2")),
+    row("history:t2/step-1:a", { kind: "text", text: "Done." }, trace("t2")),
+  ]);
+  await root.render(<AgentView publication={p} send={() => {}} />);
+  const steers = () =>
+    root.inspect().nodes.filter((n) => n.props.label === "You said: Keep the logo still").length;
+  expect(steers()).toBe(1);
+  await root.drive(byLabel(root, "Worked for 9s, Ran 2 commands").id, "click");
+  expect(steers()).toBe(1);
+  assertWire(commits);
+  await root.dispose();
+});

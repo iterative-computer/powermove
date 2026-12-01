@@ -298,3 +298,20 @@ test("a stopped turn folds whole behind “Stopped after”", () => {
   );
   expect(after.find((e) => e.kind === "work")).toMatchObject({ label: "Stopped after 8s" });
 });
+test("folded, a turn keeps the person's steers in view, in order", () => {
+  const trace = (id: string) => ({ id, durationMs: 9_000, steering: id !== "t3" });
+  const rows = [
+    step("history:u", { role: "user", text: "Go" }),
+    step("history:t1/step-0:c", { kind: "tool", toolName: "bash", label: "Run", detail: "ls", status: "done" }, trace("t1")),
+    step("history:s1", { role: "user", text: "Keep the logo still", steering: true }),
+    step("history:t2/step-0:c", { kind: "tool", toolName: "bash", label: "Run", detail: "rg", status: "done" }, trace("t2")),
+    step("history:s2", { role: "user", text: "Then export a draft", steering: true }),
+    step("history:t3/step-0:c", { kind: "tool", toolName: "bash", label: "Run", detail: "bun test", status: "done" }, trace("t3")),
+    step("history:t3/step-1:a", { kind: "text", text: "Done." }, trace("t3")),
+  ];
+  const list = entries(withRows(rows).snapshot);
+  const work = list.find((e) => e.kind === "work");
+  if (work?.kind !== "work") throw new Error("work");
+  expect(work.said.map((m) => m.value.text)).toEqual(["Keep the logo still", "Then export a draft"]);
+  expect(work.summary).toBe("Ran 3 commands");
+});

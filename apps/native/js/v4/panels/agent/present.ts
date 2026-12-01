@@ -525,7 +525,15 @@ export interface Message {
 }
 export type Entry =
   | { kind: "message"; key: string; message: Message; pending?: boolean }
-  | { kind: "work"; key: string; label: string; summary: string; items: Message[] }
+  | {
+      kind: "work";
+      key: string;
+      label: string;
+      summary: string;
+      items: Message[];
+      /** The person's own words during the turn (steers): shown while folded. */
+      said: Message[];
+    }
   | { kind: "working"; key: string; label: string };
 
 // These messages were saved as errors by earlier desktop versions.
@@ -772,6 +780,7 @@ export function entries(s: Snapshot, list = messages(s)): Entry[] {
         grouped.work.flatMap((m) => m.steps.map((row) => row.value as Obj)),
       ),
       items: grouped.work,
+      said: grouped.work.filter((m) => m.role === "user"),
     });
     grouped.reply.forEach(plain);
   }

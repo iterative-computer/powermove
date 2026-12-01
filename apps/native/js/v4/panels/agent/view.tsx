@@ -2913,13 +2913,16 @@ function Conversation({
               </text>
             )}
           </button>
-          {open && (
+          {open ? (
             <div
               metadata={{ reveal: true }}
               style={{ ...column, gap: t("metrics.agent_gap") }}
             >
               {e.items.map((m) => item(m))}
             </div>
+          ) : (
+            // Folded, the work goes; what the person said stays, in order.
+            e.said.map((m) => item(m))
           )}
         </div>
       );
