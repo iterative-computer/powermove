@@ -637,17 +637,22 @@ pub(crate) fn stored_cache_limit(profile: &Path) -> u64 {
 }
 
 /// Generated rendition files whose linked original still matches the
-/// existing fingerprint. The index also records attached user files, which
-/// are protected even if they happen to live inside a generated store.
-pub(crate) fn regenerable_proxies(profile: &Path, idle: &impl Fn() -> bool) -> Vec<PathBuf> {
-    let index = index_path(profile);
-    if !std::fs::symlink_metadata(&index).is_ok_and(|meta| meta.is_file()) {
-        return Vec::new();
-    }
-    let Some(index) = std::fs::read(index)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<Index>(&bytes).ok())
-    else {
+/// Generated proxies/optimized media eligible for cleanup. When
+/// `include_orphans` is true (explicit "Clean Up Now"), also includes
+/// unattached generated proxies whose original source stamps are gone.
+/// Never returns attached user files.
+pub(crate) fn cleanable_proxies(
+    profile: &Path,
+    include_orphans: bool,
+    idle: &impl Fn() -> bool,
+) -> Vec<PathBuf> {
+    let index_file = index_path(profile);
+    let index = std::fs::symlink_metadata(&index_file)
+        .is_ok_and(|meta| meta.is_file())
+        .then(|| std::fs::read(&index_file).ok())
+        .flatten()
+        .and_then(|bytes| serde_json::from_slice::<Index>(&bytes).ok());
+    let Some(index) = index else {
         return Vec::new();
     };
     let attached: HashSet<&Path> = index
@@ -659,23 +664,71 @@ pub(crate) fn regenerable_proxies(profile: &Path, idle: &impl Fn() -> bool) -> V
         .map(|entry| entry.path.as_path())
         .collect();
     let mut sources = BTreeSet::new();
-    for (source, content) in &index.stamps {
-        if !idle() {
-            return Vec::new();
-        }
-        if content.starts_with("b3:") && Source::of(&source.path).as_ref() == Some(source) {
-            sources.insert(content.as_str());
+    if !include_orphans {
+        for (source, content) in &index.stamps {
+            if !idle() {
+                return Vec::new();
+            }
+            if content.starts_with("b3:") && Source::of(&source.path).as_ref() == Some(source) {
+                sources.insert(content.as_str());
+            }
         }
     }
-    index
+    let mut found: BTreeSet<PathBuf> = index
         .contents
         .iter()
-        .filter(|(content, _)| sources.contains(content.as_str()))
+        .filter(|(content, _)| include_orphans || sources.contains(content.as_str()))
         .flat_map(|(_, entry)| [entry.proxy.as_ref(), entry.optimized.as_ref()])
         .flatten()
         .filter(|entry| !entry.attached && !attached.contains(entry.path.as_path()))
         .map(|entry| entry.path.clone())
-        .collect()
+        .collect();
+    if include_orphans {
+        for store in ["Media Storage/Proxies/store", "Media Storage/Optimized/store"] {
+            let root = profile.join(store);
+            let Ok(buckets) = std::fs::read_dir(&root) else {
+                continue;
+            };
+            for bucket in buckets.flatten() {
+                if !idle() {
+                    return Vec::new();
+                }
+                let bname = bucket.file_name();
+                let Some(hex2) = bname.to_str() else { continue };
+                if hex2.len() != 2
+                    || !hex2.bytes().all(|b| b.is_ascii_hexdigit())
+                    || !bucket.file_type().is_ok_and(|t| t.is_dir())
+                {
+                    continue;
+                }
+                let Ok(files) = std::fs::read_dir(bucket.path()) else {
+                    continue;
+                };
+                for file in files.flatten() {
+                    let path = file.path();
+                    if attached.contains(path.as_path())
+                        || !file.file_type().is_ok_and(|t| t.is_file())
+                    {
+                        continue;
+                    }
+                    let is_generated = path
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .is_some_and(|stem| {
+                            stem.len() == 64 && stem.bytes().all(|b| b.is_ascii_hexdigit())
+                        })
+                        && matches!(
+                            path.extension().and_then(|e| e.to_str()),
+                            Some("mov" | "mp4")
+                        );
+                    if is_generated {
+                        found.insert(path);
+                    }
+                }
+            }
+        }
+    }
+    found.into_iter().collect()
 }
 
 fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {

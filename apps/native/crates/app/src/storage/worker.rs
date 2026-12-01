@@ -1,6 +1,6 @@
 use super::maintenance::{self, Bucket, CATEGORIES, RECEIPT};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fs,
     io::Write,
     path::{Path, PathBuf},
@@ -11,36 +11,51 @@ use std::{
 const QUIET: Duration = Duration::from_secs(15);
 const POLL: Duration = Duration::from_secs(5);
 const INTERVAL: Duration = Duration::from_secs(15 * 60);
+const OUTCOME_TTL: Duration = Duration::from_secs(6);
 
 #[derive(Default)]
 struct Requests {
     queued: BTreeSet<Bucket>,
     running: BTreeSet<Bucket>,
+    outcomes: BTreeMap<Bucket, (u64, Instant)>,
     wake: Option<async_channel::Sender<()>>,
 }
 static REQUESTS: Mutex<Requests> = Mutex::new(Requests {
     queued: BTreeSet::new(),
     running: BTreeSet::new(),
+    outcomes: BTreeMap::new(),
     wake: None,
 });
 
 pub(super) fn request(bucket: Bucket) {
     let mut requests = REQUESTS.lock().unwrap();
+    requests.outcomes.remove(&bucket);
     requests.queued.insert(bucket);
     if let Some(wake) = &requests.wake {
         let _ = wake.try_send(());
     }
 }
 
-pub(super) fn status(bucket: Bucket) -> Option<&'static str> {
-    let requests = REQUESTS.lock().unwrap();
+pub(super) fn action_state(bucket: Bucket, used: u64) -> (String, bool) {
+    let mut requests = REQUESTS.lock().unwrap();
     if requests.running.contains(&bucket) {
-        Some("Cleaning…")
-    } else if requests.queued.contains(&bucket) {
-        Some("Waiting for Idle")
-    } else {
-        None
+        return ("Cleaning…".into(), true);
     }
+    if requests.queued.contains(&bucket) {
+        return ("Waiting for Idle".into(), true);
+    }
+    if let Some(&(freed, at)) = requests.outcomes.get(&bucket) {
+        if at.elapsed() < OUTCOME_TTL {
+            let label = if freed > 0 {
+                format!("Freed {}", super::bytes(freed))
+            } else {
+                "Up to Date".into()
+            };
+            return (label, true);
+        }
+        requests.outcomes.remove(&bucket);
+    }
+    ("Clean Up Now".into(), used == 0)
 }
 
 fn exports_clear() -> bool {
@@ -107,12 +122,18 @@ pub(crate) fn start(profile: PathBuf, cx: &mut gpui::App) {
             if !manual_ready && !automatic {
                 continue;
             }
+            let needs_media_resolved = {
+                let requests = REQUESTS.lock().unwrap();
+                automatic || requests.queued.contains(&Bucket::Cache)
+            };
             let snapshot = cx.update(|cx| {
                 let editors = crate::entry::editors(cx);
-                if editors.iter().any(|editor| {
-                    let editor = editor.read(cx);
-                    editor.opening || editor.session.is_some() && !editor.media_resolved
-                }) {
+                if needs_media_resolved
+                    && editors.iter().any(|editor| {
+                        let editor = editor.read(cx);
+                        editor.opening || editor.session.is_some() && !editor.media_resolved
+                    })
+                {
                     return None;
                 }
                 let pinned = editors
@@ -134,26 +155,25 @@ pub(crate) fn start(profile: PathBuf, cx: &mut gpui::App) {
             let Some(pinned) = snapshot else {
                 continue;
             };
-            let (buckets, manual_cache) = {
+            let (buckets, manual_buckets) = {
                 let mut requests = REQUESTS.lock().unwrap();
                 let manual_buckets = if manual_ready {
                     std::mem::take(&mut requests.queued)
                 } else {
                     BTreeSet::new()
                 };
-                let manual_cache = manual_buckets.contains(&Bucket::Cache);
-                let mut buckets = manual_buckets;
+                let mut buckets = manual_buckets.clone();
                 if automatic {
                     buckets.extend(CATEGORIES.iter().map(|category| category.bucket));
                 }
                 requests.running.clone_from(&buckets);
-                (buckets, manual_cache)
+                (buckets, manual_buckets)
             };
             if buckets.is_empty() {
                 continue;
             }
             // Show "Cleaning…" immediately when the user clicked Clean Up Now.
-            if manual_ready {
+            if !manual_buckets.is_empty() {
                 cx.update(|cx| {
                     if let Some(editor) = crate::entry::editors(cx)
                         .into_iter()
@@ -168,16 +188,10 @@ pub(crate) fn start(profile: PathBuf, cx: &mut gpui::App) {
                 .spawn({
                     let profile = profile.clone();
                     let buckets = buckets.clone();
+                    let manual_buckets = manual_buckets.clone();
                     async move {
                         let first = first_reclaimed(&profile).is_none();
-                        // An explicit "Clean Up Now" on Media Cache clears all
-                        // unpinned regenerable cache; background sweeps keep up
-                        // to the configured cache limit.
-                        let limit = if manual_cache {
-                            0
-                        } else {
-                            crate::pro_media::stored_cache_limit(&profile)
-                        };
+                        let cache_limit = crate::pro_media::stored_cache_limit(&profile);
                         let keep_going = || {
                             if manual_ready {
                                 exports_clear()
@@ -185,29 +199,44 @@ pub(crate) fn start(profile: PathBuf, cx: &mut gpui::App) {
                                 idle()
                             }
                         };
+                        let mut per_bucket = BTreeMap::new();
                         let freed = reclaim(&profile, first, || {
-                            maintenance::clean(&profile, &buckets, limit, &pinned, &keep_going)
+                            per_bucket = maintenance::clean_with_manual(
+                                &profile,
+                                &buckets,
+                                &manual_buckets,
+                                cache_limit,
+                                &pinned,
+                                &keep_going,
+                            )?;
+                            Ok(per_bucket.values().copied().fold(0u64, u64::saturating_add))
                         })?;
                         let complete = keep_going();
                         let cumulative = initial_freed.saturating_add(freed);
                         if first && automatic && complete {
                             record_first(&profile, cumulative)?;
                         }
-                        Ok::<_, anyhow::Error>((freed, first, complete))
+                        Ok::<_, anyhow::Error>((freed, per_bucket, first, complete))
                     }
                 })
                 .await;
             let refresh_cache = buckets.contains(&Bucket::Cache)
-                && result.as_ref().is_ok_and(|(freed, _, _)| *freed > 0);
+                && result.as_ref().is_ok_and(|(freed, _, _, _)| *freed > 0);
             {
                 let mut requests = REQUESTS.lock().unwrap();
                 requests.running.clear();
-                if matches!(&result, Ok((_, _, false))) {
-                    requests.queued.extend(buckets);
+                if matches!(&result, Ok((_, _, _, false))) {
+                    requests.queued.extend(manual_buckets.iter().copied());
+                } else if let Ok((_, ref per_bucket, _, true)) = result {
+                    let now = Instant::now();
+                    for bucket in &manual_buckets {
+                        let bytes = per_bucket.get(bucket).copied().unwrap_or(0);
+                        requests.outcomes.insert(*bucket, (bytes, now));
+                    }
                 }
             }
             match result {
-                Ok((freed, first, complete)) => {
+                Ok((freed, _, first, complete)) => {
                     if first {
                         initial_freed = initial_freed.saturating_add(freed);
                     }
@@ -246,6 +275,20 @@ pub(crate) fn start(profile: PathBuf, cx: &mut gpui::App) {
                     editor.update(cx, |controller, cx| controller.refresh_storage(cx));
                 }
             });
+            if !manual_buckets.is_empty() {
+                cx.spawn(async move |cx| {
+                    cx.background_executor().timer(OUTCOME_TTL).await;
+                    let _ = cx.update(|cx| {
+                        if let Some(editor) = crate::entry::editors(cx)
+                            .into_iter()
+                            .find(|editor| editor.read(cx).builtins.windows.contains_key("settings"))
+                        {
+                            editor.update(cx, |controller, cx| controller.update_builtins(cx));
+                        }
+                    });
+                })
+                .detach();
+            }
         }
     })
     .detach();

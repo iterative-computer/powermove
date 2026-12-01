@@ -389,7 +389,7 @@ fn build_rows(
             || bytes(used),
             |limit| format!("{} / {}", bytes(used), bytes(limit)),
         );
-        let status = worker::status(category.bucket);
+        let (action_label, disabled) = worker::action_state(category.bucket, used);
         rows.push(json!({
             "id":format!("storage.native.{}", category.id),
             "section":"storage",
@@ -398,8 +398,8 @@ fn build_rows(
             "detail":category.detail,
             "control":"action",
             "action":format!("storage.clean.{}", category.id),
-            "actionLabel":status.unwrap_or("Clean Up Now"),
-            "disabled":status.is_some(),
+            "actionLabel":action_label,
+            "disabled":disabled,
         }));
     }
     if let Some(generated) = generated {
@@ -962,4 +962,6 @@ fn profile_hygiene_storage_lists_native_retention() {
         .find(|row| row["id"] == "storage.native.backups");
     assert!(backups.is_some(), "Storage must show native backup usage");
     assert_eq!(backups.unwrap()["actionLabel"], "Clean Up Now");
+    // Empty (0 bytes) buckets disable their Clean Up Now button.
+    assert_eq!(backups.unwrap()["disabled"], true);
 }

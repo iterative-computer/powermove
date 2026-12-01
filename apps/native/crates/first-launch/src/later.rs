@@ -203,6 +203,26 @@ pub fn tidy_superseded(
     idle: impl Fn() -> bool,
 ) -> Result<u64> {
     const GRACE: std::time::Duration = std::time::Duration::from_secs(7 * 24 * 60 * 60);
+    tidy_superseded_with_grace(native, now, GRACE, idle)
+}
+
+/// Manual cleanup from Settings › Storage: clears superseded delta snapshots
+/// immediately once migration finished cleanly, while still protecting the
+/// active `delta_base` and `first-launch-checkpoint`.
+pub fn tidy_superseded_now(
+    native: &Path,
+    now: std::time::SystemTime,
+    idle: impl Fn() -> bool,
+) -> Result<u64> {
+    tidy_superseded_with_grace(native, now, std::time::Duration::ZERO, idle)
+}
+
+fn tidy_superseded_with_grace(
+    native: &Path,
+    now: std::time::SystemTime,
+    grace: std::time::Duration,
+    idle: impl Fn() -> bool,
+) -> Result<u64> {
     let deltas = native.join(DELTAS);
     if !fs::symlink_metadata(&deltas).is_ok_and(|meta| meta.is_dir()) {
         return Ok(0);
@@ -213,9 +233,10 @@ pub fn tidy_superseded(
     let receipt = native.join("migration.json");
     let finished = fs::symlink_metadata(&receipt).is_ok_and(|meta| {
         meta.is_file()
-            && meta
-                .modified()
-                .is_ok_and(|at| now.duration_since(at).unwrap_or_default() >= GRACE)
+            && (grace.is_zero()
+                || meta
+                    .modified()
+                    .is_ok_and(|at| now.duration_since(at).unwrap_or_default() >= grace))
     });
     if !idle()
         || !finished
@@ -254,10 +275,11 @@ pub fn tidy_superseded(
             continue;
         }
         let path = entry.path();
-        if now
-            .duration_since(entry.metadata()?.modified()?)
-            .unwrap_or_default()
-            < GRACE
+        if (!grace.is_zero()
+            && now
+                .duration_since(entry.metadata()?.modified()?)
+                .unwrap_or_default()
+                < grace)
             || !fs::symlink_metadata(path.join("checkpoint.json")).is_ok_and(|meta| meta.is_file())
         {
             continue;
