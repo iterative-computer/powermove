@@ -200,6 +200,9 @@ fn drag_kind(c: &TimelineClient, v: &Value, time: f64) -> Result<DragKind> {
         "workIn" => DragKind::WorkIn,
         "workOut" => DragKind::WorkOut,
         "workMove" => DragKind::WorkMove,
+        "marker" => DragKind::Marker {
+            id: text(v, "id")?.into(),
+        },
         _ => return Err(invalid("kind")),
     })
 }

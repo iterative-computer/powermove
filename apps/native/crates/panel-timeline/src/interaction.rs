@@ -1288,6 +1288,10 @@ pub enum DragKind {
     WorkIn,
     WorkOut,
     WorkMove,
+    /// A placed composition marker dragged along the ruler.
+    Marker {
+        id: String,
+    },
     /// An audio clip's level line: `start` is the gain's place on the fader
     /// law (0 floor, 1 top) when the drag began; the sample's `value_delta`
     /// moves it (a share of the clip's height).
@@ -1571,6 +1575,13 @@ impl Drag {
                     return Err(ModelError::UnknownId(layer.clone()));
                 }
             }
+            DragKind::Marker { id } => {
+                index
+                    .markers
+                    .iter()
+                    .find(|m| m.id.as_deref() == Some(id.as_str()))
+                    .ok_or_else(|| ModelError::UnknownId(id.clone()))?;
+            }
             _ => {}
         }
         let mut anchors = Vec::new();
@@ -1646,6 +1657,17 @@ impl Drag {
                     });
                 }
             }
+            DragKind::Marker { id } => {
+                let marker = index
+                    .markers
+                    .iter()
+                    .find(|m| m.id.as_deref() == Some(id.as_str()))
+                    .unwrap();
+                anchors.push(Anchor {
+                    time: marker.time,
+                    edge: None,
+                });
+            }
             _ => {}
         }
         let track_snap = if model.mode == TimelineMode::Tracks
@@ -1655,6 +1677,7 @@ impl Drag {
                     | DragKind::DuplicateLayers { .. }
                     | DragKind::TrimIn { .. }
                     | DragKind::TrimOut { .. }
+                    | DragKind::Marker { .. }
             ) {
             Some(!model.track_snap_disabled)
         } else {
@@ -1843,6 +1866,7 @@ impl Drag {
                 _ => "Edit Properties".into(),
             },
             DragKind::WorkMove => "Move Work Area".into(),
+            DragKind::Marker { .. } => "Move Marker".into(),
             // The Mixer names an audio layer's level edit the same.
             DragKind::Gain { .. } => "Gain".into(),
             DragKind::Transition { .. } => "Transition Duration".into(),
@@ -1875,6 +1899,12 @@ impl Drag {
                     })
                     .then_some(target)
             }
+            DragKind::Marker { id } => index
+                .markers
+                .iter()
+                .find(|m| m.id.as_deref() == Some(id.as_str()))
+                .filter(|m| (m.time - target).abs() < 1e-9)
+                .map(|_| target),
             _ => Some(target),
         }
     }
@@ -1896,6 +1926,7 @@ impl Drag {
                 &self.start,
                 self.moving_layers(),
                 self.moving_keys(),
+                self.moving_marker(),
                 is_key,
             ));
         }
@@ -2527,6 +2558,27 @@ impl Drag {
                     .into(),
                 );
             }
+            DragKind::Marker { id } => {
+                let marker = self
+                    .start
+                    .markers
+                    .iter()
+                    .find(|m| m.id.as_deref() == Some(id.as_str()))
+                    .ok_or_else(|| ModelError::UnknownId(id.clone()))?;
+                let time = if self.snap.lock.is_some() {
+                    (marker.time + delta).clamp(0., self.start.duration)
+                } else {
+                    frame(marker.time + delta, self.start.fps).clamp(0., self.start.duration)
+                };
+                out.push(
+                    MarkerCommand::Move {
+                        comp: None,
+                        id: id.clone(),
+                        time,
+                    }
+                    .into(),
+                );
+            }
             DragKind::Gain { layer, start } => {
                 let at = (start + sample.value_delta).clamp(0., 1.);
                 let gain = crate::level::db_gain(crate::level::fader_db(at));
@@ -2592,6 +2644,12 @@ impl Drag {
             _ => &[],
         }
     }
+    fn moving_marker(&self) -> Option<&str> {
+        match &self.kind {
+            DragKind::Marker { id } => Some(id.as_str()),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -2655,13 +2713,20 @@ fn snap_targets(
     index: &TimelineIndex,
     moving_layers: &[String],
     moving_keys: &[String],
+    moving_marker: Option<&str>,
     keys: bool,
 ) -> Vec<Target> {
     let mut out: Vec<_> = [0., index.duration, index.work[0], index.work[1]]
         .into_iter()
         .map(Target::at)
         .collect();
-    out.extend(index.markers.iter().map(|m| Target::at(m.time)));
+    out.extend(
+        index
+            .markers
+            .iter()
+            .filter(|m| moving_marker.is_none() || m.id.as_deref() != moving_marker)
+            .map(|m| Target::at(m.time)),
+    );
     for l in &index.layers {
         if moving_layers.contains(&l.id) {
             continue;

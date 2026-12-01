@@ -203,6 +203,9 @@ enum Spec {
     WorkIn,
     WorkOut,
     WorkMove,
+    Marker {
+        id: String,
+    },
     /// ⌥ on a key: stretch the selected keys' timing (the grabbed key's
     /// composition time).
     StretchKeys {
@@ -427,6 +430,7 @@ enum Gesture {
         proedit: bool,
         keys: bool,
         work: Option<WorkDragMapping>,
+        marker_origin_time: Option<f64>,
         property_motion: Option<pm_surface::kit::NumericMotion>,
         property_infinite: crate::infinite_drag::InfiniteDrag,
         quick: Option<(Point<Pixels>, f64, usize)>,
@@ -2992,6 +2996,40 @@ impl TimelineSurface {
             (None, None) => None,
         }
     }
+    /// Whether `(x, y)` in panel space sits on the playhead in the ruler.
+    fn playhead_at(&self, x: f64, y: f64, cx: &App) -> bool {
+        if y < 0. || y >= self.tokens.metrics.ruler as f64 || x < self.view.layer_column {
+            return false;
+        }
+        let playhead_x = self.view.layer_column
+            + (self.delegate.time(cx) - self.view.scroll_time) * self.view.pps;
+        let reach = self.tokens.playhead().head as f64 / 2. + 2.;
+        (x - playhead_x).abs() <= reach
+    }
+    /// A draggable marker under `(x, y)` in the ruler (panel space). When the
+    /// playhead is there, moving the playhead takes priority.
+    fn marker_at(&self, x: f64, y: f64, cx: &App) -> Option<String> {
+        if y < 0. || y >= self.tokens.metrics.ruler as f64 || x < self.view.layer_column {
+            return None;
+        }
+        if self.playhead_at(x, y, cx) {
+            return None;
+        }
+        let op = self.frame.as_ref()?.hit_op("marker:", x, y, 2.)?;
+        let id = &op.id["marker:".len()..];
+        let marker = self
+            .model
+            .index
+            .markers
+            .iter()
+            .find(|m| m.id.as_deref() == Some(id))?;
+        let playhead = self.delegate.time(cx);
+        let fps = self.model.index.fps.max(1.);
+        if (marker.time - playhead).abs() < 0.5 / fps {
+            return None;
+        }
+        Some(id.to_owned())
+    }
     fn mods(modifiers: Modifiers) -> Mods {
         Mods {
             shift: modifiers.shift,
@@ -3167,7 +3205,8 @@ impl TimelineSurface {
         // press as it stands: the playhead stays where it is.
         let row = self.tokens.metrics.row as f64;
         let grabs = self.frame.as_ref().is_some_and(|f| f.hit_key_across(x, y, KEY_REACH, row).is_some())
-            || self.graph_point_at(x, y);
+            || self.graph_point_at(x, y)
+            || self.marker_at(x, y, cx).is_some();
         // A press on the ruler scrubs from the time under it, so the
         // playhead goes there with the scrub (whose time is written once
         // it ends): a seek first wrote the time now, and every panel took
@@ -3247,6 +3286,14 @@ impl TimelineSurface {
                 self.gesture = Gesture::Pressed(Press {
                     origin: event.position,
                     spec: Some(Spec::WorkMove),
+                    release: None,
+                });
+                return;
+            }
+            if let Some(id) = self.marker_at(x, y, cx) {
+                self.gesture = Gesture::Pressed(Press {
+                    origin: event.position,
+                    spec: Some(Spec::Marker { id }),
                     release: None,
                 });
                 return;
@@ -4541,7 +4588,7 @@ impl TimelineSurface {
                 };
                 let time = self.delegate.time(cx);
                 // v1: a clip being moved is held (grabbing).
-                if matches!(spec, Spec::Layers | Spec::Duplicate) {
+                if matches!(spec, Spec::Layers | Spec::Duplicate | Spec::Marker { .. }) {
                     self.cursor = CursorStyle::ClosedHand;
                 }
                 let mut property_infinite = crate::infinite_drag::InfiniteDrag::new();
@@ -4552,6 +4599,8 @@ impl TimelineSurface {
                     cx.notify();
                 }
                 let keys = matches!(spec, Spec::Keys | Spec::GraphKeys);
+                let marker_origin_time =
+                    matches!(spec, Spec::Marker { .. }).then(|| self.time_at(self.local(origin).0));
                 let work =
                     matches!(spec, Spec::WorkIn | Spec::WorkOut | Spec::WorkMove).then(|| {
                         WorkDragMapping {
@@ -4579,6 +4628,7 @@ impl TimelineSurface {
                     proedit,
                     keys,
                     work,
+                    marker_origin_time,
                     property_motion,
                     property_infinite,
                     quick,
@@ -4594,6 +4644,7 @@ impl TimelineSurface {
                 proedit,
                 keys,
                 work,
+                marker_origin_time,
                 property_motion,
                 property_infinite,
                 quick,
@@ -4637,17 +4688,24 @@ impl TimelineSurface {
                         )
                     }
                 });
-                let (origin, proedit, keys, work, handle) =
-                    (*origin, *proedit, *keys, *work, handle.clone());
+                let (origin, proedit, keys, work, marker_origin_time, handle) = (
+                    *origin,
+                    *proedit,
+                    *keys,
+                    *work,
+                    *marker_origin_time,
+                    handle.clone(),
+                );
                 let mut sample = self.sample(origin, event.position, event.modifiers, cx);
+                let (lx, ly) = self.local(event.position);
                 if let Some(work) = work {
-                    let (x, _) = self.local(event.position);
                     sample.time_delta =
-                        work.delta(x, f32::from(event.position.x - origin.x) as f64);
+                        work.delta(lx, f32::from(event.position.x - origin.x) as f64);
+                } else if let Some(origin_time) = marker_origin_time {
+                    sample.time_delta = self.time_at(lx) - origin_time;
                 }
                 (sample.acquire_tolerance, sample.release_tolerance) =
                     pm_panel_timeline::snap::tolerances(keys, self.view.pps);
-                let (lx, ly) = self.local(event.position);
                 if let (Some((layer_from, handle_key, handle_side)), Some(area), Some(graph)) =
                     (handle.as_ref(), self.graph_area(), self.graph.as_ref())
                 {
@@ -4999,23 +5057,56 @@ impl TimelineSurface {
                 }
             }
             Gesture::Pressed(press) => {
-                if let Some(Spec::Property { layer, path, .. }) = press.spec {
-                    // The value opens as a field: ⌘A, digits and Return typed
-                    // from now on are its, never shortcuts on the layers.
-                    pm_shell::typing::expect();
-                    self.delegate.run(
-                        "timeline.propertyEdit",
-                        vec![serde_json::json!({"type":"propertyEdit","layer":layer,"path":path})],
-                        cx,
-                    );
+                match press.spec {
+                    Some(Spec::Property { layer, path, .. }) => {
+                        // The value opens as a field: ⌘A, digits and Return typed
+                        // from now on are its, never shortcuts on the layers.
+                        pm_shell::typing::expect();
+                        self.delegate.run(
+                            "timeline.propertyEdit",
+                            vec![serde_json::json!({"type":"propertyEdit","layer":layer,"path":path})],
+                            cx,
+                        );
+                    }
+                    Some(Spec::Marker { id }) => {
+                        if let Some(marker) = self
+                            .model
+                            .index
+                            .markers
+                            .iter()
+                            .find(|m| m.id.as_deref() == Some(id.as_str()))
+                        {
+                            let time = frame_time(&self.model, marker.time)
+                                .clamp(0., self.model.index.duration);
+                            self.delegate.seek(time, cx);
+                            self.cursor = CursorStyle::ResizeLeftRight;
+                        }
+                    }
+                    _ => {}
                 }
                 if let Some(job) = press.release {
                     self.queue.push_back(job);
                 }
             }
-            Gesture::Dragging { property_motion, handle, .. } => {
+            Gesture::Dragging {
+                property_motion,
+                handle,
+                marker_origin_time,
+                ..
+            } => {
                 if property_motion.is_some() || handle.is_some() {
                     self.cursor = CursorStyle::Arrow;
+                } else if self.cursor == CursorStyle::ClosedHand {
+                    let over_playhead = marker_origin_time.is_some()
+                        && self.pointer.is_some_and(|p| {
+                            let (x, y) = self.local(p);
+                            self.playhead_at(x, y, cx)
+                        });
+                    self.cursor = if over_playhead {
+                        CursorStyle::ResizeLeftRight
+                    } else {
+                        CursorStyle::OpenHand
+                    };
                 }
                 self.transform = None;
                 self.graph_axis = false;
@@ -5731,6 +5822,8 @@ impl TimelineSurface {
             && self.frame.as_ref().is_some_and(|f| f.hit_op("work-area", x, y, 0.).is_some())
         {
             // v1: the work area's bar moves it; a hand to grab it by.
+            CursorStyle::OpenHand
+        } else if self.marker_at(x, y, cx).is_some() {
             CursorStyle::OpenHand
         } else if x >= self.view.layer_column && (0. ..m.ruler as f64).contains(&y) {
             CursorStyle::ResizeLeftRight
@@ -6606,6 +6699,7 @@ fn drag_kind(model: &TimelineModel, spec: Spec, time: f64) -> Result<DragKind, S
         Spec::WorkIn => DragKind::WorkIn,
         Spec::WorkOut => DragKind::WorkOut,
         Spec::WorkMove => DragKind::WorkMove,
+        Spec::Marker { id } => DragKind::Marker { id },
         Spec::Slip => DragKind::ProEdit(Pro::Slip {
             layer_ids: ids,
             delta: 0.,

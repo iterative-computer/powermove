@@ -730,6 +730,82 @@ fn marker_menu_resolves_id_after_reordering() {
     );
 }
 #[test]
+fn marker_drag_moves_clamps_snaps_and_supports_undo_and_cancel() {
+    let (_a, mut c) = client();
+    let marker_time = |c: &TimelineClient| {
+        c.model
+            .index
+            .markers
+            .iter()
+            .find(|m| m.id.as_deref() == Some("marker"))
+            .unwrap()
+            .time
+    };
+    assert_eq!(marker_time(&c), 4.);
+
+    // Unknown marker id is rejected.
+    assert!(block_on(c.begin_drag(DragKind::Marker { id: "missing".into() })).is_err());
+
+    // Live drag moves, clamps to [0, duration], and commits as one undo step.
+    block_on(c.begin_drag(DragKind::Marker {
+        id: "marker".into(),
+    }))
+    .unwrap();
+    for (delta, expected) in [(-10., 0.), (20., 10.), (1.5, 5.5)] {
+        block_on(c.drag(DragSample {
+            time_delta: delta,
+            ..Default::default()
+        }))
+        .unwrap();
+        assert!((marker_time(&c) - expected).abs() < 1e-6);
+    }
+    block_on(c.finish_drag(true)).unwrap();
+    assert!((marker_time(&c) - 5.5).abs() < 1e-6);
+    assert_eq!(c.kernel.published("P").unwrap().history.entries, 1);
+    undo(&mut c);
+    assert!((marker_time(&c) - 4.).abs() < 1e-6);
+
+    // Shift-snap latches on crossing the playhead and does not latch to its own start time.
+    block_on(c.begin_drag(DragKind::Marker {
+        id: "marker".into(),
+    }))
+    .unwrap();
+    block_on(c.drag(DragSample {
+        time_delta: 0.35,
+        playhead: 4.3,
+        modifiers: Modifiers {
+            shift: true,
+            ..Default::default()
+        },
+        acquire_tolerance: 0.15,
+        release_tolerance: 0.15,
+        ..Default::default()
+    }))
+    .unwrap();
+    assert!((marker_time(&c) - 4.3).abs() < 1e-6);
+    // Crossing back past its own original time (4.0) does not snap back to 4.0.
+    block_on(c.drag(DragSample {
+        time_delta: -0.05,
+        playhead: 4.3,
+        modifiers: Modifiers {
+            shift: true,
+            ..Default::default()
+        },
+        acquire_tolerance: 0.15,
+        release_tolerance: 0.15,
+        ..Default::default()
+    }))
+    .unwrap();
+    assert!(
+        (marker_time(&c) - 4.).abs() > 0.01,
+        "marker snapped to its own start time: {}",
+        marker_time(&c)
+    );
+    // Cancel restores the original time without adding an undo step.
+    block_on(c.finish_drag(false)).unwrap();
+    assert!((marker_time(&c) - 4.).abs() < 1e-6);
+}
+#[test]
 fn work_area_keeps_at_least_one_frame() {
     let (_a, mut c) = client();
     command(&mut c, "workIn", 9.9);
