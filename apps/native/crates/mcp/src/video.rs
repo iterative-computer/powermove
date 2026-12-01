@@ -651,6 +651,10 @@ fn plain_timing(l: &Value) -> Result<(f64, f64)> {
     Ok((rate, scalar(&d["trim"], 0.)))
 }
 
+/// A kept piece of a cut clip: the layer, and the composition time it
+/// played before the ripple.
+type Piece = (Value, f64, f64);
+
 /// One clip cut by `spans` (composition seconds): its kept pieces, each
 /// placed where the ripple puts it, as (piece, start, stop) in clip order.
 /// The first piece keeps the clip's id; a piece keeps the clip's incoming or
@@ -660,7 +664,7 @@ fn pieces(
     layers: &[Value],
     spans: &[(f64, f64)],
     shift: &dyn Fn(f64) -> f64,
-) -> Result<Vec<(Value, f64, f64)>> {
+) -> Result<Vec<Piece>> {
     let (rate, trim) = plain_timing(l)?;
     let from = l["from"].as_f64().unwrap_or(0.);
     let end = from + l["dur"].as_f64().unwrap_or(0.);
@@ -790,7 +794,7 @@ fn cut(p: &Value, index: usize, a: &Value, fps: f64, comp_dur: f64) -> Result<Pl
     let cut_ids: HashSet<String> = std::iter::once(id.clone())
         .chain(partner.and_then(|p| p["id"].as_str()).map(str::to_owned))
         .collect();
-    let mut cut_layers: Vec<(Value, Vec<(Value, f64, f64)>)> = vec![];
+    let mut cut_layers: Vec<(Value, Vec<Piece>)> = vec![];
     for clip in std::iter::once(l).chain(partner) {
         cut_layers.push((clip.clone(), pieces(clip, layers, &spans, &shift)?));
     }
@@ -972,7 +976,7 @@ fn cut(p: &Value, index: usize, a: &Value, fps: f64, comp_dur: f64) -> Result<Pl
             .map_err(Error::kernel)?;
     }
     let next = realize(&scratch);
-    let ids = |kept: &[(Value, f64, f64)]| {
+    let ids = |kept: &[Piece]| {
         kept.iter()
             .map(|(p, _, _)| p["id"].clone())
             .collect::<Vec<_>>()
