@@ -1565,4 +1565,25 @@ fn the_live_step_is_the_call_in_flight_or_a_finished_sentence() {
         json!({"kind":"tool-end","itemId":"c","isError":false}),
     );
     assert_eq!(step(&panel), "Reading the project to see what it uses.");
+    // Codex also reports each reasoning delta as progress (v1's callback):
+    // the tail of the thought streaming in never becomes the step; a host's
+    // own progress line does.
+    let progress = |panel: &mut Panel, sequence, text: &str| {
+        panel
+            .receive(
+                "t",
+                "run",
+                sequence,
+                pm_panel_agentpanel::model::Update::Progress(text.into()),
+                20,
+            )
+            .unwrap();
+    };
+    event(&mut panel, 5, json!({"kind":"thought","text":"Now the"}));
+    progress(&mut panel, 6, "Now the");
+    event(&mut panel, 7, json!({"kind":"thought","text":" fades"}));
+    progress(&mut panel, 8, "fades");
+    assert!(!step(&panel).contains("fades"), "{}", step(&panel));
+    progress(&mut panel, 9, "Connection interrupted. Reconnecting…");
+    assert_eq!(step(&panel), "Connection interrupted. Reconnecting…");
 }

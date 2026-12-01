@@ -1038,8 +1038,11 @@ fn media_nonfinal_outcomes_keep_truthful_status_and_full_original_output() {
             Some(json!({"state":"needs-model"}))
         );
         assert!(
-            media_outcome(tool, &json!("{\"status\":\"transcribing\",\"progress\":0.4}"))
-                .is_none()
+            media_outcome(
+                tool,
+                &json!("{\"status\":\"transcribing\",\"progress\":0.4}")
+            )
+            .is_none()
         );
     }
     let mut trace = Trace::default();

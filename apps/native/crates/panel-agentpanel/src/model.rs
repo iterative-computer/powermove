@@ -1868,11 +1868,26 @@ impl Panel {
                 }
             }
             Update::Progress(text) => {
-                s.activity = text.clone();
-                if !text.is_empty() && s.progress.last() != Some(&text) {
-                    s.progress.push(text);
-                    if s.progress.len() > 20 {
-                        s.progress.remove(0);
+                // Codex reports each reasoning delta as progress too; that is
+                // the tail of the thought streaming in, never a whole step.
+                let fragment = s
+                    .trace
+                    .rows
+                    .values()
+                    .filter(|r| r["kind"] == "thought")
+                    .last()
+                    .is_some_and(|r| {
+                        let label = r["label"].as_str().unwrap_or_default();
+                        let flat = label.split_whitespace().collect::<Vec<_>>().join(" ");
+                        !text.is_empty() && flat.ends_with(text.as_str())
+                    });
+                if !fragment {
+                    s.activity = text.clone();
+                    if !text.is_empty() && s.progress.last() != Some(&text) {
+                        s.progress.push(text);
+                        if s.progress.len() > 20 {
+                            s.progress.remove(0);
+                        }
                     }
                 }
             }

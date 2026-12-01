@@ -1638,7 +1638,15 @@ mod tests {
             .unwrap()
             .revision(&fixture.project)
             .unwrap();
-        for call in ["export_video", "project_memory", "run_command"] {
+        // Exports, menu commands and project memory aren't script tools at
+        // all; the one script tool Aero has no op for (manage_media) is
+        // refused by Aero.
+        for (call, refusal) in [
+            ("export_video", "pm.export_video is not a function"),
+            ("project_memory", "pm.project_memory is not a function"),
+            ("run_command", "pm.run_command is not a function"),
+            ("manage_media", "Aero scripts can't call manage_media"),
+        ] {
             let blocked = json!({"op":"run","revision":revision,"args":{
                 "script":format!("await pm.{call}({{}})")}});
             // A failed script is a failed tool call (the harness marks it failed).
@@ -1646,10 +1654,8 @@ mod tests {
                 .call("script", &blocked.to_string(), &mut |_| false)
                 .unwrap_err()
                 .message;
-            assert!(
-                error.contains(&format!("Aero scripts can't call {call}")),
-                "{error}"
-            );
+            assert!(error.contains(refusal), "{error}");
+            assert!(error.contains("\"ok\":false"), "{error}");
         }
     }
 
