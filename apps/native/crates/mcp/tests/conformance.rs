@@ -273,7 +273,7 @@ fn captured_installed_stdio_pairs_replay_with_owner_3d_contract() {
                     if tool["name"] == "apply_commands" {
                         let description = tool["description"].as_str().unwrap();
                         tool["description"] = json!(format!(
-                            "{description} Use add_marker only when requested or when a few sparse structural cues would help. edit_vector accepts target, action, pathId, animatorId, time (composition seconds) and patch. Vector actions are convertShape, addPath, append, prepend, editPoints, insert, delete, bend, cut, close, open, reverse, outlineStroke, key, setMorph, morphToLayer, morphToGeometry, setStyle, addAnimator, setAnimator, removeAnimator, reorderAnimator, setFollow, staggerChildren. Use zero-based contour and segment indices and stable point IDs. Use set_property or replace_keyframes for Path and animator channels."
+                            "{description} add_composition {{id?, name?, width?, height?, fps?, duration?, background?}} adds an empty composition (the open one's settings fill what is left out); duplicate_composition {{target, id?}} copies one with its layers; neither opens it: pass its id as compositionId to edit or export it. Use add_marker only when requested or when a few sparse structural cues would help. edit_vector accepts target, action, pathId, animatorId, time (composition seconds) and patch. Vector actions are convertShape, addPath, append, prepend, editPoints, insert, delete, bend, cut, close, open, reverse, outlineStroke, key, setMorph, morphToLayer, morphToGeometry, setStyle, addAnimator, setAnimator, removeAnimator, reorderAnimator, setFollow, staggerChildren. Use zero-based contour and segment indices and stable point IDs. Use set_property or replace_keyframes for Path and animator channels."
                         ));
                     }
                     if tool["name"] == "render_frames" {
@@ -364,6 +364,16 @@ fn source_bodies_match_state_and_timeline_pages() {
                 .position(|operation| operation == "set_content")
                 .unwrap();
             operations.insert(index + 1, json!("edit_vector"));
+            let index = operations
+                .iter()
+                .position(|operation| operation == "set_composition")
+                .unwrap();
+            for (offset, added) in ["add_composition", "duplicate_composition"]
+                .iter()
+                .enumerate()
+            {
+                operations.insert(index + 1 + offset, json!(added));
+            }
         }
         assert_eq!(actual, expected, "{tool}");
     }

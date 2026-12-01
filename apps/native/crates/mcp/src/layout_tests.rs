@@ -272,6 +272,16 @@ fn corpus_project_reads_selection_rollback_and_library_management() {
                     .position(|operation| operation == "set_content")
                     .unwrap();
                 operations.insert(index + 1, json!("edit_vector"));
+                let index = operations
+                    .iter()
+                    .position(|operation| operation == "set_composition")
+                    .unwrap();
+                for (offset, added) in ["add_composition", "duplicate_composition"]
+                .iter()
+                .enumerate()
+            {
+                    operations.insert(index + 1 + offset, json!(added));
+                }
             }
             assert_eq!(actual, expected, "{tool}");
         }
