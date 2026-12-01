@@ -277,9 +277,9 @@ fn corpus_project_reads_selection_rollback_and_library_management() {
                     .position(|operation| operation == "set_composition")
                     .unwrap();
                 for (offset, added) in ["add_composition", "duplicate_composition"]
-                .iter()
-                .enumerate()
-            {
+                    .iter()
+                    .enumerate()
+                {
                     operations.insert(index + 1 + offset, json!(added));
                 }
             }
