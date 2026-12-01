@@ -104,17 +104,6 @@ pub fn receive(urls: Vec<String>, cx: &mut App) {
             review_key(key, cx);
             continue;
         }
-        // `review/toolmenu/<segment>`: a toolbar tool segment's variants
-        // menu (0 Select, 2 Shape), as a press on its chevron opens it.
-        #[cfg(debug_assertions)]
-        if let Some(segment) = raw.strip_prefix("powermove://review/toolmenu/") {
-            if let Ok(segment) = segment.parse::<isize>() {
-                for controller in editors(cx) {
-                    controller.read(cx).host.borrow().review_tool_menu(segment);
-                }
-            }
-            continue;
-        }
         #[cfg(debug_assertions)]
         if let Some(points) = raw.strip_prefix("powermove://review/pointer/") {
             review_input(review_points(points), None, cx);
