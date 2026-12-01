@@ -4769,6 +4769,15 @@ impl crate::timeline_surface::Delegate for ControllerDelegate {
     fn skimming(&self, cx: &App) -> bool {
         crate::skimming::on(&self.0, cx)
     }
+    fn hover_layer(&self, layer: Option<String>, cx: &mut App) {
+        let gizmos = self
+            .0
+            .upgrade()
+            .and_then(|c| c.read(cx).builtins.gizmos.clone());
+        if let Some(gizmos) = gizmos {
+            gizmos.update(cx, |g, cx| g.timeline_hover(layer, cx));
+        }
+    }
     fn scrubbing(&self, on: bool, cx: &mut App) {
         let _ = self.0.update(cx, |v, cx| {
             v.builtins.scrubbing = on;
