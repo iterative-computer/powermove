@@ -520,6 +520,8 @@ export interface Message {
   steering: boolean;
   /** The running turn's trace (rows still streaming). */
   live: boolean;
+  /** A trace the person stopped. */
+  stopped?: boolean;
 }
 export type Entry =
   | { kind: "message"; key: string; message: Message; pending?: boolean }
@@ -587,6 +589,7 @@ export function messages(s: Snapshot): Message[] {
           ...(duration !== undefined ? { durationMs: duration } : {}),
           steering: trace.steering === true,
           live: false,
+          ...(trace.stopped === true ? { stopped: true } : {}),
         });
       }
       continue;
@@ -646,9 +649,19 @@ function trailing(steps: Row[]) {
 }
 function fold(
   body: Message[],
-): { work: Message[]; reply: Message[]; durationMs?: number } | null {
+): { work: Message[]; reply: Message[]; durationMs?: number; stopped?: boolean } | null {
   const last = body.at(-1);
   if (!last) return null;
+  // A stopped turn folds whole: what it did before the stop.
+  if (last.role === "trace" && last.stopped && !last.live) {
+    const durations = body.flatMap((m) => (m.durationMs === undefined ? [] : [m.durationMs]));
+    return {
+      work: body,
+      reply: [],
+      stopped: true,
+      ...(durations.length ? { durationMs: Math.max(...durations) } : {}),
+    };
+  }
   const work: Message[] = [];
   const reply: Message[] = [];
   let end = body.length;
@@ -745,8 +758,11 @@ export function entries(s: Snapshot, list = messages(s)): Entry[] {
     out.push({
       kind: "work",
       key: `work-${list[start]!.key}`,
-      label:
-        grouped.durationMs === undefined
+      label: grouped.stopped
+        ? grouped.durationMs === undefined
+          ? "Stopped"
+          : `Stopped after ${workDuration(grouped.durationMs)}`
+        : grouped.durationMs === undefined
           ? "Work"
           : `Worked for ${workDuration(grouped.durationMs)}`,
       summary: workSummary(

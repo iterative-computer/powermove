@@ -108,7 +108,8 @@ impl Window {
                     && let Some(message) = self.archived.get(&row.message)
                 {
                     trace = json!({"id":row.message,"durationMs":message.value["durationMs"],
-                        "steering":message.value["steering"] == true});
+                        "steering":message.value["steering"] == true,
+                        "stopped":message.value["stopped"] == true});
                 }
                 (
                     format!("history:{}", row.id),

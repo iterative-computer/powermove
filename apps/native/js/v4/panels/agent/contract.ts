@@ -11,7 +11,7 @@ export interface Row {
   open: boolean;
   /** An archived step's run: its trace message, how long it worked and
    * whether it was steering (the view folds a finished turn's work). */
-  trace?: { id: string; durationMs: number | null; steering: boolean };
+  trace?: { id: string; durationMs: number | null; steering: boolean; stopped?: boolean };
 }
 export interface ThreadSummary {
   parentId?: string | null;

@@ -1844,8 +1844,17 @@ impl Panel {
                 for id in held {
                     s.change_question(&id, |q| q["status"] = json!("closed"))?;
                 }
-                // Cancelled runs keep their archived trace. Only actual reply
-                // text or an actionable failure gets its own transcript row.
+                // Cancelled runs keep their archived trace, marked stopped
+                // (the panel folds it behind "Stopped after …"). Only actual
+                // reply text or an actionable failure gets its own row.
+                if cancelled
+                    && let Some(last) = s.conversation.last()
+                    && last.value["role"] == "trace"
+                    && last.value["runId"] == run_id
+                {
+                    let last = last.id.clone();
+                    s.conversation.update(&last, |v| v["stopped"] = json!(true))?;
+                }
                 if !cancelled && (error || !spoke && !text.trim().is_empty()) {
                     s.append(json!({"role":"assistant","text":text,"error":error}))?;
                 }

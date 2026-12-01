@@ -280,3 +280,16 @@ test("model ids read as names, never with a pm/ or provider prefix", () => {
   const error = presentError("model pm/anthropic/claude-opus-5-5 is not available on your plan");
   expect(error.message.includes("pm/")).toBe(false);
 });
+test("a stopped turn folds whole behind “Stopped after”", () => {
+  const trace = { id: "t", durationMs: 8_000, steering: false, stopped: true };
+  const rows = [
+    step("history:u", { role: "user", text: "Go" }),
+    step("history:t/step-0:c", { kind: "tool", toolName: "bash", label: "Run", detail: "ls", status: "done" }, trace),
+  ];
+  const list = entries(withRows(rows).snapshot);
+  expect(list.map((e) => e.kind)).toEqual(["message", "work"]);
+  const work = list[1]!;
+  if (work.kind !== "work") throw new Error("work");
+  expect(work.label).toBe("Stopped after 8s");
+  expect(work.summary).toBe("Ran 1 command");
+});
