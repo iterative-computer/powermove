@@ -2069,7 +2069,15 @@ impl Controller {
         }
         // The Export sheet's checks finished on their worker: its new state
         // is published, then drained as any other publication.
-        if let Some(Ok(ticket)) = runtime.publish_finished_checks() {
+        // So did a speech model download or clone: an open Settings shows it.
+        for ticket in [
+            runtime.publish_finished_checks(),
+            runtime.publish_speech_changes(),
+        ]
+        .into_iter()
+        .flatten()
+        .flatten()
+        {
             cx.spawn(async move |this, cx| {
                 let _ = ticket.await;
                 let _ = this.update(cx, |v, cx| v.drain_builtins(cx));
