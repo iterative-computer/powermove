@@ -2328,7 +2328,7 @@ function Tools({
               ...faint,
               flexShrink: 0,
               paddingLeft: t("metrics.gap"),
-              color: t(r.status === "error" ? "colors.danger" : "colors.muted"),
+              color: t(r.failedCount > 0 ? "colors.danger" : "colors.muted"),
               fontVariantNumeric: "tabular-nums",
             }}
           >

@@ -233,7 +233,7 @@ const searchesWeb = (toolName: unknown) =>
  * commands · edited 2 files · searched the web · 1 failed". Powermove's own
  * tools keep their specific words ("inspected the project").
  */
-export function workSummary(steps: Obj[]): string {
+export function workSummary(steps: Obj[], failures = true): string {
   const counts = new Map<string, number>();
   const files = new Set<string>();
   let failed = 0;
@@ -273,7 +273,7 @@ export function workSummary(steps: Obj[]): string {
         return key;
     }
   });
-  if (failed) parts.push(`${failed} failed`);
+  if (failed && failures) parts.push(`${failed} failed`);
   return capital(parts.join(" · "));
 }
 
@@ -373,7 +373,7 @@ function groupedToolRow(work: Step[]): ToolsRow {
       : span
         ? `Thought for ${span}`
         : "Thought";
-  const summary = steps.length ? workSummary(steps.map((s) => s.v)) : label;
+  const summary = steps.length ? workSummary(steps.map((s) => s.v), false) : label;
   const meta =
     status === "running"
       ? ""
@@ -424,15 +424,8 @@ function groupedToolRow(work: Step[]): ToolsRow {
           (str(v.detail) && str(v.detail) !== str(v.toolName)
             ? str(v.detail)
             : ""),
-        // Opened: the whole argument, then the output or the error.
-        output: [
-          str(v.detail) && str(v.detail) !== str(v.toolName)
-            ? str(v.detail)
-            : "",
-          task?.status === "cancelled" ? "" : str(v.output),
-        ]
-          .filter(Boolean)
-          .join("\n\n"),
+        // Opened: what it printed, or its error (the call has its own well).
+        output: task?.status === "cancelled" ? "" : str(v.output),
         family: toolFamily(v.toolName),
         span: each,
         verb: THREAD_LABELS[name] ?? toolVerb(v),

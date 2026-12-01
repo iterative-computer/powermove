@@ -88,7 +88,7 @@ test("consecutive calls share one group; prose and questions break it", () => {
   expect(group.label).toBe("2 tool calls");
   expect(group.status).toBe("partial");
   expect(group.meta).toBe("1 failed · 2s");
-  expect(group.summary).toBe("Inspected the project · ran 1 command · 1 failed");
+  expect(group.summary).toBe("Inspected the project · ran 1 command");
   const edits = rows[3]!;
   if (edits.kind !== "tools") throw new Error("edits");
   expect(edits.summary).toBe("Edited 2 files");
