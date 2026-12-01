@@ -769,23 +769,24 @@ fn timeline_tools_menu_and_shortcuts_switch_tools_in_both_modes(cx: &mut TestApp
     }
 }
 
-/// The header's tool picker shows the tool at once however it changes (C and
-/// V, the picker's own rows, Escape), before the model behind the timeline
-/// is rebuilt, and the editor hears each change (it republishes the header).
+/// The toolbar's Select segment shows the timeline's tool at once however it
+/// changes (C and V, its own menu's rows, Escape), before the model behind
+/// the timeline is rebuilt: the editor hears each change, and only changes.
 #[gpui::test]
-fn the_tool_shows_at_once_by_key_picker_row_and_escape(cx: &mut TestAppContext) {
-    use pm_panel_timeline::{EditTool, KeyInput, resolve_key, v4::tool_picker_rows};
+fn the_tool_shows_at_once_by_key_toolbar_row_and_escape(cx: &mut TestAppContext) {
+    use pm_panel_timeline::{EditTool, KeyInput, resolve_key};
+    use EditTool::{Roll, Selection, Split};
 
     let mut s = stage_project(cx, crate::v4_view_tests::strips_json());
     s.idle(cx);
     let active = |s: &Stage| s.surface.read_with(&s.vcx, |t, _| t.edit_tool());
     let heard = |s: &mut Stage| {
         s.vcx.run_until_parked();
-        s.recorder.tool_changes.get()
+        s.recorder.tool_changes.borrow().clone()
     };
     press(&mut s, cx, "c");
-    assert_eq!(active(&s), EditTool::Split, "C, before any rebuild");
-    assert_eq!(heard(&mut s), 1);
+    assert_eq!(active(&s), Split, "C, before any rebuild");
+    assert_eq!(heard(&mut s), [Split]);
     let v = resolve_key(&KeyInput {
         key: "v",
         modifiers: Default::default(),
@@ -794,32 +795,20 @@ fn the_tool_shows_at_once_by_key_picker_row_and_escape(cx: &mut TestAppContext) 
     })
     .unwrap();
     run(&mut s, cx, v.command, &[]);
-    assert_eq!(active(&s), EditTool::Selection, "V");
-    assert_eq!(heard(&mut s), 2);
-    // A picker row names the command the app runs for it.
-    for (index, tool) in [
-        (1, EditTool::Roll),
-        (2, EditTool::Split),
-        (0, EditTool::Selection),
-    ] {
-        let rows = tool_picker_rows(active(&s));
-        run(&mut s, cx, rows[index]["id"].as_str().unwrap(), &[]);
-        assert_eq!(active(&s), tool, "{}", rows[index]["label"]);
+    assert_eq!(active(&s), Selection, "V");
+    // The segment menu's rows (and Timeline ▸ Tools) run these commands.
+    for (command, tool) in [("timeline.tool:roll", Roll), ("timeline.tool:split", Split)] {
+        assert!(pm_shell::menu::TIMELINE_TOOLS.iter().any(|(c, ..)| *c == command));
+        run(&mut s, cx, command, &[]);
+        assert_eq!(active(&s), tool, "{command}");
     }
-    assert_eq!(heard(&mut s), 5);
     // Choosing the tool already shown says nothing new.
-    run(&mut s, cx, "timeline.tool:selection", &[]);
-    assert_eq!(heard(&mut s), 5);
-    press(&mut s, cx, "c");
+    run(&mut s, cx, "timeline.tool:split", &[]);
     assert!(s.surface.update(&mut s.vcx, |t, cx| t.cancel(cx)));
-    assert_eq!(active(&s), EditTool::Selection, "Escape");
+    assert_eq!(active(&s), Selection, "Escape");
     s.idle(cx);
-    assert_eq!(
-        active(&s),
-        EditTool::Selection,
-        "the builds that follow keep it"
-    );
-    assert_eq!(heard(&mut s), 7);
+    assert_eq!(active(&s), Selection, "the builds that follow keep it");
+    assert_eq!(heard(&mut s), [Split, Selection, Roll, Split, Selection]);
 }
 
 /// Option-Command-H (After Effects) holds the selected keyframes and lets

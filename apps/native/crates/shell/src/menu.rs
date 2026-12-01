@@ -149,11 +149,19 @@ pub fn tools() -> Vec<Item> {
     .map(|(l, c)| Item::registered(&keymap, l, c, json!([])))
     .collect()
 }
-/// The native timeline's persistent edit tools.
+/// The native timeline's persistent edit tools: command, label, the key the
+/// timeline answers, glyph. Timeline ▸ Tools and the toolbar's Select
+/// segment list them.
+pub const TIMELINE_TOOLS: [(&str, &str, &str, &str); 3] = [
+    ("timeline.tool:selection", "Selection", "V", "cursorarrow"),
+    ("timeline.tool:split", "Split", "C", "timeline.blade"),
+    ("timeline.tool:roll", "Roll — or ⌥-drag a cut", "", "timeline.trim"),
+];
 pub fn timeline_tools() -> Vec<Item> {
-    vec![Item::command("Selection", "timeline.tool:selection", "V"),
-         Item::command("Roll — or ⌥-drag a cut", "timeline.tool:roll", ""),
-         Item::command("Split (C)", "timeline.tool:split", "C")]
+    TIMELINE_TOOLS
+        .iter()
+        .map(|(command, label, key, _)| Item::command(label, command, key))
+        .collect()
 }
 /// Items of View ▸ 3D (3d-studio.md §2): the viewer's 3D group as menu items,
 /// in the bar's order (command `studio.view`, arguments `[group, value]`).

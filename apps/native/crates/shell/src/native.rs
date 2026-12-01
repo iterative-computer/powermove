@@ -72,6 +72,9 @@ thread_local! {
     static HOME_WINDOWS:RefCell<std::collections::HashSet<isize>>=RefCell::new(Default::default());
     /// Menu delegates must outlive their menus (NSMenu.delegate is weak).
     static MENU_DELEGATES:RefCell<Vec<Retained<MenuDelegate>>>=const{RefCell::new(Vec::new())};
+    /// The toolbar's segment menus' delegates (a menu holds its delegate
+    /// weakly); kept apart from the menu bar's, which a rebuild clears.
+    static TOOLBAR_MENU_DELEGATES:RefCell<Vec<Retained<MenuDelegate>>>=const{RefCell::new(Vec::new())};
     /// The context menu being tracked, so a test driver can cancel it.
     static OPEN_MENU:RefCell<Option<Retained<NSMenu>>>=const{RefCell::new(None)};
     /// View ▸ 3D items with their (group, value), for checkmarks.
@@ -1237,6 +1240,20 @@ define_class!(
                 let _ = tx.try_send(Command { name: "toolShape".into(), args, token: None });
             }
         }
+        /// A timeline tool from the Select segment's menu: the Select tool,
+        /// with the timeline on that edit tool.
+        #[unsafe(method(timelineTool:))]
+        fn timeline_tool(&self, sender: &NSMenuItem) {
+            let command: Option<Retained<NSString>> = unsafe {
+                sender.representedObject().map(|o| Retained::cast_unchecked(o))
+            };
+            if let (Some(command), Some(tx)) = (command, &self.ivars().sender) {
+                for name in ["toolSelect".to_owned(), command.to_string()] {
+                    crate::telemetry::command(&name, pm_telemetry::Via::Toolbar);
+                    let _ = tx.try_send(Command { name, args: vec![], token: None });
+                }
+            }
+        }
         #[unsafe(method(vectorTool:))]
         fn vector_tool(&self, sender: &NSSegmentedControl) {
             if let Some((command, _, _)) = VECTOR_TOOLS.get(sender.selectedSegment() as usize)
@@ -1739,6 +1756,12 @@ pub const SHAPES: [(&str, &str, &str); 5] = [
     ("star", "Star", "star"),
 ];
 const SHAPE_SEGMENT: isize = 2;
+/// The Select segment also holds the timeline's edit tools
+/// (`menu::TIMELINE_TOOLS`); its symbol follows the active one, as the Shape
+/// segment's follows its variant.
+const SELECT_SEGMENT: isize = 0;
+/// Segments with a variants menu and its chevron.
+const VARIANT_SEGMENTS: [isize; 2] = [SELECT_SEGMENT, SHAPE_SEGMENT];
 /// A toolbar tool segment's width, before its optional menu indicator.
 const TOOL_SEGMENT: f64 = 34.;
 /// The toolbar's symbol buttons: name (a `TOOLBAR` slot, whose index is the
@@ -2976,7 +2999,8 @@ const TAB_FADE: f64 = pm_design::tab::FADE as f64;
 /// window buttons), the tools' width before they exist, and the clear space
 /// kept between the strip and the tools.
 const TAB_LEADING: f64 = 92.;
-const TAB_TOOLS: f64 = TOOL_SEGMENT * TOOLS.len() as f64 + SEGMENT_MENU_INDICATOR;
+const TAB_TOOLS: f64 =
+    TOOL_SEGMENT * TOOLS.len() as f64 + SEGMENT_MENU_INDICATOR * VARIANT_SEGMENTS.len() as f64;
 const TAB_CLEAR: f64 = 16.;
 /// How far the pointer travels on a tab before it is a drag, not a click.
 const TAB_DRAG_SLOP: f64 = 4.;
@@ -3321,7 +3345,7 @@ impl ToolbarDelegate {
                 control.setToolTip_forSegment(Some(&NSString::from_str(label)), i);
                 // Keep the symbol at the same size when a segment has a menu.
                 let width = TOOL_SEGMENT
-                    + if i == SHAPE_SEGMENT {
+                    + if VARIANT_SEGMENTS.contains(&i) {
                         SEGMENT_MENU_INDICATOR
                     } else {
                         0.
@@ -3356,6 +3380,35 @@ impl ToolbarDelegate {
                 menu.addItem(&item);
             }
             control.set_variants(SHAPE_SEGMENT, &menu);
+            // Holding Select lists the timeline's edit tools, with their keys
+            // shown (the timeline answers them; the menu never matches them).
+            let menu = NSMenu::new(mtm);
+            for (command, label, key, glyph) in menu::TIMELINE_TOOLS {
+                let item = unsafe {
+                    NSMenuItem::initWithTitle_action_keyEquivalent(
+                        NSMenuItem::alloc(mtm),
+                        &NSString::from_str(label),
+                        Some(sel!(timelineTool:)),
+                        &NSString::from_str(&key.to_lowercase()),
+                    )
+                };
+                item.setKeyEquivalentModifierMask(NSEventModifierFlags(0));
+                unsafe {
+                    item.setRepresentedObject(Some(&NSString::from_str(command)));
+                    item.setTarget(Some(target));
+                }
+                item.setImage(Some(&menu_symbol(glyph, label)));
+                item.setState(if glyph == "cursorarrow" {
+                    NSControlStateValueOn
+                } else {
+                    NSControlStateValueOff
+                });
+                menu.addItem(&item);
+            }
+            let delegate = MenuDelegate::new(mtm, MenuKind::DisplayOnly);
+            menu.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
+            TOOLBAR_MENU_DELEGATES.with(|v| v.borrow_mut().push(delegate));
+            control.set_variants(SELECT_SEGMENT, &menu);
             control.sizeToFit();
             let vector = SegmentedControl::new(mtm, NSControlSize::Regular, VECTOR_TOOLS.len());
             unsafe {
@@ -6089,6 +6142,29 @@ impl Host {
         }
         self.select_tool("toolSelect");
         assert!(!normal.isHidden() && vector.isHidden());
+        // The Select segment holds the timeline's tools as Shape holds its
+        // variants: the same chevron and width, its symbol and check follow.
+        assert_eq!(
+            normal.widthForSegment(SELECT_SEGMENT),
+            normal.widthForSegment(SHAPE_SEGMENT)
+        );
+        assert!(normal.showsMenuIndicatorForSegment(SELECT_SEGMENT));
+        for (tool, title) in [("split", "Select: Split (C)"), ("roll", "Select: Roll"), ("selection", "Select (V)")] {
+            self.select_timeline_tool(tool);
+            let image = normal.imageForSegment(SELECT_SEGMENT).expect("Select symbol");
+            assert_eq!(image.accessibilityDescription().map(|d| d.to_string()).as_deref(), Some(title));
+            let checked: Vec<String> = normal
+                .menuForSegment(SELECT_SEGMENT)
+                .expect("timeline tools menu")
+                .itemArray()
+                .to_vec()
+                .into_iter()
+                .filter(|i| i.state() == NSControlStateValueOn)
+                .map(|i| i.title().to_string())
+                .collect();
+            assert_eq!(checked.len(), 1, "{tool}");
+            assert!(checked[0].to_lowercase().starts_with(tool), "{tool}: {checked:?}");
+        }
         assert_eq!(
             self.layer.pixel_format(),
             metal::MTLPixelFormat::RGBA16Float
@@ -8120,6 +8196,46 @@ impl Host {
             let image = toolbar_symbol(glyph, &title, &self.tokens);
             control.set_segment_image(SHAPE_SEGMENT, &image, &title);
             control.setToolTip_forSegment(Some(&NSString::from_str(&title)), SHAPE_SEGMENT);
+        }
+    }
+    /// Checks the timeline's edit tool (`split`) in the Select segment's
+    /// menu and shows its symbol there. The trim tools other keymaps reach
+    /// (Ripple, Slip, Slide) show the trim glyph with no row checked.
+    pub fn select_timeline_tool(&self, tool: &str) {
+        let command = format!("timeline.tool:{tool}");
+        let (label, glyph) = menu::TIMELINE_TOOLS
+            .iter()
+            .find(|(c, ..)| *c == command)
+            .map_or(("", "timeline.trim"), |(_, label, _, glyph)| (*label, *glyph));
+        for item in self._toolbar.items().to_vec() {
+            if item.itemIdentifier().to_string() != "tools" {
+                continue;
+            }
+            let Some((control, _)) = toolbar_groups(&item) else {
+                continue;
+            };
+            if let Some(menu) = control.menuForSegment(SELECT_SEGMENT) {
+                for entry in menu.itemArray().to_vec() {
+                    let on = entry
+                        .representedObject()
+                        .and_then(|o| o.downcast::<NSString>().ok())
+                        .is_some_and(|c| c.to_string() == command);
+                    entry.setState(if on {
+                        NSControlStateValueOn
+                    } else {
+                        NSControlStateValueOff
+                    });
+                }
+            }
+            let title = match tool {
+                "selection" => TOOLS[SELECT_SEGMENT as usize].2.to_owned(),
+                "split" => "Select: Split (C)".to_owned(),
+                _ if label.is_empty() => format!("Select: {}{}", tool[..1].to_uppercase(), &tool[1..]),
+                _ => format!("Select: {}", label.split(" —").next().unwrap_or(label)),
+            };
+            let image = toolbar_symbol(glyph, &title, &self.tokens);
+            control.set_segment_image(SELECT_SEGMENT, &image, &title);
+            control.setToolTip_forSegment(Some(&NSString::from_str(&title)), SELECT_SEGMENT);
         }
     }
     pub fn select_tool(&self, command: &str) {
