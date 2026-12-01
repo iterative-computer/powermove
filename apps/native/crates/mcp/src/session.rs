@@ -1039,8 +1039,21 @@ impl McpSession {
                     .clone()
                     .ok_or_else(|| Error::unavailable(catalog::backing(name)))?;
                 let frozen = host.freeze(&id)?;
+                // output:true writes into the session's own workspace.
+                let mut args = args.clone();
+                let workspace = session
+                    .workspace
+                    .as_ref()
+                    .map(|root| root.join("artifacts"))
+                    .or_else(|| {
+                        let token = self.agent_token.as_deref()?;
+                        host.agent_workspace.as_ref()?(token)
+                    });
+                if let Some(dir) = workspace.filter(|_| args["output"] == true) {
+                    args["_outputDir"] = json!(dir);
+                }
                 drop(host);
-                speech.transcribe(&frozen, args)
+                speech.transcribe(&frozen, &args)
             }
             "generate_captions" => {
                 let speech = host
@@ -1351,7 +1364,8 @@ impl McpSession {
                     let mut cut = None;
                     if let Some(words) = heard {
                         let mut with = args.clone();
-                        with["words"] = json!(words.iter().map(|(a, b)| [a, b]).collect::<Vec<_>>());
+                        with["words"] =
+                            json!(words.iter().map(|(a, b)| [a, b]).collect::<Vec<_>>());
                         cut = Some(with);
                     }
                     Some(crate::video::plan(

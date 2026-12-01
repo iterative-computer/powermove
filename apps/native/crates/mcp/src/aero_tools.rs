@@ -1622,19 +1622,31 @@ mod tests {
             ("create_project", "project choice is the person's"),
             ("open_project", "project choice is the person's"),
             ("manage_project", "project choice is the person's"),
-            ("save_project", "saving is the person's; Aero edits stay in Undo"),
+            (
+                "save_project",
+                "saving is the person's; Aero edits stay in Undo",
+            ),
             ("export_project", "packaging a project file is the person's"),
             // Aero's session is opened and closed by the harness, and `undo
             // session` restores its edits.
             ("start_session", "the harness opens Aero's session"),
             ("finish_session", "the harness ends Aero's session"),
-            ("rollback_changes", "undo session takes the turn's edits back"),
+            (
+                "rollback_changes",
+                "undo session takes the turn's edits back",
+            ),
             // Delegation and threads belong to provider runs (Claude Code,
             // Codex); an Aero turn is one model with its own review tool.
-            ("orchestrator_capabilities", "delegation is for provider runs"),
+            (
+                "orchestrator_capabilities",
+                "delegation is for provider runs",
+            ),
             ("delegate_task", "delegation is for provider runs"),
             ("task_status", "delegation is for provider runs"),
-            ("task_cancel", "delegation is for provider runs; Stop ends an Aero turn"),
+            (
+                "task_cancel",
+                "delegation is for provider runs; Stop ends an Aero turn",
+            ),
             ("task_send", "delegation is for provider runs"),
             ("thread_launch", "threads are for provider runs"),
             ("thread_list", "threads are for provider runs"),
@@ -1643,7 +1655,10 @@ mod tests {
             ("thread_watch", "threads are for provider runs"),
             ("thread_unwatch", "threads are for provider runs"),
             ("thread_cancel", "threads are for provider runs"),
-            ("publish_visual_reply", "the Agent panel shows Aero's captures itself"),
+            (
+                "publish_visual_reply",
+                "the Agent panel shows Aero's captures itself",
+            ),
             ("project_memory", "Aero keeps its working notes in its plan"),
             // The media library beyond placing footage (library-only import,
             // relink, folders) stays with the person; edit import places it.
@@ -1652,9 +1667,18 @@ mod tests {
             ("manage_media", "media folders are the person's"),
             // Extension authoring runs through files and extension check,
             // which compile and activate in a scratch tree.
-            ("inspect_creative_workspace", "Aero reads its stage with files"),
-            ("inspect_creative_extension", "Aero reads its stage with files"),
-            ("validate_effect", "extension check compiles and activates it"),
+            (
+                "inspect_creative_workspace",
+                "Aero reads its stage with files",
+            ),
+            (
+                "inspect_creative_extension",
+                "Aero reads its stage with files",
+            ),
+            (
+                "validate_effect",
+                "extension check compiles and activates it",
+            ),
             // Window layout and pointer-level driving are the person's; Aero
             // works panels by their stable control ids.
             ("get_panel_layout", "window layout is the person's"),
@@ -1707,7 +1731,12 @@ mod tests {
         fn transcribe(&self, _: &crate::services::FrozenProject, args: &Value) -> Result<Value> {
             Ok(json!({"timeBase":"composition","heard":args}))
         }
-        fn captions(&self, _: &crate::services::FrozenProject, args: &Value, _: u32) -> Result<Value> {
+        fn captions(
+            &self,
+            _: &crate::services::FrozenProject,
+            args: &Value,
+            _: u32,
+        ) -> Result<Value> {
             if args.get("jobId").is_none() {
                 return Ok(json!({"status":"running","jobId":"captions-1","progress":0.5}));
             }
@@ -1717,7 +1746,13 @@ mod tests {
         }
     }
 
-    fn call(tools: &mut Tools, tool: &str, op: &str, revision: Option<u64>, args: Value) -> Result<Value> {
+    fn call(
+        tools: &mut Tools,
+        tool: &str,
+        op: &str,
+        revision: Option<u64>,
+        args: Value,
+    ) -> Result<Value> {
         let input = json!({"op":op,"revision":revision,"args":args}).to_string();
         tools.call(tool, &input, &mut |_| true)
     }
@@ -1733,43 +1768,112 @@ mod tests {
         let mut tools = tools(&fixture);
         let revision = fixture.revision;
 
-        let heard = call(&mut tools, "look", "transcribe", None,
-            json!({"layerId":"keeper","fillers":true,"query":"hello"})).unwrap();
+        let heard = call(
+            &mut tools,
+            "look",
+            "transcribe",
+            None,
+            json!({"layerId":"keeper","fillers":true,"query":"hello"}),
+        )
+        .unwrap();
         assert_eq!(heard["heard"]["fillers"], true, "{heard}");
         assert_eq!(heard["heard"]["query"], "hello");
 
         let check = call(&mut tools, "project", "check", None, json!({})).unwrap();
-        assert!(check["issues"].is_array() && check["revision"] == json!(revision), "{check}");
+        assert!(
+            check["issues"].is_array() && check["revision"] == json!(revision),
+            "{check}"
+        );
 
         // Captions: the first call waits on the job and writes nothing.
-        let running = call(&mut tools, "edit", "captions", Some(revision),
-            json!({"layerIds":["keeper"],"style":"boxed"})).unwrap();
+        let running = call(
+            &mut tools,
+            "edit",
+            "captions",
+            Some(revision),
+            json!({"layerIds":["keeper"],"style":"boxed"}),
+        )
+        .unwrap();
         assert_eq!(running["status"], "running");
-        assert_eq!(fixture.host.lock().unwrap().revision(&fixture.project).unwrap(), revision);
-        let done = call(&mut tools, "edit", "captions", Some(revision),
-            json!({"jobId":"captions-1"})).unwrap();
-        assert_eq!((&done["status"], &done["layerId"], &done["cues"]), (&json!("done"), &json!("subs"), &json!(1)), "{done}");
-        let layers = |f: &Fixture| f.host.lock().unwrap().read_document(&f.project).unwrap()["layers"]
-            .as_array().unwrap().iter().map(|l| l["id"].as_str().unwrap().to_owned()).collect::<Vec<_>>();
+        assert_eq!(
+            fixture
+                .host
+                .lock()
+                .unwrap()
+                .revision(&fixture.project)
+                .unwrap(),
+            revision
+        );
+        let done = call(
+            &mut tools,
+            "edit",
+            "captions",
+            Some(revision),
+            json!({"jobId":"captions-1"}),
+        )
+        .unwrap();
+        assert_eq!(
+            (&done["status"], &done["layerId"], &done["cues"]),
+            (&json!("done"), &json!("subs"), &json!(1)),
+            "{done}"
+        );
+        let layers = |f: &Fixture| {
+            f.host.lock().unwrap().read_document(&f.project).unwrap()["layers"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|l| l["id"].as_str().unwrap().to_owned())
+                .collect::<Vec<_>>()
+        };
         assert!(layers(&fixture).contains(&"subs".to_owned()));
 
-        let srt = call(&mut tools, "export", "captions", None,
-            json!({"layerId":"subs","format":"srt"})).unwrap();
+        let srt = call(
+            &mut tools,
+            "export",
+            "captions",
+            None,
+            json!({"layerId":"subs","format":"srt"}),
+        )
+        .unwrap();
         assert!(srt.to_string().contains("Hello there"), "{srt}");
 
         // One Undo takes the captions back.
-        fixture.host.lock().unwrap().undo(&fixture.project, pm_kernel::Origin::Interface, 0).unwrap();
+        fixture
+            .host
+            .lock()
+            .unwrap()
+            .undo(&fixture.project, pm_kernel::Origin::Interface, 0)
+            .unwrap();
         assert_eq!(layers(&fixture), vec!["keeper".to_owned()]);
 
         // Host-backed tools this headless host lacks: forwarded, refused as
         // their MCP tools refuse, never "Choose ... op".
-        let now = fixture.host.lock().unwrap().revision(&fixture.project).unwrap();
+        let now = fixture
+            .host
+            .lock()
+            .unwrap()
+            .revision(&fixture.project)
+            .unwrap();
         for (tool, op, revision, args) in [
-            ("edit", "import", Some(now), json!({"path":"/synthetic/clip.mov","at":0})),
-            ("edit", "command", Some(now), json!({"command":"rippleDelete"})),
+            (
+                "edit",
+                "import",
+                Some(now),
+                json!({"path":"/synthetic/clip.mov","at":0}),
+            ),
+            (
+                "edit",
+                "command",
+                Some(now),
+                json!({"command":"rippleDelete"}),
+            ),
         ] {
             let error = call(&mut tools, tool, op, revision, args).unwrap_err();
-            assert!(!error.message.starts_with("Choose"), "{tool} {op}: {}", error.message);
+            assert!(
+                !error.message.starts_with("Choose"),
+                "{tool} {op}: {}",
+                error.message
+            );
         }
     }
 
@@ -1781,17 +1885,51 @@ mod tests {
         fixture.host.lock().unwrap().speech = Some(Arc::new(Speech));
         let scope = fixture.profile.path().join("aero-editor");
         fs::create_dir_all(&scope).unwrap();
-        let mut tools = Tools::open(fixture.host.clone(), &fixture.project, None, &scope,
-            pm_agents::Access::Editor, None).unwrap();
+        let mut tools = Tools::open(
+            fixture.host.clone(),
+            &fixture.project,
+            None,
+            &scope,
+            pm_agents::Access::Editor,
+            None,
+        )
+        .unwrap();
         let revision = fixture.revision;
-        assert!(call(&mut tools, "look", "transcribe", None, json!({"layerId":"keeper"})).is_ok());
+        assert!(
+            call(
+                &mut tools,
+                "look",
+                "transcribe",
+                None,
+                json!({"layerId":"keeper"})
+            )
+            .is_ok()
+        );
         assert!(call(&mut tools, "project", "check", None, json!({})).is_ok());
-        for (tool, op) in [("edit", "captions"), ("edit", "import"), ("edit", "command"),
-            ("edit", "video"), ("export", "video"), ("export", "status")] {
+        for (tool, op) in [
+            ("edit", "captions"),
+            ("edit", "import"),
+            ("edit", "command"),
+            ("edit", "video"),
+            ("export", "video"),
+            ("export", "status"),
+        ] {
             let error = call(&mut tools, tool, op, Some(revision), json!({})).unwrap_err();
-            assert!(error.message.contains("outside this run's Access"), "{tool} {op}: {}", error.message);
+            assert!(
+                error.message.contains("outside this run's Access"),
+                "{tool} {op}: {}",
+                error.message
+            );
         }
-        assert_eq!(fixture.host.lock().unwrap().revision(&fixture.project).unwrap(), revision);
+        assert_eq!(
+            fixture
+                .host
+                .lock()
+                .unwrap()
+                .revision(&fixture.project)
+                .unwrap(),
+            revision
+        );
     }
 
     /// Aero's edit video cut is one checked edit: the clip closes up, the
@@ -1809,21 +1947,52 @@ mod tests {
                 "Synthetic fixture", pm_kernel::Origin::Mcp, revision, 1).unwrap();
         }
         let mut seed = McpSession::new(fixture.host.clone());
-        seed.dispatch("start_session", &json!({"prompt":"Seed"})).unwrap();
-        seed.dispatch("apply_commands", &json!({"commands":[{"type":"add_layer","id":"talk",
+        seed.dispatch("start_session", &json!({"prompt":"Seed"}))
+            .unwrap();
+        seed.dispatch(
+            "apply_commands",
+            &json!({"commands":[{"type":"add_layer","id":"talk",
             "layerType":"video","name":"Talk","from":0,"duration":4,
-            "content":{"asset":"a","trim":0,"speed":1,"embeddedAudio":false}}]})).unwrap();
+            "content":{"asset":"a","trim":0,"speed":1,"embeddedAudio":false}}]}),
+        )
+        .unwrap();
         seed.finish(true).unwrap();
-        let read = || fixture.host.lock().unwrap().read_document(&fixture.project).unwrap();
+        let read = || {
+            fixture
+                .host
+                .lock()
+                .unwrap()
+                .read_document(&fixture.project)
+                .unwrap()
+        };
         let before = read();
-        let revision = fixture.host.lock().unwrap().revision(&fixture.project).unwrap();
+        let revision = fixture
+            .host
+            .lock()
+            .unwrap()
+            .revision(&fixture.project)
+            .unwrap();
         let mut tools = tools(&fixture);
-        let cut = call(&mut tools, "edit", "video", Some(revision),
-            json!({"operation":"cut","layerId":"talk","ranges":[[1,1.5],[1.51,2]]})).unwrap();
+        let cut = call(
+            &mut tools,
+            "edit",
+            "video",
+            Some(revision),
+            json!({"operation":"cut","layerId":"talk","ranges":[[1,1.5],[1.51,2]]}),
+        )
+        .unwrap();
         assert_eq!(cut["clip"]["cut"], json!([[1.0, 2.0]]), "{cut}");
         assert_eq!(read()["dur"], 3.0);
-        fixture.host.lock().unwrap().undo(&fixture.project, pm_kernel::Origin::Interface, 0).unwrap();
+        fixture
+            .host
+            .lock()
+            .unwrap()
+            .undo(&fixture.project, pm_kernel::Origin::Interface, 0)
+            .unwrap();
         let after = read();
-        assert_eq!((&after["layers"], &after["dur"]), (&before["layers"], &before["dur"]));
+        assert_eq!(
+            (&after["layers"], &after["dur"]),
+            (&before["layers"], &before["dur"])
+        );
     }
 }

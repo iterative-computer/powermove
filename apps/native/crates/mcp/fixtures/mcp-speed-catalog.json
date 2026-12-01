@@ -30,6 +30,15 @@
         "ranges": { "type": "array", "minItems": 1, "maxItems": 2000, "items": { "type": "array", "minItems": 2, "maxItems": 3 }, "description": "cut: [start, end] composition-second ranges to remove from the clip." },
         "words": { "type": "array", "maxItems": 20000, "items": { "type": "array", "minItems": 2, "maxItems": 3 }, "description": "cut: word spans ([text, start, end] or [start, end], composition seconds) no cut edge may fall inside." }
       }
+    },
+    "transcribe_media": {
+      "note": "fillers:true adds fillers: filler words (um, uh, er, ah, hmm) as [text, start, end], and voiced spans with no word in them as [\"(voice)\", start, end]; it transcribes with a word-timed model when one is installed. query returns only the segments whose text contains it (case-insensitive), with context segments around each (default 1). output:true writes the whole transcript with word times to a JSON file in the session workspace and returns its path and counts instead of the text.",
+      "properties": {
+        "fillers": { "type": "boolean" },
+        "query": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "context": { "type": "integer", "minimum": 0, "maximum": 5 },
+        "output": { "type": "boolean" }
+      }
     }
   },
   "tools": [

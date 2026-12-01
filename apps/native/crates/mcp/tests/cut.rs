@@ -88,12 +88,15 @@ fn a_cut_ripples_the_clip_and_later_layers_in_one_undo() {
     let f = Fixture::new();
     let mut s = f.session();
     f.clip(&mut s, 0., 10.);
-    ok(s.call("apply_commands", json!({"commands":[
+    ok(s.call(
+        "apply_commands",
+        json!({"commands":[
         {"type":"add_layer","id":"title","layerType":"solid","from":6,"duration":2},
         {"type":"add_layer","id":"late","layerType":"solid","from":9,"duration":3},
         {"type":"add_layer","id":"bed","layerType":"solid","from":0,"duration":20},
         {"type":"replace_keyframes","target":"clip","path":"opacity",
-         "keyframes":[{"time":5,"value":40},{"time":5.5,"value":60}]}]})));
+         "keyframes":[{"time":5,"value":40},{"time":5.5,"value":60}]}]}),
+    ));
     ok(s.call("finish_session", json!({"commit":true})));
     let before = f.read();
 
@@ -129,7 +132,11 @@ fn a_cut_ripples_the_clip_and_later_layers_in_one_undo() {
     assert_eq!(f.layer("bed")["from"], 0.0);
     ok(s.call("finish_session", json!({"commit":true})));
 
-    f.host.lock().unwrap().undo(&f.id, Origin::Interface, 0).unwrap();
+    f.host
+        .lock()
+        .unwrap()
+        .undo(&f.id, Origin::Interface, 0)
+        .unwrap();
     let after = f.read();
     assert_eq!(after["layers"], before["layers"]);
     assert_eq!(after["dur"], before["dur"]);

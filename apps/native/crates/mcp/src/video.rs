@@ -612,7 +612,7 @@ fn cut(
             .map(|r| {
                 let r = r.as_array()?;
                 // [start, end] or a transcript word [text, start, end].
-                let at = r.len() - 2;
+                let at = r.len().checked_sub(2)?;
                 Some((r.get(at)?.as_f64()?, r.get(at + 1)?.as_f64()?))
             })
             .collect()
@@ -847,7 +847,10 @@ mod cut_tests {
         // 2.0 inside 1.9–2.3 goes to 1.9; 3.3 inside 3.2–3.6 to 3.2; 5.3
         // inside 5.0–5.4 to 5.4.
         assert_eq!(moved, 3);
-        let cut: Vec<_> = cut.into_iter().map(|(a, b)| (round3(a), round3(b))).collect();
+        let cut: Vec<_> = cut
+            .into_iter()
+            .map(|(a, b)| (round3(a), round3(b)))
+            .collect();
         assert_eq!(cut, vec![(1.9, 3.2), (5.4, 6.)]);
         for (a, b) in cut {
             for (w0, w1) in words {
@@ -862,7 +865,10 @@ mod cut_tests {
     #[test]
     fn frame_alignment_keeps_off_the_word_it_cuts() {
         let (cut, _) = cut_spans(&[(0.45, 0.6)], &[(0.45, 0.6)], 0., 10., 30.).unwrap();
-        let cut: Vec<_> = cut.into_iter().map(|(a, b)| (round3(a), round3(b))).collect();
+        let cut: Vec<_> = cut
+            .into_iter()
+            .map(|(a, b)| (round3(a), round3(b)))
+            .collect();
         assert_eq!(cut, vec![(0.433, 0.6)]);
     }
 
