@@ -78,15 +78,18 @@ No safe-area, grid or guides toggle: v1.2.0 has none (B115). Do not add one.
 
 ### Gizmos (drawn over the image)
 
-Scale with the display, not with zoom. Accent marks need a keyline because
-they sit on arbitrary pixels.
+Scale with the display, not with zoom. Marks sit on arbitrary pixels, so
+they read through a soft black halo (`m.gizmo_halo` opacity, `m.gizmo_halo_radius`
+blur, no offset) rather than a border. Level and plumb lines and every handle
+land on the backing store's pixel grid, so the box stays a crisp hairline at any
+viewer zoom.
 
 | Element | Spec |
 |---|---|
-| Bounding box | 1 pt `c.accent`, plus a 1 pt `#000` 40 % outer keyline (`c.media_badge`) so it reads on orange or white footage |
-| Handles | `m.keyframe − 2` (7 pt) squares, `c.accent` fill, 1 pt `c.viewer`-dark (`#0E0E0E`) keyline in both schemes |
-| Rotation handle | 18 pt stem above top-centre, 9 pt circle 1.5 pt `c.accent` stroke, `#0E0E0E` fill |
-| Anchor point | 11 pt crosshair circle, 1.5 pt `c.accent`, white 1 pt inner ring |
+| Bounding box | one `m.gizmo_keyline` (1 pt) `c.accent` hairline over the halo |
+| Handles | `m.gizmo_handle` (7 pt) squares turned with the box, white fill, 1 pt `c.accent` rim, halo; the handle under the pointer, or held, swaps to `c.accent` fill with a white rim. The grab reaches `m.hit / 2` from each |
+| Rotation | no knob: the pointer within `m.rotate_reach` (14 pt) past a corner's grab, outside the box, turns it (Keynote, Figma), under a curved double-arrow cursor whose arc wraps that corner. The Rotate tool (W) turns from anywhere |
+| Anchor point | `m.anchor_mark` (9 pt) white 1 pt ring and a white cross two keylines past it, halo |
 | Centre guides (alignment) | full-width/height 1 pt `c.accent` lines while snapping + fixed bullseye at composition centre (B061) |
 | Smart guides / snapping | 1 pt `c.accent`; distance labels in a `c.media_badge` capsule, `t.minimum` `c.selected_text`, tabular (`24 px`) |
 | Path editing | vertices 7 pt squares (`c.floating` fill, 1 pt `c.accent`), selected vertex filled `c.accent`; tangents 1 pt `c.secondary` with 6 pt circles |
@@ -131,7 +134,7 @@ has an action; never stacks. Dark scheme in both appearances.
 | **Empty composition** | Frame drawn (background / checkerboard); centred inside the frame `t.reading` `c.muted`-on-dark: `Drop media here` — shown only when the composition has zero layers; drop target = frame. |
 | **Loading (first frame)** | Frame outline + background only; after 0.5 s a small spinner centred in the frame (dark scheme). The last good frame stays visible across reloads and zoom (B066/B069) — never blank to show loading. |
 | **Selected** | gizmos as above. |
-| **Hover** | layer under the pointer (Select tool) gets a 1 pt `c.accent` 60 % outline (hover hint); handles show resize/rotate cursors. Pop-ups `c.hover`. |
+| **Hover** | layer under the pointer (Select tool) gets a 1 pt `c.accent` 60 % outline (hover hint); the handle under the pointer lights up and shows its resize cursor, the turn zone past a corner the turn cursor. Pop-ups `c.hover`. |
 | **Focus** | the canvas is one Tab stop: focus ring `c.focus` drawn **inside** the viewer surround edge, inset 2 pt (never over the image). Pop-ups take the system ring. |
 | **Disabled** | pop-ups disabled with no project. |
 | **Error (render failure)** | frame keeps the last good image; a warning banner `Couldn’t draw this frame. Showing the last good frame.` with `Retry`. |
@@ -185,7 +188,7 @@ edit, then Source mode, then deselects.
   text inside the frame — uses the **dark-scheme** token set, whatever the
   app appearance (language §4 *Over the image*). The bar and surround follow
   the app appearance.
-- **Increase Contrast**: frame outline always drawn; gizmo keylines 2 pt.
+- **Increase Contrast**: frame outline always drawn; the gizmo halo is denser (`m.gizmo_halo` 0.85).
 - **Reduce Transparency**: overlay/banners/gizmo toolbar solid dark
   `c.floating` (`#2C2C2C`).
 - **Reduce Motion**: overlay cross-fades; zoom changes jump (no animated zoom).

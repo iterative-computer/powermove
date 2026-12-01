@@ -32,6 +32,9 @@ pub enum Shape {
     /// A solid arrow tip at `at`, `size` points long, pointing along this
     /// direction on screen (x right, y down): a 3D Move axis's tip.
     Arrow([f32; 2]),
+    /// A square turned by this many radians on screen (x right, y down):
+    /// a transform handle that follows its box's rotation.
+    Turned(f32),
 }
 /// A mark of the gizmo that keeps its size on screen whatever the zoom
 /// (viewer-chrome.md): a handle, the rotation knob, the anchor's rings, the
@@ -47,6 +50,16 @@ pub struct Mark {
     pub width: f32,
     /// Drawn under the lines (a keyline), else over them.
     pub under: bool,
+    /// A soft dark halo around the mark, so a light mark reads on white
+    /// footage without a heavy border.
+    pub halo: Option<Halo>,
+}
+/// A soft black shadow all round a mark (no offset).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Halo {
+    pub opacity: f32,
+    /// Blur radius, points.
+    pub radius: f32,
 }
 /// The lines grouped by colour, in the viewer view's y-up layer points.
 pub fn segments(lines: &[OverlayLine], at: Placement) -> Vec<([f32; 4], Vec<[f64; 4]>)> {
@@ -80,10 +93,47 @@ pub enum Draw {
     Line([f64; 4]),
     /// A closed triangle: three points.
     Triangle([f64; 6]),
+    /// A closed quadrilateral: four points.
+    Quad([f64; 8]),
+}
+/// `c` (points) moved onto the device-pixel grid so a stroke `width` points
+/// wide centred on it covers whole pixels: crisp at any backing scale.
+pub fn snap(c: f64, width: f64, scale: f64) -> f64 {
+    let pixels = (width * scale).round().max(1.);
+    if pixels as i64 % 2 == 1 {
+        ((c * scale).floor() + 0.5) / scale
+    } else {
+        (c * scale).round() / scale
+    }
+}
+/// A segment that is level or plumb on screen lands on whole pixels.
+fn snap_line([x0, y0, x1, y1]: [f64; 4], width: f64, scale: f64) -> [f64; 4] {
+    if (y0 - y1).abs() < 1e-6 {
+        let y = snap(y0, width, scale);
+        [x0, y, x1, y]
+    } else if (x0 - x1).abs() < 1e-6 {
+        let x = snap(x0, width, scale);
+        [x, y0, x, y1]
+    } else {
+        [x0, y0, x1, y1]
+    }
 }
 /// What the gizmo layer draws, as shape layers bottom to top: keylines under
 /// the lines, the lines (1 pt, grouped by colour), then the marks over them.
-pub fn drawing(lines: &[OverlayLine], marks: &[Mark], at: Placement) -> Vec<(Look, Vec<Draw>)> {
+/// Level and plumb strokes and every square or circle land on the backing
+/// store's pixel grid (`scale` pixels per point), so the box is a crisp
+/// hairline at any viewer zoom.
+pub fn drawing(
+    lines: &[OverlayLine],
+    marks: &[Mark],
+    at: Placement,
+    scale: f64,
+) -> Vec<(Look, Vec<Draw>)> {
+    let scale = if scale.is_finite() && scale > 0. {
+        scale
+    } else {
+        1.
+    };
     let mut groups: Vec<(Look, Vec<Draw>)> = vec![];
     fn push(groups: &mut Vec<(Look, Vec<Draw>)>, look: Look, draw: Draw) {
         match groups.iter_mut().find(|(l, _)| *l == look) {
@@ -107,11 +157,27 @@ pub fn drawing(lines: &[OverlayLine], marks: &[Mark], at: Placement) -> Vec<(Loo
                 fill: mark.fill,
                 stroke: mark.stroke,
                 width: mark.width,
+                halo: mark.halo,
             };
             let half = f64::from(mark.size) / 2.;
+            // Each edge on the grid for the mark's own stroke (a filled
+            // mark without one: its edge on a pixel boundary).
+            let edge_width = if mark.stroke.is_some() {
+                f64::from(mark.width)
+            } else {
+                2.
+            };
+            let (left, right) = (
+                snap(x - half, edge_width, scale),
+                snap(x + half, edge_width, scale),
+            );
+            let (bottom, top) = (
+                snap(y - half, edge_width, scale),
+                snap(y + half, edge_width, scale),
+            );
             let rect = NSRect::new(
-                NSPoint::new(x - half, y - half),
-                NSSize::new(2. * half, 2. * half),
+                NSPoint::new(left, bottom),
+                NSSize::new(right - left, top - bottom),
             );
             let draw = match mark.shape {
                 Shape::Square => Draw::Rect(rect),
@@ -121,7 +187,23 @@ pub fn drawing(lines: &[OverlayLine], marks: &[Mark], at: Placement) -> Vec<(Loo
                     if !(x1.is_finite() && y1.is_finite()) {
                         continue;
                     }
-                    Draw::Line([x, y, x1, y1])
+                    Draw::Line(snap_line([x, y, x1, y1], f64::from(mark.width), scale))
+                }
+                Shape::Turned(angle) => {
+                    // The layer is y-up: a turn on screen goes the other way.
+                    let (s, c) = (-f64::from(angle)).sin_cos();
+                    if !(s.is_finite() && c.is_finite()) {
+                        continue;
+                    }
+                    if s.abs() < 1e-6 {
+                        Draw::Rect(rect)
+                    } else {
+                        let corner = |u: f64, v: f64| (x + c * u - s * v, y + s * u + c * v);
+                        let [a, b, d, e] =
+                            [(-half, -half), (half, -half), (half, half), (-half, half)]
+                                .map(|(u, v)| corner(u, v));
+                        Draw::Quad([a.0, a.1, b.0, b.1, d.0, d.1, e.0, e.1])
+                    }
                 }
                 Shape::Arrow([dx, dy]) => {
                     // The layer is y-up: the screen's down is its minus y.
@@ -146,9 +228,10 @@ pub fn drawing(lines: &[OverlayLine], marks: &[Mark], at: Placement) -> Vec<(Loo
             fill: None,
             stroke: Some(color),
             width: 1.,
+            halo: None,
         };
         for segment in segments {
-            push(&mut groups, look, Draw::Line(segment));
+            push(&mut groups, look, Draw::Line(snap_line(segment, 1., scale)));
         }
     }
     add(false, &mut groups);
@@ -160,6 +243,7 @@ pub struct Look {
     pub fill: Option<[f32; 4]>,
     pub stroke: Option<[f32; 4]>,
     pub width: f32,
+    pub halo: Option<Halo>,
 }
 pub struct GizmoLayer {
     parent: Retained<CALayer>,
@@ -183,7 +267,7 @@ impl GizmoLayer {
         std::ptr::eq(&*self.parent, parent)
     }
     pub fn set(&mut self, lines: &[OverlayLine], marks: &[Mark], at: Placement, scale: f64) {
-        let groups = drawing(lines, marks, at);
+        let groups = drawing(lines, marks, at, scale);
         CATransaction::begin();
         CATransaction::setDisableActions(true);
         self.root.setFrame(NSRect::new(
@@ -226,6 +310,13 @@ impl GizmoLayer {
                             CGMutablePath::add_line_to_point(Some(&path), null, x2, y2);
                             CGMutablePath::close_subpath(Some(&path));
                         }
+                        Draw::Quad([x0, y0, x1, y1, x2, y2, x3, y3]) => {
+                            CGMutablePath::move_to_point(Some(&path), null, x0, y0);
+                            CGMutablePath::add_line_to_point(Some(&path), null, x1, y1);
+                            CGMutablePath::add_line_to_point(Some(&path), null, x2, y2);
+                            CGMutablePath::add_line_to_point(Some(&path), null, x3, y3);
+                            CGMutablePath::close_subpath(Some(&path));
+                        }
                     }
                 }
             }
@@ -235,6 +326,33 @@ impl GizmoLayer {
             shape.setStrokeColor(colour(look.stroke).as_deref());
             shape.setLineWidth(f64::from(look.width));
             shape.setPath(Some(&path));
+            // The halo comes from an explicit shadow path (the stroke's
+            // outline, or the filled shape), so Core Animation never has to
+            // find it in the layer's pixels; a halo-only layer (no paint)
+            // casts it under a mark drawn above.
+            if let Some(halo) = look.halo {
+                let stroked = match look.fill {
+                    Some(_) => None,
+                    None => unsafe {
+                        objc2_core_graphics::CGPath::new_copy_by_stroking_path(
+                            Some(&path),
+                            null,
+                            f64::from(look.width.max(1.)),
+                            objc2_core_graphics::CGLineCap::Butt,
+                            objc2_core_graphics::CGLineJoin::Miter,
+                            10.,
+                        )
+                    },
+                };
+                shape.setShadowPath(Some(stroked.as_deref().unwrap_or(&path)));
+                shape.setShadowColor(colour(Some([0., 0., 0., 1.])).as_deref());
+                shape.setShadowOpacity(halo.opacity);
+                shape.setShadowRadius(f64::from(halo.radius));
+                shape.setShadowOffset(NSSize::new(0., 0.));
+            } else {
+                shape.setShadowOpacity(0.);
+                shape.setShadowPath(None);
+            }
         }
         CATransaction::commit();
     }
@@ -314,12 +432,13 @@ mod tests {
             stroke: Some(dark),
             width: 1.,
             under,
+            halo: None,
         };
         let marks = [
             mark(Shape::Square, false, Some(accent)),
             mark(Shape::To([1., 0.5]), true, None),
         ];
-        let groups = drawing(&lines, &marks, at);
+        let groups = drawing(&lines, &marks, at, 1.);
         assert_eq!(groups.len(), 3);
         assert!(matches!(groups[0].1[0], Draw::Line([300., 237.5, 500., 237.5])), "keyline first");
         assert_eq!(groups[1].0.stroke, Some(accent), "then the lines");
@@ -327,7 +446,73 @@ mod tests {
             panic!("the handle last");
         };
         assert_eq!((r.size.width, r.size.height), (7., 7.));
-        assert_eq!((r.origin.x, r.origin.y), (296.5, 234.));
+        assert_eq!(
+            (r.origin.x, r.origin.y),
+            (296.5, 234.5),
+            "its 1 pt rim on whole pixels"
+        );
         assert_eq!(groups[2].0.fill, Some(accent));
+    }
+    /// The box is a crisp hairline: a level or plumb 1 pt line sits on pixel
+    /// centres at 1x and on pixel edges at 2x (two whole device pixels),
+    /// wherever the zoom put it; a slanted line is left as it is.
+    #[test]
+    fn level_lines_land_on_whole_pixels_at_any_backing_scale() {
+        assert_eq!(snap(10.2, 1., 1.), 10.5);
+        assert_eq!(snap(10.2, 1., 2.), 10.);
+        assert_eq!(snap(10.3, 1., 2.), 10.5);
+        assert!(
+            (snap(10.2, 1., 3.) - 30.5 / 3.).abs() < 1e-12,
+            "three pixels: centred on one"
+        );
+        assert_eq!(
+            snap_line([0.3, 7.2, 50.7, 7.2], 1., 2.),
+            [0.3, 7., 50.7, 7.]
+        );
+        assert_eq!(
+            snap_line([4.2, 0.1, 4.2, 9.9], 1., 1.),
+            [4.5, 0.1, 4.5, 9.9]
+        );
+        assert_eq!(snap_line([0., 0., 3.3, 4.4], 1., 2.), [0., 0., 3.3, 4.4]);
+    }
+    /// A handle turned with its box is a turned square of the same size,
+    /// and its halo reaches the shape layer's look.
+    #[test]
+    fn turned_handles_are_turned_squares_with_their_halo() {
+        let at = Placement {
+            origin: [0., 0.],
+            size: [100., 100.],
+            view: [100., 100.],
+        };
+        let halo = Some(Halo {
+            opacity: 0.5,
+            radius: 1.5,
+        });
+        let mark = |turn| Mark {
+            shape: Shape::Turned(turn),
+            at: [0.5, 0.5],
+            size: 8.,
+            fill: Some([1., 1., 1., 1.]),
+            stroke: None,
+            width: 0.,
+            under: false,
+            halo,
+        };
+        let groups = drawing(&[], &[mark(0.), mark(std::f32::consts::FRAC_PI_4)], at, 2.);
+        assert_eq!(groups[0].0.halo, halo);
+        assert!(
+            matches!(groups[0].1[0], Draw::Rect(_)),
+            "unturned: an axis square"
+        );
+        let Draw::Quad(q) = groups[0].1[1] else {
+            panic!("turned: a quad");
+        };
+        // A square 8 pt across turned 45° reaches 4√2 from its centre.
+        let reach = (q[0] - 50.).hypot(q[1] - 50.);
+        assert!((reach - 4. * 2f64.sqrt()).abs() < 1e-4, "{reach}");
+        assert!(
+            (q[0] - 50.).abs() < 1e-4 || (q[1] - 50.).abs() < 1e-4,
+            "a corner straight above, below or aside"
+        );
     }
 }

@@ -412,25 +412,96 @@ fn the_engine_receives_a_box_and_handles_for_the_selection(cx: &mut TestAppConte
     let lines = s.recorder.lines.borrow();
     assert!(lines.len() >= 4, "{} lines", lines.len());
     assert!(lines.iter().all(|l| l.ends.iter().all(|v| v.is_finite())));
-    // viewer-chrome.md: eight accent-filled handles keylined dark, a round
-    // knob on the dark with an accent ring, the anchor's rings, and the
-    // box's dark keyline drawn under its accent line.
+    // viewer-chrome.md: eight light handles rimmed in the accent that turn
+    // with the box, no rotation knob, a light anchor ring and cross, and a
+    // halo under the box's accent line; nothing hard-coded off the tokens.
     let marks = s.recorder.marks.borrow();
     let t = tokens();
     let accent = {
         let c = t.colors.accent;
         [((c >> 16) & 255) as f32 / 255., ((c >> 8) & 255) as f32 / 255., (c & 255) as f32 / 255., 1.]
     };
-    let squares: Vec<_> = marks.iter().filter(|m| m.shape == Shape::Square).collect();
-    assert_eq!(squares.len(), 8);
-    assert!(squares.iter().all(|m| m.fill == Some(accent) && m.stroke.is_some() && !m.under));
-    assert!(squares.iter().all(|m| m.size == t.metrics.gizmo_handle));
+    let white = [1., 1., 1., 1.];
+    let halo = Some(crate::gizmo_layer::Halo {
+        opacity: t.metrics.gizmo_halo,
+        radius: t.metrics.gizmo_halo_radius,
+    });
+    let handles: Vec<_> = marks
+        .iter()
+        .filter(|m| matches!(m.shape, Shape::Turned(_)))
+        .collect();
+    assert_eq!(handles.len(), 8);
+    assert!(
+        handles
+            .iter()
+            .all(|m| m.fill == Some(white) && m.stroke == Some(accent) && !m.under)
+    );
+    assert!(
+        handles
+            .iter()
+            .all(|m| m.size == t.metrics.gizmo_handle && m.halo == halo)
+    );
     let circles: Vec<_> = marks.iter().filter(|m| m.shape == Shape::Circle).collect();
-    assert_eq!(circles.len(), 3, "the knob and the anchor's two rings");
-    assert!(circles.iter().any(|m| m.fill.is_some() && m.stroke == Some(accent)), "the knob");
-    let keylines = marks.iter().filter(|m| matches!(m.shape, Shape::To(_))).count();
-    assert_eq!(keylines, 4);
-    assert!(marks.iter().filter(|m| matches!(m.shape, Shape::To(_))).all(|m| m.under));
+    assert_eq!(circles.len(), 1, "the anchor's ring, and no rotation knob");
+    assert_eq!(circles[0].stroke, Some(white));
+    assert_eq!(circles[0].size, t.metrics.anchor_mark);
+    let under: Vec<_> = marks.iter().filter(|m| m.under).collect();
+    assert_eq!(under.len(), 4, "the box's halo, one stroke per edge");
+    assert!(
+        under
+            .iter()
+            .all(|m| matches!(m.shape, Shape::To(_)) && m.stroke.is_none() && m.halo == halo)
+    );
+    assert_eq!(
+        marks
+            .iter()
+            .filter(|m| !m.under && matches!(m.shape, Shape::To(_)))
+            .count(),
+        2,
+        "the anchor's cross"
+    );
+}
+/// The handle under the pointer lights up in the accent, and goes back
+/// once the pointer leaves it; a press keeps it lit for the whole drag.
+#[gpui::test]
+fn the_handle_under_the_pointer_lights_up(cx: &mut TestAppContext) {
+    use crate::gizmo_layer::Shape;
+    let mut s = stage(cx);
+    let lit = |s: &Stage| {
+        s.recorder
+            .marks
+            .borrow()
+            .iter()
+            .filter(|m| matches!(m.shape, Shape::Turned(_)) && m.stroke == Some([1., 1., 1., 1.]))
+            .count()
+    };
+    assert_eq!(lit(&s), 0);
+    let (center, corner, _) = s.points();
+    let p = s.point_of(corner);
+    s.vcx.simulate_mouse_move(p, None, Modifiers::none());
+    cx.run_until_parked();
+    assert_eq!(lit(&s), 1, "the bottom-right handle");
+    let p = s.point_of(center);
+    s.vcx.simulate_mouse_move(p, None, Modifiers::none());
+    cx.run_until_parked();
+    assert_eq!(lit(&s), 0);
+    let from = s.point_of(corner);
+    s.vcx.simulate_mouse_move(from, None, Modifiers::none());
+    s.vcx
+        .simulate_mouse_down(from, MouseButton::Left, Modifiers::none());
+    s.vcx.simulate_mouse_move(
+        from + point(px(20.), px(20.)),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    cx.run_until_parked();
+    assert_eq!(lit(&s), 1, "held through the drag");
+    s.vcx.simulate_mouse_up(
+        from + point(px(20.), px(20.)),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    cx.run_until_parked();
 }
 #[gpui::test]
 fn dragging_the_body_moves_the_layer_and_undo_restores_it(cx: &mut TestAppContext) {
@@ -799,12 +870,16 @@ fn the_hand_tool_drags_the_view_without_editing(cx: &mut TestAppContext) {
     assert_eq!(s.pose().position, before.position);
 }
 /// The cursor says what a press does (viewer.ts updateStageCursor): move
-/// inside the selection, rotate on its rotate handle and with the Rotate
-/// tool, zoom in with the Zoom tool and zoom out while ⌥ is held.
+/// inside the selection, turn just outside a corner (its arc wrapping that
+/// corner) and with the Rotate tool, zoom in with the Zoom tool and zoom out
+/// while ⌥ is held.
 #[gpui::test]
 fn the_viewer_cursor_says_what_a_press_does(cx: &mut TestAppContext) {
     let mut s = stage(cx);
     let (center, _, rotate) = s.points();
+    let c = s.pose().corners;
+    let mid = [(c[0][0] + c[2][0]) / 2., (c[0][1] + c[2][1]) / 2.];
+    let toward = |p: [f64; 2]| (p[1] - mid[1]).atan2(p[0] - mid[0]).to_degrees();
     let mut at = |s: &mut Stage, comp: [f64; 2], m: Modifiers| {
         let p = s.point_of(comp);
         s.vcx.simulate_mouse_move(p, None, m);
@@ -812,15 +887,26 @@ fn the_viewer_cursor_says_what_a_press_does(cx: &mut TestAppContext) {
         s.surface.read_with(&s.vcx, |g, _| g.cursor_style())
     };
     assert_eq!(at(&mut s, center, Modifiers::none()), CursorStyle::Move);
-    assert_eq!(at(&mut s, rotate, Modifiers::none()), CursorStyle::Rotate);
-    assert_eq!(
-        at(&mut s, [-15., -15.], Modifiers::none()),
-        CursorStyle::Arrow
+    let top_right = crate::gizmo::rotate_cursor(toward(c[1]));
+    assert!(
+        matches!(top_right, CursorStyle::Custom(_)),
+        "AppKit draws the turn cursor"
     );
+    assert_eq!(at(&mut s, rotate, Modifiers::none()), top_right);
+    // Outside the bottom-left corner the arc wraps that corner instead.
+    let m = tokens().metrics;
+    let out = f64::from(m.hit / 2. + m.rotate_reach / 2.) / 2f64.sqrt();
+    let bottom_left = at(&mut s, [c[3][0] - out, c[3][1] + out], Modifiers::none());
+    assert_eq!(bottom_left, crate::gizmo::rotate_cursor(toward(c[3])));
+    assert_ne!(bottom_left, top_right);
+    // Further out than the turn zone, nothing.
+    let far = f64::from(m.hit + m.rotate_reach) + 4.;
+    let away = [c[0][0] - far, c[0][1] - far];
+    assert_eq!(at(&mut s, away, Modifiers::none()), CursorStyle::Arrow);
     s.recorder.tool.set(Some(Tool::Rotate));
     assert_eq!(
-        at(&mut s, [-15., -15.], Modifiers::none()),
-        CursorStyle::Rotate
+        at(&mut s, away, Modifiers::none()),
+        crate::gizmo::rotate_cursor(-45.)
     );
     s.recorder.tool.set(Some(Tool::Zoom));
     assert_eq!(at(&mut s, center, Modifiers::none()), CursorStyle::ZoomIn);
@@ -844,7 +930,12 @@ fn viewer_tool_menu_and_shortcuts_keep_hand_zoom_and_rotate_available(cx: &mut T
     for (key, command, tool, cursor) in [
         ("h", "toolHand", Tool::Hand, CursorStyle::OpenHand),
         ("z", "toolZoom", Tool::Zoom, CursorStyle::ZoomIn),
-        ("w", "toolRotate", Tool::Rotate, CursorStyle::Rotate),
+        (
+            "w",
+            "toolRotate",
+            Tool::Rotate,
+            crate::gizmo::rotate_cursor(-45.),
+        ),
     ] {
         let item = tools.iter().find(|item| item.command == command).unwrap();
         assert_eq!(item.chord, key);
