@@ -114,7 +114,7 @@ pub fn file(
     }
     let shown = view && budget.take(count);
     let note = if shown {
-        "Attached now; once older images leave the conversation, look view opens them again by handle."
+        "Opened here; when they leave the conversation, look view opens them again by handle."
     } else if view {
         "Not attached: this turn already has the most images one turn holds. Work from those, or open these with look view in the next message."
     } else {
@@ -171,7 +171,7 @@ pub fn view(scope: &Path, input: &str, budget: &mut Budget) -> Result<ToolResult
         ));
     }
     result.text = format!(
-        "{}\nAttached now; once older images leave the conversation, look view opens them again by handle.",
+        "{}\nOpened here; when they leave the conversation, look view opens them again by handle.",
         lines.join("\n")
     );
     Ok(result)
