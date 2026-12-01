@@ -6,7 +6,7 @@ const url = process.argv[2] ?? 'https://cloud.trypowermove.com/v1/median';
 const key = process.env.MEDIAN_KEY;
 if (!key) throw new Error('MEDIAN_KEY is not set');
 const TOOLS = ['accountStatus', 'signOutEverywhere', 'billingHistory', 'billingPortalLink', 'startCheckout', 'resumeSubscription',
-  'cancelSubscription', 'refundInvoice', 'aeroUsage', 'grantCredits', 'unblockAero', 'myExtensions', 'latestVersion'];
+  'cancelSubscription', 'refundInvoice', 'aeroUsage', 'grantCredits', 'unblockAero', 'myExtensions', 'latestVersion', 'adjustExtraUsage', 'resumeExtraUsage'];
 const failures: string[] = [];
 const check = (ok: boolean, what: string) => { console.log(`${ok ? 'ok  ' : 'FAIL'} ${what}`); if (!ok) failures.push(what); };
 
