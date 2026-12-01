@@ -488,10 +488,7 @@ impl pm_mcp::services::Speech for AgentSpeech {
             .and_then(|s| s.model_for(word_timed))
             .map(|(m, _)| m.id)
             .unwrap_or_default();
-        let key = format!(
-            "{}|{start:?}|{end:?}|{language:?}|{model}",
-            path.display()
-        );
+        let key = format!("{}|{start:?}|{end:?}|{language:?}|{model}", path.display());
         let job = {
             let mut jobs = self.transcripts.lock().unwrap_or_else(|e| e.into_inner());
             let found = jobs.iter().find(|h| h.key == key).map(|h| h.job.clone());
@@ -906,8 +903,8 @@ mod tests {
         let rate = 100.;
         let mut envelope = vec![0.001; 800];
         let mut fill = |a: f64, b: f64, level: f64| {
-            for i in (a * rate) as usize..(b * rate) as usize {
-                envelope[i] = level;
+            for slot in &mut envelope[(a * rate) as usize..(b * rate) as usize] {
+                *slot = level;
             }
         };
         fill(1.0, 1.5, 0.5); // a word

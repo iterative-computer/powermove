@@ -525,8 +525,10 @@ impl Tools {
                     merge(&mut own.issues, added);
                 }
                 result["revision"] = json!(revision);
-                if let Some(Value::Object(done)) = captions {
-                    result.as_object_mut().map(|fields| fields.extend(done));
+                if let (Some(Value::Object(done)), Some(fields)) =
+                    (captions, result.as_object_mut())
+                {
+                    fields.extend(done);
                 }
                 Ok(result)
             }
