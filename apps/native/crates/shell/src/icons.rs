@@ -164,6 +164,11 @@ pub fn glyph(name: &str) -> Option<Glyph> {
         "vector.bend" => g(drawn!("bend")),
         "scissors" => g(drawn!("cut")),
         "textformat" => g(pierre!("Type")),
+        // The timeline's edit tools (its tool picker): Selection is the
+        // toolbar's arrow; Split is a razor blade; the trim tools (Roll,
+        // Ripple, Slip, Slide) share an edit line with a handle each side.
+        "timeline.blade" => g(drawn!("blade")),
+        "timeline.trim" => g(drawn!("trim")),
         "square" | "square.fill" => g(drawn!("rectangle")),
         "app" => g(pierre!("Squircle")),
         "circle" => g(pierre!("CircleFill")),
