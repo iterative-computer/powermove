@@ -54,6 +54,9 @@ build)
   cargo_profile=$profile
   [ "$profile" = debug ] && cargo_profile=dev
   export CARGO_PROFILE_RELEASE_DEBUG=line-tables-only
+  # kache (RUSTC_WRAPPER) caching an executable leaves its packed .dSYM with no
+  # DWARF (2.0.9's crash report could not symbolicate): libraries stay cached.
+  export KACHE_CACHE_EXECUTABLES=0
   # require-core: the build fails rather than ship a stub Aero core.
   read -r -a cargo <<< "${PM_CARGO:-cargo}"
   "${cargo[@]}" +1.96.1 build --locked --profile "$cargo_profile" -p pm-native-app --features telemetry,pm-agents/require-core
@@ -94,7 +97,8 @@ app)
   fi
   package verify-helpers "$app"
   package symbols --executable "$release/powermove-native" --destination "$out/symbols" \
-    --version "$PM_RELEASE_VERSION" --build "$PM_RELEASE_VERSION"
+    --version "$PM_RELEASE_VERSION" --build "$PM_RELEASE_VERSION" \
+    $([ "${PM_RELEASE_PROFILE:-dist}" = debug ] && echo --no-line-tables)
   echo "$app"
   ;;
 archive)
