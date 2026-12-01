@@ -6048,6 +6048,7 @@ dependencies = [
  "crc32c",
  "fs2",
  "libc",
+ "memchr",
  "pbkdf2",
  "pm-kernel",
  "pm-model",

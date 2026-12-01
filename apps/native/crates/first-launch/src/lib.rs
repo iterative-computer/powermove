@@ -8,6 +8,7 @@ mod disk;
 mod extension_import;
 pub mod extension_transfer;
 pub mod later;
+pub mod preview;
 pub use extension_transfer::import_extensions;
 pub mod recovery;
 pub mod report;
@@ -142,9 +143,16 @@ fn require_supported_media(cp: &Checkpoint, checkpoint_root: &Path) -> Result<()
     }
     Ok(())
 }
+/// The shipping app's profile folder (named for the first native beta).
 pub const BETA_BUNDLE_ID: &str = "com.zellzoi.powermove.native-beta";
+/// The shipping app's profile, whichever app this is (Powermove Preview
+/// copies from it and never writes to it).
 pub fn beta_profile(application_support: &Path) -> PathBuf {
     application_support.join(BETA_BUNDLE_ID)
+}
+/// This app's own profile: it follows the build's identity (`preview`).
+pub fn own_profile(application_support: &Path) -> PathBuf {
+    application_support.join(preview::identity().profile_folder)
 }
 /// The shipped Electron profile folder inside Application Support.
 pub const ELECTRON_FOLDER: &str = "Powermove";
@@ -152,7 +160,7 @@ pub const ELECTRON_FOLDER: &str = "Powermove";
 pub fn default_paths(application_support: &Path) -> Config {
     Config {
         electron_profile: application_support.join(ELECTRON_FOLDER),
-        native_profile: beta_profile(application_support),
+        native_profile: own_profile(application_support),
     }
 }
 /// What this launch has to do, from local file metadata only.
