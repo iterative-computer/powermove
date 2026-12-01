@@ -54,7 +54,7 @@ pub fn receive(urls: Vec<String>, cx: &mut App) {
             if status == "success" {
                 prefer_aero(cx);
             }
-            crate::cloud::billing_returned(cx);
+            crate::cloud::billing_returned(status, cx);
             continue;
         }
         // Back from Google: taken at once, even before the first editor window

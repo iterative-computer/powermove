@@ -68,7 +68,8 @@ Yes, if you allow notifications. The first time you send a run, macOS asks wheth
 - "Sign in to Powermove to use Aero." Sign in from Settings › Providers or Settings › Account.
 - "Your Powermove session ended. Sign in to Powermove again to use Aero." Sign in again.
 - "Subscribe to Aerolite." You are on Free. Aero needs Aerolite. Or switch to Claude Code or Codex.
-- "You're out of Aerolite credits. They come back when your plan resets." See "Plans and credits".
+- "You're out of Aerolite credits and extra usage." The month's credits and your extra usage are both used up. Add more in Settings › Account › Add Extra Usage…, or wait for your plan to reset. See "Plans and credits". (Earlier versions of the app say "You're out of Aerolite credits. They come back when your plan resets.")
+- "Extra usage is paused while we look at a payment. Contact support." Your month's credits are used up and your extra usage is paused after a refund or dispute of an extra usage payment. Mallo hands this to the team.
 - "Your Aerolite payment didn't go through, so Aero can't run." Update your card in Settings › Account › Manage Billing…. See "Billing".
 - "Sign in to Claude in Settings › Providers" or "Sign in to ChatGPT in Settings › Providers." Connect that agent first.
 - "Powermove needs to install Claude Code first" (or Codex). Choose the Install button. This needs an internet connection.

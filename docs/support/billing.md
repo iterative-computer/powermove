@@ -43,15 +43,21 @@ Your plan stays active until the end of the period you paid for. Settings › Ac
 
 ## What happens if a payment fails?
 
-If a renewal payment fails, Settings › Account shows "Payment failed" and "Update your payment method to keep Aerolite running." While the payment is failed, Aero can't use credits. Aero says "Your Aerolite payment didn't go through, so Aero can't run. Update your card in Settings › Account › Manage Billing…" (earlier versions of the app say "You're out of Aerolite credits" instead).
+If a renewal payment fails, Settings › Account shows "Payment failed" and "Update your payment method to keep Aerolite running." While the payment is failed, Aero can't use credits or extra usage (your extra usage stays on your account). Aero says "Your Aerolite payment didn't go through, so Aero can't run. Update your card in Settings › Account › Manage Billing…" (earlier versions of the app say "You're out of Aerolite credits" instead).
 
 Update your card in Manage Billing…. When Stripe takes the payment, the new month's credits are added.
 
+## How do I buy extra usage?
+
+Choose Add Extra Usage… in Settings › Account, under Extra Usage. It needs an active Aerolite plan. Stripe Checkout opens in your browser, with packs of 1,000 credits for $5 (plus any tax), 1 to 20 packs at a time. It is a one-time payment, and the receipt comes from Stripe. Extra usage never expires. See "Plans and credits".
+
+If your plan isn't active and paid, the app says "Extra usage needs an active Aerolite plan."
+
 ## Can I get a refund?
 
-There is no written refund policy. Refund requests are handled by a person on the team. Mallo hands your request to the team, with your account email and what happened. Mallo can't promise a refund.
+There is no written refund policy. Refund requests are handled by a person on the team, for plans and extra usage alike. Mallo hands your request to the team, with your account email and what happened. Mallo can't promise a refund.
 
-Good to know: if a payment is refunded or disputed, the credits for that month are removed from your account.
+Good to know: if a plan payment is refunded or disputed, the credits for that month are removed from your account. If an extra usage payment is refunded (in full or in part) or disputed, your extra usage is paused until a person on the team has looked at it and settled your balance. Settings › Account says "Extra usage is paused while we look at a payment. Contact support." Your plan's monthly credits keep working meanwhile.
 
 ## I was charged twice
 
@@ -81,11 +87,11 @@ Deleting your Powermove Account cancels your Aerolite subscription in Stripe rig
 
 When you are signed in (open Help › Contact Support… in Powermove, or press Sign in on support.trypowermove.com, so Mallo knows it's you), Mallo can:
 
-- check your plan, its status, renewal or end date and your credits,
+- check your plan, its status, renewal or end date, your credits and your extra usage,
 - list your recent invoices with links to view, download or pay them,
 - send you a link to the Stripe Customer Portal, or to checkout for Aerolite, after you say yes,
 - undo a scheduled cancellation, after you say yes,
-- cancel Aerolite at the end of the period, or refund an invoice, once a person on the team approves it.
+- cancel Aerolite at the end of the period, refund an invoice, give you or adjust extra usage, or resume paused extra usage, once a person on the team approves it.
 
 Mallo never asks for your card details. On the website without signing in, Mallo can answer questions but can't see your account.
 

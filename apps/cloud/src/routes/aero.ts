@@ -44,9 +44,9 @@ export const aero = new Hono<Env>()
     if (edge && !edge.success) throw new V2Error(429, 'rate_limited', 60);
     const rate = await consume(c.var.data.db, 'aero_user', userId);
     if (!rate.ok) throw new V2Error(429, 'rate_limited', rate.retryAfterSeconds);
-    const { remainingNano, subscriptionId, period } = await spendable(c.var.data.db, userId, pricingOf(c.env).creditNanoUsd);
+    const { remainingNano, subscriptionId, period, refusal: empty } = await spendable(c.var.data.db, userId, pricingOf(c.env).creditNanoUsd);
     if (!subscriptionId || !period) throw new V2Error(402, await refusal(c.var.data.db, userId));
-    if (remainingNano <= 0) throw new V2Error(402, 'credits_exhausted');
+    if (remainingNano <= 0) throw new V2Error(402, empty);
     const parsed = ChatRequest.safeParse(await readJsonLimited(c, AERO_BODY_BYTES));
     if (!parsed.success) throw new V2Error(400, 'invalid_request');
     const request = parsed.data;

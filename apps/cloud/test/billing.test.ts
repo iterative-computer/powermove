@@ -26,6 +26,8 @@ test('a new account is Free: no plan, no credits, and the plans it can buy', asy
       expect(await billing(s)).toEqual({
         plan: null, status: null, cancelAtPeriodEnd: false, credits: { included: 0, used: 0, remaining: 0 }, period: null, daily: [],
         plans: [{ id: 'aerolite', name: 'Aerolite', priceCents: 999, credits: 1000 }],
+        extra: { remaining: 0, usable: false, paused: false },
+        extraUsagePack: { credits: 1000, priceCents: 500, maxQuantity: 20 },
       });
       // Aero isn't for sale yet: checkout refuses it.
       const aero = await s.request('/v2/billing/checkout', { json: { plan: 'aero' } });

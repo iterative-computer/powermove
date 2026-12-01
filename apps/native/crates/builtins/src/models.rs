@@ -930,7 +930,8 @@ impl Backend {
         // needs a plan; low credits (80%+ / 95%+); out of credits, the reset
         // day and the bigger plan.
         let (usage, billing) = self.native.agent_link.aero_usage();
-        let out = billing.as_ref().filter(|b| b.remaining == 0);
+        // Out only when extra usage is gone too.
+        let out = billing.as_ref().filter(|b| b.out_of_credits());
         let low = billing.as_ref().and_then(|b| {
             let w = b.low_credits()?;
             Some(json!({
@@ -949,6 +950,8 @@ impl Backend {
             "lowCredits": low,
             "outOfCredits": out.map(|b| json!({
                 "resets": b.resets().map(pm_agents::inference::short_day),
+                "extraUsage": b.extra_pack.is_some() && b.status == Some(pm_agents::inference::Status::Active)
+                    && !b.extra.is_some_and(|e| e.paused),
                 "upgrade": b.upgrade().map(|p| p.name.clone())}))});
         let needs_answer = session.needs_answer();
         // A docked panel fills its dock under the dock's own title; the

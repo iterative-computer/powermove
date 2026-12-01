@@ -129,8 +129,9 @@ export interface NativeFacts {
       level: "warning" | "critical";
       resets: string | null;
     } | null;
-    /** No credits left this period. */
-    outOfCredits?: { resets: string | null; upgrade: string | null } | null;
+    /** No credits left this period and no extra usage; `extraUsage` when it
+     *  can be bought (Settings › Account › Add Extra Usage…). */
+    outOfCredits?: { resets: string | null; upgrade: string | null; extraUsage?: boolean } | null;
   };
   /** The configured compatible model's display name for its menu heading. */
   connectedModelName?: string | null;

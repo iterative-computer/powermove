@@ -120,14 +120,16 @@ The pieces run on their own too: `bun run dev:stripe` (fake Stripe on :12111,
 webhooks to :8787), `bun run dev:ai` (simulator on :4010) and `bun run
 dev:local`; `.dev.vars.example` has the matching values. `bun run
 stripe:setup` creates the two products ("Powermove Aerolite", "Powermove
-Aero") and monthly prices by lookup key, once, against whatever
+Aero") and monthly prices, and the one-time extra usage pack (1,000 credits
+for $5; Checkout lets a person take 1 to 20), by lookup key, once, against whatever
 `STRIPE_SECRET_KEY` (and `STRIPE_API_BASE`, loopback only) name; it refuses a
 live key without `--live`.
 
 Billing secrets in production are Worker secrets: `STRIPE_SECRET_KEY`,
 `STRIPE_WEBHOOK_SECRET`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`. The Worker takes
 a plan only by its exact price id, `STRIPE_PRICE_AEROLITE` (and
-`STRIPE_PRICE_AERO`), never by lookup key or metadata; `local:billing` passes the
+`STRIPE_PRICE_AERO`), and extra usage only by `STRIPE_PRICE_EXTRA_USAGE`
+(without it extra usage isn't sold), never by lookup key or metadata; `local:billing` passes the
 ids `stripe:setup` prints. `STRIPE_API_BASE` and `AERO_*_BASE_URL` are honoured
 only on loopback hosts.
 
@@ -250,8 +252,8 @@ while any development setting is present or a required one is missing
    `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `DATABASE_URL`.
 2. **Vars set** (wrangler.jsonc or `--var`): `ENVIRONMENT=production`,
    `TURNSTILE_ENABLED=1`, a live `TURNSTILE_SITE_KEY`, `STRIPE_PRICE_AEROLITE`
-   (and `STRIPE_PRICE_AERO`) as the live price ids `stripe:setup --live`
-   printed, `AERO_GLOBAL_DAILY_USD` (250 in `wrangler.jsonc`, fallback 50) and `EMAIL_DAILY_LIMIT`
+   (and `STRIPE_PRICE_AERO`) and `STRIPE_PRICE_EXTRA_USAGE` as the live price ids `stripe:setup --live` printed, the webhook endpoint also
+   sending `checkout.session.async_payment_succeeded`, `AERO_GLOBAL_DAILY_USD` (250 in `wrangler.jsonc`, fallback 50) and `EMAIL_DAILY_LIMIT`
    (default 150, under the 200-message mail quota).
    `POSTHOG_KEY` is the desktop app's public PostHog project key
    (`apps/native/crates/telemetry`); set it with `wrangler secret put POSTHOG_KEY`

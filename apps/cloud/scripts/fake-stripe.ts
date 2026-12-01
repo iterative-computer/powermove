@@ -8,7 +8,9 @@
      /fail-renewal (the renewal payment fails), /end (a subscription set to cancel at period end ends);
    - `failRequests(/pattern/)`: REST calls whose `METHOD /path` matches answer 500 (a Stripe outage), until reset;
    - payments: every paid invoice has a payment intent and a charge (invoice payments list them), refunds
-     (charge.refunded), and controls for a dispute (charge.dispute.created), a voided or uncollectible invoice.
+     (charge.refunded), and controls for a dispute (charge.dispute.created), a voided or uncollectible invoice;
+   - one-time payments (Checkout in `payment` mode, extra usage): Pay makes a payment intent and its charge, line
+     items list the session's prices and quantities (`setQuantity` is the page's adjustable quantity), and `refundPayment` / `disputePayment` act on that charge.
 
    bun scripts/fake-stripe.ts [--port 12111] [--webhook http://localhost:8787/v2/stripe/webhook]
    Worker env: STRIPE_API_BASE=http://localhost:12111 STRIPE_SECRET_KEY=sk_test_fake STRIPE_WEBHOOK_SECRET=whsec_fake */
@@ -37,6 +39,11 @@ export interface FakeStripe {
   /** An open invoice voided, or marked uncollectible. */
   voidInvoice(invoiceId: string): Promise<void>;
   markUncollectible(invoiceId: string): Promise<void>;
+  /** The quantity a person picks on a Checkout page whose line item is adjustable. */
+  setQuantity(sessionId: string, quantity: number): void;
+  /** Refunds, or disputes, a paid one-time Checkout's payment. */
+  refundPayment(sessionId: string, amount?: number): Promise<void>;
+  disputePayment(sessionId: string): Promise<void>;
   /** Sends an event of any shape, signed (a test's own event). */
   emit(type: string, object: Obj): Promise<void>;
   /** REST calls whose `METHOD /path` matches answer 500 (Stripe down), until called with null. */
@@ -54,7 +61,7 @@ export interface FakeStripeOptions {
   webhookSecret?: string;
   /** Delivers a signed webhook somewhere other than a URL (tests hand it to the app directly). */
   deliver?: (payload: string, signature: string) => Promise<number>;
-  /** Creates the two Powermove prices at start (otherwise `bun run stripe:setup` does). */
+  /** Creates the Powermove prices at start, plans and extra usage packs (otherwise `bun run stripe:setup` does). */
   seedPrices?: boolean;
 }
 
@@ -113,8 +120,8 @@ export function startFakeStripe(options: FakeStripeOptions = {}): FakeStripe {
   function createPrice(params: Obj) {
     const price = {
       id: id('price'), object: 'price', active: true, currency: params.currency ?? 'usd', unit_amount: Number(params.unit_amount ?? 0),
-      product: params.product, lookup_key: params.lookup_key ?? null, metadata: params.metadata ?? {}, type: 'recurring',
-      recurring: { interval: params.recurring?.interval ?? 'month', interval_count: 1 }, tax_behavior: params.tax_behavior ?? 'unspecified', livemode: false, created: now(),
+      product: params.product, lookup_key: params.lookup_key ?? null, metadata: params.metadata ?? {}, type: params.recurring ? 'recurring' : 'one_time',
+      recurring: params.recurring ? { interval: params.recurring.interval ?? 'month', interval_count: 1 } : null, tax_behavior: params.tax_behavior ?? 'unspecified', livemode: false, created: now(),
     };
     state.prices.set(price.id, price);
     return price;
@@ -124,6 +131,8 @@ export function startFakeStripe(options: FakeStripeOptions = {}): FakeStripe {
       const product = createProduct(name, { plan });
       createPrice({ product: product.id, unit_amount: amount, lookup_key, metadata: { plan }, recurring: { interval: 'month' }, tax_behavior: 'exclusive' });
     }
+    const pack = createProduct('Powermove extra usage: 1,000 credits', { pack: 'extra_usage' });
+    createPrice({ product: pack.id, unit_amount: 500, lookup_key: 'powermove_extra_usage_1000', metadata: { pack: 'extra_usage' }, tax_behavior: 'exclusive' });
   }
   const priceByLookup = (key: string) => [...state.prices.values()].find(price => price.lookup_key === key && price.active);
 
@@ -170,6 +179,14 @@ export function startFakeStripe(options: FakeStripeOptions = {}): FakeStripe {
     if (session.status === 'complete') return session.success_url;
     const price = state.prices.get(session.line_items[0].price);
     if (!price) throw new Error('no such price');
+    if (session.mode === 'payment') {
+      const amount = session.line_items.reduce((total: number, item: Obj) => total + (state.prices.get(item.price)?.unit_amount ?? 0) * Number(item.quantity ?? 1), 0);
+      const charge = { id: id('ch'), object: 'charge', amount, amount_refunded: 0, currency: 'usd', customer: session.customer, payment_intent: id('pi'), paid: true, refunded: false, disputed: false, livemode: false, created: now() };
+      state.charges.set(charge.id, charge);
+      Object.assign(session, { status: 'complete', payment_status: 'paid', payment_intent: charge.payment_intent, amount_total: amount });
+      await emit('checkout.session.completed', session);
+      return session.success_url;
+    }
     const start = now() - Math.round(backdateDays * 86_400), end = addMonth(start);
     const sub = {
       id: id('sub'), object: 'subscription', customer: session.customer, status: 'active', cancel_at_period_end: false, cancel_at: null, canceled_at: null,
@@ -205,8 +222,9 @@ export function startFakeStripe(options: FakeStripeOptions = {}): FakeStripe {
     const start = Math.max(now(), item.current_period_start + 1), end = addMonth(start);
     item.current_period_start = start; item.current_period_end = end;
     const invoice = invoiceFor(sub, 'subscription_cycle', { start, end }, item.price.unit_amount, 'open');
-    await emit('invoice.payment_failed', invoice);
+    // As Stripe: the subscription is past due by the time either event is sent.
     sub.status = 'past_due';
+    await emit('invoice.payment_failed', invoice);
     await emit('customer.subscription.updated', sub);
   }
 
@@ -237,16 +255,25 @@ export function startFakeStripe(options: FakeStripeOptions = {}): FakeStripe {
     if (!charge) throw new Error('no payment for that invoice');
     return charge;
   };
-  async function refundCharge(charge: Obj) {
-    Object.assign(charge, { refunded: true, amount_refunded: charge.amount });
+  /** Refunds `amount` cents of a charge (all of what is left by default); Stripe sends charge.refunded for a
+      partial refund too, with `refunded` true only once all of it is. */
+  async function refundCharge(charge: Obj, amount = charge.amount - charge.amount_refunded) {
+    charge.amount_refunded = Math.min(charge.amount, charge.amount_refunded + amount);
+    charge.refunded = charge.amount_refunded >= charge.amount;
     await emit('charge.refunded', charge);
   }
   async function refund(invoiceId: string) { await refundCharge(chargeOf(invoiceId)); }
-  async function dispute(invoiceId: string) {
-    const charge = chargeOf(invoiceId);
+  async function disputeCharge(charge: Obj) {
     charge.disputed = true;
     await emit('charge.dispute.created', { id: id('dp'), object: 'dispute', amount: charge.amount, charge: charge.id, payment_intent: charge.payment_intent, status: 'needs_response', reason: 'fraudulent', livemode: false, created: now() });
   }
+  async function dispute(invoiceId: string) { await disputeCharge(chargeOf(invoiceId)); }
+  const paymentOf = (sessionId: string) => {
+    const intent = state.sessions.get(sessionId)?.payment_intent;
+    const charge = intent && [...state.charges.values()].find(entry => entry.payment_intent === intent);
+    if (!charge) throw new Error('no payment for that session');
+    return charge;
+  };
   async function closeInvoice(invoiceId: string, status: 'void' | 'uncollectible') {
     const invoice = state.invoices.get(invoiceId);
     if (!invoice) throw new Error('no such invoice');
@@ -280,7 +307,7 @@ export function startFakeStripe(options: FakeStripeOptions = {}): FakeStripe {
         if (!session) return error(404, 'no such session');
         const price = state.prices.get(session.line_items[0].price);
         const product = price && state.products.get(price.product);
-        return html('Checkout', `<h1>${escape(product?.name ?? 'Subscription')}</h1><div class="card"><p>$${((price?.unit_amount ?? 0) / 100).toFixed(2)} a month, plus tax</p><p class="muted">Billing address and tax ID would be collected here.</p><form method="post" action="/checkout/${session.id}/pay"><button type="submit">Pay</button></form><a class="button secondary" href="${escape(session.cancel_url)}">Cancel</a></div>`);
+        return html('Checkout', `<h1>${escape(product?.name ?? 'Subscription')}</h1><div class="card"><p>$${((price?.unit_amount ?? 0) / 100).toFixed(2)}${session.mode === 'payment' ? ' once' : ' a month'}, plus tax</p><p class="muted">Billing address and tax ID would be collected here.</p><form method="post" action="/checkout/${session.id}/pay"><button type="submit">Pay</button></form><a class="button secondary" href="${escape(session.cancel_url)}">Cancel</a></div>`);
       }
       if ((match = path.match(/^\/checkout\/(cs_\w+)\/pay$/)) && method === 'POST') {
         try { return Response.redirect(await pay(match[1]!), 303); } catch (e) { return error(400, (e as Error).message); }
@@ -397,6 +424,21 @@ export function startFakeStripe(options: FakeStripeOptions = {}): FakeStripe {
         await emit('checkout.session.expired', session);
         return Response.json(session);
       }
+      if (path === '/v1/checkout/sessions' && method === 'GET') {
+        const intent = url.searchParams.get('payment_intent');
+        const data = [...state.sessions.values()].filter(session => session.object === 'checkout.session' && (!intent || session.payment_intent === intent));
+        return Response.json(list(data, path));
+      }
+      if ((match = path.match(/^\/v1\/checkout\/sessions\/(cs_\w+)\/line_items$/)) && method === 'GET') {
+        const session = state.sessions.get(match[1]!);
+        if (!session) return error(404, 'no such session');
+        const data = session.line_items.map((item: Obj) => {
+          const price = state.prices.get(item.price);
+          const quantity = Number(item.quantity ?? 1);
+          return { id: id('li'), object: 'item', price, quantity, amount_total: (price?.unit_amount ?? 0) * quantity, currency: 'usd', description: state.products.get(price?.product)?.name ?? null };
+        });
+        return Response.json(list(data, path));
+      }
       if ((match = path.match(/^\/v1\/checkout\/sessions\/(cs_\w+)$/)) && method === 'GET') {
         const session = state.sessions.get(match[1]!);
         return session ? Response.json(session) : error(404, 'no such session');
@@ -413,7 +455,8 @@ export function startFakeStripe(options: FakeStripeOptions = {}): FakeStripe {
           id: sessionId, object: 'checkout.session', mode: form.mode, customer: form.customer, client_reference_id: form.client_reference_id ?? null,
           metadata: form.metadata ?? {}, subscription_data: form.subscription_data, line_items: form.line_items, success_url: form.success_url, cancel_url: form.cancel_url,
           automatic_tax: { enabled: form.automatic_tax?.enabled === 'true' }, billing_address_collection: form.billing_address_collection ?? null,
-          tax_id_collection: { enabled: form.tax_id_collection?.enabled === 'true' }, status: 'open', payment_status: 'unpaid', subscription: null,
+          tax_id_collection: { enabled: form.tax_id_collection?.enabled === 'true' }, status: 'open', payment_status: 'unpaid', subscription: null, payment_intent: null, amount_total: null,
+          payment_intent_data: form.payment_intent_data, allow_promotion_codes: form.allow_promotion_codes === 'true',
           url: `${base}/checkout/${sessionId}`, created: now(), expires_at: now() + 86_400, livemode: false,
         };
         state.sessions.set(sessionId, session);
@@ -433,6 +476,13 @@ export function startFakeStripe(options: FakeStripeOptions = {}): FakeStripe {
 
   return {
     url: base, deliveries, calls, failRequests: (pattern) => { failing = pattern; }, state, pay, renew, failRenewal, setCancelAtPeriodEnd, switchPlan, end, refund, dispute,
+    setQuantity: (sessionId, quantity) => {
+      const item = state.sessions.get(sessionId)?.line_items?.[0];
+      const range = item?.adjustable_quantity;
+      if (!item || range?.enabled !== 'true' || quantity < Number(range.minimum ?? 1) || quantity > Number(range.maximum ?? 99)) throw new Error('quantity not adjustable to that');
+      item.quantity = String(quantity);
+    },
+    refundPayment: (sessionId, amount) => refundCharge(paymentOf(sessionId), amount), disputePayment: (sessionId) => disputeCharge(paymentOf(sessionId)),
     voidInvoice: (invoiceId) => closeInvoice(invoiceId, 'void'), markUncollectible: (invoiceId) => closeInvoice(invoiceId, 'uncollectible'), emit,
     redeliver: async (eventId) => { const event = state.events.find(entry => entry.id === eventId); if (!event) throw new Error('no such event'); return send(event); },
     stop: async () => { await server.stop(true); },
