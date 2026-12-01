@@ -670,3 +670,43 @@ fn headless_handoff_refusal_keeps_server_alive() {
     assert!(pm_mcp::transport::has_running_host(&profile.0).unwrap());
     headless.shutdown();
 }
+
+#[test]
+fn legacy_headless_descriptor_without_role_is_stopped_but_non_mcp_process_is_untouched() {
+    use pm_mcp::transport::{HandoffOutcome, request_headless_handoff};
+    use std::time::Duration;
+
+    // 1. Legacy descriptor (no `role` field) owned by a same-user `--powermove-mcp` process.
+    let profile = Profile::new();
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let mut legacy_mcp = Command::new("python3")
+        .args(["-c", "import time; time.sleep(30)", "--powermove-mcp"])
+        .spawn()
+        .unwrap();
+    profile.write(&descriptor(legacy_mcp.id(), port));
+    assert_eq!(
+        request_headless_handoff(&profile.0, Duration::from_secs(2)).unwrap(),
+        HandoffOutcome::HandedOff
+    );
+    let status = legacy_mcp.wait().unwrap();
+    assert!(!status.success(), "legacy MCP process should be terminated");
+    assert!(!profile.descriptor().exists());
+
+    // 2. Legacy descriptor (no `role` field) owned by a non-MCP process (e.g. legacy GUI app)
+    //    must never be terminated.
+    let profile = Profile::new();
+    let mut gui_like = Command::new("python3")
+        .args(["-c", "import time; time.sleep(30)", "--gui"])
+        .spawn()
+        .unwrap();
+    profile.write(&descriptor(gui_like.id(), port));
+    assert_eq!(
+        request_headless_handoff(&profile.0, Duration::from_secs(2)).unwrap(),
+        HandoffOutcome::NoHeadlessHost
+    );
+    assert!(gui_like.try_wait().unwrap().is_none());
+    assert!(profile.descriptor().exists());
+    let _ = gui_like.kill();
+    let _ = gui_like.wait();
+}

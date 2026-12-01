@@ -171,6 +171,12 @@ impl ToolConnection for Connection {
     }
 }
 
+fn lock_holder_pid(profile: &std::path::Path) -> Option<u64> {
+    let bytes = std::fs::read(profile.join("store/library.lock")).ok()?;
+    let value: Value = serde_json::from_slice(&bytes).ok()?;
+    value["pid"].as_u64().filter(|pid| *pid > 0)
+}
+
 pub fn attach(kernel: &KernelHandle, profile: &std::path::Path) -> anyhow::Result<()> {
     match kernel
         .shell(ShellCall::AttachLibrary {
@@ -181,6 +187,14 @@ pub fn attach(kernel: &KernelHandle, profile: &std::path::Path) -> anyhow::Resul
         .wait()
     {
         Some(Ok(ShellReply::Library(pm_kernel::locks::OpenDecision::Writable))) => Ok(()),
+        Some(Ok(ShellReply::Library(pm_kernel::locks::OpenDecision::AsCopy(
+            pm_kernel::locks::CopyReason::Locked,
+        )))) => match lock_holder_pid(profile) {
+            Some(pid) => anyhow::bail!(
+                "The library is currently open in another Powermove process (PID {pid})."
+            ),
+            None => anyhow::bail!("The library is currently open in another Powermove process."),
+        },
         other => anyhow::bail!("Cannot attach isolated native library: {other:?}"),
     }
 }

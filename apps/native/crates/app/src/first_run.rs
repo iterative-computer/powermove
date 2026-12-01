@@ -2447,22 +2447,46 @@ impl Library {
 }
 /// Attach the app's native library, requesting a clean handoff if a headless
 /// `--powermove-mcp` host currently holds `library.lock` (including a startup
-/// race where a headless MCP host acquires the lock right before attach).
+/// race where a headless MCP host acquires the lock right before attach, or a
+/// legacy pre-handoff `--powermove-mcp` process left over from an older build).
 fn attach_with_handoff(kernel: &pm_kernel::KernelHandle, profile: &Path) -> Result<()> {
+    let retry_attach = |timeout: std::time::Duration| -> Result<()> {
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            match crate::mcp::attach(kernel, profile) {
+                Ok(()) => return Ok(()),
+                Err(_) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(25));
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    };
     match crate::mcp::attach(kernel, profile) {
         Ok(()) => Ok(()),
         Err(first) => {
-            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(250);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(1500);
             loop {
                 match pm_mcp::transport::request_headless_handoff(
                     profile,
                     std::time::Duration::from_secs(5),
                 ) {
                     Ok(pm_mcp::transport::HandoffOutcome::HandedOff) => {
-                        return crate::mcp::attach(kernel, profile);
+                        return retry_attach(std::time::Duration::from_secs(1));
                     }
                     Ok(pm_mcp::transport::HandoffOutcome::NoHeadlessHost) => {
+                        if let Ok(()) = crate::mcp::attach(kernel, profile) {
+                            return Ok(());
+                        }
                         if std::time::Instant::now() >= deadline {
+                            if pm_mcp::transport::stop_legacy_headless_lock_holder(
+                                profile,
+                                std::time::Duration::from_secs(2),
+                            )
+                            .unwrap_or(false)
+                            {
+                                return retry_attach(std::time::Duration::from_secs(1));
+                            }
                             return Err(first);
                         }
                         std::thread::sleep(std::time::Duration::from_millis(25));

@@ -2316,3 +2316,33 @@ fn a_new_project_never_lists_another_open_projects_media() {
         1
     );
 }
+
+#[test]
+fn locked_library_attach_reports_clean_user_facing_message() {
+    let root = tempfile::tempdir().unwrap();
+    let profile = root.path().join("profile");
+    let first = KernelActor::spawn(KernelConfig {
+        journal_root: Some(profile.join("journals")),
+        ..Default::default()
+    });
+    attach(&first.handle(), &profile).unwrap();
+
+    let second = KernelActor::spawn(KernelConfig {
+        journal_root: Some(profile.join("journals")),
+        ..Default::default()
+    });
+    let err = attach(&second.handle(), &profile)
+        .expect_err("a second kernel must fail when the library is already locked");
+    let message = err.to_string();
+    assert!(
+        message.contains("currently open in another Powermove process"),
+        "unexpected lock error: {message}"
+    );
+    assert!(
+        !message.contains("AsCopy(Locked)"),
+        "raw Rust Debug must not leak into user-facing details: {message}"
+    );
+
+    second.shutdown();
+    first.shutdown();
+}

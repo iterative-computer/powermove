@@ -854,9 +854,99 @@ impl Drop for LoopbackServer {
         self.shutdown();
     }
 }
+fn is_legacy_headless_mcp_process(pid: i32) -> bool {
+    if pid <= 0 || pid == std::process::id() as i32 {
+        return false;
+    }
+    unsafe extern "C" {
+        fn getuid() -> u32;
+    }
+    let my_uid = unsafe { getuid() };
+    let Ok(output) = std::process::Command::new("ps")
+        .args(["-ww", "-o", "uid=,args=", "-p", &pid.to_string()])
+        .output()
+    else {
+        return false;
+    };
+    if !output.status.success() {
+        return false;
+    }
+    let line = String::from_utf8_lossy(&output.stdout);
+    let mut parts = line.trim().split_whitespace();
+    let Some(uid_str) = parts.next() else {
+        return false;
+    };
+    let Ok(uid) = uid_str.parse::<u32>() else {
+        return false;
+    };
+    uid == my_uid && parts.any(|arg| arg == "--powermove-mcp")
+}
+
+fn pid_is_zombie(pid: i32) -> bool {
+    let Ok(output) = std::process::Command::new("ps")
+        .args(["-o", "state=", "-p", &pid.to_string()])
+        .output()
+    else {
+        return false;
+    };
+    output.status.success()
+        && String::from_utf8_lossy(&output.stdout)
+            .trim()
+            .starts_with('Z')
+}
+
+fn pid_has_exited(pid: i32) -> bool {
+    pid_is_dead(pid) || pid_is_zombie(pid)
+}
+
+fn terminate_legacy_headless_mcp(pid: i32, timeout: Duration) -> bool {
+    if !is_legacy_headless_mcp_process(pid) {
+        return false;
+    }
+    unsafe extern "C" {
+        fn kill(pid: i32, signal: i32) -> i32;
+    }
+    // SIGTERM = 15 on Darwin and Linux.
+    let _ = unsafe { kill(pid, 15) };
+    let deadline = std::time::Instant::now() + timeout;
+    while std::time::Instant::now() < deadline {
+        if pid_has_exited(pid) {
+            return true;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    pid_has_exited(pid)
+}
+
+/// Fallback when `store/library.lock` is held by a legacy pre-handoff
+/// `--powermove-mcp` process whose descriptor is missing or lacks `"role"`.
+/// Never touches a GUI app process (only same-UID processes with
+/// `--powermove-mcp` in argv).
+pub fn stop_legacy_headless_lock_holder(profile: &Path, timeout: Duration) -> Result<bool> {
+    let Ok(bytes) = std::fs::read(profile.join("store/library.lock")) else {
+        return Ok(false);
+    };
+    let Ok(record) = serde_json::from_slice::<Value>(&bytes) else {
+        return Ok(false);
+    };
+    let Some(pid) = record["pid"]
+        .as_u64()
+        .and_then(|n| i32::try_from(n).ok())
+        .filter(|p| *p > 0)
+    else {
+        return Ok(false);
+    };
+    if !terminate_legacy_headless_mcp(pid, timeout) {
+        return Ok(false);
+    }
+    let _ = has_running_host(profile);
+    Ok(true)
+}
+
 /// If a headless `--powermove-mcp` host currently owns this profile's MCP
-/// descriptor (`"role": "mcp-headless"`), ask it to flush, release
-/// `store/library.lock`, and remove its descriptor so the GUI app can attach.
+/// descriptor (`"role": "mcp-headless"`, or a legacy pre-role `--powermove-mcp`
+/// process), ask it to flush, release `store/library.lock`, and remove its
+/// descriptor so the GUI app can attach.
 pub fn request_headless_handoff(profile: &Path, timeout: Duration) -> Result<HandoffOutcome> {
     let directory = profile.join("mcp");
     if !directory.try_exists()? {
@@ -879,10 +969,35 @@ pub fn request_headless_handoff(profile: &Path, timeout: Duration) -> Result<Han
         let Ok(value) = serde_json::from_slice::<Value>(&bytes) else {
             return Ok(HandoffOutcome::NoHeadlessHost);
         };
-        if value["role"].as_str() != Some(HostRole::HeadlessMcp.as_str()) {
-            return Ok(HandoffOutcome::NoHeadlessHost);
+        match value["role"].as_str() {
+            Some(role) if role == HostRole::HeadlessMcp.as_str() => value,
+            None => {
+                // Legacy descriptor written by an older installed build before
+                // `role` existed: only stop it if its PID is a same-user
+                // `--powermove-mcp` process, never a GUI app.
+                let pid = value["pid"]
+                    .as_u64()
+                    .and_then(|n| i32::try_from(n).ok())
+                    .filter(|p| *p > 0);
+                drop(_publication);
+                if let Some(pid) = pid
+                    && terminate_legacy_headless_mcp(pid, timeout.min(Duration::from_secs(2)))
+                {
+                    if let Ok(_pub_lock) = descriptor_lock(&directory)
+                        && std::fs::read(&file)
+                            .ok()
+                            .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+                            .and_then(|v| v["pid"].as_u64())
+                            == Some(pid as u64)
+                    {
+                        let _ = std::fs::remove_file(&file);
+                    }
+                    return Ok(HandoffOutcome::HandedOff);
+                }
+                return Ok(HandoffOutcome::NoHeadlessHost);
+            }
+            _ => return Ok(HandoffOutcome::NoHeadlessHost),
         }
-        value
     };
     let token = descriptor["token"]
         .as_str()
