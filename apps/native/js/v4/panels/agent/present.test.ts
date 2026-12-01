@@ -88,10 +88,15 @@ test("consecutive calls share one group; prose and questions break it", () => {
   expect(group.label).toBe("2 tool calls");
   expect(group.status).toBe("partial");
   expect(group.meta).toBe("1 failed · 2s");
-  expect(group.summary).toBe("Inspected the project and ran commands");
+  expect(group.summary).toBe("Inspected the project · ran 1 command · 1 failed");
   const edits = rows[3]!;
   if (edits.kind !== "tools") throw new Error("edits");
-  expect(edits.files).toEqual(["b.ts", "c.ts"]);
+  expect(edits.summary).toBe("Edited 2 files");
+  // Each row: the harness's verb in the tense of where it is, and its target.
+  expect(group.details.map((d) => [d.verb, d.target])).toEqual([
+    ["Inspected the project", ""],
+    ["Ran", "ls"],
+  ]);
 });
 test("a finished turn folds its work; the running turn stays open under its timer", () => {
   const trace = { id: "t", durationMs: 150_000, steering: false };

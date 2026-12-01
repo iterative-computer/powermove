@@ -114,35 +114,6 @@ const strong: Style = {
   fontSize: t("typography.title"),
   fontWeight: t("typography.semibold_weight"),
 };
-/** A hairline chip in the code face (`data-pm-variant="code"`), cut in the
- * middle so a path keeps its start and its file name. The box is a `div`:
- * a text leaf draws no fill or edge. */
-const chipBox: Style = {
-  ...row,
-  background: t("colors.fill"),
-  borderWidth: t("metrics.border"),
-  borderColor: t("colors.hairline"),
-  borderRadius: t("metrics.inner_radius"),
-  paddingLeft: t("metrics.gap"),
-  paddingRight: t("metrics.gap"),
-  ...shrink,
-};
-const chipText: Style = {
-  fontSize: t("typography.minimum"),
-  color: t("colors.secondary"),
-  whiteSpace: "nowrap",
-  textOverflow: "middle",
-  ...shrink,
-};
-function Chip({ children }: { children: string; key?: string | number }) {
-  return (
-    <div style={chipBox}>
-      <text data-pm-variant="code" style={chipText}>
-        {children}
-      </text>
-    </div>
-  );
-}
 const citationChip: Style = {
   fontSize: t("typography.minimum"),
   color: t("colors.secondary"),
@@ -1733,13 +1704,11 @@ function UserMessageView({
   const files = Array.isArray(m.value.attachments) ? m.value.attachments : [];
   const citations = Array.isArray(m.value.citations) ? m.value.citations : [];
   const delivery =
-    m.value.delivery === "queued"
-      ? "Queued for next step"
-      : m.value.delivery === "steering"
-        ? "Steering"
-        : m.value.delivery === "failed"
-          ? "Couldn’t send"
-          : null;
+    m.value.delivery === "steering"
+      ? "Steering"
+      : m.value.delivery === "failed"
+        ? "Couldn’t send"
+        : null;
   const shown =
     text ||
     (files.length
@@ -2257,6 +2226,29 @@ const STATUS_WORD: Record<string, string> = {
   waiting: "Waiting",
   continued: "Continued",
 };
+/** A work row's leading column: one hit wide, so every row's words, the
+ * group's summary and an opened row's detail start on one edge. */
+const glyphColumn: Style = {
+  ...row,
+  width: t("metrics.hit"),
+  flexShrink: 0,
+};
+/** A disclosure's chevron: it springs a quarter turn as it opens. */
+function Chevron({ open }: { open: boolean }) {
+  return (
+    <div
+      metadata={{ symbol: "chevron.right", disclose: open }}
+      style={{
+        color: t("colors.muted"),
+        symbolSize: t("metrics.symbol_inline"),
+        flexShrink: 0,
+      }}
+    />
+  );
+}
+/** A run of tool calls: what they did, counted ("Ran 3 commands · edited 2
+ * files · 1 failed"); open, a row each. While the turn works the group is
+ * open and its newest row runs; done, it folds to its summary. */
 function Tools({
   r,
   send,
@@ -2274,11 +2266,14 @@ function Tools({
   const auto = live || r.details.some((d) => d.task && d.status === "error");
   const open = local.open[r.key] ?? auto;
   const headerless = r.toolCount === 0;
+  const running = r.status === "running";
   const details = (
     <div
       role="list"
       label="Tool activity details"
-      style={{ ...column, gap: t("metrics.gap") }}
+      // Opened by a press, the rows spring in under the summary.
+      metadata={headerless ? undefined : { reveal: true }}
+      style={column}
     >
       {r.details.map((d, i) => (
         <ToolLine
@@ -2289,85 +2284,71 @@ function Tools({
           local={local}
         />
       ))}
-      {r.files.length > 0 && !live && r.status !== "running" && (
-        <div
-          style={{
-            ...row,
-            flexWrap: "wrap",
-            gap: t("metrics.gap"),
-            paddingTop: t("metrics.gap"),
-          }}
-        >
-          {r.files.map((f) => (
-            <Chip key={f}>{f}</Chip>
-          ))}
-        </div>
-      )}
     </div>
   );
   if (headerless) return details;
   const word = r.status === "error" ? "Failed" : r.meta;
   return (
-    <div
-      role="group"
-      label={r.summary}
-      style={{ ...column, gap: t("metrics.gap") }}
-    >
-      <div style={row}>
-        <button
-          id={`${r.key}-work`}
-          role="button"
-          label={`${r.label}${word ? `, ${word}` : ""}`}
-          title={r.tooltip ?? r.summary}
-          aria-expanded={open}
-          tabIndex={0}
-          onClick={() => local.toggle(r.key, !open)}
+    <div role="group" label={r.summary} style={column}>
+      <button
+        id={`${r.key}-work`}
+        role="button"
+        label={`${r.summary}${word ? `, ${word}` : ""}`}
+        title={r.tooltip ?? r.summary}
+        aria-expanded={open}
+        tabIndex={0}
+        onClick={() => local.toggle(r.key, !open)}
+        metadata={{ hoverGroup: true, hoverStyle: { background: t("colors.hover") } }}
+        style={{
+          ...target,
+          ...row,
+          height: t("metrics.hit"),
+          paddingRight: t("metrics.gap"),
+          borderRadius: t("metrics.inner_radius"),
+        }}
+      >
+        <div style={glyphColumn}>
+          <Chevron open={open} />
+        </div>
+        <text
           style={{
-            ...target,
-            ...row,
-            gap: t("metrics.gap"),
-            height: t("metrics.hit"),
-            paddingRight: t("metrics.gap"),
-            borderRadius: t("metrics.inner_radius"),
+            ...quiet,
+            ...shrink,
+            whiteSpace: "nowrap",
+            textOverflow: "ellipsis",
+            color: t(running ? "colors.text" : "colors.secondary"),
           }}
         >
-          <div
-            metadata={{ symbol: open ? "chevron.down" : "chevron.right" }}
-            style={{
-              color: t("colors.muted"),
-              symbolSize: t("metrics.symbol_inline"),
-              flexShrink: 0,
-            }}
-          />
+          {r.summary}
+        </text>
+        <div style={{ flexGrow: 1 }} />
+        {word && (
           <text
             style={{
-              ...quiet,
-              color: t(
-                r.status === "running" ? "colors.text" : "colors.secondary",
-              ),
+              ...faint,
+              flexShrink: 0,
+              paddingLeft: t("metrics.gap"),
+              color: t(r.status === "error" ? "colors.danger" : "colors.muted"),
+              fontVariantNumeric: "tabular-nums",
             }}
           >
-            {r.status === "running" && r.toolCount ? `${r.label}…` : r.label}
+            {word}
           </text>
-          {word && (
-            <text
-              style={{
-                ...faint,
-                color: t(
-                  r.status === "error" ? "colors.danger" : "colors.muted",
-                ),
-                fontVariantNumeric: "tabular-nums",
-              }}
-            >
-              {word}
-            </text>
-          )}
-        </button>
-      </div>
+        )}
+      </button>
       {open && details}
     </div>
   );
 }
+/** The code face, small and quiet: a call or what it printed. */
+const codeText: Style = {
+  fontSize: t("typography.minimum"),
+  color: t("colors.secondary"),
+  lineHeight: t("typography.dense_leading"),
+};
+/** One tool call on one line: its glyph, what it did and on what, and how it
+ * ended (failed, with its exit code; or how long it took). Pressed, it opens
+ * to the whole call and what it printed. */
 function ToolLine({
   d,
   k,
@@ -2380,99 +2361,125 @@ function ToolLine({
   send: Send;
   local: Local;
 }) {
-  const expandable = !!d.output;
-  const auto =
-    (!!d.task && d.status === "error") ||
-    (d.kind === "thought" && d.status === "running");
+  const thought = d.kind === "thought";
+  const failed = d.status === "error";
+  const running = d.status === "running" && !thought;
+  // What the line can't hold: the whole call, its output, its exit code.
+  const call = !thought && !d.task && d.call && d.call.replace(/\s+/g, " ") !== d.target
+    ? d.call
+    : !thought && !d.task && d.call.length > 80
+      ? d.call
+      : "";
+  const expandable = thought
+    ? d.output.length > d.target.length
+    : !!(call || d.output || (failed && d.exitCode));
+  const auto = (!!d.task && failed) || (thought && d.status === "running");
   const open = expandable && (local.open[k] ?? auto);
-  const running = d.status === "running" && d.kind === "tool";
   const symbol =
     d.task && d.status !== "running"
       ? d.task.status === "cancelled"
         ? "stop.fill"
-        : d.status === "error"
+        : failed
           ? "xmark"
           : "checkmark"
-      : running
-        ? "circle.dotted"
-        : FAMILY_SYMBOL[d.family];
+      : FAMILY_SYMBOL[d.family];
+  const exit = failed && d.exitCode !== undefined && d.exitCode !== 0
+    ? `exit ${d.exitCode}`
+    : "";
   const word =
     STATUS_WORD[d.status] ??
     (d.task?.status === "cancelled"
       ? "Stopped"
       : d.task?.status === "waiting"
         ? "Waiting"
-        : d.span);
+        : running
+          ? ""
+          : d.span);
+  const status = [word, exit].filter(Boolean).join(" · ");
+  const code = !thought && !d.task && ["run", "read", "edit", "search"].includes(d.family);
   const line = (
     <>
-      {running && !open ? (
-        // A small spinner while the call runs (the kit's indeterminate row).
-        <UI.ProgressRow label={`${d.label} is running`}>{[]}</UI.ProgressRow>
-      ) : (
-        <div
-          metadata={{ symbol: open ? "chevron.down" : symbol }}
-          style={{
-            color: t(d.status === "error" ? "colors.danger" : "colors.muted"),
-            symbolSize: t("metrics.symbol_inline"),
-            flexShrink: 0,
-          }}
-        />
-      )}
-      <text style={{ ...quiet, color: t("colors.text"), flexShrink: 0 }}>
-        {d.label}
-      </text>
-      {d.detail &&
-        !(open && d.kind === "thought") &&
-        (d.kind === "thought" ? (
-          <text
-            style={{
-              ...faint,
-              ...shrink,
-              whiteSpace: "nowrap",
-              textOverflow: "ellipsis",
-            }}
-          >
-            {d.detail}
-          </text>
+      <div style={glyphColumn}>
+        {running ? (
+          // The call in flight: the kit's indeterminate spinner.
+          <UI.ProgressRow label={`${d.verb} is running`}>{[]}</UI.ProgressRow>
         ) : (
-          <Chip>{d.detail}</Chip>
-        ))}
+          <div
+            metadata={{ symbol }}
+            style={{
+              color: t(failed ? "colors.danger" : "colors.muted"),
+              symbolSize: t("metrics.symbol_inline"),
+              flexShrink: 0,
+            }}
+          />
+        )}
+      </div>
+      <text
+        style={{
+          ...quiet,
+          color: t(thought ? "colors.secondary" : "colors.text"),
+          flexShrink: 0,
+          paddingRight: t("space.xs"),
+        }}
+      >
+        {d.verb}
+      </text>
+      {d.target && !(open && thought) && (
+        <text
+          {...(code ? { "data-pm-variant": "code" } : {})}
+          style={{
+            ...(code ? codeText : faint),
+            ...shrink,
+            whiteSpace: "nowrap",
+            textOverflow: code && d.family !== "run" ? "middle" : "ellipsis",
+          }}
+        >
+          {d.target}
+        </text>
+      )}
       <div style={{ flexGrow: 1 }} />
-      {word && (
+      {status && (
         <text
           style={{
             ...faint,
-            color: t(d.status === "error" ? "colors.danger" : "colors.muted"),
+            color: t(failed ? "colors.danger" : "colors.muted"),
             flexShrink: 0,
+            paddingLeft: t("metrics.gap"),
             fontVariantNumeric: "tabular-nums",
           }}
         >
-          {word}
+          {status}
         </text>
       )}
     </>
   );
   const lineStyle: Style = {
     ...row,
-    gap: t("metrics.gap"),
     minHeight: t("metrics.hit"),
     paddingRight: t("metrics.gap"),
     borderRadius: t("metrics.inner_radius"),
   };
+  const well: Style = {
+    ...shrink,
+    background: t("colors.fill"),
+    borderRadius: t("metrics.inner_radius"),
+    padding: t("metrics.text_padding"),
+  };
   return (
     <div
       role="listitem"
-      label={`${d.label}${d.detail ? ` ${d.detail}` : ""}`}
-      style={{ ...column, gap: t("metrics.gap") }}
+      label={`${d.verb}${d.target ? ` ${d.target}` : ""}${status ? `, ${status}` : ""}`}
+      style={column}
     >
-      <div style={{ ...row, gap: t("metrics.gap") }}>
+      <div style={row}>
         {expandable ? (
           <button
             role="button"
-            label={d.label}
+            label={`${d.verb}${d.target ? ` ${d.target}` : ""}`}
             aria-expanded={open}
             tabIndex={0}
             onClick={() => local.toggle(k, !open)}
+            metadata={{ hoverGroup: true, hoverStyle: { background: t("colors.hover") } }}
             style={{ ...target, ...lineStyle, ...shrink, flexGrow: 1 }}
           >
             {line}
@@ -2483,7 +2490,7 @@ function ToolLine({
         {d.task && d.status === "running" && (
           <UI.PushButton
             label="Stop"
-            title={`Stop ${d.label}`}
+            title={`Stop ${d.verb}`}
             onClick={() => send({ type: "stopTask", id: d.rowId })}
           />
         )}
@@ -2495,34 +2502,45 @@ function ToolLine({
       )}
       {open && (
         <div
+          metadata={{ reveal: true }}
           style={{
+            ...column,
             ...shrink,
+            gap: t("metrics.gap"),
             marginLeft: t("metrics.hit"),
-            background:
-              d.kind === "thought" || d.task ? null : t("colors.fill"),
-            borderRadius: t("metrics.inner_radius"),
-            padding:
-              d.kind === "thought" || d.task ? null : t("metrics.text_padding"),
+            paddingBottom: t("metrics.gap"),
           }}
         >
-          <QuoteSource
-            id={d.sourceId}
-            text={
-              d.output.length > 6000
-                ? `${d.output.slice(0, 6000)}\n…`
-                : d.output
-            }
-            code={d.kind !== "thought" && !d.task}
-            style={
-              d.kind === "thought" || d.task
-                ? faint
-                : {
-                    fontSize: t("typography.minimum"),
-                    color: t("colors.secondary"),
-                    lineHeight: t("typography.dense_leading"),
-                  }
-            }
-          />
+          {thought || d.task ? (
+            <QuoteSource id={d.sourceId} text={d.output} style={faint} />
+          ) : (
+            <>
+              {call && (
+                <div style={well}>
+                  <QuoteSource id={d.sourceId} text={call} code style={codeText} />
+                </div>
+              )}
+              {d.output && (
+                <div style={well}>
+                  <QuoteSource
+                    id={d.sourceId}
+                    text={
+                      d.output.length > 6000
+                        ? `${d.output.slice(0, 6000)}\n…`
+                        : d.output
+                    }
+                    code
+                    style={codeText}
+                  />
+                </div>
+              )}
+              {exit && (
+                <text style={{ ...faint, color: t("colors.danger") }}>
+                  {`Exited with code ${d.exitCode}`}
+                </text>
+              )}
+            </>
+          )}
         </div>
       )}
     </div>
@@ -2802,49 +2820,78 @@ function Conversation({
       if (starting === "waiting") return null;
       const label = starting === "delayed" ? "Starting…" : e.label;
       return (
+        // Where the turn's "Worked for" will stand once it's done.
         <div
           key={e.key}
           role="status"
           label={label}
-          style={{ ...hairline, paddingBottom: t("metrics.inset") }}
+          style={{ ...row, height: t("metrics.hit") }}
         >
-          <text style={{ ...faint, fontVariantNumeric: "tabular-nums" }}>
+          <div style={glyphColumn}>
+            <UI.ProgressRow label={label}>{[]}</UI.ProgressRow>
+          </div>
+          <text style={{ ...quiet, fontVariantNumeric: "tabular-nums" }}>
             {label}
           </text>
         </div>
       );
     }
     if (e.kind === "work") {
+      // A finished turn's work, folded behind how long it took and what it
+      // did; pressed, the whole history opens in place.
       const open = local.open[e.key] ?? false;
       return (
         <div key={e.key} style={{ ...column, gap: t("metrics.agent_gap") }}>
           <button
             id={e.key}
             role="button"
-            label={e.label}
+            label={e.summary ? `${e.label}, ${e.summary}` : e.label}
             aria-expanded={open}
             tabIndex={0}
             onClick={() => local.toggle(e.key, !open)}
+            metadata={{ hoverGroup: true, hoverStyle: { background: t("colors.hover") } }}
             style={{
               ...target,
               ...row,
-              ...hairline,
-              gap: t("metrics.gap"),
-              paddingBottom: t("metrics.inset"),
+              height: t("metrics.hit"),
+              paddingRight: t("metrics.gap"),
+              borderRadius: t("metrics.inner_radius"),
             }}
           >
-            <text style={{ ...faint, fontVariantNumeric: "tabular-nums" }}>
+            <div style={glyphColumn}>
+              <Chevron open={open} />
+            </div>
+            <text
+              style={{
+                ...quiet,
+                flexShrink: 0,
+                fontVariantNumeric: "tabular-nums",
+              }}
+            >
               {e.label}
             </text>
-            <div
-              metadata={{ symbol: open ? "chevron.down" : "chevron.right" }}
-              style={{
-                color: t("colors.muted"),
-                symbolSize: t("metrics.symbol_inline"),
-              }}
-            />
+            {e.summary && (
+              <text
+                style={{
+                  ...faint,
+                  ...shrink,
+                  whiteSpace: "nowrap",
+                  textOverflow: "ellipsis",
+                  paddingLeft: t("metrics.gap"),
+                }}
+              >
+                {e.summary}
+              </text>
+            )}
           </button>
-          {open && e.items.map((m) => item(m))}
+          {open && (
+            <div
+              metadata={{ reveal: true }}
+              style={{ ...column, gap: t("metrics.agent_gap") }}
+            >
+              {e.items.map((m) => item(m))}
+            </div>
+          )}
         </div>
       );
     }
@@ -2865,6 +2912,280 @@ function Conversation({
       <Trail key={m.key} m={m} s={s} send={send} local={local} />
     );
   return <>{list.map(render)}</>;
+}
+
+// ── Queue ────────────────────────────────────────────────────────────────
+
+/** What Return does with the words in the composer while a turn runs. */
+export function returnHint(s: Snapshot, n: NativeFacts): string | null {
+  if (s.queue?.some((q) => q.editing)) return "Return saves this queued message";
+  if (s.runId === null || s.stopping || n.needsAnswer) return null;
+  if (steersNow(s, n)) return "Return steers this turn";
+  return "Return queues it for after this turn";
+}
+/** Return reaches the running turn now (else it joins the queue). */
+const steersNow = (s: Snapshot, n: NativeFacts) =>
+  s.runId !== null && n.steering === "live" && !s.queue?.length;
+/** A small text action in a queue row (Steer, Save). */
+function QueueAction({
+  label,
+  title,
+  onClick,
+  strong: emphasis,
+}: {
+  key?: string;
+  label: string;
+  title: string;
+  onClick: () => void;
+  strong?: boolean;
+}) {
+  return (
+    <button
+      role="button"
+      label={label}
+      title={title}
+      tabIndex={0}
+      onClick={onClick}
+      metadata={{ hoverGroup: true, hoverStyle: { background: t("colors.hover") } }}
+      style={{
+        ...target,
+        ...row,
+        flexShrink: 0,
+        justifyContent: "center",
+        height: t("metrics.hit"),
+        paddingLeft: t("metrics.gap"),
+        paddingRight: t("metrics.gap"),
+        borderRadius: t("metrics.inner_radius"),
+      }}
+    >
+      <text
+        style={{
+          ...quiet,
+          color: t(emphasis ? "colors.text" : "colors.secondary"),
+          ...(emphasis ? { fontWeight: t("typography.medium_weight") } : {}),
+        }}
+      >
+        {label}
+      </text>
+    </button>
+  );
+}
+/** A glyph-only action in a queue row (Edit, Remove). */
+function QueueIcon({
+  label,
+  title,
+  symbol,
+  onClick,
+}: {
+  key?: string;
+  label: string;
+  title: string;
+  symbol: string;
+  onClick: () => void;
+}) {
+  return (
+    <button
+      role="button"
+      label={label}
+      title={title}
+      tabIndex={0}
+      onClick={onClick}
+      metadata={{ symbol, hoverGroup: true, hoverStyle: { background: t("colors.hover") } }}
+      style={{
+        ...target,
+        ...row,
+        flexShrink: 0,
+        justifyContent: "center",
+        width: t("metrics.hit"),
+        height: t("metrics.hit"),
+        borderRadius: t("metrics.inner_radius"),
+        color: t("colors.secondary"),
+        symbolSize: t("metrics.symbol_inline"),
+      }}
+    />
+  );
+}
+/**
+ * Messages waiting for the turn to end, in the order they'll go, just above
+ * the composer. Each can be sent now (into the running turn where its
+ * harness takes a word mid-turn: Steer; else Send now, which restarts the
+ * turn with it), edited in the composer (it keeps its place) or removed.
+ */
+function Queue({
+  s,
+  n,
+  send,
+  submit,
+}: {
+  s: Snapshot;
+  n: NativeFacts;
+  send: Send;
+  submit: (action: Action) => void;
+}) {
+  const queue = s.queue ?? [];
+  const hint = returnHint(s, n);
+  if (!queue.length && !(hint && (s.draft.text.trim() || s.attachments.length)))
+    return null;
+  const editing = queue.some((q) => q.editing);
+  const draftEmpty = !s.draft.text && !s.attachments.length;
+  const working = s.runId !== null;
+  const live = working && n.steering === "live";
+  return (
+    <div
+      id="agent-queue"
+      role="group"
+      label="Queued messages"
+      style={{
+        ...column,
+        flexShrink: 0,
+        marginLeft: t("metrics.text_padding"),
+        marginRight: t("metrics.text_padding"),
+        marginBottom: t("metrics.gap"),
+      }}
+    >
+      {queue.length > 0 && (
+        <div
+          role="list"
+          label={`${queue.length} queued`}
+          metadata={{ reveal: true }}
+          style={{
+            ...column,
+            paddingTop: t("space.xs"),
+            paddingBottom: t("space.xs"),
+            background: t(n.presentation === "popover" ? "colors.raised" : "colors.floating"),
+            borderWidth: t("metrics.border"),
+            borderColor: t("colors.hairline"),
+            borderRadius: t("metrics.inner_radius"),
+          }}
+        >
+          {queue.map((q, i) => {
+            const first = q.text.split("\n")[0] ?? "";
+            const files = q.attachments
+              ? `${q.attachments} ${q.attachments === 1 ? "file" : "files"}`
+              : "";
+            return (
+              <div
+                key={q.id}
+                role="listitem"
+                label={`Queued ${i + 1}: ${first}${files ? `, ${files}` : ""}`}
+                style={{
+                  ...row,
+                  minHeight: t("metrics.row"),
+                  paddingLeft: t("metrics.gap"),
+                  paddingRight: t("space.xs"),
+                  gap: t("space.xs"),
+                }}
+              >
+                <text
+                  style={{
+                    ...faint,
+                    flexShrink: 0,
+                    width: t("metrics.symbol_panel"),
+                    fontVariantNumeric: "tabular-nums",
+                  }}
+                >
+                  {String(i + 1)}
+                </text>
+                <text
+                  style={{
+                    ...quiet,
+                    ...shrink,
+                    flexGrow: 1,
+                    whiteSpace: "nowrap",
+                    textOverflow: "ellipsis",
+                    color: t(q.editing ? "colors.muted" : "colors.text"),
+                  }}
+                >
+                  {q.editing ? "Editing in the composer…" : first}
+                </text>
+                {files && !q.editing && (
+                  <text style={{ ...faint, flexShrink: 0 }}>{files}</text>
+                )}
+                {q.editing ? (
+                  <>
+                    <QueueAction
+                      label="Cancel"
+                      title="Keep the queued message as it was"
+                      onClick={() => send({ type: "queueCancel" })}
+                    />
+                    <QueueAction
+                      label="Save"
+                      title="Save the composer's words in its place"
+                      strong
+                      onClick={() => send({ type: "queueSave" })}
+                    />
+                  </>
+                ) : (
+                  <>
+                    {!editing && draftEmpty && (
+                      <QueueIcon
+                        label="Edit"
+                        title="Edit in the composer"
+                        symbol="pencil"
+                        onClick={() => send({ type: "queueEdit", id: q.id })}
+                      />
+                    )}
+                    <QueueIcon
+                      label="Remove"
+                      title="Remove from the queue"
+                      symbol="xmark"
+                      onClick={() => send({ type: "queueRemove", id: q.id })}
+                    />
+                    {!editing && !n.needsAnswer && !s.stopping && (
+                      <QueueAction
+                        label={live ? "Steer" : "Send now"}
+                        title={
+                          live
+                            ? "Send to the agent now, in this turn"
+                            : working
+                              ? "Stop this turn and start again with it"
+                              : "Send it now"
+                        }
+                        strong
+                        onClick={() => send({ type: "queueSend", id: q.id })}
+                      />
+                    )}
+                  </>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      )}
+      {hint && (s.draft.text.trim() || s.attachments.length > 0 || editing) && (
+        <div
+          style={{
+            ...row,
+            gap: t("space.xs"),
+            paddingTop: queue.length ? t("space.xs") : null,
+            paddingLeft: t("metrics.gap"),
+          }}
+        >
+          <text
+            role="status"
+            style={{ ...faint, ...shrink, fontSize: t("typography.minimum") }}
+          >
+            {hint}
+          </text>
+          {steersNow(s, n) && (
+            // Or wait: the words go after this turn instead.
+            <QueueAction
+              label="Queue"
+              title="Send it after this turn instead"
+              onClick={() =>
+                submit({
+                  type: "submit",
+                  text: s.draft.text,
+                  queue: true,
+                  ...(s.draft.sent === undefined ? {} : { composerEpoch: s.draft.sent }),
+                })
+              }
+            />
+          )}
+        </div>
+      )}
+    </div>
+  );
 }
 
 // ── Composer ─────────────────────────────────────────────────────────────
@@ -3216,7 +3537,13 @@ function Composer({
     n.modelGroups,
     n.connectedModelName,
   ]);
-  const sendLabel = working ? "Send direction" : "Send";
+  const sendLabel = s.queue?.some((q) => q.editing)
+    ? "Save queued message"
+    : working && (s.queue?.length || n.steering !== "live")
+      ? "Queue message"
+      : working
+        ? "Send direction"
+        : "Send";
   // The shortcuts menu hangs from the composer, once per draft that asks
   // for it (the window's searchable menu); closing it unchosen leaves the
   // draft as typed.
@@ -3767,7 +4094,9 @@ export function AgentView({
     setStopPending(false);
     setSubmitting(true);
     const id = published.nextMessageId ?? `history:message-${published.rows.count}`;
-    const start = published.runId === null && !n.needsAnswer ? {
+    // A queued message being edited is saved in place: no new turn starts.
+    const editing = published.queue?.some((q) => q.editing) === true;
+    const start = published.runId === null && !n.needsAnswer && !editing ? {
       thread: published.threadId,
       baseDraft: published.draft.text,
       row: { id, commandId: id, value: obj(json({
@@ -4138,6 +4467,7 @@ export function AgentView({
             </text>
           </div>
         )}
+      {!setup && <Queue s={s} n={n} send={send} submit={submit} />}
       {!setup && (
         <Composer
           key={s.threadId}

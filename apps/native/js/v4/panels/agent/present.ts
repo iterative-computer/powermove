@@ -171,12 +171,6 @@ export function toolAction(toolName?: unknown): string {
     if (pattern.test(name)) return action;
   return `used ${name.replace(/[_-]+/g, " ")}`;
 }
-export function joinActions(actions: string[]): string {
-  if (actions.length === 0) return "used a tool";
-  if (actions.length === 1) return actions[0]!;
-  if (actions.length === 2) return `${actions[0]} and ${actions[1]}`;
-  return `${actions.slice(0, -1).join(", ")}, and ${actions.at(-1)}`;
-}
 const THREAD_LABELS: Record<string, string> = {
   thread_launch: "Started a thread",
   thread_send: "Messaged a thread",
@@ -198,6 +192,90 @@ export function thoughtLead(text: string): string {
 }
 const basename = (path: string) =>
   path.split(/[\\/]/).filter(Boolean).at(-1) ?? path;
+const capital = (text: string) => text.replace(/^./, (c) => c.toUpperCase());
+
+/** What a harness's own tool label says, while it runs and once it's done. */
+const VERBS: Record<string, [string, string]> = {
+  run: ["Running", "Ran"],
+  edit: ["Editing", "Edited"],
+  "edit notebook": ["Editing", "Edited"],
+  write: ["Writing", "Wrote"],
+  read: ["Reading", "Read"],
+  search: ["Searching", "Searched"],
+  "search web": ["Searching the web for", "Searched the web for"],
+  list: ["Listing", "Listed"],
+  fetch: ["Fetching", "Fetched"],
+  plan: ["Updating the plan", "Updated the plan"],
+  "view image": ["Viewing", "Viewed"],
+  wait: ["Waiting", "Waited"],
+};
+/** Tools whose generic label ("Get project state") reads better as what
+ * they did ("Inspected the project") once they're done. */
+const DOINGS = new Set<ToolFamily>([
+  "panel", "watch", "listen", "think", "image", "computer", "tool",
+]);
+/** A row's verb: the harness's label, in the tense of where the tool is. */
+export function toolVerb(step: Obj): string {
+  const running = step.status === "running";
+  const label = str(step.label).trim();
+  const known = VERBS[label.toLowerCase()];
+  if (known) return known[running ? 0 : 1];
+  const name = short(step.toolName);
+  const generic = !label || label.toLowerCase() === name.replace(/[_-]+/g, " ");
+  if (!running && generic && DOINGS.has(toolFamily(step.toolName)) && !THREAD_LABELS[name])
+    return capital(toolAction(step.toolName));
+  return settledLabel(step);
+}
+const searchesWeb = (toolName: unknown) =>
+  /^(web|browse|fetch|search$)|url/.test(short(toolName));
+/**
+ * What a run of tools did, counted as a person would say it: "Ran 3
+ * commands · edited 2 files · searched the web · 1 failed". Powermove's own
+ * tools keep their specific words ("inspected the project").
+ */
+export function workSummary(steps: Obj[]): string {
+  const counts = new Map<string, number>();
+  const files = new Set<string>();
+  let failed = 0;
+  for (const v of steps) {
+    if (v.kind !== "tool") continue;
+    if (v.status === "error") failed++;
+    const family = toolFamily(v.toolName);
+    const key =
+      family === "run" || family === "read" || family === "edit"
+        ? family
+        : family === "search"
+          ? searchesWeb(v.toolName) ? "web" : "search"
+          : v.outcome === "pending"
+            ? "started a transcription"
+            : toolAction(v.toolName);
+    counts.set(key, (counts.get(key) ?? 0) + 1);
+    if (family === "edit" && v.status !== "error")
+      for (const f of str(v.detail).split(/,\s*/))
+        if (f.trim()) files.add(basename(f.trim()));
+  }
+  const parts = [...counts].map(([key, n]) => {
+    const many = (one: string, other: string) => (n === 1 ? one : other);
+    switch (key) {
+      case "run":
+        return many("ran 1 command", `ran ${n} commands`);
+      case "read":
+        return many("read 1 file", `read ${n} files`);
+      case "edit": {
+        const f = files.size || n;
+        return f === 1 ? "edited 1 file" : `edited ${f} files`;
+      }
+      case "web":
+        return many("searched the web", `searched the web ${n} times`);
+      case "search":
+        return many("searched once", `searched ${n} times`);
+      default:
+        return key;
+    }
+  });
+  if (failed) parts.push(`${failed} failed`);
+  return capital(parts.join(" · "));
+}
 
 /** A tool's own words once it settles (a transcription still pending…). */
 function settledLabel(step: Obj): string {
@@ -224,6 +302,12 @@ export interface ToolDetail {
   output: string;
   family: ToolFamily;
   span: string;
+  /** The row's verb ("Ran", "Edited") and what it acted on, on one line. */
+  verb: string;
+  target: string;
+  /** The whole call (a long command), when the line says less. */
+  call: string;
+  exitCode?: number;
   task?: Obj;
   progress?: string;
 }
@@ -237,7 +321,6 @@ export interface ToolsRow {
   toolCount: number;
   meta: string;
   details: ToolDetail[];
-  files: string[];
   tooltip?: string;
 }
 export type Activity =
@@ -253,17 +336,6 @@ interface Step {
 function groupedToolRow(work: Step[]): ToolsRow {
   const steps = work.filter((s) => s.v.kind === "tool");
   const thoughts = work.filter((s) => s.v.kind === "thought");
-  const actions = [
-    ...new Set(
-      steps.map((s) =>
-        s.v.outcome === "pending"
-          ? "started a transcription"
-          : s.v.outcome === "needs-model"
-            ? "asked for a transcription model"
-            : toolAction(s.v.toolName),
-      ),
-    ),
-  ];
   const failedCount = steps.filter((s) => s.v.status === "error").length;
   const settled = steps.filter((s) => s.v.status !== "running").length;
   const thinking = thoughts.some((s) => s.v.live === true);
@@ -301,9 +373,7 @@ function groupedToolRow(work: Step[]): ToolsRow {
       : span
         ? `Thought for ${span}`
         : "Thought";
-  const summary = steps.length
-    ? joinActions(actions).replace(/^./, (c) => c.toUpperCase())
-    : label;
+  const summary = steps.length ? workSummary(steps.map((s) => s.v)) : label;
   const meta =
     status === "running"
       ? ""
@@ -330,6 +400,9 @@ function groupedToolRow(work: Step[]): ToolsRow {
           output: str(v.label),
           family: "think",
           span: "",
+          verb: live ? "Thinking" : each ? `Thought for ${each}` : "Thought",
+          target: thoughtLead(str(v.label)),
+          call: "",
         };
       }
       const name = short(v.toolName);
@@ -362,27 +435,20 @@ function groupedToolRow(work: Step[]): ToolsRow {
           .join("\n\n"),
         family: toolFamily(v.toolName),
         span: each,
+        verb: THREAD_LABELS[name] ?? toolVerb(v),
+        target:
+          str(thread.title) ||
+          str(v.subjectName) ||
+          (str(v.detail) && str(v.detail) !== str(v.toolName)
+            ? str(v.detail).replace(/\s+/g, " ")
+            : ""),
+        call:
+          str(v.detail) && str(v.detail) !== str(v.toolName) ? str(v.detail) : "",
+        ...(num(v.exitCode) !== undefined ? { exitCode: num(v.exitCode) } : {}),
         ...(task ? { task, progress: str(task.progress) } : {}),
       };
     })
     .filter((d) => !!d.label);
-  const files = [
-    ...new Set(
-      steps
-        .filter(
-          (s) =>
-            toolFamily(s.v.toolName) === "edit" &&
-            str(s.v.detail) &&
-            s.v.status !== "error",
-        )
-        .flatMap((s) =>
-          str(s.v.detail)
-            .split(/,\s*/)
-            .map((p) => basename(p.trim()))
-            .filter(Boolean),
-        ),
-    ),
-  ];
   const tooltip =
     status !== "running" && steps.length > 1
       ? [
@@ -406,7 +472,6 @@ function groupedToolRow(work: Step[]): ToolsRow {
     toolCount: steps.length,
     meta,
     details,
-    files,
     ...(tooltip ? { tooltip } : {}),
   };
 }
@@ -465,7 +530,7 @@ export interface Message {
 }
 export type Entry =
   | { kind: "message"; key: string; message: Message; pending?: boolean }
-  | { kind: "work"; key: string; label: string; items: Message[] }
+  | { kind: "work"; key: string; label: string; summary: string; items: Message[] }
   | { kind: "working"; key: string; label: string };
 
 // These messages were saved as errors by earlier desktop versions.
@@ -629,8 +694,8 @@ function fold(
  * did folds behind that row. The running turn stays open with its timer.
  */
 export function entries(s: Snapshot, list = messages(s)): Entry[] {
-  const queued = list.filter((message) => message.value.delivery === "queued");
-  if (queued.length) list = list.filter((message) => message.value.delivery !== "queued");
+  // Queued messages wait above the composer (`s.queue`), not in the thread.
+  list = list.filter((message) => message.value.delivery !== "queued");
   const out: Entry[] = [];
   const running = s.runId !== null;
   // A direction sent mid-run reads "Steering" until the agent shows anything
@@ -673,6 +738,9 @@ export function entries(s: Snapshot, list = messages(s)): Entry[] {
         grouped.durationMs === undefined
           ? "Work"
           : `Worked for ${workDuration(grouped.durationMs)}`,
+      summary: workSummary(
+        grouped.work.flatMap((m) => m.steps.map((row) => row.value as Obj)),
+      ),
       items: grouped.work,
     });
     grouped.reply.forEach(plain);
@@ -685,7 +753,6 @@ export function entries(s: Snapshot, list = messages(s)): Entry[] {
     const at = lastPrompt >= 0 ? lastPrompt + 1 : out.length;
     out.splice(at, 0, { kind: "working", key: "working", label });
   }
-  queued.forEach(plain);
   return out;
 }
 

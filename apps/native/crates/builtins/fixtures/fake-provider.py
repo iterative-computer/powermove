@@ -102,7 +102,7 @@ def working(turn):
         while STEERS:
             note = STEERS.pop(0)
             heard.append(note)
-            if think('You asked: ' + note + ' Adjusting the plan for that.'):
+            if think('You asked: "' + note + '". Adjusting the plan for that.'):
                 return
         kind = entry[0]
         if kind == 'think':

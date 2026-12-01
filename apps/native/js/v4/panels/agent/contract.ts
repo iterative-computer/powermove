@@ -39,6 +39,13 @@ export interface NativeResult {
   verificationError?: string;
   extensions?: ExtensionResult[];
 }
+export interface QueuedMessage {
+  id: string;
+  text: string;
+  attachments: number;
+  /** Its words are in the composer for an edit; Return saves it in place. */
+  editing: boolean;
+}
 export interface Snapshot {
   plan?: Json;
   result?: NativeResult | null;
@@ -50,6 +57,8 @@ export interface Snapshot {
   threads?: ThreadSummary[];
   runId: string | null;
   starting?: boolean;
+  /** Messages waiting for the turn to end, in sending order (shown above the composer). */
+  queue?: QueuedMessage[];
   nextMessageId?: string;
   phase: string;
   sendable: boolean;
@@ -144,6 +153,9 @@ export interface NativeFacts {
   loadingHistory: boolean;
   dropTarget: boolean;
   needsAnswer: boolean;
+  /** How the running turn takes a word now: its harness reads it mid-turn
+   *  (`live`), or the turn restarts with it (`restart`). None while idle. */
+  steering?: "live" | "restart" | null;
   keyboardFocus: "composer" | "conversation" | null;
   textSelected: boolean;
   hoverRow: string | null;
@@ -169,7 +181,7 @@ export type Action =
     }
   | { type: "focus"; focused: boolean }
   | { type: "key"; key: EventDetail; composerEpoch?: number }
-  | { type: "submit"; text?: string; composerEpoch?: number }
+  | { type: "submit"; text?: string; composerEpoch?: number; queue?: boolean }
   | {
       type:
         | "attach"
@@ -198,9 +210,13 @@ export type Action =
         | "openAttachment"
         | "openVisual"
         | "chooseSlash"
-        | "stopTask";
+        | "stopTask"
+        | "queueRemove"
+        | "queueEdit"
+        | "queueSend";
       id: string;
     }
+  | { type: "queueSave" | "queueCancel" }
   | { type: "disclose"; id: string; open: boolean }
   | { type: "setAccess"; access: Access }
   | { type: "setProvider"; provider: string; model?: string }

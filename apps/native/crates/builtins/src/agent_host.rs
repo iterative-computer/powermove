@@ -624,10 +624,10 @@ pub fn sends(action: &Value) -> bool {
             && action["key"]["composing"] != true
             && action["key"]["repeat"] != true
 }
-/// ⌥Return, or a submit that asks for it: queue behind the running turn
-/// even where the harness could take the words now.
+/// Queue (the line over the composer): behind the running turn, even where
+/// the harness could take the words now.
 pub fn asks_to_queue(action: &Value) -> bool {
-    action["key"]["altKey"] == true || action["type"] == "submit" && action["queue"] == true
+    action["type"] == "submit" && action["queue"] == true
 }
 /// How the running turn takes a word now: `live` (the harness reads it
 /// mid-turn), `restart` (the turn stops and starts again with it), or none.
