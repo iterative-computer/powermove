@@ -216,6 +216,10 @@ const DOINGS = new Set<ToolFamily>([
 ]);
 /** A row's verb: the harness's label, in the tense of where the tool is. */
 export function toolVerb(step: Obj): string {
+  // What the call came to (a model is needed, a transcription runs on)
+  // outranks what the tool would have done.
+  if (step.outcome === "pending" || step.outcome === "needs-model")
+    return settledLabel(step);
   const running = step.status === "running";
   const label = str(step.label).trim();
   const known = VERBS[label.toLowerCase()];
@@ -248,7 +252,9 @@ export function workSummary(steps: Obj[], failures = true): string {
           ? searchesWeb(v.toolName) ? "web" : "search"
           : v.outcome === "pending"
             ? "started a transcription"
-            : toolAction(v.toolName);
+            : v.outcome === "needs-model"
+              ? "needs a transcription model"
+              : toolAction(v.toolName);
     counts.set(key, (counts.get(key) ?? 0) + 1);
     if (family === "edit" && v.status !== "error")
       for (const f of str(v.detail).split(/,\s*/))
