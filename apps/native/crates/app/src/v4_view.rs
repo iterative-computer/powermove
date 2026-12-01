@@ -6885,6 +6885,28 @@ impl SurfaceView {
             }
             Kit::Secure | Kit::Anchored { .. } | Kit::None => {}
         }
+        // Opened content springs in where it stands: from clear and a gap
+        // above its place, once, as the disclosure opens it.
+        if node.reveal {
+            let amount = {
+                let mut values = self.motion.values.borrow_mut();
+                let value = values.entry(node.id | REVEAL_KEY).or_insert_with(|| {
+                    let mut value = pm_design::motion::Animated::unit(0.);
+                    value.to(1., t.spring(pm_design::motion::Preset::Enter));
+                    value
+                });
+                if value.moving() {
+                    window.request_animation_frame();
+                }
+                value.get().clamp(0., 1.)
+            };
+            if amount < 1. {
+                element = element
+                    .opacity(amount)
+                    .relative()
+                    .top(px((amount - 1.) * t.metrics.gap));
+            }
+        }
         // A symbol leading a line of text stands in the text's leading
         // inset, level with its first line; the words keep the width and
         // wrap under themselves (a row would keep them on one line).
@@ -6906,7 +6928,7 @@ impl SurfaceView {
             };
             // A chevron whose menu is open turns to point up, on a spring
             // a second press interrupts.
-            let degrees = node.turn.map_or(0., |up| {
+            let degrees = node.turn.or(node.disclose).map_or(0., |up| {
                 // Its own key: the same chevron may also be a pill's reveal.
                 let key = node.id | TURN_KEY;
                 let spring = t.spring(pm_design::motion::Preset::Layout);
@@ -6925,7 +6947,11 @@ impl SurfaceView {
                 {
                     window.request_animation_frame();
                 }
-                pm_shell::pill::turn_degrees(amount)
+                if node.disclose.is_some() {
+                    pm_shell::pill::turn_degrees(amount / 2.)
+                } else {
+                    pm_shell::pill::turn_degrees(amount)
+                }
             });
             let glyph = pm_shell::symbol::symbol_turned(
                 symbol,
@@ -7206,6 +7232,8 @@ fn file_drop(paths: &[std::path::PathBuf], alt: bool) -> EventDetail {
 const TURN_KEY: Id = 1 << 62;
 /// Marks a split pill part's lit (brightening) value in the motion values.
 const LIT_KEY: Id = 1 << 61;
+/// Marks a revealed node's spring-in value in the motion values.
+const REVEAL_KEY: Id = 1 << 60;
 
 /// A token colour as GPUI holds it, back to 0xRRGGBB.
 fn ink_of(color: Hsla) -> u32 {

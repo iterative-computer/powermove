@@ -88,10 +88,15 @@ test("consecutive calls share one group; prose and questions break it", () => {
   expect(group.label).toBe("2 tool calls");
   expect(group.status).toBe("partial");
   expect(group.meta).toBe("1 failed · 2s");
-  expect(group.summary).toBe("Inspected the project and ran commands");
+  expect(group.summary).toBe("Inspected the project · ran 1 command");
   const edits = rows[3]!;
   if (edits.kind !== "tools") throw new Error("edits");
-  expect(edits.files).toEqual(["b.ts", "c.ts"]);
+  expect(edits.summary).toBe("Edited 2 files");
+  // Each row: the harness's verb in the tense of where it is, and its target.
+  expect(group.details.map((d) => [d.verb, d.target])).toEqual([
+    ["Inspected the project", ""],
+    ["Ran", "ls"],
+  ]);
 });
 test("a finished turn folds its work; the running turn stays open under its timer", () => {
   const trace = { id: "t", durationMs: 150_000, steering: false };
@@ -274,4 +279,39 @@ test("model ids read as names, never with a pm/ or provider prefix", () => {
   expect(modelDisplayName("llama3")).toBe("llama3");
   const error = presentError("model pm/anthropic/claude-opus-5-5 is not available on your plan");
   expect(error.message.includes("pm/")).toBe(false);
+});
+test("a stopped turn folds whole behind “Stopped after”", () => {
+  const trace = { id: "t", durationMs: 8_000, steering: false, stopped: true };
+  const rows = [
+    step("history:u", { role: "user", text: "Go" }),
+    step("history:t/step-0:c", { kind: "tool", toolName: "bash", label: "Run", detail: "ls", status: "done" }, trace),
+  ];
+  const list = entries(withRows(rows).snapshot);
+  expect(list.map((e) => e.kind)).toEqual(["message", "work"]);
+  const work = list[1]!;
+  if (work.kind !== "work") throw new Error("work");
+  expect(work.label).toBe("Stopped after 8s");
+  expect(work.summary).toBe("Ran 1 command");
+  // An error after it (a later send that failed) doesn't unsay the stop.
+  const after = entries(
+    withRows([...rows, step("history:e", { role: "assistant", error: true, text: "Overloaded" })]).snapshot,
+  );
+  expect(after.find((e) => e.kind === "work")).toMatchObject({ label: "Stopped after 8s" });
+});
+test("folded, a turn keeps the person's steers in view, in order", () => {
+  const trace = (id: string) => ({ id, durationMs: 9_000, steering: id !== "t3" });
+  const rows = [
+    step("history:u", { role: "user", text: "Go" }),
+    step("history:t1/step-0:c", { kind: "tool", toolName: "bash", label: "Run", detail: "ls", status: "done" }, trace("t1")),
+    step("history:s1", { role: "user", text: "Keep the logo still", steering: true }),
+    step("history:t2/step-0:c", { kind: "tool", toolName: "bash", label: "Run", detail: "rg", status: "done" }, trace("t2")),
+    step("history:s2", { role: "user", text: "Then export a draft", steering: true }),
+    step("history:t3/step-0:c", { kind: "tool", toolName: "bash", label: "Run", detail: "bun test", status: "done" }, trace("t3")),
+    step("history:t3/step-1:a", { kind: "text", text: "Done." }, trace("t3")),
+  ];
+  const list = entries(withRows(rows).snapshot);
+  const work = list.find((e) => e.kind === "work");
+  if (work?.kind !== "work") throw new Error("work");
+  expect(work.said.map((m) => m.value.text)).toEqual(["Keep the logo still", "Then export a draft"]);
+  expect(work.summary).toBe("Ran 3 commands");
 });

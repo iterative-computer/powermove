@@ -784,19 +784,12 @@ impl Client {
         if method_is(m, "item/reasoning/textDelta")
             || method_is(m, "item/reasoning/summaryTextDelta")
         {
+            // A delta is a fragment of a thought ("what", "that."): the
+            // thought row streams it; the run's step comes from whole things.
             e.trace(
                 &id,
                 json!({"kind":"thought","text":crate::trace::fragment(&p["delta"])}),
             );
-            if method_is(m, "item/reasoning/summaryTextDelta") {
-                e.progress(
-                    &id,
-                    text(p, "delta")
-                        .split_whitespace()
-                        .collect::<Vec<_>>()
-                        .join(" "),
-                );
-            }
             return;
         }
         if method_is(m, "item/started") || method_is(m, "item/completed") {
@@ -978,7 +971,14 @@ pub(crate) fn tool_trace(item: &Value, end: bool) -> Option<Value> {
         item["status"].as_str(),
         Some("failed" | "error" | "declined")
     );
-    let raw = if failed {
+    // A failed command's output is what says why (a test's failure).
+    let printed = item
+        .get("aggregatedOutput")
+        .or_else(|| item.get("aggregated_output"))
+        .filter(|v| v.as_str().is_some_and(|s| !s.trim().is_empty()));
+    let raw = if failed && let Some(printed) = printed {
+        printed.clone()
+    } else if failed {
         // An MCP tool's own error text arrives as its result.
         ["error", "result", "status"]
             .into_iter()
@@ -1017,6 +1017,14 @@ pub(crate) fn tool_trace(item: &Value, end: bool) -> Option<Value> {
     let mut v = json!({"kind":"tool-end","itemId":id,"isError":failed});
     if !output.is_empty() {
         v["output"] = json!(output);
+    }
+    // A command's exit status, which its row shows when it isn't 0.
+    if let Some(code) = item
+        .get("exitCode")
+        .or_else(|| item.get("exit_code"))
+        .and_then(Value::as_i64)
+    {
+        v["exitCode"] = json!(code);
     }
     Some(v)
 }
@@ -1096,4 +1104,20 @@ fn a_failed_mcp_call_keeps_the_tools_own_error_text() {
     assert_eq!(end["output"], text);
     let bare = serde_json::json!({"id":"c2","type":"mcpToolCall","tool":"x","status":"failed"});
     assert_eq!(tool_trace(&bare, true).unwrap()["output"], "failed");
+}
+
+#[cfg(test)]
+#[test]
+fn a_failed_command_keeps_what_it_printed_and_its_exit_code() {
+    let item = json!({"id":"c","type":"commandExecution","command":"bun test",
+        "status":"failed","aggregatedOutput":"1 fail\n  at a.test.ts:3","exitCode":1});
+    let end = tool_trace(&item, true).unwrap();
+    assert_eq!(end["isError"], true);
+    assert_eq!(end["exitCode"], 1);
+    assert!(end["output"].as_str().unwrap().contains("1 fail"));
+    // With nothing printed, the failure still says so.
+    let silent = json!({"id":"c","type":"commandExecution","status":"failed","exitCode":2});
+    let end = tool_trace(&silent, true).unwrap();
+    assert_eq!(end["output"], "failed");
+    assert_eq!(end["exitCode"], 2);
 }

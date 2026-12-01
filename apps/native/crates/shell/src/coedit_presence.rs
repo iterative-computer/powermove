@@ -56,9 +56,19 @@ pub(super) fn title(text: &str, size: f64, color: &NSColor) -> Retained<NSAttrib
     }
 }
 
+/// The run's state, or its whole current step while it works (never a
+/// fragment of streaming words: `Session::live_step`).
 fn copy(status: &AgentStatus) -> &str {
     if !status.working {
-        status.undo_feedback.unwrap_or("Done")
+        status.undo_feedback.unwrap_or(if status.failed {
+            "Needs attention"
+        } else if status.stopped {
+            "Stopped"
+        } else {
+            "Done"
+        })
+    } else if status.attention {
+        "Needs your answer"
     } else if status.paused {
         "Paused · ⇧⌘. to resume"
     } else if status.held {

@@ -1887,6 +1887,8 @@ fn stopped_turn_after_text_keeps_only_the_streamed_reply() {
     assert_eq!(reply["role"], "trace");
     assert_eq!(reply["steps"].as_array().unwrap().len(), 1);
     assert_eq!(reply["steps"][0]["text"], "I found the opening shot.");
+    // Its work says it was stopped (no filler row).
+    assert_eq!(reply["stopped"], true);
 }
 
 #[test]
