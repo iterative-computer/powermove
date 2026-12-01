@@ -573,6 +573,9 @@ pub struct GizmoSurface {
     busy: bool,
     /// The oldest pointer event behind the queued drag steps (`Host::input`).
     step_input: Option<f64>,
+    /// When the drag's outline last reached the viewer (main trace only),
+    /// for the box-to-picture lead the trace reports per step.
+    box_at: Option<f64>,
     latest: u64,
     /// Single-flight guard for background `reread` tasks so rapid ticks/clicks
     /// never pile up concurrent reads on the GCD thread pool.
@@ -1296,6 +1299,7 @@ impl GizmoSurface {
             gesture: None,
             busy: false,
             step_input: None,
+            box_at: None,
             latest: 0,
             reread_out: false,
             reread_again: false,
@@ -1787,6 +1791,9 @@ impl GizmoSurface {
         };
         self.host.marks(marks, cx);
         self.host.overlay(lines, Some(at), cx);
+        if crate::diag::enabled() && self.drag.as_ref().is_some_and(|d| d.active) {
+            self.box_at = Some(pm_engine_service::trace::now());
+        }
     }
     fn to_comp(&self, position: Point<Pixels>, frame: ViewFrame) -> [f64; 2] {
         let at = position - frame.origin;
@@ -3094,6 +3101,7 @@ impl GizmoSurface {
         }
         let (kernel, project, gesture) = (self.kernel.clone(), self.project.clone(), self.gesture);
         let (started, kind) = (std::time::Instant::now(), job.kind());
+        let box_at = matches!(job, Job::Step(..)).then(|| self.box_at.take()).flatten();
         let camera_transact = matches!(&job, Job::Transact("Fly Camera" | "Move Camera", ..));
         crate::interaction_work::submit!(cx, async move |this, cx| {
             let (result, point_history) = cx
@@ -3166,9 +3174,10 @@ impl GizmoSurface {
                     (result, None)
                 })
                 .await;
-            crate::diag::line(
-                serde_json::json!({"gizmo": kind, "ms": started.elapsed().as_secs_f64() * 1000.}),
-            );
+            crate::diag::line(serde_json::json!({
+                "gizmo": kind, "ms": started.elapsed().as_secs_f64() * 1000.,
+                "revision": result.as_ref().ok().map(|a| a.revision), "box_at": box_at,
+            }));
             let _ = this.update(cx, |s, cx| {
                 s.busy = false;
                 if kind == "vector" || kind == "undo" {
