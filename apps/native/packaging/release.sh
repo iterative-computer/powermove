@@ -78,7 +78,7 @@ app)
   fi
   package bundle --executable "$release/powermove-native" --destination "$app" \
     --channel "$channel" --version "$PM_RELEASE_VERSION" --build "$PM_RELEASE_VERSION" \
-    "${sparkle[@]}" \
+    ${sparkle[@]+"${sparkle[@]}"} \
     --transcribe-runtime "$PM_TRANSCRIBE_RUNTIME" \
     ${PM_CLAUDE_RUNTIME:+--claude-runtime "$PM_CLAUDE_RUNTIME"} \
     ${PM_CODEX_VENDOR:+--codex-vendor "$PM_CODEX_VENDOR"} \
