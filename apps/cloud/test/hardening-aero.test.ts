@@ -55,22 +55,65 @@ test('4. requests are bounded: message count, tool schema size and depth', async
     } finally { await s.stop(); }
   }));
 
-test('3. images: decoded from their own header; undecodable, unsupported, oversized or too many are refused', async () =>
+test('3. images: decoded from their own header; undecodable, unsupported or oversized are refused with their reason', async () =>
   withData(async (data) => {
     const s = await stack(data);
     try {
       await subscribe(s);
       const ask = (content: unknown[]) => chat(s, { model: 'anthropic/claude-sonnet-5-5', max_completion_tokens: 2_000, messages: [{ role: 'user', content: [{ type: 'text', text: 'look' }, ...content] }] });
-      expect((await ask([image('AAAAAAAA')])).status).toBe(400);
-      expect((await ask([image(Buffer.from('BM fake bitmap').toString('base64'), 'image/png')])).status).toBe(400);
-      expect((await ask([image(png(9000, 10))])).status).toBe(400);
-      expect((await ask(Array.from({ length: 21 }, () => image(png(10, 10))))).status).toBe(400);
+      const reason = async (response: Response) => { expect(response.status).toBe(400); return ((await response.json()) as { error: { reason: string } }).error.reason; };
+      expect(await reason(await ask([image('AAAAAAAA')]))).toBe('image_undecodable');
+      expect(await reason(await ask([image(Buffer.from('BM fake bitmap').toString('base64'), 'image/png')]))).toBe('image_undecodable');
+      expect(await reason(await ask([image(png(9000, 10))]))).toBe('image_too_large');
       expect(s.ai.requests).toHaveLength(0);
       // A real one goes, typed by its header (not by what the client claimed).
       const ok = await ask([image(png(400, 300), 'image/webp')]);
       expect(ok.status).toBe(200);
       await ok.text();
       expect(JSON.stringify(s.ai.requests[0]!.body)).toContain('"media_type":"image/png"');
+    } finally { await s.stop(); }
+  }));
+
+/** The provider request's images, in order, by their pixel width (each test image has its own width). */
+const sentWidths = (body: unknown) => [...JSON.stringify(body).matchAll(/iVBORw0KGgoAAAANSUhEUg([A-Za-z0-9+/]{8})/g)].map(m => Buffer.from(`iVBORw0KGgoAAAANSUhEUg${m[1]}`, 'base64').readUInt32BE(16));
+
+test('3. a long visual thread (PM w181): past 20 images, its newest 20 go and older ones become a note, so the thread goes on', async () =>
+  withData(async (data) => {
+    const s = await stack(data);
+    try {
+      await subscribe(s);
+      // The shape Aero sent when the owner's turn was refused with 400 invalid_request: a GPT thread at medium effort
+      // whose look tool calls answered with frames (1, 5, 2 in its first turn; 5, 5, 4 in its second, after a steer),
+      // each batch as a user message after its tool result: 22 images in all. Synthetic content, same structure.
+      let width = 100;
+      const look = (count: number) => [
+        { role: 'assistant', content: [], tool_calls: [{ id: `call_${width}`, type: 'function', function: { name: 'look', arguments: '{"op":"frames"}' } }] },
+        { role: 'tool', tool_call_id: `call_${width}`, content: `rendered ${count}` },
+        { role: 'user', content: [{ type: 'text', text: 'Frames' }, ...Array.from({ length: count }, () => image(png(width++, 10)))] },
+      ];
+      const thread = [
+        { role: 'system', content: 'You are Aero.' },
+        { role: 'user', content: 'Project at session start\n{}\n\nadd a text' },
+        ...look(1), { role: 'user', content: 'a steer' }, ...look(5), ...look(2),
+        { role: 'assistant', content: 'Done.' },
+        { role: 'user', content: 'Project updates\n{}\n\nanother change' },
+        ...look(5), { role: 'user', content: 'another steer' },
+        { role: 'assistant', content: [], reasoning_details: [{ type: 'reasoning.aero', provider: 'openai', text: '', metadata: {} }], tool_calls: [{ id: 'call_edit', type: 'function', function: { name: 'edit', arguments: '{}' } }] },
+        { role: 'tool', tool_call_id: 'call_edit', content: '{"ok":true}' },
+        ...look(5), ...look(4),
+      ];
+      const tools = [{ type: 'function', function: { name: 'look', parameters: { type: 'object', properties: {} } } }, { type: 'function', function: { name: 'edit', parameters: { type: 'object', properties: {} } } }];
+      const response = await chat(s, { model: 'openai/gpt-6.2-sol', reasoning_effort: 'medium', stream_options: { include_usage: true }, tools, messages: thread });
+      expect(response.status).toBe(200);
+      await response.text();
+      const body = s.ai.requests[0]!.body;
+      // The two oldest images (100, 101) are left out; the newest 20 (102…121) go, in order.
+      expect(sentWidths(body)).toEqual(Array.from({ length: 20 }, (_, i) => 102 + i));
+      expect(JSON.stringify(body).split('An earlier image was left out').length - 1).toBe(2);
+      // Try Again: the same thread with one more turn still goes.
+      const again = await chat(s, { model: 'openai/gpt-6.2-sol', reasoning_effort: 'medium', tools, messages: [...thread, { role: 'user', content: 'Try again' }] });
+      expect(again.status).toBe(200);
+      await again.text();
     } finally { await s.stop(); }
   }));
 

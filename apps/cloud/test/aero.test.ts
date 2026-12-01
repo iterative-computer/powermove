@@ -75,16 +75,21 @@ test('402 at zero credits: Free accounts and spent plans', async () =>
     } finally { await s.stop(); }
   }));
 
-test('bad requests answer codes, never text; the rate limit answers 429', async () =>
+test('bad requests answer codes (and a reason code), never text; the rate limit answers 429', async () =>
   withData(async (data) => {
     const s = await stack(data);
     try {
       await subscribe(s);
-      for (const body of [{ model: 'openai/gpt-6.2-sol', messages: [] }, { model: 'nope/model', messages: [{ role: 'user', content: 'x' }] }, { model: 'openai/gpt-6.2-sol', reasoning_effort: 'max', messages: [{ role: 'user', content: 'x' }] }, { model: 'openai/gpt-6.2-sol', messages: [{ role: 'user', content: [{ type: 'image_url', image_url: { url: 'https://example.com/a.png' } }] }] }, { model: 'anthropic/claude-opus-5-5', messages: [{ role: 'user', content: [{ type: 'image_url', image_url: { url: 'data:application/pdf;base64,JVBERi0xLjQK' } }] }] }]) {
+      for (const [body, error] of [
+        [{ model: 'openai/gpt-6.2-sol', messages: [] }, { code: 'invalid_request', reason: 'schema' }],
+        [{ model: 'nope/model', messages: [{ role: 'user', content: 'x' }] }, { code: 'unknown_model' }],
+        [{ model: 'openai/gpt-6.2-sol', reasoning_effort: 'max', messages: [{ role: 'user', content: 'x' }] }, { code: 'invalid_request', reason: 'reasoning_effort' }],
+        [{ model: 'openai/gpt-6.2-sol', messages: [{ role: 'user', content: [{ type: 'image_url', image_url: { url: 'https://example.com/a.png' } }] }] }, { code: 'invalid_request', reason: 'image_url' }],
+        [{ model: 'anthropic/claude-opus-5-5', messages: [{ role: 'user', content: [{ type: 'image_url', image_url: { url: 'data:application/pdf;base64,JVBERi0xLjQK' } }] }] }, { code: 'invalid_request', reason: 'image_type' }],
+      ] as const) {
         const r = await chat(s, body);
         expect(r.status).toBe(400);
-        const json = await r.json() as any;
-        expect(Object.keys(json.error)).toEqual(['code']);
+        expect(await r.json() as unknown).toEqual({ error: error });
       }
       for (let i = 0; i < 60; i++) await consume(data.db, 'aero_user', s.user.id);
       const r = await chat(s, { model: 'openai/gpt-6.2-sol', messages: [{ role: 'user', content: 'x' }] });
