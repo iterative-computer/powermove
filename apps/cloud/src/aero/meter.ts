@@ -55,7 +55,10 @@ type Usage = Metered & { reasoning: number };
 export function inputBound(provider: 'openai' | 'anthropic', body: Record<string, any>): number {
   let bound = new TextEncoder().encode(JSON.stringify(body)).length + promptOverhead(provider, body);
   const image = (part: any) => {
-    if (part?.type === 'document' || part?.type === 'input_file') throw new V2Error(400, 'invalid_request');
+    if (part?.type === 'document' || part?.type === 'input_file') {
+      console.warn('aero invalid_request', 'document');
+      throw new V2Error(400, 'invalid_request', undefined, 'document');
+    }
     let data: string | null = null;
     if (provider === 'anthropic' && part?.type === 'image' && part.source?.type === 'base64' && typeof part.source.data === 'string') data = part.source.data;
     if (provider === 'openai' && part?.type === 'input_image' && typeof part.image_url === 'string' && part.image_url.startsWith('data:')) data = part.image_url.slice(part.image_url.indexOf(',') + 1);
