@@ -3,7 +3,7 @@ import type { Env } from '../env';
 import { billingState } from '../billing/ledger';
 import { isForSale } from '../billing/plans';
 import { checkoutUrl, extraUsageCheckoutUrl, portalUrl } from '../billing/checkout';
-import { packById, packsForSale } from '../billing/packs';
+import { packForSale } from '../billing/packs';
 import { creditUnit } from '../aero/pricing';
 import { consume } from '../abuse';
 import { icons, page } from '../page';
@@ -24,7 +24,7 @@ export const billing = new Hono<Env>()
   .get('/', async (c) => {
     const userId = signedIn(c);
     c.header('Cache-Control', 'no-store');
-    return c.json({ ...await billingState(c.var.data.db, userId, creditUnit(c.env)), packs: packsForSale(c.env) });
+    return c.json({ ...await billingState(c.var.data.db, userId, creditUnit(c.env)), extraUsagePack: packForSale(c.env) });
   })
   .post('/checkout', async (c) => {
     const userId = signedIn(c);
@@ -36,11 +36,8 @@ export const billing = new Hono<Env>()
   })
   .post('/extra-usage/checkout', async (c) => {
     const userId = signedIn(c);
-    const body = await c.req.json().catch(() => null) as { pack?: unknown } | null;
-    const pack = packById(c.env, body?.pack);
-    if (!pack) throw new V2Error(400, 'invalid_pack');
     await limited(c, userId);
-    return c.json({ url: await extraUsageCheckoutUrl(c.var.data, c.env, userId, pack, new URL(c.req.url).origin) });
+    return c.json({ url: await extraUsageCheckoutUrl(c.var.data, c.env, userId, new URL(c.req.url).origin) });
   })
   .post('/portal', async (c) => {
     const userId = signedIn(c);

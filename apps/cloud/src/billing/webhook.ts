@@ -3,7 +3,7 @@ import { and, asc, eq, inArray, lte, sql } from 'drizzle-orm';
 import type { Data, Db } from '../db/client';
 import { checkoutSessions, stripeCustomers, stripeEvents, subscriptions } from '../db/schema';
 import { grantExtra, grantedFor, lockBalance, packKey, recordGrant, reverseInvoice, reversePack } from './ledger';
-import { packForPrice } from './packs';
+import { PACK, isPackPrice } from './packs';
 import { creditUnit } from '../aero/pricing';
 import { planById, planForPrice } from './plans';
 import { idOf, invoiceSubscriptionId, stripeClient, subscriptionPeriod } from './stripe';
@@ -181,7 +181,7 @@ async function preparePack(env: CloudflareBindings, session: Stripe.Checkout.Ses
   const customerId = idOf(session.customer), intent = idOf(session.payment_intent as string | { id: string } | null);
   if (session.payment_status !== 'paid' || !customerId || !intent) return null;
   const items = await stripeClient(env).checkout.sessions.listLineItems(session.id, { limit: 10 });
-  const credits = items.data.reduce((total, item) => total + (packForPrice(env, item.price)?.credits ?? 0) * (item.quantity ?? 0), 0);
+  const credits = items.data.reduce((total, item) => total + (isPackPrice(env, item.price) ? PACK.credits * (item.quantity ?? 0) : 0), 0);
   if (credits <= 0) return null;
   return async (tx) => {
     const userId = await ownerOf(tx, customerId);

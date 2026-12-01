@@ -9,8 +9,8 @@
    - `failRequests(/pattern/)`: REST calls whose `METHOD /path` matches answer 500 (a Stripe outage), until reset;
    - payments: every paid invoice has a payment intent and a charge (invoice payments list them), refunds
      (charge.refunded), and controls for a dispute (charge.dispute.created), a voided or uncollectible invoice;
-   - one-time payments (Checkout in `payment` mode, the extra usage packs): Pay makes a payment intent and its charge,
-     line items list the session's prices, and `refundPayment` / `disputePayment` act on that charge.
+   - one-time payments (Checkout in `payment` mode, extra usage): Pay makes a payment intent and its charge, line
+     items list the session's prices and quantities (`setQuantity` is the page's adjustable quantity), and `refundPayment` / `disputePayment` act on that charge.
 
    bun scripts/fake-stripe.ts [--port 12111] [--webhook http://localhost:8787/v2/stripe/webhook]
    Worker env: STRIPE_API_BASE=http://localhost:12111 STRIPE_SECRET_KEY=sk_test_fake STRIPE_WEBHOOK_SECRET=whsec_fake */
@@ -39,6 +39,8 @@ export interface FakeStripe {
   /** An open invoice voided, or marked uncollectible. */
   voidInvoice(invoiceId: string): Promise<void>;
   markUncollectible(invoiceId: string): Promise<void>;
+  /** The quantity a person picks on a Checkout page whose line item is adjustable. */
+  setQuantity(sessionId: string, quantity: number): void;
   /** Refunds, or disputes, a paid one-time Checkout's payment. */
   refundPayment(sessionId: string): Promise<void>;
   disputePayment(sessionId: string): Promise<void>;
@@ -129,10 +131,8 @@ export function startFakeStripe(options: FakeStripeOptions = {}): FakeStripe {
       const product = createProduct(name, { plan });
       createPrice({ product: product.id, unit_amount: amount, lookup_key, metadata: { plan }, recurring: { interval: 'month' }, tax_behavior: 'exclusive' });
     }
-    for (const [credits, amount] of [[1000, 500], [2000, 1000], [5000, 2500]] as const) {
-      const product = createProduct(`Powermove extra usage: ${credits.toLocaleString('en-US')} credits`, { pack: `extra_${credits}` });
-      createPrice({ product: product.id, unit_amount: amount, lookup_key: `powermove_extra_${credits}`, metadata: { pack: `extra_${credits}` }, tax_behavior: 'exclusive' });
-    }
+    const pack = createProduct('Powermove extra usage: 1,000 credits', { pack: 'extra_usage' });
+    createPrice({ product: pack.id, unit_amount: 500, lookup_key: 'powermove_extra_usage_1000', metadata: { pack: 'extra_usage' }, tax_behavior: 'exclusive' });
   }
   const priceByLookup = (key: string) => [...state.prices.values()].find(price => price.lookup_key === key && price.active);
 
@@ -467,6 +467,12 @@ export function startFakeStripe(options: FakeStripeOptions = {}): FakeStripe {
 
   return {
     url: base, deliveries, calls, failRequests: (pattern) => { failing = pattern; }, state, pay, renew, failRenewal, setCancelAtPeriodEnd, switchPlan, end, refund, dispute,
+    setQuantity: (sessionId, quantity) => {
+      const item = state.sessions.get(sessionId)?.line_items?.[0];
+      const range = item?.adjustable_quantity;
+      if (!item || range?.enabled !== 'true' || quantity < Number(range.minimum ?? 1) || quantity > Number(range.maximum ?? 99)) throw new Error('quantity not adjustable to that');
+      item.quantity = String(quantity);
+    },
     refundPayment: (sessionId) => refundCharge(paymentOf(sessionId)), disputePayment: (sessionId) => disputeCharge(paymentOf(sessionId)),
     voidInvoice: (invoiceId) => closeInvoice(invoiceId, 'void'), markUncollectible: (invoiceId) => closeInvoice(invoiceId, 'uncollectible'), emit,
     redeliver: async (eventId) => { const event = state.events.find(entry => entry.id === eventId); if (!event) throw new Error('no such event'); return send(event); },

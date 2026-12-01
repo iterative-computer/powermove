@@ -5,7 +5,7 @@ import { user } from '../db/auth-schema';
 import { checkoutSessions, stripeCustomers } from '../db/schema';
 import { currentSubscription, lockBalance, publicStatus } from './ledger';
 import { type Plan, planById, type PlanId } from './plans';
-import type { Pack } from './packs';
+import { PACK, packPrice } from './packs';
 import { stripeClient } from './stripe';
 import { V2Error } from '../v2-error';
 
@@ -79,25 +79,25 @@ export async function checkoutUrl(data: Data, env: CloudflareBindings, userId: s
   });
 }
 
-/** A one-time Checkout for an extra usage pack, for an account with an active plan only (`plan_required`
-    otherwise: extra usage is spent only alongside a plan). Every paid Checkout is its own pack, so none is reused;
-    the credits come only from the verified webhook. */
-export async function extraUsageCheckoutUrl(data: Data, env: CloudflareBindings, userId: string, pack: Pack, fallbackOrigin: string): Promise<string> {
+/** A one-time Checkout for extra usage packs (the person picks how many on Stripe's page), for an account with an
+    active plan only (`plan_required` otherwise: extra usage is spent only alongside a plan). Every paid Checkout is
+    its own purchase, so none is reused; the credits come only from the verified webhook. */
+export async function extraUsageCheckoutUrl(data: Data, env: CloudflareBindings, userId: string, fallbackOrigin: string): Promise<string> {
   const sub = await currentSubscription(data.db, userId);
   if (!sub || publicStatus(sub.status) !== 'active') throw new V2Error(409, 'plan_required');
-  const price = env[pack.envPrice];
+  const price = packPrice(env);
   if (!price) throw new V2Error(503, 'billing_unavailable');
   const stripe = stripeClient(env);
   const customer = await customerFor(data, stripe, userId);
   const session = await stripe.checkout.sessions.create({
     mode: 'payment',
     customer,
-    line_items: [{ price, quantity: 1 }],
+    line_items: [{ price, quantity: 1, adjustable_quantity: { enabled: true, minimum: 1, maximum: PACK.maxQuantity } }],
     automatic_tax: { enabled: true },
     billing_address_collection: 'required',
     tax_id_collection: { enabled: true },
     customer_update: { address: 'auto', name: 'auto' },
-    payment_intent_data: { description: `Powermove extra usage: ${pack.credits.toLocaleString('en-US')} credits` },
+    payment_intent_data: { description: 'Powermove extra usage' },
     success_url: returnUrl(env, fallbackOrigin, 'extra'),
     cancel_url: returnUrl(env, fallbackOrigin, 'cancel'),
   }, { idempotencyKey: `extra-checkout:${userId}:${crypto.randomUUID()}` });

@@ -31,22 +31,25 @@ async function spendExtra(data: Data, s: Stack, nano: number) {
 }
 const grants = (data: Data, s: Stack) => data.db.select().from(creditLedger).where(and(eq(creditLedger.userId, s.user.id), eq(creditLedger.kind, 'grant'), eq(creditLedger.pool, 'extra')));
 
-test('buying a pack: a one-time Checkout with tax for subscribers only; the verified webhook credits it once', async () =>
+test('buying extra usage: a one-time Checkout with tax and an adjustable pack count, for subscribers only; the verified webhook credits it once', async () =>
   withData(async (data) => {
     const s = await stack(data);
     try {
       // No plan: no pack (extra usage is spent only alongside a plan).
-      const early = await s.request('/v2/billing/extra-usage/checkout', { json: { pack: 'extra_1000' } });
+      const early = await s.request('/v2/billing/extra-usage/checkout', { method: 'POST' });
       expect(early.status).toBe(409);
       expect(await early.json() as unknown).toEqual({ error: { code: 'plan_required' } });
       await subscribe(s);
-      for (const pack of ['extra_3000', 'aerolite', null]) expect((await s.request('/v2/billing/extra-usage/checkout', { json: { pack } })).status).toBe(400);
-      expect((await s.request('/v2/billing/extra-usage/checkout', { json: { pack: 'extra_1000' } }, {})).status).toBe(401);
+      // The pack as the app offers it.
+      expect((await billing(s)).extraUsagePack).toEqual({ credits: 1000, priceCents: 500, maxQuantity: 20 });
+      expect((await s.request('/v2/billing/extra-usage/checkout', { method: 'POST' }, {})).status).toBe(401);
 
-      const { sessionId, success, paymentIntent } = await buyPack(s, 'extra_2000');
+      const { sessionId, success, paymentIntent } = await buyPack(s, 2);
       const session = s.stripe.state.sessions.get(sessionId)!;
       expect(session.mode).toBe('payment');
-      expect(session.line_items).toEqual([{ price: priceId(s.stripe, 'powermove_extra_2000'), quantity: '1' }]);
+      // One pack price; the person took two on Stripe's page (1 to 20 allowed).
+      expect(session.line_items).toEqual([{ price: priceId(s.stripe, 'powermove_extra_usage_1000'), quantity: '2', adjustable_quantity: { enabled: 'true', minimum: '1', maximum: '20' } }]);
+      expect(() => s.stripe.setQuantity(sessionId, 21)).toThrow();
       expect(session.automatic_tax).toEqual({ enabled: true });
       expect(session.billing_address_collection).toBe('required');
       expect(session.allow_promotion_codes).toBe(false);
@@ -66,7 +69,7 @@ test('buying a pack: a one-time Checkout with tax for subscribers only; the veri
       expect((await billing(s)).extra.remaining).toBe(2000);
 
       // An unpaid session, one for a price that isn't a pack, and another customer's payment grant nothing.
-      const unpaid = (await (await s.request('/v2/billing/extra-usage/checkout', { json: { pack: 'extra_5000' } })).json() as any).url.split('/').at(-1);
+      const unpaid = (await (await s.request('/v2/billing/extra-usage/checkout', { method: 'POST' })).json() as any).url.split('/').at(-1);
       await s.stripe.emit('checkout.session.completed', { ...s.stripe.state.sessions.get(unpaid), status: 'complete', payment_status: 'unpaid', payment_intent: 'pi_unpaid' });
       s.stripe.state.sessions.get(unpaid)!.line_items = [{ price: priceId(s.stripe, 'powermove_aerolite_monthly'), quantity: '1' }];
       await s.stripe.emit('checkout.session.completed', { ...s.stripe.state.sessions.get(unpaid), status: 'complete', payment_status: 'paid', payment_intent: 'pi_wrong_price' });
@@ -88,7 +91,7 @@ test('spend order: plan credits first, a request that crosses into extra usage i
       expect(await rowFor(data, s, 'plan-only')).toMatchObject({ kind: 'spend', costNanoUsd: LUNA_BILL, extraNanoUsd: 0 });
       await data.db.delete(creditLedger).where(and(eq(creditLedger.userId, s.user.id), ne(creditLedger.kind, 'grant')));
 
-      await buyPack(s, 'extra_1000');
+      await buyPack(s);
       // 500 nano-USD of plan credits left: the next request's 930 takes those 500 and 430 from extra usage.
       await leavePlan(data, s, 500);
       s.ai.queue.push(luna);
@@ -120,7 +123,7 @@ test('settling a crossing hold: an uncertain bill takes the whole hold with its 
     const s = await stack(data);
     try {
       await subscribe(s);
-      await buyPack(s, 'extra_1000');
+      await buyPack(s);
       await leavePlan(data, s, 2_000);
       // A 5xx: the whole hold, plan part first.
       s.ai.queue.push({ fail: 'http500' });
@@ -181,7 +184,7 @@ test('a cancelled plan keeps extra usage but can’t spend it; a failed payment 
     const s = await stack(data);
     try {
       const { subscriptionId } = await subscribe(s);
-      await buyPack(s, 'extra_1000');
+      await buyPack(s);
       await s.stripe.failRenewal(subscriptionId);
       expect((await billing(s)).extra).toEqual({ remaining: 1000, usable: false });
       const unpaid = await chat(s, 'past-due');
@@ -193,7 +196,7 @@ test('a cancelled plan keeps extra usage but can’t spend it; a failed payment 
       expect(state.extra).toEqual({ remaining: 1000, usable: false });
       expect((await chat(s, 'no-plan')).status).toBe(402);
       // Packs need a plan.
-      expect((await s.request('/v2/billing/extra-usage/checkout', { json: { pack: 'extra_1000' } })).status).toBe(409);
+      expect((await s.request('/v2/billing/extra-usage/checkout', { method: 'POST' })).status).toBe(409);
 
       await subscribe(s);
       expect((await billing(s)).extra).toEqual({ remaining: 1000, usable: true });
@@ -210,7 +213,7 @@ test('a refund or dispute takes back what is left of its pack, never below zero;
     try {
       await subscribe(s);
       // Refunded unspent: all of it goes, once.
-      const first = await buyPack(s, 'extra_1000');
+      const first = await buyPack(s);
       await s.stripe.refundPayment(first.sessionId);
       expect((await billing(s)).extra.remaining).toBe(0);
       const refund = s.stripe.state.events.filter(event => event.type === 'charge.refunded').at(-1)!;
@@ -219,14 +222,14 @@ test('a refund or dispute takes back what is left of its pack, never below zero;
 
       // Other extra usage covers what was spent: the whole pack still goes, no review.
       await data.db.insert(creditLedger).values({ userId: s.user.id, kind: 'grant', pool: 'extra', idempotencyKey: 'goodwill:support-1', credits: 500 });
-      const second = await buyPack(s, 'extra_1000');
+      const second = await buyPack(s);
       await spendExtra(data, s, 300 * CREDIT_NANO_USD);
       await s.stripe.disputePayment(second.sessionId);
       expect((await billing(s)).extra.remaining).toBe(200);
       expect(await data.db.select().from(aeroBlocks)).toHaveLength(0);
 
       // Spent past what is left: only the unspent part goes (never below zero) and the account is paused for review.
-      const third = await buyPack(s, 'extra_2000');
+      const third = await buyPack(s, 2);
       await spendExtra(data, s, 1_500 * CREDIT_NANO_USD);
       expect((await billing(s)).extra.remaining).toBe(700);
       await s.stripe.refundPayment(third.sessionId);
@@ -247,7 +250,7 @@ test('a refund that lands before its pack’s grant: the grant never comes', asy
       await subscribe(s);
       // The completion's webhook fails (its line items can't be read), so Stripe will retry it later.
       s.stripe.failRequests(/line_items/);
-      const { sessionId } = await buyPack(s, 'extra_1000');
+      const { sessionId } = await buyPack(s);
       expect(s.stripe.deliveries.at(-1)).toMatchObject({ type: 'checkout.session.completed', status: 500 });
       s.stripe.failRequests(null);
       await s.stripe.refundPayment(sessionId);
@@ -263,7 +266,7 @@ test('refunding a plan invoice revokes that period’s plan credits only, never 
     const s = await stack(data);
     try {
       await subscribe(s);
-      await buyPack(s, 'extra_1000');
+      await buyPack(s);
       const invoice = [...s.stripe.state.invoices.values()][0]!;
       await s.stripe.refund(invoice.id);
       const state = await billing(s);
