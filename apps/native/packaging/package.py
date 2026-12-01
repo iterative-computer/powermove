@@ -31,7 +31,18 @@ IDS = {
     "cutover": "com.zellzoi.powermove",
     "beta": "com.zellzoi.powermove.native-beta",
     "dev": "com.powermove.native.dev",
+    # Powermove Preview: pre-release builds beside the shipping app, installed
+    # by hand. Its own name, id, profile and tinted icon; no URL scheme, no
+    # document types (projects keep opening in Powermove) and no Sparkle.
+    "preview": "com.powermove.native.preview",
 }
+PREVIEW_NAME = "Powermove Preview"
+PREVIEW_ICON = "PowermovePreview"
+# The preview icon's background (light, dark): the same playhead on indigo.
+PREVIEW_FILLS = (
+    ["extended-srgb:0.38039,0.35294,0.92157,1.00000", "extended-srgb:0.22745,0.19608,0.70588,1.00000"],
+    ["extended-srgb:0.23529,0.20784,0.60784,1.00000", "extended-srgb:0.11765,0.09804,0.36078,1.00000"],
+)
 UTI = "com.zellzoi.powermove.project"
 MACHO = {bytes.fromhex(m) for m in (
     "feedface", "cefaedfe", "feedfacf", "cffaedfe", "cafebabe", "bebafeca", "cafebabf", "bfbafeca"
@@ -89,6 +100,8 @@ def info(channel, version, build, sparkle_feed=None, sparkle_key=None, bundle_id
         raise ValueError("invalid bundle build number")
     if bool(sparkle_feed) != bool(sparkle_key):
         raise ValueError("Sparkle feed and public key must be provided together")
+    if channel == "preview" and sparkle_feed:
+        raise ValueError("Powermove Preview is installed by hand and never takes Sparkle updates")
     # A dev bundle may take a lane's own id (com.powermove.native.dev.<lane>).
     if bundle_id and (channel != "dev" or not re.fullmatch(r"com\.powermove\.native\.dev(?:\.[A-Za-z0-9-]+)+", bundle_id)):
         raise ValueError("only a dev bundle takes its own com.powermove.native.dev.<name> id")
@@ -105,6 +118,10 @@ def info(channel, version, build, sparkle_feed=None, sparkle_key=None, bundle_id
         "NSPrincipalClass": "NSApplication", "CFBundleIconFile": "icon.icns",
         "CFBundleIconName": "Powermove",
     }
+    if channel == "preview":
+        value.update(CFBundleName=PREVIEW_NAME, CFBundleDisplayName=PREVIEW_NAME,
+                     CFBundleIconName=PREVIEW_ICON)
+        del value["CFBundleIconFile"]
     # Beta/dev remain isolated; only production takes the shipped associations.
     if channel == "cutover":
         value["CFBundleURLTypes"] = [{"CFBundleURLName": "Powermove", "CFBundleURLSchemes": ["powermove"]}]
@@ -269,8 +286,9 @@ def bundle(executable, destination, channel, version, build,
     with (contents / "Info.plist").open("wb") as file:
         plistlib.dump(metadata, file, sort_keys=True)
     (contents / "PkgInfo").write_bytes(b"APPL????")
-    for name in ("icon.icns", "document.icns"):
-        shutil.copy2(NATIVE / "bundle" / name, resources / name)
+    if channel != "preview":
+        for name in ("icon.icns", "document.icns"):
+            shutil.copy2(NATIVE / "bundle" / name, resources / name)
     # Source catalog is owned by pm-design/Opus; never generate new colour values.
     shutil.copytree(NATIVE / "bundle" / "Assets.xcassets", resources / "Assets.xcassets")
     if compile_assets:
@@ -279,11 +297,29 @@ def bundle(executable, destination, channel, version, build,
                    "--output-partial-info-plist", resources / "asset-info.plist",
                    resources / "Assets.xcassets"]
         icon_bundle = NATIVE / "bundle" / "Powermove.icon"
+        if channel == "preview":
+            icon_bundle = preview_icon(icon_bundle, contents / f"{PREVIEW_ICON}.icon")
         if icon_bundle.is_dir():
-            command.extend(["--app-icon", "Powermove", icon_bundle])
+            command.extend(["--app-icon", icon_bundle.stem, icon_bundle])
         run(command)
+        if channel == "preview":
+            shutil.rmtree(icon_bundle)
     if sparkle_framework:
         shutil.copytree(framework, contents / "Frameworks" / "Sparkle.framework", symlinks=True)
+    return destination
+
+
+def preview_icon(source, destination):
+    """Powermove Preview's icon: the app icon with its background tinted
+    indigo (the playhead and its trail stay), so the two apps never look alike."""
+    shutil.copytree(source, destination)
+    spec = json.loads((destination / "icon.json").read_text())
+    light, dark = PREVIEW_FILLS
+    spec["fill-specializations"] = [
+        {"value": {"linear-gradient": light}},
+        {"appearance": "dark", "value": {"linear-gradient": dark}},
+    ]
+    (destination / "icon.json").write_text(json.dumps(spec, indent=2))
     return destination
 
 
