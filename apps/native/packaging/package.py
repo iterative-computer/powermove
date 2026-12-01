@@ -631,7 +631,7 @@ POSTHOG_PROJECT = "766251"
 POSTHOG_APP_HOST = "https://us.posthog.com"
 
 
-def symbols(executable, destination, version, build, run=run):
+def symbols(executable, destination, version, build, run=run, line_tables=True):
     """Crash symbols for PostHog error tracking: a dSYM of the release binary
     (the Rust symbol set, matched by its Mach-O UUID), uploaded only when a
     `POSTHOG_CLI_API_KEY` is in the environment (a release secret). Without
@@ -643,12 +643,15 @@ def symbols(executable, destination, version, build, run=run):
     destination.mkdir(parents=True)
     target = destination / (executable.name + ".dSYM")
     packed = executable.with_name(executable.name + ".dSYM")
-    if packed.is_dir() and not packed.is_symlink():
-        # [profile.dist] packs line-table debuginfo into a sibling .dSYM before
-        # stripping symbols from the shipped Mach-O; reuse it directly.
-        shutil.copytree(packed, target)
+    if packed.is_dir():
+        # [profile.dist] packs line-table debuginfo into a .dSYM before stripping
+        # symbols from the shipped Mach-O; Cargo links it beside the binary from
+        # deps/. A dsymutil of the stripped binary would hold no line tables.
+        shutil.copytree(packed.resolve(), target)
     else:
         run(["dsymutil", executable, "-o", target])
+    if line_tables and not has_rust_line_tables(target):
+        raise ValueError(f"{target} has no Rust line tables: crash reports would not symbolicate")
     dry = os.environ.get("POSTHOG_CLI_DRY_RUN") == "1"
     if not os.environ.get("POSTHOG_CLI_API_KEY") and not dry:
         print("No POSTHOG_CLI_API_KEY: the dSYM is written; the upload is skipped.")
@@ -660,6 +663,13 @@ def symbols(executable, destination, version, build, run=run):
         "--main-dsym", executable.name + ".dSYM",
         "--release-name", "powermove", "--release-version", version, "--build", build,
         "--skip-on-conflict"])
+
+
+def has_rust_line_tables(dsym):
+    """True when the dSYM holds Rust compile units (each carries its line table)."""
+    units = subprocess.run(["dwarfdump", "--debug-info", "--recurse-depth=0", dsym],
+                           check=True, capture_output=True, text=True).stdout
+    return "DW_LANG_Rust" in units
 
 
 def main():
@@ -685,6 +695,8 @@ def main():
     symbol_set.add_argument("--destination", required=True, type=Path)
     symbol_set.add_argument("--version", required=True)
     symbol_set.add_argument("--build", required=True)
+    symbol_set.add_argument("--no-line-tables", action="store_true",
+                            help="a debug-profile proof bundle, built without debuginfo")
     feed = commands.add_parser("feeds")
     feed.add_argument("--zip", required=True, type=Path)
     feed.add_argument("--destination", required=True, type=Path)
@@ -724,7 +736,8 @@ def main():
     elif args.command == "verify-helpers":
         verify_helpers(args.artifact)
     elif args.command == "symbols":
-        symbols(args.executable, args.destination, args.version, args.build)
+        symbols(args.executable, args.destination, args.version, args.build,
+                line_tables=not args.no_line_tables)
     elif args.command == "verify-sparkle-archive":
         verify_sparkle_archive(args.artifact)
     elif args.command == "sign":
