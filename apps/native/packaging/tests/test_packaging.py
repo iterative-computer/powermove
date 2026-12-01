@@ -1,4 +1,5 @@
 """Linux contract tests: subprocess calls are recorded, never actually signed/submitted."""
+import base64
 import importlib.util
 import json
 import os
@@ -123,6 +124,32 @@ class PackagingTests(unittest.TestCase):
             self.assertEqual(info["CFBundleIdentifier"], package.IDS[channel])
             self.assertNotIn("CFBundleDocumentTypes", info)
             self.assertNotIn("CFBundleURLTypes", info)
+
+    def test_preview_is_its_own_app_without_scheme_documents_or_updates(self):
+        info = package.info("preview", "2.1.0", "2.1.0")
+        self.assertEqual(info["CFBundleIdentifier"], "com.powermove.native.preview")
+        self.assertEqual(info["CFBundleName"], "Powermove Preview")
+        self.assertEqual(info["CFBundleDisplayName"], "Powermove Preview")
+        self.assertEqual(info["CFBundleIconName"], "PowermovePreview")
+        for key in ("CFBundleURLTypes", "CFBundleDocumentTypes", "UTExportedTypeDeclarations",
+                    "SUFeedURL", "CFBundleIconFile"):
+            self.assertNotIn(key, info)
+        key = base64.b64encode(bytes(32)).decode()
+        with self.assertRaises(ValueError):
+            package.info("preview", "2.1.0", "1", "https://updates.invalid/native/appcast.xml", key)
+        # The shipping app is untouched by Preview's channel.
+        self.assertEqual(package.info("cutover", "2.1.0", "1")["CFBundleURLTypes"][0]["CFBundleURLSchemes"],
+                         ["powermove"])
+
+    def test_preview_icon_tints_only_the_background(self):
+        source = SOURCE.parent.parent / "bundle/Powermove.icon"
+        made = package.preview_icon(source, self.root / "PowermovePreview.icon")
+        original = json.loads((source / "icon.json").read_text())
+        tinted = json.loads((made / "icon.json").read_text())
+        self.assertEqual(tinted["groups"], original["groups"])
+        self.assertNotEqual(tinted["fill-specializations"], original["fill-specializations"])
+        for asset in (source / "Assets").iterdir():
+            self.assertEqual((made / "Assets" / asset.name).read_bytes(), asset.read_bytes())
 
     def test_only_dev_bundles_take_their_own_lane_id(self):
         self.assertEqual(package.info("dev", "2.0.0", "1", bundle_id="com.powermove.native.dev.w122")
