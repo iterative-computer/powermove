@@ -230,11 +230,10 @@ impl Store {
             .name("pm-transcription-find".into())
             .spawn(move || {
                 let rejected = store.state.lock().unwrap().rejected.clone();
-                let found: BTreeMap<String, &'static str> = store
-                    .models
-                    .iter()
-                    .filter_map(|m| Some((m.id.clone(), store.find(m, &rejected)?.app)))
-                    .collect();
+                let found = match store.places.as_ref() {
+                    Some(places) => places.scan(&store.models, &rejected),
+                    None => BTreeMap::new(),
+                };
                 let mut state = store.state.lock().unwrap();
                 let moved = state.found != found;
                 state.found = found;
@@ -248,16 +247,6 @@ impl Store {
         if spawned.is_err() {
             self.state.lock().unwrap().scanning = false;
         }
-    }
-    /// Another app's copy of every file `model` needs (the first file's app).
-    fn find(&self, model: &Model, rejected: &BTreeSet<PathBuf>) -> Option<found::Found> {
-        let places = self.places.as_ref().as_ref()?;
-        let mut first = None;
-        for file in &model.files {
-            let found = places.find(file, rejected)?;
-            first.get_or_insert(found);
-        }
-        first
     }
     pub fn root(&self) -> &Path {
         &self.root
