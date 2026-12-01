@@ -32,9 +32,10 @@ pub enum Shape {
     /// A solid arrow tip at `at`, `size` points long, pointing along this
     /// direction on screen (x right, y down): a 3D Move axis's tip.
     Arrow([f32; 2]),
-    /// A square turned by this many radians on screen (x right, y down):
-    /// a transform handle that follows its box's rotation.
-    Turned(f32),
+    /// A square turned by this many radians on screen (x right, y down),
+    /// its corners rounded by the second value (points): a transform handle
+    /// that follows its box's rotation.
+    Turned(f32, f32),
 }
 /// A mark of the gizmo that keeps its size on screen whatever the zoom
 /// (viewer-chrome.md): a handle, the rotation knob, the anchor's rings, the
@@ -54,12 +55,14 @@ pub struct Mark {
     /// footage without a heavy border.
     pub halo: Option<Halo>,
 }
-/// A soft black shadow all round a mark (no offset).
+/// A soft black shadow round a mark, dropped `offset` points.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Halo {
     pub opacity: f32,
     /// Blur radius, points.
     pub radius: f32,
+    /// How far the shadow falls below the mark on screen, points.
+    pub offset: f32,
 }
 /// The lines grouped by colour, in the viewer view's y-up layer points.
 pub fn segments(lines: &[OverlayLine], at: Placement) -> Vec<([f32; 4], Vec<[f64; 4]>)> {
@@ -95,16 +98,23 @@ pub enum Draw {
     Triangle([f64; 6]),
     /// A closed quadrilateral: four points.
     Quad([f64; 8]),
+    /// A quadrilateral with its corners rounded by the last value.
+    RoundQuad([f64; 8], f64),
 }
 /// `c` (points) moved onto the device-pixel grid so a stroke `width` points
 /// wide centred on it covers whole pixels: crisp at any backing scale.
 pub fn snap(c: f64, width: f64, scale: f64) -> f64 {
-    let pixels = (width * scale).round().max(1.);
+    let pixels = (stroke_width(width, scale) * scale).round().max(1.);
     if pixels as i64 % 2 == 1 {
         ((c * scale).floor() + 0.5) / scale
     } else {
         (c * scale).round() / scale
     }
+}
+/// A stroke `width` points wide; 0 is one device pixel (a hairline: 0.5 pt
+/// on Retina).
+pub fn stroke_width(width: f64, scale: f64) -> f64 {
+    if width > 0. { width } else { 1. / scale }
 }
 /// A segment that is level or plumb on screen lands on whole pixels.
 fn snap_line([x0, y0, x1, y1]: [f64; 4], width: f64, scale: f64) -> [f64; 4] {
@@ -189,20 +199,28 @@ pub fn drawing(
                     }
                     Draw::Line(snap_line([x, y, x1, y1], f64::from(mark.width), scale))
                 }
-                Shape::Turned(angle) => {
+                Shape::Turned(angle, round) => {
                     // The layer is y-up: a turn on screen goes the other way.
                     let (s, c) = (-f64::from(angle)).sin_cos();
                     if !(s.is_finite() && c.is_finite()) {
                         continue;
                     }
-                    if s.abs() < 1e-6 {
-                        Draw::Rect(rect)
+                    let round = f64::from(round).max(0.);
+                    let corners = if s.abs() < 1e-6 {
+                        let (l, b) = (rect.origin.x, rect.origin.y);
+                        let (r, t) = (l + rect.size.width, b + rect.size.height);
+                        [l, b, r, b, r, t, l, t]
                     } else {
                         let corner = |u: f64, v: f64| (x + c * u - s * v, y + s * u + c * v);
                         let [a, b, d, e] =
                             [(-half, -half), (half, -half), (half, half), (-half, half)]
                                 .map(|(u, v)| corner(u, v));
-                        Draw::Quad([a.0, a.1, b.0, b.1, d.0, d.1, e.0, e.1])
+                        [a.0, a.1, b.0, b.1, d.0, d.1, e.0, e.1]
+                    };
+                    match (round > 0., s.abs() < 1e-6) {
+                        (true, _) => Draw::RoundQuad(corners, round.min(half)),
+                        (false, true) => Draw::Rect(rect),
+                        (false, false) => Draw::Quad(corners),
                     }
                 }
                 Shape::Arrow([dx, dy]) => {
@@ -223,7 +241,8 @@ pub fn drawing(
         }
     };
     add(true, &mut groups);
-    for (color, segments) in segments(lines, at) {
+    // A clear line carries geometry only (an outline drawn as marks).
+    for (color, segments) in segments(lines, at).into_iter().filter(|(c, _)| c[3] > 0.) {
         let look = Look {
             fill: None,
             stroke: Some(color),
@@ -317,6 +336,31 @@ impl GizmoLayer {
                             CGMutablePath::add_line_to_point(Some(&path), null, x3, y3);
                             CGMutablePath::close_subpath(Some(&path));
                         }
+                        Draw::RoundQuad(q, round) => {
+                            // From the middle of the last edge, each corner
+                            // an arc tangent to its two edges.
+                            let p = |i: usize| (q[2 * (i % 4)], q[2 * (i % 4) + 1]);
+                            let (a, d) = (p(3), p(0));
+                            CGMutablePath::move_to_point(
+                                Some(&path),
+                                null,
+                                (a.0 + d.0) / 2.,
+                                (a.1 + d.1) / 2.,
+                            );
+                            for i in 0..4 {
+                                let (c, n) = (p(i), p(i + 1));
+                                CGMutablePath::add_arc_to_point(
+                                    Some(&path),
+                                    null,
+                                    c.0,
+                                    c.1,
+                                    n.0,
+                                    n.1,
+                                    round,
+                                );
+                            }
+                            CGMutablePath::close_subpath(Some(&path));
+                        }
                     }
                 }
             }
@@ -324,7 +368,7 @@ impl GizmoLayer {
             shape.setContentsScale(scale);
             shape.setFillColor(colour(look.fill).as_deref());
             shape.setStrokeColor(colour(look.stroke).as_deref());
-            shape.setLineWidth(f64::from(look.width));
+            shape.setLineWidth(stroke_width(f64::from(look.width), scale));
             shape.setPath(Some(&path));
             // The halo comes from an explicit shadow path (the stroke's
             // outline, or the filled shape), so Core Animation never has to
@@ -337,7 +381,7 @@ impl GizmoLayer {
                         objc2_core_graphics::CGPath::new_copy_by_stroking_path(
                             Some(&path),
                             null,
-                            f64::from(look.width.max(1.)),
+                            stroke_width(f64::from(look.width), scale),
                             objc2_core_graphics::CGLineCap::Butt,
                             objc2_core_graphics::CGLineJoin::Miter,
                             10.,
@@ -348,7 +392,8 @@ impl GizmoLayer {
                 shape.setShadowColor(colour(Some([0., 0., 0., 1.])).as_deref());
                 shape.setShadowOpacity(halo.opacity);
                 shape.setShadowRadius(f64::from(halo.radius));
-                shape.setShadowOffset(NSSize::new(0., 0.));
+                // y-up: a shadow falling down the screen is negative.
+                shape.setShadowOffset(NSSize::new(0., -f64::from(halo.offset)));
             } else {
                 shape.setShadowOpacity(0.);
                 shape.setShadowPath(None);
@@ -487,9 +532,10 @@ mod tests {
         let halo = Some(Halo {
             opacity: 0.5,
             radius: 1.5,
+            offset: 0.,
         });
         let mark = |turn| Mark {
-            shape: Shape::Turned(turn),
+            shape: Shape::Turned(turn, 0.),
             at: [0.5, 0.5],
             size: 8.,
             fill: Some([1., 1., 1., 1.]),
@@ -514,5 +560,32 @@ mod tests {
             (q[0] - 50.).abs() < 1e-4 || (q[1] - 50.).abs() < 1e-4,
             "a corner straight above, below or aside"
         );
+        let rounded = Mark {
+            shape: Shape::Turned(0., 1.25),
+            ..mark(0.)
+        };
+        let groups = drawing(&[], &[rounded], at, 2.);
+        assert!(
+            matches!(groups[0].1[0], Draw::RoundQuad(_, r) if r == 1.25),
+            "rounded corners"
+        );
+    }
+    /// A zero-width stroke is one device pixel: 0.5 pt on Retina, 1 pt at 1x,
+    /// on pixel centres; a clear line is geometry only and draws nothing.
+    #[test]
+    fn hairlines_are_one_device_pixel() {
+        assert_eq!(stroke_width(0., 2.), 0.5);
+        assert_eq!(stroke_width(0., 1.), 1.);
+        assert_eq!(snap(10.1, 0., 2.), 10.25);
+        let at = Placement {
+            origin: [0., 0.],
+            size: [100., 100.],
+            view: [100., 100.],
+        };
+        let clear = OverlayLine {
+            ends: [0., 0., 1., 0.],
+            color: [0., 0., 0., 0.],
+        };
+        assert!(drawing(&[clear], &[], at, 2.).is_empty());
     }
 }

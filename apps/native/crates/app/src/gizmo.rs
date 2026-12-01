@@ -1741,7 +1741,11 @@ impl GizmoSurface {
             },
             frame,
             &self.tokens,
-            self.drag.as_ref().map(|d| d.hit).or(self.hot),
+            self.drag
+                .as_ref()
+                .map(|d| d.hit)
+                .or(self.hot)
+                .or(preview_hot()),
         );
         // The hover outline: the accent at 60% (viewer-chrome.md), never
         // over a gesture or on a layer the selection already outlines.
@@ -1754,14 +1758,24 @@ impl GizmoSurface {
         {
             let accent = self.tokens.colors.accent;
             let channel = |shift: u32| ((accent >> shift) & 255) as f32 / 255.;
-            let color = [channel(16), channel(8), channel(0), 0.6];
+            let look = box_look();
+            let color = if look == BoxLook::Orange {
+                [channel(16), channel(8), channel(0), 0.6]
+            } else {
+                [0., 0., 0., 0.]
+            };
             let [w, h] = frame.size;
             for i in 0..4 {
                 let (a, b) = (c[i], c[(i + 1) % 4]);
-                lines.push(OverlayLine {
-                    ends: [a[0] / w, a[1] / h, b[0] / w, b[1] / h].map(|v| v as f32),
-                    color,
-                });
+                let ends = [a[0] / w, a[1] / h, b[0] / w, b[1] / h].map(|v| v as f32);
+                lines.push(OverlayLine { ends, color });
+                if look != BoxLook::Orange {
+                    marks.push(hairline(
+                        [ends[0], ends[1]],
+                        [ends[2], ends[3]],
+                        outline_ink(look, 0.5),
+                    ));
+                }
             }
         }
         let drawn = self.sketch.as_ref().and_then(|s| s.shape);
@@ -4202,6 +4216,189 @@ fn pick_target(p: &pm_kernel::Published, press: Press) -> Option<Option<String>>
 const MARK_DARK: [f32; 4] = [14. / 255., 14. / 255., 14. / 255., 1.];
 /// The box's outer keyline: `c.media_badge` (black) at 40 % (viewer-chrome.md).
 const BOX_KEYLINE_ALPHA: f32 = 0.4;
+/// TEMPORARY (w182 design pass 2): `PM_GIZMO_STYLE` or the file
+/// /private/tmp/pm-w182/style = orange | squares | circles | blue.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BoxLook {
+    Orange,
+    Squares,
+    Circles,
+    Blue,
+}
+pub(crate) fn box_look() -> BoxLook {
+    let style = std::fs::read_to_string("/private/tmp/pm-w182/style")
+        .ok()
+        .or_else(|| std::env::var("PM_GIZMO_STYLE").ok())
+        .unwrap_or_default();
+    match style.trim() {
+        "orange" => BoxLook::Orange,
+        "circles" => BoxLook::Circles,
+        "blue" => BoxLook::Blue,
+        _ => BoxLook::Squares,
+    }
+}
+/// TEMPORARY (w182 design pass 2): /private/tmp/pm-w182/hot = rotate | 0..7
+/// lights a part as a hover would, for captures (background input cannot
+/// hover).
+fn preview_hot() -> Option<Hit> {
+    match std::fs::read_to_string("/private/tmp/pm-w182/hot")
+        .ok()?
+        .trim()
+    {
+        "rotate" => Some(Hit::Rotate),
+        n => n.parse().ok().filter(|i| *i < 8).map(Hit::Handle),
+    }
+}
+/// The system blue, sRGB. (`controlAccentColor` is no use here: inside the
+/// app it resolves to the bundle's orange AccentColor.)
+fn system_accent(alpha: f32) -> [f32; 4] {
+    use objc2_app_kit::{NSColor, NSColorSpace};
+    let colour = NSColor::systemBlueColor().colorUsingColorSpace(&NSColorSpace::sRGBColorSpace());
+    // The gizmo layer paints in linear (extended) Display P3: decode sRGB.
+    let linear = |v: f64| {
+        let v = v as f32;
+        if v <= 0.04045 {
+            v / 12.92
+        } else {
+            ((v + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    colour.map_or([0., 0.188, 1., alpha], |c| {
+        [
+            linear(c.redComponent()),
+            linear(c.greenComponent()),
+            linear(c.blueComponent()),
+            alpha,
+        ]
+    })
+}
+/// The outline colour of a neutral look: near-white, or the system accent.
+fn outline_ink(look: BoxLook, alpha: f32) -> [f32; 4] {
+    if look == BoxLook::Blue {
+        system_accent(alpha)
+    } else {
+        [1., 1., 1., alpha]
+    }
+}
+/// A box edge as a device-pixel hairline over a faint shadow.
+fn hairline(a: [f32; 2], b: [f32; 2], ink: [f32; 4]) -> Mark {
+    Mark {
+        shape: Shape::To(b),
+        at: a,
+        size: 0.,
+        fill: None,
+        stroke: Some(ink),
+        width: 0.,
+        under: true,
+        halo: Some(Halo {
+            opacity: 0.45,
+            radius: 1.,
+            offset: 0.,
+        }),
+    }
+}
+/// The neutral transform box (native on-canvas selection, Keynote and
+/// Freeform): a near-white device-pixel hairline, small pure-white handles
+/// with a soft drop shadow and a hairline grey edge, a tiny white anchor.
+/// Hover grows the handle and deepens its shadow; only the Blue look uses
+/// colour (the system accent) for the frame and the held handle. The box's
+/// `lines` stay as clear geometry (the line budget and its readers).
+fn overlay_neutral(
+    poses: &[Pose],
+    frame: ViewFrame,
+    t: &pm_design::Tokens,
+    hot: Option<Hit>,
+    look: BoxLook,
+) -> (Vec<OverlayLine>, Vec<Mark>) {
+    let [w, h] = frame.size;
+    let n = |p: [f64; 2]| [(p[0] / w) as f32, (p[1] / h) as f32];
+    let mut lines = vec![];
+    let mut marks = vec![];
+    let ink = outline_ink(look, if look == BoxLook::Blue { 1. } else { 0.88 });
+    let white = [1., 1., 1., 1.];
+    let edge = [0., 0., 0., 0.2];
+    let mut outline = |corners: &[[f64; 2]; 4], marks: &mut Vec<Mark>| {
+        for i in 0..4 {
+            let (a, b) = (n(corners[i]), n(corners[(i + 1) % 4]));
+            lines.push(OverlayLine {
+                ends: [a[0], a[1], b[0], b[1]],
+                color: [0., 0., 0., 0.],
+            });
+            marks.push(hairline(a, b, ink));
+        }
+    };
+    let size = t.metrics.gizmo_handle - 1.;
+    let handle = |p: [f64; 2], turn: f32, lit: bool| Mark {
+        shape: if look == BoxLook::Circles {
+            Shape::Circle
+        } else {
+            Shape::Turned(turn, 1.25)
+        },
+        at: n(p),
+        size: if lit { size + 1.5 } else { size },
+        fill: Some(if lit && look == BoxLook::Blue {
+            system_accent(1.)
+        } else {
+            white
+        }),
+        stroke: Some(edge),
+        width: 0.,
+        under: false,
+        halo: Some(Halo {
+            opacity: if lit { 0.5 } else { 0.32 },
+            radius: if lit { 2.5 } else { 1.5 },
+            offset: 0.5,
+        }),
+    };
+    let handles = |pose: &Pose, marks: &mut Vec<Mark>| {
+        let turn = handle_turn(pose);
+        marks.extend((0..8).map(|i| handle(pose.handle(i), turn, hot == Some(Hit::Handle(i)))));
+    };
+    let common = (poses.len() > 1).then(|| group_pose(poses)).flatten();
+    if let Some(group) = &common {
+        outline(&group.corners, &mut marks);
+        handles(group, &mut marks);
+    }
+    if let [pose] = poses
+        && !pose.locked
+    {
+        handles(pose, &mut marks);
+        // A tiny white ring and cross, quieter than the handles.
+        let a = pose.anchor;
+        let reach = 4.5 / frame.scale;
+        let halo = Some(Halo {
+            opacity: 0.45,
+            radius: 1.,
+            offset: 0.,
+        });
+        let tick = |from: [f64; 2], to: [f64; 2]| Mark {
+            shape: Shape::To(n(to)),
+            at: n(from),
+            size: 0.,
+            fill: None,
+            stroke: Some([1., 1., 1., 0.9]),
+            width: 0.,
+            under: false,
+            halo,
+        };
+        marks.push(tick([a[0] - reach, a[1]], [a[0] + reach, a[1]]));
+        marks.push(tick([a[0], a[1] - reach], [a[0], a[1] + reach]));
+        marks.push(Mark {
+            shape: Shape::Circle,
+            at: n(a),
+            size: 5.,
+            fill: None,
+            stroke: Some([1., 1., 1., 0.9]),
+            width: 0.,
+            under: false,
+            halo,
+        });
+    }
+    for pose in poses {
+        outline(&pose.corners, &mut marks);
+    }
+    (lines, marks)
+}
 /// A handle's turn on screen: its box's top edge.
 fn handle_turn(pose: &Pose) -> f32 {
     let (a, b) = (pose.handle(0), pose.handle(2));
@@ -4213,6 +4410,17 @@ fn handle_turn(pose: &Pose) -> f32 {
 /// under the pointer or held in the accent), and a quiet anchor. Rotation
 /// has no knob: the pointer just outside a corner turns the box.
 fn overlay(
+    poses: &[Pose],
+    frame: ViewFrame,
+    t: &pm_design::Tokens,
+    hot: Option<Hit>,
+) -> (Vec<OverlayLine>, Vec<Mark>) {
+    match box_look() {
+        BoxLook::Orange => overlay_orange(poses, frame, t, hot),
+        look => overlay_neutral(poses, frame, t, hot, look),
+    }
+}
+fn overlay_orange(
     poses: &[Pose],
     frame: ViewFrame,
     t: &pm_design::Tokens,
@@ -4239,6 +4447,7 @@ fn overlay(
     let halo = Some(Halo {
         opacity: m.gizmo_halo,
         radius: m.gizmo_halo_radius,
+        offset: 0.,
     });
     // The frame's halo: a paintless stroke under the accent line casting
     // only its shadow.
@@ -4259,7 +4468,7 @@ fn overlay(
     // Light squares rimmed in the accent; the one under the pointer (or
     // held) swaps to an accent square rimmed in white.
     let handle = |p: [f64; 2], turn: f32, lit: bool| Mark {
-        shape: Shape::Turned(turn),
+        shape: Shape::Turned(turn, 0.),
         at: n(p),
         size: m.gizmo_handle,
         fill: Some(if lit { accent } else { white }),

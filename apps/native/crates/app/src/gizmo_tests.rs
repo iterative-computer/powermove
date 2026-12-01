@@ -412,57 +412,57 @@ fn the_engine_receives_a_box_and_handles_for_the_selection(cx: &mut TestAppConte
     let lines = s.recorder.lines.borrow();
     assert!(lines.len() >= 4, "{} lines", lines.len());
     assert!(lines.iter().all(|l| l.ends.iter().all(|v| v.is_finite())));
-    // viewer-chrome.md: eight light handles rimmed in the accent that turn
-    // with the box, no rotation knob, a light anchor ring and cross, and a
-    // halo under the box's accent line; nothing hard-coded off the tokens.
+    // The neutral box (design pass 2, the default look): the box as four
+    // device-pixel near-white hairlines (its lines only clear geometry),
+    // eight small pure-white handles that turn with the box, a hairline grey
+    // edge and a dropped shadow, no knob, a tiny white anchor; no colour.
     let marks = s.recorder.marks.borrow();
     let t = tokens();
-    let accent = {
-        let c = t.colors.accent;
-        [((c >> 16) & 255) as f32 / 255., ((c >> 8) & 255) as f32 / 255., (c & 255) as f32 / 255., 1.]
-    };
-    let white = [1., 1., 1., 1.];
-    let halo = Some(crate::gizmo_layer::Halo {
-        opacity: t.metrics.gizmo_halo,
-        radius: t.metrics.gizmo_halo_radius,
-    });
+    assert!(
+        lines.iter().all(|l| l.color[3] == 0.),
+        "the box draws as marks"
+    );
     let handles: Vec<_> = marks
         .iter()
-        .filter(|m| matches!(m.shape, Shape::Turned(_)))
+        .filter(|m| matches!(m.shape, Shape::Turned(..)))
         .collect();
     assert_eq!(handles.len(), 8);
     assert!(
         handles
             .iter()
-            .all(|m| m.fill == Some(white) && m.stroke == Some(accent) && !m.under)
+            .all(|m| m.fill == Some([1., 1., 1., 1.]) && m.width == 0. && !m.under)
     );
     assert!(
         handles
             .iter()
-            .all(|m| m.size == t.metrics.gizmo_handle && m.halo == halo)
+            .all(|m| m.size == t.metrics.gizmo_handle - 1.)
+    );
+    assert!(
+        handles
+            .iter()
+            .all(|m| m.halo.is_some_and(|h| h.offset > 0.)),
+        "a drop shadow"
+    );
+    let hairlines: Vec<_> = marks.iter().filter(|m| m.under).collect();
+    assert_eq!(hairlines.len(), 4, "one hairline per edge");
+    assert!(
+        hairlines
+            .iter()
+            .all(|m| m.width == 0. && m.stroke.is_some_and(|c| c[..3] == [1., 1., 1.]))
     );
     let circles: Vec<_> = marks.iter().filter(|m| m.shape == Shape::Circle).collect();
     assert_eq!(circles.len(), 1, "the anchor's ring, and no rotation knob");
-    assert_eq!(circles[0].stroke, Some(white));
-    assert_eq!(circles[0].size, t.metrics.anchor_mark);
-    let under: Vec<_> = marks.iter().filter(|m| m.under).collect();
-    assert_eq!(under.len(), 4, "the box's halo, one stroke per edge");
+    assert!(circles[0].size < t.metrics.gizmo_handle);
+    let colourful = |c: &[f32; 4]| c[0] != c[1] || c[1] != c[2];
     assert!(
-        under
+        !marks
             .iter()
-            .all(|m| matches!(m.shape, Shape::To(_)) && m.stroke.is_none() && m.halo == halo)
-    );
-    assert_eq!(
-        marks
-            .iter()
-            .filter(|m| !m.under && matches!(m.shape, Shape::To(_)))
-            .count(),
-        2,
-        "the anchor's cross"
+            .any(|m| m.fill.iter().chain(&m.stroke).any(colourful)),
+        "no colour"
     );
 }
-/// The handle under the pointer lights up in the accent, and goes back
-/// once the pointer leaves it; a press keeps it lit for the whole drag.
+/// The handle under the pointer grows a little (with a deeper shadow), and
+/// goes back once the pointer leaves it; a press keeps it so for the drag.
 #[gpui::test]
 fn the_handle_under_the_pointer_lights_up(cx: &mut TestAppContext) {
     use crate::gizmo_layer::Shape;
@@ -472,7 +472,9 @@ fn the_handle_under_the_pointer_lights_up(cx: &mut TestAppContext) {
             .marks
             .borrow()
             .iter()
-            .filter(|m| matches!(m.shape, Shape::Turned(_)) && m.stroke == Some([1., 1., 1., 1.]))
+            .filter(|m| {
+                matches!(m.shape, Shape::Turned(..)) && m.size > tokens().metrics.gizmo_handle - 1.
+            })
             .count()
     };
     assert_eq!(lit(&s), 0);
