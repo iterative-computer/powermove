@@ -2400,11 +2400,13 @@ fn a_connected_model_runs_with_the_powermove_tools_and_streams_its_reply() {
         .map(|t| t["function"]["name"].as_str().unwrap())
         .collect::<Vec<_>>();
     assert_eq!(offered, ["get_project_state"]);
+    // The run's system prompt opens with the instructions every agent shares.
+    let shared = pm_agents::AGENT_INSTRUCTIONS.lines().next().unwrap();
     assert!(
         first["messages"][0]["content"]
             .as_str()
             .unwrap()
-            .contains("powermove tools")
+            .contains(shared)
     );
     let second = &requests[1]["body"]["messages"];
     let calls = &second[2]["tool_calls"][0];
