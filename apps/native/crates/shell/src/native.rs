@@ -13283,7 +13283,13 @@ pub mod viewer_slot {
             objc2_quartz_core::CATransaction::begin();
             objc2_quartz_core::CATransaction::setDisableActions(true);
             let _: () = msg_send![view, setLayer: &*root];
-            let _: () = msg_send![&*root, addSublayer: foreign_types::ForeignTypeRef::as_ptr(content) as *mut AnyObject];
+            // The picture was the slot's layer until now and may carry its
+            // rounded corners (`round`): the root clips the slot from here
+            // on, so the picture keeps every pixel of its own corners.
+            let picture = foreign_types::ForeignTypeRef::as_ptr(content) as *mut AnyObject;
+            let _: () = msg_send![picture, setCornerRadius: 0f64];
+            let _: () = msg_send![picture, setMasksToBounds: false];
+            let _: () = msg_send![&*root, addSublayer: picture];
             objc2_quartz_core::CATransaction::commit();
         }
     }
