@@ -205,7 +205,7 @@ fn tools(access: Access, scripts: bool) -> Vec<Tool<'static>> {
         (
             "project",
             "Inspect project: summary, timeline, layer, media, markers, scene (3D), check (blank spans, hidden layers, offline media), \
-             effects (the effect ids add_effect takes; args.group narrows, args.id gives one effect's parameters and ranges).",
+             effects (ids; args.id: ranges).",
             false,
         ),
         (
@@ -219,9 +219,7 @@ fn tools(access: Access, scripts: bool) -> Vec<Tool<'static>> {
             "look",
             "Render real pixels: frames, sample, contact_sheet, waveform, panel, effect_lab \
              (each image comes back as a handle; args.view: true attaches them at once); \
-             effect_lab args {effectId, width, height, parameterSets: [{key: value}], \
-             backdrop: {type: \"composition\", compositionId, time} for the footage, or solid {color}, \
-             checker {tileSize, colors}, gradient {colors}, image {path}}; \
+             effect_lab {effectId, parameterSets, backdrop}; \
              view (args.images: handles) attaches stored images; \
              probe (media facts), transcribe (layerId: composition-time transcript; query).",
             false,
@@ -238,7 +236,7 @@ fn tools(access: Access, scripts: bool) -> Vec<Tool<'static>> {
         ),
         (
             "extension",
-            "List installed extensions, or check, publish, fork, rebase or remove one (files list shows the stage).",
+            "List, check, publish, fork, rebase or remove an extension.",
             true,
         ),
         (
