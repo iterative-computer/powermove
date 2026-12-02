@@ -614,14 +614,14 @@ pub struct Translucency {
 /// agent's colour drifting in from the corners while it edits the picture.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct AgentGlow {
+    /// The hot colour at a corner: the agent's (accent).
     pub color: u32,
+    /// The colour its light cools to as it falls off: the accent's deeper
+    /// red, at full chroma. Dim orange is brown, dim red-orange still reads
+    /// as warm light, so the tail leans red instead of fading the orange.
+    pub ember: u32,
     /// Opacity at a corner of the surround.
     pub peak: f32,
-    /// How far a corner's centre whitens, as a light's hot core does.
-    pub core: f32,
-    /// Added as light (a screen blend) over a dark surround; laid over as a
-    /// tint on a light one.
-    pub light: bool,
     /// How far a corner's glow reaches, as a share of the viewer's shorter side.
     pub reach: f32,
     /// An edit must have run this long (s) before the glow shows.
@@ -951,12 +951,16 @@ impl Tokens {
         let dark = self.scheme == Scheme::Dark;
         AgentGlow {
             color: self.colors.accent,
-            // Saturated and close to the corners: whitening the core or
-            // spreading it along the edges turns the orange to a brown frame.
-            peak: if dark { 0.4 } else { 0.2 },
-            core: if dark { 0.08 } else { 0. },
-            light: dark,
-            reach: 0.44,
+            ember: if dark {
+                oklch(0.6, 0.22, 27.)
+            } else {
+                oklch(0.6, 0.21, 30.)
+            },
+            // Laid over the surround at full chroma, close to the corners:
+            // a screen blend, a whitened core or a reach along the edges
+            // turns the orange to a brown frame.
+            peak: if dark { 0.5 } else { 0.22 },
+            reach: 0.3,
             delay: 0.15,
             // Critically damped: visibly there in about 300 ms, gone in
             // about 400 ms, settled a little after.

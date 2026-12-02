@@ -167,7 +167,7 @@ fn scripts_are_counted_while_they_run() {
 fn the_texture_is_premultiplied_dithered_and_falls_off() {
     let g = glow();
     let size = 256;
-    let pixels = blob(size, g.color, g.peak, g.core);
+    let pixels = blob(size, g.color, g.ember, g.peak);
     let at = |x: usize, y: usize| &pixels[(y * size + x) * 4..(y * size + x) * 4 + 4];
     // Premultiplied: no channel exceeds alpha.
     assert!(
@@ -192,4 +192,12 @@ fn the_texture_is_premultiplied_dithered_and_falls_off() {
         .max()
         .unwrap();
     assert!(longest_run <= 6, "flat band of {longest_run} px");
+    // The light cools from the agent's orange to its deeper red as it falls
+    // off (dim orange reads as brown): green per unit of red drops outward.
+    let green_share = |x: usize| {
+        let p = at(x, size / 2);
+        p[1] as f32 / p[0] as f32
+    };
+    let (core, tail) = (green_share(size / 2), green_share(size / 2 + size * 3 / 10));
+    assert!(tail < core * 0.75, "core {core}, tail {tail}");
 }

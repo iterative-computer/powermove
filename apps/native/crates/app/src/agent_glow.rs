@@ -124,7 +124,8 @@ impl Trigger {
         if !self.shown && editing && now.duration_since(since).as_secs_f64() >= glow.delay {
             self.shown = true;
         }
-        if !self.shown && !editing || self.shown && !editing && !settling {
+        // Gone once the edit stops, unless it is shown and still settling.
+        if !(editing || self.shown && settling) {
             *self = Self::default();
             return Look::Off;
         }
@@ -137,10 +138,12 @@ impl Trigger {
 }
 
 /// One corner's glow: premultiplied RGBA, `size` pixels square, the agent's
-/// colour falling off from the centre, with interleaved-gradient-noise
-/// dither so the falloff never bands and carries a fine grain.
-pub fn blob(size: usize, color: u32, peak: f32, core: f32) -> Vec<u8> {
-    let rgb = [16, 8, 0].map(|s| ((color >> s) & 255) as f32 / 255.);
+/// colour at the centre cooling to `ember` as it falls off, with
+/// interleaved-gradient-noise dither so the falloff never bands and carries
+/// a fine grain.
+pub fn blob(size: usize, color: u32, ember: u32, peak: f32) -> Vec<u8> {
+    let rgb = |c: u32| [16, 8, 0].map(|s| ((c >> s) & 255) as f32 / 255.);
+    let (hot, cool) = (rgb(color), rgb(ember));
     let mut out = vec![0u8; size * size * 4];
     let half = size as f32 / 2.;
     for y in 0..size {
@@ -151,8 +154,8 @@ pub fn blob(size: usize, color: u32, peak: f32, core: f32) -> Vec<u8> {
             if d >= 1. {
                 continue;
             }
-            // A light's falloff: bright at the corner, a long soft shoulder.
-            let fall = (1. - d) * (1. - d) * (-2.2 * d * d).exp();
+            // A light's falloff: a soft Gaussian, eased to nothing at the rim.
+            let fall = (-4.5 * d * d).exp() * (1. - d).sqrt();
             let a = peak * fall;
             let n = ign(x as f32, y as f32) - 0.5;
             let i = (y * size + x) * 4;
@@ -160,9 +163,12 @@ pub fn blob(size: usize, color: u32, peak: f32, core: f32) -> Vec<u8> {
             let grain = 1.2 + 2.4 * fall;
             let q = |v: f32| (v * 255. + n * grain).round().clamp(0., 255.) as u8;
             let alpha = q(a);
-            let hot = core * (1. - d).powi(3);
+            // Cooled to the ember by six tenths of the way out: the light
+            // that runs along the edges is the deeper red, never dim orange.
+            let e = (d / 0.6).min(1.);
+            let t = e * e * (3. - 2. * e);
             for c in 0..3 {
-                out[i + c] = q((rgb[c] * (1. - hot) + hot) * a).min(alpha);
+                out[i + c] = q((hot[c] * (1. - t) + cool[c] * t) * a).min(alpha);
             }
             out[i + 3] = alpha;
         }
@@ -179,13 +185,13 @@ pub fn corner_side(w: f64, h: f64, glow: &AgentGlow) -> f64 {
     (w.min(h) * glow.reach as f64 * 2.).max(1.)
 }
 
-/// The texture asked for: pixels square, colour, peak.
+/// The texture asked for: pixels square, colours, peak.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Texture {
     pub pixels: usize,
     pub color: u32,
+    pub ember: u32,
     pub peak: f32,
-    pub core: f32,
 }
 
 /// The layers: a container at the bottom of the viewer's clipping root
@@ -198,7 +204,6 @@ struct Layers {
     texture: Option<Texture>,
     drifting: bool,
     glow: Cell<Option<AgentGlow>>,
-    light: Cell<Option<bool>>,
 }
 
 #[derive(Default)]
@@ -237,22 +242,19 @@ impl Glow {
         now: Instant,
     ) -> Option<Texture> {
         let shown = self.look.is_some_and(|l| l != Look::Off);
-        if look == Look::Off && !shown {
-            if !warm {
-                // Faded out (or never shown): hidden, still, texture freed.
-                if self.off_at.is_none_or(|at| now >= at) {
-                    self.off_at = None;
-                    self.rest();
-                }
-                return None;
+        if look == Look::Off && !shown && !warm {
+            // Faded out (or never shown): hidden, still, texture freed.
+            if self.off_at.is_none_or(|at| now >= at) {
+                self.off_at = None;
+                self.rest();
             }
+            return None;
         }
         if self.layers.is_none() {
             self.layers = Some(Layers::new(host)?);
         }
         self.back(&host.viewer_layer(), host.tokens.viewer_surround());
         let layers = self.layers.as_mut()?;
-        layers.blend(glow.light);
         let wanted = layers.layout(glow);
         let missing = wanted.filter(|t| layers.texture != Some(*t));
         if layers.texture.is_none() || look == Look::Off && !shown {
@@ -403,7 +405,6 @@ impl Layers {
             texture: None,
             drifting: false,
             glow: Cell::new(None),
-            light: Cell::new(None),
         })
     }
 
@@ -422,19 +423,9 @@ impl Layers {
         Some(Texture {
             pixels,
             color: glow.color,
+            ember: glow.ember,
             peak: glow.peak,
-            core: glow.core,
         })
-    }
-
-    /// Light over a dark surround (screen), a tint over a light one.
-    fn blend(&self, light: bool) {
-        if self.light.replace(Some(light)) == Some(light) {
-            return;
-        }
-        let filter = light.then(|| NSString::from_str("screenBlendMode"));
-        let filter: Option<&AnyObject> = filter.as_deref().map(|f| f.as_ref());
-        unsafe { self.container.setCompositingFilter(filter) };
     }
 
     /// Places the corners for the root's size; the texture that size wants.
@@ -618,7 +609,7 @@ impl crate::session::Controller {
                         let pixels = cx
                             .background_executor()
                             .spawn(async move {
-                                blob(texture.pixels, texture.color, texture.peak, texture.core)
+                                blob(texture.pixels, texture.color, texture.ember, texture.peak)
                             })
                             .await;
                         let _ = this.update(cx, |v, _| v.agent_glow.texture(texture, &pixels));
