@@ -905,10 +905,10 @@ fn build_effort(state: &Rc<RefCell<State>>, root: &ChooserView, mtm: MainThreadM
 
 /// The model picker: the rail attached to the card. The rail: a mark per
 /// harness and "+" (Providers…) at its foot. The card: search over the
-/// rows, as tall as they are up to the picker's height, then it scrolls
+/// rows, always the picker's height (it never jumps), scrolling
 /// between fades; Aero's usage monitor at its foot. Signed out or a harness
-/// that couldn't start: the card is compact (the harness, a status line,
-/// its one button).
+/// that couldn't start: the card holds only the harness, a status line and
+/// its one button, at its top.
 fn build_models(state: &Rc<RefCell<State>>, root: &ChooserView, mtm: MainThreadMarker) -> NSSize {
     let (spec, t) = {
         let s = state.borrow();
@@ -1096,13 +1096,17 @@ fn build_models(state: &Rc<RefCell<State>>, root: &ChooserView, mtm: MainThreadM
     let rail_content = 2. * tile_inset + (harnesses + if add.is_some() { 1. } else { 0. }) * step
         - shape.tile_gap
         + if add.is_some() { shape.gap } else { 0. };
-    // The rail and the card share one height: a card shorter than its rail
-    // (one model) grows its list area, so both corners line up.
-    let rail_h = rail_content.max(list_h);
+    // The rail and the card share one height, and it is the picker's height
+    // whatever the harness shows (eight models, one, or a compact card): the
+    // picker hangs from the pill, so a height that followed its content would
+    // move the rail and the search under the pointer on every harness switch.
+    let rail_h = rail_content.max(list_h).max(shape.most);
     if let Some(scroll) = state.borrow().scroll.clone().filter(|_| !empty) {
         let mut frame = scroll.frame();
         frame.size.height = rail_h - footer - (shape.search + shape.line);
         scroll.setFrame(frame);
+        let rows = list.frame().size.height;
+        list.setFrameSize(NSSize::new(shape.list, rows.max(scroll.contentSize().height)));
     }
     // The usage monitor at the card's foot.
     if footer > 0. {
