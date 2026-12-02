@@ -435,7 +435,7 @@ interface Effect<E extends EffectId> {
   remove(): Promise<void>;
 }
 type EffectParamPath = `${EffectInstanceId}.${string}`;
-interface ParamInfo { key: string; label: string; type: "number" | "toggle" | "color" | "layer" | "asset" | "path" | "gradientStops"; default: Json; min?: number; max?: number; unit?: string; options?: { value: number; label: string }[] }
+interface ParamInfo { key: string; label: string; type: "number" | "toggle" | "color" | "layer" | "asset" | "path" | "gradientStops"; default: Json; min?: number; max?: number; unit?: string; step?: number; options?: { value: number; label: string }[] }
 interface EffectInfo { id: EffectId; label: string; category: EffectCategory; description: string; extension: boolean; params: ParamInfo[] }
 interface TransitionInfo { id: TransitionId; label: string; description: string; extension: boolean; params: ParamInfo[] }
 interface PresetInfo { kind: "caption" | "ease"; id: string; description: string }

@@ -2602,7 +2602,10 @@ impl EngineHook for EngineJobs {
             .take_while(|t| *t < r.end - 1e-3)
             .collect();
         if times.is_empty() {
-            return Ok(Scan { picks: vec![], distinct_states: 0 });
+            return Ok(Scan {
+                picks: vec![],
+                distinct_states: 0,
+            });
         }
         let frames = self.source_frames(&r.request, &times, (64, 36))?;
         // A frame's look: the mean luma of a 4×4 grid and a 16-bin histogram.
@@ -2614,8 +2617,11 @@ impl EngineHook for EngineJobs {
             for y in 0..h {
                 for x in 0..w {
                     let at = (y * w + x) * 4;
-                    let Some(p) = pixels.get(at..at + 3) else { continue };
-                    let luma = (0.2126 * p[0] as f64 + 0.7152 * p[1] as f64 + 0.0722 * p[2] as f64) / 255.;
+                    let Some(p) = pixels.get(at..at + 3) else {
+                        continue;
+                    };
+                    let luma =
+                        (0.2126 * p[0] as f64 + 0.7152 * p[1] as f64 + 0.0722 * p[2] as f64) / 255.;
                     let cell = (y * 4 / h.max(1)) * 4 + x * 4 / w.max(1);
                     grid[cell] += luma;
                     counts[cell] += 1.;
@@ -2630,10 +2636,17 @@ impl EngineHook for EngineJobs {
                 .collect()
         };
         let looks: Vec<Vec<f64>> = frames.iter().map(look).collect();
-        let distance = |a: &[f64], b: &[f64]| a.iter().zip(b).map(|(x, y)| (x - y).abs()).sum::<f64>() / a.len() as f64;
-        let diffs: Vec<f64> = looks.windows(2).map(|pair| distance(&pair[0], &pair[1])).collect();
+        let distance = |a: &[f64], b: &[f64]| {
+            a.iter().zip(b).map(|(x, y)| (x - y).abs()).sum::<f64>() / a.len() as f64
+        };
+        let diffs: Vec<f64> = looks
+            .windows(2)
+            .map(|pair| distance(&pair[0], &pair[1]))
+            .collect();
         let mean = diffs.iter().sum::<f64>() / diffs.len().max(1) as f64;
-        let spread = (diffs.iter().map(|d| (d - mean).powi(2)).sum::<f64>() / diffs.len().max(1) as f64).sqrt();
+        let spread = (diffs.iter().map(|d| (d - mean).powi(2)).sum::<f64>()
+            / diffs.len().max(1) as f64)
+            .sqrt();
         let threshold = (mean + 3. * spread).max(0.06);
         // States between sharp changes: (first frame, last frame).
         let mut states = vec![];
@@ -2645,7 +2658,13 @@ impl EngineHook for EngineJobs {
             }
         }
         states.push((first, times.len() - 1));
-        let starts = |s: usize| if s == 0 { r.start } else { (times[s - 1] + times[s]) / 2. };
+        let starts = |s: usize| {
+            if s == 0 {
+                r.start
+            } else {
+                (times[s - 1] + times[s]) / 2.
+            }
+        };
         let mut longest: Vec<(usize, usize)> = states.clone();
         longest.sort_by(|a, b| (b.1 - b.0).cmp(&(a.1 - a.0)).then(a.0.cmp(&b.0)));
         longest.truncate(r.maximum.max(1));
@@ -2657,7 +2676,10 @@ impl EngineHook for EngineJobs {
                 since: (a > 0).then(|| starts(a)),
             })
             .collect();
-        Ok(Scan { picks, distinct_states: states.len() })
+        Ok(Scan {
+            picks,
+            distinct_states: states.len(),
+        })
     }
     fn sample(&self, request: &FrameRequest) -> Result<Vec<Image>> {
         let times: Vec<f64> = request.frames.iter().map(|f| f.source).collect();

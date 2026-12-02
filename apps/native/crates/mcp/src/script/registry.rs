@@ -186,7 +186,7 @@ fn param(p: &Value) -> Option<(Value, String)> {
         _ => "number".to_owned(),
     };
     let mut info = json!({"key": key, "label": p["label"], "type": kind, "default": p["def"]});
-    for field in ["min", "max", "unit"] {
+    for field in ["min", "max", "unit", "step"] {
         if !p[field].is_null() && p[field] != "" {
             info[field] = p[field].clone();
         }

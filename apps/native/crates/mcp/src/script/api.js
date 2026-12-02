@@ -650,9 +650,12 @@
     const look = LOOKS[o.look ?? "natural"] ?? fail(`No look "${o.look}". Looks: ${Object.keys(LOOKS).join(", ")}.`);
     const k = Math.min(1, Math.max(0, o.strength ?? 1));
     const params = {};
+    const steps = Object.fromEntries((effectInfo("colorWheels")?.params ?? []).map((p) => [p.key, p.step]));
+    // Scaled toward neutral, then to each parameter's own step (whole numbers stay whole).
+    const snap = (key, v) => (steps[key] ? Number((Math.round(v / steps[key]) * steps[key]).toFixed(6)) : Number(v.toFixed(4)));
     for (const [key, value] of Object.entries(look)) {
       const base = NEUTRAL[key] ?? 0;
-      params[key] = Number((base + (value - base) * k).toFixed(4));
+      params[key] = snap(key, base + (value - base) * k);
     }
     Object.assign(params, o.wheels ?? {});
     const all = strips();
