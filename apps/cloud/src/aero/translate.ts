@@ -100,9 +100,30 @@ function text(content: z.infer<typeof Content> | null | undefined): string {
 const IMAGE_TYPES = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp']);
 const DATA_URL = /^data:([a-z]+\/[a-z0-9.+-]+);base64,([A-Za-z0-9+/=]+)$/i;
 /** What the model reads in place of an image left out of a long thread. */
-export const IMAGE_LEFT_OUT = `[An earlier image was left out: Aero sends the newest ${IMAGE_LIMITS.count} images of a thread.]`;
-/** `images.leftOut` is how many of the request's images, oldest first, are still to be left out. */
-function userContent(content: z.infer<typeof Content>, images: { leftOut: number }): UserModelMessage['content'] {
+export const IMAGE_LEFT_OUT = '[An earlier image was left out: Aero sends only the newest images of a thread. Look again to see it.]';
+
+/** Keeps the thread's newest images (at most `IMAGE_LIMITS.count`, at most `IMAGE_LIMITS.totalBase64Bytes` together)
+    and turns every older one into a short note, in place. Returns how many were left out. */
+export function leaveOutOldImages(request: ChatRequest): number {
+  let kept = 0;
+  let bytes = 0;
+  let leftOut = 0;
+  for (let m = request.messages.length - 1; m >= 0; m--) {
+    const message = request.messages[m]!;
+    if (message.role !== 'user' || !Array.isArray(message.content)) continue;
+    for (let p = message.content.length - 1; p >= 0; p--) {
+      const part = message.content[p]!;
+      if (part.type !== 'image_url') continue;
+      const size = part.image_url.url.length;
+      if (kept < IMAGE_LIMITS.count && bytes + size <= IMAGE_LIMITS.totalBase64Bytes) { kept++; bytes += size; continue; }
+      message.content[p] = { type: 'text', text: IMAGE_LEFT_OUT };
+      leftOut++;
+    }
+  }
+  return leftOut;
+}
+
+function userContent(content: z.infer<typeof Content>): UserModelMessage['content'] {
   if (typeof content === 'string') return content;
   return content.map((part) => {
     if (part.type === 'text') return { type: 'text' as const, text: part.text };
@@ -111,22 +132,11 @@ function userContent(content: z.infer<typeof Content>, images: { leftOut: number
     if (!match) throw new UnsupportedRequest('image_url');
     // Images only: a document (a PDF, anything else) is refused, never passed on as a file.
     if (!IMAGE_TYPES.has(match[1]!.toLowerCase())) throw new UnsupportedRequest('image_type');
-    // A thread's history carries every image it has seen: the newest IMAGE_LIMITS.count go, older ones become a note.
-    if (images.leftOut > 0) { images.leftOut--; return { type: 'text' as const, text: IMAGE_LEFT_OUT }; }
     // Its own header decides what it is and how big: undecodable or oversized images are refused.
     const problem = imageProblem(match[2]!);
     if (problem) throw new UnsupportedRequest(problem === 'too_large' ? 'image_too_large' : 'image_undecodable');
     return { type: 'image' as const, image: match[2]!, mediaType: imageInfo(match[2]!)!.type };
   });
-}
-
-/** How many image parts the request's user messages carry. */
-function imageCount(request: ChatRequest): number {
-  let count = 0;
-  for (const message of request.messages) {
-    if (message.role === 'user' && Array.isArray(message.content)) count += message.content.filter(part => part.type === 'image_url').length;
-  }
-  return count;
 }
 
 function parseArguments(raw: string): Record<string, unknown> {
@@ -158,7 +168,7 @@ export function prepare(request: ChatRequest, model: AeroModel, cacheKey: string
   const instructions: SystemModelMessage[] = [];
   const messages: ModelMessage[] = [];
   const toolNames = new Map<string, string>();
-  const images = { leftOut: Math.max(0, imageCount(request) - IMAGE_LIMITS.count) };
+  leaveOutOldImages(request);
   for (const message of request.messages) {
     switch (message.role) {
       case 'system':
@@ -166,7 +176,7 @@ export function prepare(request: ChatRequest, model: AeroModel, cacheKey: string
         instructions.push({ role: 'system', content: text(message.content) });
         break;
       case 'user':
-        messages.push({ role: 'user', content: userContent(message.content, images) });
+        messages.push({ role: 'user', content: userContent(message.content) });
         break;
       case 'assistant': {
         const content: Exclude<AssistantModelMessage['content'], string> = [];
