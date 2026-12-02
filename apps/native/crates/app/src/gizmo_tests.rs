@@ -412,7 +412,7 @@ fn the_engine_receives_a_box_and_handles_for_the_selection(cx: &mut TestAppConte
     let lines = s.recorder.lines.borrow();
     assert!(lines.len() >= 4, "{} lines", lines.len());
     assert!(lines.iter().all(|l| l.ends.iter().all(|v| v.is_finite())));
-    // The neutral box (design pass 2, the default look): the box as four
+    // viewer-chrome.md: the box as four
     // device-pixel near-white hairlines (its lines only clear geometry),
     // eight small pure-white handles that turn with the box, a hairline grey
     // edge and a dropped shadow, no knob, a tiny white anchor; no colour.
@@ -432,11 +432,7 @@ fn the_engine_receives_a_box_and_handles_for_the_selection(cx: &mut TestAppConte
             .iter()
             .all(|m| m.fill == Some([1., 1., 1., 1.]) && m.width == 0. && !m.under)
     );
-    assert!(
-        handles
-            .iter()
-            .all(|m| m.size == t.metrics.gizmo_handle - 1.)
-    );
+    assert!(handles.iter().all(|m| m.size == t.metrics.transform_handle));
     assert!(
         handles
             .iter()
@@ -452,7 +448,12 @@ fn the_engine_receives_a_box_and_handles_for_the_selection(cx: &mut TestAppConte
     );
     let circles: Vec<_> = marks.iter().filter(|m| m.shape == Shape::Circle).collect();
     assert_eq!(circles.len(), 1, "the anchor's ring, and no rotation knob");
-    assert!(circles[0].size < t.metrics.gizmo_handle);
+    assert_eq!(circles[0].size, t.metrics.transform_anchor);
+    assert!(
+        handles
+            .iter()
+            .all(|m| m.shape == Shape::Turned(0., t.metrics.transform_handle_radius))
+    );
     let colourful = |c: &[f32; 4]| c[0] != c[1] || c[1] != c[2];
     assert!(
         !marks
@@ -473,7 +474,7 @@ fn the_handle_under_the_pointer_lights_up(cx: &mut TestAppContext) {
             .borrow()
             .iter()
             .filter(|m| {
-                matches!(m.shape, Shape::Turned(..)) && m.size > tokens().metrics.gizmo_handle - 1.
+                matches!(m.shape, Shape::Turned(..)) && m.size > tokens().metrics.transform_handle
             })
             .count()
     };
