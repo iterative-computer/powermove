@@ -275,7 +275,7 @@ impl McpSession {
                     return Err(Error::invalid(format!(
                         "pm.state is limited to {} KB (got {} KB).",
                         STATE_MAX_BYTES / 1024,
-                        (size + 1023) / 1024
+                        size.div_ceil(1024)
                     )));
                 }
                 self.script_state = next;
@@ -485,7 +485,7 @@ impl McpSession {
     ) -> Result<Value> {
         let mut script = match self.plan_script(args, None, &|_| true)? {
             Plan::Answer(value) => return Ok(value),
-            Plan::Run(script) => script,
+            Plan::Run(script) => *script,
         };
         let session = std::cell::RefCell::new(&mut *self);
         let run = script.run(
@@ -589,7 +589,7 @@ impl McpSession {
         let wall = Duration::from_secs(args["timeoutSeconds"].as_u64().unwrap_or(DEFAULT_SECONDS));
         self.script_deadline = Some(Instant::now() + wall);
         self.script_frames.lock().unwrap().clear();
-        Ok(Plan::Run(Script {
+        Ok(Plan::Run(Box::new(Script {
             source,
             api: ScriptApi {
                 library: script::library(&registry),
@@ -610,7 +610,7 @@ impl McpSession {
                 ..ScriptLimits::default()
             },
             stop: Some(stop),
-        }))
+        })))
     }
 
     /// Attempts atomic rollback of a squashed script Undo step when no other
@@ -746,7 +746,7 @@ pub(crate) enum Grouping {
 pub(crate) enum Plan {
     /// Declarations: nothing to run.
     Answer(Value),
-    Run(Script),
+    Run(Box<Script>),
 }
 pub(crate) struct Script {
     source: String,

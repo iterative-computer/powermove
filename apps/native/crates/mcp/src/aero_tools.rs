@@ -793,7 +793,7 @@ impl Tools {
                     return Err(Error::invalid(value.to_string()));
                 }
                 super::script::Plan::Answer(value) => return Ok(value),
-                super::script::Plan::Run(script) => script,
+                super::script::Plan::Run(script) => *script,
             };
         let keep_partial = script.keep_partial;
         let before_tx_changed = script.before_tx_changed;

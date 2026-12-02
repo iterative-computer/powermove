@@ -30,6 +30,7 @@ const API_JS: &str = include_str!("api.js");
 ///   authoring and returns comparison grids directly (no `pm` equivalent).
 /// - `render_frames`: direct composition look without starting a script.
 /// - `export_status`: polls a background export that outlives a turn.
+///
 /// Every other tool (contact sheets, source samples, waveforms, video/project
 /// exports, editing) is reached through `pm` and stays callable by name for
 /// legacy external clients.
