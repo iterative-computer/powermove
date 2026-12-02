@@ -95,6 +95,9 @@ pub const TITLE_SAFE: f32 = 0.90;
 /// Linear P3 RGBA. Neutral grey safe areas, accent-blue guides; both partly
 /// transparent so the picture stays readable under them.
 const SAFE_COLOR: [f32; 4] = [0.75, 0.75, 0.75, 0.7];
+/// How long the outline waits for its picture at most: past it, the
+/// picture is not coming in sync (a failed frame, a hidden viewer).
+const GIZMO_WAIT_AT_MOST: std::time::Duration = std::time::Duration::from_secs(1);
 const GUIDE_COLOR: [f32; 4] = [0.05, 0.35, 1.0, 0.7];
 
 fn rect(lines: &mut Vec<OverlayLine>, scale: f32, color: [f32; 4]) {
@@ -1172,7 +1175,8 @@ impl Controller {
         cx.notify();
     }
     /// The outline and handles: drawn by the app over the picture
-    /// (`gizmo_layer`), so they follow the pointer whatever a frame costs.
+    /// (`gizmo_layer`), on screen with the first picture of the revision
+    /// they show (`gizmo_revision`), never ahead of it.
     pub fn set_gizmos(
         &mut self,
         lines: Vec<OverlayLine>,
@@ -1184,15 +1188,29 @@ impl Controller {
         };
         let scale = host.window.backingScaleFactor();
         drop(host);
-        if self.gizmo_layer.as_ref().is_none_or(|l| !l.on(&parent)) {
-            self.gizmo_layer = Some(crate::gizmo_layer::GizmoLayer::new(parent));
+        self.gizmo_lock.attach(parent);
+        self.gizmo_lock.draw(crate::gizmo_layer::Drawing {
+            revision: self.gizmo_revision.filter(|_| at.is_some()),
+            lines,
+            marks: self.gizmo_marks.clone(),
+            at,
+            scale,
+            since: std::time::Instant::now(),
+        });
+    }
+    /// The picture on screen finished: outlines waiting for it (or an
+    /// earlier one) that its present didn't take show now; one waiting past
+    /// `GIZMO_WAIT_AT_MOST` (a failed frame, a hidden viewer) shows anyway.
+    pub fn settle_gizmos(&self, frame: Option<&pm_engine_service::FrameReport>) {
+        if let Some(frame) = frame {
+            self.gizmo_lock.retired(frame.stamp.revision);
         }
-        let layer = self.gizmo_layer.as_mut().unwrap();
-        match at {
-            Some(at) if !lines.is_empty() || !self.gizmo_marks.is_empty() => {
-                layer.set(&lines, &self.gizmo_marks, at, scale)
-            }
-            _ => layer.clear(),
+        if self
+            .gizmo_lock
+            .waiting_since()
+            .is_some_and(|since| since.elapsed() >= GIZMO_WAIT_AT_MOST)
+        {
+            self.gizmo_lock.flush();
         }
     }
     /// Guides first; a huge selection loses its last boxes, never the guides.

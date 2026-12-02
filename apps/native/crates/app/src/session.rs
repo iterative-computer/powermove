@@ -422,7 +422,11 @@ pub struct Controller {
     pub closing_note: Option<String>,
     pub close_window: Option<gpui::AnyWindowHandle>,
     pub close_operation: Option<crate::mcp::Operation>,
-    pub gizmo_layer: Option<crate::gizmo_layer::GizmoLayer>,
+    /// The outline's layers, shown with the picture of the revision they
+    /// show (`gizmo_layer::Lock`).
+    pub gizmo_lock: crate::gizmo_layer::Lock,
+    /// The document revision the gizmo's next lines show (`set_gizmos`).
+    pub gizmo_revision: Option<u64>,
     /// The gizmo's marks, sent just before its lines (`set_gizmos`).
     pub gizmo_marks: Vec<crate::gizmo_layer::Mark>,
     /// The toolbar tool, mirrored from shell commands for native surfaces.
@@ -1754,7 +1758,8 @@ impl Controller {
             closing_note: None,
             close_window: None,
             close_operation: None,
-            gizmo_layer: None,
+            gizmo_lock: Default::default(),
+            gizmo_revision: None,
             gizmo_marks: Vec::new(),
             tool: "toolSelect".into(),
             shape_variant: "rect".into(),
@@ -4266,6 +4271,9 @@ impl Controller {
             Ok(viewer) => {
                 // The editor's viewer drags a slow project at reduced resolution.
                 let _ = viewer.adapt_drags(true);
+                // The outline goes on screen with its revision's picture.
+                self.gizmo_lock.restart();
+                let _ = viewer.present_sync(Some(self.gizmo_lock.sync()));
                 let _ = viewer.skim_audio(self.skimming.on && self.skimming.audio);
                 self.skimming.at = None;
                 self.viewer = Some(viewer)

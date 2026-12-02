@@ -53,6 +53,8 @@ struct Recorder {
     svg_drop_point: Cell<Option<[f64; 2]>>,
     /// Where each outline was placed over the viewer.
     placements: RefCell<Vec<Option<crate::gizmo_layer::Placement>>>,
+    /// The document revision each outline shows (`Host::revision`).
+    revisions: RefCell<Vec<Option<u64>>>,
     /// Focused group changes requested by double-clicking a group or empty canvas.
     focused_groups: RefCell<Vec<Option<String>>>,
 }
@@ -182,6 +184,9 @@ impl Host for Recording {
     }
     fn marks(&self, marks: Vec<crate::gizmo_layer::Mark>, _: &mut App) {
         *self.0.marks.borrow_mut() = marks;
+    }
+    fn revision(&self, revision: Option<u64>, _: &mut App) {
+        self.0.revisions.borrow_mut().push(revision);
     }
     fn navigate(&self, change: Navigate, _: &mut App) {
         self.0.navigation.borrow_mut().push(change);
@@ -445,11 +450,12 @@ fn dragging_the_body_moves_the_layer_and_undo_restores_it(cx: &mut TestAppContex
     s.undo(cx);
     assert_eq!(s.pose().position, before.position);
 }
-/// A move's outline is at the pointer as each move event lands, before the
-/// kernel has published the step and the pose is read back (on a large
-/// project that read trailed the pointer by many frames).
+/// A move's outline is drawn for the revision the kernel gave its step, so
+/// the viewer puts it on screen with that revision's picture: it never runs
+/// ahead of the layer it outlines (it did, by several frames, when it was
+/// drawn at the pointer before the kernel had the step).
 #[gpui::test]
-fn a_moves_outline_follows_the_pointer_before_the_kernel_answers(cx: &mut TestAppContext) {
+fn a_moves_outline_shows_the_revision_of_its_step(cx: &mut TestAppContext) {
     let mut s = stage(cx);
     let (body, ..) = s.points();
     let from = s.point_of([body[0] + 30., body[1] + 30.]);
@@ -460,7 +466,10 @@ fn a_moves_outline_follows_the_pointer_before_the_kernel_answers(cx: &mut TestAp
     let to = from + point(px(40.), px(-10.));
     s.vcx
         .simulate_mouse_move(to, MouseButton::Left, Modifiers::none());
-    // No settle: the kernel's step and the read back have not run.
+    // No settle: the kernel hasn't taken the step, so no picture shows it.
+    assert_eq!(first(&s), before, "the outline waits for its step");
+    let surface = s.surface.clone();
+    settle(cx, move |cx| surface.read_with(cx, |g, _| g.idle()));
     let moved = first(&s);
     let comp = |n: f32, side: usize| f64::from(n) * [640., 360.][side];
     assert!(
@@ -471,8 +480,34 @@ fn a_moves_outline_follows_the_pointer_before_the_kernel_answers(cx: &mut TestAp
         (comp(moved[1], 1) - comp(before[1], 1) + 10.).abs() < 0.01,
         "{before:?} -> {moved:?}"
     );
+    let published = s.rig.kernel.published(PROJECT).unwrap().snapshot.revision;
+    assert_eq!(s.recorder.revisions.borrow().last(), Some(&Some(published)));
     s.vcx
         .simulate_mouse_up(to, MouseButton::Left, Modifiers::none());
+    let surface = s.surface.clone();
+    settle(cx, move |cx| surface.read_with(cx, |g, _| g.idle()));
+}
+/// A corner drag's box is read back from the kernel's publication: it shows
+/// that publication's revision, as the picture under it does.
+#[gpui::test]
+fn a_scales_box_shows_the_revision_it_was_read_from(cx: &mut TestAppContext) {
+    let mut s = stage(cx);
+    let (_, corner, _) = s.points();
+    let at = s.point_of(corner);
+    s.vcx
+        .simulate_mouse_down(at, MouseButton::Left, Modifiers::none());
+    s.vcx
+        .simulate_mouse_move(at + point(px(30.), px(20.)), MouseButton::Left, Modifiers::none());
+    let surface = s.surface.clone();
+    settle(cx, move |cx| surface.read_with(cx, |g, _| g.idle()));
+    s.refresh(cx);
+    let published = s.rig.kernel.published(PROJECT).unwrap().snapshot.revision;
+    assert_eq!(s.recorder.revisions.borrow().last(), Some(&Some(published)));
+    s.vcx.simulate_mouse_up(
+        at + point(px(30.), px(20.)),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
     let surface = s.surface.clone();
     settle(cx, move |cx| surface.read_with(cx, |g, _| g.idle()));
 }
