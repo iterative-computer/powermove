@@ -68,7 +68,8 @@ fn send(job: Job) -> Result<(), String> {
         .stack_size(STACK)
         .spawn(move || run(rx))
         .map_err(|e| format!("The type checker could not start: {e}"))?;
-    tx.send(job).map_err(|_| "The type checker stopped.".to_owned())?;
+    tx.send(job)
+        .map_err(|_| "The type checker stopped.".to_owned())?;
     *slot = Some(tx);
     Ok(())
 }
@@ -315,15 +316,28 @@ declare const pm: {
         eprintln!("type check: cold {cold:?}, warm {warm:?}");
         assert_eq!(found.len(), 1, "{found:?}");
         assert_eq!(found[0].line, 2);
-        assert!(found[0].message.contains("\"curves\""), "{}", found[0].message);
-        assert!(found[0].message.contains("Did you mean \"colorCurves\"?"), "{}", found[0].message);
+        assert!(
+            found[0].message.contains("\"curves\""),
+            "{}",
+            found[0].message
+        );
+        assert!(
+            found[0].message.contains("Did you mean \"colorCurves\"?"),
+            "{}",
+            found[0].message
+        );
         // A composition id where a layer id goes.
         let kind = type_check(
             DECLS,
             &wrap("const c = await pm.compositions.open();\nawait pm.effects.add(c, \"blur\");"),
         )
         .unwrap();
-        assert!(kind[0].message.contains("not assignable to parameter of type 'LayerId'"), "{kind:?}");
+        assert!(
+            kind[0]
+                .message
+                .contains("not assignable to parameter of type 'LayerId'"),
+            "{kind:?}"
+        );
         // A wrong parameter type, an out-of-enum value and an unknown key.
         let params = type_check(
             DECLS,
@@ -331,13 +345,28 @@ declare const pm: {
         )
         .unwrap();
         assert_eq!(params.len(), 3, "{params:?}");
-        assert!(params[0].message.contains("'string' is not assignable to type 'number'"), "{params:?}");
+        assert!(
+            params[0]
+                .message
+                .contains("'string' is not assignable to type 'number'"),
+            "{params:?}"
+        );
         assert!(params[1].message.contains("Valid values: "), "{params:?}");
         for value in ["0", "1", "2"] {
             assert!(params[1].message.contains(value), "{params:?}");
         }
-        assert!(params[2].message.contains("Did you mean to write 'amount'?"), "{params:?}");
-        assert!(params[2].message.contains("Valid keys: \"amount\", \"mode\""), "{params:?}");
+        assert!(
+            params[2]
+                .message
+                .contains("Did you mean to write 'amount'?"),
+            "{params:?}"
+        );
+        assert!(
+            params[2]
+                .message
+                .contains("Valid keys: \"amount\", \"mode\""),
+            "{params:?}"
+        );
         assert!(warm < std::time::Duration::from_millis(1500), "{warm:?}");
     }
 }
