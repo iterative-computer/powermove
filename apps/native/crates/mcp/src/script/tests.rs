@@ -128,6 +128,7 @@ fn the_runtime_pm_is_exactly_the_declared_pm() {
         }
     }
     declared.sort();
+    declared.dedup(); // overloads (timeline.cut) are one function
     let api = pm_runtime_v8::ScriptApi {
         library: library(&builtin()),
         tools: vec![],
@@ -180,6 +181,14 @@ fn every_catalog_capability_is_reachable_from_pm_or_listed() {
     }
 }
 
+/// The example every agent reads first is a script that type-checks.
+#[test]
+fn the_overview_example_type_checks() {
+    let wrapped = format!("async function __main() {{{LOOP_EXAMPLE}\n}}");
+    let found = pm_runtime_v8::type_check(&declarations(&builtin()), &wrapped).unwrap();
+    assert!(found.is_empty(), "{found:?}");
+}
+
 #[test]
 fn the_overview_is_short_and_names_the_catalog() {
     let text = overview(&builtin());
@@ -191,7 +200,7 @@ fn the_overview_is_short_and_names_the_catalog() {
         "add<E extends EffectId>(layer: LayerId",
         "Transitions:",
         "Caption presets:",
-        "for (const [i, clip] of [...clips.entries()].reverse())",
+        "await pm.media.understand()",
     ] {
         assert!(text.contains(expected), "{expected}\n{text}");
     }

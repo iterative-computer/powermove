@@ -9,11 +9,90 @@ use std::time::{Duration, Instant};
 /// A script's speech calls wait at most this long, so Stop and the time
 /// limit reach the script between them; it calls again while they run.
 const SCRIPT_WAIT: Duration = Duration::from_secs(5);
+/// The pseudo-call `pm.show` makes: images the script hands back.
+pub const SHOW: &str = "script.show";
+/// The most images one script hands back with its result.
+const SHOWN_MAX: usize = 16;
+/// Reads of an asset's own file that are kept: the same file read the same
+/// way answers at once (`pm.media.understand` a second time).
+const KEPT_READS: &[&str] = &[
+    "probe_media",
+    "media_waveform",
+    "transcribe_media",
+    "sample_media_frames",
+];
+
+/// Kept reads, by tool, arguments and the asset's file fingerprint.
+fn kept() -> &'static std::sync::Mutex<std::collections::HashMap<String, Value>> {
+    static KEPT: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, Value>>> =
+        std::sync::OnceLock::new();
+    KEPT.get_or_init(Default::default)
+}
+fn keep(key: &str, value: &Value) {
+    // Speech still running is not an answer to keep.
+    if ["transcribing", "running"].contains(&value["status"].as_str().unwrap_or("")) {
+        return;
+    }
+    let mut kept = kept().lock().unwrap();
+    if kept.len() >= 512 {
+        kept.clear();
+    }
+    kept.insert(key.to_owned(), value.clone());
+}
 
 impl McpSession {
     /// The tool as a direct MCP call.
     pub(super) fn call_script(&mut self, args: &Value) -> Value {
         self.call_script_with(args, |session, name, args| session.script_call(name, args))
+    }
+
+    /// The key of a read of an asset's own file that may be kept: the tool,
+    /// its arguments and the file's fingerprint. None for anything else.
+    fn read_key(&self, name: &str, args: &Value) -> Option<String> {
+        if !KEPT_READS.contains(&name)
+            || args.get("layerId").is_some()
+            || args["target"] == "composition"
+        {
+            return None;
+        }
+        let asset = args["assetId"].as_str()?;
+        let project = self.active.as_ref()?.project.clone()?;
+        let document = self.host.lock().ok()?.read_document(&project).ok()?;
+        let fingerprint = document["assets"][asset]["fingerprint"]
+            .as_str()?
+            .to_owned();
+        let mut args = args.clone();
+        args.as_object_mut()?.remove("_waitMs");
+        Some(format!("{name}\n{fingerprint}\n{args}"))
+    }
+
+    /// `pm.show(...)`: images the script hands back with its result.
+    pub(crate) fn script_show(&mut self, args: &Value) -> Result<Value> {
+        for image in args["images"].as_array().into_iter().flatten() {
+            if self.script_shown.len() >= SHOWN_MAX {
+                return Err(Error::invalid(format!(
+                    "A script hands back at most {SHOWN_MAX} images."
+                )));
+            }
+            let (Some(data), Some(mime)) = (image["data"].as_str(), image["mimeType"].as_str())
+            else {
+                return Err(Error::invalid(
+                    "Show frames that pm.look or pm.media returned.",
+                ));
+            };
+            self.script_shown
+                .push(json!({"type":"image","data":data,"mimeType":mime}));
+        }
+        Ok(json!({"shown": self.script_shown.len()}))
+    }
+
+    /// The script's result as MCP content: its text, then the images it
+    /// showed.
+    pub(crate) fn with_shown(&mut self, result: &Value) -> Vec<Value> {
+        let text = pm_model::json::to_canonical_string(&crate::model(result));
+        let mut parts = vec![json!({"type":"text","text":text})];
+        parts.append(&mut self.script_shown);
+        parts
     }
 
     /// [`Self::call_script`], with the host's own admission around each of
@@ -24,11 +103,12 @@ impl McpSession {
         args: &Value,
         call: impl FnMut(&mut Self, &str, Value) -> Result<Value>,
     ) -> Value {
+        self.script_shown.clear();
         match self.run_script(args, call) {
-            Ok(result) if result["ok"] == false => {
-                json!({"content":[{"type":"text","text":result.to_string()}],"isError":true})
+            Ok(result) => {
+                let failed = result["ok"] == false;
+                json!({"content": self.with_shown(&result), "isError": failed})
             }
-            Ok(result) => success(result),
             Err(error) => failure(error),
         }
     }
@@ -38,9 +118,23 @@ impl McpSession {
     /// (landed, or dropped at the script's deadline or Stop) before the
     /// script goes on.
     pub fn script_call(&mut self, name: &str, args: Value) -> Result<Value> {
+        if name == SHOW {
+            return self.script_show(&args);
+        }
         self.wait_for_pause()?;
+        let key = self.read_key(name, &args);
+        if let Some(found) = key
+            .as_ref()
+            .and_then(|key| kept().lock().unwrap().get(key).cloned())
+        {
+            return Ok(found);
+        }
         let result = self.dispatch(name, &args)?;
-        Ok(self.settle_hold().unwrap_or(result))
+        let result = self.settle_hold().unwrap_or(result);
+        if let Some(key) = key {
+            keep(&key, &result);
+        }
+        Ok(result)
     }
 
     /// A script's parallel read (probe, waveform, transcription): checked
@@ -48,14 +142,34 @@ impl McpSession {
     /// thread. A tool that answers at once is a job holding its answer.
     pub fn script_start(&mut self, name: &str, args: Value) -> Result<pm_runtime_v8::Job> {
         self.wait_for_pause()?;
+        let key = self.read_key(name, &args);
+        if let Some(found) = key
+            .as_ref()
+            .and_then(|key| kept().lock().unwrap().get(key).cloned())
+        {
+            let value = script_value(found);
+            return Ok(Box::new(move || Ok(value)));
+        }
         self.defer_reads = true;
         let result = self.dispatch(name, &args);
         self.defer_reads = false;
         let deferred = self.deferred.take();
         let value = result?;
         Ok(match deferred {
-            Some(job) => Box::new(move || job().map(script_value).map_err(|e| e.message)),
+            Some(job) => Box::new(move || {
+                job()
+                    .inspect(|value| {
+                        if let Some(key) = &key {
+                            keep(key, value);
+                        }
+                    })
+                    .map(script_value)
+                    .map_err(|e| e.message)
+            }),
             None => {
+                if let Some(key) = &key {
+                    keep(key, &value);
+                }
                 let value = script_value(value);
                 Box::new(move || Ok(value))
             }
@@ -332,7 +446,8 @@ impl Script {
 
 /// What a script gets back: media tools answer with MCP content parts
 /// (`[{type:"text",text:"{…}"}, {type:"image",…}]`); a script gets the data in
-/// the text part, with how many images it left out.
+/// the text part, with the images under `__images` (the pm library turns
+/// them into frame handles a script can `pm.show`).
 pub(crate) fn script_value(value: Value) -> Value {
     let Some(parts) = value
         .as_array()
@@ -340,7 +455,11 @@ pub(crate) fn script_value(value: Value) -> Value {
     else {
         return value;
     };
-    let images = parts.iter().filter(|part| part["type"] == "image").count();
+    let images: Vec<Value> = parts
+        .iter()
+        .filter(|part| part["type"] == "image")
+        .map(|part| json!({"data": part["data"], "mimeType": part["mimeType"]}))
+        .collect();
     let texts: Vec<&str> = parts
         .iter()
         .filter_map(|part| part["text"].as_str())
@@ -349,8 +468,8 @@ pub(crate) fn script_value(value: Value) -> Value {
         [one] => serde_json::from_str(one).unwrap_or_else(|_| json!({"text": one})),
         _ => json!({"text": texts.join("\n")}),
     };
-    if images > 0 && data.is_object() {
-        data["imagesOmitted"] = json!(images);
+    if !images.is_empty() && data.is_object() {
+        data["__images"] = json!(images);
     }
     data
 }
@@ -635,7 +754,7 @@ mod tests {
             "applyColorLut",
             "crossfade",
             "boxed",
-            "for (const",
+            "pm.media.understand",
         ] {
             assert!(overview.contains(expected), "{expected}");
         }
@@ -815,6 +934,40 @@ mod tests {
         assert_eq!(result(&ran)["value"], json!([4, 5]));
     }
 
+    /// Frames a script looks at become handles; pm.show hands them back as
+    /// images with the result, and nothing else carries pixels.
+    #[test]
+    fn shown_frames_come_back_as_images() {
+        let f = Fixture::new();
+        let mut session = f.session("project");
+        let ran = session.call_script_with(
+            &json!({"script":"const frames = await pm.look.frames([0.5, 1]);\npm.show(frames[1]);\nreturn frames.map((f) => f.label);"}),
+            |session, name, args| {
+                if name == "render_frames" {
+                    return Ok(json!([
+                        {"type":"text","text":"{\"times\":[0.5,1],\"width\":320,\"rendered\":2}"},
+                        {"type":"image","data":"QQ==","mimeType":"image/png"},
+                        {"type":"image","data":"Qg==","mimeType":"image/jpeg"}
+                    ]));
+                }
+                session.script_call(name, args)
+            },
+        );
+        assert_eq!(ran["isError"], false, "{ran}");
+        let parts = ran["content"].as_array().unwrap();
+        assert_eq!(parts.len(), 2, "{ran}");
+        assert_eq!(
+            parts[1],
+            json!({"type":"image","data":"Qg==","mimeType":"image/jpeg"})
+        );
+        let out = result(&ran);
+        assert_eq!(out["value"], json!(["frame at 0.5 s", "frame at 1 s"]));
+        assert!(
+            !parts[0]["text"].as_str().unwrap().contains("Qg=="),
+            "no pixels in the text"
+        );
+    }
+
     struct TimedSpeech(Duration);
     impl crate::services::Speech for TimedSpeech {
         fn transcribe(&self, _: &crate::services::FrozenProject, args: &Value) -> Result<Value> {
@@ -912,7 +1065,7 @@ mod tests {
         let parts = json!([{"type":"text","text":"{\"silences\":[[1,2]]}"},{"type":"image","data":"x","mimeType":"image/png"}]);
         assert_eq!(
             script_value(parts),
-            json!({"silences":[[1,2]],"imagesOmitted":1})
+            json!({"silences":[[1,2]],"__images":[{"data":"x","mimeType":"image/png"}]})
         );
         assert_eq!(script_value(json!([1, 2])), json!([1, 2]));
         assert_eq!(script_value(json!({"layers":[]})), json!({"layers":[]}));

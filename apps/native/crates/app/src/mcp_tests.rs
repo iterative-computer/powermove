@@ -2665,6 +2665,69 @@ fn locked_library_attach_reports_clean_user_facing_message() {
     first.shutdown();
 }
 
+/// "Here's my footage, make the video" in one script on the real engine:
+/// understand the file, assemble takes, cut a range out of the edit, grade,
+/// title, a music bed, review, and a vertical variant.
+#[test]
+fn a_script_makes_a_video_from_dropped_off_footage() {
+    let f = Fixture::new();
+    let _jobs = crate::mcp_services::connect_engine(
+        &f.tools,
+        Default::default(),
+        Default::default(),
+    )
+    .unwrap();
+    let clip = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../../engine/fixtures/h264-aac.mp4")
+        .canonicalize()
+        .unwrap();
+    let mut connection = f.connection();
+    connection
+        .invoke(
+            "start_session",
+            json!({"prompt":"Make the video","access":"project","context":"project"}),
+        )
+        .unwrap();
+    let tone = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../../engine/fixtures/tone.wav")
+        .canonicalize()
+        .unwrap();
+    let script = format!(
+        r#"const added = await pm.media.add({path}, {{ place: false }});
+const music = await pm.media.add({tone}, {{ place: false }});
+const [footage] = await pm.media.understand(added.asset, {{ shots: false, transcript: false }});
+const half = footage.duration / 2;
+const clips = await pm.timeline.assemble([{{ media: added.asset, in: 0, out: half }}, {{ media: added.asset, in: half, out: footage.duration }}]);
+const cut = await pm.timeline.cut([[0.2, 0.4]]);
+await pm.color.grade(clips, {{ look: "cinematic" }});
+const title = await pm.text.title("Dropped off", {{ kind: "lowerThird", subtitle: "Made by a script", duration: 1 }});
+const bed = await pm.audio.bed(music.asset, {{ under: 18 }});
+const review = await pm.review({{ frames: false }});
+const vertical = await pm.compositions.variant({{ name: "Vertical", width: 1080, height: 1920 }});
+pm.compositions.use(vertical);
+const size = (await pm.project.state()).composition;
+return {{ footage: {{ duration: footage.duration, orientation: footage.video?.orientation, transfer: footage.video?.color.transfer, channels: footage.audio?.channels }},
+  clips: clips.length, removed: cut.removed, title: title.bar !== null, bed: bed.length > 0, review: review.issues.map((i) => i.kind), size: [size.width, size.height] }};"#,
+        path = json!(clip.to_str().unwrap()),
+        tone = json!(tone.to_str().unwrap())
+    );
+    let ran = connection
+        .invoke("run_script", json!({ "script": script, "timeoutSeconds": 240 }))
+        .unwrap();
+    assert_eq!(ran["isError"], false, "{ran}");
+    let out: Value = serde_json::from_str(ran["content"][0]["text"].as_str().unwrap()).unwrap();
+    let value = &out["value"];
+    assert!(value["footage"]["duration"].as_f64().unwrap() > 0.5, "{out}");
+    assert_eq!(value["footage"]["orientation"], "landscape", "{out}");
+    assert!(value["footage"]["transfer"].is_string(), "{out}");
+    assert_eq!(value["clips"], 2, "{out}");
+    assert!(value["removed"].as_f64().unwrap() > 0.15, "{out}");
+    assert_eq!(value["title"], true, "{out}");
+    assert_eq!(value["bed"], true, "{out}");
+    assert_eq!(value["size"], json!([1080, 1920]), "{out}");
+    assert_eq!(out["undo"], "One Undo step: Agent · Run script.", "{out}");
+}
+
 /// An effect added by a script inside another composition lands there.
 #[test]
 fn a_script_adds_an_effect_inside_another_composition() {

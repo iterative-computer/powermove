@@ -32,6 +32,10 @@ declare const console: { log(...values: unknown[]): void; warn(...values: unknow
 declare namespace pm {
   /** Help on a topic: "overview", a namespace ("effects", "timeline"…), or "effect:<id>". The same text as run_script types. */
   function help(topic?: string): string;
+  /** Hand frames back with the script's result so you see them (at most 16 per script). */
+  function show(...frames: readonly FrameHandle[]): void;
+  /** Check the edit like an editor before delivery: flash frames, blank or offline spans, cuts inside words, loudness and clipping, clips past their media; each problem with a frame to look at. */
+  function review(options?: { frames?: boolean; deliveryLufs?: number }): Promise<Review>;
 
   /** Check ids read outside the script (a tool result, the person's message): each must exist now. */
   namespace ids {
@@ -63,6 +67,8 @@ declare namespace pm {
     function set(patch: CompositionPatch): Promise<void>;
     /** Work inside another composition: every later read and edit (layers, timeline, effects, frames, exports…) targets it, without opening it in the editor. null goes back to the open one. */
     function use(id: CompositionId | null): void;
+    /** A variant of a composition (an alternative cut or another aspect): a copy at the new size with footage refitted to fill it and centred titles and captions re-centred. Edit it with use(); export it with pm.exports.video({ composition }). */
+    function variant(options: { name: string; width?: number; height?: number; from?: CompositionId }): Promise<CompositionId>;
   }
 
   // #topic layers
@@ -94,6 +100,10 @@ declare namespace pm {
 
   // #topic timeline
   namespace timeline {
+    /** Lay takes end to end from `at` (default 0): each is a media asset from `in` to `out` (source seconds; default the whole file), fitted to the frame. gaps "close" (default) or seconds between takes. The composition grows to fit. Returns the clips in order. */
+    function assemble(takes: readonly Take[], options?: { at?: Seconds; gaps?: "close" | Seconds }): Promise<LayerId[]>;
+    /** Remove composition-time ranges from the edit: the clip under each range is cut and everything after it closes up (one Undo). Pass transcript words to keep cuts between words. */
+    function cut(ranges: readonly (readonly [Seconds, Seconds])[], options?: { words?: readonly Word[] }): Promise<CutResult>;
     /** Split a clip at a composition time; returns the new tail clip. */
     function split(clip: LayerId, at: Seconds): Promise<LayerId>;
     /** Remove composition-time ranges from a clip and ripple what follows (one Undo). Pass the transcript's words to keep every cut between words. */
@@ -163,6 +173,8 @@ declare namespace pm {
 
   // #topic color
   namespace color {
+    /** Grade clips with one look (Color Wheels, plus a log-to-Rec.709 Color Space Transform first on log footage such as Apple Log, S-Log3, V-Log, LogC). strength 0–1 (default 1); wheels overrides any Color Wheels parameter. */
+    function grade(clips: readonly LayerId[], options?: { look?: Look; strength?: number; fromLog?: boolean; wheels?: EffectParams["colorWheels"] }): Promise<Effect<"colorWheels">[]>;
     /** The colour effects: wheels, curves, LUT, exposure, levels, balance… (pm.effects.list({ category: "Color" }) plus the LUT and colour-space utilities). */
     function list(): EffectInfo[];
     /** Import a .cube LUT file and apply it to a layer with Apply Color LUT. */
@@ -187,6 +199,8 @@ declare namespace pm {
 
   // #topic text
   namespace text {
+    /** A finished title: "center" (big, centred), "top", or "lowerThird" (a name on a bar with an optional second line), with fades, a shadow and safe margins for the frame. */
+    function title(content: string, options?: { kind?: "center" | "top" | "lowerThird"; subtitle?: string; at?: Seconds; duration?: Seconds; color?: Color; accent?: Color; font?: string }): Promise<Title>;
     /** Add a text layer. Position is in composition pixels from the top-left. */
     function add(content: string, options?: TextOptions): Promise<LayerId>;
     /** Change a text layer's words or style. */
@@ -211,6 +225,8 @@ declare namespace pm {
 
   // #topic media
   namespace media {
+    /** Everything about footage in one call, per asset (all of them when none given): duration, size, rate, orientation, colour encoding (log or HDR included), loudness and silences, a word-timed transcript, shots with a frame each, and thumbnails. Runs in parallel; a second call on the same files answers at once. */
+    function understand(assets?: MediaId | readonly MediaId[], options?: { transcript?: boolean; shots?: boolean }): Promise<Understanding[]>;
     /** The project's media with ids, kind, duration, status and where each is used. */
     function list(): Promise<MediaAsset[]>;
     /** Import a file (video, audio, image, SVG, model, LUT) and, unless `place: false`, place it as a clip at `at`. A placed clip larger than the composition plays at its own pixels (a crop); pm.timeline.insert fits it instead. */
@@ -230,10 +246,23 @@ declare namespace pm {
 
   // #topic audio
   namespace audio {
+    /** A music bed under the whole edit: placed at 0, trimmed to the end, set `under` LU (default 18) below the voice by integrated loudness, faded, at the bottom of the stack. */
+    function bed(music: MediaId, options?: { under?: number; fadeIn?: Seconds; fadeOut?: Seconds }): Promise<LayerId>;
     /** A clip's gain (linear: 1 = unity, 0.5 ≈ −6 dB, up to 4) and, on audio layers or separated sound, fades in seconds. */
     function set(clip: LayerId, options: { gain?: number; fadeIn?: Seconds; fadeOut?: Seconds }): Promise<void>;
     /** Loudness (LUFS), range, peak and clipping of a clip or asset (same as pm.media.waveform). */
     function loudness(source: MediaSource): Promise<Waveform>;
+  }
+
+  // #topic look
+  /** Frames to look at, as handles: pm.show them to see them. */
+  namespace look {
+    /** Render frames of the composition (or the one pm.compositions.use targets) at up to 5 times. */
+    function frames(times: readonly Seconds[], options?: { width?: number }): Promise<FrameHandle[]>;
+    /** One contact sheet of a clip, an asset or the whole composition. */
+    function sheet(of: MediaSource | "composition", options?: { count?: number; columns?: number; start?: Seconds; end?: Seconds }): Promise<FrameHandle>;
+    /** Decoded source frames of a clip or asset at up to 8 times. */
+    function source(of: MediaSource, times: readonly Seconds[], options?: { quality?: "small" | "medium" | "large" }): Promise<FrameHandle[]>;
   }
 
   // #topic markers
@@ -255,7 +284,7 @@ declare namespace pm {
   // #topic exports
   namespace exports {
     /** Render the composition to MP4, ProRes or WebM with its audio; waits until the file is written. */
-    function video(options?: Omit<ToolArgs["export_video"], "jobId">): Promise<ExportResult>;
+    function video(options?: Omit<ToolArgs["export_video"], "jobId" | "compositionId"> & { composition?: CompositionId }): Promise<ExportResult>;
     /** Package a portable .pmv copy with its original media. */
     function project(options?: ToolArgs["export_project"]): Promise<JsonObject>;
   }
@@ -318,6 +347,35 @@ declare namespace pm {
 }
 
 // #topic results
+/** A frame to look at: pm.show(frame) hands it back with the script's result. */
+type FrameHandle = { readonly label: string; readonly time: Seconds | null; readonly __kind: "frame" };
+interface Take { media: MediaId; in?: Seconds; out?: Seconds }
+type Look = "natural" | "cinematic" | "warm" | "cool" | "punchy" | "muted" | "blackAndWhite";
+interface Title { text: LayerId; subtitle: LayerId | null; bar: LayerId | null }
+type ColorPrimaries = "bt709" | "bt2020" | "displayP3" | "bt470M" | "genericFilm" | "dciP3" | "ebu3213" | "sGamut3" | "sGamut3Cine" | "vGamut" | "awgGen3" | "awgGen4" | "appleWideGamut" | "unspecified";
+type ColorTransfer = "displayE" | "bt1886" | "sceneReferredBt709" | "linear" | "gamma22" | "log100" | "log316" | "pq" | "hlg" | "appleLog" | "sLog3" | "vLog" | "logC3" | "logC4";
+/** How a file's picture is encoded. `log` names a camera log curve; `hdr` an HDR format (HLG, HDR10, Dolby Vision). */
+interface ColorEncoding { primaries: ColorPrimaries; transfer: ColorTransfer; matrix: "identity" | "bt709" | "bt601" | "bt2020Ncl" | "bt2020Cl"; range: "limited" | "full"; bitDepth: number; hdr: string | null; log: "appleLog" | "sLog3" | "vLog" | "logC3" | "logC4" | null }
+/** One file, understood. Transcript times are source seconds; speakers aren't separated by on-device transcription (speaker is null). */
+interface Understanding {
+  asset: MediaId;
+  name: string;
+  kind: string;
+  duration: Seconds;
+  video: { width: number; height: number; fps: number; orientation: "landscape" | "portrait" | "square"; rotation: number; codec: string; alpha: boolean; color: ColorEncoding } | null;
+  audio: { channels: number; sampleRate: number; integratedLufs: number | null; loudnessRangeLu: number | null; peakDb: number | null; clipping: boolean; silences: [Seconds, Seconds][] } | null;
+  transcript: (Transcript & { segments: { start: Seconds; end: Seconds; text: string; words: Word[]; speaker: string | null }[] }) | null;
+  /** Distinct visual states (up to 8), each from where it began, with a frame. */
+  shots: { start: Seconds; end: Seconds; frame: FrameHandle }[];
+  thumbnails: FrameHandle[];
+}
+/** What pm.review found. ok is true when nothing needs fixing. */
+interface Review {
+  ok: boolean;
+  duration: Seconds;
+  issues: { kind: "flash-frame" | "blank" | "offline-media" | "past-media" | "hidden-layer" | "cut-in-word" | "loudness" | "clipping" | "other"; message: string; time: Seconds | null; layer: LayerId | null; frame: FrameHandle | null }[];
+  loudness: { voiceLufs: number | null; deliveryLufs: number | null; peakDb: number | null };
+}
 interface ProjectState {
   revision: number;
   projectId: string;

@@ -12,7 +12,7 @@ use std::{
 
 mod hold;
 mod script;
-pub(crate) use script::script_value;
+pub(crate) use script::{SHOW as SCRIPT_SHOW, script_value};
 #[path = "aero_tools.rs"]
 pub mod aero_tools;
 use hold::PendingHold;
@@ -144,6 +144,8 @@ pub struct McpSession {
     /// hand back their work in `deferred` (checked and prepared, not run).
     pub(crate) defer_reads: bool,
     pub(crate) deferred: Option<Box<dyn FnOnce() -> Result<Value> + Send>>,
+    /// Images the running script showed (`pm.show`), for its result.
+    pub(crate) script_shown: Vec<Value>,
     /// Aero's `edit captions`: a finished caption job hands back its
     /// command, which Aero writes as its own checked edit.
     aero_captions: bool,
@@ -223,6 +225,7 @@ impl McpSession {
             script_deadline: None,
             defer_reads: false,
             deferred: None,
+            script_shown: Vec::new(),
         }
     }
     /// Whether this session's close rolled its edits back (the run ended

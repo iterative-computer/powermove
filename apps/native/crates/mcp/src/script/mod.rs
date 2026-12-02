@@ -88,9 +88,12 @@ pub fn api_tools() -> Vec<String> {
     out
 }
 
-/// The tools a script's `pm` may call for a harness that reaches `allowed`.
+/// The tools a script's `pm` may call for a harness that reaches `allowed`,
+/// and `pm.show`'s pseudo-call.
 pub fn script_tools(allowed: impl Fn(&str) -> bool) -> Vec<String> {
-    api_tools().into_iter().filter(|t| allowed(t)).collect()
+    let mut tools: Vec<String> = api_tools().into_iter().filter(|t| allowed(t)).collect();
+    tools.push(crate::session::SCRIPT_SHOW.to_owned());
+    tools
 }
 
 /// The `types` topics: the static sections of api.d.ts, `registry`, and
@@ -204,17 +207,21 @@ fn entry_topic(kind: &str, row: &Value) -> String {
     out
 }
 
-const LOOP_EXAMPLE: &str = r#"// Example: cut every silence longer than 0.6 s from each video clip, then caption.
-const clips = await pm.layers.list({ type: "video" });
-const heard = await Promise.all(clips.map((c) => pm.media.waveform({ clip: c.id }, { minSilence: 0.6 })));
-// Last clip first: a cut ripples everything after it.
-for (const [i, clip] of [...clips.entries()].reverse()) {
-  const gaps = heard[i].silences.map(([s, e]) => [s + 0.1, e - 0.1] as const).filter(([s, e]) => e > s);
-  if (gaps.length) await pm.timeline.cut(clip.id, gaps);
-}
-const grade = await pm.effects.add(clips[0].id, "colorWheels", {});
+const LOOP_EXAMPLE: &str = r#"// Example: "here's my footage, make the video". Understand, assemble, tighten, finish, check.
+const files = await pm.media.understand();                 // every asset, in parallel, cached
+const talk = files.find((f) => f.transcript && f.video)!;
+const clips = await pm.timeline.assemble([{ media: talk.asset }]);
+const pauses = talk.audio!.silences.filter(([s, e]) => e - s > 0.6).map(([s, e]) => [s + 0.15, e - 0.15] as const);
+await pm.timeline.cut(pauses, { words: talk.transcript!.words });   // whole-edit ranges; nothing cut mid-word
 await pm.captions.generate((await pm.layers.list({ type: "video" })).map((c) => c.id), { style: "boxed" });
-return { clips: clips.length, grade: grade.id };"#;
+await pm.color.grade((await pm.layers.list({ type: "video" })).map((c) => c.id), { look: "cinematic" });
+await pm.text.title("Anne McClain", { kind: "lowerThird", subtitle: "NASA astronaut", at: 4 });
+const music = files.find((f) => f.kind === "audio");
+if (music) await pm.audio.bed(music.asset);
+const review = await pm.review();
+pm.show(...review.issues.flatMap((i) => (i.frame ? [i.frame] : [])));   // look at every problem
+const vertical = await pm.compositions.variant({ name: "Vertical", width: 1080, height: 1920 });
+return { issues: review.issues.map((i) => i.message), loudness: review.loudness, vertical };"#;
 
 /// The short start: how to use scripts, every namespace's functions, the
 /// installed catalog with one line each, and a loop.

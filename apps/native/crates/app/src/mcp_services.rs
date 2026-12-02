@@ -2556,8 +2556,14 @@ impl EngineHook for EngineJobs {
             .video
             .iter()
             .map(|video| {
+                // How the picture is encoded (log curves included) and turned.
+                let colour = &video.color.interpreted;
                 json!({"index":probe.video_stream,"codec":video.codec.codec,"width":video.width,
-                    "height":video.height,"fps":fps,"alpha":video.alpha.is_some()})
+                    "height":video.height,"fps":fps,"alpha":video.alpha.is_some(),
+                    "rotation":video.rotation.unwrap_or(0.),"variableRate":video.variable_rate,
+                    "color":{"primaries":colour.primaries,"transfer":colour.transfer,
+                        "matrix":colour.matrix,"range":colour.range,"bitDepth":colour.bit_depth,
+                        "hdr":video.color.hdr.as_ref().map(|h| h.label())}})
             })
             .collect();
         let mut audio = vec![];

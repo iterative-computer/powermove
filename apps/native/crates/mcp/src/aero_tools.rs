@@ -732,6 +732,7 @@ impl Tools {
         // problems, the times to look at) goes back with its result, as a
         // direct edit's would.
         let reported = std::cell::RefCell::new(serde_json::Map::new());
+        self.session.script_shown.clear();
         let shared = std::cell::RefCell::new((&mut *self, &mut planned, approve));
         let run = script.run(
             &mut |name, args| {
@@ -757,7 +758,13 @@ impl Tools {
         }
         // A failed script is a failed tool call, with what completed.
         if result["ok"] == false {
+            self.session.script_shown.clear();
             return Err(Error::invalid(result.to_string()));
+        }
+        // Images the script showed come back as images (Aero stores each as
+        // a handle the model views).
+        if !self.session.script_shown.is_empty() {
+            return Ok(Value::Array(self.session.with_shown(&result)));
         }
         Ok(result)
     }
@@ -772,6 +779,9 @@ impl Tools {
         #[cfg(test)]
         if let Some(hook) = self.before_script_call.as_mut() {
             hook(&self.session.host);
+        }
+        if name == super::script::SHOW {
+            return self.session.script_show(&args);
         }
         let Some((tool, op)) = script_route(name) else {
             return Err(Error::invalid(format!("Aero scripts can't call {name}.")));

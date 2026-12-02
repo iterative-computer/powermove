@@ -59,6 +59,15 @@
   const fail = (message) => {
     throw new Error(message);
   };
+  // Frame handles: the image stays here (not in the result) until pm.show.
+  const pixels = new WeakMap();
+  const framesOf = (r, labels) =>
+    (r.__images ?? []).map((image, i) => {
+      const { label, time } = labels(i);
+      const frame = Object.freeze({ label, time });
+      pixels.set(frame, image);
+      return frame;
+    });
   const near = (written, values) => {
     const w = String(written).toLowerCase();
     return values
@@ -172,6 +181,11 @@
   const words = (segments) => segments.flatMap((s) => (s.words ?? []).map((w) => (Array.isArray(w) ? { text: w[0], start: w[1], end: w[2] } : w)));
 
   const pm = {
+    show: (...frames) => {
+      const images = frames.map((f) => ({ ...(pixels.get(f) ?? fail("pm.show takes frames from pm.look or pm.media.understand.")), label: f.label }));
+      if (images.length) raw("script.show", JSON.stringify({ images }));
+    },
+    review: (o) => review(o ?? {}),
     help: (topic) => HELP[topic ?? "overview"] ?? fail(`No help topic "${topic}". Topics: ${Object.keys(HELP).filter((t) => !t.startsWith("effect:")).join(", ")}, effect:<id>.`),
     ids: {
       layer: (id) => (strips().some((s) => s.id === id) ? id : fail(`No layer "${id}" in this composition. pm.layers.list() lists them.`)),
@@ -207,6 +221,7 @@
       use: (id) => {
         scope = id;
       },
+      variant: async (o) => variant(o),
     },
     layers: {
       list: (filter) => layers(filter),
@@ -259,8 +274,29 @@
       select: async (ids, o) => void call("select_layers", { layerIds: [...ids], ...(o?.add ? { add: true } : {}) }),
     },
     timeline: {
+      assemble: async (takes, o = {}) => {
+        const gap = typeof o.gaps === "number" ? o.gaps : 0;
+        const known = media();
+        let t = o.at ?? 0;
+        const plan = takes.map((take) => {
+          const m = known.find((x) => x.id === take.media) ?? fail(`No media asset "${take.media}". pm.media.list() lists them.`);
+          const from = take.in ?? 0;
+          const to = take.out ?? m.duration ?? fail(`${m.name} has no duration; give its out point.`);
+          if (!(to > from)) fail(`A take of ${m.name} ends (${to}) before it starts (${from}).`);
+          const at = t;
+          t += to - from + gap;
+          return { media: take.media, at, from, length: to - from };
+        });
+        const end = t - gap;
+        const comp = call("get_timeline", { limit: 1 }).duration;
+        if (end > comp) await one({ type: "set_composition", patch: { duration: end } });
+        const clips = [];
+        for (const p of plan) clips.push(video({ operation: "insert", assetId: p.media, from: p.at, sourceIn: p.from, duration: p.length }).layerId);
+        return clips;
+      },
       split: async (clip, at) => video({ operation: "split", layerId: clip, at }).tailId,
       cut: async (clip, ranges, o) => {
+        if (Array.isArray(clip)) return cutEdit(clip, ranges);
         const r = video({ operation: "cut", layerId: clip, ranges: ranges.map((x) => [...x]), ...(o?.words ? { words: o.words.map((w) => [w.text, w.start, w.end]) } : {}) });
         return { removed: r.removedSeconds ?? 0, cuts: (r.cut ?? []).length, clips: r.pieceIds ?? [], duration: r.compositionDuration ?? 0 };
       },
@@ -347,6 +383,7 @@
       },
     },
     color: {
+      grade: async (clips, o = {}) => grade(clips, o),
       list: () => REG.effects.filter((e) => e.category === "Color" || ["applyColorLut", "colorSpaceTransform", "colorProfileConverter", "hdrCompander"].includes(e.id)),
       lut: async (layerId, file, o) => {
         const imported = call("import_media", { path: file });
@@ -368,6 +405,7 @@
       list: (kind) => (kind ? REG.presets.filter((p) => p.kind === kind) : REG.presets),
     },
     text: {
+      title: async (content, o = {}) => title(content, o),
       add: async (content, o = {}) => {
         const { name, start, duration, x, y, ...style } = o;
         const properties = {};
@@ -408,6 +446,7 @@
     },
     media: {
       list: async () => media(),
+      understand: async (ids, o = {}) => understand(ids, o),
       add: async (path, o = {}) => {
         if (o.place === false) {
           const r = call("import_media", { path });
@@ -437,8 +476,26 @@
       remove: async (assets) => void call("manage_media", { operation: "delete", assetIds: [...assets] }),
     },
     audio: {
+      bed: async (music, o = {}) => bed(music, o),
       set: async (clip, o) => void call("edit_video", { operation: "audio", layerId: clip, ...o }),
       loudness: (s) => pm.media.waveform(s),
+    },
+    look: {
+      frames: async (times, o = {}) => {
+        const r = call("render_frames", { times: [...times], ...(o.width ? { width: o.width } : {}) });
+        const at = r.times ?? times;
+        return framesOf(r, (i) => ({ label: `frame at ${at[i]} s`, time: at[i] }));
+      },
+      sheet: async (of, o = {}) => {
+        const target = of === "composition" ? { target: "composition" } : source(of);
+        const r = call("media_contact_sheet", { ...target, ...o });
+        return framesOf(r, () => ({ label: of === "composition" ? "contact sheet of the composition" : "contact sheet", time: null }))[0] ?? fail("The contact sheet came back without an image.");
+      },
+      source: async (of, times, o = {}) => {
+        const r = call("sample_media_frames", { ...source(of), times: [...times], ...(o.quality ? { quality: o.quality } : {}) });
+        const f = r.frames ?? [];
+        return framesOf(r, (i) => ({ label: `source frame at ${f[i]?.time ?? times[i]} s`, time: f[i]?.time ?? times[i] }));
+      },
     },
     markers: {
       list: async () => (call("get_project_state", { layerLimit: 1, propertyLimit: 1, keyframeLimit: 0 }).markers ?? []).map((m) => ({ time: m.t ?? m.time ?? 0, name: m.name ?? "" })),
@@ -450,9 +507,10 @@
       edit: (args) => run("edit_3d", args),
     },
     exports: {
-      video: async (o) => {
-        let r = call("export_video", o ?? {});
-        while (r.status === "running" && r.jobId) r = call("export_video", { jobId: r.jobId });
+      video: async (o = {}) => {
+        const { composition, ...rest } = o;
+        let r = call("export_video", composition ? { ...rest, compositionId: composition } : rest);
+        while (r.status === "running" && r.jobId) r = call("export_video", { jobId: r.jobId, ...(composition ? { compositionId: composition } : {}) });
         return { ...r, status: r.status ?? "done", path: r.path ?? r.file ?? null };
       },
       project: (o) => run("export_project", o ?? {}),
@@ -500,12 +558,277 @@
       return (r.results ?? []).map((x) => ({ ok: x.ok !== false, data: x.data ?? {} }));
     },
   };
+  // ── the high-level layer ──
+  const LOG = { appleLog: [12, 9], sLog3: [6, 10], vLog: [7, 11], logC3: [8, 12], logC4: [9, 13] };
+  const GAMUT = { appleWideGamut: 12, sGamut3: 5, sGamut3Cine: 6, vGamut: 7, awgGen3: 8, awgGen4: 9, bt2020: 2, displayP3: 1, bt709: 0 };
+  const encoding = (v) => {
+    const c = v?.color ?? {};
+    const log = ["appleLog", "sLog3", "vLog", "logC3", "logC4"].includes(c.transfer) ? c.transfer : null;
+    return { primaries: c.primaries ?? "unspecified", transfer: c.transfer ?? "displayE", matrix: c.matrix ?? "bt709", range: c.range ?? "limited", bitDepth: c.bitDepth ?? 8, hdr: c.hdr ?? null, log };
+  };
+  const understand = async (ids, o) => {
+    const all = media();
+    const wanted = ids === undefined ? all : all.filter((m) => (Array.isArray(ids) ? ids : [ids]).includes(m.id));
+    const one = async (m) => {
+      const visual = m.kind === "video";
+      const audible = m.kind === "video" || m.kind === "audio";
+      const [probe, heard, said] = await Promise.all([
+        audible ? parallel("probe_media", { assetId: m.id }) : Promise.resolve(null),
+        audible ? parallel("media_waveform", { assetId: m.id, image: false }).catch(() => null) : Promise.resolve(null),
+        audible && o.transcript !== false
+          ? (async () => { try { return await pm.media.transcribe({ asset: m.id }); } catch { return null; } })()
+          : Promise.resolve(null),
+      ]);
+      const v = (probe?.video ?? [])[0];
+      const a = (probe?.audio ?? [])[0];
+      let shots = [];
+      if (visual && o.shots !== false) {
+        try {
+          const r = call("sample_media_frames", { assetId: m.id, auto: true, count: 8, quality: "small" });
+          const picks = r.frames ?? [];
+          const frames = framesOf(r, (i) => ({ label: `${m.name}: shot from ${picks[i]?.since ?? picks[i]?.time ?? 0} s`, time: picks[i]?.time ?? null }));
+          shots = picks.map((p, i) => ({ start: p.since ?? (i === 0 ? 0 : p.time), end: picks[i + 1]?.since ?? picks[i + 1]?.time ?? m.duration ?? p.time, frame: frames[i] }));
+          if (shots.length) shots[0].start = 0;
+        } catch {
+          shots = [];
+        }
+      }
+      const width = v?.width ?? 0, height = v?.height ?? 0, rotation = v?.rotation ?? 0;
+      const [w, h] = Math.abs(rotation) % 180 === 90 ? [height, width] : [width, height];
+      const wave = heard ? pm_wave(heard) : null;
+      return {
+        asset: m.id, name: m.name, kind: m.kind, duration: probe?.duration ?? m.duration ?? 0,
+        video: v ? { width: w, height: h, fps: v.fps ?? 0, orientation: w > h ? "landscape" : w < h ? "portrait" : "square", rotation, codec: v.codec ?? "", alpha: !!v.alpha, color: encoding(v) } : null,
+        audio: a ? { channels: a.channels ?? 0, sampleRate: a.sampleRate ?? 0, integratedLufs: wave?.integratedLufs ?? null, loudnessRangeLu: wave?.loudnessRangeLu ?? null, peakDb: wave?.peakDb ?? null, clipping: wave?.clipping ?? false, silences: wave?.silences ?? [] } : null,
+        transcript: said ? { ...said, segments: said.segments.map((g) => ({ ...g, speaker: null })) } : null,
+        shots,
+        thumbnails: shots.map((x) => x.frame),
+      };
+    };
+    return Promise.all(wanted.map(one));
+  };
+  const pm_wave = (r) => wave(r);
+  // Composition-wide cut: latest range first, each on the clip that holds most of it.
+  const cutEdit = async (ranges, o) => {
+    let removed = 0, cuts = 0, duration = 0;
+    const clips = [];
+    for (const [s, e] of [...ranges].sort((a, b) => b[0] - a[0])) {
+      const under = strips()
+        .filter((x) => (x.type === "video" || x.type === "audio") && !x.group && x.from < e && x.end > s)
+        .map((x) => ({ x, overlap: Math.min(e, x.end) - Math.max(s, x.from) }))
+        .sort((a, b) => b.overlap - a.overlap || b.x.index - a.x.index);
+      if (!under.length) continue;
+      const { x } = under[0];
+      const r = await pm.timeline.cut(x.id, [[Math.max(s, x.from), Math.min(e, x.end)]], o);
+      removed += r.removed;
+      cuts += r.cuts;
+      duration = r.duration;
+      clips.push(...r.clips);
+    }
+    return { removed, cuts, clips, duration };
+  };
+  const LOOKS = {
+    natural: { contrast: 6, saturation: 102 },
+    cinematic: { contrast: 18, saturation: 88, temperature: 4, liftBlue: 0.035, liftGreen: 0.01, gainRed: 1.05, gainBlue: 0.96 },
+    warm: { temperature: 18, tint: 3, saturation: 104, gainRed: 1.04 },
+    cool: { temperature: -18, saturation: 96, liftBlue: 0.03 },
+    punchy: { contrast: 26, saturation: 118, pivot: 0.42 },
+    muted: { contrast: -8, saturation: 70, liftMaster: 0.03 },
+    blackAndWhite: { saturation: 0, contrast: 20 },
+  };
+  const NEUTRAL = { contrast: 0, saturation: 100, temperature: 0, tint: 0, pivot: 0.435, gainRed: 1, gainGreen: 1, gainBlue: 1, gainMaster: 1 };
+  const grade = async (clips, o) => {
+    const look = LOOKS[o.look ?? "natural"] ?? fail(`No look "${o.look}". Looks: ${Object.keys(LOOKS).join(", ")}.`);
+    const k = Math.min(1, Math.max(0, o.strength ?? 1));
+    const params = {};
+    for (const [key, value] of Object.entries(look)) {
+      const base = NEUTRAL[key] ?? 0;
+      params[key] = Number((base + (value - base) * k).toFixed(4));
+    }
+    Object.assign(params, o.wheels ?? {});
+    const all = strips();
+    const encodings = new Map();
+    const added = [];
+    for (const id of clips) {
+      const clip = all.find((x) => x.id === id) ?? fail(`No layer "${id}".`);
+      if (o.fromLog !== false && clip.assetId) {
+        if (!encodings.has(clip.assetId)) encodings.set(clip.assetId, encoding((call("probe_media", { assetId: clip.assetId }).video ?? [])[0]));
+        const enc = encodings.get(clip.assetId);
+        if (enc.log) {
+          const [gamut, transfer] = LOG[enc.log];
+          await pm.effects.add(id, "colorSpaceTransform", { inputGamut: GAMUT[enc.primaries] ?? gamut, inputTransfer: transfer, outputGamut: 0, outputTransfer: 0, toneMapping: enc.log === "appleLog" ? 7 : 6 });
+        }
+      }
+      added.push(await pm.effects.add(id, "colorWheels", params));
+    }
+    return added;
+  };
+  const bed = async (music, o) => {
+    const comp = call("get_timeline", { limit: 1 }).duration;
+    const m = media().find((x) => x.id === music) ?? fail(`No media asset "${music}".`);
+    const length = Math.min(m.duration ?? comp, comp);
+    let layer = video({ operation: "insert", assetId: music, from: 0, sourceIn: 0, duration: length }).layerId;
+    // Music that came in a video file: keep its sound, drop its picture.
+    const placed = strips().find((x) => x.id === layer);
+    if (placed?.type === "video" && !placed.embeddedAudio) {
+      await one({ type: "delete_layers", targets: [layer] });
+      fail(`${m.name} has no sound to use as a music bed.`);
+    }
+    if (placed?.type === "video") {
+      const sound = video({ operation: "separate_audio", layerId: layer }).audioId;
+      await one({ type: "delete_layers", targets: [layer] });
+      layer = sound;
+    }
+    const voices = strips().filter((x) => x.id !== layer && (x.type === "audio" || (x.type === "video" && x.embeddedAudio)));
+    const [bedLevel, ...voiceLevels] = await Promise.all([
+      parallel("media_waveform", { layerId: layer, image: false }),
+      ...voices.map((x) => parallel("media_waveform", { layerId: x.id, image: false })),
+    ]);
+    const lufs = (r) => r?.loudness?.integratedLufs;
+    const voice = Math.max(...voiceLevels.map(lufs).filter((x) => typeof x === "number"), -70);
+    const own = lufs(bedLevel) ?? -20;
+    const gain = voices.length ? Math.min(1, Math.pow(10, (voice - (o.under ?? 18) - own) / 20)) : 1;
+    // Fades never take more than a third of the bed each.
+    const fit = (x) => Number(Math.min(x, length / 3).toFixed(3));
+    call("edit_video", { operation: "audio", layerId: layer, gain: Number(gain.toFixed(4)), fadeIn: fit(o.fadeIn ?? 1.5), fadeOut: fit(o.fadeOut ?? 2.5) });
+    await one({ type: "reorder_layer", target: layer, index: strips().length - 1 });
+    return layer;
+  };
+  const title = async (content, o) => {
+    const s = call("get_project_state", { layerLimit: 1, propertyLimit: 1, keyframeLimit: 0, cueLimit: 0 }).composition;
+    const [W, H] = [s.width, s.height];
+    const short = Math.min(W, H);
+    const at = o.at ?? 0, duration = o.duration ?? (o.kind === "lowerThird" ? 5 : 3.5);
+    const fade = (id, peak) => pm.keyframes.set(id, "opacity", [
+      { time: at, value: 0, ease: "easeOut" }, { time: at + 0.4, value: peak },
+      { time: at + duration - 0.4, value: peak, ease: "easeIn" }, { time: at + duration, value: 0 },
+    ]);
+    const kind = o.kind ?? "center";
+    const color = o.color ?? "#FFFFFF";
+    if (kind === "lowerThird") {
+      const margin = Math.round(short * 0.07);
+      const size = Math.round(short * 0.048);
+      const barH = Math.round(size * (o.subtitle ? 2.4 : 1.6));
+      // Above the bottom safe area, where captions sit.
+      const top = Math.round(H * 0.62);
+      const barW = Math.round(Math.min(W - margin * 2, Math.max(content.length, (o.subtitle ?? "").length * 0.6) * size * 0.62 + size * 2));
+      const bar = await pm.layers.add("solid", { name: `Lower third bar: ${content}`, start: at, duration, properties: { "c.w": barW, "c.h": barH, "c.color": o.accent ?? "#0B1F3A", "position.x": margin, "position.y": top } });
+      const text = await pm.text.add(content, { name: `Lower third: ${content}`, start: at, duration, x: margin + size * 0.6, y: top + size * 1.15, size, weight: 700, color, align: "left", ...(o.font ? { font: o.font } : {}) });
+      const subtitle = o.subtitle
+        ? await pm.text.add(o.subtitle, { name: `Lower third line 2: ${content}`, start: at, duration, x: margin + size * 0.6, y: top + size * 2.05, size: Math.round(size * 0.6), weight: 400, color: "#C9D4E3", align: "left", ...(o.font ? { font: o.font } : {}) })
+        : null;
+      await fade(bar, 85);
+      await fade(text, 100);
+      if (subtitle) await fade(subtitle, 100);
+      return { text, subtitle, bar };
+    }
+    const size = Math.round(short * (kind === "center" ? 0.09 : 0.06));
+    const y = kind === "center" ? H * 0.45 : H * 0.18;
+    const text = await pm.text.add(content, { name: `Title: ${content}`, start: at, duration, x: W / 2, y, size, weight: 700, color, align: "center", ...(o.font ? { font: o.font } : {}) });
+    await pm.effects.add(text, "shadow", {});
+    await fade(text, 100);
+    const subtitle = o.subtitle
+      ? await pm.text.add(o.subtitle, { name: `Title line 2: ${content}`, start: at, duration, x: W / 2, y: y + size * 1.1, size: Math.round(size * 0.45), weight: 500, color, align: "center", ...(o.font ? { font: o.font } : {}) })
+      : null;
+    if (subtitle) {
+      await pm.effects.add(subtitle, "shadow", {});
+      await fade(subtitle, 100);
+    }
+    return { text, subtitle, bar: null };
+  };
+  const review = async (o) => {
+    const t = call("get_timeline", { limit: 500 });
+    const fps = t.fps ?? 30;
+    const issues = [];
+    const add = (kind, message, time, layer) => issues.push({ kind, message, time: time ?? null, layer: layer ?? null, frame: null });
+    const check = call("check_project", {});
+    const KIND = {
+      "no-visuals": "blank", "empty-frames": "blank",
+      "media-offline": "offline-media", "media-failed": "offline-media", "media-in-cloud": "offline-media", "missing-media": "offline-media", "no-media": "offline-media", "missing-composition": "offline-media",
+      "past-media-end": "past-media", "audio-clipping": "clipping",
+      "never-visible": "hidden-layer", "outside-composition": "hidden-layer", "outside-work-area": "hidden-layer", "zero-duration": "hidden-layer",
+    };
+    for (const i of check.issues ?? []) {
+      const r = (i.ranges ?? [])[0];
+      add(KIND[i.code] ?? "other", i.message ?? i.code ?? "", r ? r[0] : null, i.layerId ?? null);
+    }
+    const clips = t.strips.filter((x) => (x.type === "video" || x.type === "image") && x.visible !== false);
+    for (const c of clips) {
+      if (c.duration < 3 / fps) add("flash-frame", `${c.name} shows for ${Math.round(c.duration * fps)} frame(s) at ${c.from.toFixed(2)} s.`, c.from, c.id);
+    }
+    // Cuts inside words: where one clip of a file follows another, the source
+    // times at the join against the file's transcript.
+    const sound = t.strips.filter((x) => x.assetId && (x.type === "audio" || x.embeddedAudio)).sort((a, b) => a.from - b.from);
+    const words = new Map();
+    for (const assetId of new Set(sound.map((x) => x.assetId))) {
+      try { words.set(assetId, (await pm.media.transcribe({ asset: assetId })).words); } catch { words.set(assetId, []); }
+    }
+    for (const c of sound) {
+      for (const [edge, at] of [["out", c.sourceOut], ["in", c.sourceIn]]) {
+        if (typeof at !== "number") continue;
+        if (edge === "in" && c.from < 1 / fps) continue;
+        if (edge === "out" && c.end >= (t.duration ?? 0) - 1 / fps) continue;
+        const w = (words.get(c.assetId) ?? []).find((w) => w.start + 0.03 < at && at < w.end - 0.03);
+        if (w) add("cut-in-word", `${c.name} ${edge === "out" ? "ends" : "starts"} inside "${w.text}".`, edge === "out" ? c.end : c.from, c.id);
+      }
+    }
+    const levels = await Promise.all(sound.map((x) => parallel("media_waveform", { layerId: x.id, image: false }).catch(() => null)));
+    const lufs = levels.map((r) => r?.loudness?.integratedLufs).filter((x) => typeof x === "number");
+    const peaks = levels.map((r) => r?.loudness?.peakDb).filter((x) => typeof x === "number");
+    const voiceLufs = lufs.length ? Math.max(...lufs) : null;
+    const comp = call("get_project_state", { layerLimit: 1, propertyLimit: 1, keyframeLimit: 0, cueLimit: 0 }).composition;
+    const mixGain = 20 * Math.log10(Math.max(1e-6, comp.audioGain ?? 1));
+    const deliveryLufs = voiceLufs === null ? null : Number((voiceLufs + mixGain).toFixed(1));
+    const peakDb = peaks.length ? Number((Math.max(...peaks) + mixGain).toFixed(1)) : null;
+    const target = o.deliveryLufs ?? -16;
+    if (deliveryLufs !== null && Math.abs(deliveryLufs - target) > 3) add("loudness", `Speech plays at about ${deliveryLufs} LUFS; delivery wants ${target}. Set the composition's audioGain.`, null, null);
+    if (peakDb !== null && peakDb > -1) add("clipping", `Peaks reach ${peakDb} dBFS after the mix gain.`, null, null);
+    if (o.frames !== false) {
+      const timed = issues.filter((i) => i.time !== null).slice(0, 5);
+      if (timed.length) {
+        const times = timed.map((i) => Math.max(0, i.time));
+        const shot = await pm.look.frames(times, { width: 640 });
+        timed.forEach((i, n) => { i.frame = shot[n] ?? null; });
+      }
+    }
+    return { ok: issues.length === 0, duration: t.duration ?? 0, issues, loudness: { voiceLufs, deliveryLufs, peakDb } };
+  };
+  const variant = async (o) => {
+    const from = o.from ?? compositions().find((c) => c.open)?.id ?? fail("No composition is open.");
+    const source = compositions().find((c) => c.id === from) ?? fail(`No composition "${from}".`);
+    const copy = (await one({ type: "duplicate_composition", target: from })).id;
+    const W = o.width ?? source.width, H = o.height ?? source.height;
+    const before = scope;
+    scope = copy;
+    try {
+      await one({ type: "set_composition", patch: { name: o.name, width: W, height: H } });
+      for (const l of strips()) {
+        if (l.type === "video" || l.type === "image") {
+          // Fill the new frame from the clip's fitted size, centred.
+          const fill = Math.max(W / source.width, H / source.height);
+          await edit([
+            { type: "set_property", target: l.id, path: "position.x", value: W / 2, mode: "static" },
+            { type: "set_property", target: l.id, path: "position.y", value: H / 2, mode: "static" },
+            { type: "set_property", target: l.id, path: "scale.x", value: Number((100 * fill).toFixed(2)), mode: "static" },
+            { type: "set_property", target: l.id, path: "scale.y", value: Number((100 * fill).toFixed(2)), mode: "static" },
+          ]);
+        } else if (l.type === "text" || l.type === "captions") {
+          const p = (call("get_project_state", { layerId: l.id, propertyLimit: 200, keyframeLimit: 1 }).layers[0]?.properties ?? []).find((q) => q.path === "position.x");
+          if (p && typeof p.value === "number" && (p.keyframeCount ?? 0) === 0 && Math.abs(p.value - source.width / 2) < 40) {
+            await edit([{ type: "set_property", target: l.id, path: "position.x", value: W / 2, mode: "static" }]);
+          }
+        }
+      }
+    } finally {
+      scope = before;
+    }
+    return copy;
+  };
   const compositions = () => {
     // Every composition, whichever one pm.compositions.use targets.
     const s = JSON.parse(raw("get_project_state", JSON.stringify({ indexOnly: true, layerLimit: 1 })));
-    const comps = s.compositions ?? [s.composition];
-    const open = s.composition.id;
-    return comps.map((c) => ({ id: c.id, name: c.name ?? "", width: c.width ?? c.w, height: c.height ?? c.h, fps: c.fps, duration: c.duration ?? c.dur, open: c.id === open }));
+    // Each entry says whether it is the open one (composition.id is the project's).
+    return (s.compositions ?? []).map((c) => ({ id: c.id, name: c.name ?? "", width: c.width ?? c.w, height: c.height ?? c.h, fps: c.fps, duration: c.duration ?? c.dur, open: c.open === true }));
   };
   const media = () => {
     const out = [];
