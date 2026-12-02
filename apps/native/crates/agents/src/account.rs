@@ -43,6 +43,9 @@ pub struct Status {
     /// Codex signed in with an OpenAI API key (its `account/read` says
     /// `apiKey`). Codex never hands out the key, so none is shown.
     pub api_key: bool,
+    /// The runtime's first download (sign-in fetches it): its progress, or
+    /// why it stopped.
+    pub download: Option<Download>,
 }
 impl Status {
     fn of(state: State, detail: Option<String>) -> Self {
@@ -52,6 +55,63 @@ impl Status {
             plan: None,
             detail: detail.map(|d| d.chars().take(DETAIL_LIMIT).collect()),
             api_key: false,
+            download: None,
+        }
+    }
+    fn downloading(download: Download, detail: String) -> Self {
+        Self {
+            download: Some(download),
+            ..Self::of(State::Connecting, Some(detail))
+        }
+    }
+}
+/// Where a runtime's download stands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Download {
+    /// Received of total bytes (total when the registry says).
+    Receiving {
+        received: u64,
+        total: Option<u64>,
+    },
+    Verifying,
+    Installing,
+    Failed(DownloadFailure),
+}
+impl Download {
+    /// The bar's fraction, 0–1, while bytes arrive against a known total.
+    pub fn fraction(self) -> Option<f64> {
+        match self {
+            Self::Receiving {
+                received,
+                total: Some(total),
+            } if total > 0 => Some((received as f64 / total as f64).min(1.)),
+            _ => None,
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DownloadFailure {
+    Offline,
+    Checksum,
+    Cancelled,
+    Other,
+}
+impl DownloadFailure {
+    fn of(error: &std::io::Error) -> Self {
+        match error.kind() {
+            std::io::ErrorKind::Interrupted => Self::Cancelled,
+            std::io::ErrorKind::NotConnected => Self::Offline,
+            std::io::ErrorKind::InvalidData => Self::Checksum,
+            _ => Self::Other,
+        }
+    }
+    /// One short line (Settings shows it under the row's title).
+    pub fn message(self, runtime: &str) -> String {
+        match self {
+            Self::Offline => "Couldn’t connect.".into(),
+            Self::Checksum => "Download failed its checksum.".into(),
+            Self::Cancelled => "Download cancelled.".into(),
+            Self::Other => format!("Couldn’t install {runtime}."),
         }
     }
 }
@@ -397,56 +457,82 @@ impl Accounts {
             Job::Refresh => return Err(Status::of(State::Disconnected, None)),
             Job::Disconnect => {
                 self.set_models(provider, vec![]);
-                return Err(Status::of(State::Disconnected, None));
+                // A download the person cancelled says so until they try again.
+                let failed = self
+                    .status(provider)
+                    .download
+                    .filter(|d| matches!(d, Download::Failed(_)));
+                let mut status = Status::of(State::Disconnected, None);
+                if let Some(Download::Failed(why)) = failed {
+                    status.detail = Some(why.message(runtime.title()));
+                    status.download = failed;
+                }
+                return Err(status);
             }
             Job::Connect | Job::ConnectKey => {}
         }
-        let label = match runtime {
-            Runtime::Codex => "ChatGPT",
-            Runtime::Claude => "Claude",
+        let label = runtime.title();
+        let failed = |why: DownloadFailure| {
+            let mut status = Status::of(State::Disconnected, Some(why.message(label)));
+            status.download = Some(Download::Failed(why));
+            status
         };
         if cancel.load(Ordering::Acquire) {
-            return Err(Status::of(
-                State::Disconnected,
-                Some("Sign-in was cancelled.".into()),
-            ));
+            return Err(failed(DownloadFailure::Cancelled));
         }
-        self.publish(
-            provider,
-            Status::of(
-                State::Connecting,
-                Some(format!("Downloading {label} runtime…")),
-            ),
-        );
         let root = self.environment.runtimes_root();
         let pin = crate::runtime::bundled_pin(runtime, crate::runtime::current_arch());
-        let mut registry = crate::runtime::NpmRegistry;
+        let mut registry = crate::runtime::NpmRegistry::for_vars(&self.environment.vars);
         let mut probe = crate::runtime::NativeProbe;
-        match crate::runtime::install(
+        // The bar moves in whole percents (or every 4 MB with no total).
+        let mut shown = None;
+        let mut progress = |phase: crate::runtime::Phase| {
+            if cancel.load(Ordering::Acquire) {
+                return false;
+            }
+            let (download, step) = match phase {
+                crate::runtime::Phase::Downloading { received, total } => (
+                    Download::Receiving { received, total },
+                    match total {
+                        Some(total) if total > 0 => received.min(total) * 100 / total,
+                        _ => received >> 22,
+                    },
+                ),
+                crate::runtime::Phase::Verifying => (Download::Verifying, u64::MAX - 1),
+                crate::runtime::Phase::Installing => (Download::Installing, u64::MAX),
+            };
+            if shown != Some(step) {
+                shown = Some(step);
+                self.publish(
+                    provider,
+                    Status::downloading(download, download_line(download, label)),
+                );
+            }
+            true
+        };
+        let installed = crate::runtime::install_with(
             &root,
             &self.environment.app_version,
             &pin,
             &mut registry,
             &mut probe,
-        ) {
+            &mut progress,
+        );
+        match installed {
             Ok(binary) => {
                 if !crate::launch::grants::any_live() {
                     let _ = crate::runtime::prune_inactive(&root, runtime);
                 }
                 if cancel.load(Ordering::Acquire) {
-                    return Err(Status::of(
-                        State::Disconnected,
-                        Some("Sign-in was cancelled.".into()),
-                    ));
+                    return Err(failed(DownloadFailure::Cancelled));
                 }
                 Ok(binary)
             }
-            Err(error) => Err(Status::of(
-                State::Disconnected,
-                Some(format!(
-                    "Couldn't download the {label} runtime ({error}). Check your connection and try again."
-                )),
-            )),
+            Err(error) => Err(failed(if cancel.load(Ordering::Acquire) {
+                DownloadFailure::Cancelled
+            } else {
+                DownloadFailure::of(&error)
+            })),
         }
     }
     fn chatgpt(&self, job: Job, cancel: &AtomicBool) -> Result<Status, String> {
@@ -587,7 +673,7 @@ impl Accounts {
                 Provider::Claude,
                 Status::of(
                     State::Connecting,
-                    Some("Finish signing in in the browser opened by Claude Code.".into()),
+                    Some("Finish signing in in your browser.".into()),
                 ),
             );
             let login = ["auth", "login", "--claudeai"];
@@ -649,6 +735,18 @@ fn trusted_auth_url(raw: &str) -> Result<String, String> {
         Err("Codex returned an unsafe ChatGPT sign-in URL.".into())
     }
 }
+/// The row's one line while a runtime downloads.
+fn download_line(download: Download, runtime: &str) -> String {
+    match download {
+        Download::Receiving { .. } => match download.fraction() {
+            Some(f) => format!("Downloading {runtime} · {}%", (f * 100.).floor() as u64),
+            None => format!("Downloading {runtime}…"),
+        },
+        Download::Verifying => format!("Verifying {runtime}…"),
+        Download::Installing => format!("Installing {runtime}…"),
+        Download::Failed(why) => why.message(runtime),
+    }
+}
 fn chatgpt_status(peer: &mut Peer) -> Result<Status, String> {
     let read = peer.request("account/read", json!({"refreshToken":false}), REQUEST)?;
     let account = &read["account"];
@@ -668,6 +766,7 @@ fn chatgpt_status(peer: &mut Peer) -> Result<Status, String> {
         plan: text(&account["planType"], 80).map(|p| plan_name(&p)),
         detail: None,
         api_key: false,
+        download: None,
     })
 }
 fn chatgpt_models(peer: &mut Peer) -> Result<Vec<Model>, String> {
@@ -821,6 +920,7 @@ fn claude_status(
         plan: text(&value["subscriptionType"], 80).map(|p| plan_name(&p)),
         detail: None,
         api_key: false,
+        download: None,
     })
 }
 /// Claude Code answers an initialize control request without a user prompt.

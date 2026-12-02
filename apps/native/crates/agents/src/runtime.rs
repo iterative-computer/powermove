@@ -28,6 +28,13 @@ impl Runtime {
             Self::Claude => "claude",
         }
     }
+    /// Its name in the interface.
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::Codex => "Codex",
+            Self::Claude => "Claude Code",
+        }
+    }
 }
 #[derive(Clone, Copy, Debug)]
 pub enum Arch {
@@ -90,6 +97,27 @@ impl Pin {
 pub trait Registry {
     fn metadata(&mut self, url: &str) -> io::Result<Value>;
     fn download(&mut self, url: &str) -> io::Result<Box<dyn Read>>;
+    /// The archive's size in bytes, when the registry says (a download's
+    /// progress is shown against it).
+    fn length(&mut self, _url: &str) -> Option<u64> {
+        None
+    }
+}
+/// Where an install stands, for a progress bar.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Phase {
+    Downloading {
+        received: u64,
+        total: Option<u64>,
+    },
+    /// Checking the archive against its pinned checksum.
+    Verifying,
+    /// Unpacking and checking the runtime's version.
+    Installing,
+}
+/// An install stopped because its progress callback asked it to.
+pub fn cancelled() -> io::Error {
+    io::Error::new(io::ErrorKind::Interrupted, "The download was cancelled.")
 }
 pub trait Probe {
     fn version(&mut self, binary: &Path) -> io::Result<String>;
@@ -195,6 +223,19 @@ pub fn install(
     registry: &mut impl Registry,
     probe: &mut impl Probe,
 ) -> io::Result<PathBuf> {
+    install_with(root, app_version, pin, registry, probe, &mut |_| true)
+}
+/// `install`, telling `progress` where it stands; `progress` returning false
+/// stops it with `cancelled()` and nothing installed. A checksum mismatch is
+/// `InvalidData`; a network failure `NotConnected`.
+pub fn install_with(
+    root: &Path,
+    app_version: &str,
+    pin: &Pin,
+    registry: &mut impl Registry,
+    probe: &mut impl Probe,
+    progress: &mut dyn FnMut(Phase) -> bool,
+) -> io::Result<PathBuf> {
     if !pin.integrity.starts_with("sha512-")
         || STANDARD
             .decode(&pin.integrity[7..])
@@ -242,21 +283,46 @@ pub fn install(
         armed: true,
     };
     let archive = target.join("package.tgz");
+    let total = registry.length(url).filter(|&n| n > 0);
+    if !progress(Phase::Downloading { received: 0, total }) {
+        return Err(cancelled());
+    }
     let mut source = registry.download(url)?;
     let mut out = OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(&archive)?;
-    let n = io::copy(
-        &mut Read::by_ref(&mut source).take(512 * 1024 * 1024 + 1),
-        &mut out,
-    )?;
+    let limit = 512 * 1024 * 1024;
+    let mut buf = vec![0; 256 * 1024];
+    let mut n = 0u64;
+    loop {
+        let read = source.read(&mut buf)?;
+        if read == 0 {
+            break;
+        }
+        n += read as u64;
+        if n > limit {
+            break;
+        }
+        out.write_all(&buf[..read])?;
+        if !progress(Phase::Downloading { received: n, total }) {
+            return Err(cancelled());
+        }
+    }
+    drop(source);
     out.sync_all()?;
     drop(out);
-    if n > 512 * 1024 * 1024 || digest_file(&archive)? != pin.integrity {
-        return Err(error(
+    if !progress(Phase::Verifying) {
+        return Err(cancelled());
+    }
+    if n > limit || digest_file(&archive)? != pin.integrity {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
             "The downloaded runtime didn’t match its published checksum.",
         ));
+    }
+    if !progress(Phase::Installing) {
+        return Err(cancelled());
     }
     extract(&archive, &target, pin)?;
     // Drop the verified tarball once extracted so we never keep ~100 MB archives on disk.
@@ -559,7 +625,54 @@ pub fn bundled_pin(provider: Runtime, arch: Arch) -> Pin {
 /// Public npm HTTPS adapter using the OS curl executable. Invoked on an agent
 /// worker, never on the UI thread. No auth commands, cookies or credential files.
 #[derive(Default)]
-pub struct NpmRegistry;
+pub struct NpmRegistry {
+    /// A development build's loopback stand-in for npm (same paths).
+    mirror: Option<String>,
+}
+impl NpmRegistry {
+    /// npm itself; a development build given `PM_AGENT_FAKE_REGISTRY`
+    /// (`http://127.0.0.1:<port>`) asks that local server instead, so a lane
+    /// shows a real download without the network. Release builds never do.
+    pub fn for_vars(vars: &std::collections::BTreeMap<String, String>) -> Self {
+        let mirror = vars
+            .get("PM_AGENT_FAKE_REGISTRY")
+            .filter(|base| cfg!(debug_assertions) && base.starts_with("http://127.0.0.1:"))
+            .map(|base| base.trim_end_matches('/').to_owned());
+        Self { mirror }
+    }
+    fn curl(&self, url: &str, max_bytes: u64, extra: &[&str]) -> io::Result<std::process::Child> {
+        if !url.starts_with("https://registry.npmjs.org/") || url.contains(['\r', '\n', '\\']) {
+            return Err(error("Only public npm HTTPS URLs are supported"));
+        }
+        let (url, proto) = match &self.mirror {
+            Some(base) => (
+                format!("{base}/{}", &url["https://registry.npmjs.org/".len()..]),
+                "=http",
+            ),
+            None => (url.to_owned(), "=https"),
+        };
+        std::process::Command::new("/usr/bin/curl")
+            .args(extra)
+            .args([
+                "--disable",
+                "--fail",
+                "--silent",
+                "--show-error",
+                "--proto",
+                proto,
+                "--connect-timeout",
+                "15",
+                "--max-filesize",
+                &max_bytes.to_string(),
+                "--",
+                &url,
+            ])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+    }
+}
 struct Download {
     child: std::process::Child,
     stdout: std::process::ChildStdout,
@@ -570,8 +683,15 @@ impl Read for Download {
         let n = self.stdout.read(buf)?;
         if n == 0 && !self.finished {
             self.finished = true;
-            if !self.child.wait()?.success() {
-                return Err(error("npm runtime download failed"));
+            let status = self.child.wait()?;
+            if !status.success() {
+                // curl's own codes: no host, no connection, timed out, a send
+                // or receive that broke off.
+                let kind = match status.code() {
+                    Some(5 | 6 | 7 | 28 | 35 | 52 | 55 | 56) => io::ErrorKind::NotConnected,
+                    _ => io::ErrorKind::Other,
+                };
+                return Err(io::Error::new(kind, "npm runtime download failed"));
             }
         }
         Ok(n)
@@ -585,35 +705,10 @@ impl Drop for Download {
         }
     }
 }
-fn curl(url: &str, max_bytes: u64) -> io::Result<std::process::Child> {
-    if !url.starts_with("https://registry.npmjs.org/") || url.contains(['\r', '\n', '\\']) {
-        return Err(error("Only public npm HTTPS URLs are supported"));
-    }
-    std::process::Command::new("/usr/bin/curl")
-        .args([
-            "--disable",
-            "--fail",
-            "--silent",
-            "--show-error",
-            "--proto",
-            "=https",
-            "--connect-timeout",
-            "15",
-            "--max-time",
-            "180",
-            "--max-filesize",
-            &max_bytes.to_string(),
-            "--",
-            url,
-        ])
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-}
 impl Registry for NpmRegistry {
     fn metadata(&mut self, url: &str) -> io::Result<Value> {
-        let mut child = curl(url, 1024 * 1024)?;
+        // A small request: done within three minutes.
+        let mut child = self.curl(url, 1024 * 1024, &["--max-time", "180"])?;
         let stdout = child
             .stdout
             .take()
@@ -632,8 +727,45 @@ impl Registry for NpmRegistry {
         }
         Ok(serde_json::from_slice(&bytes)?)
     }
+    /// The archive's size. npm's CDN answers a HEAD without a length, so
+    /// this asks for its first byte and reads the total from Content-Range
+    /// (a server that ignores the range sends the whole length, and curl
+    /// stops at the headers: the size limit is one byte).
+    fn length(&mut self, url: &str) -> Option<u64> {
+        let mut child = self
+            .curl(
+                url,
+                1,
+                &[
+                    "--range",
+                    "0-0",
+                    "--dump-header",
+                    "-",
+                    "--output",
+                    "/dev/null",
+                    "--max-time",
+                    "30",
+                ],
+            )
+            .ok()?;
+        let mut headers = vec![];
+        child
+            .stdout
+            .take()?
+            .take(64 * 1024)
+            .read_to_end(&mut headers)
+            .ok()?;
+        let _ = child.wait();
+        archive_size(&String::from_utf8_lossy(&headers))
+    }
     fn download(&mut self, url: &str) -> io::Result<Box<dyn Read>> {
-        let mut child = curl(url, 512 * 1024 * 1024)?;
+        // The archive (~180 MB) takes as long as the connection needs; a
+        // stall (under 1 KB/s for 30 s) ends it.
+        let mut child = self.curl(
+            url,
+            512 * 1024 * 1024,
+            &["--speed-limit", "1024", "--speed-time", "30"],
+        )?;
         let stdout = child
             .stdout
             .take()
@@ -643,6 +775,23 @@ impl Registry for NpmRegistry {
             stdout,
             finished: false,
         }))
+    }
+}
+/// An archive's size from the headers of a one-byte range request: the
+/// total in the last Content-Range, else (the range ignored) the last
+/// Content-Length. curl prints one header block per redirect.
+pub fn archive_size(headers: &str) -> Option<u64> {
+    let last = |name: &str| {
+        headers.lines().rev().find_map(|line| {
+            let (key, value) = line.split_once(':')?;
+            key.trim()
+                .eq_ignore_ascii_case(name)
+                .then(|| value.trim().to_owned())
+        })
+    };
+    match last("content-range") {
+        Some(range) => range.rsplit_once('/')?.1.parse().ok(),
+        None => last("content-length")?.parse().ok(),
     }
 }
 #[derive(Default)]
