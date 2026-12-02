@@ -867,6 +867,11 @@ fn plan_on(
             }
             "set_content" => {
                 let id = target()?;
+                let kind = p
+                    .layer(&id)
+                    .and_then(|l| l["type"].as_str().map(str::to_owned))
+                    .unwrap_or_default();
+                check_content_keys(&kind, &c["patch"])?;
                 data = json!({"id":id,"keys":c["patch"].as_object().map(|m|m.keys().collect::<Vec<_>>()).unwrap_or_default()});
                 ContentCommand::Set {
                     layer_id: id,
@@ -917,6 +922,7 @@ fn plan_on(
                 {
                     caption_ids(content);
                 }
+                check_content_keys(c["layerType"].as_str().unwrap_or(""), &c["content"])?;
                 data = json!({"id":id});
                 LayerCommand::Add(Box::new(AddLayer {
                     id,
@@ -1751,6 +1757,51 @@ fn parameters(
 /// definition says `grade: true`): within the range its control offers, one
 /// of its options, whole where it steps by one. A channel's value and each
 /// key are checked. Other effects keep main's free values.
+/// Content is open (extensions keep their own keys there), so only the
+/// usual names from other tools that mean one of a layer's own keys are
+/// refused, with the key to use: `fontSize` on a text layer was stored and
+/// never drawn (w188).
+fn check_content_keys(kind: &str, content: &Value) -> Result<()> {
+    const TEXT: &[(&str, &str)] = &[
+        ("fontSize", "size"),
+        ("fontWeight", "weight"),
+        ("fontFamily", "font"),
+        ("fontStyle", "italic"),
+        ("textAlign", "align"),
+        ("lineHeight", "leading"),
+        ("letterSpacing", "tracking"),
+        ("fill", "color"),
+        ("fillColor", "color"),
+        ("textColor", "color"),
+    ];
+    const SHAPE: &[(&str, &str)] = &[
+        ("width", "w"),
+        ("height", "h"),
+        ("cornerRadius", "radius"),
+        ("fill", "color"),
+        ("fillColor", "color"),
+        ("strokeWidth", "stroke"),
+    ];
+    let aliases = match kind {
+        "text" => TEXT,
+        "shape" => SHAPE,
+        _ => return Ok(()),
+    };
+    let wrong = content
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter_map(|(k, _)| aliases.iter().find(|(alias, _)| alias == k))
+        .map(|(alias, key)| format!("{key}, not {alias}"))
+        .collect::<Vec<_>>();
+    if wrong.is_empty() {
+        return Ok(());
+    }
+    Err(Error::invalid(format!(
+        "A {kind} layer's content takes {}.",
+        wrong.join("; ")
+    )))
+}
 /// An effect parameter the effect doesn't have is refused with the ones it
 /// has, so a guessed name never applies as a silent default.
 fn check_parameter_name(definition: &Value, effect: &str, key: &str) -> Result<()> {

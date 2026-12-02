@@ -459,3 +459,34 @@ fn workspace_state_says_each_parameter_scale_and_default() {
         "{wheels}"
     );
 }
+
+/// A title an agent wrote with CSS names (w188): fontSize and fontWeight
+/// were stored and never drawn; now the call says which keys to use.
+#[test]
+fn text_content_in_other_tools_names_is_refused_with_the_right_keys() {
+    let f = Fixture::new();
+    let state = pm_kernel::state::StateSnapshot::seeded();
+    let h = f.host.lock().unwrap();
+    let project = h.read_document(&f.id).unwrap();
+    let plan = |commands: Vec<Value>| {
+        pm_mcp::commands::plan_with_definitions(&project, &[], &commands, 0., Some(&state))
+    };
+    let refused = plan(vec![
+        json!({"type":"add_layer","layerType":"text","name":"Title",
+        "content":{"text":"Live from the ISS","fontSize":110,"fontWeight":700}}),
+    ])
+    .err()
+    .expect("refused")
+    .message;
+    assert_eq!(
+        refused,
+        "A text layer's content takes size, not fontSize; weight, not fontWeight."
+    );
+    assert!(
+        plan(vec![
+            json!({"type":"add_layer","layerType":"text","name":"Title",
+            "content":{"text":"Live from the ISS","size":110,"weight":700}})
+        ])
+        .is_ok()
+    );
+}
