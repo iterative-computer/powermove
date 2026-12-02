@@ -388,6 +388,8 @@ pub struct Controller {
     pub(crate) restoring: bool,
     /// Wakes the playback loop, which places the playhead layers.
     pub(crate) playback_wake: Option<async_channel::Sender<()>>,
+    /// The agent's glow around the viewer's picture.
+    pub(crate) agent_glow: crate::agent_glow::Glow,
     pub errors: crate::error_log::Shared,
     pub rate: pm_time::Rate,
     pub dimensions: [f64; 2],
@@ -1748,6 +1750,7 @@ impl Controller {
             reopening: false,
             restoring: false,
             playback_wake: None,
+            agent_glow: Default::default(),
             errors: crate::error_log::shared(cx),
             rate: pm_time::Rate::FPS_30,
             dimensions: [1920., 1080.],
@@ -2184,6 +2187,9 @@ impl Controller {
             || previous.as_ref().is_some_and(|old| {
                 old.ui_state.viewer != p.ui_state.viewer || old.ui_state.tool != p.ui_state.tool
             });
+        if document_changed {
+            self.agent_glow_published(previous.as_deref(), &p, cx);
+        }
         if self.telemetry_open.as_ref().is_some_and(|o| o.settled)
             && let Some(opening) = self.telemetry_open.take()
         {

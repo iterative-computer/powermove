@@ -1,5 +1,6 @@
 //! App-owned MCP connections. Every tool runs through `McpSession` on an MCP
 //! worker, against the app's actor. This layer adds the app's session fence.
+use pm_agents::aero::Session;
 use pm_kernel::{session::*, *};
 pub use pm_mcp::app_host::{Host, Operation};
 use pm_mcp::{Automation, Error, McpSession, Result, transport::ToolConnection};
@@ -49,9 +50,89 @@ pub(crate) fn aero_launcher() -> pm_agents::aero::Launcher {
         pm_mcp::session::aero_tools::Tools::open(
             host.clone(), project, None, scope, request.access, Some(token),
         )
-        .map(|tools| Box::new(tools) as Box<dyn pm_agents::aero::Session>)
+        .map(|tools| Box::new(Scripted(tools)) as Box<dyn pm_agents::aero::Session>)
         .map_err(|e| e.to_string())
     }))
+}
+
+/// Agent scripts running now (MCP `run_script`, Aero `script`), counted for
+/// the viewer's agent glow (`agent_glow`).
+pub mod agent_scripts {
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+
+    static RUNNING: AtomicUsize = AtomicUsize::new(0);
+    static STARTED: AtomicU64 = AtomicU64::new(0);
+
+    /// Agent scripts running now, and how many have started so far.
+    #[derive(Clone, Copy, Debug, Default, PartialEq)]
+    pub struct Scripts {
+        pub running: usize,
+        pub generation: u64,
+    }
+    pub fn scripts() -> Scripts {
+        Scripts {
+            running: RUNNING.load(Ordering::Acquire),
+            generation: STARTED.load(Ordering::Acquire),
+        }
+    }
+
+    /// Held for as long as an agent's script runs.
+    pub struct Running(());
+    impl Drop for Running {
+        fn drop(&mut self) {
+            RUNNING.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+    /// An agent script starts (MCP `run_script`, Aero `script` `run`).
+    pub fn script() -> Running {
+        STARTED.fetch_add(1, Ordering::AcqRel);
+        RUNNING.fetch_add(1, Ordering::AcqRel);
+        Running(())
+    }
+    /// Aero names its script tool `script`, run by `op: "run"`.
+    pub fn is_aero_script(tool: &str, input: &str) -> bool {
+        tool == "script"
+            && serde_json::from_str::<serde_json::Value>(input).is_ok_and(|v| v["op"] == "run")
+    }
+}
+
+/// Aero's tools, with its `script` runs counted for the viewer's agent glow.
+struct Scripted(pm_mcp::session::aero_tools::Tools);
+impl pm_agents::aero::Session for Scripted {
+    fn context(&mut self) -> std::result::Result<Value, String> {
+        Session::context(&mut self.0)
+    }
+    fn call(
+        &mut self,
+        tool: &str,
+        input: &str,
+        approve: &mut dyn FnMut(&str) -> bool,
+    ) -> std::result::Result<pm_agents::aero::ToolResult, String> {
+        let _running =
+            agent_scripts::is_aero_script(tool, input).then(agent_scripts::script);
+        Session::call(&mut self.0, tool, input, approve)
+    }
+    fn failures(&mut self) -> Vec<pm_agents::aero::Failure> {
+        Session::failures(&mut self.0)
+    }
+    fn finish(&mut self) -> std::result::Result<(), String> {
+        Session::finish(&mut self.0)
+    }
+    fn halt(&mut self, flag: Arc<std::sync::atomic::AtomicBool>) {
+        Session::halt(&mut self.0, flag)
+    }
+    fn is_paused(&self) -> bool {
+        Session::is_paused(&self.0)
+    }
+    fn begin(&mut self) {
+        Session::begin(&mut self.0)
+    }
+    fn routed(&self, tool: &str, input: &str) -> Option<String> {
+        Session::routed(&self.0, tool, input)
+    }
+    fn label(&self, tool: &str, input: &str) -> Option<String> {
+        Session::label(&self.0, tool, input)
+    }
 }
 
 /// The tool host shared by every connection to this app.
@@ -165,6 +246,7 @@ impl ToolConnection for Connection {
             self.session.wait_for_pause()?;
         }
         if name == pm_mcp::script::TOOL {
+            let _running = agent_scripts::script();
             let host = self.host.clone();
             return Ok(self.session.call_script_with(&args, |session, name, args| {
                 let _operation = admit(&host, name, true)?;

@@ -610,6 +610,35 @@ pub struct Translucency {
     /// rows keep their contrast over any content (a dark viewer in light).
     pub glass_menu: f32,
 }
+/// The agent's glow in the viewer's surround ([`Tokens::agent_glow`]): the
+/// agent's colour drifting in from the corners while it edits the picture.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AgentGlow {
+    /// The hot colour at a corner: the agent's (accent).
+    pub color: u32,
+    /// The colour its light cools to as it falls off: the accent's deeper
+    /// red, at full chroma. Dim orange is brown, dim red-orange still reads
+    /// as warm light, so the tail leans red instead of fading the orange.
+    pub ember: u32,
+    /// Opacity at a corner of the surround.
+    pub peak: f32,
+    /// How far a corner's glow reaches, as a share of the viewer's shorter side.
+    pub reach: f32,
+    /// An edit must have run this long (s) before the glow shows.
+    pub delay: f64,
+    pub fade_in: motion::Spring,
+    pub fade_out: motion::Spring,
+    /// Leaving for a drag, a scrub or playback.
+    pub hide: motion::Spring,
+    /// Reduce Motion: a plain cross-fade of this length (s), no drift.
+    pub reduced: f64,
+    /// Held after the last write (s) while the edit settles.
+    pub tail: f64,
+    /// One slow drift of the corners (s).
+    pub drift: f64,
+    /// How far a corner drifts, as a share of its reach.
+    pub sway: f32,
+}
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Motion {
     pub enter: f64,
@@ -916,6 +945,33 @@ impl Tokens {
             self.colors.panel,
             self.translucency.panel,
         )
+    }
+    /// The glow around the viewer's picture while an agent edits it.
+    pub fn agent_glow(&self) -> AgentGlow {
+        let dark = self.scheme == Scheme::Dark;
+        AgentGlow {
+            color: self.colors.accent,
+            ember: if dark {
+                oklch(0.6, 0.22, 27.)
+            } else {
+                oklch(0.6, 0.21, 30.)
+            },
+            // Laid over the surround at full chroma, close to the corners:
+            // a screen blend, a whitened core or a reach along the edges
+            // turns the orange to a brown frame.
+            peak: if dark { 0.5 } else { 0.22 },
+            reach: 0.3,
+            delay: 0.15,
+            // Critically damped: visibly there in about 300 ms, gone in
+            // about 400 ms, settled a little after.
+            fade_in: motion::Spring::settling(0.55),
+            fade_out: motion::Spring::settling(0.75),
+            hide: motion::Spring::settling(self.motion.exit),
+            reduced: self.motion.reduced,
+            tail: 0.3,
+            drift: 13.,
+            sway: 0.08,
+        }
     }
     /// Header, the idle composer (one line of draft over its row of
     /// controls, inside its edge and padding) and the bottom inset.

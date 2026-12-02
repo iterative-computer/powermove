@@ -4883,6 +4883,8 @@ fn double_clicking_group_in_viewer_focuses_it_and_empty_canvas_exits(cx: &mut Te
 }
 #[path = "drag_latency_viewer_tests.rs"]
 mod drag_latency_metrics;
+#[path = "agent_glow_drag_tests.rs"]
+mod agent_glow_drag;
 
 #[gpui::test]
 fn vector_pen_finish_stays_ready_then_escape_returns_to_move(cx: &mut TestAppContext) {
