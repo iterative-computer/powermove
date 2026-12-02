@@ -1777,9 +1777,7 @@ impl McpSession {
         if full && view.is_some() {
             result["project"] = json_value(&input);
         }
-        result["instructions"] = json!(
-            "Edit and read with run_script: TypeScript against the typed pm API, checked before it runs. Read the API and the installed effects, transitions and presets with run_script types:[\"overview\"] (the workspace's api/pm.d.ts has the full declarations to search). Look with render_frames and media_contact_sheet."
-        );
+        result["instructions"] = json!("Use get_project_state for detailed or paged reads, and tools/list for API docs.");
         let workspace = if !has_workspace {
             None
         } else {
@@ -1814,9 +1812,9 @@ impl McpSession {
                 });
             }
             let instructions = if context == "app" {
-                "For effect work, iterate with render_effect_lab from the first draft. It works without a project. No project is open. Call create_project (or open_project), then you can add layers and use render_frames. Use finish_session commit:true to keep edits. api/mcp-tools.json lists the tool contract."
+                "For effect work, iterate with render_effect_lab from the first draft. It works without a project. No project is open. Call create_project (or open_project), then edit with run_script and look with render_frames. Use finish_session commit:true to keep edits."
             } else {
-                "Read get_project_state before edits. Its compositions list includes every composition; pass optional compositionId to composition tools to work inside a precomp without switching the editor. Omit it for the open composition. Use apply_commands for typed, editable commands. finish_session commit:true keeps edits; false or disconnect attempts guarded rollback. api/mcp-tools.json lists the public contract. A tool this build lacks returns an error naming what is missing, so report that instead of retrying. For effect work, iterate with render_effect_lab from the first draft."
+                "Edit and read with run_script: TypeScript against the typed pm API, type-checked before it runs. Start with run_script types:[\"overview\"]: every pm function and the installed effects, transitions and presets, so use only those names; api/pm.d.ts in the workspace has the full declarations to search. Read before editing (pm.project.state, pm.layers.list), and look at results with render_frames and media_contact_sheet. Everything one script changes is one Undo step. finish_session commit:true keeps edits; false or disconnect attempts guarded rollback. A tool this build lacks returns an error naming what is missing, so report that instead of retrying. For effect work, iterate with render_effect_lab from the first draft."
             };
             result["instructions"] = Value::String(if project.is_some() && access != "editor" {
                 format!(

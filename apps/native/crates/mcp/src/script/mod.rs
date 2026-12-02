@@ -207,7 +207,8 @@ fn entry_topic(kind: &str, row: &Value) -> String {
 const LOOP_EXAMPLE: &str = r#"// Example: cut every silence longer than 0.6 s from each video clip, then caption.
 const clips = await pm.layers.list({ type: "video" });
 const heard = await Promise.all(clips.map((c) => pm.media.waveform({ clip: c.id }, { minSilence: 0.6 })));
-for (const [i, clip] of clips.entries()) {
+// Last clip first: a cut ripples everything after it.
+for (const [i, clip] of [...clips.entries()].reverse()) {
   const gaps = heard[i].silences.map(([s, e]) => [s + 0.1, e - 0.1] as const).filter(([s, e]) => e > s);
   if (gaps.length) await pm.timeline.cut(clip.id, gaps);
 }

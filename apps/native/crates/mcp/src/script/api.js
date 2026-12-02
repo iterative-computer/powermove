@@ -490,7 +490,8 @@
     };
   };
   const wave = (r) => ({
-    silences: (r.silences ?? r.silentRanges ?? []).map((s) => (Array.isArray(s) ? [s[0], s[1]] : [s.compositionStart ?? s.start, s.compositionEnd ?? s.end])),
+    // A clip's silences in composition time; an asset's in source time.
+    silences: (r.compositionSilences ?? r.silences ?? []).map((s) => [s[0], s[1]]),
     integratedLufs: r.integratedLufs ?? r.loudness?.integrated ?? null,
     loudnessRange: r.loudnessRange ?? r.loudness?.range ?? null,
     truePeakDb: r.truePeakDb ?? r.loudness?.truePeak ?? null,

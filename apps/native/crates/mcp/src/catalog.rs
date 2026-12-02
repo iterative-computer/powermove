@@ -89,6 +89,11 @@ pub fn catalog() -> &'static Value {
                 tool["inputSchema"]["properties"].as_object_mut().unwrap().extend(properties.clone());
             }
         }
+        // Agents edit with run_script; the pinned text names the per-action
+        // tools, which stay callable but are no longer listed.
+        value["instructions"] = Value::String(
+            "Use list_projects, create_project or open_project before start_session; start_session pins the project. Edit and read with run_script: TypeScript against the typed pm API, type-checked before it runs (run_script types:[\"overview\"] lists every function and the installed effects, transitions and presets). Look with render_frames and media_contact_sheet. save_project writes an editable .pmv; export_video writes a finished MP4 or ProRes video with sound. Call finish_session with commit:true to keep edits; disconnecting cancels children and attempts to roll back unfinished composition edits. Async delegation and thread watches do not wake an external client: use mode:wait or task_status/thread_read. Never assume a timed-out mutation failed; inspect before repeating it.".into(),
+        );
         transition_fields(&mut value);
         value["commandFields"]["edit_vector"] = serde_json::json!(["type", "target", "action", "pathId", "animatorId", "time", "patch"]);
         // Several videos in one project: a new or duplicated composition,

@@ -183,7 +183,7 @@ fn the_overview_is_short_and_names_the_catalog() {
         "add<E extends EffectId>(layer: LayerId",
         "Transitions:",
         "Caption presets:",
-        "for (const [i, clip] of clips.entries())",
+        "for (const [i, clip] of [...clips.entries()].reverse())",
     ] {
         assert!(text.contains(expected), "{expected}\n{text}");
     }
