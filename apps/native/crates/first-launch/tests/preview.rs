@@ -314,14 +314,24 @@ fn agent_guard_child() {
         .iter()
         .map(|probe| {
             let out = Command::new(probe)
-                .args(["--exact", "nested_sandbox_probe", "--nocapture", "--test-threads=1"])
+                .args([
+                    "--exact",
+                    "nested_sandbox_probe",
+                    "--nocapture",
+                    "--test-threads=1",
+                ])
                 .env("PM_NESTED_SANDBOX_PROBE", "1")
                 .output()
                 .unwrap();
             let stdout = String::from_utf8_lossy(&out.stdout);
             stdout
                 .lines()
-                .find_map(|l| l[l.find("NESTED ")? + "NESTED ".len()..].trim().parse().ok())
+                .find_map(|l| {
+                    l[l.find("NESTED ")? + "NESTED ".len()..]
+                        .trim()
+                        .parse()
+                        .ok()
+                })
                 .unwrap_or(-1)
         })
         .collect();
@@ -349,7 +359,12 @@ fn agent_clis_start_outside_the_guard_so_their_own_sandboxed_shells_run() {
     let spec = json!({"profiles": [f.main], "preview": [f.preview],
         "agents": [runtimes, resources], "probes": probes});
     let out = Command::new(&exe)
-        .args(["--exact", "agent_guard_child", "--nocapture", "--test-threads=1"])
+        .args([
+            "--exact",
+            "agent_guard_child",
+            "--nocapture",
+            "--test-threads=1",
+        ])
         .env("PM_AGENT_GUARD_SPEC", spec.to_string())
         .output()
         .unwrap();
