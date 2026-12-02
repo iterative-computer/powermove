@@ -28,6 +28,7 @@ import {
   markdown,
   plain,
   presentError,
+  SIGN_IN_TITLE,
   providerName,
   slashCopy,
   str,
@@ -1604,16 +1605,20 @@ function ErrorNotice({
   retry,
   retryDisabled,
   fallbackTitle,
+  signIn,
   id,
 }: {
   raw: string;
   retry?: () => void;
   retryDisabled?: boolean;
   fallbackTitle?: string;
+  /** A failed sign-in offers the provider's sign-in, not only a retry. */
+  signIn?: () => void;
   id: string;
 }) {
   const [open, setOpen] = useState(false);
   const p = presentError(raw);
+  const reconnect = p.title === SIGN_IN_TITLE ? signIn : undefined;
   const title =
     fallbackTitle && p.title === "Something needs attention"
       ? fallbackTitle
@@ -1641,8 +1646,17 @@ function ErrorNotice({
         }}
       >
         <text style={{ ...quiet, ...shrink }}>{p.message}</text>
-        {(retry || details) && (
+        {(retry || reconnect || details) && (
           <div style={{ ...row, gap: t("metrics.text_padding") }}>
+            {reconnect && (
+              <UI.PushButton
+                id={`${id}-sign-in`}
+                style={cardControl}
+                role="default"
+                label="Sign In Again"
+                onClick={reconnect}
+              />
+            )}
             {retry && (
               <UI.PushButton
                 id={`${id}-retry`}
@@ -1870,6 +1884,13 @@ function AssistantMessageView({
           raw={text}
           retry={() => send({ type: "retry", id: m.rowId })}
           retryDisabled={working}
+          signIn={() =>
+            send(
+              s.settings.provider === "compatible"
+                ? { type: "openSettings" }
+                : { type: "connect" },
+            )
+          }
         />
       </div>
     );

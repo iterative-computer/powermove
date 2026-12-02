@@ -886,6 +886,32 @@ test("a failed turn reads as words, keeps its raw details behind Details, and Tr
   assertWire(commits);
   root.dispose();
 });
+test("a failed sign-in offers Sign In Again, which starts the provider's sign-in", async () => {
+  const { root, commits } = mount();
+  const actions: Action[] = [];
+  const raw =
+    "Failed to authenticate: OAuth session expired and could not be refreshed";
+  const rows: Row[] = [
+    turn()[0]!,
+    {
+      id: "history:e",
+      commandId: "history:e",
+      chosen: {},
+      open: false,
+      value: { role: "assistant", text: raw, error: true },
+    },
+  ];
+  await root.render(
+    <AgentView publication={withRows(rows)} send={(a) => actions.push(a)} />,
+  );
+  expect(byId(root, "error-history:e").props.label).toStartWith(
+    "Sign-in needs attention.",
+  );
+  await root.drive(byId(root, "error-history:e-sign-in").id, "click");
+  expect(actions).toEqual([{ type: "connect" }]);
+  assertWire(commits);
+  root.dispose();
+});
 test("question cards choose, answer and skip through the model; Answer waits for a choice", async () => {
   const { root } = mount();
   const sent: Action[] = [];

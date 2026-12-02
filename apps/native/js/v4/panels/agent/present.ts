@@ -761,6 +761,8 @@ export function modelDisplayName(id: string): string {
 export function nameModels(text: string): string {
   return text.replace(/\bpm\/[a-z0-9-]+\/[A-Za-z0-9._-]*[A-Za-z0-9]/g, (id) => modelDisplayName(id));
 }
+/** The title of every sign-in failure; the card then offers a sign-in. */
+export const SIGN_IN_TITLE = "Sign-in needs attention";
 /** Diagnostics stay available; nobody has to decipher a transport log. */
 export function presentError(raw: string): ErrorPresentation {
   const details = raw.trim();
@@ -810,13 +812,16 @@ export function presentError(raw: string): ErrorPresentation {
       "Wait a moment, then send your request again. Check your account if you’ve reached a usage limit.",
     );
   if (
-    /not signed in|not logged in|login required|unauthorized|\b401\b|authentication|sign.{0,8}again/i.test(
+    /not signed in|not logged in|signed out|logged out|login required|unauthorized|\b401\b|authenticat|oauth|(?:session|token|login).{0,20}expired|sign.{0,8}again/i.test(
       text,
     )
   )
     return result(
-      "Sign-in needs attention",
-      "Reconnect your agent account in Settings, then send your request again.",
+      SIGN_IN_TITLE,
+      // A login can fail once while it renews and work on the next try.
+      /could not be refreshed|refresh/i.test(text)
+        ? "Try again. If it keeps happening, sign in again."
+        : "Sign in again, then send your request again.",
     );
   if (/too long|timed? out|timeout/i.test(text))
     return result(

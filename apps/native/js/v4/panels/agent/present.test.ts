@@ -47,6 +47,11 @@ test("a provider's JSON error reads as words; the raw text stays as details", ()
   expect(presentError("401 Unauthorized").title).toBe(
     "Sign-in needs attention",
   );
+  const expired = presentError(
+    "Failed to authenticate: OAuth session expired and could not be refreshed",
+  );
+  expect(expired.title).toBe("Sign-in needs attention");
+  expect(expired.message).toStartWith("Try again.");
 });
 test("consecutive calls share one group; prose and questions break it", () => {
   const rows = activity([
