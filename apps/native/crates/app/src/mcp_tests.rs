@@ -3113,3 +3113,6 @@ fn a_running_script_holds_no_project_fence() {
     let ran = script.join().unwrap().unwrap();
     assert_eq!(ran["isError"], false, "{ran}");
 }
+
+#[path = "mcp_friction_tests.rs"]
+mod friction;

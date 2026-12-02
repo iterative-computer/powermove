@@ -158,6 +158,8 @@ pub struct McpSession {
     /// Per-session bounded scratchpad (`pm.state`), persists across scripts
     /// in one session and clears when the session ends.
     pub(crate) script_state: std::collections::BTreeMap<String, Value>,
+    /// The running script's starting focus, restored when it rolls back.
+    pub(crate) script_focus: Option<script::FocusMark>,
     /// Aero's `edit captions`: a finished caption job hands back its
     /// command, which Aero writes as its own checked edit.
     aero_captions: bool,
@@ -241,6 +243,7 @@ impl McpSession {
             script_shown: Vec::new(),
             script_frames: Arc::new(Mutex::new(FrameStore::default())),
             script_state: std::collections::BTreeMap::new(),
+            script_focus: None,
         }
     }
     /// Whether this session's close rolled its edits back (the run ended

@@ -617,11 +617,7 @@ fn slip(cx: &mut Cx<'_>, layer_id: &str, source_in: f64) -> Result<(), CommandEr
     if cx.check_lock(&loc, layer_id).is_err() {
         return Err(CommandError::Invalid("The clip is locked.".into()));
     }
-    if layer
-        .get("locked_intent")
-        .and_then(Value::as_object)
-        .is_some_and(|m| m.values().any(Value::is_truthy))
-    {
+    if super::properties::timing_locked(&layer) {
         return Err(CommandError::Invalid(
             "The clip contains protected hand edits. Edit unprotected channels explicitly with apply_commands.".into(),
         ));

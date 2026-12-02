@@ -278,10 +278,20 @@ pub fn plan(
         if protected(&l, layers, &mut HashSet::new()) {
             return Err(Error::invalid("The clip is locked."));
         }
-        if l["locked_intent"]
-            .as_object()
-            .is_some_and(|o| o.values().any(|v| v != &json!(false) && !v.is_null()))
-        {
+        // Hand edits protect their values, not the clip: a split, a cut or
+        // separating its sound keeps every value on each piece (w199).
+        let refused = match op {
+            "move" | "trim" | "slip" | "speed" => timing_hand_edited(&l),
+            "remove" => l["locked_intent"]
+                .as_object()
+                .is_some_and(|o| o.values().any(marked)),
+            "audio" if kind == "video" => hand_edited(&l, &["c.audioGain"]),
+            "audio" => ["gain", "fadeIn", "fadeOut"]
+                .iter()
+                .any(|key| a.get(*key).is_some() && hand_edited(&l, &[&format!("c.{key}")])),
+            _ => false,
+        };
+        if refused {
             return Err(Error::invalid(
                 "The clip contains protected hand edits. Edit unprotected channels explicitly with apply_commands.",
             ));
@@ -436,14 +446,22 @@ pub fn plan(
                         "Separate audio before retiming; audio layers do not support playback speed.",
                     ));
                 }
-                let audio = new_layer(
+                let mut content = json!({"asset":d["asset"],"trim":prop(trim)});
+                if !d["audioGain"].is_null() {
+                    content["gain"] = d["audioGain"].clone();
+                }
+                let mut audio = new_layer(
                     p,
                     "audio",
                     &json!(format!("{} Audio", l["name"].as_str().unwrap_or(""))),
                     from,
                     dur,
-                    json!({"asset":d["asset"],"trim":prop(trim)}),
+                    content,
                 )?;
+                // The sound keeps the level the person set on the clip.
+                if marked(&l["locked_intent"]["c.audioGain"]) {
+                    audio["locked_intent"]["c.gain"] = l["locked_intent"]["c.audioGain"].clone();
+                }
                 l["d"]["embeddedAudio"] = json!(false);
                 clip["audioId"] = audio["id"].clone();
                 next["layers"][index] = l;
@@ -534,6 +552,25 @@ pub fn plan(
         body: media::body(p, &next)?,
         clip,
     })
+}
+
+/// A hand-edit marker that is set.
+fn marked(v: &Value) -> bool {
+    !v.is_null() && v != &json!(false)
+}
+/// Whether a hand edit marks one of `channels` (or all of the clip's
+/// content, `c`).
+fn hand_edited(l: &Value, channels: &[&str]) -> bool {
+    let intent = &l["locked_intent"];
+    marked(&intent["c"]) || channels.iter().any(|c| marked(&intent[*c]))
+}
+/// Whether the person set the clip's timing by hand: its timing as a whole,
+/// or its trim, speed or time remap. Only these refuse a retime, trim, slip
+/// or move; other hand-edited channels (position, scale, effects…) keep
+/// their values through any of them.
+pub(crate) fn timing_hand_edited(l: &Value) -> bool {
+    marked(&l["locked_intent"]["timing"])
+        || hand_edited(l, &["c.trim", "c.speed", "c.timeRemap", "c.sourceTime"])
 }
 
 /// `ranges` (composition seconds) as the spans a cut of the clip
@@ -817,10 +854,7 @@ fn cut(p: &Value, index: usize, a: &Value, fps: f64, comp_dur: f64) -> Result<Pl
             .find(|o| o["id"] != id.as_str() && o["editLink"]["id"] == link)
     });
     if let Some(partner) = partner
-        && (protected(partner, layers, &mut HashSet::new())
-            || partner["locked_intent"]
-                .as_object()
-                .is_some_and(|o| o.values().any(|v| v != &json!(false) && !v.is_null())))
+        && protected(partner, layers, &mut HashSet::new())
     {
         return Err(Error::invalid(
             "The clip's linked partner is locked or has protected hand edits. Unlock or unlink it first.",

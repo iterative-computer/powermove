@@ -59,10 +59,22 @@ pub fn start(profile: Option<&Path>, development: bool) -> Result<()> {
         "Powermove Preview can’t use Powermove’s own library folder ({})",
         own.display()
     );
-    let helper = std::env::current_exe()
-        .ok()
+    let exe = std::env::current_exe().ok();
+    let helper = exe
+        .as_ref()
         .and_then(|exe| Some(exe.parent()?.join("pm-store-helper")));
-    Guard::for_preview(&protected, &own, &helper.into_iter().collect::<Vec<_>>()).apply()?;
+    // Claude Code and Codex sandbox their own shells, which can't nest in
+    // this rule: they start outside it, from the profile's downloaded
+    // runtimes or the bundle's Resources.
+    let resources = exe
+        .as_ref()
+        .and_then(|exe| Some(exe.parent()?.parent()?.join("Resources")));
+    let clis = std::iter::once(own.join("runtimes"))
+        .chain(resources)
+        .collect::<Vec<_>>();
+    Guard::for_preview(&protected, &own, &helper.into_iter().collect::<Vec<_>>())
+        .with_agent_clis(&clis)
+        .apply()?;
     #[cfg(debug_assertions)]
     if let Some(path) = std::env::var_os("PM_PREVIEW_WRITE_PROBE") {
         std::process::exit(write_probe(Path::new(&path)));

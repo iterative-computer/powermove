@@ -531,6 +531,14 @@ pub struct Guard {
     pub projects: Vec<PathBuf>,
     /// Executables started outside this rule (the Store helper).
     pub unguarded: Vec<PathBuf>,
+    /// Folders whose agent CLIs (Claude Code and Codex: `claude/bin/claude`
+    /// bundled, `.versions/<install>/bin/codex` downloaded) start outside
+    /// this rule. Like the Store helper, they confine themselves: their
+    /// shells run under their own sandbox in Project access, and macOS can't
+    /// apply a sandbox inside another one (`sandbox_apply: Operation not
+    /// permitted`, exit 71, broke every Bash call in Preview). Full access
+    /// is the person's own tool, as in a terminal.
+    pub agent_clis: Vec<PathBuf>,
 }
 impl Guard {
     /// The main app's paths as Preview at `preview` sees them: `profiles` (the
@@ -564,6 +572,18 @@ impl Guard {
         }
         guard
     }
+    /// The agent CLIs under `roots` start outside the rule (see
+    /// [`Guard::agent_clis`]): the profile's `runtimes` (downloaded) and the
+    /// bundle's `Resources` (bundled).
+    pub fn with_agent_clis(mut self, roots: &[PathBuf]) -> Self {
+        for root in roots {
+            // The rule matches the path the file system resolves.
+            self.agent_clis.push(lenient(root));
+        }
+        self.agent_clis.sort();
+        self.agent_clis.dedup();
+        self
+    }
     /// The sandbox profile (SBPL).
     pub fn profile(&self) -> String {
         let mut text = String::from("(version 1)\n(allow default)\n");
@@ -571,6 +591,16 @@ impl Guard {
             text.push_str(&format!(
                 "(allow process-exec (literal {}) (with no-sandbox))\n",
                 sbpl(&exe.to_string_lossy())
+            ));
+        }
+        for root in &self.agent_clis {
+            let pattern = format!(
+                "^{}/(\\.versions/[^/]+|claude|codex)/bin/(claude|codex)$",
+                regex_escape(&root.to_string_lossy())
+            );
+            text.push_str(&format!(
+                "(allow process-exec (regex {}) (with no-sandbox))\n",
+                sbpl(&pattern)
             ));
         }
         for folder in &self.folders {
@@ -654,6 +684,24 @@ fn spellings(path: &Path) -> Vec<PathBuf> {
         out.push(real);
     }
     out
+}
+/// `path` with its nearest existing ancestor resolved (`/tmp` is
+/// `/private/tmp`), for a folder that may not exist yet.
+fn lenient(path: &Path) -> PathBuf {
+    let mut rest = vec![];
+    let mut at = path;
+    loop {
+        if let Ok(real) = at.canonicalize() {
+            return rest.iter().rev().fold(real, |p, part| p.join(part));
+        }
+        match (at.parent(), at.file_name()) {
+            (Some(parent), Some(name)) => {
+                rest.push(name.to_owned());
+                at = parent;
+            }
+            _ => return path.to_owned(),
+        }
+    }
 }
 /// The project files a profile's library names (read only, metadata files only).
 fn library_projects(profile: &Path) -> Vec<PathBuf> {
@@ -748,6 +796,7 @@ mod tests {
             folders: vec!["/m/prof".into()],
             projects: vec!["/o/My \"Cut\".pmv".into()],
             unguarded: vec!["/App/MacOS/pm-store-helper".into()],
+            agent_clis: vec!["/P/runtimes".into()],
         };
         let text = guard.profile();
         assert!(text.contains("(deny file-write* (subpath \"/m/prof\"))"));
@@ -755,6 +804,9 @@ mod tests {
         assert!(text.contains("\\\\.pmvlock"));
         assert!(text.contains(
             "(allow process-exec (literal \"/App/MacOS/pm-store-helper\") (with no-sandbox))"
+        ));
+        assert!(text.contains(
+            "(allow process-exec (regex \"^/P/runtimes/(\\\\.versions/[^/]+|claude|codex)/bin/(claude|codex)$\") (with no-sandbox))"
         ));
     }
 }
