@@ -385,7 +385,8 @@ interface PresetInfo { kind: "caption" | "ease"; id: string; description: string
 interface KeyframeInput { time: Seconds; value: number | string | boolean; ease?: Ease; hold?: boolean }
 interface SimplifyResult { before: number; after: number }
 type AddableLayerType = Exclude<LayerType, "video" | "audio" | "image" | "precomp">;
-interface AddLayerOptions { name?: string; start?: Seconds; duration?: Seconds; index?: number; parent?: LayerId; blend?: BlendMode; color?: Color; content?: { [key: string]: Json }; properties?: { [path: string]: number | string | boolean } }
+/** `properties` sets any property by path once the layer exists (position, opacity, a solid's c.w / c.h / c.color, a text's c.size…). `color` is the layer's label colour in the timeline. */
+interface AddLayerOptions { name?: string; start?: Seconds; duration?: Seconds; index?: number; parent?: LayerId; blend?: BlendMode; color?: Color; content?: { [key: string]: Json }; properties?: { [P in PropertyPath]?: number | string | boolean } }
 interface LayerPatch { name?: string; start?: Seconds; duration?: Seconds; visible?: boolean; locked?: boolean; shy?: boolean; solo?: boolean; blend?: BlendMode; motionBlur?: boolean; parent?: LayerId | null; color?: Color; threeD?: boolean; matteSource?: LayerId | null }
 interface Word { text: string; start: Seconds; end: Seconds }
 /** What a cut removed: seconds, how many ranges, the clip's pieces in order, and the composition's new length. */

@@ -235,8 +235,12 @@
         const r = await one({
           type: "add_layer", layerType: type, ...(o.name ? { name: o.name } : {}), ...(o.start !== undefined ? { from: o.start } : {}), ...(o.duration !== undefined ? { duration: o.duration } : {}),
           ...(o.index !== undefined ? { index: o.index } : {}), ...(o.parent ? { parent: o.parent } : {}), ...(o.blend ? { blend: o.blend } : {}), ...(o.color ? { color: o.color } : {}),
-          ...(o.content ? { content: o.content } : {}), ...(o.properties ? { properties: o.properties } : {}),
+          ...(o.content ? { content: o.content } : {}),
         });
+        // Property values are set once the layer exists: creation keeps only
+        // transform channels and places some types at the origin.
+        const props = Object.entries(o.properties ?? {});
+        if (props.length) await edit(props.map(([path, value]) => ({ type: "set_property", target: r.id, path, value, mode: "static" })));
         return r.id;
       },
       set: async (ids, patch) => {
