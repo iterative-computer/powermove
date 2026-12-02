@@ -2513,6 +2513,20 @@ impl SurfaceView {
                 .map_or_else(|| format!("n{}", n.id), |s| s.to_string())
         })
     }
+    /// What a native control is kept by across publications: its node, its
+    /// lease and its option set (`reconcile` makes a new one when any
+    /// changes), and the layout its slot is placed by.
+    #[cfg(test)]
+    pub fn control_key(&self, semantic: &str) -> Option<(Id, Option<SharedString>, Value, String)> {
+        let id = *self.prepared.semantics.get(semantic)?;
+        let layout = format!("{:?}", self.prepared.node(id)?.style);
+        Some((
+            id,
+            self.leases.get(&id)?.clone(),
+            self.option_sets.get(&id)?.clone(),
+            layout,
+        ))
+    }
     #[cfg(test)]
     pub fn semantic_id_starting(&self, prefix: &str) -> Option<String> {
         self.prepared
