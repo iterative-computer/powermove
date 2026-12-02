@@ -1085,9 +1085,15 @@ impl McpSession {
                 }
                 // The captions land in this run's transaction, as one step.
                 let command = result["command"].take();
-                let label = args["label"].as_str().unwrap_or("Generate Captions");
+                // A job finished by a later `{jobId}` call keeps the label and
+                // composition its first call asked for.
+                let label = result["label"]
+                    .as_str()
+                    .or(args["label"].as_str())
+                    .unwrap_or("Generate Captions")
+                    .to_owned();
                 let mut edit = json!({"commands":[command.clone()],"label":label});
-                if let Some(comp) = args.get("compositionId") {
+                if let Some(comp) = result.get("compositionId").or(args.get("compositionId")) {
                     edit["compositionId"] = comp.clone();
                 }
                 self.dispatch("apply_commands", &edit)?;

@@ -596,9 +596,13 @@ impl Tools {
             ));
         }
         let command = job["command"].take();
-        let mut edit = json!({"commands":[command.clone()],
-            "label":args["label"].as_str().unwrap_or("Generate Captions")});
-        if let Some(comp) = args.get("compositionId") {
+        let label = job["label"]
+            .as_str()
+            .or(args["label"].as_str())
+            .unwrap_or("Generate Captions")
+            .to_owned();
+        let mut edit = json!({"commands":[command.clone()],"label":label});
+        if let Some(comp) = job.get("compositionId").or(args.get("compositionId")) {
             edit["compositionId"] = comp.clone();
         }
         let done = json!({"status":"done","layerId":command["id"],
