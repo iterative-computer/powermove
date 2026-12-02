@@ -2589,6 +2589,76 @@ impl EngineHook for EngineJobs {
             other_streams: other,
         })
     }
+    /// Scene changes in a window of source footage: small frames at two a
+    /// second (fewer on long windows) compared by a coarse luma grid and
+    /// histogram; a sharp change starts a new visual state. Picks the longest
+    /// states (up to `maximum`), each at its middle, with when it began.
+    fn scan(&self, r: &pm_mcp::media_tools::ScanRequest) -> Result<pm_mcp::media_tools::Scan> {
+        use pm_mcp::media_tools::{Scan, ScanPick};
+        let span = (r.end - r.start).max(0.);
+        let step = (span / 240.).max(0.5);
+        let times: Vec<f64> = (0..)
+            .map(|i| r.start + i as f64 * step)
+            .take_while(|t| *t < r.end - 1e-3)
+            .collect();
+        if times.is_empty() {
+            return Ok(Scan { picks: vec![], distinct_states: 0 });
+        }
+        let frames = self.source_frames(&r.request, &times, (64, 36))?;
+        // A frame's look: the mean luma of a 4×4 grid and a 16-bin histogram.
+        let look = |(pixels, w, h): &Rgba| -> Vec<f64> {
+            let (w, h) = (*w as usize, *h as usize);
+            let mut grid = vec![0f64; 16];
+            let mut bins = vec![0f64; 16];
+            let mut counts = vec![0f64; 16];
+            for y in 0..h {
+                for x in 0..w {
+                    let at = (y * w + x) * 4;
+                    let Some(p) = pixels.get(at..at + 3) else { continue };
+                    let luma = (0.2126 * p[0] as f64 + 0.7152 * p[1] as f64 + 0.0722 * p[2] as f64) / 255.;
+                    let cell = (y * 4 / h.max(1)) * 4 + x * 4 / w.max(1);
+                    grid[cell] += luma;
+                    counts[cell] += 1.;
+                    bins[((luma * 16.) as usize).min(15)] += 1.;
+                }
+            }
+            let total = (w * h).max(1) as f64;
+            grid.iter()
+                .zip(&counts)
+                .map(|(sum, n)| sum / n.max(1.))
+                .chain(bins.iter().map(|b| b / total))
+                .collect()
+        };
+        let looks: Vec<Vec<f64>> = frames.iter().map(look).collect();
+        let distance = |a: &[f64], b: &[f64]| a.iter().zip(b).map(|(x, y)| (x - y).abs()).sum::<f64>() / a.len() as f64;
+        let diffs: Vec<f64> = looks.windows(2).map(|pair| distance(&pair[0], &pair[1])).collect();
+        let mean = diffs.iter().sum::<f64>() / diffs.len().max(1) as f64;
+        let spread = (diffs.iter().map(|d| (d - mean).powi(2)).sum::<f64>() / diffs.len().max(1) as f64).sqrt();
+        let threshold = (mean + 3. * spread).max(0.06);
+        // States between sharp changes: (first frame, last frame).
+        let mut states = vec![];
+        let mut first = 0;
+        for (i, d) in diffs.iter().enumerate() {
+            if *d > threshold {
+                states.push((first, i));
+                first = i + 1;
+            }
+        }
+        states.push((first, times.len() - 1));
+        let starts = |s: usize| if s == 0 { r.start } else { (times[s - 1] + times[s]) / 2. };
+        let mut longest: Vec<(usize, usize)> = states.clone();
+        longest.sort_by(|a, b| (b.1 - b.0).cmp(&(a.1 - a.0)).then(a.0.cmp(&b.0)));
+        longest.truncate(r.maximum.max(1));
+        longest.sort();
+        let picks = longest
+            .iter()
+            .map(|&(a, b)| ScanPick {
+                time: (times[a] + times[b]) / 2.,
+                since: (a > 0).then(|| starts(a)),
+            })
+            .collect();
+        Ok(Scan { picks, distinct_states: states.len() })
+    }
     fn sample(&self, request: &FrameRequest) -> Result<Vec<Image>> {
         let times: Vec<f64> = request.frames.iter().map(|f| f.source).collect();
         self.source_frames(&request.request, &times, (request.width, request.height))?

@@ -572,10 +572,12 @@
     const one = async (m) => {
       const visual = m.kind === "video";
       const audible = m.kind === "video" || m.kind === "audio";
-      const [probe, heard, said] = await Promise.all([
-        audible ? parallel("probe_media", { assetId: m.id }) : Promise.resolve(null),
-        audible ? parallel("media_waveform", { assetId: m.id, image: false }).catch(() => null) : Promise.resolve(null),
-        audible && o.transcript !== false
+      // Probe first: only files with sound are listened to.
+      const probe = audible ? await parallel("probe_media", { assetId: m.id }) : null;
+      const sound = (probe?.audio ?? []).length > 0;
+      const [heard, said] = await Promise.all([
+        sound ? parallel("media_waveform", { assetId: m.id, image: false }).catch(() => null) : Promise.resolve(null),
+        sound && o.transcript !== false
           ? (async () => { try { return await pm.media.transcribe({ asset: m.id }); } catch { return null; } })()
           : Promise.resolve(null),
       ]);
@@ -619,7 +621,14 @@
         .sort((a, b) => b.overlap - a.overlap || b.x.index - a.x.index);
       if (!under.length) continue;
       const { x } = under[0];
-      const r = await pm.timeline.cut(x.id, [[Math.max(s, x.from), Math.min(e, x.end)]], o);
+      let r;
+      try {
+        r = await pm.timeline.cut(x.id, [[Math.max(s, x.from), Math.min(e, x.end)]], o);
+      } catch (error) {
+        // A pause the words around it leave no room in is kept, not an error.
+        if (/nothing was cut/.test(String(error))) continue;
+        throw error;
+      }
       removed += r.removed;
       cuts += r.cuts;
       duration = r.duration;

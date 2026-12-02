@@ -2695,7 +2695,7 @@ fn a_script_makes_a_video_from_dropped_off_footage() {
     let script = format!(
         r#"const added = await pm.media.add({path}, {{ place: false }});
 const music = await pm.media.add({tone}, {{ place: false }});
-const [footage] = await pm.media.understand(added.asset, {{ shots: false, transcript: false }});
+const [footage] = await pm.media.understand(added.asset, {{ transcript: false }});
 const half = footage.duration / 2;
 const clips = await pm.timeline.assemble([{{ media: added.asset, in: 0, out: half }}, {{ media: added.asset, in: half, out: footage.duration }}]);
 const cut = await pm.timeline.cut([[0.2, 0.4]]);
@@ -2706,7 +2706,7 @@ const review = await pm.review({{ frames: false }});
 const vertical = await pm.compositions.variant({{ name: "Vertical", width: 1080, height: 1920 }});
 pm.compositions.use(vertical);
 const size = (await pm.project.state()).composition;
-return {{ footage: {{ duration: footage.duration, orientation: footage.video?.orientation, transfer: footage.video?.color.transfer, channels: footage.audio?.channels }},
+return {{ footage: {{ duration: footage.duration, orientation: footage.video?.orientation, transfer: footage.video?.color.transfer, channels: footage.audio?.channels, shots: footage.shots.length, thumbnails: footage.thumbnails.length }},
   clips: clips.length, removed: cut.removed, title: title.bar !== null, bed: bed.length > 0, review: review.issues.map((i) => i.kind), size: [size.width, size.height] }};"#,
         path = json!(clip.to_str().unwrap()),
         tone = json!(tone.to_str().unwrap())
@@ -2719,6 +2719,8 @@ return {{ footage: {{ duration: footage.duration, orientation: footage.video?.or
     let value = &out["value"];
     assert!(value["footage"]["duration"].as_f64().unwrap() > 0.5, "{out}");
     assert_eq!(value["footage"]["orientation"], "landscape", "{out}");
+    assert!(value["footage"]["shots"].as_u64().unwrap() >= 1, "{out}");
+    assert_eq!(value["footage"]["shots"], value["footage"]["thumbnails"], "{out}");
     assert!(value["footage"]["transfer"].is_string(), "{out}");
     assert_eq!(value["clips"], 2, "{out}");
     assert!(value["removed"].as_f64().unwrap() > 0.15, "{out}");
