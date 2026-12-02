@@ -83,7 +83,6 @@ impl PoolHandle {
     }
 
     /// See [`Pool::buffer_with_cancel`] (the render thread; waits at the threshold).
-
     pub fn buffer_with_cancel(
         &self,
         cancel: &std::sync::atomic::AtomicBool,
