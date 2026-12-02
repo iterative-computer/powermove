@@ -76,6 +76,8 @@ pub(crate) struct BuildKey {
     /// Interactive viewer group focus (`RenderRequest::focus_group`).
     pub focus_group: Option<String>,
     pub point_edit_layer: Option<String>,
+    /// Export-scoped build (`RenderRequest::export`): isolated from preview caches.
+    pub export: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -425,6 +427,10 @@ impl DrawReuse {
         self.active
     }
 
+    pub(crate) fn is_export(&self) -> bool {
+        self.build.as_ref().is_some_and(|b| b.export)
+    }
+
     pub fn stats(&self) -> ReuseStats {
         self.stats
     }
@@ -477,6 +483,7 @@ impl DrawReuse {
         self.same_snapshot = same_snapshot;
         let same_build = self.build.as_ref() == Some(&build);
         let reusable_time = same_time
+            || build.export
             || (!build.final_output
                 && (build.read_ahead || build.sampling == crate::sampling::Sampling::Playback));
         if !same_doc || !same_build || !reusable_time {
@@ -493,6 +500,7 @@ impl DrawReuse {
         }
         self.geometry.build = self.builds;
         self.geometry_active = (same_snapshot && same_time)
+            || build.export
             || camera_preview
             || (!build.final_output
                 && (build.read_ahead || build.sampling == crate::sampling::Sampling::Playback));
@@ -1026,7 +1034,7 @@ pub(crate) fn draw<'d>(
             || node::member(node::member(Some(scope.comp.root()), "assets"), asset)
                 .is_some_and(crate::footage::is_sequence)
     });
-    let reuse_across_time = b.interactive_rasters();
+    let reuse_across_time = b.interactive_rasters() || b.export_reuse();
     let reuse = b.reuse.as_mut().expect("eligible");
     let same_snapshot = reuse.same_snapshot;
     let fields = reuse.fields_unchanged(scope);
@@ -1107,11 +1115,13 @@ pub(crate) fn draw<'d>(
     // Plan the layer and keep it when it qualifies.
     let failures = b.failures.len();
     let unsupported = b.unsupported.len();
+    // PlaneDraw::project uses playback density capping, so keep it strictly
+    // off for export builds (exports only reuse when entry.camera == camera).
     let record = plane
         && !group
         && camera.is_some()
         && camera_dof.is_none()
-        && reuse_across_time
+        && b.interactive_rasters()
         && matches!(ty, "solid" | "image" | "shape" | "text");
     let old_record = std::mem::replace(&mut b.record_projection, record);
     let result = plan(scope, b);

@@ -1655,12 +1655,24 @@ where
     // The mix's levels arrive with the progress; the last is the whole mix,
     // which the finished export reports (the person is told what clipped).
     let mut mix = None;
+    let export_reuse = std::env::var_os("PM_EXPORT_NO_REUSE").as_deref()
+        != Some(std::ffi::OsStr::new("1"))
+        && plan.frame_post.is_none()
+        && !plan.request.depth_id
+        && job.settings.delivery.compat.is_empty();
+    if export_reuse {
+        renderer.begin_export_reuse();
+    }
     let result = export_frames(renderer, job, plan, sink, gate, cancel, &mut |p| {
         mix = p.mix;
         progress(p)
     });
-    // The frames' staging buffer, target and pixels are kept only while
-    // exporting (one-off frames release them in `render_frame`).
+    // The frames' staging buffer, target, pixels, and export-scoped reuse
+    // caches are kept only while exporting (one-off frames release them in
+    // `render_frame`).
+    if export_reuse {
+        renderer.end_export_reuse();
+    }
     renderer.release_frame_reuse();
     result.map(|output| S::with_mix(output, mix))
 }

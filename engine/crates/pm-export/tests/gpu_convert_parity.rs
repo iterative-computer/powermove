@@ -1259,3 +1259,429 @@ fn bench_gpu_vs_cpu_export() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+fn reuse_test_document(w: u32, h: u32, dur: f64, static_bg: usize, animated_fg: usize, include_parent_expr: bool) -> pm_model::Document {
+    use serde_json::json;
+    let mut layers = Vec::new();
+    let colors = ["#E83A5E", "#3FA7D6", "#59CD90", "#F2C14E", "#A26BF2", "#FF7F50"];
+    // Powermove's `layers` array is in visual top-to-bottom stack order (drawn
+    // bottom-to-top), so animated foreground / parent+expr layers sit on top
+    // and static background layers sit at the bottom of the stack.
+    if include_parent_expr {
+        // Animated parent carrying a static child + expression-driven layer:
+        // neither must ever serve stale cached draws!
+        layers.push(json!({
+            "id": "anim_parent",
+            "name": "anim parent",
+            "type": "null",
+            "on": true,
+            "from": 0.0,
+            "dur": dur,
+            "p": {
+                "position.x": { "v": 20.0, "kf": [{ "t": 0.0, "v": 20.0 }, { "t": dur, "v": 200.0 }] },
+                "position.y": { "v": 60.0, "kf": [] },
+                "rotation": { "v": 0.0, "kf": [] },
+                "scale.x": { "v": 100.0, "kf": [] },
+                "scale.y": { "v": 100.0, "kf": [] },
+            }
+        }));
+        layers.push(json!({
+            "id": "static_child",
+            "name": "static child",
+            "type": "solid",
+            "parent": "anim_parent",
+            "on": true,
+            "from": 0.0,
+            "dur": dur,
+            "d": { "color": "#FFFFFF", "w": 40.0, "h": 40.0 },
+            "p": {
+                "position.x": { "v": 10.0, "kf": [] },
+                "position.y": { "v": 10.0, "kf": [] },
+                "opacity": { "v": 100.0, "kf": [] },
+                "scale.x": { "v": 100.0, "kf": [] },
+                "scale.y": { "v": 100.0, "kf": [] },
+                "anchor.x": { "v": 20.0, "kf": [] },
+                "anchor.y": { "v": 20.0, "kf": [] },
+            }
+        }));
+        layers.push(json!({
+            "id": "expr_layer",
+            "name": "expr layer",
+            "type": "solid",
+            "on": true,
+            "from": 0.0,
+            "dur": dur,
+            "d": { "color": "#00FFCC", "w": 36.0, "h": 36.0 },
+            "p": {
+                "position.x": { "v": 50.0, "kf": [], "expr": "50 + time * 180" },
+                "position.y": { "v": 120.0, "kf": [] },
+                "opacity": { "v": 100.0, "kf": [] },
+                "scale.x": { "v": 100.0, "kf": [] },
+                "scale.y": { "v": 100.0, "kf": [] },
+                "anchor.x": { "v": 18.0, "kf": [] },
+                "anchor.y": { "v": 18.0, "kf": [] },
+            }
+        }));
+    }
+    // Animated foreground layers on top.
+    for i in 0..animated_fg {
+        let color = colors[(i + 2) % colors.len()];
+        let lw = (w / 5) as f64;
+        let lh = (h / 5) as f64;
+        layers.push(json!({
+            "id": format!("fg{i}"),
+            "name": format!("anim fg {i}"),
+            "type": "solid",
+            "on": true,
+            "from": 0.0,
+            "dur": dur,
+            "d": { "color": color, "w": lw, "h": lh },
+            "p": {
+                "position.x": { "v": 40.0, "kf": [{ "t": 0.0, "v": 40.0 + i as f64 * 25.0 }, { "t": dur, "v": (w as f64) - 40.0 }] },
+                "position.y": { "v": (h as f64) * 0.5, "kf": [] },
+                "rotation": { "v": 0.0, "kf": [{ "t": 0.0, "v": 0.0 }, { "t": dur, "v": 180.0 }] },
+                "opacity": { "v": 90.0, "kf": [] },
+                "scale.x": { "v": 100.0, "kf": [] },
+                "scale.y": { "v": 100.0, "kf": [] },
+                "anchor.x": { "v": lw / 2.0, "kf": [] },
+                "anchor.y": { "v": lh / 2.0, "kf": [] },
+            }
+        }));
+    }
+    // Static background layers at the bottom of the stack (some entering/leaving
+    // mid-comp to verify span boundaries).
+    for i in 0..static_bg {
+        let color = colors[i % colors.len()];
+        let lw = (w / 4) as f64 + (i as f64 * 13.0);
+        let lh = (h / 4) as f64 + (i as f64 * 9.0);
+        let x0 = ((i * 89 + 40) % w as usize) as f64;
+        let y0 = ((i * 61 + 30) % h as usize) as f64;
+        let from = if i == 0 && static_bg > 4 {
+            dur * 0.4
+        } else {
+            0.0
+        };
+        let ldur = if i == 1 && static_bg > 4 {
+            dur * 0.6
+        } else {
+            dur
+        };
+        layers.push(json!({
+            "id": format!("bg{i}"),
+            "name": format!("static bg {i}"),
+            "type": "solid",
+            "on": true,
+            "from": from,
+            "dur": ldur,
+            "d": { "color": color, "w": lw, "h": lh },
+            "p": {
+                "position.x": { "v": x0, "kf": [] },
+                "position.y": { "v": y0, "kf": [] },
+                "rotation": { "v": (i as f64) * 7.0, "kf": [] },
+                "opacity": { "v": 75.0, "kf": [] },
+                "scale.x": { "v": 100.0, "kf": [] },
+                "scale.y": { "v": 100.0, "kf": [] },
+                "anchor.x": { "v": lw / 2.0, "kf": [] },
+                "anchor.y": { "v": lh / 2.0, "kf": [] },
+            }
+        }));
+    }
+    let doc = json!({
+        "id": "reuse-root",
+        "compId": "reuse-root",
+        "w": w,
+        "h": h,
+        "dur": dur,
+        "fps": 24,
+        "fpsRational": [24, 1],
+        "bg": { "type": "solid", "color": "#14161C" },
+        "colorDepth": 16,
+        "layers": layers,
+        "assets": {},
+        "comps": {},
+    });
+    pm_model::Document::new(Some(pm_model::json::parse(&doc.to_string()).unwrap()), 1)
+}
+
+#[test]
+fn export_reuse_equals_cold_export_bit_for_bit() {
+    use pm_export::pipeline::test_sinks::MemorySink;
+    use pm_export::render::{ExportJob, MediaPaths, Unrestricted, plan_export, render_frame, run_export_into};
+    use pm_protocol::color::{OutputColor, Precision, QuickTimeTag};
+    use pm_protocol::common::{FrameRate, Size, TICKS_PER_SECOND, TickRange, Ticks};
+    use pm_protocol::priority::{
+        AlphaOutput as WireAlpha, ExportFormat, ExportSettings, ProResProfile as WireProRes,
+        QualityTier,
+    };
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+
+    let cases = [
+        (
+            "static_bg_plus_anim_parent_expr",
+            12usize,
+            3usize,
+            true,
+            ExportFormat::ProRes {
+                profile: WireProRes::Hq,
+            },
+        ),
+        (
+            "static_hold_3_layers_dithered",
+            3usize,
+            0usize,
+            false,
+            ExportFormat::H264,
+        ),
+    ];
+
+    for (name, bg, fg, parent_expr, format) in cases {
+        let doc = Arc::new(reuse_test_document(240, 144, 1.0, bg, fg, parent_expr));
+        let job = ExportJob {
+            document: doc.clone(),
+            composition: "reuse-root".into(),
+            settings: ExportSettings {
+                format,
+                alpha: WireAlpha::None,
+                quality: QualityTier::High,
+                size: Size::new(240, 144),
+                frame_rate: FrameRate::new(24, 1),
+                range: TickRange {
+                    start: Ticks::ZERO,
+                    end: Ticks::new(TICKS_PER_SECOND / 2).unwrap(), // 12 frames
+                },
+                audio: false,
+                audio_index_playhead: None,
+                motion_blur: false,
+                color: OutputColor::Rec709QuickTime {
+                    candidate: QuickTimeTag::Cicp1_13_1,
+                },
+                precision: Precision::Float16,
+                dither: true,
+                draft_from_proxies: false,
+                delivery: Default::default(),
+            },
+            media: Arc::new(MediaPaths::default()),
+            destination: std::env::temp_dir().join(format!("reuse-{name}.mov")),
+            overwrite: pm_export::Overwrite::Replace,
+            mode: Some(0o600),
+            seed: 1,
+        };
+
+        // 1. Run with Wave 2a export reuse active (production `run_export_into`).
+        let mut r_reuse = pm_render::Renderer::headless().unwrap();
+        let reuse_out = run_export_into(
+            &mut r_reuse,
+            &job,
+            plan_export(&job).unwrap(),
+            MemorySink::default(),
+            &Unrestricted,
+            &AtomicBool::new(false),
+            &mut |_| {},
+        )
+        .unwrap();
+        let stats = r_reuse.draw_reuse_stats();
+        assert!(
+            stats.prefix_frames >= 8,
+            "{name}: expected export GPU FramePrefix hits, got {stats:?}"
+        );
+        assert!(
+            stats.reused > 0,
+            "{name}: expected export DrawReuse hits, got {stats:?}"
+        );
+
+        // 2. Run cold (no export reuse: render each frame one-off with fresh
+        //    renderer + GPU compact convert would match; easiest way without
+        //    mutating process env is calling `render_frame` per frame into GPU
+        //    convert or comparing each frame's `render_frame` RGBA bit-for-bit!).
+        let plan = plan_export(&job).unwrap();
+        let mut r_cold = pm_render::Renderer::headless().unwrap();
+        let mut r_reuse_raw = pm_render::Renderer::headless().unwrap();
+        r_reuse_raw.begin_export_reuse();
+        for n in 0..plan.spec.frames {
+            let t = plan.timeline.tick(n);
+            let cold = render_frame(
+                &mut r_cold,
+                &plan.document,
+                &job.composition,
+                t,
+                &plan.request,
+                &job.media,
+                &Unrestricted,
+                0,
+                &AtomicBool::new(false),
+            )
+            .unwrap();
+            // Render with reuse active via `render_frame_reusing` (does not clear export_reuse).
+            let reused = pm_export::render::render_frame_reusing(
+                &mut r_reuse_raw,
+                &plan.document,
+                &job.composition,
+                t,
+                &plan.request,
+                &job.media,
+                &Unrestricted,
+                0,
+                &AtomicBool::new(false),
+            )
+            .unwrap();
+            assert_eq!(
+                reused.rgba, cold.rgba,
+                "{name} frame {n}: export reuse RGBA must be 100% bit-for-bit identical to cold render"
+            );
+        }
+        r_reuse_raw.end_export_reuse();
+
+        // Confirm dither still varies across consecutive frames of a static hold!
+        if fg == 0 {
+            assert_ne!(
+                reuse_out.frames[0].planes, reuse_out.frames[1].planes,
+                "{name}: dithered static hold must still advance dither seed per frame"
+            );
+        }
+    }
+}
+
+#[test]
+#[ignore = "Wave 2 reuse & VT pool A/B benchmark: run in release with --ignored --nocapture"]
+fn bench_wave2_reuse_export() {
+    use pm_export::render::{ExportJob, MediaPaths, Unrestricted, run_export};
+    use pm_protocol::color::{OutputColor, Precision, QuickTimeTag};
+    use pm_protocol::common::{FrameRate, Size, TICKS_PER_SECOND, TickRange, Ticks};
+    use pm_protocol::priority::{
+        AlphaOutput as WireAlpha, Container as WireContainer, ExportFormat, ExportSettings,
+        ProResProfile as WireProRes, QualityTier,
+    };
+    use std::sync::{Arc, Mutex};
+    use std::sync::atomic::AtomicBool;
+    use std::time::Instant;
+
+    let dir = std::env::temp_dir().join(format!("pm-export-w2-bench-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut renderer = pm_render::Renderer::headless().unwrap();
+    let qt = OutputColor::Rec709QuickTime {
+        candidate: QuickTimeTag::Cicp1_13_1,
+    };
+
+    let mode = if std::env::var_os("PM_EXPORT_NO_REUSE").as_deref() == Some(std::ffi::OsStr::new("1")) {
+        "reuse=OFF"
+    } else {
+        "reuse=ON"
+    };
+
+    let cases: Vec<(&str, pm_model::Document, ExportFormat, &str)> = vec![
+        (
+            "4K 24bg+4fg ProRes HQ",
+            reuse_test_document(3840, 2160, 2.5, 24, 4, false),
+            ExportFormat::ProRes {
+                profile: WireProRes::Hq,
+            },
+            "mov",
+        ),
+        (
+            "4K 24bg+4fg H.264 40M",
+            reuse_test_document(3840, 2160, 2.5, 24, 4, false),
+            ExportFormat::H264,
+            "mp4",
+        ),
+        (
+            "4K 12-layer Hold H.264",
+            reuse_test_document(3840, 2160, 2.5, 12, 0, false),
+            ExportFormat::H264,
+            "mp4",
+        ),
+        (
+            "4K 12-layer Hold HEVC10",
+            reuse_test_document(3840, 2160, 2.5, 12, 0, false),
+            ExportFormat::Hevc {
+                ten_bit: true,
+                container: WireContainer::Mp4,
+            },
+            "mp4",
+        ),
+        (
+            "4K 18-anim ProRes 4444",
+            bench_document(3840, 2160, 2.5, false),
+            ExportFormat::ProRes {
+                profile: WireProRes::P4444,
+            },
+            "mov",
+        ),
+    ];
+
+    for (label, doc, format, ext) in cases {
+        let comp = if label.contains("18-anim") {
+            "bench-root"
+        } else {
+            "reuse-root"
+        };
+        let doc = Arc::new(doc);
+        let frames = 48u64;
+        let make_job = |n: u64, name: &str| ExportJob {
+            document: doc.clone(),
+            composition: comp.into(),
+            settings: ExportSettings {
+                format,
+                alpha: WireAlpha::None,
+                quality: QualityTier::Max,
+                size: Size::new(3840, 2160),
+                frame_rate: FrameRate::new(24, 1),
+                range: TickRange {
+                    start: Ticks::ZERO,
+                    end: Ticks::new((n as i64) * TICKS_PER_SECOND / 24).unwrap(),
+                },
+                audio: false,
+                audio_index_playhead: None,
+                motion_blur: false,
+                color: qt,
+                precision: Precision::Float16,
+                dither: true,
+                draft_from_proxies: false,
+                delivery: Default::default(),
+            },
+            media: Arc::new(MediaPaths::default()),
+            destination: dir.join(format!("{name}.{ext}")),
+            overwrite: pm_export::Overwrite::Replace,
+            mode: Some(0o600),
+            seed: 1,
+        };
+        let warm = make_job(2, "warm");
+        let _ = run_export(
+            &mut renderer,
+            &warm,
+            &Unrestricted,
+            &AtomicBool::new(false),
+            &mut |_| {},
+        )
+        .unwrap();
+        let _ = std::fs::remove_file(&warm.destination);
+
+        let job = make_job(frames, "bench");
+        let t0 = Instant::now();
+        let enc_s = Mutex::new(0.0f64);
+        let delivered = run_export(
+            &mut renderer,
+            &job,
+            &Unrestricted,
+            &AtomicBool::new(false),
+            &mut |p| {
+                if p.frames_done == p.frames && p.checked.is_none() {
+                    *enc_s.lock().unwrap() = t0.elapsed().as_secs_f64();
+                }
+            },
+        )
+        .unwrap();
+        let total_s = t0.elapsed().as_secs_f64();
+        let encode_s = *enc_s.lock().unwrap();
+        let verify_s = (total_s - encode_s).max(0.0);
+        eprintln!(
+            "W2 [{mode}] {label:24} ({frames}f): e2e {:6.1} fps ({total_s:.2}s) | render+enc {:6.1} fps ({encode_s:.2}s) | verify {verify_s:.2}s | gpu={}",
+            frames as f64 / total_s,
+            frames as f64 / encode_s,
+            delivered.report.gpu_encoder_input,
+        );
+        let _ = std::fs::remove_file(&delivered.path);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

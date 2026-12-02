@@ -46,6 +46,8 @@ pub(crate) struct PrefixKey {
     /// Final output plans levels at the composition's density where their
     /// effects need it.
     pub final_output: bool,
+    /// Export-scoped prefix (isolated from preview caches; freed at export end).
+    pub export: bool,
 }
 
 /// A copy of the target after the first draws of a frame, with those draws
@@ -226,6 +228,7 @@ pub(crate) fn seed(
     prefix: &mut FramePrefix,
     mut key: PrefixKey,
 ) -> (usize, Vec<Resolved>, Vec<String>) {
+    let export_mode = key.export;
     // An adjustment can expand the accumulator beyond the requested ROI.
     key.width = target.width();
     key.height = target.height();
@@ -270,10 +273,19 @@ pub(crate) fn seed(
         .take_while(|&i| stable(&draws[i].content, true))
         .last()
         .map_or(start, |i| i + 1);
-    if same < MIN_KEPT
+    let min_kept = if export_mode {
+        if same == draws.len() { 1 } else { 4 }
+    } else {
+        MIN_KEPT
+    };
+    let max_retained = if export_mode {
+        EXPORT_MAX_RETAINED_BYTES
+    } else {
+        MAX_RETAINED_BYTES
+    };
+    if same < min_kept
         || (start != 0 && same < start + MIN_RAISE)
-        || target.bytes() + exec.groups.as_ref().map_or(0, |groups| groups.bytes())
-            > MAX_RETAINED_BYTES
+        || target.bytes() + exec.groups.as_ref().map_or(0, |groups| groups.bytes()) > max_retained
     {
         if start == 0
             && let Some(k) = prefix.kept.take()
@@ -336,6 +348,10 @@ pub(crate) fn seed(
 }
 
 const MAX_RETAINED_BYTES: u64 = 64 * 1024 * 1024;
+/// Transient retained budget while an export is actively running (released on
+/// `Renderer::end_export_reuse`), large enough for a 4K Float16 prefix + static
+/// group targets.
+const EXPORT_MAX_RETAINED_BYTES: u64 = 128 * 1024 * 1024;
 
 struct GroupTarget {
     plan: Weak<CompPlan>,
@@ -404,9 +420,14 @@ impl GroupCache {
         revision: u64,
         shader_valid: impl Fn(&pm_glsl::Key) -> bool,
     ) -> bool {
+        let max_retained = if self.key.as_ref().is_some_and(|k| k.export) {
+            EXPORT_MAX_RETAINED_BYTES
+        } else {
+            MAX_RETAINED_BYTES
+        };
         if Arc::strong_count(plan) <= 1
             || self.targets.len() >= 8
-            || self.prefix_bytes + self.bytes() + target.bytes() > MAX_RETAINED_BYTES
+            || self.prefix_bytes + self.bytes() + target.bytes() > max_retained
             || !plan.draws.iter().all(|d| stable(&d.content, false))
         {
             return false;
