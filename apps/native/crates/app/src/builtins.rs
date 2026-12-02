@@ -4683,6 +4683,8 @@ impl Controller {
                         && v.host.borrow_mut().stage_viewer_raster(layer.clone())
                         && let Some(viewer) = &v.viewer
                     {
+                        let surround = v.host.borrow().tokens.viewer_surround();
+                        v.agent_glow.back(&layer, surround);
                         let crop = v.host.borrow().viewer_crop.get().map(|[x, y, canvas_width, canvas_height]| pm_engine_service::Crop { x, y, canvas_width, canvas_height });
                         let _ = viewer.retarget(layer, crop);
                         v.builtins.frame_outline = Default::default();
@@ -5298,6 +5300,8 @@ impl crate::gizmo::Host for ControllerDelegate {
                 .is_ok()
                     && v.host.borrow_mut().stage_viewer_raster(layer.clone())
                 {
+                    let surround = v.host.borrow().tokens.viewer_surround();
+                    v.agent_glow.back(&layer, surround);
                     let crop = v.host.borrow().viewer_crop.get().map(
                         |[x, y, canvas_width, canvas_height]| pm_engine_service::Crop {
                             x,

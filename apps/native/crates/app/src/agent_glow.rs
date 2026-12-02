@@ -10,6 +10,7 @@
 //! the kernel's published changes, by origin and path. A script that never
 //! writes the viewed composition never lights it; nor does one that ends
 //! before the edit has run for `delay`.
+use foreign_types::ForeignType;
 use objc2::{rc::Retained, runtime::AnyObject};
 use objc2_core_graphics::{
     CGBitmapContextCreate, CGBitmapContextCreateImage, CGColorSpace, CGImage, CGImageAlphaInfo,
@@ -243,6 +244,11 @@ pub struct Glow {
     look: Option<Look>,
     /// When the last fade out ends: then the layers hide.
     off_at: Option<Instant>,
+    /// The picture layers carrying the surround as their background while
+    /// the glow is up (a zoom stages one under the one on screen), and that
+    /// colour.
+    backed: Vec<metal::MetalLayer>,
+    backed_colour: u32,
 }
 
 impl Glow {
@@ -275,10 +281,11 @@ impl Glow {
                 return None;
             }
         }
-        let layers = match &mut self.layers {
-            Some(layers) => layers,
-            None => self.layers.insert(Layers::new(host)?),
-        };
+        if self.layers.is_none() {
+            self.layers = Some(Layers::new(host)?);
+        }
+        self.back(&host.viewer_layer(), host.tokens.viewer_surround());
+        let layers = self.layers.as_mut()?;
         layers.blend(glow.light);
         let wanted = layers.layout(glow);
         let missing = wanted.filter(|t| layers.texture != Some(*t));
@@ -324,8 +331,46 @@ impl Glow {
         }
     }
 
+    /// While the glow is up, the picture layer draws the surround as its own
+    /// background (under its pixels, in its own frame): a transparent
+    /// composition shows the surround there, as it does without the glow,
+    /// never the glow. Also for a layer staged for zoom or pan, at once.
+    pub fn back(&mut self, picture: &metal::MetalLayer, surround: u32) {
+        if self.layers.is_none() {
+            return;
+        }
+        if self.backed_colour != surround {
+            self.unback();
+            self.backed_colour = surround;
+        }
+        // Layers that left the viewer are let go.
+        self.backed
+            .retain(|layer| picture_layer(layer).superlayer().is_some());
+        if self.backed.iter().any(|l| l.as_ptr() == picture.as_ptr()) {
+            return;
+        }
+        let colour = crate::playhead::colour(surround, 1.);
+        CATransaction::begin();
+        CATransaction::setDisableActions(true);
+        picture_layer(picture).setBackgroundColor(Some(&colour));
+        CATransaction::commit();
+        self.backed.push(picture.clone());
+    }
+    fn unback(&mut self) {
+        if self.backed.is_empty() {
+            return;
+        }
+        CATransaction::begin();
+        CATransaction::setDisableActions(true);
+        for layer in self.backed.drain(..) {
+            picture_layer(&layer).setBackgroundColor(None);
+        }
+        CATransaction::commit();
+    }
+
     /// Fully off: hidden, still, its texture released.
     fn rest(&mut self) {
+        self.unback();
         let Some(layers) = &mut self.layers else {
             return;
         };
@@ -360,7 +405,7 @@ impl Layers {
         // Only over a clipping root that holds the picture: never on the
         // Metal layer itself (the standalone shell's), which would put the
         // glow over the image.
-        let metal = foreign_types::ForeignType::as_ptr(&host.viewer_layer()) as *const AnyObject;
+        let metal = host.viewer_layer().as_ptr() as *const AnyObject;
         if std::ptr::eq(Retained::as_ptr(&root).cast::<AnyObject>(), metal) {
             return None;
         }
@@ -528,6 +573,11 @@ impl Layers {
         CATransaction::commit();
         Duration::from_secs_f64(length)
     }
+}
+
+fn picture_layer(layer: &metal::MetalLayer) -> &CALayer {
+    // SAFETY: a CAMetalLayer is a CALayer, alive as long as `layer`.
+    unsafe { &*(layer.as_ptr() as *const CALayer) }
 }
 
 /// Which way each corner sits from the centre (Core Animation's y is up):
