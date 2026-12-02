@@ -53,6 +53,10 @@ struct Recorder {
     svg_drop_point: Cell<Option<[f64; 2]>>,
     /// Where each outline was placed over the viewer.
     placements: RefCell<Vec<Option<crate::gizmo_layer::Placement>>>,
+    /// What each outline shows (`Host::depicts`).
+    depicts: RefCell<Vec<crate::gizmo_layer::Depicts>>,
+    /// The viewer's outline lock, fed as the app's viewer feeds it.
+    lock: crate::gizmo_layer::Lock,
     /// Focused group changes requested by double-clicking a group or empty canvas.
     focused_groups: RefCell<Vec<Option<String>>>,
 }
@@ -177,11 +181,32 @@ impl Host for Recording {
         at: Option<crate::gizmo_layer::Placement>,
         _: &mut App,
     ) {
+        self.0.lock.draw(crate::gizmo_layer::Drawing {
+            depicts: self
+                .0
+                .depicts
+                .borrow()
+                .last()
+                .copied()
+                .filter(|_| at.is_some())
+                .unwrap_or(crate::gizmo_layer::Depicts::Now),
+            lines: lines.clone(),
+            marks: vec![],
+            at,
+            scale: 2.,
+            since: std::time::Instant::now(),
+        });
         *self.0.lines.borrow_mut() = lines;
         self.0.placements.borrow_mut().push(at);
     }
+    fn outline_lock(&self, _: &App) -> Option<crate::gizmo_layer::Lock> {
+        Some(self.0.lock.clone())
+    }
     fn marks(&self, marks: Vec<crate::gizmo_layer::Mark>, _: &mut App) {
         *self.0.marks.borrow_mut() = marks;
+    }
+    fn depicts(&self, depicts: crate::gizmo_layer::Depicts, _: &mut App) {
+        self.0.depicts.borrow_mut().push(depicts);
     }
     fn navigate(&self, change: Navigate, _: &mut App) {
         self.0.navigation.borrow_mut().push(change);
@@ -519,12 +544,17 @@ fn dragging_the_body_moves_the_layer_and_undo_restores_it(cx: &mut TestAppContex
     s.undo(cx);
     assert_eq!(s.pose().position, before.position);
 }
-/// A move's outline is at the pointer as each move event lands, before the
-/// kernel has published the step and the pose is read back (on a large
-/// project that read trailed the pointer by many frames).
+/// A move's outline follows the pointer as a drag step of its own: drawn as
+/// each move event lands, it goes on screen only with the picture of the
+/// revision the kernel gives that step, never before it (it ran ahead of the
+/// layer it outlines by several frames when it was put on screen at once).
 #[gpui::test]
-fn a_moves_outline_follows_the_pointer_before_the_kernel_answers(cx: &mut TestAppContext) {
+fn a_moves_outline_waits_for_the_picture_of_its_step(cx: &mut TestAppContext) {
+    use crate::gizmo_layer::Depicts;
     let mut s = stage(cx);
+    let lock = s.recorder.lock.clone();
+    let base = s.rig.kernel.published(PROJECT).unwrap().snapshot.revision;
+    lock.retired(base);
     let (body, ..) = s.points();
     let from = s.point_of([body[0] + 30., body[1] + 30.]);
     let first = |s: &Stage| s.recorder.lines.borrow()[0].ends;
@@ -534,7 +564,7 @@ fn a_moves_outline_follows_the_pointer_before_the_kernel_answers(cx: &mut TestAp
     let to = from + point(px(40.), px(-10.));
     s.vcx
         .simulate_mouse_move(to, MouseButton::Left, Modifiers::none());
-    // No settle: the kernel's step and the read back have not run.
+    // Drawn at the pointer before the kernel answers, as a step...
     let moved = first(&s);
     let comp = |n: f32, side: usize| f64::from(n) * [640., 360.][side];
     assert!(
@@ -545,8 +575,48 @@ fn a_moves_outline_follows_the_pointer_before_the_kernel_answers(cx: &mut TestAp
         (comp(moved[1], 1) - comp(before[1], 1) + 10.).abs() < 0.01,
         "{before:?} -> {moved:?}"
     );
+    assert!(matches!(s.recorder.depicts.borrow().last(), Some(Depicts::Step(_))));
+    // ...that no picture puts on screen before its answer.
+    let shown = lock.shown().len();
+    lock.presented(base + 100);
+    assert_eq!(lock.shown().len(), shown, "never ahead of the picture");
+    let surface = s.surface.clone();
+    settle(cx, move |cx| surface.read_with(cx, |g, _| g.idle()));
+    let published = s.rig.kernel.published(PROJECT).unwrap().snapshot.revision;
+    assert!(published > base);
+    lock.presented(published - 1);
+    assert_eq!(lock.shown().len(), shown, "an earlier picture keeps the earlier box");
+    lock.presented(published);
+    assert_eq!(lock.shown().last(), Some(&Some(published)));
     s.vcx
         .simulate_mouse_up(to, MouseButton::Left, Modifiers::none());
+    let surface = s.surface.clone();
+    settle(cx, move |cx| surface.read_with(cx, |g, _| g.idle()));
+}
+/// A corner drag's box is read back from the kernel's publication: it shows
+/// that publication's revision, as the picture under it does.
+#[gpui::test]
+fn a_scales_box_shows_the_revision_it_was_read_from(cx: &mut TestAppContext) {
+    let mut s = stage(cx);
+    let (_, corner, _) = s.points();
+    let at = s.point_of(corner);
+    s.vcx
+        .simulate_mouse_down(at, MouseButton::Left, Modifiers::none());
+    s.vcx
+        .simulate_mouse_move(at + point(px(30.), px(20.)), MouseButton::Left, Modifiers::none());
+    let surface = s.surface.clone();
+    settle(cx, move |cx| surface.read_with(cx, |g, _| g.idle()));
+    s.refresh(cx);
+    let published = s.rig.kernel.published(PROJECT).unwrap().snapshot.revision;
+    assert_eq!(
+        s.recorder.depicts.borrow().last(),
+        Some(&crate::gizmo_layer::Depicts::Revision(published))
+    );
+    s.vcx.simulate_mouse_up(
+        at + point(px(30.), px(20.)),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
     let surface = s.surface.clone();
     settle(cx, move |cx| surface.read_with(cx, |g, _| g.idle()));
 }

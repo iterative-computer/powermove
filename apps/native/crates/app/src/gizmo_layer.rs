@@ -1,10 +1,15 @@
 //! The viewer's on-canvas outline and handles as Core Animation shape
-//! layers over the picture, set on the main thread whenever the gizmo
-//! changes. A drag's box therefore follows the pointer at the pointer's pace
-//! however long the engine takes to draw the picture under it (the picture
-//! follows on its own frames). Guides and safe areas stay in the engine's
+//! layers over the picture. Each drawing names the document revision it
+//! shows and goes on screen with the first picture of that revision, in the
+//! transaction that presents it ([`Lock`]): a dragged layer and its box move
+//! as one, never the box first. Guides and safe areas stay in the engine's
 //! overlay.
 use objc2::{msg_send, rc::Retained, runtime::AnyObject};
+use std::{
+    collections::VecDeque,
+    sync::{Arc, Mutex, Weak},
+    time::Instant,
+};
 use objc2_core_graphics::{CGColor, CGColorSpace, CGMutablePath};
 use objc2_foundation::{NSPoint, NSRect, NSSize};
 use objc2_quartz_core::{CALayer, CAShapeLayer, CATransaction};
@@ -415,6 +420,213 @@ impl Drop for GizmoLayer {
         self.root.removeFromSuperlayer();
     }
 }
+/// One drawing of the outline: what [`GizmoLayer::set`] takes, and the
+/// document revision it shows (`None`: no revision, shown at once).
+/// What document revision a drawing of the outline shows.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Depicts {
+    /// None in particular (a cleared outline): shown at once.
+    Now,
+    Revision(u64),
+    /// The revision the kernel gives this drag step, once it answers
+    /// (`Lock::resolve`): the pointer's outline waits for it off the main
+    /// thread.
+    Step(u64),
+}
+/// One drawing of the outline: what [`GizmoLayer::set`] takes, and what it
+/// shows.
+pub struct Drawing {
+    pub depicts: Depicts,
+    pub lines: Vec<OverlayLine>,
+    pub marks: Vec<Mark>,
+    pub at: Option<Placement>,
+    pub scale: f64,
+    pub since: Instant,
+}
+/// A waiting drawing: its revision once known, and the step that gives it.
+struct Waiting {
+    revision: Option<u64>,
+    step: Option<u64>,
+    drawing: Drawing,
+}
+/// Drawings of revisions whose picture is not on screen yet wait here; the
+/// viewer's present sync puts each on screen with the first picture of its
+/// revision (`presented`, on the render thread, in that picture's
+/// transaction). The newest drawing wins: older ones waiting for a later
+/// picture are dropped.
+#[derive(Clone, Default)]
+pub struct Lock(Arc<Mutex<Locked>>);
+#[derive(Default)]
+struct Locked {
+    layer: Option<GizmoLayer>,
+    waiting: VecDeque<Waiting>,
+    /// The newest revision whose picture has finished (`retired`): a
+    /// drawing of it or an earlier one is shown at once.
+    finished: Option<u64>,
+    /// The revisions of the drawings shown, in order.
+    #[cfg(test)]
+    shown: Vec<Option<u64>>,
+}
+// SAFETY: Core Animation layers may be changed from any thread; the mutex
+// keeps the outline's own changes (main, kernel reply and render threads)
+// in order.
+unsafe impl Send for Locked {}
+/// At most this many drawings wait (a drag far ahead of its pictures).
+const WAITING: usize = 16;
+impl Locked {
+    /// `via`: what put it on screen, for the main trace's box timing.
+    fn show(&mut self, revision: Option<u64>, d: &Drawing, via: &str) {
+        #[cfg(test)]
+        self.shown.push(revision);
+        if crate::diag::enabled() {
+            crate::diag::line(serde_json::json!({
+                "gizmo_box": revision, "via": via, "at": pm_engine_service::trace::now(),
+            }));
+        }
+        let Some(layer) = self.layer.as_mut() else {
+            return;
+        };
+        match d.at {
+            Some(at) if !d.lines.is_empty() || !d.marks.is_empty() => {
+                layer.set(&d.lines, &d.marks, at, d.scale)
+            }
+            _ => layer.clear(),
+        }
+    }
+    /// The newest waiting drawing whose revision is known and at most
+    /// `revision` (any known one for `None`), now. A step not answered yet
+    /// keeps waiting.
+    fn show_through(&mut self, revision: Option<u64>, via: &str) {
+        let mut due = None;
+        while let Some(front) = self.waiting.front()
+            && front
+                .revision
+                .is_some_and(|r| revision.is_none_or(|limit| r <= limit))
+        {
+            due = self.waiting.pop_front();
+        }
+        if let Some(w) = due {
+            self.show(w.revision, &w.drawing, via);
+        }
+    }
+    fn wait(&mut self, w: Waiting) {
+        if self.waiting.len() == WAITING {
+            self.waiting.pop_front();
+        }
+        self.waiting.push_back(w);
+    }
+}
+impl Lock {
+    /// Main thread: the layer under `parent` (the viewer's can be replaced).
+    pub fn attach(&self, parent: Retained<CALayer>) {
+        let mut l = self.0.lock().unwrap();
+        if l.layer.as_ref().is_none_or(|layer| !layer.on(&parent)) {
+            l.layer = Some(GizmoLayer::new(parent));
+        }
+    }
+    /// Main thread: shown now when its picture has already finished (or it
+    /// names none), else with that picture.
+    pub fn draw(&self, d: Drawing) {
+        let mut l = self.0.lock().unwrap();
+        match d.depicts {
+            Depicts::Now => {
+                l.waiting.clear();
+                l.show(None, &d, "now");
+            }
+            Depicts::Revision(r) if l.finished.is_none_or(|f| r <= f) => {
+                l.waiting.clear();
+                l.show(Some(r), &d, "now");
+            }
+            Depicts::Revision(r) => {
+                l.waiting.retain(|w| w.revision.is_some_and(|w| w < r));
+                l.wait(Waiting {
+                    revision: Some(r),
+                    step: None,
+                    drawing: d,
+                });
+            }
+            Depicts::Step(step) => {
+                l.waiting.retain(|w| w.step.is_some() || w.revision.is_some());
+                l.wait(Waiting {
+                    revision: None,
+                    step: Some(step),
+                    drawing: d,
+                });
+            }
+        }
+    }
+    /// Any thread (the kernel's answer to a drag step): the step's drawing
+    /// shows `revision`. Older steps never answered (their pointer moves
+    /// went out in this step) are dropped.
+    pub fn resolve(&self, step: u64, revision: u64) {
+        let mut l = self.0.lock().unwrap();
+        l.waiting
+            .retain(|w| w.revision.is_some() || w.step.is_none_or(|s| s >= step));
+        for w in l.waiting.iter_mut().filter(|w| w.step == Some(step)) {
+            w.revision = Some(revision);
+        }
+        let finished = l.finished;
+        if finished.is_some_and(|f| revision <= f) {
+            l.show_through(finished, "resolved");
+        }
+    }
+    /// The kernel refused the step: its drawing never shows.
+    pub fn abandon(&self, step: u64) {
+        let mut l = self.0.lock().unwrap();
+        l.waiting
+            .retain(|w| w.revision.is_some() || w.step.is_none_or(|s| s > step));
+    }
+    /// Render thread, inside the transaction presenting a picture of
+    /// `revision`: the newest drawing of that revision or an earlier one.
+    pub fn presented(&self, revision: u64) {
+        self.0.lock().unwrap().show_through(Some(revision), "present");
+    }
+    /// Main thread: a picture of `revision` finished. Drawings it should
+    /// have taken with it (no drawable, a playing frame) show now.
+    pub fn retired(&self, revision: u64) {
+        let mut l = self.0.lock().unwrap();
+        l.finished = l.finished.max(Some(revision));
+        let finished = l.finished;
+        l.show_through(finished, "retired");
+    }
+    /// For the viewer's present sync: holds the lock weakly, so a retired
+    /// viewer's last frame never keeps the layers alive off the main thread.
+    pub fn sync(&self) -> pm_engine_service::PresentSync {
+        let lock: Weak<Mutex<Locked>> = Arc::downgrade(&self.0);
+        Arc::new(move |stamp| {
+            if let Some(lock) = lock.upgrade() {
+                if crate::diag::enabled() {
+                    crate::diag::line(serde_json::json!({
+                        "gizmo_present": stamp.revision, "sequence": stamp.sequence,
+                    }));
+                }
+                Lock(lock).presented(stamp.revision);
+            }
+        })
+    }
+    /// A new viewer: none of its pictures has finished yet.
+    pub fn restart(&self) {
+        let mut l = self.0.lock().unwrap();
+        l.finished = None;
+        l.show_through(None, "restart");
+    }
+    /// Since when the oldest drawing has waited.
+    pub fn waiting_since(&self) -> Option<Instant> {
+        self.0.lock().unwrap().waiting.front().map(|w| w.drawing.since)
+    }
+    /// Main thread: every waiting drawing's picture is overdue (a failed
+    /// frame, a hidden viewer): the newest of a known revision shows now; a
+    /// step the kernel never answered is dropped.
+    pub fn flush(&self) {
+        let mut l = self.0.lock().unwrap();
+        l.show_through(None, "overdue");
+        l.waiting.clear();
+    }
+    #[cfg(test)]
+    pub(crate) fn shown(&self) -> Vec<Option<u64>> {
+        self.0.lock().unwrap().shown.clone()
+    }
+}
 /// The viewer view's layer, as a CALayer.
 pub fn layer_of(object: &AnyObject) -> Option<Retained<CALayer>> {
     let layer: Option<Retained<CALayer>> = unsafe { msg_send![object, layer] };
@@ -587,5 +799,130 @@ mod tests {
             color: [0., 0., 0., 0.],
         };
         assert!(drawing(&[clear], &[], at, 2.).is_empty());
+    }
+
+    fn outline(revision: Option<u64>) -> Drawing {
+        Drawing {
+            depicts: revision.map_or(Depicts::Now, Depicts::Revision),
+            lines: vec![],
+            marks: vec![],
+            at: None,
+            scale: 2.,
+            since: Instant::now(),
+        }
+    }
+    /// The box never shows a revision before that revision's picture: it
+    /// waits, and goes on screen in the transaction presenting the picture.
+    #[test]
+    fn the_box_waits_for_the_picture_of_its_revision() {
+        let lock = Lock::default();
+        lock.retired(4);
+        lock.draw(outline(Some(4)));
+        assert_eq!(lock.shown(), [Some(4)], "its picture is on screen");
+        lock.draw(outline(Some(5)));
+        lock.draw(outline(Some(6)));
+        assert_eq!(lock.shown(), [Some(4)], "never ahead of the picture");
+        lock.presented(4);
+        assert_eq!(lock.shown(), [Some(4)], "an older picture again");
+        lock.presented(5);
+        assert_eq!(lock.shown(), [Some(4), Some(5)]);
+        lock.presented(6);
+        assert_eq!(lock.shown(), [Some(4), Some(5), Some(6)]);
+        assert!(lock.waiting_since().is_none());
+    }
+    /// A picture that skips revisions (a drag faster than a frame) takes the
+    /// newest drawing at or before its own revision; later ones keep waiting.
+    #[test]
+    fn a_picture_takes_the_newest_drawing_at_or_before_its_revision() {
+        let lock = Lock::default();
+        lock.retired(1);
+        for r in [2, 3, 4] {
+            lock.draw(outline(Some(r)));
+        }
+        lock.presented(3);
+        assert_eq!(lock.shown(), [Some(3)]);
+        lock.presented(9);
+        assert_eq!(lock.shown(), [Some(3), Some(4)]);
+    }
+    /// A newer drawing of an earlier revision replaces the ones waiting for
+    /// later pictures: the newest drawing is what the gizmo shows.
+    #[test]
+    fn the_newest_drawing_wins() {
+        let lock = Lock::default();
+        lock.retired(1);
+        lock.draw(outline(Some(5)));
+        lock.draw(outline(Some(3)));
+        lock.presented(5);
+        assert_eq!(lock.shown(), [Some(3)]);
+    }
+    /// A picture presented without the sync (no drawable, playing) lets its
+    /// drawings go when it finishes; one with no revision shows at once.
+    #[test]
+    fn a_finished_picture_or_no_revision_shows_the_box_at_once() {
+        let lock = Lock::default();
+        lock.retired(1);
+        lock.draw(outline(Some(2)));
+        lock.retired(2);
+        assert_eq!(lock.shown(), [Some(2)]);
+        lock.draw(outline(Some(3)));
+        lock.draw(outline(None));
+        assert_eq!(lock.shown(), [Some(2), None]);
+        lock.presented(3);
+        assert_eq!(lock.shown(), [Some(2), None], "the waiting one was dropped");
+        lock.draw(outline(Some(7)));
+        lock.flush();
+        assert_eq!(lock.shown(), [Some(2), None, Some(7)], "overdue");
+    }
+    /// The engine's present sync names the picture by its stamp; a lock
+    /// gone with its window ignores it.
+    #[test]
+    fn the_present_sync_presents_by_stamp() {
+        let lock = Lock::default();
+        lock.retired(1);
+        lock.draw(outline(Some(2)));
+        let sync = lock.sync();
+        let stamp = |revision| pm_engine_service::Stamp {
+            generation: 1,
+            doc_id: 1,
+            revision,
+            sequence: 9,
+        };
+        sync(stamp(2));
+        assert_eq!(lock.shown(), [Some(2)]);
+        drop(lock);
+        sync(stamp(3));
+    }
+    fn step(step: u64) -> Drawing {
+        Drawing {
+            depicts: Depicts::Step(step),
+            ..outline(None)
+        }
+    }
+    /// The pointer's outline is drawn before the kernel answers its step;
+    /// the answer (off the main thread) names its revision, and it goes on
+    /// screen with that revision's picture. A step whose moves went out in
+    /// a later one never shows; a refused one neither.
+    #[test]
+    fn a_steps_outline_waits_for_its_answer_and_then_its_picture() {
+        let lock = Lock::default();
+        lock.retired(4);
+        lock.draw(step(1));
+        lock.draw(step(2));
+        lock.presented(9);
+        assert!(lock.shown().is_empty(), "no revision yet: never ahead");
+        lock.resolve(2, 6);
+        lock.presented(5);
+        assert!(lock.shown().is_empty());
+        lock.presented(6);
+        assert_eq!(lock.shown(), [Some(6)], "step 1 went out in step 2");
+        lock.draw(step(3));
+        lock.abandon(3);
+        lock.presented(7);
+        assert_eq!(lock.shown(), [Some(6)]);
+        // An answer that comes after its picture finished shows at once.
+        lock.draw(step(4));
+        lock.retired(8);
+        lock.resolve(4, 8);
+        assert_eq!(lock.shown(), [Some(6), Some(8)]);
     }
 }

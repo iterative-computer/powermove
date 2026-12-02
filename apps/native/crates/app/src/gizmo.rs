@@ -268,6 +268,14 @@ pub trait Host: 'static {
     /// knob, the anchor's rings, the box's keyline), sent just before the
     /// lines they go with.
     fn marks(&self, _marks: Vec<Mark>, _cx: &mut App) {}
+    /// The document revision the next marks and lines show: they go on
+    /// screen with that revision's picture, never before it.
+    fn depicts(&self, _depicts: crate::gizmo_layer::Depicts, _cx: &mut App) {}
+    /// Where a drag step's answer names the revision its outline shows,
+    /// off the main thread (`Depicts::Step`).
+    fn outline_lock(&self, _cx: &App) -> Option<crate::gizmo_layer::Lock> {
+        None
+    }
     fn navigate(&self, change: Navigate, cx: &mut App);
     /// The shared layer menu, on the selection the press made.
     /// The right-click menu over `layer`, or over empty canvas.
@@ -573,6 +581,12 @@ pub struct GizmoSurface {
     busy: bool,
     /// The oldest pointer event behind the queued drag steps (`Host::input`).
     step_input: Option<f64>,
+    /// The document revision the drawn outline shows (`Host::revision`).
+    depicts: Option<u64>,
+    /// The drag steps drawn so far (`Depicts::Step`), and the one the drawn
+    /// outline belongs to while a move or a turn drags.
+    steps: u64,
+    drawn_step: Option<u64>,
     latest: u64,
     /// Single-flight guard for background `reread` tasks so rapid ticks/clicks
     /// never pile up concurrent reads on the GCD thread pool.
@@ -1308,6 +1322,9 @@ impl GizmoSurface {
             gesture: None,
             busy: false,
             step_input: None,
+            depicts: None,
+            steps: 0,
+            drawn_step: None,
             latest: 0,
             reread_out: false,
             reread_again: false,
@@ -1482,6 +1499,7 @@ impl GizmoSurface {
                 self.part_assets.clone()
             });
         let time = self.host.time(cx);
+        let read_revision = published.as_ref().map(|p| p.snapshot.revision);
         let scene_read = published.as_ref().map(|p| {
             // A document revision includes the active composition, layer
             // content and retained asset records. Selection and viewer UI
@@ -1650,6 +1668,8 @@ impl GizmoSurface {
                         .is_some_and(|d| d.active && d.draws_own_outline())
                     {
                         s.poses = Arc::new(poses);
+                        s.drawn_step = None;
+                        s.depicts = read_revision;
                     }
                     let had = s.studio.scene.is_some();
                     // Flight belongs to the composition it began in. Stop its
@@ -1804,6 +1824,12 @@ impl GizmoSurface {
                 f64::from(f32::from(self.bounds.size.height)),
             ],
         };
+        let depicts = match (self.drawn_step, self.depicts) {
+            (Some(step), _) if self.draws_live_outline() => crate::gizmo_layer::Depicts::Step(step),
+            (_, Some(revision)) => crate::gizmo_layer::Depicts::Revision(revision),
+            _ => crate::gizmo_layer::Depicts::Now,
+        };
+        self.host.depicts(depicts, cx);
         self.host.marks(marks, cx);
         self.host.overlay(lines, Some(at), cx);
     }
@@ -2852,8 +2878,13 @@ impl GizmoSurface {
             self.guides = guides;
             cx.notify();
         }
+        // The outline follows the pointer as a step of its own: it goes on
+        // screen with the picture of the revision the kernel gives the step
+        // (`pump`), never before it.
         if let Some(moved) = moved {
             self.poses = Arc::new(moved);
+            self.steps += 1;
+            self.drawn_step = Some(self.steps);
             self.draw(cx);
         }
         self.queue.push_back(Job::Step(commands, true));
@@ -2956,9 +2987,10 @@ impl GizmoSurface {
                 let ids = copies.into_iter().map(|(_, copy)| copy).collect();
                 self.queue.push_back(Job::SelectLayers(ids));
             }
+            // A cancelled drag's outline returns with the picture: the read
+            // after Finish draws it at the cancelled revision.
             if !commit {
                 self.poses = drag.poses;
-                self.draw(cx);
             }
             self.queue.push_back(Job::Finish(commit));
             self.pump(cx);
@@ -3146,6 +3178,12 @@ impl GizmoSurface {
         }
         let (kernel, project, gesture) = (self.kernel.clone(), self.project.clone(), self.gesture);
         let (started, kind) = (std::time::Instant::now(), job.kind());
+        // The coalesced step carries the pointer's latest outline: its answer
+        // names that outline's revision as soon as it comes.
+        let step = self
+            .drawn_step
+            .filter(|_| matches!(job, Job::Step(..)) && self.draws_live_outline());
+        let lock = step.and_then(|_| self.host.outline_lock(cx));
         let camera_transact = matches!(&job, Job::Transact("Fly Camera" | "Move Camera", ..));
         crate::interaction_work::submit!(cx, async move |this, cx| {
             let (result, point_history) = cx
@@ -3215,14 +3253,31 @@ impl GizmoSurface {
                             .ok_or("Kernel closed")?
                             .map_err(|e| e.to_string())
                     }.await;
+                    // Off the main thread: the outline can go on screen with
+                    // its picture however busy the main thread is.
+                    if let (Some(step), Some(lock)) = (step, &lock) {
+                        match &result {
+                            Ok(ack) if !matches!(ack.reply, Reply::Throw(_)) => {
+                                lock.resolve(step, ack.revision)
+                            }
+                            _ => lock.abandon(step),
+                        }
+                    }
                     (result, None)
                 })
                 .await;
-            crate::diag::line(
-                serde_json::json!({"gizmo": kind, "ms": started.elapsed().as_secs_f64() * 1000.}),
-            );
+            crate::diag::line(serde_json::json!({
+                "gizmo": kind, "ms": started.elapsed().as_secs_f64() * 1000.,
+                "revision": result.as_ref().ok().map(|a| a.revision),
+            }));
             let _ = this.update(cx, |s, cx| {
                 s.busy = false;
+                if step.is_some()
+                    && let Ok(ack) = &result
+                    && !matches!(ack.reply, Reply::Throw(_))
+                {
+                    s.depicts = Some(ack.revision);
+                }
                 if kind == "vector" || kind == "undo" {
                     s.pen_point_history = point_history;
                 }

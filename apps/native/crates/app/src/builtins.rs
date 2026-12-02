@@ -5134,6 +5134,12 @@ impl crate::gizmo::Host for ControllerDelegate {
     fn marks(&self, marks: Vec<crate::gizmo_layer::Mark>, cx: &mut App) {
         let _ = self.0.update(cx, |v, _| v.gizmo_marks = marks);
     }
+    fn depicts(&self, depicts: crate::gizmo_layer::Depicts, cx: &mut App) {
+        let _ = self.0.update(cx, |v, _| v.gizmo_depicts = depicts);
+    }
+    fn outline_lock(&self, cx: &App) -> Option<crate::gizmo_layer::Lock> {
+        Some(self.0.upgrade()?.read(cx).gizmo_lock.clone())
+    }
     fn pick_surface(
         &self,
         at: [f32; 2],
