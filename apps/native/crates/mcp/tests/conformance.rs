@@ -1557,3 +1557,76 @@ fn fork_tool_description_explains_the_next_step() {
     assert!(!description.contains("extensions array"), "{description}");
     assert!(description.contains("publish_extensions"), "{description}");
 }
+
+/// An agent grades through MCP the way the Color panel does: Color Wheels,
+/// Curves and the other grading effects add by id. An id that names no
+/// effect (an Aero turn tried "curves" and "colorCorrection") is refused as
+/// invalid, never "not available in this build", with the closest ids and
+/// every id it may use.
+#[test]
+fn colour_effects_add_by_id_and_a_wrong_id_names_the_right_ones() {
+    let f = Fixture::new();
+    let id = f.create();
+    let mut s = f.session();
+    start(&mut s);
+    add(&mut s, "clip");
+    value(s.call(
+        "apply_commands",
+        json!({"commands":[
+            {"type":"add_effect","target":"clip","effect":"colorWheels"},
+            {"type":"add_effect","target":"clip","effect":"colorCurves"},
+            {"type":"add_effect","target":"clip","effect":"levels"},
+            {"type":"add_effect","target":"clip","effect":"exposure"},
+            {"type":"add_effect","target":"clip","effect":"colorSpaceTransform"}
+        ]}),
+    ));
+    let project = f.host.lock().unwrap().read_document(&id).unwrap();
+    let layer = project["layers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|layer| layer["id"] == "clip")
+        .unwrap();
+    let kinds = layer["fx"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|fx| fx["type"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        kinds,
+        [
+            "colorWheels",
+            "colorCurves",
+            "levels",
+            "exposure",
+            "colorSpaceTransform"
+        ]
+    );
+    for (wrong, close) in [("curves", "colorCurves"), ("colorCorrection", "color")] {
+        let error = diagnostic(
+            &mut s,
+            "apply_commands",
+            json!({"commands":[{"type":"add_effect","target":"clip","effect":wrong}]}),
+        );
+        assert_eq!(error["code"], "invalid_arguments", "{error}");
+        let message = error["message"].as_str().unwrap();
+        assert!(
+            message.starts_with(&format!("Unknown effect \"{wrong}\". Did you mean ")),
+            "{message}"
+        );
+        assert!(message.contains(&format!(" {close}")), "{message}");
+        assert!(message.contains("colorWheels (Color Wheels)"), "{message}");
+        assert!(message.contains("colorCurves (Color Curves)"), "{message}");
+    }
+    // The list get_workspace_state and Aero's project effects give (the
+    // shell half of get_workspace_state isn't in a headless host).
+    let effects = f.host.lock().unwrap().effects(Some(&id));
+    let listed = effects
+        .iter()
+        .filter_map(|e| e["id"].as_str())
+        .collect::<Vec<_>>();
+    for id in ["colorWheels", "colorCurves", "levels", "applyColorLut"] {
+        assert!(listed.contains(&id), "{id} in {listed:?}");
+    }
+}

@@ -344,3 +344,41 @@ test("composition edits read as layers and the composition, never files (PM-763)
   // A harness's file edit is still a file edit.
   expect(workSummary([tool("Edit", undefined, "src/a.ts")])).toBe("Edited 1 file");
 });
+
+test("Aero's ops read as a person would say them, failed or not (w187)", () => {
+  // As the Aero host traces them: the op's name, its generic label, and the
+  // label the host words itself where the name can't (the previewed effect).
+  const tool = (toolName: string, label: string, status = "done") => ({
+    kind: "tool",
+    toolName,
+    label,
+    status,
+  });
+  const rows = activity([
+    step("c1", tool("render_effect_lab", "Previewed the Color Wheels effect", "error")),
+    step("c2", tool("read_docs", "Read docs")),
+    step("c3", tool("get_timeline", "Get timeline")),
+    step("c4", tool("apply_commands", "Apply commands")),
+    step("c5", tool("list_extensions", "List extensions")),
+    step("c6", tool("list_effects", "List effects")),
+    step("c7", tool("read_extension_files", "Read extension files")),
+  ]);
+  const group = rows[0]!;
+  if (group.kind !== "tools") throw new Error("group");
+  expect(group.details.map((d) => d.verb)).toEqual([
+    "Previewed the Color Wheels effect",
+    "Read the docs",
+    "Read the timeline",
+    "Edited the composition",
+    "Listed extensions",
+    "Listed effects",
+    "Read extension files",
+  ]);
+  expect(group.summary).toBe(
+    "Previewed an effect · read the docs · read the timeline · edited the composition · listed extensions · listed effects · read extension files",
+  );
+  // A lone failed preview never reads as generated images.
+  expect(workSummary([tool("render_effect_lab", "Render effect lab", "error")])).toBe(
+    "Previewed an effect · 1 failed",
+  );
+});

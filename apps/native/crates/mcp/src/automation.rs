@@ -594,9 +594,9 @@ impl Automation {
     pub fn read_document(&self, id: &str) -> Result<Value> {
         document_json(&self.view(id)?.snapshot)
     }
-    /// The kernel half of `get_workspace_state`; the window adds viewport,
-    /// open projects, extension health, errors and unsaved state.
-    pub fn workspace_state(&self, project: Option<&str>) -> Result<Value> {
+    /// The effect definitions `add_effect` takes for `project` (built-ins and
+    /// extensions; the newest registration of an id wins), in registry order.
+    pub fn effects(&self, project: Option<&str>) -> Vec<Value> {
         let state = self.state();
         let mut effects = Vec::<Value>::new();
         for entry in state
@@ -607,20 +607,39 @@ impl Automation {
             .filter(|entry| project.map_or(entry.project.is_none(), |id| entry.visible_to(id)))
         {
             let effect = json_value(&entry.definition);
-            let row = json!({"id":effect["id"],"label":effect["label"],"group":effect["group"],
-                "parameters":effect["params"].as_array().map(|params| params.iter().map(parameter_summary).collect::<Vec<_>>()).unwrap_or_default()});
-            match effects.iter_mut().find(|e| e["id"] == row["id"]) {
-                Some(previous) => *previous = row,
-                None => effects.push(row),
+            match effects.iter_mut().find(|e| e["id"] == effect["id"]) {
+                Some(previous) => *previous = effect,
+                None => effects.push(effect),
             }
         }
-        let extensions = state
+        effects
+    }
+    /// The installed extensions: id, version and whether each is on.
+    pub fn installed_extensions(&self) -> Vec<Value> {
+        self.state()
             .extensions
             .values()
             .filter(|e| e.installed)
-            .map(|e| json!({"id":e.id,"version":e.version,"enabled":e.enabled,"health":null}))
+            .map(|e| json!({"id":e.id,"version":e.version,"enabled":e.enabled}))
+            .collect()
+    }
+    /// The kernel half of `get_workspace_state`; the window adds viewport,
+    /// open projects, extension health, errors and unsaved state.
+    pub fn workspace_state(&self, project: Option<&str>) -> Result<Value> {
+        let effects = self
+            .effects(project)
+            .into_iter()
+            .map(|effect| json!({"id":effect["id"],"label":effect["label"],"group":effect["group"],
+                "parameters":effect["params"].as_array().map(|params| params.iter().map(parameter_summary).collect::<Vec<_>>()).unwrap_or_default()}))
             .collect::<Vec<_>>();
-        drop(state);
+        let extensions = self
+            .installed_extensions()
+            .into_iter()
+            .map(|mut e| {
+                e["health"] = Value::Null;
+                e
+            })
+            .collect::<Vec<_>>();
         let (identity, selection) = match project {
             Some(id) => {
                 let view = self.view(id)?;
