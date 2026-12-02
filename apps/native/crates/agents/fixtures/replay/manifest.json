@@ -130,7 +130,7 @@
       "name": "codex-tools",
       "surface": "codex",
       "file": "providers/codex-tools.json",
-      "sha256": "17bd3fcfb0b70ac8adb0afdabdbb23f695f962a2eca37a46362fc9f896ef912b"
+      "sha256": "9cd0a362642f08dab8bfc2e560c46bae27a71ef469ad7fa2f2569fdc0db6549e"
     },
     {
       "name": "codex-retry",

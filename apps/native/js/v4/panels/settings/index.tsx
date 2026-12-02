@@ -215,6 +215,15 @@ function RowControl({
         }}
       />
     );
+    // A download's bar beside its Cancel (Settings › Providers), as a
+    // speech model's under Transcription.
+    if (row.progress !== undefined)
+      return (
+        <>
+          <UI.ProgressRow label={row.label} value={row.progress ?? undefined} />
+          {button}
+        </>
+      );
     // A size beside its button (Settings › Storage: 9.3 GB  Delete…).
     if (typeof row.value !== "string") return button;
     return (

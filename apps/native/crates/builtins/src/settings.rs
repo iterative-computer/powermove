@@ -131,6 +131,20 @@ impl Backend {
             row["detail"] = json!(detail);
             row
         };
+        // A runtime's first download: its bar beside Cancel, the line under
+        // the title; a failed one says why beside Try Again.
+        let downloading = |mut row: Value, status: &pm_agents::account::Status| {
+            if let Some(download) = status.download {
+                row["progress"] = download.fraction().map_or(Value::Null, |f| json!(f));
+            }
+            row
+        };
+        let failed = |status: &pm_agents::account::Status| {
+            matches!(
+                status.download,
+                Some(pm_agents::account::Download::Failed(_))
+            )
+        };
         let mut rows = self.powermove_provider_rows(&row, &action);
         let accounts = self.native.agent_link.accounts();
         // OpenAI: Sign in with ChatGPT (Codex's sign-in) or an API key, in
@@ -195,11 +209,14 @@ impl Backend {
                     ));
                 }
             }
-            Some((State::Connecting, status)) => rows.push(action(
-                row("openai", OPENAI, "Sign in with ChatGPT"),
-                "providers.openai.sign-out",
-                "Cancel",
-                status.detail.clone().unwrap_or_else(|| "Finish signing in in your browser.".into()),
+            Some((State::Connecting, status)) => rows.push(downloading(
+                action(
+                    row("openai", OPENAI, "Sign in with ChatGPT"),
+                    "providers.openai.sign-out",
+                    "Cancel",
+                    status.detail.clone().unwrap_or_else(|| "Finish signing in in your browser.".into()),
+                ),
+                status,
             )),
             Some((State::Checking, _)) => {
                 let mut r = row("openai", OPENAI, "OpenAI");
@@ -207,14 +224,17 @@ impl Backend {
                 rows.push(r);
             }
             _ => {
-                let detail = openai.and_then(|s| s.detail).map_or_else(
-                    || format!("Signed out. {both}"),
-                    |d| format!("Signed out. {d}"),
-                );
+                let retry = openai.as_ref().is_some_and(failed);
+                let detail = openai.and_then(|s| s.detail);
+                let detail = match (retry, detail) {
+                    (true, Some(d)) => d,
+                    (_, None) => format!("Signed out. {both}"),
+                    (_, Some(d)) => format!("Signed out. {d}"),
+                };
                 rows.push(action(
                     row("openai", OPENAI, "Sign in with ChatGPT"),
                     "providers.openai.sign-in",
-                    "Sign In…",
+                    if retry { "Try Again" } else { "Sign In…" },
                     detail,
                 ));
                 rows.push(action(
@@ -243,10 +263,19 @@ impl Backend {
                     r["target"] = json!(who);
                     r
                 }
-                State::Connecting => action(
+                State::Connecting => downloading(
+                    action(
+                        row("claude", ANTHROPIC, "Sign in with Claude"),
+                        "providers.claude.sign-out",
+                        "Cancel",
+                        claude.detail.clone().unwrap_or_default(),
+                    ),
+                    &claude,
+                ),
+                State::Disconnected if failed(&claude) => action(
                     row("claude", ANTHROPIC, "Sign in with Claude"),
-                    "providers.claude.sign-out",
-                    "Cancel",
+                    "providers.claude.sign-in",
+                    "Try Again",
                     claude.detail.clone().unwrap_or_default(),
                 ),
                 State::Disconnected => action(

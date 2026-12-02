@@ -104,6 +104,9 @@ harness = false
 [[test]]
 name = "composer_undo"
 harness = false
+[[test]]
+name = "composer_return"
+harness = false
 
 [[example]]
 name = "pm-corpus"

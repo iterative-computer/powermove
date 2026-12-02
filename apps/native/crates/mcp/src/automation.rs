@@ -877,46 +877,6 @@ impl Automation {
         )?;
         Ok(())
     }
-    pub(crate) fn begin_checked_edit(
-        &mut self, project: &str, writer: u32, label: &str, revision: u64,
-    ) -> Result<u64> {
-        use pm_kernel::EditCall;
-        let ack = self.call(project, Request::new(
-            Caller::realm(writer, 1, Origin::Mcp),
-            EditCall::MutateBegin { label: label.to_owned() },
-        ).outside_revision(revision))?;
-        match ack.reply {
-            Reply::Mutation(lease) => Ok(lease),
-            _ => Err(Error::kernel(ack.reply)),
-        }
-    }
-
-    /// Commits or aborts the lease. An abort that could not take everything
-    /// back (another writer changed the same values) keeps the work and
-    /// returns the kernel's reason with the revision.
-    pub(crate) fn finish_checked_edit(
-        &mut self, project: &str, writer: u32, lease: u64, commit: bool,
-    ) -> Result<(u64, Option<String>)> {
-        use pm_kernel::EditCall;
-        let call = if commit {
-            EditCall::MutateFinish { lease, ops: Vec::new(), label: None }
-        } else {
-            EditCall::MutateAbort { lease }
-        };
-        let ack = self.call(
-            project, Request::new(Caller::realm(writer, 1, Origin::Mcp), call),
-        )?;
-        let kept = match &ack.notice {
-            Some(pm_kernel::Notice::CommitWithNotice { reason, .. }) => Some(reason.clone()),
-            _ => None,
-        };
-        match &ack.reply {
-            Reply::Bool(true) => Ok((ack.revision, kept)),
-            Reply::Edit(value) if value.ok => Ok((ack.revision, kept)),
-            _ => Err(Error::kernel(ack.reply)),
-        }
-    }
-
     /// [`Self::restore`] from a snapshot in its native form: no JSON
     /// projection, so authored strings (lone surrogates included) come back
     /// byte for byte. Current notes stay, as there.
