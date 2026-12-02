@@ -108,6 +108,14 @@ pub trait EngineHook: Send + Sync {
             "engine measured waveform and loudness worker",
         ))
     }
+    fn mix_loudness(
+        &self,
+        _: &crate::media_tools::MixLoudnessRequest,
+    ) -> Result<crate::media_tools::MixLoudness> {
+        Err(Error::unavailable(
+            "engine rendered mix loudness worker",
+        ))
+    }
 }
 /// The running app's panels and workspace (open_panel, get_panel_state,
 /// interact_panel, capture_panel, computer_use_panel, set_panel_layout and the

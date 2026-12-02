@@ -561,6 +561,10 @@ pub const COMPOSITION_TOOLS: &[&str] = &[
     "export_video",
     "generate_captions",
     "import_media_to_timeline",
+    "media_waveform",
+    "transcribe_media",
+    "sample_media_frames",
+    "media_contact_sheet",
 ];
 #[cfg(test)]
 mod panel_build_tools_tests {

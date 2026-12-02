@@ -38,6 +38,12 @@
         "context": { "type": "integer", "minimum": 0, "maximum": 5 },
         "output": { "type": "boolean" }
       }
+    },
+    "media_waveform": {
+      "note": "Pass target:\"composition\" to measure the composition's rendered audio mix (integrated LUFS, true peak dBTP, loudness range LU, sample peak and clipping).",
+      "properties": {
+        "target": { "type": "string", "enum": ["composition"] }
+      }
     }
   },
   "tools": [

@@ -445,8 +445,10 @@ impl Automation {
     )> {
         let snapshot = self.freeze(id)?;
         let p = &snapshot.project;
-        let composition =
-            operation == MediaOperation::ContactSheet && args["target"] == "composition";
+        let composition = matches!(
+            operation,
+            MediaOperation::ContactSheet | MediaOperation::Waveform
+        ) && args["target"] == "composition";
         let (asset, layer) = if composition {
             (None, None)
         } else {

@@ -125,6 +125,22 @@ pub struct Waveform {
     pub silences: Vec<[f64; 2]>,
     pub image: Option<Image>,
 }
+#[derive(Clone, Debug)]
+pub struct MixLoudnessRequest {
+    pub request: MediaRequest,
+    pub start: f64,
+    pub end: f64,
+}
+#[derive(Clone, Debug)]
+pub struct MixLoudness {
+    pub integrated_lufs: Option<f64>,
+    pub loudness_range_lu: Option<f64>,
+    pub true_peak_db: Option<f64>,
+    pub sample_peak_db: Option<f64>,
+    pub clipping: bool,
+    pub master_gain: f64,
+    pub errors: Vec<(String, String)>,
+}
 fn round(n: f64, places: i32) -> f64 {
     let p = 10f64.powi(places);
     (n * p).round() / p
@@ -486,6 +502,43 @@ pub fn run<E: EngineHook + ?Sized>(engine: &E, r: &MediaRequest) -> Result<ToolO
             value,
             images: vec![sheet.image],
         });
+    }
+    if r.operation == MediaOperation::Waveform && a["target"] == "composition" {
+        let dur = r.snapshot.project["dur"].as_f64().unwrap_or(0.).max(0.);
+        let from = a["start"].as_f64().unwrap_or(0.).clamp(0., dur);
+        let to = a["end"].as_f64().unwrap_or(dur).clamp(from, dur);
+        let measured = engine.mix_loudness(&MixLoudnessRequest {
+            request: r.clone(),
+            start: round(from, 3),
+            end: round(to, 3),
+        })?;
+        let mut loudness = json!({
+            "integratedLufs": measured.integrated_lufs.map(|v| round(v, 1)),
+            "loudnessRangeLu": measured.loudness_range_lu.map(|v| round(v, 1)),
+            "truePeakDb": measured.true_peak_db.map(|v| round(v, 1)),
+            "peakDb": measured.sample_peak_db.map(|v| round(v, 1)),
+            "clipping": measured.clipping,
+        });
+        if measured.integrated_lufs.is_none() {
+            loudness["note"] = json!("Every 400 ms block is under the −70 LUFS gate: silence.");
+        }
+        let mut result = json!({
+            "target": "composition",
+            "timeBase": "composition",
+            "window": {"start": round(from, 3), "end": round(to, 3)},
+            "audioGain": round(measured.master_gain, 4),
+            "loudness": loudness,
+        });
+        if !measured.errors.is_empty() {
+            result["errors"] = json!(
+                measured
+                    .errors
+                    .iter()
+                    .map(|(voice, error)| json!({"voice": voice, "error": error}))
+                    .collect::<Vec<_>>()
+            );
+        }
+        return Ok(ToolOutput::text(result));
     }
     let mut source = engine.resolve_media(r)?;
     source.layer = evaluated_layer(r, source.duration)?;
