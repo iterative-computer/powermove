@@ -802,6 +802,19 @@ mod tests {
         assert_eq!(out["value"]["all"], 2, "{out}");
     }
 
+    /// Keyframe times are composition seconds, on a layer that starts late.
+    #[test]
+    fn keyframes_are_set_at_composition_times() {
+        let f = Fixture::new();
+        let mut session = f.session("project");
+        let ran = session.call(
+            script::TOOL,
+            json!({"script":"const bar = await pm.layers.add('solid', { start: 4, duration: 5 });\nawait pm.keyframes.set(bar, 'opacity', [{ time: 4, value: 0 }, { time: 5, value: 100 }]);\nconst opacity = (await pm.layers.get(bar)).properties.find((p) => p.path === 'opacity')!;\nreturn opacity.keyframes.map((k) => k.time);"}),
+        );
+        assert_eq!(ran["isError"], false, "{ran}");
+        assert_eq!(result(&ran)["value"], json!([4, 5]));
+    }
+
     struct TimedSpeech(Duration);
     impl crate::services::Speech for TimedSpeech {
         fn transcribe(&self, _: &crate::services::FrozenProject, args: &Value) -> Result<Value> {

@@ -50,6 +50,11 @@
     const first = (result.results ?? [])[0];
     return first?.data ?? {};
   };
+  // edit_video answers {applied, clip: {layerId, tailId, audioId, pieceIds, …}, revision}.
+  const video = (args) => {
+    const r = call("edit_video", args);
+    return r.clip ?? r;
+  };
   const list = (ids) => (Array.isArray(ids) ? [...ids] : [ids]);
   const fail = (message) => {
     throw new Error(message);
@@ -99,6 +104,12 @@
     return true;
   };
   const layers = async (filter) => strips().map(layer).filter((l) => matches(l, filter));
+  // Keyframe times are composition seconds in pm; the kernel keeps them in
+  // the layer's own time, from its start.
+  const local = (layerId, keys) => {
+    const from = strips().find((x) => x.id === layerId)?.from ?? 0;
+    return keys.map((k) => ({ ...k, time: k.time - from }));
+  };
   const effectInfo = (id) => REG.effects.find((e) => e.id === id);
   const transitionInfo = (id) => REG.transitions.find((t) => t.id === id);
   const unknownEffect = (id) =>
@@ -141,7 +152,7 @@
         if (info && !info.params.some((p) => p.key === param)) {
           fail(`${effect} has no parameter "${param}". Its parameters: ${info.params.map((p) => p.key).join(", ")}.`);
         }
-        await one({ type: "replace_keyframes", target: layerId, path: `${instance}.${param}`, keyframes: keys.map((k) => ({ time: k.time, value: k.value, ...(k.ease !== undefined ? { ease: k.ease } : {}) })) });
+        await one({ type: "replace_keyframes", target: layerId, path: `${instance}.${param}`, keyframes: local(layerId, keys.map((k) => ({ time: k.time, value: k.value, ...(k.ease !== undefined ? { ease: k.ease } : {}) }))) });
       },
       remove: () => pm.effects.remove(h),
     };
@@ -164,7 +175,7 @@
     help: (topic) => HELP[topic ?? "overview"] ?? fail(`No help topic "${topic}". Topics: ${Object.keys(HELP).filter((t) => !t.startsWith("effect:")).join(", ")}, effect:<id>.`),
     ids: {
       layer: (id) => (strips().some((s) => s.id === id) ? id : fail(`No layer "${id}" in this composition. pm.layers.list() lists them.`)),
-      composition: (id) => (call("get_project_state", { indexOnly: true, layerLimit: 1 }).composition.id === id || compositions().some((c) => c.id === id) ? id : fail(`No composition "${id}".`)),
+      composition: (id) => (compositions().some((c) => c.id === id) ? id : fail(`No composition "${id}". pm.compositions.list() lists them.`)),
       media: (id) => (media().some((m) => m.id === id) ? id : fail(`No media asset "${id}". pm.media.list() lists them.`)),
     },
     project: {
@@ -172,10 +183,13 @@
         const s = call("get_project_state", { layerLimit: 1, propertyLimit: 1, keyframeLimit: 0, cueLimit: 0 });
         const markers = s.markers ?? [];
         const c = s.composition;
+        // composition.id is the project's; the composition's own id is the open (or used) one in compositions.
+        const comps = s.compositions ?? [];
+        const own = (scope !== null ? comps.find((x) => x.id === scope) : comps.find((x) => x.open)) ?? comps[0];
         return {
-          revision: c.revision, projectId: c.id, playhead: c.playhead, selection: s.selection?.layers ?? s.selection ?? [], layerCount: s.layerCount,
-          composition: { id: c.id, name: c.name, width: c.width, height: c.height, fps: c.fps, duration: c.duration, background: typeof c.background === "string" ? c.background : "", workArea: c.workArea ?? null },
-          markers: markers.map((m) => ({ time: m.time ?? m.t ?? 0, name: m.name ?? m.label ?? "" })),
+          revision: c.revision, projectId: c.id, playhead: c.playhead, selection: s.selection?.layers ?? [], layerCount: s.layerCount,
+          composition: { id: own?.id ?? c.id, name: own?.name ?? c.name, width: c.width, height: c.height, fps: c.fps, duration: c.duration, background: typeof c.background === "string" ? c.background : "", workArea: c.workArea ?? null },
+          markers: markers.map((m) => ({ time: m.t ?? m.time ?? 0, name: m.name ?? "" })),
         };
       },
       check: async () => {
@@ -241,17 +255,27 @@
       select: async (ids, o) => void call("select_layers", { layerIds: [...ids], ...(o?.add ? { add: true } : {}) }),
     },
     timeline: {
-      split: async (clip, at) => call("edit_video", { operation: "split", layerId: clip, at }).tailId,
+      split: async (clip, at) => video({ operation: "split", layerId: clip, at }).tailId,
       cut: async (clip, ranges, o) => {
-        const r = call("edit_video", { operation: "cut", layerId: clip, ranges: ranges.map((x) => [...x]), ...(o?.words ? { words: o.words.map((w) => [w.text, w.start, w.end]) } : {}) });
+        const r = video({ operation: "cut", layerId: clip, ranges: ranges.map((x) => [...x]), ...(o?.words ? { words: o.words.map((w) => [w.text, w.start, w.end]) } : {}) });
         return { removed: r.removedSeconds ?? 0, cuts: (r.cut ?? []).length, clips: r.pieceIds ?? [], duration: r.compositionDuration ?? 0 };
       },
-      trim: async (clip, e) => void call("edit_video", { operation: "trim", layerId: clip, ...e }),
+      trim: async (clip, e) => {
+        // The tool takes both edges: the one not given stays where it is.
+        const s = strips().find((x) => x.id === clip) ?? fail(`No layer "${clip}".`);
+        void call("edit_video", { operation: "trim", layerId: clip, start: e.start ?? s.from, end: e.end ?? s.end });
+      },
       slip: async (clip, sourceIn) => void call("edit_video", { operation: "slip", layerId: clip, sourceIn }),
       speed: async (clip, speed) => void call("edit_video", { operation: "speed", layerId: clip, speed }),
-      insert: async (asset, o) => {
-        const r = call("edit_video", { operation: "insert", assetId: asset, ...(o ?? {}) });
-        return r.layerId ?? r.id;
+      insert: async (asset, o = {}) => {
+        // Placed at `at` for its whole source (from sourceIn), up to the composition's end.
+        const at = o.at ?? 0;
+        const sourceIn = o.sourceIn ?? 0;
+        const media = (call("list_media", { assetId: asset }).assets ?? [])[0] ?? fail(`No media asset "${asset}".`);
+        const compEnd = call("get_timeline", { limit: 1 }).duration;
+        const duration = o.duration ?? Math.min((media.duration ?? media.dur ?? 0) - sourceIn, compEnd - at);
+        if (!(duration > 0)) fail(`There is no room for ${media.name ?? asset} at ${at} s: the composition ends at ${compEnd} s.`);
+        return video({ operation: "insert", assetId: asset, from: at, sourceIn, duration }).layerId;
       },
       move: async (clips, to) => void call("edit_layer_strips", { operation: "move", layerIds: list(clips), ...to }),
       duplicate: async (clips, to) => call("edit_layer_strips", { operation: "duplicate", layerIds: [...clips], ...to }).layerIds,
@@ -260,7 +284,7 @@
       restack: async (clips, anchor, placement) => void call("edit_layer_strips", { operation: "reorder", layerIds: [...clips], anchorId: anchor, placement }),
       closeGap: async (clips, start, end) => void call("edit_layer_strips", { operation: "close_gap", layerIds: [...clips], start, end }),
       remove: async (clip) => void call("edit_video", { operation: "remove", layerId: clip }),
-      separateAudio: async (clip) => call("edit_video", { operation: "separate_audio", layerId: clip }).audioId,
+      separateAudio: async (clip) => video({ operation: "separate_audio", layerId: clip }).audioId,
     },
     properties: {
       set: async (layerId, path, value, o = {}) =>
@@ -269,7 +293,7 @@
     },
     keyframes: {
       set: async (layerId, path, keys, o) =>
-        void (await one({ type: "replace_keyframes", target: layerId, path, keyframes: keys.map((k) => ({ ...k })), ...(o?.replace === false ? { replace: false } : {}) })),
+        void (await one({ type: "replace_keyframes", target: layerId, path, keyframes: local(layerId, keys), ...(o?.replace === false ? { replace: false } : {}) })),
       simplify: async (ids) => {
         const r = await one(ids ? { type: "simplify_keyframes", scope: "layers", targets: [...ids] } : { type: "simplify_keyframes", scope: "project" });
         return { before: r.before ?? 0, after: r.after ?? 0 };
@@ -324,7 +348,7 @@
         const imported = call("import_media", { path: file });
         const asset = imported.assetId ?? imported.asset?.id ?? imported.id;
         if (!asset) fail(`Importing ${file} did not return an asset id.`);
-        return pm.effects.add(layerId, "applyColorLut", { lut: asset, ...(o?.intensity !== undefined ? { intensity: o.intensity } : {}) });
+        return pm.effects.add(layerId, "applyColorLut", { ...(o ?? {}), lut: asset });
       },
     },
     transitions: {
@@ -332,7 +356,7 @@
       describe: (id) => transitionInfo(id) ?? unknownTransition(id),
       set: async (clip, edge, transition, o) => {
         transitionInfo(transition) ?? unknownTransition(transition);
-        await one({ type: "set_transition", layer: clip, edge, transition: { type: transition, ...(o?.duration !== undefined ? { dur: o.duration } : {}), ...(o?.params ? { p: o.params } : {}) } });
+        await one({ type: "set_transition", layer: clip, edge, ...(o?.with ? { pairedWith: o.with } : {}), transition: { type: transition, ...(o?.duration !== undefined ? { dur: o.duration } : {}), ...(o?.params ? { p: o.params } : {}) } });
       },
       clear: async (clip, edge) => void (await one({ type: "set_transition", layer: clip, edge, transition: null })),
     },
@@ -413,7 +437,7 @@
       loudness: (s) => pm.media.waveform(s),
     },
     markers: {
-      list: async () => (call("get_project_state", { layerLimit: 1 }).markers ?? []).map((m) => ({ time: m.time ?? m.t ?? 0, name: m.name ?? m.label ?? "" })),
+      list: async () => (call("get_project_state", { layerLimit: 1, propertyLimit: 1, keyframeLimit: 0 }).markers ?? []).map((m) => ({ time: m.t ?? m.time ?? 0, name: m.name ?? "" })),
       add: async (time, name) => void (await one({ type: "add_marker", time, ...(name ? { name } : {}) })),
       remove: async (index) => void (await one({ type: "remove_marker", index })),
     },
@@ -430,11 +454,11 @@
       project: (o) => run("export_project", o ?? {}),
     },
     commands: {
-      list: async () => {
-        const r = call("list_commands", {});
-        return (r.commands ?? r).map((c) => ({ ...c, id: c.id, title: c.label ?? c.title ?? c.id }));
+      list: async (query) => {
+        const r = call("list_commands", query ? { query } : {});
+        return (r.commands ?? []).map((c) => ({ id: c.command, title: c.label ?? c.command, menu: c.menu ?? "", keys: c.keys ?? [], enabled: c.enabled !== false, checked: !!c.checked, args: c.args ?? [] }));
       },
-      run: (id, args) => run("run_command", { command: id, ...(args ? { args: Array.isArray(args) ? args : [args] } : {}) }),
+      run: (id, args) => run("run_command", { command: id, ...(args ? { args: [...args] } : {}) }),
     },
     extensions: {
       validateEffect: (definition) => run("validate_effect", { definition }),
@@ -493,12 +517,11 @@
     }
   };
   const probe = (r) => {
-    const streams = r.streams ?? [];
-    const v = streams.find((s) => s.type === "video" || s.codecType === "video") ?? r.video;
-    const a = streams.find((s) => s.type === "audio" || s.codecType === "audio") ?? r.audio;
+    const v = (r.video ?? [])[0];
+    const a = (r.audio ?? [])[0];
     return {
-      duration: r.duration ?? r.format?.duration ?? 0, container: r.container ?? r.format?.name ?? "",
-      video: v ? { codec: v.codec ?? "", profile: v.profile ?? null, width: v.width ?? 0, height: v.height ?? 0, fps: v.fps ?? 0, pixelFormat: v.pixelFormat ?? v.pixFmt ?? "", colorSpace: v.colorSpace ?? null, colorTransfer: v.colorTransfer ?? null, colorPrimaries: v.colorPrimaries ?? null } : null,
+      duration: r.duration ?? 0, container: r.format ?? "", bitrateKbps: r.bitrateKbps ?? null,
+      video: v ? { codec: v.codec ?? "", width: v.width ?? 0, height: v.height ?? 0, fps: v.fps ?? 0, alpha: !!v.alpha } : null,
       audio: a ? { codec: a.codec ?? "", channels: a.channels ?? 0, sampleRate: a.sampleRate ?? 0 } : null,
       raw: r,
     };
@@ -506,10 +529,8 @@
   const wave = (r) => ({
     // A clip's silences in composition time; an asset's in source time.
     silences: (r.compositionSilences ?? r.silences ?? []).map((s) => [s[0], s[1]]),
-    integratedLufs: r.integratedLufs ?? r.loudness?.integrated ?? null,
-    loudnessRange: r.loudnessRange ?? r.loudness?.range ?? null,
-    truePeakDb: r.truePeakDb ?? r.loudness?.truePeak ?? null,
-    clipping: !!(r.clipping ?? r.clipped),
+    peakDb: r.loudness?.peakDb ?? null,
+    clipping: !!r.loudness?.clipping,
     raw: r,
   });
   const deepFreeze = (o) => {

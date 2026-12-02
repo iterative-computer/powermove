@@ -134,7 +134,7 @@ declare namespace pm {
 
   // #topic keyframes
   namespace keyframes {
-    /** Animate a property: these keyframes replace (or with replace:false, merge into) its animation. */
+    /** Animate a property with keyframes at composition times: they replace (or with replace:false, merge into) its animation. */
     function set(layer: LayerId, path: PropertyPath | EffectParamPath, keys: readonly KeyframeInput[], options?: { replace?: boolean }): Promise<void>;
     /** Remove only provably redundant keyframes. */
     function simplify(layers?: readonly LayerId[]): Promise<SimplifyResult>;
@@ -166,7 +166,7 @@ declare namespace pm {
     /** The colour effects: wheels, curves, LUT, exposure, levels, balance… (pm.effects.list({ category: "Color" }) plus the LUT and colour-space utilities). */
     function list(): EffectInfo[];
     /** Import a .cube LUT file and apply it to a layer with Apply Color LUT. */
-    function lut(layer: LayerId, file: string, options?: { intensity?: number }): Promise<Effect<"applyColorLut">>;
+    function lut(layer: LayerId, file: string, options?: Omit<EffectParams["applyColorLut"], "lut">): Promise<Effect<"applyColorLut">>;
   }
 
   // #topic transitions
@@ -174,8 +174,8 @@ declare namespace pm {
     /** Installed transitions: id, label, one line on what it does. */
     function list(): TransitionInfo[];
     function describe(transition: TransitionId): TransitionInfo;
-    /** Put a transition on a clip's in or out edge. */
-    function set<T extends TransitionId>(clip: LayerId, edge: "in" | "out", transition: T, options?: { duration?: Seconds; params?: TransitionParams[T] }): Promise<void>;
+    /** Put a transition on a clip's in or out edge. `with` is the adjacent clip it plays across (a crossfade between two cuts: the first clip's "out" with the next); without it the clip transitions from or to what is beneath. */
+    function set<T extends TransitionId>(clip: LayerId, edge: "in" | "out", transition: T, options?: { duration?: Seconds; params?: TransitionParams[T]; with?: LayerId }): Promise<void>;
     function clear(clip: LayerId, edge: "in" | "out"): Promise<void>;
   }
 
@@ -215,9 +215,9 @@ declare namespace pm {
     function list(): Promise<MediaAsset[]>;
     /** Import a file (video, audio, image, SVG, model, LUT) and, unless `place: false`, place it as a clip at `at`. */
     function add(path: string, options?: { at?: Seconds; place?: boolean; svg?: "editable" | "image"; sequenceFps?: number }): Promise<ImportResult>;
-    /** Container, codecs, size, rate, colour, audio channels. Runs in parallel with other reads. */
+    /** Container, bitrate, codecs, size, rate, alpha, audio channels. Runs in parallel with other reads. */
     function probe(source: MediaSource): Promise<MediaProbe>;
-    /** Silences, loudness (LUFS), peaks and clipping. Runs in parallel with other reads. */
+    /** Silent ranges, the peak level and clipping. Runs in parallel with other reads. */
     function waveform(source: MediaSource, options?: { start?: Seconds; end?: Seconds; silenceThresholdDb?: number; minSilence?: Seconds }): Promise<Waveform>;
     /** Transcribe speech on this Mac (words with times). For a clip, times are composition seconds. Runs in parallel with other reads. */
     function transcribe(source: MediaSource, options?: { start?: Seconds; end?: Seconds; language?: string }): Promise<Transcript>;
@@ -232,7 +232,7 @@ declare namespace pm {
   namespace audio {
     /** A clip's gain (1 = unity, 0.5 ≈ −6 dB) and fades in seconds. */
     function set(clip: LayerId, options: { gain?: number; fadeIn?: Seconds; fadeOut?: Seconds }): Promise<void>;
-    /** Loudness of a clip or asset (same as pm.media.waveform). */
+    /** Peak level and clipping of a clip or asset (same as pm.media.waveform). */
     function loudness(source: MediaSource): Promise<Waveform>;
   }
 
@@ -262,10 +262,10 @@ declare namespace pm {
 
   // #topic commands
   namespace commands {
-    /** Every menu and palette command in this window. */
-    function list(): Promise<AppCommand[]>;
-    /** Run a menu or palette command by id, exactly as its menu item does. */
-    function run(id: string, args?: JsonObject): Promise<JsonObject>;
+    /** Every menu, palette and key command in this window (Undo is "undo"), optionally those matching text. */
+    function list(query?: string): Promise<AppCommand[]>;
+    /** Run a command by id exactly as its menu item or key does (playback, work area, ripple edits on the selection, undo, redo, viewer toggles…). */
+    function run(id: string, args?: readonly Json[]): Promise<JsonObject>;
   }
 
   // #topic extensions
@@ -381,6 +381,7 @@ interface ParamInfo { key: string; label: string; type: "number" | "toggle" | "c
 interface EffectInfo { id: EffectId; label: string; category: EffectCategory; description: string; extension: boolean; params: ParamInfo[] }
 interface TransitionInfo { id: TransitionId; label: string; description: string; extension: boolean; params: ParamInfo[] }
 interface PresetInfo { kind: "caption" | "ease"; id: string; description: string }
+/** A keyframe at a composition time (pm converts it to the layer's own time). */
 interface KeyframeInput { time: Seconds; value: number | string | boolean; ease?: Ease; hold?: boolean }
 interface SimplifyResult { before: number; after: number }
 type AddableLayerType = Exclude<LayerType, "video" | "audio" | "image" | "precomp">;
@@ -405,12 +406,13 @@ interface CaptionsResult { layer: LayerId; cues: number }
 interface MediaAsset { id: MediaId; name: string; kind: string; duration: Seconds | null; status: string; path: string | null; usedBy: LayerId[] }
 type MediaSource = { asset: MediaId } | { clip: LayerId };
 interface ImportResult { asset: MediaId; layer: LayerId | null }
-interface MediaProbe { duration: Seconds; container: string; video: { codec: string; profile: string | null; width: number; height: number; fps: number; pixelFormat: string; colorSpace: string | null; colorTransfer: string | null; colorPrimaries: string | null } | null; audio: { codec: string; channels: number; sampleRate: number } | null; raw: JsonObject }
-interface Waveform { silences: [Seconds, Seconds][]; integratedLufs: number | null; loudnessRange: number | null; truePeakDb: number | null; clipping: boolean; raw: JsonObject }
+interface MediaProbe { duration: Seconds; container: string; bitrateKbps: number | null; video: { codec: string; width: number; height: number; fps: number; alpha: boolean } | null; audio: { codec: string; channels: number; sampleRate: number } | null; raw: JsonObject }
+/** Silent ranges (a clip's in composition seconds), the peak level in dBFS and whether it clips. */
+interface Waveform { silences: [Seconds, Seconds][]; peakDb: number | null; clipping: boolean; raw: JsonObject }
 interface Transcript { text: string; words: Word[]; segments: { start: Seconds; end: Seconds; text: string; words: Word[] }[]; language: string | null }
 interface Marker { time: Seconds; name: string }
 interface ExportResult { status: string; path: string | null; [key: string]: Json }
-interface AppCommand { id: string; title: string; [key: string]: Json }
+interface AppCommand { id: string; title: string; menu: string; keys: string[]; enabled: boolean; checked: boolean; args: Json[] }
 interface CommandResult { ok: boolean; data: { [key: string]: Json } }
 type JsonObject = { [key: string]: Json };
 
@@ -418,7 +420,7 @@ type JsonObject = { [key: string]: Json };
 /** The typed edit commands pm.edit applies (each pm function above is one of these). Times are composition seconds. */
 type Command =
   | { type: "set_property"; target: LayerId; path: PropertyPath | EffectParamPath; value: number | string | boolean; time?: Seconds; mode?: "auto" | "static" | "keyframe"; ease?: Ease; hold?: boolean }
-  | { type: "replace_keyframes"; target: LayerId; path: PropertyPath | EffectParamPath; keyframes: readonly KeyframeInput[]; replace?: boolean; expression?: string | null }
+  | { type: "replace_keyframes"; target: LayerId; path: PropertyPath | EffectParamPath; /** Times in the layer's own time (from its start); pm.keyframes.set takes composition times. */ keyframes: readonly KeyframeInput[]; replace?: boolean; expression?: string | null }
   | { type: "simplify_keyframes"; scope?: "project" | "layers" | "properties"; targets?: readonly LayerId[]; properties?: readonly { layerId: LayerId; path: string }[] }
   | { type: "set_easing"; keyframes: readonly KeyframeId[]; curve: Ease }
   | { type: "set_expression"; target: LayerId; path: PropertyPath | EffectParamPath; expression: string | null }
@@ -434,7 +436,7 @@ type Command =
   | { [E in EffectId]: { type: "add_effect"; target: LayerId; effect: E; parameters?: EffectParams[E]; open?: boolean } }[EffectId]
   | { type: "remove_effect"; target: LayerId; effect: EffectInstanceId }
   | { type: "set_effect"; target: LayerId; effect: EffectInstanceId; patch: { enabled?: boolean; open?: boolean; index?: number } }
-  | { [T in TransitionId]: { type: "set_transition"; layer: LayerId; edge: "in" | "out"; transition: { type: T; dur?: Seconds; p?: TransitionParams[T] } | null } }[TransitionId]
+  | { [T in TransitionId]: { type: "set_transition"; layer: LayerId; edge: "in" | "out"; pairedWith?: LayerId; offset?: Seconds; transition: { type: T; dur?: Seconds; p?: TransitionParams[T] } | null } }[TransitionId]
   | { type: "add_marker"; id?: string; time?: Seconds; name?: string }
   | { type: "remove_marker"; index: number }
   | { type: "add_composition"; id?: string; name?: string; width?: number; height?: number; fps?: number; duration?: Seconds; background?: Color }

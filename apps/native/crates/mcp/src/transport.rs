@@ -314,17 +314,27 @@ impl<T: ToolConnection> Rpc<T> {
     }
 }
 pub(crate) fn line(reader: &mut impl BufRead) -> std::io::Result<Option<Vec<u8>>> {
+    line_up_to(reader, MAX_LINE, "MCP request exceeds 2 MiB")
+}
+/// A reply from the app's own host: renders and contact sheets come back as
+/// images, so a reply may be far larger than a client's request.
+pub(crate) const MAX_REPLY: usize = 64 * 1024 * 1024;
+fn line_up_to(
+    reader: &mut impl BufRead,
+    max: usize,
+    refusal: &str,
+) -> std::io::Result<Option<Vec<u8>>> {
     let mut bytes = vec![];
     let n = reader
-        .take((MAX_LINE + 1) as u64)
+        .take((max + 1) as u64)
         .read_until(b'\n', &mut bytes)?;
     if n == 0 {
         return Ok(None);
     }
-    if bytes.len() > MAX_LINE {
+    if bytes.len() > max {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
-            "MCP request exceeds 2 MiB",
+            refusal.to_owned(),
         ));
     }
     Ok(Some(bytes))
@@ -1165,7 +1175,8 @@ impl Bridge {
         let outcome = (|| {
             let (stream, reader) = self.channel.as_mut().expect("connected channel");
             write_json(stream, &request)?;
-            let response: Value = serde_json::from_slice(&line(reader)?.ok_or_else(|| {
+            let reply = line_up_to(reader, MAX_REPLY, "MCP reply exceeds 64 MiB")?;
+            let response: Value = serde_json::from_slice(&reply.ok_or_else(|| {
                 Error::invalid("MCP host disconnected; inspect before repeating edits")
             })?)
             .map_err(|_| Error::invalid("Invalid MCP response"))?;
@@ -1304,5 +1315,23 @@ mod teardown_tests {
         assert!(bridge.channel.is_some());
         assert_eq!(bridge.list().unwrap(), json!({"ok":true}));
         worker.join().unwrap();
+    }
+}
+
+#[cfg(test)]
+mod line_tests {
+    use super::*;
+
+    /// A client's request stays under 2 MiB; the host's reply (a contact
+    /// sheet's image) may be larger and still reaches the client.
+    #[test]
+    fn replies_from_the_host_may_be_larger_than_requests() {
+        let big = format!("{}\n", "x".repeat(3 * 1024 * 1024));
+        let refused = line(&mut std::io::Cursor::new(big.clone())).unwrap_err();
+        assert_eq!(refused.to_string(), "MCP request exceeds 2 MiB");
+        let read = line_up_to(&mut std::io::Cursor::new(big), MAX_REPLY, "too big")
+            .unwrap()
+            .unwrap();
+        assert_eq!(read.len(), 3 * 1024 * 1024 + 1);
     }
 }
