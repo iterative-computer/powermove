@@ -476,10 +476,12 @@
       if (o.target === undefined) return measured;
       if (measured.integratedLufs === null) return { ...measured, adjusted: false };
       const ceiling = o.maxTruePeakDb ?? -1;
+      let peakLimited = false;
       for (let pass = 0; pass < 2; pass++) {
         const deltaDb = o.target - measured.integratedLufs;
         const peakNow = measured.truePeakDb ?? measured.peakDb;
         const headroomDb = peakNow !== null ? ceiling - peakNow : deltaDb;
+        if (deltaDb > headroomDb) peakLimited = true;
         const applyDb = Math.min(deltaDb, headroomDb);
         if (Math.abs(applyDb) < 0.15) break;
         const scale = Math.pow(10, applyDb / 20);
@@ -494,7 +496,7 @@
         if (measured.integratedLufs === null || deltaDb > headroomDb) break;
         if (Math.abs(measured.integratedLufs - o.target) <= 0.3) break;
       }
-      return { ...measured, adjusted: true };
+      return { ...measured, adjusted: true, peakLimited };
     };
 
     const reframe = async (id) => {

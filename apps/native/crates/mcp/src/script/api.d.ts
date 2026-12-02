@@ -426,7 +426,7 @@ type ScriptCommandId = "transport.play" | "transport.pause" | "transport.seek" |
 /** Options for measuring (and optionally normalizing) the rendered composition audio mix. */
 interface MixLoudnessOptions { composition?: CompositionId; start?: Seconds; end?: Seconds; /** Target integrated loudness in LUFS (e.g. -16): adjusts master/clip gains and re-measures. */ target?: number; /** True-peak ceiling in dBTP when normalizing to `target` (default -1). */ maxTruePeakDb?: number }
 /** BS.1770-4 rendered composition mix loudness: integrated LUFS, 4× true peak (dBTP), loudness range (LRA), sample peak and clipping. */
-interface MixLoudness { integratedLufs: number | null; truePeakDb: number | null; loudnessRangeLu: number | null; peakDb: number | null; clipping: boolean; audioGain: number; adjusted?: boolean }
+interface MixLoudness { integratedLufs: number | null; truePeakDb: number | null; loudnessRangeLu: number | null; peakDb: number | null; clipping: boolean; audioGain: number; adjusted?: boolean; peakLimited?: boolean }
 /** What pm.review found. ok is true when nothing needs fixing. */
 interface Review {
   ok: boolean;
