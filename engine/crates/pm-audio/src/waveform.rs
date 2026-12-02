@@ -195,7 +195,7 @@ pub fn clip_levels(
     result
 }
 
-fn count(d: &mut AudioDecoder) -> Result<u64> {
+pub(crate) fn count(d: &mut AudioDecoder) -> Result<u64> {
     let mut buf = vec![Vec::new(); d.info().channels()];
     let mut total = 0u64;
     loop {

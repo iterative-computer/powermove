@@ -133,3 +133,49 @@ fn render_bounds_and_workspace_paths_are_enforced() {
     assert!(read("outside/private.png").is_err());
     assert!(context.read_image(&tmp.path().join("private.png")).is_err());
 }
+
+/// A backdrop the schema doesn't take is refused with what it does take,
+/// so the next call is right (an Aero turn sent `backdrop: "composition"`
+/// six times against a bare "Invalid arguments.backdrop").
+#[test]
+fn a_wrong_backdrop_is_refused_with_the_shapes_it_takes() {
+    let refused = |backdrop: Value| {
+        let mut args = arguments();
+        args["backdrop"] = backdrop;
+        effect_lab::Request::parse(&args).unwrap_err().message
+    };
+    let message = refused(json!("composition"));
+    assert!(
+        message.starts_with("Invalid arguments.backdrop: expected one of "),
+        "{message}"
+    );
+    for shape in [
+        r#"{type: "checker", tileSize, colors}"#,
+        r#"{type: "solid", color}"#,
+        r#"{type: "gradient", colors, angle?}"#,
+        r#"{type: "image", path}"#,
+        r#"{type: "composition", compositionId, time}"#,
+    ] {
+        assert!(message.contains(shape), "{shape} in {message}");
+    }
+    // An object naming a variant gets that variant's own error.
+    assert_eq!(
+        refused(json!({"type":"composition"})),
+        "Missing arguments.backdrop.compositionId: expected string of 1 to 128 characters"
+    );
+    let color = refused(json!({"type":"solid","color":"red"}));
+    assert!(
+        color.starts_with("Invalid arguments.backdrop.color: expected string"),
+        "{color}"
+    );
+    assert!(color.contains("matching ^#[0-9a-fA-F]{6}$"), "{color}");
+    let unknown = refused(json!({"type":"solid","color":"#000000","time":1}));
+    assert_eq!(
+        unknown,
+        r#"Unknown arguments.backdrop.time: expected {type: "solid", color}"#
+    );
+    // The good shape still parses.
+    let mut args = arguments();
+    args["backdrop"] = json!({"type":"composition","compositionId":"c","time":1.5});
+    assert!(effect_lab::Request::parse(&args).is_ok());
+}

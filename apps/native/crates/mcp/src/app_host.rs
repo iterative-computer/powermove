@@ -665,7 +665,16 @@ impl Host {
             .kernel
             .published(&session.project)
             .ok_or_else(stopped)?;
-        let file = path.is_some() || p.path.is_some();
+        // A library project saves into the library even when it carries a
+        // path (a recovered or brought-in project keeps its source's): only
+        // a file destination saves in place, as Cmd-S decides.
+        let file = path.is_some()
+            || p.session.as_ref().is_some_and(|s| {
+                matches!(
+                    s.destination,
+                    pm_kernel::session::SessionDestination::File(_)
+                )
+            });
         let reply = if file {
             let save = self
                 .kernel

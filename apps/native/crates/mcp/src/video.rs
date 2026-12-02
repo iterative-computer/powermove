@@ -444,6 +444,31 @@ pub fn plan(
                     clip,
                 });
             }
+            "audio" if kind == "video" && d["embeddedAudio"] != false => {
+                // A clip's own sound has a level (c.audioGain, what the
+                // mixer plays), so its gain is set in place; fades need
+                // the separated audio. Refusing gain made a voice cut into
+                // ten pieces take twenty calls (w188).
+                if a.get("fadeIn").is_some() || a.get("fadeOut").is_some() {
+                    return Err(Error::invalid(
+                        "Fades need the clip's audio on its own layer: separate_audio first. \
+                         Gain works on the clip itself.",
+                    ));
+                }
+                if a.get("gain").is_none() {
+                    return Err(Error::invalid("Supply gain, fadeIn, or fadeOut."));
+                }
+                let v = n(a, "gain", 0.)?;
+                if v > 4. {
+                    return Err(Error::invalid("Audio gain must be between 0 and 4."));
+                }
+                if animated(&d["audioGain"]) {
+                    return Err(Error::invalid(
+                        "Use property/keyframe commands (c.audioGain) to edit animated audio controls.",
+                    ));
+                }
+                l["d"]["audioGain"] = prop(v);
+            }
             "audio" => {
                 if kind != "audio" {
                     return Err(Error::invalid(
@@ -930,6 +955,44 @@ fn cut(p: &Value, index: usize, a: &Value, fps: f64, comp_dur: f64) -> Result<Pl
             None => by_delta.push((delta, vec![lid])),
         }
     }
+    // Captions and adjustment layers that span the cut close up with it
+    // (other spanning layers stay, as a bed or background should): captions
+    // retime their cues through the cut, and each such layer loses the time
+    // cut inside it. Without this the captions of a silence cut ran out of
+    // sync and a full-length grade layer kept the composition showing its
+    // old length (w188).
+    let through = |t: f64| -> f64 {
+        t - spans
+            .iter()
+            .map(|(a, b)| (t.min(*b) - a).max(0.))
+            .sum::<f64>()
+    };
+    let mut shortened = HashSet::new();
+    for layer in next["layers"].as_array_mut().unwrap() {
+        let lid = layer["id"].as_str().unwrap_or("").to_owned();
+        let kind = layer["type"].as_str().unwrap_or("");
+        let start = layer["from"].as_f64().unwrap_or(0.);
+        let stop = start + layer["dur"].as_f64().unwrap_or(0.);
+        if cut_ids.contains(&lid)
+            || !matches!(kind, "captions" | "adjustment")
+            || shift(start) > 0.
+            || stop <= spans[0].0 + 1e-6
+            || protected(layer, layers, &mut HashSet::new())
+            || layer["lock"] == true
+        {
+            continue;
+        }
+        if kind == "captions"
+            && let Some(cues) = layer["d"]["cues"].as_array()
+        {
+            layer["d"]["cues"] = Value::Array(ripple_cues(cues, &through));
+        }
+        let end = through(stop).max(start + frame_floor(fps));
+        if end < stop - 1e-6 {
+            layer["dur"] = json!(end - start);
+            shortened.insert(lid);
+        }
+    }
     let mut scratch = DocumentStore::new_untitled(model(&next));
     let mut run =
         |command: pm_kernel::Command| scratch.execute(command, Origin::Mcp).map_err(Error::kernel);
@@ -950,7 +1013,11 @@ fn cut(p: &Value, index: usize, a: &Value, fps: f64, comp_dur: f64) -> Result<Pl
     let frame = 1. / fps;
     let end_of = |l: &Value| l["from"].as_f64().unwrap_or(0.) + l["dur"].as_f64().unwrap_or(0.);
     let in_motion = |l: &Value| {
-        l["id"].as_str().is_some_and(|lid| cut_ids.contains(lid)) || moves(l) || carried(l)
+        l["id"]
+            .as_str()
+            .is_some_and(|lid| cut_ids.contains(lid) || shortened.contains(lid))
+            || moves(l)
+            || carried(l)
     };
     let last = |keep: bool| {
         layers
@@ -1012,6 +1079,47 @@ fn cut(p: &Value, index: usize, a: &Value, fps: f64, comp_dur: f64) -> Result<Pl
         body: media::body(p, &next)?,
         clip,
     })
+}
+fn frame_floor(fps: f64) -> f64 {
+    1. / fps.max(1.)
+}
+/// Caption cues (composition seconds) through a ripple cut: `through` maps a
+/// time to where it lands once the cut ranges close up. Words inside a cut
+/// go; a cue left with no words, or shorter than 50 ms, goes.
+fn ripple_cues(cues: &[Value], through: &dyn Fn(f64) -> f64) -> Vec<Value> {
+    let mut out = vec![];
+    for cue in cues {
+        let (Some(start), Some(end)) = (cue["start"].as_f64(), cue["end"].as_f64()) else {
+            out.push(cue.clone());
+            continue;
+        };
+        let mut moved = cue.clone();
+        moved["start"] = json!(round3(through(start)));
+        moved["end"] = json!(round3(through(end)));
+        if let Some(words) = cue["words"].as_array() {
+            let kept: Vec<Value> = words
+                .iter()
+                .filter_map(|w| {
+                    let (start, end) = (w["start"].as_f64()?, w["end"].as_f64()?);
+                    let (a, b) = (through(start), through(end));
+                    let mut w = w.clone();
+                    w["start"] = json!(round3(a));
+                    w["end"] = json!(round3(b));
+                    // A word the cut swallowed whole has no length left.
+                    (b - a > 1e-6 || end - start <= 1e-6).then_some(w)
+                })
+                .collect();
+            if !words.is_empty() && kept.is_empty() {
+                continue;
+            }
+            moved["words"] = Value::Array(kept);
+        }
+        if moved["end"].as_f64().unwrap_or(0.) - moved["start"].as_f64().unwrap_or(0.) < 0.05 {
+            continue;
+        }
+        out.push(moved);
+    }
+    out
 }
 fn round3(v: f64) -> f64 {
     (v * 1000.).round() / 1000.

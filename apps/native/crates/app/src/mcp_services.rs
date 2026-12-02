@@ -1510,7 +1510,6 @@ fn base64(bytes: &[u8]) -> String {
     use base64::Engine;
     base64::engine::general_purpose::STANDARD.encode(bytes)
 }
-const IMPORT_LIMIT: u64 = 512 << 20;
 /// Import Media's kinds and types, plus the 3D models only agents import.
 fn media_type(path: &Path) -> Option<(&'static str, String)> {
     if let Some(found) = pm_builtins::media_import::classify(path) {
@@ -1567,9 +1566,9 @@ impl MediaImporter for EngineJobs {
                 )
             })?
             .len();
-        if size > IMPORT_LIMIT {
-            return Err(Error::invalid("Import local files up to 512 MiB."));
-        }
+        // No size cap: Import Media takes camera originals of any size (a
+        // minute of 4K ProRes HQ is several GiB) and streams them into the
+        // archive; the MCP route imports what a person can.
         if crate::colour::lut_file(path).is_some() {
             return self.import_lut(request, size);
         }
@@ -2694,8 +2693,24 @@ impl EngineHook for EngineJobs {
         } else {
             None
         };
+        // Programme loudness of the same window, as a mixer reads it
+        // (BS.1770 gated integrated loudness and loudness range).
+        let blocks =
+            pm_audio::loudness::clip_blocks(&path, &streams, pm_audio::graph::clip_timing(record))
+                .map_err(|_| Error::invalid("This media has no audio."))?;
+        let measured = blocks.loudness(
+            (request.start * 10.).floor().max(0.) as usize,
+            (request.end * 10.).ceil().max(0.) as usize,
+        );
+        let round1 = |v: f64| (v * 10.).round() / 10.;
+        let mut loudness = json!({"peakDb":decibels(peak),"clipping":peak >= 1.,
+            "integratedLufs":measured.integrated.map(round1),
+            "loudnessRangeLu":measured.range.map(round1)});
+        if measured.integrated.is_none() {
+            loudness["note"] = json!("Every 400 ms block is under the −70 LUFS gate: silence.");
+        }
         Ok(Waveform {
-            loudness: json!({"peakDb":decibels(peak),"clipping":peak >= 1.}),
+            loudness,
             silences,
             image: picture,
         })

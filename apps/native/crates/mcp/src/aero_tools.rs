@@ -287,6 +287,9 @@ impl Tools {
     }
 
     fn project(&mut self, op: &str, args: &Value) -> Result<Value> {
+        if op == "effects" {
+            return self.effects(args);
+        }
         let backing = route("project", op)?;
         // A view reads the document in several steps while the editor may
         // write. Its data belongs to a revision only when the revision is
@@ -596,9 +599,13 @@ impl Tools {
             ));
         }
         let command = job["command"].take();
-        let mut edit = json!({"commands":[command.clone()],
-            "label":args["label"].as_str().unwrap_or("Generate Captions")});
-        if let Some(comp) = args.get("compositionId") {
+        let label = job["label"]
+            .as_str()
+            .or(args["label"].as_str())
+            .unwrap_or("Generate Captions")
+            .to_owned();
+        let mut edit = json!({"commands":[command.clone()],"label":label});
+        if let Some(comp) = job.get("compositionId").or(args.get("compositionId")) {
             edit["compositionId"] = comp.clone();
         }
         let done = json!({"status":"done","layerId":command["id"],
@@ -759,6 +766,55 @@ impl Tools {
         Ok(result)
     }
 
+    /// `project effects`: the effects `add_effect` takes, by id, label and
+    /// group (args.group narrows them); args.id gives one effect's
+    /// parameters with their defaults and ranges.
+    fn effects(&self, args: &Value) -> Result<Value> {
+        let document = self.active()?.document;
+        let effects =
+            Automation::fenced(&self.session.host, document)?.effects(Some(&self.project));
+        if let Some(id) = args["id"].as_str() {
+            let effect = effects.iter().find(|e| e["id"] == id).ok_or_else(|| {
+                let ids = effects
+                    .iter()
+                    .filter_map(|e| e["id"].as_str())
+                    .collect::<Vec<_>>();
+                Error::invalid(format!(
+                    "Unknown effect \"{id}\". Use one of these effect ids: {}.",
+                    ids.join(", ")
+                ))
+            })?;
+            let parameters = effect["params"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|p| {
+                    let mut row = json!({"key":p["k"],"label":p["label"],"type":p.get("type").cloned().unwrap_or(json!("number")),"default":p["def"]});
+                    for (from, to) in [("min", "min"), ("max", "max"), ("unit", "unit"), ("options", "options"), ("group", "section"), ("defaultFrom", "defaultFrom")] {
+                        if let Some(value) = p.get(from).filter(|v| !v.is_null()) {
+                            row[to] = value.clone();
+                        }
+                    }
+                    row
+                })
+                .collect::<Vec<_>>();
+            return Ok(
+                json!({"id":id,"label":effect["label"],"group":effect["group"],"parameters":parameters}),
+            );
+        }
+        let group = args["group"].as_str().map(str::to_lowercase);
+        let rows = effects
+            .iter()
+            .filter(|e| {
+                group
+                    .as_deref()
+                    .is_none_or(|g| e["group"].as_str().is_some_and(|eg| eg.to_lowercase() == g))
+            })
+            .map(|e| json!({"id":e["id"],"label":e["label"],"group":e["group"]}))
+            .collect::<Vec<_>>();
+        Ok(json!({"effects":rows}))
+    }
+
     fn look(&mut self, op: &str, args: &Value) -> Result<Value> {
         self.session.dispatch(route("look", op)?, args)
     }
@@ -782,6 +838,12 @@ impl Tools {
 
     fn extension(&mut self, op: &str, args: &Value) -> Result<Value> {
         match op {
+            "list" => {
+                let document = self.active()?.document;
+                let installed =
+                    Automation::fenced(&self.session.host, document)?.installed_extensions();
+                Ok(json!({"installed":installed}))
+            }
             "check" => {
                 let stage = self.stage()?;
                 let id = args["id"]
@@ -1209,6 +1271,31 @@ const SCRIPT_OPS: &[(&str, &str, &str)] = &[
     ("generate_captions", "edit", "captions"),
 ];
 
+/// Ops Aero answers itself, without an MCP tool of their own.
+const OWN_OPS: &[(&str, &str)] = &[
+    ("project", "effects"),
+    ("extension", "list"),
+    ("extension", "check"),
+];
+
+/// The name an op Aero answers itself shows as in the Agent panel (the
+/// panel words each name as a person would: `read_docs` is "Read the docs").
+fn own_name(tool: &str, op: &str) -> Option<&'static str> {
+    Some(match (tool, op) {
+        ("project", "effects") => "list_effects",
+        ("extension", "list") => "list_extensions",
+        ("extension", "check") => "check_extension",
+        ("look", "view") => "view_image",
+        ("docs", _) => "read_docs",
+        ("files", "list" | "grep" | "read") => "read_extension_files",
+        ("files", _) => "edit_extension_files",
+        ("plan", _) => "update_plan",
+        ("undo", "extension") => "undo_extension_change",
+        ("undo", _) => "rollback_changes",
+        _ => return None,
+    })
+}
+
 /// The MCP tool `tool`'s `op` runs, or the ops it has.
 fn route(tool: &str, op: &str) -> Result<&'static str> {
     ROUTES
@@ -1221,9 +1308,7 @@ fn route(tool: &str, op: &str) -> Result<&'static str> {
                 .filter(|(t, _, _)| *t == tool)
                 .map(|(_, o, _)| *o)
                 .collect();
-            if tool == "extension" {
-                ops.insert(0, "check");
-            }
+            ops.extend(OWN_OPS.iter().filter(|(t, _)| *t == tool).map(|(_, o)| *o));
             Error::invalid(format!("Choose {tool} op {}.", ops.join(", ")))
         })
 }
@@ -1471,7 +1556,27 @@ const TOPICS: &[(&str, &str, &str)] = &[
 impl pm_agents::aero::Session for Tools {
     fn routed(&self, tool: &str, input: &str) -> Option<String> {
         let input: Input<'_> = serde_json::from_str(input).ok()?;
-        route(tool, input.op).ok().map(str::to_owned)
+        route(tool, input.op)
+            .ok()
+            .or_else(|| own_name(tool, input.op))
+            .map(str::to_owned)
+    }
+    fn label(&self, tool: &str, input: &str) -> Option<String> {
+        let input: Input<'_> = serde_json::from_str(input).ok()?;
+        if (tool, input.op) != ("look", "effect_lab") {
+            return None;
+        }
+        let id = input.args["effectId"].as_str()?;
+        let document = self.active().ok()?.document;
+        let effects = Automation::fenced(&self.session.host, document)
+            .ok()?
+            .effects(Some(&self.project));
+        let label = effects
+            .iter()
+            .find(|e| e["id"] == id)
+            .and_then(|e| e["label"].as_str())
+            .unwrap_or(id);
+        Some(format!("Previewed the {label} effect"))
     }
     fn context(&mut self) -> std::result::Result<Value, String> {
         Tools::context(self).map_err(|e| e.to_string())
@@ -1586,6 +1691,148 @@ mod tests {
             {"type":"set_layer","target":"keeper","patch":{"name":name}}
         ]}})
         .to_string()
+    }
+
+    /// A colour grade through Aero's own ops: it finds the grading effects
+    /// ids and parameters, adds them by id, and an id that names no effect
+    /// is refused with the right ones (an owner's turn guessed "curves").
+    #[test]
+    fn aero_finds_colour_effects_and_adds_them_by_id() {
+        let fixture = fixture();
+        let mut tools = tools(&fixture);
+        let mut call =
+            |tool: &str, input: Value| tools.call(tool, &input.to_string(), &mut |_| true);
+        let colour = call("project", json!({"op":"effects","args":{"group":"Color"}})).unwrap();
+        let ids = colour["effects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["id"].as_str().unwrap())
+            .collect::<Vec<_>>();
+        for id in [
+            "colorWheels",
+            "colorCurves",
+            "levels",
+            "exposure",
+            "colorSpaceTransform",
+        ] {
+            assert!(ids.contains(&id), "{id} in {ids:?}");
+        }
+        assert!(
+            colour["effects"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|e| e["group"] == "Color")
+        );
+        let wheels = call(
+            "project",
+            json!({"op":"effects","args":{"id":"colorWheels"}}),
+        )
+        .unwrap();
+        assert_eq!(wheels["label"], "Color Wheels");
+        let parameters = wheels["parameters"].as_array().unwrap();
+        assert!(
+            parameters
+                .iter()
+                .any(|p| p["key"].is_string() && p["min"].is_number() && p["max"].is_number()),
+            "{wheels}"
+        );
+        let unknown = call("project", json!({"op":"effects","args":{"id":"curves"}})).unwrap_err();
+        assert!(
+            unknown.message.contains("colorCurves"),
+            "{}",
+            unknown.message
+        );
+
+        let revision = fixture.revision;
+        let wrong = call(
+            "edit",
+            json!({"op":"commands","revision":revision,"args":{"commands":[
+            {"type":"add_effect","target":"keeper","effect":"curves"}]}}),
+        )
+        .unwrap_err();
+        assert_eq!(wrong.code, "invalid_arguments");
+        assert!(
+            wrong.message.contains("Did you mean colorCurves?"),
+            "{}",
+            wrong.message
+        );
+        let added = call(
+            "edit",
+            json!({"op":"commands","revision":revision,"args":{"commands":[
+            {"type":"add_effect","target":"keeper","effect":"colorWheels"},
+            {"type":"add_effect","target":"keeper","effect":"colorCurves"}]}}),
+        )
+        .unwrap();
+        assert!(added["revision"].as_u64().unwrap() > revision, "{added}");
+        let doc = fixture
+            .host
+            .lock()
+            .unwrap()
+            .read_document(&fixture.project)
+            .unwrap();
+        let kinds = doc["layers"][0]["fx"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|fx| fx["type"].as_str().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(kinds, ["colorWheels", "colorCurves"]);
+    }
+
+    /// `extension list` lists the installed extensions; an op a group
+    /// doesn't have names every op it does have, its own ones included.
+    #[test]
+    fn extension_list_and_unknown_ops_name_what_exists() {
+        let fixture = fixture();
+        let mut tools = tools(&fixture);
+        let listed = tools
+            .call("extension", &json!({"op":"list"}).to_string(), &mut |_| {
+                true
+            })
+            .unwrap();
+        assert!(listed["installed"].is_array(), "{listed}");
+        let wrong = tools
+            .call("extension", &json!({"op":"show"}).to_string(), &mut |_| {
+                true
+            })
+            .unwrap_err();
+        assert_eq!(
+            wrong.message,
+            "Choose extension op publish, remove, fork, rebase, list, check."
+        );
+        let wrong = tools
+            .call("project", &json!({"op":"effect"}).to_string(), &mut |_| {
+                true
+            })
+            .unwrap_err();
+        assert!(wrong.message.ends_with(", effects."), "{}", wrong.message);
+    }
+
+    /// A previewed effect's row names it, as the Effects panel does.
+    #[test]
+    fn an_effect_preview_is_labelled_with_the_effect() {
+        use pm_agents::aero::Session;
+        let fixture = fixture();
+        let tools = tools(&fixture);
+        let lab = |id: &str| json!({"op":"effect_lab","args":{"effectId":id}}).to_string();
+        assert_eq!(
+            tools.label("look", &lab("colorWheels")).as_deref(),
+            Some("Previewed the Color Wheels effect")
+        );
+        assert_eq!(
+            tools.label("look", &lab("mine")).as_deref(),
+            Some("Previewed the mine effect")
+        );
+        assert_eq!(
+            tools.label("look", &json!({"op":"frames"}).to_string()),
+            None
+        );
+        assert_eq!(
+            tools.routed("look", &lab("colorWheels")).as_deref(),
+            Some("render_effect_lab")
+        );
     }
 
     /// Settings › Experimental › Agent Scripts: Aero's script runs each call
@@ -1905,7 +2152,18 @@ mod tests {
             Some("transcribe_media")
         );
         assert_eq!(named("export", "video").as_deref(), Some("export_video"));
-        assert_eq!(named("plan", "add"), None);
+        assert_eq!(named("plan", "add").as_deref(), Some("update_plan"));
+        assert_eq!(named("docs", "read").as_deref(), Some("read_docs"));
+        assert_eq!(
+            named("extension", "list").as_deref(),
+            Some("list_extensions")
+        );
+        assert_eq!(named("project", "effects").as_deref(), Some("list_effects"));
+        assert_eq!(
+            named("files", "write").as_deref(),
+            Some("edit_extension_files")
+        );
+        assert_eq!(named("look", "nonsense"), None);
         assert_eq!(tools.routed("edit", "not json"), None);
     }
 

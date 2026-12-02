@@ -380,3 +380,144 @@ fn a_cut_shortens_the_composition_when_the_clip_ended_last() {
         .fold(0., f64::max);
     assert!((end - 17.6).abs() < 1e-6, "{end}");
 }
+
+/// A silence cut under generated captions and a full-length grade layer
+/// (w188): the cues after each cut move back with the speech, a cue inside
+/// a cut goes, the grade layer loses the cut time, and the composition ends
+/// where the picture now does instead of showing black.
+#[test]
+fn a_cut_closes_up_captions_and_a_grade_layer_over_it() {
+    let f = Fixture::new();
+    let mut s = f.session();
+    f.clip(&mut s, 0., 20.);
+    ok(s.call(
+        "apply_commands",
+        json!({"commands":[
+        {"type":"add_layer","id":"grade","layerType":"adjustment","name":"Grade","from":0,"duration":20},
+        {"type":"add_captions","id":"subs","cues":[
+            {"start":1,"end":2,"text":"Before the pause."},
+            {"start":4.2,"end":4.8,"text":"Um."},
+            {"start":7,"end":8,"text":"After the pause."}]}]}),
+    ));
+    ok(s.call("finish_session", json!({"commit":true})));
+    let mut s = f.session();
+    let result = ok(s.call(
+        "edit_video",
+        json!({"operation":"cut","layerId":"clip","ranges":[[3,6]]}),
+    ));
+    assert_eq!(result["clip"]["compositionDuration"], 17.0, "{result}");
+    let cues: Vec<(f64, f64, String)> = f.layer("subs")["d"]["cues"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| {
+            (
+                c["start"].as_f64().unwrap(),
+                c["end"].as_f64().unwrap(),
+                c["text"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        cues,
+        vec![
+            (1., 2., "Before the pause.".into()),
+            (4., 5., "After the pause.".into())
+        ]
+    );
+    assert_eq!(f.layer("grade")["dur"], 17.0);
+    assert_eq!(f.read()["dur"], 17.0);
+}
+
+/// check_project counts a captions layer as picture only while a cue is up:
+/// a full-length captions layer over a shorter clip leaves black frames,
+/// and those are reported (w188: they read as "ok").
+#[test]
+fn a_captions_layer_with_no_cue_up_is_no_picture() {
+    let f = Fixture::new();
+    let mut s = f.session();
+    f.clip(&mut s, 0., 10.);
+    ok(s.call(
+        "apply_commands",
+        json!({"commands":[{"type":"set_composition","patch":{"duration":14}},
+        {"type":"add_captions","id":"subs","cues":[{"start":1,"end":2,"text":"Hello."}]},
+        {"type":"set_layer","target":"subs","patch":{"from":0,"duration":14}}]}),
+    ));
+    let check = ok(s.call("check_project", json!({})));
+    let blank = check["issues"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["code"] == "empty-frames")
+        .unwrap_or_else(|| panic!("{check}"));
+    assert_eq!(blank["ranges"], json!([[10, 14]]), "{check}");
+}
+
+/// A clip's own sound takes a gain in place (w188: "Separate embedded audio
+/// before adjusting gain" made raising a voice cut into ten pieces twenty
+/// calls); fades still need the separated audio, and the refusal says so.
+#[test]
+fn a_clips_own_sound_takes_a_gain_in_place() {
+    let f = Fixture::new();
+    let mut s = f.session();
+    ok(s.call(
+        "apply_commands",
+        json!({"commands":[
+        {"type":"add_layer","id":"voice","layerType":"video","name":"Talk","from":0,"duration":10,
+         "content":{"asset":"a","trim":0,"speed":1,"embeddedAudio":true}}]}),
+    ));
+    ok(s.call(
+        "edit_video",
+        json!({"operation":"audio","layerId":"voice","gain":3.5}),
+    ));
+    assert_eq!(f.layer("voice")["d"]["audioGain"]["v"], 3.5);
+    let refused = s.call(
+        "edit_video",
+        json!({"operation":"audio","layerId":"voice","fadeIn":0.5}),
+    );
+    assert_eq!(refused["isError"], true);
+    assert!(
+        refused["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .starts_with("Fades need the clip's audio on its own layer"),
+        "{refused}"
+    );
+}
+
+/// A dissolve between two clips (w188): a `duration` key is refused with
+/// the key it takes instead of being dropped, and get_project_state shows
+/// what set_transition made, so an agent can check it.
+#[test]
+fn transitions_take_dur_and_show_in_the_state() {
+    let f = Fixture::new();
+    let mut s = f.session();
+    f.clip(&mut s, 0., 5.);
+    ok(s.call(
+        "apply_commands",
+        json!({"commands":[{"type":"add_layer","id":"next","layerType":"video","name":"Next","from":5,"duration":5,
+            "content":{"asset":"a","trim":10,"speed":1,"embeddedAudio":false}}]}),
+    ));
+    let refused = s.call(
+        "apply_commands",
+        json!({"commands":[{"type":"set_transition","layer":"next","edge":"in",
+            "transition":{"type":"crossfade","duration":0.5}}]}),
+    );
+    let text = refused["content"][0]["text"].as_str().unwrap();
+    assert!(
+        text.starts_with("set_transition's transition has no field duration. Did you mean dur?"),
+        "{text}"
+    );
+    ok(s.call(
+        "apply_commands",
+        json!({"commands":[{"type":"set_transition","layer":"next","edge":"in","pairedWith":"clip",
+            "transition":{"type":"crossfade","dur":0.5}}]}),
+    ));
+    let state = ok(s.call(
+        "get_project_state",
+        json!({"layerId":"next","propertyLimit":1}),
+    ));
+    let shown = &state["layers"][0]["transitions"]["in"];
+    assert_eq!(shown["type"], "crossfade", "{state}");
+    assert_eq!(shown["dur"], 0.5, "{state}");
+}

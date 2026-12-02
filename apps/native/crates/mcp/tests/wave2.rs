@@ -256,7 +256,9 @@ fn video_rejects_unsafe_edits_without_partial_work() {
         json!({"operation":"trim","layerId":"clip","start":0,"end":8}),
         json!({"operation":"speed","layerId":"clip","speed":2}),
         json!({"operation":"slip","layerId":"clip","sourceIn":29}),
-        json!({"operation":"audio","layerId":"clip","gain":1}),
+        // A fade on a clip's own sound still needs separated audio; its
+        // gain is set in place (w188, cut.rs).
+        json!({"operation":"audio","layerId":"clip","fadeIn":1}),
         json!({"operation":"insert","assetId":"a","from":19,"duration":2}),
     ] {
         let before = f.read();

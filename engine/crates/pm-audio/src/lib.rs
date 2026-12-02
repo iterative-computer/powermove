@@ -30,6 +30,7 @@ pub mod error;
 pub mod graph;
 pub mod kernel;
 pub mod layout;
+pub mod loudness;
 pub mod meter;
 pub mod mixer;
 pub mod mp3;
