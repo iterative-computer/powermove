@@ -264,6 +264,22 @@ fn frames(
     let start = a["start"].as_f64();
     let end = a["end"].as_f64();
     if let Some(l) = &source.layer {
+        let outside = || {
+            Error::invalid(format!(
+                "A time is outside the clip. For layerId, times are composition seconds: “{}” plays from {}s to {}s.",
+                l.name,
+                round(l.from, 3),
+                round(l.from + l.duration, 3)
+            ))
+        };
+        // A composition time before the clip is refused, not read as
+        // seconds from its end once shifted below zero.
+        if times
+            .iter()
+            .any(|t| *t >= 0. && (*t < l.from - 1e-6 || *t > l.from + l.duration + 1e-6))
+        {
+            return Err(outside());
+        }
         let local = times
             .iter()
             .map(|t| if *t < 0. { *t } else { *t - l.from })
@@ -275,7 +291,8 @@ fn frames(
             count,
             start.map(|v| v - l.from),
             end.map(|v| v - l.from),
-        )?
+        )
+        .map_err(|e| if e.message.starts_with("Time ") { outside() } else { e })?
         .into_iter()
         .map(|t| {
             let composition = round(l.from + t, 3);
@@ -863,6 +880,15 @@ mod clip_tests {
                 .map(|f| (f.source, f.composition.unwrap()))
                 .collect::<Vec<_>>(),
             vec![(3., 5.), (5., 6.), (9., 8.)]
+        );
+        // A clip-relative time is answered with where the clip plays (w188).
+        let before = frames(&source, 30., 30., &json!({"times":[1]}), 3)
+            .err()
+            .unwrap()
+            .message;
+        assert_eq!(
+            before,
+            "A time is outside the clip. For layerId, times are composition seconds: “Clip” plays from 5s to 9s."
         );
         let samples = &source.layer.unwrap().samples;
         assert_eq!(to_source(samples, 6.), Some(5.));
