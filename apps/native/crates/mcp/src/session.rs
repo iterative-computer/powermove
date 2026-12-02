@@ -12,7 +12,7 @@ use std::{
 
 mod hold;
 mod script;
-pub(crate) use script::{SHOW as SCRIPT_SHOW, script_value};
+pub(crate) use script::{FrameStore, SHOW as SCRIPT_SHOW, STATE as SCRIPT_STATE};
 #[path = "aero_tools.rs"]
 pub mod aero_tools;
 use hold::PendingHold;
@@ -146,6 +146,12 @@ pub struct McpSession {
     pub(crate) deferred: Option<Box<dyn FnOnce() -> Result<Value> + Send>>,
     /// Images the running script showed (`pm.show`), for its result.
     pub(crate) script_shown: Vec<Value>,
+    /// Host-side image bytes behind opaque frame handles during a script run
+    /// (keeps pixels out of the V8 heap).
+    pub(crate) script_frames: Arc<Mutex<FrameStore>>,
+    /// Per-session bounded scratchpad (`pm.state`), persists across scripts
+    /// in one session and clears when the session ends.
+    pub(crate) script_state: std::collections::BTreeMap<String, Value>,
     /// Aero's `edit captions`: a finished caption job hands back its
     /// command, which Aero writes as its own checked edit.
     aero_captions: bool,
@@ -226,6 +232,8 @@ impl McpSession {
             defer_reads: false,
             deferred: None,
             script_shown: Vec::new(),
+            script_frames: Arc::new(Mutex::new(FrameStore::default())),
+            script_state: std::collections::BTreeMap::new(),
         }
     }
     /// Whether this session's close rolled its edits back (the run ended
@@ -1288,10 +1296,12 @@ impl McpSession {
                 )
             }
             "manage_media" => {
-                let expected = session
-                    .transaction
-                    .as_ref()
-                    .map_or(session.baseline, |t| t.revision);
+                let expected = self.aero_revision.unwrap_or_else(|| {
+                    session
+                        .transaction
+                        .as_ref()
+                        .map_or(session.baseline, |t| t.revision)
+                });
                 if host.revision(&id)? != expected {
                     return Err(Error::conflict(
                         "The project changed. Read get_project_state before managing media.",
@@ -1678,6 +1688,7 @@ impl McpSession {
             }
             "rollback_changes" => {
                 rollback(session, &mut host, &id, self.writer)?;
+                self.script_state.clear();
                 Ok(json!({"rolledBack":true,"revision":host.revision(&id)?}))
             }
             _ => Err(Error::unavailable(catalog::backing(name))),
@@ -1884,6 +1895,7 @@ impl McpSession {
         }
         let steer_epoch = project.as_deref().map_or(0, crate::coedit::steer_epoch);
         self.panel_lease = Some(crate::panel_lease::Lease::new());
+        self.script_state.clear();
         self.active = Some(Active {
             project,
             document,
@@ -1919,6 +1931,7 @@ impl McpSession {
             );
         }
         self.panel_lease = None;
+        self.script_state.clear();
         let Some(mut session) = self.active.take() else {
             return Ok(json!({"changed":false}));
         };

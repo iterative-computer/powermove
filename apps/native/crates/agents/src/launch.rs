@@ -1012,7 +1012,7 @@ mod instruction_tests {
             "Mention extensions only if this run staged, published or failed to publish one",
             "check installed effects",
             "includeExtensionStaging:true",
-            "store_search",
+            "pm.extensions.store.search",
             "Reuse or adapt",
             "create_project",
             "render_frames",

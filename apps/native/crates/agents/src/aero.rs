@@ -136,8 +136,23 @@ pub fn permission(access: Access, tool: &str, op: &str) -> Permission {
         // As over MCP: a caption file is inspection; a render is not.
         "export" if op == "captions" => Allow,
         _ if access == Access::Editor => Deny,
-        "extension" if matches!(op, "publish" | "remove") => Approve,
-        "panel" if matches!(op, "begin" | "build" | "interact") => Approve,
+        "extension"
+            if matches!(
+                op,
+                "publish"
+                    | "remove"
+                    | "store_install"
+                    | "store_update"
+                    | "store_uninstall"
+                    | "store_publish_prepare"
+                    | "store_publish"
+            ) =>
+        {
+            Approve
+        }
+        "panel" if matches!(op, "begin" | "build" | "interact" | "pointer" | "set_layout") => {
+            Approve
+        }
         "undo" if op == "extension" => Approve,
         "extension" | "edit" | "files" | "panel" | "undo" | "plan" | "review" | "export" => Allow,
         _ => Deny,

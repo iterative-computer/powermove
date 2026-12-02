@@ -44,6 +44,16 @@
       "properties": {
         "target": { "type": "string", "enum": ["composition"] }
       }
+    },
+    "get_project_state": {
+      "properties": {
+        "layerIds": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 },
+          "maxItems": 200,
+          "description": "Batch read multiple layers by id in one call."
+        }
+      }
     }
   },
   "tools": [

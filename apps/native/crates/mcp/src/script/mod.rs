@@ -23,17 +23,19 @@ pub const TOOL: &str = "run_script";
 const API_DTS: &str = include_str!("api.d.ts");
 const API_JS: &str = include_str!("api.js");
 
-/// Everything a run lists besides `run_script`: what a script can't do.
-/// Seeing (images go to the model, not into a script), the session and
-/// project lifecycle, exports that outlive a turn, and threads and
-/// delegation. Every other tool is reached through `pm` and stays callable
-/// by name for clients that already use it.
+/// Everything a run lists besides `run_script`: lifecycle, delegation, and
+/// the seeing tools a script cannot replace.
+/// - `capture_panel`: takes a live panel screenshot (no `pm` equivalent).
+/// - `render_effect_lab`: works without an open project/session for shader
+///   authoring and returns comparison grids directly (no `pm` equivalent).
+/// - `render_frames`: direct composition look without starting a script.
+/// - `export_status`: polls a background export that outlives a turn.
+/// Every other tool (contact sheets, source samples, waveforms, video/project
+/// exports, editing) is reached through `pm` and stays callable by name for
+/// legacy external clients.
 pub const AGENT_TOOLS: &[&str] = &[
-    // Seeing.
+    // Seeing tools a script cannot replace.
     "render_frames",
-    "media_contact_sheet",
-    "sample_media_frames",
-    "media_waveform",
     "capture_panel",
     "render_effect_lab",
     // Session and project lifecycle.
@@ -45,10 +47,8 @@ pub const AGENT_TOOLS: &[&str] = &[
     "open_project",
     "manage_project",
     "save_project",
-    // Exports.
-    "export_video",
+    // Background export polling.
     "export_status",
-    "export_project",
     // Threads and delegation.
     "orchestrator_capabilities",
     "delegate_task",
@@ -89,10 +89,11 @@ pub fn api_tools() -> Vec<String> {
 }
 
 /// The tools a script's `pm` may call for a harness that reaches `allowed`,
-/// and `pm.show`'s pseudo-call.
+/// and `pm.show` / `pm.state`'s pseudo-calls.
 pub fn script_tools(allowed: impl Fn(&str) -> bool) -> Vec<String> {
     let mut tools: Vec<String> = api_tools().into_iter().filter(|t| allowed(t)).collect();
     tools.push(crate::session::SCRIPT_SHOW.to_owned());
+    tools.push(crate::session::SCRIPT_STATE.to_owned());
     tools
 }
 
@@ -207,66 +208,97 @@ fn entry_topic(kind: &str, row: &Value) -> String {
     out
 }
 
-const LOOP_EXAMPLE: &str = r#"// Example: "here's my footage, make the video". Understand, assemble, tighten, finish, check.
-const files = await pm.media.understand();                 // every asset, in parallel, cached
+const LOOP_EXAMPLE: &str = r#"// Example: understand, assemble, tighten, finish, review.
+const files = await pm.media.understand();
 const talk = files.find((f) => f.transcript && f.video)!;
-const clips = await pm.timeline.assemble([{ media: talk.asset }]);
+await pm.timeline.assemble([{ media: talk.asset }]);
 const pauses = talk.audio!.silences.filter(([s, e]) => e - s > 0.6).map(([s, e]) => [s + 0.15, e - 0.15] as const);
-await pm.timeline.cut(pauses, { words: talk.transcript!.words });   // whole-edit ranges; nothing cut mid-word
-await pm.captions.generate((await pm.layers.list({ type: "video" })).map((c) => c.id), { style: "boxed" });
-await pm.color.grade((await pm.layers.list({ type: "video" })).map((c) => c.id), { look: "cinematic" });
+await pm.timeline.cut(pauses, { words: talk.transcript!.words });
+const clips = (await pm.layers.list({ type: "video" })).map((c) => c.id);
+await pm.captions.generate(clips, { style: "boxed" });
+await pm.color.grade(clips, { look: "cinematic" });
 await pm.text.title("Anne McClain", { kind: "lowerThird", subtitle: "NASA astronaut", at: 4 });
 const music = files.find((f) => f.kind === "audio");
-if (music) await pm.audio.duck(await pm.audio.bed(music.asset));   // music dips under speech
+if (music) await pm.audio.duck(await pm.audio.bed(music.asset));
+await pm.audio.mixLoudness({ target: -16 });
 const review = await pm.review();
-pm.show(...review.findings.flatMap((f) => f.frames));   // look at every problem
+pm.show(...review.findings.flatMap((f) => f.frames));
 const vertical = await pm.compositions.variant({ name: "Vertical", width: 1080, height: 1920 });
 return { findings: review.findings.map((f) => f.message), loudness: review.loudness, vertical };"#;
+
+/// Planned `NotYetBuilt` stubs extracted from `api.d.ts`, served through
+/// `types: ["roadmap"]` / `pm.help("roadmap")` instead of cluttering `overview`.
+pub fn roadmap() -> String {
+    let mut out = String::from(
+        "Planned `pm` capabilities (typed as NotYetBuilt stubs; not yet implemented):\n",
+    );
+    for line in API_DTS.lines() {
+        let trimmed = line.trim();
+        if let Some((_, rest)) = trimmed
+            .strip_prefix("const ")
+            .and_then(|r| r.split_once(": NotYetBuilt<\""))
+        {
+            let desc = rest.strip_suffix("\">;").unwrap_or(rest);
+            let _ = writeln!(out, "  - {desc}");
+        }
+    }
+    out
+}
 
 /// The short start: how to use scripts, every namespace's functions, the
 /// installed catalog with one line each, and a loop.
 pub fn overview(registry: &Registry) -> String {
     let mut out = String::from(
-        "Powermove's `pm` API, for run_script (TypeScript, checked in strict mode first; one that fails the check never runs).\n\
-         Ids are typed: get LayerId/MediaId/CompositionId from reads (pm.layers.list, pm.media.list) or check one with pm.ids.layer(\"…\").\n\
-         Everything a script changes is one Undo step. Reads (probe, waveform, transcribe) can run together with Promise.all.\n\
-         Drill in with types: [\"effects\"], [\"effect:<id>\"], [\"timeline\"], [\"captions\"], [\"commands-raw\"], [\"all\"] (or pm.help(topic) in a script).\n\n",
+        "Powermove `pm` API (strict TypeScript; errors abort before running). One Undo step per script; failures roll back atomically (keepPartial: true opts out). Promise.all runs slow reads together.\n\
+         Drill in: types [\"effects\"|\"effect:<id>\"|\"timeline\"|\"captions\"|\"commands-raw\"|\"roadmap\"|\"all\"] or pm.help(topic).\n\n",
     );
-    // Namespaces, one signature per line (from api.d.ts).
+    // Namespaces, one signature per line (from api.d.ts). NotYetBuilt stubs
+    // live under `pm.help("roadmap")` / `types: ["roadmap"]` instead of here.
     let mut namespace = String::new();
-    let mut planned = vec![];
+    let mut in_const_ns = false;
     for line in API_DTS.lines() {
         let trimmed = line.trim();
-        if let Some((_, what)) = trimmed
-            .strip_prefix("const ")
-            .and_then(|r| r.split_once(": NotYetBuilt<\""))
-        {
-            let name = what.split(['(', ':']).next().unwrap_or(what);
-            planned.push(name.to_owned());
-        } else if let Some(name) = trimmed
+        if trimmed.starts_with("// #topic results") {
+            break;
+        }
+        if trimmed.contains(": NotYetBuilt<") {
+            continue;
+        }
+        if let Some(name) = trimmed
             .strip_prefix("namespace ")
             .and_then(|r| r.strip_suffix(" {"))
         {
+            in_const_ns = false;
             namespace = if line.starts_with("    ") {
                 format!("{}.{name}", namespace.split('.').next().unwrap_or(""))
             } else {
                 name.to_owned()
             };
             let _ = writeln!(out, "pm.{namespace}:");
+        } else if let Some(name) = trimmed
+            .strip_prefix("const ")
+            .and_then(|r| r.strip_suffix(": {"))
+        {
+            in_const_ns = true;
+            namespace = name.to_owned();
+            let _ = writeln!(out, "pm.{namespace}:");
+        } else if in_const_ns && trimmed == "};" {
+            in_const_ns = false;
         } else if let Some(sig) = trimmed.strip_prefix("function ") {
             if line.starts_with("  function") {
                 let _ = writeln!(out, "pm.{sig}");
             } else {
                 let _ = writeln!(out, "  {sig}");
             }
+        } else if in_const_ns
+            && !trimmed.is_empty()
+            && !trimmed.starts_with("//")
+            && !trimmed.starts_with("/*")
+            && !trimmed.starts_with('*')
+            && trimmed.contains('(')
+        {
+            let _ = writeln!(out, "  {trimmed}");
         }
-    }
-    if !planned.is_empty() {
-        let _ = writeln!(
-            out,
-            "Not yet built (its type says what it will be): {}",
-            planned.join(", ")
-        );
     }
     out.push_str("\nInstalled effects by category (pm.effects.describe(id) or types [\"effect:<id>\"] for parameters):\n");
     let effects = registry.data["effects"]
@@ -352,6 +384,7 @@ pub fn topic(registry: &Registry, name: &str) -> Result<String, String> {
     match name {
         "overview" => return Ok(overview(registry)),
         "all" => return Ok(declarations(registry)),
+        "roadmap" => return Ok(roadmap()),
         "registry" | "effects" => {
             return Ok(if name == "effects" {
                 format!(
@@ -402,6 +435,7 @@ pub fn topic(registry: &Registry, name: &str) -> Result<String, String> {
 /// Every named topic.
 pub fn topics() -> Vec<&'static str> {
     let mut out: Vec<&str> = sections().into_iter().map(|(n, _)| n).collect();
+    out.push("roadmap");
     out.push("toolargs");
     out
 }
@@ -436,69 +470,34 @@ pub fn registry(state: &StateSnapshot, project: Option<&str>) -> Registry {
     registry::generate(state, project)
 }
 
-/// The tool's listing: how to use it and the installed catalog in brief.
+/// The tool's listing: short pointer to `types: ["overview"]` (the full
+/// installed catalog lives in `overview` rather than in every `tools/list`).
 pub fn spec_for(registry: &Registry) -> Value {
-    let mut catalog_summary = String::new();
-    let effects = registry.data["effects"]
+    let effect_count = registry.data["effects"]
         .as_array()
-        .cloned()
-        .unwrap_or_default();
-    let mut categories: Vec<&str> = effects
-        .iter()
-        .filter_map(|e| e["category"].as_str())
-        .collect();
-    categories.sort();
-    categories.dedup();
-    for category in categories {
-        let ids: Vec<String> = effects
-            .iter()
-            .filter(|e| e["category"] == category)
-            .map(|e| {
-                format!(
-                    "{} ({})",
-                    e["id"].as_str().unwrap_or(""),
-                    e["description"]
-                        .as_str()
-                        .unwrap_or("")
-                        .trim_end_matches('.')
-                )
-            })
-            .collect();
-        let _ = write!(catalog_summary, " {category}: {}.", ids.join("; "));
-    }
-    let transitions: Vec<&str> = registry.data["transitions"]
+        .map_or(0, Vec::len);
+    let transition_count = registry.data["transitions"]
         .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|t| t["id"].as_str())
-        .collect();
-    let captions: Vec<&str> = registry.data["presets"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|p| p["kind"] == "caption")
-        .filter_map(|p| p["id"].as_str())
-        .collect();
+        .map_or(0, Vec::len);
     json!({
         "name": TOOL,
         "description": format!(
-            "Edit and read the project by running one TypeScript script against the typed `pm` API: the main way to make any change (cuts, layers, effects, colour, keyframes, text, captions, audio, transitions, markers, media, exports, extensions). \
-             The script is type-checked in strict mode first: a wrong name, id kind or parameter is reported with the valid options and nothing runs. Call with types: [\"overview\"] once to read every pm function and the installed catalog; drill in with types: [\"effect:<id>\"] or a namespace. \
-             In the script: `const clips = await pm.layers.list({{ type: \"video\" }}); for (const c of clips) await pm.effects.add(c.id, \"colorWheels\", {{}});` Reads (pm.media.probe/waveform/transcribe) can run together with Promise.all. `text(...)` logs; `return` a small value. No network, files, timers or modules. \
-             Everything the script changes is one Undo step; on an error the result says which calls completed and earlier changes stay applied. Limits: {DEFAULT_SECONDS}s by default (timeoutSeconds up to {MAX_SECONDS}), 64 KB of source, 128 MB of heap, 2000 calls, 16 KB of output. \
-             Look at results with render_frames, media_contact_sheet and sample_media_frames. \
-             Installed effects:{catalog_summary} Transitions: {}. Caption styles: {}.",
-            transitions.join(", "),
-            captions.join(", "),
+            "Edit and read the project by running one TypeScript script against the typed `pm` API: the main way to make any change (cuts, layers, effects, colour, keyframes, text, captions, audio, transitions, markers, media, exports, extensions, panels). \
+             The script is type-checked in strict mode first: a wrong name, id kind or parameter is reported with the valid options and nothing runs. \
+             Call with types: [\"overview\"] once to read every pm function and the full installed catalog ({effect_count} effects, {transition_count} transitions, caption/ease presets, layer types); drill in with types: [\"effect:<id>\"], a namespace, or [\"roadmap\"]. \
+             Reads (pm.media.probe/waveform/transcribe) run in parallel with Promise.all; `pm.show(...)` hands frames back as images; `pm.state` keeps small per-session notes; `text(...)` logs; `return` a small value. No network, files, timers or modules. \
+             Everything the script changes is one Undo step; on a runtime error, timeout or refusal its changes roll back atomically by default (pass keepPartial: true to keep earlier changes). \
+             Limits: {DEFAULT_SECONDS}s by default (timeoutSeconds up to {MAX_SECONDS}), 64 KB of source, 128 MB of heap, 2000 calls, 16 KB of output."
         ),
         "inputSchema": {
             "type": "object",
             "additionalProperties": false,
             "properties": {
                 "script": {"type": "string", "minLength": 1, "maxLength": 65536, "description": "TypeScript: the body of an async function (top-level await and return work)."},
-                "types": {"type": "array", "items": {"type": "string", "minLength": 1, "maxLength": 80}, "minItems": 1, "maxItems": 8, "description": "Instead of running: the declarations of these topics: overview, all, a namespace (project, compositions, layers, timeline, properties, keyframes, effects, color, transitions, presets, text, captions, media, audio, markers, scene3d, exports, commands, extensions, panels, results, commands-raw, registry, toolargs), effect:<id> or transition:<id>."},
+                "types": {"type": "array", "items": {"type": "string", "minLength": 1, "maxLength": 80}, "minItems": 1, "maxItems": 8, "description": "Instead of running: the declarations of these topics: overview, all, roadmap, a namespace (project, compositions, layers, timeline, properties, keyframes, effects, color, transitions, presets, text, captions, media, audio, markers, scene3d, exports, commands, extensions, panels, results, commands-raw, registry, toolargs), effect:<id> or transition:<id>."},
                 "timeoutSeconds": {"type": "integer", "minimum": 1, "maximum": MAX_SECONDS, "description": format!("Wall time limit; default {DEFAULT_SECONDS}.")},
-                "label": {"type": "string", "maxLength": 80, "description": "The Undo step's name."}
+                "label": {"type": "string", "maxLength": 80, "description": "The Undo step's name."},
+                "keepPartial": {"type": "boolean", "default": false, "description": "Keep changes applied before an error instead of rolling back atomically."}
             }
         }
     })

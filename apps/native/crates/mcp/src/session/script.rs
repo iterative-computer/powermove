@@ -11,8 +11,20 @@ use std::time::{Duration, Instant};
 const SCRIPT_WAIT: Duration = Duration::from_secs(5);
 /// The pseudo-call `pm.show` makes: images the script hands back.
 pub const SHOW: &str = "script.show";
+/// The pseudo-call `pm.state` makes: small per-session scratchpad.
+pub const STATE: &str = "script.state";
 /// The most images one script hands back with its result.
 const SHOWN_MAX: usize = 16;
+/// Byte and entry caps for `pm.state`.
+const STATE_MAX_BYTES: usize = 64 * 1024;
+const STATE_MAX_KEYS: usize = 128;
+/// Byte and entry caps for `KEPT_READS` (LRU).
+const KEPT_MAX_BYTES: usize = 32 * 1024 * 1024;
+const KEPT_MAX_ENTRY_BYTES: usize = 8 * 1024 * 1024;
+const KEPT_MAX_ENTRIES: usize = 256;
+/// Byte and entry caps for host-side frame storage during one script run.
+const FRAMES_MAX_BYTES: usize = 64 * 1024 * 1024;
+const FRAMES_MAX_COUNT: usize = 64;
 /// Reads of an asset's own file that are kept: the same file read the same
 /// way answers at once (`pm.media.understand` a second time).
 const KEPT_READS: &[&str] = &[
@@ -21,23 +33,154 @@ const KEPT_READS: &[&str] = &[
     "transcribe_media",
     "sample_media_frames",
 ];
+/// Commands safe to run via `pm.commands.run` inside a script. History
+/// commands (`undo`, `redo`) are excluded because they break Undo squashing.
+pub const SCRIPT_ALLOWED_COMMANDS: &[&str] = &[
+    "transport.play",
+    "transport.pause",
+    "transport.seek",
+    "transport.loop",
+    "workArea.set",
+    "precompose.selection",
+    "composition.new",
+    "footage.interpret",
+    "color.importCdlFile",
+    "color.exportCdlFile",
+];
+
+/// Host-side image store behind opaque frame ids (`frame-1`, …) so raw image
+/// bytes never enter the V8 heap.
+#[derive(Default)]
+pub(crate) struct FrameStore {
+    next: u64,
+    total_bytes: usize,
+    frames: std::collections::HashMap<String, (Value, usize, u64)>,
+}
+impl FrameStore {
+    pub(crate) fn clear(&mut self) {
+        self.frames.clear();
+        self.total_bytes = 0;
+    }
+    pub(crate) fn insert(&mut self, image: Value) -> String {
+        let bytes = image["data"].as_str().map_or(0, str::len)
+            + image["mimeType"].as_str().map_or(0, str::len);
+        self.next += 1;
+        let seq = self.next;
+        let id = format!("frame-{seq}");
+        while (self.frames.len() >= FRAMES_MAX_COUNT
+            || self.total_bytes.saturating_add(bytes) > FRAMES_MAX_BYTES)
+            && !self.frames.is_empty()
+        {
+            let Some(oldest) = self
+                .frames
+                .iter()
+                .min_by_key(|(_, (_, _, s))| *s)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            if let Some((_, old_bytes, _)) = self.frames.remove(&oldest) {
+                self.total_bytes = self.total_bytes.saturating_sub(old_bytes);
+            }
+        }
+        self.total_bytes = self.total_bytes.saturating_add(bytes);
+        self.frames.insert(id.clone(), (image, bytes, seq));
+        id
+    }
+    pub(crate) fn get(&self, id: &str) -> Option<Value> {
+        self.frames.get(id).map(|(v, _, _)| v.clone())
+    }
+}
+
+/// Byte-bounded LRU cache for `KEPT_READS`, shared by MCP and Aero.
+#[derive(Default)]
+struct ReadCache {
+    tick: u64,
+    total_bytes: usize,
+    entries: std::collections::HashMap<String, (Value, usize, u64)>,
+    max_bytes: usize,
+    max_entries: usize,
+}
+impl ReadCache {
+    fn new(max_bytes: usize, max_entries: usize) -> Self {
+        Self {
+            tick: 0,
+            total_bytes: 0,
+            entries: std::collections::HashMap::new(),
+            max_bytes,
+            max_entries,
+        }
+    }
+    fn get(&mut self, key: &str) -> Option<Value> {
+        self.tick += 1;
+        let tick = self.tick;
+        let entry = self.entries.get_mut(key)?;
+        entry.2 = tick;
+        Some(entry.0.clone())
+    }
+    fn insert(&mut self, key: &str, value: &Value) {
+        let bytes = key.len() + value.to_string().len();
+        if bytes > KEPT_MAX_ENTRY_BYTES.min(self.max_bytes) {
+            return;
+        }
+        if let Some((_, old_bytes, _)) = self.entries.remove(key) {
+            self.total_bytes = self.total_bytes.saturating_sub(old_bytes);
+        }
+        while (self.entries.len() >= self.max_entries
+            || self.total_bytes.saturating_add(bytes) > self.max_bytes)
+            && !self.entries.is_empty()
+        {
+            let Some(oldest) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, (_, _, last))| *last)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            if let Some((_, old_bytes, _)) = self.entries.remove(&oldest) {
+                self.total_bytes = self.total_bytes.saturating_sub(old_bytes);
+            }
+        }
+        self.tick += 1;
+        self.total_bytes = self.total_bytes.saturating_add(bytes);
+        self.entries
+            .insert(key.to_owned(), (value.clone(), bytes, self.tick));
+    }
+}
 
 /// Kept reads, by tool, arguments and the asset's file fingerprint.
-fn kept() -> &'static std::sync::Mutex<std::collections::HashMap<String, Value>> {
-    static KEPT: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, Value>>> =
-        std::sync::OnceLock::new();
-    KEPT.get_or_init(Default::default)
+fn kept() -> &'static std::sync::Mutex<ReadCache> {
+    static KEPT: std::sync::OnceLock<std::sync::Mutex<ReadCache>> = std::sync::OnceLock::new();
+    KEPT.get_or_init(|| std::sync::Mutex::new(ReadCache::new(KEPT_MAX_BYTES, KEPT_MAX_ENTRIES)))
 }
 fn keep(key: &str, value: &Value) {
     // Speech still running is not an answer to keep.
     if ["transcribing", "running"].contains(&value["status"].as_str().unwrap_or("")) {
         return;
     }
-    let mut kept = kept().lock().unwrap();
-    if kept.len() >= 512 {
-        kept.clear();
+    kept().lock().unwrap().insert(key, value);
+}
+
+/// Checks `run_command` allowlist inside scripts so history commands (`undo`,
+/// `redo`) and unsafe UI commands cannot run inside a script.
+pub(crate) fn check_script_command(name: &str, args: &Value) -> Result<()> {
+    if name != "run_command" {
+        return Ok(());
     }
-    kept.insert(key.to_owned(), value.clone());
+    let cmd = args["command"].as_str().unwrap_or("");
+    if SCRIPT_ALLOWED_COMMANDS.contains(&cmd) {
+        return Ok(());
+    }
+    let hint = if matches!(cmd, "undo" | "redo") {
+        " History commands break script Undo squashing; use rollback_changes outside a script or let a failed script roll back."
+    } else {
+        ""
+    };
+    Err(Error::invalid(format!(
+        "Command \"{cmd}\" is not allowed inside a script.{hint} Allowed script commands: {}.",
+        SCRIPT_ALLOWED_COMMANDS.join(", ")
+    )))
 }
 
 impl McpSession {
@@ -48,7 +191,7 @@ impl McpSession {
 
     /// The key of a read of an asset's own file that may be kept: the tool,
     /// its arguments and the file's fingerprint. None for anything else.
-    fn read_key(&self, name: &str, args: &Value) -> Option<String> {
+    pub(crate) fn read_key(&self, name: &str, args: &Value) -> Option<String> {
         if !KEPT_READS.contains(&name)
             || args.get("layerId").is_some()
             || args["target"] == "composition"
@@ -66,24 +209,95 @@ impl McpSession {
         Some(format!("{name}\n{fingerprint}\n{args}"))
     }
 
-    /// `pm.show(...)`: images the script hands back with its result.
+    /// `pm.show(...)`: images the script hands back with its result, resolved
+    /// host-side from opaque frame ids (no image bytes ride in the V8 heap).
     pub(crate) fn script_show(&mut self, args: &Value) -> Result<Value> {
-        for image in args["images"].as_array().into_iter().flatten() {
+        let frames = self.script_frames.lock().unwrap();
+        let ids = args["ids"].as_array().ok_or_else(|| {
+            Error::invalid("Show frames that pm.look or pm.media returned.")
+        })?;
+        for id in ids {
             if self.script_shown.len() >= SHOWN_MAX {
                 return Err(Error::invalid(format!(
                     "A script hands back at most {SHOWN_MAX} images."
                 )));
             }
-            let (Some(data), Some(mime)) = (image["data"].as_str(), image["mimeType"].as_str())
-            else {
+            let Some(id) = id.as_str() else {
                 return Err(Error::invalid(
                     "Show frames that pm.look or pm.media returned.",
                 ));
             };
-            self.script_shown
-                .push(json!({"type":"image","data":data,"mimeType":mime}));
+            let Some(image) = frames.get(id) else {
+                return Err(Error::invalid(
+                    "Show frames that pm.look or pm.media returned.",
+                ));
+            };
+            self.script_shown.push(image);
         }
         Ok(json!({"shown": self.script_shown.len()}))
+    }
+
+    /// `pm.state`: small per-session scratchpad persisted between scripts in
+    /// one session, size-bounded and cleared when the session ends.
+    pub(crate) fn script_state_call(&mut self, args: &Value) -> Result<Value> {
+        match args["op"].as_str() {
+            Some("get") => {
+                let key = args["key"]
+                    .as_str()
+                    .ok_or_else(|| Error::invalid("pm.state.get requires a string key."))?;
+                match self.script_state.get(key) {
+                    Some(value) => Ok(json!({"found": true, "value": value})),
+                    None => Ok(json!({"found": false})),
+                }
+            }
+            Some("set") => {
+                let key = args["key"]
+                    .as_str()
+                    .filter(|k| !k.is_empty() && k.len() <= 128)
+                    .ok_or_else(|| {
+                        Error::invalid("pm.state.set requires a nonempty key up to 128 bytes.")
+                    })?;
+                let value = args
+                    .get("value")
+                    .cloned()
+                    .ok_or_else(|| Error::invalid("pm.state.set requires a JSON value."))?;
+                let mut next = self.script_state.clone();
+                next.insert(key.to_owned(), value);
+                if next.len() > STATE_MAX_KEYS {
+                    return Err(Error::invalid(format!(
+                        "pm.state holds at most {STATE_MAX_KEYS} keys."
+                    )));
+                }
+                let size = serde_json::to_string(&next)
+                    .map_err(|e| Error::invalid(e.to_string()))?
+                    .len();
+                if size > STATE_MAX_BYTES {
+                    return Err(Error::invalid(format!(
+                        "pm.state is limited to {} KB (got {} KB).",
+                        STATE_MAX_BYTES / 1024,
+                        (size + 1023) / 1024
+                    )));
+                }
+                self.script_state = next;
+                Ok(json!({"ok": true}))
+            }
+            Some("remove") => {
+                let key = args["key"]
+                    .as_str()
+                    .ok_or_else(|| Error::invalid("pm.state.remove requires a string key."))?;
+                self.script_state.remove(key);
+                Ok(json!({"ok": true}))
+            }
+            Some("keys") => {
+                let keys: Vec<&String> = self.script_state.keys().collect();
+                Ok(json!({"keys": keys}))
+            }
+            Some("clear") => {
+                self.script_state.clear();
+                Ok(json!({"ok": true}))
+            }
+            _ => Err(Error::invalid("Unknown pm.state operation.")),
+        }
     }
 
     /// The script's result as MCP content: its text, then the images it
@@ -104,6 +318,7 @@ impl McpSession {
         call: impl FnMut(&mut Self, &str, Value) -> Result<Value>,
     ) -> Value {
         self.script_shown.clear();
+        self.script_frames.lock().unwrap().clear();
         match self.run_script(args, call) {
             Ok(result) => {
                 let failed = result["ok"] == false;
@@ -113,47 +328,72 @@ impl McpSession {
         }
     }
 
-    /// One of a script's tool calls, as a direct call is answered: Pause is
-    /// checked first, and a write the person's editing holds is settled
-    /// (landed, or dropped at the script's deadline or Stop) before the
-    /// script goes on.
-    pub fn script_call(&mut self, name: &str, args: Value) -> Result<Value> {
+    /// Shared pre-dispatch step for MCP and Aero scripts: handles `pm.show`,
+    /// `pm.state`, command allowlisting, Pause, and the shared `KEPT_READS` LRU
+    /// cache lookup. Returns `Ok(Ok(value))` on a short-circuit/cache hit, or
+    /// `Ok(Err(cache_key))` when the caller should dispatch the host tool.
+    pub(crate) fn script_call_begin(
+        &mut self,
+        name: &str,
+        args: &Value,
+    ) -> Result<std::result::Result<Value, Option<String>>> {
         if name == SHOW {
-            return self.script_show(&args);
+            return self.script_show(args).map(Ok);
         }
+        if name == STATE {
+            return self.script_state_call(args).map(Ok);
+        }
+        check_script_command(name, args)?;
         self.wait_for_pause()?;
-        let key = self.read_key(name, &args);
+        let key = self.read_key(name, args);
         if let Some(found) = key
             .as_ref()
-            .and_then(|key| kept().lock().unwrap().get(key).cloned())
+            .and_then(|key| kept().lock().unwrap().get(key))
         {
-            return Ok(found);
+            return Ok(Ok(found));
         }
-        let result = self.dispatch(name, &args)?;
+        Ok(Err(key))
+    }
+
+    /// Shared post-dispatch step for MCP and Aero scripts: settles held writes
+    /// and inserts cacheable reads into the shared `KEPT_READS` LRU cache.
+    pub(crate) fn script_call_end(&mut self, key: Option<String>, result: Value) -> Value {
         let result = self.settle_hold().unwrap_or(result);
         if let Some(key) = key {
             keep(&key, &result);
         }
-        Ok(result)
+        result
     }
 
-    /// A script's parallel read (probe, waveform, transcription): checked
-    /// exactly as a direct call is, then handed back as work to run off this
-    /// thread. A tool that answers at once is a job holding its answer.
-    pub fn script_start(&mut self, name: &str, args: Value) -> Result<pm_runtime_v8::Job> {
+    /// Shared parallel-read pre-dispatch step for MCP and Aero scripts.
+    pub(crate) fn script_start_begin(
+        &mut self,
+        name: &str,
+        args: &Value,
+    ) -> Result<std::result::Result<pm_runtime_v8::Job, Option<String>>> {
         self.wait_for_pause()?;
-        let key = self.read_key(name, &args);
+        let frames = self.script_frames.clone();
+        let key = self.read_key(name, args);
         if let Some(found) = key
             .as_ref()
-            .and_then(|key| kept().lock().unwrap().get(key).cloned())
+            .and_then(|key| kept().lock().unwrap().get(key))
         {
-            let value = script_value(found);
-            return Ok(Box::new(move || Ok(value)));
+            let value = script_value_with_frames(found, &frames);
+            return Ok(Ok(Box::new(move || Ok(value))));
         }
         self.defer_reads = true;
-        let result = self.dispatch(name, &args);
+        Ok(Err(key))
+    }
+
+    /// Shared parallel-read post-dispatch step for MCP and Aero scripts.
+    pub(crate) fn script_start_end(
+        &mut self,
+        key: Option<String>,
+        result: Result<Value>,
+    ) -> Result<pm_runtime_v8::Job> {
         self.defer_reads = false;
         let deferred = self.deferred.take();
+        let frames = self.script_frames.clone();
         let value = result?;
         Ok(match deferred {
             Some(job) => Box::new(move || {
@@ -163,17 +403,44 @@ impl McpSession {
                             keep(key, value);
                         }
                     })
-                    .map(script_value)
+                    .map(|v| script_value_with_frames(v, &frames))
                     .map_err(|e| e.message)
             }),
             None => {
                 if let Some(key) = &key {
                     keep(key, &value);
                 }
-                let value = script_value(value);
+                let value = script_value_with_frames(value, &frames);
                 Box::new(move || Ok(value))
             }
         })
+    }
+
+    /// One of a script's tool calls, as a direct call is answered: Pause is
+    /// checked first, and a write the person's editing holds is settled
+    /// (landed, or dropped at the script's deadline or Stop) before the
+    /// script goes on.
+    pub fn script_call(&mut self, name: &str, args: Value) -> Result<Value> {
+        match self.script_call_begin(name, &args)? {
+            Ok(hit) => Ok(hit),
+            Err(key) => {
+                let result = self.dispatch(name, &args)?;
+                Ok(self.script_call_end(key, result))
+            }
+        }
+    }
+
+    /// A script's parallel read (probe, waveform, transcription): checked
+    /// exactly as a direct call is, then handed back as work to run off this
+    /// thread. A tool that answers at once is a job holding its answer.
+    pub fn script_start(&mut self, name: &str, args: Value) -> Result<pm_runtime_v8::Job> {
+        match self.script_start_begin(name, &args)? {
+            Ok(hit) => Ok(hit),
+            Err(key) => {
+                let result = self.dispatch(name, &args);
+                self.script_start_end(key, result)
+            }
+        }
     }
 
     /// Waits out a held write: its outcome, or none when nothing was held.
@@ -272,6 +539,14 @@ impl McpSession {
             .as_str()
             .ok_or_else(|| Error::invalid("Pass script, or types to read declarations."))?
             .to_owned();
+        // Check the session is active BEFORE starting the type-check worker.
+        let session = self
+            .active
+            .as_ref()
+            .ok_or_else(|| Error::invalid("Call start_session before using Powermove tools."))?;
+        let (project, document) = (session.project.clone(), session.document);
+        let had_transaction = session.transaction.is_some();
+        let before_tx_changed = session.transaction.as_ref().is_some_and(|t| t.changed);
         let wrapped = format!("async function __main() {{{source}\n}}");
         let started = Instant::now();
         let found = pm_runtime_v8::type_check(&script::declarations(&registry), &wrapped)
@@ -286,12 +561,8 @@ impl McpSession {
             .filter(|label| !label.is_empty())
             .unwrap_or("Run script")
             .to_owned();
-        let session = self
-            .active
-            .as_ref()
-            .ok_or_else(|| Error::invalid("Call start_session before using Powermove tools."))?;
-        let (project, document) = (session.project.clone(), session.document);
-        let had_transaction = session.transaction.is_some();
+        let keep_partial = args["keepPartial"] == true;
+        let before_state = self.script_state.clone();
         let start = match &project {
             Some(id) => {
                 let mut host = Automation::fenced(&self.host, document)?;
@@ -317,6 +588,7 @@ impl McpSession {
         });
         let wall = Duration::from_secs(args["timeoutSeconds"].as_u64().unwrap_or(DEFAULT_SECONDS));
         self.script_deadline = Some(Instant::now() + wall);
+        self.script_frames.lock().unwrap().clear();
         Ok(Plan::Run(Script {
             source,
             api: ScriptApi {
@@ -325,10 +597,14 @@ impl McpSession {
             },
             checked_ms,
             label,
+            keep_partial,
             project,
             document,
             had_transaction,
+            before_tx_changed,
+            before_state,
             start,
+            frames: self.script_frames.clone(),
             limits: ScriptLimits {
                 wall,
                 ..ScriptLimits::default()
@@ -337,15 +613,45 @@ impl McpSession {
         }))
     }
 
-    /// Makes everything the script changed one Undo step, and reports.
+    /// Attempts atomic rollback of a squashed script Undo step when no other
+    /// writer edited concurrently. Returns true if the project was restored.
+    pub(crate) fn undo_script_step(
+        &mut self,
+        project: &str,
+        document: Option<u64>,
+        before_tx_changed: bool,
+        before_state: &std::collections::BTreeMap<String, Value>,
+    ) -> Result<bool> {
+        let mut host = Automation::fenced(&self.host, document)?;
+        let ack = host.undo(project, Origin::Mcp, self.writer)?;
+        let revision = ack.revision;
+        drop(host);
+        if let Some(session) = self.active.as_mut() {
+            session.baseline = revision;
+            session.observed_revision = revision;
+            if let Some(tx) = session.transaction.as_mut() {
+                tx.revision = revision;
+                tx.changed = before_tx_changed;
+            }
+        }
+        self.script_state = before_state.clone();
+        Ok(true)
+    }
+
+    /// Makes everything the script changed one Undo step (or rolls it back
+    /// atomically on failure unless `keepPartial: true`), and reports.
     pub(crate) fn settle_script(&mut self, script: Script, run: ScriptRun) -> Result<Value> {
         // Nothing the script asked for lands after it: a write still held
         // is dropped now.
         self.script_deadline = Some(Instant::now());
         self.settle_hold();
         self.script_deadline = None;
+        self.script_frames.lock().unwrap().clear();
         let mut changed = false;
+        let mut rolled_back = false;
+        let mut rollback_blocked = false;
         let mut grouping = Grouping::None;
+        let failed = run.failure.is_some();
         if let (Some(id), Some((mark, before))) = (&script.project, script.start) {
             let mut host = Automation::fenced(&self.host, script.document)?;
             let now = host.revision(id)?;
@@ -363,14 +669,42 @@ impl McpSession {
                     (Some(_), _) => Grouping::Under,
                 };
                 drop(host);
-                if !script.had_transaction
+                if failed && !script.keep_partial {
+                    if grouping == Grouping::One
+                        && self
+                            .undo_script_step(
+                                id,
+                                script.document,
+                                script.before_tx_changed,
+                                &script.before_state,
+                            )
+                            .unwrap_or(false)
+                    {
+                        changed = false;
+                        rolled_back = true;
+                        self.script_shown.clear();
+                    } else {
+                        rollback_blocked = true;
+                    }
+                } else if !script.had_transaction
                     && let Some(tx) = self.active.as_mut().and_then(|s| s.transaction.as_mut())
                 {
                     tx.label = script.label.clone();
                 }
             }
         }
-        let mut result = outcome(run, changed, grouping, &script.label);
+        if failed && !script.keep_partial && !changed {
+            self.script_state = script.before_state;
+        }
+        let mut result = outcome(
+            run,
+            changed,
+            rolled_back,
+            rollback_blocked,
+            script.keep_partial,
+            grouping,
+            &script.label,
+        );
         result["typeCheckMs"] = json!(script.checked_ms);
         Ok(result)
     }
@@ -393,7 +727,7 @@ fn type_errors(found: &[pm_runtime_v8::Diagnostic], checked_ms: u64) -> Value {
         .collect();
     json!({"ok": false, "error": format!("The script did not type-check:\n{}", errors.join("\n")),
         "note": "Nothing ran. Fix these and run again; types: [\"overview\"] lists every pm function, effect and preset.",
-        "calls": "none", "changed": false, "typeCheckMs": checked_ms})
+        "calls": "none", "trace": [], "changed": false, "typeCheckMs": checked_ms})
 }
 
 /// How the script's changes ended up in the Undo history.
@@ -418,11 +752,15 @@ pub(crate) struct Script {
     source: String,
     api: ScriptApi,
     checked_ms: u64,
-    label: String,
-    project: Option<String>,
-    document: Option<u64>,
+    pub(crate) label: String,
+    pub(crate) keep_partial: bool,
+    pub(crate) project: Option<String>,
+    pub(crate) document: Option<u64>,
     had_transaction: bool,
+    pub(crate) before_tx_changed: bool,
+    pub(crate) before_state: std::collections::BTreeMap<String, Value>,
     start: Option<(ActorHistoryMark, u64)>,
+    frames: Arc<Mutex<FrameStore>>,
     limits: ScriptLimits,
     stop: Option<Box<dyn Fn() -> bool + Send>>,
 }
@@ -432,7 +770,10 @@ impl Script {
         call: &mut pm_runtime_v8::Call<'_>,
         start: &mut pm_runtime_v8::Start<'_>,
     ) -> ScriptRun {
-        let mut data = |name: &str, args: Value| call(name, args).map(script_value);
+        let frames = self.frames.clone();
+        let mut data = |name: &str, args: Value| {
+            call(name, args).map(|v| script_value_with_frames(v, &frames))
+        };
         pm_runtime_v8::run_script(
             &self.source,
             &self.api,
@@ -446,20 +787,30 @@ impl Script {
 
 /// What a script gets back: media tools answer with MCP content parts
 /// (`[{type:"text",text:"{…}"}, {type:"image",…}]`); a script gets the data in
-/// the text part, with the images under `__images` (the pm library turns
-/// them into frame handles a script can `pm.show`).
-pub(crate) fn script_value(value: Value) -> Value {
+/// the text part, and each image is stored host-side behind an opaque id so no
+/// raw image bytes enter the V8 heap.
+pub(crate) fn script_value_with_frames(value: Value, frames: &Arc<Mutex<FrameStore>>) -> Value {
     let Some(parts) = value
         .as_array()
         .filter(|parts| !parts.is_empty() && parts.iter().all(|part| part["type"].is_string()))
     else {
         return value;
     };
+    let mut store = frames.lock().unwrap();
     let images: Vec<Value> = parts
         .iter()
         .filter(|part| part["type"] == "image")
-        .map(|part| json!({"data": part["data"], "mimeType": part["mimeType"]}))
+        .map(|part| {
+            let mime = part["mimeType"].as_str().unwrap_or("image/png");
+            let id = store.insert(json!({
+                "type": "image",
+                "data": part["data"],
+                "mimeType": mime
+            }));
+            json!({"id": id, "mimeType": mime})
+        })
         .collect();
+    drop(store);
     let texts: Vec<&str> = parts
         .iter()
         .filter_map(|part| part["text"].as_str())
@@ -474,7 +825,36 @@ pub(crate) fn script_value(value: Value) -> Value {
     data
 }
 
-fn outcome(run: ScriptRun, changed: bool, grouping: Grouping, label: &str) -> Value {
+fn trace_json(trace: &[pm_runtime_v8::ScriptCallRecord]) -> Vec<Value> {
+    trace
+        .iter()
+        .map(|c| {
+            let mut row = json!({
+                "index": c.index,
+                "tool": c.tool,
+                "op": c.op,
+                "label": c.label,
+                "ok": c.ok,
+                "durationMs": c.duration_ms,
+                "argsShape": c.args_shape,
+            });
+            if let Some(error) = &c.error {
+                row["error"] = json!(error);
+            }
+            row
+        })
+        .collect()
+}
+
+fn outcome(
+    run: ScriptRun,
+    changed: bool,
+    rolled_back: bool,
+    rollback_blocked: bool,
+    keep_partial: bool,
+    grouping: Grouping,
+    label: &str,
+) -> Value {
     let mut result = json!({"ok": run.failure.is_none()});
     if let Some(value) = &run.value {
         result["value"] = serde_json::from_str(value).unwrap_or_else(|_| json!(value));
@@ -486,7 +866,11 @@ fn outcome(run: ScriptRun, changed: bool, grouping: Grouping, label: &str) -> Va
         result["truncated"] = json!(true);
     }
     result["calls"] = json!(summary(&run.calls));
+    result["trace"] = json!(trace_json(&run.trace));
     result["changed"] = json!(changed);
+    if rolled_back {
+        result["rolledBack"] = json!(true);
+    }
     let undo = match grouping {
         Grouping::One => format!("One Undo step: Agent · {label}."),
         Grouping::Under => format!("One Undo step (Agent · {label}), under a later edit."),
@@ -498,8 +882,30 @@ fn outcome(run: ScriptRun, changed: bool, grouping: Grouping, label: &str) -> Va
     }
     if let Some(failure) = &run.failure {
         result["error"] = json!(failure.to_string());
+        if let Some(bad) = run.trace.iter().rev().find(|c| !c.ok) {
+            result["failedCall"] = json!({
+                "index": bad.index,
+                "tool": bad.tool,
+                "op": bad.op,
+                "label": bad.label,
+                "argsShape": bad.args_shape,
+                "error": bad.error,
+            });
+        }
         if matches!(failure, ScriptFailure::Compile(_)) {
             result["note"] = json!("Nothing ran.");
+        } else if rolled_back {
+            result["note"] = json!(
+                "The script failed, so its changes were rolled back atomically. Pass keepPartial: true to keep earlier changes on an error."
+            );
+        } else if rollback_blocked {
+            result["note"] = json!(
+                "Another edit landed while the script ran, so its earlier changes could not be rolled back automatically (see undo). Read the project before retrying."
+            );
+        } else if changed && keep_partial {
+            result["note"] = json!(
+                "Changes made before the error stay applied (keepPartial: true; see undo). Read the project before retrying."
+            );
         } else if changed {
             result["note"] = json!(
                 "Changes made before the error stay applied (see undo). Read the project before retrying."
@@ -717,20 +1123,30 @@ mod tests {
     }
 
     #[test]
-    fn a_throw_reports_what_completed_and_keeps_it_as_one_step() {
+    fn a_throw_rolls_back_atomically_by_default_and_keep_partial_opts_in() {
         let f = Fixture::new();
         let mut session = f.session("project");
-        let ran = session.call(
-            script::TOOL,
-            json!({"script":"await pm.layers.add('solid');\nawait pm.layers.add('solid');\ntext('two added');\nthrow new Error('stop here');"}),
-        );
+        let throwing = "await pm.layers.add('solid');\nawait pm.layers.add('solid');\ntext('two added');\nthrow new Error('stop here');";
+        // Default: atomic rollback to before the script started.
+        let ran = session.call(script::TOOL, json!({"script": throwing}));
         assert_eq!(ran["isError"], true);
         let out = result(&ran);
         assert_eq!(out["error"], "Line 4: Error: stop here");
         assert_eq!(out["text"], "two added");
         assert_eq!(out["calls"], "apply_commands ×2");
-        assert_eq!(out["changed"], true);
-        assert!(out["note"].as_str().unwrap().contains("stay applied"));
+        assert_eq!(out["changed"], false, "{out}");
+        assert_eq!(out["rolledBack"], true, "{out}");
+        assert!(out["note"].as_str().unwrap().contains("rolled back"), "{out}");
+        assert_eq!(f.layers(), 0, "failed script rolled back atomically");
+        // Opt-in keepPartial: true preserves earlier changes as one Undo step.
+        let kept = session.call(
+            script::TOOL,
+            json!({"script": throwing, "keepPartial": true}),
+        );
+        assert_eq!(kept["isError"], true);
+        let out = result(&kept);
+        assert_eq!(out["changed"], true, "{out}");
+        assert!(out["note"].as_str().unwrap().contains("keepPartial: true"), "{out}");
         assert!(out["undo"].as_str().unwrap().starts_with("One Undo step"));
         assert_eq!(f.layers(), 2);
         f.host
@@ -903,22 +1319,24 @@ mod tests {
         );
     }
 
-    /// pm.compositions.use points every later read and edit at another
-    /// composition without opening it; null goes back.
+    /// pm.compositions.with points a scoped handle at another composition
+    /// without opening it and is safe under Promise.all.
     #[test]
-    fn a_script_works_inside_another_composition_with_use() {
+    fn a_script_works_inside_another_composition_with_scoped_handle() {
         let f = Fixture::new();
         let mut session = f.session("project");
         let ran = session.call(
             script::TOOL,
-            json!({"script":"const v = await pm.compositions.add({ name: 'Vertical', width: 1080, height: 1920 });\npm.compositions.use(v);\nawait pm.layers.add('solid', { name: 'In vertical' });\nconst inside = (await pm.layers.list()).map((l) => l.name);\nconst size = (await pm.project.state()).composition.height;\npm.compositions.use(null);\nreturn { inside, size, open: (await pm.layers.list()).length, all: (await pm.compositions.list()).length };"}),
+            json!({"script":"const v = await pm.compositions.add({ name: 'Vertical', width: 1080, height: 1920 });\nconst s = await pm.compositions.add({ name: 'Square', width: 1080, height: 1080 });\nconst [vert, sq] = await Promise.all([\n  pm.compositions.with(v, async (p) => {\n    await p.layers.add('solid', { name: 'In vertical' });\n    return { inside: (await p.layers.list()).map((l) => l.name), size: (await p.project.state()).composition.height };\n  }),\n  pm.compositions.with(s, async (p) => {\n    await p.layers.add('solid', { name: 'In square' });\n    return { inside: (await p.layers.list()).map((l) => l.name), size: (await p.project.state()).composition.height };\n  }),\n]);\nreturn { vert, sq, open: (await pm.layers.list()).length, all: (await pm.compositions.list()).length };"}),
         );
         assert_eq!(ran["isError"], false, "{ran}");
         let out = result(&ran);
-        assert_eq!(out["value"]["inside"], json!(["In vertical"]), "{out}");
-        assert_eq!(out["value"]["size"], 1920, "{out}");
+        assert_eq!(out["value"]["vert"]["inside"], json!(["In vertical"]), "{out}");
+        assert_eq!(out["value"]["vert"]["size"], 1920, "{out}");
+        assert_eq!(out["value"]["sq"]["inside"], json!(["In square"]), "{out}");
+        assert_eq!(out["value"]["sq"]["size"], 1080, "{out}");
         assert_eq!(out["value"]["open"], 0, "{out}");
-        assert_eq!(out["value"]["all"], 2, "{out}");
+        assert_eq!(out["value"]["all"], 3, "{out}");
     }
 
     /// Keyframe times are composition seconds, on a layer that starts late.
@@ -1062,13 +1480,24 @@ mod tests {
 
     #[test]
     fn media_results_reach_scripts_as_their_data() {
+        let frames = Arc::new(Mutex::new(FrameStore::default()));
         let parts = json!([{"type":"text","text":"{\"silences\":[[1,2]]}"},{"type":"image","data":"x","mimeType":"image/png"}]);
+        let value = script_value_with_frames(parts, &frames);
         assert_eq!(
-            script_value(parts),
-            json!({"silences":[[1,2]],"__images":[{"data":"x","mimeType":"image/png"}]})
+            value,
+            json!({"silences":[[1,2]],"__images":[{"id":"frame-1","mimeType":"image/png"}]})
         );
-        assert_eq!(script_value(json!([1, 2])), json!([1, 2]));
-        assert_eq!(script_value(json!({"layers":[]})), json!({"layers":[]}));
+        // Raw image bytes stay host-side, never in the script's value.
+        assert!(!value.to_string().contains("\"data\":\"x\""));
+        assert_eq!(
+            frames.lock().unwrap().get("frame-1"),
+            Some(json!({"type":"image","data":"x","mimeType":"image/png"}))
+        );
+        assert_eq!(script_value_with_frames(json!([1, 2]), &frames), json!([1, 2]));
+        assert_eq!(
+            script_value_with_frames(json!({"layers":[]}), &frames),
+            json!({"layers":[]})
+        );
     }
 
     #[test]

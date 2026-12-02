@@ -54,6 +54,12 @@ pub struct Tools {
     plan: Vec<PlanItem>,
     stage_path: PathBuf,
     halt: Arc<AtomicBool>,
+    /// True while a script is executing: edits skip per-edit `check_project`
+    /// and check once when the script commits.
+    in_script: bool,
+    /// Pre-script `check_project` baselines per composition touched by the
+    /// running script: (findings_before, stride).
+    script_baselines: BTreeMap<String, (Value, Option<usize>)>,
     /// Runs between an edit's write and its check (tests: a competing
     /// writer, a project closed mid-edit).
     #[cfg(test)]
@@ -171,6 +177,8 @@ impl Tools {
             plan,
             stage_path,
             halt: Arc::new(AtomicBool::new(false)),
+            in_script: false,
+            script_baselines: BTreeMap::new(),
             #[cfg(test)]
             after_write: None,
             #[cfg(test)]
@@ -284,6 +292,14 @@ impl Tools {
         if op == "effects" {
             return self.effects(args);
         }
+        if op == "memory"
+            && args["operation"].as_str().unwrap_or("list") != "list"
+            && self.access == pm_agents::Access::Editor
+        {
+            return Err(Error::invalid(
+                "This tool is outside this run's Access. Ask the user to change Access and start a new turn.",
+            ));
+        }
         let backing = route("project", op)?;
         // A view reads the document in several steps while the editor may
         // write. Its data belongs to a revision only when the revision is
@@ -327,7 +343,10 @@ impl Tools {
 
     fn edit(&mut self, mut input: Input<'_>) -> Result<Value> {
         let mut backing = route("edit", input.op)?;
-        let media = matches!(input.op, "import" | "update_svg");
+        let media = matches!(
+            input.op,
+            "import" | "import_asset" | "replace_media" | "manage_media" | "update_svg"
+        );
         let mut captions = None;
         if input.revision.is_some() && input.op == "captions" {
             // Transcription runs before the edit: only the finished captions
@@ -357,6 +376,54 @@ impl Tools {
                     "The project changed from revision {expected} to {actual}. Read its current state and retry."
                 )));
             }
+        }
+        // Inside a script: capture each touched composition's pre-script check
+        // baseline once, apply the edit without mid-script `check_project`
+        // aborts (valid intermediate states like `assemble` stay alive), and
+        // run `check_project` once when the script commits.
+        if self.in_script {
+            let comp = self.target(&input.args)?;
+            if self.check_edits && !self.script_baselines.contains_key(&comp) {
+                let before = match self.findings(&comp, self.own.get(&comp).and_then(|own| own.stride)) {
+                    Ok(before) => before,
+                    Err(error) if error.code == "revision_conflict" => return Err(error),
+                    Err(_) => return Err(Error::invalid(UNCHECKED)),
+                };
+                let stride = before["sampledEveryFrames"].as_u64().map(|s| s as usize);
+                self.script_baselines.insert(comp, (before, stride));
+            }
+            self.halted()?;
+            self.session.aero_revision = Some(expected);
+            let edit = self.session.dispatch(backing, &input.args);
+            self.session.aero_revision = None;
+            #[cfg(test)]
+            if let Some(hook) = self.after_write.as_mut() {
+                hook(&self.session.host);
+            }
+            let mut result = edit?;
+            if result["results"]
+                .as_array()
+                .is_some_and(|items| items.iter().any(|item| item["ok"] == false))
+            {
+                return Err(Error::invalid(format!(
+                    "The edit could not apply every command. Read the tool errors and retry: {}.",
+                    result["results"]
+                )));
+            }
+            let revision = Automation::fenced(&self.session.host, document)?.revision(&self.project)?;
+            if let Some(active) = self.session.active.as_mut() {
+                active.baseline = revision;
+                active.committed |= revision != expected;
+            }
+            self.undo_safe &= expected == self.own_revision;
+            self.own_revision = revision;
+            result["revision"] = json!(revision);
+            if let (Some(Value::Object(done)), Some(fields)) =
+                (captions, result.as_object_mut())
+            {
+                fields.extend(done);
+            }
+            return Ok(result);
         }
         // The composition the edit lands in, and its findings right before
         // the write: an edit is answerable only for what it changes there.
@@ -686,9 +753,9 @@ impl Tools {
         out
     }
 
-    /// `script`: the script's `pm.<tool>` calls run as the Aero ops they
-    /// name, through [`Tools::call`], so each is permitted, revision-checked
-    /// and project-checked as that op is; the whole script is one Undo step.
+    /// `script`: shares the script runner and `KEPT_READS` LRU cache with MCP,
+    /// routes every call through Aero's permissions and revision checks, and
+    /// runs `check_project` once when the script commits (never per edit).
     fn script(
         &mut self,
         op: &str,
@@ -728,21 +795,21 @@ impl Tools {
                 super::script::Plan::Answer(value) => return Ok(value),
                 super::script::Plan::Run(script) => script,
             };
-        // What the script's edits reported (the project check's warnings and
-        // problems, the times to look at) goes back with its result, as a
-        // direct edit's would.
-        let reported = std::cell::RefCell::new(serde_json::Map::new());
+        let keep_partial = script.keep_partial;
+        let before_tx_changed = script.before_tx_changed;
+        let before_state = script.before_state.clone();
+        let script_doc = script.document;
         self.session.script_shown.clear();
+        self.script_baselines.clear();
+        self.in_script = true;
         let shared = std::cell::RefCell::new((&mut *self, &mut planned, approve));
         let run = script.run(
             &mut |name, args| {
                 let mut held = shared.borrow_mut();
                 let (tools, planned, approve) = &mut *held;
-                let result = tools.script_call(name, args, planned, &mut **approve);
-                if let Ok(result) = &result {
-                    gather(&mut reported.borrow_mut(), result);
-                }
-                result.map_err(|error| error.message)
+                tools
+                    .script_call(name, args, planned, &mut **approve)
+                    .map_err(|error| error.message)
             },
             &mut |name, args| {
                 let mut held = shared.borrow_mut();
@@ -752,14 +819,102 @@ impl Tools {
                     .map_err(|error| error.message)
             },
         );
+        self.in_script = false;
+        let baselines = std::mem::take(&mut self.script_baselines);
         let mut result = self.session.settle_script(script, run)?;
-        for (key, value) in reported.into_inner() {
-            result[key] = value;
+        if let Ok(host) = Automation::fenced(&self.session.host, script_doc)
+            && let Ok(rev) = host.revision(&self.project)
+        {
+            self.own_revision = rev;
         }
-        // A failed script is a failed tool call, with what completed.
+        // A failed script is a failed tool call (already rolled back atomically
+        // unless keepPartial: true).
         if result["ok"] == false {
             self.session.script_shown.clear();
             return Err(Error::invalid(result.to_string()));
+        }
+        // Run `check_project` ONCE on commit for every composition the script
+        // edited, never mid-script.
+        if result["changed"] == true && self.check_edits && !baselines.is_empty() {
+            let open_comp = Automation::fenced(&self.session.host, script_doc)
+                .ok()
+                .and_then(|host| host.original_view(&self.project).ok())
+                .map(|v| v.snapshot.render_comp());
+            let mut reported = serde_json::Map::new();
+            let mut commit_errors = Vec::new();
+            let mut next_own: Vec<(String, Option<usize>, Vec<Value>)> = Vec::new();
+            for (comp, (before, stride)) in &baselines {
+                let after = match self.findings(comp, *stride) {
+                    Ok(after) => after,
+                    Err(_) => {
+                        if open_comp.as_deref() == Some(comp.as_str()) {
+                            commit_errors.push(json!({"code":"unchecked","severity":"error","message":UNCHECKED}));
+                        }
+                        continue;
+                    }
+                };
+                let added = introduced(before, &after);
+                let errors: Vec<Value> = added
+                    .iter()
+                    .filter(|issue| issue["severity"] == "error")
+                    .cloned()
+                    .collect();
+                let is_open = open_comp.as_deref() == Some(comp.as_str());
+                if !errors.is_empty() && is_open && !keep_partial {
+                    commit_errors.extend(errors);
+                } else {
+                    if !errors.is_empty() {
+                        gather(
+                            &mut reported,
+                            &json!({"problems": errors, "note": KEPT_WITH_PROBLEMS}),
+                        );
+                    }
+                    let mut own: Vec<_> = self
+                        .own
+                        .get(comp)
+                        .into_iter()
+                        .flat_map(|own| &own.issues)
+                        .filter_map(|issue| present(issue, &after))
+                        .collect();
+                    merge(&mut own, added);
+                    let warnings: Vec<_> = own
+                        .iter()
+                        .filter(|issue| issue["severity"] != "error")
+                        .cloned()
+                        .collect();
+                    gather(
+                        &mut reported,
+                        &json!({"warnings": warnings, "checkFrames": [self.active().map(|a| a.time).unwrap_or(0.)]}),
+                    );
+                    next_own.push((comp.clone(), *stride, own));
+                }
+            }
+            if !commit_errors.is_empty() {
+                let _ = self.session.undo_script_step(
+                    &self.project,
+                    script_doc,
+                    before_tx_changed,
+                    &before_state,
+                );
+                if let Ok(host) = Automation::fenced(&self.session.host, script_doc)
+                    && let Ok(rev) = host.revision(&self.project)
+                {
+                    self.own_revision = rev;
+                }
+                self.session.script_shown.clear();
+                return Err(Error::invalid(format!(
+                    "Project check failed. Fix these issues before retrying: {}",
+                    json!(commit_errors)
+                )));
+            }
+            for (comp, stride, issues) in next_own {
+                let entry = self.own.entry(comp).or_default();
+                entry.stride = entry.stride.or(stride);
+                entry.issues = issues;
+            }
+            for (key, value) in reported {
+                result[key] = value;
+            }
         }
         // Images the script showed come back as images (Aero stores each as
         // a handle the model views).
@@ -780,52 +935,42 @@ impl Tools {
         if let Some(hook) = self.before_script_call.as_mut() {
             hook(&self.session.host);
         }
-        if name == super::script::SHOW {
-            return self.session.script_show(&args);
-        }
+        let cache_key = match self.session.script_call_begin(name, &args)? {
+            Ok(hit) => return Ok(hit),
+            Err(key) => key,
+        };
         let Some((tool, op)) = script_route(name) else {
             return Err(Error::invalid(format!("Aero scripts can't call {name}.")));
         };
         let revision = if tool == "edit" { *planned } else { None };
         let input = json!({"op": op, "revision": revision, "args": args}).to_string();
-        let mut result = Tools::call(self, tool, &input, approve)?;
-        if let Some(settled) = self.session.settle_hold() {
-            result = settled;
-        }
+        let result = Tools::call(self, tool, &input, approve)?;
+        let result = self.session.script_call_end(cache_key, result);
         if let Some(revision) = result["revision"].as_u64() {
             *planned = Some(revision);
         }
         Ok(result)
     }
 
-    /// A script's parallel read, as the op it names: checked now, run off
-    /// this thread (see [`McpSession::script_start`]).
+    /// A script's parallel read, as the op it names: shares `KEPT_READS` LRU
+    /// cache and host-side frame registration with MCP.
     fn script_start(
         &mut self,
         name: &str,
         args: Value,
         approve: &mut dyn FnMut(&str) -> bool,
     ) -> Result<pm_runtime_v8::Job> {
+        let cache_key = match self.session.script_start_begin(name, &args)? {
+            Ok(hit) => return Ok(hit),
+            Err(key) => key,
+        };
         let Some((tool, op)) = script_route(name) else {
+            self.session.defer_reads = false;
             return Err(Error::invalid(format!("Aero scripts can't call {name}.")));
         };
         let input = json!({"op": op, "args": args}).to_string();
-        self.session.defer_reads = true;
         let result = Tools::call(self, tool, &input, approve);
-        self.session.defer_reads = false;
-        let deferred = self.session.deferred.take();
-        let value = result?;
-        Ok(match deferred {
-            Some(job) => Box::new(move || {
-                job()
-                    .map(crate::session::script_value)
-                    .map_err(|e| e.message)
-            }),
-            None => {
-                let value = crate::session::script_value(value);
-                Box::new(move || Ok(value))
-            }
-        })
+        self.session.script_start_end(cache_key, result)
     }
 
     /// `project effects`: the effects `add_effect` takes, by id, label and
@@ -1275,12 +1420,17 @@ pub(crate) const ROUTES: &[(&str, &str, &str)] = &[
     ("project", "media", "list_media"),
     ("project", "check", "check_project"),
     ("project", "scene", "get_3d_scene"),
+    ("project", "memory", "project_memory"),
+    ("project", "commands", "list_commands"),
     ("edit", "commands", "apply_commands"),
     ("edit", "strips", "edit_layer_strips"),
     ("edit", "video", "edit_video"),
     ("edit", "3d", "edit_3d"),
     ("edit", "selection", "select_layers"),
     ("edit", "import", "import_media_to_timeline"),
+    ("edit", "import_asset", "import_media"),
+    ("edit", "replace_media", "replace_media"),
+    ("edit", "manage_media", "manage_media"),
     ("edit", "update_svg", "update_svg_from_file"),
     ("edit", "captions", "generate_captions"),
     ("edit", "command", "run_command"),
@@ -1295,16 +1445,33 @@ pub(crate) const ROUTES: &[(&str, &str, &str)] = &[
     ("export", "video", "export_video"),
     ("export", "status", "export_status"),
     ("export", "captions", "export_captions"),
+    ("export", "project", "export_project"),
     ("panel", "open", "open_panel"),
     ("panel", "read", "get_panel_state"),
     ("panel", "interact", "interact_panel"),
     ("panel", "capture", "capture_panel"),
     ("panel", "begin", "panel_begin"),
     ("panel", "build", "panel_build"),
+    ("panel", "layout", "get_panel_layout"),
+    ("panel", "set_layout", "set_panel_layout"),
+    ("panel", "pointer", "computer_use_panel"),
+    ("panel", "workspace", "get_workspace_state"),
     ("extension", "publish", "publish_extensions"),
     ("extension", "remove", "publish_extensions"),
     ("extension", "fork", "fork_builtin_extension"),
     ("extension", "rebase", "stage_fork_rebase"),
+    ("extension", "validate", "validate_effect"),
+    ("extension", "inspect_workspace", "inspect_creative_workspace"),
+    ("extension", "inspect_extension", "inspect_creative_extension"),
+    ("extension", "store_search", "store_search"),
+    ("extension", "store_info", "store_extension"),
+    ("extension", "store_source", "store_source"),
+    ("extension", "store_library", "store_library"),
+    ("extension", "store_install", "store_install"),
+    ("extension", "store_update", "store_update"),
+    ("extension", "store_uninstall", "store_uninstall"),
+    ("extension", "store_publish_prepare", "store_publish_prepare"),
+    ("extension", "store_publish", "store_publish"),
     ("script", "run", crate::script::TOOL),
     ("script", "types", crate::script::TOOL),
 ];
@@ -1900,9 +2067,11 @@ mod tests {
                 true
             })
             .unwrap_err();
-        assert_eq!(
-            wrong.message,
-            "Choose extension op publish, remove, fork, rebase, list, check."
+        assert!(
+            wrong.message.starts_with("Choose extension op publish, remove, fork, rebase,")
+                && wrong.message.ends_with(", list, check."),
+            "{}",
+            wrong.message
         );
         let wrong = tools
             .call("project", &json!({"op":"effect"}).to_string(), &mut |_| {
@@ -1966,31 +2135,19 @@ mod tests {
             .undo(&fixture.project, pm_kernel::Origin::Interface, 7)
             .unwrap();
         assert_eq!(name(&fixture.host), "Keep");
-        // A pm function whose tool Aero leaves to the person is refused at
-        // run time; a name pm doesn't have is a type error and nothing runs.
-        for (script, refusal) in [
-            (
-                "await pm.media.rename('a' as MediaId, 'x')",
-                "manage_media is not available to this run's scripts",
-            ),
-            (
-                "await pm.project.memory()",
-                "project_memory is not available to this run's scripts",
-            ),
-            (
-                "await pm.export_video({})",
-                "Property 'export_video' does not exist",
-            ),
-        ] {
-            let blocked = json!({"op":"run","args":{"script":script}});
-            // A failed script is a failed tool call (the harness marks it failed).
-            let error = tools
-                .call("script", &blocked.to_string(), &mut |_| false)
-                .unwrap_err()
-                .message;
-            assert!(error.contains(refusal), "{error}");
-            assert!(error.contains("\"ok\":false"), "{error}");
-        }
+        // Every `pm` call that type-checks is reachable from Aero (e.g.
+        // pm.project.memory), while a name pm doesn't have is a type error
+        // and nothing runs.
+        let mem_script = json!({"op":"run","args":{"script":"return await pm.project.memory()"}});
+        let mem = tools.call("script", &mem_script.to_string(), &mut |_| false).unwrap();
+        assert_eq!(mem["ok"], true, "{mem}");
+        let blocked = json!({"op":"run","args":{"script":"await pm.export_video({})"}});
+        let error = tools
+            .call("script", &blocked.to_string(), &mut |_| false)
+            .unwrap_err()
+            .message;
+        assert!(error.contains("Property 'export_video' does not exist"), "{error}");
+        assert!(error.contains("\"ok\":false"), "{error}");
     }
 
     /// `project` and `edit` left Aero's tool list: their routes are reached
@@ -2012,7 +2169,12 @@ mod tests {
             Some(("project", "layer"))
         );
         assert_eq!(script_route("apply_commands"), Some(("edit", "commands")));
-        assert_eq!(script_route("project_memory"), None);
+        assert_eq!(script_route("project_memory"), Some(("project", "memory")));
+        assert_eq!(script_route("import_media"), Some(("edit", "import_asset")));
+        assert_eq!(script_route("manage_media"), Some(("edit", "manage_media")));
+        assert_eq!(script_route("replace_media"), Some(("edit", "replace_media")));
+        assert_eq!(script_route("list_commands"), Some(("project", "commands")));
+        assert_eq!(script_route("export_project"), Some(("export", "project")));
     }
 
     /// A scripted edit names the revision the script planned on: when the
@@ -2255,7 +2417,6 @@ mod tests {
                 "save_project",
                 "saving is the person's; Aero edits stay in Undo",
             ),
-            ("export_project", "packaging a project file is the person's"),
             // Aero's session is opened and closed by the harness, and `undo
             // session` restores its edits.
             ("start_session", "the harness opens Aero's session"),
@@ -2288,47 +2449,14 @@ mod tests {
                 "publish_visual_reply",
                 "the Agent panel shows Aero's captures itself",
             ),
-            ("project_memory", "Aero keeps its working notes in its plan"),
-            // The media library beyond placing footage (library-only import,
-            // relink, folders) stays with the person; edit import places it.
-            ("import_media", "edit import brings media in and places it"),
-            ("replace_media", "relinking media is the person's"),
-            ("manage_media", "media folders are the person's"),
-            // Extension authoring runs through files and extension check,
-            // which compile and activate in a scratch tree.
-            (
-                "inspect_creative_workspace",
-                "Aero reads its stage with files",
-            ),
-            (
-                "inspect_creative_extension",
-                "Aero reads its stage with files",
-            ),
-            (
-                "validate_effect",
-                "extension check compiles and activates it",
-            ),
-            // Window layout and pointer-level driving are the person's; Aero
-            // works panels by their stable control ids.
-            ("get_panel_layout", "window layout is the person's"),
-            ("set_panel_layout", "window layout is the person's"),
-            ("get_workspace_state", "window layout is the person's"),
-            ("computer_use_panel", "panel interact works by control id"),
-            // An agent run's run_command refuses edits (menu commands are the
-            // person's while co-editing), so a command list offers nothing to
-            // run; route it beside edit command once that changes.
-            ("list_commands", "agent runs can't run edit commands"),
-            // The Store acts on the person's account.
-            ("store_search", "the Store is the person's account"),
-            ("store_extension", "the Store is the person's account"),
-            ("store_source", "the Store is the person's account"),
-            ("store_library", "the Store is the person's account"),
-            ("store_install", "the Store is the person's account"),
-            ("store_update", "the Store is the person's account"),
-            ("store_uninstall", "the Store is the person's account"),
-            ("store_publish_prepare", "the Store is the person's account"),
-            ("store_publish", "the Store is the person's account"),
         ];
+        // Every tool `pm` calls in a script must be reachable from Aero.
+        for tool in crate::script::api_tools() {
+            assert!(
+                script_route(&tool).is_some(),
+                "pm calls {tool} which is missing from Aero ROUTES"
+            );
+        }
         // The catalog, run_script included.
         let names = crate::catalog::names();
         let routed: std::collections::HashSet<&str> =

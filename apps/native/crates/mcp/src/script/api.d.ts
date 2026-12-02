@@ -32,17 +32,27 @@ declare function text(...values: unknown[]): void;
 declare const console: { log(...values: unknown[]): void; warn(...values: unknown[]): void; error(...values: unknown[]): void };
 
 // #topic project
+type ScopedPm = typeof pm;
 declare namespace pm {
-  /** Help on a topic: "overview", a namespace ("effects", "timeline"…), or "effect:<id>". The same text as run_script types. */
+  /** Help on a topic: "overview", "roadmap", a namespace ("effects", "timeline"…), or "effect:<id>". The same text as run_script types. */
   function help(topic?: string): string;
-  /** Hand frames back with the script's result so you see them (at most 16 per script). */
+  /** Hand frames back with the script's result so you see them (at most 16 per script; bytes stay host-side behind opaque ids). */
   function show(...frames: readonly FrameHandle[]): void;
-  /** Check the edit like an editor before delivery: flash frames, blank or offline spans, cuts inside words, loudness and clipping, clips past their media; each problem with a frame to look at. */
-  function review(options?: { composition?: CompositionId; frames?: boolean; rubric?: Rubric }): Promise<Review>;
+  /** Check the edit like an editor before delivery: flash frames, blank or offline spans, cuts inside words (parallel transcription, skips music-only clips), rendered mix loudness (LUFS, true peak, LRA) and clipping, clips past their media; each problem with a frame to look at. Pass `transcript: false` to skip cut-in-word checks; failures are thrown rather than swallowed. */
+  function review(options?: { composition?: CompositionId; frames?: boolean; transcript?: boolean; rubric?: Rubric }): Promise<Review>;
   /** Not yet built: run a named change set (its own Undo step, with its layers) inside a pass. */
   const change: NotYetBuilt<"pm.change(label, why, fn): named Undo steps inside a pass (w190 phase 3)">;
   /** Not yet built: this message's context pins (playhead, in/out range, selected clips, a point in the viewer). */
   const context: NotYetBuilt<"pm.context(): the pins captured when the person sent the message (w190 phase 3)">;
+
+  /** Small per-session scratchpad (up to 64 KB, 128 keys) that persists between scripts in one session and clears when the session ends. */
+  namespace state {
+    function get<T extends Json = Json>(key: string): T | undefined;
+    function set(key: string, value: Json): void;
+    function remove(key: string): void;
+    function keys(): string[];
+    function clear(): void;
+  }
 
   /** Check ids read outside the script (a tool result, the person's message): each must exist now. */
   namespace ids {
@@ -63,20 +73,20 @@ declare namespace pm {
   }
 
   // #topic compositions
-  namespace compositions {
+  const compositions: {
     /** Every composition with its size, rate and duration. */
-    function list(): Promise<Composition[]>;
+    list(): Promise<Composition[]>;
     /** Add an empty composition (the open one's settings fill what is left out). Does not open it. */
-    function add(options?: CompositionOptions): Promise<CompositionId>;
+    add(options?: CompositionOptions): Promise<CompositionId>;
     /** Copy a composition with its layers. Does not open it. */
-    function duplicate(id: CompositionId, newId?: string): Promise<CompositionId>;
+    duplicate(id: CompositionId, newId?: string): Promise<CompositionId>;
     /** Change the composition being worked on (size, rate, duration, background, work area, audio gain…). */
-    function set(patch: CompositionPatch): Promise<void>;
-    /** Work inside another composition: every later read and edit (layers, timeline, effects, frames, exports…) targets it, without opening it in the editor. null goes back to the open one. */
-    function use(id: CompositionId | null): void;
-    /** A variant of a composition (an alternative cut or another aspect): a copy at the new size with footage refitted to fill it (centred), centred titles re-centred, and overlays keeping their distance from their nearest edge. Edit it with use(); export it with pm.exports.video({ composition }). */
-    function variant(options: { name: string; width?: number; height?: number; from?: CompositionId }): Promise<CompositionId>;
-  }
+    set(patch: CompositionPatch): Promise<void>;
+    /** Run `fn` with a composition-scoped `pm` handle (safe under `Promise.all`): every read and edit through that handle targets `id`, without opening it in the editor. */
+    with<T>(id: CompositionId, fn: (pm: ScopedPm) => Promise<T> | T): Promise<T>;
+    /** A variant of a composition (an alternative cut or another aspect): a copy at the new size with footage reframed to cover it, portrait captions reflowed, centred titles re-centred, lower-third bars clamped to safe margins, and overlays keeping their distance from their nearest edge. Edit it with compositions.with(); export it with pm.exports.video({ composition }). */
+    variant(options: { name: string; width?: number; height?: number; from?: CompositionId }): Promise<CompositionId>;
+  };
 
   // #topic layers
   namespace layers {
@@ -88,10 +98,12 @@ declare namespace pm {
     function find(name: string): Promise<Layer | undefined>;
     /** One layer in full: its properties with values and keyframes, effects, transitions and content. */
     function get(id: LayerId): Promise<LayerDetail>;
-    /** Add a layer (solid, text, shape, adjustment, null, group, captions…). For media use pm.media.import. */
+    /** Batch-read multiple layers in full (one host read instead of scanning per id). */
+    function get(ids: readonly LayerId[]): Promise<LayerDetail[]>;
+    /** Add a layer (solid, text, shape, adjustment, null, group, captions…). For media use pm.media.add. */
     function add<T extends AddableLayerType>(type: T, options?: AddLayerOptions): Promise<LayerId>;
-    /** Name, timing, visibility, lock, blend mode, parent, 3D… of one or more layers. */
-    function set(ids: LayerId | readonly LayerId[], patch: LayerPatch): Promise<void>;
+    /** Name, timing, visibility, lock, blend mode, parent, 3D… of one or more layers. Pass `preserveHandEdits: false` only after an explicit human steer. */
+    function set(ids: LayerId | readonly LayerId[], patch: LayerPatch, options?: { preserveHandEdits?: boolean }): Promise<void>;
     /** Delete layers (no ripple; use pm.timeline.closeGap or cut for that). */
     function remove(ids: LayerId | readonly LayerId[]): Promise<void>;
     /** Group layers; returns the group's id. */
@@ -123,8 +135,10 @@ declare namespace pm {
     function trim(clip: LayerId, edges: { start?: Seconds; end?: Seconds }): Promise<void>;
     /** Change which part of the source plays, without moving the clip. */
     function slip(clip: LayerId, sourceIn: Seconds): Promise<void>;
-    /** Constant speed (2 = twice as fast) of a video clip; its source range is kept, so its length changes. Later clips move with it (no gap, or room for a slower clip) and a composition that ended with its content still does; `ripple: false` leaves them. Not available yet: retimed sound. A clip with its own sound can't change speed: cut instead, or separate and drop its sound. */
+    /** Constant speed (2 = twice as fast) of a video clip; its source range is kept, so its length changes. Later clips, spanning captions (and cues) and spanning music/audio beds ripple with it, and a composition that ended with its content still does; `ripple: false` leaves them. Not available yet: retimed sound. A clip with its own sound can't change speed: cut instead, or separate and drop its sound. */
     function speed(clip: LayerId, speed: number, options?: { ripple?: boolean }): Promise<void>;
+    /** Not yet built: split-edit L/J cuts offsetting video and audio boundaries. */
+    const ljCut: NotYetBuilt<"pm.timeline.ljCut(clip, offset): L/J split edits (not yet built)">;
     /** Place an imported asset as a new clip fitted to the composition (scale 100 = the whole picture, letterboxed when its shape differs; pm.layers.reframe fills the frame); returns its layer. */
     function insert(asset: MediaId, options?: { at?: Seconds; sourceIn?: Seconds; duration?: Seconds }): Promise<LayerId>;
     /** Move clips: `at` places the earliest start, `delta` shifts them. */
@@ -147,16 +161,16 @@ declare namespace pm {
 
   // #topic properties
   namespace properties {
-    /** Set a property now (static) or as a keyframe at `time`. Paths: "opacity", "position.x", "scale.x", "rotation", "c.volume"…, or "<effect instance id>.<param key>". */
-    function set(layer: LayerId, path: PropertyPath | EffectParamPath, value: number | string | boolean, options?: { time?: Seconds; mode?: "auto" | "static" | "keyframe"; ease?: Ease; hold?: boolean }): Promise<void>;
+    /** Set a property now (static) or as a keyframe at `time`. Paths: "opacity", "position.x", "scale.x", "rotation", "c.volume"…, or "<effect instance id>.<param key>". Pass `preserveHandEdits: false` only after an explicit human steer asking to overwrite a hand-edited value. */
+    function set(layer: LayerId, path: PropertyPath | EffectParamPath, value: number | string | boolean, options?: { time?: Seconds; mode?: "auto" | "static" | "keyframe"; ease?: Ease; hold?: boolean; preserveHandEdits?: boolean }): Promise<void>;
     /** Drive a property with an expression (null removes it). */
     function expression(layer: LayerId, path: PropertyPath | EffectParamPath, expression: string | null): Promise<void>;
   }
 
   // #topic keyframes
   namespace keyframes {
-    /** Animate a property with keyframes at composition times: they replace (or with replace:false, merge into) its animation. */
-    function set(layer: LayerId, path: PropertyPath | EffectParamPath, keys: readonly KeyframeInput[], options?: { replace?: boolean }): Promise<void>;
+    /** Animate a property with keyframes at composition times: they replace (or with replace:false, merge into) its animation. Pass `preserveHandEdits: false` only after an explicit human steer. */
+    function set(layer: LayerId, path: PropertyPath | EffectParamPath, keys: readonly KeyframeInput[], options?: { replace?: boolean; preserveHandEdits?: boolean }): Promise<void>;
     /** Remove only provably redundant keyframes. */
     function simplify(layers?: readonly LayerId[]): Promise<SimplifyResult>;
   }
@@ -275,18 +289,22 @@ declare namespace pm {
     function bed(music: MediaId, options?: { under?: number; fadeIn?: Seconds; fadeOut?: Seconds }): Promise<LayerId>;
     /** Gain (linear: 1 = unity, 0.5 ≈ −6 dB, up to 4) of one clip or many and, on audio layers or separated sound, fades in seconds. */
     function set(clips: LayerId | readonly LayerId[], options: { gain?: number; fadeIn?: Seconds; fadeOut?: Seconds }): Promise<void>;
-    /** Lower music under speech: its gain dips `depth` dB (default 8) while anyone speaks, with `attack`/`release` ramps in seconds (default 0.25 / 0.6). Speech is where the other clips with sound are not silent. */
+    /** Lower music under speech: its gain dips `depth` dB (default 8) while anyone speaks, with `attack`/`release` ramps in seconds (default 0.25 / 0.6). Re-running replaces earlier duck keys instead of failing. */
     function duck(music: LayerId, options?: { depth?: number; attack?: Seconds; release?: Seconds }): Promise<{ dips: number }>;
-    /** Not yet built: integrated loudness, LRA and true peak of the composition's mix (render-based). */
-    const mixLoudness: NotYetBuilt<"pm.audio.mixLoudness(composition?, range?) (w190 phase 2; w188 missing #4)">;
+    /** Measure the composition's rendered audio mix (BS.1770 integrated LUFS, 4× oversampled true peak dBTP, LRA LU). When `target` (LUFS) is given, adjusts master (and clip gains if needed) respecting `maxTruePeakDb` (default −1 dBTP) and re-measures. */
+    function mixLoudness(options?: MixLoudnessOptions): Promise<MixLoudness>;
     /** Loudness (LUFS), range, peak and clipping of a clip or asset (same as pm.media.waveform). */
     function loudness(source: MediaSource): Promise<Waveform>;
+    /** Not yet built: constant-power audio crossfades between adjacent clips. */
+    const crossfade: NotYetBuilt<"pm.audio.crossfade(a, b, duration): constant-power audio crossfade (not yet built)">;
+    /** Not yet built: tempo / beat detection (BPM and beat times) for music beds. */
+    const bpm: NotYetBuilt<"pm.audio.bpm(source): tempo and beat grid detection (not yet built)">;
   }
 
   // #topic look
   /** Frames to look at, as handles: pm.show them to see them. */
   namespace look {
-    /** Render frames of the composition (or the one pm.compositions.use targets) at up to 5 times. */
+    /** Render frames of the composition (or the one compositions.with targets) at up to 5 times. */
     function frames(times: readonly Seconds[], options?: { width?: number }): Promise<FrameHandle[]>;
     /** One contact sheet of a clip, an asset or the whole composition. */
     function sheet(of: MediaSource | "composition", options?: { count?: number; columns?: number; start?: Seconds; end?: Seconds }): Promise<FrameHandle>;
@@ -322,10 +340,10 @@ declare namespace pm {
 
   // #topic commands
   namespace commands {
-    /** Every menu, palette and key command in this window (Undo is "undo"), optionally those matching text. */
+    /** Every menu, palette and key command in this window, optionally those matching text. */
     function list(query?: string): Promise<AppCommand[]>;
-    /** Run a command by id exactly as its menu item or key does (playback, work area, ripple edits on the selection, undo, redo, viewer toggles…). */
-    function run(id: string, args?: readonly Json[]): Promise<JsonObject>;
+    /** Run an allowlisted safe command inside a script (playback, work area, precompose, footage interpret, CDL import/export). History commands (`undo`/`redo`) are forbidden in scripts because they break Undo squashing. */
+    function run(id: ScriptCommandId, args?: readonly Json[]): Promise<JsonObject>;
   }
 
   // #topic extensions
@@ -404,13 +422,18 @@ interface Understanding {
 interface Rubric { loudnessLufs?: number; loudnessTolerance?: number; peakDb?: number; flashFrames?: number }
 /** One problem pm.review found: what, when, which layers, the measured value against its target, and frames to look at. */
 interface Finding { kind: "flash-frame" | "blank" | "offline-media" | "past-media" | "hidden-layer" | "cut-in-word" | "loudness" | "clipping" | "other"; message: string; time: Seconds | null; layers: LayerId[]; measured: number | null; target: number | null; frames: FrameHandle[] }
+type ScriptCommandId = "transport.play" | "transport.pause" | "transport.seek" | "transport.loop" | "workArea.set" | "precompose.selection" | "composition.new" | "footage.interpret" | "color.importCdlFile" | "color.exportCdlFile";
+/** Options for measuring (and optionally normalizing) the rendered composition audio mix. */
+interface MixLoudnessOptions { composition?: CompositionId; start?: Seconds; end?: Seconds; /** Target integrated loudness in LUFS (e.g. -16): adjusts master/clip gains and re-measures. */ target?: number; /** True-peak ceiling in dBTP when normalizing to `target` (default -1). */ maxTruePeakDb?: number }
+/** BS.1770-4 rendered composition mix loudness: integrated LUFS, 4× true peak (dBTP), loudness range (LRA), sample peak and clipping. */
+interface MixLoudness { integratedLufs: number | null; truePeakDb: number | null; loudnessRangeLu: number | null; peakDb: number | null; clipping: boolean; audioGain: number; adjusted?: boolean }
 /** What pm.review found. ok is true when nothing needs fixing. */
 interface Review {
   ok: boolean;
   composition: CompositionId;
   duration: Seconds;
   findings: Finding[];
-  loudness: { voiceLufs: number | null; deliveryLufs: number | null; peakDb: number | null };
+  loudness: { integratedLufs: number | null; deliveryLufs: number | null; truePeakDb: number | null; loudnessRangeLu: number | null; peakDb: number | null };
 }
 interface TranscriptMatch { start: Seconds; end: Seconds; text: string; before: string[]; after: string[] }
 /** A shot: from where it begins to the next; `time` is a representative moment. Flags and faces are null until the media index has them. */
@@ -515,8 +538,10 @@ interface CommandResult { ok: boolean; data: { [key: string]: Json } }
 type JsonObject = { [key: string]: Json };
 
 // #topic commands-raw
+/** Co-edit protection option accepted by edit commands: defaults to true (protects user hand-edited / user-owned values). Set `preserveHandEdits: false` only after an explicit human steer asking to overwrite those specific values. */
+interface HandEditOption { preserveHandEdits?: boolean }
 /** The typed edit commands pm.edit applies (each pm function above is one of these). Times are composition seconds. */
-type Command =
+type Command = HandEditOption & (
   | { type: "set_property"; target: LayerId; path: PropertyPath | EffectParamPath; value: number | string | boolean; time?: Seconds; mode?: "auto" | "static" | "keyframe"; ease?: Ease; hold?: boolean }
   | { type: "replace_keyframes"; target: LayerId; path: PropertyPath | EffectParamPath; /** Times in the layer's own time (from its start); pm.keyframes.set takes composition times. */ keyframes: readonly KeyframeInput[]; replace?: boolean; expression?: string | null }
   | { type: "simplify_keyframes"; scope?: "project" | "layers" | "properties"; targets?: readonly LayerId[]; properties?: readonly { layerId: LayerId; path: string }[] }
@@ -545,4 +570,5 @@ type Command =
   | { type: "set_scene_parameter"; name: string; label?: string; control?: string; value: Json; min?: number; max?: number; options?: readonly Json[] }
   | { type: "transform_layers"; transform: { [key: string]: Json }; state?: { [key: string]: Json } }
   | { type: "create_section"; section: { [key: string]: Json } }
-  | { type: "update_section"; sectionId: string; layers: readonly { [key: string]: Json }[]; thumb?: string | null; at?: number; version?: { [key: string]: Json } };
+  | { type: "update_section"; sectionId: string; layers: readonly { [key: string]: Json }[]; thumb?: string | null; at?: number; version?: { [key: string]: Json } }
+);

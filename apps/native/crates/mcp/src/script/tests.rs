@@ -108,6 +108,7 @@ fn registry_types_match_the_live_registry_including_an_extension_effect() {
 fn the_runtime_pm_is_exactly_the_declared_pm() {
     let mut declared = vec![];
     let mut path: Vec<String> = vec![];
+    let mut in_const_ns = false;
     for line in API_DTS.lines() {
         let depth = (line.len() - line.trim_start().len()) / 2;
         let trimmed = line.trim();
@@ -119,12 +120,34 @@ fn the_runtime_pm_is_exactly_the_declared_pm() {
             .strip_prefix("namespace ")
             .and_then(|r| r.strip_suffix(" {"))
         {
+            in_const_ns = false;
             path.push(name.to_owned());
+        } else if let Some(name) = trimmed
+            .strip_prefix("const ")
+            .and_then(|r| r.strip_suffix(": {"))
+        {
+            in_const_ns = true;
+            path.push(name.to_owned());
+        } else if in_const_ns && trimmed == "};" {
+            in_const_ns = false;
         } else if let Some(sig) = trimmed.strip_prefix("function ") {
             let name: String = sig.chars().take_while(|c| c.is_alphanumeric()).collect();
             let mut full = path.clone();
             full.push(name);
             declared.push(full.join("."));
+        } else if in_const_ns
+            && !trimmed.is_empty()
+            && !trimmed.starts_with("//")
+            && !trimmed.starts_with("/*")
+            && !trimmed.starts_with('*')
+            && trimmed.contains('(')
+        {
+            let name: String = trimmed.chars().take_while(|c| c.is_alphanumeric()).collect();
+            if !name.is_empty() {
+                let mut full = path.clone();
+                full.push(name);
+                declared.push(full.join("."));
+            }
         }
     }
     declared.sort();
@@ -204,10 +227,18 @@ fn the_overview_is_short_and_names_the_catalog() {
     ] {
         assert!(text.contains(expected), "{expected}\n{text}");
     }
-    // The listing carries the summary too.
+    // NotYetBuilt stubs are hidden from overview and discoverable via roadmap.
+    assert!(!text.contains("Not yet built"), "{text}");
+    assert!(!text.contains("NotYetBuilt"), "{text}");
+    let roadmap_text = topic(&builtin(), "roadmap").unwrap();
+    for planned in ["pm.color.measure", "pm.timeline.ljCut", "pm.audio.crossfade", "pm.audio.bpm"] {
+        assert!(roadmap_text.contains(planned), "{planned}\n{roadmap_text}");
+    }
+    // The tool listing carries a short pointer, not the full effect catalog.
     let listed = spec()["description"].as_str().unwrap().to_owned();
-    assert!(listed.contains("colorCurves (RGB"), "{listed}");
-    assert!(listed.contains("Transitions: "));
+    assert!(listed.len() < 1500, "description too long: {}", listed.len());
+    assert!(listed.contains("types: [\"overview\"]"), "{listed}");
+    assert!(!listed.contains("colorCurves (RGB"), "{listed}");
     for name in topics() {
         assert!(topic(&builtin(), name).is_ok(), "{name}");
     }

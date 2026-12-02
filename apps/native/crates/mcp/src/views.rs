@@ -235,8 +235,21 @@ fn project_state_with_document(
         .ok_or_else(|| Error::invalid("Missing layers"))?;
     let index_only = a["indexOnly"] == true;
     let offset = count(a, "layerOffset", 0);
-    let limit = count(a, "layerLimit", if index_only { 100 } else { 12 })
-        .clamp(1, if index_only { 200 } else { 50 });
+    let layer_ids: Option<Vec<&str>> = a["layerIds"]
+        .as_array()
+        .map(|arr| arr.iter().filter_map(Value::as_str).collect());
+    let limit = count(
+        a,
+        "layerLimit",
+        if let Some(ids) = &layer_ids {
+            ids.len().max(1)
+        } else if index_only {
+            100
+        } else {
+            12
+        },
+    )
+    .clamp(1, if index_only || layer_ids.is_some() { 200 } else { 50 });
     let search = a["layerSearch"]
         .as_str()
         .unwrap_or("")
@@ -247,6 +260,11 @@ fn project_state_with_document(
         .enumerate()
         .filter(|(_, l)| {
             (a.get("layerId").is_none() || a["layerId"] == l["id"])
+                && layer_ids.as_ref().is_none_or(|ids| {
+                    l["id"]
+                        .as_str()
+                        .is_some_and(|id| ids.contains(&id))
+                })
                 && (search.is_empty()
                     || l["name"]
                         .as_str()

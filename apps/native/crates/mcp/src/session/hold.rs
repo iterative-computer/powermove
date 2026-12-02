@@ -206,6 +206,31 @@ impl McpSession {
                     .peek_undo()
                     .map(|r| r.forward.iter().map(|op| op.path().to_vec()).collect())
                     .unwrap_or_default()
+            } else if name == "edit_layer_strips" || name == "edit_video" {
+                catalog::validate(name, args)?;
+                let p = automation.read_document(&project)?;
+                let body = if name == "edit_layer_strips" {
+                    crate::strips::plan(&p, args, active.time)?.body
+                } else {
+                    crate::video::plan(&p, &project, args, automation.media_registry.as_deref())?
+                        .body
+                };
+                match body {
+                    pm_kernel::WriteBody::Commands(commands) => {
+                        let mut scratch = pm_kernel::DocumentStore::scratch(&view.snapshot);
+                        scratch
+                            .transact("Held write", Origin::Mcp, &commands)
+                            .map_err(Error::kernel)?;
+                        scratch
+                            .history()
+                            .peek_undo()
+                            .map(|r| r.forward.iter().map(|op| op.path().to_vec()).collect())
+                            .unwrap_or_default()
+                    }
+                    pm_kernel::WriteBody::Ops(ops) => {
+                        ops.iter().map(|op| op.path().to_vec()).collect()
+                    }
+                }
             } else {
                 vec![Vec::new()]
             };
@@ -273,6 +298,8 @@ impl McpSession {
             defer_reads: false,
             deferred: None,
             script_shown: Vec::new(),
+            script_frames: Arc::new(Mutex::new(FrameStore::default())),
+            script_state: std::collections::BTreeMap::new(),
         };
         let (send, receive) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));

@@ -93,6 +93,232 @@ pub struct ScriptApi {
     pub tools: Vec<String>,
 }
 
+/// One host tool call made by a script, structured for traces, errors and
+/// live panel streaming (never carries raw media bytes).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ScriptCallRecord {
+    pub index: usize,
+    pub tool: String,
+    pub op: String,
+    pub label: String,
+    pub args_shape: Value,
+    pub ok: bool,
+    pub duration_ms: u64,
+    pub error: Option<String>,
+}
+
+/// Compact argument shape for errors and traces: keeps keys and short
+/// scalars, replaces long strings/blobs and sensitive byte fields so media
+/// bytes never enter error messages or traces.
+pub fn summarize_args(value: &Value) -> Value {
+    summarize_at(value, 0)
+}
+
+fn summarize_at(value: &Value, depth: usize) -> Value {
+    match value {
+        Value::Null | Value::Bool(_) | Value::Number(_) => value.clone(),
+        Value::String(s) => {
+            if s.len() > 80 {
+                Value::String(format!("<string:{} chars>", s.chars().count()))
+            } else {
+                Value::String(s.clone())
+            }
+        }
+        Value::Array(items) => {
+            if depth >= 3 {
+                return Value::String(format!("[{} items]", items.len()));
+            }
+            if items.len() <= 4 {
+                Value::Array(items.iter().map(|v| summarize_at(v, depth + 1)).collect())
+            } else {
+                let mut out: Vec<Value> = items
+                    .iter()
+                    .take(3)
+                    .map(|v| summarize_at(v, depth + 1))
+                    .collect();
+                out.push(Value::String(format!("+{} more", items.len() - 3)));
+                Value::Array(out)
+            }
+        }
+        Value::Object(map) => {
+            if depth >= 3 {
+                return Value::String(format!("{{{} keys}}", map.len()));
+            }
+            let mut out = serde_json::Map::new();
+            for (k, v) in map.iter().take(16) {
+                let redacted = matches!(
+                    k.as_str(),
+                    "data" | "bytes" | "image" | "images" | "pixels" | "buffer" | "base64"
+                );
+                let summarized = if redacted {
+                    match v {
+                        Value::Array(a) => Value::String(format!("<{} items>", a.len())),
+                        Value::String(s) => Value::String(format!("<bytes:{} chars>", s.len())),
+                        _ => Value::String("<redacted>".into()),
+                    }
+                } else {
+                    summarize_at(v, depth + 1)
+                };
+                out.insert(k.clone(), summarized);
+            }
+            if map.len() > 16 {
+                out.insert(
+                    "...".into(),
+                    Value::String(format!("+{} keys", map.len() - 16)),
+                );
+            }
+            Value::Object(out)
+        }
+    }
+}
+
+/// Specific operation name and short human-readable label for a host call.
+pub fn call_op_and_label(tool: &str, args: &Value) -> (String, String) {
+    match tool {
+        "apply_commands" => {
+            let cmds = args["commands"].as_array();
+            match cmds.map(Vec::as_slice) {
+                Some([one]) => {
+                    let kind = one["type"].as_str().unwrap_or("command");
+                    let op = format!("apply_commands({kind})");
+                    let label = match kind {
+                        "add_layer" => format!(
+                            "Add {} layer",
+                            one["layerType"].as_str().unwrap_or("new")
+                        ),
+                        "set_layer" => "Update layer".into(),
+                        "delete_layers" => "Delete layers".into(),
+                        "set_property" => format!(
+                            "Set {}",
+                            one["path"].as_str().unwrap_or("property")
+                        ),
+                        "replace_keyframes" => format!(
+                            "Keyframe {}",
+                            one["path"].as_str().unwrap_or("property")
+                        ),
+                        "add_effect" => format!(
+                            "Add {} effect",
+                            one["effect"].as_str().unwrap_or("an")
+                        ),
+                        "remove_effect" => "Remove effect".into(),
+                        "set_effect" => "Update effect".into(),
+                        "set_transition" => "Set transition".into(),
+                        "set_composition" => "Update composition".into(),
+                        "add_composition" => "Add composition".into(),
+                        "duplicate_composition" => "Duplicate composition".into(),
+                        "add_captions" => "Add captions".into(),
+                        "edit_captions" => "Edit captions".into(),
+                        "add_marker" => "Add marker".into(),
+                        "remove_marker" => "Remove marker".into(),
+                        "group_layers" => "Group layers".into(),
+                        "ungroup_layers" => "Ungroup layers".into(),
+                        "reorder_layer" => "Reorder layer".into(),
+                        "set_content" => "Update layer content".into(),
+                        _ => format!("Run {kind}"),
+                    };
+                    (op, label)
+                }
+                Some(many) if !many.is_empty() => {
+                    let first = many[0]["type"].as_str().unwrap_or("command");
+                    let all_same = many.iter().all(|c| c["type"].as_str() == Some(first));
+                    let op = if all_same {
+                        format!("apply_commands({first}×{})", many.len())
+                    } else {
+                        format!("apply_commands({} commands)", many.len())
+                    };
+                    let label = if all_same {
+                        format!("Apply {} {first} edits", many.len())
+                    } else {
+                        format!("Apply {} edits", many.len())
+                    };
+                    (op, label)
+                }
+                _ => ("apply_commands".into(), "Apply edits".into()),
+            }
+        }
+        "edit_video" => {
+            let sub = args["operation"].as_str().unwrap_or("edit");
+            let label = match sub {
+                "insert" => "Insert clip",
+                "split" => "Split clip",
+                "cut" => "Cut ranges",
+                "trim" => "Trim clip",
+                "slip" => "Slip clip",
+                "speed" => "Change clip speed",
+                "audio" => "Adjust clip audio",
+                "separate_audio" => "Separate clip audio",
+                "remove" => "Remove clip",
+                _ => "Edit video clip",
+            };
+            (format!("edit_video.{sub}"), label.into())
+        }
+        "edit_layer_strips" => {
+            let sub = args["operation"].as_str().unwrap_or("edit");
+            let label = match sub {
+                "move" => "Move strips",
+                "duplicate" => "Duplicate strips",
+                "sequence" => "Sequence strips",
+                "align" => "Align strips",
+                "reorder" => "Restack strips",
+                "close_gap" => "Close gap",
+                _ => "Edit layer strips",
+            };
+            (format!("edit_layer_strips.{sub}"), label.into())
+        }
+        "media_waveform" if args["target"] == "composition" => (
+            "media_waveform.composition".into(),
+            "Measure mix loudness".into(),
+        ),
+        "media_waveform" => ("media_waveform".into(), "Measure clip waveform".into()),
+        "get_project_state" => ("get_project_state".into(), "Read project state".into()),
+        "get_timeline" => ("get_timeline".into(), "Read timeline".into()),
+        "list_media" => ("list_media".into(), "List media".into()),
+        "probe_media" => ("probe_media".into(), "Probe media".into()),
+        "transcribe_media" => ("transcribe_media".into(), "Transcribe speech".into()),
+        "sample_media_frames" => ("sample_media_frames".into(), "Sample source frames".into()),
+        "media_contact_sheet" => ("media_contact_sheet".into(), "Render contact sheet".into()),
+        "render_frames" => ("render_frames".into(), "Render frames".into()),
+        "check_project" => ("check_project".into(), "Check project".into()),
+        "generate_captions" => ("generate_captions".into(), "Generate captions".into()),
+        "export_captions" => ("export_captions".into(), "Export captions".into()),
+        "export_video" => ("export_video".into(), "Export video".into()),
+        "export_project" => ("export_project".into(), "Export project".into()),
+        "import_media" | "import_media_to_timeline" => (tool.into(), "Import media".into()),
+        "replace_media" => ("replace_media".into(), "Replace media".into()),
+        "manage_media" => {
+            let sub = args["operation"].as_str().unwrap_or("manage");
+            (format!("manage_media.{sub}"), format!("Manage media ({sub})"))
+        }
+        "project_memory" => {
+            let sub = args["operation"].as_str().unwrap_or("list");
+            (
+                format!("project_memory.{sub}"),
+                if sub == "list" {
+                    "Read project memory".into()
+                } else {
+                    "Update project memory".into()
+                },
+            )
+        }
+        "run_command" => {
+            let cmd = args["command"].as_str().unwrap_or("");
+            (format!("run_command.{cmd}"), format!("Run command {cmd}"))
+        }
+        "script.show" => {
+            let n = args["ids"]
+                .as_array()
+                .or_else(|| args["images"].as_array())
+                .map_or(0, Vec::len);
+            ("script.show".into(), format!("Show {n} frame(s)"))
+        }
+        "script.state" => {
+            let sub = args["op"].as_str().unwrap_or("state");
+            (format!("script.state.{sub}"), format!("Session state ({sub})"))
+        }
+        _ => (tool.into(), tool.replace('_', " ")),
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct ScriptRun {
     /// The returned value as JSON text (cut to the output limit when
@@ -104,6 +330,8 @@ pub struct ScriptRun {
     pub truncated: bool,
     /// Every tool call the script made, in order, and whether it succeeded.
     pub calls: Vec<(String, bool)>,
+    /// Structured per-call trace in execution order (no raw media bytes).
+    pub trace: Vec<ScriptCallRecord>,
     pub failure: Option<ScriptFailure>,
 }
 
@@ -124,11 +352,20 @@ enum Ask {
 }
 /// The script thread's way to ask the calling thread for a tool call.
 type Asker = dyn FnMut(Ask) -> std::result::Result<Value, String> + Send;
+struct StartedCall {
+    index: usize,
+    tool: String,
+    op: String,
+    label: String,
+    args_shape: Value,
+    started_at: Instant,
+}
 struct State {
     call: Box<Asker>,
     /// Parallel reads started and not yet settled, by ticket.
-    started: std::collections::HashMap<u64, String>,
+    started: std::collections::HashMap<u64, StartedCall>,
     next_ticket: u64,
+    next_index: usize,
     tools: Vec<String>,
     deadline: Instant,
     limits: ScriptLimits,
@@ -397,6 +634,7 @@ fn execute(
         call,
         started: Default::default(),
         next_ticket: 1,
+        next_index: 1,
         tools: api.tools.clone(),
         deadline,
         limits: limits.clone(),
@@ -617,12 +855,37 @@ fn evaluate(
                 }
             }
         };
-        let name = {
+        let (name, settled_err) = {
             let state = s.get_slot::<Mutex<State>>().unwrap();
             let mut state = state.lock().unwrap();
-            let name = state.started.remove(&ticket).unwrap_or_default();
+            let started = state.started.remove(&ticket);
+            let name = started.as_ref().map_or_else(String::new, |c| c.tool.clone());
             state.run.calls.push((name.clone(), result.is_ok()));
-            name
+            let formatted_err = if let Some(started) = started {
+                let err_msg = result.as_ref().err().cloned();
+                let formatted = err_msg.as_ref().map(|m| {
+                    format!(
+                        "Call #{} ({}, args {}): {m}",
+                        started.index,
+                        started.op,
+                        short(&started.args_shape.to_string(), 160)
+                    )
+                });
+                state.run.trace.push(ScriptCallRecord {
+                    index: started.index,
+                    tool: started.tool,
+                    op: started.op,
+                    label: started.label,
+                    args_shape: started.args_shape,
+                    ok: result.is_ok(),
+                    duration_ms: started.started_at.elapsed().as_millis() as u64,
+                    error: err_msg,
+                });
+                formatted
+            } else {
+                result.as_ref().err().cloned()
+            };
+            (name, formatted_err)
         };
         let key = v8::String::new(s, "__settle").unwrap();
         let settle = global
@@ -636,7 +899,7 @@ fn evaluate(
         };
         let (ok, text) = match result {
             Ok(value) => (true, value.to_string()),
-            Err(message) => (false, message),
+            Err(message) => (false, settled_err.unwrap_or(message)),
         };
         let text = v8::String::new(s, &text).ok_or_else(|| {
             Thrown::Error(
@@ -796,8 +1059,24 @@ fn host_call(s: &mut v8::PinScope, a: v8::FunctionCallbackArguments, mut rv: v8:
         return;
     }
     // The calling thread answers; this script thread waits for it.
+    let index = state.next_index;
+    state.next_index += 1;
+    let (op, label) = call_op_and_label(&name, &args);
+    let args_shape = summarize_args(&args);
+    let started_at = Instant::now();
     let result = (state.call)(Ask::Call(name.clone(), args));
+    let duration_ms = started_at.elapsed().as_millis() as u64;
     state.run.calls.push((name.clone(), result.is_ok()));
+    state.run.trace.push(ScriptCallRecord {
+        index,
+        tool: name.clone(),
+        op: op.clone(),
+        label,
+        args_shape: args_shape.clone(),
+        ok: result.is_ok(),
+        duration_ms,
+        error: result.as_ref().err().cloned(),
+    });
     let past = Instant::now() >= state.deadline;
     if past {
         state.timed_out.store(true, Ordering::Release);
@@ -812,7 +1091,13 @@ fn host_call(s: &mut v8::PinScope, a: v8::FunctionCallbackArguments, mut rv: v8:
             Some(text) => rv.set(text.into()),
             None => throw(s, &format!("{name} returned more than a script can hold.")),
         },
-        Err(message) => throw(s, &message),
+        Err(message) => throw(
+            s,
+            &format!(
+                "Call #{index} ({op}, args {}): {message}",
+                short(&args_shape.to_string(), 160)
+            ),
+        ),
     }
 }
 
@@ -849,16 +1134,48 @@ fn host_start(s: &mut v8::PinScope, a: v8::FunctionCallbackArguments, mut rv: v8
     }
     let ticket = state.next_ticket;
     state.next_ticket += 1;
+    let index = state.next_index;
+    state.next_index += 1;
+    let (op, label) = call_op_and_label(&name, &args);
+    let args_shape = summarize_args(&args);
+    let started_at = Instant::now();
     match (state.call)(Ask::Start(ticket, name.clone(), args)) {
         Ok(_) => {
-            state.started.insert(ticket, name);
+            state.started.insert(
+                ticket,
+                StartedCall {
+                    index,
+                    tool: name,
+                    op,
+                    label,
+                    args_shape,
+                    started_at,
+                },
+            );
             drop(state);
             rv.set(v8::Number::new(s, ticket as f64).into());
         }
         Err(message) => {
-            state.run.calls.push((name, false));
+            let duration_ms = started_at.elapsed().as_millis() as u64;
+            state.run.calls.push((name.clone(), false));
+            state.run.trace.push(ScriptCallRecord {
+                index,
+                tool: name,
+                op: op.clone(),
+                label,
+                args_shape: args_shape.clone(),
+                ok: false,
+                duration_ms,
+                error: Some(message.clone()),
+            });
             drop(state);
-            throw(s, &message);
+            throw(
+                s,
+                &format!(
+                    "Call #{index} ({op}, args {}): {message}",
+                    short(&args_shape.to_string(), 160)
+                ),
+            );
         }
     }
 }
