@@ -124,8 +124,16 @@ fn a_cut_ripples_the_clip_and_later_layers_in_one_undo() {
     let source: Vec<(f64, f64)> = pieces
         .iter()
         .map(|id| {
-            let strip = strips.as_array().unwrap().iter().find(|x| x["id"] == id.as_str()).unwrap();
-            (strip["sourceIn"].as_f64().unwrap(), strip["sourceOut"].as_f64().unwrap())
+            let strip = strips
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|x| x["id"] == id.as_str())
+                .unwrap();
+            (
+                strip["sourceIn"].as_f64().unwrap(),
+                strip["sourceOut"].as_f64().unwrap(),
+            )
         })
         .collect();
     assert_eq!(source, vec![(1., 3.), (5., 8.), (8.5, 11.)]);
