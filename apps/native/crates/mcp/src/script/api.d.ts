@@ -100,7 +100,7 @@ declare namespace pm {
     function get(id: LayerId): Promise<LayerDetail>;
     /** Batch-read multiple layers in full (one host read instead of scanning per id). */
     function get(ids: readonly LayerId[]): Promise<LayerDetail[]>;
-    /** Add a layer (solid, text, shape, adjustment, null, group, captions…). For media use pm.media.add. */
+    /** Add a layer (solid, text, shape, adjustment, null, group, captions…). For media use pm.media.add. Placement: a solid (like an adjustment layer or pre-comp) is placed by its top-left corner, so position (0, 0) with c.w/c.h fills from the frame's top-left, and a bar along the bottom is position.y = height − c.h; shapes and nulls sit centred on their position (default: the frame's centre), and text by its alignment. */
     function add<T extends AddableLayerType>(type: T, options?: AddLayerOptions): Promise<LayerId>;
     /** Name, timing, visibility, lock, blend mode, parent, 3D… of one or more layers. Pass `preserveHandEdits: false` only after an explicit human steer. */
     function set(ids: LayerId | readonly LayerId[], patch: LayerPatch, options?: { preserveHandEdits?: boolean }): Promise<void>;
@@ -135,6 +135,8 @@ declare namespace pm {
     function trim(clip: LayerId, edges: { start?: Seconds; end?: Seconds }): Promise<void>;
     /** Change which part of the source plays, without moving the clip. */
     function slip(clip: LayerId, sourceIn: Seconds): Promise<void>;
+    /** Speed ramp one video clip with a time curve (the inspector's Time › Remap): each key puts a source time (seconds into its media) at a composition time, eased between keys, so the clip runs slow, fast and slow again as one clip (never copies). The clip keeps its start and ends on the last key's frame; the composition grows (or, when it ended with its content, follows). Its own sound follows the curve. null turns remapping off. */
+    function remap(clip: LayerId, keys: readonly RemapKey[] | null): Promise<void>;
     /** Constant speed (2 = twice as fast) of a video clip; its source range is kept, so its length changes. Later clips, spanning captions (and cues) and spanning music/audio beds ripple with it, and a composition that ended with its content still does; `ripple: false` leaves them. Not available yet: retimed sound. A clip with its own sound can't change speed: cut instead, or separate and drop its sound. */
     function speed(clip: LayerId, speed: number, options?: { ripple?: boolean }): Promise<void>;
     /** Not yet built: split-edit L/J cuts offsetting video and audio boundaries. */
@@ -304,7 +306,7 @@ declare namespace pm {
   // #topic look
   /** Frames to look at, as handles: pm.show them to see them. */
   namespace look {
-    /** Render frames of the composition (or the one compositions.with targets) at up to 5 times. */
+    /** Render frames of the composition (or the one compositions.with targets) at these times (rendered five at a time). */
     function frames(times: readonly Seconds[], options?: { width?: number }): Promise<FrameHandle[]>;
     /** One contact sheet of a clip, an asset or the whole composition. */
     function sheet(of: MediaSource | "composition", options?: { count?: number; columns?: number; start?: Seconds; end?: Seconds }): Promise<FrameHandle>;
@@ -433,7 +435,8 @@ interface Review {
   composition: CompositionId;
   duration: Seconds;
   findings: Finding[];
-  loudness: { integratedLufs: number | null; deliveryLufs: number | null; truePeakDb: number | null; loudnessRangeLu: number | null; peakDb: number | null };
+  /** `unmeasured` says why integratedLufs is null: no clip plays sound, or the rendered mix is silent. */
+  loudness: { integratedLufs: number | null; deliveryLufs: number | null; truePeakDb: number | null; loudnessRangeLu: number | null; peakDb: number | null; unmeasured: string | null };
 }
 interface TranscriptMatch { start: Seconds; end: Seconds; text: string; before: string[]; after: string[] }
 /** A shot: from where it begins to the next; `time` is a representative moment. Flags and faces are null until the media index has them. */
@@ -503,6 +506,8 @@ interface TransitionInfo { id: TransitionId; label: string; description: string;
 interface PresetInfo { kind: "caption" | "ease"; id: string; description: string }
 /** A keyframe at a composition time (pm converts it to the layer's own time). */
 interface KeyframeInput { time: Seconds; value: number | string | boolean; ease?: Ease; hold?: boolean }
+/** A time remap key: at composition `time` the clip shows its media at `source` seconds; `ease` shapes the speed into the next key. */
+interface RemapKey { time: Seconds; source: Seconds; ease?: Ease }
 interface SimplifyResult { before: number; after: number }
 type AddableLayerType = Exclude<LayerType, "video" | "audio" | "image" | "precomp">;
 /** `properties` sets any property by path once the layer exists (position, opacity, a solid's c.w / c.h / c.color, a text's c.size…). `color` is the layer's label colour in the timeline. */

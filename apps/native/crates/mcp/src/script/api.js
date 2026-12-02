@@ -473,6 +473,7 @@
         peakDb: typeof l.peakDb === "number" ? l.peakDb : null,
         clipping: !!l.clipping,
         audioGain: typeof r.audioGain === "number" ? r.audioGain : 1,
+        note: typeof l.note === "string" ? l.note : null,
       };
     };
 
@@ -767,7 +768,18 @@
         }
       }
       // Real rendered mix loudness (BS.1770 LUFS, true peak, LRA): never max-of-clips, never swallowed.
-      const mix = sound.length ? await measureMix({}) : { integratedLufs: null, truePeakDb: null, loudnessRangeLu: null, peakDb: null, clipping: false };
+      const mix = sound.length ? await measureMix({}) : { integratedLufs: null, truePeakDb: null, loudnessRangeLu: null, peakDb: null, clipping: false, note: null };
+      // When nothing was measured, say why (w199): no clip plays sound, or
+      // the rendered mix is silent.
+      let unmeasured = null;
+      if (mix.integratedLufs === null) {
+        const visual = t.strips.filter((x) => x.type === "video" && x.assetId && x.visible !== false);
+        unmeasured = !sound.length
+          ? (visual.length
+            ? `Nothing to measure: no audio layer, and no video clip plays its own sound (embedded audio is off on ${visual.length === 1 ? visual[0].name : `all ${visual.length} clips`}).`
+            : "Nothing to measure: the composition has no clip with sound.")
+          : `The rendered mix is silent: ${mix.note ?? "every 400 ms block is under the −70 LUFS gate."}`;
+      }
       const deliveryLufs = mix.integratedLufs;
       const peakDb = mix.truePeakDb ?? mix.peakDb;
       const target = rubric.loudnessLufs;
@@ -796,6 +808,7 @@
           truePeakDb: mix.truePeakDb,
           loudnessRangeLu: mix.loudnessRangeLu,
           peakDb,
+          unmeasured,
         },
       };
     };
@@ -984,6 +997,42 @@
           void call("edit_video", { operation: "trim", layerId: clip, start: e.start ?? s.from, end: e.end ?? s.end });
         },
         slip: async (clip, sourceIn) => void call("edit_video", { operation: "slip", layerId: clip, sourceIn }),
+        remap: async (clip, keys) => {
+          // Time › Remap's model: c.timeRemap on and a keyframed c.sourceTime
+          // (source seconds at the clip's own times), on the one clip.
+          const s = strips().find((x) => x.id === clip) ?? fail(`No layer "${clip}".`);
+          if (s.type !== "video") fail(`Time remapping is for video clips (${s.name} is ${s.type}).`);
+          if (keys === null) return void (await one({ type: "set_content", target: clip, patch: { timeRemap: false } }));
+          if (keys.length < 2) fail("A time remap needs at least two keys: { time, source } pairs.");
+          const t = call("get_timeline", { limit: 1 });
+          const fps = t.fps ?? 30;
+          const media = s.assetId ? (call("list_media", { assetId: s.assetId }).assets ?? [])[0] : null;
+          const length = typeof media?.duration === "number" ? media.duration : null;
+          keys.forEach((k, i) => {
+            if (!(Number.isFinite(k.time) && Number.isFinite(k.source))) fail(`Key ${i}: time and source must be finite seconds.`);
+            if (k.time < s.from - 1e-6) fail(`Key ${i} at ${k.time} s is before the clip starts (${s.from} s).`);
+            if (i > 0 && k.time - keys[i - 1].time < 1 / fps - 1e-6) fail(`Keys must be at least a frame apart and in time order (key ${i} at ${k.time} s).`);
+            if (k.source < 0 || (length !== null && k.source > length + 1e-6)) fail(`Key ${i}: source ${k.source} s is outside the media (0–${length} s).`);
+          });
+          // The last key is on the clip's last frame, as Time › Remap sets it.
+          const end = Number((keys[keys.length - 1].time + 1 / fps).toFixed(6));
+          const before = strips();
+          const contentEnd = Math.max(...before.map((x) => x.end));
+          const fitted = Math.abs((t.duration ?? 0) - contentEnd) < 1 / fps;
+          const newEnd = Math.max(end, ...before.filter((x) => x.id !== clip).map((x) => x.end));
+          const commands = [];
+          if (end > (t.duration ?? 0) + 1e-6 || (fitted && Math.abs(newEnd - (t.duration ?? 0)) > 1e-6)) {
+            commands.push({ type: "set_composition", patch: { duration: fitted ? newEnd : end } });
+          }
+          commands.push(
+            // The channels exist once remapping is on (as Time › Remap makes them).
+            { type: "set_content", target: clip, patch: { timeRemap: true, sourceTime: keys[0].source } },
+            { type: "set_property", target: clip, path: "c.timeRemap", value: true, mode: "static" },
+            { type: "set_layer", target: clip, patch: { duration: Number((end - s.from).toFixed(6)) } },
+            { type: "replace_keyframes", target: clip, path: "c.sourceTime", keyframes: keys.map((k) => ({ time: Number((k.time - s.from).toFixed(6)), value: k.source, ...(k.ease ? { ease: k.ease } : {}) })) },
+          );
+          await edit(commands, "Time remap");
+        },
         speed: async (clip, speed, o = {}) => {
           if (!(typeof speed === "number" && Number.isFinite(speed) && speed > 0)) {
             fail("Speed must be a positive finite number.");
@@ -1254,9 +1303,15 @@
       },
       look: {
         frames: async (times, o = {}) => {
-          const r = call("render_frames", { times: [...times], ...(o.width ? { width: o.width } : {}) });
-          const at = r.times ?? times;
-          return framesOf(r, (i) => ({ label: `frame at ${at[i]} s`, time: at[i] }));
+          // render_frames takes five times a call: more go in batches.
+          const out = [];
+          for (let i = 0; i < times.length || (i === 0 && !times.length); i += 5) {
+            const batch = times.slice(i, i + 5);
+            const r = call("render_frames", { times: [...batch], ...(o.width ? { width: o.width } : {}) });
+            const at = r.times ?? batch;
+            out.push(...framesOf(r, (j) => ({ label: `frame at ${at[j]} s`, time: at[j] })));
+          }
+          return out;
         },
         sheet: async (of, o = {}) => {
           const target = of === "composition" ? { target: "composition" } : source(of);
