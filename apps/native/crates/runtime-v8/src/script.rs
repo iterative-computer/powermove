@@ -1,4 +1,4 @@
-//! Agent scripts (Settings › Experimental): one TypeScript script calls many
+//! Agent scripts: one TypeScript script calls many
 //! host tools, computes over their results and returns a summary. It runs in
 //! its own isolate on the calling thread with no network, files or processes:
 //! its only way out is `call`, which the host answers synchronously. The heap,
@@ -83,6 +83,16 @@ impl std::fmt::Display for ScriptFailure {
     }
 }
 
+/// What a script's `pm` is: `library` is JavaScript run after the prelude
+/// and before the script that defines `globalThis.pm` over `__call(tool,
+/// json)` (and may read `__registry`); `tools` are the only names `__call`
+/// answers.
+#[derive(Debug, Clone, Default)]
+pub struct ScriptApi {
+    pub library: String,
+    pub tools: Vec<String>,
+}
+
 #[derive(Debug, Default)]
 pub struct ScriptRun {
     /// The returned value as JSON text (cut to the output limit when
@@ -101,10 +111,24 @@ pub struct ScriptRun {
 /// its result or an error message the script sees as a thrown `Error`.
 pub type Call<'a> = dyn FnMut(&str, Value) -> std::result::Result<Value, String> + 'a;
 
+/// A read the calling thread prepared (with the same checks as a call) to
+/// run off it, so several can run at once.
+pub type Job = Box<dyn FnOnce() -> std::result::Result<Value, String> + Send>;
+/// Prepares a parallel read: its job, or why it can't run.
+pub type Start<'a> = dyn FnMut(&str, Value) -> std::result::Result<Job, String> + 'a;
+
+/// What the script thread asks the calling thread for.
+enum Ask {
+    Call(String, Value),
+    Start(u64, String, Value),
+}
 /// The script thread's way to ask the calling thread for a tool call.
-type Asker = dyn FnMut(&str, Value) -> std::result::Result<Value, String> + Send;
+type Asker = dyn FnMut(Ask) -> std::result::Result<Value, String> + Send;
 struct State {
     call: Box<Asker>,
+    /// Parallel reads started and not yet settled, by ticket.
+    started: std::collections::HashMap<u64, String>,
+    next_ticket: u64,
     tools: Vec<String>,
     deadline: Instant,
     limits: ScriptLimits,
@@ -206,9 +230,10 @@ fn too_deep(source: &str) -> Option<usize> {
 /// thread. `stop` is polled by the watchdog: true ends the script.
 pub fn run_script(
     source: &str,
-    tools: &[String],
+    api: &ScriptApi,
     limits: &ScriptLimits,
     call: &mut Call<'_>,
+    mut start: Option<&mut Start<'_>>,
     stop: Option<Box<dyn Fn() -> bool + Send>>,
 ) -> ScriptRun {
     let mut run = ScriptRun::default();
@@ -228,32 +253,57 @@ pub fn run_script(
     // The compiler and V8 recurse per nesting level: the script runs on its
     // own thread, with a stack that holds the deepest script the limits
     // above allow, and asks this thread for each tool call.
-    let (ask, asked) = mpsc::channel::<(String, Value)>();
+    let (ask, asked) = mpsc::channel::<Ask>();
     let (answer, answers) = mpsc::channel::<std::result::Result<Value, String>>();
-    let ask: Box<Asker> = Box::new(move |name: &str, args: Value| {
-        ask.send((name.to_owned(), args))
+    let ask: Box<Asker> = Box::new(move |request: Ask| {
+        ask.send(request)
             .map_err(|_| "The tool host stopped.".to_owned())?;
         answers
             .recv()
             .unwrap_or_else(|_| Err("The tool host stopped.".to_owned()))
     });
+    // Parallel reads finish here, on the script thread's side.
+    let (done, finished) = mpsc::channel::<(u64, std::result::Result<Value, String>)>();
     std::thread::scope(|scope| {
         let worker = std::thread::Builder::new()
             .name("pm-agent-script".into())
             .stack_size(SCRIPT_STACK)
-            .spawn_scoped(scope, move || execute(source, tools, limits, ask, stop));
+            .spawn_scoped(scope, move || {
+                execute(source, api, limits, ask, finished, stop)
+            });
         let Ok(worker) = worker else {
             run.failure = Some(ScriptFailure::Busy);
             return run;
         };
-        for (name, args) in asked {
-            let result =
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| call(&name, args)))
+        let mut pool: Option<mpsc::Sender<(u64, Job)>> = None;
+        for request in asked {
+            let result = match request {
+                Ask::Call(name, args) => {
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| call(&name, args)))
+                        .unwrap_or_else(|_| Err("The tool failed unexpectedly.".into()))
+                }
+                Ask::Start(ticket, name, args) => {
+                    let prepared = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        match start.as_mut() {
+                            Some(start) => start(&name, args),
+                            // Without a preparer the read runs here, now.
+                            None => call(&name, args)
+                                .map(|value| -> Job { Box::new(move || Ok(value)) }),
+                        }
+                    }))
                     .unwrap_or_else(|_| Err("The tool failed unexpectedly.".into()));
+                    prepared.map(|job| {
+                        let queue = pool.get_or_insert_with(|| workers(done.clone()));
+                        let _ = queue.send((ticket, job));
+                        Value::Null
+                    })
+                }
+            };
             if answer.send(result).is_err() {
                 break;
             }
         }
+        drop(pool);
         worker.join().unwrap_or_else(|_| ScriptRun {
             failure: Some(ScriptFailure::Threw {
                 message: "The script runner failed.".into(),
@@ -264,12 +314,50 @@ pub fn run_script(
     })
 }
 
+/// How many parallel reads run at once: half the cores the machine has free
+/// right now, between 2 and 4.
+pub fn parallel_reads() -> usize {
+    let cores = std::thread::available_parallelism().map_or(4, |n| n.get()) as f64;
+    let mut load = [0f64; 3];
+    // SAFETY: getloadavg writes at most `nelem` doubles into the buffer.
+    let read = unsafe { libc::getloadavg(load.as_mut_ptr(), 3) };
+    let busy = if read >= 1 { load[0] } else { 0. };
+    (((cores - busy) / 2.).floor() as usize).clamp(2, 4)
+}
+
+/// A run's read workers: they take jobs until the run ends, and a result
+/// that arrives after the script finished is dropped.
+fn workers(
+    done: mpsc::Sender<(u64, std::result::Result<Value, String>)>,
+) -> mpsc::Sender<(u64, Job)> {
+    let (queue, jobs) = mpsc::channel::<(u64, Job)>();
+    let jobs = Arc::new(Mutex::new(jobs));
+    for _ in 0..parallel_reads() {
+        let (jobs, done) = (jobs.clone(), done.clone());
+        let _ = std::thread::Builder::new()
+            .name("pm-agent-script-read".into())
+            .spawn(move || {
+                loop {
+                    let next = jobs.lock().unwrap().recv();
+                    let Ok((ticket, job)) = next else { return };
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job))
+                        .unwrap_or_else(|_| Err("The tool failed unexpectedly.".into()));
+                    if done.send((ticket, result)).is_err() {
+                        return;
+                    }
+                }
+            });
+    }
+    queue
+}
+
 /// Compiles and runs one script on the script thread.
 fn execute(
     source: &str,
-    tools: &[String],
+    api: &ScriptApi,
     limits: &ScriptLimits,
     call: Box<Asker>,
+    completed: mpsc::Receiver<(u64, std::result::Result<Value, String>)>,
     stop: Option<Box<dyn Fn() -> bool + Send>>,
 ) -> ScriptRun {
     let mut run = ScriptRun::default();
@@ -307,7 +395,9 @@ fn execute(
     let deadline = Instant::now() + limits.wall;
     isolate.set_slot(Mutex::new(State {
         call,
-        tools: tools.to_vec(),
+        started: Default::default(),
+        next_ticket: 1,
+        tools: api.tools.clone(),
         deadline,
         limits: limits.clone(),
         used_output: 0,
@@ -343,7 +433,13 @@ fn execute(
             }
         })
     };
-    let outcome = evaluate(&mut isolate, &code, limits.output_bytes);
+    let outcome = evaluate(
+        &mut isolate,
+        &api.library,
+        &code,
+        limits.output_bytes,
+        &completed,
+    );
     drop(done);
     watchdog.join().ok();
     let state = isolate.remove_slot::<Mutex<State>>().unwrap();
@@ -420,15 +516,14 @@ const __show = (v) => typeof v === "string" ? v : (() => { try { return JSON.str
 const __out = (...a) => __text(a.map(__show).join(" "));
 globalThis.text = __out;
 globalThis.console = Object.freeze({ log: __out, info: __out, warn: __out, error: __out });
-globalThis.pm = Object.freeze(Object.fromEntries(JSON.parse(__tools).map(
-  (n) => [n, (args) => JSON.parse(__call(n, JSON.stringify(args ?? {})))])));
-delete globalThis.__tools;
 "#;
 
 fn evaluate(
     isolate: &mut v8::OwnedIsolate,
+    library: &str,
     code: &str,
     output_bytes: usize,
+    finished: &mpsc::Receiver<(u64, std::result::Result<Value, String>)>,
 ) -> std::result::Result<Option<String>, Thrown> {
     v8::scope!(let hs, isolate);
     let context = v8::Context::new(hs, Default::default());
@@ -438,18 +533,12 @@ fn evaluate(
     let global = context.global(s);
     for (name, function) in [
         ("__call", v8::Function::new(s, host_call).unwrap()),
+        ("__start", v8::Function::new(s, host_start).unwrap()),
         ("__text", v8::Function::new(s, host_text).unwrap()),
     ] {
         let key = v8::String::new(s, name).unwrap();
         global.set(s, key.into(), function.into());
     }
-    let tools = {
-        let state = s.get_slot::<Mutex<State>>().unwrap();
-        serde_json::to_string(&state.lock().unwrap().tools).unwrap()
-    };
-    let key = v8::String::new(s, "__tools").unwrap();
-    let value = v8::String::new(s, &tools).unwrap();
-    global.set(s, key.into(), value.into());
     let external = {
         let state = s.get_slot::<Mutex<State>>().unwrap();
         state.lock().unwrap().limits.external_bytes as f64
@@ -457,8 +546,10 @@ fn evaluate(
     let key = v8::String::new(s, "__external").unwrap();
     let value = v8::Number::new(s, external);
     global.set(s, key.into(), value.into());
-    let program = format!("{PRELUDE}\n{code}\n__main();");
-    let prelude_lines = PRELUDE.matches('\n').count() as u32 + 1;
+    // The library defines `pm` over `__call`, which it removes from view.
+    let program = format!("{PRELUDE}\n{library}\n{code}\n__main();");
+    let prelude_lines =
+        PRELUDE.matches('\n').count() as u32 + library.matches('\n').count() as u32 + 2;
     let source = v8::String::new(s, &program).ok_or(Thrown::Terminated)?;
     let name = v8::String::new(s, "script.ts").unwrap();
     let origin = v8::ScriptOrigin::new(
@@ -499,6 +590,74 @@ fn evaluate(
         return Err(Thrown::Terminated);
     }
     let promise = v8::Local::<v8::Promise>::try_from(promise).map_err(|_| Thrown::Terminated)?;
+    // Settle parallel reads as they finish until the script's promise does.
+    while promise.state() == v8::PromiseState::Pending {
+        let (ticket, result) = {
+            let state = s.get_slot::<Mutex<State>>().unwrap();
+            if state.lock().unwrap().started.is_empty() {
+                break;
+            }
+            loop {
+                {
+                    let state = state.lock().unwrap();
+                    if state.stopped.load(Ordering::Acquire)
+                        || state.timed_out.load(Ordering::Acquire)
+                    {
+                        return Err(Thrown::Terminated);
+                    }
+                    if Instant::now() >= state.deadline {
+                        state.timed_out.store(true, Ordering::Release);
+                        return Err(Thrown::Terminated);
+                    }
+                }
+                match finished.recv_timeout(WATCH) {
+                    Ok(done) => break done,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(mpsc::RecvTimeoutError::Disconnected) => return Err(Thrown::Terminated),
+                }
+            }
+        };
+        let name = {
+            let state = s.get_slot::<Mutex<State>>().unwrap();
+            let mut state = state.lock().unwrap();
+            let name = state.started.remove(&ticket).unwrap_or_default();
+            state.run.calls.push((name.clone(), result.is_ok()));
+            name
+        };
+        let key = v8::String::new(s, "__settle").unwrap();
+        let settle = global
+            .get(s, key.into())
+            .and_then(|f| v8::Local::<v8::Function>::try_from(f).ok());
+        let Some(settle) = settle else {
+            return Err(Thrown::Error(
+                "The script's pm library is missing __settle.".into(),
+                None,
+            ));
+        };
+        let (ok, text) = match result {
+            Ok(value) => (true, value.to_string()),
+            Err(message) => (false, message),
+        };
+        let text = v8::String::new(s, &text).ok_or_else(|| {
+            Thrown::Error(
+                format!("{name} returned more than a script can hold."),
+                None,
+            )
+        })?;
+        let ticket = v8::Number::new(s, ticket as f64);
+        let ok = v8::Boolean::new(s, ok);
+        let receiver = v8::undefined(s).into();
+        if settle
+            .call(s, receiver, &[ticket.into(), ok.into(), text.into()])
+            .is_none()
+        {
+            return Err(caught(s));
+        }
+        s.perform_microtask_checkpoint();
+        if s.has_terminated() || s.is_execution_terminating() {
+            return Err(Thrown::Terminated);
+        }
+    }
     match promise.state() {
         v8::PromiseState::Fulfilled => {}
         v8::PromiseState::Rejected => {
@@ -624,7 +783,10 @@ fn host_call(s: &mut v8::PinScope, a: v8::FunctionCallbackArguments, mut rv: v8:
     }
     if !state.tools.contains(&name) {
         drop(state);
-        throw(s, &format!("pm.{name} is not available in scripts."));
+        throw(
+            s,
+            &format!("{name} is not available to this run's scripts."),
+        );
         return;
     }
     if state.run.calls.len() >= state.limits.max_calls {
@@ -634,7 +796,7 @@ fn host_call(s: &mut v8::PinScope, a: v8::FunctionCallbackArguments, mut rv: v8:
         return;
     }
     // The calling thread answers; this script thread waits for it.
-    let result = (state.call)(&name, args);
+    let result = (state.call)(Ask::Call(name.clone(), args));
     state.run.calls.push((name.clone(), result.is_ok()));
     let past = Instant::now() >= state.deadline;
     if past {
@@ -648,12 +810,56 @@ fn host_call(s: &mut v8::PinScope, a: v8::FunctionCallbackArguments, mut rv: v8:
     match result {
         Ok(value) => match v8::String::new(s, &value.to_string()) {
             Some(text) => rv.set(text.into()),
-            None => throw(
-                s,
-                &format!("pm.{name} returned more than a script can hold."),
-            ),
+            None => throw(s, &format!("{name} returned more than a script can hold.")),
         },
-        Err(message) => throw(s, &format!("pm.{name}: {message}")),
+        Err(message) => throw(s, &message),
+    }
+}
+
+/// `__start(tool, json)`: prepares a parallel read on the calling thread
+/// (the same checks as a call) and returns its ticket; `__settle` resolves
+/// it when it finishes.
+fn host_start(s: &mut v8::PinScope, a: v8::FunctionCallbackArguments, mut rv: v8::ReturnValue) {
+    let name = a.get(0).to_rust_string_lossy(s);
+    let args = a.get(1).to_rust_string_lossy(s);
+    let Ok(args) = serde_json::from_str::<Value>(&args) else {
+        throw(s, "Tool arguments must be JSON.");
+        return;
+    };
+    let state = s.get_slot::<Mutex<State>>().unwrap();
+    let mut state = state.lock().unwrap();
+    if state.stopped.load(Ordering::Acquire) || state.timed_out.load(Ordering::Acquire) {
+        drop(state);
+        s.terminate_execution();
+        return;
+    }
+    if !state.tools.contains(&name) {
+        drop(state);
+        throw(
+            s,
+            &format!("{name} is not available to this run's scripts."),
+        );
+        return;
+    }
+    if state.run.calls.len() + state.started.len() >= state.limits.max_calls {
+        let max = state.limits.max_calls;
+        drop(state);
+        throw(s, &format!("A script makes at most {max} tool calls."));
+        return;
+    }
+    let ticket = state.next_ticket;
+    state.next_ticket += 1;
+    match (state.call)(Ask::Start(ticket, name.clone(), args)) {
+        Ok(_) => {
+            state.started.insert(ticket, name);
+            drop(state);
+            rv.set(v8::Number::new(s, ticket as f64).into());
+        }
+        Err(message) => {
+            state.run.calls.push((name, false));
+            drop(state);
+            throw(s, &message);
+        }
     }
 }
 
@@ -685,7 +891,10 @@ mod tests {
 
     fn go(source: &str, limits: &ScriptLimits) -> (ScriptRun, Vec<String>) {
         let mut seen = vec![];
-        let tools = vec!["echo".to_owned(), "fail".to_owned()];
+        let api = ScriptApi {
+            library: "globalThis.pm = Object.freeze(Object.fromEntries([\"echo\", \"fail\"].map((n) => [n, (a) => JSON.parse(__call(n, JSON.stringify(a ?? {})))])));".into(),
+            tools: vec!["echo".to_owned(), "fail".to_owned()],
+        };
         let mut call = |name: &str, args: Value| {
             seen.push(name.to_owned());
             match name {
@@ -693,7 +902,7 @@ mod tests {
                 _ => Err("refused".to_owned()),
             }
         };
-        let run = run_script(source, &tools, limits, &mut call, None);
+        let run = run_script(source, &api, limits, &mut call, None, None);
         (run, seen)
     }
 
@@ -722,7 +931,7 @@ mod tests {
         assert_eq!(run.logs, ["before"]);
         match run.failure {
             Some(ScriptFailure::Threw { message, line }) => {
-                assert!(message.contains("pm.fail: refused"), "{message}");
+                assert!(message.contains("refused"), "{message}");
                 assert_eq!(line, Some(5));
             }
             other => panic!("{other:?}"),
@@ -755,15 +964,67 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(5));
     }
 
+    /// Parallel reads finish together, and Stop ends a script waiting on
+    /// them at once (their late results are dropped).
+    #[test]
+    fn parallel_reads_run_together_and_stop_cleanly() {
+        let api = ScriptApi {
+            library: "const s = __start; globalThis.read = (ms) => new Promise((ok, no) => { const id = s('slow', JSON.stringify({ ms })); w.set(id, { ok, no }); }); const w = new Map(); Object.defineProperty(globalThis, '__settle', { value: (id, ok, t) => { const x = w.get(id); w.delete(id); ok ? x.ok(JSON.parse(t)) : x.no(new Error(t)); } });".into(),
+            tools: vec!["slow".into()],
+        };
+        let mut call = |_: &str, _: Value| Ok(Value::Null);
+        let mut start = |_: &str, args: Value| -> std::result::Result<Job, String> {
+            let ms = args["ms"].as_u64().unwrap();
+            Ok(Box::new(move || {
+                std::thread::sleep(Duration::from_millis(ms));
+                Ok(json!(ms))
+            }))
+        };
+        let started = Instant::now();
+        let run = run_script(
+            "const r = await Promise.all([read(300), read(300)]);\nreturn r[0] + r[1];",
+            &api,
+            &ScriptLimits::default(),
+            &mut call,
+            Some(&mut start),
+            None,
+        );
+        assert_eq!(run.value.as_deref(), Some("600"), "{:?}", run.failure);
+        assert!(
+            started.elapsed() < Duration::from_millis(550),
+            "{:?}",
+            started.elapsed()
+        );
+        assert_eq!(run.calls.len(), 2);
+        let started = Instant::now();
+        let run = run_script(
+            "await Promise.all([read(5000), read(5000), read(5000)]);",
+            &api,
+            &ScriptLimits::default(),
+            &mut call,
+            Some(&mut start),
+            Some(Box::new(move || {
+                started.elapsed() > Duration::from_millis(200)
+            })),
+        );
+        assert_eq!(run.failure, Some(ScriptFailure::Stopped));
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "{:?}",
+            started.elapsed()
+        );
+    }
+
     #[test]
     fn a_stopped_run_stops_its_script() {
         let mut call = |_: &str, _: Value| Ok(json!(null));
         let started = Instant::now();
         let run = run_script(
             "while (true) {}",
-            &[],
+            &ScriptApi::default(),
             &ScriptLimits::default(),
             &mut call,
+            None,
             Some(Box::new(move || {
                 started.elapsed() > Duration::from_millis(200)
             })),
