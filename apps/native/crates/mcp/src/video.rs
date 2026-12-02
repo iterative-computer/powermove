@@ -444,6 +444,31 @@ pub fn plan(
                     clip,
                 });
             }
+            "audio" if kind == "video" && d["embeddedAudio"] != false => {
+                // A clip's own sound has a level (c.audioGain, what the
+                // mixer plays), so its gain is set in place; fades need
+                // the separated audio. Refusing gain made a voice cut into
+                // ten pieces take twenty calls (w188).
+                if a.get("fadeIn").is_some() || a.get("fadeOut").is_some() {
+                    return Err(Error::invalid(
+                        "Fades need the clip's audio on its own layer: separate_audio first. \
+                         Gain works on the clip itself.",
+                    ));
+                }
+                if a.get("gain").is_none() {
+                    return Err(Error::invalid("Supply gain, fadeIn, or fadeOut."));
+                }
+                let v = n(a, "gain", 0.)?;
+                if v > 4. {
+                    return Err(Error::invalid("Audio gain must be between 0 and 4."));
+                }
+                if animated(&d["audioGain"]) {
+                    return Err(Error::invalid(
+                        "Use property/keyframe commands (c.audioGain) to edit animated audio controls.",
+                    ));
+                }
+                l["d"]["audioGain"] = prop(v);
+            }
             "audio" => {
                 if kind != "audio" {
                     return Err(Error::invalid(
