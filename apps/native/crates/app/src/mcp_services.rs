@@ -2868,7 +2868,7 @@ impl EngineHook for EngineJobs {
             let mut errors: Vec<(String, String)> = graph
                 .problems
                 .iter()
-                .map(|p| (p.layer.clone(), p.message.clone()))
+                .map(|(voice, _, message)| (voice.clone(), message.clone()))
                 .collect();
             let mut mixer = pm_audio::Mixer::new(
                 pm_audio::MixFormat::stereo(RATE),

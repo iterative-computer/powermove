@@ -1507,4 +1507,258 @@ mod tests {
         assert_eq!(summary(&calls), "a, b ×3 (1 failed)");
         assert_eq!(summary(&[]), "none");
     }
+
+    /// Item 9: session active check runs BEFORE starting the type-check worker.
+    #[test]
+    fn session_check_runs_before_type_checker() {
+        let f = Fixture::new();
+        let mut session = McpSession::new(f.host.clone());
+        // Pass intentionally invalid TypeScript; without an active session we
+        // must get the session error, never a type-check diagnostic.
+        let ran = session.call(script::TOOL, json!({"script":"const x: number = 'bad';"}));
+        assert_eq!(ran["isError"], true, "{ran}");
+        let msg = ran["content"][0]["text"].as_str().unwrap();
+        assert!(
+            msg.contains("Call start_session before using Powermove tools."),
+            "{msg}"
+        );
+        assert!(!msg.contains("did not type-check"), "{msg}");
+    }
+
+    /// Item 9: pm.commands.run allowlist forbids undo/redo and unlisted commands.
+    #[test]
+    fn script_commands_allowlist_blocks_history_commands() {
+        let f = Fixture::new();
+        let mut session = f.session("project");
+        // Type-check rejects "undo" before running.
+        let typed = session.call(
+            script::TOOL,
+            json!({"script":"await pm.commands.run('undo');"}),
+        );
+        assert_eq!(typed["isError"], true, "{typed}");
+        assert!(
+            result(&typed)["error"]
+                .as_str()
+                .unwrap()
+                .contains("did not type-check"),
+            "{typed}"
+        );
+        // Runtime allowlist also blocks casts that bypass TS.
+        let runtime = session.call(
+            script::TOOL,
+            json!({"script":"await pm.commands.run('undo' as never);"}),
+        );
+        assert_eq!(runtime["isError"], true, "{runtime}");
+        let out = result(&runtime);
+        let err = out["error"].as_str().unwrap();
+        assert!(err.contains("not allowed inside a script"), "{out}");
+        assert!(err.contains("History commands"), "{out}");
+    }
+
+    /// Item 9: KEPT_READS is a byte-bounded LRU cache.
+    #[test]
+    fn read_cache_evicts_least_recently_used_by_bytes() {
+        let mut cache = ReadCache::new(100, 10);
+        cache.insert("k1", &json!("aaaaaaaaaaaaaaaaaaaa")); // ~24 bytes
+        cache.insert("k2", &json!("bbbbbbbbbbbbbbbbbbbb")); // ~24 bytes
+        cache.insert("k3", &json!("cccccccccccccccccccc")); // ~24 bytes
+        // Touch k1 so k2 is now least recently used.
+        assert!(cache.get("k1").is_some());
+        cache.insert("k4", &json!("dddddddddddddddddddddddddddddddddddd")); // ~40 bytes -> forces eviction
+        assert!(cache.get("k1").is_some(), "recently read entry kept");
+        assert!(cache.get("k2").is_none(), "LRU entry evicted");
+        assert!(cache.total_bytes <= 100, "bytes: {}", cache.total_bytes);
+    }
+
+    /// Item 7: structured trace labels + failing-call index/op/argsShape without media bytes.
+    #[test]
+    fn errors_name_failing_call_and_trace_carries_labels_without_media_bytes() {
+        let f = Fixture::new();
+        let mut session = f.session("project");
+        let ran = session.call(
+            script::TOOL,
+            json!({"script":"await pm.layers.add('solid', { name: 'One' });\nawait pm.timeline.remove('missing' as LayerId);"}),
+        );
+        assert_eq!(ran["isError"], true, "{ran}");
+        let out = result(&ran);
+        assert_eq!(out["changed"], false, "atomic rollback on call failure: {out}");
+        assert_eq!(out["rolledBack"], true, "{out}");
+        assert_eq!(f.layers(), 0);
+        let err = out["error"].as_str().unwrap();
+        assert!(err.contains("Call #2 (edit_video.remove"), "{err}");
+        assert!(err.contains("\"layerId\":\"missing\""), "{err}");
+        assert_eq!(out["failedCall"]["index"], 2, "{out}");
+        assert_eq!(out["failedCall"]["op"], "edit_video.remove", "{out}");
+        assert_eq!(out["failedCall"]["argsShape"]["layerId"], "missing", "{out}");
+        let trace = out["trace"].as_array().unwrap();
+        assert_eq!(trace.len(), 2, "{out}");
+        assert_eq!(trace[0]["label"], "Add solid layer");
+        assert_eq!(trace[0]["ok"], true);
+        assert_eq!(trace[1]["label"], "Remove clip");
+        assert_eq!(trace[1]["ok"], false);
+        // Media bytes are redacted from argument shapes.
+        let shaped = pm_runtime_v8::summarize_args(&json!({"data":"iVBORw0KGgoAAA","id":"x"}));
+        assert_eq!(shaped["id"], "x");
+        assert!(!shaped.to_string().contains("iVBORw0KGgoAAA"), "{shaped}");
+    }
+
+    /// Item 7: pm.state persists across scripts in one session, enforces size
+    /// bounds, rolls back on script failure, and clears when the session ends.
+    #[test]
+    fn pm_state_persists_within_session_bounds_size_and_clears_on_end() {
+        let f = Fixture::new();
+        let mut session = f.session("project");
+        let s1 = session.call(
+            script::TOOL,
+            json!({"script":"pm.state.set('note', { count: 3 });\nreturn pm.state.keys();"}),
+        );
+        assert_eq!(s1["isError"], false, "{s1}");
+        assert_eq!(result(&s1)["value"], json!(["note"]));
+        // Persists to the next script in the same session.
+        let s2 = session.call(
+            script::TOOL,
+            json!({"script":"return pm.state.get<{ count: number }>('note')?.count;"}),
+        );
+        assert_eq!(s2["isError"], false, "{s2}");
+        assert_eq!(result(&s2)["value"], 3);
+        // Oversized write is rejected.
+        let big = session.call(
+            script::TOOL,
+            json!({"script":"pm.state.set('huge', 'x'.repeat(70000));"}),
+        );
+        assert_eq!(big["isError"], true, "{big}");
+        assert!(
+            result(&big)["error"]
+                .as_str()
+                .unwrap()
+                .contains("pm.state is limited to 64 KB"),
+            "{big}"
+        );
+        // State change in a failing script rolls back with the script.
+        let fail_state = session.call(
+            script::TOOL,
+            json!({"script":"pm.state.set('temp', 99);\nthrow new Error('boom');"}),
+        );
+        assert_eq!(fail_state["isError"], true, "{fail_state}");
+        let check_temp = session.call(
+            script::TOOL,
+            json!({"script":"return pm.state.get('temp') ?? null;"}),
+        );
+        assert_eq!(result(&check_temp)["value"], Value::Null);
+        // Ending the session clears pm.state.
+        session.finish(true).unwrap();
+        let started = session.call(
+            "start_session",
+            json!({"prompt":"Next","access":"project","context":"project"}),
+        );
+        assert_eq!(started["isError"], false, "{started}");
+        let after_end = session.call(
+            script::TOOL,
+            json!({"script":"return pm.state.keys();"}),
+        );
+        assert_eq!(result(&after_end)["value"], json!([]));
+    }
+
+    /// Item 2: api.js throws on status:"dropped" instead of returning undefined.
+    #[test]
+    fn api_throws_on_dropped_user_owned_result() {
+        let f = Fixture::new();
+        let mut session = f.session("project");
+        let ran = session.call_script_with(
+            &json!({"script":"const id = await pm.layers.add('solid');\nreturn id;"}),
+            |_session, name, _args| {
+                if name == "apply_commands" {
+                    return Ok(json!({
+                        "status": "dropped",
+                        "error": "user_owned",
+                        "reason": "The user owns this value for this turn."
+                    }));
+                }
+                Ok(json!({}))
+            },
+        );
+        assert_eq!(ran["isError"], true, "{ran}");
+        let out = result(&ran);
+        assert!(
+            out["error"]
+                .as_str()
+                .unwrap()
+                .contains("The user owns this value for this turn."),
+            "{out}"
+        );
+    }
+
+    /// Item 8: pm.layers.get(ids) batches into one get_project_state call.
+    #[test]
+    fn pm_layers_get_batches_multiple_ids_in_one_call() {
+        let f = Fixture::new();
+        let mut session = f.session("project");
+        let ran = session.call(
+            script::TOOL,
+            json!({"script":"const a = await pm.layers.add('solid', { name: 'A' });\nconst b = await pm.layers.add('solid', { name: 'B' });\nconst c = await pm.layers.add('solid', { name: 'C' });\nconst got = await pm.layers.get([c, a, b]);\nreturn got.map((l) => l.name);"}),
+        );
+        assert_eq!(ran["isError"], false, "{ran}");
+        let out = result(&ran);
+        assert_eq!(out["value"], json!(["C", "A", "B"]), "{out}");
+        let state_calls = out["trace"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|c| c["tool"] == "get_project_state")
+            .count();
+        assert_eq!(state_calls, 1, "expected 1 batched get_project_state call: {out}");
+    }
+
+    /// Item 3: review() does not swallow loudness or transcription failures into null.
+    #[test]
+    fn review_surfaces_loudness_failure_instead_of_swallowing_into_null() {
+        let f = Fixture::new();
+        let mut session = f.session("project");
+        let ran = session.call_script_with(
+            &json!({"script":"return await pm.review({ frames: false, transcript: false });"}),
+            |session, name, args| {
+                if name == "get_timeline" {
+                    return Ok(json!({
+                        "fps": 30,
+                        "duration": 5,
+                        "strips": [{
+                            "id": "a1", "index": 0, "name": "Voice", "type": "audio",
+                            "from": 0, "end": 5, "duration": 5, "assetId": "m1", "visible": true
+                        }]
+                    }));
+                }
+                if name == "media_waveform" {
+                    return Err(Error::unavailable("engine rendered mix loudness worker"));
+                }
+                session.script_call(name, args)
+            },
+        );
+        assert_eq!(ran["isError"], true, "{ran}");
+        let out = result(&ran);
+        assert!(
+            out["error"]
+                .as_str()
+                .unwrap()
+                .contains("media_waveform"),
+            "{out}"
+        );
+        assert_eq!(out["failedCall"]["op"], "media_waveform.composition", "{out}");
+        assert_eq!(out["failedCall"]["argsShape"]["image"], false, "{out}");
+    }
+
+    /// Item 2: timeout rolls back changes made before the deadline atomically.
+    #[test]
+    fn a_timeout_rolls_back_changes_atomically_by_default() {
+        let f = Fixture::new();
+        let mut session = f.session("project");
+        let ran = session.call(
+            script::TOOL,
+            json!({"script":"await pm.layers.add('solid', { name: 'Temp' });\nfor (;;) {}","timeoutSeconds":1}),
+        );
+        assert_eq!(ran["isError"], true, "{ran}");
+        let out = result(&ran);
+        assert_eq!(out["changed"], false, "{out}");
+        assert_eq!(out["rolledBack"], true, "{out}");
+        assert_eq!(f.layers(), 0, "timed-out script rolled back atomically");
+    }
 }

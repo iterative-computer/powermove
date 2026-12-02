@@ -2177,6 +2177,53 @@ mod tests {
         assert_eq!(script_route("export_project"), Some(("export", "project")));
     }
 
+    /// Item 1: Aero runs `check_project` ONCE when a script commits, never
+    /// mid-script, so valid intermediate states (such as growing the
+    /// composition before inserting layers to cover it) succeed, while a
+    /// script that leaves a real error at commit rolls back atomically.
+    #[test]
+    fn aero_script_checks_project_once_at_commit_allowing_intermediate_states() {
+        let fixture = fixture();
+        let mut tools = tools(&fixture);
+        // Extending duration first leaves blank frames temporarily until the
+        // solid is added to cover the new span; per-edit check_project would
+        // abort the first edit, but commit-only check_project lets it pass.
+        let ok_script = json!({"op":"run","args":{"script":
+            "await pm.compositions.set({ duration: 10 });\nawait pm.layers.add('solid', { name: 'Cover', start: 0, duration: 10 });\nreturn (await pm.project.state()).composition.duration;",
+            "label":"Extend and cover"}});
+        let ran = tools
+            .call("script", &ok_script.to_string(), &mut |_| true)
+            .unwrap();
+        assert_eq!(ran["ok"], true, "{ran}");
+        assert_eq!(ran["value"], 10);
+        // Throwing mid-script in Aero rolls back atomically by default.
+        let before_layers = fixture
+            .host
+            .lock()
+            .unwrap()
+            .view(&fixture.project)
+            .unwrap()
+            .snapshot
+            .layers(None)
+            .len();
+        let throw_script = json!({"op":"run","args":{"script":
+            "await pm.layers.add('solid', { name: 'Temp', start: 0, duration: 10 });\nthrow new Error('abort');"}});
+        let err = tools
+            .call("script", &throw_script.to_string(), &mut |_| true)
+            .unwrap_err();
+        assert!(err.message.contains("\"rolledBack\":true"), "{}", err.message);
+        let after_layers = fixture
+            .host
+            .lock()
+            .unwrap()
+            .view(&fixture.project)
+            .unwrap()
+            .snapshot
+            .layers(None)
+            .len();
+        assert_eq!(after_layers, before_layers);
+    }
+
     /// A scripted edit names the revision the script planned on: when the
     /// person edits between two scripted edits, the second is refused as a
     /// direct edit at a stale revision would be.

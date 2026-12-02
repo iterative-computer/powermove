@@ -1194,3 +1194,78 @@ fn pause_holds_a_scripts_calls() {
     drop(actor);
     std::fs::remove_dir_all(root).unwrap();
 }
+
+/// Item 2: per-layer scopes for edit_layer_strips / edit_video mean a person's
+/// edit on layer A does not drop a timeline edit on layer B, while an edit on
+/// layer A's owned property is dropped and makes a script throw.
+#[test]
+fn user_edit_on_one_layer_does_not_drop_timeline_edits_on_another_layer() {
+    let (root, host, actor, mut session, id) = attached_fixture();
+    let app = host.lock().unwrap().coedit_host().unwrap();
+    let kernel = app.kernel.clone();
+    // Add a second layer via the agent so the project has layers L and Second.
+    let added = session.call(
+        "run_script",
+        json!({"script":"await pm.layers.add('solid', { name: 'Second', start: 0, duration: 2 });\nreturn (await pm.layers.list()).map((l) => l.id);"}),
+    );
+    assert_eq!(added["isError"], false, "{added}");
+    let out: Value = serde_json::from_str(added["content"][0]["text"].as_str().unwrap()).unwrap();
+    let ids = out["value"].as_array().unwrap();
+    let other_id = ids
+        .iter()
+        .filter_map(Value::as_str)
+        .find(|s| *s != "L")
+        .unwrap()
+        .to_owned();
+    // Person edits layer L's opacity, taking ownership of L's opacity path.
+    kernel
+        .call(
+            &id,
+            pm_kernel::Request::new(
+                pm_kernel::Caller::native(),
+                pm_kernel::Call::Transact {
+                    label: Some("User opacity".into()),
+                    body: pm_kernel::WriteBody::Commands(vec![
+                        pm_kernel::Command::SetStaticOpacity {
+                            layer_id: "L".into(),
+                            value: 55.0,
+                        },
+                    ]),
+                    expected_revision: None,
+                },
+            ),
+        )
+        .wait()
+        .unwrap()
+        .unwrap();
+    // Moving the OTHER layer via edit_layer_strips succeeds (per-layer scope!).
+    let moved = session.call(
+        "run_script",
+        json!({"script": format!("await pm.timeline.move(pm.ids.layer({other_id:?}), {{ delta: 1 }});\nreturn (await pm.layers.get(pm.ids.layer({other_id:?}))).start;")}),
+    );
+    assert_eq!(moved["isError"], false, "{moved}");
+    let moved_out: Value =
+        serde_json::from_str(moved["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(moved_out["value"], 1.0, "{moved_out}");
+    // Attempting to overwrite layer L's user-owned opacity throws (never silent drop).
+    let blocked = session.call(
+        "run_script",
+        json!({"script":"await pm.properties.set(pm.ids.layer('L'), 'opacity', 90);"}),
+    );
+    assert_eq!(blocked["isError"], true, "{blocked}");
+    let blocked_out: Value =
+        serde_json::from_str(blocked["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert!(
+        blocked_out["error"]
+            .as_str()
+            .unwrap()
+            .contains("user owns"),
+        "{blocked_out}"
+    );
+    session.finish(true).unwrap();
+    drop(session);
+    drop(host);
+    drop(app);
+    drop(actor);
+    std::fs::remove_dir_all(root).unwrap();
+}

@@ -2699,34 +2699,55 @@ const cut = await pm.timeline.cut([[0.2, 0.4]]);
 const spoken = await pm.timeline.cut([[0.5, 0.9]], {{ words: [{{ text: "kept", start: 0.55, end: 0.85 }}] }});
 await pm.color.grade(clips, {{ look: "cinematic" }});
 const title = await pm.text.title("Dropped off", {{ kind: "lowerThird", subtitle: "Made by a script", duration: 1 }});
+const caps = await pm.captions.add([{{ start: 0.1, end: 0.4, text: "First part" }}, {{ start: 0.7, end: 1.0, text: "Second part" }}], {{ style: "whisper" }});
 const bed = await pm.audio.bed(music.asset, {{ under: 18 }});
 const videos = (await pm.layers.list({{ type: "video" }})).sort((a, b) => a.start - b.start);
 const tones = [bed, await pm.timeline.insert(music.asset, {{ at: 0 }})];
 await pm.audio.set(tones, {{ gain: 0.8 }});
-const gains = await Promise.all(tones.map(async (c) => (await pm.layers.get(c)).properties.find((p) => p.path === "c.gain")?.value));
+const gains = (await pm.layers.get(tones)).map((d) => d.properties.find((p) => p.path === "c.gain")?.value);
 const ducked = await pm.audio.duck(bed);
+// Item 5: re-running duck replaces its own earlier keys instead of failing.
+const reducked = await pm.audio.duck(bed, {{ depth: 6 }});
 const [first, second] = videos.map((l) => l.id);
 // Sound can't be retimed yet: the first clip's goes before its speed changes.
 if (videos[0].hasAudio) await pm.layers.remove([await pm.timeline.separateAudio(first)]);
 const beforeSpeed = (await pm.layers.list()).find((l) => l.id === second)!.start;
+const cueBefore = (await pm.captions.cues(caps))[1].start;
+const bedEndBefore = (await pm.layers.list()).find((l) => l.id === bed)!.end;
 const lengthBefore = (await pm.project.state()).composition.duration;
 await pm.timeline.speed(first, 2);
 const afterSpeed = (await pm.layers.list()).find((l) => l.id === second)!.start;
+const cueAfter = (await pm.captions.cues(caps))[1].start;
+const bedEndAfter = (await pm.layers.list()).find((l) => l.id === bed)!.end;
 const lengthAfter = (await pm.project.state()).composition.duration;
 const shots = await pm.media.shots(added.asset);
-const review = await pm.review({{ frames: false, rubric: {{ flashFrames: 2 }} }});
+// Item 4: real rendered mix loudness + target normalization with re-measure.
+const normalized = await pm.audio.mixLoudness({{ target: -16 }});
+const review = await pm.review({{ frames: false, transcript: false, rubric: {{ flashFrames: 2 }} }});
 const vertical = await pm.compositions.variant({{ name: "Vertical", width: 1080, height: 1920 }});
-pm.compositions.use(vertical);
-const size = (await pm.project.state()).composition;
-const [tall] = await pm.layers.list({{ type: "video" }});
-await pm.layers.reframe(tall.id);
-const framed = await pm.layers.get(tall.id);
-const scale = framed.properties.find((p) => p.path === "scale.x")?.value;
-const box = [framed.content.w, framed.content.h];
-const again = await pm.review({{ composition: vertical, frames: false }});
+const vertInfo = await pm.compositions.with(vertical, async (vp) => {{
+  const size = (await vp.project.state()).composition;
+  const [tall] = await vp.layers.list({{ type: "video" }});
+  const framed = await vp.layers.get(tall.id);
+  const scale = framed.properties.find((p) => p.path === "scale.x")?.value;
+  const box = [framed.content.w, framed.content.h];
+  const capLayer = (await vp.layers.list({{ type: "captions" }}))[0];
+  const capStyle = (await vp.layers.get(capLayer.id)).content.style;
+  const barLayer = (await vp.layers.list({{ type: "solid" }}))[0];
+  const barDetail = await vp.layers.get(barLayer.id);
+  const barW = barDetail.properties.find((p) => p.path === "c.w")?.value;
+  const barX = barDetail.properties.find((p) => p.path === "position.x")?.value;
+  return {{ size, scale, box, capStyle, barW, barX }};
+}});
+const again = await pm.review({{ composition: vertical, frames: false, transcript: false }});
 return {{ footage: {{ duration: footage.duration, orientation: footage.video?.orientation, transfer: footage.video?.color.transfer, channels: footage.audio?.channels, shots: footage.shots.length, thumbnails: footage.thumbnails.length }},
   clips: clips.length, removed: cut.removed, spokenRemoved: spoken.removed, title: title.bar !== null, bed: bed.length > 0, review: review.findings.map((f) => f.kind), reviewed: review.composition, again: again.composition, vertical,
-  ducked: ducked.dips, box, gains, ripple: [beforeSpeed, afterSpeed, lengthBefore, lengthAfter], shots: shots.map((s) => [s.start, s.end, s.flags]), scale, size: [size.width, size.height] }};"#,
+  ducked: ducked.dips, reducked: reducked.dips, box: vertInfo.box, gains,
+  ripple: [beforeSpeed, afterSpeed, lengthBefore, lengthAfter, cueBefore, cueAfter, bedEndBefore, bedEndAfter],
+  normalized, reviewLoudness: review.loudness,
+  capMaxLines: (vertInfo.capStyle as {{ maxLines?: number }})?.maxLines ?? null,
+  barRight: Number(vertInfo.barX ?? 0) + Number(vertInfo.barW ?? 0),
+  shots: shots.map((s) => [s.start, s.end, s.flags]), scale: vertInfo.scale, size: [vertInfo.size.width, vertInfo.size.height] }};"#,
         path = json!(clip.to_str().unwrap()),
         tone = json!(tone.to_str().unwrap())
     );
@@ -2764,21 +2785,34 @@ return {{ footage: {{ duration: footage.duration, orientation: footage.video?.or
     // One call sets both clips' gain.
     let gains = value["gains"].as_array().unwrap();
     assert!(!gains.is_empty() && gains.iter().all(|g| g == 0.8), "{out}");
-    // Twice the speed: the next clip and the composition's end move up by
-    // the time the first clip gave back.
+    // Twice the speed: the next clip, spanning caption cues, spanning music bed,
+    // and composition end all move up by the time the first clip gave back.
     let ripple: Vec<f64> = value["ripple"]
         .as_array()
         .unwrap()
         .iter()
         .map(|v| v.as_f64().unwrap())
         .collect();
-    assert!(ripple[0] - ripple[1] > 0.05, "{out}");
-    assert!(
-        (ripple[2] - ripple[3] - (ripple[0] - ripple[1])).abs() < 0.05,
+    let shift = ripple[0] - ripple[1];
+    assert!(shift > 0.05, "{out}");
+    assert!((ripple[2] - ripple[3] - shift).abs() < 0.05, "{out}");
+    assert!((ripple[4] - ripple[5] - shift).abs() < 0.05, "caption cue ripple: {out}");
+    assert!((ripple[6] - ripple[7] - shift).abs() < 0.05, "music bed ripple: {out}");
+    // Real rendered loudness hits the -16 LUFS target (±1 LU) with truePeakDb.
+    let norm_lufs = value["normalized"]["integratedLufs"].as_f64().unwrap();
+    assert!((norm_lufs + 16.0).abs() <= 1.0, "mixLoudness target: {out}");
+    assert!(value["normalized"]["truePeakDb"].as_f64().is_some(), "{out}");
+    assert_eq!(
+        value["reviewLoudness"]["deliveryLufs"],
+        value["normalized"]["integratedLufs"],
         "{out}"
     );
-    // The bed dips under the clips' sound; shots cover the file from 0.
+    // Portrait variant reflows whisper captions (>=2 lines) and clamps bars inside 1080px.
+    assert!(value["capMaxLines"].as_u64().unwrap() >= 2, "{out}");
+    assert!(value["barRight"].as_f64().unwrap() < 1080.0, "{out}");
+    // The bed dips under the clips' sound and re-ducking replaces keys cleanly.
     assert!(value["ducked"].as_u64().is_some(), "{out}");
+    assert!(value["reducked"].as_u64().is_some(), "{out}");
     assert_eq!(value["shots"][0][0], 0.0, "{out}");
     assert_eq!(value["shots"][0][2], Value::Null, "{out}");
     // The clip's box filled the landscape frame it was inserted into; reframed
@@ -2818,7 +2852,7 @@ fn a_script_adds_an_effect_inside_another_composition() {
     let ran = connection
         .invoke(
             "run_script",
-            json!({"script":"const v = await pm.compositions.add({ name: 'Vertical', width: 1080, height: 1920 });\npm.compositions.use(v);\nconst s = await pm.layers.add('solid', { name: 'Plate' });\nawait pm.effects.add(s, 'blur', { amount: 4 });\nreturn (await pm.effects.on(s)).map((e) => e.effect);"}),
+            json!({"script":"const v = await pm.compositions.add({ name: 'Vertical', width: 1080, height: 1920 });\nreturn await pm.compositions.with(v, async (vp) => {\n  const s = await vp.layers.add('solid', { name: 'Plate' });\n  await vp.effects.add(s, 'blur', { amount: 4 });\n  return (await vp.effects.on(s)).map((e) => e.effect);\n});"}),
         )
         .unwrap();
     assert_eq!(ran["isError"], false, "{ran}");

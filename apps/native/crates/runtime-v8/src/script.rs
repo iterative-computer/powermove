@@ -150,7 +150,7 @@ fn summarize_at(value: &Value, depth: usize) -> Value {
                     k.as_str(),
                     "data" | "bytes" | "image" | "images" | "pixels" | "buffer" | "base64"
                 );
-                let summarized = if redacted {
+                let summarized = if redacted && !matches!(v, Value::Bool(_) | Value::Null | Value::Number(_)) {
                     match v {
                         Value::Array(a) => Value::String(format!("<{} items>", a.len())),
                         Value::String(s) => Value::String(format!("<bytes:{} chars>", s.len())),
