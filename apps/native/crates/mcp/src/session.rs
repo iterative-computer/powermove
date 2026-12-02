@@ -368,6 +368,17 @@ impl McpSession {
             .as_ref()
             .is_some_and(|h| h.load(Ordering::Acquire))
     }
+    /// Whether the person paused this session's project from the toolbar.
+    pub fn is_paused(&self) -> bool {
+        let Some(project) = self.active.as_ref().and_then(|s| s.project.as_deref()) else {
+            return false;
+        };
+        let Ok(host) = self.host.lock() else {
+            return false;
+        };
+        host.coedit_host()
+            .is_some_and(|gate| gate.is_paused(project))
+    }
     /// Called before the app acquires its session-transition fence.
     pub fn wait_for_pause(&self) -> Result<()> {
         if self.agent_token.is_none() {

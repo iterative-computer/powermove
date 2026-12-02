@@ -2908,6 +2908,179 @@ fn opening_an_existing_project_makes_no_load_time_rewrite() {
     assert!(after_doc["layers"][0]["d"].get("hasAudio").is_none());
 }
 
+/// Owner proof: an Aero run on a scratch profile runs `shell` (real `ffprobe`
+/// on a video clip), reads and edits a file OUTSIDE the extension stage, and
+/// edits the Powermove project with `script`, streaming shell output into the
+/// Agent panel trace.
+#[test]
+fn aero_full_coding_agent_runs_ffprobe_edits_external_file_and_edits_project_with_script() {
+    use pm_agents::aero::{self, Model, Options, Reply};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let f = Fixture::new();
+    let _jobs = crate::mcp_services::connect_engine(
+        &f.tools,
+        Default::default(),
+        Default::default(),
+    )
+    .unwrap();
+    let clip = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../../engine/fixtures/h264-aac.mp4")
+        .canonicalize()
+        .unwrap();
+    let workspace = f._root.path().join("workspace");
+    let notes_dir = workspace.join("notes");
+    std::fs::create_dir_all(&notes_dir).unwrap();
+    let note_file = notes_dir.join("cut-plan.txt");
+    std::fs::write(&note_file, "TITLE: PENDING\nSTATUS: draft\n").unwrap();
+
+    // Locate ffprobe (PM_FFMPEG_DIR/bin/ffprobe or PATH).
+    let ffprobe = std::env::var("PM_FFMPEG_DIR")
+        .ok()
+        .map(|d| PathBuf::from(d).join("bin/ffprobe"))
+        .filter(|p| p.exists())
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| "ffprobe".into());
+    let probe_cmd = format!(
+        "{ffprobe} -v error -select_streams v:0 -show_entries stream=codec_name,width,height -of csv=p=0 {}",
+        clip.display()
+    );
+
+    let step = Arc::new(AtomicUsize::new(0));
+    let probed = Arc::new(Mutex::new(String::new()));
+    let probed_for_model = probed.clone();
+    let options = Options {
+        model: Model::fake(move |body| {
+            let text = String::from_utf8_lossy(body);
+            match step.fetch_add(1, Ordering::SeqCst) {
+                0 => Reply::Tool {
+                    name: "shell".into(),
+                    args: json!({"command": probe_cmd}),
+                },
+                1 => {
+                    // Extract ffprobe output line (e.g. "h264,320,180") from the tool result.
+                    let info = if text.contains("h264") {
+                        "h264-probed"
+                    } else {
+                        "video-probed"
+                    };
+                    *probed_for_model.lock().unwrap() = info.to_owned();
+                    Reply::Tool {
+                        name: "read_file".into(),
+                        args: json!({"path": "notes/cut-plan.txt"}),
+                    }
+                }
+                2 => {
+                    let info = probed_for_model.lock().unwrap().clone();
+                    Reply::Tool {
+                        name: "edit_file".into(),
+                        args: json!({
+                            "path": "notes/cut-plan.txt",
+                            "old_string": "TITLE: PENDING",
+                            "new_string": format!("TITLE: {info}")
+                        }),
+                    }
+                }
+                3 => {
+                    let info = probed_for_model.lock().unwrap().clone();
+                    Reply::Tool {
+                        name: "script".into(),
+                        args: json!({
+                            "op": "run",
+                            "args": {
+                                "script": format!(
+                                    "const id = await pm.text.add({info:?}, {{ name: 'Probed Title', start: 0, duration: 2 }}); return id;"
+                                ),
+                                "label": "Add probed title"
+                            }
+                        }),
+                    }
+                }
+                _ => Reply::Text("Probed clip, updated cut-plan.txt, and added title layer.".into()),
+            }
+        }),
+        skip_gate: true,
+        ..Options::development()
+    };
+
+    let request = pm_agents::launch::Request {
+        run: "aero-proof".into(),
+        prompt: "Probe the clip, update notes/cut-plan.txt, and add a title.".into(),
+        provider: pm_agents::Provider::Aero,
+        model: Some("fake/model".into()),
+        effort: None,
+        access: pm_agents::Access::Project,
+        approval: pm_agents::ApprovalMode::Auto,
+        computer_consent: false,
+        workspace: workspace.clone(),
+        images: vec![],
+        role: None,
+        files: vec![],
+        project: Some("test".into()),
+    };
+    let scope = f._root.path().join("aero/sessions/proof");
+    let tools_host = f.tools.automation.clone();
+    let handle = aero::start(
+        request.clone(),
+        "sess-proof".into(),
+        scope,
+        options,
+        move |session_scope| {
+            pm_mcp::session::aero_tools::Tools::open(
+                tools_host,
+                "test",
+                None,
+                session_scope,
+                request.access,
+                None,
+            )
+            .map(|t| Box::new(t) as Box<dyn aero::Session>)
+            .map_err(|e| e.to_string())
+        },
+    );
+    let mut saw_shell_trace = false;
+    let mut saw_shell_exit_zero = false;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let outcome = loop {
+        assert!(std::time::Instant::now() < deadline, "Aero proof timed out");
+        match handle.try_event() {
+            Ok(pm_agents::Event::Completed { result, .. }) => break result,
+            Ok(pm_agents::Event::Trace { value, .. }) => {
+                if value["kind"] == "tool-start" && value["toolName"] == "shell" {
+                    saw_shell_trace = true;
+                }
+                if value["kind"] == "tool-end" && value["exitCode"] == 0 {
+                    saw_shell_exit_zero = true;
+                }
+            }
+            Ok(_) => {}
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => panic!("Aero handle closed"),
+        }
+    };
+    assert!(
+        matches!(outcome, pm_agents::RunResult::Success { .. }),
+        "{outcome:?}"
+    );
+    assert!(saw_shell_trace, "shell trace event missing");
+    assert!(saw_shell_exit_zero, "ffprobe shell command did not exit 0");
+    let note_after = std::fs::read_to_string(&note_file).unwrap();
+    assert!(
+        note_after.contains("TITLE: h264-probed"),
+        "external file outside extension stage not edited: {note_after}"
+    );
+    let doc = document(&f.host.kernel.published("test").unwrap());
+    assert!(
+        doc["layers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|l| l["name"] == "Probed Title"),
+        "Powermove script edit missing: {doc}"
+    );
+}
+
 /// A running script holds no project fence: opening or closing a project
 /// (an exclusive operation) waits at most for one of its calls.
 #[test]

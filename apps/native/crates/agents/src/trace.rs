@@ -25,15 +25,18 @@ pub fn label(name: &str) -> String {
     let clean = clean.trim();
     let key = clean.to_lowercase();
     let known = match key.as_str() {
-        "read" => "Read",
-        "edit" | "multiedit" => "Edit",
-        "write" => "Write",
-        "bash" => "Run",
-        "grep" | "glob" => "Search",
+        "read" | "read_file" => "Read",
+        "edit" | "multiedit" | "edit_file" => "Edit",
+        "write" | "write_file" => "Write",
+        "bash" | "shell" => "Run",
+        "grep" | "glob" | "grep_files" | "glob_files" => "Search",
         "ls" => "List",
-        "websearch" => "Search web",
-        "webfetch" => "Fetch",
+        "websearch" | "web_search" => "Search web",
+        "webfetch" | "web_fetch" => "Fetch",
+        "ask_user_question" => "Ask",
         "agent" | "task" => "Agent",
+        "skill" => "Skill",
+        "mcp" => "MCP",
         "todowrite" => "Plan",
         "notebookedit" => "Edit notebook",
         _ => "",
@@ -79,10 +82,15 @@ pub fn detail(name: &str, input: &Value) -> String {
     }
     let n = name.to_lowercase();
     let d = match n.as_str() {
-        "bash" => text(input, "command"),
+        "bash" | "shell" => text(input, "command"),
         "read" | "edit" | "write" | "multiedit" | "notebookedit" => text(input, "file_path"),
-        "grep" => {
-            let p = text(input, "pattern");
+        "read_file" | "edit_file" | "write_file" => text(input, "path"),
+        "grep" | "grep_files" => {
+            let p = if !text(input, "pattern").is_empty() {
+                text(input, "pattern")
+            } else {
+                text(input, "query")
+            };
             let path = text(input, "path");
             if !p.is_empty() && !path.is_empty() {
                 format!("{p} in {path}")
@@ -90,10 +98,17 @@ pub fn detail(name: &str, input: &Value) -> String {
                 p
             }
         }
-        "glob" => text(input, "pattern"),
-        "websearch" => text(input, "query"),
-        "webfetch" => text(input, "url"),
-        "agent" | "task" => text(input, "description"),
+        "glob" | "glob_files" => text(input, "pattern"),
+        "websearch" | "web_search" => text(input, "query"),
+        "webfetch" | "web_fetch" => text(input, "url"),
+        "agent" | "task" => {
+            let desc = text(input, "description");
+            if !desc.is_empty() {
+                desc
+            } else {
+                text(input, "prompt")
+            }
+        }
         _ => String::new(),
     };
     let d = if !d.is_empty() {

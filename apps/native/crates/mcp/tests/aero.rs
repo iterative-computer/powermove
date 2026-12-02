@@ -3106,8 +3106,10 @@ fn a_turn_on_a_working_project_sends_a_lean_request() {
     let sent = wire.0.lock().unwrap();
     assert_eq!(sent.len(), 2);
     let (first, second) = (sent[0].len(), sent[1].len());
-    assert!(first < 14_000, "first call {first} bytes");
-    assert!(second < 26_000, "follow-up {second} bytes");
+    // Still ~5x leaner than the legacy ~100 KB / ~143 KB requests, even with
+    // all 12 coding-agent tools (shell, files, search, web, questions, agent, skill, mcp).
+    assert!(first < 20_000, "first call {first} bytes");
+    assert!(second < 30_000, "follow-up {second} bytes");
     let body: Value = serde_json::from_slice(&sent[1]).unwrap();
     // The cached prefix: Aero's system prompt first, then the tools, the same on both calls.
     let prefix = |body: &[u8]| {
@@ -3254,4 +3256,31 @@ fn every_agent_gets_the_same_instructions_tools_and_types() {
         )
         .unwrap();
     assert_eq!(&aero_types, types, "Aero's types differ from MCP's");
+    // Aero has full coding-agent parity with Claude Code & Codex in Project/Computer
+    // while keeping Powermove's tools alongside them.
+    for access in [Access::Project, Access::Computer] {
+        let aero_list = aero::tool_names(access);
+        for required in [
+            "shell",
+            "read_file",
+            "write_file",
+            "edit_file",
+            "glob_files",
+            "grep_files",
+            "web_fetch",
+            "web_search",
+            "ask_user_question",
+            "agent",
+            "skill",
+            "mcp",
+            "script",
+            "look",
+            "export",
+        ] {
+            assert!(
+                aero_list.contains(&required),
+                "Aero ({access:?}) missing required capability {required}: {aero_list:?}"
+            );
+        }
+    }
 }

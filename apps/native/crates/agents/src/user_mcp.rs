@@ -22,7 +22,7 @@ pub fn load(provider: Provider, access: Access, vars: &BTreeMap<String, String>)
         (
             Provider::Claude | Provider::Chatgpt,
             Access::Editor | Access::Project | Access::Computer
-        )
+        ) | (Provider::Aero, Access::Project | Access::Computer)
     ) {
         return out;
     }
@@ -39,12 +39,21 @@ pub fn load(provider: Provider, access: Access, vars: &BTreeMap<String, String>)
         Provider::Chatgpt => nonempty("CODEX_HOME")
             .or_else(|| nonempty("HOME").map(|p| p.join(".codex")))
             .map(|p| p.join("config.toml")),
-        Provider::Compatible | Provider::Aero => None,
+        Provider::Aero => nonempty("CLAUDE_CONFIG_DIR")
+            .or_else(|| nonempty("HOME"))
+            .map(|p| p.join(".claude.json"))
+            .filter(|p| p.is_file())
+            .or_else(|| {
+                nonempty("CODEX_HOME")
+                    .or_else(|| nonempty("HOME").map(|p| p.join(".codex")))
+                    .map(|p| p.join("config.toml"))
+            }),
+        Provider::Compatible => None,
     };
     let Some(path) = path else {
         return out;
     };
-    let source = match std::fs::read_to_string(path) {
+    let source = match std::fs::read_to_string(&path) {
         Ok(s) => s,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return out,
         Err(_) => {
@@ -54,18 +63,20 @@ pub fn load(provider: Provider, access: Access, vars: &BTreeMap<String, String>)
             return out;
         }
     };
-    let config = match parse(provider, &source) {
+    let (parse_provider, key) = if provider == Provider::Claude
+        || (provider == Provider::Aero && path.extension().and_then(|e| e.to_str()) == Some("json"))
+    {
+        (Provider::Claude, "mcpServers")
+    } else {
+        (Provider::Chatgpt, "mcp_servers")
+    };
+    let config = match parse(parse_provider, &source) {
         Some(c) => c,
         None => {
             out.warnings
                 .push("Invalid user MCP configuration. Continuing with Powermove tools.".into());
             return out;
         }
-    };
-    let key = if provider == Provider::Claude {
-        "mcpServers"
-    } else {
-        "mcp_servers"
     };
     let Some(servers) = config.get(key) else {
         return out;

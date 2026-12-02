@@ -216,6 +216,9 @@ impl Trace {
                         if let Some(detail) = event.get("detail") {
                             v["detail"] = detail.clone();
                         }
+                        if let Some(output) = event.get("output") {
+                            v["output"] = output.clone();
+                        }
                     })?;
                 } else {
                     let mut row = event.clone();

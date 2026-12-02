@@ -23,10 +23,12 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod coding;
 mod images;
 mod journal;
 mod model;
 
+pub use coding::{CODING_TOOLS, is_coding_tool};
 pub use model::{Live, Model, Reply, evaluate};
 
 pub type Report = Arc<dyn Fn(Value) + Send + Sync>;
@@ -43,6 +45,10 @@ pub trait Session: Send {
     fn finish(&mut self) -> Result<(), String>;
     /// The flag Stop sets: the session starts no new mutation once it is set.
     fn halt(&mut self, _flag: Arc<AtomicBool>) {}
+    /// Whether the person paused this run's project (kills a running shell command).
+    fn is_paused(&self) -> bool {
+        false
+    }
     /// A fresh prompt starts in this session (a queued one after a finished
     /// turn): what the last turn's own edits introduced is no longer this
     /// turn's to repair. Gate continuations are the same turn.
@@ -131,11 +137,31 @@ pub fn permission(access: Access, tool: &str, op: &str) -> Permission {
     match tool {
         // A script's every call is checked again as the op it maps to, so
         // an Editor run's script reads but can't edit.
-        "project" | "docs" | "script" => Allow,
+        "project" | "docs" | "script" | "ask_user_question" | "agent" | "skill" => Allow,
         "look" if op != "effect_lab" || access != Access::Editor => Allow,
         // As over MCP: a caption file is inspection; a render is not.
         "export" if op == "captions" => Allow,
         _ if access == Access::Editor => Deny,
+        _ if access == Access::Computer => match tool {
+            "extension"
+            | "edit"
+            | "files"
+            | "panel"
+            | "undo"
+            | "plan"
+            | "review"
+            | "export"
+            | "shell"
+            | "read_file"
+            | "write_file"
+            | "edit_file"
+            | "glob_files"
+            | "grep_files"
+            | "web_fetch"
+            | "web_search"
+            | "mcp" => Allow,
+            _ => Deny,
+        },
         "extension"
             if matches!(
                 op,
@@ -154,9 +180,30 @@ pub fn permission(access: Access, tool: &str, op: &str) -> Permission {
             Approve
         }
         "undo" if op == "extension" => Approve,
-        "extension" | "edit" | "files" | "panel" | "undo" | "plan" | "review" | "export" => Allow,
+        "extension"
+        | "edit"
+        | "files"
+        | "panel"
+        | "undo"
+        | "plan"
+        | "review"
+        | "export"
+        | "shell"
+        | "read_file"
+        | "write_file"
+        | "edit_file"
+        | "glob_files"
+        | "grep_files"
+        | "web_fetch"
+        | "web_search"
+        | "mcp" => Allow,
         _ => Deny,
     }
+}
+
+/// Every tool name Aero exposes to the model for `access`.
+pub fn tool_names(access: Access) -> Vec<&'static str> {
+    tools(access).into_iter().map(|t| t.name).collect()
 }
 
 #[cfg(test)]
@@ -192,8 +239,14 @@ mod permission_tests {
             );
         }
         let listed = |access| tools(access).iter().map(|t| t.name).collect::<Vec<_>>();
-        assert_eq!(listed(Access::Editor), ["script", "look", "export", "docs"]);
+        assert_eq!(
+            listed(Access::Editor),
+            ["script", "look", "export", "docs", "ask_user_question", "agent", "skill"]
+        );
         assert!(listed(Access::Project).contains(&"export"));
+        assert!(listed(Access::Project).contains(&"shell"));
+        assert!(listed(Access::Project).contains(&"read_file"));
+        assert!(listed(Access::Project).contains(&"edit_file"));
     }
 }
 
@@ -222,7 +275,7 @@ const INPUT_SCHEMA: &str = r#"{"type":"object","properties":{"op":{"type":"strin
 const SCRIPT: &str = "Read and edit the project with one TypeScript script against the typed pm API. op types: args {types:[\"overview\"]} lists every pm function and the installed effects, transitions and presets; [\"effect:<id>\"] or a namespace drills in. op run: args {script, label?}, optionally the revision you planned on. A script that doesn't type-check never runs; the error names the valid options. Promise.all runs reads together. One script is one Undo step.";
 
 fn tools(access: Access) -> Vec<Tool<'static>> {
-    [
+    let mut all: Vec<Tool<'static>> = [
         ("script", SCRIPT, true),
         (
             "look",
@@ -284,7 +337,9 @@ fn tools(access: Access) -> Vec<Tool<'static>> {
         idempotent: !writes,
         writes,
     })
-    .collect()
+    .collect();
+    all.extend(coding::coding_tools(access));
+    all
 }
 
 pub struct Options {
@@ -499,18 +554,30 @@ fn answer_tool(
     Ok(())
 }
 
-struct Approval {
-    item: String,
-    title: String,
-    answer: SyncSender<bool>,
+enum PendingPrompt {
+    Approval {
+        item: String,
+        title: String,
+        detail: String,
+        answer: SyncSender<bool>,
+    },
+    Question(coding::UserQuestion),
 }
-/// A finished call, its result and the Powermove tool it ran.
-/// A call's lease, its result, and the tool it ran as (with the row's
-/// label when the session words it itself).
+impl PendingPrompt {
+    fn item(&self) -> &str {
+        match self {
+            Self::Approval { item, .. } => item,
+            Self::Question(q) => &q.item,
+        }
+    }
+}
+/// A call's lease, its result, optional exit code (for shell), and the
+/// Powermove tool it ran as (with the row's label when the session words it).
 type WorkerAnswer = (
     ToolLease,
     Result<ToolResult, String>,
     Option<(Option<String>, String)>,
+    Option<i64>,
 );
 
 enum Work {
@@ -808,6 +875,15 @@ fn drive(
         .model
         .name(request.model.as_deref().unwrap_or("fake/model"));
     let effort = request.effort.as_deref().unwrap_or("");
+    let workspace = if !request.workspace.as_os_str().is_empty() {
+        request.workspace.clone()
+    } else {
+        scope.to_path_buf()
+    };
+    let workspace_str = workspace
+        .to_str()
+        .or_else(|| scope.to_str())
+        .ok_or("Aero needs a UTF-8 session path.")?;
     let mut runtime = Runtime::create(
         &Config {
             provider: options.model.provider(),
@@ -816,8 +892,8 @@ fn drive(
             effort,
             endpoint_url: options.model.endpoint(),
             instructions: &instructions,
-            workspace_root: scope.to_str().ok_or("Aero needs a UTF-8 session path.")?,
-            home: scope.to_str().unwrap(),
+            workspace_root: workspace_str,
+            home: scope.to_str().ok_or("Aero needs a UTF-8 session path.")?,
             tools: &registry,
             max_agent_steps: options.steps,
             max_concurrent_tools: 1,
@@ -881,7 +957,8 @@ fn drive(
     };
     let (tool_tx, tool_rx) = mpsc::channel::<Work>();
     let (answer_tx, answers) = mpsc::channel::<WorkerAnswer>();
-    let (question_tx, questions) = mpsc::channel::<Approval>();
+    let (question_tx, questions) = mpsc::channel::<PendingPrompt>();
+    let (stream_tx, stream_rx) = mpsc::channel::<coding::StreamChunk>();
     let (checks_tx, checks) = mpsc::channel();
     let skip_gate = options.skip_gate;
     let skip_review = options.skip_review;
@@ -893,9 +970,14 @@ fn drive(
     let image_scope = scope.to_path_buf();
     let image_writer = writer.clone();
     let mut budget = images::Budget::new(attached.len());
+    let worker_workspace = workspace.clone();
+    let worker_scope = scope.to_path_buf();
+    let worker_access = request.access;
+    let worker_approval = request.approval;
     let session_worker = thread::spawn(move || {
         use sha2::{Digest, Sha256};
         let mut captures = BTreeMap::new();
+        let mut coding_state = coding::State::default();
         while let Ok(work) = tool_rx.recv() {
             let tool = match work {
                 Work::Tool(tool) => tool,
@@ -919,23 +1001,34 @@ fn drive(
                 }
             };
             let name = tool.name();
-            let (view, input) = images::wants_view(tool.input_json());
+            let item_id = format!("{}/{}", tool.turn(), tool.model_call_id());
+            let (view, input) = if coding::is_coding_tool(name) {
+                (false, tool.input_json().to_owned())
+            } else {
+                images::wants_view(tool.input_json())
+            };
             let input = input.as_str();
-            let routed = session
-                .routed(name, input)
-                .map(|tool| (session.label(name, input), tool));
+            let routed = if coding::is_coding_tool(name) {
+                None
+            } else {
+                session
+                    .routed(name, input)
+                    .map(|tool| (session.label(name, input), tool))
+            };
             let item = format!("aero-approval-{}", tool.call());
-            let mut approve = |title: &str| {
+            let mut approve_with_detail = |title: &str, detail: &str| {
                 let (answer, rx) = mpsc::sync_channel(1);
                 question_tx
-                    .send(Approval {
+                    .send(PendingPrompt::Approval {
                         item: item.clone(),
                         title: title.into(),
+                        detail: detail.into(),
                         answer,
                     })
                     .is_ok()
                     && rx.recv().unwrap_or(false)
             };
+            let mut exit_code = None;
             let result = if halted.load(Ordering::Acquire) {
                 // Stop came after the call was dispatched: it never starts.
                 Err("The turn was stopped before this tool ran.".into())
@@ -943,6 +1036,58 @@ fn drive(
                 // The Powermove account changed: nothing more of this turn runs.
                 halted.store(true, Ordering::Release);
                 Err(crate::inference::CHANGED.into())
+            } else if coding::is_coding_tool(name) {
+                let paused_check = || session.is_paused();
+                let mut ask_user = |card: Value| {
+                    let (answer, rx) = mpsc::sync_channel(1);
+                    let q_item = card["itemId"]
+                        .as_str()
+                        .unwrap_or(&item_id)
+                        .to_owned();
+                    if question_tx
+                        .send(PendingPrompt::Question(coding::UserQuestion {
+                            item: q_item,
+                            card,
+                            answer,
+                        }))
+                        .is_err()
+                    {
+                        return Err("Aero's question channel closed.".into());
+                    }
+                    rx.recv()
+                        .ok()
+                        .flatten()
+                        .ok_or_else(|| "The turn was stopped before the question was answered.".into())
+                };
+                let mut ctx = coding::Context {
+                    workspace: &worker_workspace,
+                    scope: &worker_scope,
+                    access: worker_access,
+                    approval: worker_approval,
+                    item_id: &item_id,
+                    halt: &halted,
+                    paused: &paused_check,
+                    model: &model,
+                    stream: &stream_tx,
+                    approve: &mut approve_with_detail,
+                    ask_user: &mut ask_user,
+                    subagent_depth: 0,
+                };
+                coding::call(&mut coding_state, name, input, &mut ctx).and_then(|out| {
+                    exit_code = out.exit_code;
+                    if out.result.images.is_empty() {
+                        Ok(out.result)
+                    } else {
+                        images::file(
+                            image_writer.folder(),
+                            name,
+                            input,
+                            out.result,
+                            true,
+                            &mut budget,
+                        )
+                    }
+                })
             } else if name == "review" {
                 if skip_review {
                     Err("Independent review is disabled for this run.".into())
@@ -952,6 +1097,7 @@ fn drive(
             } else if images::is_view(name, input) {
                 images::view(&image_scope, input, &mut budget)
             } else {
+                let mut approve = |title: &str| approve_with_detail(title, "");
                 session.call(name, input, &mut approve).and_then(|result| {
                     // The review takes a capture by its handle.
                     for (mime, bytes) in &result.images {
@@ -972,10 +1118,11 @@ fn drive(
                     )
                 })
             };
-            if answer_tx.send((tool, result, routed)).is_err() {
+            if answer_tx.send((tool, result, routed, exit_code)).is_err() {
                 break;
             }
         }
+        coding_state.kill_all_shells();
         session.finish().map(|()| session)
     });
     emit(Event::Ready)?;
@@ -1047,13 +1194,14 @@ fn drive(
     let settled;
     let mut text = String::new();
     let mut diagnostic = None;
-    let mut approval: Option<Approval> = None;
+    let mut approval: Option<PendingPrompt> = None;
     let mut allowed = HashSet::new();
     let mut opened = HashSet::new();
     let mut stopped = None;
     let mut stop_hook: Option<HookLease> = None;
     let mut gate_exhausted = None;
     let mut outputs = BTreeMap::new();
+    let mut exit_codes: BTreeMap<String, i64> = BTreeMap::new();
     let mut fetch_workers = Vec::new();
     let remote = runtime.remote();
     let mut outcome = None;
@@ -1111,16 +1259,26 @@ fn drive(
                 } if target == run
                     && approval
                         .as_ref()
-                        .is_some_and(|question| question.item == item) =>
+                        .is_some_and(|prompt| prompt.item() == item) =>
                 {
-                    let question = approval.take().unwrap();
-                    let choices = answers.get("decision").map_or(&[][..], Vec::as_slice);
-                    let always = choices.iter().any(|choice| choice == "Allow for this run");
-                    let yes = always || choices.iter().any(|choice| choice == "Allow once");
-                    if always {
-                        allowed.insert(question.title);
+                    match approval.take().unwrap() {
+                        PendingPrompt::Approval {
+                            title, answer, ..
+                        } => {
+                            let choices = answers.get("decision").map_or(&[][..], Vec::as_slice);
+                            let always =
+                                choices.iter().any(|choice| choice == "Allow for this run");
+                            let yes =
+                                always || choices.iter().any(|choice| choice == "Allow once");
+                            if always {
+                                allowed.insert(title);
+                            }
+                            let _ = answer.try_send(yes);
+                        }
+                        PendingPrompt::Question(q) => {
+                            let _ = q.answer.try_send(Some(answers));
+                        }
                     }
-                    let _ = question.answer.try_send(yes);
                     trace(json!({"kind":"question-closed","itemId":item}))?;
                     true
                 }
@@ -1145,8 +1303,15 @@ fn drive(
                     Err(error) => return Err(err(error)),
                 }
             }
-            if let Some(question) = approval.take() {
-                let _ = question.answer.try_send(false);
+            if let Some(prompt) = approval.take() {
+                match prompt {
+                    PendingPrompt::Approval { answer, .. } => {
+                        let _ = answer.try_send(false);
+                    }
+                    PendingPrompt::Question(q) => {
+                        let _ = q.answer.try_send(None);
+                    }
+                }
             }
         }
         for callback in callbacks.try_iter() {
@@ -1185,24 +1350,54 @@ fn drive(
                 }
             }
         }
-        for question in questions.try_iter() {
-            if stopped.is_some() || options.report.is_some() {
-                let _ = question
-                    .answer
-                    .try_send(stopped.is_none() && options.report.is_some());
-            } else if allowed.contains(&question.title) {
-                let _ = question.answer.try_send(true);
-            } else {
-                trace(approvals::question_card(
-                    &question.item,
-                    &question.title,
-                    "",
-                    "",
-                ))?;
-                approval = Some(question);
+        for prompt in questions.try_iter() {
+            match prompt {
+                PendingPrompt::Approval {
+                    item,
+                    title,
+                    detail,
+                    answer,
+                } => {
+                    if stopped.is_some() || options.report.is_some() {
+                        let _ = answer.try_send(stopped.is_none() && options.report.is_some());
+                    } else if allowed.contains(&title) {
+                        let _ = answer.try_send(true);
+                    } else {
+                        trace(approvals::question_card(&item, &title, &detail, ""))?;
+                        approval = Some(PendingPrompt::Approval {
+                            item,
+                            title,
+                            detail,
+                            answer,
+                        });
+                    }
+                }
+                PendingPrompt::Question(q) => {
+                    if stopped.is_some() {
+                        let _ = q.answer.try_send(None);
+                    } else {
+                        trace(q.card.clone())?;
+                        approval = Some(PendingPrompt::Question(q));
+                    }
+                }
             }
         }
-        for (call, result, routed) in answers.try_iter() {
+        for chunk in stream_rx.try_iter() {
+            let mut ev = json!({
+                "kind": "tool-start",
+                "itemId": chunk.item_id,
+                "toolName": chunk.tool_name,
+                "label": chunk.label,
+            });
+            if !chunk.detail.is_empty() {
+                ev["detail"] = json!(chunk.detail);
+            }
+            if !chunk.output.is_empty() {
+                ev["output"] = json!(chunk.output);
+            }
+            trace(ev)?;
+        }
+        for (call, result, routed, exit_code) in answers.try_iter() {
             in_flight -= 1;
             // The row reads as the Powermove tool the call ran.
             if let Some((label, name)) = routed {
@@ -1222,7 +1417,10 @@ fn drive(
                 .map(|(mime, data)| pm_aero_core::Image { mime, data })
                 .collect();
             let id = format!("{}/{}", call.turn(), call.model_call_id());
-            outputs.insert(id, crate::trace::truncate(&result.text, 1000));
+            outputs.insert(id.clone(), crate::trace::truncate(&result.text, 1000));
+            if let Some(code) = exit_code {
+                exit_codes.insert(id, code);
+            }
             answer_tool(call, &result.text, &image_refs, failed)?;
         }
         if let Some(fetch) = runtime.fetches.take().map_err(err)? {
@@ -1289,8 +1487,12 @@ fn drive(
                     if opened.contains(&id) {
                         report(json!({"type":"tool-finished","callId":id,"ok":!failed}));
                     }
-                    trace(json!({"kind":"tool-end","itemId":id,"isError":failed,
-                        "output":outputs.remove(&id)}))?;
+                    let mut end_ev = json!({"kind":"tool-end","itemId":id,"isError":failed,
+                        "output":outputs.remove(&id)});
+                    if let Some(code) = exit_codes.remove(&id) {
+                        end_ev["exitCode"] = json!(code);
+                    }
+                    trace(end_ev)?;
                 }
                 Core::SteerReturned { message_id, .. } => {
                     if let Some(entry) = steers.remove_entry(message_id) {
@@ -2282,6 +2484,355 @@ mod limits_tests {
             body.matches(&encoded).count() >= 2,
             "look view attached the person's image again"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Capability parity matrix: fails if Aero lacks any coding capability
+    /// in-app Claude Code or Codex has across Editor, Project, and Computer.
+    #[test]
+    fn aero_matches_claude_code_and_codex_capabilities_across_access_levels() {
+        let editor = tool_names(Access::Editor);
+        let project = tool_names(Access::Project);
+        let computer = tool_names(Access::Computer);
+
+        // Capability matrix (Claude Code / Codex equivalent -> Aero tool).
+        let coding_capabilities = [
+            ("shell / Bash", "shell"),
+            ("file read / Read", "read_file"),
+            ("file write / Write", "write_file"),
+            ("file edit / Edit", "edit_file"),
+            ("file glob / Glob", "glob_files"),
+            ("file grep / Grep", "grep_files"),
+            ("web fetch / WebFetch", "web_fetch"),
+            ("web search / WebSearch", "web_search"),
+            ("user questions / AskUserQuestion", "ask_user_question"),
+            ("sub-agents / Agent", "agent"),
+            ("skills / Skill", "skill"),
+            ("external MCP", "mcp"),
+        ];
+        for (cap, tool) in coding_capabilities {
+            assert!(
+                project.contains(&tool),
+                "Aero Project access lacks {cap} ({tool})"
+            );
+            assert!(
+                computer.contains(&tool),
+                "Aero Computer access lacks {cap} ({tool})"
+            );
+        }
+        // Editor (read-only) matches Claude Code EDITOR_TOOLS (Skill, Agent, Task + questions)
+        // and blocks shell, fs, web, and external MCP.
+        for allowed_in_editor in ["script", "look", "export", "docs", "ask_user_question", "agent", "skill"] {
+            assert!(
+                editor.contains(&allowed_in_editor),
+                "Aero Editor access missing {allowed_in_editor}"
+            );
+        }
+        for blocked_in_editor in [
+            "shell",
+            "read_file",
+            "write_file",
+            "edit_file",
+            "glob_files",
+            "grep_files",
+            "web_fetch",
+            "web_search",
+            "mcp",
+        ] {
+            assert!(
+                !editor.contains(&blocked_in_editor),
+                "Aero Editor access must not expose {blocked_in_editor}"
+            );
+            assert!(
+                permission(Access::Editor, blocked_in_editor, "") == Permission::Deny,
+                "permission(Editor, {blocked_in_editor}) must be Deny"
+            );
+        }
+        // Powermove tools stay alongside coding tools in Project and Computer.
+        for pm_tool in ["script", "look", "export", "files", "extension", "panel", "undo", "docs", "plan", "review"] {
+            assert!(project.contains(&pm_tool), "Aero Project missing Powermove tool {pm_tool}");
+            assert!(computer.contains(&pm_tool), "Aero Computer missing Powermove tool {pm_tool}");
+        }
+        // Shared instructions + Aero addendum state Aero has a shell and coding tools.
+        let instr = instructions(false);
+        assert!(instr.contains("full coding agent"), "{instr}");
+        assert!(instr.contains("`shell`"), "{instr}");
+    }
+
+    /// Full coding-agent turn through libfx: shell streaming + exitCode,
+    /// read/write/edit/glob/grep outside extension stage, outside-workspace
+    /// approval card, ask_user_question card, and sub-agent (`agent`).
+    #[test]
+    fn aero_coding_tools_stream_shell_edit_files_ask_questions_and_run_subagent() {
+        if !pm_aero_core::available() {
+            return;
+        }
+        struct EmptySession;
+        impl Session for EmptySession {
+            fn context(&mut self) -> Result<Value, String> {
+                Ok(json!({"composition":{"revision":1},"layers":[]}))
+            }
+            fn call(
+                &mut self,
+                tool: &str,
+                _: &str,
+                _: &mut dyn FnMut(&str) -> bool,
+            ) -> Result<ToolResult, String> {
+                Err(format!("unexpected session call: {tool}"))
+            }
+            fn failures(&mut self) -> Vec<Failure> {
+                Vec::new()
+            }
+            fn finish(&mut self) -> Result<(), String> {
+                Ok(())
+            }
+        }
+        let dir = std::env::temp_dir().join(format!("pm-aero-coding-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let workspace = dir.join("workspace");
+        let outside = dir.join("outside.txt");
+        let scope = dir.join("scope");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::write(workspace.join("hello.txt"), "hello world\nsecond line\n").unwrap();
+
+        let step = Arc::new(AtomicUsize::new(0));
+        let subagent_ran = Arc::new(AtomicBool::new(false));
+        let sub_flag = subagent_ran.clone();
+        let outside_str = outside.display().to_string();
+        let options = Options {
+            model: Model::fake(move |body| {
+                let text = String::from_utf8_lossy(body);
+                if text.contains("You are a focused Aero sub-agent") {
+                    sub_flag.store(true, Ordering::SeqCst);
+                    return Reply::Text("SUBAGENT_REPORT_OK".into());
+                }
+                match step.fetch_add(1, Ordering::SeqCst) {
+                    0 => Reply::Tool {
+                        name: "shell".into(),
+                        args: json!({"command":"echo AERO_SHELL_LINE_1; sleep 0.1; echo AERO_SHELL_LINE_2"}),
+                    },
+                    1 => Reply::Tool {
+                        name: "read_file".into(),
+                        args: json!({"path":"hello.txt"}),
+                    },
+                    2 => Reply::Tool {
+                        name: "edit_file".into(),
+                        args: json!({"path":"hello.txt","old_string":"hello world","new_string":"hello aero"}),
+                    },
+                    3 => Reply::Tool {
+                        name: "glob_files".into(),
+                        args: json!({"pattern":"*.txt"}),
+                    },
+                    4 => Reply::Tool {
+                        name: "grep_files".into(),
+                        args: json!({"query":"hello aero"}),
+                    },
+                    5 => Reply::Tool {
+                        name: "write_file".into(),
+                        args: json!({"path": outside_str, "content": "outside-ok"}),
+                    },
+                    6 => Reply::Tool {
+                        name: "ask_user_question".into(),
+                        args: json!({"questions":[{"id":"q1","header":"Pick","question":"Which format?","options":[{"label":"MP4"},{"label":"ProRes"}]}]}),
+                    },
+                    7 => Reply::Tool {
+                        name: "agent".into(),
+                        args: json!({"prompt":"Say hi from subagent"}),
+                    },
+                    _ => Reply::Text("All coding tools worked.".into()),
+                }
+            }),
+            skip_gate: true,
+            ..Options::development()
+        };
+        let handle = start(
+            aero_request("run-coding", "run all coding tools", workspace.clone()),
+            "sess-coding".into(),
+            scope,
+            options,
+            |_| Ok(Box::new(EmptySession)),
+        );
+        let mut saw_shell_stream = false;
+        let mut saw_shell_exit = false;
+        let mut saw_outside_approval = false;
+        let mut saw_user_question = false;
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let result = loop {
+            assert!(Instant::now() < deadline, "timed out");
+            match handle.try_event() {
+                Ok(Event::Completed { result, .. }) => break result,
+                Ok(Event::Trace { value, .. }) => {
+                    if value["kind"] == "tool-start"
+                        && value["toolName"] == "shell"
+                        && value["output"]
+                            .as_str()
+                            .is_some_and(|s| s.contains("AERO_SHELL_LINE_1"))
+                    {
+                        saw_shell_stream = true;
+                    }
+                    if value["kind"] == "tool-end" && value["exitCode"] == 0 {
+                        saw_shell_exit = true;
+                    }
+                    if value["kind"] == "question" {
+                        let item = value["itemId"].as_str().unwrap().to_owned();
+                        let q0 = &value["questions"][0];
+                        let qid = q0["id"].as_str().unwrap().to_owned();
+                        let mut answers = BTreeMap::new();
+                        if qid == "decision" {
+                            saw_outside_approval = true;
+                            answers.insert(qid, vec!["Allow once".into()]);
+                        } else {
+                            saw_user_question = true;
+                            answers.insert(qid, vec!["MP4".into()]);
+                        }
+                        let _ = handle.send(Action::Answer {
+                            run: "run-coding".into(),
+                            item,
+                            answers,
+                        });
+                    }
+                }
+                Ok(_) => {}
+                Err(mpsc::TryRecvError::Empty) => thread::sleep(Duration::from_millis(5)),
+                Err(mpsc::TryRecvError::Disconnected) => panic!("closed early"),
+            }
+        };
+        assert_eq!(result, RunResult::success("All coding tools worked.".into(), Access::Project));
+        assert!(saw_shell_stream, "shell stdout must stream into Agent panel");
+        assert!(saw_shell_exit, "shell tool-end must carry exitCode");
+        assert!(saw_outside_approval, "write outside workspace must ask approval in Project mode");
+        assert!(saw_user_question, "ask_user_question must emit question card");
+        assert!(subagent_ran.load(Ordering::SeqCst), "agent tool must run child subagent");
+        assert_eq!(
+            std::fs::read_to_string(workspace.join("hello.txt")).unwrap(),
+            "hello aero\nsecond line\n"
+        );
+        assert_eq!(std::fs::read_to_string(&outside).unwrap(), "outside-ok");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Stop and Pause both kill a running `shell` command promptly.
+    #[test]
+    fn aero_stop_and_pause_kill_running_shell_command() {
+        if !pm_aero_core::available() {
+            return;
+        }
+        struct PausableSession(Arc<AtomicBool>);
+        impl Session for PausableSession {
+            fn context(&mut self) -> Result<Value, String> {
+                Ok(json!({"composition":{"revision":1},"layers":[]}))
+            }
+            fn call(
+                &mut self,
+                _: &str,
+                _: &str,
+                _: &mut dyn FnMut(&str) -> bool,
+            ) -> Result<ToolResult, String> {
+                Ok(ToolResult::text("{}"))
+            }
+            fn is_paused(&self) -> bool {
+                self.0.load(Ordering::Acquire)
+            }
+            fn failures(&mut self) -> Vec<Failure> {
+                Vec::new()
+            }
+            fn finish(&mut self) -> Result<(), String> {
+                Ok(())
+            }
+        }
+        let dir = std::env::temp_dir().join(format!("pm-aero-kill-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1. Stop kills `sleep 30` promptly.
+        let step = Arc::new(AtomicUsize::new(0));
+        let handle = start(
+            aero_request("run-stop", "sleep", dir.clone()),
+            "sess-stop".into(),
+            dir.join("stop-scope"),
+            Options {
+                model: Model::fake(move |_| {
+                    if step.fetch_add(1, Ordering::SeqCst) == 0 {
+                        Reply::Tool {
+                            name: "shell".into(),
+                            args: json!({"command":"echo STARTED_STOP; sleep 30"}),
+                        }
+                    } else {
+                        Reply::Text("done".into())
+                    }
+                }),
+                skip_gate: true,
+                ..Options::development()
+            },
+            |_| Ok(Box::new(PausableSession(Arc::new(AtomicBool::new(false))))),
+        );
+        let started = Instant::now();
+        let mut sent_stop = false;
+        let stop_result = loop {
+            assert!(started.elapsed() < Duration::from_secs(10), "Stop did not kill shell");
+            match handle.try_event() {
+                Ok(Event::Completed { result, .. }) => break result,
+                Ok(Event::Trace { value, .. }) if !sent_stop && value["toolName"] == "shell" => {
+                    thread::sleep(Duration::from_millis(150));
+                    let _ = handle.send(Action::Cancel("run-stop".into()));
+                    sent_stop = true;
+                }
+                Ok(_) => {}
+                Err(mpsc::TryRecvError::Empty) => thread::sleep(Duration::from_millis(5)),
+                Err(mpsc::TryRecvError::Disconnected) => panic!("closed"),
+            }
+        };
+        assert!(matches!(stop_result, RunResult::Failure { cancelled: true, .. }), "{stop_result:?}");
+        assert!(started.elapsed() < Duration::from_secs(6), "{:?}", started.elapsed());
+
+        // 2. Pause kills `sleep 30` promptly and reports paused error to model.
+        let paused = Arc::new(AtomicBool::new(false));
+        let paused_for_session = paused.clone();
+        let saw_paused_msg = Arc::new(AtomicBool::new(false));
+        let saw_flag = saw_paused_msg.clone();
+        let step2 = Arc::new(AtomicUsize::new(0));
+        let handle2 = start(
+            aero_request("run-pause", "sleep", dir.clone()),
+            "sess-pause".into(),
+            dir.join("pause-scope"),
+            Options {
+                model: Model::fake(move |body| {
+                    if step2.fetch_add(1, Ordering::SeqCst) == 0 {
+                        Reply::Tool {
+                            name: "shell".into(),
+                            args: json!({"command":"echo STARTED_PAUSE; sleep 30"}),
+                        }
+                    } else {
+                        if String::from_utf8_lossy(body).contains("paused") {
+                            saw_flag.store(true, Ordering::SeqCst);
+                        }
+                        Reply::Text("Paused.".into())
+                    }
+                }),
+                skip_gate: true,
+                ..Options::development()
+            },
+            move |_| Ok(Box::new(PausableSession(paused_for_session))),
+        );
+        let started2 = Instant::now();
+        let mut flipped_pause = false;
+        let pause_result = loop {
+            assert!(started2.elapsed() < Duration::from_secs(10), "Pause did not kill shell");
+            match handle2.try_event() {
+                Ok(Event::Completed { result, .. }) => break result,
+                Ok(Event::Trace { value, .. }) if !flipped_pause && value["toolName"] == "shell" => {
+                    thread::sleep(Duration::from_millis(150));
+                    paused.store(true, Ordering::Release);
+                    flipped_pause = true;
+                }
+                Ok(_) => {}
+                Err(mpsc::TryRecvError::Empty) => thread::sleep(Duration::from_millis(5)),
+                Err(mpsc::TryRecvError::Disconnected) => panic!("closed"),
+            }
+        };
+        assert_eq!(pause_result, RunResult::success("Paused.".into(), Access::Project));
+        assert!(saw_paused_msg.load(Ordering::SeqCst), "model should be told command was killed by pause");
+        assert!(started2.elapsed() < Duration::from_secs(6), "{:?}", started2.elapsed());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -1856,6 +1856,9 @@ impl pm_agents::aero::Session for Tools {
     fn halt(&mut self, flag: Arc<AtomicBool>) {
         self.halt_flag(flag);
     }
+    fn is_paused(&self) -> bool {
+        self.session.is_paused()
+    }
 
     fn call(
         &mut self,
