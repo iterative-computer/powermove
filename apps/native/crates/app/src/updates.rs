@@ -1,35 +1,68 @@
-//! Powermove ▸ Check for Updates… through Sparkle 2, and What's New (S112).
+//! Powermove ▸ Check for Updates… through Sparkle 2, background updates, and
+//! What's New (S112).
 //!
 //! A release bundle carries `Contents/Frameworks/Sparkle.framework` and, in its
 //! Info.plist, the appcast (`SUFeedURL`) and the EdDSA key that signs every
 //! archive (`SUPublicEDKey`). The framework is loaded at the first editor window
-//! and Sparkle owns the rest: scheduled checks, the update window with its
-//! notes, download, EdDSA and code-signature verification, and replacement on
-//! quit or relaunch through the app's normal quit (dirty projects still ask).
+//! and Sparkle owns the update itself: scheduled checks, download, EdDSA and
+//! code-signature verification, and replacement on quit or relaunch through the
+//! app's normal quit (dirty projects still ask).
+//!
+//! With Settings › General › Download Updates Automatically on (the default),
+//! a scheduled check downloads and prepares the update with no window; Sparkle
+//! then hands it over (`updater:willInstallUpdateOnQuit:immediateInstallationBlock:`)
+//! and the editor's corner toast says "Update installed." with Relaunch Now and
+//! a close ✕. Quitting installs it either way. The toast waits while an export
+//! or an agent run is going, and closing it hides it for that version for good.
+//! Turned off, a check shows Sparkle's own window, as before.
 //!
 //! Only a shipping build on a shipping bundle id may start Sparkle against a
 //! public HTTPS feed. Development builds, lane and profile launches start it only
 //! against a loopback feed (a local proof), so they never contact the real feed.
-//! What's New reads its release notes from the development fixture
-//! `<profile>/update-feed.json` and never touches the network.
-use crate::alert::{Alert, Button};
+//! What's New reads its release notes from the update that was installed (its
+//! appcast notes, kept when it was ready), or from the development fixture
+//! `<profile>/update-feed.json`, and never touches the network.
+use crate::{
+    action_toast::ToastView,
+    alert::{Alert, Button},
+    session::Controller,
+};
 use gpui::*;
 use objc2::{
-    Message, msg_send,
+    DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send,
     rc::Retained,
-    runtime::{AnyClass, AnyObject, Bool},
+    runtime::{AnyClass, AnyObject, Bool, NSObject, NSObjectProtocol},
 };
 use objc2_app_kit::NSWindow;
 use objc2_foundation::{NSBundle, NSString};
+use pm_kernel::state::StateSnapshot;
 use pm_services::{
     Result as ServiceResult, ServiceErrorCode,
     storage::ServiceStorage,
     surface_backing::maintenance::{Release, ReleaseClaim, ReleaseHost, WhatsNew},
 };
 use serde::Deserialize;
-use std::path::{Path, PathBuf};
+use std::{
+    cell::RefCell,
+    path::{Path, PathBuf},
+    time::{Duration, Instant},
+};
 
 const SEEN: &str = "app.whats-new.seen";
+/// Settings › General › Download Updates Automatically (a profile setting):
+/// on unless it was turned off.
+pub(crate) const AUTO_DOWNLOAD: &str = "autoDownloadUpdates";
+/// The version whose ready toast was closed: it never shows for it again.
+const DISMISSED: &str = "app.update.dismissed";
+/// The ready update's appcast notes, for What's New once it is installed.
+const NOTES: &str = "app.update.notes";
+/// The ready toast's words and its action.
+pub(crate) const READY_MESSAGE: &str = "Update installed.";
+pub(crate) const RELAUNCH_NOW: &str = "Relaunch Now";
+/// How often the ready toast looks at what the app is doing.
+const TICK: Duration = Duration::from_secs(1);
+/// After Relaunch Now, the toast stays away this long while the quit starts.
+const RELAUNCH_SETTLE: Duration = Duration::from_secs(10);
 const FIXTURE: &str = "update-feed.json";
 pub const RELEASES_PAGE: &str = "https://github.com/iterative-computer/powermove/releases";
 /// The shipped app's identity: V1 and V2 stable share it, so V1's Squirrel.Mac
@@ -119,9 +152,56 @@ fn development_launch() -> bool {
             .any(|name| std::env::var_os(name).is_some())
 }
 
-/// Sparkle's standard controller, once loaded; main thread only.
-struct Sparkle(Option<Retained<AnyObject>>);
+/// Sparkle's standard controller and its delegate, once loaded; main thread
+/// only. The controller holds its delegate weakly, so it is kept here too.
+struct Sparkle {
+    controller: Option<Retained<AnyObject>>,
+    _delegate: Option<Retained<UpdaterDelegate>>,
+}
 impl Global for Sparkle {}
+
+/// Whether updates download by themselves: the profile's setting, applied to
+/// Sparkle as it starts and whenever the setting changes.
+struct AutoDownload(bool);
+impl Global for AutoDownload {}
+
+/// Whether this app updates itself (Sparkle loaded against an allowed feed):
+/// Settings › General shows Download Updates Automatically only then.
+pub(crate) fn available(cx: &App) -> bool {
+    cx.try_global::<Sparkle>()
+        .is_some_and(|s| s.controller.is_some())
+}
+
+/// Download Updates Automatically, as the profile says: on unless turned off.
+pub(crate) fn auto_download(state: &StateSnapshot) -> bool {
+    state.settings.get(AUTO_DOWNLOAD) != Some(&pm_model::Value::Bool(false))
+}
+
+/// Applies the profile's Download Updates Automatically if it changed.
+/// Called at launch and on every state change.
+pub(crate) fn follow(state: &StateSnapshot, cx: &mut App) {
+    let on = auto_download(state);
+    if cx.try_global::<AutoDownload>().is_some_and(|a| a.0 == on) {
+        return;
+    }
+    cx.set_global(AutoDownload(on));
+    if let Some(controller) = cx
+        .try_global::<Sparkle>()
+        .and_then(|s| s.controller.clone())
+    {
+        set_automatic_downloads(&controller, on);
+    }
+}
+fn set_automatic_downloads(controller: &AnyObject, on: bool) {
+    // SAFETY: SPUStandardUpdaterController's updater and its KVO-compliant,
+    // main-thread `automaticallyDownloadsUpdates` property.
+    unsafe {
+        let updater: Option<Retained<AnyObject>> = msg_send![controller, updater];
+        if let Some(updater) = updater {
+            let _: () = msg_send![&*updater, setAutomaticallyDownloadsUpdates: Bool::new(on)];
+        }
+    }
+}
 
 /// Loads the bundled Sparkle and starts its updater (scheduled checks run as
 /// the Info.plist says). Without a framework, feed or key, or when this build
@@ -130,10 +210,29 @@ fn start_sparkle(cx: &mut App) {
     if cx.has_global::<Sparkle>() {
         return;
     }
-    let controller = sparkle_controller();
-    cx.set_global(Sparkle(controller));
+    let (tx, rx) = async_channel::unbounded();
+    let delegate = MainThreadMarker::new().map(|mtm| UpdaterDelegate::new(tx, mtm));
+    let controller = delegate.as_deref().and_then(sparkle_controller);
+    if let Some(controller) = &controller {
+        let on = cx.try_global::<AutoDownload>().is_none_or(|a| a.0);
+        set_automatic_downloads(controller, on);
+        // SAFETY: SPUStandardUpdaterController's public `startUpdater`.
+        unsafe {
+            let _: () = msg_send![&**controller, startUpdater];
+        }
+        cx.spawn(async move |cx| {
+            while rx.recv().await.is_ok() {
+                cx.update(arrived);
+            }
+        })
+        .detach();
+    }
+    cx.set_global(Sparkle {
+        _delegate: controller.as_ref().and(delegate),
+        controller,
+    });
 }
-fn sparkle_controller() -> Option<Retained<AnyObject>> {
+fn sparkle_controller(delegate: &UpdaterDelegate) -> Option<Retained<AnyObject>> {
     let feed = info_string("SUFeedURL")?;
     let has_key = info_string("SUPublicEDKey").is_some_and(|k| !k.trim().is_empty());
     let bundle = crate::platform::bundle_id().unwrap_or_default();
@@ -150,18 +249,270 @@ fn sparkle_controller() -> Option<Retained<AnyObject>> {
         return None;
     }
     let class = AnyClass::get(c"SPUStandardUpdaterController")?;
-    // SAFETY: Sparkle 2's public initializer; delegates are optional (nil).
+    // SAFETY: Sparkle 2's public initializer; the user driver delegate is
+    // optional (nil). The updater starts once its settings are applied.
     unsafe {
         let none = std::ptr::null::<AnyObject>();
         let object: *mut AnyObject = msg_send![class, alloc];
         let object: *mut AnyObject = msg_send![
             object,
-            initWithStartingUpdater: Bool::YES,
-            updaterDelegate: none,
+            initWithStartingUpdater: Bool::NO,
+            updaterDelegate: delegate,
             userDriverDelegate: none
         ];
         Retained::from_raw(object)
     }
+}
+
+/// An update Sparkle downloaded, verified and prepared in the background.
+struct Prepared {
+    /// What the person sees (`CFBundleShortVersionString`).
+    version: String,
+    title: Option<String>,
+    /// The appcast's notes (Markdown), for What's New after it installs.
+    notes: Option<String>,
+    /// Sparkle's immediate install: installs and relaunches through the
+    /// app's normal quit. It may be called again after a quit is cancelled.
+    install: block2::RcBlock<dyn Fn()>,
+}
+thread_local! {
+    /// Handed from the delegate to the app's next turn.
+    static ARRIVED: RefCell<Option<Prepared>> = const { RefCell::new(None) };
+}
+
+define_class!(
+    #[unsafe(super(NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "PMNativeUpdaterDelegate"]
+    #[ivars = async_channel::Sender<()>]
+    struct UpdaterDelegate;
+    unsafe impl NSObjectProtocol for UpdaterDelegate {}
+    impl UpdaterDelegate {
+        /// SPUUpdaterDelegate: an automatically downloaded update is ready
+        /// and installs when the app quits. Powermove takes over showing it
+        /// (YES): no Sparkle window, and Relaunch Now calls `install`.
+        #[unsafe(method(updater:willInstallUpdateOnQuit:immediateInstallationBlock:))]
+        fn will_install_on_quit(
+            &self,
+            _updater: &AnyObject,
+            item: &AnyObject,
+            install: &block2::DynBlock<dyn Fn()>,
+        ) -> Bool {
+            let text = |value: Option<Retained<NSString>>| {
+                value.map(|v| v.to_string()).filter(|v| !v.trim().is_empty())
+            };
+            // SAFETY: SUAppcastItem's public string properties.
+            let (version, title, notes) = unsafe {
+                (
+                    text(msg_send![item, displayVersionString]),
+                    text(msg_send![item, title]),
+                    text(msg_send![item, itemDescription]),
+                )
+            };
+            let Some(version) = version else {
+                return Bool::NO;
+            };
+            ARRIVED.with(|a| {
+                *a.borrow_mut() = Some(Prepared {
+                    version,
+                    title,
+                    notes,
+                    install: install.copy(),
+                })
+            });
+            let _ = self.ivars().try_send(());
+            Bool::YES
+        }
+    }
+);
+impl UpdaterDelegate {
+    fn new(tx: async_channel::Sender<()>, mtm: MainThreadMarker) -> Retained<Self> {
+        let this = Self::alloc(mtm).set_ivars(tx);
+        // SAFETY: NSObject's init.
+        unsafe { msg_send![super(this), init] }
+    }
+}
+
+/// The update ready to install, and the corner toasts that say so.
+#[derive(Default)]
+struct Ready {
+    prepared: Option<Prepared>,
+    /// The version whose toast was closed; `None` until read from the
+    /// profile (no toast shows before that).
+    dismissed: Option<Option<String>>,
+    /// The toast in each editor window that shows it.
+    toasts: Vec<(WeakEntity<Controller>, Entity<ToastView>)>,
+    /// Relaunch Now was chosen: the quit it starts is under way.
+    relaunching: Option<Instant>,
+    ticking: bool,
+}
+impl Global for Ready {}
+
+/// Whether the ready toast shows: an update is ready, its toast was not
+/// closed for this version, and nothing is going that it would interrupt.
+pub(crate) fn toast_wanted(ready: Option<&str>, dismissed: Option<&str>, busy: bool) -> bool {
+    ready.is_some_and(|version| dismissed != Some(version)) && !busy
+}
+
+/// An export (the person's, an agent's or the render queue's) or an agent
+/// run in any window, or a quit under way: the toast waits.
+fn busy(cx: &App) -> bool {
+    let exporting = exporting(&crate::export_coordinator::tasks().lock().unwrap().all());
+    let relaunching = cx
+        .try_global::<Ready>()
+        .and_then(|r| r.relaunching)
+        .is_some_and(|at| at.elapsed() < RELAUNCH_SETTLE);
+    exporting
+        || relaunching
+        || crate::lifecycle::quitting(cx)
+        || crate::entry::editors(cx).iter().any(|e| {
+            let e = e.read(cx);
+            e.builtins.export_job.is_some() || e.builtins.agent_working
+        })
+}
+
+/// An export has not ended: running, or waiting its turn in the render queue.
+fn exporting(tasks: &[pm_promedia::tasks::Task]) -> bool {
+    tasks
+        .iter()
+        .any(|t| t.kind == pm_promedia::tasks::TaskKind::Export && !t.state.terminal())
+}
+
+/// Sparkle handed over a prepared update.
+fn arrived(cx: &mut App) {
+    let Some(prepared) = ARRIVED.with(|a| a.borrow_mut().take()) else {
+        return;
+    };
+    crate::diag::line(serde_json::json!({"update":"ready","version":prepared.version}));
+    persist(
+        NOTES,
+        serde_json::json!({"version":prepared.version,"title":prepared.title,"body":prepared.notes}),
+        cx,
+    );
+    cx.default_global::<Ready>().prepared = Some(prepared);
+    tick_ready(cx);
+}
+
+/// Keeps the ready toast true to the moment, once a second while an update
+/// is ready and its toast not closed.
+fn tick_ready(cx: &mut App) {
+    let ready = cx.default_global::<Ready>();
+    if ready.ticking {
+        return;
+    }
+    ready.ticking = true;
+    cx.spawn(async move |cx| {
+        while cx.update(show_or_hold) {
+            cx.background_executor().timer(TICK).await;
+        }
+    })
+    .detach();
+}
+/// Shows the toast in every editor window, or holds it; `false` once there
+/// is nothing more to show.
+fn show_or_hold(cx: &mut App) -> bool {
+    let busy = busy(cx);
+    let ready = cx.default_global::<Ready>();
+    let Some(version) = ready.prepared.as_ref().map(|p| p.version.clone()) else {
+        ready.ticking = false;
+        return false;
+    };
+    let Some(dismissed) = ready.dismissed.clone() else {
+        return true;
+    };
+    if dismissed.as_deref() == Some(version.as_str()) {
+        ready.ticking = false;
+        hide_toasts(cx);
+        return false;
+    }
+    if toast_wanted(Some(&version), dismissed.as_deref(), busy) {
+        show_toasts(cx);
+    } else {
+        hide_toasts(cx);
+    }
+    true
+}
+/// Puts the toast in each editor window that is not showing it, unless
+/// another toast (an Undo) is up there: it waits for that one to go.
+fn show_toasts(cx: &mut App) {
+    for editor in crate::entry::editors(cx) {
+        let current = editor.read(cx).action_toast.clone();
+        let ours = cx.global::<Ready>().toasts.iter().any(|(weak, toast)| {
+            weak.entity_id() == editor.entity_id()
+                && current
+                    .as_ref()
+                    .is_some_and(|c| c.entity_id() == toast.entity_id())
+        });
+        if current.as_ref().is_some_and(|t| t.read(cx).live()) {
+            continue;
+        }
+        if ours {
+            // Ours, answered (Relaunch Now and its quit was cancelled):
+            // a fresh one takes its place.
+            cx.global_mut::<Ready>()
+                .toasts
+                .retain(|(weak, _)| weak.entity_id() != editor.entity_id());
+        }
+        let toast = editor.update(cx, |c, cx| {
+            let toast = cx.new(|cx| {
+                ToastView::closable(
+                    READY_MESSAGE.into(),
+                    (RELAUNCH_NOW, |cx: &mut App| cx.defer(relaunch_now)),
+                    |cx: &mut App| cx.defer(dismiss),
+                    cx,
+                )
+            });
+            c.action_toast = Some(toast.clone());
+            cx.notify();
+            toast
+        });
+        cx.global_mut::<Ready>()
+            .toasts
+            .push((editor.downgrade(), toast));
+    }
+}
+/// Takes the toast away from every window still showing it.
+fn hide_toasts(cx: &mut App) {
+    let toasts = std::mem::take(&mut cx.global_mut::<Ready>().toasts);
+    for (weak, toast) in toasts {
+        let _ = weak.update(cx, |c, cx| {
+            if c.action_toast
+                .as_ref()
+                .is_some_and(|t| t.entity_id() == toast.entity_id())
+            {
+                c.action_toast = None;
+                cx.notify();
+            }
+        });
+    }
+}
+/// The toast's ✕: never again for this version (quitting still installs it).
+fn dismiss(cx: &mut App) {
+    let ready = cx.default_global::<Ready>();
+    let Some(version) = ready.prepared.as_ref().map(|p| p.version.clone()) else {
+        return;
+    };
+    ready.dismissed = Some(Some(version.clone()));
+    crate::diag::line(serde_json::json!({"update":"dismissed","version":version}));
+    persist(DISMISSED, serde_json::json!(version), cx);
+    hide_toasts(cx);
+}
+/// Relaunch Now: Sparkle installs the update and relaunches through the
+/// app's normal quit (unsaved projects ask; Cancel keeps the app and the
+/// toast comes back). Never while an export or an agent run is going: the
+/// toast is held then, so this only meets one that started a moment ago.
+fn relaunch_now(cx: &mut App) {
+    if busy(cx) {
+        return;
+    }
+    let ready = cx.default_global::<Ready>();
+    let Some(install) = ready.prepared.as_ref().map(|p| p.install.clone()) else {
+        return;
+    };
+    ready.relaunching = Some(Instant::now());
+    hide_toasts(cx);
+    crate::diag::line(serde_json::json!({"update":"relaunch_now"}));
+    install.call(());
 }
 
 fn say(window: &NSWindow, message: &str, informative: &str) {
@@ -172,7 +523,10 @@ fn say(window: &NSWindow, message: &str, informative: &str) {
 /// Powermove ▸ Check for Updates…: Sparkle's own check, window and notes.
 pub fn check_now(_profile: PathBuf, window: Retained<NSWindow>, cx: &mut App) {
     start_sparkle(cx);
-    match cx.try_global::<Sparkle>().and_then(|s| s.0.clone()) {
+    match cx
+        .try_global::<Sparkle>()
+        .and_then(|s| s.controller.clone())
+    {
         // SAFETY: SPUStandardUpdaterController's IBAction; sender may be nil.
         Some(controller) => unsafe {
             let _: () = msg_send![&*controller, checkForUpdates: std::ptr::null::<AnyObject>()];
@@ -200,6 +554,22 @@ fn persist(key: &'static str, value: serde_json::Value, cx: &mut App) {
 struct Profile(PathBuf);
 impl Global for Profile {}
 
+/// The notes of the update this launch is running, kept when Sparkle had it
+/// ready (`NOTES`): What's New's release history once it has installed.
+fn installed_notes(kept: Option<&serde_json::Value>, current: &str) -> Option<Vec<Release>> {
+    let kept = kept?;
+    (kept["version"].as_str()? == current).then(|| {
+        Feed {
+            releases: vec![serde_json::json!({
+                "tag_name": format!("v{current}"),
+                "name": kept["title"],
+                "body": kept["body"],
+            })],
+        }
+        .releases()
+    })
+}
+
 /// The first editor window after a launch that changed the version shows
 /// What's New once, when no other sheet is up; the seen marker is written
 /// when it is shown. Offline or no notes: nothing shows and it retries next launch.
@@ -210,26 +580,35 @@ pub fn after_launch(profile: PathBuf, window: Retained<NSWindow>, cx: &mut App) 
     cx.set_global(Profile(profile.clone()));
     start_sparkle(cx);
     let source = fixture(&profile);
-    let work = cx.background_executor().spawn(async move {
-        let seen = storage(&profile)
-            .ok()
-            .and_then(|s| s.setting(SEEN).ok().flatten())
-            .and_then(|v| v.as_str().map(str::to_owned));
-        let releases = source
-            .as_deref()
-            .and_then(|p| read_feed(p).ok())
-            .map(|f| f.releases());
-        (seen, releases)
+    let current = current_version();
+    let work = cx.background_executor().spawn({
+        let current = current.clone();
+        async move {
+            let store = storage(&profile).ok();
+            let read = |key| store.as_ref().and_then(|s| s.setting(key).ok().flatten());
+            let text = |value: Option<serde_json::Value>| {
+                value.and_then(|v| v.as_str().map(str::to_owned))
+            };
+            let seen = text(read(SEEN));
+            let dismissed = text(read(DISMISSED));
+            let releases = source
+                .as_deref()
+                .and_then(|p| read_feed(p).ok())
+                .map(|f| f.releases())
+                .or_else(|| installed_notes(read(NOTES).as_ref(), &current));
+            (seen, dismissed, releases)
+        }
     });
     cx.spawn(async move |cx| {
-        let (seen, releases) = work.await;
+        let (seen, dismissed, releases) = work.await;
         cx.update(|cx| {
+            cx.default_global::<Ready>().dismissed = Some(dismissed);
+            tick_ready(cx);
             let mut host = Prefetched {
                 seen,
                 releases,
                 marked: None,
             };
-            let current = current_version();
             let key = format!("{:p}", Retained::as_ptr(&window));
             let claim = cx
                 .default_global::<State>()
@@ -376,6 +755,100 @@ mod tests {
         assert!(feed_allowed("http://[::1]:8765/appcast.xml", true, "com.powermove.native.dev", false));
         assert!(!feed_allowed(local, true, PRODUCTION_ID, true));
         assert!(!feed_allowed("http://localhost.example.com/appcast.xml", true, "com.powermove.native.dev", false));
+    }
+    #[test]
+    fn the_ready_toast_waits_for_exports_and_agent_runs() {
+        use super::toast_wanted;
+        // Nothing ready: no toast.
+        assert!(!toast_wanted(None, None, false));
+        // Ready and idle: it shows.
+        assert!(toast_wanted(Some("2.1.0"), None, false));
+        // An export, render-queue job or agent run is going (or a quit):
+        // held, and it shows again once that has finished.
+        assert!(!toast_wanted(Some("2.1.0"), None, true));
+        assert!(toast_wanted(Some("2.1.0"), None, false));
+    }
+    #[test]
+    fn a_queued_or_running_export_holds_the_toast_until_it_ends() {
+        use super::{exporting, toast_wanted};
+        use pm_promedia::tasks::{BackgroundTasks, ProgressUnit, TaskKind, TaskSpec};
+        let mut tasks = BackgroundTasks::default();
+        let enqueue = |tasks: &mut BackgroundTasks, kind| {
+            let spec = TaskSpec {
+                title: "Film".into(),
+                kind,
+                unit: ProgressUnit::Frames,
+                priority: 0,
+                total: 100,
+            };
+            tasks
+                .enqueue("window".into(), "project".into(), spec)
+                .unwrap()
+        };
+        let held =
+            |tasks: &BackgroundTasks| !toast_wanted(Some("2.1.0"), None, exporting(&tasks.all()));
+        enqueue(&mut tasks, TaskKind::Captions);
+        assert!(!held(&tasks), "captions are not an export");
+        tasks.start_next().unwrap();
+        enqueue(&mut tasks, TaskKind::Export);
+        assert!(held(&tasks), "a render-queue job waiting its turn");
+        let export = tasks.start_next().unwrap();
+        assert!(held(&tasks), "an export rendering");
+        tasks.finish(export, Ok(())).unwrap();
+        assert!(!held(&tasks), "shown once it has finished");
+    }
+    #[test]
+    fn a_closed_toast_never_returns_for_that_version_only() {
+        use super::toast_wanted;
+        assert!(!toast_wanted(Some("2.1.0"), Some("2.1.0"), false));
+        assert!(!toast_wanted(Some("2.1.0"), Some("2.1.0"), true));
+        // A newer update asks again.
+        assert!(toast_wanted(Some("2.1.1"), Some("2.1.0"), false));
+    }
+    #[test]
+    fn updates_download_by_themselves_unless_turned_off() {
+        use super::{AUTO_DOWNLOAD, auto_download};
+        use pm_kernel::state::{StateOp, StateSnapshot, StateTransaction};
+        let set = |value: Option<pm_model::Value>| {
+            StateSnapshot::seeded()
+                .stage(StateTransaction {
+                    ops: vec![StateOp::Setting {
+                        key: AUTO_DOWNLOAD.into(),
+                        value,
+                    }],
+                    ..Default::default()
+                })
+                .expect("a profile setting")
+                .0
+        };
+        assert!(auto_download(&StateSnapshot::seeded()), "on by default");
+        assert!(!auto_download(&set(Some(pm_model::Value::Bool(false)))));
+        assert!(auto_download(&set(Some(pm_model::Value::Bool(true)))));
+        assert!(auto_download(&set(None)));
+    }
+    #[test]
+    fn whats_new_after_an_update_reads_the_notes_kept_when_it_was_ready() {
+        use super::installed_notes;
+        let kept =
+            serde_json::json!({"version":"2.1.0","title":"Powermove 2.1","body":"- Faster export"});
+        let releases = installed_notes(Some(&kept), "2.1.0").expect("this version's notes");
+        assert_eq!(releases.len(), 1);
+        assert_eq!(releases[0].version, "v2.1.0");
+        assert_eq!(releases[0].metadata["body"], "- Faster export");
+        // Another version is running (the update never installed): no notes.
+        assert!(installed_notes(Some(&kept), "2.0.9").is_none());
+        assert!(installed_notes(None, "2.1.0").is_none());
+        // And What's New offers them once, from the version seen before.
+        let mut host = Prefetched {
+            seen: Some("2.0.9".into()),
+            releases: Some(releases),
+            marked: None,
+        };
+        let claim = WhatsNew::default()
+            .pending(&mut host, "w", "2.1.0")
+            .unwrap()
+            .expect("What's New shows after the update");
+        assert_eq!(claim.releases[0].version, "v2.1.0");
     }
     #[test]
     fn whats_new_waits_for_notes_and_marks_a_fresh_install_seen() {

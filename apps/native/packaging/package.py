@@ -138,12 +138,14 @@ def info(channel, version, build, sparkle_feed=None, sparkle_key=None, bundle_id
                                        "public.mime-type": "application/vnd.powermove.project"},
         }]
     if sparkle_feed:
-        # Sparkle checks once a day without asking first and shows its update
-        # window; it never installs silently. Every archive and the appcast
-        # itself must carry an EdDSA signature from the pinned key, checked
-        # before extraction. Replacement waits for the app's normal quit.
+        # Sparkle checks once a day without asking first and, unless the person
+        # turns off Settings › General › Download Updates Automatically,
+        # downloads and prepares the update with no window; the app then
+        # offers Relaunch Now, and the update installs on the next normal quit.
+        # Every archive and the appcast itself must carry an EdDSA signature
+        # from the pinned key, checked before extraction.
         value.update(SUFeedURL=feed_url(sparkle_feed, channel), SUPublicEDKey=public_key(sparkle_key),
-                     SUEnableAutomaticChecks=True, SUAutomaticallyUpdate=False,
+                     SUEnableAutomaticChecks=True, SUAutomaticallyUpdate=True,
                      SUVerifyUpdateBeforeExtraction=True, SURequireSignedFeed=True)
     return value
 
