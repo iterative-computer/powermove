@@ -256,6 +256,17 @@ pub fn module_imports(source: &str) -> Result<Vec<String>> {
 
 /// TypeScript to ES2022 module text, with the native parser. No source executes.
 pub fn strip_typescript(source: &str, filename: &str) -> Result<String> {
+    transpile(source, filename, false).map(|(code, _)| code)
+}
+/// [`strip_typescript`], plus where each output position came from: sorted
+/// `(output line, output column, source line)`, all zero-based, so an error
+/// in the output names the line the author wrote.
+pub fn strip_typescript_mapped(source: &str, filename: &str) -> Result<Transpiled> {
+    transpile(source, filename, true)
+}
+/// Module text and its line map (see [`strip_typescript_mapped`]).
+pub type Transpiled = (String, Vec<(u32, u32, u32)>);
+fn transpile(source: &str, filename: &str, mapped: bool) -> Result<Transpiled> {
     use oxc_allocator::Allocator;
     use oxc_parser::Parser;
     use oxc_semantic::SemanticBuilder;
@@ -304,5 +315,19 @@ pub fn strip_typescript(source: &str, filename: &str) -> Result<String> {
             &transformed.diagnostics
         )));
     }
-    Ok(oxc_codegen::Codegen::new().build(&program).code)
+    let options = oxc_codegen::CodegenOptions {
+        source_map_path: mapped.then(|| std::path::PathBuf::from(filename)),
+        ..Default::default()
+    };
+    let built = oxc_codegen::Codegen::new()
+        .with_options(options)
+        .build(&program);
+    let mut lines: Vec<_> = built
+        .map
+        .iter()
+        .flat_map(|map| map.get_tokens())
+        .map(|t| (t.get_dst_line(), t.get_dst_col(), t.get_src_line()))
+        .collect();
+    lines.sort_unstable();
+    Ok((built.code, lines))
 }

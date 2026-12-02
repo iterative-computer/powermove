@@ -13,6 +13,7 @@ export const sections = [
   "transcription",
   "extensions",
   "privacy",
+  "experimental",
   "about",
 ] as const;
 export type Section = (typeof sections)[number];
@@ -60,6 +61,11 @@ export const sectionCopy: Record<
     title: "Privacy",
     description: "What Powermove shares to get better.",
     symbol: "hand.raised",
+  },
+  experimental: {
+    title: "Experimental",
+    description: "Features still being tried out. They may change or go away.",
+    symbol: "flask",
   },
   about: { title: "About", description: "", symbol: "info.circle" },
   transcription: {
@@ -175,6 +181,17 @@ export function generalRows(multiWindow: boolean): Row[] {
       profileKey: "shareUsageData",
       detail:
         "Which commands and panels you use, crashes, hangs and speed. Never your projects, files, names or prompts.",
+    },
+    {
+      id: "agent-scripts",
+      section: "experimental",
+      group: "Agents",
+      label: "Agent Scripts",
+      control: "switch",
+      value: false,
+      profileKey: "agentScripts",
+      detail:
+        "Agents can write one short script to make many edits at once, such as cutting every pause in a clip, and the whole script is one Undo step. Takes effect for agent runs started after you change it.",
     },
     {
       id: "what-we-collect",

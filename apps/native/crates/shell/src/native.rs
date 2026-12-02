@@ -4215,6 +4215,8 @@ pub struct AgentStatus {
     pub attention: bool,
     pub unread: bool,
     pub failed: bool,
+    /// The run in view's last turn was stopped by the person.
+    pub stopped: bool,
     /// `m:ss` of the run in view, for the tooltip.
     pub elapsed: Option<String>,
     pub background: usize,
@@ -4234,6 +4236,8 @@ impl AgentStatus {
             "Agent needs your answer".into()
         } else if self.failed {
             "Agent run failed".into()
+        } else if self.stopped && !self.working {
+            "Agent run stopped".into()
         } else if self.unread {
             "Agent finished · unread reply".into()
         } else if self.working {
@@ -13025,12 +13029,13 @@ pub fn install_menus() {
 /// process's — in the menu bar. Must run before NSApplication finishes launching.
 pub fn install_identity() {
     use objc2_foundation::{NSBundle, NSProcessInfo};
-    NSProcessInfo::processInfo().setProcessName(&NSString::from_str("Powermove"));
+    let name = crate::menu::app_name();
+    NSProcessInfo::processInfo().setProcessName(&NSString::from_str(name));
     let bundle = NSBundle::mainBundle();
     if let Some(info) = bundle.infoDictionary() {
         let key = NSString::from_str("CFBundleName");
         let named = info.objectForKey(&key).is_some_and(|v| {
-            unsafe { Retained::cast_unchecked::<NSString>(v) }.to_string() == "Powermove"
+            unsafe { Retained::cast_unchecked::<NSString>(v) }.to_string() == name
         });
         // The bundle dictionary is mutable in practice (unbundled executables get
         // a synthesised one); only touch it when it really is.
@@ -13040,7 +13045,7 @@ pub fn install_identity() {
         if !named && mutable {
             unsafe {
                 let _: () =
-                    msg_send![&*info, setObject: &*NSString::from_str("Powermove"), forKey: &*key];
+                    msg_send![&*info, setObject: &*NSString::from_str(name), forKey: &*key];
             }
         }
     }

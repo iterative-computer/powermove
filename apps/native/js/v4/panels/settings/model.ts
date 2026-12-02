@@ -72,6 +72,8 @@ export interface SpeechModel {
   /** The model transcription runs on now. */
   inUse?: boolean;
   recommended?: boolean;
+  /** Another app on this Mac has it (Handy, Hex): Download clones that copy. */
+  foundIn?: string;
 }
 export interface MemoryNote {
   id: string;

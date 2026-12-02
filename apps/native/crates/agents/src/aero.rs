@@ -23,6 +23,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod images;
 mod journal;
 mod model;
 
@@ -46,6 +47,15 @@ pub trait Session: Send {
     /// turn): what the last turn's own edits introduced is no longer this
     /// turn's to repair. Gate continuations are the same turn.
     fn begin(&mut self) {}
+    /// Settings › Experimental › Agent Scripts is on: Aero gets `script`.
+    fn scripts(&mut self) -> bool {
+        false
+    }
+    /// The Powermove tool a call runs (`edit` with op `commands` runs
+    /// `apply_commands`), so the Agent panel words it as that tool.
+    fn routed(&self, _tool: &str, _input: &str) -> Option<String> {
+        None
+    }
 }
 
 /// Why the completion gate still fails. The person is told only `kind`,
@@ -120,34 +130,97 @@ pub fn permission(access: Access, tool: &str, op: &str) -> Permission {
     match tool {
         "project" | "docs" => Allow,
         "look" if op != "effect_lab" || access != Access::Editor => Allow,
+        // As over MCP: a caption file is inspection; a render is not.
+        "export" if op == "captions" => Allow,
         _ if access == Access::Editor => Deny,
         "extension" if matches!(op, "publish" | "remove") => Approve,
         "panel" if matches!(op, "begin" | "build" | "interact") => Approve,
         "undo" if op == "extension" => Approve,
-        "extension" | "edit" | "files" | "panel" | "undo" | "plan" | "review" => Allow,
+        // A script's every call is checked again as the op it maps to.
+        "extension" | "edit" | "files" | "panel" | "undo" | "plan" | "review" | "export"
+        | "script" => Allow,
         _ => Deny,
+    }
+}
+
+#[cfg(test)]
+mod permission_tests {
+    use super::{Permission::*, *};
+
+    /// The editing jobs' ops follow MCP's access rules: Editor runs reach
+    /// what MCP inspection reaches (transcripts, the check, caption text);
+    /// Project runs also edit, import, caption and export, without asking.
+    #[test]
+    fn editing_job_ops_follow_mcp_access() {
+        let table = [
+            ("look", "transcribe", Allow, Allow),
+            ("look", "probe", Allow, Allow),
+            ("project", "check", Allow, Allow),
+            ("project", "scene", Allow, Allow),
+            ("export", "captions", Allow, Allow),
+            ("export", "video", Deny, Allow),
+            ("export", "status", Deny, Allow),
+            ("edit", "captions", Deny, Allow),
+            ("edit", "import", Deny, Allow),
+            ("edit", "command", Deny, Allow),
+            ("edit", "video", Deny, Allow),
+        ];
+        for (tool, op, editor, project) in table {
+            assert!(
+                permission(Access::Editor, tool, op) == editor,
+                "{tool} {op} editor"
+            );
+            assert!(
+                permission(Access::Project, tool, op) == project,
+                "{tool} {op} project"
+            );
+        }
+        let listed = |access| {
+            tools(access, false)
+                .iter()
+                .map(|t| t.name)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            listed(Access::Editor),
+            ["project", "look", "export", "docs"]
+        );
+        assert!(listed(Access::Project).contains(&"export"));
     }
 }
 
 const INSTRUCTIONS: &str = include_str!("aero/instructions.md");
 const INPUT_SCHEMA: &str = r#"{"type":"object","properties":{"op":{"type":"string"},"revision":{"type":"integer"},"args":{"type":"object"}},"required":["op"],"additionalProperties":false}"#;
 
-fn tools(access: Access) -> Vec<Tool<'static>> {
+/// Aero's `script` tool (Settings › Experimental › Agent Scripts).
+const SCRIPT: &str = "Run one TypeScript script that makes many edits or computes over data (silences, transcripts, layers, keyframes) and returns a short summary; for one simple edit use edit. op run: revision (the one you planned on, as for edit) and args {script, label?, timeoutSeconds?}; scripted edits are refused if the project changed since the script last read or wrote it. In the script, await pm.get_project_state / get_timeline / list_media / check_project / get_3d_scene (project layer, timeline, media, check, scene), pm.media_waveform / probe_media / transcribe_media (look waveform, probe, transcribe), pm.apply_commands / edit_layer_strips / edit_video / edit_3d / select_layers / import_media_to_timeline / generate_captions (edit commands, strips, video, 3d, selection, import, captions) with that op's args; transcribe and captions answer within seconds, so call again while their status is transcribing or running; exports, panels and extensions stay direct calls; text(...) logs; return a small value. Every call is checked like the op itself; all changes are one Undo step. op types: args {types:[names]} returns their TypeScript declarations.";
+
+fn tools(access: Access, scripts: bool) -> Vec<Tool<'static>> {
     [
         (
             "project",
-            "Inspect project: summary, timeline, layer, media, markers.",
+            "Inspect project: summary, timeline, layer, media, markers, scene (3D), check (blank spans, hidden layers, offline media).",
             false,
         ),
         (
             "edit",
-            "Edit at a named revision: commands, strips, video, 3d, selection, import_svg (path, svgMode), update_svg (layerId).",
+            "Edit at a named revision: commands, strips, video (cut: layerId + ranges, one rippled Undo), 3d, selection, \
+             import (path: video, audio, image, SVG or model; at), update_svg (layerId), \
+             captions (layerIds, style; jobId to keep waiting), command (a menu command id, args).",
             true,
         ),
         (
             "look",
-            "Render real pixels: frames, sample, contact_sheet, waveform, panel, effect_lab.",
+            "Render real pixels: frames, sample, contact_sheet, waveform, panel, effect_lab \
+             (each image comes back as a handle; args.view: true attaches them at once); \
+             view (args.images: handles) attaches stored images; \
+             probe (media facts), transcribe (layerId: composition-time transcript; query).",
             false,
+        ),
+        (
+            "export",
+            "Deliver: video (MP4 or ProRes; jobId to keep waiting), status (jobId), captions (layerId: SRT or VTT text).",
+            true,
         ),
         (
             "files",
@@ -186,7 +259,10 @@ fn tools(access: Access) -> Vec<Tool<'static>> {
         ),
     ]
     .into_iter()
-    .filter(|(name, _, _)| access != Access::Editor || ["project", "look", "docs"].contains(name))
+    .chain(scripts.then_some(("script", SCRIPT, true)))
+    .filter(|(name, _, _)| {
+        access != Access::Editor || ["project", "look", "docs", "export"].contains(name)
+    })
     .map(|(name, description, writes)| Tool {
         name,
         description,
@@ -206,6 +282,8 @@ pub struct Options {
     pub skip_topics: bool,
     pub skip_review: bool,
     pub report: Option<Report>,
+    /// The newest images the session keeps besides the running turn's.
+    pub image_window: pm_aero_core::ImageWindow,
 }
 
 impl Options {
@@ -219,6 +297,7 @@ impl Options {
             skip_topics: false,
             skip_review: false,
             report: None,
+            image_window: images::WINDOW,
         }
     }
 
@@ -411,7 +490,8 @@ struct Approval {
     title: String,
     answer: SyncSender<bool>,
 }
-type WorkerAnswer = (ToolLease, Result<ToolResult, String>);
+/// A finished call, its result and the Powermove tool it ran.
+type WorkerAnswer = (ToolLease, Result<ToolResult, String>, Option<String>);
 
 enum Work {
     Tool(ToolLease),
@@ -527,11 +607,7 @@ fn wait_open(
 }
 
 /// Waits for a `stage_images` request to complete.
-fn wait_request_done(
-    runtime: &mut Runtime,
-    request: u64,
-    deadline: Instant,
-) -> Result<(), String> {
+fn wait_request_done(runtime: &mut Runtime, request: u64, deadline: Instant) -> Result<(), String> {
     while Instant::now() < deadline {
         for event in runtime.events.drain().map_err(|e| e.to_string())? {
             match event {
@@ -714,9 +790,11 @@ fn drive(
     } else {
         INSTRUCTIONS.into()
     };
-    let registry = tools(request.access);
+    let registry = tools(request.access, session.scripts());
     let (tx, callbacks) = mpsc::channel();
-    let model_name = options.model.name(request.model.as_deref().unwrap_or("fake/model"));
+    let model_name = options
+        .model
+        .name(request.model.as_deref().unwrap_or("fake/model"));
     let effort = request.effort.as_deref().unwrap_or("");
     let mut runtime = Runtime::create(
         &Config {
@@ -751,6 +829,7 @@ fn drive(
         checkpoint: &stored.checkpoint,
         inputs_durable: true,
         image_store: true,
+        image_window: options.image_window,
     };
     let opened = open_journaled(
         &mut runtime,
@@ -797,6 +876,11 @@ fn drive(
     let model = options.model.clone();
     let child_dir = scope.join("review");
     let halted = halt.clone();
+    // The person's images go with their message and are stored first.
+    let (attached_lines, attached) = images::attach(writer.folder(), &request.images);
+    let image_scope = scope.to_path_buf();
+    let image_writer = writer.clone();
+    let mut budget = images::Budget::new(attached.len());
     let session_worker = thread::spawn(move || {
         use sha2::{Digest, Sha256};
         let mut captures = BTreeMap::new();
@@ -805,6 +889,7 @@ fn drive(
                 Work::Tool(tool) => tool,
                 Work::Begin => {
                     session.begin();
+                    budget.reset();
                     continue;
                 }
                 Work::Check => {
@@ -822,6 +907,9 @@ fn drive(
                 }
             };
             let name = tool.name();
+            let (view, input) = images::wants_view(tool.input_json());
+            let input = input.as_str();
+            let routed = session.routed(name, input);
             let item = format!("aero-approval-{}", tool.call());
             let mut approve = |title: &str| {
                 let (answer, rx) = mpsc::sync_channel(1);
@@ -845,24 +933,32 @@ fn drive(
                 if skip_review {
                     Err("Independent review is disabled for this run.".into())
                 } else {
-                    model::review(&model, &child_dir, tool.input_json(), &captures)
+                    model::review(&model, &child_dir, input, &captures)
                 }
+            } else if images::is_view(name, input) {
+                images::view(&image_scope, input, &mut budget)
             } else {
-                session.call(name, tool.input_json(), &mut approve)
-            };
-            let result = result.map(|mut result| {
-                for (mime, bytes) in &result.images {
-                    let id = format!("{:x}", Sha256::digest(bytes));
-                    if captures.len() < 16 {
-                        captures
-                            .entry(id.clone())
-                            .or_insert_with(|| (mime.clone(), bytes.clone()));
-                        result.text.push_str(&format!("\nCapture id {id}"));
+                session.call(name, input, &mut approve).and_then(|result| {
+                    // The review takes a capture by its handle.
+                    for (mime, bytes) in &result.images {
+                        if captures.len() < 16 {
+                            let id = images::handle(&format!("{:x}", Sha256::digest(bytes)));
+                            captures
+                                .entry(id)
+                                .or_insert_with(|| (mime.clone(), bytes.clone()));
+                        }
                     }
-                }
-                result
-            });
-            if answer_tx.send((tool, result)).is_err() {
+                    images::file(
+                        image_writer.folder(),
+                        name,
+                        input,
+                        result,
+                        view,
+                        &mut budget,
+                    )
+                })
+            };
+            if answer_tx.send((tool, result, routed)).is_err() {
                 break;
             }
         }
@@ -873,8 +969,26 @@ fn drive(
         run: run.clone(),
         id: id.into(),
     })?;
-    let prompt = journal.context_prompt(&context, &request.prompt)?;
+    let prompt = journal.context_prompt(&context, &request.prompt)? + &attached_lines;
     let id_prompt = format!("{run}-prompt");
+    // This run's prompt carries the person's images; any other input is text.
+    let own_prompt = id_prompt.clone();
+    let prompt_turn = |runtime: &mut Runtime, text: &str, message: &str| {
+        let images: Vec<_> = attached
+            .iter()
+            .filter(|_| message == own_prompt)
+            .map(|(mime, data)| pm_aero_core::Image { mime, data })
+            .collect();
+        match runtime.prompt_input(&pm_aero_core::Input { text, images: &images }, message) {
+            // Past the core's bounds for one message: named, not attached.
+            Err(pm_aero_core::Error::TooLarge) if !images.is_empty() => runtime.prompt(
+                &format!("{text}\n[These images are too large to attach together; open them one at a time with look view.]"),
+                message,
+            ),
+            other => other,
+        }
+        .map_err(err)
+    };
     // The same run launched again (a retry after a crash) is the open turn.
     let retried = journal.has_input(&id_prompt);
     journal.store_input(&id_prompt, &prompt)?;
@@ -904,7 +1018,7 @@ fn drive(
     } else {
         pending.push_back((id_prompt, prompt));
         let (message, text) = pending.pop_front().expect("this run's prompt");
-        let turn = runtime.prompt(&text, &message).map_err(err)?;
+        let turn = prompt_turn(&mut runtime, &text, &message)?;
         current = message;
         turn
     };
@@ -1074,34 +1188,47 @@ fn drive(
                 approval = Some(question);
             }
         }
-        for (call, result) in answers.try_iter() {
+        for (call, result, routed) in answers.try_iter() {
             in_flight -= 1;
+            // The row reads as the Powermove tool the call ran.
+            if let Some(name) = routed {
+                let id = format!("{}/{}", call.turn(), call.model_call_id());
+                trace(json!({"kind":"tool-start","itemId":id,"toolName":name,
+                    "label":crate::trace::label(&name)}))?;
+            }
             let (result, failed) = match result {
                 Ok(value) => (value, false),
                 Err(error) => (ToolResult::text(error), true),
             };
-            // Store every tool image under its SHA-256 name before handing it
-            // to the image-store journal (fx_core.h, "Images").
-            let mut image_refs = Vec::with_capacity(result.images.len());
-            for (mime, data) in &result.images {
-                writer
-                    .folder()
-                    .put_image(data)
-                    .map_err(|e| format!("Aero couldn't save a captured image: {e}"))?;
-                image_refs.push(pm_aero_core::Image { mime, data });
-            }
+            // Every image is in the store already (`images::file`, or a
+            // view of a stored one), as the image-store journal needs.
+            let image_refs: Vec<_> = result
+                .images
+                .iter()
+                .map(|(mime, data)| pm_aero_core::Image { mime, data })
+                .collect();
             let id = format!("{}/{}", call.turn(), call.model_call_id());
             outputs.insert(id, crate::trace::truncate(&result.text, 1000));
             answer_tool(call, &result.text, &image_refs, failed)?;
         }
         if let Some(fetch) = runtime.fetches.take().map_err(err)? {
             if fetch.purpose == pm_aero_core::Purpose::Catalog {
-                model::catalog(&options.model, remote, fetch.fetch, fetch.url, model_name, effort);
+                model::catalog(
+                    &options.model,
+                    remote,
+                    fetch.fetch,
+                    fetch.url,
+                    model_name,
+                    effort,
+                );
             } else {
                 let model = options.model.clone();
                 let id = fetch.fetch;
                 let url = fetch.url.to_owned();
-                let headers: Vec<_> = fetch.headers().map(|(k, v)| (k.to_owned(), v.to_owned())).collect();
+                let headers: Vec<_> = fetch
+                    .headers()
+                    .map(|(k, v)| (k.to_owned(), v.to_owned()))
+                    .collect();
                 let body = fetch.body.to_vec();
                 fetch_workers.retain(|worker: &thread::JoinHandle<()>| !worker.is_finished());
                 fetch_workers.push(thread::spawn(move || {
@@ -1196,7 +1323,12 @@ fn drive(
                                 .model
                                 .take_failure()
                                 .or_else(|| diagnostic.take().map(|code: String| plain(&code)))
-                                .unwrap_or_else(|| format!("Aero ended the turn: {reason:?}")),
+                                .unwrap_or_else(|| match reason {
+                                    StopReason::Refusal => {
+                                        "The model declined to continue this turn. Try rephrasing your request.".into()
+                                    }
+                                    _ => format!("Aero ended the turn: {reason:?}"),
+                                }),
                         ),
                     });
                 }
@@ -1221,7 +1353,7 @@ fn drive(
             tool_tx
                 .send(Work::Begin)
                 .map_err(|_| "Aero's tool worker stopped.")?;
-            turn = runtime.prompt(&next, &message).map_err(err)?;
+            turn = prompt_turn(&mut runtime, &next, &message)?;
             current = message;
             outcome = None;
         }
@@ -1267,7 +1399,8 @@ fn drive(
                     if reason == "cancelled" {
                         "Stopped.".into()
                     } else {
-                        "Aero reached its time limit for one turn. Send a message to continue.".into()
+                        "Aero reached its time limit for one turn. Send a message to continue."
+                            .into()
                     },
                 ));
                 break;
@@ -1400,10 +1533,8 @@ mod limits_tests {
             }
         }
 
-        let dir = std::env::temp_dir().join(format!(
-            "pm-aero-visual-journal-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("pm-aero-visual-journal-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let scope = dir.join("session");
         let workspace = dir.join("work");
@@ -1418,7 +1549,7 @@ mod limits_tests {
                 if step < 10 {
                     Reply::Tool {
                         name: "look".into(),
-                        args: json!({"op": "frames", "args": {"step": step}}),
+                        args: json!({"op": "frames", "args": {"step": step, "view": true}}),
                     }
                 } else {
                     Reply::Text("Inspected all 10 frames.".into())
@@ -1502,10 +1633,8 @@ mod limits_tests {
         if !pm_aero_core::available() {
             return;
         }
-        let dir = std::env::temp_dir().join(format!(
-            "pm-aero-legacy-reopen-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("pm-aero-legacy-reopen-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let scope = dir.join("session");
         let workspace = dir.join("work");
@@ -1609,7 +1738,10 @@ mod limits_tests {
         }
 
         let before = SessionFolder::load(&scope).unwrap();
-        assert!(before.checkpoint.is_empty(), "legacy session has no checkpoint");
+        assert!(
+            before.checkpoint.is_empty(),
+            "legacy session has no checkpoint"
+        );
         assert!(
             before.journal_json.len() >= CHECKPOINT_ON_OPEN_BYTES,
             "legacy tail is large ({} bytes)",
@@ -1666,8 +1798,476 @@ mod limits_tests {
             RunResult::Failure { error, .. } => panic!("retry failed: {error}"),
         }
         let after = SessionFolder::load(&scope).unwrap();
-        assert!(!after.checkpoint.is_empty(), "legacy session is now checkpointed");
+        assert!(
+            !after.checkpoint.is_empty(),
+            "legacy session is now checkpointed"
+        );
         assert!(after.journal_json.is_empty(), "tail reset to 0 after retry");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    /// w181: a request Powermove inference refuses (400 `invalid_request`,
+    /// as a thread past the cloud's image limit was) ends the turn with
+    /// Powermove's words and its reason: never the core's raw
+    /// "HTTP 400: {…}" as the reply, never "Aero ended the turn: Refusal".
+    /// Try Again on the same session then runs.
+    #[test]
+    fn a_refused_request_ends_the_turn_in_words_and_try_again_runs() {
+        if !pm_aero_core::available() {
+            return;
+        }
+        #[derive(Debug)]
+        struct Cloud(AtomicUsize);
+        impl crate::edge::Net for Cloud {
+            fn stream(
+                &self,
+                _: &crate::edge::NetRequest<'_>,
+                _: &AtomicBool,
+                on: &mut dyn FnMut(crate::edge::Chunk<'_>) -> Result<(), String>,
+            ) -> Result<(), String> {
+                if self.0.fetch_add(1, Ordering::SeqCst) == 0 {
+                    on(crate::edge::Chunk::Status(400))?;
+                    return on(crate::edge::Chunk::Data(
+                        br#"{"error":{"code":"invalid_request","reason":"image_too_large"}}"#,
+                    ));
+                }
+                on(crate::edge::Chunk::Status(200))?;
+                on(crate::edge::Chunk::Data(concat!(
+                    "data: {\"id\":\"c\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"Done again.\"},\"finish_reason\":null}]}\n\n",
+                    "data: {\"id\":\"c\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":1,\"total_tokens\":2}}\n\n",
+                    "data: [DONE]\n\n"
+                ).as_bytes()))
+            }
+        }
+        struct Quiet;
+        impl Session for Quiet {
+            fn context(&mut self) -> Result<Value, String> {
+                Ok(json!({"composition":{"revision":1},"layers":[]}))
+            }
+            fn call(
+                &mut self,
+                _: &str,
+                _: &str,
+                _: &mut dyn FnMut(&str) -> bool,
+            ) -> Result<ToolResult, String> {
+                Err("no tools in this test".into())
+            }
+            fn failures(&mut self) -> Vec<Failure> {
+                vec![]
+            }
+            fn finish(&mut self) -> Result<(), String> {
+                Ok(())
+            }
+        }
+        let cloud = Arc::new(Cloud(AtomicUsize::new(0)));
+        let model = || {
+            let base = "https://cloud.test/v2/aero";
+            Model::live(model::Live {
+                provider: "aero".into(),
+                configured: json!({"aero": {"protocol":"openai-chat-completions","base_url":base,
+                    "auth":{"type":"none"},"tool_choice_mode":"omit",
+                    "model_metadata":{"openai/gpt-6.2-sol":{"supports_tool_use":true,"supports_vision":true}}}})
+                .to_string(),
+                model: "openai/gpt-6.2-sol".into(),
+                net: cloud.clone(),
+                current: Arc::new(|| true),
+                credentials: Arc::new(|_| {
+                    Ok(("https://cloud.test".into(), vec![("authorization".into(), "Bearer session-0123456789".into())]))
+                }),
+            })
+        };
+        let dir = std::env::temp_dir().join(format!("pm-aero-refused-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (scope, workspace) = (dir.join("session"), dir.join("work"));
+        std::fs::create_dir_all(&workspace).unwrap();
+        let run = |id: &str, prompt: &str| {
+            let options = Options {
+                skip_gate: true,
+                ..Options::live(model())
+            };
+            let handle = start(
+                aero_request(id, prompt, workspace.clone()),
+                "sess-refused".into(),
+                scope.clone(),
+                options,
+                |_| Ok(Box::new(Quiet)),
+            );
+            let mut seen = Vec::new();
+            let deadline = Instant::now() + Duration::from_secs(30);
+            loop {
+                assert!(Instant::now() < deadline, "Aero run timed out");
+                match handle.try_event() {
+                    Ok(Event::Completed { result, .. }) => return (result, seen),
+                    Ok(event) => seen.push(format!("{event:?}")),
+                    Err(mpsc::TryRecvError::Empty) => thread::sleep(Duration::from_millis(5)),
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        panic!("Aero run closed without result")
+                    }
+                }
+            }
+        };
+        let (result, seen) = run("run-1", "make it quicker");
+        match result {
+            RunResult::Failure { error, .. } => assert_eq!(
+                error,
+                "Powermove couldn’t send this turn to the model (invalid request: image_too_large). Try again; if it happens again, start a new thread."
+            ),
+            RunResult::Success { text, .. } => panic!("a refused request succeeded: {text}"),
+        }
+        for event in &seen {
+            assert!(
+                !event.contains("HTTP 400") && !event.contains("Refusal"),
+                "{event}"
+            );
+        }
+        let (again, _) = run("run-2", "make it quicker");
+        match again {
+            RunResult::Success { text, .. } => assert_eq!(text, "Done again."),
+            RunResult::Failure { error, .. } => panic!("Try Again failed: {error}"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A render that answers like `look frames`: five frames and their times.
+    struct Frames {
+        produced: Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
+    }
+    impl Session for Frames {
+        fn context(&mut self) -> Result<Value, String> {
+            Ok(json!({"composition":{"revision":1},"layers":[]}))
+        }
+        fn call(
+            &mut self,
+            _tool: &str,
+            input: &str,
+            _approve: &mut dyn FnMut(&str) -> bool,
+        ) -> Result<ToolResult, String> {
+            assert!(!input.contains("\"view\""), "the tool never sees args.view");
+            let mut produced = self.produced.lock().unwrap();
+            let first = produced.len();
+            let times: Vec<f64> = (0..5).map(|i| (first + i) as f64 * 0.5).collect();
+            let images = (0..5)
+                .map(|i| {
+                    // About a 720 px frame; before, the request body's 8 MiB bound
+                    // was the only limit, so smaller frames piled up further.
+                    let png = synthetic_png((first + i) as u8, 100 * 1024);
+                    produced.push(png.clone());
+                    ("image/png".to_owned(), png)
+                })
+                .collect();
+            let value = json!({"rendered":5,"times":times,"width":720});
+            Ok(ToolResult {
+                text: json!([{"type":"text","text":value.to_string()}]).to_string(),
+                images,
+            })
+        }
+        fn failures(&mut self) -> Vec<Failure> {
+            vec![]
+        }
+        fn finish(&mut self) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    /// The handles a request's tool results named, oldest first.
+    fn handles_in(body: &str) -> Vec<String> {
+        let mut found: Vec<String> = Vec::new();
+        for (at, _) in body.match_indices("img-") {
+            let hex = &body[at + 4..(at + 16).min(body.len())];
+            if hex.len() == 12 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                let handle = format!("img-{hex}");
+                found.retain(|h| *h != handle);
+                found.push(handle);
+            }
+        }
+        found
+    }
+
+    /// One model request: which run and step, how many of the session's
+    /// images it carried and how many bytes it was.
+    #[derive(Debug)]
+    struct Sent {
+        run: usize,
+        images: usize,
+        bytes: usize,
+        body: String,
+    }
+
+    /// Runs `turns` messages of a visual session on `scope`, each rendering
+    /// five frames and looking at them: inline in every result (as Aero did
+    /// before handles, with the core's default window), or as handles opened
+    /// with look view.
+    fn visual_session(
+        scope: &Path,
+        workspace: &Path,
+        runs: std::ops::Range<usize>,
+        handles: bool,
+        produced: &Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
+        sent: &Arc<std::sync::Mutex<Vec<Sent>>>,
+    ) {
+        use base64::Engine;
+        for run in runs {
+            let step = Arc::new(AtomicUsize::new(0));
+            let (seen, all) = (sent.clone(), produced.clone());
+            let model = Model::fake(move |body| {
+                let body = String::from_utf8_lossy(body).into_owned();
+                let images = all
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|png| {
+                        body.contains(&base64::engine::general_purpose::STANDARD.encode(png))
+                    })
+                    .count();
+                let reply = match (step.fetch_add(1, Ordering::SeqCst), handles) {
+                    (0, _) => Reply::Tool {
+                        name: "look".into(),
+                        args: json!({"op":"frames","args":{"times":[run],"view":!handles}}),
+                    },
+                    (1, true) => {
+                        let named = handles_in(&body);
+                        Reply::Tool {
+                            name: "look".into(),
+                            args: json!({"op":"view","args":{"images":named[named.len() - 5..]}}),
+                        }
+                    }
+                    _ => Reply::Text(format!("Looked at turn {run}.")),
+                };
+                seen.lock().unwrap().push(Sent {
+                    run,
+                    images,
+                    bytes: body.len(),
+                    body,
+                });
+                reply
+            });
+            let options = Options {
+                model,
+                skip_gate: true,
+                image_window: if handles {
+                    images::WINDOW
+                } else {
+                    pm_aero_core::ImageWindow::default()
+                },
+                ..Options::development()
+            };
+            let frames = produced.clone();
+            let handle = start(
+                aero_request(&format!("run-{run}"), "check the frames", workspace.into()),
+                "sess-frames".into(),
+                scope.into(),
+                options,
+                move |_| Ok(Box::new(Frames { produced: frames })),
+            );
+            match finish_run(handle) {
+                RunResult::Success { text, .. } => {
+                    assert_eq!(text, format!("Looked at turn {run}."))
+                }
+                RunResult::Failure { error, .. } => panic!("turn {run} failed: {error}"),
+            }
+        }
+    }
+
+    /// A 10-message visual session: before, every render's frames rode every
+    /// later request (50 images by the last); with handles and the window, a
+    /// request carries the frames this turn opened and the newest six older
+    /// ones, never more than the cloud's 20. Notes stand in for the rest, in
+    /// order, and a session saved without the window reopens and continues
+    /// within it.
+    #[test]
+    fn a_long_visual_session_sends_only_what_the_model_opens_and_the_window() {
+        if !pm_aero_core::available() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("pm-aero-window-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let workspace = dir.join("work");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let measure = |handles: bool, scope: &str, runs| {
+            let produced = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let sent = Arc::new(std::sync::Mutex::new(Vec::new()));
+            visual_session(
+                &dir.join(scope),
+                &workspace,
+                runs,
+                handles,
+                &produced,
+                &sent,
+            );
+            let sent = std::mem::take(&mut *sent.lock().unwrap());
+            (sent, produced)
+        };
+        let (before, legacy_frames) = measure(false, "before", 0..10);
+        let (after, frames) = measure(true, "after", 0..10);
+        let worst = |sent: &[Sent], run| {
+            sent.iter()
+                .filter(|s| s.run == run)
+                .fold((0, 0), |(i, b), s| (i.max(s.images), b.max(s.bytes)))
+        };
+        eprintln!("message | before: images, KiB | after: images, KiB (largest request)");
+        for run in 0..10 {
+            let (bi, bb) = worst(&before, run);
+            let (ai, ab) = worst(&after, run);
+            eprintln!(
+                "{run:>7} | {bi:>6}, {:>6} | {ai:>5}, {:>6}",
+                bb / 1024,
+                ab / 1024
+            );
+        }
+        let total = |sent: &[Sent]| sent.iter().map(|s| s.bytes).sum::<usize>();
+        eprintln!(
+            "all requests: before {} KiB in {}, after {} KiB in {}",
+            total(&before) / 1024,
+            before.len(),
+            total(&after) / 1024,
+            after.len()
+        );
+        assert_eq!(worst(&before, 9).0, 50, "before, every frame rode along");
+        let window = images::WINDOW.images as usize;
+        for s in &after {
+            assert!(s.images <= window + 5, "{s:?}");
+            assert!(s.images <= 20, "the cloud's cap is never reached");
+        }
+        // The frames a turn opened ride every later request of that turn.
+        let handle = |png: &Vec<u8>| images::handle(&pm_aero_core::image_name(png));
+        let frames = frames.lock().unwrap();
+        for run in 0..10 {
+            let last = after.iter().rfind(|s| s.run == run).unwrap();
+            for png in &frames[run * 5..run * 5 + 5] {
+                use base64::Engine;
+                assert!(
+                    last.body
+                        .contains(&base64::engine::general_purpose::STANDARD.encode(png)),
+                    "turn {run} keeps the frames it opened"
+                );
+            }
+        }
+        // In the last request every older frame is a handle, in order, and
+        // those that left have a note in their place.
+        let last = &after.last().unwrap().body;
+        let at: Vec<usize> = frames
+            .iter()
+            .map(|png| {
+                last.find(&handle(png))
+                    .expect("every frame keeps its handle")
+            })
+            .collect();
+        assert!(
+            at.windows(2).all(|pair| pair[0] < pair[1]),
+            "handles in order"
+        );
+        assert!(last.contains("Call look view with the handles you need to see."));
+        assert!(
+            last.matches("from this result are no longer in this session")
+                .count()
+                >= 5,
+            "a note stands in for each opened burst that left"
+        );
+
+        // The session saved before (no window, 50 images) reopens with the
+        // window and continues within it.
+        let (legacy, _) = {
+            let sent = Arc::new(std::sync::Mutex::new(Vec::new()));
+            visual_session(
+                &dir.join("before"),
+                &workspace,
+                10..12,
+                true,
+                &legacy_frames,
+                &sent,
+            );
+            let sent = std::mem::take(&mut *sent.lock().unwrap());
+            (sent, ())
+        };
+        for s in &legacy {
+            assert!(s.images <= window + 5, "reopened within the window: {s:?}");
+        }
+        eprintln!(
+            "reopened 2.0.8-style session: largest request {} images",
+            legacy.iter().map(|s| s.images).max().unwrap()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The person's image goes to the model with their message; later it is
+    /// a handle the model can open again.
+    #[test]
+    fn the_persons_image_goes_with_the_message_and_opens_again_by_handle() {
+        if !pm_aero_core::available() {
+            return;
+        }
+        use base64::Engine;
+        let dir = std::env::temp_dir().join(format!("pm-aero-attach-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let workspace = dir.join("work");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let png = synthetic_png(7, 4096);
+        let path = workspace.join("pasted.png");
+        std::fs::write(&path, &png).unwrap();
+        let encoded = base64::engine::general_purpose::STANDARD.encode(&png);
+        let handle = images::handle(&pm_aero_core::image_name(&png));
+        let first = Arc::new(std::sync::Mutex::new(String::new()));
+        let seen = first.clone();
+        let mut request = aero_request("run-a", "what is in this picture?", workspace.clone());
+        request.images = vec![path.to_string_lossy().into_owned()];
+        let options = Options {
+            model: Model::fake(move |body| {
+                *seen.lock().unwrap() = String::from_utf8_lossy(body).into_owned();
+                Reply::Text("A test pattern.".into())
+            }),
+            skip_gate: true,
+            ..Options::development()
+        };
+        let scope = dir.join("session");
+        let run = start(
+            request,
+            "sess-attach".into(),
+            scope.clone(),
+            options,
+            |_| {
+                Ok(Box::new(Frames {
+                    produced: Default::default(),
+                }))
+            },
+        );
+        assert!(matches!(finish_run(run), RunResult::Success { .. }));
+        let body = first.lock().unwrap().clone();
+        assert!(body.contains(&encoded), "the image went with the message");
+        assert!(body.contains(&handle), "and its handle is named");
+
+        let step = Arc::new(AtomicUsize::new(0));
+        let opened = Arc::new(std::sync::Mutex::new(String::new()));
+        let (seen, wanted) = (opened.clone(), handle.clone());
+        let options = Options {
+            model: Model::fake(move |body| {
+                if step.fetch_add(1, Ordering::SeqCst) == 0 {
+                    return Reply::Tool {
+                        name: "look".into(),
+                        args: json!({"op":"view","args":{"images":[wanted]}}),
+                    };
+                }
+                *seen.lock().unwrap() = String::from_utf8_lossy(body).into_owned();
+                Reply::Text("Same pattern.".into())
+            }),
+            skip_gate: true,
+            ..Options::development()
+        };
+        let run = start(
+            aero_request("run-b", "look at it again", workspace),
+            "sess-attach".into(),
+            scope,
+            options,
+            |_| {
+                Ok(Box::new(Frames {
+                    produced: Default::default(),
+                }))
+            },
+        );
+        assert!(matches!(finish_run(run), RunResult::Success { .. }));
+        let body = opened.lock().unwrap().clone();
+        assert!(
+            body.matches(&encoded).count() >= 2,
+            "look view attached the person's image again"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -35,9 +35,11 @@ pub const DOCS_URL: &str =
 pub const NOTICE: &str = "Powermove shares anonymous usage and crash reports to get better. You can turn this off in Settings › Privacy.";
 
 /// The shipping bundles and their channel.
-pub const SHIPPING: [(&str, &str); 2] = [
+pub const SHIPPING: [(&str, &str); 3] = [
     ("com.zellzoi.powermove", "release"),
     ("com.zellzoi.powermove.native-beta", "beta"),
+    // Powermove Preview: pre-release builds on a copy of the library.
+    ("com.powermove.native.preview", "preview"),
 ];
 
 /// How this process was started, for [`init`].
@@ -392,6 +394,11 @@ mod tests {
         assert_eq!(
             decide(true, &none, &config("com.zellzoi.powermove.native-beta")),
             Mode::Production { channel: "beta" }
+        );
+        // Powermove Preview reports as its own app, never as the release.
+        assert_eq!(
+            decide(true, &none, &config("com.powermove.native.preview")),
+            Mode::Production { channel: "preview" }
         );
         assert!(matches!(decide(false, &none, &ship), Mode::Off(_)));
         assert!(matches!(

@@ -286,6 +286,33 @@ impl Automation {
             creative: Arc::new(crate::creative::CreativeReader::default()),
         }
     }
+    /// The name of the step Undo takes back next.
+    pub fn undo_label(&self, id: &str) -> Result<Option<String>> {
+        match &self.backend {
+            Backend::Owned(kernel) => Ok(kernel
+                .project(id)
+                .ok_or_else(|| Error::invalid("Project is not open"))?
+                .store()
+                .history()
+                .peek_undo()
+                .map(|record| record.label.clone())),
+            Backend::App(host) => Ok(host
+                .kernel
+                .published(id)
+                .ok_or_else(|| Error::invalid("Project is not open"))?
+                .history
+                .undo_label
+                .clone()),
+        }
+    }
+    /// Settings › Experimental › Agent Scripts: agents may call `run_script`.
+    pub fn scripts_enabled(&self) -> bool {
+        self.state()
+            .settings
+            .get(crate::script::SETTING)
+            .map(json_value)
+            == Some(Value::Bool(true))
+    }
     /// The headless binary's own kernel; none when attached to the app's actor.
     pub fn kernel(&self) -> Option<&Kernel> {
         match &self.backend {

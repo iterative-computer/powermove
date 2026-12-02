@@ -372,6 +372,11 @@ pub struct Host {
     /// Mirrors `TimelineSurface::has_expanded_properties` so `follow_playback`
     /// never re-entrantly borrows `TimelineSurface` during ruler scrubs.
     timeline_expanded_properties: Option<Rc<std::cell::Cell<bool>>>,
+    /// The timeline's edit tool, for everything outside the timeline that
+    /// asks for it (the menu checkmarks): a scrub or a gesture reaches the
+    /// editor from inside the timeline's own update, where reading the
+    /// `TimelineSurface` aborts the app (2.0.9's crash).
+    pub(crate) timeline_edit_tool: Option<Rc<std::cell::Cell<pm_panel_timeline::EditTool>>>,
     /// Where the shell last placed the timeline panel, and its header height;
     /// `None` while it isn't drawn. The native playhead and timecode follow it.
     pub timeline_place: Option<(pm_shell::layout::Rect, f32)>,
@@ -565,6 +570,7 @@ impl Controller {
                 .insert("timeline".into(), surface.clone().into());
             self.builtins.timeline_expanded_properties =
                 Some(surface.read(cx).expanded_properties_flag());
+            self.builtins.timeline_edit_tool = Some(surface.read(cx).edit_tool_cell());
             self.builtins.timeline = Some(surface);
             let host = Rc::new(ControllerDelegate(cx.entity().downgrade()));
             let (kernel, tokens) = (self.kernel.clone(), self.host.borrow().tokens.clone());
@@ -2069,7 +2075,15 @@ impl Controller {
         }
         // The Export sheet's checks finished on their worker: its new state
         // is published, then drained as any other publication.
-        if let Some(Ok(ticket)) = runtime.publish_finished_checks() {
+        // So did a speech model download or clone: an open Settings shows it.
+        for ticket in [
+            runtime.publish_finished_checks(),
+            runtime.publish_speech_changes(),
+        ]
+        .into_iter()
+        .flatten()
+        .flatten()
+        {
             cx.spawn(async move |this, cx| {
                 let _ = ticket.await;
                 let _ = this.update(cx, |v, cx| v.drain_builtins(cx));
@@ -2143,7 +2157,8 @@ impl Controller {
         // A requested popover is not acknowledged until its window exists.
         let shown = self.builtins.agent_shown || self.builtins.windows.get("agent")
             .is_some_and(|window| cx.windows().contains(window));
-        let (working, attention, elapsed, background, unread, failed) = runtime.agent_status_with_notice(shown);
+        let (working, attention, elapsed, background, unread, failed, stopped) =
+            runtime.agent_status_with_notice(shown);
         let was_working = std::mem::replace(&mut self.builtins.agent_working, working);
         let undo_document = self.session.as_ref()
             .and_then(|s| self.kernel.published(&s.project))
@@ -2163,6 +2178,7 @@ impl Controller {
                 attention,
                 unread,
                 failed,
+                stopped,
                 elapsed: elapsed.map(|ms| format!("{}:{:02}", ms / 60_000, ms / 1000 % 60)),
                 background,
                 progress,
@@ -3739,7 +3755,10 @@ impl Controller {
                             }
                             _ => false,
                         });
-                    if plans {
+                    if request.input["section"] == "transcription" {
+                        // A tool needs a speech model: where they download.
+                        self.builtins.settings_page = Some("transcription".into());
+                    } else if plans {
                         self.builtins.settings_page = Some("account".into());
                     } else if self.builtins.providers {
                         self.builtins.settings_page = Some("providers".into());

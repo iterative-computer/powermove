@@ -646,6 +646,11 @@ pub struct TimelineSurface {
     split_modifiers: Option<Subscription>,
     /// A click dismisses the cut preview until actual pointer motion.
     split_preview_hidden: bool,
+    /// The edit tool on screen: set on the main thread at once
+    /// (`show_tool`), ahead of the model's own copy, which a queued command
+    /// updates after any build already under way. Shared with the editor
+    /// (`edit_tool_cell`), which reads it while this surface may be leased.
+    tool: Rc<std::cell::Cell<EditTool>>,
     /// Where media being dragged over the timeline would land (window
     /// position), for the insertion line.
     media_over: Option<Point<Pixels>>,
@@ -784,6 +789,7 @@ impl TimelineSurface {
             activation: None,
             split_modifiers: None,
             split_preview_hidden: false,
+            tool: Rc::new(std::cell::Cell::new(EditTool::Selection)),
             media_over: None,
             effect_over: None,
             late: None,
@@ -1077,6 +1083,17 @@ impl TimelineSurface {
             "timeline.fit" => return self.fit_time(cx),
             _ => {}
         }
+        // The tool shows at once, in the cursor and the menu; the
+        // command still runs on the model behind it, in order.
+        let tool = match id {
+            "deselect" => Some(EditTool::Selection),
+            _ => id
+                .strip_prefix("timeline.tool:")
+                .and_then(EditTool::from_name),
+        };
+        if let Some(tool) = tool {
+            self.show_tool(tool, cx);
+        }
         self.queue.push_back(Job::Command {
             id: id.into(),
             time,
@@ -1114,7 +1131,12 @@ impl TimelineSurface {
     }
     /// The edit tool a clip drag uses (View menu checkmarks).
     pub fn edit_tool(&self) -> pm_panel_timeline::EditTool {
-        self.model.edit_tool
+        self.tool.get()
+    }
+    /// The edit tool, for the editor to read while this surface may be
+    /// leased (a scrub or a gesture tells the editor from inside an update).
+    pub fn edit_tool_cell(&self) -> Rc<std::cell::Cell<EditTool>> {
+        self.tool.clone()
     }
     /// View ▸ Hide Shy Layers is on.
     pub fn hides_shy(&self) -> bool {
@@ -1147,17 +1169,20 @@ impl TimelineSurface {
     pub fn cancel(&mut self, cx: &mut Context<Self>) -> bool {
         let cancelled = self.cancel_pointer_gesture(cx);
         self.suppress_left_up |= cancelled;
-        if self.model.edit_tool != EditTool::Split {
+        if self.tool.get() != EditTool::Split {
             return cancelled;
         }
-        self.queue.push_back(Job::Command {
-            id: "timeline.tool:selection".into(),
-            time: 0.,
-            frames: None,
-            shift: false,
-        });
-        self.pump(cx);
+        self.command("timeline.tool:selection", 0., None, false, cx);
         true
+    }
+    /// Shows `tool` now (cursor, cut line, menu checkmarks); the model behind
+    /// the timeline takes it with the queued command.
+    fn show_tool(&mut self, tool: EditTool, cx: &mut Context<Self>) {
+        if self.tool.get() == tool {
+            return;
+        }
+        self.tool.set(tool);
+        cx.notify();
     }
 
     fn cancel_pointer_gesture(&mut self, cx: &mut Context<Self>) -> bool {
@@ -3251,12 +3276,12 @@ impl TimelineSurface {
         if x < column && !self.key_at(x, y) {
             return;
         }
-        if self.model.edit_tool == pm_panel_timeline::EditTool::Split
+        if self.tool.get() == pm_panel_timeline::EditTool::Split
             && y >= self.tokens.metrics.ruler as f64 {
             self.split_preview_hidden = true;
             cx.notify();
             if let Some(id) = self.split_clip_at(x, y) {
-                let at = self.model.split_time(self.time_at(x), self.delegate.time(cx), self.snap_radius());
+                let at = self.split_time_at(x, cx);
                 let all = event.modifiers.shift;
                 let locked_id = self
                     .model
@@ -3474,7 +3499,7 @@ impl TimelineSurface {
             let tracks = self.model.mode == TimelineMode::Tracks;
             // A chosen edit tool works in both modes; in Tracks the
             // modifiers reach the same edits with the Selection tool.
-            let tool = self.model.edit_tool;
+            let tool = self.tool.get();
             let spec = match edge {
                 _ if tool == EditTool::Slip => Spec::Slip,
                 _ if tool == EditTool::Slide => Spec::Slide,
@@ -5748,6 +5773,31 @@ impl TimelineSurface {
             })
             .map(|_| id)
     }
+    /// Where a Split click at panel `x` cuts: the pointer's frame, or the
+    /// playhead, a marker, a key or a bar's edge within snapping reach.
+    fn split_time_at(&self, x: f64, cx: &App) -> f64 {
+        self.model
+            .split_time(self.time_at(x), self.delegate.time(cx), self.snap_radius())
+    }
+    /// The cut line a Split click at the pointer would make: the bar under
+    /// it, the time it cuts at and that time's x in the panel. The line,
+    /// its timecode and the click all read it here.
+    pub fn split_preview(&self, cx: &App) -> Option<(String, f64, f64)> {
+        if self.tool.get() != EditTool::Split || self.split_preview_hidden {
+            return None;
+        }
+        let (x, y) = self.local(self.pointer?);
+        if (x - self.view.layer_column).abs() <= self.tokens.metrics.hit as f64 / 4. {
+            return None;
+        }
+        let id = self.split_clip_at(x, y)?;
+        let at = self.split_time_at(x, cx);
+        Some((
+            id,
+            at,
+            self.view.layer_column + (at - self.view.scroll_time) * self.view.pps,
+        ))
+    }
     /// The layer bar hovered now (tests).
     pub fn hovered_clip(&self) -> Option<String> {
         self.hover_clip.as_ref().map(|(id, _)| id.clone())
@@ -5763,7 +5813,7 @@ impl TimelineSurface {
         if self.pointer != Some(position) { self.split_preview_hidden = false; }
         self.pointer = Some(position);
         let (x, y) = self.local(position);
-        if self.model.edit_tool == pm_panel_timeline::EditTool::Split {
+        if self.tool.get() == pm_panel_timeline::EditTool::Split {
             self.set_skimmer(None, cx);
             cx.notify();
         } else if moved {
@@ -5808,7 +5858,7 @@ impl TimelineSurface {
             cx.notify();
         }
         let m = self.tokens.metrics;
-        let cursor = if self.model.edit_tool == pm_panel_timeline::EditTool::Split && self.split_clip_at(x, y).is_some()
+        let cursor = if self.tool.get() == pm_panel_timeline::EditTool::Split && self.split_clip_at(x, y).is_some()
             && (x - self.view.layer_column).abs() > m.hit as f64 / 4. {
             CursorStyle::Split
         } else if let Some(cursor) = self.graph_cursor(x, y) {
@@ -7100,7 +7150,7 @@ impl Render for TimelineSurface {
         }
         if self.split_modifiers.is_none() {
             self.split_modifiers = Some(cx.observe_window_modifiers(window, |s, _, cx| {
-                if s.model.edit_tool == EditTool::Split && s.pointer.is_some() { cx.notify(); }
+                if s.tool.get() == EditTool::Split && s.pointer.is_some() { cx.notify(); }
             }));
         }
         let this = cx.entity().downgrade();
@@ -7130,18 +7180,13 @@ impl Render for TimelineSurface {
         let region = self.graph_region();
         let column = self.view.layer_column;
         let decorations = self.decorations.clone();
-        let hover_clip = (self.model.edit_tool != EditTool::Split).then(|| self.hover_clip.clone()).flatten();
+        let hover_clip = (self.tool.get() != EditTool::Split).then(|| self.hover_clip.clone()).flatten();
         let skimmer = self.skimmer_at();
         // The readout can stand in the ruler. As for the skimmer, omit a
         // tick label it would partially cover instead of cutting its text.
-        let split_ruler_chip = (self.model.edit_tool == EditTool::Split && !self.split_preview_hidden)
-            .then_some(self.pointer).flatten().and_then(|pointer| {
-                let (x, y) = self.local(pointer);
-                let id = self.split_clip_at(x, y)?;
+        let split_ruler_chip = self.split_preview(cx).and_then(|(id, _, cut_x)| {
                 let clip = self.frame.as_ref()?.ops.iter().find(|op| op.id.strip_prefix("clip:") == Some(id.as_str()))?;
                 if (clip.bounds.y as f32 - 24.).max(2.) >= self.tokens.metrics.ruler { return None; }
-                let at = self.model.split_time(self.time_at(x), self.delegate.time(cx), self.snap_radius());
-                let cut_x = self.view.layer_column + (at - self.view.scroll_time) * self.view.pps;
                 let left = (cut_x as f32 + 12.).min(f32::from(self.bounds.size.width) - 100.) as f64;
                 Some((left - 4., left + 90.))
             });
@@ -7155,7 +7200,7 @@ impl Render for TimelineSurface {
         let weak = this.clone();
         if let Some(pointer) = self.pointer {
             let (x, y) = self.local(pointer);
-            if self.model.edit_tool == EditTool::Split
+            if self.tool.get() == EditTool::Split
                 && (x - self.view.layer_column).abs() > self.tokens.metrics.hit as f64 / 4.
                 && (self.split_clip_at(x, y).is_some() || self.frame.is_none() && self.hover_clip.is_some()) {
                 self.cursor = CursorStyle::Split;
@@ -7897,40 +7942,32 @@ impl Render for TimelineSurface {
                         }
                         if let Some(surface) = this.upgrade() {
                             let surface = surface.read(cx);
-                            if surface.model.edit_tool == pm_panel_timeline::EditTool::Split && !surface.split_preview_hidden {
-                                if let Some(pointer) = surface.pointer {
-                                    let (x, y) = surface.local(pointer);
-                                    if let Some(id) = surface.split_clip_at(x, y)
-                                        && (x - surface.view.layer_column).abs() > tokens.metrics.hit as f64 / 4. {
-                                        let at = surface.model.split_time(surface.time_at(x), surface.delegate.time(cx), surface.snap_radius());
-                                        let cut_x = surface.view.layer_column + (at - surface.view.scroll_time) * surface.view.pps;
-                                        // An explicit foreground paint layer keeps these hairlines
-                                        // above the independently composited clip fills.
-                                        window.paint_layer(bounds, |window| {
-                                        for op in surface.frame.iter().flat_map(|f| &f.ops).filter(|o| o.id.starts_with("clip:")) {
-                                            let layer = &op.id[5..];
-                                            if (window.modifiers().shift || layer == id) && surface.model.index.layer(layer).is_some_and(|l| at > l.from && at < l.from + l.duration) {
-                                                let top = op.bounds.y.max(tokens.metrics.ruler as f64);
-                                                let bottom = (op.bounds.y + op.bounds.height).min(f32::from(surface.bounds.size.height) as f64);
-                                                if bottom > top && cut_x >= surface.view.layer_column && cut_x < f32::from(surface.bounds.size.width) as f64 {
-                                                    let line = Bounds::new(bounds.origin + point(px(cut_x.floor() as f32), px(top as f32)), size(px(1.), px((bottom - top) as f32)));
-                                                    // A narrow contrast edge keeps the 1 pt orange line
-                                                    // legible against bright video and clip fills at 1×.
-                                                    window.paint_quad(PaintQuad::new(Bounds::new(line.origin - point(px(1.), px(0.)), size(px(3.), line.size.height))).background(rgb(tokens.colors.panel)));
-                                                    window.paint_quad(PaintQuad::new(line).background(rgb(tokens.colors.accent)));
-                                                }
-                                            }
+                            if let Some((id, at, cut_x)) = surface.split_preview(cx) {
+                                // An explicit foreground paint layer keeps these hairlines
+                                // above the independently composited clip fills.
+                                window.paint_layer(bounds, |window| {
+                                for op in surface.frame.iter().flat_map(|f| &f.ops).filter(|o| o.id.starts_with("clip:")) {
+                                    let layer = &op.id[5..];
+                                    if (window.modifiers().shift || layer == id) && surface.model.index.layer(layer).is_some_and(|l| at > l.from && at < l.from + l.duration) {
+                                        let top = op.bounds.y.max(tokens.metrics.ruler as f64);
+                                        let bottom = (op.bounds.y + op.bounds.height).min(f32::from(surface.bounds.size.height) as f64);
+                                        if bottom > top && cut_x >= surface.view.layer_column && cut_x < f32::from(surface.bounds.size.width) as f64 {
+                                            let line = Bounds::new(bounds.origin + point(px(cut_x.floor() as f32), px(top as f32)), size(px(1.), px((bottom - top) as f32)));
+                                            // A narrow contrast edge keeps the 1 pt orange line
+                                            // legible against bright video and clip fills at 1×.
+                                            window.paint_quad(PaintQuad::new(Bounds::new(line.origin - point(px(1.), px(0.)), size(px(3.), line.size.height))).background(rgb(tokens.colors.panel)));
+                                            window.paint_quad(PaintQuad::new(line).background(rgb(tokens.colors.accent)));
                                         }
-                                        });
-                                        let label = format!("{}{}", if at < 0. { "−" } else { "" }, crate::captions_panel::timecode(at.abs(), surface.model.index.fps));
-                                        let runs = [TextRun { len: label.len(), font: window.text_style().font(), color: rgb_to_hsla(rgb(tokens.colors.text)), background_color: None, underline: None, strikethrough: None, letter_spacing: None }];
-                                        let text = window.text_system().shape_line(label.into(), px(tokens.typography.minimum), &runs);
-                                        let top = surface.frame.iter().flat_map(|f| &f.ops).find(|o| o.id.strip_prefix("clip:") == Some(id.as_str())).map_or(tokens.metrics.ruler, |o| o.bounds.y as f32);
-                                        let pos = bounds.origin + point(px((cut_x as f32 + 12.).min(f32::from(bounds.size.width) - 100.)), px((top - 24.).max(2.)));
-                                        window.paint_quad(PaintQuad::new(Bounds::new(pos - point(px(4.), px(2.)), size(px(94.), px(20.)))).background(rgb(tokens.colors.floating)).corner_radii(px(tokens.metrics.control_radius)));
-                                        let _ = text.paint(pos, px(16.), TextAlign::Left, None, window, cx);
                                     }
                                 }
+                                });
+                                let label = format!("{}{}", if at < 0. { "−" } else { "" }, crate::captions_panel::timecode(at.abs(), surface.model.index.fps));
+                                let runs = [TextRun { len: label.len(), font: window.text_style().font(), color: rgb_to_hsla(rgb(tokens.colors.text)), background_color: None, underline: None, strikethrough: None, letter_spacing: None }];
+                                let text = window.text_system().shape_line(label.into(), px(tokens.typography.minimum), &runs);
+                                let top = surface.frame.iter().flat_map(|f| &f.ops).find(|o| o.id.strip_prefix("clip:") == Some(id.as_str())).map_or(tokens.metrics.ruler, |o| o.bounds.y as f32);
+                                let pos = bounds.origin + point(px((cut_x as f32 + 12.).min(f32::from(bounds.size.width) - 100.)), px((top - 24.).max(2.)));
+                                window.paint_quad(PaintQuad::new(Bounds::new(pos - point(px(4.), px(2.)), size(px(94.), px(20.)))).background(rgb(tokens.colors.floating)).corner_radii(px(tokens.metrics.control_radius)));
+                                let _ = text.paint(pos, px(16.), TextAlign::Left, None, window, cx);
                             }
                         }
                         let moved = this.clone();
@@ -7948,7 +7985,7 @@ impl Render for TimelineSurface {
                                     } else if s.bounds.contains(&e.position) && !s.over_bar(e.position, cx) {
                                         s.hover(e.position, cx);
                                     } else {
-                                        if s.model.edit_tool == EditTool::Split { s.pointer = None; cx.notify(); }
+                                        if s.tool.get() == EditTool::Split { s.pointer = None; cx.notify(); }
                                         s.set_skimmer(None, cx);
                                         s.set_hover_layer(None, cx);
                                     }
@@ -7960,7 +7997,7 @@ impl Render for TimelineSurface {
                             if phase == DispatchPhase::Capture {
                                 let _ = exited.update(cx, |s, cx| {
                                     s.pointer = None;
-                                    if s.model.edit_tool == EditTool::Split { cx.notify(); }
+                                    if s.tool.get() == EditTool::Split { cx.notify(); }
                                     s.set_skimmer(None, cx);
                                     s.set_hover_layer(None, cx);
                                 });

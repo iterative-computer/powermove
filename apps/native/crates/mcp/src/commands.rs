@@ -9,7 +9,7 @@
 use crate::{Error, Result, json_value, model};
 use pm_kernel::commands::{
     captions::{AddCaptions, CaptionCommand, CaptionEdit, CaptionFormat, CueSource},
-    comps::CompPatch,
+    comps::{CompPatch, NewComp},
     effects::EffectPatch,
     keyframes::{EaseSpec, KeyframeSpec, ReplaceKeyframes, SimplifyScope},
     layers::{AddLayer, LayerPatch, ParentChange},
@@ -33,6 +33,8 @@ pub const OPERATIONS: &[&str] = &[
     "edit_vector",
     "set_layer",
     "set_composition",
+    "add_composition",
+    "duplicate_composition",
     "add_layer",
     "delete_layers",
     "reorder_layer",
@@ -773,6 +775,32 @@ fn plan_on(
                 }
                 .into()
             }
+            "add_composition" => {
+                let id = text(&c, "id").unwrap_or_else(|| pm_kernel::new_id("C"));
+                let size = |k: &str| c.get(k).map(|_| number(&c, k, 0.)).transpose();
+                data = json!({"id":id});
+                CompCommand::Create {
+                    comp_id: id,
+                    settings: NewComp {
+                        name: text(&c, "name"),
+                        width: size("width")?,
+                        height: size("height")?,
+                        fps: size("fps")?,
+                        duration: size("duration")?,
+                        background: text(&c, "background"),
+                    },
+                }
+                .into()
+            }
+            "duplicate_composition" => {
+                let id = text(&c, "id").unwrap_or_else(|| pm_kernel::new_id("C"));
+                data = json!({"id":id});
+                CompCommand::Duplicate {
+                    comp_id: required(&c, "target")?,
+                    new_id: id,
+                }
+                .into()
+            }
             "add_layer" => {
                 let id = text(&c, "id").unwrap_or_else(|| pm_kernel::new_id("L"));
                 let from = number(&c, "from", 0.)?;
@@ -1222,7 +1250,9 @@ fn plan_on(
         }
         if mode.is_some() {
             let new_id = match kind.as_str() {
-                "add_marker" | "create_section" => data["id"].as_str(),
+                "add_marker" | "create_section" | "add_composition" | "duplicate_composition" => {
+                    data["id"].as_str()
+                }
                 "add_effect" => data["effectId"].as_str(),
                 _ => None,
             };
@@ -1319,6 +1349,8 @@ pub fn describe(c: &Value) -> String {
         "edit_captions" => "Edit Captions",
         "set_layer" => "Edit layer",
         "set_composition" => "Edit composition",
+        "add_composition" => "New Composition",
+        "duplicate_composition" => "Duplicate Composition",
         "add_layer" => "Add layer",
         "delete_layers" => "Delete",
         "reorder_layer" => "Reorder layer",

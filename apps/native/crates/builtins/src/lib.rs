@@ -300,7 +300,16 @@ mod project_layout_tests {
 /// The Project panel's id (its media, bins and compositions).
 pub const PROJECT_PANEL: &str = "assets";
 type LauncherFacts = (Vec<(String, String, String, u64, bool, bool)>, u64, String);
-type AgentStatus = (bool, bool, Option<u64>, usize, LauncherFacts, bool, bool);
+type AgentStatus = (
+    bool,
+    bool,
+    Option<u64>,
+    usize,
+    LauncherFacts,
+    bool,
+    bool,
+    bool,
+);
 pub struct Builtins {
     agent_status_cache: Mutex<AgentStatus>,
     pool: RuntimePool,
@@ -312,6 +321,8 @@ pub struct Builtins {
     /// User forks running in place of a built-in (`replace`): the fork's id
     /// and module graph by panel, so a parked fork starts again as itself.
     forks: Mutex<BTreeMap<String, (String, Value)>>,
+    /// The speech store's revision Settings last published (`publish_speech_changes`).
+    speech_published: std::sync::atomic::AtomicU64,
 }
 type DropLookup = fn(&[std::path::PathBuf]) -> Option<Arc<dyn media_import::ReceivedMedia>>;
 
@@ -1095,11 +1106,16 @@ impl Builtins {
     /// a question or approval waiting, the run in view's time, and how many
     /// threads run behind the one in view.
     pub fn agent_status(&self) -> (bool, bool, Option<u64>, usize) {
-        let (working, attention, elapsed, background, _, _) = self.agent_status_with_notice(false);
+        let (working, attention, elapsed, background, _, _, _) =
+            self.agent_status_with_notice(false);
         (working, attention, elapsed, background)
     }
 
-    pub fn agent_status_with_notice(&self, shown: bool) -> (bool, bool, Option<u64>, usize, bool, bool) {
+    /// `.6`: the thread in view's last run was stopped.
+    pub fn agent_status_with_notice(
+        &self,
+        shown: bool,
+    ) -> (bool, bool, Option<u64>, usize, bool, bool, bool) {
         // Called by the UI drain. Never wait for the JS backend, provider launch,
         // prompt construction or durable storage. The next drain refreshes facts.
         let mut cached = self
@@ -1109,13 +1125,31 @@ impl Builtins {
         let observed = (|| {
             let entries = self.broker.entries.try_lock().ok()?;
             let Some(entry) = entries.get("agent").cloned() else {
-                return Some((false, false, None, 0, (vec![], 0, String::new()), false, false));
+                return Some((
+                    false,
+                    false,
+                    None,
+                    0,
+                    (vec![], 0, String::new()),
+                    false,
+                    false,
+                    false,
+                ));
             };
             drop(entries);
             let backend = entry.try_lock().ok()?.backend.clone();
             let backend = backend.try_lock().ok()?;
             let Some(agent) = backend.native.agent.clone() else {
-                return Some((false, false, None, 0, (vec![], 0, String::new()), false, false));
+                return Some((
+                    false,
+                    false,
+                    None,
+                    0,
+                    (vec![], 0, String::new()),
+                    false,
+                    false,
+                    false,
+                ));
             };
             drop(backend);
             let mut state = agent.try_lock().ok()?;
@@ -1135,11 +1169,7 @@ impl Builtins {
                 let attention = panel.launcher_attention(&t.id);
                 if s.run.is_none() && !attention { return None; }
                 let started = s.run.as_ref().map_or(t.updated_at, |r| r.started_at);
-                let step = if s.activity.is_empty() {
-                    s.progress.last().cloned().unwrap_or_default()
-                } else {
-                    s.activity.clone()
-                };
+                let step = s.live_step();
                 Some((t.id, t.title, step, started, attention, s.run.is_some()))
             }).collect();
             Some((
@@ -1150,12 +1180,15 @@ impl Builtins {
                 (tasks, revision, panel.active_id().into()),
                 unread,
                 failed,
+                panel.last_run_stopped(panel.active_id()),
             ))
         })();
         if let Some(observed) = observed {
             *cached = observed;
         }
-        (cached.0, cached.1, cached.2, cached.3, cached.5, cached.6)
+        (
+            cached.0, cached.1, cached.2, cached.3, cached.5, cached.6, cached.7,
+        )
     }
 
     /// Live facts across every thread, independent of panel visibility.
@@ -1595,13 +1628,24 @@ impl Builtins {
             },
         )?;
         Ok(Self {
-            agent_status_cache: Mutex::new((false, false, None, 0, (vec![], 0, String::new()), false, false)),
+            agent_status_cache: Mutex::new((
+                false,
+                false,
+                None,
+                0,
+                (vec![], 0, String::new()),
+                false,
+                false,
+                false,
+            )),
             pool,
             broker,
             realms: Mutex::default(),
             panel_replacements: Mutex::default(),
             extension_realms: Mutex::default(),
             forks: Mutex::default(),
+            // A Settings mounted from here on reads the store as it is.
+            speech_published: crate::speech::revision().into(),
         })
     }
     /// Ticket is awaited off the UI handler. First publication is delivered only
@@ -2243,6 +2287,20 @@ impl Builtins {
                 realm.eval_latest(StateChannel::Publication, "__pmBuiltin.publish()")
             })
         })
+    }
+    /// Speech model downloads and clones end on a worker, which only wakes
+    /// the host: Settings › Transcription is published again here, once per
+    /// store change, so an open window shows the progress and the model In
+    /// Use without some other change. The host calls it on every wake.
+    pub fn publish_speech_changes(&self) -> Option<Result<Ticket<Evaluation>>> {
+        let revision = crate::speech::revision();
+        let last = self
+            .speech_published
+            .swap(revision, std::sync::atomic::Ordering::AcqRel);
+        (last != revision)
+            .then(|| self.realms.shared().get("settings").cloned())
+            .flatten()
+            .map(|realm| realm.eval_latest(StateChannel::Publication, "__pmBuiltin.publish()"))
     }
     pub fn take_publications(&self) -> Vec<Publication> {
         std::mem::take(&mut *self.broker.publications.shared())

@@ -1,4 +1,5 @@
 """Linux contract tests: subprocess calls are recorded, never actually signed/submitted."""
+import base64
 import importlib.util
 import json
 import os
@@ -123,6 +124,32 @@ class PackagingTests(unittest.TestCase):
             self.assertEqual(info["CFBundleIdentifier"], package.IDS[channel])
             self.assertNotIn("CFBundleDocumentTypes", info)
             self.assertNotIn("CFBundleURLTypes", info)
+
+    def test_preview_is_its_own_app_without_scheme_documents_or_updates(self):
+        info = package.info("preview", "2.1.0", "2.1.0")
+        self.assertEqual(info["CFBundleIdentifier"], "com.powermove.native.preview")
+        self.assertEqual(info["CFBundleName"], "Powermove Preview")
+        self.assertEqual(info["CFBundleDisplayName"], "Powermove Preview")
+        self.assertEqual(info["CFBundleIconName"], "PowermovePreview")
+        for key in ("CFBundleURLTypes", "CFBundleDocumentTypes", "UTExportedTypeDeclarations",
+                    "SUFeedURL", "CFBundleIconFile"):
+            self.assertNotIn(key, info)
+        key = base64.b64encode(bytes(32)).decode()
+        with self.assertRaises(ValueError):
+            package.info("preview", "2.1.0", "1", "https://updates.invalid/native/appcast.xml", key)
+        # The shipping app is untouched by Preview's channel.
+        self.assertEqual(package.info("cutover", "2.1.0", "1")["CFBundleURLTypes"][0]["CFBundleURLSchemes"],
+                         ["powermove"])
+
+    def test_preview_icon_tints_only_the_background(self):
+        source = SOURCE.parent.parent / "bundle/Powermove.icon"
+        made = package.preview_icon(source, self.root / "PowermovePreview.icon")
+        original = json.loads((source / "icon.json").read_text())
+        tinted = json.loads((made / "icon.json").read_text())
+        self.assertEqual(tinted["groups"], original["groups"])
+        self.assertNotEqual(tinted["fill-specializations"], original["fill-specializations"])
+        for asset in (source / "Assets").iterdir():
+            self.assertEqual((made / "Assets" / asset.name).read_bytes(), asset.read_bytes())
 
     def test_only_dev_bundles_take_their_own_lane_id(self):
         self.assertEqual(package.info("dev", "2.0.0", "1", bundle_id="com.powermove.native.dev.w122")
@@ -581,16 +608,19 @@ releaseDate: '2026-11-27T09:30:00.000Z'
         binary = self.root / "powermove-native"
         binary.write_bytes(bytes.fromhex("cffaedfe") + b"synthetic native binary")
         binary.chmod(0o755)
-        with patch.object(package, "macos"), patch.dict(os.environ, {}, clear=True):
+        with patch.object(package, "macos"), patch.dict(os.environ, {}, clear=True), \
+                patch.object(package, "has_rust_line_tables", return_value=True):
             calls = []
             out_fallback = self.root / "symbols-fallback"
             package.symbols(binary, out_fallback, "2.0.6", "2.0.6", run=calls.append)
             self.assertEqual(len(calls), 1)
             self.assertEqual(calls[0][0], "dsymutil")
 
-            packed = self.root / "powermove-native.dSYM"
+            # Cargo links the packed dSYM beside the binary from deps/.
+            packed = self.root / "deps/powermove_native-0123.dSYM"
             (packed / "Contents/Resources/DWARF").mkdir(parents=True)
-            (packed / "Contents/Resources/DWARF/powermove-native").write_bytes(b"packed dwarf")
+            (packed / "Contents/Resources/DWARF/powermove_native-0123").write_bytes(b"packed dwarf")
+            (self.root / "powermove-native.dSYM").symlink_to(packed)
             calls.clear()
             out_packed = self.root / "symbols-packed"
             package.symbols(binary, out_packed, "2.0.6", "2.0.6", run=calls.append)
@@ -599,6 +629,17 @@ releaseDate: '2026-11-27T09:30:00.000Z'
                 (out_packed / "powermove-native.dSYM/Contents/Resources/DWARF/powermove-native").read_bytes(),
                 b"packed dwarf",
             )
+
+    def test_symbols_refuses_a_dsym_without_rust_line_tables(self):
+        binary = self.root / "powermove-native"
+        binary.write_bytes(bytes.fromhex("cffaedfe") + b"synthetic native binary")
+        binary.chmod(0o755)
+        with patch.object(package, "macos"), patch.dict(os.environ, {}, clear=True), \
+                patch.object(package, "has_rust_line_tables", return_value=False):
+            with self.assertRaisesRegex(ValueError, "no Rust line tables"):
+                package.symbols(binary, self.root / "symbols", "2.0.6", "2.0.6", run=lambda _: None)
+            package.symbols(binary, self.root / "symbols-debug", "2.0.6", "2.0.6",
+                            run=lambda _: None, line_tables=False)
 
     def test_default_bundle_does_not_embed_codex_or_claude_runtimes(self):
         # Verified directly on PackagingTests helper conventions via package.bundle.

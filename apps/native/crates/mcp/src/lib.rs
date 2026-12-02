@@ -29,6 +29,7 @@ pub mod presence;
 pub mod registration;
 pub mod registration_cli;
 pub mod scene3d;
+pub mod script;
 pub mod services;
 pub mod session;
 pub mod store;

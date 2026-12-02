@@ -291,6 +291,12 @@ pub struct NodeView {
     /// `metadata.turn`: a chevron that springs half a turn to point up
     /// while `true` (its menu is open) and back when `false`.
     pub turn: Option<bool>,
+    /// `metadata.disclose`: a disclosure's chevron (`chevron.right`) that
+    /// springs a quarter turn to point down while `true` (open).
+    pub disclose: Option<bool>,
+    /// `metadata.reveal`: content a disclosure just opened springs in (it
+    /// fades up from a little above its place) the first time it is drawn.
+    pub reveal: bool,
     /// `metadata.runs`: one wrapped paragraph whose words differ in style
     /// (prose with bold, italic, code and links), drawn as one text.
     pub rich: Option<Rich>,
@@ -1024,6 +1030,10 @@ fn compile(
             .and_then(Value::as_str)
             .and_then(pm_shell::pill::Role::named),
         turn: meta.and_then(|m| m.get("turn")).and_then(Value::as_bool),
+        disclose: meta
+            .and_then(|m| m.get("disclose"))
+            .and_then(Value::as_bool),
+        reveal: meta.and_then(|m| m.get("reveal")) == Some(&Value::Bool(true)),
         hover_shows: if meta.and_then(|m| m.get("hoverOnly")) == Some(&Value::Bool(true)) {
             Some(true)
         } else if meta.and_then(|m| m.get("hoverHide")) == Some(&Value::Bool(true)) {

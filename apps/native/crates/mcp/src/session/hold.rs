@@ -56,13 +56,17 @@ impl Drop for Ticket {
 }
 impl McpSession {
     pub(super) fn take_hold(&mut self, wait: bool) -> Result<bool> {
+        self.take_hold_for(wait.then(|| Duration::from_millis(crate::coedit::TOOL_WAIT_MS)))
+    }
+    /// Takes a held write's outcome when it has one, waiting up to `wait`.
+    pub(super) fn take_hold_for(&mut self, wait: Option<Duration>) -> Result<bool> {
         let Some(pending) = self.pending.take() else {
             return Ok(true);
         };
-        let result = if wait {
+        let result = if let Some(wait) = wait {
             pending
                 .receive
-                .recv_timeout(Duration::from_millis(crate::coedit::TOOL_WAIT_MS))
+                .recv_timeout(wait)
                 .map_err(|error| match error {
                     mpsc::RecvTimeoutError::Timeout => mpsc::TryRecvError::Empty,
                     mpsc::RecvTimeoutError::Disconnected => mpsc::TryRecvError::Disconnected,
@@ -86,6 +90,12 @@ impl McpSession {
                 Ok(false)
             }
             Err(_) => Err(Error::unavailable("held MCP write worker stopped")),
+        }
+    }
+    /// Asks a held write to drop instead of landing.
+    pub(super) fn cancel_pending(&self) {
+        if let Some(pending) = &self.pending {
+            pending.cancel.store(true, Ordering::Release);
         }
     }
     pub(super) fn cancel_hold(&mut self) {
@@ -257,7 +267,9 @@ impl McpSession {
             panel_lease: None,
             aero_project: None,
             aero_revision: None,
+            aero_captions: false,
             rolled_back: false,
+            script_deadline: None,
         };
         let (send, receive) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));

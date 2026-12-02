@@ -29,6 +29,26 @@ with the kit and `metrics.*`/`colors.*`/`typography.*` tokens only:
   first, then the popover); the window, the toolbar item and a press in the
   editor close it too (`crates/app/src/builtins.rs`).
 
+## 2026-11-30: work rows, folding, steering and the queue
+
+- **Work rows**: a hit-wide glyph column (spinner while a call runs, red when it
+  failed), the harness's verb in its tense (Running/Ran) and the target in the
+  code face; failures show `Failed · exit N`, and a press opens the whole call
+  and what it printed. Groups and the fold count what the work did
+  (`workSummary`: "Ran 3 commands · edited 2 files · 1 failed").
+- **Folding**: "Working for 12s" stands where "Worked for 1m 12s · summary"
+  lands; a stopped turn folds behind "Stopped after 8s" (its trace is marked
+  `stopped`). Opened content springs in (`metadata.reveal`); chevrons turn a
+  quarter (`metadata.disclose`).
+- **Steering and the queue**: mid-turn, Return steers where the harness reads
+  a word live (Aero, Codex app-server, Claude Code: `native.steering ===
+  "live"`); the line over the composer offers Queue instead. `codex exec`
+  can't, so Return queues and a queued row's Send now restarts the turn with
+  it. Queued messages (`snapshot.queue`) wait above the composer, in order:
+  Steer / Send now, Edit (in the composer, saved in place; the queue waits for
+  it) and Remove. Only the latest error offers Try Again, which resends a
+  failed message in place.
+
 The older lane notes below describe the 2026-11-01 provisional tree.
 
 **Partial implementation; blocked for native panel acceptance. All visual output is provisional

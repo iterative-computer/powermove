@@ -120,6 +120,7 @@ const EXPLAINED = new Set([
   "project.masteringPeak",
   "memory.enabled",
   "share-usage-data",
+  "agent-scripts",
   "notifications.agent",
   "storage.native.library",
   "storage.native.media",
@@ -479,7 +480,7 @@ function SpeechRow({
       <div metadata={{ settingsLayout: "line" }}>
         {item.state === "available" && (
           <Button
-            label="Download"
+            label={item.foundIn ? `Use ${item.foundIn}’s Copy` : "Download"}
             disabled={disabled}
             onClick={() => act("download")}
           />

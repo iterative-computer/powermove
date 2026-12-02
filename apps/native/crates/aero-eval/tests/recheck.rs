@@ -509,6 +509,7 @@ fn setup() -> (tempfile::TempDir, Config) {
         deadlines: deadlines(),
         sandbox_read: vec![],
         sandbox_protect: vec![],
+        settings: vec![],
     };
     (t, cfg)
 }

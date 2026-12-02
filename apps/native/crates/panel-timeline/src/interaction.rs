@@ -663,11 +663,7 @@ impl TimelineModel {
                 )
             }
             tool if tool.starts_with("timeline.tool:") => {
-                let name = &tool["timeline.tool:".len()..];
-                self.edit_tool = crate::EditTool::ALL
-                    .iter()
-                    .find(|(_, n)| *n == name)
-                    .map(|(t, _)| *t)
+                self.edit_tool = crate::EditTool::from_name(&tool["timeline.tool:".len()..])
                     .ok_or(ModelError::MissingHost("unknown edit tool"))?;
                 Plan::default()
             }
