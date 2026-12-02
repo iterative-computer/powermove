@@ -26,47 +26,13 @@ use pm_kernel::{Origin, document::Change, document::ChangeCause};
 use pm_model::PathPart;
 use std::{
     cell::Cell,
-    sync::atomic::{AtomicU64, AtomicUsize, Ordering},
     time::{Duration, Instant},
 };
 
 /// How often an engaged glow looks at its inputs. Nothing polls while idle.
 pub const TICK: Duration = Duration::from_millis(50);
 
-static RUNNING: AtomicUsize = AtomicUsize::new(0);
-static STARTED: AtomicU64 = AtomicU64::new(0);
-
-/// Agent scripts running now, and how many have started so far.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct Scripts {
-    pub running: usize,
-    pub generation: u64,
-}
-pub fn scripts() -> Scripts {
-    Scripts {
-        running: RUNNING.load(Ordering::Acquire),
-        generation: STARTED.load(Ordering::Acquire),
-    }
-}
-
-/// Held for as long as an agent's script runs.
-pub struct Running(());
-impl Drop for Running {
-    fn drop(&mut self) {
-        RUNNING.fetch_sub(1, Ordering::AcqRel);
-    }
-}
-/// An agent script starts (MCP `run_script`, Aero `script` `run`).
-pub fn script() -> Running {
-    STARTED.fetch_add(1, Ordering::AcqRel);
-    RUNNING.fetch_add(1, Ordering::AcqRel);
-    Running(())
-}
-/// Aero names its script tool `script`, run by `op: "run"`.
-pub fn is_aero_script(tool: &str, input: &str) -> bool {
-    tool == "script"
-        && serde_json::from_str::<serde_json::Value>(input).is_ok_and(|v| v["op"] == "run")
-}
+pub use crate::mcp::agent_scripts::{Scripts, scripts};
 
 thread_local! {
     static PRESSED: Cell<bool> = const { Cell::new(false) };

@@ -55,6 +55,47 @@ pub(crate) fn aero_launcher() -> pm_agents::aero::Launcher {
     }))
 }
 
+/// Agent scripts running now (MCP `run_script`, Aero `script`), counted for
+/// the viewer's agent glow (`agent_glow`).
+pub mod agent_scripts {
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+
+    static RUNNING: AtomicUsize = AtomicUsize::new(0);
+    static STARTED: AtomicU64 = AtomicU64::new(0);
+
+    /// Agent scripts running now, and how many have started so far.
+    #[derive(Clone, Copy, Debug, Default, PartialEq)]
+    pub struct Scripts {
+        pub running: usize,
+        pub generation: u64,
+    }
+    pub fn scripts() -> Scripts {
+        Scripts {
+            running: RUNNING.load(Ordering::Acquire),
+            generation: STARTED.load(Ordering::Acquire),
+        }
+    }
+
+    /// Held for as long as an agent's script runs.
+    pub struct Running(());
+    impl Drop for Running {
+        fn drop(&mut self) {
+            RUNNING.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+    /// An agent script starts (MCP `run_script`, Aero `script` `run`).
+    pub fn script() -> Running {
+        STARTED.fetch_add(1, Ordering::AcqRel);
+        RUNNING.fetch_add(1, Ordering::AcqRel);
+        Running(())
+    }
+    /// Aero names its script tool `script`, run by `op: "run"`.
+    pub fn is_aero_script(tool: &str, input: &str) -> bool {
+        tool == "script"
+            && serde_json::from_str::<serde_json::Value>(input).is_ok_and(|v| v["op"] == "run")
+    }
+}
+
 /// Aero's tools, with its `script` runs counted for the viewer's agent glow.
 struct Scripted(pm_mcp::session::aero_tools::Tools);
 impl pm_agents::aero::Session for Scripted {
@@ -68,7 +109,7 @@ impl pm_agents::aero::Session for Scripted {
         approve: &mut dyn FnMut(&str) -> bool,
     ) -> std::result::Result<pm_agents::aero::ToolResult, String> {
         let _running =
-            crate::agent_glow::is_aero_script(tool, input).then(crate::agent_glow::script);
+            agent_scripts::is_aero_script(tool, input).then(agent_scripts::script);
         Session::call(&mut self.0, tool, input, approve)
     }
     fn failures(&mut self) -> Vec<pm_agents::aero::Failure> {
@@ -205,7 +246,7 @@ impl ToolConnection for Connection {
             self.session.wait_for_pause()?;
         }
         if name == pm_mcp::script::TOOL {
-            let _running = crate::agent_glow::script();
+            let _running = agent_scripts::script();
             let host = self.host.clone();
             return Ok(self.session.call_script_with(&args, |session, name, args| {
                 let _operation = admit(&host, name, true)?;
