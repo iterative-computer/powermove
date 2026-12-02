@@ -1057,7 +1057,7 @@ impl Backend {
             let fields = self.fields(&json!(["speech.language"]))?;
             language["binding"] = fields["speech.language"].clone();
         }
-        let mut publication = json!({"revision":self.native.settings_sequence,"multiWindow":true,"rows":accounts,"extensions":extensions,"extensionsState":"ready",
+        let mut publication = json!({"revision":self.native.settings_sequence,"multiWindow":true,"updates":self.native.facts["updates"].as_bool().unwrap_or(false),"rows":accounts,"extensions":extensions,"extensionsState":"ready",
             "accountName":self.native.facts["cloud"]["identity"],
             "accountEmail":self.native.facts["cloud"]["email"],
             "speech":speech.as_ref().map(crate::speech::models).unwrap_or_default(),
@@ -3036,6 +3036,7 @@ fn profile_key(key: &str) -> bool {
             | "restoreWindows"
             | "openProjectsIn"
             | "shareUsageData"
+            | "autoDownloadUpdates"
     )
 }
 

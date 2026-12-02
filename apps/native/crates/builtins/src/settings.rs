@@ -1881,7 +1881,9 @@ pub(crate) fn validate_profile(key: &str, value: &Value) -> Result<(), String> {
         "previewMemoryMiB" => value
             .as_f64()
             .is_some_and(|n| [0., 128., 256., 512., 1024., 2048.].contains(&n)),
-        "autoDownloadCloudMedia" | "restoreWindows" | "shareUsageData" => value.is_boolean(),
+        "autoDownloadCloudMedia" | "restoreWindows" | "shareUsageData" | "autoDownloadUpdates" => {
+            value.is_boolean()
+        }
         _ => false,
     };
     if valid {

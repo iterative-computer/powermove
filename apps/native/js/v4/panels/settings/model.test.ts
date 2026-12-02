@@ -121,6 +121,21 @@ test("multi-window gate removes the restoration row", () =>
       (r) => r.id === "restore-windows",
     ),
   ).toBe(false));
+test("Download Updates Automatically shows only in an app that updates itself, on by default", async () => {
+  expect(fixture().model.rows.some((r) => r.id === "auto-update")).toBe(false);
+  const { model, settings } = fixture({ updates: true });
+  expect(model.rows.find((r) => r.id === "auto-update")).toMatchObject({
+    section: "general",
+    group: "Updates",
+    label: "Download Updates Automatically",
+    control: "switch",
+    value: true,
+    profileKey: "autoDownloadUpdates",
+  });
+  expect(await model.write("auto-update", false)).toBe(true);
+  expect([...settings]).toEqual([["autoDownloadUpdates", false]]);
+  expect(model.rows.find((r) => r.id === "auto-update")?.value).toBe(false);
+});
 test("search spans details, option labels, transcription and extension details", async () => {
   const { model, effects } = fixture({
     extensions: [{ ...extension(), about: "Quantum fixture" }],

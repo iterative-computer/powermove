@@ -19,8 +19,10 @@ fn the_keymap_is_a_setting_that_is_stored_and_read_back() {
             "homeAeroliteOfferDismissed",
             "communityStarred",
             "starNudge",
+            "autoDownloadUpdates",
         ]
     );
+    assert!(is_setting("autoDownloadUpdates"));
     assert!(is_setting("communityStarred"));
     assert!(is_setting("starNudge"));
     assert!(is_setting("shareUsageData"));
