@@ -50,27 +50,17 @@ fn start(s: &mut McpSession) {
 fn project_session_includes_hand_editing_guidance() {
     let fixture = Fixture::new();
     fixture.create();
-    let guide = include_str!("../../../js/compat/api-pack/HANDOFF.md").trim_end();
-    assert!(guide.starts_with("## Leave the project ready for hand editing"));
+    // Every session, whatever its access or context, gets every agent's
+    // instructions word for word; what differs is its situation.
     for args in [
         json!({"prompt":"Make a 5 s title card"}),
         json!({"prompt":"Make a 5 s title card","includeExtensionStaging":true}),
-    ] {
-        let opened = value(fixture.session().call("start_session", args));
-        let instructions = opened["instructions"].as_str().unwrap();
-        assert_eq!(instructions.split_once("\n\n").unwrap().1, guide);
-    }
-    for args in [
         json!({"prompt":"Inspect the composition","access":"editor"}),
         json!({"prompt":"Set up the app","context":"app"}),
     ] {
         let opened = value(fixture.session().call("start_session", args));
-        assert!(
-            !opened["instructions"]
-                .as_str()
-                .unwrap()
-                .contains("Leave the project ready for hand editing")
-        );
+        assert_eq!(opened["instructions"], pm_agents::AGENT_INSTRUCTIONS);
+        assert!(pm_agents::AGENT_INSTRUCTIONS.contains("Leave the project ready for hand editing"));
     }
     let start_tool = catalog::spec("start_session").unwrap();
     assert!(
@@ -107,9 +97,7 @@ fn scripted_agent_commits_a_five_second_title_card_ready_for_hand_editing() {
     // A deterministic agent peer reads the brief and uses the real MCP tools.
     let session = tool("start_session", json!({"prompt":"Make a 5 s title card"}));
     let instructions = session["instructions"].as_str().unwrap();
-    assert!(instructions.contains("## Leave the project ready for hand editing"));
-    assert!(instructions.contains("group_layers"));
-    assert!(instructions.contains("add_marker"));
+    assert!(instructions.contains("Leave the project ready for hand editing"));
     tool("get_project_state", json!({"indexOnly":true}));
     tool(
         "apply_commands",
@@ -306,6 +294,13 @@ fn captured_installed_stdio_pairs_replay_with_owner_3d_contract() {
                 // Agents are listed run_script and the tools a script can't
                 // replace; the rest answer by name.
                 expected["result"]["tools"] = agent_listing(tools);
+                expected
+            } else if pair["request"]["method"] == "initialize"
+                && pair["response"]["result"].is_object()
+            {
+                // Every agent's instructions replace the captured catalog's.
+                let mut expected = pair["response"].clone();
+                expected["result"]["instructions"] = json!(pm_agents::AGENT_INSTRUCTIONS);
                 expected
             } else {
                 pair["response"].clone()

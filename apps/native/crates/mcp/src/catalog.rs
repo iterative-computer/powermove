@@ -172,18 +172,22 @@ pub fn permits(subset: &str, name: &str) -> bool {
         .iter()
         .any(|n| n == name)
 }
-/// Every public tool name.
+/// Every public tool name, run_script included: in-app runs are allowed
+/// these, so they reach scripts as every other agent does.
 pub fn names() -> Vec<String> {
-    tools()
+    let mut names: Vec<String> = tools()
         .iter()
         .chain(native_tools())
         .filter_map(|tool| tool["name"].as_str().map(str::to_owned))
-        .collect()
+        .collect();
+    names.push(crate::script::TOOL.to_owned());
+    names
 }
 /// What an internal Editor run may call: inspection, plus edits that go through
 /// its own session, so the provider's shell and files stay out of reach.
 pub fn composition_names() -> Vec<String> {
     const EDITS: &[&str] = &[
+        crate::script::TOOL,
         "start_session",
         "finish_session",
         "rollback_changes",

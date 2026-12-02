@@ -157,7 +157,7 @@ fn the_runtime_pm_is_exactly_the_declared_pm() {
 #[test]
 fn every_catalog_capability_is_reachable_from_pm_or_listed() {
     let reachable = api_tools();
-    for name in catalog::names() {
+    for name in catalog::names().into_iter().filter(|n| n != TOOL) {
         assert!(
             reachable.contains(&name) || AGENT_TOOLS.contains(&name.as_str()),
             "{name} is neither in pm nor listed for agents"

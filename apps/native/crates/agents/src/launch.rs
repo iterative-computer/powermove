@@ -15,15 +15,9 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const INSTRUCTIONS: &str = concat!(
-    "You are the agent inside Powermove, a motion graphics and video editor. Work through the powermove tools. Start with start_session. If the task needs a project and none is open, call create_project first. Read get_project_state before editing. Make editable changes with apply_commands or edit_layer_strips and keep them with finish_session commit:true.\n\n",
-    include_str!("../../../js/compat/api-pack/HANDOFF.md"),
-    "\nFor effect requests, check installed effects in the staging copy (ask for includeExtensionStaging:true in start_session) or in get_workspace_state. Search the Store with store_search before writing a new effect. Reuse or adapt an existing effect when it fits. Iterate with render_effect_lab from the first draft. Render project work with render_frames. When matching a look, score the first render against the reference and use the score to guide revisions. If Powermove's renderer is out of reach, tell the user instead of building a stand-in renderer.
-
-Before authoring a new panel, read get_panel_layout and call panel_begin with its placement and planned controls. Tell the user where you placed it. Send panel_build plan and commit events as you commit controls. After publishing, send ready with its registered panelId, or cancel or error if building stops.
-
-Report plainly what changed. Mention extensions only if this run staged, published or failed to publish one. When a tool says it is unavailable, tell the user instead of working around it."
-);
+/// In-app Claude Code and Codex get every agent's instructions, word for
+/// word (agent/instructions.md), then their run's orchestration and role.
+const INSTRUCTIONS: &str = crate::AGENT_INSTRUCTIONS;
 /// Main's `AGENT_ORCHESTRATION_INSTRUCTIONS`, given to every run with tools.
 pub const ORCHESTRATION: &str = "SUBAGENTS
 Powermove owns subagent tasks across providers. Use orchestrator_capabilities to discover connected providers, models and their options from the same catalog as the model picker. Use delegate_task for child work, including other providers; native agent tools do not list all connected models.
@@ -548,7 +542,7 @@ fn compatible(env: &Environment, request: Request, token: &str) -> Result<Handle
         env.tools.clone()
     };
     let run = compatible::Run {
-        instructions: format!("{INSTRUCTIONS}\n\n{}", request.additional()),
+        instructions: run_instructions(&request),
         id: request.run,
         prompt: request.prompt,
         model: request.model,
@@ -590,6 +584,24 @@ fn claude(
     {
         vars.insert("ANTHROPIC_API_KEY".into(), key);
     }
+    let workspace = request.workspace.clone();
+    let run = request.run.clone();
+    let options = claude_options(env, request, token, user_mcp);
+    let spec = ProcessSpec {
+        executable,
+        args: vec![],
+        cwd: workspace,
+        env: vars,
+    };
+    options.launch(spec, run, authority)
+}
+/// What Claude Code is launched with: every agent's instructions first.
+fn claude_options(
+    env: &Environment,
+    request: Request,
+    token: &str,
+    user_mcp: &crate::user_mcp::Loaded,
+) -> claude_launch::Options {
     let (command, args) = env.mcp(token);
     let additional = request.additional();
     let prefix = |tools: &[String]| {
@@ -598,7 +610,7 @@ fn claude(
             .map(|tool| format!("mcp__powermove__{tool}"))
             .collect::<Vec<_>>()
     };
-    let options = claude_launch::Options {
+    claude_launch::Options {
         schema: reply_schema(),
         prompt: request.prompt,
         image_paths: request.images.clone(),
@@ -614,14 +626,34 @@ fn claude(
         inspection_tool_names: prefix(&env.composition_tools),
         external_mcp_servers: Value::Object(user_mcp.servers.clone()),
         ask_outside_sandbox: true,
-    };
-    let spec = ProcessSpec {
-        executable,
-        args: vec![],
-        cwd: request.workspace,
-        env: vars,
-    };
-    options.launch(spec, request.run, authority)
+    }
+}
+/// Every agent's instructions, then this run's orchestration and role: what
+/// Codex and compatible models are launched with.
+fn run_instructions(request: &Request) -> String {
+    format!("{INSTRUCTIONS}\n\n{}", request.additional())
+}
+/// Each in-app provider's system instructions for a request, built by the
+/// same code its launch uses (Claude Code's `--system-prompt`, Codex's
+/// turn and exec instructions, a compatible model's system message).
+pub fn system_prompts(
+    env: &Environment,
+    request: &Request,
+) -> Result<Vec<(&'static str, String)>, String> {
+    let authority = Authority::new(request.access, request.approval, request.computer_consent)?;
+    let argv =
+        claude_options(env, request.clone(), "synthetic", &Default::default()).argv(&authority)?;
+    let claude = argv
+        .iter()
+        .position(|a| a == "--system-prompt")
+        .and_then(|i| argv.get(i + 1))
+        .cloned()
+        .ok_or("Claude Code was launched without a system prompt")?;
+    Ok(vec![
+        ("claude", claude),
+        ("codex", run_instructions(request)),
+        ("compatible", run_instructions(request)),
+    ])
 }
 fn editor_config(command: &str, args: &[String], tools: &[String]) -> Value {
     json!({
@@ -644,7 +676,6 @@ fn codex_app(
         .binary(Runtime::Codex)
         .ok_or_else(|| missing("ChatGPT"))?;
     let (command, args) = env.mcp(token);
-    let additional = request.additional();
     let spec = ProcessSpec {
         executable,
         args: vec!["app-server".into()],
@@ -656,13 +687,15 @@ fn codex_app(
     for (name, server) in &user_mcp.servers {
         servers.entry(name.clone()).or_insert_with(|| server.clone());
     }
+    let prompt = format!(
+        "{}\n\nUSER REQUEST\n{}",
+        run_instructions(&request),
+        request.prompt
+    );
     let run = codex::Run {
         id: request.run,
         cwd: request.workspace.to_string_lossy().into_owned(),
-        prompt: format!(
-            "{INSTRUCTIONS}\n\n{additional}\n\nUSER REQUEST\n{}",
-            request.prompt
-        ),
+        prompt,
         model: request.model,
         reasoning_effort: request.effort,
         schema: None,
@@ -690,7 +723,7 @@ fn codex_project(
         .binary(Runtime::Codex)
         .ok_or_else(|| missing("ChatGPT"))?;
     let (command, args) = env.mcp(token);
-    let instructions = format!("{INSTRUCTIONS}\n\n{}", request.additional());
+    let instructions = run_instructions(&request);
     let powermove = json!({
         "command":command,"args":args,"required":true,"startup_timeout_sec":30,
         "tool_timeout_sec":TOOL_TIMEOUT_SECONDS,"default_tools_approval_mode":"approve"
@@ -967,10 +1000,9 @@ mod instruction_tests {
     use super::INSTRUCTIONS;
 
     #[test]
-    fn launch_prompt_includes_hand_editing_guidance() {
-        let guide = include_str!("../../../js/compat/api-pack/HANDOFF.md").trim_end();
-        assert!(guide.starts_with("## Leave the project ready for hand editing"));
-        assert!(INSTRUCTIONS.contains(&format!("\n\n{guide}\n\nFor effect requests,")));
+    fn launch_prompt_is_every_agents_instructions() {
+        assert_eq!(INSTRUCTIONS, crate::AGENT_INSTRUCTIONS);
+        assert!(INSTRUCTIONS.contains("Leave the project ready for hand editing"));
     }
 
     #[test]

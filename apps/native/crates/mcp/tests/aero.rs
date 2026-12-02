@@ -3128,3 +3128,130 @@ fn a_turn_on_a_working_project_sends_a_lean_request() {
     // The script read the layer names it needed to find targets.
     assert!(text.contains("Title card 79"), "{text}");
 }
+
+/// One experience for every agent (owner, 2026-12-01): an agent connected from
+/// outside, Claude Code and Codex in the app, and Aero get the same
+/// instructions, tool list and `pm` types from one source.
+#[test]
+fn every_agent_gets_the_same_instructions_tools_and_types() {
+    let fixture = Fixture::new();
+    let project = fixture.project.clone();
+    {
+        let mut host = fixture.host.lock().unwrap();
+        host.agent_grants = Some(Arc::new(|token| {
+            (token == "synthetic-grant").then(|| ("synthetic-run".into(), "project".into()))
+        }));
+        host.agent_projects = Some(Arc::new(move |token| {
+            (token == "synthetic-grant").then(|| project.clone())
+        }));
+    }
+    let shared = pm_agents::AGENT_INSTRUCTIONS;
+    // MCP: an external client and an in-app run (its grant token).
+    let mut served = vec![];
+    for in_app in [false, true] {
+        let mut session = McpSession::new(fixture.host.clone());
+        if in_app {
+            session.set_agent_run("synthetic-grant");
+        }
+        let mut rpc = pm_mcp::transport::Rpc::new(session);
+        let mut id = 0;
+        let mut send = |method: &str, params: Value| {
+            id += 1;
+            let reply = rpc
+                .handle(json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}))
+                .unwrap();
+            assert!(reply.get("error").is_none(), "{reply}");
+            reply["result"].clone()
+        };
+        let init = send("initialize", json!({"protocolVersion":"2025-06-18"}));
+        assert_eq!(init["instructions"], shared, "initialize, in app: {in_app}");
+        let tools = send("tools/list", json!({}))["tools"].clone();
+        let mut call = |name: &str, args: Value| {
+            let result = send("tools/call", json!({"name":name,"arguments":args}));
+            assert_eq!(result["isError"], false, "{result}");
+            serde_json::from_str::<Value>(result["content"][0]["text"].as_str().unwrap()).unwrap()
+        };
+        let started = call("start_session", json!({"prompt":"Synthetic"}));
+        assert_eq!(
+            started["instructions"], shared,
+            "start_session, in app: {in_app}"
+        );
+        let types = call(pm_mcp::script::TOOL, json!({"types":["overview"]}));
+        call("finish_session", json!({"commit":false}));
+        served.push((tools, types));
+    }
+    assert_eq!(
+        served[0], served[1],
+        "external and in-app MCP clients differ"
+    );
+    let (tools, types) = &served[0];
+    let names: Vec<&str> = tools
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names[0], pm_mcp::script::TOOL);
+    // In-app Claude Code and Codex: the same instructions open every launch
+    // prompt, and every listed tool is allowed to them.
+    let environment = pm_agents::launch::Environment::current(
+        fixture.profile.path().to_path_buf(),
+        pm_mcp::catalog::names(),
+        pm_mcp::catalog::composition_names(),
+    );
+    for name in &names {
+        assert!(
+            environment.tools.iter().any(|t| t == name),
+            "{name} is not allowed in-app"
+        );
+    }
+    assert!(
+        environment
+            .composition_tools
+            .iter()
+            .any(|t| t == pm_mcp::script::TOOL)
+    );
+    for access in [Access::Editor, Access::Project] {
+        let request = Request {
+            run: "synthetic".into(),
+            prompt: "Synthetic".into(),
+            provider: Provider::Claude,
+            model: None,
+            effort: None,
+            access,
+            approval: Default::default(),
+            computer_consent: false,
+            workspace: fixture.profile.path().to_path_buf(),
+            images: vec![],
+            role: None,
+            files: vec![],
+            project: Some(fixture.project.clone()),
+        };
+        for (provider, prompt) in pm_agents::launch::system_prompts(&environment, &request).unwrap()
+        {
+            assert!(
+                prompt.starts_with(shared),
+                "{provider} ({access:?}) does not open with the shared instructions"
+            );
+        }
+    }
+    // Aero: the same instructions word for word, then its marked addendum,
+    // and the same types through its script tool.
+    for skip_topics in [false, true] {
+        let aero = aero::instructions(skip_topics);
+        let (common, addendum) = aero
+            .split_once("\nAERO ONLY (where Aero differs from every other agent):\n")
+            .unwrap();
+        assert_eq!(common, shared);
+        assert!(addendum.len() < shared.len(), "the addendum is small");
+    }
+    let mut aero_tools = fixture.tools(Access::Project);
+    let aero_types = aero_tools
+        .call(
+            "script",
+            &json!({"op":"types","args":{"types":["overview"]}}).to_string(),
+            &mut |_| true,
+        )
+        .unwrap();
+    assert_eq!(&aero_types, types, "Aero's types differ from MCP's");
+}

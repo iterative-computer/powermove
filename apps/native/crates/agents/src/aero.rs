@@ -182,7 +182,24 @@ mod permission_tests {
     }
 }
 
-const INSTRUCTIONS: &str = include_str!("aero/instructions.md");
+/// Every agent's instructions, then the marked lines where Aero differs.
+const INSTRUCTIONS: &str = concat!(
+    include_str!("agent/instructions.md"),
+    "\nAERO ONLY (where Aero differs from every other agent):\n",
+    include_str!("aero/addendum.md")
+);
+/// Aero's system instructions as its runs get them.
+pub fn instructions(skip_topics: bool) -> String {
+    if skip_topics {
+        INSTRUCTIONS
+            .lines()
+            .filter(|line| !line.starts_with("Read ") && !line.starts_with("Consult docs"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    } else {
+        INSTRUCTIONS.into()
+    }
+}
 const INPUT_SCHEMA: &str = r#"{"type":"object","properties":{"op":{"type":"string"},"revision":{"type":"integer"},"args":{"type":"object"}},"required":["op"],"additionalProperties":false}"#;
 
 /// Aero's primary tool: every read and edit is a TypeScript script against
@@ -769,15 +786,7 @@ fn drive(
     let halt = Arc::new(AtomicBool::new(false));
     session.halt(halt.clone());
     let context = session.context()?;
-    let instructions = if options.skip_topics {
-        INSTRUCTIONS
-            .lines()
-            .filter(|line| !line.starts_with("Read ") && !line.starts_with("Consult docs"))
-            .collect::<Vec<_>>()
-            .join("\n")
-    } else {
-        INSTRUCTIONS.into()
-    };
+    let instructions = instructions(options.skip_topics);
     let registry = tools(request.access);
     let (tx, callbacks) = mpsc::channel();
     let model_name = options

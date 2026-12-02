@@ -2329,9 +2329,8 @@ mod tests {
             ("store_publish_prepare", "the Store is the person's account"),
             ("store_publish", "the Store is the person's account"),
         ];
-        // The catalog, and run_script.
-        let mut names = crate::catalog::names();
-        names.push(crate::script::TOOL.to_owned());
+        // The catalog, run_script included.
+        let names = crate::catalog::names();
         let routed: std::collections::HashSet<&str> =
             ROUTES.iter().map(|(_, _, tool)| *tool).collect();
         let missing: Vec<&String> = names

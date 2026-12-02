@@ -1,6 +1,6 @@
 //! Newline-delimited JSON-RPC stdio and the shipped authenticated IPv4
 //! loopback bridge ({id,method,name,arguments}, discovered by connection.json).
-use crate::{Automation, Error, McpSession, Result, catalog, failure};
+use crate::{Automation, Error, McpSession, Result, failure};
 use serde_json::{Value, json};
 use std::os::unix::{
     fs::{DirBuilderExt, OpenOptionsExt},
@@ -271,7 +271,7 @@ impl<T: ToolConnection> Rpc<T> {
                     .as_str()
                     .filter(|v| versions.contains(v))
                     .unwrap_or(versions[0]);
-                json!({"protocolVersion":version,"capabilities":{"tools":{"listChanged":false}},"serverInfo":{"name":"powermove","version":"1.0.0"},"instructions":catalog::catalog()["instructions"]})
+                json!({"protocolVersion":version,"capabilities":{"tools":{"listChanged":false}},"serverInfo":{"name":"powermove","version":"1.0.0"},"instructions":pm_agents::AGENT_INSTRUCTIONS})
             }
             "ping" => json!({}),
             _ if !self.initialized => {

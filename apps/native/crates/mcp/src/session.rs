@@ -1789,9 +1789,15 @@ impl McpSession {
         if full && view.is_some() {
             result["project"] = json_value(&input);
         }
-        result["instructions"] = json!(
-            "Read with run_script (TypeScript against the typed pm API; run_script types:[\"overview\"] lists every function) and look with render_frames."
-        );
+        // Every agent's instructions, word for word (pm-agents
+        // agent/instructions.md); what is particular to this session is
+        // its situation.
+        result["instructions"] = json!(pm_agents::AGENT_INSTRUCTIONS);
+        if access == "editor" {
+            result["situation"] = json!(
+                "Planning only: read with run_script and look with render_frames; edits are refused in this session."
+            );
+        }
         let workspace = if !has_workspace {
             None
         } else {
@@ -1825,18 +1831,10 @@ impl McpSession {
                     "Extension staging is inert: nothing here activates."
                 });
             }
-            let instructions = if context == "app" {
-                "For effect work, iterate with render_effect_lab from the first draft. It works without a project. No project is open. Call create_project (or open_project), then edit with run_script and look with render_frames. Use finish_session commit:true to keep edits."
+            result["situation"] = json!(if context == "app" {
+                "No project is open. Call create_project (or open_project), then edit with run_script and look with render_frames. For effect work, iterate with render_effect_lab from the first draft. It works without a project."
             } else {
-                "Edit and read with run_script: TypeScript against the typed pm API, type-checked before it runs. Start with run_script types:[\"overview\"]: every pm function and the installed effects, transitions and presets, so use only those names; api/pm.d.ts in the workspace has the full declarations to search. Read before editing (pm.project.state, pm.layers.list), and look at results with render_frames and media_contact_sheet. Everything one script changes is one Undo step. finish_session commit:true keeps edits; false or disconnect attempts guarded rollback. A tool this build lacks returns an error naming what is missing, so report that instead of retrying. For effect work, iterate with render_effect_lab from the first draft."
-            };
-            result["instructions"] = Value::String(if project.is_some() && access != "editor" {
-                format!(
-                    "{instructions}\n\n{}",
-                    include_str!("../../../js/compat/api-pack/HANDOFF.md").trim_end(),
-                )
-            } else {
-                instructions.into()
+                "api/pm.d.ts in the workspace has the full pm declarations for this project to read or search. finish_session commit:true keeps edits; false or disconnect attempts guarded rollback."
             });
             Some(root)
         };
