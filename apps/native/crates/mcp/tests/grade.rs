@@ -375,3 +375,87 @@ fn undo_returns_every_grading_value_exactly() {
         );
     }
 }
+
+/// What an agent sent while grading (w188), refused with what is valid
+/// instead of applying defaults: a misspelt field, a guessed parameter name,
+/// a fraction for a whole-number control, a made-up command type.
+#[test]
+fn a_grade_an_agent_got_wrong_is_refused_with_what_is_valid() {
+    let f = Fixture::new();
+    let state = pm_kernel::state::StateSnapshot::seeded();
+    let refuse = |commands: Vec<Value>| {
+        let h = f.host.lock().unwrap();
+        let project = h.read_document(&f.id).unwrap();
+        pm_mcp::commands::plan_with_definitions(&project, &[], &commands, 0., Some(&state))
+            .err()
+            .expect("refused")
+            .message
+    };
+    let misspelt = refuse(vec![
+        json!({"type":"add_layer","layerType":"adjustment",
+        "name":"Cinematic Grade"}),
+        json!({"type":"add_effect","target":"Cinematic Grade",
+        "effect":"colorWheels","params":{"contrast":15}}),
+    ]);
+    assert!(
+        misspelt.starts_with("add_effect at index 1 has no field params. No commands were applied. Did you mean parameters for params? add_effect takes ")
+            && misspelt.contains("parameters"),
+        "{misspelt}"
+    );
+    let guessed = refuse(vec![json!({"type":"add_effect","target":"clip",
+        "effect":"vignette","parameters":{"strength":30}})]);
+    assert!(
+        guessed.starts_with("vignette has no parameter strength.")
+            && guessed.contains("Its parameters: amount, feather"),
+        "{guessed}"
+    );
+    let fraction = refuse(vec![json!({"type":"add_effect","target":"clip",
+        "effect":"colorWheels","parameters":{"contrast":0.15}})]);
+    assert!(
+        fraction.starts_with("Contrast takes a whole number from ")
+            && fraction.contains("(default 0)"),
+        "{fraction}"
+    );
+    let unknown = refuse(vec![json!({"type":"apply_lut","target":"clip"})]);
+    assert!(
+        unknown.starts_with("Unknown command type \"apply_lut\" at index 0.")
+            && unknown.contains("add_effect"),
+        "{unknown}"
+    );
+    // Nothing was applied by any refusal.
+    assert!(f.fx().is_empty());
+}
+
+/// get_workspace_state gives each effect parameter's scale and default, so
+/// an agent sets 35 on a 0–100 vignette instead of 0.35 (w188).
+#[test]
+fn workspace_state_says_each_parameter_scale_and_default() {
+    let f = Fixture::new();
+    let state = f.host.lock().unwrap().workspace_state(Some(&f.id)).unwrap();
+    let row = |id: &str| {
+        state["registeredEffects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["id"] == id)
+            .unwrap_or_else(|| panic!("{id} in {state}"))["parameters"]
+            .clone()
+    };
+    let vignette = row("vignette");
+    assert!(
+        vignette[0]
+            .as_str()
+            .unwrap()
+            .starts_with("amount int 0–100 =45"),
+        "{vignette}"
+    );
+    let wheels = row("colorWheels");
+    assert!(
+        wheels
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p.as_str().unwrap().starts_with("contrast int ")),
+        "{wheels}"
+    );
+}
