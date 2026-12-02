@@ -132,9 +132,14 @@ pub fn plan(project: &Value, a: &Value, time: f64) -> Result<Plan> {
     };
     let fit = |l: &Value, start: f64| -> Result<()> {
         if start < -1e-7 || start + dur(l) > duration + 1e-7 {
-            Err(Error::invalid(
-                "Every affected strip must fit the composition. Extend it with apply_commands first.",
-            ))
+            // Name the strip and where it would land, so the fix is clear.
+            Err(Error::invalid(format!(
+                "Every affected strip must fit the composition: “{}” ({}) would span {:.3}–{:.3} s, outside 0–{duration:.3} s. Extend the composition (set_composition duration) or trim it first.",
+                l["name"].as_str().unwrap_or(""),
+                l["id"].as_str().unwrap_or(""),
+                start,
+                start + dur(l),
+            )))
         } else {
             Ok(())
         }
