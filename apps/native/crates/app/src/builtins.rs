@@ -4877,15 +4877,6 @@ impl crate::timeline_surface::Delegate for ControllerDelegate {
             let _ = wake.try_send(());
         }
     }
-    fn edit_tool_changed(&self, tool: pm_panel_timeline::EditTool, cx: &mut App) {
-        if let Some(controller) = self.0.upgrade() {
-            controller
-                .read(cx)
-                .host
-                .borrow()
-                .select_timeline_tool(tool.name());
-        }
-    }
     fn tracks_view(&self, view: Arc<pm_panel_timeline::TimelineModel>, cx: &mut App) {
         if let Some(controller) = self.0.upgrade()
             && let Some(runtime) = &controller.read(cx).builtins.runtime

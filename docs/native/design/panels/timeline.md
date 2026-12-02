@@ -67,11 +67,10 @@ Left to right; leading inset `m.inset`, items separated by `m.gap`.
 | Trailing inset | README §2 trailing rule |
 
 Play and current time start at the header's content inset in Layers and Tracks.
-Selection, Split and Roll are in **Timeline → Tools** and on the toolbar's Select segment, which holds them as
-the Shape segment holds its shapes: its symbol is the active tool's (arrow, blade, trim) and its chevron menu checks
-it. Choosing one there also picks the Select tool; V (Select) returns the timeline to Selection too. While Split is
-active, a 1 pt accent line over the bar under the pointer, with its timecode, shows where a click cuts: snapped as
-the cut is, to the playhead, a marker, a key or a bar's edge within reach, else to the pointer's frame.
+Selection, Roll and Split are in **Timeline → Tools** (V and C; Escape returns to Selection). The menu marks the active
+tool. While Split is active, a 1 pt accent line over the bar under the pointer, with its timecode, shows where a
+click cuts: snapped as the cut is, to the playhead, a marker, a key or a bar's edge within reach, else to the
+pointer's frame.
 In Tracks mode, use **View → Snapping** to toggle clip snapping. Hold Shift to temporarily invert it.
 
 ### Layer column (`m.layer_column` default, `c.panel_secondary`)
