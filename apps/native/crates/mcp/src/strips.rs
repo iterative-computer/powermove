@@ -32,7 +32,16 @@ fn expanded(layers: &[Value], ids: &[String]) -> HashSet<String> {
         }
     }
 }
-fn editable(layers: &[Value], ids: &HashSet<String>) -> Result<()> {
+/// Which hand edits an operation would overwrite (w199): moving clips in
+/// time changes only their timing, restacking or duplicating changes none of
+/// their values, and removing loses them all.
+#[derive(Clone, Copy, PartialEq)]
+enum Hand {
+    Timing,
+    Any,
+    Kept,
+}
+fn editable(layers: &[Value], ids: &HashSet<String>, hand: Hand) -> Result<()> {
     for l in layers.iter().filter(|l| ids.contains(id(l))) {
         let mut current = Some(l);
         let mut seen = HashSet::new();
@@ -48,10 +57,14 @@ fn editable(layers: &[Value], ids: &HashSet<String>) -> Result<()> {
             }
             current = layers.iter().find(|l| id(l) == group);
         }
-        if l["locked_intent"]
-            .as_object()
-            .is_some_and(|o| o.values().any(|v| !v.is_null() && v != &json!(false)))
-        {
+        let refused = match hand {
+            Hand::Timing => crate::video::timing_hand_edited(l),
+            Hand::Any => l["locked_intent"]
+                .as_object()
+                .is_some_and(|o| o.values().any(|v| !v.is_null() && v != &json!(false))),
+            Hand::Kept => false,
+        };
+        if refused {
             return Err(Error::invalid("Layer has protected hand edits"));
         }
     }
@@ -81,7 +94,15 @@ pub fn plan(project: &Value, a: &Value, time: f64) -> Result<Plan> {
         .collect::<Result<Vec<_>>>()?;
     let operation = a["operation"].as_str().unwrap();
     let expanded = expanded(layers, &ids);
-    editable(layers, &expanded)?;
+    editable(
+        layers,
+        &expanded,
+        match operation {
+            "duplicate" | "reorder" => Hand::Kept,
+            "remove" => Hand::Any,
+            _ => Hand::Timing,
+        },
+    )?;
     let affected = layers
         .iter()
         .filter(|l| expanded.contains(id(l)))
@@ -307,7 +328,7 @@ pub fn plan(project: &Value, a: &Value, time: f64) -> Result<Plan> {
                 })
                 .map(|l| id(l).to_owned())
                 .collect::<HashSet<_>>();
-            editable(layers, &parented)?;
+            editable(layers, &parented, Hand::Any)?;
             cmds.push(LayerCommand::Delete { layer_ids: ids }.into());
         }
         "reorder" => {
@@ -315,7 +336,7 @@ pub fn plan(project: &Value, a: &Value, time: f64) -> Result<Plan> {
                 .as_str()
                 .and_then(|id| layers.iter().find(|l| l["id"] == id))
                 .ok_or_else(|| Error::invalid("Anchor layer not found"))?;
-            editable(layers, &HashSet::from([id(anchor).to_owned()]))?;
+            editable(layers, &HashSet::from([id(anchor).to_owned()]), Hand::Kept)?;
             if expanded.contains(id(anchor)) {
                 return Err(Error::invalid(
                     "The anchor must be outside the moved strips",

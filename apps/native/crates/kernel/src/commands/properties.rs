@@ -237,6 +237,18 @@ pub(crate) fn locked_intent(layer: &Value, channel: &str) -> bool {
         .is_some_and(|intent| has_locked_intent(intent, channel))
 }
 
+/// Whether the person set a timed layer's timing by hand: its timing as a
+/// whole, or its trim, speed or time remap. Only these refuse an agent's
+/// timing edit; the layer's other hand-edited values ride along (w199).
+pub(crate) fn timing_locked(layer: &Value) -> bool {
+    layer.get("locked_intent").is_some_and(|intent| {
+        intent.get("timing").is_some_and(Value::is_truthy)
+            || ["c.trim", "c.speed", "c.timeRemap", "c.sourceTime"]
+                .iter()
+                .any(|channel| has_locked_intent(intent, channel))
+    })
+}
+
 fn has_locked_intent(intent: &Value, channel: &str) -> bool {
     let root = channel.split('.').next().unwrap_or(channel);
     intent.get(channel).is_some_and(Value::is_truthy)
