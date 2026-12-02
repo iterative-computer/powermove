@@ -951,10 +951,12 @@ impl Tokens {
         let dark = self.scheme == Scheme::Dark;
         AgentGlow {
             color: self.colors.accent,
-            peak: if dark { 0.3 } else { 0.2 },
-            core: if dark { 0.38 } else { 0. },
+            // Saturated and close to the corners: whitening the core or
+            // spreading it along the edges turns the orange to a brown frame.
+            peak: if dark { 0.4 } else { 0.2 },
+            core: if dark { 0.08 } else { 0. },
             light: dark,
-            reach: 0.52,
+            reach: 0.44,
             delay: 0.15,
             // Critically damped: visibly there in about 300 ms, gone in
             // about 400 ms, settled a little after.
