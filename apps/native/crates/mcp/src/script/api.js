@@ -297,7 +297,10 @@
       split: async (clip, at) => video({ operation: "split", layerId: clip, at }).tailId,
       cut: async (clip, ranges, o) => {
         if (Array.isArray(clip)) return cutEdit(clip, ranges);
-        const r = video({ operation: "cut", layerId: clip, ranges: ranges.map((x) => [...x]), ...(o?.words ? { words: o.words.map((w) => [w.text, w.start, w.end]) } : {}) });
+        const fps = call("get_timeline", { limit: 1 }).fps ?? 30;
+        const keep = unspoken(ranges, o?.words).filter(([s, e]) => e - s >= 1 / fps);
+        if (!keep.length) return { removed: 0, cuts: 0, clips: [clip], duration: call("get_timeline", { limit: 1 }).duration ?? 0 };
+        const r = video({ operation: "cut", layerId: clip, ranges: keep, ...(o?.words ? { words: o.words.map((w) => [w.text, w.start, w.end]) } : {}) });
         return { removed: r.removedSeconds ?? 0, cuts: (r.cut ?? []).length, clips: r.pieceIds ?? [], duration: r.compositionDuration ?? 0 };
       },
       trim: async (clip, e) => {
@@ -610,22 +613,46 @@
     return Promise.all(wanted.map(one));
   };
   const pm_wave = (r) => wave(r);
-  // Composition-wide cut: latest range first, each on the clip that holds most of it.
+  // With words: only the parts of a range where nobody speaks (a 0.05 s
+  // guard around each word), so no spoken word is ever removed.
+  const unspoken = (ranges, words) => {
+    if (!words) return ranges.map(([s, e]) => [s, e]);
+    const out = [];
+    for (const [s, e] of ranges) {
+      let start = s;
+      for (const w of words.filter((w) => w.end > s && w.start < e).sort((a, b) => a.start - b.start)) {
+        if (w.start - 0.05 > start) out.push([start, w.start - 0.05]);
+        start = Math.max(start, w.end + 0.05);
+      }
+      if (e > start) out.push([start, e]);
+    }
+    return out;
+  };
+  // Composition-wide cut: each range goes to the clip that holds most of it;
+  // one call per clip, latest clip first, so earlier ranges stay put.
   const cutEdit = async (ranges, o) => {
-    let removed = 0, cuts = 0, duration = 0;
-    const clips = [];
-    for (const [s, e] of [...ranges].sort((a, b) => b[0] - a[0])) {
-      const under = strips()
-        .filter((x) => (x.type === "video" || x.type === "audio") && !x.group && x.from < e && x.end > s)
+    const fps = call("get_timeline", { limit: 1 }).fps ?? 30;
+    const pieces = unspoken(ranges, o?.words).filter(([s, e]) => e - s >= 1 / fps);
+    const all = strips().filter((x) => (x.type === "video" || x.type === "audio") && !x.group);
+    const byClip = new Map();
+    for (const [s, e] of pieces) {
+      const best = all
+        .filter((x) => x.from < e && x.end > s)
         .map((x) => ({ x, overlap: Math.min(e, x.end) - Math.max(s, x.from) }))
-        .sort((a, b) => b.overlap - a.overlap || b.x.index - a.x.index);
-      if (!under.length) continue;
-      const { x } = under[0];
+        .sort((a, b) => b.overlap - a.overlap || b.x.index - a.x.index)[0];
+      if (!best) continue;
+      const list = byClip.get(best.x.id) ?? { clip: best.x, ranges: [] };
+      list.ranges.push([Math.max(s, best.x.from), Math.min(e, best.x.end)]);
+      byClip.set(best.x.id, list);
+    }
+    let removed = 0, cuts = 0, duration = call("get_timeline", { limit: 1 }).duration ?? 0;
+    const clips = [];
+    for (const { clip, ranges: mine } of [...byClip.values()].sort((a, b) => b.clip.from - a.clip.from)) {
       let r;
       try {
-        r = await pm.timeline.cut(x.id, [[Math.max(s, x.from), Math.min(e, x.end)]], o);
+        r = await pm.timeline.cut(clip.id, mine, o);
       } catch (error) {
-        // A pause the words around it leave no room in is kept, not an error.
+        // Pauses the words around them leave no room in are kept.
         if (/nothing was cut/.test(String(error))) continue;
         throw error;
       }

@@ -2699,6 +2699,7 @@ const [footage] = await pm.media.understand(added.asset, {{ transcript: false }}
 const half = footage.duration / 2;
 const clips = await pm.timeline.assemble([{{ media: added.asset, in: 0, out: half }}, {{ media: added.asset, in: half, out: footage.duration }}]);
 const cut = await pm.timeline.cut([[0.2, 0.4]]);
+const spoken = await pm.timeline.cut([[0.5, 0.9]], {{ words: [{{ text: "kept", start: 0.55, end: 0.85 }}] }});
 await pm.color.grade(clips, {{ look: "cinematic" }});
 const title = await pm.text.title("Dropped off", {{ kind: "lowerThird", subtitle: "Made by a script", duration: 1 }});
 const bed = await pm.audio.bed(music.asset, {{ under: 18 }});
@@ -2707,7 +2708,7 @@ const vertical = await pm.compositions.variant({{ name: "Vertical", width: 1080,
 pm.compositions.use(vertical);
 const size = (await pm.project.state()).composition;
 return {{ footage: {{ duration: footage.duration, orientation: footage.video?.orientation, transfer: footage.video?.color.transfer, channels: footage.audio?.channels, shots: footage.shots.length, thumbnails: footage.thumbnails.length }},
-  clips: clips.length, removed: cut.removed, title: title.bar !== null, bed: bed.length > 0, review: review.issues.map((i) => i.kind), size: [size.width, size.height] }};"#,
+  clips: clips.length, removed: cut.removed, spokenRemoved: spoken.removed, title: title.bar !== null, bed: bed.length > 0, review: review.issues.map((i) => i.kind), size: [size.width, size.height] }};"#,
         path = json!(clip.to_str().unwrap()),
         tone = json!(tone.to_str().unwrap())
     );
@@ -2724,6 +2725,8 @@ return {{ footage: {{ duration: footage.duration, orientation: footage.video?.or
     assert!(value["footage"]["transfer"].is_string(), "{out}");
     assert_eq!(value["clips"], 2, "{out}");
     assert!(value["removed"].as_f64().unwrap() > 0.15, "{out}");
+    // Only the unspoken edges of [0.5, 0.9] go, never the word inside it.
+    assert!(value["spokenRemoved"].as_f64().unwrap() < 0.1, "{out}");
     assert_eq!(value["title"], true, "{out}");
     assert_eq!(value["bed"], true, "{out}");
     assert_eq!(value["size"], json!([1080, 1920]), "{out}");

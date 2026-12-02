@@ -102,11 +102,11 @@ declare namespace pm {
   namespace timeline {
     /** Lay takes end to end from `at` (default 0): each is a media asset from `in` to `out` (source seconds; default the whole file), fitted to the frame. gaps "close" (default) or seconds between takes. The composition grows to fit. Returns the clips in order. */
     function assemble(takes: readonly Take[], options?: { at?: Seconds; gaps?: "close" | Seconds }): Promise<LayerId[]>;
-    /** Remove composition-time ranges from the edit: the clip under each range is cut and everything after it closes up (one Undo). Pass transcript words to keep cuts between words. */
+    /** Remove composition-time ranges from the edit: the clip under each range is cut and everything after it closes up (one Undo). With transcript words (composition time), only the parts of the ranges where nobody speaks are removed: no word is cut or cut into. */
     function cut(ranges: readonly (readonly [Seconds, Seconds])[], options?: { words?: readonly Word[] }): Promise<CutResult>;
     /** Split a clip at a composition time; returns the new tail clip. */
     function split(clip: LayerId, at: Seconds): Promise<LayerId>;
-    /** Remove composition-time ranges from a clip and ripple what follows (one Undo). Pass the transcript's words to keep every cut between words. */
+    /** Remove composition-time ranges from a clip and ripple what follows (one Undo). With the transcript's words, only the unspoken parts of the ranges go: no word is cut or cut into. */
     function cut(clip: LayerId, ranges: readonly (readonly [Seconds, Seconds])[], options?: { words?: readonly Word[] }): Promise<CutResult>;
     /** Trim or extend a clip within its source: new composition start and/or end. */
     function trim(clip: LayerId, edges: { start?: Seconds; end?: Seconds }): Promise<void>;
