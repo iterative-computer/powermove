@@ -956,8 +956,10 @@ impl Tokens {
             light: dark,
             reach: 0.52,
             delay: 0.15,
-            fade_in: motion::Spring::settling(0.3),
-            fade_out: motion::Spring::settling(0.4),
+            // Critically damped: visibly there in about 300 ms, gone in
+            // about 400 ms, settled a little after.
+            fade_in: motion::Spring::settling(0.55),
+            fade_out: motion::Spring::settling(0.75),
             hide: motion::Spring::settling(self.motion.exit),
             reduced: self.motion.reduced,
             tail: 0.3,
