@@ -201,6 +201,13 @@ fn video_every_operation_matches_tagged_body_and_rolls_back() {
             for key in ["dofBlur", "dofFocus"] {
                 inserted["p"][key] = json!({"v": 0, "kf": [], "expr": null});
             }
+            // A placed video is fitted: its box is the frame, the picture
+            // contained in it (w188: 4K in 1080p was a 2× crop).
+            if inserted["type"] == "video" {
+                inserted["d"]["w"] = before["w"].clone();
+                inserted["d"]["h"] = before["h"].clone();
+                inserted["d"]["fit"] = json!("contain");
+            }
         }
         let mut s = f.session();
         let result = ok(s.call("edit_video", args.clone()));

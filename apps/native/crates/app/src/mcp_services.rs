@@ -2161,14 +2161,22 @@ impl MediaRegistry for EngineJobs {
         let Some(published) = self.kernel.published(project) else {
             return MediaState::default();
         };
+        let record = published
+            .snapshot
+            .root()
+            .and_then(|root| root.get("assets")?.get(asset).map(|r| r.to_value()));
         let linked = || {
-            let root = published.snapshot.root()?;
-            let record = root.get("assets")?.get(asset)?.to_value();
+            let record = record.as_ref()?;
             let path = record.get("sourcePath").or_else(|| record.get("path"))?;
             Some(Path::new(&*path.as_js_string()?.to_string_lossy()).is_file())
         };
+        // What the import recorded: an insert keeps a file's sound (it was
+        // always placed silent) and its length.
+        let field = |key: &str| record.as_ref().and_then(|r| r.get(key).cloned());
         MediaState {
             available: published.media.get(asset).is_some() || linked() == Some(true),
+            has_audio: field("hasAudio").and_then(|v| v.as_bool()).unwrap_or(false),
+            duration: field("dur").and_then(|v| v.as_f64()).filter(|d| *d > 0.),
             ..Default::default()
         }
     }

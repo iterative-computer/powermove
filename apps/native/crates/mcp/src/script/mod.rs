@@ -217,26 +217,33 @@ await pm.captions.generate((await pm.layers.list({ type: "video" })).map((c) => 
 await pm.color.grade((await pm.layers.list({ type: "video" })).map((c) => c.id), { look: "cinematic" });
 await pm.text.title("Anne McClain", { kind: "lowerThird", subtitle: "NASA astronaut", at: 4 });
 const music = files.find((f) => f.kind === "audio");
-if (music) await pm.audio.bed(music.asset);
+if (music) await pm.audio.duck(await pm.audio.bed(music.asset));   // music dips under speech
 const review = await pm.review();
-pm.show(...review.issues.flatMap((i) => (i.frame ? [i.frame] : [])));   // look at every problem
+pm.show(...review.findings.flatMap((f) => f.frames));   // look at every problem
 const vertical = await pm.compositions.variant({ name: "Vertical", width: 1080, height: 1920 });
-return { issues: review.issues.map((i) => i.message), loudness: review.loudness, vertical };"#;
+return { findings: review.findings.map((f) => f.message), loudness: review.loudness, vertical };"#;
 
 /// The short start: how to use scripts, every namespace's functions, the
 /// installed catalog with one line each, and a loop.
 pub fn overview(registry: &Registry) -> String {
     let mut out = String::from(
-        "Powermove's `pm` API, for run_script (TypeScript, checked in strict mode before it runs; a script that does not type-check never runs).\n\
+        "Powermove's `pm` API, for run_script (TypeScript, checked in strict mode first; one that fails the check never runs).\n\
          Ids are typed: get LayerId/MediaId/CompositionId from reads (pm.layers.list, pm.media.list) or check one with pm.ids.layer(\"…\").\n\
          Everything a script changes is one Undo step. Reads (probe, waveform, transcribe) can run together with Promise.all.\n\
          Drill in with types: [\"effects\"], [\"effect:<id>\"], [\"timeline\"], [\"captions\"], [\"commands-raw\"], [\"all\"] (or pm.help(topic) in a script).\n\n",
     );
     // Namespaces, one signature per line (from api.d.ts).
     let mut namespace = String::new();
+    let mut planned = vec![];
     for line in API_DTS.lines() {
         let trimmed = line.trim();
-        if let Some(name) = trimmed
+        if let Some((_, what)) = trimmed
+            .strip_prefix("const ")
+            .and_then(|r| r.split_once(": NotYetBuilt<\""))
+        {
+            let name = what.split(['(', ':']).next().unwrap_or(what);
+            planned.push(name.to_owned());
+        } else if let Some(name) = trimmed
             .strip_prefix("namespace ")
             .and_then(|r| r.strip_suffix(" {"))
         {
@@ -253,6 +260,13 @@ pub fn overview(registry: &Registry) -> String {
                 let _ = writeln!(out, "  {sig}");
             }
         }
+    }
+    if !planned.is_empty() {
+        let _ = writeln!(
+            out,
+            "Not yet built (its type says what it will be): {}",
+            planned.join(", ")
+        );
     }
     out.push_str("\nInstalled effects by category (pm.effects.describe(id) or types [\"effect:<id>\"] for parameters):\n");
     let effects = registry.data["effects"]

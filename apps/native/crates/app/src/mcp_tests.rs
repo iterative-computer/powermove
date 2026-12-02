@@ -2671,12 +2671,9 @@ fn locked_library_attach_reports_clean_user_facing_message() {
 #[test]
 fn a_script_makes_a_video_from_dropped_off_footage() {
     let f = Fixture::new();
-    let _jobs = crate::mcp_services::connect_engine(
-        &f.tools,
-        Default::default(),
-        Default::default(),
-    )
-    .unwrap();
+    let _jobs =
+        crate::mcp_services::connect_engine(&f.tools, Default::default(), Default::default())
+            .unwrap();
     let clip = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../../../engine/fixtures/h264-aac.mp4")
         .canonicalize()
@@ -2703,25 +2700,55 @@ const spoken = await pm.timeline.cut([[0.5, 0.9]], {{ words: [{{ text: "kept", s
 await pm.color.grade(clips, {{ look: "cinematic" }});
 const title = await pm.text.title("Dropped off", {{ kind: "lowerThird", subtitle: "Made by a script", duration: 1 }});
 const bed = await pm.audio.bed(music.asset, {{ under: 18 }});
-const review = await pm.review({{ frames: false }});
+const videos = (await pm.layers.list({{ type: "video" }})).sort((a, b) => a.start - b.start);
+const tones = [bed, await pm.timeline.insert(music.asset, {{ at: 0 }})];
+await pm.audio.set(tones, {{ gain: 0.8 }});
+const gains = await Promise.all(tones.map(async (c) => (await pm.layers.get(c)).properties.find((p) => p.path === "c.gain")?.value));
+const ducked = await pm.audio.duck(bed);
+const [first, second] = videos.map((l) => l.id);
+// Sound can't be retimed yet: the first clip's goes before its speed changes.
+if (videos[0].hasAudio) await pm.layers.remove([await pm.timeline.separateAudio(first)]);
+const beforeSpeed = (await pm.layers.list()).find((l) => l.id === second)!.start;
+const lengthBefore = (await pm.project.state()).composition.duration;
+await pm.timeline.speed(first, 2);
+const afterSpeed = (await pm.layers.list()).find((l) => l.id === second)!.start;
+const lengthAfter = (await pm.project.state()).composition.duration;
+const shots = await pm.media.shots(added.asset);
+const review = await pm.review({{ frames: false, rubric: {{ flashFrames: 2 }} }});
 const vertical = await pm.compositions.variant({{ name: "Vertical", width: 1080, height: 1920 }});
 pm.compositions.use(vertical);
 const size = (await pm.project.state()).composition;
+const [tall] = await pm.layers.list({{ type: "video" }});
+await pm.layers.reframe(tall.id);
+const framed = await pm.layers.get(tall.id);
+const scale = framed.properties.find((p) => p.path === "scale.x")?.value;
+const box = [framed.content.w, framed.content.h];
+const again = await pm.review({{ composition: vertical, frames: false }});
 return {{ footage: {{ duration: footage.duration, orientation: footage.video?.orientation, transfer: footage.video?.color.transfer, channels: footage.audio?.channels, shots: footage.shots.length, thumbnails: footage.thumbnails.length }},
-  clips: clips.length, removed: cut.removed, spokenRemoved: spoken.removed, title: title.bar !== null, bed: bed.length > 0, review: review.issues.map((i) => i.kind), size: [size.width, size.height] }};"#,
+  clips: clips.length, removed: cut.removed, spokenRemoved: spoken.removed, title: title.bar !== null, bed: bed.length > 0, review: review.findings.map((f) => f.kind), reviewed: review.composition, again: again.composition, vertical,
+  ducked: ducked.dips, box, gains, ripple: [beforeSpeed, afterSpeed, lengthBefore, lengthAfter], shots: shots.map((s) => [s.start, s.end, s.flags]), scale, size: [size.width, size.height] }};"#,
         path = json!(clip.to_str().unwrap()),
         tone = json!(tone.to_str().unwrap())
     );
     let ran = connection
-        .invoke("run_script", json!({ "script": script, "timeoutSeconds": 240 }))
+        .invoke(
+            "run_script",
+            json!({ "script": script, "timeoutSeconds": 240 }),
+        )
         .unwrap();
     assert_eq!(ran["isError"], false, "{ran}");
     let out: Value = serde_json::from_str(ran["content"][0]["text"].as_str().unwrap()).unwrap();
     let value = &out["value"];
-    assert!(value["footage"]["duration"].as_f64().unwrap() > 0.5, "{out}");
+    assert!(
+        value["footage"]["duration"].as_f64().unwrap() > 0.5,
+        "{out}"
+    );
     assert_eq!(value["footage"]["orientation"], "landscape", "{out}");
     assert!(value["footage"]["shots"].as_u64().unwrap() >= 1, "{out}");
-    assert_eq!(value["footage"]["shots"], value["footage"]["thumbnails"], "{out}");
+    assert_eq!(
+        value["footage"]["shots"], value["footage"]["thumbnails"],
+        "{out}"
+    );
     assert!(value["footage"]["transfer"].is_string(), "{out}");
     assert_eq!(value["clips"], 2, "{out}");
     assert!(value["removed"].as_f64().unwrap() > 0.15, "{out}");
@@ -2730,6 +2757,42 @@ return {{ footage: {{ duration: footage.duration, orientation: footage.video?.or
     assert_eq!(value["title"], true, "{out}");
     assert_eq!(value["bed"], true, "{out}");
     assert_eq!(value["size"], json!([1080, 1920]), "{out}");
+    // Review names what it checked; a review of another composition says so.
+    assert!(value["review"].is_array(), "{out}");
+    assert_eq!(value["again"], value["vertical"], "{out}");
+    assert_ne!(value["reviewed"], value["vertical"], "{out}");
+    // One call sets both clips' gain.
+    let gains = value["gains"].as_array().unwrap();
+    assert!(!gains.is_empty() && gains.iter().all(|g| g == 0.8), "{out}");
+    // Twice the speed: the next clip and the composition's end move up by
+    // the time the first clip gave back.
+    let ripple: Vec<f64> = value["ripple"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_f64().unwrap())
+        .collect();
+    assert!(ripple[0] - ripple[1] > 0.05, "{out}");
+    assert!(
+        (ripple[2] - ripple[3] - (ripple[0] - ripple[1])).abs() < 0.05,
+        "{out}"
+    );
+    // The bed dips under the clips' sound; shots cover the file from 0.
+    assert!(value["ducked"].as_u64().is_some(), "{out}");
+    assert_eq!(value["shots"][0][0], 0.0, "{out}");
+    assert_eq!(value["shots"][0][2], Value::Null, "{out}");
+    // The clip's box filled the landscape frame it was inserted into; reframed
+    // in the portrait copy, it scales up to cover that frame.
+    let (w, h) = (
+        value["box"][0].as_f64().unwrap(),
+        value["box"][1].as_f64().unwrap(),
+    );
+    let cover = 100.0 * (1080.0 / w).max(1920.0 / h);
+    assert!(
+        (value["scale"].as_f64().unwrap() - cover).abs() < 0.1,
+        "{out}"
+    );
+    assert!(cover > 100.0, "{out}");
     assert_eq!(out["undo"], "One Undo step: Agent · Run script.", "{out}");
 }
 

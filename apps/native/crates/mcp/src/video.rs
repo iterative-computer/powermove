@@ -248,6 +248,15 @@ pub fn plan(
         if kind == "video" {
             d["speed"] = prop(1.);
             d["embeddedAudio"] = json!(runtime(asset).has_audio);
+            // Fitted: the clip's box is the frame and the picture is
+            // contained in it, whatever the frame's size (the default box
+            // is 1920×1080, so 4K in a 1080p frame was a 2× crop).
+            for key in ["w", "h"] {
+                if let Some(v) = p[key].as_f64().filter(|v| *v > 0.) {
+                    d[key] = json!(v);
+                }
+            }
+            d["fit"] = json!("contain");
         }
         let l = new_layer(p, kind, &meta["name"], from, dur, d)?;
         clip["layerId"] = l["id"].clone();

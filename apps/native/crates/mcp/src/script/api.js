@@ -271,6 +271,10 @@
       ungroup: async (groups) => void (await one({ type: "ungroup_layers", targets: [...groups] })),
       moveToGroup: async (ids, group) => void (await one({ type: "move_to_group", targets: [...ids], group })),
       reorder: async (id, index) => void (await one({ type: "reorder_layer", target: id, index })),
+      reframe: async (clip, o) => {
+        if (o?.follow !== undefined && o.follow !== "centre") fail(`follow takes "centre"; following faces comes with the face index.`);
+        await reframe(clip);
+      },
       select: async (ids, o) => void call("select_layers", { layerIds: [...ids], ...(o?.add ? { add: true } : {}) }),
     },
     timeline: {
@@ -309,7 +313,32 @@
         void call("edit_video", { operation: "trim", layerId: clip, start: e.start ?? s.from, end: e.end ?? s.end });
       },
       slip: async (clip, sourceIn) => void call("edit_video", { operation: "slip", layerId: clip, sourceIn }),
-      speed: async (clip, speed) => void call("edit_video", { operation: "speed", layerId: clip, speed }),
+      speed: async (clip, speed, o = {}) => {
+        if (o.ripple === false) return void call("edit_video", { operation: "speed", layerId: clip, speed });
+        // Later clips move by the change, so a faster clip leaves no gap and a
+        // slower one has room; a composition that ended with its content
+        // still does.
+        const before = strips();
+        const s = before.find((x) => x.id === clip) ?? fail(`No layer "${clip}".`);
+        const t = call("get_timeline", { limit: 1 });
+        const fps = t.fps ?? 30;
+        const contentEnd = Math.max(...before.map((x) => x.end));
+        const fitted = Math.abs((t.duration ?? 0) - contentEnd) < 1 / fps;
+        const rate = (await pm.layers.get(clip)).properties.find((p) => p.path === "c.speed")?.value;
+        const length = (s.duration * (typeof rate === "number" ? rate : 1)) / speed;
+        const delta = length - s.duration;
+        const later = before.filter((x) => x.id !== clip && x.from >= s.end - 1e-6).map((x) => x.id);
+        if (delta > 0) {
+          await one({ type: "set_composition", patch: { duration: Math.max(t.duration ?? 0, contentEnd + delta) } });
+          if (later.length) call("edit_layer_strips", { operation: "move", layerIds: later, delta });
+        }
+        call("edit_video", { operation: "speed", layerId: clip, speed });
+        if (delta < 0 && later.length) call("edit_layer_strips", { operation: "move", layerIds: later, delta });
+        if (fitted) {
+          const end = Math.max(...strips().map((x) => x.end));
+          await one({ type: "set_composition", patch: { duration: Number(end.toFixed(6)) } });
+        }
+      },
       insert: async (asset, o = {}) => {
         // Placed at `at` for its whole source (from sourceIn), up to the composition's end.
         const at = o.at ?? 0;
@@ -450,7 +479,21 @@
     media: {
       list: async () => media(),
       understand: async (ids, o = {}) => understand(ids, o),
+      shots: async (asset) => shotsOf(media().find((m) => m.id === asset) ?? fail(`No media asset "${asset}". pm.media.list() lists them.`)),
+      query: async (s, pattern, o = {}) => {
+        const { segments } = await pm.media.transcribe(s);
+        const re = typeof pattern === "string" ? new RegExp(pattern.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "i") : pattern;
+        const n = Math.max(0, o.context ?? 1);
+        const line = (g) => g.text.trim();
+        return segments.flatMap((g, i) => (g.text.search(re) >= 0 ? [{ start: g.start, end: g.end, text: line(g), before: segments.slice(Math.max(0, i - n), i).map(line), after: segments.slice(i + 1, i + 1 + n).map(line) }] : []));
+      },
       add: async (path, o = {}) => {
+        // Video and audio are fitted to the composition, as pm.timeline.insert does.
+        if (o.place !== false && !o.sequenceFps && AV.test(path)) {
+          const r = call("import_media", { path });
+          const asset = r.assetId ?? r.asset?.id ?? r.id;
+          return { asset, layer: await pm.timeline.insert(asset, { at: o.at ?? 0 }) };
+        }
         if (o.place === false) {
           const r = call("import_media", { path });
           return { asset: r.assetId ?? r.asset?.id ?? r.id, layer: null };
@@ -480,7 +523,10 @@
     },
     audio: {
       bed: async (music, o = {}) => bed(music, o),
-      set: async (clip, o) => void call("edit_video", { operation: "audio", layerId: clip, ...o }),
+      duck: async (music, o = {}) => duck(music, o),
+      set: async (clips, o) => {
+        for (const layerId of list(clips)) call("edit_video", { operation: "audio", layerId, ...o });
+      },
       loudness: (s) => pm.media.waveform(s),
     },
     look: {
@@ -562,6 +608,7 @@
     },
   };
   // ── the high-level layer ──
+  const AV = /\.(mp4|mov|m4v|mkv|webm|avi|mxf|mts|m2ts|mpg|mpeg|3gp|wmv|flv|wav|mp3|aac|m4a|flac|ogg|oga|opus|aif|aiff|caf|wma)$/i;
   const LOG = { appleLog: [12, 9], sLog3: [6, 10], vLog: [7, 11], logC3: [8, 12], logC4: [9, 13] };
   const GAMUT = { appleWideGamut: 12, sGamut3: 5, sGamut3Cine: 6, vGamut: 7, awgGen3: 8, awgGen4: 9, bt2020: 2, displayP3: 1, bt709: 0 };
   const encoding = (v) => {
@@ -589,11 +636,7 @@
       let shots = [];
       if (visual && o.shots !== false) {
         try {
-          const r = call("sample_media_frames", { assetId: m.id, auto: true, count: 8, quality: "small" });
-          const picks = r.frames ?? [];
-          const frames = framesOf(r, (i) => ({ label: `${m.name}: shot from ${picks[i]?.since ?? picks[i]?.time ?? 0} s`, time: picks[i]?.time ?? null }));
-          shots = picks.map((p, i) => ({ start: p.since ?? (i === 0 ? 0 : p.time), end: picks[i + 1]?.since ?? picks[i + 1]?.time ?? m.duration ?? p.time, frame: frames[i] }));
-          if (shots.length) shots[0].start = 0;
+          shots = shotsOf(m);
         } catch {
           shots = [];
         }
@@ -613,6 +656,89 @@
     return Promise.all(wanted.map(one));
   };
   const pm_wave = (r) => wave(r);
+  // Shots from the engine's scene scan: each from where it begins to the next.
+  const shotsOf = (m) => {
+    const r = call("sample_media_frames", { assetId: m.id, auto: true, count: 8, quality: "small" });
+    const picks = r.frames ?? [];
+    const frames = framesOf(r, (i) => ({ label: `${m.name}: shot from ${picks[i]?.since ?? picks[i]?.time ?? 0} s`, time: picks[i]?.time ?? null }));
+    const shots = picks.map((p, i) => ({ start: i === 0 ? 0 : p.since ?? p.time, end: picks[i + 1]?.since ?? picks[i + 1]?.time ?? m.duration ?? p.time, time: p.time ?? 0, frame: frames[i], flags: null, faces: null }));
+    return shots;
+  };
+  // Where anyone speaks, in composition time: each sound clip's span less its silences.
+  const speech = async (except) => {
+    const voices = strips().filter((x) => !except.includes(x.id) && (x.type === "audio" || (x.type === "video" && x.embeddedAudio)));
+    const heard = await Promise.all(voices.map((x) => parallel("media_waveform", { layerId: x.id, image: false }).then(wave).catch(() => null)));
+    const spans = [];
+    voices.forEach((x, i) => {
+      if (!heard[i]) return;
+      let at = x.from;
+      for (const [s, e] of heard[i].silences.filter(([s, e]) => e > x.from && s < x.end).sort((a, b) => a[0] - b[0])) {
+        if (s > at) spans.push([at, Math.min(s, x.end)]);
+        at = Math.max(at, e);
+      }
+      if (x.end > at) spans.push([at, x.end]);
+    });
+    spans.sort((a, b) => a[0] - b[0]);
+    const merged = [];
+    for (const [s, e] of spans) {
+      const last = merged[merged.length - 1];
+      if (last && s <= last[1]) last[1] = Math.max(last[1], e);
+      else merged.push([s, e]);
+    }
+    return merged;
+  };
+  const duck = async (music, o) => {
+    const clip = strips().find((x) => x.id === music) ?? fail(`No layer "${music}".`);
+    if (clip.type !== "audio") fail(`${clip.name} is not an audio layer; pm.audio.bed places music as one, or pm.timeline.separateAudio splits a clip's sound off.`);
+    const depth = o.depth ?? 8, attack = o.attack ?? 0.25, release = o.release ?? 0.6;
+    const level = (await pm.layers.get(music)).properties.find((p) => p.path === "c.gain");
+    if (level && level.keyframes.length) fail(`${clip.name}'s gain is already animated; clear its c.gain keyframes first.`);
+    const base = typeof level?.value === "number" ? level.value : 1;
+    const low = Number((base * Math.pow(10, -depth / 20)).toFixed(4));
+    // Dips closer than their ramps join into one.
+    const dips = [];
+    for (const [s, e] of await speech([music])) {
+      const from = Math.max(clip.from, s), to = Math.min(clip.end, e);
+      if (to <= from) continue;
+      const last = dips[dips.length - 1];
+      if (last && from - attack <= last[1] + release) last[1] = to;
+      else dips.push([from, to]);
+    }
+    if (!dips.length) return { dips: 0 };
+    const keys = [];
+    for (const [s, e] of dips) {
+      keys.push({ time: Math.max(clip.from, s - attack), value: base }, { time: s, value: low }, { time: e, value: low }, { time: Math.min(clip.end, e + release), value: base });
+    }
+    // Keys at the same time (a dip at the clip's start) keep the later value.
+    const kept = keys.filter((k, i) => !(keys[i + 1] && Math.abs(keys[i + 1].time - k.time) < 1e-3));
+    await pm.keyframes.set(music, "c.gain", kept.map((k) => ({ time: Number(k.time.toFixed(3)), value: k.value })));
+    return { dips: dips.length };
+  };
+  const reframe = async (id) => {
+    const l = await pm.layers.get(id);
+    if (l.type !== "video" && l.type !== "image") fail(`${l.name} is a ${l.type} layer; reframe fills the frame with a video or image clip.`);
+    const s = call("get_project_state", { layerLimit: 1, propertyLimit: 1, keyframeLimit: 0, cueLimit: 0 }).composition;
+    const [W, H] = [s.width, s.height];
+    const num = (x, d) => (typeof x === "number" ? x : typeof x?.v === "number" ? x.v : d);
+    // A clip draws inside its box (c.w × c.h): filling or stretched to it,
+    // or contained in it at the picture's own shape.
+    let [vw, vh] = [num(l.content.w, W), num(l.content.h, H)];
+    if ((l.content.fit?.v ?? l.content.fit) === "contain" && l.content.asset) {
+      const v = (call("probe_media", { assetId: l.content.asset }).video ?? [])[0];
+      if (v?.width && v?.height) {
+        const [sw, sh] = Math.abs(v.rotation ?? 0) % 180 === 90 ? [v.height, v.width] : [v.width, v.height];
+        const k = Math.min(vw / sw, vh / sh);
+        [vw, vh] = [sw * k, sh * k];
+      }
+    }
+    const scale = Number((100 * Math.max(W / vw, H / vh)).toFixed(2));
+    await edit([
+      { type: "set_property", target: id, path: "position.x", value: W / 2, mode: "static" },
+      { type: "set_property", target: id, path: "position.y", value: H / 2, mode: "static" },
+      { type: "set_property", target: id, path: "scale.x", value: scale, mode: "static" },
+      { type: "set_property", target: id, path: "scale.y", value: scale, mode: "static" },
+    ]);
+  };
   // With words: only the parts of a range where nobody speaks (a 0.05 s
   // guard around each word), so no spoken word is ever removed.
   const unspoken = (ranges, words) => {
@@ -776,10 +902,21 @@
     return { text, subtitle, bar: null };
   };
   const review = async (o) => {
+    if (o.composition !== undefined && o.composition !== scope) {
+      const before = scope;
+      scope = pm.ids.composition(o.composition);
+      try {
+        return await review({ ...o, composition: undefined });
+      } finally {
+        scope = before;
+      }
+    }
+    const rubric = { loudnessLufs: -16, loudnessTolerance: 3, peakDb: -1, flashFrames: 3, ...(o.rubric ?? {}) };
     const t = call("get_timeline", { limit: 500 });
     const fps = t.fps ?? 30;
-    const issues = [];
-    const add = (kind, message, time, layer) => issues.push({ kind, message, time: time ?? null, layer: layer ?? null, frame: null });
+    const findings = [];
+    const add = (kind, message, time, layer, measured, target) =>
+      findings.push({ kind, message, time: time ?? null, layers: layer ? [layer] : [], measured: measured ?? null, target: target ?? null, frames: [] });
     const check = call("check_project", {});
     const KIND = {
       "no-visuals": "blank", "empty-frames": "blank",
@@ -793,7 +930,7 @@
     }
     const clips = t.strips.filter((x) => (x.type === "video" || x.type === "image") && x.visible !== false);
     for (const c of clips) {
-      if (c.duration < 3 / fps) add("flash-frame", `${c.name} shows for ${Math.round(c.duration * fps)} frame(s) at ${c.from.toFixed(2)} s.`, c.from, c.id);
+      if (c.duration < rubric.flashFrames / fps) add("flash-frame", `${c.name} shows for ${Math.round(c.duration * fps)} frame(s) at ${c.from.toFixed(2)} s.`, c.from, c.id, Math.round(c.duration * fps), rubric.flashFrames);
     }
     // Cuts inside words: where one clip of a file follows another, the source
     // times at the join against the file's transcript.
@@ -819,18 +956,20 @@
     const mixGain = 20 * Math.log10(Math.max(1e-6, comp.audioGain ?? 1));
     const deliveryLufs = voiceLufs === null ? null : Number((voiceLufs + mixGain).toFixed(1));
     const peakDb = peaks.length ? Number((Math.max(...peaks) + mixGain).toFixed(1)) : null;
-    const target = o.deliveryLufs ?? -16;
-    if (deliveryLufs !== null && Math.abs(deliveryLufs - target) > 3) add("loudness", `Speech plays at about ${deliveryLufs} LUFS; delivery wants ${target}. Set the composition's audioGain.`, null, null);
-    if (peakDb !== null && peakDb > -1) add("clipping", `Peaks reach ${peakDb} dBFS after the mix gain.`, null, null);
+    const target = rubric.loudnessLufs;
+    if (deliveryLufs !== null && Math.abs(deliveryLufs - target) > rubric.loudnessTolerance) add("loudness", `Speech plays at about ${deliveryLufs} LUFS; delivery wants ${target}. Set the composition's audioGain.`, null, null, deliveryLufs, target);
+    if (peakDb !== null && peakDb > rubric.peakDb) add("clipping", `Peaks reach ${peakDb} dBFS after the mix gain.`, null, null, peakDb, rubric.peakDb);
+    // Frames at the moment and one just before it (the frame a viewer sees cut from).
     if (o.frames !== false) {
-      const timed = issues.filter((i) => i.time !== null).slice(0, 5);
+      const timed = findings.filter((f) => f.time !== null).slice(0, 4);
       if (timed.length) {
-        const times = timed.map((i) => Math.max(0, i.time));
+        const times = timed.flatMap((f) => [Math.max(0, f.time - 1 / fps), Math.max(0, f.time)]);
         const shot = await pm.look.frames(times, { width: 640 });
-        timed.forEach((i, n) => { i.frame = shot[n] ?? null; });
+        timed.forEach((f, n) => { f.frames = [shot[2 * n], shot[2 * n + 1]].filter(Boolean); });
       }
     }
-    return { ok: issues.length === 0, duration: t.duration ?? 0, issues, loudness: { voiceLufs, deliveryLufs, peakDb } };
+    const composition = (scope !== null ? scope : compositions().find((c) => c.open)?.id) ?? "";
+    return { ok: findings.length === 0, composition, duration: t.duration ?? 0, findings, loudness: { voiceLufs, deliveryLufs, peakDb } };
   };
   const variant = async (o) => {
     const from = o.from ?? compositions().find((c) => c.open)?.id ?? fail("No composition is open.");

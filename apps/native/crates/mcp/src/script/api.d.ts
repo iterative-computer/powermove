@@ -24,6 +24,9 @@ type Json = string | number | boolean | null | Json[] | { [key: string]: Json };
 /** Cubic-bezier handles [x1, y1, x2, y2], or a preset name. */
 type Ease = EasePreset | readonly [number, number, number, number];
 
+/** A place in pm for something not built yet: calling it is a type error that says what it will do and where it comes from. */
+type NotYetBuilt<What extends string> = { readonly __notYetBuilt: What };
+
 /** Logs a line into the script's result. */
 declare function text(...values: unknown[]): void;
 declare const console: { log(...values: unknown[]): void; warn(...values: unknown[]): void; error(...values: unknown[]): void };
@@ -35,7 +38,11 @@ declare namespace pm {
   /** Hand frames back with the script's result so you see them (at most 16 per script). */
   function show(...frames: readonly FrameHandle[]): void;
   /** Check the edit like an editor before delivery: flash frames, blank or offline spans, cuts inside words, loudness and clipping, clips past their media; each problem with a frame to look at. */
-  function review(options?: { frames?: boolean; deliveryLufs?: number }): Promise<Review>;
+  function review(options?: { composition?: CompositionId; frames?: boolean; rubric?: Rubric }): Promise<Review>;
+  /** Not yet built: run a named change set (its own Undo step, with its layers) inside a pass. */
+  const change: NotYetBuilt<"pm.change(label, why, fn): named Undo steps inside a pass (w190 phase 3)">;
+  /** Not yet built: this message's context pins (playhead, in/out range, selected clips, a point in the viewer). */
+  const context: NotYetBuilt<"pm.context(): the pins captured when the person sent the message (w190 phase 3)">;
 
   /** Check ids read outside the script (a tool result, the person's message): each must exist now. */
   namespace ids {
@@ -94,6 +101,10 @@ declare namespace pm {
     function moveToGroup(ids: readonly LayerId[], group: LayerId | null): Promise<void>;
     /** Move a layer to a composition-wide stack index (0 is the top). */
     function reorder(id: LayerId, index: number): Promise<void>;
+    /** Fill the composition's frame with a clip, centred (scale to cover, no letterbox). Face-following comes with the face index. */
+    function reframe(clip: LayerId, options?: { follow?: "centre" }): Promise<void>;
+    /** Not yet built: a layer's note (why it is there). */
+    const note: NotYetBuilt<"pm.layers.note: why a layer is there, set with pm.layers.set(id, { note }) (w190 phase 3)">;
     /** Select layers in the editor (empty clears). */
     function select(ids: readonly LayerId[], options?: { add?: boolean }): Promise<void>;
   }
@@ -112,9 +123,9 @@ declare namespace pm {
     function trim(clip: LayerId, edges: { start?: Seconds; end?: Seconds }): Promise<void>;
     /** Change which part of the source plays, without moving the clip. */
     function slip(clip: LayerId, sourceIn: Seconds): Promise<void>;
-    /** Constant speed (2 = twice as fast) of a video clip; its source range is kept, so its length changes and later clips don't move. A clip with its own sound can't be retimed (audio has no speed): cut instead, or separate and drop its sound. */
-    function speed(clip: LayerId, speed: number): Promise<void>;
-    /** Place an imported asset as a new clip fitted to the composition (scale 100 = fitted; 177.8 fills 9:16 from 16:9); returns its layer. */
+    /** Constant speed (2 = twice as fast) of a video clip; its source range is kept, so its length changes. Later clips move with it (no gap, or room for a slower clip) and a composition that ended with its content still does; `ripple: false` leaves them. Not available yet: retimed sound. A clip with its own sound can't change speed: cut instead, or separate and drop its sound. */
+    function speed(clip: LayerId, speed: number, options?: { ripple?: boolean }): Promise<void>;
+    /** Place an imported asset as a new clip fitted to the composition (scale 100 = the whole picture, letterboxed when its shape differs; pm.layers.reframe fills the frame); returns its layer. */
     function insert(asset: MediaId, options?: { at?: Seconds; sourceIn?: Seconds; duration?: Seconds }): Promise<LayerId>;
     /** Move clips: `at` places the earliest start, `delta` shifts them. */
     function move(clips: LayerId | readonly LayerId[], to: { at: Seconds } | { delta: Seconds }): Promise<void>;
@@ -177,6 +188,8 @@ declare namespace pm {
     function grade(clips: readonly LayerId[], options?: { look?: Look; strength?: number; fromLog?: boolean; wheels?: EffectParams["colorWheels"] }): Promise<Effect<"colorWheels">[]>;
     /** The colour effects: wheels, curves, LUT, exposure, levels, balance… (pm.effects.list({ category: "Color" }) plus the LUT and colour-space utilities). */
     function list(): EffectInfo[];
+    /** Not yet built: luma percentiles and white balance of a layer at a time. */
+    const measure: NotYetBuilt<"pm.color.measure(layer, time): luma percentiles and white balance (w190)">;
     /** Import a .cube LUT file and apply it to a layer with Apply Color LUT. */
     function lut(layer: LayerId, file: string, options?: Omit<EffectParams["applyColorLut"], "lut">): Promise<Effect<"applyColorLut">>;
   }
@@ -229,7 +242,7 @@ declare namespace pm {
     function understand(assets?: MediaId | readonly MediaId[], options?: { transcript?: boolean; shots?: boolean }): Promise<Understanding[]>;
     /** The project's media with ids, kind, duration, status and where each is used. */
     function list(): Promise<MediaAsset[]>;
-    /** Import a file (video, audio, image, SVG, model, LUT) and, unless `place: false`, place it as a clip at `at`. A placed clip larger than the composition plays at its own pixels (a crop); pm.timeline.insert fits it instead. */
+    /** Import a file (video, audio, image, SVG, model, LUT) and, unless `place: false`, place it at `at`; placed video and audio are fitted to the composition. Folders (keeping their structure) and de-duplication by hash come with drop-off import (w190 phase 1). */
     function add(path: string, options?: { at?: Seconds; place?: boolean; svg?: "editable" | "image"; sequenceFps?: number }): Promise<ImportResult>;
     /** Container, bitrate, codecs, size, rate, alpha, audio channels. Runs in parallel with other reads. */
     function probe(source: MediaSource): Promise<MediaProbe>;
@@ -237,6 +250,18 @@ declare namespace pm {
     function waveform(source: MediaSource, options?: { start?: Seconds; end?: Seconds; silenceThresholdDb?: number; minSilence?: Seconds }): Promise<Waveform>;
     /** Transcribe speech on this Mac (words with times). For a clip, times are composition seconds. Runs in parallel with other reads. */
     function transcribe(source: MediaSource, options?: { start?: Seconds; end?: Seconds; language?: string }): Promise<Transcript>;
+    /** Lines of a file's or clip's transcript that match text or a pattern, with `context` lines around each (default 1). */
+    function query(source: MediaSource, pattern: string | RegExp, options?: { context?: number }): Promise<TranscriptMatch[]>;
+    /** A video file's shots: where each begins and ends, a representative time and a frame. Exposure/blur flags and faces come with the media index. */
+    function shots(asset: MediaId): Promise<Shot[]>;
+    /** Not yet built: the per-project media index that background prep fills (probe, proxies, speech, speakers, shots, faces, takes). */
+    const index: NotYetBuilt<"pm.media.index(asset?): per-facet prep status and ready data (w190 phase 1)">;
+    /** Not yet built: wait until prep facets are ready. */
+    const wait: NotYetBuilt<"pm.media.wait(facets, assets?, { timeout }) (w190 phase 1)">;
+    /** Not yet built: move a file to the front of background prep. */
+    const prioritize: NotYetBuilt<"pm.media.prioritize(asset) (w190 phase 1)">;
+    /** Not yet built: repeated lines grouped as takes, with the clean read marked. */
+    const takes: NotYetBuilt<"pm.media.takes() (w190 phase 2)">;
     /** Relink an asset to another file, keeping its id and every use. */
     function replace(asset: MediaId, path: string): Promise<void>;
     function rename(asset: MediaId, name: string): Promise<void>;
@@ -248,8 +273,12 @@ declare namespace pm {
   namespace audio {
     /** A music bed under the whole edit: placed at 0, trimmed to the end, set `under` LU (default 18) below the voice by integrated loudness, faded, at the bottom of the stack. */
     function bed(music: MediaId, options?: { under?: number; fadeIn?: Seconds; fadeOut?: Seconds }): Promise<LayerId>;
-    /** A clip's gain (linear: 1 = unity, 0.5 ≈ −6 dB, up to 4) and, on audio layers or separated sound, fades in seconds. */
-    function set(clip: LayerId, options: { gain?: number; fadeIn?: Seconds; fadeOut?: Seconds }): Promise<void>;
+    /** Gain (linear: 1 = unity, 0.5 ≈ −6 dB, up to 4) of one clip or many and, on audio layers or separated sound, fades in seconds. */
+    function set(clips: LayerId | readonly LayerId[], options: { gain?: number; fadeIn?: Seconds; fadeOut?: Seconds }): Promise<void>;
+    /** Lower music under speech: its gain dips `depth` dB (default 8) while anyone speaks, with `attack`/`release` ramps in seconds (default 0.25 / 0.6). Speech is where the other clips with sound are not silent. */
+    function duck(music: LayerId, options?: { depth?: number; attack?: Seconds; release?: Seconds }): Promise<{ dips: number }>;
+    /** Not yet built: integrated loudness, LRA and true peak of the composition's mix (render-based). */
+    const mixLoudness: NotYetBuilt<"pm.audio.mixLoudness(composition?, range?) (w190 phase 2; w188 missing #4)">;
     /** Loudness (LUFS), range, peak and clipping of a clip or asset (same as pm.media.waveform). */
     function loudness(source: MediaSource): Promise<Waveform>;
   }
@@ -268,6 +297,8 @@ declare namespace pm {
   // #topic markers
   namespace markers {
     function list(): Promise<Marker[]>;
+    /** Not yet built: named sections (a marker with an end). */
+    const section: NotYetBuilt<"pm.markers.section: named sections, pm.markers.add(time, name, { end }) (w190 phase 3)">;
     function add(time: Seconds, name?: string): Promise<void>;
     /** Remove by position in pm.markers.list(). */
     function remove(index: number): Promise<void>;
@@ -366,16 +397,24 @@ interface Understanding {
   audio: { channels: number; sampleRate: number; integratedLufs: number | null; loudnessRangeLu: number | null; peakDb: number | null; clipping: boolean; silences: [Seconds, Seconds][] } | null;
   transcript: (Transcript & { segments: { start: Seconds; end: Seconds; text: string; words: Word[]; speaker: string | null }[] }) | null;
   /** Distinct visual states (up to 8), each from where it began, with a frame. */
-  shots: { start: Seconds; end: Seconds; frame: FrameHandle }[];
+  shots: Shot[];
   thumbnails: FrameHandle[];
 }
+/** The targets pm.review checks against (defaults: loudness −16 LUFS ±3, peaks under −1 dBFS, flash frames under 3 frames). */
+interface Rubric { loudnessLufs?: number; loudnessTolerance?: number; peakDb?: number; flashFrames?: number }
+/** One problem pm.review found: what, when, which layers, the measured value against its target, and frames to look at. */
+interface Finding { kind: "flash-frame" | "blank" | "offline-media" | "past-media" | "hidden-layer" | "cut-in-word" | "loudness" | "clipping" | "other"; message: string; time: Seconds | null; layers: LayerId[]; measured: number | null; target: number | null; frames: FrameHandle[] }
 /** What pm.review found. ok is true when nothing needs fixing. */
 interface Review {
   ok: boolean;
+  composition: CompositionId;
   duration: Seconds;
-  issues: { kind: "flash-frame" | "blank" | "offline-media" | "past-media" | "hidden-layer" | "cut-in-word" | "loudness" | "clipping" | "other"; message: string; time: Seconds | null; layer: LayerId | null; frame: FrameHandle | null }[];
+  findings: Finding[];
   loudness: { voiceLufs: number | null; deliveryLufs: number | null; peakDb: number | null };
 }
+interface TranscriptMatch { start: Seconds; end: Seconds; text: string; before: string[]; after: string[] }
+/** A shot: from where it begins to the next; `time` is a representative moment. Flags and faces are null until the media index has them. */
+interface Shot { start: Seconds; end: Seconds; time: Seconds; frame: FrameHandle; flags: null; faces: null }
 interface ProjectState {
   revision: number;
   projectId: string;
