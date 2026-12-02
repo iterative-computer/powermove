@@ -118,6 +118,17 @@ fn a_cut_ripples_the_clip_and_later_layers_in_one_undo() {
     assert_eq!(pieces[0], "clip");
     let kept: Vec<_> = pieces.iter().map(|id| timing(&f.layer(id))).collect();
     assert_eq!(kept, vec![(0., 2., 1.), (2., 3., 5.), (5., 2.5, 8.5)]);
+    // The timeline reads each piece's own source range (it read 0 for
+    // every piece: the still trim channel was evaluated, not read).
+    let strips = ok(s.call("get_timeline", json!({})))["strips"].clone();
+    let source: Vec<(f64, f64)> = pieces
+        .iter()
+        .map(|id| {
+            let strip = strips.as_array().unwrap().iter().find(|x| x["id"] == id.as_str()).unwrap();
+            (strip["sourceIn"].as_f64().unwrap(), strip["sourceOut"].as_f64().unwrap())
+        })
+        .collect();
+    assert_eq!(source, vec![(1., 3.), (5., 8.), (8.5, 11.)]);
     // The opacity keys at clip time 5 and 5.5 (composition 5, 5.5) play in
     // the second piece, which now starts at 2 and shows source from 4.
     let keys: Vec<f64> = f.layer(&pieces[1])["p"]["opacity"]["kf"]

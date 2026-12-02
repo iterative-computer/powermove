@@ -851,11 +851,21 @@
             { type: "set_property", target: l.id, path: "scale.x", value: Number((100 * fill).toFixed(2)), mode: "static" },
             { type: "set_property", target: l.id, path: "scale.y", value: Number((100 * fill).toFixed(2)), mode: "static" },
           ]);
-        } else if (l.type === "text" || l.type === "captions") {
-          const p = (call("get_project_state", { layerId: l.id, propertyLimit: 200, keyframeLimit: 1 }).layers[0]?.properties ?? []).find((q) => q.path === "position.x");
-          if (p && typeof p.value === "number" && (p.keyframeCount ?? 0) === 0 && Math.abs(p.value - source.width / 2) < 40) {
-            await edit([{ type: "set_property", target: l.id, path: "position.x", value: W / 2, mode: "static" }]);
+        } else if (l.type === "text" || l.type === "captions" || l.type === "solid" || l.type === "shape") {
+          // Overlays keep where they sit in the frame: centred ones re-centre,
+          // left-anchored ones keep their margin, and heights scale with the frame.
+          const props = call("get_project_state", { layerId: l.id, propertyLimit: 200, keyframeLimit: 1 }).layers[0]?.properties ?? [];
+          const at = (path) => props.find((q) => q.path === path);
+          const x = at("position.x"), y = at("position.y"), w = at("c.w");
+          if (l.type === "solid" && typeof w?.value === "number" && w.value >= source.width - 1) continue; // a full-frame background
+          const moves = [];
+          if (x && typeof x.value === "number" && (x.keyframeCount ?? 0) === 0 && Math.abs(x.value - source.width / 2) < 40) {
+            moves.push({ type: "set_property", target: l.id, path: "position.x", value: W / 2, mode: "static" });
           }
+          if (l.type !== "captions" && y && typeof y.value === "number" && (y.keyframeCount ?? 0) === 0 && H !== source.height) {
+            moves.push({ type: "set_property", target: l.id, path: "position.y", value: Number((y.value * H / source.height).toFixed(1)), mode: "static" });
+          }
+          if (moves.length) await edit(moves);
         }
       }
     } finally {
