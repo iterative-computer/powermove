@@ -215,9 +215,11 @@ fn all_schemas_equal_executed_tag_source() {
 /// can't replace, in catalog order.
 fn agent_listing(tools: Vec<Value>) -> Value {
     let mut listed = vec![pm_mcp::script::spec()];
-    listed.extend(tools.into_iter().filter(|t| {
-        pm_mcp::script::AGENT_TOOLS.contains(&t["name"].as_str().unwrap_or(""))
-    }));
+    listed.extend(
+        tools
+            .into_iter()
+            .filter(|t| pm_mcp::script::AGENT_TOOLS.contains(&t["name"].as_str().unwrap_or(""))),
+    );
     Value::Array(listed)
 }
 #[test]
