@@ -275,3 +275,88 @@ fn the_guard_refuses_every_write_to_the_main_app_and_allows_preview_its_own() {
     let unguarded = guarded_writes(false, &f, &main_writes);
     assert_eq!(unguarded, vec![true; main_writes.len()]);
 }
+
+/// What Claude Code's and Codex's shells do first: start their own sandbox.
+/// Prints its exit code (71 is `sandbox_apply: Operation not permitted`,
+/// what every Bash call in Preview got inside its guard).
+#[test]
+fn nested_sandbox_probe() {
+    if std::env::var_os("PM_NESTED_SANDBOX_PROBE").is_none() {
+        return;
+    }
+    let status = Command::new("/usr/bin/sandbox-exec")
+        .args(["-p", "(version 1)(allow default)", "/usr/bin/true"])
+        .status()
+        .unwrap();
+    println!("NESTED {}", status.code().unwrap_or(-1));
+}
+/// Under the guard with the agent CLI roots, runs each probe (a copy of this
+/// test binary) as Preview would start an agent CLI.
+#[test]
+fn agent_guard_child() {
+    let Ok(spec) = std::env::var("PM_AGENT_GUARD_SPEC") else {
+        return;
+    };
+    let spec: Value = serde_json::from_str(&spec).unwrap();
+    let paths = |key: &str| -> Vec<PathBuf> {
+        spec[key]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| PathBuf::from(p.as_str().unwrap()))
+            .collect()
+    };
+    Guard::for_preview(&paths("profiles"), &paths("preview")[0], &[])
+        .with_agent_clis(&paths("agents"))
+        .apply()
+        .unwrap();
+    let codes: Vec<i32> = paths("probes")
+        .iter()
+        .map(|probe| {
+            let out = Command::new(probe)
+                .args(["--exact", "nested_sandbox_probe", "--nocapture", "--test-threads=1"])
+                .env("PM_NESTED_SANDBOX_PROBE", "1")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            stdout
+                .lines()
+                .find_map(|l| l[l.find("NESTED ")? + "NESTED ".len()..].trim().parse().ok())
+                .unwrap_or(-1)
+        })
+        .collect();
+    println!("CODES {}", serde_json::to_string(&codes).unwrap());
+}
+
+#[test]
+fn agent_clis_start_outside_the_guard_so_their_own_sandboxed_shells_run() {
+    let f = fixture();
+    let exe = std::env::current_exe().unwrap();
+    let runtimes = f.preview.join("runtimes");
+    let resources = f.owner.join("Powermove Preview.app/Contents/Resources");
+    let probes = [
+        runtimes.join(".versions/claude-2.1.280-1/bin/claude"),
+        runtimes.join(".versions/codex-0.200.0-1/bin/codex"),
+        resources.join("claude/bin/claude"),
+        // Not an agent CLI's path: still under the guard.
+        f.preview.join("Agent Workspaces/bin/claude"),
+        exe.clone(),
+    ];
+    for probe in &probes[..4] {
+        fs::create_dir_all(probe.parent().unwrap()).unwrap();
+        fs::copy(&exe, probe).unwrap();
+    }
+    let spec = json!({"profiles": [f.main], "preview": [f.preview],
+        "agents": [runtimes, resources], "probes": probes});
+    let out = Command::new(&exe)
+        .args(["--exact", "agent_guard_child", "--nocapture", "--test-threads=1"])
+        .env("PM_AGENT_GUARD_SPEC", spec.to_string())
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let codes: Vec<i32> = stdout
+        .lines()
+        .find_map(|l| serde_json::from_str(&l[l.find("CODES ")? + "CODES ".len()..]).ok())
+        .unwrap_or_else(|| panic!("{stdout}\n{}", String::from_utf8_lossy(&out.stderr)));
+    assert_eq!(codes, [0, 0, 0, 71, 71], "{probes:?}");
+}
