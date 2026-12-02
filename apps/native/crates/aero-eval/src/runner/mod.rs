@@ -50,8 +50,7 @@ pub struct Config {
     pub sandbox_read: Vec<PathBuf>,
     /// More roots a confined run may not read (tests add canary folders).
     pub sandbox_protect: Vec<PathBuf>,
-    /// Profile settings seeded into every run (`--setting key=json`), such
-    /// as Settings › Experimental › Agent Scripts (`agentScripts=true`).
+    /// Profile settings seeded into every run (`--setting key=json`).
     pub settings: Vec<(String, serde_json::Value)>,
 }
 

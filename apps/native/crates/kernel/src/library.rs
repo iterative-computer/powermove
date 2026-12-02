@@ -83,16 +83,14 @@ pub const STATIC_KEYS: [&str; 42] = [
 /// `homeAeroliteOfferDismissed`: Home sidebar's Aerolite offer card stays
 /// hidden once dismissed. `communityStarred`: the person starred Powermove on
 /// GitHub (onboarding or the star notice); `starNudge`: the star notice's
-/// export count and asks. `agentScripts`: Settings › Experimental › Agent
-/// Scripts (agents may run one script that makes many edits).
-pub const NATIVE_KEYS: [&str; 7] = [
+/// export count and asks.
+pub const NATIVE_KEYS: [&str; 6] = [
     "keymap",
     "openProjectsIn",
     "shareUsageData",
     "homeAeroliteOfferDismissed",
     "communityStarred",
     "starNudge",
-    "agentScripts",
 ];
 
 /// `DYNAMIC_PREFIXES` at v1.2.0.

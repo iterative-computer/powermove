@@ -120,7 +120,6 @@ const EXPLAINED = new Set([
   "project.masteringPeak",
   "memory.enabled",
   "share-usage-data",
-  "agent-scripts",
   "notifications.agent",
   "storage.native.library",
   "storage.native.media",

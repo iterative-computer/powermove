@@ -224,7 +224,7 @@ pub enum Event {
 pub fn group_of(id: &str) -> Option<&'static str> {
     match id {
         "providers" | "agents" | "transcription" => Some("Agents & Providers"),
-        "extensions" | "privacy" | "experimental" | "about" => Some("Powermove"),
+        "extensions" | "privacy" | "about" => Some("Powermove"),
         _ => None,
     }
 }
@@ -1525,7 +1525,6 @@ fn glyph(id: &str) -> Option<&'static str> {
         "agents" => pierre!("Sparkles"),
         "extensions" => drawn!("blocks"),
         "privacy" => pierre!("ShieldFill"),
-        "experimental" => drawn!("flask"),
         "about" => pierre!("InfoFill"),
         "account" => drawn!("account"),
         // The sign-in sheet's tile.
@@ -1851,7 +1850,7 @@ pub fn remember_section(id: &str) {
 mod tile_tests {
     use super::*;
 
-    const IDS: [&str; 15] = [
+    const IDS: [&str; 14] = [
         "general",
         "project",
         "media",
@@ -1862,7 +1861,6 @@ mod tile_tests {
         "transcription",
         "extensions",
         "privacy",
-        "experimental",
         "about",
         "terminal",
         "window",
@@ -1881,7 +1879,7 @@ mod tile_tests {
 
     #[test]
     fn sections_have_distinct_colours() {
-        let ids = &IDS[..12];
+        let ids = &IDS[..11];
         for (i, a) in ids.iter().enumerate() {
             let la = section_look(a, false);
             for b in &ids[i + 1..] {

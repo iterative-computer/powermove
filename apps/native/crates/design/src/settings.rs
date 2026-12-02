@@ -80,7 +80,6 @@ impl TilePalette {
             "transcription" => Some((0xff6f7e, 0xdc2f55)), // coral rose
             "extensions" => Some((0xc47af4, 0x8a3ed8)),    // vivid purple
             "privacy" => Some((0x3fd88c, 0x12a05a)),       // emerald
-            "experimental" => Some((0xf26fc0, 0xc22c8e)),  // orchid
             "about" => Some((0x86a3c4, 0x4d6c93)),         // steel blue
             _ => None,
         };

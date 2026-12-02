@@ -3036,7 +3036,6 @@ fn profile_key(key: &str) -> bool {
             | "restoreWindows"
             | "openProjectsIn"
             | "shareUsageData"
-            | "agentScripts"
     )
 }
 
