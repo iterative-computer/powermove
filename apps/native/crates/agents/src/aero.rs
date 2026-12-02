@@ -241,7 +241,7 @@ mod permission_tests {
         let listed = |access| tools(access).iter().map(|t| t.name).collect::<Vec<_>>();
         assert_eq!(
             listed(Access::Editor),
-            ["script", "look", "export", "docs", "ask_user_question", "agent", "skill"]
+            ["script", "look", "docs", "ask_user_question", "agent", "skill"]
         );
         assert!(listed(Access::Project).contains(&"export"));
         assert!(listed(Access::Project).contains(&"shell"));
@@ -274,70 +274,62 @@ const INPUT_SCHEMA: &str = r#"{"type":"object","properties":{"op":{"type":"strin
 /// the typed `pm` API, checked before it runs.
 const SCRIPT: &str = "Read and edit the project with one TypeScript script against the typed pm API. op types: args {types:[\"overview\"]} lists every pm function and the installed effects, transitions and presets; [\"effect:<id>\"] or a namespace drills in. op run: args {script, label?}, optionally the revision you planned on. A script that doesn't type-check never runs; the error names the valid options. Promise.all runs reads together. One script is one Undo step.";
 
-fn tools(access: Access) -> Vec<Tool<'static>> {
-    let mut all: Vec<Tool<'static>> = [
-        ("script", SCRIPT, true),
-        (
-            "look",
-            "Render real pixels: frames, sample, contact_sheet, waveform, panel, effect_lab \
-             (each image comes back as a handle; args.view: true attaches them at once); \
-             effect_lab {effectId, parameterSets, backdrop}; \
-             view (args.images: handles) attaches stored images.",
+/// What each of Aero's Powermove tools does, for the model. The tools and
+/// their ops come from [`crate::agent_surface`]: the MCP agent tools' Aero
+/// counterparts and Aero's own.
+fn describe(tool: &str) -> (&'static str, bool) {
+    match tool {
+        "script" => (SCRIPT, true),
+        "look" => (
+            "Render real pixels: frames (the composition), panel (a live panel capture), effect_lab \
+             {effectId, parameterSets, backdrop} (each image comes back as a handle; args.view: true \
+             attaches them at once); view (args.images: handles) attaches stored images. Media samples, \
+             contact sheets, waveforms and transcripts are pm calls in a script.",
             false,
         ),
-        (
-            "export",
-            "Deliver: video (MP4 or ProRes; jobId to keep waiting), status (jobId), captions (layerId: SRT or VTT text).",
+        "export" => (
+            "status (jobId): a background export a script started with pm.export.video.",
+            false,
+        ),
+        "undo" => (
+            "session takes back every edit this turn made; extension reverts one extension change set this turn published (changeSetId).",
             true,
         ),
-        (
-            "files",
-            "Access extension stage: list, grep, read, edit, write, discard.",
-            true,
-        ),
-        (
-            "extension",
-            "List, check, publish, fork, rebase or remove an extension.",
-            true,
-        ),
-        (
-            "panel",
-            "Open, read, interact, capture, begin or build a native panel.",
-            true,
-        ),
-        (
-            "undo",
-            "Restore the session's edits or one extension change set.",
-            true,
-        ),
-        (
-            "docs",
+        "docs" => (
             "List topics or read an API-pack topic or sample by name; topic types returns the pm API overview.",
             false,
         ),
-        (
-            "plan",
+        "files" => (
+            "The session's extension stage: list, grep, read, edit, write, discard, and check (compile and activate a staged package without publishing it). Publish with pm.extensions.publish in a script.",
+            true,
+        ),
+        "plan" => (
             "List, add or verify a task whose check determines completion.",
             true,
         ),
-        (
-            "review",
+        "review" => (
             "Send result, captures and rubric to an independent reviewer.",
             false,
         ),
-    ]
-    .into_iter()
-    .filter(|(name, _, _)| {
-        access != Access::Editor || ["script", "look", "docs", "export"].contains(name)
-    })
-    .map(|(name, description, writes)| Tool {
-        name,
-        description,
-        input_schema_json: INPUT_SCHEMA,
-        idempotent: !writes,
-        writes,
-    })
-    .collect();
+        other => unreachable!("agent_surface names {other} without a description"),
+    }
+}
+
+fn tools(access: Access) -> Vec<Tool<'static>> {
+    let mut all: Vec<Tool<'static>> = crate::agent_surface::aero_tools()
+        .into_iter()
+        .filter(|name| access != Access::Editor || ["script", "look", "docs"].contains(name))
+        .map(|name| {
+            let (description, writes) = describe(name);
+            Tool {
+                name,
+                description,
+                input_schema_json: INPUT_SCHEMA,
+                idempotent: !writes,
+                writes,
+            }
+        })
+        .collect();
     all.extend(coding::coding_tools(access));
     all
 }
@@ -1844,6 +1836,208 @@ mod limits_tests {
     /// inline base64 images near the 4 MiB ceiling) reopens cleanly with
     /// image_store = true, checkpoints its old tail before the retry prompt
     /// starts, and completes a heavy follow-up turn.
+    /// A thread from before Aero edited only through scripts: its history
+    /// calls `edit`, which Aero no longer has. The thread continues: the
+    /// historical call goes back to the model as it was, a new `edit` call
+    /// comes back as a failed tool result (never reaching Powermove), and
+    /// the turn ends normally.
+    #[test]
+    fn a_thread_whose_history_calls_edit_continues_and_a_new_edit_call_fails_plainly() {
+        if !pm_aero_core::available() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("pm-aero-old-edit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let scope = dir.join("session");
+        let workspace = dir.join("work");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let edit = json!({"op":"commands","revision":1,"args":{"commands":[
+            {"type":"set_layer","target":"keeper","patch":{"name":"Old edit"}}]}});
+
+        // The old thread: `edit` was one of Aero's tools and it renamed a layer.
+        {
+            let folder = SessionFolder::open(&scope).unwrap();
+            let writer = JournalWriter::start(folder).unwrap();
+            let (tx, calls) = mpsc::channel();
+            let tool = [Tool {
+                name: "edit",
+                description: "Edit the project.",
+                input_schema_json: INPUT_SCHEMA,
+                idempotent: false,
+                writes: true,
+            }];
+            let model = Model::fake({
+                let n = Arc::new(AtomicUsize::new(0));
+                let edit = edit.clone();
+                move |_| {
+                    if n.fetch_add(1, Ordering::SeqCst) == 0 {
+                        Reply::Tool {
+                            name: "edit".into(),
+                            args: edit.clone(),
+                        }
+                    } else {
+                        Reply::Text("Renamed it.".into())
+                    }
+                }
+            });
+            let mut runtime = Runtime::create(
+                &Config {
+                    model: "fake/model",
+                    endpoint_url: model.endpoint(),
+                    home: scope.to_str().unwrap(),
+                    workspace_root: scope.to_str().unwrap(),
+                    tools: &tool,
+                    ..Config::default()
+                },
+                Arc::new(Mailbox {
+                    calls: tx,
+                    journal: writer.clone(),
+                }),
+            )
+            .unwrap();
+            writer.bind(runtime.remote());
+            let open_req = runtime
+                .open(&OpenArgs {
+                    session_id: "old-edit",
+                    inputs_durable: true,
+                    image_store: true,
+                    ..OpenArgs::default()
+                })
+                .unwrap();
+            let deadline = Instant::now() + Duration::from_secs(30);
+            wait_open(&mut runtime, &model, open_req, ("fake/model", ""), deadline).unwrap();
+            let _ = runtime.prompt("Rename the layer", "old-1").unwrap();
+            let remote = runtime.remote();
+            let mut ended = None;
+            while Instant::now() < deadline && ended.is_none() {
+                if let Some(fetch) = runtime.fetches.take().unwrap() {
+                    if fetch.purpose == pm_aero_core::Purpose::Catalog {
+                        model::catalog(&model, remote, fetch.fetch, fetch.url, "fake/model", "");
+                    } else {
+                        let (id, url, body) =
+                            (fetch.fetch, fetch.url.to_owned(), fetch.body.to_vec());
+                        let headers: Vec<_> = fetch
+                            .headers()
+                            .map(|(k, v)| (k.to_owned(), v.to_owned()))
+                            .collect();
+                        let m = model.clone();
+                        thread::spawn(move || {
+                            model::deliver(&m, remote, id, &url, &headers, &body)
+                        });
+                    }
+                }
+                for cb in calls.try_iter() {
+                    match cb {
+                        Callback::Tool(call) => {
+                            answer_tool(
+                                call,
+                                r#"{"revision":2,"results":[{"ok":true}]}"#,
+                                &[],
+                                false,
+                            )
+                            .unwrap();
+                        }
+                        Callback::Hook(q) => answer_hook(q, HookAnswer::Allow).unwrap(),
+                    }
+                }
+                for event in runtime.events.drain().unwrap() {
+                    if let pm_aero_core::Event::TurnEnd { reason, .. } = event {
+                        ended = Some(reason);
+                    }
+                }
+                wait_ready(&runtime);
+            }
+            assert_eq!(ended, Some(StopReason::EndTurn), "the old turn finished");
+            runtime.close();
+            writer.stop();
+        }
+
+        // Today's Aero continues it. Powermove never sees an `edit` call.
+        struct ScriptOnly;
+        impl Session for ScriptOnly {
+            fn context(&mut self) -> Result<Value, String> {
+                Ok(json!({"composition":{"revision":2},"layers":[]}))
+            }
+            fn call(
+                &mut self,
+                tool: &str,
+                input: &str,
+                _: &mut dyn FnMut(&str) -> bool,
+            ) -> Result<ToolResult, String> {
+                let op = serde_json::from_str::<Value>(input).unwrap_or_default()["op"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned();
+                assert!(
+                    crate::agent_surface::aero_lists(tool, &op),
+                    "{tool} {op} reached Powermove"
+                );
+                Ok(ToolResult::text("{}"))
+            }
+            fn failures(&mut self) -> Vec<Failure> {
+                vec![]
+            }
+            fn finish(&mut self) -> Result<(), String> {
+                Ok(())
+            }
+        }
+        let step = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let requests = seen.clone();
+        let handle = start(
+            aero_request("old-2", "Rename it again", workspace),
+            "old-edit".into(),
+            scope.clone(),
+            Options {
+                model: Model::fake(move |body| {
+                    requests
+                        .lock()
+                        .unwrap()
+                        .push(String::from_utf8_lossy(body).into_owned());
+                    if step.fetch_add(1, Ordering::SeqCst) == 0 {
+                        Reply::Tool {
+                            name: "edit".into(),
+                            args: json!({"op":"commands","revision":2,"args":{"commands":[]}}),
+                        }
+                    } else {
+                        Reply::Text("Continued the old thread.".into())
+                    }
+                }),
+                skip_gate: true,
+                ..Options::development()
+            },
+            |_| Ok(Box::new(ScriptOnly)),
+        );
+        match finish_run(handle) {
+            RunResult::Success { text, .. } => assert_eq!(text, "Continued the old thread."),
+            RunResult::Failure { error, .. } => panic!("the old thread broke: {error}"),
+        }
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 2, "{seen:?}");
+        // The first request replays the historical call and its result, and
+        // lists no edit tool.
+        let first: Value = serde_json::from_str(&seen[0]).unwrap();
+        let listed = first["tools"].to_string();
+        assert!(
+            listed.contains("\"script\"") && !listed.contains("\"edit\""),
+            "{listed}"
+        );
+        assert!(
+            seen[0].contains("Old edit"),
+            "the historical edit call is gone"
+        );
+        // The second carries the new call's failure as its tool result: the
+        // core answers a tool it doesn't have itself; the instructions name
+        // script as the only way to edit.
+        assert!(
+            seen[1].contains(r#""toolName":"edit","output":{"type":"error-text","value":"Unsupported tool: edit"}"#),
+            "{}",
+            seen[1]
+        );
+        assert!(seen[1].contains("There is no edit tool"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn legacy_uncheckpointed_inline_image_session_compacts_on_reopen_and_accepts_retry() {
         if !pm_aero_core::available() {
@@ -2522,7 +2716,7 @@ mod limits_tests {
         }
         // Editor (read-only) matches Claude Code EDITOR_TOOLS (Skill, Agent, Task + questions)
         // and blocks shell, fs, web, and external MCP.
-        for allowed_in_editor in ["script", "look", "export", "docs", "ask_user_question", "agent", "skill"] {
+        for allowed_in_editor in ["script", "look", "docs", "ask_user_question", "agent", "skill"] {
             assert!(
                 editor.contains(&allowed_in_editor),
                 "Aero Editor access missing {allowed_in_editor}"
@@ -2548,10 +2742,17 @@ mod limits_tests {
                 "permission(Editor, {blocked_in_editor}) must be Deny"
             );
         }
-        // Powermove tools stay alongside coding tools in Project and Computer.
-        for pm_tool in ["script", "look", "export", "files", "extension", "panel", "undo", "docs", "plan", "review"] {
-            assert!(project.contains(&pm_tool), "Aero Project missing Powermove tool {pm_tool}");
-            assert!(computer.contains(&pm_tool), "Aero Computer missing Powermove tool {pm_tool}");
+        // Powermove tools (the MCP agent tools' counterparts and Aero's own)
+        // stay alongside coding tools in Project and Computer.
+        for pm_tool in crate::agent_surface::aero_tools() {
+            assert!(
+                project.contains(&pm_tool),
+                "Aero Project missing Powermove tool {pm_tool}"
+            );
+            assert!(
+                computer.contains(&pm_tool),
+                "Aero Computer missing Powermove tool {pm_tool}"
+            );
         }
         // Shared instructions + Aero addendum state Aero has a shell and coding tools.
         let instr = instructions(false);

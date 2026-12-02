@@ -684,11 +684,14 @@ pub(super) fn demo(bytes: &[u8]) -> Reply {
         && let Some(revision) = context["composition"]["revision"].as_u64()
         && let Some(id) = context["layers"][0]["id"].as_str()
     {
+        let script = format!(
+            "await pm.layers.set(pm.ids.layer({}), {{ name: \"Aero demo edit\" }});",
+            json!(id)
+        );
         return Reply::Tool {
-            name: "edit".into(),
-            args: json!({"op":"commands","revision":revision,
-            "args":{"label":"Aero demo edit","commands":[{"type":"set_layer","target":id,
-            "patch":{"name":"Aero demo edit"}}]}}),
+            name: "script".into(),
+            args: json!({"op":"run","revision":revision,
+            "args":{"label":"Aero demo edit","script":script}}),
         };
     }
     Reply::Text("Aero is running on a fake model. Open a project with a layer and choose Project access to try the demo edit.".into())
