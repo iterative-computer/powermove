@@ -292,7 +292,13 @@ fn frames(
             start.map(|v| v - l.from),
             end.map(|v| v - l.from),
         )
-        .map_err(|e| if e.message.starts_with("Time ") { outside() } else { e })?
+        .map_err(|e| {
+            if e.message.starts_with("Time ") {
+                outside()
+            } else {
+                e
+            }
+        })?
         .into_iter()
         .map(|t| {
             let composition = round(l.from + t, 3);
@@ -741,7 +747,11 @@ pub fn run<E: EngineHook + ?Sized>(engine: &E, r: &MediaRequest) -> Result<ToolO
     // a music bed down reads the lower level (w188: it read the source's).
     if let Some(l) = &r.layer {
         let d = &l["d"];
-        let channel = if l["type"] == "audio" { &d["gain"] } else { &d["audioGain"] };
+        let channel = if l["type"] == "audio" {
+            &d["gain"]
+        } else {
+            &d["audioGain"]
+        };
         let animated = channel["kf"].as_array().is_some_and(|k| !k.is_empty())
             || channel["expr"].as_str().is_some_and(|e| !e.is_empty());
         let gain = channel.get("v").unwrap_or(channel).as_f64().unwrap_or(1.);

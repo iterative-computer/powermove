@@ -601,7 +601,10 @@ mod panel_build_tools_tests {
             message("create_project", json!({})),
             "Missing arguments.name: expected string of 1 to 120 characters"
         );
-        let recovery = message("open_project", json!({"projectId":"P1","recovery":"recover"}));
+        let recovery = message(
+            "open_project",
+            json!({"projectId":"P1","recovery":"recover"}),
+        );
         assert!(
             recovery.starts_with("Invalid arguments.recovery: expected {ticket, decision}"),
             "{recovery}"

@@ -513,7 +513,10 @@ fn transitions_take_dur_and_show_in_the_state() {
         json!({"commands":[{"type":"set_transition","layer":"next","edge":"in","pairedWith":"clip",
             "transition":{"type":"crossfade","dur":0.5}}]}),
     ));
-    let state = ok(s.call("get_project_state", json!({"layerId":"next","propertyLimit":1})));
+    let state = ok(s.call(
+        "get_project_state",
+        json!({"layerId":"next","propertyLimit":1}),
+    ));
     let shown = &state["layers"][0]["transitions"]["in"];
     assert_eq!(shown["type"], "crossfade", "{state}");
     assert_eq!(shown["dur"], 0.5, "{state}");
