@@ -3336,6 +3336,9 @@ impl Submission {
             sync();
             drawable.present();
             objc2_quartz_core::CATransaction::commit();
+            // This thread has no run loop: the implicit transaction a layer
+            // change opened here would hold the one above until it ends.
+            objc2_quartz_core::CATransaction::flush();
         }
     }
     pub fn complete(&self) -> Result<()> {
