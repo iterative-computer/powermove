@@ -577,7 +577,10 @@ fn the_pipeline_matches_rendering_and_converting_each_frame() {
             convert::Chroma::Filtered,
         )
         .unwrap();
-        assert!(out.frames[n as usize] == input, "frame {n}");
+        assert!(
+            pm_export::gpu_convert::planes_within_tol(&out.frames[n as usize], &input, 1),
+            "frame {n} differed by more than 1 code from CPU reference"
+        );
     }
 }
 

@@ -212,6 +212,9 @@ pub struct VerifyReport {
     pub content_light: Option<crate::convert::FrameLight>,
     /// Whether VideoToolbox reported a hardware encoder.
     pub hardware_encoder: Option<bool>,
+    /// Whether frames reached the encoder through the zero-copy GPU
+    /// `CVPixelBuffer` (`IOSurface`) encoder-input pass.
+    pub gpu_encoder_input: bool,
     /// Bytes delivered (every file of a PNG sequence).
     pub bytes: u64,
     /// The mixed sound's levels, for an export job with sound.
@@ -687,6 +690,7 @@ pub fn examine(
         dolby_vision: visual.dolby_vision,
         content_light: None,
         hardware_encoder: None,
+        gpu_encoder_input: false,
         bytes: 0,
         mix: None,
     };

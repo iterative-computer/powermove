@@ -242,8 +242,14 @@ holds at most eight alpha values per 4×4 pixels, so a soft edge changes.
 
 ## Open items
 
-- The GPU encoder-input pass (pm-render) is not part of this lane; `convert.rs` is
-  the reference it must match bit for bit, including the dither tile.
+- The GPU encoder-input pass (`pm-export/src/gpu_convert/`) now runs on macOS Metal
+  for all five VideoToolbox formats (`420v`, `x420`, `v0a8`, `v216`, `y416`), writing
+  directly into pooled `IOSurface`-backed `CVPixelBuffer` planes (with a compact GPU
+  readback path for test sinks and fallback). `convert.rs` remains the f64 CPU
+  reference: the GPU f32 pass guarantees 0-code exactness on output-grid values,
+  neutral chroma, alpha, untouched footage pass-through, and whole-vs-banded
+  determinism, and ≤ 1 code on continuous values (excluding isolated pixels within
+  f32 rounding distance of the SDR codable-range boundary).
 - HEVC, WebM (libvpx), and PNG sequences are not implemented in `pm-export` yet.
 - `.github/workflows/release.yml` does not build FFmpeg; `dist:release` now fails
   until the workflow runs `build.sh` (or restores a cached build) before it.

@@ -1216,6 +1216,7 @@ pub fn verify_webm(
         dolby_vision: None,
         content_light: None,
         hardware_encoder: Some(false),
+        gpu_encoder_input: false,
         bytes: 0,
         mix: None,
     })

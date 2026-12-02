@@ -27,6 +27,8 @@ pub mod convert;
 pub mod dither;
 pub mod evidence;
 #[cfg(all(feature = "engine", target_os = "macos"))]
+pub mod gpu_convert;
+#[cfg(all(feature = "engine", target_os = "macos"))]
 pub mod gpu_time;
 pub mod hdr;
 pub mod mp4box;
@@ -141,6 +143,29 @@ impl Sink for OutputSink {
             OutputSink::Webm(s) => s.video_owned(index, input),
             OutputSink::Software(s) => s.video_owned(index, input),
             OutputSink::Png(s) => s.video(index, &input),
+        }
+    }
+
+    #[cfg(all(feature = "engine", target_os = "macos"))]
+    fn pixel_buffer_pool(&self) -> Option<crate::mac::pixbuf::PoolHandle> {
+        match self {
+            OutputSink::VideoToolbox(s) => s.pixel_buffer_pool(),
+            _ => None,
+        }
+    }
+
+    #[cfg(all(feature = "engine", target_os = "macos"))]
+    fn video_pixel_buffer(
+        &mut self,
+        index: u64,
+        buffer: crate::mac::pixbuf::PixelBuffer,
+        light: Option<crate::convert::FrameLight>,
+    ) -> Result<(), Error> {
+        match self {
+            OutputSink::VideoToolbox(s) => s.video_pixel_buffer(index, buffer, light),
+            _ => Err(Error::Encode(
+                "this sink does not accept direct CVPixelBuffer input".into(),
+            )),
         }
     }
 

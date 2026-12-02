@@ -2067,6 +2067,20 @@ impl<S: pm_export::Sink> pm_export::Sink for FencedSink<S> {
         self.hold()?;
         self.inner.video_owned(index, input)
     }
+    #[cfg(target_os = "macos")]
+    fn pixel_buffer_pool(&self) -> Option<pm_export::mac::pixbuf::PoolHandle> {
+        self.inner.pixel_buffer_pool()
+    }
+    #[cfg(target_os = "macos")]
+    fn video_pixel_buffer(
+        &mut self,
+        index: u64,
+        buffer: pm_export::mac::pixbuf::PixelBuffer,
+        light: Option<pm_export::convert::FrameLight>,
+    ) -> std::result::Result<(), pm_export::Error> {
+        self.hold()?;
+        self.inner.video_pixel_buffer(index, buffer, light)
+    }
     fn audio(&mut self, interleaved: &[f32]) -> std::result::Result<(), pm_export::Error> {
         self.inner.audio(interleaved)
     }

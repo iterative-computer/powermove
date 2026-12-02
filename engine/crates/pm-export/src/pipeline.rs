@@ -22,6 +22,24 @@ pub trait Sink {
     fn video_owned(&mut self, index: u64, input: EncoderInput) -> Result<(), Error> {
         self.video(index, &input)
     }
+    /// Cloneable handle to a `CVPixelBufferPool` when the sink accepts
+    /// GPU-written zero-copy `CVPixelBuffer`s directly (macOS VideoToolbox).
+    #[cfg(all(feature = "engine", target_os = "macos"))]
+    fn pixel_buffer_pool(&self) -> Option<crate::mac::pixbuf::PoolHandle> {
+        None
+    }
+    /// Delivers a GPU-converted `CVPixelBuffer` directly without CPU pixel copy.
+    #[cfg(all(feature = "engine", target_os = "macos"))]
+    fn video_pixel_buffer(
+        &mut self,
+        _index: u64,
+        _buffer: crate::mac::pixbuf::PixelBuffer,
+        _light: Option<crate::convert::FrameLight>,
+    ) -> Result<(), Error> {
+        Err(Error::Encode(
+            "this sink does not accept direct CVPixelBuffer input".into(),
+        ))
+    }
     /// Interleaved f32 PCM at the spec's sample rate.
     fn audio(&mut self, interleaved: &[f32]) -> Result<(), Error>;
     /// The next frame is late (the render waits on a busy viewer or an
@@ -244,6 +262,51 @@ impl<S: Sink> Pipeline<S> {
             ));
         }
         self.sink.video(index, input)?;
+        self.next += 1;
+        Ok(())
+    }
+
+    /// [`Pipeline::push_encoder_input`] taking ownership of `input`.
+    pub fn push_encoder_input_owned(&mut self, input: EncoderInput) -> Result<(), Error> {
+        let index = self.admit()?;
+        input.validate()?;
+        if input.format != self.spec.input_format()
+            || input.width != self.spec.width
+            || input.height != self.spec.height
+        {
+            return Err(Error::InvalidFrame(
+                "encoder input format or size does not match the export".into(),
+            ));
+        }
+        self.sink.video_owned(index, input)?;
+        self.next += 1;
+        Ok(())
+    }
+
+    /// Cloneable `CVPixelBufferPool` handle when the sink accepts GPU-written
+    /// zero-copy buffers directly.
+    #[cfg(all(feature = "engine", target_os = "macos"))]
+    pub fn pixel_buffer_pool(&self) -> Option<crate::mac::pixbuf::PoolHandle> {
+        self.sink.pixel_buffer_pool()
+    }
+
+    /// Delivers a GPU-converted `CVPixelBuffer` directly without CPU readback.
+    #[cfg(all(feature = "engine", target_os = "macos"))]
+    pub fn push_pixel_buffer(
+        &mut self,
+        buffer: crate::mac::pixbuf::PixelBuffer,
+        light: Option<crate::convert::FrameLight>,
+    ) -> Result<(), Error> {
+        let index = self.admit()?;
+        if buffer.format() != self.spec.input_format().code()
+            || buffer.width() != self.spec.width as usize
+            || buffer.height() != self.spec.height as usize
+        {
+            return Err(Error::InvalidFrame(
+                "pixel buffer format or size does not match the export".into(),
+            ));
+        }
+        self.sink.video_pixel_buffer(index, buffer, light)?;
         self.next += 1;
         Ok(())
     }

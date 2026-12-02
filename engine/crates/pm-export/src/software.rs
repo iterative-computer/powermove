@@ -1012,6 +1012,7 @@ fn probe_and_verify(
         dolby_vision,
         content_light: None,
         hardware_encoder: Some(false),
+        gpu_encoder_input: false,
         bytes: fs::metadata(path).map_err(io)?.len(),
         mix: None,
     })

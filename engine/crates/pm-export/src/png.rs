@@ -394,6 +394,7 @@ impl Sink for PngSink {
             dolby_vision: None,
             content_light: None,
             hardware_encoder: None,
+            gpu_encoder_input: false,
             bytes,
             mix: None,
         };
