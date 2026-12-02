@@ -72,6 +72,14 @@ fn registry_types_match_the_live_registry_including_an_extension_effect() {
             .contains("Amount · % · 0–100 · default 40")
     );
     assert!(!elsewhere.declarations.contains("filmHalation"));
+    // Caption style overrides are typed from the caption engine's defaults.
+    assert!(
+        here.declarations
+            .contains("placement?: \"bottom\" | \"middle\" | \"top\";")
+    );
+    assert!(here.declarations.contains("boxColor?: Color;"));
+    assert!(here.declarations.contains("maxLines?: number;"));
+    assert!(here.declarations.contains("\"c.audioGain\""));
     let rows = here.data["effects"].as_array().unwrap();
     let row = rows.iter().find(|r| r["id"] == "filmHalation").unwrap();
     assert_eq!(row["extension"], true);

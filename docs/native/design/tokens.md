@@ -157,7 +157,11 @@ Every token needs a role sentence in `crates/design/tests/spec.rs`.
 | `metrics.field_menu_width` | Field menu width | 300 | 300 | 300 | 300 |
 | `metrics.form_row` | Minimum Settings row height | 40 | 40 | 40 | 40 |
 | `metrics.gap` | Gap between panels and to the window edge | 6 | 6 | 6 | 6 |
+| `metrics.gizmo_frame_opacity` | Transform box hairline and anchor opacity | 0.88 | 0.88 | 1 | 1 |
+| `metrics.gizmo_halo` | Transform box hairline and anchor shadow opacity | 0.45 | 0.45 | 0.7 | 0.7 |
+| `metrics.gizmo_halo_radius` | Transform box hairline and anchor shadow blur | 1 | 1 | 1 | 1 |
 | `metrics.gizmo_handle` | Transform handle and path vertex square | 7 | 7 | 7 | 7 |
+| `metrics.gizmo_hover_opacity` | Viewer hover outline opacity | 0.5 | 0.5 | 0.7 | 0.7 |
 | `metrics.gizmo_keyline` | Gizmo stroke and keyline width over the image | 1 | 1 | 1 | 1 |
 | `metrics.grade_field` | Room for a colour wheel master's number beside its strip | 72 | 72 | 72 | 72 |
 | `metrics.grade_pair` | Least width of two colour wheels side by side on their plates | 254 | 254 | 254 | 254 |
@@ -211,6 +215,7 @@ Every token needs a role sentence in `crates/design/tests/spec.rs`.
 | `metrics.popover_radius` | Corner of popovers Powermove frames itself (agent popover) | 16 | 16 | 16 | 16 |
 | `metrics.popover_width` | Default popover width | 260 | 260 | 260 | 260 |
 | `metrics.property_row` | Timeline property sub-row | 28 | 28 | 28 | 28 |
+| `metrics.rotate_reach` | Turn zone past a transform box corner | 14 | 14 | 14 | 14 |
 | `metrics.rotation_stem` | Rotation handle stem length | 18 | 18 | 18 | 18 |
 | `metrics.row` | Inspector and list row height | 28 | 28 | 28 | 28 |
 | `metrics.ruler` | Timeline ruler height | 24 | 24 | 24 | 24 |
@@ -252,6 +257,16 @@ Every token needs a role sentence in `crates/design/tests/spec.rs`.
 | `metrics.toolbar_title_line` | Document title line height | 14 | 14 | 14 | 14 |
 | `metrics.toolbar_title_width` | Document title slot width | 160 | 160 | 160 | 160 |
 | `metrics.track_row` | Timeline layer row | 30 | 30 | 30 | 30 |
+| `metrics.transform_anchor` | Transform box anchor ring | 5 | 5 | 5 | 5 |
+| `metrics.transform_handle` | Transform handle square | 6 | 6 | 6 | 6 |
+| `metrics.transform_handle_blur` | Transform handle shadow blur | 1.5 | 1.5 | 1.5 | 1.5 |
+| `metrics.transform_handle_blur_hover` | Transform handle shadow blur under the pointer | 2.5 | 2.5 | 2.5 | 2.5 |
+| `metrics.transform_handle_drop` | Transform handle shadow drop | 0.5 | 0.5 | 0.5 | 0.5 |
+| `metrics.transform_handle_edge` | Transform handle edge opacity | 0.2 | 0.2 | 0.45 | 0.45 |
+| `metrics.transform_handle_hover` | Transform handle under the pointer | 7.5 | 7.5 | 7.5 | 7.5 |
+| `metrics.transform_handle_radius` | Transform handle corner radius | 1.25 | 1.25 | 1.25 | 1.25 |
+| `metrics.transform_handle_shadow` | Transform handle shadow opacity | 0.32 | 0.32 | 0.32 | 0.32 |
+| `metrics.transform_handle_shadow_hover` | Transform handle shadow opacity under the pointer | 0.5 | 0.5 | 0.5 | 0.5 |
 | `metrics.tree_indent` | Indent per outline level | 16 | 16 | 16 | 16 |
 | `metrics.value_column` | Least width of an inspector row's value column | 128 | 128 | 128 | 128 |
 | `metrics.value_column_most` | Most width of a capped inspector row's value column (Effect Controls) | 240 | 240 | 240 | 240 |

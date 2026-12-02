@@ -533,6 +533,8 @@
   const wave = (r) => ({
     // A clip's silences in composition time; an asset's in source time.
     silences: (r.compositionSilences ?? r.silences ?? []).map((s) => [s[0], s[1]]),
+    integratedLufs: r.loudness?.integratedLufs ?? null,
+    loudnessRangeLu: r.loudness?.loudnessRangeLu ?? null,
     peakDb: r.loudness?.peakDb ?? null,
     clipping: !!r.loudness?.clipping,
     raw: r,

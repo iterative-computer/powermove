@@ -380,6 +380,7 @@ pub fn install(entity: &Entity<Controller>, cx: &mut App) {
                     v.update_builtins(cx);
                 }
                 v.tell_presented(status.frame.as_ref());
+                v.settle_gizmos(status.frame.as_ref());
                 v.watch_still(status.frame.as_ref(), cx);
                 // The front window's restored project is on screen: the
                 // other restored windows open theirs now.

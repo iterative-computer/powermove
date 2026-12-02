@@ -381,7 +381,10 @@ pub struct AgentSpeech {
     /// and a finished transcript answers the next page and keeps cuts off
     /// its words.
     transcripts: Mutex<Vec<Heard>>,
-    captions: Mutex<HashMap<String, Arc<CaptionJob>>>,
+    /// Each caption job with the call that started it: a later call with
+    /// only `{jobId}` (as the tool tells agents to make) finishes it with
+    /// the style, label and composition it was asked for.
+    captions: Mutex<HashMap<String, (Arc<CaptionJob>, Value)>>,
 }
 impl AgentSpeech {
     pub fn new(kernel: KernelHandle, profile: PathBuf) -> Arc<Self> {
@@ -559,7 +562,7 @@ impl pm_mcp::services::Speech for AgentSpeech {
         )
     }
     fn captions(&self, frozen: &FrozenProject, args: &Value, owner: u32) -> Result<Value> {
-        let wait = |id: &str, job: &Arc<CaptionJob>| -> Result<Value> {
+        let wait = |id: &str, job: &Arc<CaptionJob>, started: &Value| -> Result<Value> {
             match job.wait(wait_limit(args, CAPTIONS_WAIT)) {
                 None => Ok(
                     json!({"jobId":id,"status":"running","progress":job.progress(),
@@ -585,38 +588,42 @@ impl pm_mcp::services::Speech for AgentSpeech {
                             if let Some(language) = &language {
                                 command["language"] = json!(language);
                             }
-                            if let Some(style) = args["style"].as_str() {
+                            if let Some(style) = started["style"].as_str() {
                                 command["style"] = json!({"preset":style});
                             }
-                            Ok(
-                                json!({"status":"done","command":command,"cues":count,"language":language}),
-                            )
+                            let mut done = json!({"status":"done","command":command,"cues":count,"language":language});
+                            for key in ["label", "compositionId"] {
+                                if let Some(value) = started.get(key) {
+                                    done[key] = value.clone();
+                                }
+                            }
+                            Ok(done)
                         }
                     }
                 }
             }
         };
         if let Some(id) = args["jobId"].as_str().filter(|s| !s.is_empty()) {
-            let job = self
+            let (job, started) = self
                 .captions
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .get(id)
-                .filter(|j| j.owner == owner)
+                .filter(|(j, _)| j.owner == owner)
                 .cloned()
                 .ok_or_else(|| {
                     Error::invalid(format!(
                         "Unknown caption job {id}. Start one with generate_captions {{ layerIds }}."
                     ))
                 })?;
-            return wait(id, &job);
+            return wait(id, &job, &started);
         }
         if let Some((id, _)) = self
             .captions
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .iter()
-            .find(|(_, j)| j.owner == owner)
+            .find(|(_, (j, _))| j.owner == owner)
         {
             return Err(Error::invalid(format!(
                 "Captions are already being generated (jobId {id}). Call generate_captions with {{ \"jobId\": \"{id}\" }} to keep waiting."
@@ -644,6 +651,12 @@ impl pm_mcp::services::Speech for AgentSpeech {
             return Err(model_required("time each word"));
         }
         let profile = self.profile.clone();
+        let mut started = json!({});
+        for key in ["style", "label", "compositionId"] {
+            if let Some(value) = args.get(key).filter(|v| !v.is_null()) {
+                started[key] = value.clone();
+            }
+        }
         let job = Job::start(owner, move |job| {
             let progress = job.clone();
             captions_generate::generate(
@@ -658,13 +671,51 @@ impl pm_mcp::services::Speech for AgentSpeech {
         self.captions
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(id.clone(), job.clone());
-        wait(&id, &job)
+            .insert(id.clone(), (job.clone(), started.clone()));
+        wait(&id, &job, &started)
     }
 }
 
 #[cfg(test)]
 mod tests {
+    /// A caption job that outlasts its first call is finished by a call with
+    /// only `{jobId}`, as the tool says to make it, and still gets the style,
+    /// label and composition its first call asked for (w188: `boxed` came
+    /// back `classic`).
+    #[test]
+    fn a_caption_job_finished_by_its_job_id_keeps_what_it_was_asked_for() {
+        use pm_mcp::services::Speech;
+        let actor = pm_kernel::KernelActor::spawn(Default::default());
+        let speech = AgentSpeech::new(actor.handle(), std::path::PathBuf::new());
+        let job = Job::start(7, |_| {
+            Ok(captions_generate::Outcome::Captions {
+                cues: json!([{"start":0.5,"end":1.5,"text":"Hello there."}]),
+                count: 1,
+                language: Some("en".into()),
+                name: "talk.mp4 Captions".into(),
+            })
+        });
+        let started = json!({"style":"boxed","label":"Captions","compositionId":"cutdown"});
+        speech
+            .captions
+            .lock()
+            .unwrap()
+            .insert("captions1".into(), (job, started));
+        let frozen = FrozenProject {
+            project_id: "p".into(),
+            document_id: 0,
+            revision: 0,
+            project: json!({}),
+        };
+        let done = speech
+            .captions(&frozen, &json!({"jobId":"captions1"}), 7)
+            .unwrap();
+        assert_eq!(done["status"], "done");
+        assert_eq!(done["command"]["style"], json!({"preset":"boxed"}));
+        assert_eq!(done["label"], "Captions");
+        assert_eq!(done["compositionId"], "cutdown");
+        actor.shutdown();
+    }
     #[test]
     fn a_scripts_call_waits_at_most_what_the_session_gives_it() {
         let most = Duration::from_secs(80);

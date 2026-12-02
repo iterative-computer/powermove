@@ -264,6 +264,22 @@ fn frames(
     let start = a["start"].as_f64();
     let end = a["end"].as_f64();
     if let Some(l) = &source.layer {
+        let outside = || {
+            Error::invalid(format!(
+                "A time is outside the clip. For layerId, times are composition seconds: “{}” plays from {}s to {}s.",
+                l.name,
+                round(l.from, 3),
+                round(l.from + l.duration, 3)
+            ))
+        };
+        // A composition time before the clip is refused, not read as
+        // seconds from its end once shifted below zero.
+        if times
+            .iter()
+            .any(|t| *t >= 0. && (*t < l.from - 1e-6 || *t > l.from + l.duration + 1e-6))
+        {
+            return Err(outside());
+        }
         let local = times
             .iter()
             .map(|t| if *t < 0. { *t } else { *t - l.from })
@@ -275,7 +291,14 @@ fn frames(
             count,
             start.map(|v| v - l.from),
             end.map(|v| v - l.from),
-        )?
+        )
+        .map_err(|e| {
+            if e.message.starts_with("Time ") {
+                outside()
+            } else {
+                e
+            }
+        })?
         .into_iter()
         .map(|t| {
             let composition = round(l.from + t, 3);
@@ -719,6 +742,31 @@ pub fn run<E: EngineHook + ?Sized>(engine: &E, r: &MediaRequest) -> Result<ToolO
     })?;
     let mut loudness = wave.loudness;
     clean(&mut loudness);
+    // A clip's levels are what it plays: its own gain (an audio layer's
+    // gain, a video layer's audioGain) is applied, so an agent that turned
+    // a music bed down reads the lower level (w188: it read the source's).
+    if let Some(l) = &r.layer {
+        let d = &l["d"];
+        let channel = if l["type"] == "audio" {
+            &d["gain"]
+        } else {
+            &d["audioGain"]
+        };
+        let animated = channel["kf"].as_array().is_some_and(|k| !k.is_empty())
+            || channel["expr"].as_str().is_some_and(|e| !e.is_empty());
+        let gain = channel.get("v").unwrap_or(channel).as_f64().unwrap_or(1.);
+        if animated {
+            loudness["note"] = json!("The clip's gain is animated; levels are before it.");
+        } else if (gain - 1.).abs() > 1e-6 {
+            let db = 20. * gain.max(1e-6).log10();
+            for key in ["integratedLufs", "peakDb"] {
+                if let Some(v) = loudness[key].as_f64() {
+                    loudness[key] = json!(round(v + db, 1));
+                }
+            }
+            loudness["clipGainDb"] = json!(round(db, 1));
+        }
+    }
     let silent = wave.silences.iter().map(|s| s[1] - s[0]).sum::<f64>();
     let mut result = json!({"asset":asset(&source),"window":{"start":from,"end":to},"silence":{"thresholdDb":threshold,"minDuration":min},"loudness":loudness,"silentSeconds":round(silent,2),"silences":wave.silences.iter().take(300).collect::<Vec<_>>()});
     if wave.silences.len() > 300 {
@@ -843,10 +891,78 @@ mod clip_tests {
                 .collect::<Vec<_>>(),
             vec![(3., 5.), (5., 6.), (9., 8.)]
         );
+        // A clip-relative time is answered with where the clip plays (w188).
+        let before = frames(&source, 30., 30., &json!({"times":[1]}), 3)
+            .err()
+            .unwrap()
+            .message;
+        assert_eq!(
+            before,
+            "A time is outside the clip. For layerId, times are composition seconds: “Clip” plays from 5s to 9s."
+        );
         let samples = &source.layer.unwrap().samples;
         assert_eq!(to_source(samples, 6.), Some(5.));
         assert_eq!(to_source(samples, 8.), Some(9.));
         assert_eq!(to_comp(samples, 7.), Some(7.));
         assert_eq!(to_comp(samples, 8.), Some(7.5));
+    }
+
+    struct Bed;
+    impl EngineHook for Bed {
+        fn capture(&self, _: &crate::CaptureRequest) -> Result<Value> {
+            unreachable!()
+        }
+        fn resolve_media(&self, r: &MediaRequest) -> Result<MediaSource> {
+            Ok(MediaSource {
+                asset: r.asset.clone().unwrap(),
+                duration: Some(30.),
+                proxy: false,
+                layer: None,
+            })
+        }
+        fn probe(&self, _: &MediaRequest, _: &MediaSource) -> Result<Probe> {
+            Ok(Probe {
+                format: None,
+                duration: Some(30.),
+                start: 0.,
+                bitrate_kbps: None,
+                video: vec![],
+                audio: vec![json!({"channels":2})],
+                other_streams: 0,
+            })
+        }
+        fn waveform(&self, _: &WaveformRequest) -> Result<Waveform> {
+            Ok(Waveform {
+                loudness: json!({"integratedLufs":-27.8,"peakDb":-17.5,"clipping":false}),
+                silences: vec![],
+                image: None,
+            })
+        }
+    }
+
+    /// A music bed an agent turned down to 0.25 reads 12 dB quieter as a
+    /// clip (w188: it read the source's −27.8 LUFS after the change).
+    #[test]
+    fn a_clip_reads_its_level_after_its_own_gain() {
+        let project = json!({"id":"p","compId":"c","w":640,"h":360,"fps":30,"dur":20,"comps":{},
+            "assets":{"m":{"id":"m","kind":"audio","dur":30}},
+            "layers":[{"id":"bed","type":"audio","name":"Music","from":0,"dur":20,"p":{},
+                "d":{"asset":"m","trim":{"v":0,"kf":[],"expr":null},"gain":{"v":0.25,"kf":[],"expr":null}}}]});
+        let r = MediaRequest {
+            operation: MediaOperation::Waveform,
+            snapshot: FrozenProject {
+                project_id: "p".into(),
+                document_id: 1,
+                revision: 0,
+                project: project.clone(),
+            },
+            arguments: json!({"image":false}),
+            asset: Some(project["assets"]["m"].clone()),
+            layer: Some(project["layers"][0].clone()),
+        };
+        let loudness = run(&Bed, &r).unwrap().value["loudness"].clone();
+        assert_eq!(loudness["integratedLufs"], -39.8);
+        assert_eq!(loudness["peakDb"], -29.5);
+        assert_eq!(loudness["clipGainDb"], -12.0);
     }
 }

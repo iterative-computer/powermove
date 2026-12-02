@@ -102,9 +102,9 @@ declare namespace pm {
     function trim(clip: LayerId, edges: { start?: Seconds; end?: Seconds }): Promise<void>;
     /** Change which part of the source plays, without moving the clip. */
     function slip(clip: LayerId, sourceIn: Seconds): Promise<void>;
-    /** Constant speed (2 = twice as fast); the clip's source range is kept, so its length changes. */
+    /** Constant speed (2 = twice as fast) of a video clip; its source range is kept, so its length changes and later clips don't move. A clip with its own sound can't be retimed (audio has no speed): cut instead, or separate and drop its sound. */
     function speed(clip: LayerId, speed: number): Promise<void>;
-    /** Place an imported asset as a new clip; returns its layer. */
+    /** Place an imported asset as a new clip fitted to the composition (scale 100 = fitted; 177.8 fills 9:16 from 16:9); returns its layer. */
     function insert(asset: MediaId, options?: { at?: Seconds; sourceIn?: Seconds; duration?: Seconds }): Promise<LayerId>;
     /** Move clips: `at` places the earliest start, `delta` shifts them. */
     function move(clips: LayerId | readonly LayerId[], to: { at: Seconds } | { delta: Seconds }): Promise<void>;
@@ -213,11 +213,11 @@ declare namespace pm {
   namespace media {
     /** The project's media with ids, kind, duration, status and where each is used. */
     function list(): Promise<MediaAsset[]>;
-    /** Import a file (video, audio, image, SVG, model, LUT) and, unless `place: false`, place it as a clip at `at`. */
+    /** Import a file (video, audio, image, SVG, model, LUT) and, unless `place: false`, place it as a clip at `at`. A placed clip larger than the composition plays at its own pixels (a crop); pm.timeline.insert fits it instead. */
     function add(path: string, options?: { at?: Seconds; place?: boolean; svg?: "editable" | "image"; sequenceFps?: number }): Promise<ImportResult>;
     /** Container, bitrate, codecs, size, rate, alpha, audio channels. Runs in parallel with other reads. */
     function probe(source: MediaSource): Promise<MediaProbe>;
-    /** Silent ranges, the peak level and clipping. Runs in parallel with other reads. */
+    /** Silent ranges, integrated loudness (LUFS), loudness range, peak and clipping. Runs in parallel with other reads. */
     function waveform(source: MediaSource, options?: { start?: Seconds; end?: Seconds; silenceThresholdDb?: number; minSilence?: Seconds }): Promise<Waveform>;
     /** Transcribe speech on this Mac (words with times). For a clip, times are composition seconds. Runs in parallel with other reads. */
     function transcribe(source: MediaSource, options?: { start?: Seconds; end?: Seconds; language?: string }): Promise<Transcript>;
@@ -230,9 +230,9 @@ declare namespace pm {
 
   // #topic audio
   namespace audio {
-    /** A clip's gain (1 = unity, 0.5 ≈ −6 dB) and fades in seconds. */
+    /** A clip's gain (linear: 1 = unity, 0.5 ≈ −6 dB, up to 4) and, on audio layers or separated sound, fades in seconds. */
     function set(clip: LayerId, options: { gain?: number; fadeIn?: Seconds; fadeOut?: Seconds }): Promise<void>;
-    /** Peak level and clipping of a clip or asset (same as pm.media.waveform). */
+    /** Loudness (LUFS), range, peak and clipping of a clip or asset (same as pm.media.waveform). */
     function loudness(source: MediaSource): Promise<Waveform>;
   }
 
@@ -393,7 +393,7 @@ interface Word { text: string; start: Seconds; end: Seconds }
 interface CutResult { removed: Seconds; cuts: number; clips: LayerId[]; duration: Seconds }
 interface TextOptions extends TextPatch { name?: string; start?: Seconds; duration?: Seconds; x?: number; y?: number }
 interface TextPatch { text?: string; font?: string; weight?: number; size?: number; color?: Color; align?: "left" | "center" | "right"; italic?: boolean; tracking?: number; leading?: number; boxWidth?: number }
-type CaptionStyleInput = CaptionPreset | { preset?: CaptionPreset; [override: string]: Json | undefined };
+type CaptionStyleInput = CaptionPreset | CaptionStyle;
 interface CueInput { start: Seconds; end: Seconds; text: string }
 interface Cue { id: CueId; start: Seconds; end: Seconds; text: string }
 type CaptionEdit =
@@ -408,8 +408,8 @@ interface MediaAsset { id: MediaId; name: string; kind: string; duration: Second
 type MediaSource = { asset: MediaId } | { clip: LayerId };
 interface ImportResult { asset: MediaId; layer: LayerId | null }
 interface MediaProbe { duration: Seconds; container: string; bitrateKbps: number | null; video: { codec: string; width: number; height: number; fps: number; alpha: boolean } | null; audio: { codec: string; channels: number; sampleRate: number } | null; raw: JsonObject }
-/** Silent ranges (a clip's in composition seconds), the peak level in dBFS and whether it clips. */
-interface Waveform { silences: [Seconds, Seconds][]; peakDb: number | null; clipping: boolean; raw: JsonObject }
+/** Silent ranges (a clip's in composition seconds), BS.1770 integrated loudness (LUFS) and loudness range (LU) of the window (after the clip's gain), the peak in dBFS and whether it clips. */
+interface Waveform { silences: [Seconds, Seconds][]; integratedLufs: number | null; loudnessRangeLu: number | null; peakDb: number | null; clipping: boolean; raw: JsonObject }
 interface Transcript { text: string; words: Word[]; segments: { start: Seconds; end: Seconds; text: string; words: Word[] }[]; language: string | null }
 interface Marker { time: Seconds; name: string }
 interface ExportResult { status: string; path: string | null; [key: string]: Json }

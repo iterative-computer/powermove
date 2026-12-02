@@ -1477,6 +1477,7 @@ impl GizmoSurface {
             stroke: Some(color),
             width,
             under,
+            halo: None,
         };
         let tip = |shape: Shape, p: [f64; 2], color: [f32; 4]| Mark {
             shape,
@@ -1486,6 +1487,7 @@ impl GizmoSurface {
             stroke: Some(super::MARK_DARK),
             width: m.gizmo_keyline,
             under: false,
+            halo: None,
         };
         let axis_width = 2. * m.gizmo_keyline;
         let mut push = |a: [f64; 2], b: [f64; 2], color: [f32; 4]| {

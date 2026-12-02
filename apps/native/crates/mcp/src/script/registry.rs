@@ -332,6 +332,7 @@ pub fn generate(state: &StateSnapshot, project: Option<&str>) -> Registry {
         .values()
         .flat_map(|channels| channels.keys().map(String::as_str))
         .filter(|path| !NOT_ANIMATABLE.contains(path))
+        .chain(EXTRA_CHANNELS.iter().copied())
         .collect();
     paths.sort();
     paths.dedup();
@@ -352,6 +353,7 @@ pub fn generate(state: &StateSnapshot, project: Option<&str>) -> Registry {
         "type CaptionPreset = {};",
         union(captions.iter().copied())
     );
+    let _ = writeln!(d, "{}", caption_style());
     let eases: Vec<&str> = catalog["easePresets"]
         .as_object()
         .into_iter()
@@ -379,6 +381,10 @@ pub fn generate(state: &StateSnapshot, project: Option<&str>) -> Registry {
     }
 }
 
+/// Channels a layer gains when first set, so not in the type defaults: a
+/// clip's own sound level (linear, 1 is unity; 0–4).
+const EXTRA_CHANNELS: &[&str] = &["c.audioGain"];
+
 /// Content channels that hold structure, not an animatable value.
 const NOT_ANIMATABLE: &[&str] = &[
     "c.asset",
@@ -391,16 +397,55 @@ const NOT_ANIMATABLE: &[&str] = &[
     "c.font",
     "c.embeddedAudio",
 ];
-/// The caption presets' own descriptions (the Captions panel shows them).
-fn caption_look(id: &str) -> String {
+fn caption_styles() -> &'static Value {
     static STYLES: std::sync::OnceLock<Value> = std::sync::OnceLock::new();
-    let styles = STYLES.get_or_init(|| {
+    STYLES.get_or_init(|| {
         serde_json::from_str(include_str!(
             "../../../../../../engine/crates/pm-captions/src/styles.json"
         ))
         .expect("caption styles")
-    });
-    styles["presets"]
+    })
+}
+
+/// Caption style keys with a closed set of values (the caption engine's own).
+const CAPTION_CHOICES: &[(&str, &str)] = &[
+    ("placement", r#""bottom" | "middle" | "top""#),
+    ("align", r#""left" | "center" | "right""#),
+    ("textCase", r#""original" | "upper" | "lower""#),
+    ("wordAnimation", r#""none" | "pop" | "fade""#),
+    ("preset", r#"CaptionPreset | "custom""#),
+];
+
+/// `interface CaptionStyle`: every key of the caption engine's default
+/// style, typed from its value (colours as Color), defaults in JSDoc.
+fn caption_style() -> String {
+    let mut out = String::from(
+        "/** Caption style overrides (with or without a preset); defaults shown. */\ninterface CaptionStyle {\n",
+    );
+    for (key, value) in caption_styles()["default"]
+        .as_object()
+        .into_iter()
+        .flatten()
+    {
+        let ty = CAPTION_CHOICES
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, t)| (*t).to_owned())
+            .unwrap_or_else(|| match value {
+                Value::Bool(_) => "boolean".into(),
+                Value::Number(_) => "number".into(),
+                Value::String(s) if s.starts_with('#') => "Color".into(),
+                _ => "string".into(),
+            });
+        let _ = writeln!(out, "  /** default {value} */\n  {key}?: {ty};");
+    }
+    out.push('}');
+    out
+}
+
+/// The caption presets' own descriptions (the Captions panel shows them).
+fn caption_look(id: &str) -> String {
+    caption_styles()["presets"]
         .as_array()
         .into_iter()
         .flatten()

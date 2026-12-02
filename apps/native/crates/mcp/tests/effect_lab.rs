@@ -161,7 +161,7 @@ fn a_wrong_backdrop_is_refused_with_the_shapes_it_takes() {
     // An object naming a variant gets that variant's own error.
     assert_eq!(
         refused(json!({"type":"composition"})),
-        "Missing arguments.backdrop.compositionId"
+        "Missing arguments.backdrop.compositionId: expected string of 1 to 128 characters"
     );
     let color = refused(json!({"type":"solid","color":"red"}));
     assert!(

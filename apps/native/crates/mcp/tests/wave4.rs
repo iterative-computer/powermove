@@ -216,9 +216,23 @@ fn whole_batch_cleaning_matches_tag_before_any_semantics_or_revision_admission()
         json!([{"type":"create_section","section":{"layers":[],"__proto__":{"secret":"drop"},"constructor":"drop","prototype":"drop","keep":true}}]),
         json!([{"type":"set_property","preserveHandEdits":null},{"type":"replace_keyframes","keyframes":[],"preserveHandEdits":false}]),
     ];
-    for raw in cases {
+    // Where the tag silently dropped a field or answered an unknown type
+    // with the generic refusal, native names what is wrong and what is
+    // valid (w188: a misspelt `params` applied an effect with every default).
+    let named = [
+        (5, "Unknown command type \"not-a-command\" at index 0. No commands were applied."),
+        (10, "Unknown command type \"bad\" at index 1. No commands were applied."),
+        (11, "add_layer at index 0 has no field ignored. No commands were applied."),
+    ];
+    for (index, raw) in cases.into_iter().enumerate() {
+        let cleaned = pm_mcp::commands::clean_commands(raw.as_array().unwrap());
+        if let Some((_, start)) = named.iter().find(|(i, _)| *i == index) {
+            let message = cleaned.err().expect("refused").message;
+            assert!(message.starts_with(start), "{message}");
+            continue;
+        }
         let expected = clean_oracle(raw.clone());
-        match pm_mcp::commands::clean_commands(raw.as_array().unwrap()) {
+        match cleaned {
             Ok(actual) => assert_eq!(json!(actual), expected["commands"]),
             Err(error) => assert_eq!(error.message, expected["error"]),
         }
@@ -242,11 +256,13 @@ fn whole_batch_cleaning_matches_tag_before_any_semantics_or_revision_admission()
     foreign
         .dispatch("finish_session", &json!({"commit":true}))
         .unwrap();
+    // Cleaning still answers before the stale revision does.
     let raw = json!([{"type":"set_property","target":"missing"},{"type":"bad"}]);
-    let expected = clean_oracle(raw.clone());
-    assert_eq!(
-        session.call("apply_commands", json!({"commands":raw}))["content"][0]["text"],
-        expected["error"]
+    let refused = session.call("apply_commands", json!({"commands":raw}));
+    let text = refused["content"][0]["text"].as_str().unwrap();
+    assert!(
+        text.starts_with("Unknown command type \"bad\" at index 1. No commands were applied."),
+        "{text}"
     );
     // A well-formed command is still fenced by the unrefreshed revision.
     assert_eq!(

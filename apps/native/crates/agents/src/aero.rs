@@ -196,9 +196,7 @@ fn tools(access: Access) -> Vec<Tool<'static>> {
             "look",
             "Render real pixels: frames, sample, contact_sheet, waveform, panel, effect_lab \
              (each image comes back as a handle; args.view: true attaches them at once); \
-             effect_lab args {effectId, width, height, parameterSets: [{key: value}], \
-             backdrop: {type: \"composition\", compositionId, time} for the footage, or solid {color}, \
-             checker {tileSize, colors}, gradient {colors}, image {path}}; \
+             effect_lab {effectId, parameterSets, backdrop}; \
              view (args.images: handles) attaches stored images.",
             false,
         ),
@@ -214,7 +212,7 @@ fn tools(access: Access) -> Vec<Tool<'static>> {
         ),
         (
             "extension",
-            "List installed extensions, or check, publish, fork, rebase or remove one (files list shows the stage).",
+            "List, check, publish, fork, rebase or remove an extension.",
             true,
         ),
         (

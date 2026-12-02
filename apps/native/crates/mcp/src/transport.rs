@@ -314,27 +314,32 @@ impl<T: ToolConnection> Rpc<T> {
     }
 }
 pub(crate) fn line(reader: &mut impl BufRead) -> std::io::Result<Option<Vec<u8>>> {
-    line_up_to(reader, MAX_LINE, "MCP request exceeds 2 MiB")
+    line_within(reader, MAX_LINE, "MCP request exceeds 2 MiB")
 }
-/// A reply from the app's own host: renders and contact sheets come back as
-/// images, so a reply may be far larger than a client's request.
-pub(crate) const MAX_REPLY: usize = 64 * 1024 * 1024;
-fn line_up_to(
+/// The host's replies carry images (render_frames, contact sheets, panel
+/// captures) and are bounded by the tools that make them, not by the 2 MiB
+/// request cap: two 960 px renders overflowed it, and the bridge then dropped
+/// the agent's session.
+pub(crate) const MAX_REPLY: usize = 256 * 1024 * 1024;
+pub(crate) fn reply_line(reader: &mut impl BufRead) -> std::io::Result<Option<Vec<u8>>> {
+    line_within(reader, MAX_REPLY, "MCP reply exceeds 256 MiB")
+}
+fn line_within(
     reader: &mut impl BufRead,
-    max: usize,
-    refusal: &str,
+    limit: usize,
+    too_long: &str,
 ) -> std::io::Result<Option<Vec<u8>>> {
     let mut bytes = vec![];
     let n = reader
-        .take((max + 1) as u64)
+        .take((limit + 1) as u64)
         .read_until(b'\n', &mut bytes)?;
     if n == 0 {
         return Ok(None);
     }
-    if bytes.len() > max {
+    if bytes.len() > limit {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
-            refusal.to_owned(),
+            too_long.to_owned(),
         ));
     }
     Ok(Some(bytes))
@@ -1175,11 +1180,11 @@ impl Bridge {
         let outcome = (|| {
             let (stream, reader) = self.channel.as_mut().expect("connected channel");
             write_json(stream, &request)?;
-            let reply = line_up_to(reader, MAX_REPLY, "MCP reply exceeds 64 MiB")?;
-            let response: Value = serde_json::from_slice(&reply.ok_or_else(|| {
-                Error::invalid("MCP host disconnected; inspect before repeating edits")
-            })?)
-            .map_err(|_| Error::invalid("Invalid MCP response"))?;
+            let response: Value =
+                serde_json::from_slice(&reply_line(reader)?.ok_or_else(|| {
+                    Error::invalid("MCP host disconnected; inspect before repeating edits")
+                })?)
+                .map_err(|_| Error::invalid("Invalid MCP response"))?;
             if response["id"] != id {
                 return Err(Error::invalid("MCP response id mismatch"));
             }
@@ -1316,22 +1321,45 @@ mod teardown_tests {
         assert_eq!(bridge.list().unwrap(), json!({"ok":true}));
         worker.join().unwrap();
     }
-}
-
-#[cfg(test)]
-mod line_tests {
-    use super::*;
-
-    /// A client's request stays under 2 MiB; the host's reply (a contact
-    /// sheet's image) may be larger and still reaches the client.
+    /// A reply larger than the 2 MiB request cap (two 960 px frames from
+    /// render_frames) reaches the agent, and the bridge keeps its channel
+    /// and session (w188: it was refused as "MCP request exceeds 2 MiB" and
+    /// the agent's next call had no session).
     #[test]
-    fn replies_from_the_host_may_be_larger_than_requests() {
-        let big = format!("{}\n", "x".repeat(3 * 1024 * 1024));
-        let refused = line(&mut std::io::Cursor::new(big.clone())).unwrap_err();
-        assert_eq!(refused.to_string(), "MCP request exceeds 2 MiB");
-        let read = line_up_to(&mut std::io::Cursor::new(big), MAX_REPLY, "too big")
-            .unwrap()
+    fn a_reply_with_large_images_reaches_the_agent_on_the_same_session() {
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let address = listener.local_addr().unwrap();
+        let image = "A".repeat(3 * 1024 * 1024);
+        let sent = image.clone();
+        let worker = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            for result in [
+                json!({"content":[{"type":"image","data":sent,"mimeType":"image/png"}]}),
+                json!({"ok":true}),
+            ] {
+                let request: Value =
+                    serde_json::from_slice(&line(&mut reader).unwrap().unwrap()).unwrap();
+                write_json(&mut stream, &json!({"id":request["id"],"result":result})).unwrap();
+            }
+        });
+        let stream = Stream::Tcp(TcpStream::connect(address).unwrap());
+        let reader = BufReader::new(stream.try_clone().unwrap());
+        let mut bridge = Bridge {
+            profile: PathBuf::new(),
+            agent_run: None,
+            channel: Some((stream, reader)),
+            next: 1,
+        };
+        let frames = bridge
+            .invoke("render_frames", json!({"times":[10,64],"width":960}))
             .unwrap();
-        assert_eq!(read.len(), 3 * 1024 * 1024 + 1);
+        assert_eq!(
+            frames["content"][0]["data"].as_str().unwrap().len(),
+            image.len()
+        );
+        assert!(bridge.channel.is_some());
+        assert_eq!(bridge.list().unwrap(), json!({"ok":true}));
+        worker.join().unwrap();
     }
 }

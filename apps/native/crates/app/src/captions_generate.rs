@@ -35,6 +35,8 @@ pub struct Target {
     pub linear: Option<(f64, f64)>,
     /// The composition it plays in (None: the open one).
     pub comp: Option<String>,
+    /// That composition's width over its height.
+    pub aspect: f64,
 }
 fn animated(v: &Value) -> bool {
     v.is_object()
@@ -49,6 +51,8 @@ fn number(v: &Value, fallback: f64) -> f64 {
 }
 /// The captionable clips among `ids` (audio or video with media).
 pub fn targets(comp: &Value, ids: &[String]) -> Vec<Target> {
+    let aspect =
+        comp["w"].as_f64().unwrap_or(16.) / comp["h"].as_f64().filter(|h| *h > 0.).unwrap_or(9.);
     comp["layers"]
         .as_array()
         .into_iter()
@@ -72,9 +76,26 @@ pub fn targets(comp: &Value, ids: &[String]) -> Vec<Target> {
                 dur: l["dur"].as_f64().unwrap_or(0.).max(0.),
                 linear: (!varying).then(|| (number(&d["trim"], 0.), speed)),
                 comp: None,
+                aspect,
             }
         })
         .collect()
+}
+/// Readable cues for the frame they play in: a vertical video takes short
+/// lines (its captions wrapped to five lines across a face at the 16:9
+/// line length, w188), a square one medium ones.
+pub fn segment_options(aspect: f64) -> SegmentOptions {
+    let max_chars_per_line = if aspect <= 0.8 {
+        20
+    } else if aspect < 1.2 {
+        30
+    } else {
+        42
+    };
+    SegmentOptions {
+        max_chars_per_line,
+        ..SegmentOptions::default()
+    }
 }
 /// The open composition as wire JSON and its id.
 pub fn open_comp(published: &Published) -> Option<(String, Value)> {
@@ -238,7 +259,8 @@ pub fn generate(
         return Ok(Outcome::Empty);
     }
     heard.sort_by(|a, b| a.start.total_cmp(&b.start));
-    let cues = segment_words(&heard, SegmentOptions::default(), &mut || {
+    let aspect = targets.first().map_or(16. / 9., |t| t.aspect);
+    let cues = segment_words(&heard, segment_options(aspect), &mut || {
         pm_kernel::new_id("cue")
     });
     let name = match targets {
@@ -577,5 +599,34 @@ mod tests {
         assert_eq!(found[0].index, 0);
         assert_eq!(found[1].linear, None);
         assert!(targets(&comp, &["b".into()]).is_empty());
+    }
+    /// A vertical composition's captions are cut for short lines: w188's
+    /// TikTok cut wrapped a 16:9-length cue to five lines across a face.
+    #[test]
+    fn a_vertical_composition_gets_short_caption_lines() {
+        let text = "Well, I do wonder, you know, when it's, I don't know if you actually \
+            put head to pillow when you're in space";
+        let words: Vec<CaptionWord> = text
+            .split_whitespace()
+            .enumerate()
+            .map(|(i, t)| CaptionWord {
+                text: t.into(),
+                start: i as f64 * 0.3,
+                end: i as f64 * 0.3 + 0.25,
+            })
+            .collect();
+        let comp = json!({"w":1080,"h":1920,"layers":[
+            {"id":"a","type":"video","name":"Talk","from":0,"dur":10,"d":{"asset":"m1"}}]});
+        let found = targets(&comp, &["a".into()]);
+        let cues = segment_words(&words, segment_options(found[0].aspect), &mut || "c".into());
+        assert!(cues.len() >= 3, "{cues:?}");
+        for cue in &cues {
+            assert!(
+                pm_captions::display_length(&cue.text) <= 2 * 20 + 20 / 8,
+                "{}",
+                cue.text
+            );
+        }
+        assert_eq!(segment_options(16. / 9.), SegmentOptions::default());
     }
 }
