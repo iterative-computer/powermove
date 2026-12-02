@@ -106,6 +106,9 @@ export interface Row {
   error?: string;
   action?: string;
   actionLabel?: string;
+  /** A download under way beside its action (a runtime's first download):
+   *  0–1, or null while the total is unknown or it verifies and installs. */
+  progress?: number | null;
   profileKey?: string;
   // Native Bindings leases are supplied by the host, never invented by a panel.
   binding?: string;
