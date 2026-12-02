@@ -999,9 +999,12 @@ impl McpSession {
         });
         if needs_definitions && let Some(engine) = host.engine.clone() {
             let view = host.view(&id)?;
+            // A fence's end clears its target composition: the edit keeps it.
+            let composition = host.composition.clone();
             drop(host);
             engine.prepare_definitions(&id, view.document, view.revision)?;
             host = Automation::fenced(&shared, session.document)?;
+            host.composition = composition;
             assert_project(session, &host, &id)?;
         }
         if ["get_project_state", "get_timeline", "list_media"].contains(&name) {
@@ -1777,7 +1780,9 @@ impl McpSession {
         if full && view.is_some() {
             result["project"] = json_value(&input);
         }
-        result["instructions"] = json!("Use get_project_state for detailed or paged reads, and tools/list for API docs.");
+        result["instructions"] = json!(
+            "Read with run_script (TypeScript against the typed pm API; run_script types:[\"overview\"] lists every function) and look with render_frames."
+        );
         let workspace = if !has_workspace {
             None
         } else {

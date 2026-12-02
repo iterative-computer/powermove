@@ -2665,6 +2665,36 @@ fn locked_library_attach_reports_clean_user_facing_message() {
     first.shutdown();
 }
 
+/// An effect added by a script inside another composition lands there.
+#[test]
+fn a_script_adds_an_effect_inside_another_composition() {
+    // With the engine connected, adding an effect loads definitions between
+    // two fences: the edit still lands in the composition the script uses.
+    let f = Fixture::new();
+    let _jobs = crate::mcp_services::connect_engine(
+        &f.tools,
+        Default::default(),
+        Default::default(),
+    )
+    .unwrap();
+    let mut connection = f.connection();
+    connection
+        .invoke(
+            "start_session",
+            json!({"prompt":"Script","access":"project","context":"project"}),
+        )
+        .unwrap();
+    let ran = connection
+        .invoke(
+            "run_script",
+            json!({"script":"const v = await pm.compositions.add({ name: 'Vertical', width: 1080, height: 1920 });\npm.compositions.use(v);\nconst s = await pm.layers.add('solid', { name: 'Plate' });\nawait pm.effects.add(s, 'blur', { amount: 4 });\nreturn (await pm.effects.on(s)).map((e) => e.effect);"}),
+        )
+        .unwrap();
+    assert_eq!(ran["isError"], false, "{ran}");
+    let out: Value = serde_json::from_str(ran["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(out["value"], json!(["blur"]), "{out}");
+}
+
 /// A running script holds no project fence: opening or closing a project
 /// (an exclusive operation) waits at most for one of its calls.
 #[test]
