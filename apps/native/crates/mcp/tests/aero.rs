@@ -486,28 +486,24 @@ fn a_streamed_provider_error_never_reaches_the_panel_trace_or_session_files() {
 #[test]
 fn stale_revisions_and_read_access_leave_the_project_untouched() {
     let fixture = Fixture::new();
-    let data = json!({"op":"commands","revision":fixture.revision + 1,"args":{"commands":[
-        {"type":"set_layer","target":"keeper","patch":{"name":"Wrong"}}
-    ]}})
-    .to_string();
+    let wrong = json!([{"type":"set_layer","target":"keeper","patch":{"name":"Wrong"}}]);
+    let data = edit_script(Some(fixture.revision + 1), wrong.clone());
     let mut tools = fixture.tools(Access::Project);
-    assert!(
-        tools
-            .call("edit", &data, &mut |_| false)
-            .unwrap_err()
-            .to_string()
-            .contains("changed")
-    );
+    let stale = tools
+        .call("script", &data, &mut |_| false)
+        .unwrap_err()
+        .to_string();
+    assert!(stale.contains("changed"), "{stale}");
     tools.finish().unwrap();
     let path = fixture.profile.path().join("direct");
     std::fs::remove_dir_all(path).unwrap();
     let mut read = fixture.tools(Access::Editor);
-    assert!(
-        read.call("edit", &data, &mut |_| true)
-            .unwrap_err()
-            .to_string()
-            .contains("Access")
-    );
+    let data = edit_script(Some(fixture.revision), wrong);
+    let refused = read
+        .call("script", &data, &mut |_| true)
+        .unwrap_err()
+        .to_string();
+    assert!(refused.contains("Access"), "{refused}");
     assert_eq!(
         fixture
             .host
@@ -906,28 +902,30 @@ fn undo_once(fixture: &Fixture) {
 fn a_failed_edit_rolls_back_without_leaving_an_undo_entry() {
     let fixture = Fixture::new();
     let mut tools = fixture.tools(Access::Project);
-    let rename = |revision: u64, target: &str, name: &str| {
-        json!({"op":"commands","revision":revision,"args":{"commands":[
-            {"type":"set_layer","target":target,"patch":{"name":name}}
-        ]}})
-        .to_string()
-    };
     let renamed = tools
         .call(
-            "edit",
-            &rename(fixture.revision, "keeper", "Renamed"),
+            "script",
+            &rename(Some(fixture.revision), "keeper", "Renamed"),
             &mut |_| false,
         )
         .unwrap();
-    let revision = renamed["revision"].as_u64().unwrap();
+    assert_eq!(renamed["ok"], true, "{renamed}");
+    let revision = fixture
+        .host
+        .lock()
+        .unwrap()
+        .revision(&fixture.project)
+        .unwrap();
     // A batch whose second command fails applies nothing.
-    let failing = json!({"op":"commands","revision":revision,"args":{"commands":[
-        {"type":"set_layer","target":"keeper","patch":{"name":"Half applied"}},
-        {"type":"set_layer","target":"no-such-layer","patch":{"name":"Missing"}}
-    ]}})
-    .to_string();
+    let failing = script(
+        Some(revision),
+        r#"await pm.edit([
+  { type: "set_layer", target: "keeper", patch: { name: "Half applied" } },
+  { type: "set_layer", target: "no-such-layer", patch: { name: "Missing" } },
+] as unknown as Command[]);"#,
+    );
     let error = tools
-        .call("edit", &failing, &mut |_| false)
+        .call("script", &failing, &mut |_| false)
         .unwrap_err()
         .to_string();
     assert!(!error.is_empty());
@@ -1137,6 +1135,28 @@ impl pm_mcp::extensions::ExtensionHost for Extensions {
 
 fn args(op: &str, revision: Option<u64>, args: Value) -> String {
     json!({"op":op,"revision":revision,"args":args}).to_string()
+}
+
+/// A `script run` input: `body` planned on `revision`.
+fn script(revision: Option<u64>, body: &str) -> String {
+    args("run", revision, json!({ "script": body }))
+}
+
+/// A script that applies `commands` as they are, with no read first, so it
+/// edits at `revision`.
+fn edit_script(revision: Option<u64>, commands: Value) -> String {
+    script(
+        revision,
+        &format!("await pm.edit({commands} as unknown as Command[]);"),
+    )
+}
+
+/// A script that renames layer `target`.
+fn rename(revision: Option<u64>, target: &str, name: &str) -> String {
+    script(
+        revision,
+        &format!("await pm.layers.set(pm.ids.layer({target:?}), {{ name: {name:?} }});"),
+    )
 }
 
 fn write_extension(tools: &mut Tools, id: &str, source: &str) {
@@ -1385,7 +1405,7 @@ fn a_draft_survives_stop_after_a_compile_error_and_the_next_send() {
                 None,
                 json!({"path":"tint/index.ts","text":"export const draft = 'broken until fixed';"}),
             ),
-            2 => call("extension", "check", None, json!({"id":"tint"})),
+            2 => call("files", "check", None, json!({"id":"tint"})),
             _ => {
                 let _ = holding.lock().unwrap().send(());
                 Reply::Hold
@@ -1474,16 +1494,18 @@ fn undoing_a_publication_keeps_unrelated_drafts() {
     write_extension(&mut tools, "one", "export const one = 1;");
     let published = tools
         .call(
-            "extension",
-            &args(
-                "publish",
+            "script",
+            &script(
                 None,
-                json!({"extensions":[{"id":"one","action":"created","summary":"One"}]}),
+                r#"return await pm.extensions.publish({ extensions: [{ id: "one", action: "created", summary: "One" }] });"#,
             ),
             &mut |_| true,
         )
         .unwrap();
-    let change_set = published["changeSetId"].as_str().unwrap().to_owned();
+    let change_set = published["value"]["changeSetId"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{published}"))
+        .to_owned();
     write_extension(&mut tools, "two", "export const two = 'draft';");
     tools
         .call(
@@ -1505,26 +1527,29 @@ fn undoing_a_publication_keeps_unrelated_drafts() {
 fn session_undo_works_after_a_rejected_batch() {
     let fixture = Fixture::new();
     let mut tools = fixture.tools(Access::Project);
-    let renamed = tools
+    tools
         .call(
-            "edit",
-            &args(
-                "commands",
+            "script",
+            &edit_script(
                 Some(fixture.revision),
-                json!({"commands":[{"type":"set_layer","target":"keeper","patch":{"name":"Renamed"}}]}),
+                json!([{"type":"set_layer","target":"keeper","patch":{"name":"Renamed"}}]),
             ),
             &mut |_| false,
         )
         .unwrap();
-    let revision = renamed["revision"].as_u64().unwrap();
+    let revision = fixture
+        .host
+        .lock()
+        .unwrap()
+        .revision(&fixture.project)
+        .unwrap();
     assert!(
         tools
             .call(
-                "edit",
-                &args(
-                    "commands",
+                "script",
+                &edit_script(
                     Some(revision),
-                    json!({"commands":[{"type":"set_layer","target":"no-such-layer","patch":{"name":"x"}}]}),
+                    json!([{"type":"set_layer","target":"no-such-layer","patch":{"name":"x"}}]),
                 ),
                 &mut |_| false,
             )
@@ -1581,11 +1606,10 @@ fn session_undo_keeps_lone_surrogates_byte_for_byte() {
     let mut tools = fixture.tools_at(&scope, Access::Project);
     tools
         .call(
-            "edit",
-            &args(
-                "commands",
+            "script",
+            &edit_script(
                 Some(revision),
-                json!({"commands":[{"type":"set_layer","target":"keeper","patch":{"name":"Renamed"}}]}),
+                json!([{"type":"set_layer","target":"keeper","patch":{"name":"Renamed"}}]),
             ),
             &mut |_| false,
         )
@@ -1608,15 +1632,15 @@ fn closing_the_project_during_a_run_gives_a_conflict_not_a_panic() {
     let fixture = Fixture::new();
     let mut tools = fixture.tools(Access::Project);
     fixture.host.lock().unwrap().close_headless().unwrap();
-    let _ = tools.call("project", &args("summary", None, json!({})), &mut |_| false);
+    let _ = tools.call(
+        "script",
+        &script(None, "return await pm.project.state();"),
+        &mut |_| false,
+    );
     let error = tools
         .call(
-            "edit",
-            &args(
-                "commands",
-                Some(fixture.revision),
-                json!({"commands":[{"type":"set_layer","target":"keeper","patch":{"name":"x"}}]}),
-            ),
+            "script",
+            &rename(Some(fixture.revision), "keeper", "x"),
             &mut |_| false,
         )
         .unwrap_err();
@@ -2553,11 +2577,11 @@ fn a_fresh_prompt_forgets_what_the_last_turn_introduced() {
     let mut tools = fixture.tools(Access::Project);
     tools
         .call(
-            "edit",
-            &json!({"op":"commands","revision":fixture.revision,"args":{"commands":[
-                {"type":"set_property","target":"flub","path":"opacity","value":0}
-            ]}})
-            .to_string(),
+            "script",
+            &edit_script(
+                Some(fixture.revision),
+                json!([{"type":"set_property","target":"flub","path":"opacity","value":0}]),
+            ),
             &mut |_| false,
         )
         .unwrap();

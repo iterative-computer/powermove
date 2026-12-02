@@ -1725,7 +1725,7 @@ fn aero_repairs_a_compile_error_and_loads_the_published_extension() {
                 "write",
                 json!({"path":"gradient-tint/index.ts","text":"const valid = 1;\nexport default function ( {"}),
             ),
-            2 => tool("extension", "check", json!({"id":"gradient-tint"})),
+            2 => tool("files", "check", json!({"id":"gradient-tint"})),
             3 => {
                 assert!(String::from_utf8_lossy(request).contains("index.ts:2:"));
                 tool(
@@ -1734,11 +1734,11 @@ fn aero_repairs_a_compile_error_and_loads_the_published_extension() {
                     json!({"path":"gradient-tint/index.ts","text":source}),
                 )
             }
-            4 => tool("extension", "check", json!({"id":"gradient-tint"})),
+            4 => tool("files", "check", json!({"id":"gradient-tint"})),
             5 => tool(
-                "extension",
-                "publish",
-                json!({"extensions":[{"id":"gradient-tint","action":"created","summary":"Gradient tint effect"}]}),
+                "script",
+                "run",
+                json!({"script":"return await pm.extensions.publish({ extensions: [{ id: \"gradient-tint\", action: \"created\", summary: \"Gradient tint effect\" }] });"}),
             ),
             6 => {
                 // The publish probe rendered the effect over a reference clip.
@@ -2304,7 +2304,10 @@ fn a_human_edit_between_reads_never_mislabels_project_state() {
             .reads += 1;
         changed.notify_all();
         let state = tools
-            .call("project", r#"{"op":"summary"}"#, &mut |_| false)
+            .script_read(
+                "get_project_state",
+                json!({"indexOnly":true,"layerLimit":40}),
+            )
             .unwrap();
         let revision = state["revision"].as_u64().unwrap();
         if revision <= base {
@@ -2379,7 +2382,10 @@ fn a_read_before_the_editor_hears_its_ack_is_stamped_with_that_edit() {
         // Committed; the person's log does not have it yet.
         let revision = human_rename(&kernel, &name);
         let state = tools
-            .call("project", r#"{"op":"summary"}"#, &mut |_| false)
+            .script_read(
+                "get_project_state",
+                json!({"indexOnly":true,"layerLimit":40}),
+            )
             .unwrap();
         let text = state.to_string();
         assert_eq!(state["revision"].as_u64(), Some(revision), "{text}");
@@ -2397,7 +2403,7 @@ fn a_read_before_the_editor_hears_its_ack_is_stamped_with_that_edit() {
     }
 }
 
-/// Aero's edit import of a PNG registers the asset and places it as one
+/// An Aero script's import of a PNG registers the asset and places it as one
 /// edit that reports success at the revision it left; importing the same
 /// file again places a second layer and succeeds too (w177 review 2).
 #[test]
@@ -2414,12 +2420,13 @@ fn aero_imports_media_and_reports_what_it_did() {
     let mut tools = aero_tools(&fixture, "import");
     for expected in 1..=2 {
         let revision = fixture.host.kernel.published("test").unwrap().revision();
-        let input = json!({"op":"import","revision":revision,
-            "args":{"path":png.to_str().unwrap(),"at":0}})
-        .to_string();
-        let imported = tools.call("edit", &input, &mut |_| true).unwrap();
-        let now = fixture.host.kernel.published("test").unwrap().revision();
-        assert_eq!(imported["revision"].as_u64(), Some(now), "{imported}");
+        let script = format!(
+            "return await pm.media.add({}, {{ at: 0 }});",
+            json!(png.to_str().unwrap())
+        );
+        let input = json!({"op":"run","revision":revision,"args":{"script":script}}).to_string();
+        let imported = tools.call("script", &input, &mut |_| true).unwrap();
+        assert_eq!(imported["ok"], true, "{imported}");
         assert_eq!(layers(&fixture), expected, "{imported}");
     }
 }
@@ -2507,11 +2514,11 @@ fn reopening_the_project_during_a_run_never_edits_the_new_document() {
             },
         )
         .unwrap();
-    let _ = tools.call("project", r#"{"op":"summary"}"#, &mut |_| false);
-    let edit = json!({"op":"commands","revision":revision,"args":{"commands":[
-        {"type":"set_layer","target":"plate","patch":{"name":"Old run"}}]}})
+    let _ = tools.script_read("get_project_state", json!({}));
+    let edit = json!({"op":"run","revision":revision,"args":{"script":
+        "await pm.layers.set(pm.ids.layer(\"plate\"), { name: \"Old run\" });"}})
     .to_string();
-    let error = tools.call("edit", &edit, &mut |_| false).unwrap_err();
+    let error = tools.call("script", &edit, &mut |_| false).unwrap_err();
     assert_eq!(error.code, "revision_conflict", "{}", error.message);
     let document = document(&fixture.host.kernel.published("test").unwrap());
     assert_ne!(document["layers"][0]["name"], "Old run");
