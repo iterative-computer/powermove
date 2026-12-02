@@ -1176,7 +1176,7 @@ impl Controller {
     }
     /// The outline and handles: drawn by the app over the picture
     /// (`gizmo_layer`), on screen with the first picture of the revision
-    /// they show (`gizmo_revision`), never ahead of it.
+    /// they show (`gizmo_depicts`), never ahead of it.
     pub fn set_gizmos(
         &mut self,
         lines: Vec<OverlayLine>,
@@ -1190,7 +1190,11 @@ impl Controller {
         drop(host);
         self.gizmo_lock.attach(parent);
         self.gizmo_lock.draw(crate::gizmo_layer::Drawing {
-            revision: self.gizmo_revision.filter(|_| at.is_some()),
+            depicts: if at.is_some() {
+                self.gizmo_depicts
+            } else {
+                crate::gizmo_layer::Depicts::Now
+            },
             lines,
             marks: self.gizmo_marks.clone(),
             at,

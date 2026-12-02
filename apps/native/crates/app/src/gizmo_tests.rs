@@ -53,8 +53,10 @@ struct Recorder {
     svg_drop_point: Cell<Option<[f64; 2]>>,
     /// Where each outline was placed over the viewer.
     placements: RefCell<Vec<Option<crate::gizmo_layer::Placement>>>,
-    /// The document revision each outline shows (`Host::revision`).
-    revisions: RefCell<Vec<Option<u64>>>,
+    /// What each outline shows (`Host::depicts`).
+    depicts: RefCell<Vec<crate::gizmo_layer::Depicts>>,
+    /// The viewer's outline lock, fed as the app's viewer feeds it.
+    lock: crate::gizmo_layer::Lock,
     /// Focused group changes requested by double-clicking a group or empty canvas.
     focused_groups: RefCell<Vec<Option<String>>>,
 }
@@ -179,14 +181,32 @@ impl Host for Recording {
         at: Option<crate::gizmo_layer::Placement>,
         _: &mut App,
     ) {
+        self.0.lock.draw(crate::gizmo_layer::Drawing {
+            depicts: self
+                .0
+                .depicts
+                .borrow()
+                .last()
+                .copied()
+                .filter(|_| at.is_some())
+                .unwrap_or(crate::gizmo_layer::Depicts::Now),
+            lines: lines.clone(),
+            marks: vec![],
+            at,
+            scale: 2.,
+            since: std::time::Instant::now(),
+        });
         *self.0.lines.borrow_mut() = lines;
         self.0.placements.borrow_mut().push(at);
+    }
+    fn outline_lock(&self, _: &App) -> Option<crate::gizmo_layer::Lock> {
+        Some(self.0.lock.clone())
     }
     fn marks(&self, marks: Vec<crate::gizmo_layer::Mark>, _: &mut App) {
         *self.0.marks.borrow_mut() = marks;
     }
-    fn revision(&self, revision: Option<u64>, _: &mut App) {
-        self.0.revisions.borrow_mut().push(revision);
+    fn depicts(&self, depicts: crate::gizmo_layer::Depicts, _: &mut App) {
+        self.0.depicts.borrow_mut().push(depicts);
     }
     fn navigate(&self, change: Navigate, _: &mut App) {
         self.0.navigation.borrow_mut().push(change);
@@ -450,13 +470,17 @@ fn dragging_the_body_moves_the_layer_and_undo_restores_it(cx: &mut TestAppContex
     s.undo(cx);
     assert_eq!(s.pose().position, before.position);
 }
-/// A move's outline is drawn for the revision the kernel gave its step, so
-/// the viewer puts it on screen with that revision's picture: it never runs
-/// ahead of the layer it outlines (it did, by several frames, when it was
-/// drawn at the pointer before the kernel had the step).
+/// A move's outline follows the pointer as a drag step of its own: drawn as
+/// each move event lands, it goes on screen only with the picture of the
+/// revision the kernel gives that step, never before it (it ran ahead of the
+/// layer it outlines by several frames when it was put on screen at once).
 #[gpui::test]
-fn a_moves_outline_shows_the_revision_of_its_step(cx: &mut TestAppContext) {
+fn a_moves_outline_waits_for_the_picture_of_its_step(cx: &mut TestAppContext) {
+    use crate::gizmo_layer::Depicts;
     let mut s = stage(cx);
+    let lock = s.recorder.lock.clone();
+    let base = s.rig.kernel.published(PROJECT).unwrap().snapshot.revision;
+    lock.retired(base);
     let (body, ..) = s.points();
     let from = s.point_of([body[0] + 30., body[1] + 30.]);
     let first = |s: &Stage| s.recorder.lines.borrow()[0].ends;
@@ -466,10 +490,7 @@ fn a_moves_outline_shows_the_revision_of_its_step(cx: &mut TestAppContext) {
     let to = from + point(px(40.), px(-10.));
     s.vcx
         .simulate_mouse_move(to, MouseButton::Left, Modifiers::none());
-    // No settle: the kernel hasn't taken the step, so no picture shows it.
-    assert_eq!(first(&s), before, "the outline waits for its step");
-    let surface = s.surface.clone();
-    settle(cx, move |cx| surface.read_with(cx, |g, _| g.idle()));
+    // Drawn at the pointer before the kernel answers, as a step...
     let moved = first(&s);
     let comp = |n: f32, side: usize| f64::from(n) * [640., 360.][side];
     assert!(
@@ -480,8 +501,19 @@ fn a_moves_outline_shows_the_revision_of_its_step(cx: &mut TestAppContext) {
         (comp(moved[1], 1) - comp(before[1], 1) + 10.).abs() < 0.01,
         "{before:?} -> {moved:?}"
     );
+    assert!(matches!(s.recorder.depicts.borrow().last(), Some(Depicts::Step(_))));
+    // ...that no picture puts on screen before its answer.
+    let shown = lock.shown().len();
+    lock.presented(base + 100);
+    assert_eq!(lock.shown().len(), shown, "never ahead of the picture");
+    let surface = s.surface.clone();
+    settle(cx, move |cx| surface.read_with(cx, |g, _| g.idle()));
     let published = s.rig.kernel.published(PROJECT).unwrap().snapshot.revision;
-    assert_eq!(s.recorder.revisions.borrow().last(), Some(&Some(published)));
+    assert!(published > base);
+    lock.presented(published - 1);
+    assert_eq!(lock.shown().len(), shown, "an earlier picture keeps the earlier box");
+    lock.presented(published);
+    assert_eq!(lock.shown().last(), Some(&Some(published)));
     s.vcx
         .simulate_mouse_up(to, MouseButton::Left, Modifiers::none());
     let surface = s.surface.clone();
@@ -502,7 +534,10 @@ fn a_scales_box_shows_the_revision_it_was_read_from(cx: &mut TestAppContext) {
     settle(cx, move |cx| surface.read_with(cx, |g, _| g.idle()));
     s.refresh(cx);
     let published = s.rig.kernel.published(PROJECT).unwrap().snapshot.revision;
-    assert_eq!(s.recorder.revisions.borrow().last(), Some(&Some(published)));
+    assert_eq!(
+        s.recorder.depicts.borrow().last(),
+        Some(&crate::gizmo_layer::Depicts::Revision(published))
+    );
     s.vcx.simulate_mouse_up(
         at + point(px(30.), px(20.)),
         MouseButton::Left,
