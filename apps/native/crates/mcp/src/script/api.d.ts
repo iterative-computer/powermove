@@ -309,8 +309,8 @@ declare namespace pm {
     function inspectExtension(args: ToolArgs["inspect_creative_extension"]): Promise<JsonObject>;
   }
 
-  /** Apply typed edit commands as one batch (one Undo step with the rest of the script). */
-  function edit(commands: readonly Command[], label?: string): Promise<CommandResult[]>;
+  /** Apply typed edit commands as one batch (one Undo step with the rest of the script); `composition` edits a composition that isn't open. */
+  function edit(commands: readonly Command[], options?: { label?: string; composition?: CompositionId }): Promise<CommandResult[]>;
 }
 
 // #topic results

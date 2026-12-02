@@ -52,6 +52,11 @@ pub trait Session: Send {
     fn routed(&self, _tool: &str, _input: &str) -> Option<String> {
         None
     }
+    /// The call's row in a person's words when its name alone can't say it
+    /// ("Previewed the Color Wheels effect").
+    fn label(&self, _tool: &str, _input: &str) -> Option<String> {
+        None
+    }
 }
 
 /// Why the completion gate still fails. The person is told only `kind`,
@@ -182,7 +187,7 @@ const INPUT_SCHEMA: &str = r#"{"type":"object","properties":{"op":{"type":"strin
 
 /// Aero's primary tool: every read and edit is a TypeScript script against
 /// the typed `pm` API, checked before it runs.
-const SCRIPT: &str = "Read and edit the project by running one TypeScript script against the typed pm API (the same API Claude Code and Codex use): layers, timeline cuts and trims, effects with typed parameters, colour, keyframes, text, captions, audio, transitions, markers, media. op types: args {types:[\"overview\"]} returns every pm function and the installed effects, transitions and presets with one line each; drill in with [\"effect:<id>\"] or a namespace. op run: args {script, label?, timeoutSeconds?} and optionally the revision you planned on. The script is type-checked in strict mode first: a wrong name, id kind or parameter comes back with the valid options and nothing runs. Reads like pm.media.waveform and pm.media.transcribe can run together with Promise.all. All of a script's changes are one Undo step. text(...) logs; return a small summary.";
+const SCRIPT: &str = "Read and edit the project with one TypeScript script against the typed pm API. op types: args {types:[\"overview\"]} lists every pm function and the installed effects, transitions and presets; [\"effect:<id>\"] or a namespace drills in. op run: args {script, label?}, optionally the revision you planned on. A script that doesn't type-check never runs; the error names the valid options. Promise.all runs reads together. One script is one Undo step.";
 
 fn tools(access: Access) -> Vec<Tool<'static>> {
     [
@@ -191,6 +196,9 @@ fn tools(access: Access) -> Vec<Tool<'static>> {
             "look",
             "Render real pixels: frames, sample, contact_sheet, waveform, panel, effect_lab \
              (each image comes back as a handle; args.view: true attaches them at once); \
+             effect_lab args {effectId, width, height, parameterSets: [{key: value}], \
+             backdrop: {type: \"composition\", compositionId, time} for the footage, or solid {color}, \
+             checker {tileSize, colors}, gradient {colors}, image {path}}; \
              view (args.images: handles) attaches stored images.",
             false,
         ),
@@ -206,7 +214,7 @@ fn tools(access: Access) -> Vec<Tool<'static>> {
         ),
         (
             "extension",
-            "Check, publish, fork, rebase or remove an extension.",
+            "List installed extensions, or check, publish, fork, rebase or remove one (files list shows the stage).",
             true,
         ),
         (
@@ -467,7 +475,13 @@ struct Approval {
     answer: SyncSender<bool>,
 }
 /// A finished call, its result and the Powermove tool it ran.
-type WorkerAnswer = (ToolLease, Result<ToolResult, String>, Option<String>);
+/// A call's lease, its result, and the tool it ran as (with the row's
+/// label when the session words it itself).
+type WorkerAnswer = (
+    ToolLease,
+    Result<ToolResult, String>,
+    Option<(Option<String>, String)>,
+);
 
 enum Work {
     Tool(ToolLease),
@@ -885,7 +899,9 @@ fn drive(
             let name = tool.name();
             let (view, input) = images::wants_view(tool.input_json());
             let input = input.as_str();
-            let routed = session.routed(name, input);
+            let routed = session
+                .routed(name, input)
+                .map(|tool| (session.label(name, input), tool));
             let item = format!("aero-approval-{}", tool.call());
             let mut approve = |title: &str| {
                 let (answer, rx) = mpsc::sync_channel(1);
@@ -1167,10 +1183,10 @@ fn drive(
         for (call, result, routed) in answers.try_iter() {
             in_flight -= 1;
             // The row reads as the Powermove tool the call ran.
-            if let Some(name) = routed {
+            if let Some((label, name)) = routed {
                 let id = format!("{}/{}", call.turn(), call.model_call_id());
-                trace(json!({"kind":"tool-start","itemId":id,"toolName":name,
-                    "label":crate::trace::label(&name)}))?;
+                let label = label.unwrap_or_else(|| crate::trace::label(&name));
+                trace(json!({"kind":"tool-start","itemId":id,"toolName":name,"label":label}))?;
             }
             let (result, failed) = match result {
                 Ok(value) => (value, false),

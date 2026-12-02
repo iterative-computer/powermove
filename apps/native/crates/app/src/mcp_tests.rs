@@ -1857,6 +1857,241 @@ fn aero_repairs_a_compile_error_and_loads_the_published_extension() {
     drop(jobs);
 }
 
+/// "Colour grade my footage to make it more cinematic" through Aero's real
+/// path (its drive loop, its tools, the app's tool host and renderer), with
+/// the calls a capable model makes knowing only Aero's descriptions and
+/// errors: find the grading effects, preview one on the footage, add Color
+/// Wheels and Color Curves, adjust, look and check. No call fails (an owner's
+/// turn failed eight: guessed effect ids and a string backdrop). Lane runs
+/// pass the app binary as PM_TIMELINE_ENGINE_WORKER for project frames, and
+/// PM_COLOUR_GRADE_STILLS for a folder to keep before/after stills in.
+#[test]
+fn aero_colour_grades_footage_with_no_failed_call() {
+    use base64::Engine as _;
+    use pm_agents::{
+        Access, Event, Provider, RunResult,
+        aero::{self, Model, Options, Reply},
+        launch::Request as Launch,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+
+    let fixture = Fixture::new();
+    let worker = std::env::var_os("PM_TIMELINE_ENGINE_WORKER");
+    let jobs = match &worker {
+        Some(worker) => crate::mcp_services::connect_engine_with_executable(
+            &fixture.tools,
+            Default::default(),
+            Default::default(),
+            worker.into(),
+        ),
+        None => crate::mcp_services::connect_engine(
+            &fixture.tools,
+            Default::default(),
+            Default::default(),
+        ),
+    }
+    .unwrap();
+    let frames = worker.is_some();
+    let clip = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../../engine/fixtures/h264-aac.mp4")
+        .canonicalize()
+        .unwrap();
+    {
+        let mut session = fixture.connection();
+        start(&mut session);
+        session
+            .dispatch(
+                "import_media_to_timeline",
+                &json!({"path":clip.to_str().unwrap(),"at":0}),
+            )
+            .unwrap();
+        session
+            .dispatch("finish_session", &json!({"commit":true}))
+            .unwrap();
+    }
+    let footage = fixture
+        .tools
+        .automation
+        .lock()
+        .unwrap()
+        .read_document("test")
+        .unwrap()["layers"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let still = |name: &str| {
+        let Some(folder) = std::env::var_os("PM_COLOUR_GRADE_STILLS").filter(|_| frames) else {
+            return;
+        };
+        let out = fixture
+            .tools
+            .automation
+            .lock()
+            .unwrap()
+            .render("test", &json!({"times":[0.5],"width":640}))
+            .unwrap();
+        let png = base64::engine::general_purpose::STANDARD
+            .decode(&out.images[0].data)
+            .unwrap();
+        std::fs::write(std::path::Path::new(&folder).join(name), png).unwrap();
+    };
+    still("before.png");
+
+    let scope = fixture.host.profile.join("aero/sessions/grade");
+    let host = fixture.tools.automation.clone();
+    let revisions = host.clone();
+    let step = AtomicUsize::new(0);
+    let layer = footage.clone();
+    let model = Model::fake(move |request| {
+        let tool = |name: &str, op: &str, args: Value| Reply::Tool {
+            name: name.into(),
+            args: json!({"op":op,"args":args}),
+        };
+        let edit = |args: Value| Reply::Tool {
+            name: "edit".into(),
+            args: json!({"op":"commands",
+                "revision":revisions.lock().unwrap().revision("test").unwrap(),"args":args}),
+        };
+        let text = String::from_utf8_lossy(request);
+        let lab = json!({"effectId":"colorWheels","width":320,"height":180,
+            "backdrop":{"type":"composition","compositionId":"c","time":0.5},
+            "parameterSets":[{},
+                {"temperature":12,"contrast":18,"saturation":88,"liftBlue":0.04,"gainRed":1.06},
+                {"temperature":20,"contrast":28,"saturation":80,"liftBlue":0.06,"gainRed":1.1}]});
+        let mut i = step.fetch_add(1, Ordering::Relaxed);
+        if !frames && i >= 3 {
+            // No project frames in a plain test run: skip the looks.
+            i += 2;
+        }
+        if !frames && i >= 7 {
+            i += 1;
+        }
+        match i {
+            0 => tool("project", "summary", json!({})),
+            1 => tool("project", "effects", json!({"group":"Color"})),
+            2 => {
+                assert!(
+                    text.contains("colorWheels") && text.contains("colorCurves"),
+                    "{text}"
+                );
+                tool("project", "effects", json!({"id":"colorWheels"}))
+            }
+            3 => tool("look", "frames", json!({"times":[0.5],"width":320})),
+            4 => tool("look", "effect_lab", lab.clone()),
+            5 => edit(json!({"commands":[
+                {"type":"add_effect","target":layer,"effect":"colorWheels","parameters":
+                    {"temperature":12,"contrast":18,"saturation":88,"liftBlue":0.04,"gainRed":1.06}},
+                {"type":"add_effect","target":layer,"effect":"colorCurves","parameters":
+                    {"count":4,"x1":0.25,"y1":0.2,"x2":0.75,"y2":0.82,"x3":1,"y3":1}}
+            ]})),
+            6 => {
+                // The edit's reply named the effect ids it added.
+                let document = revisions.lock().unwrap().read_document("test").unwrap();
+                let fx = document["layers"][0]["fx"][0]["id"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned();
+                assert!(text.contains(&fx), "the edit's reply names {fx}");
+                edit(json!({"commands":[{"type":"set_property","target":layer,
+                    "path":format!("{fx}.saturation"),"value":92,"mode":"static"}]}))
+            }
+            7 => tool("look", "frames", json!({"times":[0.5],"width":320})),
+            8 => tool("project", "check", json!({})),
+            _ => Reply::Text("Graded the footage with Color Wheels and an S-curve.".into()),
+        }
+    });
+    let report: aero::Report = Arc::new(|_| {});
+    let handle = aero::start(
+        Launch {
+            run: "grade".into(),
+            prompt: "Colour grade my footage to make it more cinematic.".into(),
+            provider: Provider::Aero,
+            model: None,
+            effort: None,
+            access: Access::Project,
+            approval: Default::default(),
+            computer_consent: false,
+            workspace: scope.clone(),
+            images: Vec::new(),
+            role: None,
+            files: Vec::new(),
+            project: Some("test".into()),
+        },
+        "grade".into(),
+        scope,
+        Options {
+            model,
+            wall: Duration::from_secs(90),
+            report: Some(report),
+            ..Options::development()
+        },
+        move |scope| {
+            pm_mcp::session::aero_tools::Tools::open(
+                host,
+                "test",
+                None,
+                scope,
+                Access::Project,
+                None,
+            )
+            .map(|tools| Box::new(tools) as Box<dyn aero::Session>)
+            .map_err(|e| e.to_string())
+        },
+    );
+    let deadline = Instant::now() + Duration::from_secs(100);
+    let mut labels = Vec::new();
+    let mut failed = Vec::new();
+    let result = loop {
+        match handle.try_event() {
+            Ok(Event::Completed { result, .. }) => break result,
+            Ok(Event::Trace { value, .. }) if value["kind"] == "tool-start" => {
+                labels.push(value["label"].as_str().unwrap_or_default().to_owned())
+            }
+            Ok(Event::Trace { value, .. }) if value["kind"] == "tool-end" => {
+                eprintln!("{value}");
+                if value["isError"] == true {
+                    failed.push(value["output"].clone());
+                }
+            }
+            Ok(_) | Err(std::sync::mpsc::TryRecvError::Empty) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(5))
+            }
+            event => panic!("Aero did not complete: {event:?}"),
+        }
+    };
+    assert!(failed.is_empty(), "failed calls: {failed:?}");
+    assert_eq!(
+        result,
+        RunResult::success(
+            "Graded the footage with Color Wheels and an S-curve.".into(),
+            Access::Project
+        )
+    );
+    if frames {
+        assert!(
+            labels
+                .iter()
+                .any(|l| l == "Previewed the Color Wheels effect"),
+            "{labels:?}"
+        );
+    }
+    let document = fixture
+        .tools
+        .automation
+        .lock()
+        .unwrap()
+        .read_document("test")
+        .unwrap();
+    let fx = &document["layers"][0]["fx"];
+    assert_eq!(fx[0]["type"], "colorWheels", "{fx}");
+    assert_eq!(fx[1]["type"], "colorCurves", "{fx}");
+    assert_eq!(fx[0]["p"]["saturation"]["v"], 92, "{fx}");
+    still("after.png");
+    drop(handle);
+    drop(jobs);
+}
+
 /// The eval runner's evidence tools on the real app tool host, over the same
 /// stdio loop `powermove-native --listen` serves.
 #[test]

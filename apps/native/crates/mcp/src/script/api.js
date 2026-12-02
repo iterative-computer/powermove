@@ -454,8 +454,8 @@
       inspectWorkspace: (a) => run("inspect_creative_workspace", a),
       inspectExtension: (a) => run("inspect_creative_extension", a),
     },
-    edit: async (commands, label) => {
-      const r = await edit([...commands], label);
+    edit: async (commands, o) => {
+      const r = call("apply_commands", { commands: [...commands], ...(o?.label ? { label: o.label } : {}), ...(o?.composition ? { compositionId: o.composition } : {}) });
       return (r.results ?? []).map((x) => ({ ok: x.ok !== false, data: x.data ?? {} }));
     },
   };

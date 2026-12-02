@@ -1541,10 +1541,58 @@ fn definition(
     registry: &str,
     id: &str,
 ) -> Result<Value> {
-    state
-        .and_then(|s| s.provider(registry, id))
-        .map(|r| json_value(&r.definition))
-        .ok_or_else(|| Error::unavailable(format!("{registry} runtime definition: {id}")))
+    let Some(state) = state else {
+        return Err(Error::unavailable(format!(
+            "{registry} runtime definition: {id}"
+        )));
+    };
+    match state.provider(registry, id) {
+        Some(r) => Ok(json_value(&r.definition)),
+        None => Err(Error::invalid(unknown_definition(state, registry, id))),
+    }
+}
+/// What to say when an id names no registered effect or transition: the
+/// closest ids, then every id a call may use, so the next call is right.
+fn unknown_definition(state: &pm_kernel::state::StateSnapshot, registry: &str, id: &str) -> String {
+    let fold = |s: &str| {
+        s.chars()
+            .filter(char::is_ascii_alphanumeric)
+            .map(|c| c.to_ascii_lowercase())
+            .collect::<String>()
+    };
+    let mut known: Vec<(String, String)> = Vec::new();
+    for entry in state.registries.get(registry).into_iter().flatten() {
+        let definition = json_value(&entry.definition);
+        let label = definition["label"].as_str().unwrap_or_default().to_owned();
+        match known.iter_mut().find(|(known, _)| *known == entry.id) {
+            Some(row) => row.1 = label,
+            None => known.push((entry.id.clone(), label)),
+        }
+    }
+    let want = fold(id);
+    let close = known
+        .iter()
+        .filter(|(known, label)| {
+            let (known, label) = (fold(known), fold(label));
+            want.len() > 2
+                && (known.contains(&want)
+                    || want.contains(&known)
+                    || label.contains(&want)
+                    || want.contains(&label))
+        })
+        .map(|(id, _)| id.as_str())
+        .collect::<Vec<_>>();
+    let kind = registry.trim_end_matches('s');
+    let mut message = format!("Unknown {kind} \"{id}\".");
+    if !close.is_empty() {
+        message += &format!(" Did you mean {}?", close.join(" or "));
+    }
+    let all = known
+        .iter()
+        .map(|(id, label)| format!("{id} ({label})"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!("{message} Use one of these {registry} ids: {all}.")
 }
 /// The open composition's size, for defaults a definition sizes from it.
 fn comp_size(p: &Doc) -> (f64, f64) {

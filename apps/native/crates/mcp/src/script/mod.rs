@@ -17,7 +17,7 @@ use pm_kernel::state::StateSnapshot;
 use serde_json::{Value, json};
 use std::fmt::Write;
 
-pub use registry::Registry;
+pub use registry::{Registry, entries as visible};
 
 pub const TOOL: &str = "run_script";
 const API_DTS: &str = include_str!("api.d.ts");

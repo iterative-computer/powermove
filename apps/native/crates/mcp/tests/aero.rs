@@ -187,10 +187,36 @@ fn complete(handle: &Handle) -> RunResult {
     }
 }
 
+/// A model's tool call. Aero reads and edits with scripts, so a step that
+/// applies commands or reads the summary is the script that does it.
 fn call(name: &str, op: &str, revision: Option<u64>, args: Value) -> Reply {
-    Reply::Tool {
-        name: name.into(),
-        args: json!({"op":op, "revision":revision,"args":args}),
+    let script = match (name, op) {
+        ("edit", "commands") => {
+            let mut options = serde_json::Map::new();
+            if let Some(label) = args["label"].as_str() {
+                options.insert("label".into(), json!(label));
+            }
+            if let Some(composition) = args["compositionId"].as_str() {
+                options.insert("composition".into(), json!(composition));
+            }
+            Some(format!(
+                "await pm.edit({} as unknown as Command[], {} as {{ label?: string; composition?: CompositionId }});",
+                args["commands"],
+                Value::Object(options)
+            ))
+        }
+        ("project", "summary") => Some("return await pm.project.state();".to_owned()),
+        _ => None,
+    };
+    match script {
+        Some(script) => Reply::Tool {
+            name: "script".into(),
+            args: json!({"op":"run", "revision":revision, "args":{"script": script}}),
+        },
+        None => Reply::Tool {
+            name: name.into(),
+            args: json!({"op":op, "revision":revision,"args":args}),
+        },
     }
 }
 
@@ -764,9 +790,9 @@ fn aero_run_streams_sequenced_events_and_answers_the_eval_runner() {
     let replay = ReplayServer::start(vec![
         tool_body(
             "call-1",
-            "edit",
-            json!({"op":"commands","revision":fixture.revision,
-                "args":{"commands":[{"type":"delete_layers","targets":["flub"]}]}}),
+            "script",
+            json!({"op":"run","revision":fixture.revision,
+                "args":{"script":"await pm.layers.remove(pm.ids.layer('flub'));"}}),
         ),
         text_body("Cut the flubbed take."),
     ]);
@@ -788,7 +814,7 @@ fn aero_run_streams_sequenced_events_and_answers_the_eval_runner() {
         .iter()
         .find(|e| e["event"]["type"] == "tool-started")
         .unwrap();
-    assert_eq!(started["event"]["name"], "edit");
+    assert_eq!(started["event"]["name"], "script");
     let call = &started["event"]["callId"];
     assert!(
         events.iter().any(|e| e["event"]["type"] == "tool-finished"
@@ -3025,7 +3051,7 @@ fn a_turn_on_a_working_project_sends_a_lean_request() {
             on(Chunk::Status(200))?;
             let delta = if sent.len() == 1 {
                 json!({"role":"assistant","tool_calls":[{"index":0,"id":"call_1","type":"function",
-                    "function":{"name":"project","arguments":"{\"op\":\"summary\"}"}}]})
+                    "function":{"name":"script","arguments":"{\"op\":\"run\",\"args\":{\"script\":\"return (await pm.layers.list()).map((l) => l.name);\"}}"}}]})
             } else {
                 json!({"role":"assistant","content":"Hello."})
             };
@@ -3099,6 +3125,6 @@ fn a_turn_on_a_working_project_sends_a_lean_request() {
     ] {
         assert!(!text.contains(brief), "{brief} reached the model");
     }
-    // The summary is the paged index: names to find targets, a next page.
-    assert!(text.contains("Title card 79") && text.contains("nextLayerOffset"));
+    // The script read the layer names it needed to find targets.
+    assert!(text.contains("Title card 79"), "{text}");
 }

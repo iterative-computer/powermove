@@ -532,7 +532,7 @@ fn the_eval_host_and_proxy_work_under_the_runners_long_run_path() {
     assert!(
         tools["result"]["tools"]
             .as_array()
-            .is_some_and(|tools| tools.iter().any(|tool| tool["name"] == "get_project_state")),
+            .is_some_and(|tools| tools.iter().any(|tool| tool["name"] == "run_script")),
         "{tools}"
     );
     drop(proxy_in);

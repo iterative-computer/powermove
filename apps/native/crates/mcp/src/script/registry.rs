@@ -123,7 +123,7 @@ fn describe(id: &str, definition: &Value) -> String {
 
 /// The newest provider of each id in `registry` that `project` sees, in
 /// registration order (later providers replace earlier ones).
-fn entries(
+pub fn entries(
     state: &StateSnapshot,
     registry: &str,
     project: Option<&str>,
