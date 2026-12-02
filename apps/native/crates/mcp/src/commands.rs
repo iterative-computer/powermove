@@ -461,15 +461,9 @@ fn clean_command(raw: &Value, index: usize, atomic: bool) -> Result<Value> {
         if !command["section"]["layers"].is_array() {
             return Err(invalid());
         }
-        let mut command = Value::Object(cleaned);
-        let serialized = pm_model::json::to_canonical_string(&model(&command));
-        if serialized.encode_utf16().count() > LIMIT {return Err(invalid());}
-        if ["replace_keyframes", "set_easing"].contains(&kind) && !command["keyframes"].is_array() {return Err(invalid());}
-        if kind == "add_layer" && command.get("from").is_none() {command["from"] = json!(0);}
-        if kind == "create_section" {
-            if !command["section"]["layers"].is_array() {return Err(invalid());}
-            if let Some(section) = command["section"].as_object_mut() {
-                for key in ["__proto__", "prototype", "constructor"] {section.remove(key);}
+        if let Some(section) = command["section"].as_object_mut() {
+            for key in ["__proto__", "prototype", "constructor"] {
+                section.remove(key);
             }
         }
     }
