@@ -2693,8 +2693,24 @@ impl EngineHook for EngineJobs {
         } else {
             None
         };
+        // Programme loudness of the same window, as a mixer reads it
+        // (BS.1770 gated integrated loudness and loudness range).
+        let blocks =
+            pm_audio::loudness::clip_blocks(&path, &streams, pm_audio::graph::clip_timing(record))
+                .map_err(|_| Error::invalid("This media has no audio."))?;
+        let measured = blocks.loudness(
+            (request.start * 10.).floor().max(0.) as usize,
+            (request.end * 10.).ceil().max(0.) as usize,
+        );
+        let round1 = |v: f64| (v * 10.).round() / 10.;
+        let mut loudness = json!({"peakDb":decibels(peak),"clipping":peak >= 1.,
+            "integratedLufs":measured.integrated.map(round1),
+            "loudnessRangeLu":measured.range.map(round1)});
+        if measured.integrated.is_none() {
+            loudness["note"] = json!("Every 400 ms block is under the −70 LUFS gate: silence.");
+        }
         Ok(Waveform {
-            loudness: json!({"peakDb":decibels(peak),"clipping":peak >= 1.}),
+            loudness,
             silences,
             image: picture,
         })
