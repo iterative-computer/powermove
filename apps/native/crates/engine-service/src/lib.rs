@@ -180,6 +180,12 @@ impl OverlayGeometry {
 /// GPUI supplies geometry/bindings once; this native Rust evaluator runs on
 /// the render worker against the very document and time used for the picture.
 /// It must never call GPUI, JS, or wait for the main thread.
+/// Runs on the viewer's render thread for each picture presented while not
+/// playing, with its stamp, inside the Core Animation transaction that puts
+/// the picture on screen: layers changed here reach the glass in the same
+/// display frame as the picture, never before it (the viewer's transform box
+/// over a dragged layer).
+pub type PresentSync = Arc<dyn Fn(Stamp) + Send + Sync>;
 pub type LockedOverlayProvider =
     Arc<dyn Fn(&pm_model::Document, &str, Ticks) -> Result<OverlayGeometry> + Send + Sync>;
 #[derive(Clone, Default, PartialEq)]
@@ -614,6 +620,7 @@ struct View {
     overlays: OverlayGeometry,
     overlay_time: Option<Ticks>,
     locked_provider: Option<LockedOverlayProvider>,
+    present_sync: Option<PresentSync>,
     commands: VecDeque<TransportCommand>,
     last_scrub: Option<Ticks>,
     /// When the oldest pending command was sent (host s), for the
@@ -1579,6 +1586,16 @@ impl Viewer {
             Ok(())
         })
     }
+    /// See [`PresentSync`]; `None` presents pictures on their own again.
+    pub fn present_sync(&self, sync: Option<PresentSync>) -> Result<()> {
+        let mut state = self.shared.state.lock().unwrap();
+        let v = state
+            .views
+            .get_mut(&self.id)
+            .ok_or_else(|| anyhow::anyhow!("viewer retired"))?;
+        v.present_sync = sync;
+        Ok(())
+    }
     /// Safe areas are time-invariant and are drawn with every video frame.
     pub fn safe_areas(&self, geometry: OverlayGeometry) -> Result<()> {
         self.edit(|v| {
@@ -2186,6 +2203,7 @@ impl EngineService {
                 overlays: OverlayGeometry::default(),
                 overlay_time: None,
                 locked_provider: None,
+                present_sync: None,
                 commands: VecDeque::new(),
                 last_scrub: None,
                 commands_sent: None,
@@ -4704,7 +4722,11 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                             }
                         }
                         let completed = Arc::downgrade(&shared);
-                        s.submit_notifying(
+                        let sync = v
+                            .present_sync
+                            .clone()
+                            .filter(|_| spec.moment != Moment::Playing);
+                        s.submit_synced(
                             plan.map(|p| p.requested),
                             Some(Arc::new(move || {
                                 // Bounded tokens cannot lose a wake; callbacks
@@ -4713,6 +4735,7 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                                     completed.wake.try_send(()).ok();
                                 }
                             })),
+                            sync.as_ref().map(|sync| move || sync(stamp)),
                         );
                         if let Some(r) = runtime.get_mut(&id) {
                             r.last = Some((stamp, spec.time));
@@ -6197,6 +6220,58 @@ mod worker_tests {
         assert_eq!(v.status().no_drawable, 0);
     }
 
+    /// A present sync runs with the stamp of each picture the viewer
+    /// presents while paused or dragged, before that picture is reported,
+    /// and the layer presents it in a Core Animation transaction (so layers
+    /// the sync changes show in the same display frame); without a sync the
+    /// layer presents by itself again.
+    #[test]
+    fn a_present_sync_runs_with_each_presented_pictures_stamp() {
+        let service =
+            EngineService::start(pm_gpu::Gpu::new("present-sync-test").unwrap()).unwrap();
+        let layer = metal::MetalLayer::new();
+        layer.set_device(&service.metal_device());
+        layer.set_pixel_format(metal::MTLPixelFormat::RGBA16Float);
+        layer.set_framebuffer_only(false);
+        layer.set_drawable_size(core_graphics_types::geometry::CGSize::new(160., 90.));
+        // SAFETY: a class method with no arguments.
+        unsafe {
+            let _: () = objc2::msg_send![objc2::class!(CATransaction), flush];
+        }
+        let config = shapes_config(Some(layer.clone()));
+        let base = config.snapshot.clone();
+        let v = service.viewer(config).unwrap();
+        let seen = Arc::new(Mutex::new(Vec::<Stamp>::new()));
+        let record = seen.clone();
+        v.present_sync(Some(Arc::new(move |stamp| record.lock().unwrap().push(stamp))))
+            .unwrap();
+        for revision in [base.revision + 1, base.revision + 2] {
+            v.snapshot(Snapshot {
+                revision,
+                ..base.clone()
+            })
+            .unwrap();
+            v.capture_next().unwrap();
+            let frame = drawn(&v).frame.unwrap();
+            assert_eq!(frame.stamp.revision, revision);
+            assert!(
+                seen.lock().unwrap().contains(&frame.stamp),
+                "{frame:?} was presented without its sync"
+            );
+            assert!(layer.presents_with_transaction());
+        }
+        v.present_sync(None).unwrap();
+        let before = seen.lock().unwrap().len();
+        v.snapshot(Snapshot {
+            revision: base.revision + 3,
+            ..base.clone()
+        })
+        .unwrap();
+        v.capture_next().unwrap();
+        drawn(&v);
+        assert_eq!(seen.lock().unwrap().len(), before);
+        assert!(!layer.presents_with_transaction());
+    }
     /// A closed project's viewer layer is freed with its drawables: nothing
     /// the engine thread autoreleased while returning drawables keeps it.
     #[test]
