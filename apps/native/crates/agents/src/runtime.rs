@@ -14,7 +14,7 @@ use std::{
 };
 
 pub const CODEX_VERSION: &str = "0.169.0";
-pub const CLAUDE_VERSION: &str = "2.1.280";
+pub const CLAUDE_VERSION: &str = "2.1.334";
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Runtime {
