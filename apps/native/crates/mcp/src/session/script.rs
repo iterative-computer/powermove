@@ -784,6 +784,24 @@ mod tests {
         );
     }
 
+    /// pm.compositions.use points every later read and edit at another
+    /// composition without opening it; null goes back.
+    #[test]
+    fn a_script_works_inside_another_composition_with_use() {
+        let f = Fixture::new();
+        let mut session = f.session("project");
+        let ran = session.call(
+            script::TOOL,
+            json!({"script":"const v = await pm.compositions.add({ name: 'Vertical', width: 1080, height: 1920 });\npm.compositions.use(v);\nawait pm.layers.add('solid', { name: 'In vertical' });\nconst inside = (await pm.layers.list()).map((l) => l.name);\nconst size = (await pm.project.state()).composition.height;\npm.compositions.use(null);\nreturn { inside, size, open: (await pm.layers.list()).length, all: (await pm.compositions.list()).length };"}),
+        );
+        assert_eq!(ran["isError"], false, "{ran}");
+        let out = result(&ran);
+        assert_eq!(out["value"]["inside"], json!(["In vertical"]), "{out}");
+        assert_eq!(out["value"]["size"], 1920, "{out}");
+        assert_eq!(out["value"]["open"], 0, "{out}");
+        assert_eq!(out["value"]["all"], 2, "{out}");
+    }
+
     struct TimedSpeech(Duration);
     impl crate::services::Speech for TimedSpeech {
         fn transcribe(&self, _: &crate::services::FrozenProject, args: &Value) -> Result<Value> {

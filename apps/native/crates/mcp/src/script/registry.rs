@@ -374,7 +374,8 @@ pub fn generate(state: &StateSnapshot, project: Option<&str>) -> Registry {
     Registry {
         declarations: d,
         data: json!({"effects": effect_rows, "transitions": transition_rows, "presets": presets,
-            "properties": paths, "layerTypes": layer_types}),
+            "properties": paths, "layerTypes": layer_types,
+            "compositionTools": crate::catalog::COMPOSITION_TOOLS}),
     }
 }
 

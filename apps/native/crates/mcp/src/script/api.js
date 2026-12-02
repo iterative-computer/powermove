@@ -21,7 +21,7 @@
   });
   const parallel = (tool, args) =>
     new Promise((resolve, reject) => {
-      const id = begin(tool, JSON.stringify(args ?? {}));
+      const id = begin(tool, JSON.stringify(scoped(tool, args)));
       waiting.set(id, { resolve, reject });
     });
   const settled = async (tool, args) => {
@@ -32,7 +32,13 @@
   };
   const REG = __registry;
   const HELP = __help;
-  const call = (tool, args) => JSON.parse(raw(tool, JSON.stringify(args ?? {})));
+  // pm.compositions.use: the composition the composition tools target.
+  let scope = null;
+  const scoped = (tool, args) =>
+    scope !== null && REG.compositionTools.includes(tool) && (args ?? {}).compositionId === undefined
+      ? { ...(args ?? {}), compositionId: scope }
+      : args ?? {};
+  const call = (tool, args) => JSON.parse(raw(tool, JSON.stringify(scoped(tool, args))));
   // An async wrapper: errors reject the promise at the call's own await.
   const run = (tool, args) => new Promise((resolve) => resolve(call(tool, args)));
   const edit = async (commands, label) => {
@@ -184,6 +190,9 @@
       add: async (options) => (await one({ type: "add_composition", ...(options ?? {}) })).id ?? options?.id,
       duplicate: async (id, newId) => (await one({ type: "duplicate_composition", target: id, ...(newId ? { id: newId } : {}) })).id ?? newId,
       set: async (patch) => void (await one({ type: "set_composition", patch })),
+      use: (id) => {
+        scope = id;
+      },
     },
     layers: {
       list: (filter) => layers(filter),
@@ -286,6 +295,10 @@
         return h;
       },
       on: async (layerId) => (await pm.layers.get(layerId)).effects,
+      get: async (layerId, effect) => {
+        effectInfo(effect) ?? unknownEffect(effect);
+        return (await pm.layers.get(layerId)).effects.filter((e) => e.effect === effect).map((e) => handle(layerId, e.id, effect));
+      },
       set: async (fx, params, o) => {
         const info = effectInfo(fx.effect) ?? unknownEffect(fx.effect);
         const { values, inputs } = split(info, params);
@@ -460,7 +473,8 @@
     },
   };
   const compositions = () => {
-    const s = call("get_project_state", { indexOnly: true, layerLimit: 1 });
+    // Every composition, whichever one pm.compositions.use targets.
+    const s = JSON.parse(raw("get_project_state", JSON.stringify({ indexOnly: true, layerLimit: 1 })));
     const comps = s.compositions ?? [s.composition];
     const open = s.composition.id;
     return comps.map((c) => ({ id: c.id, name: c.name ?? "", width: c.width ?? c.w, height: c.height ?? c.h, fps: c.fps, duration: c.duration ?? c.dur, open: c.id === open }));

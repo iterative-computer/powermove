@@ -1150,7 +1150,8 @@ fn run_command_and_list_commands_reach_the_projects_window() {
         .iter()
         .filter_map(|t| t["name"].as_str().map(str::to_owned))
         .collect();
-    assert!(listed.contains(&"run_command".into()) && listed.contains(&"list_commands".into()));
+    // Scripts reach them (pm.commands); agents aren't listed them.
+    assert!(listed.contains(&"run_script".into()) && !listed.contains(&"run_command".into()));
     assert!(
         pm_mcp::catalog::tools()
             .iter()
@@ -1744,10 +1745,11 @@ fn aero_repairs_a_compile_error_and_loads_the_published_extension() {
                 assert!(text.contains(r#"\"changed\":true"#), "{text}");
                 assert!(text.contains(r#"\"nan\":false"#) && text.contains(r#"\"black\":false"#));
                 let revision = revisions.lock().unwrap().revision("test").unwrap();
+                // The just-published effect is in the script's typed registry.
                 Reply::Tool {
-                    name: "edit".into(),
-                    args: json!({"op":"commands","revision":revision,
-                    "args":{"commands":[{"type":"add_effect","target":"plate","effect":"gradient-tint.effect"}]}}),
+                    name: "script".into(),
+                    args: json!({"op":"run","revision":revision,
+                    "args":{"script":"await pm.effects.add(pm.ids.layer(\"plate\"), \"gradient-tint.effect\", {});"}}),
                 }
             }
             7 if frames => tool("look", "frames", json!({"times":[0.5],"width":160})),
@@ -1948,10 +1950,10 @@ fn aero_colour_grades_footage_with_no_failed_call() {
             name: name.into(),
             args: json!({"op":op,"args":args}),
         };
-        let edit = |args: Value| Reply::Tool {
-            name: "edit".into(),
-            args: json!({"op":"commands",
-                "revision":revisions.lock().unwrap().revision("test").unwrap(),"args":args}),
+        let script = |source: String| Reply::Tool {
+            name: "script".into(),
+            args: json!({"op":"run",
+                "revision":revisions.lock().unwrap().revision("test").unwrap(),"args":{"script":source}}),
         };
         let text = String::from_utf8_lossy(request);
         let lab = json!({"effectId":"colorWheels","width":320,"height":180,
@@ -1968,36 +1970,39 @@ fn aero_colour_grades_footage_with_no_failed_call() {
             i += 1;
         }
         match i {
-            0 => tool("project", "summary", json!({})),
-            1 => tool("project", "effects", json!({"group":"Color"})),
+            0 => tool("script", "types", json!({"types":["overview"]})),
+            1 => tool("script", "run", json!({"script":"return pm.color.list().map((e) => e.id);"})),
             2 => {
                 assert!(
                     text.contains("colorWheels") && text.contains("colorCurves"),
                     "{text}"
                 );
-                tool("project", "effects", json!({"id":"colorWheels"}))
+                tool("script", "types", json!({"types":["effect:colorWheels"]}))
             }
             3 => tool("look", "frames", json!({"times":[0.5],"width":320})),
             4 => tool("look", "effect_lab", lab.clone()),
-            5 => edit(json!({"commands":[
-                {"type":"add_effect","target":layer,"effect":"colorWheels","parameters":
-                    {"temperature":12,"contrast":18,"saturation":88,"liftBlue":0.04,"gainRed":1.06}},
-                {"type":"add_effect","target":layer,"effect":"colorCurves","parameters":
-                    {"count":4,"x1":0.25,"y1":0.2,"x2":0.75,"y2":0.82,"x3":1,"y3":1}}
-            ]})),
+            5 => script(format!(
+                "const clip = pm.ids.layer({});\n\
+                 const wheels = await pm.effects.add(clip, \"colorWheels\", {{ temperature: 12, contrast: 18, saturation: 88, liftBlue: 0.04, gainRed: 1.06 }});\n\
+                 const curves = await pm.effects.add(clip, \"colorCurves\", {{ count: 4, x1: 0.25, y1: 0.2, x2: 0.75, y2: 0.82, x3: 1, y3: 1 }});\n\
+                 return [wheels.id, curves.id];",
+                json!(layer)
+            )),
             6 => {
-                // The edit's reply named the effect ids it added.
+                // The script's reply named the effect ids it added.
                 let document = revisions.lock().unwrap().read_document("test").unwrap();
                 let fx = document["layers"][0]["fx"][0]["id"]
                     .as_str()
                     .unwrap()
                     .to_owned();
-                assert!(text.contains(&fx), "the edit's reply names {fx}");
-                edit(json!({"commands":[{"type":"set_property","target":layer,
-                    "path":format!("{fx}.saturation"),"value":92,"mode":"static"}]}))
+                assert!(text.contains(&fx), "the script's reply names {fx}");
+                script(format!(
+                    "const [wheels] = await pm.effects.get(pm.ids.layer({}), \"colorWheels\");\nawait wheels.set({{ saturation: 92 }});",
+                    json!(layer)
+                ))
             }
             7 => tool("look", "frames", json!({"times":[0.5],"width":320})),
-            8 => tool("project", "check", json!({})),
+            8 => tool("script", "run", json!({"script":"return await pm.project.check();"})),
             _ => Reply::Text("Graded the footage with Color Wheels and an S-curve.".into()),
         }
     });

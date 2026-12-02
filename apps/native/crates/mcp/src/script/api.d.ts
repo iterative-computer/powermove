@@ -59,8 +59,10 @@ declare namespace pm {
     function add(options?: CompositionOptions): Promise<CompositionId>;
     /** Copy a composition with its layers. Does not open it. */
     function duplicate(id: CompositionId, newId?: string): Promise<CompositionId>;
-    /** Change the open composition (size, rate, duration, background, work area, audio gain…). */
+    /** Change the composition being worked on (size, rate, duration, background, work area, audio gain…). */
     function set(patch: CompositionPatch): Promise<void>;
+    /** Work inside another composition: every later read and edit (layers, timeline, effects, frames, exports…) targets it, without opening it in the editor. null goes back to the open one. */
+    function use(id: CompositionId | null): void;
   }
 
   // #topic layers
@@ -148,6 +150,8 @@ declare namespace pm {
     function add<E extends EffectId>(layer: LayerId, effect: E, params?: EffectParams[E], options?: { index?: number }): Promise<Effect<E>>;
     /** The effects on a layer, in stack order. */
     function on(layer: LayerId): Promise<AppliedEffect[]>;
+    /** Handles to the effects of one kind already on a layer (added earlier), in stack order, to change or animate. */
+    function get<E extends EffectId>(layer: LayerId, effect: E): Promise<Effect<E>[]>;
     /** Change parameters of an effect on a layer (static, or keyframes at `time`). */
     function set<E extends EffectId>(effect: Effect<E>, params: EffectParams[E], options?: { time?: Seconds }): Promise<void>;
     function remove(effect: Effect<EffectId> | AppliedEffect): Promise<void>;
