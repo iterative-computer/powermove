@@ -4487,6 +4487,7 @@ impl Render for GizmoSurface {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|s, event: &MouseDownEvent, window, cx| {
+                    crate::agent_glow::viewer_pressed(true);
                     s.pointer_button = event.button;
                     s.on_down(event, window, cx);
                 }),
@@ -4494,6 +4495,7 @@ impl Render for GizmoSurface {
             .on_mouse_down(
                 MouseButton::Middle,
                 cx.listener(|s, event: &MouseDownEvent, _, cx| {
+                    crate::agent_glow::viewer_pressed(true);
                     s.pointer_button = event.button;
                     if let Some(frame) = s.host.frame(s.bounds, cx) {
                         let at = s.to_comp(event.position, frame);
@@ -4599,6 +4601,7 @@ impl Render for GizmoSurface {
                             if phase != DispatchPhase::Capture {
                                 return;
                             }
+                            crate::agent_glow::viewer_pressed(false);
                             let _ = released.update(cx, |s, cx| {
                                 if e.button == MouseButton::Right && s.cancelled_press.is_some() {
                                     cx.stop_propagation();
