@@ -122,6 +122,11 @@ struct State {
     /// open). Never AppKit handing a window's keyboard to the first text
     /// view it finds (Powermove: Space then typed instead of playing).
     armed: Cell<bool>,
+    /// The key a composer is handling now (`keyDown:`). Its commands read
+    /// Shift, Option and repeat from it, never from the app's current
+    /// event: the editor window holds each key and replays it a run-loop
+    /// turn later, when the app has no current event (Shift-Return sent).
+    key: RefCell<Option<Retained<NSEvent>>>,
     original: RefCell<String>,
     last_font: RefCell<Option<(String, u64)>>,
     /// A composer's own undo (PM-749): its typing undo names ranges of the
@@ -355,7 +360,12 @@ define_class!(
         #[unsafe(method(keyDown:))]
         fn key_down(&self, event: &NSEvent) {
             if !self.submit_command_return(event) {
+                let state = self.ivars().borrow().upgrade();
+                let outer = state.as_ref().map(|s| s.key.replace(Some(objc2::Message::retain(event))));
                 unsafe { let _: () = msg_send![super(self), keyDown: event]; }
+                if let (Some(state), Some(outer)) = (state, outer) {
+                    state.key.replace(outer);
+                }
             }
         }
 
@@ -617,6 +627,14 @@ define_class!(
     }
 );
 impl TextDelegate {
+    /// The key event behind a command: the composer's own key being handled
+    /// (`State::key`), else the app's current event (no key in hand: a
+    /// command sent by the input method or the menu).
+    fn key_event(&self) -> Option<Retained<NSEvent>> {
+        self.ivars().key.borrow().clone().or_else(|| {
+            NSApplication::sharedApplication(MainThreadMarker::from(self)).currentEvent()
+        })
+    }
     fn changed(&self) {
         let s = self.ivars();
         s.emit(TextEvent::Changed(s.editor.value()));
@@ -664,14 +682,10 @@ impl TextDelegate {
             return true;
         }
         if command == objc2::sel!(insertNewline:) && self.ivars().kind == TextKind::Composer {
-            if NSApplication::sharedApplication(MainThreadMarker::from(self)).currentEvent().is_some_and(|event| event.r#type() == NSEventType::KeyDown && event.isARepeat()) { return true; }
-            let flags = objc2_app_kit::NSApplication::sharedApplication(MainThreadMarker::from(self))
-                .currentEvent()
-                .map(|e| e.modifierFlags())
-                .unwrap_or(objc2_app_kit::NSEventModifierFlags::empty());
-            if flags.intersects(
-                objc2_app_kit::NSEventModifierFlags::Shift | objc2_app_kit::NSEventModifierFlags::Option,
-            ) {
+            let key = self.key_event();
+            if key.as_ref().is_some_and(|event| event.r#type() == NSEventType::KeyDown && event.isARepeat()) { return true; }
+            let flags = key.map(|e| e.modifierFlags()).unwrap_or(NSEventModifierFlags::empty());
+            if flags.intersects(NSEventModifierFlags::Shift | NSEventModifierFlags::Option) {
                 // A new line, as typed.
                 unsafe { view.insertNewlineIgnoringFieldEditor(None) };
                 return true;
@@ -685,8 +699,7 @@ impl TextDelegate {
             && command == objc2::sel!(deleteBackward:)
         {
             // Holding Backspace must not arm and then delete a file in one press.
-            let repeat = NSApplication::sharedApplication(MainThreadMarker::from(self))
-                .currentEvent().is_some_and(|event| event.r#type() == NSEventType::KeyDown && event.isARepeat());
+            let repeat = self.key_event().is_some_and(|event| event.r#type() == NSEventType::KeyDown && event.isARepeat());
             if !repeat { self.ivars().emit(TextEvent::Key("backspace")); }
             return true;
         }
@@ -1008,6 +1021,7 @@ impl NativeTextSlot {
             focus_pending: Cell::new(false),
             selection_pending: Cell::new(None),
             armed: Cell::new(false),
+            key: RefCell::new(None),
             original: RefCell::new(initial.into()),
             last_font: RefCell::new(None),
             undo: (kind == TextKind::Composer).then(|| NSUndoManager::new(mtm)),
