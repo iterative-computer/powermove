@@ -67,7 +67,7 @@ declare namespace pm {
     function set(patch: CompositionPatch): Promise<void>;
     /** Work inside another composition: every later read and edit (layers, timeline, effects, frames, exports…) targets it, without opening it in the editor. null goes back to the open one. */
     function use(id: CompositionId | null): void;
-    /** A variant of a composition (an alternative cut or another aspect): a copy at the new size with footage refitted to fill it and centred titles and captions re-centred. Edit it with use(); export it with pm.exports.video({ composition }). */
+    /** A variant of a composition (an alternative cut or another aspect): a copy at the new size with footage refitted to fill it (centred), centred titles re-centred, and overlays keeping their distance from their nearest edge. Edit it with use(); export it with pm.exports.video({ composition }). */
     function variant(options: { name: string; width?: number; height?: number; from?: CompositionId }): Promise<CompositionId>;
   }
 
