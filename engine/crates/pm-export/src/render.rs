@@ -1724,14 +1724,34 @@ where
     let pass = pass_key(job.seed, request.output_size);
     let sound = spec.audio.map(|a| a.codec);
     let mut pipeline = Pipeline::new(spec, sink)?;
+    // Encoder input is converted on the GPU only straight into the buffers
+    // of a VideoToolbox pool, and only when the probe of this pool's buffers
+    // passes. Every other sink (the software H.264 encoder, memory) and a
+    // failed probe convert on the CPU, as does the retry after a failed
+    // canary (`with_encoder_retry`).
     #[cfg(all(feature = "engine", target_os = "macos"))]
-    let vt_pool = pipeline.pixel_buffer_pool();
-    #[cfg(all(feature = "engine", target_os = "macos"))]
-    let gpu_eligible = crate::gpu_convert::GpuConvertJob::supported(spec_format)
+    let gpu = (crate::gpu_convert::GpuConvertJob::supported(spec_format)
         && frame_post.is_none()
         && !request.depth_id
         && job.settings.delivery.compat.is_empty()
-        && std::env::var_os("PM_EXPORT_CPU_CONVERT").as_deref() != Some(std::ffi::OsStr::new("1"));
+        && !cpu_conversion_forced())
+    .then(|| pipeline.pixel_buffer_pool())
+    .flatten()
+    .and_then(|pool| {
+        let (w, h) = (request.output_size.width, request.output_size.height);
+        let mut conv = crate::gpu_convert::GpuConverter::new(renderer.device(), renderer.queue());
+        conv.probe_iosurface(
+            renderer.device(),
+            renderer.queue(),
+            &pool,
+            spec_format,
+            w,
+            h,
+        )
+        .then_some((conv, pool))
+    });
+    #[cfg(all(feature = "engine", target_os = "macos"))]
+    let gpu_eligible = gpu.is_some();
     #[cfg(not(all(feature = "engine", target_os = "macos")))]
     let gpu_eligible = false;
     let mixer = audio.map(|a| {
@@ -1978,22 +1998,11 @@ where
             && job.settings.delivery.compat.is_empty();
 
         #[cfg(all(feature = "engine", target_os = "macos"))]
-        if gpu_eligible {
-            let mut gpu_conv =
-                crate::gpu_convert::GpuConverter::new(renderer.device(), renderer.queue());
-            let iosurface_pool = vt_pool.filter(|pool| {
-                gpu_conv.probe_iosurface(
-                    renderer.device(),
-                    renderer.queue(),
-                    pool,
-                    spec_format,
-                    w,
-                    h,
-                )
-            });
+        if let Some((mut gpu_conv, iosurface_pool)) = gpu {
             let target_fmt = renderer.device_target_format(&document, &request);
             let target_size = request.target_size();
             let make_target = |renderer: &Renderer| {
+                GPU_TARGETS_MADE.with(|made| made.set(made.get() + 1));
                 pm_gpu::target::Target::new(
                     renderer.device(),
                     "pm export gpu target",
@@ -2003,32 +2012,34 @@ where
                     pm_gpu::target::working_usage(),
                 )
             };
-            let targets = if overlap {
-                vec![make_target(renderer), make_target(renderer)]
-            } else {
-                vec![make_target(renderer)]
-            };
+            // A working target is made when a whole frame first needs its
+            // slot: an export admitted in bands throughout makes none, and one
+            // that never overlaps makes one.
+            let mut targets: Vec<Option<pm_gpu::target::Target>> =
+                (0..if overlap { 2 } else { 1 }).map(|_| None).collect();
             let mut last_preview: Option<Instant> = None;
+            // Frames admitted in bands are read back band by band within
+            // their grants and converted on the CPU, as the CPU path does:
+            // a whole-frame conversion pass after the last grant would make
+            // playback queue behind it.
+            let mut staging = crate::readback::ExportReadback::default();
+            let mut spare_pixels: Vec<Vec<f32>> = Vec::new();
 
-            enum GpuFlightKind {
-                Compact,
-                Surface(crate::mac::pixbuf::PixelBuffer),
-            }
             struct GpuInFlight<'g> {
                 n: u64,
                 slot: usize,
                 conv_job: crate::gpu_convert::GpuConvertJob,
                 submitted: Instant,
                 units: u32,
-                admission: Option<Admitted<'g>>,
+                admission: Admitted<'g>,
                 sub: crate::gpu_convert::SubmittedGpuConvert,
-                kind: GpuFlightKind,
+                buffer: crate::mac::pixbuf::PixelBuffer,
             }
             let canary_frames = crate::evidence::sampled_frames(frames);
 
             let finish_gpu = |renderer: &mut Renderer,
                               gpu_conv: &crate::gpu_convert::GpuConverter,
-                              targets: &[pm_gpu::target::Target],
+                              targets: &[Option<pm_gpu::target::Target>],
                               flight: GpuInFlight<'_>|
              -> Result<bool, JobError> {
                 let GpuInFlight {
@@ -2039,7 +2050,7 @@ where
                     units,
                     admission,
                     sub,
-                    kind,
+                    buffer,
                 } = flight;
                 let _ = renderer.device().poll(wgpu::PollType::Poll);
                 while !sub.done.load(Ordering::Acquire) {
@@ -2053,48 +2064,54 @@ where
                 if let Some(why) = renderer.watchdog_stopped() {
                     return Err(pm_render::RenderError::Watchdog(why.to_owned()).into());
                 }
-                if let Some(admission) = admission {
-                    admission.finish(units, submitted.elapsed().as_secs_f64() * 1e6, false);
-                }
-                let make_preview = |prev_px: Option<Vec<f32>>| -> Result<Option<Arc<PreviewFrame>>, JobError> {
-                    let (Some(prev_px), Some(meta)) = (prev_px, &sub.preview) else {
-                        return Ok(None);
-                    };
-                    let jpeg = preview_jpeg_from_downsampled(
-                        &prev_px,
-                        meta.width,
-                        meta.height,
-                        working,
-                    )?;
-                    Ok(Some(Arc::new(PreviewFrame {
-                        frame: n,
-                        width: meta.width,
-                        height: meta.height,
-                        jpeg,
-                    })))
+                admission.finish(units, submitted.elapsed().as_secs_f64() * 1e6, false);
+                let target = targets[slot]
+                    .as_ref()
+                    .expect("a submitted frame's working target");
+                let (light, preview_pixels) =
+                    gpu_conv.finish_iosurface_aux(renderer.device(), &sub)?;
+                let preview = match (preview_pixels, &sub.preview) {
+                    (Some(pixels), Some(meta)) => {
+                        let jpeg = preview_jpeg_from_downsampled(
+                            &pixels,
+                            meta.width,
+                            meta.height,
+                            working,
+                        )?;
+                        Some(Arc::new(PreviewFrame {
+                            frame: n,
+                            width: meta.width,
+                            height: meta.height,
+                            jpeg,
+                        }))
+                    }
+                    _ => None,
                 };
-                match kind {
-                    GpuFlightKind::Compact => {
-                        let (input, prev_px) = gpu_conv.finish_compact(renderer.device(), &sub)?;
-                        let preview = make_preview(prev_px)?;
-                        Ok(tx.send(Rendered::Encoded(n, input, preview)).is_ok())
-                    }
-                    GpuFlightKind::Surface(pb) => {
-                        if canary_frames.contains(&n) {
-                            crate::gpu_convert::verify_iosurface_canary(
-                                renderer.device(),
-                                renderer.queue(),
-                                &targets[slot].texture,
-                                &pb,
-                                &conv_job,
-                            )?;
-                        }
-                        let (light, prev_px) =
-                            gpu_conv.finish_iosurface_aux(renderer.device(), &sub)?;
-                        let preview = make_preview(prev_px)?;
-                        Ok(tx.send(Rendered::Surface(n, pb, light, preview)).is_ok())
-                    }
+                if !gpu_conv.decided_exactly(renderer.device(), &sub)? {
+                    // A colour lay within f32 error of a codable bound, where
+                    // the GPU may choose differently from the CPU: the CPU
+                    // converts this frame from the same working pixels.
+                    drop(buffer);
+                    let input = crate::gpu_convert::convert_on_cpu(
+                        renderer.device(),
+                        renderer.queue(),
+                        &target.texture,
+                        &conv_job,
+                    )?;
+                    return Ok(tx.send(Rendered::Encoded(n, input, preview)).is_ok());
                 }
+                if canary_frames.contains(&n) {
+                    crate::gpu_convert::verify_iosurface_canary(
+                        renderer.device(),
+                        renderer.queue(),
+                        &target.texture,
+                        &buffer,
+                        &conv_job,
+                    )?;
+                }
+                Ok(tx
+                    .send(Rendered::Surface(n, buffer, light, preview))
+                    .is_ok())
             };
 
             let mut gpu_flight: Option<GpuInFlight<'_>> = None;
@@ -2114,59 +2131,39 @@ where
                         .admit(pass, total_units, cancel)
                         .ok_or(JobError::Cancelled)?
                         .clamp(1, total_units);
-                    let preview_edge = if wants_preview
-                        && (n + 1 == frames
-                            || last_preview.is_none_or(|t| t.elapsed() >= PREVIEW_EVERY))
-                    {
-                        last_preview = Some(Instant::now());
-                        Some(pm_protocol::priority::JOB_PREVIEW_MAX_EDGE)
-                    } else {
-                        None
-                    };
 
-                    if units == total_units {
-                        let slot = if overlap {
-                            let s = next_slot;
-                            next_slot = (next_slot + 1) % targets.len();
-                            s
-                        } else {
-                            0
-                        };
-                        gate.sync_worker_qos();
-                        let admission = Admitted {
-                            gate,
-                            pass,
-                            open: true,
-                        };
-                        let mut rendered = match renderer.render_into(
+                    if units < total_units {
+                        // Admitted in bands: the frame before goes first, then
+                        // this one takes the CPU path's banded readback.
+                        if let Some(prev) = gpu_flight.take()
+                            && !finish_gpu(renderer, &gpu_conv, &targets, prev)?
+                        {
+                            return Ok(false);
+                        }
+                        spare_pixels.extend(back_rx.try_iter());
+                        let mut read = render_frame_output(
+                            renderer,
                             &document,
                             &job.composition,
                             time,
                             &request,
-                            &*job.media,
-                            &targets[slot],
-                            None,
-                        ) {
-                            Ok(r) => r,
-                            Err(e) => {
-                                wait_idle(renderer);
-                                drop(admission);
-                                return Err(e.into());
-                            }
-                        };
-                        if let Err(e) = check_frame_failures(
-                            &mut rendered.failures,
+                            &job.media,
+                            gate,
+                            pass,
+                            cancel,
+                            Some(&mut staging),
+                            spare_pixels.pop().unwrap_or_default(),
+                            Some(units),
+                        )?;
+                        check_frame_failures(
+                            &mut read.failures,
                             isolated,
                             &offline,
                             &document,
                             &timeline,
                             n,
-                        ) {
-                            wait_idle(renderer);
-                            drop(admission);
-                            return Err(e);
-                        }
-                        let chroma = policy.frame(n, rendered.footage, renderer, &mut |r, m| {
+                        )?;
+                        let chroma = policy.frame(n, read.footage, renderer, &mut |r, m| {
                             if cancel.load(Ordering::Relaxed) {
                                 return None;
                             }
@@ -2179,256 +2176,127 @@ where
                             )
                             .ok()
                         });
-                        let conv_job = crate::gpu_convert::GpuConvertJob {
-                            format: spec_format,
-                            width: w,
-                            height: h,
-                            working,
-                            alpha: spec_alpha,
-                            tags: spec_tags,
-                            chroma,
-                            dither: spec_dither,
-                            frame: n as u32,
-                        };
-                        let (sub, kind) = if let Some(pool) = &iosurface_pool {
-                            let pb = match pool.buffer_with_cancel(cancel) {
-                                Ok(pb) => pb,
-                                Err(e) => {
-                                    wait_idle(renderer);
-                                    drop(admission);
-                                    return Err(e.into());
-                                }
-                            };
-                            let sub = match gpu_conv.submit_iosurface(
-                                renderer.device(),
-                                renderer.queue(),
-                                slot,
-                                &targets[slot].view,
-                                &conv_job,
-                                &pb,
-                                preview_edge,
-                            ) {
-                                Ok(sub) => sub,
-                                Err(e) => {
-                                    wait_idle(renderer);
-                                    drop(admission);
-                                    return Err(e.into());
-                                }
-                            };
-                            (sub, GpuFlightKind::Surface(pb))
-                        } else {
-                            let sub = match gpu_conv.submit_compact(
-                                renderer.device(),
-                                renderer.queue(),
-                                slot,
-                                &targets[slot].view,
-                                &conv_job,
-                                preview_edge,
-                            ) {
-                                Ok(sub) => sub,
-                                Err(e) => {
-                                    wait_idle(renderer);
-                                    drop(admission);
-                                    return Err(e.into());
-                                }
-                            };
-                            (sub, GpuFlightKind::Compact)
-                        };
-                        let next = GpuInFlight {
-                            n,
-                            slot,
-                            conv_job,
-                            submitted: Instant::now(),
-                            units,
-                            admission: Some(admission),
-                            sub,
-                            kind,
-                        };
-                        if overlap {
-                            match gpu_flight.replace(next) {
-                                Some(prev) => finish_gpu(renderer, &gpu_conv, &targets, prev),
-                                None => Ok(true),
-                            }
-                        } else {
-                            finish_gpu(renderer, &gpu_conv, &targets, next)
+                        return Ok(tx.send(Rendered::Frame(n, read.rgba, chroma)).is_ok());
+                    }
+
+                    let preview_edge = if wants_preview
+                        && (n + 1 == frames
+                            || last_preview.is_none_or(|t| t.elapsed() >= PREVIEW_EVERY))
+                    {
+                        last_preview = Some(Instant::now());
+                        Some(pm_protocol::priority::JOB_PREVIEW_MAX_EDGE)
+                    } else {
+                        None
+                    };
+                    let slot = if overlap {
+                        let s = next_slot;
+                        next_slot = (next_slot + 1) % targets.len();
+                        s
+                    } else {
+                        0
+                    };
+                    if targets[slot].is_none() {
+                        targets[slot] = Some(make_target(renderer));
+                    }
+                    let target = targets[slot].as_ref().expect("made above");
+                    gate.sync_worker_qos();
+                    let admission = Admitted {
+                        gate,
+                        pass,
+                        open: true,
+                    };
+                    let mut rendered = match renderer.render_into(
+                        &document,
+                        &job.composition,
+                        time,
+                        &request,
+                        &*job.media,
+                        target,
+                        None,
+                    ) {
+                        Ok(r) => r,
+                        Err(e) => {
+                            wait_idle(renderer);
+                            drop(admission);
+                            return Err(e.into());
+                        }
+                    };
+                    if let Err(e) = check_frame_failures(
+                        &mut rendered.failures,
+                        isolated,
+                        &offline,
+                        &document,
+                        &timeline,
+                        n,
+                    ) {
+                        wait_idle(renderer);
+                        drop(admission);
+                        return Err(e);
+                    }
+                    let chroma = policy.frame(n, rendered.footage, renderer, &mut |r, m| {
+                        if cancel.load(Ordering::Relaxed) {
+                            return None;
+                        }
+                        r.footage(
+                            &document,
+                            &job.composition,
+                            timeline.tick_at(m),
+                            &request,
+                            &*job.media,
+                        )
+                        .ok()
+                    });
+                    let conv_job = crate::gpu_convert::GpuConvertJob {
+                        format: spec_format,
+                        width: w,
+                        height: h,
+                        working,
+                        alpha: spec_alpha,
+                        tags: spec_tags,
+                        chroma,
+                        dither: spec_dither,
+                        frame: n as u32,
+                    };
+                    let submitted = iosurface_pool
+                        .buffer_with_cancel(cancel)
+                        .and_then(|buffer| {
+                            gpu_conv
+                                .submit_iosurface(
+                                    renderer.device(),
+                                    renderer.queue(),
+                                    slot,
+                                    &target.view,
+                                    &conv_job,
+                                    &buffer,
+                                    preview_edge,
+                                )
+                                .map(|sub| (sub, buffer))
+                        });
+                    let (sub, buffer) = match submitted {
+                        Ok(submitted) => submitted,
+                        Err(e) => {
+                            wait_idle(renderer);
+                            drop(admission);
+                            return Err(e.into());
+                        }
+                    };
+                    let next = GpuInFlight {
+                        n,
+                        slot,
+                        conv_job,
+                        submitted: Instant::now(),
+                        units,
+                        admission,
+                        sub,
+                        buffer,
+                    };
+                    if overlap {
+                        match gpu_flight.replace(next) {
+                            Some(prev) => finish_gpu(renderer, &gpu_conv, &targets, prev),
+                            None => Ok(true),
                         }
                     } else {
-                        // Banded mode (viewer playback active): drain any prior
-                        // overlapped whole frame first, assemble bands on GPU into
-                        // targets[0], then run the exact same GPU convert pass so
-                        // banded output is bit-identical to whole-frame output.
-                        if let Some(prev) = gpu_flight.take()
-                            && !finish_gpu(renderer, &gpu_conv, &targets, prev)?
-                        {
-                            return Ok(false);
-                        }
-                        let span = if gate.measures() {
-                            gpu_span(renderer)
-                        } else {
-                            None
-                        };
-                        renderer.set_bracket(
-                            span.clone()
-                                .map(|s| s as Arc<dyn pm_render::CommandBracket>),
-                        );
-                        let mut y = 0u32;
-                        let mut first = Some(units);
-                        let mut failures = Vec::new();
-                        let mut footage = None;
-                        let band_res = (|| -> Result<(), JobError> {
-                            while y < h {
-                                if cancel.load(Ordering::Relaxed) {
-                                    return Err(JobError::Cancelled);
-                                }
-                                let remaining = (h - y).div_ceil(BAND_ROWS);
-                                let admitted = match first.take() {
-                                    Some(u) => u,
-                                    None => gate
-                                        .admit(pass, remaining, cancel)
-                                        .ok_or(JobError::Cancelled)?,
-                                }
-                                .clamp(1, remaining);
-                                gate.sync_worker_qos();
-                                let admission = Admitted {
-                                    gate,
-                                    pass,
-                                    open: true,
-                                };
-                                let band = (admitted * BAND_ROWS).min(h - y);
-                                let mut req = request.clone();
-                                if !(y == 0 && band == h) {
-                                    req.region = Some(PixelRect {
-                                        x: 0,
-                                        y,
-                                        width: w,
-                                        height: band,
-                                    });
-                                }
-                                let mut frame = match renderer.render(
-                                    &document,
-                                    &job.composition,
-                                    time,
-                                    &req,
-                                    &*job.media,
-                                ) {
-                                    Ok(f) => f,
-                                    Err(e) => {
-                                        wait_idle(renderer);
-                                        drop(admission);
-                                        return Err(e.into());
-                                    }
-                                };
-                                let submitted = Instant::now();
-                                wait_idle(renderer);
-                                if let Some(why) = renderer.watchdog_stopped() {
-                                    drop(admission);
-                                    return Err(pm_render::RenderError::Watchdog(why.to_owned()).into());
-                                }
-                                let wall_us = submitted.elapsed().as_secs_f64() * 1e6;
-                                let gpu_us = span
-                                    .as_ref()
-                                    .and_then(|s| s.read_us(renderer.device(), renderer.queue()));
-                                admission.finish(admitted, gpu_us.unwrap_or(wall_us), gpu_us.is_some());
-                                let mut enc = renderer.device().create_command_encoder(
-                                    &wgpu::CommandEncoderDescriptor {
-                                        label: Some("pm export band copy"),
-                                    },
-                                );
-                                enc.copy_texture_to_texture(
-                                    frame.color.texture.as_image_copy(),
-                                    wgpu::TexelCopyTextureInfo {
-                                        texture: &targets[0].texture,
-                                        mip_level: 0,
-                                        origin: wgpu::Origin3d { x: 0, y, z: 0 },
-                                        aspect: wgpu::TextureAspect::All,
-                                    },
-                                    wgpu::Extent3d {
-                                        width: w,
-                                        height: band,
-                                        depth_or_array_layers: 1,
-                                    },
-                                );
-                                renderer.queue().submit([enc.finish()]);
-                                failures.append(&mut frame.failures);
-                                footage.get_or_insert_with(|| std::mem::take(&mut frame.footage));
-                                renderer.recycle(frame);
-                                y += band;
-                            }
-                            Ok(())
-                        })();
-                        renderer.set_bracket(None);
-                        band_res?;
-                        check_frame_failures(
-                            &mut failures,
-                            isolated,
-                            &offline,
-                            &document,
-                            &timeline,
-                            n,
-                        )?;
-                        let chroma = policy.frame(
-                            n,
-                            footage.unwrap_or_default(),
-                            renderer,
-                            &mut |r, m| {
-                                if cancel.load(Ordering::Relaxed) {
-                                    return None;
-                                }
-                                r.footage(
-                                    &document,
-                                    &job.composition,
-                                    timeline.tick_at(m),
-                                    &request,
-                                    &*job.media,
-                                )
-                                .ok()
-                            },
-                        );
-                        let conv_job = crate::gpu_convert::GpuConvertJob {
-                            format: spec_format,
-                            width: w,
-                            height: h,
-                            working,
-                            alpha: spec_alpha,
-                            tags: spec_tags,
-                            chroma,
-                            dither: spec_dither,
-                            frame: n as u32,
-                        };
-                        let (sub, kind) = if let Some(pool) = &iosurface_pool {
-                            let pb = pool.buffer_with_cancel(cancel)?;
-                            let sub = gpu_conv.submit_iosurface(
-                                renderer.device(),
-                                renderer.queue(),
-                                0,
-                                &targets[0].view,
-                                &conv_job,
-                                &pb,
-                                preview_edge,
-                            )?;
-                            (sub, GpuFlightKind::Surface(pb))
-                        } else {
-                            let sub = gpu_conv.submit_compact(
-                                renderer.device(),
-                                renderer.queue(),
-                                0,
-                                &targets[0].view,
-                                &conv_job,
-                                preview_edge,
-                            )?;
-                            (sub, GpuFlightKind::Compact)
-                        };
-                        let band_flight = GpuInFlight {
-                            n,
-                            slot: 0,
-                            conv_job,
-                            submitted: Instant::now(),
-                            units: 0,
-                            admission: None,
-                            sub,
-                            kind,
-                        };
-                        finish_gpu(renderer, &gpu_conv, &targets, band_flight)
+                        finish_gpu(renderer, &gpu_conv, &targets, next)
                     }
                 })();
                 render_ns += frame_started.elapsed().as_nanos();
@@ -2453,12 +2321,7 @@ where
             renderer.wait_idle();
             if std::env::var("PM_EXPORT_PROFILE").as_deref() == Ok("1") {
                 eprintln!(
-                    "[export timing] mode={} render_ms={:.3} render_pipeline_ms={:.3} qos={:?}",
-                    if iosurface_pool.is_some() {
-                        "gpu_iosurface"
-                    } else {
-                        "gpu_compact"
-                    },
+                    "[export timing] mode=gpu_iosurface render_ms={:.3} render_pipeline_ms={:.3} qos={:?}",
                     render_ns as f64 / 1e6,
                     render_started.elapsed().as_secs_f64() * 1e3,
                     crate::par::current_qos()
@@ -2834,6 +2697,7 @@ pub fn with_encoder_retry<T>(
     if cancel.load(Ordering::Acquire) {
         return Err(JobError::Cancelled);
     }
+    let mut attempt = |pacing| with_cpu_conversion_retry(cancel, || attempt(pacing));
     match attempt(EncoderPacing::Normal) {
         Err(original @ JobError::Export(Error::EncoderBackpressure(_))) => {
             if cancel.load(Ordering::Acquire) {
@@ -2850,9 +2714,98 @@ pub fn with_encoder_retry<T>(
     }
 }
 
+thread_local! {
+    /// Set while [`with_cpu_conversion_retry`] runs its second attempt.
+    static CPU_CONVERSION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Whole-frame working targets the GPU conversion path made on this thread.
+    static GPU_TARGETS_MADE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// How many whole-frame working targets exports on this thread have made for
+/// GPU conversion (tests: a banded export makes none).
+#[doc(hidden)]
+pub fn gpu_working_targets_made() -> u64 {
+    GPU_TARGETS_MADE.with(std::cell::Cell::get)
+}
+
+/// Whether encoder input must be converted on the CPU: the
+/// `PM_EXPORT_CPU_CONVERT=1` escape hatch, or the retry of an export whose
+/// GPU conversion failed its canary.
+fn cpu_conversion_forced() -> bool {
+    CPU_CONVERSION.with(std::cell::Cell::get)
+        || std::env::var_os("PM_EXPORT_CPU_CONVERT").as_deref() == Some(std::ffi::OsStr::new("1"))
+}
+
+/// Runs `attempt` (which plans, makes a fresh sink and exports on this
+/// thread); when a sampled frame's GPU conversion failed its canary
+/// ([`crate::Error::GpuCanary`]), the export runs once more with CPU
+/// conversion. The person is not told: the file they get is right.
+pub fn with_cpu_conversion_retry<T>(
+    cancel: &AtomicBool,
+    mut attempt: impl FnMut() -> Result<T, JobError>,
+) -> Result<T, JobError> {
+    match attempt() {
+        Err(JobError::Export(Error::GpuCanary(why))) => {
+            if cancel.load(Ordering::Acquire) {
+                return Err(JobError::Cancelled);
+            }
+            eprintln!("pm-export: {why}; exporting again with CPU conversion");
+            struct Forced(bool);
+            impl Drop for Forced {
+                fn drop(&mut self) {
+                    CPU_CONVERSION.with(|c| c.set(self.0));
+                }
+            }
+            let _restore = Forced(CPU_CONVERSION.with(|c| c.replace(true)));
+            attempt()
+        }
+        result => result,
+    }
+}
+
 #[cfg(test)]
 mod encoder_retry_tests {
     use super::*;
+
+    #[test]
+    fn a_failed_canary_exports_once_more_with_cpu_conversion() {
+        let mut forced = Vec::new();
+        let delivered = with_encoder_retry(&AtomicBool::new(false), |pacing| {
+            forced.push(cpu_conversion_forced());
+            assert_eq!(pacing, EncoderPacing::Normal);
+            if cpu_conversion_forced() {
+                Ok(7)
+            } else {
+                Err(Error::GpuCanary("frame 3 differs".into()).into())
+            }
+        });
+        assert_eq!(delivered.unwrap(), 7);
+        assert_eq!(forced, [false, true]);
+        // Later exports on this thread convert on the GPU again.
+        assert!(!cpu_conversion_forced());
+    }
+
+    #[test]
+    fn a_canary_failure_is_retried_once_and_a_cancel_is_not() {
+        let mut calls = 0;
+        let failure = with_cpu_conversion_retry(&AtomicBool::new(false), || {
+            calls += 1;
+            Err::<(), _>(Error::GpuCanary("still differs".into()).into())
+        });
+        assert!(matches!(
+            failure,
+            Err(JobError::Export(Error::GpuCanary(_)))
+        ));
+        assert_eq!(calls, 2);
+        let cancelled = AtomicBool::new(true);
+        let mut calls = 0;
+        let failure = with_cpu_conversion_retry(&cancelled, || {
+            calls += 1;
+            Err::<(), _>(Error::GpuCanary("differs".into()).into())
+        });
+        assert!(matches!(failure, Err(JobError::Cancelled)));
+        assert_eq!(calls, 1);
+    }
 
     fn dropped_frame() -> JobError {
         Error::EncoderBackpressure("VideoToolbox dropped a frame".into()).into()
