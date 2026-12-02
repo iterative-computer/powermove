@@ -23,48 +23,15 @@ pub const TOOL: &str = "run_script";
 const API_DTS: &str = include_str!("api.d.ts");
 const API_JS: &str = include_str!("api.js");
 
-/// Everything a run lists besides `run_script`: lifecycle, delegation, and
-/// the seeing tools a script cannot replace.
-/// - `capture_panel`: takes a live panel screenshot (no `pm` equivalent).
-/// - `render_effect_lab`: works without an open project/session for shader
-///   authoring and returns comparison grids directly (no `pm` equivalent).
-/// - `render_frames`: direct composition look without starting a script.
-/// - `export_status`: polls a background export that outlives a turn.
-///
-/// Every other tool (contact sheets, source samples, waveforms, video/project
-/// exports, editing) is reached through `pm` and stays callable by name for
-/// legacy external clients.
-pub const AGENT_TOOLS: &[&str] = &[
-    // Seeing tools a script cannot replace.
-    "render_frames",
-    "capture_panel",
-    "render_effect_lab",
-    // Session and project lifecycle.
-    "start_session",
-    "finish_session",
-    "rollback_changes",
-    "list_projects",
-    "create_project",
-    "open_project",
-    "manage_project",
-    "save_project",
-    // Background export polling.
-    "export_status",
-    // Threads and delegation.
-    "orchestrator_capabilities",
-    "delegate_task",
-    "task_status",
-    "task_cancel",
-    "task_send",
-    "thread_launch",
-    "thread_list",
-    "thread_read",
-    "thread_send",
-    "thread_watch",
-    "thread_unwatch",
-    "thread_cancel",
-    "publish_visual_reply",
-];
+/// Everything a run lists besides `run_script`: the seeing tools a script
+/// can't replace (`render_frames`, `capture_panel`, `render_effect_lab`),
+/// session and project lifecycle, `export_status` for a background export
+/// that outlives a turn, and threads. One table holds it with Aero's
+/// counterpart of each ([`pm_agents::agent_surface`]), so Aero and MCP
+/// agents see the same tools. Every other tool (contact sheets, source
+/// samples, waveforms, exports, editing) is reached through `pm` and stays
+/// callable by name for legacy external clients.
+pub use pm_agents::agent_surface::AGENT_TOOLS;
 
 /// Every host tool the `pm` library calls, in first-use order.
 pub fn api_tools() -> Vec<String> {
