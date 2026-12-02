@@ -588,13 +588,24 @@ impl McpSession {
             .to_owned();
         let keep_partial = args["keepPartial"] == true;
         let before_state = self.script_state.clone();
+        let mut interface = None;
         let start = match &project {
             Some(id) => {
                 let mut host = Automation::fenced(&self.host, document)?;
+                if self.agent_token.is_none() {
+                    interface = Some(host.view(id)?.selection.layers().to_vec());
+                }
                 Some((host.history_mark(id, self.writer)?, host.revision(id)?))
             }
             None => None,
         };
+        self.script_focus = self.active.as_ref().map(|active| FocusMark {
+            focus: active.focus.clone(),
+            focus_comp: active.focus_comp.clone(),
+            comp_focus: active.comp_focus.clone(),
+            known_layers: active.known_layers.clone(),
+            interface,
+        });
         let stop: Box<dyn Fn() -> bool + Send> = Box::new(move || stop_check());
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
@@ -641,6 +652,27 @@ impl McpSession {
         let mut host = Automation::fenced(&self.host, document)?;
         let ack = host.undo(project, Origin::Mcp, self.writer)?;
         let revision = ack.revision;
+        let mark = self.script_focus.take();
+        // The selection rolls back with the script: none of its own layers
+        // stays selected, or reads later as one the person deleted.
+        let mut known = None;
+        if let Some(mark) = &mark {
+            let view = host.view(project)?;
+            let root = view.snapshot.root();
+            let exists =
+                |id: &str| root.is_some_and(|r| pm_kernel::model::find_layer(r, id).is_some());
+            if let Some(session) = self.active.as_ref() {
+                let mut kept = mark.known_layers.clone();
+                kept.extend(session.known_layers.iter().filter(|id| exists(id)).cloned());
+                known = Some(kept);
+            }
+            if let Some(before) = &mark.interface
+                && view.selection.layers() != before.as_slice()
+            {
+                let before: Vec<String> = before.iter().filter(|id| exists(id)).cloned().collect();
+                host.select_layers(project, &before, false, self.writer)?;
+            }
+        }
         drop(host);
         if let Some(session) = self.active.as_mut() {
             session.baseline = revision;
@@ -648,6 +680,14 @@ impl McpSession {
             if let Some(tx) = session.transaction.as_mut() {
                 tx.revision = revision;
                 tx.changed = before_tx_changed;
+            }
+            if let Some(mark) = mark {
+                session.focus = mark.focus;
+                session.focus_comp = mark.focus_comp;
+                session.comp_focus = mark.comp_focus;
+            }
+            if let Some(known) = known {
+                session.known_layers = known;
             }
         }
         self.script_state = before_state.clone();
@@ -765,6 +805,17 @@ pub(crate) enum Plan {
     Answer(Value),
     Run(Box<Script>),
 }
+/// The agent's focus before a script (its private selection, per
+/// composition, the layers it has seen, and the editor's selection for a
+/// client without a run of its own), put back when the script rolls back.
+pub(crate) struct FocusMark {
+    focus: Vec<String>,
+    focus_comp: Option<String>,
+    comp_focus: std::collections::HashMap<Option<String>, Vec<String>>,
+    known_layers: std::collections::HashSet<String>,
+    interface: Option<Vec<String>>,
+}
+
 pub(crate) struct Script {
     source: String,
     api: ScriptApi,
@@ -1925,6 +1976,40 @@ mod tests {
             calls.iter().any(|c| c["compositionId"].is_string()),
             "expected compositionId on transcribe_media inside compositions.with: {calls:?}"
         );
+    }
+
+    /// w199: more than five frames render five at a time (render_frames'
+    /// limit) instead of failing at run time after the type check passed.
+    #[test]
+    fn frames_over_five_render_in_batches_of_five() {
+        let f = Fixture::new();
+        let mut session = f.session("project");
+        let mut batches = vec![];
+        let ran = session.call_script_with(
+            &json!({"script":"const f = await pm.look.frames([0, 0.5, 1, 1.5, 2, 2.5, 3], { width: 640 });\nreturn f.map((x) => x.time);"}),
+            |_session, name, args| {
+                let times = args["times"].as_array().cloned().unwrap_or_default();
+                if name != "render_frames" || times.len() > 5 {
+                    return Err(Error::invalid(
+                        "Invalid arguments.times: expected array with at most 5 items",
+                    ));
+                }
+                batches.push(times.len());
+                let mut parts: Vec<Value> = times
+                    .iter()
+                    .map(|_| json!({"type":"image","data":"AAAA","mimeType":"image/png"}))
+                    .collect();
+                parts.push(json!({"type":"text","text":json!({"times":times}).to_string()}));
+                Ok(Value::Array(parts))
+            },
+        );
+        assert_eq!(ran["isError"], false, "{ran}");
+        assert_eq!(
+            result(&ran)["value"],
+            json!([0, 0.5, 1, 1.5, 2, 2.5, 3]),
+            "{ran}"
+        );
+        assert_eq!(batches, [5, 2]);
     }
 
     /// Sol #5: slowing a clip with embedded audio fails BEFORE touching

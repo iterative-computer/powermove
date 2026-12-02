@@ -301,6 +301,7 @@ impl McpSession {
             script_shown: Vec::new(),
             script_frames: Arc::new(Mutex::new(FrameStore::default())),
             script_state: std::collections::BTreeMap::new(),
+            script_focus: None,
         };
         let (send, receive) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
