@@ -3,20 +3,15 @@
 //! changes become one Undo step.
 use super::*;
 use crate::script::{self, DEFAULT_SECONDS};
-use pm_runtime_v8::{ScriptFailure, ScriptLimits, ScriptRun};
+use pm_runtime_v8::{ScriptApi, ScriptFailure, ScriptLimits, ScriptRun};
 use std::time::{Duration, Instant};
 
 /// A script's speech calls wait at most this long, so Stop and the time
 /// limit reach the script between them; it calls again while they run.
 const SCRIPT_WAIT: Duration = Duration::from_secs(5);
-const OFF: &str = "Agent Scripts was turned off in Settings › Experimental, so the script stopped.";
 
 impl McpSession {
-    pub(crate) fn scripts_enabled(&self) -> bool {
-        self.host.lock().is_ok_and(|host| host.scripts_enabled())
-    }
-
-    /// The tool as a direct MCP call: absent while the setting is off.
+    /// The tool as a direct MCP call.
     pub(super) fn call_script(&mut self, args: &Value) -> Value {
         self.call_script_with(args, |session, name, args| session.script_call(name, args))
     }
@@ -29,12 +24,6 @@ impl McpSession {
         args: &Value,
         call: impl FnMut(&mut Self, &str, Value) -> Result<Value>,
     ) -> Value {
-        if !self.scripts_enabled() {
-            return failure(Error::invalid(format!(
-                "Unknown Powermove tool: {}",
-                script::TOOL
-            )));
-        }
         match self.run_script(args, call) {
             Ok(result) if result["ok"] == false => {
                 json!({"content":[{"type":"text","text":result.to_string()}],"isError":true})
@@ -44,17 +33,33 @@ impl McpSession {
         }
     }
 
-    /// One of a script's tool calls, as a direct call is answered: the
-    /// switch and Pause are checked first, and a write the person's editing
-    /// holds is settled (landed, or dropped at the script's deadline or Stop)
-    /// before the script goes on.
+    /// One of a script's tool calls, as a direct call is answered: Pause is
+    /// checked first, and a write the person's editing holds is settled
+    /// (landed, or dropped at the script's deadline or Stop) before the
+    /// script goes on.
     pub fn script_call(&mut self, name: &str, args: Value) -> Result<Value> {
-        if !self.scripts_enabled() {
-            return Err(Error::invalid(OFF));
-        }
         self.wait_for_pause()?;
         let result = self.dispatch(name, &args)?;
         Ok(self.settle_hold().unwrap_or(result))
+    }
+
+    /// A script's parallel read (probe, waveform, transcription): checked
+    /// exactly as a direct call is, then handed back as work to run off this
+    /// thread. A tool that answers at once is a job holding its answer.
+    pub fn script_start(&mut self, name: &str, args: Value) -> Result<pm_runtime_v8::Job> {
+        self.wait_for_pause()?;
+        self.defer_reads = true;
+        let result = self.dispatch(name, &args);
+        self.defer_reads = false;
+        let deferred = self.deferred.take();
+        let value = result?;
+        Ok(match deferred {
+            Some(job) => Box::new(move || job().map(script_value).map_err(|e| e.message)),
+            None => {
+                let value = script_value(value);
+                Box::new(move || Ok(value))
+            }
+        })
     }
 
     /// Waits out a held write: its outcome, or none when nothing was held.
@@ -97,42 +102,70 @@ impl McpSession {
         args: &Value,
         mut call: impl FnMut(&mut Self, &str, Value) -> Result<Value>,
     ) -> Result<Value> {
-        let mut script = match self.plan_script(args, None)? {
+        let mut script = match self.plan_script(args, None, &|_| true)? {
             Plan::Answer(value) => return Ok(value),
             Plan::Run(script) => script,
         };
-        let run = script.run(&mut |name, args| call(self, name, args).map_err(|e| e.message));
+        let session = std::cell::RefCell::new(&mut *self);
+        let run = script.run(
+            &mut |name, args| call(&mut session.borrow_mut(), name, args).map_err(|e| e.message),
+            &mut |name, args| {
+                session
+                    .borrow_mut()
+                    .script_start(name, args)
+                    .map_err(|e| e.message)
+            },
+        );
         self.settle_script(script, run)
     }
 
-    /// Checks the arguments and the session, and marks where the script's
-    /// changes start. `halt` also ends the script (Aero's Stop).
+    /// The registry this session's scripts are typed against: its project's
+    /// (installed extension effects included).
+    pub(crate) fn script_registry(&self) -> script::Registry {
+        let project = self.active.as_ref().and_then(|s| s.project.clone());
+        match self.host.lock() {
+            Ok(host) => host.script_registry(project.as_deref()),
+            Err(_) => script::registry(&pm_kernel::state::StateSnapshot::seeded(), None),
+        }
+    }
+
+    /// Checks the arguments and the session, type-checks the script, and
+    /// marks where its changes start. `halt` also ends the script (Aero's
+    /// Stop). `allowed` says which host tools this harness's `pm` reaches.
     pub(crate) fn plan_script(
         &mut self,
         args: &Value,
         halt: Option<Arc<std::sync::atomic::AtomicBool>>,
+        allowed: &dyn Fn(&str) -> bool,
     ) -> Result<Plan> {
         self.check_agent_grant()?;
         if self.closed {
             return Err(Error::invalid("This MCP connection is closed."));
         }
         catalog::validate_schema(&script::spec()["inputSchema"], args)?;
+        let registry = self.script_registry();
         if let Some(types) = args["types"].as_array() {
             if args.get("script").is_some() {
                 return Err(Error::invalid("Pass script or types, not both."));
             }
-            let names: Vec<String> = types
-                .iter()
-                .filter_map(|t| t.as_str().map(str::to_owned))
-                .collect();
-            return Ok(Plan::Answer(
-                json!({"declarations": script::declarations(&names)}),
-            ));
+            let mut out = vec![];
+            for name in types.iter().filter_map(Value::as_str) {
+                out.push(script::topic(&registry, name).map_err(Error::invalid)?);
+            }
+            return Ok(Plan::Answer(json!({"declarations": out.join("\n\n")})));
         }
         let source = args["script"]
             .as_str()
             .ok_or_else(|| Error::invalid("Pass script, or types to read declarations."))?
             .to_owned();
+        let wrapped = format!("async function __main() {{{source}\n}}");
+        let started = Instant::now();
+        let found = pm_runtime_v8::type_check(&script::declarations(&registry), &wrapped)
+            .map_err(Error::invalid)?;
+        let checked_ms = started.elapsed().as_millis() as u64;
+        if !found.is_empty() {
+            return Ok(Plan::Answer(type_errors(&found, checked_ms)));
+        }
         let label = args["label"]
             .as_str()
             .map(str::trim)
@@ -172,6 +205,11 @@ impl McpSession {
         self.script_deadline = Some(Instant::now() + wall);
         Ok(Plan::Run(Script {
             source,
+            api: ScriptApi {
+                library: script::library(&registry),
+                tools: script::script_tools(allowed),
+            },
+            checked_ms,
             label,
             project,
             document,
@@ -218,8 +256,30 @@ impl McpSession {
                 }
             }
         }
-        Ok(outcome(run, changed, grouping, &script.label))
+        let mut result = outcome(run, changed, grouping, &script.label);
+        result["typeCheckMs"] = json!(script.checked_ms);
+        Ok(result)
     }
+}
+
+/// A script that did not type-check: each error at its line, and nothing ran.
+fn type_errors(found: &[pm_runtime_v8::Diagnostic], checked_ms: u64) -> Value {
+    let errors: Vec<String> = found
+        .iter()
+        .map(|d| {
+            // The wrapper sits on line 1 before the author's first character.
+            let column = if d.line == 1 {
+                d.column
+                    .saturating_sub("async function __main() {".len() as u32)
+            } else {
+                d.column
+            };
+            format!("Line {}:{column}: {}", d.line, d.message)
+        })
+        .collect();
+    json!({"ok": false, "error": format!("The script did not type-check:\n{}", errors.join("\n")),
+        "note": "Nothing ran. Fix these and run again; types: [\"overview\"] lists every pm function, effect and preset.",
+        "calls": "none", "changed": false, "typeCheckMs": checked_ms})
 }
 
 /// How the script's changes ended up in the Undo history.
@@ -242,6 +302,8 @@ pub(crate) enum Plan {
 }
 pub(crate) struct Script {
     source: String,
+    api: ScriptApi,
+    checked_ms: u64,
     label: String,
     project: Option<String>,
     document: Option<u64>,
@@ -251,14 +313,18 @@ pub(crate) struct Script {
     stop: Option<Box<dyn Fn() -> bool + Send>>,
 }
 impl Script {
-    pub(crate) fn run(&mut self, call: &mut pm_runtime_v8::Call<'_>) -> ScriptRun {
-        let tools = script::script_tools();
+    pub(crate) fn run(
+        &mut self,
+        call: &mut pm_runtime_v8::Call<'_>,
+        start: &mut pm_runtime_v8::Start<'_>,
+    ) -> ScriptRun {
         let mut data = |name: &str, args: Value| call(name, args).map(script_value);
         pm_runtime_v8::run_script(
             &self.source,
-            &tools,
+            &self.api,
             &self.limits,
             &mut data,
+            Some(start),
             self.stop.take(),
         )
     }
@@ -267,7 +333,7 @@ impl Script {
 /// What a script gets back: media tools answer with MCP content parts
 /// (`[{type:"text",text:"{…}"}, {type:"image",…}]`); a script gets the data in
 /// the text part, with how many images it left out.
-fn script_value(value: Value) -> Value {
+pub(crate) fn script_value(value: Value) -> Value {
     let Some(parts) = value
         .as_array()
         .filter(|parts| !parts.is_empty() && parts.iter().all(|part| part["type"].is_string()))
@@ -361,7 +427,6 @@ fn summary(calls: &[(String, bool)]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pm_kernel::state::{StateOp, StateTransaction};
 
     struct Fixture {
         root: PathBuf,
@@ -383,18 +448,6 @@ mod tests {
                 host: Arc::new(Mutex::new(host)),
                 project,
             }
-        }
-        fn scripts(&self, on: bool) {
-            let mut host = self.host.lock().unwrap();
-            host.kernel_mut()
-                .state_transaction(StateTransaction {
-                    ops: vec![StateOp::Setting {
-                        key: script::SETTING.into(),
-                        value: Some(crate::model(&json!(on))),
-                    }],
-                    ..Default::default()
-                })
-                .unwrap();
         }
         fn session(&self, access: &str) -> McpSession {
             let mut session = McpSession::new(self.host.clone());
@@ -426,44 +479,41 @@ mod tests {
         serde_json::from_str(value["content"][0]["text"].as_str().unwrap())
             .unwrap_or_else(|_| value["content"][0]["text"].clone())
     }
-    const THREE_SOLIDS: &str = "for (const name of ['a', 'b', 'c']) {\n  await pm.apply_commands({commands: [{type: 'add_layer', layerType: 'solid', name}]});\n}\nconst state = await pm.get_project_state({indexOnly: true});\nreturn state.layerCount ?? state.layers.length;";
+    const THREE_SOLIDS: &str = "for (const name of ['a', 'b', 'c']) {\n  await pm.layers.add('solid', { name });\n}\nreturn (await pm.project.state()).layerCount;";
 
     #[test]
-    fn the_setting_shows_and_hides_the_tool() {
+    fn run_script_is_listed_with_only_what_a_script_cannot_do() {
         let f = Fixture::new();
         let mut session = f.session("project");
-        let listed = |session: &McpSession| {
-            session
-                .tools()
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|t| t["name"] == script::TOOL)
-        };
-        assert!(!listed(&session));
-        let refused = session.call(script::TOOL, json!({"script":"return 1"}));
-        assert_eq!(refused["isError"], true);
-        assert_eq!(
-            refused["content"][0]["text"],
-            "Unknown Powermove tool: run_script"
-        );
-        f.scripts(true);
-        assert!(listed(&session));
+        let listed: Vec<String> = session
+            .tools()
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(listed[0], script::TOOL);
+        assert_eq!(listed.len(), script::AGENT_TOOLS.len() + 1, "{listed:?}");
+        for hidden in [
+            "apply_commands",
+            "get_timeline",
+            "edit_video",
+            "transcribe_media",
+        ] {
+            assert!(!listed.iter().any(|n| n == hidden), "{hidden}");
+        }
+        // A tool left out of the list still answers by name (external
+        // clients that already call it keep working).
+        let direct = session.call("get_timeline", json!({}));
+        assert_eq!(direct["isError"], false, "{direct}");
         let ran = session.call(script::TOOL, json!({"script":"return 1 + 1"}));
         assert_eq!(ran["isError"], false, "{ran}");
         assert_eq!(result(&ran)["value"], 2);
-        f.scripts(false);
-        assert!(!listed(&session));
-        assert_eq!(
-            session.call(script::TOOL, json!({"script":"return 1"}))["isError"],
-            true
-        );
     }
 
     #[test]
     fn a_script_cannot_do_more_than_its_session_could() {
         let f = Fixture::new();
-        f.scripts(true);
         let mut session = f.session("editor");
         let before = f.revision();
         // A direct call is refused...
@@ -473,10 +523,10 @@ mod tests {
         );
         assert_eq!(direct["isError"], true);
         let refusal = direct["content"][0]["text"].as_str().unwrap().to_owned();
-        // ...and so is the same call from a script, with the same words.
+        // ...and so is the same edit from a script, with the same words.
         let ran = session.call(
             script::TOOL,
-            json!({"script":"const s = await pm.get_project_state({indexOnly: true});\ntext('read', s.revision);\nawait pm.apply_commands({commands: [{type: 'add_layer', layerType: 'solid'}]});"}),
+            json!({"script":"const s = await pm.project.state();\ntext('read', s.revision);\nawait pm.layers.add('solid');"}),
         );
         assert_eq!(ran["isError"], true, "{ran}");
         let out = result(&ran);
@@ -489,25 +539,31 @@ mod tests {
         assert_eq!(out["calls"], "get_project_state, apply_commands (1 failed)");
         assert_eq!(out["changed"], false);
         assert_eq!(f.revision(), before);
-        // Tools outside the script set are refused even when the session has them.
+        // Lifecycle tools are not part of pm: the type check says so and
+        // nothing runs.
         let mut editor = f.session("project");
         let ran = editor.call(
             script::TOOL,
-            json!({"script":"await pm.finish_session({commit: true})"}),
+            json!({"script":"await pm.project.state();\nawait pm.finish_session({commit: true})"}),
         );
+        let out = result(&ran);
         assert!(
-            result(&ran)["error"]
+            out["error"]
                 .as_str()
                 .unwrap()
-                .contains("pm.finish_session is not a function"),
-            "{ran}"
+                .contains("Property 'finish_session' does not exist"),
+            "{out}"
+        );
+        assert_eq!(out["calls"], "none");
+        assert_eq!(
+            out["note"].as_str().unwrap().split('.').next(),
+            Some("Nothing ran")
         );
     }
 
     #[test]
     fn the_whole_script_is_one_undo_step() {
         let f = Fixture::new();
-        f.scripts(true);
         let mut session = f.session("project");
         let ran = session.call(
             script::TOOL,
@@ -544,11 +600,10 @@ mod tests {
     #[test]
     fn a_throw_reports_what_completed_and_keeps_it_as_one_step() {
         let f = Fixture::new();
-        f.scripts(true);
         let mut session = f.session("project");
         let ran = session.call(
             script::TOOL,
-            json!({"script":"await pm.apply_commands({commands: [{type: 'add_layer', layerType: 'solid'}]});\nawait pm.apply_commands({commands: [{type: 'add_layer', layerType: 'solid'}]});\ntext('two added');\nthrow new Error('stop here');"}),
+            json!({"script":"await pm.layers.add('solid');\nawait pm.layers.add('solid');\ntext('two added');\nthrow new Error('stop here');"}),
         );
         assert_eq!(ran["isError"], true);
         let out = result(&ran);
@@ -568,51 +623,83 @@ mod tests {
     }
 
     #[test]
-    fn types_returns_declarations_from_the_catalog() {
+    fn types_returns_the_overview_and_topics_from_the_live_registry() {
         let f = Fixture::new();
-        f.scripts(true);
         let mut session = f.session("project");
-        let typed = session.call(script::TOOL, json!({"types":["edit_video"]}));
-        let declarations = result(&typed)["declarations"].as_str().unwrap().to_owned();
-        assert_eq!(declarations, script::declarations(&["edit_video".into()]));
-        assert!(declarations.contains("edit_video(args: {"));
-        let unknown = session.call(script::TOOL, json!({"types":["start_session"]}));
-        assert_eq!(unknown["isError"], true);
-    }
-
-    fn set_scripts(host: &Arc<Mutex<Automation>>, on: bool) {
-        host.lock()
-            .unwrap()
-            .kernel_mut()
-            .state_transaction(StateTransaction {
-                ops: vec![StateOp::Setting {
-                    key: script::SETTING.into(),
-                    value: Some(crate::model(&json!(on))),
-                }],
-                ..Default::default()
-            })
-            .unwrap();
-    }
-
-    /// Turning the switch off stops a script that is already running, at
-    /// its next call.
-    #[test]
-    fn turning_the_switch_off_stops_a_running_script() {
-        let f = Fixture::new();
-        f.scripts(true);
-        let mut session = f.session("project");
-        let host = f.host.clone();
-        let flip = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(300));
-            set_scripts(&host, false);
-        });
-        let ran = session.call(
-            script::TOOL,
-            json!({"script":"for (;;) { const t = Date.now(); while (Date.now() - t < 20) {} await pm.get_project_state({indexOnly: true}); }","timeoutSeconds":5}),
+        let typed = session.call(script::TOOL, json!({"types":["overview"]}));
+        let overview = result(&typed)["declarations"].as_str().unwrap().to_owned();
+        for expected in [
+            "pm.effects:",
+            "colorWheels",
+            "colorCurves",
+            "applyColorLut",
+            "crossfade",
+            "boxed",
+            "for (const",
+        ] {
+            assert!(overview.contains(expected), "{expected}");
+        }
+        let one = session.call(script::TOOL, json!({"types":["effect:colorCurves"]}));
+        assert!(
+            result(&one)["declarations"]
+                .as_str()
+                .unwrap()
+                .contains("pm.effects.add(layer, \"colorCurves\"")
         );
-        flip.join().unwrap();
-        let error = result(&ran)["error"].as_str().unwrap().to_owned();
-        assert!(error.contains("Agent Scripts was turned off"), "{error}");
+        let unknown = session.call(script::TOOL, json!({"types":["effect:curves"]}));
+        assert_eq!(unknown["isError"], true);
+        assert!(
+            unknown["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("colorCurves")
+        );
+    }
+
+    /// The type check runs before anything: a wrong effect id, a layer id
+    /// where a composition id goes, a wrong parameter type and a value
+    /// outside an option list are each reported with the valid options, at
+    /// their line, and the project is untouched.
+    #[test]
+    fn type_errors_are_reported_with_suggestions_before_anything_runs() {
+        let f = Fixture::new();
+        let mut session = f.session("project");
+        let before = f.revision();
+        for (script, expect) in [
+            (
+                "const [l] = await pm.layers.list();\nawait pm.layers.add('solid');\nawait pm.effects.add(l.id, 'curves', {});",
+                "Did you mean \"colorCurves\"?",
+            ),
+            (
+                "await pm.layers.add('solid');\nconst [l] = await pm.layers.list();\nawait pm.compositions.duplicate(l.id);",
+                "not assignable to parameter of type 'CompositionId'",
+            ),
+            (
+                "await pm.layers.add('solid');\nconst [l] = await pm.layers.list();\nawait pm.effects.add(l.id, 'blur', { amount: 'lots' });",
+                "'string' is not assignable to type 'number'",
+            ),
+            (
+                "await pm.layers.add('solid');\nconst [l] = await pm.layers.list();\nawait pm.effects.add(l.id, 'blur', { dimensions: 5 });",
+                "Valid values: ",
+            ),
+            (
+                "await pm.layers.add('solid');\nawait pm.layers.add('soild');",
+                "Did you mean \"solid\"?",
+            ),
+        ] {
+            let ran = session.call(script::TOOL, json!({ "script": script }));
+            assert_eq!(ran["isError"], true, "{ran}");
+            let out = result(&ran);
+            let error = out["error"].as_str().unwrap();
+            assert!(
+                error.starts_with("The script did not type-check:\nLine 3:")
+                    || error.starts_with("The script did not type-check:\nLine 2:"),
+                "{error}"
+            );
+            assert!(error.contains(expect), "{expect}: {error}");
+            assert_eq!(out["calls"], "none");
+            assert_eq!(f.revision(), before, "nothing ran: {script}");
+        }
     }
 
     /// Another writer's edit in the middle splits the script's changes: the
@@ -620,13 +707,12 @@ mod tests {
     #[test]
     fn an_edit_in_the_middle_is_reported_as_a_split() {
         let f = Fixture::new();
-        f.scripts(true);
         let mut session = f.session("project");
         let host = f.host.clone();
         let mut calls = 0;
         let out = session
             .run_script(
-                &json!({"script":"await pm.apply_commands({commands: [{type: 'add_layer', layerType: 'solid'}]});\nawait pm.get_project_state({indexOnly: true});\nawait pm.apply_commands({commands: [{type: 'add_layer', layerType: 'solid'}]});","label":"Two"}),
+                &json!({"script":"await pm.layers.add('solid');\nawait pm.project.state();\nawait pm.layers.add('solid');","label":"Two"}),
                 |session, name, args| {
                     let result = session.script_call(name, args);
                     calls += 1;
@@ -644,26 +730,6 @@ mod tests {
         assert_eq!(out["ok"], true, "{out}");
         assert!(undo.contains("more than one Undo step"), "{undo}");
         assert!(!undo.starts_with("One Undo step"), "{undo}");
-    }
-
-    /// Project memory notes are not part of Undo, so a script can't write them.
-    #[test]
-    fn project_memory_stays_a_direct_call() {
-        let f = Fixture::new();
-        f.scripts(true);
-        let mut session = f.session("project");
-        let ran = session.call(
-            script::TOOL,
-            json!({"script":"await pm.project_memory({action: 'add', note: 'x'})"}),
-        );
-        assert_eq!(ran["isError"], true);
-        assert!(
-            result(&ran)["error"]
-                .as_str()
-                .unwrap()
-                .contains("not a function"),
-            "{ran}"
-        );
     }
 
     struct SlowSpeech(Mutex<Vec<Value>>);
@@ -686,29 +752,29 @@ mod tests {
     #[test]
     fn speech_calls_in_a_script_wait_briefly_and_never_write_late() {
         let f = Fixture::new();
-        f.scripts(true);
         let speech = Arc::new(SlowSpeech(Mutex::default()));
         f.host.lock().unwrap().speech = Some(speech.clone());
         let mut session = f.session("project");
         session.call("transcribe_media", json!({"assetId":"a"}));
         session.call(
             script::TOOL,
-            json!({"script":"return (await pm.transcribe_media({assetId: 'a'})).status"}),
+            json!({"script":"return (await pm.media.transcribe({ asset: 'a' as MediaId })).text","timeoutSeconds":2}),
         );
         let seen = speech.0.lock().unwrap().clone();
-        assert_eq!(seen.len(), 2);
+        assert!(seen.len() >= 2, "{seen:?}");
         assert!(
             seen[0].get("_waitMs").is_none(),
             "a direct call waits its usual time"
         );
-        assert!(
-            seen[1]["_waitMs"].as_u64().is_some_and(|ms| ms <= 5000),
-            "{}",
-            seen[1]
-        );
+        for call in &seen[1..] {
+            assert!(
+                call["_waitMs"].as_u64().is_some_and(|ms| ms <= 5000),
+                "{call}"
+            );
+        }
         let late = session.call(
             script::TOOL,
-            json!({"script":"await pm.generate_captions({layerIds: ['x']})","timeoutSeconds":1}),
+            json!({"script":"await pm.captions.generate(['x' as LayerId])","timeoutSeconds":1}),
         );
         assert_eq!(late["isError"], true);
         assert_eq!(
@@ -716,6 +782,98 @@ mod tests {
             0,
             "captions landed after the script's time: {late}"
         );
+    }
+
+    struct TimedSpeech(Duration);
+    impl crate::services::Speech for TimedSpeech {
+        fn transcribe(&self, _: &crate::services::FrozenProject, args: &Value) -> Result<Value> {
+            std::thread::sleep(self.0);
+            Ok(
+                json!({"status":"done","language":"en","segments":[{"start":0,"end":1,
+                "text":args["assetId"],"words":[[args["assetId"],0,1]]}]}),
+            )
+        }
+        fn captions(&self, _: &crate::services::FrozenProject, _: &Value, _: u32) -> Result<Value> {
+            Ok(json!({"status":"done"}))
+        }
+    }
+
+    /// `Promise.all` over three transcriptions runs them together (faster
+    /// than one after another) with typed results, and Stop ends a script
+    /// waiting on them without anything landing.
+    #[test]
+    fn parallel_transcriptions_are_faster_than_sequential_and_stop_cleanly() {
+        let f = Fixture::new();
+        f.host.lock().unwrap().speech = Some(Arc::new(TimedSpeech(Duration::from_millis(800))));
+        let mut session = f.session("project");
+        // The checker's first load is not part of either timing.
+        session.call(script::TOOL, json!({"script":"return 1"}));
+        let time = |session: &mut McpSession, script: &str| {
+            let started = Instant::now();
+            let ran = session.call(script::TOOL, json!({ "script": script }));
+            assert_eq!(ran["isError"], false, "{ran}");
+            (started.elapsed(), result(&ran))
+        };
+        let (together, out) = time(
+            &mut session,
+            "const ids = ['a', 'b', 'c'] as MediaId[];\nconst all = await Promise.all(ids.map((asset) => pm.media.transcribe({ asset })));\nreturn all.map((t) => t.words[0].text).join('');",
+        );
+        assert_eq!(out["value"], "abc");
+        assert_eq!(out["calls"], "transcribe_media ×3");
+        let (apart, out) = time(
+            &mut session,
+            "let s = '';\nfor (const asset of ['a', 'b', 'c'] as MediaId[]) s += (await pm.media.transcribe({ asset })).words[0].text;\nreturn s;",
+        );
+        assert_eq!(out["value"], "abc");
+        // At least two run at once (the pool is 2–4 by machine load), so
+        // together saves at least one whole transcription.
+        assert!(
+            together + Duration::from_millis(600) < apart,
+            "together {together:?}, apart {apart:?}"
+        );
+        // Stop (the run's halt) while three are pending.
+        let halt = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        f.host.lock().unwrap().speech = Some(Arc::new(TimedSpeech(Duration::from_secs(4))));
+        let mut script = match session
+            .plan_script(
+                &json!({"script":"await Promise.all((['a', 'b', 'c'] as MediaId[]).map((asset) => pm.media.transcribe({ asset })));\nawait pm.layers.add('solid');"}),
+                Some(halt.clone()),
+                &|_| true,
+            )
+            .unwrap()
+        {
+            Plan::Run(script) => script,
+            Plan::Answer(value) => panic!("{value}"),
+        };
+        let flip = {
+            let halt = halt.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(300));
+                halt.store(true, std::sync::atomic::Ordering::Release);
+            })
+        };
+        let started = Instant::now();
+        let cell = std::cell::RefCell::new(&mut session);
+        let run = script.run(
+            &mut |name, args| {
+                cell.borrow_mut()
+                    .script_call(name, args)
+                    .map_err(|e| e.message)
+            },
+            &mut |name, args| {
+                cell.borrow_mut()
+                    .script_start(name, args)
+                    .map_err(|e| e.message)
+            },
+        );
+        flip.join().unwrap();
+        assert_eq!(run.failure, Some(ScriptFailure::Stopped));
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "{:?}",
+            started.elapsed()
+        );
+        assert_eq!(f.layers(), 0, "nothing after the pending reads ran");
     }
 
     #[test]
@@ -735,6 +893,5 @@ mod tests {
             [("a", true), ("b", true), ("b", true), ("b", false)].map(|(n, ok)| (n.to_owned(), ok));
         assert_eq!(summary(&calls), "a, b ×3 (1 failed)");
         assert_eq!(summary(&[]), "none");
-        assert!(script::SCRIPT_TOOLS.contains(&"edit_video"));
     }
 }

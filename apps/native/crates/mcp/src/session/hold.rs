@@ -270,6 +270,8 @@ impl McpSession {
             aero_captions: false,
             rolled_back: false,
             script_deadline: None,
+            defer_reads: false,
+            deferred: None,
         };
         let (send, receive) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));

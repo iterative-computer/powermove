@@ -47,10 +47,6 @@ pub trait Session: Send {
     /// turn): what the last turn's own edits introduced is no longer this
     /// turn's to repair. Gate continuations are the same turn.
     fn begin(&mut self) {}
-    /// Settings › Experimental › Agent Scripts is on: Aero gets `script`.
-    fn scripts(&mut self) -> bool {
-        false
-    }
     /// The Powermove tool a call runs (`edit` with op `commands` runs
     /// `apply_commands`), so the Agent panel words it as that tool.
     fn routed(&self, _tool: &str, _input: &str) -> Option<String> {
@@ -128,7 +124,9 @@ pub enum Permission {
 pub fn permission(access: Access, tool: &str, op: &str) -> Permission {
     use Permission::*;
     match tool {
-        "project" | "docs" => Allow,
+        // A script's every call is checked again as the op it maps to, so
+        // an Editor run's script reads but can't edit.
+        "project" | "docs" | "script" => Allow,
         "look" if op != "effect_lab" || access != Access::Editor => Allow,
         // As over MCP: a caption file is inspection; a render is not.
         "export" if op == "captions" => Allow,
@@ -136,9 +134,7 @@ pub fn permission(access: Access, tool: &str, op: &str) -> Permission {
         "extension" if matches!(op, "publish" | "remove") => Approve,
         "panel" if matches!(op, "begin" | "build" | "interact") => Approve,
         "undo" if op == "extension" => Approve,
-        // A script's every call is checked again as the op it maps to.
-        "extension" | "edit" | "files" | "panel" | "undo" | "plan" | "review" | "export"
-        | "script" => Allow,
+        "extension" | "edit" | "files" | "panel" | "undo" | "plan" | "review" | "export" => Allow,
         _ => Deny,
     }
 }
@@ -175,16 +171,8 @@ mod permission_tests {
                 "{tool} {op} project"
             );
         }
-        let listed = |access| {
-            tools(access, false)
-                .iter()
-                .map(|t| t.name)
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(
-            listed(Access::Editor),
-            ["project", "look", "export", "docs"]
-        );
+        let listed = |access| tools(access).iter().map(|t| t.name).collect::<Vec<_>>();
+        assert_eq!(listed(Access::Editor), ["script", "look", "export", "docs"]);
         assert!(listed(Access::Project).contains(&"export"));
     }
 }
@@ -192,29 +180,18 @@ mod permission_tests {
 const INSTRUCTIONS: &str = include_str!("aero/instructions.md");
 const INPUT_SCHEMA: &str = r#"{"type":"object","properties":{"op":{"type":"string"},"revision":{"type":"integer"},"args":{"type":"object"}},"required":["op"],"additionalProperties":false}"#;
 
-/// Aero's `script` tool (Settings › Experimental › Agent Scripts).
-const SCRIPT: &str = "Run one TypeScript script that makes many edits or computes over data (silences, transcripts, layers, keyframes) and returns a short summary; for one simple edit use edit. op run: revision (the one you planned on, as for edit) and args {script, label?, timeoutSeconds?}; scripted edits are refused if the project changed since the script last read or wrote it. In the script, await pm.get_project_state / get_timeline / list_media / check_project / get_3d_scene (project layer, timeline, media, check, scene), pm.media_waveform / probe_media / transcribe_media (look waveform, probe, transcribe), pm.apply_commands / edit_layer_strips / edit_video / edit_3d / select_layers / import_media_to_timeline / generate_captions (edit commands, strips, video, 3d, selection, import, captions) with that op's args; transcribe and captions answer within seconds, so call again while their status is transcribing or running; exports, panels and extensions stay direct calls; text(...) logs; return a small value. Every call is checked like the op itself; all changes are one Undo step. op types: args {types:[names]} returns their TypeScript declarations.";
+/// Aero's primary tool: every read and edit is a TypeScript script against
+/// the typed `pm` API, checked before it runs.
+const SCRIPT: &str = "Read and edit the project by running one TypeScript script against the typed pm API (the same API Claude Code and Codex use): layers, timeline cuts and trims, effects with typed parameters, colour, keyframes, text, captions, audio, transitions, markers, media. op types: args {types:[\"overview\"]} returns every pm function and the installed effects, transitions and presets with one line each; drill in with [\"effect:<id>\"] or a namespace. op run: args {script, label?, timeoutSeconds?} and optionally the revision you planned on. The script is type-checked in strict mode first: a wrong name, id kind or parameter comes back with the valid options and nothing runs. Reads like pm.media.waveform and pm.media.transcribe can run together with Promise.all. All of a script's changes are one Undo step. text(...) logs; return a small summary.";
 
-fn tools(access: Access, scripts: bool) -> Vec<Tool<'static>> {
+fn tools(access: Access) -> Vec<Tool<'static>> {
     [
-        (
-            "project",
-            "Inspect project: summary, timeline, layer, media, markers, scene (3D), check (blank spans, hidden layers, offline media).",
-            false,
-        ),
-        (
-            "edit",
-            "Edit at a named revision: commands, strips, video (cut: layerId + ranges, one rippled Undo), 3d, selection, \
-             import (path: video, audio, image, SVG or model; at), update_svg (layerId), \
-             captions (layerIds, style; jobId to keep waiting), command (a menu command id, args).",
-            true,
-        ),
+        ("script", SCRIPT, true),
         (
             "look",
             "Render real pixels: frames, sample, contact_sheet, waveform, panel, effect_lab \
              (each image comes back as a handle; args.view: true attaches them at once); \
-             view (args.images: handles) attaches stored images; \
-             probe (media facts), transcribe (layerId: composition-time transcript; query).",
+             view (args.images: handles) attaches stored images.",
             false,
         ),
         (
@@ -244,7 +221,7 @@ fn tools(access: Access, scripts: bool) -> Vec<Tool<'static>> {
         ),
         (
             "docs",
-            "List topics or read an API-pack topic or sample by name.",
+            "List topics or read an API-pack topic or sample by name; topic types returns the pm API overview.",
             false,
         ),
         (
@@ -259,9 +236,8 @@ fn tools(access: Access, scripts: bool) -> Vec<Tool<'static>> {
         ),
     ]
     .into_iter()
-    .chain(scripts.then_some(("script", SCRIPT, true)))
     .filter(|(name, _, _)| {
-        access != Access::Editor || ["project", "look", "docs", "export"].contains(name)
+        access != Access::Editor || ["script", "look", "docs", "export"].contains(name)
     })
     .map(|(name, description, writes)| Tool {
         name,
@@ -790,7 +766,7 @@ fn drive(
     } else {
         INSTRUCTIONS.into()
     };
-    let registry = tools(request.access, session.scripts());
+    let registry = tools(request.access);
     let (tx, callbacks) = mpsc::channel();
     let model_name = options
         .model

@@ -305,13 +305,9 @@ impl Automation {
                 .clone()),
         }
     }
-    /// Settings › Experimental › Agent Scripts: agents may call `run_script`.
-    pub fn scripts_enabled(&self) -> bool {
-        self.state()
-            .settings
-            .get(crate::script::SETTING)
-            .map(json_value)
-            == Some(Value::Bool(true))
+    /// The script API's live registry for `project` (the app's when none).
+    pub fn script_registry(&self, project: Option<&str>) -> crate::script::Registry {
+        crate::script::registry(&self.state(), project)
     }
     /// The headless binary's own kernel; none when attached to the app's actor.
     pub fn kernel(&self) -> Option<&Kernel> {

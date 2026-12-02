@@ -12,6 +12,7 @@ use std::{
 
 mod hold;
 mod script;
+pub(crate) use script::script_value;
 #[path = "aero_tools.rs"]
 pub mod aero_tools;
 use hold::PendingHold;
@@ -139,6 +140,10 @@ pub struct McpSession {
     /// While a script runs: when its time is up. Its calls wait at most
     /// until then, and nothing it asked for lands after.
     script_deadline: Option<std::time::Instant>,
+    /// While a script starts a parallel read: the media and speech tools
+    /// hand back their work in `deferred` (checked and prepared, not run).
+    pub(crate) defer_reads: bool,
+    pub(crate) deferred: Option<Box<dyn FnOnce() -> Result<Value> + Send>>,
     /// Aero's `edit captions`: a finished caption job hands back its
     /// command, which Aero writes as its own checked edit.
     aero_captions: bool,
@@ -216,6 +221,8 @@ impl McpSession {
             aero_captions: false,
             rolled_back: false,
             script_deadline: None,
+            defer_reads: false,
+            deferred: None,
         }
     }
     /// Whether this session's close rolled its edits back (the run ended
@@ -223,11 +230,14 @@ impl McpSession {
     pub fn take_rolled_back(&mut self) -> bool {
         std::mem::take(&mut self.rolled_back)
     }
+    /// What an agent sees: `run_script` (typed against this session's live
+    /// registry) and the few tools a script can't replace. Every other tool
+    /// stays callable by name for clients that already use it.
     pub fn tools(&self) -> Value {
-        let mut tools = catalog::served_tools();
-        if self.scripts_enabled() {
-            tools.push(crate::script::spec());
-        }
+        let mut tools = vec![crate::script::spec_for(&self.script_registry())];
+        tools.extend(catalog::served_tools().into_iter().filter(|t| {
+            crate::script::AGENT_TOOLS.contains(&t["name"].as_str().unwrap_or(""))
+        }));
         json!(tools)
     }
     pub(crate) fn note_eval_playhead(&mut self, time: f64) {
@@ -1041,6 +1051,13 @@ impl McpSession {
                     "media_contact_sheet" => MediaOperation::ContactSheet,
                     _ => MediaOperation::Waveform,
                 };
+                // A script's parallel probe or waveform runs off this thread.
+                if self.defer_reads && matches!(name, "probe_media" | "media_waveform") {
+                    let job = host.media_job(&id, operation, args)?.1;
+                    drop(host);
+                    self.deferred = Some(Box::new(move || job()?.content()));
+                    return Ok(json!({"deferred": true}));
+                }
                 host.media_tool(&id, operation, args)?.content()
             }
 
@@ -1065,6 +1082,17 @@ impl McpSession {
                     args["_outputDir"] = json!(dir);
                 }
                 drop(host);
+                if self.defer_reads {
+                    // Off this thread it may wait longer: Stop and the time
+                    // limit end the script, which drops the late result.
+                    if let Some(deadline) = self.script_deadline {
+                        let left = deadline.saturating_duration_since(std::time::Instant::now());
+                        let left = left.min(std::time::Duration::from_secs(60));
+                        args["_waitMs"] = json!(left.as_millis() as u64);
+                    }
+                    self.deferred = Some(Box::new(move || speech.transcribe(&frozen, &args)));
+                    return Ok(json!({"deferred": true}));
+                }
                 speech.transcribe(&frozen, &self.script_wait(&args))
             }
             "generate_captions" => {
@@ -1749,7 +1777,9 @@ impl McpSession {
         if full && view.is_some() {
             result["project"] = json_value(&input);
         }
-        result["instructions"] = json!("Use get_project_state for detailed or paged reads, and tools/list for API docs.");
+        result["instructions"] = json!(
+            "Edit and read with run_script: TypeScript against the typed pm API, checked before it runs. Read the API and the installed effects, transitions and presets with run_script types:[\"overview\"] (the workspace's api/pm.d.ts has the full declarations to search). Look with render_frames and media_contact_sheet."
+        );
         let workspace = if !has_workspace {
             None
         } else {
@@ -1765,6 +1795,12 @@ impl McpSession {
             std::fs::write(
                 root.join("api/mcp-tools.json"),
                 TOOL_DOCS.get_or_init(|| json!(catalog::served_tools()).to_string()),
+            )?;
+            // The full typed API for this project, to read or search.
+            let registry = host.script_registry(project.as_deref());
+            std::fs::write(
+                root.join("api/pm.d.ts"),
+                crate::script::declarations(&registry),
             )?;
             result["workspace"] = json!(root);
             result["artifactsDirectory"] = json!(root.join("artifacts"));

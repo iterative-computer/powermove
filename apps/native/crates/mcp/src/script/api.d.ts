@@ -1,0 +1,444 @@
+// The `pm` API agents edit Powermove with. Static half: the registry half
+// (EffectId, EffectParams, TransitionId, LayerType, PropertyPath, presets…)
+// is generated from the running app before this file.
+// #topic basics
+/** A layer's id. Get ids from pm.layers.list(), or check one you read elsewhere with pm.ids.layer("…"). */
+type LayerId = string & { readonly __kind: "layer" };
+/** A composition's id (pm.compositions.list()). */
+type CompositionId = string & { readonly __kind: "composition" };
+/** A media asset's id (pm.media.list()). */
+type MediaId = string & { readonly __kind: "media" };
+/** One effect on one layer (pm.effects.add / pm.effects.on). */
+type EffectInstanceId = string & { readonly __kind: "effect" };
+/** A caption cue's id (pm.captions.cues). */
+type CueId = string & { readonly __kind: "cue" };
+/** A keyframe's id (for the set_easing command). */
+type KeyframeId = string & { readonly __kind: "keyframe" };
+/** A running export (pm.export.video). */
+type ExportJobId = string & { readonly __kind: "export" };
+/** Seconds of composition time unless a name says otherwise. */
+type Seconds = number;
+/** A CSS hex colour, "#RRGGBB" or "#RRGGBBAA". */
+type Color = `#${string}`;
+type Json = string | number | boolean | null | Json[] | { [key: string]: Json };
+/** Cubic-bezier handles [x1, y1, x2, y2], or a preset name. */
+type Ease = EasePreset | readonly [number, number, number, number];
+
+/** Logs a line into the script's result. */
+declare function text(...values: unknown[]): void;
+declare const console: { log(...values: unknown[]): void; warn(...values: unknown[]): void; error(...values: unknown[]): void };
+
+// #topic project
+declare namespace pm {
+  /** Help on a topic: "overview", a namespace ("effects", "timeline"…), or "effect:<id>". The same text as run_script types. */
+  function help(topic?: string): string;
+
+  /** Check ids read outside the script (a tool result, the person's message): each must exist now. */
+  namespace ids {
+    function layer(id: string): LayerId;
+    function composition(id: string): CompositionId;
+    function media(id: string): MediaId;
+  }
+
+  namespace project {
+    /** The open composition, its size, rate, duration, playhead, selection, markers and the project revision. */
+    function state(): Promise<ProjectState>;
+    /** Lint: blank spans, layers that never show, offline media, clips past their media, clipping audio. Run before finishing. */
+    function check(): Promise<ProjectCheck>;
+    /** The project's memory notes: goal, rules, decisions (read). */
+    function memory(): Promise<ProjectMemory>;
+    /** Add, update or remove a memory entry: a lasting rule (constraint), a decision and why, a rejected idea, feedback, open work or the goal. */
+    function remember(entry: Omit<ToolArgs["project_memory"], "operation" | "limit"> & { operation?: "add" | "update" | "remove" }): Promise<JsonObject>;
+  }
+
+  // #topic compositions
+  namespace compositions {
+    /** Every composition with its size, rate and duration. */
+    function list(): Promise<Composition[]>;
+    /** Add an empty composition (the open one's settings fill what is left out). Does not open it. */
+    function add(options?: CompositionOptions): Promise<CompositionId>;
+    /** Copy a composition with its layers. Does not open it. */
+    function duplicate(id: CompositionId, newId?: string): Promise<CompositionId>;
+    /** Change the open composition (size, rate, duration, background, work area, audio gain…). */
+    function set(patch: CompositionPatch): Promise<void>;
+  }
+
+  // #topic layers
+  namespace layers {
+    /** Every layer, topmost first, with timing, source range and links; filter by type, name or time. */
+    function list(filter?: LayerFilter): Promise<Layer[]>;
+    /** The layers a test keeps: `pm.layers.where(l => l.type === "video" && l.duration > 2)`. */
+    function where(test: (layer: Layer) => boolean): Promise<Layer[]>;
+    /** The first layer whose name matches (case-insensitive), if any. */
+    function find(name: string): Promise<Layer | undefined>;
+    /** One layer in full: its properties with values and keyframes, effects, transitions and content. */
+    function get(id: LayerId): Promise<LayerDetail>;
+    /** Add a layer (solid, text, shape, adjustment, null, group, captions…). For media use pm.media.import. */
+    function add<T extends AddableLayerType>(type: T, options?: AddLayerOptions): Promise<LayerId>;
+    /** Name, timing, visibility, lock, blend mode, parent, 3D… of one or more layers. */
+    function set(ids: LayerId | readonly LayerId[], patch: LayerPatch): Promise<void>;
+    /** Delete layers (no ripple; use pm.timeline.closeGap or cut for that). */
+    function remove(ids: LayerId | readonly LayerId[]): Promise<void>;
+    /** Group layers; returns the group's id. */
+    function group(ids: readonly LayerId[], name?: string): Promise<LayerId>;
+    function ungroup(groups: readonly LayerId[]): Promise<void>;
+    /** Move layers into a group (null: out of their group), keeping their pose at the playhead. */
+    function moveToGroup(ids: readonly LayerId[], group: LayerId | null): Promise<void>;
+    /** Move a layer to a composition-wide stack index (0 is the top). */
+    function reorder(id: LayerId, index: number): Promise<void>;
+    /** Select layers in the editor (empty clears). */
+    function select(ids: readonly LayerId[], options?: { add?: boolean }): Promise<void>;
+  }
+
+  // #topic timeline
+  namespace timeline {
+    /** Split a clip at a composition time; returns the new tail clip. */
+    function split(clip: LayerId, at: Seconds): Promise<LayerId>;
+    /** Remove composition-time ranges from a clip and ripple what follows (one Undo). Pass the transcript's words to keep every cut between words. */
+    function cut(clip: LayerId, ranges: readonly (readonly [Seconds, Seconds])[], options?: { words?: readonly Word[] }): Promise<CutResult>;
+    /** Trim or extend a clip within its source: new composition start and/or end. */
+    function trim(clip: LayerId, edges: { start?: Seconds; end?: Seconds }): Promise<void>;
+    /** Change which part of the source plays, without moving the clip. */
+    function slip(clip: LayerId, sourceIn: Seconds): Promise<void>;
+    /** Constant speed (2 = twice as fast); the clip's source range is kept, so its length changes. */
+    function speed(clip: LayerId, speed: number): Promise<void>;
+    /** Place an imported asset as a new clip; returns its layer. */
+    function insert(asset: MediaId, options?: { at?: Seconds; sourceIn?: Seconds; duration?: Seconds }): Promise<LayerId>;
+    /** Move clips: `at` places the earliest start, `delta` shifts them. */
+    function move(clips: LayerId | readonly LayerId[], to: { at: Seconds } | { delta: Seconds }): Promise<void>;
+    /** Duplicate clips at a time or offset; returns the copies in order. */
+    function duplicate(clips: readonly LayerId[], to: { at: Seconds } | { delta: Seconds }): Promise<LayerId[]>;
+    /** Lay clips end to end in the given order from `at` (gap < 0 overlaps). */
+    function sequence(clips: readonly LayerId[], options: { at: Seconds; gap?: Seconds }): Promise<void>;
+    /** Align clips' starts or ends to a time. */
+    function align(clips: readonly LayerId[], at: Seconds, edge: "start" | "end"): Promise<void>;
+    /** Restack sibling clips before or after another, without changing time. */
+    function restack(clips: readonly LayerId[], anchor: LayerId, placement: "before" | "after"): Promise<void>;
+    /** Shift the given clips left to close [start, end]. */
+    function closeGap(clips: readonly LayerId[], start: Seconds, end: Seconds): Promise<void>;
+    /** Remove clips without ripple. */
+    function remove(clip: LayerId): Promise<void>;
+    /** Split a video clip's audio onto its own audio layer; returns it. */
+    function separateAudio(clip: LayerId): Promise<LayerId>;
+  }
+
+  // #topic properties
+  namespace properties {
+    /** Set a property now (static) or as a keyframe at `time`. Paths: "opacity", "position.x", "scale.x", "rotation", "c.volume"…, or "<effect instance id>.<param key>". */
+    function set(layer: LayerId, path: PropertyPath | EffectParamPath, value: number | string | boolean, options?: { time?: Seconds; mode?: "auto" | "static" | "keyframe"; ease?: Ease; hold?: boolean }): Promise<void>;
+    /** Drive a property with an expression (null removes it). */
+    function expression(layer: LayerId, path: PropertyPath | EffectParamPath, expression: string | null): Promise<void>;
+  }
+
+  // #topic keyframes
+  namespace keyframes {
+    /** Animate a property: these keyframes replace (or with replace:false, merge into) its animation. */
+    function set(layer: LayerId, path: PropertyPath | EffectParamPath, keys: readonly KeyframeInput[], options?: { replace?: boolean }): Promise<void>;
+    /** Remove only provably redundant keyframes. */
+    function simplify(layers?: readonly LayerId[]): Promise<SimplifyResult>;
+  }
+
+  // #topic effects
+  namespace effects {
+    /** Installed effects (built-in and extension), optionally one category or a search: id, label, category, one line on what it does. */
+    function list(filter?: { category?: EffectCategory; search?: string }): EffectInfo[];
+    /** One effect's parameters: names, ranges, units, defaults, options. */
+    function describe(effect: EffectId): EffectInfo;
+    /** Add an effect to a layer with typed parameters; returns a handle to change or animate it. */
+    function add<E extends EffectId>(layer: LayerId, effect: E, params?: EffectParams[E], options?: { index?: number }): Promise<Effect<E>>;
+    /** The effects on a layer, in stack order. */
+    function on(layer: LayerId): Promise<AppliedEffect[]>;
+    /** Change parameters of an effect on a layer (static, or keyframes at `time`). */
+    function set<E extends EffectId>(effect: Effect<E>, params: EffectParams[E], options?: { time?: Seconds }): Promise<void>;
+    function remove(effect: Effect<EffectId> | AppliedEffect): Promise<void>;
+    /** Turn an effect off or on without removing it. */
+    function enable(effect: Effect<EffectId> | AppliedEffect, on: boolean): Promise<void>;
+    /** Move an effect in its layer's stack (0 is applied first). */
+    function move(effect: Effect<EffectId> | AppliedEffect, index: number): Promise<void>;
+  }
+
+  // #topic color
+  namespace color {
+    /** The colour effects: wheels, curves, LUT, exposure, levels, balance… (pm.effects.list({ category: "Color" }) plus the LUT and colour-space utilities). */
+    function list(): EffectInfo[];
+    /** Import a .cube LUT file and apply it to a layer with Apply Color LUT. */
+    function lut(layer: LayerId, file: string, options?: { intensity?: number }): Promise<Effect<"applyColorLut">>;
+  }
+
+  // #topic transitions
+  namespace transitions {
+    /** Installed transitions: id, label, one line on what it does. */
+    function list(): TransitionInfo[];
+    function describe(transition: TransitionId): TransitionInfo;
+    /** Put a transition on a clip's in or out edge. */
+    function set<T extends TransitionId>(clip: LayerId, edge: "in" | "out", transition: T, options?: { duration?: Seconds; params?: TransitionParams[T] }): Promise<void>;
+    function clear(clip: LayerId, edge: "in" | "out"): Promise<void>;
+  }
+
+  // #topic presets
+  namespace presets {
+    /** Caption style presets and easing presets, with what each looks like. */
+    function list(kind?: "caption" | "ease"): PresetInfo[];
+  }
+
+  // #topic text
+  namespace text {
+    /** Add a text layer. Position is in composition pixels from the top-left. */
+    function add(content: string, options?: TextOptions): Promise<LayerId>;
+    /** Change a text layer's words or style. */
+    function set(layer: LayerId, patch: TextPatch): Promise<void>;
+  }
+
+  // #topic captions
+  namespace captions {
+    /** Transcribe these clips on this Mac and add a styled captions layer on top (waits for the transcription). */
+    function generate(clips: readonly LayerId[], options?: { style?: CaptionPreset }): Promise<CaptionsResult>;
+    /** Add a captions layer from cues or SRT/WebVTT text. */
+    function add(source: readonly CueInput[] | { text: string; format?: "srt" | "vtt" | "auto" }, options?: { name?: string; style?: CaptionStyleInput; language?: string }): Promise<LayerId>;
+    /** A captions layer's cues (paged reads are done for you). */
+    function cues(layer: LayerId): Promise<Cue[]>;
+    /** Restyle captions: a preset and/or overrides. */
+    function style(layer: LayerId, style: CaptionStyleInput): Promise<void>;
+    /** Edit cues: replace, insert, update, delete, merge, split, move or import. */
+    function edit(layer: LayerId, edit: CaptionEdit): Promise<void>;
+    /** The captions as SRT or WebVTT text. */
+    function exportText(layer: LayerId, format: "srt" | "vtt"): Promise<string>;
+  }
+
+  // #topic media
+  namespace media {
+    /** The project's media with ids, kind, duration, status and where each is used. */
+    function list(): Promise<MediaAsset[]>;
+    /** Import a file (video, audio, image, SVG, model, LUT) and, unless `place: false`, place it as a clip at `at`. */
+    function add(path: string, options?: { at?: Seconds; place?: boolean; svg?: "editable" | "image"; sequenceFps?: number }): Promise<ImportResult>;
+    /** Container, codecs, size, rate, colour, audio channels. Runs in parallel with other reads. */
+    function probe(source: MediaSource): Promise<MediaProbe>;
+    /** Silences, loudness (LUFS), peaks and clipping. Runs in parallel with other reads. */
+    function waveform(source: MediaSource, options?: { start?: Seconds; end?: Seconds; silenceThresholdDb?: number; minSilence?: Seconds }): Promise<Waveform>;
+    /** Transcribe speech on this Mac (words with times). For a clip, times are composition seconds. Runs in parallel with other reads. */
+    function transcribe(source: MediaSource, options?: { start?: Seconds; end?: Seconds; language?: string }): Promise<Transcript>;
+    /** Relink an asset to another file, keeping its id and every use. */
+    function replace(asset: MediaId, path: string): Promise<void>;
+    function rename(asset: MediaId, name: string): Promise<void>;
+    /** Delete assets no layer uses. */
+    function remove(assets: readonly MediaId[]): Promise<void>;
+  }
+
+  // #topic audio
+  namespace audio {
+    /** A clip's gain (1 = unity, 0.5 ≈ −6 dB) and fades in seconds. */
+    function set(clip: LayerId, options: { gain?: number; fadeIn?: Seconds; fadeOut?: Seconds }): Promise<void>;
+    /** Loudness of a clip or asset (same as pm.media.waveform). */
+    function loudness(source: MediaSource): Promise<Waveform>;
+  }
+
+  // #topic markers
+  namespace markers {
+    function list(): Promise<Marker[]>;
+    function add(time: Seconds, name?: string): Promise<void>;
+    /** Remove by position in pm.markers.list(). */
+    function remove(index: number): Promise<void>;
+  }
+
+  // #topic scene3d
+  namespace scene3d {
+    /** 3D model, light and camera layers with geometry and materials. */
+    function get(): Promise<JsonObject>;
+    /** Create and edit 3D model, light and camera layers (the edit_3d operations). */
+    function edit(args: ToolArgs["edit_3d"]): Promise<JsonObject>;
+  }
+
+  // #topic exports
+  namespace exports {
+    /** Render the composition to MP4, ProRes or WebM with its audio; waits until the file is written. */
+    function video(options?: Omit<ToolArgs["export_video"], "jobId">): Promise<ExportResult>;
+    /** Package a portable .pmv copy with its original media. */
+    function project(options?: ToolArgs["export_project"]): Promise<JsonObject>;
+  }
+
+  // #topic commands
+  namespace commands {
+    /** Every menu and palette command in this window. */
+    function list(): Promise<AppCommand[]>;
+    /** Run a menu or palette command by id, exactly as its menu item does. */
+    function run(id: string, args?: JsonObject): Promise<JsonObject>;
+  }
+
+  // #topic extensions
+  namespace extensions {
+    /** Check a proposed effect definition with the real registration validator. */
+    function validateEffect(definition: JsonObject): Promise<JsonObject>;
+    /** Refresh a linked SVG group from its file. */
+    function updateSvg(layer: LayerId): Promise<void>;
+    /** Validate, compile and promote staged extension changes, then reload them (publish_extensions). */
+    function publish(args: ToolArgs["publish_extensions"]): Promise<JsonObject>;
+    /** Copy a built-in extension into this run's staging as a user fork. */
+    function fork(args: ToolArgs["fork_builtin_extension"]): Promise<JsonObject>;
+    /** Stage a three-way rebase of a stale fork onto the shipped built-in. */
+    function rebase(args: ToolArgs["stage_fork_rebase"]): Promise<JsonObject>;
+    /** Store: search, read, install, update and remove extensions. */
+    namespace store {
+      function search(args: ToolArgs["store_search"]): Promise<JsonObject>;
+      function info(args: ToolArgs["store_extension"]): Promise<JsonObject>;
+      function source(args: ToolArgs["store_source"]): Promise<JsonObject>;
+      function installed(): Promise<JsonObject>;
+      function install(args: ToolArgs["store_install"]): Promise<JsonObject>;
+      function update(args: ToolArgs["store_update"]): Promise<JsonObject>;
+      function uninstall(args: ToolArgs["store_uninstall"]): Promise<JsonObject>;
+      function preparePublish(args: ToolArgs["store_publish_prepare"]): Promise<JsonObject>;
+      function publish(args: ToolArgs["store_publish"]): Promise<JsonObject>;
+    }
+  }
+
+  // #topic panels
+  namespace panels {
+    /** The dock layout with registered panel ids. */
+    function layout(): Promise<JsonObject>;
+    function setLayout(args: ToolArgs["set_panel_layout"]): Promise<JsonObject>;
+    function open(args: ToolArgs["open_panel"]): Promise<JsonObject>;
+    function state(args: ToolArgs["get_panel_state"]): Promise<JsonObject>;
+    function interact(args: ToolArgs["interact_panel"]): Promise<JsonObject>;
+    function pointer(args: ToolArgs["computer_use_panel"]): Promise<JsonObject>;
+    /** Before writing a new panel: choose its dock and announce the build. */
+    function begin(args: ToolArgs["panel_begin"]): Promise<JsonObject>;
+    /** Report panel-building progress for a begin build id. */
+    function build(args: ToolArgs["panel_build"]): Promise<JsonObject>;
+    /** The window's live state: project, selection, layout, renderer errors. */
+    function workspace(): Promise<JsonObject>;
+    function inspectWorkspace(args: ToolArgs["inspect_creative_workspace"]): Promise<JsonObject>;
+    function inspectExtension(args: ToolArgs["inspect_creative_extension"]): Promise<JsonObject>;
+  }
+
+  /** Apply typed edit commands as one batch (one Undo step with the rest of the script). */
+  function edit(commands: readonly Command[], label?: string): Promise<CommandResult[]>;
+}
+
+// #topic results
+interface ProjectState {
+  revision: number;
+  projectId: string;
+  composition: { id: CompositionId; name: string; width: number; height: number; fps: number; duration: Seconds; background: string; workArea: [Seconds, Seconds] | null };
+  playhead: Seconds;
+  selection: LayerId[];
+  layerCount: number;
+  markers: Marker[];
+}
+interface ProjectCheck {
+  ok: boolean;
+  issues: { kind: string; message: string; layerId?: LayerId; ranges?: [Seconds, Seconds][] }[];
+}
+interface ProjectMemory { [section: string]: Json }
+interface Composition { id: CompositionId; name: string; width: number; height: number; fps: number; duration: Seconds; open: boolean }
+interface CompositionOptions { id?: string; name?: string; width?: number; height?: number; fps?: number; duration?: Seconds; background?: Color }
+interface CompositionPatch { name?: string; width?: number; height?: number; fps?: number; duration?: Seconds; background?: Color; workArea?: [Seconds, Seconds]; audioGain?: number; colorDepth?: 8 | 16 | 32; shutter?: number }
+interface LayerFilter { type?: LayerType | readonly LayerType[]; name?: string | RegExp; at?: Seconds; group?: LayerId }
+/** One layer as the timeline shows it. Times are composition seconds. */
+interface Layer {
+  id: LayerId;
+  /** Stack position, 0 is the top. */
+  index: number;
+  name: string;
+  type: LayerType;
+  start: Seconds;
+  end: Seconds;
+  duration: Seconds;
+  group: LayerId | null;
+  parent: LayerId | null;
+  locked: boolean;
+  visible: boolean;
+  solo: boolean;
+  /** Clips only: the asset, the part of it that plays, and speed. */
+  asset?: MediaId;
+  sourceIn?: Seconds;
+  sourceOut?: Seconds | null;
+  speed?: number;
+  hasAudio?: boolean;
+}
+interface PropertyState { path: string; value: Json; keyframes: { time: Seconds; value: Json }[]; expression: string | null }
+interface LayerDetail extends Layer {
+  properties: PropertyState[];
+  effects: AppliedEffect[];
+  content: { [key: string]: Json };
+}
+interface AppliedEffect { id: EffectInstanceId; layer: LayerId; effect: string; label: string; enabled: boolean }
+/** An effect on a layer, returned by pm.effects.add. */
+interface Effect<E extends EffectId> {
+  readonly id: EffectInstanceId;
+  readonly layer: LayerId;
+  readonly effect: E;
+  /** Change parameters (static, or keyframes at `time`). */
+  set(params: EffectParams[E], options?: { time?: Seconds }): Promise<void>;
+  /** Keyframe one parameter. */
+  animate<K extends keyof EffectParams[E] & string>(param: K, keys: readonly { time: Seconds; value: Exclude<EffectParams[E][K], undefined>; ease?: Ease }[]): Promise<void>;
+  remove(): Promise<void>;
+}
+type EffectParamPath = `${EffectInstanceId}.${string}`;
+interface ParamInfo { key: string; label: string; type: "number" | "toggle" | "color" | "layer" | "asset" | "path" | "gradientStops"; default: Json; min?: number; max?: number; unit?: string; options?: { value: number; label: string }[] }
+interface EffectInfo { id: EffectId; label: string; category: EffectCategory; description: string; extension: boolean; params: ParamInfo[] }
+interface TransitionInfo { id: TransitionId; label: string; description: string; extension: boolean; params: ParamInfo[] }
+interface PresetInfo { kind: "caption" | "ease"; id: string; description: string }
+interface KeyframeInput { time: Seconds; value: number | string | boolean; ease?: Ease; hold?: boolean }
+interface SimplifyResult { before: number; after: number }
+type AddableLayerType = Exclude<LayerType, "video" | "audio" | "image" | "precomp">;
+interface AddLayerOptions { name?: string; start?: Seconds; duration?: Seconds; index?: number; parent?: LayerId; blend?: BlendMode; color?: Color; content?: { [key: string]: Json }; properties?: { [path: string]: number | string | boolean } }
+interface LayerPatch { name?: string; start?: Seconds; duration?: Seconds; visible?: boolean; locked?: boolean; shy?: boolean; solo?: boolean; blend?: BlendMode; motionBlur?: boolean; parent?: LayerId | null; color?: Color; threeD?: boolean; matteSource?: LayerId | null }
+interface Word { text: string; start: Seconds; end: Seconds }
+/** What a cut removed: seconds, how many ranges, the clip's pieces in order, and the composition's new length. */
+interface CutResult { removed: Seconds; cuts: number; clips: LayerId[]; duration: Seconds }
+interface TextOptions extends TextPatch { name?: string; start?: Seconds; duration?: Seconds; x?: number; y?: number }
+interface TextPatch { text?: string; font?: string; weight?: number; size?: number; color?: Color; align?: "left" | "center" | "right"; italic?: boolean; tracking?: number; leading?: number; boxWidth?: number }
+type CaptionStyleInput = CaptionPreset | { preset?: CaptionPreset; [override: string]: Json | undefined };
+interface CueInput { start: Seconds; end: Seconds; text: string }
+interface Cue { id: CueId; start: Seconds; end: Seconds; text: string }
+type CaptionEdit =
+  | { op: "replace" | "insert"; cues: readonly CueInput[] }
+  | { op: "update"; cues: readonly { id: CueId; start?: Seconds; end?: Seconds; text?: string }[] }
+  | { op: "delete" | "merge"; ids: readonly CueId[] }
+  | { op: "split"; id: CueId; at: Seconds }
+  | { op: "move"; by: Seconds; ids?: readonly CueId[] }
+  | { op: "import"; text: string; format?: "srt" | "vtt" | "auto"; replace?: boolean };
+interface CaptionsResult { layer: LayerId; cues: number }
+interface MediaAsset { id: MediaId; name: string; kind: string; duration: Seconds | null; status: string; path: string | null; usedBy: LayerId[] }
+type MediaSource = { asset: MediaId } | { clip: LayerId };
+interface ImportResult { asset: MediaId; layer: LayerId | null }
+interface MediaProbe { duration: Seconds; container: string; video: { codec: string; profile: string | null; width: number; height: number; fps: number; pixelFormat: string; colorSpace: string | null; colorTransfer: string | null; colorPrimaries: string | null } | null; audio: { codec: string; channels: number; sampleRate: number } | null; raw: JsonObject }
+interface Waveform { silences: [Seconds, Seconds][]; integratedLufs: number | null; loudnessRange: number | null; truePeakDb: number | null; clipping: boolean; raw: JsonObject }
+interface Transcript { text: string; words: Word[]; segments: { start: Seconds; end: Seconds; text: string; words: Word[] }[]; language: string | null }
+interface Marker { time: Seconds; name: string }
+interface ExportResult { status: string; path: string | null; [key: string]: Json }
+interface AppCommand { id: string; title: string; [key: string]: Json }
+interface CommandResult { ok: boolean; data: { [key: string]: Json } }
+type JsonObject = { [key: string]: Json };
+
+// #topic commands-raw
+/** The typed edit commands pm.edit applies (each pm function above is one of these). Times are composition seconds. */
+type Command =
+  | { type: "set_property"; target: LayerId; path: PropertyPath | EffectParamPath; value: number | string | boolean; time?: Seconds; mode?: "auto" | "static" | "keyframe"; ease?: Ease; hold?: boolean }
+  | { type: "replace_keyframes"; target: LayerId; path: PropertyPath | EffectParamPath; keyframes: readonly KeyframeInput[]; replace?: boolean; expression?: string | null }
+  | { type: "simplify_keyframes"; scope?: "project" | "layers" | "properties"; targets?: readonly LayerId[]; properties?: readonly { layerId: LayerId; path: string }[] }
+  | { type: "set_easing"; keyframes: readonly KeyframeId[]; curve: Ease }
+  | { type: "set_expression"; target: LayerId; path: PropertyPath | EffectParamPath; expression: string | null }
+  | { type: "set_content"; target: LayerId; patch: { [key: string]: Json } }
+  | { type: "set_layer"; target: LayerId; patch: { name?: string; from?: Seconds; duration?: Seconds; visible?: boolean; locked?: boolean; shy?: boolean; solo?: boolean; blend?: BlendMode; motionBlur?: boolean; parent?: LayerId | null; color?: Color; collapsed?: boolean; threeD?: boolean; matteSource?: LayerId | null } }
+  | { type: "set_composition"; patch: CompositionPatch }
+  | { type: "add_layer"; id?: string; layerType: LayerType; name?: string; from?: Seconds; duration?: Seconds; content?: { [key: string]: Json }; properties?: { [path: string]: number | string | boolean }; color?: Color; index?: number; select?: boolean; parent?: LayerId; blend?: BlendMode; visible?: boolean }
+  | { type: "delete_layers"; targets: readonly LayerId[] }
+  | { type: "group_layers"; targets: readonly LayerId[]; name?: string }
+  | { type: "ungroup_layers"; targets: readonly LayerId[] }
+  | { type: "move_to_group"; targets: readonly LayerId[]; group: LayerId | null }
+  | { type: "reorder_layer"; target: LayerId; index: number }
+  | { [E in EffectId]: { type: "add_effect"; target: LayerId; effect: E; parameters?: EffectParams[E]; open?: boolean } }[EffectId]
+  | { type: "remove_effect"; target: LayerId; effect: EffectInstanceId }
+  | { type: "set_effect"; target: LayerId; effect: EffectInstanceId; patch: { enabled?: boolean; open?: boolean; index?: number } }
+  | { [T in TransitionId]: { type: "set_transition"; layer: LayerId; edge: "in" | "out"; transition: { type: T; dur?: Seconds; p?: TransitionParams[T] } | null } }[TransitionId]
+  | { type: "add_marker"; id?: string; time?: Seconds; name?: string }
+  | { type: "remove_marker"; index: number }
+  | { type: "add_composition"; id?: string; name?: string; width?: number; height?: number; fps?: number; duration?: Seconds; background?: Color }
+  | { type: "duplicate_composition"; target: CompositionId; id?: string }
+  | { type: "add_captions"; id?: string; name?: string; cues?: readonly CueInput[]; text?: string; format?: "srt" | "vtt" | "auto"; offset?: Seconds; style?: CaptionStyleInput; language?: string; from?: Seconds; duration?: Seconds; index?: number; select?: boolean }
+  | ({ type: "edit_captions"; target: LayerId } & (CaptionEdit | { op: "style"; style: CaptionStyleInput }))
+  | { type: "edit_vector"; target: LayerId; action: VectorAction; pathId?: string; animatorId?: string; time?: Seconds; patch?: { [key: string]: Json } }
+  | { type: "set_scene_parameter"; name: string; label?: string; control?: string; value: Json; min?: number; max?: number; options?: readonly Json[] }
+  | { type: "transform_layers"; transform: { [key: string]: Json }; state?: { [key: string]: Json } }
+  | { type: "create_section"; section: { [key: string]: Json } }
+  | { type: "update_section"; sectionId: string; layers: readonly { [key: string]: Json }[]; thumb?: string | null; at?: number; version?: { [key: string]: Json } };

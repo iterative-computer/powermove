@@ -425,6 +425,24 @@ impl Automation {
         operation: MediaOperation,
         args: &Value,
     ) -> Result<ToolOutput> {
+        let (snapshot, job) = self.media_job(id, operation, args)?;
+        let result = job()?;
+        self.check_frozen(&snapshot)?;
+        Ok(result)
+    }
+    /// A media tool's work, checked and prepared against a frozen project,
+    /// to run without the host (a script's parallel read). It reads the
+    /// project as it was when it started.
+    #[allow(clippy::type_complexity)]
+    pub fn media_job(
+        &self,
+        id: &str,
+        operation: MediaOperation,
+        args: &Value,
+    ) -> Result<(
+        FrozenProject,
+        Box<dyn FnOnce() -> Result<ToolOutput> + Send>,
+    )> {
         let snapshot = self.freeze(id)?;
         let p = &snapshot.project;
         let composition =
@@ -476,18 +494,18 @@ impl Automation {
                 operation.tool()
             ))
         })?;
-        let result = crate::media_tools::run(
-            engine.as_ref(),
-            &MediaRequest {
-                operation,
-                snapshot: snapshot.clone(),
-                arguments: args.clone(),
-                asset,
-                layer,
-            },
-        )?;
-        self.check_frozen(&snapshot)?;
-        Ok(result)
+        let engine = engine.clone();
+        let request = MediaRequest {
+            operation,
+            snapshot: snapshot.clone(),
+            arguments: args.clone(),
+            asset,
+            layer,
+        };
+        Ok((
+            snapshot,
+            Box::new(move || crate::media_tools::run(engine.as_ref(), &request)),
+        ))
     }
     pub fn export_video(&self, id: &str, args: &Value) -> Result<Value> {
         run_video(self.export_child.as_ref(), &self.video_request(id, args)?)

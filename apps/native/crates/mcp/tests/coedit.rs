@@ -1120,28 +1120,12 @@ fn undo_during_an_open_agent_turn_takes_back_the_agents_edits_first() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
-fn scripts_on(host: &Arc<Mutex<Automation>>) {
-    let app = host.lock().unwrap().coedit_host().unwrap();
-    app.kernel
-        .state_transaction(pm_kernel::state::StateTransaction {
-            ops: vec![pm_kernel::state::StateOp::Setting {
-                key: pm_mcp::script::SETTING.into(),
-                value: Some(pm_model::json::parse("true").unwrap()),
-            }],
-            ..Default::default()
-        })
-        .wait()
-        .unwrap()
-        .unwrap();
-}
-
 /// A scripted write the person's drag holds is dropped when the script's
 /// time runs out: it never lands after the script.
 #[test]
 fn a_held_scripted_write_never_lands_after_the_script() {
     use pm_kernel::{Caller, GestureCall, Reply, Request};
     let (root, host, actor, mut session, id) = attached_fixture();
-    scripts_on(&host);
     let kernel = actor.handle();
     let ack = kernel
         .call(
@@ -1161,7 +1145,7 @@ fn a_held_scripted_write_never_lands_after_the_script() {
     };
     let ran = session.call(
         "run_script",
-        json!({"script":"await pm.apply_commands({commands: [{type: 'set_property', target: 'L', path: 'opacity', value: 40}]});","timeoutSeconds":1}),
+        json!({"script":"await pm.properties.set(pm.ids.layer('L'), 'opacity', 40);","timeoutSeconds":1}),
     );
     // The script is over; now the person lets go.
     kernel
@@ -1188,14 +1172,13 @@ fn a_held_scripted_write_never_lands_after_the_script() {
 fn pause_holds_a_scripts_calls() {
     use std::time::Duration;
     let (root, host, actor, session, id) = attached_fixture();
-    scripts_on(&host);
     let app = host.lock().unwrap().coedit_host().unwrap();
     assert!(app.toggle_pause(&id));
     let worker = std::thread::spawn(move || {
         let mut session = session;
         let ran = session.call(
             "run_script",
-            json!({"script":"return (await pm.get_project_state({indexOnly: true})).layerCount","timeoutSeconds":20}),
+            json!({"script":"return (await pm.project.state()).layerCount","timeoutSeconds":20}),
         );
         (session, ran)
     });
