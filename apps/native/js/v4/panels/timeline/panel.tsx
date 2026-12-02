@@ -1,4 +1,4 @@
-import { useEffect, useState } from "preact/hooks";
+import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 import { memo } from "../../src/memo";
 import { Fragment, type ComponentChildren } from "preact";
 import * as UI from "../../src/components";
@@ -6,6 +6,7 @@ import type { SurfaceEvent } from "../../src/protocol";
 import type {
   Intent,
   LayerRow,
+  Mode,
   Modifiers,
   PropertyRow,
   Row,
@@ -15,7 +16,9 @@ import type {
 import { announcementText, type Announcement } from "./model";
 import { nativeEvent, type TimelineSession } from "./session";
 
-type Send = (intent: Intent) => void;
+/** Sends an intent; the session's promise settles once the host applied it
+ * (a caller may return nothing). */
+type Send = (intent: Intent) => unknown;
 const t = UI.token;
 const reading = {
   color: t("colors.secondary"),
@@ -346,22 +349,60 @@ function Header({ frame: f, send }: { frame: TimelineFrame; send: Send }) {
       </div>
       {f.hasComposition && (
         <div style={line}>
-          <UI.SegmentedControl
-            id="timeline:mode"
-            label="Timeline mode"
-            value={f.mode}
-            options={[
-              { id: "Layers", label: "Layers" },
-              { id: "Tracks", label: "Tracks" },
-            ]}
-            onChange={(mode) =>
-              send({ type: "mode", mode: mode as "Layers" | "Tracks" })
-            }
-            style={{ fontSize: t("typography.body") }}
-          />
+          <ModeSwitch mode={f.mode} send={send} />
         </div>
       )}
     </div>
+  );
+}
+/** The Layers / Tracks switch shows a choice at once and then tells the host,
+ * as the Project panel's list / grid switch does: the tree the click redraws
+ * already carries it, so the glass glides to it. Shown from the host's frame
+ * alone, that tree still held the old mode, which put the selection back
+ * mid-glide before the frame moved it again without animation. */
+function ModeSwitch({ mode, send }: { mode: Mode; send: Send }) {
+  const [chosen, setChosen] = useState<Mode | null>(null);
+  // Mode intents the host has not applied yet: the frames they cause show
+  // earlier choices (a quick Tracks then Layers reads Tracks in between).
+  const [waiting, setWaiting] = useState(0);
+  // The frame's mode when the last of them was applied.
+  const settled = useRef<Mode>(mode);
+  useLayoutEffect(() => {
+    if (waiting === 0) settled.current = mode;
+  }, [waiting]);
+  // The frame leads again once it shows the choice, or once it moves on
+  // after every choice was applied (the View menu sets the mode too).
+  useLayoutEffect(() => {
+    if (
+      chosen !== null &&
+      waiting === 0 &&
+      (chosen === mode || mode !== settled.current)
+    )
+      setChosen(null);
+  }, [chosen, waiting, mode]);
+  return (
+    <UI.SegmentedControl
+      id="timeline:mode"
+      label="Timeline mode"
+      value={chosen ?? mode}
+      options={[
+        { id: "Layers", label: "Layers" },
+        { id: "Tracks", label: "Tracks" },
+      ]}
+      onChange={(next) => {
+        setChosen(next as Mode);
+        setWaiting((n) => n + 1);
+        void Promise.resolve(send({ type: "mode", mode: next as Mode })).then(
+          () => setWaiting((n) => n - 1),
+          // Refused: the frame read after it is the truth.
+          () => {
+            setWaiting((n) => n - 1);
+            setChosen(null);
+          },
+        );
+      }}
+      style={{ fontSize: t("typography.body") }}
+    />
   );
 }
 /** v1's head: the corner over the layer column, beside the ruler. Play and
