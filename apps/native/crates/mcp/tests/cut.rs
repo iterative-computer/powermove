@@ -380,3 +380,75 @@ fn a_cut_shortens_the_composition_when_the_clip_ended_last() {
         .fold(0., f64::max);
     assert!((end - 17.6).abs() < 1e-6, "{end}");
 }
+
+/// A silence cut under generated captions and a full-length grade layer
+/// (w188): the cues after each cut move back with the speech, a cue inside
+/// a cut goes, the grade layer loses the cut time, and the composition ends
+/// where the picture now does instead of showing black.
+#[test]
+fn a_cut_closes_up_captions_and_a_grade_layer_over_it() {
+    let f = Fixture::new();
+    let mut s = f.session();
+    f.clip(&mut s, 0., 20.);
+    ok(s.call(
+        "apply_commands",
+        json!({"commands":[
+        {"type":"add_layer","id":"grade","layerType":"adjustment","name":"Grade","from":0,"duration":20},
+        {"type":"add_captions","id":"subs","cues":[
+            {"start":1,"end":2,"text":"Before the pause."},
+            {"start":4.2,"end":4.8,"text":"Um."},
+            {"start":7,"end":8,"text":"After the pause."}]}]}),
+    ));
+    ok(s.call("finish_session", json!({"commit":true})));
+    let mut s = f.session();
+    let result = ok(s.call(
+        "edit_video",
+        json!({"operation":"cut","layerId":"clip","ranges":[[3,6]]}),
+    ));
+    assert_eq!(result["clip"]["compositionDuration"], 17.0, "{result}");
+    let cues: Vec<(f64, f64, String)> = f.layer("subs")["d"]["cues"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| {
+            (
+                c["start"].as_f64().unwrap(),
+                c["end"].as_f64().unwrap(),
+                c["text"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        cues,
+        vec![
+            (1., 2., "Before the pause.".into()),
+            (4., 5., "After the pause.".into())
+        ]
+    );
+    assert_eq!(f.layer("grade")["dur"], 17.0);
+    assert_eq!(f.read()["dur"], 17.0);
+}
+
+/// check_project counts a captions layer as picture only while a cue is up:
+/// a full-length captions layer over a shorter clip leaves black frames,
+/// and those are reported (w188: they read as "ok").
+#[test]
+fn a_captions_layer_with_no_cue_up_is_no_picture() {
+    let f = Fixture::new();
+    let mut s = f.session();
+    f.clip(&mut s, 0., 10.);
+    ok(s.call(
+        "apply_commands",
+        json!({"commands":[{"type":"set_composition","patch":{"duration":14}},
+        {"type":"add_captions","id":"subs","cues":[{"start":1,"end":2,"text":"Hello."}]},
+        {"type":"set_layer","target":"subs","patch":{"from":0,"duration":14}}]}),
+    ));
+    let check = ok(s.call("check_project", json!({})));
+    let blank = check["issues"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["code"] == "empty-frames")
+        .unwrap_or_else(|| panic!("{check}"));
+    assert_eq!(blank["ranges"], json!([[10, 14]]), "{check}");
+}
