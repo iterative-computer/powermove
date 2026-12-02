@@ -470,8 +470,40 @@ pub struct Metrics {
     pub gizmo_keyline: f32,
     /// Rotation handle stem length.
     pub rotation_stem: f32,
+    /// How far past a corner handle's grab the pointer turns the box.
+    pub rotate_reach: f32,
     /// Anchor point crosshair circle.
     pub anchor_mark: f32,
+    /// The transform box's anchor: a tiny ring (its cross reaches two
+    /// keylines past it).
+    pub transform_anchor: f32,
+    /// Opacity of the faint black shadow under the transform box's hairline
+    /// and anchor, so the near-white marks read on white footage.
+    pub gizmo_halo: f32,
+    /// That shadow's blur radius.
+    pub gizmo_halo_radius: f32,
+    /// Opacity of the transform box's near-white hairline and anchor.
+    pub gizmo_frame_opacity: f32,
+    /// Opacity of the hover outline's hairline (the layer a click selects).
+    pub gizmo_hover_opacity: f32,
+    /// Transform handle: a white rounded square.
+    pub transform_handle: f32,
+    /// The transform handle under the pointer, or held.
+    pub transform_handle_hover: f32,
+    /// Transform handle corner radius.
+    pub transform_handle_radius: f32,
+    /// Opacity of the transform handle's black hairline edge.
+    pub transform_handle_edge: f32,
+    /// Opacity of the transform handle's drop shadow.
+    pub transform_handle_shadow: f32,
+    /// ...under the pointer, or held.
+    pub transform_handle_shadow_hover: f32,
+    /// The transform handle shadow's blur radius.
+    pub transform_handle_blur: f32,
+    /// ...under the pointer, or held.
+    pub transform_handle_blur_hover: f32,
+    /// How far the transform handle's shadow drops.
+    pub transform_handle_drop: f32,
     /// Bézier tangent end circle.
     pub tangent_end: f32,
     /// Transparency checkerboard square.
@@ -1053,7 +1085,38 @@ impl Tokens {
                 gizmo_handle: 7.,
                 gizmo_keyline: 1.,
                 rotation_stem: 18.,
+                rotate_reach: 14.,
                 anchor_mark: 11.,
+                transform_anchor: 5.,
+                gizmo_halo: if accessibility.increase_contrast {
+                    0.7
+                } else {
+                    0.45
+                },
+                gizmo_halo_radius: 1.,
+                gizmo_frame_opacity: if accessibility.increase_contrast {
+                    1.
+                } else {
+                    0.88
+                },
+                gizmo_hover_opacity: if accessibility.increase_contrast {
+                    0.7
+                } else {
+                    0.5
+                },
+                transform_handle: 6.,
+                transform_handle_hover: 7.5,
+                transform_handle_radius: 1.25,
+                transform_handle_edge: if accessibility.increase_contrast {
+                    0.45
+                } else {
+                    0.2
+                },
+                transform_handle_shadow: 0.32,
+                transform_handle_shadow_hover: 0.5,
+                transform_handle_blur: 1.5,
+                transform_handle_blur_hover: 2.5,
+                transform_handle_drop: 0.5,
                 tangent_end: 6.,
                 checker: 8.,
                 pasteboard_opacity: 0.35,

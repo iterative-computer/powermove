@@ -320,9 +320,47 @@ pub fn pen_cursor_png(mark: u8, accent: u32) -> Option<Vec<u8>> {
     pixmap.encode_png().ok()
 }
 
+/// The viewer's turn cursor (24 pt at 3×): a quarter arc with an arrow at
+/// each end, black on a white outline like AppKit's own cursors. Its arc
+/// wraps a box corner that points `degrees` on screen (x right, y down);
+/// the hot spot is the arc's middle, at the centre.
+pub fn rotate_cursor_png(degrees: f32) -> Option<Vec<u8>> {
+    // Drawn for the top-right corner (−45°): the arc's centre sits inside
+    // the box, below-left of the hot spot.
+    let turn = degrees + 45.;
+    let shape = r#"<path d="M6.2 9.5A8.5 8.5 0 0 1 14.5 17.8" fill="none"/>
+        <path d="M3.4 9.5 6.4 6.9v5.2zM14.5 20.6l2.6-3h-5.2z"/>"#;
+    let artwork = format!(
+        r##"<svg width="24" height="24" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg">
+        <g transform="rotate({turn} 12 12) translate(0.3 -0.3)" stroke-linejoin="round" stroke-linecap="round">
+        <g fill="white" stroke="white" stroke-width="3.2">{shape}</g>
+        <g fill="black" stroke="black" stroke-width="1.3">{shape}</g>
+        </g>
+        </svg>"##,
+    );
+    let tree = usvg::Tree::from_str(&artwork, &usvg::Options::default()).ok()?;
+    let mut pixmap = tiny_skia::Pixmap::new(72, 72)?;
+    resvg::render(
+        &tree,
+        tiny_skia::Transform::from_scale(3., 3.),
+        &mut pixmap.as_mut(),
+    );
+    pixmap.encode_png().ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_turn_cursor_follows_its_corner() {
+        let corner = rotate_cursor_png(-45.).expect("turn cursor artwork");
+        assert_ne!(
+            Some(&corner),
+            rotate_cursor_png(45.).as_ref(),
+            "another corner, another arc"
+        );
+    }
 
     #[test]
     fn vector_pen_cursors_have_distinct_accent_marks() {

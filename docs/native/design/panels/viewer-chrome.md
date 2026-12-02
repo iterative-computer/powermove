@@ -35,7 +35,7 @@ B061/B062, B090–B095, B109/B110, B115/B116.
 │ surround c.viewer                                                          │
 │        ┌──────────── composition frame ────────────┐                       │
 │        │   image (renderer)                          │                       │
-│        │      ┌─────── gizmo box (c.accent) ──┐      │                       │
+│        │      ┌─────── gizmo box (hairline) ──┐      │                       │
 │        │      ■             ■               ■      │                       │
 │        └────────────────────────────────────────────┘                       │
 │                         [ banner ]                                          │
@@ -78,15 +78,16 @@ No safe-area, grid or guides toggle: v1.2.0 has none (B115). Do not add one.
 
 ### Gizmos (drawn over the image)
 
-Scale with the display, not with zoom. Accent marks need a keyline because
-they sit on arbitrary pixels.
+Scale with the display, not with zoom. The transform box is a native on-canvas
+selection, neutral and light: no colour. Level and plumb lines and every handle
+land on the backing store's pixel grid, so the box stays crisp at any viewer zoom.
 
 | Element | Spec |
 |---|---|
-| Bounding box | 1 pt `c.accent`, plus a 1 pt `#000` 40 % outer keyline (`c.media_badge`) so it reads on orange or white footage |
-| Handles | `m.keyframe − 2` (7 pt) squares, `c.accent` fill, 1 pt `c.viewer`-dark (`#0E0E0E`) keyline in both schemes |
-| Rotation handle | 18 pt stem above top-centre, 9 pt circle 1.5 pt `c.accent` stroke, `#0E0E0E` fill |
-| Anchor point | 11 pt crosshair circle, 1.5 pt `c.accent`, white 1 pt inner ring |
+| Bounding box | a one-device-pixel hairline (0.5 pt on Retina), white at `m.gizmo_frame_opacity`, over a faint black shadow (`m.gizmo_halo`, blur `m.gizmo_halo_radius`, no offset) so it reads on white footage without a second border |
+| Handles | `m.transform_handle` (6 pt) pure-white squares rounded `m.transform_handle_radius`, turned with the box, a hairline black edge at `m.transform_handle_edge`, a soft shadow (`m.transform_handle_shadow`, blur `m.transform_handle_blur`, dropped `m.transform_handle_drop`). The one under the pointer, or held, grows to `m.transform_handle_hover` and its shadow deepens (`…_shadow_hover`, `…_blur_hover`); no colour. The grab reaches `m.hit / 2` from each |
+| Rotation | no knob: the pointer within `m.rotate_reach` (14 pt) past a corner's grab, outside the box, turns it (Keynote, Figma), under a curved double-arrow cursor whose arc wraps that corner. The Rotate tool (W) turns from anywhere |
+| Anchor point | `m.transform_anchor` (5 pt) white hairline ring and a cross two keylines past it, over the box's faint shadow |
 | Centre guides (alignment) | full-width/height 1 pt `c.accent` lines while snapping + fixed bullseye at composition centre (B061) |
 | Smart guides / snapping | 1 pt `c.accent`; distance labels in a `c.media_badge` capsule, `t.minimum` `c.selected_text`, tabular (`24 px`) |
 | Path editing | vertices 7 pt squares (`c.floating` fill, 1 pt `c.accent`), selected vertex filled `c.accent`; tangents 1 pt `c.secondary` with 6 pt circles |
@@ -131,12 +132,12 @@ has an action; never stacks. Dark scheme in both appearances.
 | **Empty composition** | Frame drawn (background / checkerboard); centred inside the frame `t.reading` `c.muted`-on-dark: `Drop media here` — shown only when the composition has zero layers; drop target = frame. |
 | **Loading (first frame)** | Frame outline + background only; after 0.5 s a small spinner centred in the frame (dark scheme). The last good frame stays visible across reloads and zoom (B066/B069) — never blank to show loading. |
 | **Selected** | gizmos as above. |
-| **Hover** | layer under the pointer (Select tool) gets a 1 pt `c.accent` 60 % outline (hover hint); handles show resize/rotate cursors. Pop-ups `c.hover`. |
+| **Hover** | layer under the pointer (Select tool) gets the box's hairline at `m.gizmo_hover_opacity` (hover hint); the handle under the pointer grows and shows its resize cursor, the turn zone past a corner the turn cursor. Pop-ups `c.hover`. |
 | **Focus** | the canvas is one Tab stop: focus ring `c.focus` drawn **inside** the viewer surround edge, inset 2 pt (never over the image). Pop-ups take the system ring. |
 | **Disabled** | pop-ups disabled with no project. |
 | **Error (render failure)** | frame keeps the last good image; a warning banner `Couldn’t draw this frame. Showing the last good frame.` with `Retry`. |
 | **Drag/drop** | dragging media/effects over the frame: frame gets the drop-target stroke (1.5 pt `c.accent`, no wash over the image); drop places at composition coordinates (B019). Effect drop targets the layer under the pointer (that layer's outline highlights). |
-| **Multi-select** | one bounding box around the selection + individual 1 pt `c.accent` 60 % outlines per layer. |
+| **Multi-select** | one bounding box with handles around the selection + each layer's own hairline outline. |
 | **Source preview** | §2 bar leading content; the frame shows the source fitted; transport for audio/video is a glass `ViewerOverlay` capsule at bottom-centre: play/pause, a scrub slider (time readout hidden visually but exposed to VoiceOver, B093), no transport for stills (B092); audio shows `waveform` symbol at 4 × `m.symbol_panel` and the filename once below it (B091). |
 | **Playing** | no gizmos change; resolution title may change `Auto` ↔ `Auto (Half)` (fixed width, no jump). |
 | **60 k rows** | N/A. |
@@ -185,7 +186,7 @@ edit, then Source mode, then deselects.
   text inside the frame — uses the **dark-scheme** token set, whatever the
   app appearance (language §4 *Over the image*). The bar and surround follow
   the app appearance.
-- **Increase Contrast**: frame outline always drawn; gizmo keylines 2 pt.
+- **Increase Contrast**: frame outline always drawn; the transform box's hairline is opaque, its shadow and the handles' edge denser.
 - **Reduce Transparency**: overlay/banners/gizmo toolbar solid dark
   `c.floating` (`#2C2C2C`).
 - **Reduce Motion**: overlay cross-fades; zoom changes jump (no animated zoom).
