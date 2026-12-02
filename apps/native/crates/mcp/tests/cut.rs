@@ -484,3 +484,37 @@ fn a_clips_own_sound_takes_a_gain_in_place() {
         "{refused}"
     );
 }
+
+/// A dissolve between two clips (w188): a `duration` key is refused with
+/// the key it takes instead of being dropped, and get_project_state shows
+/// what set_transition made, so an agent can check it.
+#[test]
+fn transitions_take_dur_and_show_in_the_state() {
+    let f = Fixture::new();
+    let mut s = f.session();
+    f.clip(&mut s, 0., 5.);
+    ok(s.call(
+        "apply_commands",
+        json!({"commands":[{"type":"add_layer","id":"next","layerType":"video","name":"Next","from":5,"duration":5,
+            "content":{"asset":"a","trim":10,"speed":1,"embeddedAudio":false}}]}),
+    ));
+    let refused = s.call(
+        "apply_commands",
+        json!({"commands":[{"type":"set_transition","layer":"next","edge":"in",
+            "transition":{"type":"crossfade","duration":0.5}}]}),
+    );
+    let text = refused["content"][0]["text"].as_str().unwrap();
+    assert!(
+        text.starts_with("set_transition's transition has no field duration. Did you mean dur?"),
+        "{text}"
+    );
+    ok(s.call(
+        "apply_commands",
+        json!({"commands":[{"type":"set_transition","layer":"next","edge":"in","pairedWith":"clip",
+            "transition":{"type":"crossfade","dur":0.5}}]}),
+    ));
+    let state = ok(s.call("get_project_state", json!({"layerId":"next","propertyLimit":1})));
+    let shown = &state["layers"][0]["transitions"]["in"];
+    assert_eq!(shown["type"], "crossfade", "{state}");
+    assert_eq!(shown["dur"], 0.5, "{state}");
+}

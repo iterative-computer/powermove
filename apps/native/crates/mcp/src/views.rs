@@ -267,6 +267,13 @@ fn project_state_with_document(
     let mut page = vec![];
     for (index, l) in matching.iter().skip(offset).take(limit) {
         let mut item = json!({"index":index,"id":l["id"],"name":l["name"],"type":l["type"],"from":l["from"],"duration":l["dur"],"visible":l["on"],"locked":l["lock"],"parent":l["parent"],"group":l["group"].as_str(),"blend":l["blend"],"motionBlur":l["mblur"],"color":l["color"]});
+        // Its transitions, so an agent can see what set_transition made
+        // (type, dur, pairing); they were nowhere in the state (w188).
+        for (edge, key) in [("in", "transitionIn"), ("out", "transitionOut")] {
+            if l[key].is_object() {
+                item["transitions"][edge] = l[key].clone();
+            }
+        }
         if !index_only {
             let entries = json_value(
                 &queries

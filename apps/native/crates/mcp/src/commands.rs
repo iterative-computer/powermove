@@ -1097,6 +1097,25 @@ fn plan_on(
                 let transition = if c["transition"].is_null() {
                     None
                 } else {
+                    // `duration` was dropped and the default length used
+                    // (w188): the transition object takes type, dur and p.
+                    let fields = ["type", "dur", "p"];
+                    if let Some(extra) = c["transition"]
+                        .as_object()
+                        .into_iter()
+                        .flatten()
+                        .map(|(k, _)| k.as_str())
+                        .find(|k| !fields.contains(k))
+                    {
+                        let hint = nearest(extra, fields.into_iter().chain(["duration"]))
+                            .map(|n| if n == "duration" { "dur" } else { n })
+                            .map(|n| format!(" Did you mean {n}?"))
+                            .unwrap_or_default();
+                        return Err(Error::invalid(format!(
+                            "set_transition's transition has no field {extra}.{hint} It takes {{type, dur?, p?}}; \
+                             pairedWith on the command makes a dissolve between two clips that meet."
+                        )));
+                    }
                     let name = required(&c["transition"], "type")?;
                     let definition = definition(state, "transitions", &name)?;
                     Some(Box::new(pm_kernel::commands::effects::TransitionSpec {
