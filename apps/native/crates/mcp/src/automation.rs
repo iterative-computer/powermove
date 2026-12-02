@@ -224,6 +224,10 @@ pub struct Automation {
     pub extensions: Option<Arc<dyn crate::extensions::ExtensionHost>>,
     pub(crate) completions: HashMap<String, crate::completion::Receipt>,
     pub(crate) completion_owners: HashMap<String, String>,
+    /// Shared read-only realized project JSON cache keyed by
+    /// (project_id, document_id, revision, composition) so parallel media
+    /// probes share one `Arc<Value>` instead of cloning the full project.
+    frozen_cache: std::sync::Mutex<Option<((String, u64, u64, Option<String>), Arc<Value>)>>,
 }
 impl Automation {
     /// `profile` must be an explicit, isolated native destination, never the
@@ -292,6 +296,23 @@ impl Automation {
             completions: Default::default(),
             completion_owners: Default::default(),
             creative: Arc::new(crate::creative::CreativeReader::default()),
+            frozen_cache: std::sync::Mutex::new(None),
+        }
+    }
+    pub(crate) fn cached_frozen(
+        &self,
+        key: &(String, u64, u64, Option<String>),
+    ) -> Option<Arc<Value>> {
+        self.frozen_cache
+            .lock()
+            .ok()?
+            .as_ref()
+            .filter(|(k, _)| k == key)
+            .map(|(_, v)| v.clone())
+    }
+    pub(crate) fn store_frozen(&self, key: (String, u64, u64, Option<String>), value: Arc<Value>) {
+        if let Ok(mut slot) = self.frozen_cache.lock() {
+            *slot = Some((key, value));
         }
     }
     /// The name of the step Undo takes back next.

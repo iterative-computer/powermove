@@ -705,7 +705,7 @@ mod tests {
             project_id: "p".into(),
             document_id: 0,
             revision: 0,
-            project: json!({}),
+            project: std::sync::Arc::new(json!({})),
         };
         let done = speech
             .captions(&frozen, &json!({"jobId":"captions1"}), 7)

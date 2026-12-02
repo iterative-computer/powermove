@@ -12,7 +12,7 @@ pub struct FrozenProject {
     pub project_id: String,
     pub document_id: u64,
     pub revision: u64,
-    pub project: Value,
+    pub project: Arc<Value>,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MediaOperation {
@@ -303,11 +303,27 @@ impl ExportChild for NativeExportChild {
 impl Automation {
     pub fn freeze(&self, id: &str) -> Result<FrozenProject> {
         let view = self.view(id)?;
+        let key = (
+            id.to_owned(),
+            view.document,
+            view.revision,
+            self.composition.clone(),
+        );
+        if let Some(cached) = self.cached_frozen(&key) {
+            return Ok(FrozenProject {
+                project_id: key.0,
+                document_id: key.1,
+                revision: key.2,
+                project: cached,
+            });
+        }
+        let project = Arc::new(crate::automation::document_json(&view.snapshot)?);
+        self.store_frozen(key.clone(), project.clone());
         Ok(FrozenProject {
-            project_id: id.into(),
-            document_id: view.document,
-            revision: view.revision,
-            project: crate::automation::document_json(&view.snapshot)?,
+            project_id: key.0,
+            document_id: key.1,
+            revision: key.2,
+            project,
         })
     }
     pub fn render(&self, id: &str, args: &Value) -> Result<ToolOutput> {

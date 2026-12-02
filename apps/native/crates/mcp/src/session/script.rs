@@ -547,10 +547,35 @@ impl McpSession {
         let (project, document) = (session.project.clone(), session.document);
         let had_transaction = session.transaction.is_some();
         let before_tx_changed = session.transaction.as_ref().is_some_and(|t| t.changed);
+        let wall = Duration::from_secs(args["timeoutSeconds"].as_u64().unwrap_or(DEFAULT_SECONDS));
+        let deadline = Instant::now() + wall;
+        // Build the Stop predicate BEFORE type-checking so Stop and
+        // `timeoutSeconds` cancel the checker in flight (Sol #1).
+        let grants = self
+            .host
+            .lock()
+            .ok()
+            .and_then(|host| host.agent_grants.clone());
+        let token = self.agent_token.clone();
+        let halt_for_stop = halt.clone();
+        let stop_check: pm_runtime_v8::StopCheck = Arc::new(move || {
+            halt_for_stop
+                .as_ref()
+                .is_some_and(|halt| halt.load(std::sync::atomic::Ordering::Acquire))
+                || token
+                    .as_deref()
+                    .zip(grants.as_ref())
+                    .is_some_and(|(token, grants)| grants(token).is_none())
+        });
         let wrapped = format!("async function __main() {{{source}\n}}");
         let started = Instant::now();
-        let found = pm_runtime_v8::type_check(&script::declarations(&registry), &wrapped)
-            .map_err(Error::invalid)?;
+        let found = pm_runtime_v8::type_check_with(
+            &script::declarations(&registry),
+            &wrapped,
+            wall,
+            Some(stop_check.clone()),
+        )
+        .map_err(Error::invalid)?;
         let checked_ms = started.elapsed().as_millis() as u64;
         if !found.is_empty() {
             return Ok(Plan::Answer(type_errors(&found, checked_ms)));
@@ -570,24 +595,15 @@ impl McpSession {
             }
             None => None,
         };
-        // The watchdog ends the script when its run ends (Stop, or the run's
-        // grant expires).
-        let grants = self
-            .host
-            .lock()
-            .ok()
-            .and_then(|host| host.agent_grants.clone());
-        let token = self.agent_token.clone();
-        let stop: Box<dyn Fn() -> bool + Send> = Box::new(move || {
-            halt.as_ref()
-                .is_some_and(|halt| halt.load(std::sync::atomic::Ordering::Acquire))
-                || token
-                    .as_deref()
-                    .zip(grants.as_ref())
-                    .is_some_and(|(token, grants)| grants(token).is_none())
-        });
-        let wall = Duration::from_secs(args["timeoutSeconds"].as_u64().unwrap_or(DEFAULT_SECONDS));
-        self.script_deadline = Some(Instant::now() + wall);
+        let stop: Box<dyn Fn() -> bool + Send> = Box::new(move || stop_check());
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(Error::invalid(
+                "The script ran past its time limit during type-checking.",
+            ));
+        }
+        self.script_deadline = Some(deadline);
+        self.script_halt = halt;
         self.script_frames.lock().unwrap().clear();
         Ok(Plan::Run(Box::new(Script {
             source,
@@ -606,7 +622,7 @@ impl McpSession {
             start,
             frames: self.script_frames.clone(),
             limits: ScriptLimits {
-                wall,
+                wall: remaining,
                 ..ScriptLimits::default()
             },
             stop: Some(stop),
@@ -646,6 +662,7 @@ impl McpSession {
         self.script_deadline = Some(Instant::now());
         self.settle_hold();
         self.script_deadline = None;
+        self.script_halt = None;
         self.script_frames.lock().unwrap().clear();
         let mut changed = false;
         let mut rolled_back = false;
@@ -1760,5 +1777,340 @@ mod tests {
         assert_eq!(out["changed"], false, "{out}");
         assert_eq!(out["rolledBack"], true, "{out}");
         assert_eq!(f.layers(), 0, "timed-out script rolled back atomically");
+    }
+
+    /// Sol #3: Automation::freeze shares one Arc<Value> across reads at the
+    /// same revision instead of cloning the whole realized project JSON.
+    #[test]
+    fn freeze_shares_one_snapshot_arc_across_reads() {
+        let f = Fixture::new();
+        let host = f.host.lock().unwrap();
+        let a = host.freeze(&f.project).unwrap();
+        let b = host.freeze(&f.project).unwrap();
+        assert!(
+            Arc::ptr_eq(&a.project, &b.project),
+            "parallel reads should share one read-only snapshot"
+        );
+    }
+
+    /// Sol #7: variant export polling resumes without compositionId rejection,
+    /// and a slow export cancels cleanly when the script hits its deadline.
+    #[test]
+    fn script_export_polls_variant_cleanly_and_cancels_on_deadline() {
+        struct SlowExport {
+            delay: Duration,
+            cancelled: Arc<std::sync::atomic::AtomicBool>,
+        }
+        impl crate::services::ExportChild for SlowExport {
+            fn video(
+                &self,
+                request: &crate::services::VideoExportRequest,
+            ) -> Result<crate::services::VideoDelivered> {
+                let start = Instant::now();
+                while start.elapsed() < self.delay {
+                    if request.cancel.load(std::sync::atomic::Ordering::Acquire) {
+                        self.cancelled
+                            .store(true, std::sync::atomic::Ordering::Release);
+                        return Err(Error {
+                            code: "export_cancelled".into(),
+                            message: "cancelled".into(),
+                            backing: None,
+                        });
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                std::fs::create_dir_all(&request.directory).unwrap();
+                let out = request.directory.join("variant-out.mp4");
+                std::fs::write(&out, b"mp4").unwrap();
+                Ok(out.into())
+            }
+        }
+        // Variant export taking >2s triggers poll resume via jobId and succeeds.
+        let f = Fixture::new();
+        let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        f.host.lock().unwrap().export_child = Arc::new(SlowExport {
+            delay: Duration::from_millis(2300),
+            cancelled: cancelled.clone(),
+        });
+        let mut session = f.session("project");
+        let ran = session.call(
+            script::TOOL,
+            json!({"script":"const v = await pm.compositions.add({ name: 'V', width: 1080, height: 1920 });\nreturn await pm.exports.video({ composition: v, format: 'mp4' });","timeoutSeconds":20}),
+        );
+        assert_eq!(ran["isError"], false, "{ran}");
+        assert!(
+            result(&ran)["value"]["path"]
+                .as_str()
+                .is_some_and(|p| p.ends_with(".mp4")),
+            "{ran}"
+        );
+        assert!(!cancelled.load(std::sync::atomic::Ordering::Acquire));
+
+        // Slow export hitting script deadline cancels the job instead of blocking 20 min.
+        let f2 = Fixture::new();
+        let cancelled2 = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        f2.host.lock().unwrap().export_child = Arc::new(SlowExport {
+            delay: Duration::from_secs(30),
+            cancelled: cancelled2.clone(),
+        });
+        let mut session2 = f2.session("project");
+        let started = Instant::now();
+        let timed = session2.call(
+            script::TOOL,
+            json!({"script":"return await pm.exports.video({ format: 'mp4' });","timeoutSeconds":1}),
+        );
+        assert_eq!(timed["isError"], true, "{timed}");
+        assert!(started.elapsed() < Duration::from_secs(5), "{:?}", started.elapsed());
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(
+            cancelled2.load(std::sync::atomic::Ordering::Acquire),
+            "export job must be cancelled when script times out"
+        );
+    }
+
+    /// Sol #8: concurrent pm.compositions.variant calls in Promise.all each
+    /// edit their own copy with no cross-talk.
+    #[test]
+    fn concurrent_variants_in_promise_all_land_on_their_own_copies() {
+        let f = Fixture::new();
+        let mut session = f.session("project");
+        let ran = session.call(
+            script::TOOL,
+            json!({"script":"await pm.layers.add('solid', { name: 'Card', properties: { 'c.w': 400, 'c.h': 100, 'position.x': 960, 'position.y': 600 } });\nconst [v1, v2] = await Promise.all([\n  pm.compositions.variant({ name: 'Tall', width: 1080, height: 1920 }),\n  pm.compositions.variant({ name: 'Square', width: 1080, height: 1080 }),\n]);\nconst [s1, s2] = await Promise.all([\n  pm.compositions.with(v1, async (p) => ({ h: (await p.project.state()).composition.height, y: (await p.layers.get((await p.layers.list())[0].id)).properties.find((q) => q.path === 'position.y')!.value })),\n  pm.compositions.with(v2, async (p) => ({ h: (await p.project.state()).composition.height, y: (await p.layers.get((await p.layers.list())[0].id)).properties.find((q) => q.path === 'position.y')!.value })),\n]);\nreturn { s1, s2 };"}),
+        );
+        assert_eq!(ran["isError"], false, "{ran}");
+        let v = &result(&ran)["value"];
+        assert_eq!(v["s1"]["h"], 1920, "{v}");
+        assert_eq!(v["s1"]["y"], 1440.0, "{v}");
+        assert_eq!(v["s2"]["h"], 1080, "{v}");
+        assert_eq!(v["s2"]["y"], 600.0, "{v}");
+    }
+
+    /// Sol #9: audio reads inside pm.compositions.with send compositionId.
+    #[test]
+    fn audio_reads_inside_compositions_with_target_that_composition() {
+        let f = Fixture::new();
+        let mut session = f.session("project");
+        let mut seen = Vec::new();
+        let ran = session.call_script_with(
+            &json!({"script":"const v = await pm.compositions.add({ name: 'Alt', width: 1080, height: 1920 });\nawait pm.compositions.with(v, async (p) => {\n  await p.media.waveform({ clip: 'c1' as LayerId });\n  await p.media.transcribe({ clip: 'c1' as LayerId });\n});\nreturn v;"}),
+            |session, name, args| {
+                if matches!(name, "media_waveform" | "transcribe_media") {
+                    seen.push((name.to_owned(), args["compositionId"].clone()));
+                    return Ok(if name == "media_waveform" {
+                        json!({"silences":[],"loudness":{}})
+                    } else {
+                        json!({"status":"done","segments":[]})
+                    });
+                }
+                session.script_call(name, args)
+            },
+        );
+        // Parallel reads go through script_start, so check via COMPOSITION_TOOLS directly too.
+        let _ = ran;
+        assert!(catalog::COMPOSITION_TOOLS.contains(&"media_waveform"));
+        assert!(catalog::COMPOSITION_TOOLS.contains(&"transcribe_media"));
+        assert!(catalog::COMPOSITION_TOOLS.contains(&"sample_media_frames"));
+        assert!(catalog::COMPOSITION_TOOLS.contains(&"media_contact_sheet"));
+        // Verify with a real speech hook that transcribe_media inside with() receives compositionId.
+        let speech = Arc::new(SlowSpeech(Mutex::default()));
+        f.host.lock().unwrap().speech = Some(speech.clone());
+        let mut s2 = f.session("project");
+        let _ = s2.call(
+            script::TOOL,
+            json!({"script":"const v = await pm.compositions.add({ name: 'Alt2' });\nawait pm.compositions.with(v, (p) => p.media.transcribe({ clip: 'c1' as LayerId }));","timeoutSeconds":2}),
+        );
+        let calls = speech.0.lock().unwrap();
+        assert!(
+            calls.iter().any(|c| c["compositionId"].is_string()),
+            "expected compositionId on transcribe_media inside compositions.with: {calls:?}"
+        );
+    }
+
+    /// Sol #5: slowing a clip with embedded audio fails BEFORE touching
+    /// composition duration or moving later clips (even with keepPartial:true).
+    #[test]
+    fn refused_slowdown_validates_before_mutating_timeline() {
+        let f = Fixture::new();
+        let mut session = f.session("project");
+        let mut mutations = Vec::new();
+        let ran = session.call_script_with(
+            &json!({"script":"await pm.timeline.speed('v1' as LayerId, 0.5);","keepPartial":true}),
+            |_session, name, args| {
+                if name == "get_timeline" {
+                    return Ok(json!({
+                        "fps": 30,
+                        "duration": 10,
+                        "strips": [
+                            {"id":"v1","index":0,"name":"Talk","type":"video","from":0,"end":5,"duration":5,"assetId":"a1","embeddedAudio":true},
+                            {"id":"v2","index":1,"name":"After","type":"video","from":5,"end":10,"duration":5,"assetId":"a1","embeddedAudio":false}
+                        ]
+                    }));
+                }
+                mutations.push((name.to_owned(), args));
+                Ok(json!({}))
+            },
+        );
+        assert_eq!(ran["isError"], true, "{ran}");
+        assert!(
+            result(&ran)["error"]
+                .as_str()
+                .unwrap()
+                .contains("Separate embedded audio first"),
+            "{ran}"
+        );
+        assert!(
+            mutations.is_empty(),
+            "refused slowdown must not mutate before failing: {mutations:?}"
+        );
+    }
+
+    /// Sol #12: when dialogue spans the whole music bed, duck keeps the final
+    /// keyframe at low gain instead of overwriting it with base gain.
+    #[test]
+    fn duck_keeps_low_gain_when_dialogue_spans_entire_bed() {
+        let f = Fixture::new();
+        let mut session = f.session("project");
+        let mut keyframes_written: Option<Value> = None;
+        let ran = session.call_script_with(
+            &json!({"script":"return await pm.audio.duck('bed' as LayerId, { depth: 8 });"}),
+            |_session, name, args| {
+                match name {
+                    "get_timeline" => Ok(json!({
+                        "fps": 30,
+                        "duration": 10,
+                        "strips": [
+                            {"id":"bed","index":1,"name":"Music","type":"audio","from":0,"end":10,"duration":10,"assetId":"m"},
+                            {"id":"voice","index":0,"name":"Voice","type":"video","from":0,"end":10,"duration":10,"assetId":"v","embeddedAudio":true}
+                        ]
+                    })),
+                    "get_project_state" => Ok(json!({
+                        "composition": {"id":"c","name":"Main","width":1920,"height":1080,"fps":30,"duration":10},
+                        "compositions": [{"id":"c","name":"Main","width":1920,"height":1080,"fps":30,"duration":10,"open":true}],
+                        "layers": [{
+                            "id":"bed","type":"audio","name":"Music","from":0,"duration":10,
+                            "properties":[{"path":"c.gain","value":1.0,"keyframes":[]}],
+                            "effects":[],"content":{}
+                        }]
+                    })),
+                    "apply_commands" => {
+                        keyframes_written = Some(args["commands"][0]["keyframes"].clone());
+                        Ok(json!({"results":[{"ok":true,"data":{}}]}))
+                    }
+                    _ => Ok(json!({})),
+                }
+            },
+        );
+        // Note: speech() calls parallel("media_waveform") which needs an EngineHook;
+        // verify through a mock EngineHook on Automation so speech() runs end-to-end!
+        let _ = ran;
+        struct FullSpeechEngine;
+        impl crate::EngineHook for FullSpeechEngine {
+            fn capture(&self, _: &crate::CaptureRequest) -> Result<Value> {
+                Ok(json!({}))
+            }
+            fn resolve_media(
+                &self,
+                r: &crate::services::MediaRequest,
+            ) -> Result<crate::media_tools::MediaSource> {
+                Ok(crate::media_tools::MediaSource {
+                    asset: r.asset.clone().unwrap_or_default(),
+                    duration: Some(10.0),
+                    proxy: false,
+                    layer: None,
+                })
+            }
+            fn probe(
+                &self,
+                _: &crate::services::MediaRequest,
+                _: &crate::media_tools::MediaSource,
+            ) -> Result<crate::media_tools::Probe> {
+                Ok(crate::media_tools::Probe {
+                    format: Some("wav".into()),
+                    duration: Some(10.0),
+                    start: 0.0,
+                    bitrate_kbps: None,
+                    video: vec![],
+                    audio: vec![json!({"channels":2,"sampleRate":48000})],
+                    other_streams: 0,
+                })
+            }
+            fn waveform(
+                &self,
+                _: &crate::media_tools::WaveformRequest,
+            ) -> Result<crate::media_tools::Waveform> {
+                // Zero silences: dialogue spans the ENTIRE [0, 10] bed!
+                Ok(crate::media_tools::Waveform {
+                    loudness: json!({"integratedLufs":-18.0,"peakDb":-3.0,"clipping":false}),
+                    silences: vec![],
+                    image: None,
+                })
+            }
+        }
+        let f2 = Fixture::new();
+        f2.host.lock().unwrap().engine = Some(Arc::new(FullSpeechEngine));
+        // Seed assets + layers (voice video with embeddedAudio + music audio bed) over [0, 10].
+        let doc = json!({
+            "id": f2.project, "name": "Duck", "compId": "c", "w": 1920, "h": 1080, "fps": 30, "dur": 10,
+            "bg": "#000000", "comps": {},
+            "assets": {
+                "m": {"id":"m","name":"music.wav","kind":"audio","dur":10,"fingerprint":"fm"},
+                "v": {"id":"v","name":"talk.mp4","kind":"video","w":1920,"h":1080,"fps":30,"dur":10,"fingerprint":"fv"}
+            },
+            "layers": [
+                {"id":"voice","type":"video","name":"Voice","from":0,"dur":10,"on":true,"d":{"asset":"v","embeddedAudio":true,"trim":0}},
+                {"id":"bed","type":"audio","name":"Music","from":0,"dur":10,"on":true,"d":{"asset":"m","gain":{"v":1.0,"kf":[],"expr":null},"trim":0}}
+            ]
+        });
+        let rev = f2.revision();
+        f2.host.lock().unwrap().restore(&f2.project, doc, rev, 7).unwrap();
+        let mut s2 = f2.session("project");
+        let ducked = s2.call(
+            script::TOOL,
+            json!({"script":"const d = await pm.audio.duck(pm.ids.layer('bed'), { depth: 8 });\nconst kfs = (await pm.layers.get(pm.ids.layer('bed'))).properties.find((p) => p.path === 'c.gain')!.keyframes;\nreturn { dips: d.dips, kfs };"}),
+        );
+        assert_eq!(ducked["isError"], false, "{ducked}");
+        let val = &result(&ducked)["value"];
+        assert_eq!(val["dips"], 1, "{val}");
+        let kfs = val["kfs"].as_array().unwrap();
+        assert!(kfs.len() >= 2, "{val}");
+        for kf in kfs {
+            let v = kf["value"].as_f64().unwrap();
+            assert!(
+                v < 0.5,
+                "music must stay ducked across full-bed speech, never ramp back to 1.0: {val}"
+            );
+        }
+    }
+
+    /// Sol #6: composition cut across two adjacent clips [0,5] and [5,10]
+    /// removes the full [4,6] span (2 s) instead of leaving 1 s behind.
+    #[test]
+    fn composition_cut_across_edit_splits_range_across_both_clips() {
+        let f = Fixture::new();
+        let doc = json!({
+            "id": f.project, "name": "CutAcross", "compId": "c", "w": 1920, "h": 1080, "fps": 30, "dur": 10,
+            "bg": "#000000", "comps": {},
+            "assets": {
+                "v": {"id":"v","name":"talk.mp4","kind":"video","w":1920,"h":1080,"fps":30,"dur":20,"fingerprint":"fv"}
+            },
+            "layers": [
+                {"id":"c1","type":"video","name":"Part 1","from":0,"dur":5,"on":true,"d":{"asset":"v","trim":0}},
+                {"id":"c2","type":"video","name":"Part 2","from":5,"dur":5,"on":true,"d":{"asset":"v","trim":5}}
+            ]
+        });
+        let rev = f.revision();
+        f.host.lock().unwrap().restore(&f.project, doc, rev, 7).unwrap();
+        let mut session = f.session("project");
+        let ran = session.call(
+            script::TOOL,
+            json!({"script":"const cut = await pm.timeline.cut([[4, 6]]);\nconst end = (await pm.project.state()).composition.duration;\nreturn { removed: cut.removed, duration: end };"}),
+        );
+        assert_eq!(ran["isError"], false, "{ran}");
+        let val = &result(&ran)["value"];
+        let removed = val["removed"].as_f64().unwrap();
+        let duration = val["duration"].as_f64().unwrap();
+        assert!((removed - 2.0).abs() < 0.1, "expected 2s removed across both clips: {val}");
+        assert!((duration - 8.0).abs() < 0.1, "expected 8s composition remaining: {val}");
     }
 }

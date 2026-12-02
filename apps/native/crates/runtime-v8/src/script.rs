@@ -512,7 +512,7 @@ pub fn run_script(
             run.failure = Some(ScriptFailure::Busy);
             return run;
         };
-        let mut pool: Option<mpsc::Sender<(u64, Job)>> = None;
+        let mut pool: Option<mpsc::SyncSender<(u64, Job)>> = None;
         for request in asked {
             let result = match request {
                 Ask::Call(name, args) => {
@@ -562,12 +562,16 @@ pub fn parallel_reads() -> usize {
     (((cores - busy) / 2.).floor() as usize).clamp(2, 4)
 }
 
+/// Maximum queued parallel reads in flight per script run (bounds memory
+/// when a script probes a large media library).
+const MAX_QUEUED_READS: usize = 16;
+
 /// A run's read workers: they take jobs until the run ends, and a result
 /// that arrives after the script finished is dropped.
 fn workers(
     done: mpsc::Sender<(u64, std::result::Result<Value, String>)>,
-) -> mpsc::Sender<(u64, Job)> {
-    let (queue, jobs) = mpsc::channel::<(u64, Job)>();
+) -> mpsc::SyncSender<(u64, Job)> {
+    let (queue, jobs) = mpsc::sync_channel::<(u64, Job)>(MAX_QUEUED_READS);
     let jobs = Arc::new(Mutex::new(jobs));
     for _ in 0..parallel_reads() {
         let (jobs, done) = (jobs.clone(), done.clone());

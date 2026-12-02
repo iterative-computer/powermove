@@ -196,7 +196,10 @@
   // No mutable global scope: safe under concurrent `Promise.all`.
   const makePm = (compId) => {
     const scoped = (tool, args) =>
-      compId !== null && REG.compositionTools.includes(tool) && (args ?? {}).compositionId === undefined
+      compId !== null
+        && REG.compositionTools.includes(tool)
+        && (args ?? {}).compositionId === undefined
+        && !(tool === "export_video" && (args ?? {}).jobId !== undefined)
         ? { ...(args ?? {}), compositionId: compId }
         : args ?? {};
     const call = (tool, args) => checkDropped(tool, JSON.parse(raw(tool, JSON.stringify(scoped(tool, args)))));
@@ -364,7 +367,17 @@
           thumbnails: shots.map((x) => x.frame),
         };
       };
-      return Promise.all(wanted.map(oneAsset));
+      // Bound in-flight assets so large libraries don't flood the worker queue.
+      const out = new Array(wanted.length);
+      let next = 0;
+      const runWorker = async () => {
+        while (next < wanted.length) {
+          const idx = next++;
+          out[idx] = await oneAsset(wanted[idx]);
+        }
+      };
+      await Promise.all(Array.from({ length: Math.min(4, wanted.length) }, runWorker));
+      return out;
     };
 
     const speech = async (except) => {
@@ -424,9 +437,25 @@
       }
       const keys = [];
       for (const [s, e] of dips) {
-        keys.push({ time: Math.max(clip.from, s - attack), value: base }, { time: s, value: low }, { time: e, value: low }, { time: Math.min(clip.end, e + release), value: base });
+        if (s > clip.from + 1e-3) {
+          keys.push({ time: Math.max(clip.from, s - attack), value: base });
+        }
+        keys.push({ time: s, value: low }, { time: e, value: low });
+        if (e < clip.end - 1e-3) {
+          keys.push({ time: Math.min(clip.end, e + release), value: base });
+        }
       }
-      const kept = keys.filter((k, i) => !(keys[i + 1] && Math.abs(keys[i + 1].time - k.time) < 1e-3));
+      const kept = [];
+      for (const k of keys) {
+        const prev = kept[kept.length - 1];
+        if (prev && Math.abs(prev.time - k.time) < 1e-3) {
+          // At an identical time, keep the ducked (lower) value so speech at
+          // a boundary never ramps back up to full volume.
+          if (k.value < prev.value) prev.value = k.value;
+        } else {
+          kept.push({ time: k.time, value: k.value });
+        }
+      }
       await pm.keyframes.set(music, "c.gain", kept.map((k) => ({ time: Number(k.time.toFixed(3)), value: k.value })));
       return { dips: dips.length };
     };
@@ -529,14 +558,32 @@
       const all = strips().filter((x) => (x.type === "video" || x.type === "audio") && !x.group);
       const byClip = new Map();
       for (const [s, e] of pieces) {
-        const best = all
-          .filter((x) => x.from < e && x.end > s)
-          .map((x) => ({ x, overlap: Math.min(e, x.end) - Math.max(s, x.from) }))
-          .sort((a, b) => b.overlap - a.overlap || b.x.index - a.x.index)[0];
-        if (!best) continue;
-        const entry = byClip.get(best.x.id) ?? { clip: best.x, ranges: [] };
-        entry.ranges.push([Math.max(s, best.x.from), Math.min(e, best.x.end)]);
-        byClip.set(best.x.id, entry);
+        // Split [s, e] across every overlapping clip along the timeline (e.g.
+        // cutting 4-6 s across clips 0-5 and 5-10 cuts 4-5 on the first and
+        // 5-6 on the second, leaving nothing behind).
+        let pos = s;
+        while (pos < e - 1e-6) {
+          const covering = all
+            .filter((x) => x.from <= pos + 1e-6 && x.end > pos + 1e-6)
+            .sort((a, b) => b.index - a.index);
+          if (!covering.length) {
+            const nextStart = all
+              .filter((x) => x.from > pos + 1e-6 && x.from < e - 1e-6)
+              .map((x) => x.from)
+              .sort((a, b) => a - b)[0];
+            if (nextStart === undefined) break;
+            pos = nextStart;
+            continue;
+          }
+          const chosen = covering[0];
+          const segEnd = Math.min(e, chosen.end);
+          if (segEnd - pos >= 1 / fps) {
+            const entry = byClip.get(chosen.id) ?? { clip: chosen, ranges: [] };
+            entry.ranges.push([pos, segEnd]);
+            byClip.set(chosen.id, entry);
+          }
+          pos = segEnd;
+        }
       }
       let removed = 0, cuts = 0, duration = call("get_timeline", { limit: 1 }).duration ?? 0;
       const clips = [];
@@ -938,9 +985,20 @@
         },
         slip: async (clip, sourceIn) => void call("edit_video", { operation: "slip", layerId: clip, sourceIn }),
         speed: async (clip, speed, o = {}) => {
+          if (!(typeof speed === "number" && Number.isFinite(speed) && speed > 0)) {
+            fail("Speed must be a positive finite number.");
+          }
           if (o.ripple === false) return void call("edit_video", { operation: "speed", layerId: clip, speed });
+          // Validate before any composition/strip mutation so a refused retime
+          // (e.g. a clip with embedded audio) never dirties the timeline first.
           const before = strips();
           const s = before.find((x) => x.id === clip) ?? fail(`No layer "${clip}".`);
+          if (s.type !== "video") {
+            fail(`Playback speed is supported for video clips (${s.name} is ${s.type}).`);
+          }
+          if (s.embeddedAudio) {
+            fail("Separate embedded audio first: playback speed with sound is not available yet.");
+          }
           const t = call("get_timeline", { limit: 1 });
           const fps = t.fps ?? 30;
           const contentEnd = Math.max(...before.map((x) => x.end));
@@ -1224,7 +1282,7 @@
         video: async (o = {}) => {
           const { composition, ...rest } = o;
           let r = call("export_video", composition ? { ...rest, compositionId: composition } : rest);
-          while (r.status === "running" && r.jobId) r = call("export_video", { jobId: r.jobId, ...(composition ? { compositionId: composition } : {}) });
+          while (r.status === "running" && r.jobId) r = call("export_video", { jobId: r.jobId });
           return { ...r, status: r.status ?? "done", path: r.path ?? r.file ?? null };
         },
         project: (o) => run("export_project", o ?? {}),

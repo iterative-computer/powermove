@@ -2860,6 +2860,54 @@ fn a_script_adds_an_effect_inside_another_composition() {
     assert_eq!(out["value"], json!(["blur"]), "{out}");
 }
 
+/// Sol verification: opening an existing saved project makes no load-time
+/// rewrite (fit-on-insert and `hasAudio` never alter saved projects on open).
+#[test]
+fn opening_an_existing_project_makes_no_load_time_rewrite() {
+    let f = Fixture::new();
+    let legacy = json!({
+        "id": "legacy",
+        "name": "Existing project",
+        "compId": "c",
+        "w": 1920,
+        "h": 1080,
+        "fps": 30,
+        "dur": 5,
+        "bg": "#000000",
+        "comps": {},
+        "assets": {
+            "a1": {"id": "a1", "name": "clip.mp4", "kind": "video", "w": 3840, "h": 2160, "fps": 30, "dur": 5, "videoColor": "native"}
+        },
+        "layers": [
+            {"id": "v1", "type": "video", "name": "Legacy 4K", "from": 0, "dur": 5, "on": true,
+             "d": {"asset": "a1", "w": 3840, "h": 2160, "trim": 0, "embeddedAudio": true}}
+        ]
+    });
+    let path = f._root.path().join("legacy.pmv");
+    f.host
+        .open("legacy".into(), SessionSource::New(model(&legacy)))
+        .unwrap();
+    f.host
+        .save(f.host.current().unwrap(), Some(path.clone()))
+        .unwrap();
+    let before_pub = f.host.kernel.published("legacy").unwrap();
+    let before_doc = document(&before_pub);
+    let before_rev = before_pub.revision();
+    assert!(f.host.kernel.close("legacy").wait().unwrap());
+    f.host
+        .open("legacy".into(), SessionSource::File(path))
+        .unwrap();
+    let after_pub = f.host.kernel.published("legacy").unwrap();
+    let after_doc = document(&after_pub);
+    assert_eq!(after_pub.revision(), before_rev);
+    assert_eq!(after_doc["layers"], before_doc["layers"]);
+    assert_eq!(after_doc["assets"], before_doc["assets"]);
+    assert_eq!(after_doc["layers"][0]["d"]["w"], json!(3840));
+    assert_eq!(after_doc["layers"][0]["d"]["h"], json!(2160));
+    assert!(after_doc["layers"][0]["d"].get("fit").is_none());
+    assert!(after_doc["layers"][0]["d"].get("hasAudio").is_none());
+}
+
 /// A running script holds no project fence: opening or closing a project
 /// (an exclusive operation) waits at most for one of its calls.
 #[test]

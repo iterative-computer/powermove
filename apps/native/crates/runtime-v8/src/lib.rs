@@ -10,7 +10,7 @@ mod modules;
 mod runtime;
 mod checker;
 mod script;
-pub use checker::{Diagnostic, check_declarations, type_check, warm_checker};
+pub use checker::{Diagnostic, StopCheck, check_declarations, type_check, type_check_with, warm_checker};
 pub use script::*;
 mod vm;
 pub use cache::{CacheKey, CodeCache, SnapshotKind};

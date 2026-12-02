@@ -1269,3 +1269,51 @@ fn user_edit_on_one_layer_does_not_drop_timeline_edits_on_another_layer() {
     drop(actor);
     std::fs::remove_dir_all(root).unwrap();
 }
+
+/// Sol #2: a write paused before dispatch must check the script's deadline and
+/// refuse instead of landing after Resume when the timeout already expired.
+#[test]
+fn a_paused_script_write_past_deadline_never_lands_after_resume() {
+    use std::time::Duration;
+    let (root, host, actor, mut session, id) = attached_fixture();
+    let app = host.lock().unwrap().coedit_host().unwrap();
+    let before = host
+        .lock()
+        .unwrap()
+        .view(&id)
+        .unwrap()
+        .snapshot
+        .layers(None)
+        .len();
+    assert!(app.toggle_pause(&id));
+    let worker = std::thread::spawn(move || {
+        let ran = session.call(
+            "run_script",
+            json!({"script":"await pm.layers.add('solid', { name: 'Late' });","timeoutSeconds":1}),
+        );
+        (session, ran)
+    });
+    // Wait past the 1s script deadline while paused, then resume.
+    std::thread::sleep(Duration::from_millis(1400));
+    app.resume_project(&id);
+    let (mut session, ran) = worker.join().unwrap();
+    assert_eq!(ran["isError"], true, "{ran}");
+    let after = host
+        .lock()
+        .unwrap()
+        .view(&id)
+        .unwrap()
+        .snapshot
+        .layers(None)
+        .len();
+    assert_eq!(
+        after, before,
+        "paused write landed after script deadline expired: {ran}"
+    );
+    session.finish(true).unwrap();
+    drop(session);
+    drop(host);
+    drop(app);
+    drop(actor);
+    std::fs::remove_dir_all(root).unwrap();
+}

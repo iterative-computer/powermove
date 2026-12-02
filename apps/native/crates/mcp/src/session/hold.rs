@@ -295,6 +295,7 @@ impl McpSession {
             aero_captions: false,
             rolled_back: false,
             script_deadline: None,
+            script_halt: None,
             defer_reads: false,
             deferred: None,
             script_shown: Vec::new(),

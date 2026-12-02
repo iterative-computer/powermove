@@ -140,6 +140,9 @@ pub struct McpSession {
     /// While a script runs: when its time is up. Its calls wait at most
     /// until then, and nothing it asked for lands after.
     script_deadline: Option<std::time::Instant>,
+    /// While a script runs: Aero's Stop flag (if any), polled alongside
+    /// `script_deadline` and `run_revoked()` during waits (pause, exports).
+    script_halt: Option<Arc<std::sync::atomic::AtomicBool>>,
     /// While a script starts a parallel read: the media and speech tools
     /// hand back their work in `deferred` (checked and prepared, not run).
     pub(crate) defer_reads: bool,
@@ -229,6 +232,7 @@ impl McpSession {
             aero_captions: false,
             rolled_back: false,
             script_deadline: None,
+            script_halt: None,
             defer_reads: false,
             deferred: None,
             script_shown: Vec::new(),
@@ -359,9 +363,22 @@ impl McpSession {
             })
         })
     }
+    fn script_halted(&self) -> bool {
+        self.script_halt
+            .as_ref()
+            .is_some_and(|h| h.load(Ordering::Acquire))
+    }
     /// Called before the app acquires its session-transition fence.
     pub fn wait_for_pause(&self) -> Result<()> {
         if self.agent_token.is_none() {
+            if self.script_late() {
+                return Err(Error::invalid(
+                    "The script ran past its time limit and was stopped.",
+                ));
+            }
+            if self.script_halted() {
+                return Err(Error::invalid("The run stopped, so the script was stopped."));
+            }
             return Ok(());
         }
         if let Some(project) = self.active.as_ref().and_then(|s| s.project.as_deref()) {
@@ -371,7 +388,14 @@ impl McpSession {
                 .map_err(|_| Error::unavailable("MCP host stopped"))?
                 .coedit_host();
             if let Some(gate) = gate {
-                if !gate.wait_if_paused(project, || !self.run_revoked()) {
+                if !gate.wait_if_paused(project, || {
+                    !self.run_revoked() && !self.script_late() && !self.script_halted()
+                }) {
+                    if self.script_late() {
+                        return Err(Error::invalid(
+                            "The script ran past its time limit and was stopped.",
+                        ));
+                    }
                     return Err(Error {
                         code: "agent_paused".into(),
                         message:
@@ -381,6 +405,14 @@ impl McpSession {
                     });
                 }
             }
+        }
+        if self.script_late() {
+            return Err(Error::invalid(
+                "The script ran past its time limit and was stopped.",
+            ));
+        }
+        if self.script_halted() || self.run_revoked() {
+            return Err(Error::invalid("The run stopped, so the script was stopped."));
         }
         Ok(())
     }
@@ -927,9 +959,17 @@ impl McpSession {
             assert_project(session, &host, &id)?;
             let jobs = host.export_jobs.clone();
             let pending = if let Some(job) = args.get("jobId") {
-                let job = job.as_str()
-                    .filter(|_| args.as_object().is_some_and(|o| o.len() == 1))
-                    .ok_or_else(|| Error::invalid("export_video with a jobId takes no other arguments."))?;
+                let job = job
+                    .as_str()
+                    .filter(|_| {
+                        args.as_object().is_some_and(|o| {
+                            o.keys()
+                                .all(|k| k == "jobId" || k == "compositionId")
+                        })
+                    })
+                    .ok_or_else(|| {
+                        Error::invalid("export_video with a jobId takes no other arguments.")
+                    })?;
                 jobs.find(&id, session.document.unwrap(), job, true)?
             } else {
                 catalog::validate(name, args)?;
@@ -949,8 +989,25 @@ impl McpSession {
                 }
                 pending
             };
+            let grants = host.agent_grants.clone();
             drop(host);
-            let outcome = pending.wait();
+            let outcome = if let Some(deadline) = self.script_deadline {
+                let left = deadline.saturating_duration_since(std::time::Instant::now());
+                let slice = left.min(std::time::Duration::from_secs(2));
+                let halt = self.script_halt.clone();
+                let token = self.agent_token.as_deref();
+                pending.wait_for(slice, || {
+                    std::time::Instant::now() >= deadline
+                        || halt
+                            .as_ref()
+                            .is_some_and(|h| h.load(Ordering::Acquire))
+                        || token
+                            .zip(grants.as_ref())
+                            .is_some_and(|(t, g)| g(t).is_none())
+                })
+            } else {
+                pending.wait()
+            };
             let finished = !matches!(&outcome, Ok((_, false)));
             if finished && !jobs.consume(&pending.id)? {
                 return Err(Error::invalid(

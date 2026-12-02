@@ -2222,6 +2222,19 @@ mod tests {
             .layers(None)
             .len();
         assert_eq!(after_layers, before_layers);
+        // Sol #4: pm.media.add(..., { place: false }) and AV files route
+        // through Aero's `import_media` instead of saying "can't call import_media".
+        let add_media = json!({"op":"run","args":{"script":
+            "return await pm.media.add('/nonexistent/clip.mp4', { place: false });"}});
+        let add_err = tools
+            .call("script", &add_media.to_string(), &mut |_| true)
+            .unwrap_err()
+            .message;
+        assert!(
+            !add_err.contains("can't call import_media")
+                && !add_err.contains("is not available to this run's scripts"),
+            "Aero must route pm.media.add -> import_media: {add_err}"
+        );
     }
 
     /// A scripted edit names the revision the script planned on: when the
