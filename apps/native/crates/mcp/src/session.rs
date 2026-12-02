@@ -101,6 +101,9 @@ struct Active {
     /// Private agent focus; never publish this into Interface selection.
     focus: Vec<String>,
     time: f64,
+    /// A private `transport.seek` set `time`: it no longer follows the
+    /// user's playhead (external sessions otherwise track it per call).
+    own_time: bool,
     default_comp: Option<String>,
     focus_comp: Option<String>,
     comp_focus: std::collections::HashMap<Option<String>, Vec<String>>,
@@ -679,7 +682,10 @@ impl McpSession {
                 crate::extensions::fork(extensions.as_ref(), id, args["forkId"].as_str(), &staging)
             };
         }
-        if name == "run_command" && self.agent_token.is_some() {
+        // Every session is an agent's (in-app runs and external MCP clients
+        // alike): the user's view, playhead and playback stay theirs. With
+        // no window, the capability refusal below still comes first.
+        if name == "run_command" && (self.agent_token.is_some() || host.surfaces.is_some()) {
             catalog::validate(name, args)?;
             let command = args["command"].as_str().unwrap_or_default();
             if command == "transport.seek" {
@@ -687,7 +693,9 @@ impl McpSession {
                     .as_f64()
                     .filter(|t| t.is_finite() && *t >= 0.)
                     .ok_or_else(|| Error::invalid("Give a finite private evaluation time."))?;
-                self.active.as_mut().unwrap().time = time;
+                let active = self.active.as_mut().unwrap();
+                active.time = time;
+                active.own_time = true;
                 return Ok(json!({"ran":true,"scope":"agent","time":time}));
             }
             if command.starts_with("viewer.")
@@ -951,7 +959,9 @@ impl McpSession {
             let view = host.view(id)?;
             if self.agent_token.is_none() {
                 session.focus = view.selection.layers().to_vec();
-                session.time = host.playhead(id);
+                if !session.own_time {
+                    session.time = host.playhead(id);
+                }
             } else if catalog::COMPOSITION_TOOLS.contains(&name) {
                 let comp = view.snapshot.open_comp();
                 if session.focus_comp != comp {
@@ -1984,6 +1994,7 @@ impl McpSession {
             external_actions: false,
             panel_actions: false,
             time,
+            own_time: false,
             default_comp: default_comp.clone(),
             focus_comp: default_comp,
             comp_focus: Default::default(),
@@ -2264,6 +2275,7 @@ fn attach(
     active.baseline = baseline;
     active.observed_revision = baseline;
     active.time = host.playhead(id);
+    active.own_time = false;
     active.focus = view.selection.layers().to_vec();
     active.focus_comp = default_comp.clone();
     active.default_comp = default_comp;

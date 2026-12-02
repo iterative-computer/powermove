@@ -1581,6 +1581,8 @@ fn account_line(status: &pm_agents::account::Status) -> Option<String> {
             Some(who) => format!("Connected · {who}"),
             None => "Connected".into(),
         }),
+        // The runtime's first download says how far it is.
+        State::Connecting if status.download.is_some() => status.detail.clone(),
         State::Connecting => Some("Finish in your browser…".into()),
         State::Checking => Some("Checking…".into()),
         State::Disconnected | State::Unavailable => None,

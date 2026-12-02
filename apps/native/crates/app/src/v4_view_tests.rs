@@ -930,6 +930,61 @@ fn a_real_control_click_edits_the_document_and_undo_reverts(cx: &mut TestAppCont
         .unwrap();
     assert!(visible(&rig.kernel));
 }
+/// Layers / Tracks keeps one control across a switch (w201): the same node,
+/// lease and options (`reconcile` would make a new AppKit control otherwise),
+/// the same layout, and no tree after the click shows the old mode, which put
+/// the native selection back mid-glide.
+#[gpui::test]
+fn the_timeline_mode_switch_keeps_its_control_and_shows_the_choice_at_once(
+    cx: &mut TestAppContext,
+) {
+    let rig = rig("timeline", 2);
+    let first = publication(&rig);
+    let (view, mut vcx) = window(cx, &rig, first, Default::default());
+    vcx.run_until_parked();
+    let key = view.read_with(&vcx, |v, _| v.control_key("timeline:mode"));
+    assert!(key.is_some(), "the mode switch is a kit control");
+    let tracks = view
+        .read_with(&vcx, |v, _| {
+            v.semantic_ids()
+                .into_iter()
+                .find(|id| id.ends_with(":Tracks"))
+        })
+        .expect("the Tracks segment");
+    // The mode each publication's switch shows.
+    let checked = |p: &Publication| {
+        let surface = &p.surface;
+        let switch = surface
+            .nodes()
+            .values()
+            .find(|n| n.props.get("id") == Some(&json!("timeline:mode")))?;
+        switch.children.iter().find_map(|id| {
+            let segment = surface.node(*id)?;
+            (segment.props.get("aria-checked") == Some(&json!(true)))
+                .then(|| segment.props["label"].as_str().unwrap_or("").to_owned())
+        })
+    };
+    view.update(&mut vcx, |v, cx| v.click_semantic(&tracks, cx));
+    let shown = std::cell::RefCell::new(vec![]);
+    settle(cx, |_| {
+        let mut context = vcx.clone();
+        for p in rig.runtime.take_publications() {
+            shown.borrow_mut().extend(checked(&p));
+            view.update(&mut context, |v, cx| v.publish(p, cx));
+        }
+        shown.borrow().last().is_some_and(|m| m == "Tracks")
+    });
+    vcx.run_until_parked();
+    assert!(
+        shown.borrow().iter().all(|m| m == "Tracks"),
+        "a tree after the click showed the old mode: {:?}",
+        shown.borrow()
+    );
+    assert_eq!(
+        view.read_with(&vcx, |v, _| v.control_key("timeline:mode")),
+        key
+    );
+}
 /// Dragging a real Properties number field writes through one kernel gesture.
 #[gpui::test]
 fn dragging_a_number_field_scrubs_as_one_undo_step(cx: &mut TestAppContext) {

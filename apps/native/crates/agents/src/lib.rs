@@ -6,6 +6,7 @@
 /// by its marked addendum, `aero/addendum.md`).
 pub const AGENT_INSTRUCTIONS: &str = include_str!("agent/instructions.md");
 pub mod account;
+pub mod agent_surface;
 pub mod aero;
 pub mod approvals;
 pub mod citations;

@@ -1595,12 +1595,6 @@ fn look(dark: bool) -> pm_design::TilePalette {
     pm_design::Settings::of(scheme).tile
 }
 
-/// The tile's palette for section `id`: delegates to `pm-design` so all
-/// colour tokens stay centralised in `pm-design`.
-fn section_look(id: &str, dark: bool) -> pm_design::TilePalette {
-    pm_design::TilePalette::for_section(id, dark)
-}
-
 /// The real Powermove app icon (the sign-in sheet's tile), on the tile's
 /// canvas with its drop shadow.
 fn app_icon_svg(dark: bool) -> String {
@@ -1652,7 +1646,7 @@ fn tile_svg(id: &str, dark: bool) -> Option<String> {
     }
     let source = glyph(id)?;
     let glyph = glyph_body(source, "url(#g)");
-    let t = section_look(id, dark);
+    let t = look(dark);
     let s = TILE_UNITS;
     let m = MARGIN_UNITS;
     let full = s + 2. * m;
@@ -1877,14 +1871,27 @@ mod tile_tests {
         }
     }
 
+    /// Every section's tile is the one grey material: no tinted body.
     #[test]
-    fn sections_have_distinct_colours() {
-        let ids = &IDS[..11];
-        for (i, a) in ids.iter().enumerate() {
-            let la = section_look(a, false);
-            for b in &ids[i + 1..] {
-                let lb = section_look(b, false);
-                assert_ne!((la.body_top, la.body_bottom), (lb.body_top, lb.body_bottom), "{a} {b}");
+    fn section_tiles_are_monochrome() {
+        use resvg::{tiny_skia, usvg};
+        for id in &IDS[..13] {
+            for dark in [true, false] {
+                let svg = tile_svg(id, dark).unwrap();
+                let tree = usvg::Tree::from_str(&svg, &usvg::Options::default()).unwrap();
+                let mut pixmap = tiny_skia::Pixmap::new(48, 48).unwrap();
+                let view = tree.size();
+                resvg::render(
+                    &tree,
+                    tiny_skia::Transform::from_scale(48. / view.width(), 48. / view.height()),
+                    &mut pixmap.as_mut(),
+                );
+                for px in pixmap.pixels() {
+                    let c = px.demultiply();
+                    let (r, g, b) = (c.red() as i32, c.green() as i32, c.blue() as i32);
+                    let spread = r.max(g).max(b) - r.min(g).min(b);
+                    assert!(c.alpha() < 255 || spread <= 12, "{id} {dark}: {r} {g} {b}");
+                }
             }
         }
     }

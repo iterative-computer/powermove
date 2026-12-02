@@ -344,7 +344,8 @@ declare namespace pm {
   namespace commands {
     /** Every menu, palette and key command in this window, optionally those matching text. */
     function list(query?: string): Promise<AppCommand[]>;
-    /** Run an allowlisted safe command inside a script (playback, work area, precompose, footage interpret, CDL import/export). History commands (`undo`/`redo`) are forbidden in scripts because they break Undo squashing. */
+    /** Run an allowlisted safe command inside a script (work area, precompose, footage interpret, CDL import/export). History commands (`undo`/`redo`) are forbidden in scripts because they break Undo squashing.
+     * Transport commands are private: the user's playhead and playback never move. `transport.seek` sets only this session's evaluation time (`{ran: true, scope: "agent", time}`); `transport.play`, `transport.pause` and `transport.loop` answer `{ran: false, scope: "agent"}`. Look at other times with `pm.look.frames(times)`. */
     function run(id: ScriptCommandId, args?: readonly Json[]): Promise<JsonObject>;
   }
 
@@ -424,6 +425,7 @@ interface Understanding {
 interface Rubric { loudnessLufs?: number; loudnessTolerance?: number; peakDb?: number; flashFrames?: number }
 /** One problem pm.review found: what, when, which layers, the measured value against its target, and frames to look at. */
 interface Finding { kind: "flash-frame" | "blank" | "offline-media" | "past-media" | "hidden-layer" | "cut-in-word" | "loudness" | "clipping" | "other"; message: string; time: Seconds | null; layers: LayerId[]; measured: number | null; target: number | null; frames: FrameHandle[] }
+/** `transport.*` act on this session's private evaluation time only, never the user's playhead or playback. */
 type ScriptCommandId = "transport.play" | "transport.pause" | "transport.seek" | "transport.loop" | "workArea.set" | "precompose.selection" | "composition.new" | "footage.interpret" | "color.importCdlFile" | "color.exportCdlFile";
 /** Options for measuring (and optionally normalizing) the rendered composition audio mix. */
 interface MixLoudnessOptions { composition?: CompositionId; start?: Seconds; end?: Seconds; /** Target integrated loudness in LUFS (e.g. -16): adjusts master/clip gains and re-measures. */ target?: number; /** True-peak ceiling in dBTP when normalizing to `target` (default -1). */ maxTruePeakDb?: number }

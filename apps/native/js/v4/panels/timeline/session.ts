@@ -173,10 +173,14 @@ export class TimelineSession {
     });
   }
   /** Event callbacks cannot return promises to native. Rejections remain visible
-   * through lastError/onError; no product error copy is invented here.
+   * through lastError/onError; no product error copy is invented here. The
+   * promise settles once the host has applied the intent and its frame is
+   * read (a control that shows a choice before the host does waits on it).
    */
-  send = (intent: Intent): void => {
-    void this.act(intent).catch((error) => this.report(error));
+  send = (intent: Intent): Promise<void> => {
+    const applied = this.act(intent);
+    applied.catch((error) => this.report(error));
+    return applied;
   };
   private cleanup(): Promise<void> {
     return (this.resourceRetirement ??= this.releaseResources());
