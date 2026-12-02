@@ -55,6 +55,8 @@ pub fn output_attributes(format: u32) -> Retained<NSDictionary<NSString, AnyObje
 /// A pool of encoder-input buffers of one format and size.
 pub struct Pool {
     pool: CFRetained<CVPixelBufferPool>,
+    /// Live buffers a render-thread request may take ([`Pool::buffer_with_cancel`]).
+    threshold: u32,
 }
 
 // CVPixelBufferPool is documented thread-safe by CoreVideo.
@@ -75,9 +77,12 @@ impl PoolHandle {
         Self(pool)
     }
 
+    /// See [`Pool::buffer`] (the encoder thread's copy; never waits).
     pub fn buffer(&self) -> Result<PixelBuffer, Error> {
-        self.0.buffer_with_cancel(None)
+        self.0.buffer()
     }
+
+    /// See [`Pool::buffer_with_cancel`] (the render thread; waits at the threshold).
 
     pub fn buffer_with_cancel(
         &self,
@@ -87,20 +92,40 @@ impl PoolHandle {
     }
 }
 
-/// Maximum live buffers in one export pool before `CVPixelBufferPool` applies
-/// backpressure / catches lifetime leaks (2 in-flight GPU + channel + VT B-frame
-/// reorder window fits comfortably under 24).
+/// Maximum live buffers in one export pool before a render-thread request
+/// waits (2 in-flight GPU frames + the channel + VT's reorder window fit
+/// comfortably under 24).
 const POOL_ALLOCATION_THRESHOLD: u32 = 24;
+/// The pool's live buffers are also capped by bytes, so a huge frame (8192 ×
+/// 8192 `y416` is 512 MiB) holds a few buffers, not 24 ...
+const POOL_BUDGET_BYTES: u64 = 1 << 30;
+/// ... but never fewer than the GPU path keeps moving (two in flight, one in
+/// the channel, one in the encoder).
+const POOL_MIN_THRESHOLD: u32 = 4;
+
+/// How many live buffers of `format` at `width` × `height` the pool allows a
+/// render-thread request.
+pub fn pool_threshold(format: InputFormat, width: u32, height: u32) -> u32 {
+    let bytes: u64 = plane_layout(format, width, height)
+        .iter()
+        .map(|&(samples, rows, wide)| (samples * rows * if wide { 2 } else { 1 }) as u64)
+        .sum();
+    let fit = POOL_BUDGET_BYTES / bytes.max(1);
+    u32::try_from(fit)
+        .unwrap_or(u32::MAX)
+        .clamp(POOL_MIN_THRESHOLD, POOL_ALLOCATION_THRESHOLD)
+}
 
 /// `kCVReturnWouldExceedAllocationThreshold`.
 const WOULD_EXCEED_THRESHOLD: i32 = -6689;
 
 impl Pool {
     pub fn new(format: InputFormat, width: u32, height: u32) -> Result<Self, Error> {
+        let threshold = pool_threshold(format, width, height);
         let pool_attrs = Dict::new()
             .cfkey(
                 unsafe { kCVPixelBufferPoolMinimumBufferCountKey },
-                &NSNumber::new_u32(4),
+                &NSNumber::new_u32(threshold.min(4)),
             )
             .build();
         let attrs = surface_attrs(Some(format.code()), Some((width, height)));
@@ -121,13 +146,30 @@ impl Pool {
         }
         Ok(Self {
             pool: unsafe { CFRetained::from_raw(NonNull::new_unchecked(out)) },
+            threshold,
         })
     }
 
+    /// A buffer for the encoder thread's own copy (`video_owned`): never
+    /// waits, since only that thread can make the encoder release the
+    /// buffers it holds (`Sink::idle`).
     pub fn buffer(&self) -> Result<PixelBuffer, Error> {
-        self.buffer_with_cancel(None)
+        let mut out: *mut CVPixelBuffer = std::ptr::null_mut();
+        let r = unsafe {
+            CVPixelBufferPoolCreatePixelBuffer(None, &self.pool, NonNull::from(&mut out))
+        };
+        if r != 0 || out.is_null() {
+            return Err(Error::Encode(format!(
+                "CVPixelBufferPoolCreatePixelBuffer: {r}"
+            )));
+        }
+        Ok(PixelBuffer(unsafe {
+            CFRetained::from_raw(NonNull::new_unchecked(out))
+        }))
     }
 
+    /// A buffer for the render thread (the GPU conversion's target): waits
+    /// while the pool holds its threshold of live buffers, by count and bytes.
     pub fn buffer_with_cancel(
         &self,
         cancel: Option<&std::sync::atomic::AtomicBool>,
@@ -135,7 +177,7 @@ impl Pool {
         let aux = Dict::new()
             .cfkey(
                 unsafe { kCVPixelBufferPoolAllocationThresholdKey },
-                &NSNumber::new_u32(POOL_ALLOCATION_THRESHOLD),
+                &NSNumber::new_u32(self.threshold),
             )
             .build();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
@@ -651,5 +693,22 @@ pub fn color_constants(
                 kCVImageBufferYCbCrMatrix_ITU_R_709_2,
             ),
         }
+    }
+}
+
+#[cfg(test)]
+mod pool_tests {
+    use super::*;
+
+    #[test]
+    fn the_pool_caps_live_buffers_by_bytes() {
+        // 4K 8-bit 4:2:0 (12 MiB a buffer): the count cap.
+        assert_eq!(pool_threshold(InputFormat::V420, 3840, 2160), 24);
+        // 8K ProRes 4444 input (253 MiB a buffer): the byte cap.
+        assert_eq!(pool_threshold(InputFormat::Y416, 7680, 4320), 4);
+        // 8192 × 8192 `y416` (512 MiB a buffer): never under the GPU path's four.
+        assert_eq!(pool_threshold(InputFormat::Y416, 8192, 8192), 4);
+        // 8192 × 8192 10-bit 4:2:0 (192 MiB): five.
+        assert_eq!(pool_threshold(InputFormat::X420, 8192, 8192), 5);
     }
 }
