@@ -1510,7 +1510,6 @@ fn base64(bytes: &[u8]) -> String {
     use base64::Engine;
     base64::engine::general_purpose::STANDARD.encode(bytes)
 }
-const IMPORT_LIMIT: u64 = 512 << 20;
 /// Import Media's kinds and types, plus the 3D models only agents import.
 fn media_type(path: &Path) -> Option<(&'static str, String)> {
     if let Some(found) = pm_builtins::media_import::classify(path) {
@@ -1567,9 +1566,9 @@ impl MediaImporter for EngineJobs {
                 )
             })?
             .len();
-        if size > IMPORT_LIMIT {
-            return Err(Error::invalid("Import local files up to 512 MiB."));
-        }
+        // No size cap: Import Media takes camera originals of any size (a
+        // minute of 4K ProRes HQ is several GiB) and streams them into the
+        // archive; the MCP route imports what a person can.
         if crate::colour::lut_file(path).is_some() {
             return self.import_lut(request, size);
         }
