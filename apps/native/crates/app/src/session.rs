@@ -1554,8 +1554,9 @@ impl Controller {
             }
         })
         .detach();
-        // The profile's Appearance, from launch on.
+        // The profile's Appearance and Download Updates Automatically, from launch on.
         crate::appearance::follow(&kernel.state());
+        crate::updates::follow(&kernel.state(), cx);
         let events = kernel.subscribe();
         let (tx, rx) = async_channel::unbounded();
         let drag_feed = DragFeed::default();
@@ -1612,6 +1613,7 @@ impl Controller {
                                     if !matches!(change, pm_kernel::state::StateChange::Ui { .. }) {
                                         force_panels = true;
                                         crate::appearance::follow(&v.kernel.state());
+                                        crate::updates::follow(&v.kernel.state(), cx);
                                     }
                                 }
                                 _ => {}

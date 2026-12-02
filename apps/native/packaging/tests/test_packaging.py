@@ -199,12 +199,13 @@ class PackagingTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             package.info("cutover", "2.0.0", "1", "https://updates.invalid/native/appcast.xml")
 
-    def test_sparkle_checks_daily_asks_before_installing_and_requires_signed_feed(self):
+    def test_sparkle_checks_daily_downloads_in_the_background_and_requires_signed_feed(self):
         key = "BQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQU="
         info = package.info("cutover", "2.0.0", "1", "https://updates.invalid/native/appcast.xml", key)
         self.assertEqual(info["SUPublicEDKey"], key)
         self.assertTrue(info["SUEnableAutomaticChecks"])
-        self.assertFalse(info["SUAutomaticallyUpdate"])
+        # Updates download in the background by default (Settings › General).
+        self.assertTrue(info["SUAutomaticallyUpdate"])
         self.assertTrue(info["SUVerifyUpdateBeforeExtraction"])
         self.assertTrue(info["SURequireSignedFeed"])
 
