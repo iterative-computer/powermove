@@ -28,9 +28,9 @@ test('4. the body is capped before it is parsed, and who, how often and the plan
       expect((await s.request('/v2/aero/chat/completions', { method: 'POST', body: '{not json' }, {})).status).toBe(401);
       expect((await s.request('/v2/aero/chat/completions', { method: 'POST', body: '{not json' })).status).toBe(402);
       await subscribe(s);
-      // A declared length over 8 MiB is refused outright; a streamed body is cut off as it passes the cap.
-      expect((await s.request('/v2/aero/chat/completions', { method: 'POST', body: '{}', headers: { 'content-length': String(8 * 1024 * 1024 + 1) } })).status).toBe(413);
-      const big = new ReadableStream<Uint8Array>({ start(controller) { for (let i = 0; i < 9; i++) controller.enqueue(new Uint8Array(1024 * 1024).fill(32)); controller.close(); } });
+      // A declared length over 32 MiB is refused outright; a streamed body is cut off as it passes the cap.
+      expect((await s.request('/v2/aero/chat/completions', { method: 'POST', body: '{}', headers: { 'content-length': String(32 * 1024 * 1024 + 1) } })).status).toBe(413);
+      const big = new ReadableStream<Uint8Array>({ start(controller) { for (let i = 0; i < 33; i++) controller.enqueue(new Uint8Array(1024 * 1024).fill(32)); controller.close(); } });
       const streamed = await s.app.request('/v2/aero/chat/completions', { method: 'POST', body: big, headers: { ...s.user.headers, 'content-type': 'application/json' }, duplex: 'half' } as RequestInit, s.env);
       expect(streamed.status).toBe(413);
       // The webhook: 512 KiB.
@@ -114,6 +114,30 @@ test('3. a long visual thread (PM w181): past 20 images, its newest 20 go and ol
       const again = await chat(s, { model: 'openai/gpt-6.2-sol', reasoning_effort: 'medium', tools, messages: [...thread, { role: 'user', content: 'Try again' }] });
       expect(again.status).toBe(200);
       await again.text();
+    } finally { await s.stop(); }
+  }));
+
+test('3. an older app\'s long visual thread over 8 MiB still goes: the newest images within 12 MiB are sent, older ones become a note', async () =>
+  withData(async (data) => {
+    const s = await stack(data);
+    try {
+      await subscribe(s);
+      // 2.0.8 resends every image a thread has seen. 30 frames of about 700 KB each is about 21 MB of body.
+      const frame = (width: number) => image(Buffer.concat([Buffer.from(png(width, 10), 'base64'), Buffer.alloc(525_000)]).toString('base64'));
+      const messages = [
+        { role: 'system', content: 'You are Aero.' },
+        ...Array.from({ length: 30 }, (_, i) => ({ role: 'user', content: [{ type: 'text', text: `Frames ${i}` }, frame(200 + i)] })),
+        { role: 'user', content: 'Try again' },
+      ];
+      const response = await chat(s, { model: 'openai/gpt-6.2-sol', reasoning_effort: 'medium', messages });
+      expect(response.status).toBe(200);
+      await response.text();
+      const body = s.ai.requests[0]!.body;
+      // 12 MiB holds 17 of these: the newest 17 (213…229) go, in order; the 13 older ones are notes.
+      const sent = sentWidths(body);
+      expect(sent.length).toBeLessThanOrEqual(20);
+      expect(sent).toEqual(Array.from({ length: sent.length }, (_, i) => 230 - sent.length + i));
+      expect(JSON.stringify(body).split('An earlier image was left out').length - 1).toBe(30 - sent.length);
     } finally { await s.stop(); }
   }));
 

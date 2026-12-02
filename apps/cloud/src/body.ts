@@ -4,7 +4,9 @@ import type { Context } from 'hono';
 import type { Env } from './env';
 import { V2Error } from './v2-error';
 
-export const AERO_BODY_BYTES = 8 * 1024 * 1024;
+/** Aero bodies: a long visual thread from an older app resends every image it has seen, so the cap is generous; the
+    route keeps only the newest images (`leaveOutOldImages`) before anything else holds the request. */
+export const AERO_BODY_BYTES = 32 * 1024 * 1024;
 export const WEBHOOK_BODY_BYTES = 512 * 1024;
 
 /** The body as text, at most `max` bytes; 413 past that. */
