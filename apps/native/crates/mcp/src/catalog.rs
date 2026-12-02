@@ -261,10 +261,11 @@ fn validate_value(s: &Value, v: &Value, path: &str) -> Result<()> {
     if let Some(o) = v.as_object() {
         if let Some(required) = s["required"].as_array() {
             for k in required {
-                if !o.contains_key(k.as_str().unwrap()) {
+                let k = k.as_str().unwrap();
+                if !o.contains_key(k) {
                     return Err(Error::invalid(format!(
-                        "Missing {path}.{}",
-                        k.as_str().unwrap()
+                        "Missing {path}.{k}: expected {}",
+                        expected(&s["properties"][k])
                     )));
                 }
             }
@@ -587,6 +588,23 @@ mod panel_build_tools_tests {
                 &json!({"build_id":"build", "event":"commit", "row":-1})
             )
             .is_err()
+        );
+    }
+
+    /// A missing argument says what it takes (w188: create_project without
+    /// a name answered only "Missing arguments.name"; open_project's
+    /// recovery sent as a bare string named no shape).
+    #[test]
+    fn a_missing_or_wrong_argument_says_what_it_takes() {
+        let message = |tool: &str, args: Value| validate(tool, &args).unwrap_err().message;
+        assert_eq!(
+            message("create_project", json!({})),
+            "Missing arguments.name: expected string of 1 to 120 characters"
+        );
+        let recovery = message("open_project", json!({"projectId":"P1","recovery":"recover"}));
+        assert!(
+            recovery.starts_with("Invalid arguments.recovery: expected {ticket, decision}"),
+            "{recovery}"
         );
     }
 }
