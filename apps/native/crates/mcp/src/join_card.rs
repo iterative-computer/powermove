@@ -23,6 +23,7 @@ const DIM: Rgb = [150, 156, 166];
 const WORD_OUT: Rgb = [40, 72, 120];
 const WORD_IN: Rgb = [40, 96, 62];
 const WORD_CUT: Rgb = [110, 40, 40];
+const BREATH: Rgb = [232, 170, 60];
 
 struct Canvas {
     px: Vec<u8>,
@@ -71,7 +72,7 @@ impl Canvas {
 
 /// The card for `spec` (all times composition seconds):
 /// `{ window: [t0, t1], at, levels: { start, step, db: [..] }, quietDb?, speechDb?,
-///    words: [{ text, start, end, cut? }], lines: [string], title }`.
+///    words: [{ text, start, end, cut? }], breaths?: [{ start, end }], lines: [string], title }`.
 pub fn render(spec: &Value) -> Result<Vec<u8>, String> {
     let num = |v: &Value| v.as_f64();
     let window = spec["window"].as_array().ok_or("window: [start, end]")?;
@@ -127,6 +128,17 @@ pub fn render(spec: &Value) -> Result<Vec<u8>, String> {
             let colour = if (a + b) / 2. < at { OUT } else { IN };
             c.rect(x_of(a), y_of(v), x_of(b).max(x_of(a) + 1), BOTTOM, colour);
         }
+    }
+    // Breaths the join touches (w247: a breath-cut verdict said nothing of
+    // where the breath was): an amber band over the levels, named.
+    for b in spec["breaths"].as_array().into_iter().flatten() {
+        let (Some(a), Some(e)) = (b["start"].as_f64(), b["end"].as_f64()) else { continue };
+        if e <= t0 || a >= t1 {
+            continue;
+        }
+        let (x0, x1) = (x_of(a), x_of(e).max(x_of(a) + 2));
+        c.rect(x0, TOP, x1, TOP + 6, BREATH);
+        c.text(x0, TOP + 9, "BREATH", 1, BREATH, x1.max(x0 + 40));
     }
     // The edge.
     let xe = x_of(at);
@@ -244,6 +256,7 @@ mod tests {
             "window": [9., 11.], "at": 10., "title": "Join at 10.00 s: clipped:I",
             "levels": {"start": 9., "step": 0.01, "db": db}, "quietDb": -45, "speechDb": -20,
             "words": [{"text": "world.", "start": 9.4, "end": 9.6}, {"text": "Blood", "start": 9.62, "end": 9.8, "cut": true}, {"text": "I", "start": 10.4, "end": 10.48}],
+            "breaths": [{"start": 10.05, "end": 10.3}],
             "lines": ["Heard: world I never", "Should play: world. I never"]
         }))
         .unwrap();
@@ -260,6 +273,8 @@ mod tests {
         assert_eq!(at(W - 50, BOTTOM - 5), IN);
         // Quiet between 9.6 and 10.4 s: no bar high up there.
         assert_ne!(at(W / 2 - 60, TOP + 10), OUT);
+        // The breath's span over the levels, amber.
+        assert_eq!(at(W / 2 + 80, TOP + 2), BREATH);
         assert!(render(&json!({"window": [1, 1], "at": 1})).is_err());
     }
 }

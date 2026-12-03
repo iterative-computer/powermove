@@ -4065,3 +4065,222 @@ fn a_pause_is_measured_between_the_voices() {
     let ranges = r["ranges"].as_array().unwrap();
     assert!(ranges.iter().any(|x| x["reason"].as_str().unwrap_or("").contains("between the voices")), "{r}");
 }
+
+/// w247: a reel's speech as heard: talk()'s words read, every range the
+/// gate is given kept as asked (`hold`: held instead, with no dip to cut
+/// at), joins from the composition's pieces, and listening that calls the
+/// first join `left:is` while its out edge is past 6.56 s, where the sound
+/// of "is" starts (without `hold`). pm.media.locate finds "is" joined to "simple" with no dip and no
+/// hiss, the spectrum turning at 6.78 s; the second ear says `second`.
+struct SelfCheck {
+    hold: bool,
+    second: &'static str,
+}
+impl pm_mcp::services::Speech for SelfCheck {
+    fn transcribe(&self, f: &pm_mcp::services::FrozenProject, args: &Value) -> pm_mcp::Result<Value> {
+        let tuples: Vec<Value> = talk().as_array().unwrap().iter().map(|w| json!([w["text"], w["start"], w["end"]])).collect();
+        Ok(match args["perceive"].as_str() {
+            Some("joins") => {
+                // The open composition's layers sit at the root, the others under comps.
+                let comp = match args["compositionId"].as_str() {
+                    Some(c) if f.project["compId"] != c => &f.project["comps"][c]["layers"],
+                    _ => &f.project["layers"],
+                };
+                let mut pieces: Vec<&Value> = comp.as_array().into_iter().flatten().filter(|l| l["type"] == "video").collect();
+                pieces.sort_by(|a, b| a["from"].as_f64().unwrap_or(0.).total_cmp(&b["from"].as_f64().unwrap_or(0.)));
+                let mut joins: Vec<Value> = pieces.windows(2).enumerate().map(|(k, p)| {
+                    let from = |l: &Value| l["from"].as_f64().unwrap_or(0.);
+                    let d = |k: &str| p[0]["d"][k]["v"].as_f64().or(p[0]["d"][k].as_f64());
+                    let out = d("trim").unwrap_or(0.) + (from(p[1]) - from(p[0])) * d("speed").unwrap_or(1.);
+                    // "is" sounds from 6.56 s, 0.04 s before its word time.
+                    let verdict = if k == 0 && !self.hold && out > 6.56 + 1e-6 { "left:is" } else { "clean" };
+                    let mut j = json!({"at": p[1]["from"], "outLayer": p[0]["id"], "inLayer": p[1]["id"], "problems": [], "edgeInWord": {"out": null, "in": null},
+                        "outWords": "it", "inWords": "simple", "audio": null});
+                    if args["listen"] == true {
+                        j["listen"] = json!({"verdict": verdict, "confidence": 0.8, "heard": "it is simple", "expected": "it simple", "window": [0.0, 2.0],
+                            "judges": {"secondEar": self.second}, "words": {}});
+                        if verdict != "clean" {
+                            j["problems"] = json!(["heard: “is” still plays at the cut, a word the cut removes"]);
+                        }
+                    }
+                    j
+                }).collect();
+                if let Some(want) = args["at"].as_array() {
+                    let want: Vec<f64> = want.iter().filter_map(Value::as_f64).collect();
+                    joins.retain(|j| j["at"].as_f64().is_some_and(|at| want.iter().any(|t| (at - t).abs() < 0.04)));
+                }
+                json!({"joins": joins})
+            }
+            Some("locate") => json!({"asset": "a", "word": args["word"], "text": "is", "start": 6.6, "end": 6.75, "by": "energy",
+                "after": {"word": "simple.", "joined": true, "boundary": null, "spectral": {"at": 6.78, "by": "spectrum", "strength": 5.2}},
+                "before": {"word": "It", "joined": false}}),
+            Some("dialogue") => json!({"words": tuples, "gaps": []}),
+            _ => json!({"status":"done","language":"en","segments":[{"start":0.0,"end":12.0,"text":"talk","words":tuples}]}),
+        })
+    }
+    fn captions(&self, _: &pm_mcp::services::FrozenProject, _: &Value, _: u32) -> pm_mcp::Result<Value> {
+        unreachable!()
+    }
+    fn words(&self, _: &pm_mcp::services::FrozenProject, _: Option<&str>, _: &str) -> Option<Vec<(f64, f64)>> {
+        None
+    }
+    fn gate_cut(&self, _: &pm_mcp::services::FrozenProject, args: &Value) -> Option<Value> {
+        let (mut kept, mut held) = (vec![], vec![]);
+        for (i, r) in args["ranges"].as_array()?.iter().enumerate() {
+            if !self.hold || args["exact"] == true || args["notes"][i]["exact"] == true {
+                kept.push(r.clone());
+            } else {
+                let b = r[1].as_f64()?;
+                held.push(json!({"range": r, "edge": "end", "at": b, "sounding": "“is” and “simple” where they run together", "db": -22.0,
+                    "quietBefore": null, "quietAfter": null, "note": "held for the test: no quiet, no dip"}));
+            }
+        }
+        Some(json!({"ranges": kept, "snapped": [], "held": held}))
+    }
+}
+/// The synthetic talk as the app knows it: 60 s with sound, so reels play it.
+struct Sounding;
+impl pm_mcp::media::MediaRegistry for Sounding {
+    fn state(&self, _: &str, _: &str) -> pm_mcp::media::MediaState {
+        pm_mcp::media::MediaState { available: true, duration: Some(60.), has_audio: true, ..Default::default() }
+    }
+}
+fn self_check(hold: bool, second: &'static str) -> Fixture {
+    let f = Fixture::new();
+    f.host.lock().unwrap().speech = Some(Arc::new(SelfCheck { hold, second }));
+    f.host.lock().unwrap().media_registry = Some(Arc::new(Sounding));
+    let mut s = f.session();
+    ok(s.call("apply_commands", json!({"commands":[{"type":"set_content","target":"clip","patch":{"embeddedAudio":true}}]})));
+    ok(s.call("finish_session", json!({"commit":true})));
+    f
+}
+
+/// w247: reels.make ends by reviewing the reel with listening: a join heard
+/// still playing a word the cut removes gets its edge moved, is heard again
+/// and stays fixed (`fixed`), and the reel's `review` says what is left as
+/// a later pm.review would: here nothing blocking.
+#[test]
+fn reels_make_reviews_itself_and_fixes_a_join_it_hears_wrong() {
+    let f = self_check(false, "clean");
+    let r = f.script(
+        &talk(),
+        "const reels = await pm.reels.make(pm.ids.media(\"a\"), [{ start: 0.8, end: 7.4, snap: false, cuts: [{ from: 12, to: 12, kind: \"filler\", reason: \"is\" }] }], { fill: false, tighten: { transcript: { words }, deadAir: false }, captions: false, loudness: false, evenSpeakers: false, frames: false, settle: false });\n\
+         const after = await pm.compositions.with(reels[0].composition, (p) => p.review({ listen: true, frames: false, loudness: false, compact: true }));\n\
+         return { reel: reels[0], after: { ok: after.ok, verdict: after.verdict } };",
+    );
+    let reel = &r["reel"];
+    let fixed = reel["fixed"].as_array().unwrap_or_else(|| panic!("{r}"));
+    assert_eq!(fixed.len(), 1, "{r}");
+    assert_eq!(fixed[0]["was"], "left:is", "{r}");
+    // Earlier, onto where "is" starts to sound (6.56 s; 0.05 s lands on the
+    // frame at 6.567, still in it, so 0.1 s is what it keeps).
+    assert!(fixed[0]["did"].as_str().unwrap().contains("outEdge -0.1"), "{r}");
+    assert_eq!(reel["review"]["ok"], true, "{r}");
+    assert_eq!(r["after"]["ok"], true, "reels.make and a later review agree: {r}");
+    assert_eq!(reel["review"]["verdict"], r["after"]["verdict"], "{r}");
+}
+
+/// w247: a range can start at a word: the reel starts just before "rich"
+/// (word 8), and the sentence snap, which would take it back to "I got",
+/// keeps it there.
+#[test]
+fn a_reel_starts_at_a_word_the_snap_keeps() {
+    let f = self_check(false, "clean");
+    let r = f.script(
+        &talk(),
+        "const reels = await pm.reels.make(pm.ids.media(\"a\"), [{ start: { word: 8 }, end: 7.4 }, { start: 4.4, end: 7.4 }], { fill: false, tighten: false, captions: false, loudness: false, evenSpeakers: false, frames: false });\n\
+         return reels;",
+    );
+    let at = &r[0];
+    assert!((num(&at["source"][0]) - 4.375).abs() < 1e-3, "{r}");
+    assert_eq!(at["atWords"]["start"]["text"], "rich", "{r}");
+    // Without it, the snap takes the start back to the sentence's.
+    assert!(num(&r[1]["source"][0]) < 4.0, "{r}");
+}
+
+/// w247: a held filler said in one breath with the word it keeps, over a
+/// noisy room (no dip, no hiss): pm.cuts.held offers a crossfaded cut where
+/// the spectrum turns, and apply keeps it only when both ears hear the kept
+/// word whole; the second ear missing part of it puts it back.
+#[test]
+fn a_noisy_rooms_held_filler_is_cut_where_the_spectrum_turns_if_both_ears_agree() {
+    for (second, applied) in [("clean", true), ("part:simple.", false)] {
+        let f = self_check(true, second);
+        let r = f.script(
+            &talk(),
+            "await pm.timeline.tighten(pm.ids.layer(\"clip\"), { transcript: { words }, deadAir: false, punchIn: false, minPiece: false, cuts: [{ from: 12, to: 12, kind: \"filler\", reason: \"is\" }] });\n\
+             const held = await pm.cuts.held();\n\
+             const opt = held[0].options.find((o) => o.twoEars)!;\n\
+             const a = await pm.cuts.apply(opt);\n\
+             return { opt, a, left: (await pm.cuts.held()).length };",
+        );
+        assert_eq!(r["opt"]["boundary"]["by"], "spectrum", "{r}");
+        assert_eq!(r["opt"]["source"][1], 6.78, "{r}");
+        assert_eq!(r["opt"]["fadeEdge"], "end", "{r}");
+        assert_eq!(r["a"]["applied"], applied, "{second}: {r}");
+        if applied {
+            assert_eq!(r["left"], 0, "{r}");
+        } else {
+            assert!(r["a"]["heard"].as_str().unwrap().starts_with("second-ear:"), "{r}");
+            assert_eq!(r["left"], 1, "{r}");
+        }
+    }
+}
+
+/// A join heard as a breath cut off, with the breath 0–0.18 s after the cut
+/// (`in`), over a room `speech_over` dB under the speech.
+struct BreathJoin {
+    speech_over: f64,
+}
+impl pm_mcp::services::Speech for BreathJoin {
+    fn transcribe(&self, _: &pm_mcp::services::FrozenProject, args: &Value) -> pm_mcp::Result<Value> {
+        let tuples: Vec<Value> = talk().as_array().unwrap().iter().map(|w| json!([w["text"], w["start"], w["end"]])).collect();
+        Ok(match args["perceive"].as_str() {
+            Some("joins") => json!({"joins": [{"at": 2.0, "outLayer": "clip", "inLayer": "clip", "pause": 0.1, "airAfter": 0.05, "airBefore": 0.2,
+                "outWords": "it is", "inWords": "simple", "edgeInWord": {"out": null, "in": null}, "voiceIn": null, "doubled": null,
+                "problems": ["the cut splits a breath", "heard: a breath plays cut off at the cut"],
+                "audio": {"breaths": [{"side": "in", "start": 0.0, "end": 0.18, "touchesCut": true}], "clicks": [], "room": {"db": -40.0, "speechDb": -40.0 + self.speech_over}},
+                "listen": {"verdict": "breath-cut", "confidence": 0.6, "heard": "it is simple", "expected": "it is simple", "window": [1.0, 3.0]}}],
+                "listened": {"joins": 1, "verdicts": {"breath-cut": 1}}}),
+            Some("dialogue") => json!({"words": tuples, "gaps": []}),
+            _ => json!({"status":"done","language":"en","segments":[{"start":0.0,"end":12.0,"text":"talk","words":tuples}]}),
+        })
+    }
+    fn captions(&self, _: &pm_mcp::services::FrozenProject, _: &Value, _: u32) -> pm_mcp::Result<Value> {
+        unreachable!()
+    }
+    fn words(&self, _: &pm_mcp::services::FrozenProject, _: Option<&str>, _: &str) -> Option<Vec<(f64, f64)>> {
+        None
+    }
+}
+
+/// w247: a breath-cut verdict says where the breath is and which edge to
+/// move by how much (the in edge 0.2 s later, past its end), on the join
+/// (`breath`) and in the finding; worth a listen, never blocking; over a
+/// noisy room it says the call may be the room's.
+#[test]
+fn a_breath_cut_says_where_the_breath_is_and_which_edge_to_move() {
+    for speech_over in [30., 15.] {
+        let (_, heard) = rough();
+        let f = measured(heard);
+        f.host.lock().unwrap().speech = Some(Arc::new(BreathJoin { speech_over }));
+        let mut s = f.session();
+        ok(s.call("apply_commands", json!({"commands":[{"type":"set_content","target":"clip","patch":{"embeddedAudio":true}}]})));
+        ok(s.call("finish_session", json!({"commit":true})));
+        let r = f.script(
+            &json!([]),
+            "await pm.timeline.cut(pm.ids.layer(\"clip\"), [{ start: 2.0, end: 2.4, kind: \"pause\", reason: \"air\", exact: true }]);\n\
+             return await pm.review({ listen: true, frames: false, loudness: false, compact: true, rubric: { jumpCuts: false } }) as unknown as Json;",
+        );
+        assert_eq!(r["ok"], true, "{r}");
+        let f0 = r["findings"].as_array().unwrap().iter().find(|f| f["kind"] == "heard-join").unwrap_or_else(|| panic!("{r}")).clone();
+        assert_eq!(f0["rank"], "listen", "{r}");
+        let m = f0["message"].as_str().unwrap();
+        assert!(m.contains("2–2.18 s") && m.contains("in edge 0.2 s later") && m.contains("inEdge: 0.2"), "{m}");
+        let j = &r["joins"][0];
+        assert_eq!(j["breath"]["edge"]["inEdge"], 0.2, "{r}");
+        assert_eq!(j["breath"]["side"], "after", "{r}");
+        assert_eq!(m.contains("noisy"), speech_over < 24., "{m}");
+        assert_eq!(j["breath"]["noisy"].is_string(), speech_over < 24., "{r}");
+    }
+}

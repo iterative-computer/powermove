@@ -216,6 +216,10 @@ pub fn roadmap() -> String {
     out
 }
 
+/// pm.review's result as the overview names it (every field is in api.d.ts's
+/// `Review`; a test keeps the two together).
+pub const REVIEW_FIELDS: &str = "→ Review { ok, verdict, blocking, joinRanks, findings: { kind, rank, message, at }[], joins: Join[], loudness: { integratedLufs, deliveryLufs, truePeakDb, loudnessRangeLu, peakDb, target, targetFrom, unmeasured } } (LUFS and dBTP; there is no loudness.lufs or .integrated)";
+
 /// The short start: how to use scripts, every namespace's functions, the
 /// installed catalog with one line each, and a loop.
 pub fn overview(registry: &Registry) -> String {
@@ -258,6 +262,11 @@ pub fn overview(registry: &Registry) -> String {
         } else if let Some(sig) = trimmed.strip_prefix("function ") {
             if line.starts_with("  function") {
                 let _ = writeln!(out, "pm.{sig}");
+                // The fields agents misname (w247: `review.loudness.integrated`
+                // and `.lufs` read undefined), said where review is listed.
+                if sig.starts_with("review(") {
+                    let _ = writeln!(out, "  {REVIEW_FIELDS}");
+                }
             } else {
                 let _ = writeln!(out, "  {sig}");
             }

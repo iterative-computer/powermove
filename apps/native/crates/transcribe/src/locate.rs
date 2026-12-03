@@ -521,7 +521,7 @@ const HEARD_GLIDE: f64 = 3.;
 #[serde(rename_all = "camelCase")]
 pub struct Boundary {
     pub at: f64,
-    /// `"dip"` or `"brightness"`.
+    /// `"dip"`, `"brightness"` or `"spectrum"` ([`spectral_boundary`]).
     pub by: &'static str,
     /// dB under the sound either side (dip), or the brightness ratio.
     pub strength: f64,
@@ -570,6 +570,43 @@ pub fn boundary(pcm: &[f32], rate: f64, at: f64, reach: f64) -> Option<Boundary>
         t += 0.0025;
     }
     best
+}
+
+/// Spectral change this large (dB, the shape's RMS difference across the
+/// boundary) is a place the sound turns from one word to the next.
+pub const SPECTRAL_MIN_DB: f64 = 3.;
+/// Where the spectrum's shape changes most between `lo` and `hi` s (w247:
+/// "uh, most" and "Like I'm" over street noise had no dip and no hiss, so
+/// [`boundary`] found nothing and the held filler had no option): the mean
+/// shape of the 30 ms before each point against the 30 ms after it, the
+/// level left out (the room's noise moves it). None when no point changes
+/// by [`SPECTRAL_MIN_DB`]. `pcm` starts at second 0.
+pub fn spectral_boundary(pcm: &[f32], rate: f64, lo: f64, hi: f64) -> Option<Boundary> {
+    let fr = frames(pcm, rate, lo - 0.035, hi + 0.035);
+    if fr.len() < 6 {
+        return None;
+    }
+    let mean = |s: &[Frame]| {
+        let mut m = [0f32; BANDS];
+        for f in s {
+            for (k, v) in m.iter_mut().enumerate() {
+                *v += f.shape[k] / s.len() as f32;
+            }
+        }
+        m
+    };
+    let mut best: Option<Boundary> = None;
+    for k in 3..=fr.len() - 3 {
+        let t = (fr[k - 1].t + fr[k].t) / 2.;
+        if t < lo - 1e-9 || t > hi + 1e-9 {
+            continue;
+        }
+        let d = distance(&mean(&fr[k - 3..k]), &mean(&fr[k..k + 3]));
+        if best.as_ref().is_none_or(|b| d > b.strength) {
+            best = Some(Boundary { at: r3(t), by: "spectrum", strength: r2(d) });
+        }
+    }
+    best.filter(|b| b.strength >= SPECTRAL_MIN_DB)
 }
 
 #[cfg(test)]
@@ -663,6 +700,25 @@ mod tests {
         voice(&mut pcm, 0.51, 0.8, 120., UH, UH, 0.2);
         let b = boundary(&pcm, RATE, 0.5, 0.06).expect("a dip");
         assert_eq!(b.by, "dip");
+    }
+    /// w247: "Like I'm" over street noise: no dip, no hiss, but the vowel
+    /// turns; the boundary by spectrum sits where it turns. A vowel that
+    /// never changes has none.
+    #[test]
+    fn a_boundary_by_spectrum_is_found_over_noise() {
+        let mut pcm = room(1.2);
+        hiss(&mut pcm, 0., 1.2, 0.03);
+        // The two vowels overlap by their 5 ms ramps: no dip between them.
+        voice(&mut pcm, 0.2, 0.505, 120., AH, AH, 0.2);
+        voice(&mut pcm, 0.495, 0.8, 120., EE, EE, 0.2);
+        assert_eq!(boundary(&pcm, RATE, 0.5, 0.06).map(|b| b.by), None, "no dip, no hiss: the old boundary finds nothing");
+        let b = spectral_boundary(&pcm, RATE, 0.4, 0.6).expect("a boundary by spectrum");
+        assert_eq!(b.by, "spectrum");
+        assert!((b.at - 0.5).abs() <= 0.02, "{b:?}");
+        let mut flat = room(1.2);
+        hiss(&mut flat, 0., 1.2, 0.03);
+        voice(&mut flat, 0.2, 0.8, 120., UH, UH, 0.2);
+        assert_eq!(spectral_boundary(&flat, RATE, 0.4, 0.6), None);
     }
     #[test]
     fn a_hesitation_written_as_a_word_is_heard_as_a_filler() {

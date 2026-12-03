@@ -2590,6 +2590,10 @@ fn heard(out: &Side, into: &Side, gain_db: [f64; 2]) -> (Value, Vec<String>) {
         // so a jump from a change of speaker reads apart from one from gain.
         "speechDb": {"out": out.speech_level(false).map(r1), "in": into.speech_level(true).map(r1)},
         "gainDb": {"out": r1(gain_out), "in": r1(gain_in)},
+        // The recording's room floor and speech (w247: over street noise a
+        // "breath" can be the street; how far the speech stands over the
+        // room says how much a breath call is worth).
+        "room": {"db": r1(out.room.room_db), "speechDb": r1(out.room.speech_db)},
         "clean": problems.is_empty(),
     });
     (audio, problems)

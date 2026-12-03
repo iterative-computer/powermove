@@ -212,6 +212,20 @@ fn the_overview_example_type_checks() {
     assert!(found.is_empty(), "{found:?}");
 }
 
+/// w247: review's loudness field names are said in the overview, and every
+/// name it says is a field of `Review` in api.d.ts.
+#[test]
+fn the_overview_names_reviews_loudness_fields_as_typed() {
+    let text = overview(&builtin());
+    assert!(text.contains("loudness: { integratedLufs, deliveryLufs, truePeakDb"), "{text}");
+    let dts = include_str!("api.d.ts");
+    let typed = dts.lines().find(|l| l.trim_start().starts_with("loudness: { integratedLufs")).expect("Review.loudness in api.d.ts");
+    let said = super::REVIEW_FIELDS.split("loudness: {").nth(1).unwrap().split('}').next().unwrap();
+    for f in said.split(',').map(str::trim) {
+        assert!(typed.contains(&format!("{f}:")), "{f} is not a Review.loudness field: {typed}");
+    }
+}
+
 #[test]
 fn the_overview_is_short_and_names_the_catalog() {
     let text = overview(&builtin());

@@ -34,7 +34,7 @@ const CONTEXT: f64 = 0.3;
 /// in it and [`HEARING`]), kept in the profile's media cache so the same
 /// audio gets the same verdict in every review and every session (w233: joins
 /// nobody touched flipped clean and clipped between reviews).
-const HEARING: &str = "listen-4";
+const HEARING: &str = "listen-5";
 /// Words heard this near the composition's start (seconds) have little sound
 /// before them (w233: "today" at 0.63 s was flagged at three different edges).
 pub const START_CONTEXT: f64 = 1.;
@@ -217,7 +217,23 @@ pub fn joins(
         return json!({"joins": 0, "ms": 0});
     }
     let played = played(pieces, words);
-    // Each window: a second either side of the cut, out to a gap.
+    // Every join of the composition (a piece of a media meeting another that
+    // skips its source), whether or not it is listened to now.
+    let mut cuts_at: Vec<f64> = vec![];
+    for p in pieces {
+        let end = p.clip.from + p.clip.dur;
+        let skips = pieces.iter().any(|q| {
+            q.path == p.path && (q.clip.from - end).abs() < 1e-3 && (q.clip.trim - p.clip.source(end)).abs() > 1e-3
+        });
+        if skips {
+            cuts_at.push(end);
+        }
+    }
+    // Each window: a second either side of the cut, out to a gap, never
+    // past the joins either side (w247: restoring a pause cut 0.6 s before
+    // an "and" join changed that join's window and its verdict flipped
+    // clean to clipped): a join is heard on its own two pieces only, so a
+    // change elsewhere in the edit can't change what it sounds like.
     let windows: Vec<(f64, f64)> = joins
         .iter()
         .map(|j| {
@@ -229,6 +245,14 @@ pub fn joins(
                 }
                 if w.said.start < b && w.said.end > b && w.said.end - b <= STRETCH {
                     b = (w.said.end + 0.05).min(duration.max(at));
+                }
+            }
+            for &c in &cuts_at {
+                if c < at - 1e-3 && c > a {
+                    a = c;
+                }
+                if c > at + 1e-3 && c < b {
+                    b = c;
                 }
             }
             (a, b)

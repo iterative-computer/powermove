@@ -2507,6 +2507,33 @@
         return { relaid: true, punchedIn: h.punchedIn?.length ?? 0, dissolved: h.dissolved?.length ?? 0 };
       } catch (e) { return { relaid: false, why: String(e?.message ?? e) }; }
     };
+    // A held filler said in one breath with the word it keeps, over a
+    // noisy room (w247: "first things first, uh, | most" and "Like |
+    // I'm" over street noise: no quiet, no dip and no hiss, so every
+    // option took the next word and the agent kept the fillers): cut
+    // where the sound turns between them (pm.media.locate's boundary,
+    // else where the spectrum turns most), crossfaded, and kept only
+    // when both ears hear the kept word whole (`twoEars`).
+    const turnOptions = async (h) => {
+      if (!Array.isArray(h.words) || !Array.isArray(h.source) || h.kind === "pause") return [];
+      const r3 = (x) => Number(x.toFixed(3));
+      const out = [];
+      for (const [side, k] of [["after", h.words[1]], ["before", h.words[0]]]) {
+        let l;
+        try { l = await settled("transcribe_media", { assetId: h.mediaId, perceive: "locate", word: k }); } catch { continue; }
+        const n = l?.[side];
+        const b = n?.joined ? n.boundary ?? n.spectral : null;
+        if (!b || typeof b.at !== "number") continue;
+        const end = side === "after";
+        const src = end ? [h.source[0], b.at] : [b.at, h.source[1]];
+        if (!(src[1] - src[0] > 0.05)) continue;
+        const how = b.by === "spectrum" ? `the spectrum turns (${b.strength} dB)` : b.by === "dip" ? `a ${b.strength} dB dip` : "the voice turns into a hiss";
+        out.push({ take: `"${h.text}" only, keeping "${n.word}": cut where ${how} between them (${r3(b.at)} s), crossfaded ${Math.round(RUN_IN_FADE * 1000)} ms, kept only if both ears hear "${n.word}" whole`,
+          source: src.map(r3), fade: RUN_IN_FADE, fadeEdge: end ? "end" : "start", keeps: n.word, twoEars: true, boundary: { at: r3(b.at), by: b.by, strength: b.strength },
+          asset: h.mediaId, kind: h.kind ?? "filler", reason: h.reason ?? "filler said in one breath with the next word", words: h.text, held: h.id, composition: h.composition });
+      }
+      return out;
+    };
     const applyOption = async (opt) => {
       const usage = "pm.cuts.apply(option): pass one of a held review item's options or restart alternatives as it came back (review[i].options[k] or review[i].alternatives[k]).";
       if (!isObj(opt) || (!Array.isArray(opt.source) && !isObj(opt.cut))) fail(usage);
@@ -2581,13 +2608,21 @@
         // its holds, w245), is heard before it stays: a word that comes out
         // clipped, doubled or garbled, or the cut word still playing, puts it
         // back, and the held cut stays for the person.
-        let heard = null;
+        let heard = null, second = null;
         if (applied && at !== null) {
           try {
             const j = ((await settled("transcribe_media", { perceive: "joins", compositionId: currentCompId(), listen: true, at: [at] })).joins ?? [])[0];
             heard = j?.listen?.verdict ?? null;
+            second = j?.listen?.judges?.secondEar ?? null;
           } catch { heard = null; }
-          if ((typeof opt.fade === "number" || opt.listen === true) && heard && /^(clipped|doubled|garbled|left)/.test(heard)) {
+          // A noisy room's crossfade (twoEars, w247) stays only when both
+          // ears hear the words at it whole: the speech model's verdict is
+          // clean and the second ear (the aligner's own model) hears both
+          // sides whole; unheard counts as not whole.
+          const earMiss = opt.twoEars === true && heard === "clean" && second !== "clean" ? (second ?? "unheard") : null;
+          if (opt.twoEars === true && !heard) heard = "unheard";
+          if ((typeof opt.fade === "number" || opt.listen === true) && heard && (/^(clipped|doubled|garbled|left|unheard)/.test(heard) || earMiss)) {
+            if (earMiss) heard = `second-ear:${earMiss}`;
             for (const id of [...cutIds].reverse()) { try { video({ operation: "restore_cut", cutId: id }); } catch { /* restored already */ } }
             for (const n of [...besides].sort((x, y) => y.range[0] - x.range[0])) {
               const h = covering(n.range[0], n.range[1]);
@@ -4518,7 +4553,11 @@
         ...(j.problems?.length ? [`Problems: ${j.problems.join("; ")}`] : []),
       ];
       const q = L?.q ?? R?.q;
-      const r = JSON.parse(raw("script.card", JSON.stringify({ window: [t0, t1], at, title: `Join at ${at.toFixed(2)} s${v ? `: ${v}` : ""}`, levels: { start: t0, step: 0.01, db }, ...(q ? { quietDb: q.thr, speechDb: q.sound } : {}), words, lines })));
+      // The breaths the join touches, drawn over the levels (w247).
+      const breaths = (j.audio?.breaths ?? []).filter((x) => typeof x.start === "number" && typeof x.end === "number").map((x) => ({ start: at + x.start, end: at + x.end }));
+      const br = v === "breath-cut" ? (j.breath ?? breathAt(j)) : null;
+      if (br) lines.splice(1, 0, `Breath ${br.span[0]}-${br.span[1]} s ${br.side} the cut: ${br.side === "before" ? "out edge" : "in edge"} ${br.side === "before" ? "-" : "+"}${Math.abs(Object.values(br.edge)[0])} s${br.noisy ? " (noisy room)" : ""}.`);
+      const r = JSON.parse(raw("script.card", JSON.stringify({ window: [t0, t1], at, title: `Join at ${at.toFixed(2)} s${v ? `: ${v}` : ""}`, levels: { start: t0, step: 0.01, db }, ...(q ? { quietDb: q.thr, speechDb: q.sound } : {}), words, breaths, lines })));
       return framesOf(r, () => ({ label: `join card at ${at.toFixed(2)} s (levels ±1 s, the cut in red, words on their times${v ? `, heard ${v}` : ""})`, time: at }))[0];
     };
     // A seam's picture change (sample_media_frames compare, 0–1) from which
@@ -4758,7 +4797,10 @@
           // A join that doesn't sound clean, by ear.
           for (const j of joins) {
             const v = j.listen?.verdict;
-            if (v && v !== "clean") add("heard-join", `The join at ${j.at.toFixed(2)} s, by ear: ${(j.problems.find((x) => x.startsWith("heard: ")) ?? v).replace(/^heard: /, "")}. Move the edge onto the quiet beside the word (pm.cuts.adjust with the cut id), or restore the cut (pm.cuts.restore).`, j.at, j.inLayer, j.listen.confidence, null, HEARD_BLOCKS.has(String(v).split(":")[0]) ? "blocking" : "listen");
+            if (!v || v === "clean") continue;
+            const b = v === "breath-cut" ? breathAt(j) : null;
+            if (b) j.breath = b;
+            add("heard-join", b ? `The join at ${j.at.toFixed(2)} s, by ear: a breath plays cut off. ${b.says}` : `The join at ${j.at.toFixed(2)} s, by ear: ${(j.problems.find((x) => x.startsWith("heard: ")) ?? v).replace(/^heard: /, "")}. Move the edge onto the quiet beside the word (pm.cuts.adjust with the cut id), or restore the cut (pm.cuts.restore).`, j.at, j.inLayer, j.listen.confidence, null, HEARD_BLOCKS.has(String(v).split(":")[0]) ? "blocking" : "listen");
           }
           if (listened.error) add("other", `Couldn't listen to the joins: ${listened.error}`, null, null);
         }
@@ -4890,6 +4932,7 @@
         ...(j.rank ? { rank: j.rank } : {}), ...(j.settled ? { settled: j.settled } : {}),
         ...(j.tight ? { tight: { crossfade: j.tight.crossfade, note: j.tight.note } } : {}),
         ...(j.sameWord ? { sameWord: j.sameWord } : {}),
+        ...(j.breath ? { breath: { span: j.breath.span, side: j.breath.side, edge: j.breath.edge, ...(j.breath.noisy ? { noisy: j.breath.noisy } : {}) } } : {}),
         ...(j.listen ? { listen: { verdict: j.listen.verdict, confidence: j.listen.confidence, ...(j.listen.heard !== undefined ? { heard: j.listen.heard } : {}), ...(j.listen.expected !== undefined ? { expected: j.listen.expected } : {}) } } : {}),
       });
       const shown = compact ? joins.filter(flaggedJoin).map(slimJoin) : joins;
@@ -4931,6 +4974,26 @@
     // Heard verdicts that block (the words come out wrong); a breath cut or
     // a click is worth a listen.
     const HEARD_BLOCKS = new Set(["clipped", "doubled", "garbled", "left"]);
+    // Speech this few dB over the recording's room floor is a noisy room
+    // (a street): a breath call there may be the room itself.
+    const NOISY_ROOM_DB = 24;
+    // Where a breath the cut splits is, and which edge to move by how much
+    // (w247: breath-cut verdicts over street noise named no place, and an
+    // in edge moved 0.15 s earlier, into the breath, changed nothing).
+    const breathAt = (j) => {
+      const all = (j.audio?.breaths ?? []).filter((x) => typeof x.start === "number" && typeof x.end === "number");
+      const b = all.find((x) => x.touchesCut) ?? all[0];
+      if (!b) return null;
+      const r2 = (x) => Number(x.toFixed(2));
+      const [s0, s1] = [r2(j.at + b.start), r2(j.at + b.end)];
+      const before = b.side === "out" || (b.start + b.end) / 2 < 0;
+      const by = r2(before ? Math.max(0.02, -b.start + 0.02) : Math.max(0.02, b.end + 0.02));
+      const room = j.audio?.room;
+      const noisy = room && typeof room.db === "number" && typeof room.speechDb === "number" && room.speechDb - room.db < NOISY_ROOM_DB;
+      const edge = before ? { outEdge: -by } : { inEdge: by };
+      return { span: [s0, s1], side: before ? "before" : "after", edge, ...(noisy ? { noisy: `speech stands only ${r2(room.speechDb - room.db)} dB over the room (${room.db} dBFS)` } : {}),
+        says: `The breath runs ${s0}–${s1} s (composition), ${before ? "before the cut, cut off at its end" : "after the cut, starting at it"}: move the ${before ? "out edge" : "in edge"} ${by} s ${before ? "earlier" : "later"} (pm.cuts.adjust(cutId, { ${before ? "outEdge" : "inEdge"}: ${before ? -by : by} })) so the cut takes the whole breath${before ? "" : ""}.${noisy ? ` The room is noisy (${`speech stands only ${r2(room.speechDb - room.db)} dB over it`}): this may be the room, not a breath; worth a listen, not a fix.` : ""}` };
+    };
     // One join's problems ranked (w241): "blocking" (a word cut while it
     // sounds, words doubled or heard wrong), "listen" (a breath split, a
     // click, an abrupt stop, a level or room step of ROOM_LISTEN_DB or more,
@@ -4940,10 +5003,13 @@
     const rankJoin = (j) => {
       const heard = j.listen?.verdict;
       const clean = heard === "clean";
+      const room = j.audio?.room;
+      const noisyRoom = !!room && typeof room.db === "number" && typeof room.speechDb === "number" && room.speechDb - room.db < NOISY_ROOM_DB;
       const db = (x) => Number((String(x).match(/([\d.]+) dB/) ?? [])[1] ?? 0);
       const rankOf = (x) => {
         if (/^heard: /.test(x)) return /clipped|both sides|come out as|still plays/.test(x) ? "blocking" : "listen";
         if (/cuts into|plays “|on both sides/.test(x)) return clean ? "info" : "blocking";
+        if (/splits a breath/.test(x) && noisyRoom) return "info";
         if (/splits a breath|a click|stops abruptly/.test(x)) return clean ? "info" : "listen";
         if (/louder|quieter|room tone steps/.test(x)) return db(x) >= ROOM_LISTEN_DB ? "listen" : "info";
         return "info";
@@ -5160,9 +5226,29 @@
         make: async (asset, ranges, o = {}) => {
           const width = o.width ?? 1080, height = o.height ?? 1920;
           const out = [];
-          for (const [i, r] of ranges.entries()) if (!(Number.isFinite(r.start) && Number.isFinite(r.end) && r.end > r.start)) fail(`pm.reels.make: range ${i} needs start < end (source seconds).`);
           // The dialogue read's words with their indices (the ones cuts name).
           const allWords = (await dialogueWords(asset).catch(() => [])).map((w, k) => wordOf(w, k)).filter((w) => String(w.text).trim());
+          // A range may start or end at a word (w247: the sentence snap moved
+          // reel 2's start back to "My brother, now tell me"): { word } is a
+          // word index of the dialogue read; the reel starts just before that
+          // word (or ends just after it), and the snap keeps that edge.
+          const atWord = (x, i, side) => {
+            if (!isObj(x)) return { t: x, locked: false };
+            const usage = `pm.reels.make: range ${i}'s ${side} takes source seconds or { word } (a word index of pm.media.dialogue's words)`;
+            if (!Number.isInteger(x.word) || x.word < 0) fail(`${usage}; got ${JSON.stringify(x)}.`);
+            const k = allWords.findIndex((w) => w.i === x.word);
+            const w = allWords[k] ?? fail(`${usage}: no word ${x.word} in the read (it has ${allWords.length} spoken words).`);
+            const nb = side === "start" ? allWords[k - 1] : allWords[k + 1];
+            const t = side === "start"
+              ? Math.max(0, nb ? Math.max(w.start - 0.12, (nb.end + w.start) / 2) : w.start - 0.12)
+              : (nb ? Math.min(w.end + 0.12, (w.end + nb.start) / 2) : w.end + 0.12);
+            return { t: Number(t.toFixed(3)), locked: true, word: x.word, text: String(w.text).trim() };
+          };
+          ranges = ranges.map((r, i) => {
+            const [a, b] = [atWord(r.start, i, "start"), atWord(r.end, i, "end")];
+            return { ...r, start: a.t, end: b.t, ...(a.locked ? { startWord: a } : {}), ...(b.locked ? { endWord: b } : {}) };
+          });
+          for (const [i, r] of ranges.entries()) if (!(Number.isFinite(r.start) && Number.isFinite(r.end) && r.end > r.start)) fail(`pm.reels.make: range ${i} needs start < end (source seconds, or { word } for either).`);
           // The read's restarts, cut in each reel unless a cut names them (w245).
           const readRetakes = o.restarts === false ? [] : ((await dialogueRaw(asset).catch(() => ({}))).retakes ?? []);
           // Each reel stands on its own (w230: one reel's failure rolled back
@@ -5300,7 +5386,7 @@
           }
           function settleable(x) {
             if (!isObj(x)) return false;
-            if (typeof x.fade === "number") return x.heard === "clean";
+            if (typeof x.fade === "number") return x.heard === "clean" || x.twoEars === true;
             if (Array.isArray(x.source) && x.exact) return typeof x.belowDb === "number" && x.belowDb >= HELD_DIP_DB;
             if (isObj(x.cut)) return !x.note && String(x.take ?? "").split(/\s+/).filter(Boolean).every((t) => FILLER_WORDS.test(sayKey(t)) || sayKey(t) === "like");
             return false;
@@ -5362,11 +5448,14 @@
             const ws = allWords;
             const ss = ws.length ? sentencesOf(ws) : [];
             const fmt3 = (x) => Number(x.toFixed(3));
-            if ((r.snap ?? o.snap) !== false && ws.length) {
+            if ((r.snap ?? o.snap) !== false && ws.length && !(r.startWord && r.endWord)) {
               try {
                 const t = snapSentences([start, end], ws);
+                // An edge set at a word stays there (w247).
+                if (r.endWord) t.end = end;
                 let a = start;
-                if (Math.abs(t.start - start) <= 4) a = t.start;
+                if (r.startWord) a = start;
+                else if (Math.abs(t.start - start) <= 4) a = t.start;
                 else {
                   const w = ws.find((x) => x.start < start && x.end > start);
                   if (w) a = fmt3(Math.max(0, w.start - 0.05));
@@ -5384,7 +5473,7 @@
               const inside = ws.filter((w) => w.start >= start - 1e-3 && w.end <= end + 1e-3);
               const tailS = ss.find((x) => x.start < end - 1e-3 && x.end > end + 1e-3);
               const tail = tailS ? inside.filter((w) => w.start >= tailS.start - 1e-3) : [];
-              if (tail.length && tail.length <= 2 && inside.length > tail.length) {
+              if (tail.length && tail.length <= 2 && inside.length > tail.length && !r.endWord) {
                 const prev = inside[inside.length - tail.length - 1];
                 const to = fmt3(Math.min(prev.end + 0.12, (prev.end + tail[0].start) / 2));
                 warnings.push({ kind: "dangling-end", at: fmt3(tail[0].start), text: tail.map((w) => w.text).join(" "), why: `The range ended on the first word${tail.length === 1 ? "" : "s"} of "${tailS.text}": ${tail.length === 1 ? "it was" : "they were"} left out (end ${fmt3(end)} → ${to}).` });
@@ -5588,13 +5677,84 @@
                   if (loose) pacing.note = `Looser than the reels pace (0.10 s inside a sentence, 0.12–0.18 s between)${t.deadAir !== undefined || t.leave || t.minPiece !== undefined ? `: tighten was asked for ${[t.deadAir !== undefined ? `deadAir ${t.deadAir}` : "", t.leave ? `leave ${t.leave.withinSentence ?? 0.1}/${t.leave.betweenSentences ?? 0.15}` : "", t.minPiece !== undefined ? `minPiece ${t.minPiece}` : ""].filter(Boolean).join(", ")} (the reels defaults are deadAir 0.2, the natural leave around 0.10/0.15, minPiece 0.6)` : ": the pauses left are held edges or folded pieces (cut.review, cut.folded)"}.`;
                 } catch { pacing = null; }
               }
-              return { composition: comp, name, source: [start, end], ...(snapped ? { snapped } : {}), ...(extended.length ? { extended } : {}), ...(warnings.length ? { warnings } : {}),
+              // The truth before it returns (w247: reels.make said nothing,
+              // and the first review found 12 cut-in-word findings and 2
+              // jump cuts): the reel is reviewed with listening, what it can
+              // fix itself is fixed (a jump cut gets the punch-ins laid again;
+              // a join heard clipping a word or still playing a cut one gets
+              // its edge moved, heard again, and kept only when clean), and
+              // what is left comes back as findings.
+              progress(`Reel ${i + 1}: reviewing it with listening`);
+              const checked = cut && !o.quick && o.check !== false ? await checkReel(p, i) : null;
+              return { composition: comp, name, source: [start, end], ...(snapped ? { snapped } : {}),
+                ...(r.startWord || r.endWord ? { atWords: { ...(r.startWord ? { start: { word: r.startWord.word, text: r.startWord.text } } : {}), ...(r.endWord ? { end: { word: r.endWord.word, text: r.endWord.text } } : {}) } } : {}), ...(extended.length ? { extended } : {}), ...(warnings.length ? { warnings } : {}),
                 ...(trimmed.length ? { trimmed, note: `The reel's ${[...new Set(trimmed.map((w) => w.edge))].join(" and ")} split ${trimmed.map((w) => `"${w.text}" (${w.played} s of ${(w.source[1] - w.source[0]).toFixed(2)} s plays)`).join(", ")}: move the range to take ${trimmed.length === 1 ? "it" : "them"} whole or leave ${trimmed.length === 1 ? "it" : "them"} out.` } : {}),
                 duration, clips, cut, captions, voices, loudness, ...(pacing ? { pacing } : {}),
                 ...(restarts.length ? { restarts } : {}), ...(settledHolds.length ? { settled: settledHolds } : {}), ...(stillHeld.length ? { held: stillHeld } : {}),
                 ...(cut?.listened?.restored?.length ? { putBack: cut.listened.restored.map((x) => ({ text: x.text, heard: x.heard })) } : {}),
-                ...(paceCapped.length ? { paceCapped: `The reel's pace was kept: ${paceCapped.join(", ")} (reels leave about 0.10 s inside a sentence and 0.12–0.18 s between).` } : {}) };
+                ...(paceCapped.length ? { paceCapped: `The reel's pace was kept: ${paceCapped.join(", ")} (reels leave about 0.10 s inside a sentence and 0.12–0.18 s between).` } : {}),
+                ...(checked ? { review: checked.review, ...(checked.fixed.length ? { fixed: checked.fixed } : {}) } : {}) };
             });
+          }
+          // The reel reviewed with listening, its own fixes made, and what
+          // is left said (w247).
+          async function checkReel(p, i) {
+            const fixed = [];
+            const look = async () => {
+              try { return await p.review({ listen: true, frames: false, cards: false, loudness: false, compact: false }); } catch (e) { return { error: String(e?.message ?? e).replace(/^.*?Error: /, "") }; }
+            };
+            let rev = await look();
+            if (rev.error) return { review: { ok: null, verdict: `Not reviewed: ${rev.error}`, findings: [] }, fixed };
+            // Jump cuts (w247: two joins came back "the pieces don't meet"
+            // with no punch-in): the punch-ins are laid again over the pieces.
+            const jumps = rev.findings.filter((f) => f.kind === "jump-cut");
+            if (jumps.length && o.tighten?.punchIn !== false && o.tighten?.jumpCuts !== false) {
+              try {
+                const re = await p.punchIn.realternate();
+                if ((re.punchedIn ?? []).length) fixed.push({ kind: "jump-cut", at: jumps.map((f) => Number(f.at.toFixed(2))), did: `punch-ins laid again over the pieces (pm.punchIn.realternate): ${re.punchedIn.length} punched in` });
+              } catch { /* left for the findings */ }
+            }
+            // A join the ear hears clipping a word, or still playing one the
+            // cut removes: its edge on that side moves (keeping more of the
+            // clipped word, or taking more of the left one), heard each
+            // time, and stays only when clean; else it goes back as it was.
+            const blockingJoins = (rev.joins ?? []).filter((j) => j.rank === "blocking" && /^(clipped|left):/.test(String(j.listen?.verdict ?? "")));
+            if (blockingJoins.length) {
+              let cuts = [];
+              try { cuts = await p.cuts.list(); } catch { cuts = []; }
+              for (const j of blockingJoins) {
+                const c = cuts.find((x) => Math.abs(x.at - j.at) < 0.02);
+                if (!c || !Array.isArray(c.source)) continue;
+                const v = String(j.listen.verdict);
+                const [kind, word] = [v.split(":")[0], v.slice(v.indexOf(":") + 1)];
+                const key = (t) => sayKey(String(t ?? ""));
+                const outW = key(j.listen.words?.out?.word), inW = key(j.listen.words?.in?.word);
+                const side = kind === "clipped" ? (key(word) === inW && key(word) !== outW ? "in" : key(word) === outW ? "out" : null) : null;
+                const tries = kind === "clipped"
+                  ? (side === "out" ? [{ outEdge: 0.04 }, { outEdge: 0.08 }] : side === "in" ? [{ inEdge: -0.04 }, { inEdge: -0.08 }] : [])
+                  : [{ outEdge: -0.05 }, { inEdge: 0.05 }, { outEdge: -0.1 }, { inEdge: 0.1 }];
+                const was = [...c.source];
+                let done = null;
+                for (const t of tries) {
+                  try {
+                    await p.cuts.adjust(c.id, t);
+                    const r2 = await p.review({ joins: [c.id], cards: false });
+                    const h = r2.joins?.[0]?.listen?.verdict ?? null;
+                    if (h === "clean") { done = { ...t, heard: h }; break; }
+                    await p.cuts.adjust(c.id, { outAt: was[0], inAt: was[1] });
+                  } catch { /* the next try */ }
+                }
+                if (done) fixed.push({ kind: "heard-join", at: Number(j.at.toFixed(2)), cut: c.id, was: v, did: `${Object.entries(done).filter(([k]) => k !== "heard").map(([k, x]) => `${k} ${x > 0 ? "+" : ""}${x}`).join(", ")} s, heard clean` });
+              }
+            }
+            if (fixed.length) rev = await look();
+            if (rev.error) return { review: { ok: null, verdict: `Not reviewed after its fixes: ${rev.error}`, findings: [] }, fixed };
+            // Each finding once, short: a join's problems at that join.
+            const said = (f) => ({ kind: f.kind, rank: f.rank, at: typeof f.at === "number" ? Number(f.at.toFixed(2)) : null, message: String(f.message).slice(0, 260) });
+            const findings = rev.findings.filter((f) => f.kind !== "loudness").map(said);
+            const listenJoins = (rev.joins ?? []).filter((j) => j.rank === "listen").length;
+            return { fixed, review: { ok: rev.ok, verdict: rev.verdict, blocking: rev.blocking, ...(rev.joinRanks ? { joinRanks: rev.joinRanks } : {}), findings,
+              ...(findings.length || listenJoins ? { note: `What reels.make couldn't fix itself, as pm.review({ listen: true }) finds it now: ${findings.filter((f) => f.rank === "blocking").length} blocking, ${findings.filter((f) => f.rank !== "blocking").length + listenJoins} worth a listen. Fix those, or say why they stay.` } : {}) } };
           }
         },
       },
@@ -5661,7 +5821,16 @@
           if (home && home !== currentCompId()) return { ...(await makePm(home).cuts.apply({ ...option, composition: home })), composition: home };
           return { ...(await withReflow(await applyOption(option))), composition: currentCompId() };
         },
-        held: async (composition) => heldList(composition),
+        // Each item with no clean way to cut it gets the noisy room's
+        // crossfade where the sound turns, when there is one (w247).
+        held: async (composition) => {
+          const items = await heldList(composition);
+          for (const h of items) {
+            if ((h.options ?? []).some((o) => !o.note && (o.exact || typeof o.fade === "number"))) continue;
+            try { h.options = [...(h.options ?? []), ...(await turnOptions(h))]; } catch { /* no sound to read */ }
+          }
+          return items;
+        },
         // Each id is dismissed in the composition that holds it.
         dismiss: async (ids) => {
           const list = (Array.isArray(ids) ? ids : [ids]).map((x) => (isObj(x) && typeof x.id === "string" ? x.id : x)).filter((x) => typeof x === "string" && x);
