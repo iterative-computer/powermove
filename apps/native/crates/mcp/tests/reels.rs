@@ -1871,11 +1871,17 @@ fn a_join_heard_clipped_is_widened_or_put_back() {
     assert_eq!(widened["cuts"].as_array().unwrap().len(), 1, "{widened}");
     assert_eq!(widened["t"]["cutIds"][0], widened["cuts"][0]["id"], "{widened}");
     assert!(widened["t"]["summary"].as_str().unwrap().contains("1 widened"), "{widened}");
-    let back = run(vec!["clipped:asking"; 3]);
-    assert!(back["t"]["ranges"].as_array().unwrap().is_empty(), "{back}");
-    assert!(back["cuts"].as_array().unwrap().is_empty(), "{back}");
-    let why = back["t"]["review"][0]["why"].as_str().unwrap();
-    assert!(why.contains("still after widening the in edge by 0.08 s"), "{why}");
+    // Still clipped after two tries: a word cut stays (on its first edges),
+    // for review; the filler or restart it takes is the sure fault.
+    let flagged = run(vec!["clipped:asking"; 3]);
+    assert_eq!(flagged["cuts"].as_array().unwrap().len(), 1, "{flagged}");
+    assert_eq!(flagged["t"]["ranges"][0]["heard"], "clipped:asking", "{flagged}");
+    assert!((num(&flagged["cuts"][0]["source"][1]) - num(&widened_or_first(&flagged)[1])).abs() < 1e-3, "{flagged}");
+    let why = flagged["t"]["review"][0]["why"].as_str().unwrap();
+    assert!(why.contains("by up to 0.08 s") && why.contains("The cut stays"), "{why}");
+}
+fn widened_or_first(r: &Value) -> Value {
+    r["t"]["ranges"][0]["source"].clone()
 }
 
 /// w227: review flags captions running on after the last frame of footage,

@@ -1792,8 +1792,22 @@
             if (fixed) {
               listening.widened.push({ text: x.text || x.kind, side: inSide ? "in" : "out", by: Number((0.04 * tries).toFixed(2)), heard: v });
               x.widened = { side: inSide ? "in" : "out", by: Number((0.04 * tries).toFixed(2)), was: first };
+            } else if (x.kind === "pause" && (x.source[1] - x.source[0]) + (x.left ?? 0) < 1) {
+              // A pause comes back only when that leaves no dead air.
+              putBack(`Listening heard ${first.replace("clipped:", "\"")}" clipped at this join${tries ? `, still after widening the ${inSide ? "in" : "out"} edge by ${(0.04 * tries).toFixed(2)} s` : ""}, so the pause trim was put back (under 1 s of air).`);
             } else {
-              putBack(`Listening heard ${first.replace("clipped:", "\"")}" clipped at this join${tries ? `, still after widening the ${inSide ? "in" : "out"} edge by ${(0.04 * tries).toFixed(2)} s` : ""}, so the cut was put back. Cut it by hand where you hear the gap, or leave it.`);
+              // A word cut stays (the filler or restart is a sure fault; the
+              // clip is the ear's call), on its first edges, for review.
+              if (tries) {
+                try {
+                  const back = await adjustCut(c.id, inSide ? { inEdge: 0.04 * tries } : { outEdge: -0.04 * tries });
+                  if (back.adjusted && back.id) { swapped.set(c.id, back.id); Object.assign(x, { source: back.source, left: back.left ?? x.left }); }
+                } catch { /* stays widened */ }
+              }
+              x.heard = first;
+              review.push({ kind: x.kind, reason: x.reason, words: x.words, text: x.text, heard: first, edges: [],
+                why: `Listening heard ${first.replace("clipped:", "\"")}" clipped at this join${tries ? ` (widening the ${inSide ? "in" : "out"} edge by up to ${(0.04 * tries).toFixed(2)} s didn't change that, so it is back where the gate put it)` : ""}. The cut stays: listen, and nudge it with pm.cuts.adjust or restore it.` });
+              listening.flagged = (listening.flagged ?? 0) + 1;
             }
           }
         }
