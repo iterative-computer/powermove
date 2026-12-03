@@ -1604,6 +1604,39 @@
     const playing = (asset) => strips()
       .filter((x) => (x.type === "video" || x.type === "audio") && x.assetId && (!asset || x.assetId === asset) && x.visible !== false && typeof x.sourceIn === "number")
       .sort((a, b) => a.from - b.from);
+    // The parts of a source range [a, b] that still play, one per piece (the
+    // pictures' pieces when the media has them: a linked sound piece is cut
+    // with its picture). `whole`: the part is the whole piece, a join either
+    // side.
+    const playingParts = (asset, a, b) => {
+      const fps = call("get_timeline", { limit: 1 }).fps ?? 30;
+      const all = playing(asset);
+      const type = all.some((x) => x.type === "video") ? "video" : "audio";
+      return all.filter((x) => x.type === type).map((x) => {
+        const sp = x.speed ?? 1, out = x.sourceOut ?? x.sourceIn + x.duration * sp;
+        return { host: x, a: Math.max(a, x.sourceIn), b: Math.min(b, out), whole: a <= x.sourceIn + 1e-3 && b >= out - 1e-3 };
+      }).filter((p) => p.b - p.a >= (p.host.speed ?? 1) / fps - 1e-6);
+    };
+    // A held option as it stands now (w237: the pass's own dead-air cuts
+    // beside a held "uh" left its exact option naming seconds no clip
+    // plays, and applying it failed the whole script): its source range
+    // clipped to what still plays, `now` where that sits, or `gone` when
+    // nothing of it plays.
+    const freshOption = (o) => {
+      if (!isObj(o) || !Array.isArray(o.source) || o.source.length !== 2) return o;
+      const asset = o.asset ?? (() => { const all = [...new Set(playing().map((x) => x.assetId))]; return all.length === 1 ? all[0] : null; })();
+      if (!asset) return o;
+      const [a, b] = o.source;
+      const parts = playingParts(asset, a, b);
+      const r3 = (x) => Number(x.toFixed(3));
+      if (!parts.length) return { ...o, now: [null, null], gone: true, note: `Nothing of ${a}–${b} s plays now: later cuts took it. Applying it settles the held cut.` };
+      const lo = Math.min(...parts.map((p) => p.a)), hi = Math.max(...parts.map((p) => p.b));
+      const comp = (p, t) => r3(p.host.from + (t - p.host.sourceIn) / (p.host.speed ?? 1));
+      const now = [comp(parts[0], lo), comp(parts[parts.length - 1], hi)];
+      if (Math.abs(lo - a) < 2e-3 && Math.abs(hi - b) < 2e-3) return { ...o, now };
+      return { ...o, source: [r3(lo), r3(hi)], was: [a, b], now, note: `Cuts since took ${r3(Math.max(0, lo - a) + Math.max(0, b - hi))} s of ${a}–${b} s; this is the part that still plays.` };
+    };
+    const freshItem = (it) => ({ ...it, ...(it.options ? { options: it.options.map(freshOption) } : {}), ...(it.alternatives ? { alternatives: it.alternatives.map(freshOption) } : {}) });
     // One recorded cut's edges nudged in place: the cut keeps its id, kind,
     // reason and review state, and only the edge asked about moves (w230:
     // nudging the in edge moved the out edge, and the id changed on every
@@ -1783,7 +1816,7 @@
     };
     const heldList = (composition) => {
       const t = call("get_timeline", { limit: 1, cuts: true, ...(composition ? { compositionId: composition } : {}) });
-      return (t.held ?? []).map(({ heldAt, ...h }) => ({ ...h, ...(h.options ? { options: h.options.map((o) => ({ ...o, held: h.id })) } : {}), ...(h.alternatives ? { alternatives: h.alternatives.map((o) => ({ ...o, held: h.id })) } : {}) }));
+      return (t.held ?? []).map(({ heldAt, ...h }) => freshItem({ ...h, ...(h.options ? { options: h.options.map((o) => ({ ...o, held: h.id })) } : {}), ...(h.alternatives ? { alternatives: h.alternatives.map((o) => ({ ...o, held: h.id })) } : {}) }));
     };
     // Every review item that leaves a cut undone (held by the gate or put
     // back by listening, too short to cut, a gap with sound in it) is kept
@@ -1793,6 +1826,8 @@
       const rows = [];
       for (const it of items) {
         if (it.keptWords) continue;
+        // Against the edit as the pass left it (its own cuts beside it).
+        if (it.options) it.options = it.options.map(freshOption);
         let src = null;
         const [a, b] = Array.isArray(it.words) ? [byI.get(it.words[0]), byI.get(it.words[1])] : [];
         if (a && b) src = it.kind === "pause" ? [a.end, (all.find((w) => w.i > b.i) ?? b).start] : [a.start, b.end];
@@ -1829,16 +1864,55 @@
       if (opt.cut === undefined || Array.isArray(opt.source) && opt.exact) {
         const [a, b] = opt.source;
         if (!(typeof a === "number" && typeof b === "number" && b > a)) fail(`${usage} Its source is not a [start, end] range.`);
-        const host = covering(a, b) ?? fail(`No clip plays ${a}–${b} s of this media now (cut or trimmed since): nothing to apply.`);
-        const speed = host.speed ?? 1;
-        const comp = (t) => host.from + (t - host.sourceIn) / speed;
         // A restart's candidate (review[i].alternatives[k], w229): its source
         // range, cut exactly, recorded as the retake it removes.
         const restart = typeof opt.alt === "string";
-        const r = await cutClip(host.id, [{ start: comp(a), end: comp(b), kind: opt.kind ?? (restart ? "retake" : "filler"), reason: opt.reason ?? (restart ? `restart (${opt.alt}): ${opt.does ?? "chosen candidate"}` : `held cut settled: ${opt.take ?? "exact"}`), ...(opt.words ?? opt.cuts ? { words: opt.words ?? opt.cuts } : {}), exact: true }], undefined, false);
-        const applied = (r.cutIds ?? []).length > 0;
+        const note = { kind: opt.kind ?? (restart ? "retake" : "filler"), reason: opt.reason ?? (restart ? `restart (${opt.alt}): ${opt.does ?? "chosen candidate"}` : `held cut settled: ${opt.take ?? "exact"}`), ...(opt.words ?? opt.cuts ? { words: opt.words ?? opt.cuts } : {}), exact: true };
+        // Only what still plays of the range is cut (w237: the pass's own
+        // dead-air cuts had taken part of it, and the option failed).
+        const parts = playingParts(asset, a, b);
+        if (!parts.length) {
+          settleHeld(opt.held);
+          return { applied: true, already: true, take: opt.take ?? opt.does ?? null, cutIds: [], source: [a, b], removed: 0, why: `Nothing of ${a}–${b} s plays now: cuts since took it all, so the held cut is settled.`, duration: call("get_timeline", { limit: 1 }).duration ?? 0 };
+        }
+        const cutIds = [], edges = [], held = [];
+        let removed = 0, duration = 0, at = null;
+        // Latest first, so the earlier parts' times hold.
+        for (const p of [...parts].sort((x, y) => y.host.from - x.host.from)) {
+          let host = p.host, lo = p.a, hi = p.b;
+          const notes = [];
+          if (p.whole) {
+            // The whole piece between two joins: cut as one with the cuts at
+            // those joins (put back, then cut again with their own ids,
+            // kinds and reasons), so no empty piece is left.
+            const touching = (call("get_timeline", { limit: 1, cuts: true }).cuts ?? [])
+              .filter((c) => (c.mediaId ?? asset) === asset && Array.isArray(c.source) && c.source[1] >= p.a - 0.02 && c.source[0] <= p.b + 0.02)
+              .sort((x, y) => y.time - x.time);
+            for (const c of touching) {
+              video({ operation: "restore_cut", cutId: c.id });
+              lo = Math.min(lo, c.source[0]);
+              hi = Math.max(hi, c.source[1]);
+              notes.push({ range: c.source, note: { id: c.id, kind: c.kind ?? "other", reason: c.reason ?? "", ...(c.words ? { words: c.words } : {}), ...(c.check ? { check: c.check } : {}), ...(Array.isArray(c.parts) && c.parts.length ? { parts: c.parts } : {}), exact: true } });
+            }
+            host = covering(lo, hi) ?? fail(`No one clip plays ${lo.toFixed(3)}–${hi.toFixed(3)} s of this media once the cuts beside it were put back.`);
+          }
+          const sp = host.speed ?? 1, comp = (t) => host.from + (t - host.sourceIn) / sp;
+          // The cuts put back keep their ids and parts: straight to the cut.
+          const r = notes.length
+            ? video({ operation: "cut", layerId: host.id, ranges: [[comp(p.a), comp(p.b)], ...notes.map((n) => [comp(n.range[0]), comp(n.range[1])])], notes: [note, ...notes.map((n) => n.note)] })
+            : await cutClip(host.id, [{ start: comp(p.a), end: comp(p.b), ...note }], undefined, false);
+          cutIds.push(...(r.cutIds ?? []));
+          edges.push(...(r.edges ?? []));
+          held.push(...(r.held ?? []));
+          // Net: the cuts put back and cut again take what they took before.
+          removed += notes.length ? (p.b - p.a) / sp : r.removed ?? 0;
+          duration = notes.length ? r.compositionDuration ?? 0 : r.duration;
+          at = Number(comp(lo).toFixed(3));
+        }
+        const applied = cutIds.length > 0;
         if (applied) settleHeld(opt.held);
-        return { applied, take: opt.take ?? opt.does ?? null, cutIds: r.cutIds ?? [], source: [a, b], at: Number(comp(a).toFixed(3)), removed: r.removed, ...(r.edges?.length ? { edges: r.edges } : {}), ...(r.held?.length ? { held: r.held } : {}), duration: r.duration };
+        const trimmed = Math.abs(parts[0].a - a) > 2e-3 || Math.abs(parts[parts.length - 1].b - b) > 2e-3 || parts.length > 1;
+        return { applied, take: opt.take ?? opt.does ?? null, cutIds, source: [a, b], ...(trimmed ? { cutSource: parts.map((p) => [Number(p.a.toFixed(3)), Number(p.b.toFixed(3))]), note: "Cuts since had taken part of this range; the part that still played was cut." } : {}), at, removed: Number(removed.toFixed(3)), ...(edges.length ? { edges } : {}), ...(held.length ? { held } : {}), duration };
       }
       // A word cut: the words by their source times when the option has them
       // (indices into whichever words tighten read), else by index.
@@ -1872,6 +1946,8 @@
     // not words the transcript missed.
     const BLIP_SOUND = 0.2;
     const DISPOSABLE = new Set(["and", "but", "so", "or", "like", "um", "uh", "er", "erm", "ah", "well"]);
+    // Of those, the ones that carry a sentence's meaning (joined: "take" leaves them).
+    const CONJUNCTIONS = new Set(["and", "but", "so", "or", "because", "cause"]);
     // A held edge's exact-cut option needs its lowest point this far (dB)
     // under the speech either side.
     const HELD_DIP_DB = 3;
@@ -2050,12 +2126,56 @@
       // (w231: a cut "Um" listed twice): marked cut, and left out of text.
       const tokOf = (t) => String(t ?? "").toLowerCase().replace(/[^a-z0-9']/g, "");
       const cutList = call("get_timeline", { limit: 1, cuts: true }).cuts ?? [];
-      for (const w of out) {
+      // How many of a word a cut names are still to account for: the copies
+      // it names less those whose middle it removed (w237: a same-word join
+      // names "that" once and takes the first delivery; the second, whose
+      // onset the join trims, is the one that plays: "believer that you"
+      // read "believer you").
+      const owed = new Map();
+      const owing = (c, w) => {
+        const key = `${c.id}|${tokOf(w.text)}`;
+        if (!owed.has(key)) {
+          const named = String(c.words ?? "").split(/[\s,]+/).map(tokOf).filter((t) => t === tokOf(w.text)).length;
+          const gone = (reads.get(w.asset) ?? []).map((x) => (Array.isArray(x) ? { text: x[0], start: x[1], end: x[2] } : x))
+            .filter((x) => tokOf(x.text) === tokOf(w.text) && (x.start + x.end) / 2 > c.source[0] && (x.start + x.end) / 2 < c.source[1]).length;
+          owed.set(key, named - gone);
+        }
+        return key;
+      };
+      const named = out.map((w) => {
         const c = cutList.find((c) => (c.mediaId ?? c.media) === w.asset && Array.isArray(c.source) && w.source[0] < c.source[1] + 0.02 && w.source[1] > c.source[0] - 0.02
           && String(c.words ?? "").split(/[\s,]+/).map(tokOf).includes(tokOf(w.text)));
-        if (!c) continue;
-        const played = Math.min(w.source[1], (strips().find((x) => x.id === w.clip)?.sourceOut ?? Infinity)) - Math.max(w.source[0], strips().find((x) => x.id === w.clip)?.sourceIn ?? -Infinity);
-        if (played >= (w.source[1] - w.source[0]) - 1e-3) continue;
+        if (!c) return null;
+        const clip = strips().find((x) => x.id === w.clip);
+        const played = Math.min(w.source[1], clip?.sourceOut ?? Infinity) - Math.max(w.source[0], clip?.sourceIn ?? -Infinity);
+        return { w, c, whole: played >= (w.source[1] - w.source[0]) - 1e-3 };
+      }).filter(Boolean);
+      // A word a cut names that plays whole but has no sound at speaking
+      // level plays nothing of itself: its transcript time sits on the quiet
+      // beside the cut, and its sound went with the cut (w237: tighten's
+      // keptWords said so of an "Um" the transcript still read, three rounds
+      // running). Measured as tighten measures it, over the clip's media.
+      const levels = new Map();
+      for (const asset of new Set(named.filter((x) => x.whole).map((x) => x.w.asset))) {
+        const mine = pieces.filter((x) => x.assetId === asset);
+        const lo = Math.min(...mine.map((x) => x.sourceIn)), hi = Math.max(...mine.map((x) => x.sourceOut ?? x.sourceIn + x.duration * (x.speed ?? 1)));
+        const q = await measureQuiet(asset, lo - 1, hi + 1).catch(() => null);
+        if (q && typeof q === "object") levels.set(asset, q);
+      }
+      const sounds = (asset, x, y) => {
+        const q = levels.get(asset);
+        if (!q) return true;
+        for (let t = x; t <= y + 1e-9; t += q.step) if ((q.at(t) ?? -100) >= q.sound) return true;
+        return false;
+      };
+      for (const { w, c, whole } of named) {
+        if (whole) {
+          if (sounds(w.asset, w.source[0], w.source[1])) continue;
+          w.silent = true;
+        }
+        const key = owing(c, w);
+        if (!(owed.get(key) > 0)) continue;
+        owed.set(key, owed.get(key) - 1);
         w.cut = true;
         w.cutId = c.id;
       }
@@ -2270,7 +2390,7 @@
       // filler beside it ("but um", "and uh") goes with that word, which
       // has no quiet of its own to cut against.
       if (o.joined !== undefined && o.joined !== "take" && o.joined !== "hold") fail(`joined is "take" or "hold" (default); got ${JSON.stringify(o.joined)}.`);
-      const joinedTaken = [];
+      const joinedTaken = [], joinedKept = [];
       if (o.joined === "take" && q) {
         const token = (t) => t.toLowerCase().replace(/[^a-z']/g, "");
         const oneBreath = (a, b) => {
@@ -2284,6 +2404,13 @@
           for (const n of [words.find((x) => x.i === i - 1), words.find((x) => x.i === i + 1)]) {
             if (!n || cutAt.has(n.i) || locked.has(n.i) || !DISPOSABLE.has(token(n.text))) continue;
             if (!(n.i < i ? oneBreath(n, w) : oneBreath(w, n))) continue;
+            // A conjunction carries the sentence ("…simple, but um it
+            // changed…" without "but" changes the meaning, w237): never
+            // taken with a filler unless a cut names it.
+            if (CONJUNCTIONS.has(token(n.text))) {
+              joinedKept.push({ word: n.i, text: n.text, with: w.text, why: `"${n.text}" carries the sentence: name it in a cut to take it with "${w.text}"` });
+              continue;
+            }
             cutAt.set(n.i, { ...spec, reason: `${spec.reason ?? "filler"} (with "${n.text}", said in one breath with it)` });
             joinedTaken.push({ word: n.i, text: n.text, with: w.text });
           }
@@ -2674,7 +2801,7 @@
         const near = h?.edge === "end" ? p.R : p.L;
         const runsInto = p.words && near && (h?.edge === "end" ? near.start - p.gone[p.gone.length - 1].end : p.gone[0].start - near.end) < 0.1;
         // Offered even when that word is one to keep (w233), said so.
-        const keepWord = runsInto && (!DISPOSABLE.has(near.text.toLowerCase().replace(/[^a-z']/g, "")) || locked.has(near.i));
+        const keepWord = runsInto && (!DISPOSABLE.has(near.text.toLowerCase().replace(/[^a-z']/g, "")) || CONJUNCTIONS.has(near.text.toLowerCase().replace(/[^a-z']/g, "")) || locked.has(near.i));
         if (keepWord) plain.push(`"${near.text}", which it runs into, is a word to keep`);
         if (runsInto) {
           const from = h?.edge === "end" ? p.words[0] : near.i, to = h?.edge === "end" ? near.i : p.words[1];
@@ -3091,7 +3218,7 @@
         ...(listening.joins ? { listened: listening } : {}), ...(shortKept.length ? { shortKept } : {}),
         // Source seconds, plus where each was in the composition when cut
         // (compStart/compEnd) and where its join sits now (at).
-        ranges: ranges.map((x) => ({ ...x, compStart: x.start, compEnd: x.end, at: atNow(x) })), review, shortest: fmt(Number.isFinite(shortest) ? shortest : 0), jumps, punchedIn, littleDeadSpace: little, folded, joinedTaken,
+        ranges: ranges.map((x) => ({ ...x, compStart: x.start, compEnd: x.end, at: atNow(x) })), review, shortest: fmt(Number.isFinite(shortest) ? shortest : 0), jumps, punchedIn, littleDeadSpace: little, folded, joinedTaken, ...(joinedKept.length ? { joinedKept } : {}),
         summary: `${little ? "There was little dead space: " : ""}${little ? what : what[0].toUpperCase() + what.slice(1)}.${keptNote}` +
           (folded.filter((f) => !f.cut).length ? ` ${folded.filter((f) => !f.cut).length} pause${folded.filter((f) => !f.cut).length === 1 ? " was" : "s were"} left in so no piece under ${minPiece} s plays alone (folded).` : "") +
           (folded.filter((f) => f.cut).length ? ` ${folded.filter((f) => f.cut).map((f) => (f.text ? `"${f.text}"` : "a piece with no words")).join(", ")} (under ${minPiece} s, nothing worth keeping) went with the cut${folded.filter((f) => f.cut).length === 1 ? "" : "s"} beside ${folded.filter((f) => f.cut).length === 1 ? "it" : "them"} (folded).` : "") +
@@ -3106,6 +3233,7 @@
           (air.length ? ` Dead air beside ${heldPlans.length === 1 ? "the held cut" : "held cuts"} was still trimmed (besideHeld).` : "") +
           (ranges.some((x) => x.overlap) ? ` ${ranges.filter((x) => x.overlap).length} edge${ranges.filter((x) => x.overlap).length === 1 ? " sits" : "s sit"} in speech said over another voice (overlap): listen there.` : "") +
           (shortKept.length ? ` ${shortKept.length} short piece${shortKept.length === 1 ? " holds a word" : "s hold words"} you kept, left short rather than after a long pause (shortKept).` : "") +
+          (joinedKept.length ? ` ${joinedKept.map((x) => `"${x.text}"`).join(", ")} said in one breath with a filler ${joinedKept.length === 1 ? "was" : "were"} kept: a conjunction carries the sentence (joinedKept; name it in a cut to take it).` : "") +
           (review.some((x) => x.held) ? ` Held cuts stay in the project until settled or dismissed (pm.cuts.held()).` : "") + reviewNote() + audioNote,
       };
     };
@@ -3297,7 +3425,7 @@
         if (next && next.asset === w.asset && S.idx.includes(next.index)) continue;
         const said = played.slice(p, p + m).map((x) => x.text).join(" ");
         const end = played[p + m - 1];
-        out.push({ kind: "sentence-start", time: end.end, layer: end.clip,
+        out.push({ kind: "sentence-start", time: end.end, layer: end.clip, words: played.slice(p, p + m), before: played[p - 1] ?? null, ends: !next, sentence: S.text,
           message: `"${said}" plays and then the edit ${next ? "cuts away" : "ends"} at ${end.end.toFixed(2)} s: ${m === 1 ? "it is" : "they are"} the first word${m === 1 ? "" : "s"} of "${S.text}", whose rest doesn't play. Cut ${m === 1 ? "it" : "them"} with the rest (a word cut from ${S.idx[0]}), or keep the sentence.` });
       }
       const first = played[0];
@@ -3975,13 +4103,39 @@
                 deadAir: 0.2, leave: { withinSentence: 0.1, betweenSentences: 0.15 }, punchIn: { scale: 110 }, minPiece: 0.6,
                 ...(o.tighten ?? {}), ...(cuts.length ? { cuts } : {}),
               });
-              const clips = cut?.clips?.length ? cut.clips : [clip];
+              let clips = cut?.clips?.length ? cut.clips : [clip];
               // The reel ends on its last frame of footage: nothing after it
               // on black, and the captions end there too (w227).
               {
                 const lastPicture = (await p.layers.list({ type: "video" })).reduce((m, x) => Math.max(m, x.end), 0);
                 const now = (await p.project.state()).composition.duration;
                 if (lastPicture > 0 && now - lastPicture > 1e-6) await p.compositions.set({ duration: lastPicture });
+              }
+              // Review's wording check before the reel is finished (w237: a
+              // reel ended on "So" for three rounds by paths the range check
+              // above never saw: a cut's edge, custom ranges). The last piece
+              // never ends on a sentence's first words: they go; a sentence
+              // start the edit cuts away from mid-reel is a warning.
+              if (cut && ws.length) {
+                try {
+                  const tr = await p.timeline.transcript();
+                  for (const f of wordingFindings(tr, new Map([[asset, allWords]]))) {
+                    if (f.kind !== "sentence-start") continue;
+                    const tail = f.words, prev = f.before;
+                    const total = (await p.project.state()).composition.duration;
+                    const from = prev ? Math.min(prev.end + 0.12, (prev.end + tail[0].start) / 2) : null;
+                    if (f.ends && prev && total - from >= 2 / 30) {
+                      // The dangling words are the last that play: the reel ends before them.
+                      const words = tail.map((w) => w.text).join(" ");
+                      await p.timeline.rippleDelete({ start: from, end: total, kind: "aside", reason: `the first word${tail.length === 1 ? "" : "s"} of a sentence the reel doesn't play ("${words}")`, words });
+                      const lastPicture = (await p.layers.list({ type: "video" })).reduce((m, x) => Math.max(m, x.end), 0);
+                      if (lastPicture > 0 && (await p.project.state()).composition.duration - lastPicture > 1e-6) await p.compositions.set({ duration: lastPicture });
+                      const left = new Set((await p.layers.list()).map((x) => x.id));
+                      clips = clips.filter((id) => left.has(id));
+                      warnings.push({ kind: "dangling-end", at: fmt3(tail[0].source?.[0] ?? tail[0].start), text: words, why: `The edit ended on the first word${tail.length === 1 ? "" : "s"} of "${f.sentence}": ${tail.length === 1 ? "it was" : "they were"} cut (from ${fmt3(from)} s).` });
+                    } else warnings.push({ kind: "sentence-start", at: fmt3(f.time), text: "", why: f.message });
+                  }
+                } catch { /* reviewed again by pm.review */ }
               }
               const captions = o.captions === false ? null : await p.captions.generate(clips, { fromEdit: true, style: "pop", maxWords: 3, ...(o.captions ?? {}) });
               // Two voices (an interview) at one level before the mix is set.

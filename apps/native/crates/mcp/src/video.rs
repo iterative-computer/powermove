@@ -784,8 +784,11 @@ pub fn cut_spans_rounding(
         if qa > from + EPS && frames > 2. {
             let up = kept + frames / fps;
             let down = kept + (frames - 1.) / fps;
-            let plays = covered(taken, qa, up);
-            let clips = covered(&words, down, qa) + covered(beside, down, qa);
+            // What the piece plays of words its cut takes, the edge's own
+            // overshoot included (w237: the gate put an edge 9 ms into the
+            // "So" its cut took, on a frame, and the reel ended on it).
+            let plays = covered(taken, (up - 2. * frame).max(kept), up);
+            let clips = covered(&words, down, qa) + covered(beside, down, up);
             if plays > TOUCH && clips < plays && clips <= 0.015 {
                 frames -= 1.;
             }
