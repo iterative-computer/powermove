@@ -761,11 +761,12 @@ impl Transcripts {
             flight.cancel.clone(),
             Box::new(move |p| {
                 report.progress.store(p.to_bits(), Ordering::Relaxed);
-                let percent = (p.clamp(0., 1.) * 100.).floor() as u64;
+                // In tens: each step republishes the panels (main-thread work).
+                let percent = (p.clamp(0., 1.) * 10.).floor() as u64 * 10;
                 if percent > shown.swap(percent, Ordering::Relaxed)
                     && let Some(service) = service.upgrade()
                 {
-                    service.set_status(&seen, Status::Transcribing(percent.min(99) as u8));
+                    service.set_status(&seen, Status::Transcribing(percent.min(90) as u8));
                 }
             }),
         );

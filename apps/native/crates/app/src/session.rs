@@ -1541,7 +1541,7 @@ impl Controller {
             .render_cache()
             .set_background(pro_media.preferences().background());
         // Transcribe Speech on Import's progress, in the Project panel's
-        // meta text, at most once a second.
+        // meta text, at most every two seconds.
         if let Some(transcripts) = crate::transcripts::get() {
             let heard = transcripts.subscribe();
             cx.spawn(async move |this, cx| {
@@ -1550,7 +1550,7 @@ impl Controller {
                         break;
                     }
                     cx.background_executor()
-                        .timer(std::time::Duration::from_secs(1))
+                        .timer(std::time::Duration::from_secs(2))
                         .await;
                 }
             })
