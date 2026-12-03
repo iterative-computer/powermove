@@ -522,6 +522,8 @@ fn main() -> Result<()> {
         let checked = first_run::Plan::resolve(Some(profile.clone()), None, std::env::var_os("HOME"))
             .context("Use an isolated native eval profile")?;
         anyhow::ensure!(checked.launch != pm_first_launch::Launch::Migrate, "Eval never migrates a profile");
+        // Headless hosts transcribe with the profile's speech models, as the app does.
+        transcription::install(&profile);
         return mcp_services::headless(profile, exports, launch, None, true);
     }
     // A person's app is never started with a profile or a lane flag.
@@ -570,6 +572,7 @@ fn main() -> Result<()> {
             plan.launch != pm_first_launch::Launch::Migrate,
             "Open Powermove once to finish copying your library"
         );
+        transcription::install(&profile);
         return mcp_services::headless(profile, exports, launch, agent_run, false);
     }
     std::fs::create_dir_all(&profile)?;
