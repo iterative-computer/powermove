@@ -5294,7 +5294,13 @@
               const db = lv(s);
               if (!bestIn || db < bestIn.db - 1e-9) bestIn = { at: s, db };
             }
-            if (!best || !bestIn || best.db > q.sound - 4 || bestIn.db > q.sound - 4 || bestIn.at - best.at < 0.08) return null;
+            // Each dip well under the named words' own speech (8 dB; a room or
+            // music bed keeps the clip's speaking level high, w245); listening
+            // then hears the join before it stays.
+            let speech = -Infinity;
+            for (let t = first.start; t <= last.end + 1e-9; t += q.step) speech = Math.max(speech, q.at(t) ?? -Infinity);
+            const under = Math.min(q.sound - 2, speech - 8);
+            if (!best || !bestIn || best.db > under || bestIn.db > under || bestIn.at - best.at < 0.08) return null;
             const r3 = (x) => Number(x.toFixed(3));
             return { take: `"${h.text}" from the quietest point before it (${r3(best.at)} s, ${best.db.toFixed(1)} dBFS) to the one after it (${r3(bestIn.at)} s, ${bestIn.db.toFixed(1)} dBFS)`,
               source: [r3(best.at), r3(bestIn.at)], exact: true, asset, kind: h.kind ?? "retake", reason: h.reason ?? "held cut settled at the dips either side", ...(h.text ? { words: h.text } : {}), held: h.id, composition: h.composition };
