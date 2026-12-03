@@ -112,10 +112,10 @@ pub struct MixLoudness {
     pub sample_peak_db: Option<f64>,
     /// Whether true peak or sample peak reached 0 dBFS / 0 dBTP (linear ≥ 1.0).
     pub clipping: bool,
-    /// The 99th percentile of the sounding 10 ms blocks' sample peaks in
+    /// The 95th percentile of the sounding 10 ms blocks' sample peaks in
     /// dBFS: how loud the body of the mix peaks, past its rare transients
     /// (`None` when silent).
-    pub peak_p99_db: Option<f64>,
+    pub peak_p95_db: Option<f64>,
     /// Rendered voice errors, if any.
     pub errors: Vec<(String, String)>,
 }
@@ -175,7 +175,7 @@ pub fn measure_mix(
     let measured = blocks.loudness(0, usize::MAX);
     let (true_peak, sample_peak) = peak.finish();
     Ok(MixLoudness {
-        peak_p99_db: peak_percentile_db(blocks_peak, 0.99),
+        peak_p95_db: peak_percentile_db(blocks_peak, 0.95),
         integrated_lufs: measured.integrated,
         loudness_range_lu: measured.range,
         true_peak_db: peak_db(true_peak),

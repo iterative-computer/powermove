@@ -605,7 +605,7 @@
         const span = ins.length && outs.length ? { start: Math.min(...ins), end: Math.max(...outs) } : {};
         let found;
         try {
-          found = call("sample_media_frames", { assetId: asset, ...span, count: 10, insets: true }).insets ?? [];
+          found = call("sample_media_frames", { assetId: asset, ...span, count: 8, insets: true }).insets ?? [];
         } catch {
           continue;
         }
@@ -879,7 +879,7 @@
         truePeakDb: typeof l.truePeakDb === "number" ? l.truePeakDb : null,
         loudnessRangeLu: typeof l.loudnessRangeLu === "number" ? l.loudnessRangeLu : null,
         peakDb: typeof l.peakDb === "number" ? l.peakDb : null,
-        peakP99Db: typeof l.peakP99Db === "number" ? l.peakP99Db : null,
+        peakP95Db: typeof l.peakP95Db === "number" ? l.peakP95Db : null,
         clipping: !!l.clipping,
         audioGain: typeof r.audioGain === "number" ? r.audioGain : 1,
         limiter: typeof r.audioLimit === "number" ? r.audioLimit : null,
@@ -910,7 +910,7 @@
 
     // How far mixLoudness may lean on the master limiter. Rare transients
     // (plosives, a laugh, a clap) take any limiting unheard; the body of the
-    // speech does not: the loudest 1% of its 10 ms peaks is limited by at
+    // speech does not: the loudest 5% of its 10 ms peaks is limited by at
     // most LIMIT_BODY_DB, and nothing by more than LIMIT_MAX_DB.
     const LIMIT_BODY_DB = 4;
     const LIMIT_MAX_DB = 20;
@@ -927,7 +927,7 @@
       const peak0 = measured.truePeakDb ?? measured.peakDb;
       // Gain the peaks allow before the limiter, and the most this call adds.
       const room0 = peak0 !== null ? ceiling - peak0 : Infinity;
-      const p99 = measured.peakP99Db;
+      const p99 = measured.peakP95Db;
       const body = p99 !== null ? ceiling - p99 + LIMIT_BODY_DB : room0 + 9;
       const most = mayLimit ? Math.max(room0, Math.min(room0 + LIMIT_MAX_DB, body)) : room0;
       let applied = 0;
@@ -964,7 +964,7 @@
       if (peakLimited && !reached) {
         const short = measured.integratedLufs === null ? null : Number((o.target - measured.integratedLufs).toFixed(1));
         note = mayLimit
-          ? `${o.target} LUFS isn't reachable at ${ceiling} dBTP without squashing the speech: the loudest 1% of it would need about ${short === null ? "more" : (LIMIT_BODY_DB + short).toFixed(1)} dB of limiting (at most ${LIMIT_BODY_DB}). Stopped at ${measured.integratedLufs} LUFS. Lower the loudest passages (clip gain) or ask for a lower target (−16 LUFS is usual for speech).`
+          ? `${o.target} LUFS isn't reachable at ${ceiling} dBTP without squashing the speech: the loudest 5% of it would need about ${short === null ? "more" : (LIMIT_BODY_DB + short).toFixed(1)} dB of limiting (at most ${LIMIT_BODY_DB}). Stopped at ${measured.integratedLufs} LUFS. Lower the loudest passages (clip gain) or ask for a lower target (−16 LUFS is usual for speech).`
           : `${o.target} LUFS isn't reachable with the limiter off (limit: false): peaks reach the ${ceiling} dBTP ceiling at ${measured.integratedLufs} LUFS.`;
       }
       return { ...measured, adjusted: true, reached, peakLimited: peakLimited && !reached, limiter, ...(note ? { note } : {}) };
@@ -1748,7 +1748,7 @@
       if (deliveryLufs !== null && Math.abs(deliveryLufs - target) > rubric.loudnessTolerance) {
         // What mixLoudness can reach: the peaks' headroom to the ceiling plus
         // the limiting it may add (none is needed to turn a mix down).
-        const lean = mix.peakP99Db !== null && mix.peakP99Db !== undefined ? Math.min(LIMIT_MAX_DB, peakDb - mix.peakP99Db + LIMIT_BODY_DB) : 9;
+        const lean = mix.peakP95Db !== null && mix.peakP95Db !== undefined ? Math.min(LIMIT_MAX_DB, peakDb - mix.peakP95Db + LIMIT_BODY_DB) : 9;
         const reach = peakDb !== null && deliveryLufs < target
           ? Math.round((deliveryLufs + (rubric.peakDb - peakDb) + Math.max(0, lean)) * 10) / 10
           : target;

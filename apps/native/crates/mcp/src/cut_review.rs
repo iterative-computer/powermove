@@ -465,15 +465,17 @@ fn animated(l: &Value) -> bool {
     }
     ["p", "d", "fx", "masks"].iter().any(|k| any(&l[*k]))
 }
-/// Two pieces of one clip that can be one layer again: same media, speed,
-/// look and sound, nothing animated. Their framing may differ: a punch-in
-/// set on every other piece only hid the join that a restore takes away, so
-/// the healed clip keeps one framing (see `heal_framing`).
+/// Two pieces of one clip that can be one layer again: same media, speed
+/// and look, nothing animated. Their framing may differ: a punch-in set on
+/// every other piece only hid the join that a restore takes away, so the
+/// healed clip keeps one framing (see `heal_framing`). So may their gain
+/// (voices evened per speaker): the healed clip keeps each side's, keyed at
+/// the join (see `heal_gain`).
 fn same_clip(a: &Value, b: &Value) -> bool {
     let strip = |l: &Value| {
         let mut d = l["d"].clone();
         if let Some(o) = d.as_object_mut() {
-            for key in ["trim", "fadeIn", "fadeOut", "audioFadeIn", "audioFadeOut"] {
+            for key in ["trim", "fadeIn", "fadeOut", "audioFadeIn", "audioFadeOut", "audioGain", "gain"] {
                 o.remove(key);
             }
         }
@@ -510,6 +512,27 @@ fn heal_framing(survivor: &Value, removed: &Value, layers: &[Value], opened: f64
         other["p"].clone()
     } else {
         longer["p"].clone()
+    }
+}
+/// A static gain's value (1 when unset).
+fn gain_of(v: &Value) -> f64 {
+    v.as_f64().or_else(|| v["v"].as_f64()).unwrap_or(1.)
+}
+/// The healed clip plays each piece at its own gain: a short ramp at the
+/// join (`at`, seconds into the healed clip) when the two differ.
+fn heal_gain(survivor: &mut Value, removed: &Value, at: f64) {
+    for key in ["audioGain", "gain"] {
+        if survivor["d"].get(key).is_none() && removed["d"].get(key).is_none() {
+            continue;
+        }
+        let (a, b) = (gain_of(&survivor["d"][key]), gain_of(&removed["d"][key]));
+        if (a - b).abs() < 1e-6 {
+            continue;
+        }
+        let ramp = 0.02f64
+            .min(at / 2.)
+            .min(removed["dur"].as_f64().unwrap_or(0.) / 2.);
+        survivor["d"][key] = json!({"v": a, "kf": [{"t": round6(at - ramp), "v": a}, {"t": round6(at + ramp), "v": b}], "expr": null});
     }
 }
 fn set_trim(l: &mut Value, trim: f64) {
@@ -666,7 +689,9 @@ pub(crate) fn restore(p: &Value, a: &Value, fps: f64, comp_dur: f64) -> Result<(
             continue;
         };
         s["p"] = framing;
-        s["dur"] = json!(s["dur"].as_f64().unwrap_or(0.) + r["dur"].as_f64().unwrap_or(0.));
+        let join = s["dur"].as_f64().unwrap_or(0.);
+        heal_gain(s, &r, join);
+        s["dur"] = json!(join + r["dur"].as_f64().unwrap_or(0.));
         s["transitionOut"] = r["transitionOut"].clone();
         if r["type"] == "audio" {
             s["d"]["fadeOut"] = r["d"]["fadeOut"].clone();
@@ -743,16 +768,20 @@ pub(crate) fn restore(p: &Value, a: &Value, fps: f64, comp_dur: f64) -> Result<(
         if kind == "captions"
             && let Some(cues) = l["d"]["cues"].as_array_mut()
         {
+            // A time at the join stays when it ends there (a cue that
+            // stopped at the cut stops where the put-back media starts) and
+            // moves when it starts there.
+            let after = |key: &str, v: f64| if key == "end" { v > t + SAME } else { v >= t - SAME };
             for cue in cues {
                 for key in ["start", "end"] {
-                    if let Some(v) = cue[key].as_f64().filter(|v| *v >= t - SAME) {
+                    if let Some(v) = cue[key].as_f64().filter(|v| after(key, *v)) {
                         cue[key] = json!(v + len);
                     }
                 }
                 if let Some(words) = cue["words"].as_array_mut() {
                     for w in words {
                         for key in ["start", "end"] {
-                            if let Some(v) = w[key].as_f64().filter(|v| *v >= t - SAME) {
+                            if let Some(v) = w[key].as_f64().filter(|v| after(key, *v)) {
                                 w[key] = json!(v + len);
                             }
                         }

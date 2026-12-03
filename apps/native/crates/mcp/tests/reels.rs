@@ -169,7 +169,7 @@ impl pm_mcp::EngineHook for Heard {
             true_peak_db: Some(-3.),
             sample_peak_db: Some(-3.),
             clipping: false,
-            peak_p99_db: Some(-9.),
+            peak_p95_db: Some(-9.),
             master_gain: 1.,
             errors: vec![],
         })

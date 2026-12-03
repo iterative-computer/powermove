@@ -3007,7 +3007,7 @@ mod tests {
                 true_peak_db: Some(held),
                 sample_peak_db: Some(held),
                 clipping: false,
-                peak_p99_db: Some((-7.0 + db).min(held)),
+                peak_p95_db: Some((-7.0 + db).min(held)),
                 master_gain: gain,
                 errors: vec![],
             })

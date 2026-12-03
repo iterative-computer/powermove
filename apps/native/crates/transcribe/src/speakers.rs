@@ -117,7 +117,7 @@ pub fn speakers(words: &[Word], pcm: &[f32], rate: f64) -> Speakers {
                 .map(|(_, &l)| rank(l));
         }
     }
-    let levels_db = order
+    let levels_db: Vec<f64> = order
         .iter()
         .map(|&l| {
             let mut v: Vec<f64> = stretches
@@ -131,6 +131,7 @@ pub fn speakers(words: &[Word], pcm: &[f32], rate: f64) -> Speakers {
         })
         .collect();
     let talk_seconds = order.iter().map(|&l| (talk[l] * 100.).round() / 100.).collect();
+    reassign_by_level(words, pcm, rate, &mut per_word, &levels_db);
     Speakers {
         per_word,
         levels_db,
@@ -173,6 +174,71 @@ fn audibly_apart(stretches: &[Stretch], labels: &[usize], k: usize) -> bool {
 /// Cepstral distance (RMS over c1–c12) beyond one voice's stretch-to-stretch
 /// variation.
 const ENVELOPE_APART: f64 = 0.6;
+/// When the voices sit far apart in level (two microphones, two distances),
+/// a word much louder than its speaker and near a louder voice's level is
+/// that voice's: an interjection said over the end of a turn joins the
+/// stretch around it, but its level gives it away. A word of 0.25 s or more moves alone; shorter ones in runs
+/// of two or more.
+fn reassign_by_level(words: &[Word], pcm: &[f32], rate: f64, per_word: &mut [Option<u8>], levels: &[f64]) {
+    if levels.len() < 2 {
+        return;
+    }
+    let spread = levels.iter().copied().fold(f64::MIN, f64::max) - levels.iter().copied().fold(f64::MAX, f64::min);
+    if spread < 8. {
+        return;
+    }
+    let toward: Vec<Option<u8>> = words
+        .iter()
+        .zip(per_word.iter())
+        .map(|(w, s)| {
+            let s = (*s)? as usize;
+            let (a, b) = (((w.start * rate) as usize).min(pcm.len()), ((w.end * rate) as usize).min(pcm.len()));
+            let level = word_level(&pcm[a..b])?;
+            // Only ever towards a louder voice: a speaker trailing off is
+            // still themselves, but the quieter voice doesn't shout.
+            let own = level - levels[s];
+            let (other, near) = levels
+                .iter()
+                .enumerate()
+                .filter(|(t, l)| *t != s && **l > levels[s])
+                .map(|(t, l)| (t, (level - l).abs()))
+                .min_by(|x, y| x.1.total_cmp(&y.1))?;
+            (own > 5. && near + 3. < own).then_some(other as u8)
+        })
+        .collect();
+    let mut i = 0;
+    while i < words.len() {
+        let Some(t) = toward[i] else {
+            i += 1;
+            continue;
+        };
+        let mut j = i;
+        while j < words.len() && toward[j] == Some(t) {
+            j += 1;
+        }
+        if j - i >= 2 || words[i].end - words[i].start >= 0.25 {
+            for x in &mut per_word[i..j] {
+                *x = Some(t);
+            }
+        }
+        i = j;
+    }
+}
+/// A word's speech level as the stretches' is read: the mean energy of its
+/// 25 ms frames within 15 dB of its loudest (dBFS).
+fn word_level(pcm: &[f32]) -> Option<f64> {
+    let energies: Vec<f64> = pcm
+        .windows(FRAME)
+        .step_by(HOP)
+        .map(|c| c.iter().map(|v| f64::from(*v).powi(2)).sum::<f64>() / FRAME as f64)
+        .collect();
+    let top = energies.iter().copied().fold(0f64, f64::max);
+    if top <= 1e-10 {
+        return None;
+    }
+    let voiced: Vec<f64> = energies.into_iter().filter(|e| *e >= top * 10f64.powf(-1.5)).collect();
+    Some(10. * (voiced.iter().sum::<f64>() / voiced.len() as f64).log10())
+}
 fn distance(s: &Stretch, t: f64) -> f64 {
     if t < s.start {
         s.start - t
@@ -481,6 +547,12 @@ mod tests {
             }
             t += 0.6;
         }
+        // The host says one word over the end of the guest's last turn, with
+        // no pause: the level gives it away.
+        let (a, b) = (t - 0.6 + 0.1, t - 0.6 + 0.6);
+        voice(&mut pcm, a, b, 110., 1.0, 0.08);
+        words.push(w("fire", a, b));
+        who.push(true);
         let s = speakers(&words, &pcm, RATE);
         assert_eq!(s.count(), 2, "{s:?}");
         let host = s.per_word[0].unwrap();

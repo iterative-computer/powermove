@@ -564,7 +564,8 @@ fn restoring_a_punched_in_join_heals_it_with_one_framing_and_no_tail() {
         .to_owned();
     ok(s.call("apply_commands", json!({"commands":[
         {"type":"set_property","target":middle,"path":"scale.x","value":110,"mode":"static"},
-        {"type":"set_property","target":middle,"path":"scale.y","value":110,"mode":"static"}]})));
+        {"type":"set_property","target":middle,"path":"scale.y","value":110,"mode":"static"},
+        {"type":"set_property","target":middle,"path":"c.audioGain","value":2,"mode":"static"}]})));
     let cuts = f.cuts(&mut s);
     let first = cuts[0]["id"].as_str().unwrap().to_owned();
     let r = ok(s.call("edit_video", json!({"operation":"restore_cut","cutId":first})));
@@ -578,6 +579,12 @@ fn restoring_a_punched_in_join_heals_it_with_one_framing_and_no_tail() {
     let last = videos.iter().find(|l| l["from"] != 0.0).unwrap();
     assert_ne!(healed["p"], last["p"], "the remaining join still reads as a punch-in");
     assert_eq!(f.videos(), vec![(0., 6., 1.), (6., 3.6, 7.4)]);
+    // Each side keeps its own gain (voices evened per speaker): keyed at the
+    // join (3 s in: the put-back media plays with the piece that held its record).
+    let gain = &healed["d"]["audioGain"]["kf"];
+    assert_eq!(gain.as_array().map(Vec::len), Some(2), "{healed}");
+    assert_eq!((gain[0]["v"].as_f64(), gain[1]["v"].as_f64()), (Some(1.), Some(2.)), "{healed}");
+    assert!((gain[0]["t"].as_f64().unwrap() - 2.98).abs() < 1e-6, "{healed}");
     // No blank tail: the composition ends where its content does.
     assert!((doc["dur"].as_f64().unwrap() - 9.6).abs() < 1e-6, "{}", doc["dur"]);
 }

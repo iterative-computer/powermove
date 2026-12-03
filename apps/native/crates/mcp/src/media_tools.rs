@@ -142,8 +142,8 @@ pub struct MixLoudness {
     pub true_peak_db: Option<f64>,
     pub sample_peak_db: Option<f64>,
     pub clipping: bool,
-    /// The 99th percentile of the sounding 10 ms blocks' sample peaks (dBFS).
-    pub peak_p99_db: Option<f64>,
+    /// The 95th percentile of the sounding 10 ms blocks' sample peaks (dBFS).
+    pub peak_p95_db: Option<f64>,
     pub master_gain: f64,
     pub errors: Vec<(String, String)>,
 }
@@ -526,7 +526,7 @@ pub fn run<E: EngineHook + ?Sized>(engine: &E, r: &MediaRequest) -> Result<ToolO
             "loudnessRangeLu": measured.loudness_range_lu.map(|v| round(v, 1)),
             "truePeakDb": measured.true_peak_db.map(|v| round(v, 1)),
             "peakDb": measured.sample_peak_db.map(|v| round(v, 1)),
-            "peakP99Db": measured.peak_p99_db.map(|v| round(v, 1)),
+            "peakP95Db": measured.peak_p95_db.map(|v| round(v, 1)),
             "clipping": measured.clipping,
         });
         if measured.integrated_lufs.is_none() {

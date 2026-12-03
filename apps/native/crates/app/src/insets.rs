@@ -1,9 +1,9 @@
 //! Picture-in-picture insets: a rectangle laid over the footage (a phone
 //! call's face, a screen recording's webcam) keeps its edges in place while
 //! the picture around it moves. Across frames sampled over a clip, those
-//! edges are the ones that are there in nearly every frame and run straight
-//! for a good part of the frame; four of them (or three and the frame's own
-//! edge) close a rectangle. Captions keep clear of what this finds.
+//! edges are the ones that are there in nearly every frame. A rectangle whose
+//! sides are mostly such edges (three of them at least; the fourth may be
+//! the frame's own edge) is an inset. Captions keep clear of what this finds.
 
 /// An edge counts at a pixel when the brightness steps by this much.
 const STEP: i32 = 22;
@@ -55,92 +55,75 @@ pub fn detect(frames: &[(Vec<u8>, u32, u32)]) -> Vec<[f64; 4]> {
     let steady_h = |x: usize, y: usize| {
         (y.saturating_sub(1)..=(y + 1).min(h - 1)).any(|y| horizontal[y * w + x] >= need)
     };
-    // Long straight runs: vertical lines (x, y0..y1), horizontal (y, x0..x1).
-    let runs = |len: usize, across: usize, on: &dyn Fn(usize, usize) -> bool, least: usize| {
-        let mut out = vec![];
-        for a in 1..across - 1 {
-            let (mut start, mut gap) = (None::<usize>, 0);
-            for t in 0..=len {
-                let hit = t < len && on(a, t);
-                match (hit, start) {
-                    (true, None) => (start, gap) = (Some(t), 0),
-                    (true, Some(_)) => gap = 0,
-                    (false, Some(s)) => {
-                        gap += 1;
-                        if gap > 3 || t == len {
-                            let end = t + 1 - gap;
-                            if end - s >= least {
-                                out.push((a, s, end));
-                            }
-                            start = None;
-                        }
-                    }
-                    (false, None) => {}
-                }
+    // How much of each column (from the top) and each row (from the left)
+    // is a steady edge, as prefix sums, so any side's share is two reads.
+    let mut down = vec![vec![0u32; h + 1]; w];
+    for (x, column) in down.iter_mut().enumerate() {
+        for y in 0..h {
+            column[y + 1] = column[y] + u32::from(steady_v(x, y));
+        }
+    }
+    let mut across = vec![vec![0u32; w + 1]; h];
+    for (y, row) in across.iter_mut().enumerate() {
+        for x in 0..w {
+            row[x + 1] = row[x] + u32::from(steady_h(x, y));
+        }
+    }
+    // Candidate sides: the columns and rows with the most steady edge (a
+    // few pixels apart), and the frame's own edges.
+    let peaks = |totals: Vec<u32>, least: u32| {
+        let mut order: Vec<usize> = (0..totals.len()).collect();
+        order.sort_by(|a, b| totals[*b].cmp(&totals[*a]));
+        let mut out: Vec<(usize, bool)> = vec![];
+        for i in order {
+            if totals[i] < least || out.len() == 14 {
+                break;
+            }
+            if out.iter().all(|(j, _)| j.abs_diff(i) > 3) {
+                out.push((i, true));
             }
         }
         out
     };
-    let mut columns = runs(h, w, &|x, y| steady_v(x, y), h / 8);
-    // The frame's own sides close an inset set flush against them; such an
-    // inset needs a real top and bottom.
-    let flush = columns.len();
-    columns.push((0, 0, h - 1));
-    columns.push((w - 1, 0, h - 1));
-    let rows = runs(w, h, &|y, x| steady_h(x, y), w / 8);
-    // A side is there when a run covers most of it, or it lies on the
-    // frame's edge.
-    let near = 3;
-    let side_h = |y: usize, x0: usize, x1: usize| {
-        y <= near
-            || y + near >= h - 1
-            || rows.iter().any(|&(ry, a, b)| {
-                ry.abs_diff(y) <= near && a.min(x1) < b.max(x0) && (b.min(x1).saturating_sub(a.max(x0))) * 10 >= (x1 - x0) * 7
-            })
-    };
-    let real_h = |y: usize| y > near && y + near < h - 1;
-    let mut found: Vec<([usize; 4], usize)> = vec![];
-    for (i, &(xa, ya0, ya1)) in columns.iter().enumerate() {
-        for (j, &(xb, yb0, yb1)) in columns.iter().enumerate().skip(i + 1) {
-            let edge = i >= flush || j >= flush;
-            if i >= flush && j >= flush {
+    let mut xs = peaks(down.iter().map(|c| c[h]).collect(), (h / 10) as u32);
+    let mut ys = peaks(across.iter().map(|r| r[w]).collect(), (w / 10) as u32);
+    xs.extend([(0, false), (w - 1, false)]);
+    ys.extend([(0, false), (h - 1, false)]);
+    let mut found: Vec<([usize; 4], f64)> = vec![];
+    for &(x0, real_left) in &xs {
+        for &(x1, real_right) in &xs {
+            if x1 <= x0 || x1 - x0 < w / 8 || x1 - x0 > w * 3 / 4 {
                 continue;
             }
-            let (x0, x1) = (xa.min(xb), xa.max(xb));
-            if x1 - x0 < w / 8 || x1 - x0 > w * 3 / 4 {
-                continue;
+            for &(y0, real_top) in &ys {
+                for &(y1, real_bottom) in &ys {
+                    if y1 <= y0 || y1 - y0 < h / 8 || y1 - y0 > h * 3 / 4 || (x1 - x0) * (y1 - y0) * 2 > w * h {
+                        continue;
+                    }
+                    // At most one side may be the frame's own edge.
+                    let sides = [
+                        (real_left, f64::from(down[x0][y1] - down[x0][y0]) / (y1 - y0) as f64),
+                        (real_right, f64::from(down[x1][y1] - down[x1][y0]) / (y1 - y0) as f64),
+                        (real_top, f64::from(across[y0][x1] - across[y0][x0]) / (x1 - x0) as f64),
+                        (real_bottom, f64::from(across[y1][x1] - across[y1][x0]) / (x1 - x0) as f64),
+                    ];
+                    let real: Vec<f64> = sides.iter().filter(|s| s.0).map(|s| s.1).collect();
+                    if real.len() < 3 || real.iter().any(|c| *c < 0.45) {
+                        continue;
+                    }
+                    let score = real.iter().sum::<f64>() / real.len() as f64;
+                    if score >= 0.65 {
+                        found.push(([x0, y0, x1, y1], score));
+                    }
+                }
             }
-            let (y0, y1) = (ya0.max(yb0), ya1.min(yb1));
-            if y1 <= y0 || y1 - y0 < h / 8 || y1 - y0 > h * 3 / 4 {
-                continue;
-            }
-            // Both sides run the same span (a rectangle, not two posts).
-            let overlap = (y1 - y0) as f64;
-            let longer = if edge {
-                overlap
-            } else {
-                (ya1 - ya0).max(yb1 - yb0) as f64
-            };
-            if overlap / longer < 0.8 {
-                continue;
-            }
-            let (top, bottom) = (side_h(y0, x0, x1), side_h(y1, x0, x1));
-            let real = if edge {
-                real_h(y0) && real_h(y1)
-            } else {
-                real_h(y0) || real_h(y1)
-            };
-            if !(top && bottom) || !real {
-                continue;
-            }
-            let area = (x1 - x0) * (y1 - y0);
-            if area * 2 > w * h {
-                continue;
-            }
-            found.push(([x0, y0, x1, y1], area));
         }
     }
-    found.sort_by(|a, b| b.1.cmp(&a.1));
+    // Best covered first; among near-equal, the larger.
+    found.sort_by(|a, b| {
+        let key = |r: &([usize; 4], f64)| ((r.1 * 100.).round() as i64, (r.0[2] - r.0[0]) * (r.0[3] - r.0[1]));
+        key(b).cmp(&key(a))
+    });
     let mut kept: Vec<[usize; 4]> = vec![];
     for (r, _) in found {
         let overlaps = kept

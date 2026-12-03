@@ -2933,7 +2933,7 @@ impl EngineHook for EngineJobs {
                     true_peak_db: None,
                     sample_peak_db: None,
                     clipping: false,
-                    peak_p99_db: None,
+                    peak_p95_db: None,
                     master_gain,
                     errors: vec![],
                 });
@@ -2958,7 +2958,7 @@ impl EngineHook for EngineJobs {
                 true_peak_db: measured.true_peak_db,
                 sample_peak_db: measured.sample_peak_db,
                 clipping: measured.clipping,
-                peak_p99_db: measured.peak_p99_db,
+                peak_p95_db: measured.peak_p95_db,
                 master_gain,
                 errors,
             })
