@@ -3088,7 +3088,7 @@ pub(crate) fn picture_shift(a: &Rgba, b: &Rgba) -> f64 {
     let mut best = (f64::INFINITY, 0.);
     for dy in -4i64..=4 {
         for dx in -4i64..=4 {
-            let (mut sum, mut n) = (0., 0.);
+            let (mut sum, mut n) = (0f64, 0f64);
             for y in dy.max(0)..(h + dy.min(0)) {
                 for x in dx.max(0)..(w + dx.min(0)) {
                     sum += (luma(&a.0, x - dx, y - dy) - luma(&b.0, x, y)).abs();
