@@ -672,6 +672,8 @@ pub struct TimelineSurface {
     /// The changed layer the bar last stepped to: its card says what changed.
     review_mark: Option<String>,
     review_motion: pm_shell::motion::Motion<u64>,
+    /// The change bar: the toolbar's glass pill, while a review waits.
+    glass_bar: Option<(Entity<pm_shell::glass_bar::GlassBar>, Subscription, f32)>,
 }
 const WHEEL_ZOOM: f64 = 0.01;
 /// How often a growing render bar is read again (PM-431).
@@ -682,6 +684,8 @@ const RENDER_BAR_EVERY: std::time::Duration = std::time::Duration::from_secs(1);
 const SIDEWAYS: f64 = 2.;
 /// The fewest letters of a clip's name worth showing before its ellipsis.
 const NAME_LEAST: usize = 3;
+/// The points a label too long for its room fades out over.
+const NAME_FADE: f32 = 20.;
 const PPS: (f64, f64) = (4., 4000.);
 /// How far past the timeline's end the view may run, in points.
 const END_ROOM: f64 = 48.;
@@ -814,6 +818,7 @@ impl TimelineSurface {
             review_step: None,
             review_mark: None,
             review_motion: Default::default(),
+            glass_bar: None,
             late: None,
         };
         cx.on_release(|s, cx| {
@@ -1414,15 +1419,31 @@ impl TimelineSurface {
     /// The ruler and the rows: the body less the bottom bar, which a body
     /// too short for both gives up.
     /// The bottom bar's height under the tracks (none in a panel too short).
-    fn bar_of(body: Bounds<Pixels>, t: &Tokens) -> f32 {
-        f32::from(body.size.height - Self::above_bar(body, t).size.height)
+    /// `dock` is the band the change bar docks in over the bar's controls
+    /// (see [`Self::dock`]); a body too short for it keeps it floating.
+    fn bar_of(body: Bounds<Pixels>, t: &Tokens, dock: f32) -> f32 {
+        f32::from(body.size.height - Self::above_bar(body, t, dock).size.height)
     }
-    fn above_bar(body: Bounds<Pixels>, t: &Tokens) -> Bounds<Pixels> {
+    fn above_bar(body: Bounds<Pixels>, t: &Tokens, dock: f32) -> Bounds<Pixels> {
         let bar = px(t.metrics.ruler);
         if body.size.height < bar * 4. {
             return body;
         }
-        Bounds::new(body.origin, size(body.size.width, body.size.height - bar))
+        let dock = if body.size.height - bar - px(dock) >= bar * 3. { px(dock) } else { px(0.) };
+        Bounds::new(body.origin, size(body.size.width, body.size.height - bar - dock))
+    }
+    /// The band the change bar docks in while a run's changes wait for
+    /// review: part of the bottom chrome, so it never covers a row.
+    fn dock(&self) -> f32 {
+        if self.review.is_empty() || self.scene.is_none() {
+            return 0.;
+        }
+        let t = &self.tokens;
+        let bar = self
+            .glass_bar
+            .as_ref()
+            .map_or(t.metrics.control + 2. * t.space.md, |(_, _, height)| *height);
+        bar + 2. * t.space.sm
     }
     /// The bottom bar's layout for the view as it stands.
     pub(crate) fn bar(&self) -> Option<pm_panel_timeline::footer::Layout> {
@@ -1448,6 +1469,8 @@ impl TimelineSurface {
             } else {
                 scene.content_height()
             },
+            // Over the controls, the change bar's band, when one docks there.
+            dock: (height - self.tokens.metrics.ruler as f64).max(0.),
         })
     }
     fn bar_ops(&self) -> Vec<Op> {
@@ -1500,7 +1523,7 @@ impl TimelineSurface {
     fn zoom_about(&mut self, pps: f64, time: f64, cx: &mut Context<Self>) {
         let width = f32::from(self.bounds.size.width) as f64;
         let column = self.view.layer_column;
-        let playhead = column + (time - self.view.scroll_time) * self.view.pps;
+        let playhead = self.x_of(time);
         let about = if playhead >= column && playhead <= width {
             playhead
         } else {
@@ -1752,9 +1775,7 @@ impl TimelineSurface {
     }
     /// The render bars as the ruler draws them now: state and whole points.
     fn drawn_bars(&self, bars: &[pm_panel_timeline::render::Bar]) -> Vec<(BarState, i64, i64)> {
-        let x = |t: f64| {
-            (self.view.layer_column + (t - self.view.scroll_time) * self.view.pps).round() as i64
-        };
+        let x = |t: f64| self.x_of(t).round() as i64;
         bars.iter().map(|b| (b.state, x(b.from), x(b.to))).collect()
     }
     fn changed(&mut self, persist: bool, cx: &mut Context<Self>) {
@@ -2986,7 +3007,46 @@ impl TimelineSurface {
         cx.notify();
     }
     fn time_at(&self, x: f64) -> f64 {
-        self.view.scroll_time + (x - self.view.layer_column) / self.view.pps
+        self.time_mapper()(x)
+    }
+    /// [`Self::time_at`] as a value, for use while the gesture is borrowed.
+    fn time_mapper(&self) -> impl Fn(f64) -> f64 + use<> {
+        let (column, scroll, pps, opened) =
+            (self.view.layer_column, self.view.scroll_time, self.view.pps, self.opened_room());
+        move |x| {
+            // An open ghost's room stands for its join; what is after it, later.
+            let x = match opened {
+                Some((join, room)) => {
+                    let at = column + (join - scroll) * pps;
+                    if x >= at + room { x - room } else { x.min(at) }
+                }
+                None => x,
+            };
+            scroll + (x - column) / pps
+        }
+    }
+    /// The panel x of `seconds`: after an open ghost's join, later by the
+    /// room it opened (as the tracks and the ruler draw).
+    pub fn x_of(&self, seconds: f64) -> f64 {
+        let x = self.view.layer_column + (seconds - self.view.scroll_time) * self.view.pps;
+        match self.opened_room() {
+            Some((join, room)) if seconds > join + 1e-6 => x + room,
+            _ => x,
+        }
+    }
+    /// The playhead's x as drawn (`time_mapping`), through an open ghost.
+    pub fn shown_x(&self, seconds: f64) -> f64 {
+        let (pps, scroll_time, column) = self.shown;
+        let x = column + (seconds - scroll_time) * pps;
+        match self.opened_room() {
+            Some((join, room)) if seconds > join + 1e-6 => x + room,
+            _ => x,
+        }
+    }
+    /// The open ghost's join and the room it opened there, in points.
+    fn opened_room(&self) -> Option<(f64, f64)> {
+        let g = self.looking.open.as_deref().and_then(|id| self.review.ghost(id))?;
+        Some((g.time, pm_panel_timeline::changes::room(g.length, self.view.pps)))
     }
     /// The plot: under the graph's legend strip, clear of its foot (v1's
     /// `top + 42`, `H - 16`), so keys at the value range's ends never clip.
@@ -3052,8 +3112,7 @@ impl TimelineSurface {
         if y < 0. || y >= self.tokens.metrics.ruler as f64 || x < self.view.layer_column {
             return false;
         }
-        let playhead_x = self.view.layer_column
-            + (self.delegate.time(cx) - self.view.scroll_time) * self.view.pps;
+        let playhead_x = self.x_of(self.delegate.time(cx));
         let reach = self.tokens.playhead().head as f64 / 2. + 2.;
         (x - playhead_x).abs() <= reach
     }
@@ -4698,6 +4757,7 @@ impl TimelineSurface {
             }
             _ => {}
         }
+        let time_at = self.time_mapper();
         match &mut self.gesture {
             Gesture::Dragging {
                 origin,
@@ -4906,7 +4966,7 @@ impl TimelineSurface {
                     let at = event.position - self.bounds.origin;
                     (f32::from(at.x) as f64, 0.)
                 };
-                let time = self.view.scroll_time + (x - self.view.layer_column) / self.view.pps;
+                let time = time_at(x);
                 let radius = pm_panel_timeline::snap::tolerances(false, self.view.pps).1;
                 // Only a move to another frame seeks: zoomed in, many moves
                 // land in one frame, and each seek is the viewer's command,
@@ -5660,7 +5720,7 @@ impl TimelineSurface {
     pub fn review_hover(&mut self, seconds: Option<f64>, cx: &mut Context<Self>) {
         match seconds {
             Some(t) => {
-                let x = self.view.layer_column + (t - self.view.scroll_time) * self.view.pps;
+                let x = self.x_of(t);
                 let at =
                     self.bounds.origin + point(px(x as f32), px(self.tokens.metrics.ruler / 2.));
                 self.pointer = None;
@@ -5687,9 +5747,7 @@ impl TimelineSurface {
         };
         let m = self.tokens.metrics;
         let y = m.ruler as f64 + top - self.view.scroll_y + m.track_row as f64 / 2.;
-        let x = seconds.map_or(self.view.layer_column / 2., |t| {
-            self.view.layer_column + (t - self.view.scroll_time) * self.view.pps
-        });
+        let x = seconds.map_or(self.view.layer_column / 2., |t| self.x_of(t));
         self.pointer = None;
         self.hover(self.bounds.origin + point(px(x as f32), px(y as f32)), cx);
     }
@@ -5830,7 +5888,7 @@ impl TimelineSurface {
         Some((
             id,
             at,
-            self.view.layer_column + (at - self.view.scroll_time) * self.view.pps,
+            self.x_of(at),
         ))
     }
     /// The layer bar hovered now (tests).
@@ -7301,7 +7359,7 @@ impl Render for TimelineSurface {
         });
         let landing = self.media_over.filter(|_| !empty).map(|position| {
             let (at, _, y) = self.media_slot(position);
-            let x = self.view.layer_column + (at - self.view.scroll_time) * self.view.pps;
+            let x = self.x_of(at);
             let (width, height) = (self.bounds.size.width, self.bounds.size.height);
             let accent = rgb(self.tokens.colors.accent);
             [
@@ -7410,7 +7468,13 @@ impl Render for TimelineSurface {
         let prepared = shown.clone();
         let ruler = self.tokens.metrics.ruler;
         let rows_ruler = ruler;
-        let layout_bar = Self::bar_of(self.body, &self.tokens);
+        let layout_bar = Self::bar_of(self.body, &self.tokens, self.dock());
+        {
+            // The layer names stop above the change bar's band, as the rows do.
+            let docked = (layout_bar - ruler).max(0.);
+            let outline = self.outline.clone();
+            cx.defer(move |cx| outline.set_dock(docked, cx));
+        }
         let fixed_tokens = self.tokens.clone();
         let content = self.scene.as_ref().map_or(0., |s| s.content_height()) as f32;
         let scroll_y = self.view.scroll_y as f32;
@@ -7636,7 +7700,8 @@ impl Render for TimelineSurface {
                             .update(cx, |s, cx| {
                                 let resized = s.body.size != bounds.size;
                                 s.body = bounds;
-                                if Self::bar_of(bounds, &s.tokens) != layout_bar
+                                let dock = s.dock();
+                                if Self::bar_of(bounds, &s.tokens, dock) != layout_bar
                                     || (record && resized)
                                 {
                                     // The scroll layers stood over another viewport size.
@@ -7645,7 +7710,7 @@ impl Render for TimelineSurface {
                                         let _ = again.update(cx, |_, cx| cx.notify());
                                     });
                                 }
-                                s.prepared(Self::above_bar(bounds, &s.tokens), record, cx)
+                                s.prepared(Self::above_bar(bounds, &s.tokens, dock), record, cx)
                             })
                             .ok()
                             .flatten();
@@ -8267,8 +8332,39 @@ impl Render for TimelineSurface {
             .children(self.change_bar(window, cx))
     }
 }
+/// One line of a card's text that fades out at its end rather than ending
+/// in an ellipsis, as the timeline's labels do: a wash of the card's own
+/// ground over its last points (cards are solid `floating`).
+fn faded_line(t: &Tokens, text: impl IntoElement) -> Div {
+    let ground = t.colors.floating;
+    div()
+        .relative()
+        .whitespace_nowrap()
+        .overflow_hidden()
+        .child(text)
+        .child(
+            div()
+                .absolute()
+                .top_0()
+                .bottom_0()
+                .right_0()
+                .w(px(NAME_FADE))
+                .bg(linear_gradient(
+                    90.,
+                    linear_color_stop(rgba(ground << 8), 0.),
+                    linear_color_stop(rgb(ground), 1.),
+                )),
+        )
+}
 /// What an agent's run changed, on the timeline (`see_changes`).
 impl TimelineSurface {
+    /// Re-stages the change bar's glass slot when this surface's cached
+    /// paint is replayed (the panel calls it every frame).
+    pub(crate) fn keep_native_slots(&self, cx: &App) {
+        if let Some((bar, _, _)) = &self.glass_bar {
+            bar.read(cx).keep();
+        }
+    }
     /// The newest review: ghosts, marks and seams are drawn from it.
     pub fn set_review(
         &mut self,
@@ -8287,6 +8383,7 @@ impl TimelineSurface {
         }
         if review.is_empty() {
             self.review_step = None;
+            self.glass_bar = None;
         }
         self.review = review;
         self.frame = None;
@@ -8300,6 +8397,8 @@ impl TimelineSurface {
         if self.model.mode == pm_panel_timeline::TimelineMode::Tracks {
             changes::join(frame, &self.review.seams);
         }
+        // Names clear of the pins as at rest, so opening a ghost moves none.
+        changes::clear_names(frame, &self.review, &changes::Looking::default());
         if let Some(g) = self.looking.open.as_deref().and_then(|id| self.review.ghost(id))
         {
             changes::fold_at(frame, g);
@@ -8330,9 +8429,12 @@ impl TimelineSurface {
             return;
         }
         self.looking.open = id.clone();
-        // An open ghost folds the frame open at its join.
+        // An open ghost folds the frame open at its join, and the playhead
+        // after it stands later by its room.
         self.frame = None;
         self.rows = None;
+        let delegate = self.delegate.clone();
+        cx.defer(move |cx| delegate.view_moved(cx));
         if let Some(id) = id {
             self.delegate
                 .review_action(serde_json::json!({"type": "cutOpen", "id": id}), cx);
@@ -8417,7 +8519,7 @@ impl TimelineSurface {
             .child(kit.button("ghost-restore", "Restore", Button::Neutral, None, None).on_click(action("cutRestore")))
             .child(kit.button("ghost-keep", "Keep", Button::Neutral, None, None).on_click(action("cutKeep")));
         let height = (t.metrics.control + 2. * t.space.md + t.typography.minimum + t.space.xs) as f64;
-        let room = f32::from(self.bounds.size.height) as f64 - Self::bar_of(self.body, &self.tokens) as f64;
+        let room = f32::from(self.bounds.size.height) as f64;
         let top = if at.y + at.height + height + 8. < room {
             at.y + at.height + 6.
         } else {
@@ -8438,22 +8540,12 @@ impl TimelineSurface {
             .flex_col()
             .min_w(px(0.))
             .flex_1()
-            .child(
-                div()
-                    .whitespace_nowrap()
-                    .overflow_hidden()
-                    .text_ellipsis()
-                    .child(ghost.title()),
-            )
+            .child(faded_line(t, ghost.title()))
             .when(!why.is_empty(), |d| {
                 d.child(
-                    div()
-                        .whitespace_nowrap()
-                        .overflow_hidden()
-                        .text_ellipsis()
+                    faded_line(t, why)
                         .text_size(px(t.typography.minimum))
-                        .text_color(rgb(if ghost.check { t.colors.warning } else { t.colors.secondary }))
-                        .child(why),
+                        .text_color(rgb(if ghost.check { t.colors.warning } else { t.colors.secondary })),
                 )
             });
         Some(
@@ -8498,12 +8590,8 @@ impl TimelineSurface {
             pm_panel_timeline::changes::Treatment::Changed => "Changed by the agent",
         };
         let line = |text: String, quiet: bool| {
-            div()
-                .whitespace_nowrap()
-                .overflow_hidden()
-                .text_ellipsis()
+            faded_line(t, text)
                 .when(quiet, |d| d.text_size(px(t.typography.minimum)).text_color(rgb(t.colors.secondary)))
-                .child(text)
         };
         Some(
             div()
@@ -8532,7 +8620,75 @@ impl TimelineSurface {
     fn change_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         use pm_shell::kit::{Button, Kit};
         if self.review.is_empty() || self.scene.is_none() {
+            self.glass_bar = None;
             return None;
+        }
+        // In its band in the bottom chrome, over the bar's controls; a panel
+        // too short for the band keeps it floating over the rows.
+        let place = |s: &Self, height: f32| {
+            let t = &s.tokens;
+            let bar = Self::bar_of(s.body, t, s.dock());
+            let docked = bar - t.metrics.ruler;
+            if docked > 0. {
+                t.metrics.ruler + (docked - height) / 2.
+            } else {
+                bar + t.space.md
+            }
+        };
+        if pm_shell::text::available(window) {
+            use pm_shell::glass_bar::{GlassBar, Item};
+            let summary = self.review.summary();
+            if self.glass_bar.is_none() {
+                let tokens = self.tokens.clone();
+                let bar = cx.new(|cx| {
+                    GlassBar::new(
+                        &summary,
+                        &[
+                            Item::Symbol("chevron.left", "Previous Change"),
+                            Item::Symbol("chevron.right", "Next Change"),
+                            Item::Text("Keep All"),
+                            Item::Text("Undo All"),
+                        ],
+                        "timeline.changes",
+                        &tokens,
+                        window,
+                        cx,
+                    )
+                });
+                let pressed = cx.subscribe(&bar, |s: &mut Self, _, index: &usize, cx| match index {
+                    0 => s.step_review(-1, cx),
+                    1 => s.step_review(1, cx),
+                    2 => {
+                        let ids: Vec<String> = s.review.ghosts.iter().map(|g| g.id.clone()).collect();
+                        s.open_ghost(None, cx);
+                        s.delegate.review_action(serde_json::json!({"type": "keepAll", "ids": ids}), cx);
+                    }
+                    _ => {
+                        s.open_ghost(None, cx);
+                        s.delegate.review_action(serde_json::json!({"type": "undoAll"}), cx);
+                    }
+                });
+                let height = bar.read(cx).height();
+                self.glass_bar = Some((bar, pressed, height));
+            }
+            let bar = self.glass_bar.as_ref()?.0.clone();
+            bar.update(cx, |b, _| b.set_label(&summary));
+            let (_, slot_h) = bar.read(cx).size();
+            let capsule = bar.read(cx).height();
+            // The slot carries a margin round the capsule: the capsule, not
+            // the slot, is centred in the band.
+            let bottom = place(self, capsule) - (slot_h - capsule) / 2.;
+            return Some(
+                div()
+                    .absolute()
+                    .left(px(self.view.layer_column as f32))
+                    .right_0()
+                    .bottom(px(bottom))
+                    .flex()
+                    .justify_center()
+                    .child(bar)
+                    .into_any_element(),
+            );
         }
         let kit = Kit::new(&self.tokens, &self.review_motion, |s: &mut Self| &mut s.review_motion, window, cx);
         let t = &kit.t;
@@ -8572,7 +8728,7 @@ impl TimelineSurface {
                         cx.stop_propagation();
                     })),
             );
-        let bottom = Self::bar_of(self.body, &self.tokens) + t.space.md;
+        let bottom = place(self, t.metrics.control + 2. * t.space.md);
         Some(
             div()
                 .absolute()
@@ -8806,7 +8962,7 @@ impl TimelineSurface {
     /// and its timecode, while it shows.
     fn skimmer_at(&self) -> Option<(f64, String)> {
         let at = self.skimmer?;
-        let x = self.view.layer_column + (at - self.view.scroll_time) * self.view.pps;
+        let x = self.x_of(at);
         let width = f32::from(self.bounds.size.width) as f64;
         if x < self.view.layer_column || x > width {
             return None;
@@ -9804,27 +9960,45 @@ fn paint(op: &Op, origin: Point<Pixels>, t: &Tokens, window: &mut Window, cx: &m
                     .shape_line(text.into(), font_size, &[run])
             };
             let mut line = shape(text.clone(), window);
-            // A clip's name ends in an ellipsis inside the clip, as in every NLE,
-            // keeping the same padding on the right as on the left.
+            let height = font_size * t.typography.dense_leading;
+            // A label longer than its room fades out over its last points
+            // (the tooltip and the accessible name keep it whole), keeping
+            // the same padding on the right as on the left.
+            let mut cut = None;
             if op.detail["truncate"] == "tail" {
-                let room = px(
-                    (b.width - (t.metrics.inset - t.metrics.inner_radius) as f64).max(0.) as f32,
-                );
-                if line.width > room {
-                    let Some(fitted) = fit_tail(text, |s| shape(s.into(), window).width <= room)
-                    else {
+                let room = (b.width - (t.metrics.inset - t.metrics.inner_radius) as f64).max(0.) as f32;
+                if f32::from(line.width) > room {
+                    let x = |i: usize| {
+                        line.platform_layout
+                            .caret_bounds(CaretPosition::attached_to_next_cluster(i), height)
+                            .map_or(0., |b| f32::from(b.origin.x))
+                    };
+                    let spans: Vec<_> = text
+                        .char_indices()
+                        .map(|(i, c)| (i..i + c.len_utf8(), x(i), x(i + c.len_utf8())))
+                        .collect();
+                    // A strip too short for three letters of its name shows
+                    // its colour alone: a letter or two names nothing.
+                    let Some(fades) = tail_fade(&spans, room, NAME_FADE, NAME_LEAST) else {
                         return;
                     };
-                    // A strip too short for three letters of its name shows
-                    // its colour alone: one letter and an ellipsis names
-                    // nothing.
-                    if fitted.chars().count() < NAME_LEAST + 1 {
-                        return;
-                    }
-                    line = shape(fitted, window);
+                    let base = run.color;
+                    let runs: Vec<TextRun> = fades
+                        .into_iter()
+                        .map(|(range, alpha)| TextRun {
+                            len: range.len(),
+                            color: {
+                                let mut c = base;
+                                c.alpha *= alpha;
+                                c
+                            },
+                            ..run.clone()
+                        })
+                        .collect();
+                    line = window.text_system().shape_line(text.clone().into(), font_size, &runs);
+                    cut = Some(room);
                 }
             }
-            let height = font_size * t.typography.dense_leading;
             let y = b.y + (b.height - f32::from(height) as f64) / 2.;
             // Centred labels (the ruler's) keep clear of `minX`.
             let x = if op.detail["align"] == "center" {
@@ -9835,7 +10009,22 @@ fn paint(op: &Op, origin: Point<Pixels>, t: &Tokens, window: &mut Window, cx: &m
             } else {
                 b.x
             };
-            let _ = line.paint(at(x, y.max(b.y)), height, TextAlign::Left, None, window, cx);
+            let origin = at(x, y.max(b.y));
+            match cut {
+                // Nothing past the room: the fade has ended there.
+                Some(room) => window.with_content_mask(
+                    Some(ContentMask {
+                        bounds: Bounds::new(at(b.x, b.y), size(px(room), px(b.height as f32))),
+                        ..Default::default()
+                    }),
+                    |window| {
+                        let _ = line.paint(origin, height, TextAlign::Left, None, window, cx);
+                    },
+                ),
+                None => {
+                    let _ = line.paint(origin, height, TextAlign::Left, None, window, cx);
+                }
+            }
         }
         _ => {}
     };
@@ -9850,21 +10039,31 @@ fn paint(op: &Op, origin: Point<Pixels>, t: &Tokens, window: &mut Window, cx: &m
         None => draw(window, cx),
     }
 }
-/// The longest start of `text` that, with a trailing ellipsis, `fits`; none when
-/// not even one character does.
-pub(crate) fn fit_tail(text: &str, mut fits: impl FnMut(&str) -> bool) -> Option<String> {
-    let ends: Vec<usize> = text.char_indices().map(|(i, c)| i + c.len_utf8()).collect();
-    let candidate = |n: usize| format!("{}…", text[..ends[n - 1]].trim_end());
-    let (mut keep, mut over) = (0, ends.len());
-    while keep + 1 < over {
-        let mid = (keep + over) / 2;
-        if fits(&candidate(mid)) {
-            keep = mid;
-        } else {
-            over = mid;
+/// A label too long for `room` fades out over its last `fade` points instead
+/// of ending in an ellipsis: each character's alpha by where its middle
+/// stands (whole before the fade, gone past the room), as runs of equal
+/// alpha. `spans` are the characters' byte ranges and left and right x.
+/// None when fewer than `least` characters read (half or more opaque).
+pub(crate) fn tail_fade(
+    spans: &[(std::ops::Range<usize>, f32, f32)],
+    room: f32,
+    fade: f32,
+    least: usize,
+) -> Option<Vec<(std::ops::Range<usize>, f32)>> {
+    let alpha = |l: f32, r: f32| ((room - (l + r) / 2.) / fade).clamp(0., 1.);
+    if spans.iter().filter(|(_, l, r)| alpha(*l, *r) >= 0.5).count() < least {
+        return None;
+    }
+    let mut out: Vec<(std::ops::Range<usize>, f32)> = vec![];
+    for (range, l, r) in spans {
+        // Sixteen steps: finer than the eye reads on a few letters.
+        let a = (alpha(*l, *r) * 16.).round() / 16.;
+        match out.last_mut() {
+            Some((last, b)) if *b == a && last.end == range.start => last.end = range.end,
+            _ => out.push((range.clone(), a)),
         }
     }
-    (keep > 0).then(|| candidate(keep))
+    Some(out)
 }
 fn point_of(value: &serde_json::Value) -> Option<(f64, f64)> {
     Some((value.get(0)?.as_f64()?, value.get(1)?.as_f64()?))

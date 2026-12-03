@@ -36,14 +36,18 @@ pub struct Ghost {
 }
 impl Ghost {
     /// "Filler “um,” · 0.4 s": what the cut took, in plain words.
-    pub fn title(&self) -> String {
-        let kind = match self.kind.as_str() {
+    /// "Pause", "Filler", "Retake", "Aside" or "Cut".
+    pub fn kind_name(&self) -> &'static str {
+        match self.kind.as_str() {
             "pause" => "Pause",
             "filler" => "Filler",
             "retake" => "Retake",
             "aside" => "Aside",
             _ => "Cut",
-        };
+        }
+    }
+    pub fn title(&self) -> String {
+        let kind = self.kind_name();
         let words = self.words.trim();
         let said = if words.is_empty() {
             String::new()
@@ -166,11 +170,16 @@ pub fn kind_color(kind: &str, t: &Tokens) -> u32 {
     t.strip(hue, StripState::Rest).bottom
 }
 
-/// An open ghost's least room, in points.
-const FOLD_LEAST: f64 = 12.;
+/// An open ghost's least room, in points: enough to read its kind ("Pause")
+/// on it, so a short cut never opens as a sliver that looks like a glitch.
+pub const FOLD_LEAST: f64 = 56.;
+/// The room a name keeps from a pin or an open ghost, in points.
+const NAME_GAP: f64 = 6.;
 const PIN_STEM: f64 = 2.;
 const PIN_HEAD: f64 = 7.;
 const MARK_DOT: f64 = 6.;
+/// An open ghost's glass, against the clip's: footage taken out.
+const GHOST_ALPHA: f64 = 0.55;
 
 fn clips(frame: &Frame) -> HashMap<&str, &Op> {
     frame
@@ -183,7 +192,16 @@ fn clips(frame: &Frame) -> HashMap<&str, &Op> {
 
 /// The width an open fold makes room for.
 pub fn fold_width(ghost: &Ghost, frame: &Frame) -> f64 {
-    (ghost.length * frame.viewport.pps).max(FOLD_LEAST)
+    room(ghost.length, frame.viewport.pps)
+}
+/// The room `length` seconds of removed media opens to at `pps`.
+pub fn room(length: f64, pps: f64) -> f64 {
+    (length * pps).max(FOLD_LEAST)
+}
+/// A line of text's width at `size` points, estimated (no text system here):
+/// generous, so what is said to fit does.
+pub fn text_width(text: &str, size: f64) -> f64 {
+    text.chars().count() as f64 * size * 0.62
 }
 
 /// Opens the timeline at ghost `g`'s join by the width it takes.
@@ -205,6 +223,25 @@ pub fn fold(frame: &mut Frame, x: f64, width: f64) {
     };
     let right = frame.viewport.width;
     for op in &mut frame.ops {
+        // A clip's name the join crosses is never split by the room: it ends
+        // before the join when it fits there, or else starts after the room.
+        if op.shape == "text"
+            && op.id.starts_with("clip-content:")
+            && op.bounds.x < x - 0.5
+            && op.bounds.x + op.bounds.width > x + 0.5
+        {
+            let need = text_width(op.text.as_deref().unwrap_or_default(), op.font_size);
+            let (left, right) = (op.bounds.x, op.bounds.x + op.bounds.width);
+            let before = x - NAME_GAP - left;
+            let after = right + width - (x + width + NAME_GAP);
+            if before >= need || before >= after {
+                op.bounds.width = before.max(0.);
+            } else {
+                op.bounds.x = x + width + NAME_GAP;
+                op.bounds.width = after.max(0.);
+            }
+            continue;
+        }
         // A label moves with what it names (its middle), never stretched.
         if op.shape == "text" {
             if op.bounds.x + op.bounds.width / 2. >= x {
@@ -316,6 +353,72 @@ pub fn join(frame: &mut Frame, seams: &[(String, String)]) {
     }
 }
 
+/// Where ghost `g`'s pin stands: its join, later by the room an open ghost
+/// before it made.
+fn pin_x(frame: &Frame, review: &Review, looking: &Looking, g: &Ghost) -> f64 {
+    let x = frame.viewport.x(g.time);
+    match looking.open.as_deref().and_then(|id| review.ghost(id)) {
+        Some(o) if o.id != g.id && g.time > o.time + 1e-6 => x + fold_width(o, frame),
+        _ => x,
+    }
+}
+
+/// Keeps every clip name clear of the pins on its strip: a name a pin
+/// crosses moves to the first stretch between pins it fits in whole (or
+/// else the widest, where it fades out). Pins never cross text. Run on the
+/// joined frame before any fold (`looking` as at rest), so a name stays put
+/// when a ghost opens.
+pub fn clear_names(frame: &mut Frame, review: &Review, looking: &Looking) {
+    if review.ghosts.is_empty() {
+        return;
+    }
+    let reach = PIN_HEAD / 2. + NAME_GAP;
+    // Each pin's x and the strip it stands on (its vertical extent).
+    let pins: Vec<(f64, f64, f64)> = {
+        let clips = clips(frame);
+        review
+            .ghosts
+            .iter()
+            .filter(|g| looking.open.as_deref() != Some(g.id.as_str()))
+            .filter_map(|g| {
+                let b = clips.get(g.layer.as_str())?.bounds;
+                Some((pin_x(frame, review, looking, g), b.y, b.y + b.height))
+            })
+            .collect()
+    };
+    for op in &mut frame.ops {
+        if op.shape != "text" || !op.id.starts_with("clip-content:") {
+            continue;
+        }
+        let b = op.bounds;
+        let (left, right) = (b.x, b.x + b.width);
+        let mut on: Vec<f64> = pins
+            .iter()
+            .filter(|(x, top, bottom)| {
+                *top < b.y + b.height && *bottom > b.y && *x + reach > left && *x - reach < right
+            })
+            .map(|p| p.0)
+            .collect();
+        if on.is_empty() {
+            continue;
+        }
+        on.sort_by(f64::total_cmp);
+        let mut spans = vec![];
+        let mut from = left;
+        for x in on {
+            spans.push((from, x - reach));
+            from = from.max(x + reach);
+        }
+        spans.push((from, right));
+        let need = text_width(op.text.as_deref().unwrap_or_default(), op.font_size);
+        let fits = spans.iter().find(|(a, b)| b - a >= need);
+        let widest = spans.iter().max_by(|x, y| (x.1 - x.0).total_cmp(&(y.1 - y.0)));
+        let Some(&(a, z)) = fits.or(widest) else { continue };
+        op.bounds.x = a;
+        op.bounds.width = (z - a).max(0.);
+    }
+}
+
 /// What the pointer has open: the ghost under it and the one a press opened
 /// (the frame is [`fold_at`] it).
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -335,7 +438,6 @@ pub fn ops(
     t: &Tokens,
 ) -> Vec<Op> {
     let clips = clips(frame);
-    let v = frame.viewport;
     let mut out = vec![];
     // Seams: a hairline of the strip's own light at each join.
     if tracks {
@@ -400,13 +502,7 @@ pub fn ops(
     for g in &review.ghosts {
         let Some(op) = clips.get(g.layer.as_str()) else { continue };
         let b = op.bounds;
-        let mut x = v.x(g.time);
-        if let Some(o) = opened
-            && o.id != g.id
-            && g.time > o.time + 1e-6
-        {
-            x += fold_width(o, frame);
-        }
+        let x = pin_x(frame, review, looking, g);
         let tint = kind_color(&g.kind, t);
         if opened.is_some_and(|o| o.id == g.id) {
             let w = fold_width(g, frame);
@@ -450,22 +546,37 @@ pub fn ops(
     out
 }
 
-/// The removed clip, ghosted in the room `r` opened for it: the strip's own
-/// glass, thin, a rim in the kind's colour and what was said.
+/// The removed clip, ghosted in the room `r` opened for it: the clip's own
+/// glass (its material, its grid) faded, so it reads as footage taken out;
+/// a rim in the kind's colour and what was said in the strip's pale light.
 fn slab(g: &Ghost, clip: &Op, r: Rect, tint: u32, t: &Tokens) -> Vec<Op> {
     let mut out = vec![];
     let radius = clip.radius.min(r.height / 2.);
-    // The clip's own glass, thinned: the footage that was there.
-    let material = t.strip(clip.color, StripState::Rest);
-    let mut body = Op::new(format!("ghost:{}", g.id), "clip", r, clip.color);
+    let mut body = clip.clone();
+    body.id = format!("ghost:{}", g.id);
+    body.bounds = r;
     body.radius = radius;
-    body.opacity = 0.36;
-    body.detail = json!({
-        "top": material.top, "bottom": material.bottom,
-        "ring": tint, "ringAlpha": 0.0, "ringWidth": 1.0,
-        "light": material.light.0, "lightAlpha": material.light.1 * 0.5,
-        "tooltip": g.title(),
-    });
+    body.opacity = clip.opacity * GHOST_ALPHA;
+    body.clip = None;
+    let d = &mut body.detail;
+    if let Some(o) = d.as_object_mut() {
+        o.remove("joined");
+        o.remove("selected");
+    }
+    d["stripEdges"] = json!([r.x, r.x + r.width]);
+    d["sourceEdges"] = json!([r.x, r.x + r.width]);
+    // Its own rim of light stays; the kind's ring is drawn over it.
+    d["ringAlpha"] = json!(0.0);
+    d["shadowAlpha"] = json!(0.0);
+    d["glowAlpha"] = json!(0.0);
+    // The ruler's grid runs on through it, as through the clip.
+    let step = d["gridStep"].as_f64().unwrap_or(0.);
+    if step > 0. {
+        let from = d["gridFrom"].as_f64().unwrap_or(r.x);
+        d["gridFrom"] = json!(from + ((r.x - from) / step).ceil() * step);
+    }
+    d["tooltip"] = json!(g.title());
+    d["cursor"] = json!("arrow");
     out.push(body);
     let mut rim = Op::new(format!("ghost-rim:{}", g.id), "ring", r, tint);
     rim.stroke = 1.;
@@ -480,21 +591,31 @@ fn slab(g: &Ghost, clip: &Op, r: Rect, tint: u32, t: &Tokens) -> Vec<Op> {
         ring.decorative = true;
         out.push(ring);
     }
-    let inset = 6.;
-    if r.width > 3. * inset {
+    // What was said, or else the kind; at least the kind ("Pause") when the
+    // words would only show a letter or two.
+    let inset = 8.;
+    let size = t.typography.minimum as f64;
+    let room = r.width - 2. * inset;
+    let words = g.words.trim();
+    let kind = g.kind_name();
+    let said = if words.is_empty() { g.title() } else { format!("“{words}”") };
+    let label = if room >= text_width(&said, size).min(96.) {
+        said
+    } else {
+        kind.to_owned()
+    };
+    // Words fade out at the slab's end; the kind needs room to read.
+    if room >= text_width(kind, size) * 0.6 {
+        let light = clip.detail["light"].as_u64().map_or(t.colors.text, |c| c as u32);
         let mut text = Op::new(
             format!("ghost-text:{}", g.id),
             "text",
-            Rect::new(r.x + inset, r.y, r.width - 2. * inset, r.height),
-            t.colors.text,
+            Rect::new(r.x + inset, r.y, room, r.height),
+            light,
         );
-        let words = g.words.trim();
-        text.text = Some(if words.is_empty() {
-            g.title()
-        } else {
-            format!("“{words}”")
-        });
-        text.font_size = t.typography.minimum as f64;
+        text.text = Some(label);
+        text.font_size = size;
+        text.opacity = 0.9;
         text.detail = json!({"truncate": "tail"});
         text.decorative = true;
         out.push(text);
@@ -642,6 +763,63 @@ mod tests {
         let later = ops.iter().find(|o| o.id == "ghost:cut2").unwrap();
         assert!((later.bounds.x + later.bounds.width / 2. - 780.).abs() < 1e-9, "a later pin moves with the room");
         assert_eq!(hit(&ops, 450., slab.bounds.y + 4.).map(|h| h.0), Some(Step::Ghost("cut1".into())));
+    }
+
+    fn name(f: &Frame, id: &str) -> Rect {
+        f.ops.iter().find(|o| o.id == format!("clip-content:{id}")).unwrap().bounds
+    }
+
+    #[test]
+    fn a_pin_never_crosses_a_name() {
+        let (mut f, _) = frame();
+        let mut r = review();
+        join(&mut f, &r.seams);
+        let before = name(&f, "A");
+        assert!(before.x < 400. && before.x + before.width > 400., "the run's name crosses the join's pin");
+        // Room before the pin: the name ends before it.
+        clear_names(&mut f, &r, &Looking::default());
+        let a = name(&f, "A");
+        assert_eq!(a.x, before.x);
+        assert!(a.x + a.width <= 400. - PIN_HEAD / 2., "{a:?}");
+        // A pin just inside the name's start: it moves past the pin.
+        let (mut f, _) = frame();
+        join(&mut f, &r.seams);
+        r.ghosts.push(Ghost { id: "cut0".into(), layer: "A".into(), time: 0.3, length: 0.2, ..Default::default() });
+        clear_names(&mut f, &r, &Looking::default());
+        let a = name(&f, "A");
+        assert!(a.x >= 230. + PIN_HEAD / 2., "after the pin: {a:?}");
+        assert!(a.x + a.width <= 400. - PIN_HEAD / 2., "and before the next: {a:?}");
+        // A name no pin crosses is left as drawn.
+        let c = name(&f, "C");
+        let (g, _) = frame();
+        assert_eq!(c, name(&g, "C"));
+    }
+
+    #[test]
+    fn a_short_ghost_opens_readable_and_never_splits_a_name() {
+        let (mut f, t) = frame();
+        let mut r = review();
+        r.ghosts = vec![Ghost { id: "short".into(), layer: "A".into(), time: 0.4, length: 0.05, kind: "pause".into(), ..Default::default() }];
+        join(&mut f, &r.seams);
+        let piece = f.ops.iter().find(|o| o.id == "clip:A").unwrap().clone();
+        clear_names(&mut f, &r, &Looking::default());
+        fold_at(&mut f, &r.ghosts[0]);
+        let open = Looking { hover: None, open: Some("short".into()) };
+        let ops = ops(&f, &r, &open, true, &t);
+        let slab = ops.iter().find(|o| o.id == "ghost:short").unwrap();
+        assert_eq!((slab.bounds.x, slab.bounds.width), (240., FOLD_LEAST), "a 5 pt cut opens readable");
+        let text = ops.iter().find(|o| o.id == "ghost-text:short").unwrap();
+        assert_eq!(text.text.as_deref(), Some("Pause"));
+        // The name the room crossed starts after it, whole.
+        let a = name(&f, "A");
+        assert!(a.x >= 240. + FOLD_LEAST, "{a:?}");
+        // The removed clip is the clip's own glass, faded.
+        assert_eq!(slab.shape, "clip");
+        assert_eq!(slab.detail["top"], piece.detail["top"]);
+        assert_eq!(slab.detail["bottom"], piece.detail["bottom"]);
+        assert!((slab.opacity - piece.opacity * GHOST_ALPHA).abs() < 1e-9);
+        assert_eq!(slab.detail["stripEdges"], json!([240., 240. + FOLD_LEAST]));
+        assert!(slab.detail["joined"].is_null(), "its own rounded ends");
     }
 
     #[test]

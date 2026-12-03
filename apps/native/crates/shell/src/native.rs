@@ -3153,7 +3153,7 @@ const TOOLBAR_GLYPH: f64 = 1.4;
 /// Export uses a smaller semibold SF Symbol to match the vendored glyphs.
 /// The filled version closes into a block on the accent button at 1x.
 const SF_AMONG_GLYPHS: f64 = 12.5;
-fn toolbar_symbol(s: &str, label: &str, t: &Tokens) -> Retained<NSImage> {
+pub(crate) fn toolbar_symbol(s: &str, label: &str, t: &Tokens) -> Retained<NSImage> {
     if let Some(glyph) = crate::icons::glyph(s) {
         let points = t.metrics.symbol_toolbar as f64;
         let points = if glyph.size == 1. { points * TOOLBAR_GLYPH } else { points };

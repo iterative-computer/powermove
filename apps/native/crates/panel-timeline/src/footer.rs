@@ -25,6 +25,9 @@ pub struct Layout {
     pub rows_top: f64,
     pub scroll_y: f64,
     pub content_height: f64,
+    /// A band at the bar's top that something docks in (the change bar while
+    /// an agent's run waits for review): the controls sit under it.
+    pub dock: f64,
 }
 /// A part of the bar the pointer can be over or hold.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -64,7 +67,7 @@ impl Layout {
         t.metrics.inset as f64
     }
     fn middle(self) -> f64 {
-        self.top + self.height / 2.
+        self.top + self.dock + (self.height - self.dock) / 2.
     }
     /// The zoom slider's track: from, to.
     fn zoom_track(self, t: &Tokens) -> Option<(f64, f64)> {
@@ -161,6 +164,9 @@ impl Layout {
             } else {
                 Part::RowsTrack
             });
+        }
+        if y < self.top + self.dock {
+            return None;
         }
         if x >= self.layer_column {
             let (from, length) = self.time_thumb(t)?;
@@ -339,6 +345,7 @@ mod tests {
             rows_top: 24.,
             scroll_y: 120.,
             content_height: 2400.,
+            dock: 0.,
         }
     }
     #[test]
@@ -445,6 +452,21 @@ mod tests {
             Some(Part::RowsTrack)
         );
         assert_eq!(l.hit(l.width - 40., from + 2., &t), None);
+    }
+    #[test]
+    fn a_docked_band_sits_over_the_controls_and_takes_no_input() {
+        let t = Tokens::new(pm_design::Scheme::Dark, pm_design::Accessibility::default());
+        let plain = layout();
+        let mut docked = plain;
+        docked.height += 60.;
+        docked.dock = 60.;
+        let knob = |l: Layout| l.ops(None, &t).into_iter().find(|o| o.id == "zoom-knob").unwrap().bounds;
+        assert_eq!(knob(docked).y, knob(plain).y + 60., "the controls keep the bar's foot");
+        let ground = docked.ops(None, &t).into_iter().find(|o| o.id == "footer").unwrap().bounds;
+        assert_eq!((ground.y, ground.height), (docked.top, docked.height), "the band is bottom chrome");
+        let (from, _) = docked.time_thumb(&t).unwrap();
+        assert_eq!(docked.hit(from + 2., docked.top + 30., &t), None);
+        assert_eq!(docked.hit(from + 2., docked.top + 72., &t), Some(Part::Time));
     }
     #[test]
     fn a_narrow_layer_column_gives_up_the_zoom_slider() {
