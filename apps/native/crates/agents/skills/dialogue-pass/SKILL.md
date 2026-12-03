@@ -24,7 +24,7 @@ Cuts only. Keep what the speaker meant and the order they said it in. Music, gra
 - A pause of about 1 s or more with nothing happening is dead air: bring it down to the beat. Keep a longer pause only where it earns it (a beat before a reveal, a laugh, a result appearing on screen).
 - The speaker's own short pauses (under about 0.3 s) are how they talk: leave them.
 - Leave about 0.05 s of room tone after the last kept word and 0.05 s before the next, so no word is clipped.
-- Don't leave a piece under about 1 s stranded between two cuts: it plays as a stutter. Tighten folds one for you (`minPiece: 1`, the default): the pause trim beside it stays out, so the piece joins its neighbour (`folded` lists them).
+- Don't leave a piece under about 1 s stranded between two cuts: it plays as a stutter. Tighten folds one for you (`minPiece: 1`, the default): the pause trim beside it stays out, so the piece joins its neighbour; with no pause to keep and no word worth keeping in it (a stranded "Like"), it goes with the cut beside it (`folded` lists both).
 - A breath at a join goes whole or stays whole, never half (`breaths: "take"`, the default; `"keep"` for a slower read).
 
 ## How
@@ -33,7 +33,7 @@ Cuts only. Keep what the speaker meant and the order they said it in. Music, gra
 - A retake: cut the earlier deliveries the dialogue read lists (`fromWord` to the word before the next delivery); the last one plays. A group with `confidence: "low"` is a repeat that may be deliberate (a clarification, emphasis): read the sentence and cut it only if it is a stumble, with `check: "unsure"`.
 - When you can't tell a deliberate rephrase from a stumble, cut it with `check: "unsure"` so it lands under Needs review; a taste call gets `check: "creative"`.
 - Every cut is recorded for the person's review: they keep it or put it back (`pm.cuts.list()`, `pm.cuts.restore(id)`).
-- What tighten couldn't place safely comes back in `review` with each edge's nearest quiet (`edges[].quietNow`, composition time now) and `options`: cut exactly at the lowest point between the words (`now`, with its dB), or take the word the filler runs into too (`cut`, e.g. "but um" when "but" is disposable). Settle each one, or leave it and say so. A cut that still plays a word it named says so (`keptWords`).
+- What tighten couldn't place safely comes back in `review` with each edge's nearest quiet (`edges[].quietNow`, composition time now) and `options`: cut exactly at the lowest point between the words (`now`, with its dB), or take the word the filler runs into too (`cut`, e.g. "but um" when "but" is disposable). Settle each one, or leave it and say so. A cut that still plays a word it named says so (`keptWords`, and whether it sounds at all: a word timed onto its neighbour's quiet tail plays nothing). An option with no clean edge isn't offered: the review says so plainly.
 - Read your result as heard: `pm.timeline.transcript()` gives the edit's words in playback order.
 - A range in seconds (a sound no word explains) goes through `pm.timeline.cut(clip, ranges, { words })`, described the same way. To take out a stretch exactly and close up, `pm.timeline.rippleDelete({ start, end, kind, reason })`; the composition shortens with it. Don't rebuild cuts from split, remove and move.
 
@@ -41,5 +41,5 @@ Cuts only. Keep what the speaker meant and the order they said it in. Music, gra
 - `pm.review()`: no cut inside a word, no flash frames, the composition ends where the content ends. Its `joins` are every join as heard: the pause across it, a word an edge cuts into, a word played twice. Fix any join with problems.
 - Read the transcript of the result: every sentence whole, no stray word, questions still meet their answers.
 - `pm.look.frames` at a few joins; listen to any join you doubt.
-- Finish with `pm.review({ listen: true })` and fix any clipped or doubled joins: it renders each join, hears it again and says which word sounds clipped, doubled or garbled.
+- Finish with `pm.review({ listen: true })` and fix any clipped or doubled joins: it renders each join, hears it again and says which word sounds clipped, doubled or garbled. Nudge one cut's edge with `pm.cuts.adjust(id, { outEdge, inEdge, leave })` (no restore and redo); `pm.timeline.toComposition(sourceTime)` and `toSource(time)` map times through the cuts.
 - Report: seconds removed, cuts by kind, the longest pause left and why.

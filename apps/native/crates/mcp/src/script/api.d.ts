@@ -156,8 +156,8 @@ declare namespace pm {
     function record(cut: HandCut): Promise<CutId>;
     /** Put one cut back as its own Undo step: its media returns and everything after it opens up. */
     function restore(id: CutId): Promise<Restored>;
-    /** Nudge one cut's edges in place, without restoring and cutting again yourself: `outEdge` moves where the piece before it ends, `inEdge` where the piece after it begins (seconds, + is later in the media, within ±1 s); `leave` sets the air at the join (half each side of the words the cut sits between). The new edges go through the cut gate as tighten's do (`exact: true` cuts where asked); held, the cut stays as it was (`adjusted: false`, with why). Part of the script's one Undo step. Returns the new cut id. */
-    function adjust(id: CutId, change: { outEdge?: Seconds; inEdge?: Seconds; leave?: Seconds; exact?: boolean }): Promise<CutAdjusted>;
+    /** Nudge a cut's edges in place: `outEdge` moves where the piece before it ends, `inEdge` where the next begins (seconds, + later in the media, ±1 s); `leave` sets the join's air. Through the cut gate (`exact` cuts as asked); held, the cut stays (`adjusted: false`, why). */
+    function adjust(id: CutId, c: CutChange): Promise<CutAdjusted>;
   }
   namespace timeline {
     /** Lay takes end to end from `at` (default 0): each is a media asset from `in` to `out` (source seconds; default the whole file), fitted to the frame. gaps "close" (default) or seconds between takes. The composition grows to fit. Returns the clips in order. */
@@ -170,10 +170,10 @@ declare namespace pm {
     function cut(clip: LayerId, ranges: readonly CutRange[], options?: CutOptions): Promise<CutResult>;
     /** The call for "clean this up" on talking footage: dead air, fillers, restarts, asides, by words (one Undo); the dialogue-pass skill (pm.skills.read("dialogue-pass")) is how to choose them. `cuts` name words to drop by index into the dialogue read's words (pm.media.understand(…, { dialogue: true }).dialogue.words; from..to inclusive, with a kind and a one-line reason); `pauses` name the word a pause follows and the air to `leave`. Without one, dead air of `deadAir` (1 s) or more comes down to `leave` (0.10 s inside a sentence, 0.15 s between); shorter pauses are the speaker's rhythm and stay. Every edge goes through the cut gate, the same as cut()'s: onto measured quiet or the local room tone (snapped at most 0.12 s), or the deepest dip where words run together, crossfaded; a restart said on the same word with no quiet between ("that that") is joined on that word where the two deliveries match on their sound (`sameWord`); one it can't place safely comes back in `review` with the nearest quiet either side; `exact: true` (on a cut or for all) cuts where asked and reports the level at each edge. Cuts that meet keep their own kinds and reasons (`parts`). Cuts only: `punchIn` adds an alternating punch-in on jump cuts when asked for (pass `shots` so real shot changes aren't jumps). Returns every cut with its kind, reason and words; each is recorded for the person's review (pm.cuts). Check the joins with pm.review(). */
     function tighten(clip: LayerId, options?: TightenOptions): Promise<TightenResult>; // choose its cuts with pm.skills.read("dialogue-pass")
-    /** Where a moment of the media (source seconds) plays in the composition now, after any number of cuts; null when it was cut. Name a clip (or any piece of it) when several media files play. */
-    function toComposition(sourceTime: Seconds, clip?: LayerId): Seconds | null;
-    /** Which media moment plays at a composition time (the picture's when picture and sound play): source seconds, the clip and its media; null over a gap. */
-    function toSource(time: Seconds): { source: Seconds; clip: LayerId; media: MediaId } | null;
+    /** Where a media moment (source seconds) plays now, through any cuts; null when cut. Name a clip when several media play. */
+    function toComposition(t: Seconds, clip?: LayerId): Seconds | null;
+    /** The media moment playing at a composition time; null over a gap. */
+    function toSource(t: Seconds): SourceAt | null;
     /** The edit as heard: every word the composition's clips play, in playback order, with composition times, the dialogue read's word index and source seconds. Read your result like a viewer hears it. */
     function transcript(options?: { composition?: CompositionId }): Promise<EditTranscript>;
     /** Delete composition time [start, end] exactly (no snapping): the clip playing there is cut, everything after closes up, the composition shortens with it, and the cut is recorded with its kind and reason. Returns the level at each edge (`edges`). */
@@ -191,9 +191,9 @@ declare namespace pm {
     /** Place an imported asset as a new clip fitted to the composition (scale 100 = the whole picture, letterboxed when its shape differs; pm.layers.reframe fills the frame); returns its layer. */
     function insert(asset: MediaId, options?: { at?: Seconds; sourceIn?: Seconds; duration?: Seconds }): Promise<LayerId>;
     /** Move clips: `at` places the earliest start, `delta` shifts them (on whole frames, or exactly onto another clip's edge within half a frame). */
-    function move(clips: LayerId | readonly LayerId[], to: { at: Seconds } | { delta: Seconds }): Promise<void>;
+    function move(clips: LayerId | readonly LayerId[], to: Place): Promise<void>;
     /** Duplicate clips at a time or offset; returns the copies in order. */
-    function duplicate(clips: readonly LayerId[], to: { at: Seconds } | { delta: Seconds }): Promise<LayerId[]>;
+    function duplicate(clips: readonly LayerId[], to: Place): Promise<LayerId[]>;
     /** Lay clips end to end in the given order from `at` (gap < 0 overlaps). */
     function sequence(clips: readonly LayerId[], options: { at: Seconds; gap?: Seconds }): Promise<void>;
     /** Align clips' starts or ends to a time. */
@@ -715,6 +715,10 @@ interface CutOptions { words?: readonly Word[]; kind?: CutKind; reason?: string;
 /** A cut put back: its seconds return at `at`; joined: the pieces either side are one clip again. */
 /** A clip's edges after a trim; clamped: an edge stopped at what the media holds (note says where). */
 interface Trimmed { start: Seconds; end: Seconds; clamped?: true; note?: string }
+/** Where clips go: a time, or by how much. */
+type Place = { at: Seconds } | { delta: Seconds };
+interface CutChange { outEdge?: Seconds; inEdge?: Seconds; leave?: Seconds; exact?: boolean }
+interface SourceAt { source: Seconds; clip: LayerId; media: MediaId }
 interface CutAdjusted { adjusted: boolean; id: CutId | null; /** the removed media now (source seconds) */ source: [Seconds, Seconds]; was?: [Seconds, Seconds]; at?: Seconds; seconds?: Seconds; left?: Seconds; snapped?: JsonObject[]; edges?: JsonObject[]; duration?: Seconds | null; why?: string; held?: JsonObject[] }
 interface Restored { restored: CutId; seconds: Seconds; at: Seconds; clip: LayerId | null; joined: boolean; duration: Seconds }
 /** parts: what one cut removed when ranges of several kinds met (each its own kind, reason and words). */
