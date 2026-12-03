@@ -219,8 +219,8 @@ pub fn joins(
                 confidence: w.confidence,
             })
             .collect();
-        let here: Vec<&Played> = played.iter().filter(|w| w.said.start < b && w.said.end > a).collect();
-        let expected: Vec<Said> = here
+        let mut here: Vec<&Played> = played.iter().filter(|w| w.said.start < b && w.said.end > a).collect();
+        let mut expected: Vec<Said> = here
             .iter()
             .map(|w| Said {
                 start: w.said.start - a,
@@ -228,6 +228,7 @@ pub fn joins(
                 ..w.said.clone()
             })
             .collect();
+        let mut unplaced: Vec<String> = vec![];
         let mut fits = vec![None; expected.len()];
         let mut reference: Vec<Option<LetterFit>> = vec![None; expected.len()];
         if let Some(aligner) = &aligner {
@@ -239,7 +240,8 @@ pub fn joins(
             // recording, uncut: a speaker's own soft edge is not the cut's.
             for (i, w) in here.iter().enumerate() {
                 let near = expected[i].end >= at - l::NEAR_CUT && expected[i].start <= at + l::NEAR_CUT;
-                let suspect = fits[i].is_none_or(|f| f.head < l::LOW || f.tail < l::LOW || f.score < l::GARBLED);
+                let weak = if expected[i].kept < l::HALF_KEPT { l::SOFT } else { l::LOW };
+                let suspect = fits[i].is_none_or(|f| f.head < weak || f.tail < weak || f.score < l::GARBLED);
                 if !near || !suspect || fits[i].is_none() {
                     continue;
                 }
@@ -247,6 +249,24 @@ pub fn joins(
                 if let Some(pcm) = crate::dialogue::pcm(&w.path, from, w.source.1 + CONTEXT) {
                     reference[i] = align::letter_fits(&aligner.emissions(&pcm), &[w.said.text.as_str()])[0];
                 }
+            }
+            // A word nobody hears that doesn't sound like itself in its own
+            // recording either has the wrong times in the transcript: it
+            // can't be expected here, and forcing it would push its
+            // neighbours.
+            let said = |i: usize| heard.iter().any(|h| p::token(&h.text) == p::token(&expected[i].text));
+            let misplaced: Vec<usize> = (0..expected.len())
+                .filter(|&i| reference[i].is_some_and(|r| r.score < l::LOW) && !said(i))
+                .collect();
+            if !misplaced.is_empty() {
+                unplaced = misplaced.iter().map(|&i| expected[i].text.clone()).collect();
+                for &i in misplaced.iter().rev() {
+                    expected.remove(i);
+                    here.remove(i);
+                    reference.remove(i);
+                }
+                let texts: Vec<&str> = expected.iter().map(|w| w.text.as_str()).collect();
+                fits = align::letter_fits(&em, &texts);
             }
         }
         let audio = &join["audio"];
@@ -273,6 +293,9 @@ pub fn joins(
             clicks: &clicks,
         });
         v["window"] = json!([r2(a), r2(b)]);
+        if !unplaced.is_empty() {
+            v["unplaced"] = json!(unplaced);
+        }
         let verdict = v["verdict"].as_str().unwrap_or("clean").to_owned();
         *counts.entry(verdict.split(':').next().unwrap_or("clean").to_owned()).or_default() += 1;
         if verdict != "clean" {
