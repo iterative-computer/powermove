@@ -918,7 +918,7 @@
         placed.push({ ...p, a, b, near });
       }
       const base = { removed: 0, cuts: 0, clips: [clipId], duration: call("get_timeline", { limit: 1 }).duration ?? 0, ranges: [], review, shortest: fmt(s.duration), jumps: [], punchedIn: [], littleDeadSpace: true };
-      const keptNote = shorter.length ? ` ${shorter.length} shorter pause${shorter.length === 1 ? "" : "s"} (under ${deadAir} s, ${sec(shorter.reduce((n, g) => n + g, 0))} s) are the speaker's rhythm and stay.` : "";
+      const keptNote = shorter.length ? ` ${shorter.length} shorter pause${shorter.length === 1 ? "" : "s"} (under ${deadAir} s, ${sec(shorter.reduce((n, g) => n + g, 0))} s) ${shorter.length === 1 ? "is the speaker's rhythm and stays" : "are the speaker's rhythm and stay"}.` : "";
       const reviewNote = review.length ? ` ${review.length} join${review.length === 1 ? " needs" : "s need"} review (see review).` : "";
       if (!words.length) return { ...base, summary: `${s.name} has no speech, so nothing was tightened.${audioNote}` };
       if (!placed.length) return { ...base, summary: `There was little dead space: nothing was cut.${keptNote}${reviewNote}${audioNote}` };
