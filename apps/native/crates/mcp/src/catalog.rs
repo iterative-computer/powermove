@@ -93,13 +93,13 @@ pub fn catalog() -> &'static Value {
                     "type":"integer","minimum":1,"maximum":12,
                     "description":"Most words a cue shows. Default: 3 for the pop style, else as many as fit two lines."
                 }));
+                properties.insert("fromEdit".into(), serde_json::json!({
+                    "type":"boolean",
+                    "description":"Caption the edit as it plays: every piece's kept words from its media's dialogue read, in composition time, without transcribing (layerIds not needed). Cuts made since need no remapping."
+                }));
                 properties.insert("replace".into(), serde_json::json!({
                     "type":"object","additionalProperties":{"type":"string","maxLength":80},
                     "description":"Misheard words or phrases (matched case- and punctuation-insensitively) and what was said, e.g. {\"power move\":\"Powermove\"}. A phrase becomes one word spanning the words it replaced."
-                }));
-                properties.insert("fromWords".into(), serde_json::json!({
-                    "type":"boolean",
-                    "description":"Time cues to the media's kept dialogue read (its aligned words) only: never transcribe; refused when a clip's media has none yet."
                 }));
             }
             if tool["name"] == "sample_media_frames" {

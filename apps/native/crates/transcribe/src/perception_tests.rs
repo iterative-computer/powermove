@@ -764,7 +764,7 @@ fn an_edge_never_moves_past_the_words_its_cut_names() {
         Placed::Snapped { to, .. } => assert!(to > 1.56, "{to}"),
         other => panic!("{other:?}"),
     }
-    match place_edge_within(&c, 1.5, true, Some(1.5)) {
+    match place_edge_within(&c, 1.5, true, Some(1.5), None) {
         Placed::Snapped { to, .. } | Placed::Tight { to, .. } => assert!(to <= 1.5 + NAMED_SLACK + 1e-6, "{to}"),
         Placed::Held { quiet_after, .. } => assert!(quiet_after.is_some_and(|t| t > 1.56), "{quiet_after:?}"),
         Placed::Kept => panic!("an edge in sounding words is never kept"),
@@ -775,7 +775,7 @@ fn an_edge_never_moves_past_the_words_its_cut_names() {
     let (levels, _, quiet) = read(&pcm);
     let words = [w("crazy", 1.0, 1.5), w("um", 1.5, 1.56)];
     let c = clip(&words, &levels, &quiet, &same);
-    match place_edge_within(&c, 1.49, true, Some(1.5)) {
+    match place_edge_within(&c, 1.49, true, Some(1.5), None) {
         Placed::Snapped { to, .. } => assert!(to > 1.5 && to < 1.6, "{to}"),
         other => panic!("{other:?}"),
     }
@@ -809,4 +809,57 @@ fn a_breath_is_found_around_a_moment() {
     assert_eq!(breath_around(&levels, &room, &words, 1.21), Some((a, b)));
     assert_eq!(breath_around(&levels, &room, &words, 0.75), None);
     assert_eq!(breath_around(&levels, &room, &words, 2.6), None);
+}
+
+/// A word's own low point is not the room: on a noisy floor, "people" has a
+/// 60 ms stretch down at the street's level (a stop's closure) a frame or
+/// three before the cut, where it runs into "are". The edge where the
+/// piece ends never snaps back into "people" onto that dip (w222: a reel
+/// clipped "people" that way).
+#[test]
+fn a_room_tone_snap_never_lands_inside_the_word_it_keeps() {
+    let n = (3. * RATE) as usize;
+    let mut seed = 9u32;
+    let pcm: Vec<f32> = (0..n)
+        .map(|k| {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
+            let t = k as f64 / RATE;
+            let amp = if (0.3..2.8).contains(&t) { 0.04 } else { 0.0008 };
+            let noise = (f64::from((seed >> 9) & 0xffff) / 32768. - 1.) * amp;
+            let voiced = ((1.6..2.1).contains(&t) && !(1.98..2.04).contains(&t)) || (2.12..2.3).contains(&t);
+            let v = if voiced { 0.3 * (2. * std::f64::consts::PI * 140. * t).sin() } else { 0. };
+            (noise + v) as f32
+        })
+        .collect();
+    let (levels, _, quiet) = read(&pcm);
+    let words = [w("people", 1.6, 2.1), w("are", 2.12, 2.3)];
+    let same = |t: f64| t;
+    let c = clip(&words, &levels, &quiet, &same);
+    // The dip is room tone by the measure (the street after "are" sets it),
+    // three frames before the edge.
+    assert!(c.room_tone(2.1, &[2.0]).is_some(), "the dip reads as the room");
+    match place_edge(&c, 2.1, true) {
+        Placed::Snapped { to, .. } | Placed::Tight { to, .. } => {
+            assert!(!(1.62..2.08).contains(&to), "{to} is inside \"people\"")
+        }
+        Placed::Held { .. } => {}
+        Placed::Kept => panic!("the edge sits where the words run together"),
+    }
+}
+
+/// An applied edge inside a word that sounds, which the cut doesn't take
+/// whole, splits it; on quiet, or inside a word the cut takes, it doesn't.
+#[test]
+fn an_edge_splits_a_word_only_while_it_sounds_and_stays() {
+    let pcm = sound(3., &[(1.0, 1.5, "voice"), (1.8, 2.3, "voice")]);
+    let (levels, _, quiet) = read(&pcm);
+    let words = [w("select", 1.0, 1.5), w("few", 1.8, 2.3)];
+    let same = |t: f64| t;
+    let c = clip(&words, &levels, &quiet, &same);
+    // A pause cut 1.45–1.85 reaches into both words.
+    assert_eq!(splits_word(&c, 1.45, (1.45, 1.85)).map(|w| w.text.as_str()), Some("select"));
+    assert_eq!(splits_word(&c, 1.85, (1.45, 1.85)).map(|w| w.text.as_str()), Some("few"));
+    // In the gap, on quiet: fine. Inside a word the cut takes whole: fine.
+    assert!(splits_word(&c, 1.6, (1.6, 1.75)).is_none());
+    assert!(splits_word(&c, 1.2, (0.95, 1.55)).is_none());
 }

@@ -1422,3 +1422,71 @@ fn jump_cuts_are_the_seams_where_the_picture_moves() {
     assert_eq!(moved.len(), 2, "{moved:?}");
     assert!(moved[0]["message"].as_str().unwrap().contains("picture moves"), "{moved:?}");
 }
+
+/// Captions the edit as it plays: generate with fromEdit asks for the kept
+/// words of every piece (no clips, nothing to transcribe) and the cues land
+/// as one captions layer; replace and maxWords go along.
+struct Captioner {
+    asked: Mutex<Vec<Value>>,
+}
+impl pm_mcp::services::Speech for Captioner {
+    fn transcribe(&self, _: &pm_mcp::services::FrozenProject, _: &Value) -> pm_mcp::Result<Value> {
+        Err(pm_mcp::Error::invalid("no transcription in this test"))
+    }
+    fn captions(&self, _: &pm_mcp::services::FrozenProject, args: &Value, _: u32) -> pm_mcp::Result<Value> {
+        self.asked.lock().unwrap().push(args.clone());
+        Ok(json!({"status":"done","cues":1,"language":null,"command":{"type":"add_captions","id":"Lcaps","name":"Captions","from":0,
+            "cues":[{"id":"cue1","start":0.5,"end":1.2,"text":"Do you know"}]}}))
+    }
+    fn words(&self, _: &pm_mcp::services::FrozenProject, _: Option<&str>, _: &str) -> Option<Vec<(f64, f64)>> {
+        None
+    }
+}
+#[test]
+fn captions_from_the_edit_need_no_clips_or_remapping() {
+    let f = Fixture::new();
+    let speech = Arc::new(Captioner { asked: Mutex::new(vec![]) });
+    f.host.lock().unwrap().speech = Some(speech.clone());
+    let r = f.script(
+        &json!([]),
+        "return await pm.captions.generate([], { fromEdit: true, style: \"pop\", maxWords: 3, replace: { \"power move\": \"Powermove\" } });",
+    );
+    assert_eq!(r["layer"], "Lcaps", "{r}");
+    let asked = speech.asked.lock().unwrap()[0].clone();
+    assert_eq!(asked["fromEdit"], true, "{asked}");
+    assert!(asked.get("layerIds").is_none(), "{asked}");
+    assert_eq!(asked["maxWords"], 3, "{asked}");
+    assert_eq!(asked["replace"]["power move"], "Powermove", "{asked}");
+    assert!(f.layers().iter().any(|l| l["id"] == "Lcaps" && l["type"] == "captions"));
+}
+
+/// With the dialogue read's words, a gap under deadAir is never cut as a
+/// pause, even where the measured sound sits inside the words' timing (a
+/// music bed or a soft tail): those words are not shrunk to it. Each note
+/// tells the gate the kept words either side.
+#[test]
+fn a_gap_under_dead_air_is_never_cut_by_the_dialogue_words() {
+    // The voice sounds 0.12 s inside each word's timing: shrunk to it, the
+    // 0.5 s gap after "people." would read as 0.74 s.
+    let voice: Vec<(f64, f64, f32)> = talk()
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|w| (num(&w["start"]) + 0.12, num(&w["end"]) - 0.12, -20.))
+        .collect();
+    let f = measured(Heard { voice });
+    f.host.lock().unwrap().speech = Some(Arc::new(Dialogue { transcript: talk(), read: talk(), gaps: json!([]) }));
+    let r = f.script(&json!([]), "return await pm.timeline.tighten(pm.ids.layer(\"clip\"), { deadAir: 0.55, minPiece: false });");
+    assert!(!ranges(&r).iter().any(|c| c["before"].as_str().is_some_and(|b| b.ends_with("people."))), "{r}");
+    // The 1.5 s gap after "am?" is cut, by the read's own word edges.
+    let first = ranges(&r).into_iter().find(|c| c["before"].as_str().is_some_and(|b| b.ends_with("am?"))).expect("1.5 s gap cut");
+    assert!(num(&first["source"][0]) >= 2.5 - 1e-6 && num(&first["source"][1]) <= 4.0 + 1e-6, "{first}");
+    // The gate hears where the kept words end and start.
+    let f = Fixture::new();
+    let gate = Arc::new(Gate { notes: Mutex::new(vec![]), hold: true });
+    f.host.lock().unwrap().speech = Some(gate.clone());
+    f.script(&talk(), "return await pm.timeline.tighten(pm.ids.layer(\"clip\"), { transcript: { words }, deadAir: false, cuts: [{ from: 12, to: 12, kind: \"filler\", reason: \"is\" }] });");
+    let notes = gate.notes.lock().unwrap()[0].clone();
+    // "It" ends at source 6.55 (composition 6.05), "simple." starts at 6.80 (6.30).
+    assert!((num(&notes[0]["keep"][0]) - 6.05).abs() < 1e-6 && (num(&notes[0]["keep"][1]) - 6.3).abs() < 1e-6, "{notes}");
+}

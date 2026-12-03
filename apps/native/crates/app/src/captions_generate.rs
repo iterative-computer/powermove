@@ -195,9 +195,6 @@ fn words(transcript: &transcription::Transcript) -> Vec<CaptionWord> {
 pub struct Wording {
     pub max_words: usize,
     pub replace: Vec<(String, String)>,
-    /// Only the file's kept dialogue read (its aligned words): never
-    /// transcribe, and say so when a clip's media has none.
-    pub words_only: bool,
 }
 #[derive(Clone)]
 pub enum Outcome {
@@ -275,12 +272,6 @@ pub fn generate(
             progress((i as f64 + 1.) / targets.len() as f64);
             continue;
         }
-        if wording.words_only {
-            return Err(Failure::Failed(format!(
-                "“{}” has no dialogue read yet: run pm.media.understand(asset, {{ dialogue: true }}) first, or use captions.generate, which transcribes.",
-                target.name
-            )));
-        }
         let total = targets.len() as f64;
         let report = progress.clone();
         let transcript = transcripts.transcribe(
@@ -326,6 +317,83 @@ pub fn generate(
         cues: serde_json::to_value(&cues).unwrap_or_default(),
         language,
         name,
+    })
+}
+
+/// Captions from the edit as it plays: every audio and video piece of the
+/// composition, the words of its media's kept dialogue read whose middle
+/// plays in it (the same words pm.timeline.transcript and the cuts use),
+/// each once when picture and sound play it together. No transcription:
+/// a piece whose media has no dialogue read yet is an error that says so.
+pub fn from_edit(
+    published: &Published,
+    comp: &Value,
+    comp_id: &str,
+    profile: &Path,
+    wording: &Wording,
+) -> Result<Outcome, Failure> {
+    let ids: Vec<String> = comp["layers"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|l| l["enabled"] != false && l["hidden"] != true)
+        .filter_map(|l| l["id"].as_str().map(str::to_owned))
+        .collect();
+    let mut targets = targets(comp, &ids);
+    for t in &mut targets {
+        t.comp = Some(comp_id.to_owned());
+    }
+    let originals = originals(published, profile);
+    let mut heard: Vec<CaptionWord> = vec![];
+    for target in &targets {
+        let clip = clip_timing(published, target)?;
+        let [start, end] = clip.visible_source_range();
+        let path = originals.get(&target.asset).cloned().ok_or_else(|| {
+            Failure::Failed(format!("The media of “{}” is offline. Relink it first.", target.name))
+        })?;
+        let reading = crate::dialogue::kept_reading(&path, profile).ok_or_else(|| {
+            Failure::Failed(format!(
+                "“{}” has no dialogue read yet: read it first (pm.media.understand(asset, {{ dialogue: true }})).",
+                target.name
+            ))
+        })?;
+        let shown: Vec<CaptionWord> = reading
+            .words
+            .iter()
+            .filter(|w| {
+                let mid = (w.start + w.end) / 2.;
+                mid > start && mid < end
+            })
+            .map(|w| CaptionWord { text: w.text.trim().into(), start: w.start, end: w.end })
+            .filter(|w| !w.text.is_empty())
+            .collect();
+        for w in map_words_to_composition(&shown, &clip) {
+            if !heard.iter().any(|h| h.text == w.text && (h.start - w.start).abs() < 1e-3) {
+                heard.push(w);
+            }
+        }
+    }
+    if heard.is_empty() {
+        return Ok(Outcome::Empty);
+    }
+    heard.sort_by(|a, b| a.start.total_cmp(&b.start));
+    let aspect = targets.first().map_or(16. / 9., |t| t.aspect);
+    let heard = replace_words(&heard, &wording.replace);
+    let options = SegmentOptions {
+        max_words: wording.max_words,
+        ..segment_options(aspect)
+    };
+    // Each piece's edges are joins: a cue never reads across a cut.
+    let joins: Vec<f64> = targets
+        .iter()
+        .flat_map(|t| [t.from, t.from + t.dur])
+        .collect();
+    let cues = segment_words_at_joins(&heard, options, &joins, &mut || pm_kernel::new_id("cue"));
+    Ok(Outcome::Captions {
+        count: cues.len(),
+        cues: serde_json::to_value(&cues).unwrap_or_default(),
+        language: None,
+        name: "Captions".into(),
     })
 }
 

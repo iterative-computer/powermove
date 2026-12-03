@@ -762,7 +762,9 @@
         const v = (pr?.video ?? [])[0];
         const a = (pr?.audio ?? [])[0];
         let shots = [];
-        if (visual && o.shots !== false) {
+        // Shots (frames sampled across the file, seconds of decoding) only
+        // when asked for: pm.media.shots, or { shots: true }.
+        if (visual && o.shots === true) {
           try { shots = shotsOf(m); } catch { shots = []; }
         }
         const width = v?.width ?? 0, height = v?.height ?? 0, rotation = v?.rotation ?? 0;
@@ -973,14 +975,19 @@
       return { ...measured, adjusted: true, reached, peakLimited: peakLimited && !reached, limiter, ...(note ? { note } : {}) };
     };
 
-    // Captions over clips: transcribed (generate) or from the media's kept
-    // dialogue read (fromWords); never across a cut; clear of insets in the
-    // footage unless avoidInsets: false.
-    const captionsFrom = async (clips, o, fromWords) => {
-      const r = waitFor("generate_captions", { layerIds: [...clips], ...(o?.style ? { style: o.style } : {}), ...(o?.maxWords ? { maxWords: o.maxWords } : {}), ...(o?.replace ? { replace: { ...o.replace } } : {}), ...(fromWords ? { fromWords: true } : {}) });
+    // Captions over clips (transcribed) or the edit as it plays (fromEdit:
+    // the media's kept dialogue read); never across a cut; clear of insets
+    // in the footage unless avoidInsets: false.
+    const captionsFrom = async (clips, o) => {
+      if (o?.fromEdit) {
+        // The dialogue read must exist for every piece's media first.
+        for (const a of new Set(strips().filter((x) => (x.type === "video" || x.type === "audio") && x.assetId).map((x) => x.assetId))) await dialogueRead(a).catch(() => null);
+      }
+      const r = waitFor("generate_captions", { ...(o?.fromEdit ? { fromEdit: true } : { layerIds: [...clips] }), ...(o?.style ? { style: o.style } : {}), ...(o?.maxWords ? { maxWords: o.maxWords } : {}), ...(o?.replace ? { replace: { ...o.replace } } : {}) });
       if (r.status !== "done") fail(r.message ?? `Captions did not finish: ${JSON.stringify(r)}`);
-      const layer = needId(r.layerId, fromWords ? "pm.captions.fromWords" : "pm.captions.generate");
-      const placed = o?.avoidInsets === false ? null : await captionsClearOf(layer, [...clips]);
+      const layer = needId(r.layerId, "pm.captions.generate");
+      const pictures = o?.fromEdit ? strips().filter((x) => x.type === "video" && x.assetId).map((x) => x.id) : [...clips];
+      const placed = o?.avoidInsets === false ? null : await captionsClearOf(layer, pictures);
       return { layer, cues: Array.isArray(r.cues) ? r.cues.length : r.cues ?? 0, ...(placed?.insets?.length ? { insets: placed.insets } : {}), ...(placed?.moved ? { moved: placed.moved } : {}), ...(placed?.note ? { note: placed.note } : {}) };
     };
 
@@ -1164,6 +1171,8 @@
     // reason.
     const TRANSFORM = ["scale.x", "scale.y", "position.x", "position.y"];
     const WORD_KINDS = ["filler", "retake", "aside", "other"];
+    // The narrowest word cut (s): a tiny word's timing is not its sound.
+    const MIN_WORD_CUT = 0.08;
     // Words that can go with a filler said in one breath with them.
     const DISPOSABLE = new Set(["and", "but", "so", "or", "like", "um", "uh", "er", "erm", "ah", "well"]);
     // The asset's words as the dialogue read gives them (aligned, brought
@@ -1253,7 +1262,10 @@
       const all = heard.map((w, i) => (Array.isArray(w) ? { i, text: String(w[0]).trim(), start: w[1], end: w[2] } : { i, text: String(w.text).trim(), start: w.start, end: w.end })).filter((w) => w.text);
       // Words passed in raw come in to the measured sound too (the dialogue
       // read's words already sit on it, so they stay).
-      const words = (q ? fitToAudio(all, quietRuns(q)) : all).filter((w) => w.end > sourceIn + 1e-3 && w.start < sourceOut - 1e-3);
+      // (Never the dialogue read's own words: on a music bed or a noisy
+      // room its quiet runs are not the speaker's, and shrinking words
+      // widened gaps under deadAir into pause cuts through them, w222.)
+      const words = (q && !(gated && !o.transcript?.words) ? fitToAudio(all, quietRuns(q)) : all).filter((w) => w.end > sourceIn + 1e-3 && w.start < sourceOut - 1e-3);
       const ends = new Set(sentencesOf(words).map((x) => x.end));
       const textOf = (list) => list.map((w) => w.text).join(" ");
       // The kept words that play between two source moments.
@@ -1329,7 +1341,10 @@
             kind: specs[0].kind, reason: mixed ? parts.map((x) => `${x.kind}: ${x.reason}`).join("; ") : [...new Set(specs.map((x) => x.reason).filter(Boolean))].join("; ") || `${specs[0].kind} removed`,
             parts: parts.length > 1 ? parts : null, exact: !!(o.exact || specs.some((x) => x.exact)),
             words: [gone[0].i, gone[gone.length - 1].i], text: textOf(gone), gone, L, R, leave, check: specs.find((x) => x.check)?.check,
-            a: L ? Math.min(lo + (R ? leave / 2 : leave), gone[0].start) : sourceIn, b: R ? Math.max(hi - (L ? leave / 2 : leave), gone[gone.length - 1].end) : sourceOut,
+            // A word cut is at least MIN_WORD_CUT wide around its words (a
+            // 20 ms "uh" timed at its onset), within the words either side.
+            a: L ? Math.max(lo, Math.min(lo + (R ? leave / 2 : leave), gone[0].start, (gone[0].start + gone[gone.length - 1].end) / 2 - MIN_WORD_CUT / 2)) : sourceIn,
+            b: R ? Math.min(hi, Math.max(hi - (L ? leave / 2 : leave), gone[gone.length - 1].end, (gone[0].start + gone[gone.length - 1].end) / 2 + MIN_WORD_CUT / 2)) : sourceOut,
             spanA: [lo, gone[0].start], spanB: [gone[gone.length - 1].end, hi],
           });
           return;
@@ -1340,7 +1355,10 @@
         const edge = !L || !R;
         const leave = asked ? asked.leave : edge ? between : fallback;
         const voiced = L && !asked ? (gapAfter.get(L.i)?.sound ?? []).reduce((n, [x, y]) => n + y - x, 0) : 0;
-        if (!asked && gap >= deadAir && voiced >= 0.2) {
+        // A gap the dialogue read hears speaking-level sound in (words the
+        // transcript missed, a laugh) is never trimmed as a pause, however
+        // short: it goes to review.
+        if (!asked && gap >= deadAir && voiced >= 0.05) {
           review.push({ kind: "pause", reason: "", words: [L.i, L.i], text: "", why: `The ${sec(gap)} s gap after "${L.text}" holds ${voiced.toFixed(2)} s of sound at speaking level that no word explains: words the transcript missed, or a laugh. Listen; cut it by time (pm.timeline.cut) or name it in pauses if it should go.`, edges: [] });
         } else if (asked ? gap > leave + 0.02 : gap >= deadAir) {
           plan.push({
@@ -1466,6 +1484,8 @@
           // The gate keeps every edge outside the words this cut names, and
           // takes or keeps a breath at the join whole.
           ...(p.gone ? { named: [toComp(p.gone[0].start), toComp(p.gone[p.gone.length - 1].end)] } : {}),
+          // …and never moves an edge into the words either side it keeps.
+          keep: [p.L ? toComp(p.L.end) : null, p.R ? toComp(p.R.start) : null],
           ...(breaths ? { breaths } : {}),
         })),
       });
@@ -1856,6 +1876,11 @@
           for (const [edge, at] of [["out", c.sourceOut], ["in", c.sourceIn]]) {
             if (typeof at !== "number") continue;
             if (atJoin(c, edge)) continue;
+            // A through-edit (the same media carrying on, nothing removed,
+            // as a restored cut leaves) is not a cut.
+            if (speechClips.some((x) => x !== c && x.assetId === c.assetId && (edge === "out"
+              ? Math.abs(x.from - c.end) < 1 / fps && Math.abs(x.sourceIn - c.sourceOut) < 1 / fps
+              : Math.abs(x.end - c.from) < 1 / fps && Math.abs(x.sourceOut - c.sourceIn) < 1 / fps))) continue;
             if (edge === "in" && c.from < 1 / fps) continue;
             if (edge === "out" && c.end >= compDur - 1 / fps) continue;
             const w = (wordsByAsset.get(c.assetId) ?? []).find((w) => w.start + 0.03 < at && at < w.end - 0.03);
@@ -2096,7 +2121,7 @@
                 ...(o.tighten ?? {}), ...(r.cuts ? { cuts: r.cuts } : {}),
               });
               const clips = cut?.clips?.length ? cut.clips : [clip];
-              const captions = o.captions === false ? null : await p.captions.generate(clips, { style: "pop", maxWords: 3, ...(o.captions ?? {}) });
+              const captions = o.captions === false ? null : await p.captions.generate(clips, { fromEdit: true, style: "pop", maxWords: 3, ...(o.captions ?? {}) });
               // Two voices (an interview) at one level before the mix is set.
               let voices = null;
               if (o.evenSpeakers !== false) {
@@ -2438,8 +2463,7 @@
         set: async (layerId, patch) => void (await one({ type: "set_content", target: layerId, patch: { ...patch } })),
       },
       captions: {
-        generate: async (clips, o) => captionsFrom(clips, o, false),
-        fromWords: async (clips, o) => captionsFrom(Array.isArray(clips) ? clips : [clips], o, true),
+        generate: async (clips, o) => captionsFrom(clips, o),
         add: async (src, o = {}) => {
           const body = Array.isArray(src) ? { cues: src.map((c) => ({ ...c })) } : { text: src.text, ...(src.format ? { format: src.format } : {}) };
           const r = await one({ type: "add_captions", ...body, ...(o.name ? { name: o.name } : {}), ...(o.style ? { style: typeof o.style === "string" ? { preset: o.style } : o.style } : {}), ...(o.language ? { language: o.language } : {}) });
@@ -2800,7 +2824,7 @@
     "color.grade": ["clips:layerList"], "color.lut": ["layer:layer"],
     "transitions.set": ["clip:layer", "edge", "transition", { options: { with: "layer" } }], "transitions.clear": ["clip:layer"],
     "text.set": ["layer:layer"],
-    "captions.generate": ["clips:layerList"], "captions.fromWords": ["clips:layers"], "captions.cues": ["layer:layer"], "captions.style": ["layer:layer"],
+    "captions.generate": ["clips:layerList"], "captions.cues": ["layer:layer"], "captions.style": ["layer:layer"],
     "captions.edit": ["layer:layer"], "captions.exportText": ["layer:layer"],
     "media.understand": ["assets:medias?"], "media.shots": ["asset:media"], "media.rename": ["asset:media"],
     "media.replace": ["asset:media"], "media.remove": ["assets:mediaList"],

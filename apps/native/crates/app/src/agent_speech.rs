@@ -668,6 +668,11 @@ impl AgentSpeech {
                 if a.0 == b.0 || (b.2.from - end).abs() > 0.5 / fps {
                     continue;
                 }
+                // A through-edit (the same media carrying on, nothing
+                // removed, as a restored cut leaves) is not a join.
+                if a.3 == b.3 && (a.2.source(end) - b.2.trim).abs() <= 0.5 * a.2.speed / fps {
+                    continue;
+                }
                 let key = (
                     (end * fps).round() as i64,
                     a.3.clone(),
@@ -882,10 +887,13 @@ impl AgentSpeech {
             let named = args["notes"][i]["named"].as_array().map(|n| {
                 (n.first().and_then(Value::as_f64), n.get(1).and_then(Value::as_f64))
             });
+            // The kept words either side (where the one before ends, the one
+            // after starts): no edge moves into them.
+            let keep = &args["notes"][i]["keep"];
             let mut tight_edge = [false; 2];
             for (side, edge) in [("start", 0), ("end", 1)] {
                 let limit = named.and_then(|n| if edge == 0 { n.0 } else { n.1 });
-                match p::place_edge_within(&gate, range[edge], edge == 0, limit) {
+                match p::place_edge_within(&gate, range[edge], edge == 0, limit, keep[edge].as_f64()) {
                     p::Placed::Kept => {}
                     p::Placed::Tight {
                         to,
@@ -961,10 +969,39 @@ impl AgentSpeech {
                     }
                 }
             }
+            // Every applied edge is checked once more where it landed: inside
+            // a sounding word that the range doesn't take whole, it is held.
+            if hold.is_none() {
+                // The words the range names count as taken (one kept past an
+                // edge through sound under speaking level is `keptWords`).
+                let (sa, sb) = (
+                    named.and_then(|n| n.0).map_or(clip.source(range[0]), |n| clip.source(n).min(clip.source(range[0]))),
+                    named.and_then(|n| n.1).map_or(clip.source(range[1]), |n| clip.source(n).max(clip.source(range[1]))),
+                );
+                for (side, edge) in [("start", 0), ("end", 1)] {
+                    // A tight join's dip was measured against speaking level already.
+                    if tight_edge[edge] {
+                        continue;
+                    }
+                    let x = clip.source(range[edge]);
+                    if let Some(w) = p::splits_word(&gate, x, (sa, sb)) {
+                        let db = (sound.levels.db_at_time(x) * 10.).round() / 10.;
+                        hold = Some(json!({"range":[round(a), round(b)],"edge":side,"at":round(range[edge]),
+                            "sounding":format!("“{}”", w.text.trim()),"db":db,"quietBefore":null,"quietAfter":null,
+                            "note":format!("The {side} edge would land at {:.3} s inside “{}” while it sounds ({db:.1} dBFS). Keep this range, or cut it exactly where you choose.", range[edge], w.text.trim())}));
+                        break;
+                    }
+                }
+            }
             if let Some(h) = hold {
                 held.push(h);
             } else if range[1] - range[0] >= 1. / fps - 1e-6 {
                 kept.push(json!([range[0], range[1]]));
+            } else {
+                // The edges met: nothing would be cut. Said, never dropped.
+                held.push(json!({"range":[round(a), round(b)],"edge":"both","at":round(range[0]),
+                    "sounding":null,"db":null,"quietBefore":null,"quietAfter":null,
+                    "note":format!("The edges met at {:.3} s once placed on the sound, so nothing would be cut (the words are shorter than the quiet around them, or timed off their sound). Cut it exactly where you hear it, or keep it.", range[0])}));
             }
         }
         Some(
@@ -1220,6 +1257,51 @@ impl pm_mcp::services::Speech for AgentSpeech {
                 "Captions are already being generated (jobId {id}). Call generate_captions with {{ \"jobId\": \"{id}\" }} to keep waiting."
             )));
         }
+        // Reels read 1–4 words at a time: the pop style shows three unless
+        // asked otherwise.
+        // The preset, given by name or as a style object's `preset`.
+        let preset = args["style"]
+            .as_str()
+            .or_else(|| args["style"]["preset"].as_str());
+        let max_words = match args["maxWords"].as_u64() {
+            Some(n) => n as usize,
+            None if preset == Some("pop") => 3,
+            None => 0,
+        };
+        let wording = captions_generate::Wording {
+            max_words,
+            replace: args["replace"]
+                .as_object()
+                .into_iter()
+                .flatten()
+                .filter_map(|(heard, said)| Some((heard.clone(), said.as_str()?.to_owned())))
+                .collect(),
+        };
+        // fromEdit: the words the edit plays, from each piece's dialogue
+        // read; nothing to transcribe or remap after cuts.
+        if args["fromEdit"] == true {
+            let published = self.published(frozen)?;
+            let (id, comp) = captions_generate::composition(&published, args["compositionId"].as_str())
+                .ok_or_else(|| Error::invalid("Choose a composition from get_project_state."))?;
+            return match captions_generate::from_edit(&published, &comp, &id, &self.profile, &wording)
+                .map_err(|e| failed(e, "caption the edit"))?
+            {
+                Outcome::Empty => Err(Error::invalid("No words play in this composition.")),
+                Outcome::Captions { cues, count, name, .. } => {
+                    let mut command = json!({"type":"add_captions","id":pm_kernel::new_id("L"),"name":name,"from":0,"cues":cues});
+                    if let Some(style) = args["style"].as_str() {
+                        command["style"] = json!({"preset":style});
+                    }
+                    let mut done = json!({"status":"done","command":command,"cues":count,"language":null,"fromEdit":true});
+                    for key in ["label", "compositionId"] {
+                        if let Some(value) = args.get(key).filter(|v| !v.is_null()) {
+                            done[key] = value.clone();
+                        }
+                    }
+                    Ok(done)
+                }
+            };
+        }
         let ids: Vec<String> = args["layerIds"]
             .as_array()
             .into_iter()
@@ -1242,27 +1324,6 @@ impl pm_mcp::services::Speech for AgentSpeech {
             return Err(model_required("time each word"));
         }
         let profile = self.profile.clone();
-        // Reels read 1–4 words at a time: the pop style shows three unless
-        // asked otherwise.
-        // The preset, given by name or as a style object's `preset`.
-        let preset = args["style"]
-            .as_str()
-            .or_else(|| args["style"]["preset"].as_str());
-        let max_words = match args["maxWords"].as_u64() {
-            Some(n) => n as usize,
-            None if preset == Some("pop") => 3,
-            None => 0,
-        };
-        let wording = captions_generate::Wording {
-            max_words,
-            replace: args["replace"]
-                .as_object()
-                .into_iter()
-                .flatten()
-                .filter_map(|(heard, said)| Some((heard.clone(), said.as_str()?.to_owned())))
-                .collect(),
-            words_only: args["fromWords"] == true,
-        };
         let mut started = json!({});
         for key in ["style", "label", "compositionId"] {
             if let Some(value) = args.get(key).filter(|v| !v.is_null()) {

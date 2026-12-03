@@ -1270,10 +1270,24 @@ impl Clip<'_> {
             })
     }
 }
+/// The spoken word an applied edge (source seconds) would split while it
+/// sounds, for a cut removing `cut` (source seconds): inside the word's
+/// timing, not on measured quiet, and the cut doesn't take the word whole.
+pub fn splits_word<'a>(clip: &Clip<'a>, x: f64, cut: (f64, f64)) -> Option<&'a Word> {
+    if clip.quiet_at(x) {
+        return None;
+    }
+    clip.words.iter().find(|w| {
+        spoken(w)
+            && w.start + 0.02 < x
+            && x < w.end - 0.02
+            && !(w.start >= cut.0 - 0.02 && w.end <= cut.1 + 0.02)
+    })
+}
 /// The gate on one cut edge (composition seconds): `out` for an edge where
 /// a kept piece ends (a range's start), else where one begins.
 pub fn place_edge(clip: &Clip, at: f64, out: bool) -> Placed {
-    place_edge_within(clip, at, out, None)
+    place_edge_within(clip, at, out, None, None)
 }
 /// How far past the words a cut names its edge may move (word times are
 /// aligned to the sound, within about this much).
@@ -1281,8 +1295,16 @@ pub const NAMED_SLACK: f64 = 0.02;
 /// `place_edge` for a range that names words: `limit` is where its first
 /// word starts (an out edge never moves later) or its last word ends (an in
 /// edge never moves earlier), composition seconds, so the cut never keeps a
-/// word it was asked to take.
-pub fn place_edge_within(clip: &Clip, at: f64, out: bool, limit: Option<f64>) -> Placed {
+/// word it was asked to take. `kept` is the other way: where the kept word
+/// before an out edge ends (or after an in edge starts); the edge never
+/// moves into it, except through sound under speaking level.
+pub fn place_edge_within(
+    clip: &Clip,
+    at: f64,
+    out: bool,
+    limit: Option<f64>,
+    kept: Option<f64>,
+) -> Placed {
     let s = (clip.source)(at);
     // Composition seconds the edge may reach toward the cut's words: up to
     // their first start (out) or last end (in), or past it only through
@@ -1294,10 +1316,16 @@ pub fn place_edge_within(clip: &Clip, at: f64, out: bool, limit: Option<f64>) ->
             && (clip.levels.index(x.max(0.))..=clip.levels.index(y.max(0.)))
                 .all(|i| clip.levels.db_at(i) < clip.sound_db)
     };
-    let allowed = |t: f64| match limit {
-        Some(n) if out => t <= n.max(at) + NAMED_SLACK + 1e-6 || unheard(n.max(at), t),
-        Some(n) => t >= n.min(at) - NAMED_SLACK - 1e-6 || unheard(t, n.min(at)),
-        None => true,
+    let allowed = |t: f64| {
+        (match limit {
+            Some(n) if out => t <= n.max(at) + NAMED_SLACK + 1e-6 || unheard(n.max(at), t),
+            Some(n) => t >= n.min(at) - NAMED_SLACK - 1e-6 || unheard(t, n.min(at)),
+            None => true,
+        }) && (match kept {
+            Some(k) if out => t >= k.min(at) - NAMED_SLACK - 1e-6 || unheard(t, k.min(at)),
+            Some(k) => t <= k.max(at) + NAMED_SLACK + 1e-6 || unheard(k.max(at), t),
+            None => true,
+        })
     };
     // The media's first or last moment is always a clean edge.
     let half = clip.levels.step / 2.;
@@ -1319,6 +1347,18 @@ pub fn place_edge_within(clip: &Clip, at: f64, out: bool, limit: Option<f64>) ->
     // The quiet either side is reported whatever the words; the edge only
     // moves where `allowed`.
     let reported = frames.clone();
+    // A relative quiet (the room tone) back inside a spoken word of the piece
+    // the edge closes is that word's own low point (the closure before a
+    // "p"), not the room: w222, "people" clipped by a room-tone snap.
+    let inside_kept = |t: f64| {
+        let toward_kept = if out { t < at - 1e-6 } else { t > at + 1e-6 };
+        let x = (clip.source)(t);
+        toward_kept
+            && clip
+                .words
+                .iter()
+                .any(|w| spoken(w) && w.start + 0.02 < x && x < w.end - 0.02)
+    };
     frames.retain(|t| allowed(*t));
     frames.sort_by(|a, b| (a - at).abs().total_cmp(&(b - at).abs()));
     let quiet = |t: &f64| clip.quiet_at((clip.source)(*t));
@@ -1330,7 +1370,8 @@ pub fn place_edge_within(clip: &Clip, at: f64, out: bool, limit: Option<f64>) ->
     }
     // A pause on a noisy floor (a street, a fan): quiet is relative to the
     // pause's own room tone, not an absolute level.
-    if let Some((to, floor, under)) = clip.room_tone(s, &frames) {
+    let roomy: Vec<f64> = frames.iter().copied().filter(|t| !inside_kept(*t)).collect();
+    if let Some((to, floor, under)) = clip.room_tone(s, &roomy) {
         return Placed::Snapped {
             to: r3(to),
             word: format!(
@@ -1375,6 +1416,15 @@ pub fn place_edge_within(clip: &Clip, at: f64, out: bool, limit: Option<f64>) ->
         zones.push((a - DIP_REACH, b + DIP_REACH));
         named = clip.junction(s).map(|(_, words)| format!("between {words}"));
         keep = if out { (a, f64::INFINITY) } else { (f64::NEG_INFINITY, b) };
+    }
+    // Nor into the kept words either side.
+    if let Some(k) = kept {
+        let k = (clip.source)(k);
+        keep = if out {
+            (keep.0.max(k.min(s) - NAMED_SLACK), keep.1)
+        } else {
+            (keep.0, keep.1.min(k.max(s) + NAMED_SLACK))
+        };
     }
     // The words the cut names stay inside it (a tight join is always in
     // sound, so never past them).
