@@ -2594,6 +2594,22 @@ mod tests {
         );
         assert!(!cancelled.load(std::sync::atomic::Ordering::Acquire));
 
+        // w242: wait: false returns the job at once; pm.exports.status reads
+        // it, done with its file once the export finished.
+        let started = session.call(
+            script::TOOL,
+            json!({"script":"return await pm.exports.video({ format: 'mp4', wait: false });"}),
+        );
+        let job = result(&started)["value"]["jobId"].as_str().expect("a jobId").to_owned();
+        assert_eq!(result(&started)["value"]["status"], "running", "{started}");
+        std::thread::sleep(Duration::from_millis(2600));
+        let read = session.call(
+            script::TOOL,
+            json!({"script":format!("let r = await pm.exports.status('{job}');\nwhile (r.status === 'running') r = await pm.exports.status('{job}');\nreturn r;"),"timeoutSeconds":20}),
+        );
+        assert_eq!(read["isError"], false, "{read}");
+        assert!(result(&read)["value"]["path"].as_str().is_some_and(|p| p.ends_with(".mp4")), "{read}");
+
         // Slow export hitting script deadline cancels the job instead of blocking 20 min.
         let f2 = Fixture::new();
         let cancelled2 = Arc::new(std::sync::atomic::AtomicBool::new(false));

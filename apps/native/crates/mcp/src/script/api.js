@@ -536,6 +536,16 @@
     // A line on the script's progress channel while it runs (w238: reels.make
     // ran 3 minutes silent): the agent's client shows it as the call's
     // progress. Hosts without one ignore it.
+    // An export's progress as a line, each 5% (or each update with no total).
+    const exportProgress = (r, said, set) => {
+      const p = r.progress;
+      if (!p || typeof p.frames !== "number") return;
+      const pct = p.totalFrames ? Math.floor((100 * p.frames) / p.totalFrames) : null;
+      const step = pct === null ? p.frames : Math.floor(pct / 5);
+      if (step === said) return;
+      set(step);
+      progress(`Export: ${pct === null ? `${p.frames} frames` : `${pct}% (${p.frames}/${p.totalFrames} frames${typeof p.secondsRemaining === "number" ? `, about ${p.secondsRemaining} s left` : ""})`}`, p.frames, p.totalFrames);
+    };
     const progress = (message, done, total) => {
       try { raw("script.progress", JSON.stringify({ message: String(message), ...(typeof done === "number" ? { done } : {}), ...(typeof total === "number" ? { total } : {}) })); } catch { /* no progress channel here */ }
     };
@@ -5543,11 +5553,28 @@
             if (m[1] && rest.name === undefined) rest.name = m[1].slice(0, 120);
             if (m[2] && rest.format === undefined) rest.format = { mp4: "mp4", mov: "prores", webm: "webm" }[m[2].toLowerCase()];
           }
-          let r = call("export_video", composition ? { ...rest, compositionId: composition } : rest);
-          while (r.status === "running" && r.jobId) r = call("export_video", { jobId: r.jobId });
+          // wait: false starts it and returns its jobId at once (w242: exports
+          // took 100–150 s with nothing to show); pm.exports.status(jobId)
+          // reads how far it got and, once done, its file.
+          const { wait, ...args } = rest;
+          if (wait === false) {
+            const started = call("export_video", { ...(composition ? { ...args, compositionId: composition } : args), background: true });
+            return { ...started, status: started.status ?? "running", path: started.path ?? null };
+          }
+          let r = call("export_video", composition ? { ...args, compositionId: composition } : args);
+          let said = -1;
+          while (r.status === "running" && r.jobId) {
+            exportProgress(r, said, (n) => { said = n; });
+            r = call("export_video", { jobId: r.jobId });
+          }
           const out = r.path ?? r.file ?? null;
           const asked = typeof path === "string" && path.includes("/") ? path.trim() : null;
           return { ...r, status: r.status ?? "done", path: out, ...(asked && out && asked !== out ? { note: `Exports are written to the project's export folder: the file is ${out} (asked ${asked}).` } : {}) };
+        },
+        status: async (jobId) => {
+          if (typeof jobId !== "string" || !jobId) fail("pm.exports.status(jobId): the jobId pm.exports.video({ wait: false }) returned.");
+          const r = call("export_video", { jobId });
+          return { ...r, status: r.status ?? "done", path: r.path ?? r.file ?? null };
         },
         project: (o) => run("export_project", o ?? {}),
       },

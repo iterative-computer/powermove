@@ -429,8 +429,10 @@ declare namespace pm {
 
   // #topic exports
   namespace exports {
-    /** Render the composition to MP4, ProRes or WebM with its audio; waits until the file is written and returns its path (ExportResult.path, in the project's export folder). */
+    /** Render the composition to MP4, ProRes or WebM with its audio; waits until the file is written (its progress on the call's progress channel) and returns its path (ExportResult.path, in the project's export folder). `wait: false` returns the jobId at once, to export several reels side by side or keep editing. */
     function video(options?: ExportVideoOpts): Promise<ExportResult>;
+    /** An export started with wait: false: running (with progress: frames, totalFrames, secondsRemaining) or done (with its path). A finished job is reported once. */
+    function status(jobId: string): Promise<ExportResult>;
     /** Package a portable .pmv copy with its original media. */
     function project(options?: ToolArgs["export_project"]): Promise<JsonObject>;
   }
@@ -633,7 +635,7 @@ interface Layer {
   hasAudio?: boolean;
 }
 /** `path`: the file's name ("Reel 1.mp4"; .mp4/.mov/.webm sets the format): files land in the project's export folder, and the result's `path` is the whole path. */
-type ExportVideoOpts = Omit<ToolArgs["export_video"], "jobId" | "compositionId"> & { composition?: CompositionId; path?: string };
+type ExportVideoOpts = Omit<ToolArgs["export_video"], "jobId" | "compositionId" | "wait" | "background"> & { composition?: CompositionId; /** the file's name (and format, from .mp4/.mov/.webm): written as that name in the project's export folder, with a suffix only when a file of that name is there (replace: true replaces it) */ path?: string; /** false starts the export and returns its jobId at once: read it with pm.exports.status(jobId) */ wait?: boolean };
 /** `corrections`: respellings this edit kept for later generates (a rewording stays in its cue). */
 type CaptionEdited = { corrections?: Replace } | undefined;
 type ClipType = "video" | "audio";

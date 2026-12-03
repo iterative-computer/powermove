@@ -1049,7 +1049,11 @@ fn finished(handle: ExportHandle) -> Result<(PathBuf, Vec<String>)> {
 }
 /// The published name made safe for a file: with a unique suffix, or as
 /// given to replace the last export of it (`replace`).
-fn file_name(name: &str, extension: &str, replace: bool) -> String {
+/// The export's file name: the name asked for as is when that file isn't
+/// there yet or `replace` (w242: agents' names came back with a suffix
+/// though nothing was in the way), else the name with a fresh suffix, so
+/// nothing already there is replaced.
+fn file_name(directory: &std::path::Path, name: &str, extension: &str, replace: bool) -> String {
     let stem = name
         .chars()
         .map(|c| {
@@ -1061,8 +1065,9 @@ fn file_name(name: &str, extension: &str, replace: bool) -> String {
         })
         .take(100)
         .collect::<String>();
-    if replace {
-        return format!("{stem}.{extension}");
+    let exact = format!("{stem}.{extension}");
+    if replace || !directory.join(&exact).exists() {
+        return exact;
     }
     format!("{stem}-{}.{extension}", pm_kernel::new_id("export"))
 }
@@ -1103,7 +1108,7 @@ impl ExportChild for EngineJobs {
         let destination =
             request
                 .directory
-                .join(file_name(&name, options.format.extension(), replace));
+                .join(file_name(&request.directory, &name, options.format.extension(), replace));
         // Caption files beside the video, as a person's export writes them.
         let sidecar = match options.captions_sidecar.as_str() {
             "srt" => Some(pm_captions::CaptionFormat::Srt),
@@ -3501,12 +3506,16 @@ mod tests {
         .unwrap_err();
         assert!(refused.message.contains("4444"), "{}", refused.message);
     }
-    /// An agent export takes a fresh name unless it asked to replace the
-    /// last export of its name.
+    /// An agent export takes the name it asked for while that file isn't
+    /// there (w242), a fresh name when it is, and replaces it only when it
+    /// asked to.
     #[test]
     fn an_agent_replaces_only_when_it_asks_to() {
-        assert_eq!(file_name("Film", "mp4", true), "Film.mp4");
-        let fresh = file_name("Film", "mp4", false);
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(file_name(dir.path(), "Film", "mp4", false), "Film.mp4");
+        std::fs::write(dir.path().join("Film.mp4"), b"x").unwrap();
+        assert_eq!(file_name(dir.path(), "Film", "mp4", true), "Film.mp4");
+        let fresh = file_name(dir.path(), "Film", "mp4", false);
         assert!(
             fresh.starts_with("Film-") && fresh.ends_with(".mp4"),
             "{fresh}"
