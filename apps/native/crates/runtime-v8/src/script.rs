@@ -175,6 +175,22 @@ fn summarize_at(value: &Value, depth: usize) -> Value {
 }
 
 /// Specific operation name and short human-readable label for a host call.
+/// A cut that held ranges (left them in, an edge would split a word) says
+/// so in its trace line, so a held head cut never reads as done (w221).
+fn held_label(label: String, value: &Value) -> String {
+    let held = [&value["held"], &value["clip"]["held"]]
+        .into_iter()
+        .find_map(|v| v.as_array().filter(|a| !a.is_empty()));
+    match held {
+        Some(held) => format!(
+            "{label} — {} range{} held, not cut",
+            held.len(),
+            if held.len() == 1 { "" } else { "s" }
+        ),
+        None => label,
+    }
+}
+
 pub fn call_op_and_label(tool: &str, args: &Value) -> (String, String) {
     match tool {
         "apply_commands" => {
@@ -1084,6 +1100,10 @@ fn host_call(s: &mut v8::PinScope, a: v8::FunctionCallbackArguments, mut rv: v8:
     let args_shape = summarize_args(&args);
     let started_at = Instant::now();
     let result = (state.call)(Ask::Call(name.clone(), args));
+    let label = match &result {
+        Ok(value) => held_label(label, value),
+        Err(_) => label,
+    };
     let duration_ms = started_at.elapsed().as_millis() as u64;
     state.run.calls.push((name.clone(), result.is_ok()));
     state.run.trace.push(ScriptCallRecord {

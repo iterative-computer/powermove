@@ -1052,6 +1052,27 @@ pub fn word_states(words: &[CaptionWord], style: &CaptionStyle, t: f64) -> Vec<W
         .collect()
 }
 
+/// How far each word of `line` moves sideways while words are scaled up
+/// (the spoken word's highlight, a pop): a word grows about its centre, and
+/// its neighbours move out by what it grew on their side (its scaled width
+/// with `stroke` either side), so the gaps between words hold through the
+/// animation instead of words running together.
+pub fn word_shifts(line: &LaidLine, states: &[WordState], stroke: f64) -> Vec<f64> {
+    let grown: Vec<f64> = line
+        .words
+        .iter()
+        .map(|word| match states.get(word.index) {
+            Some(s) if s.alpha > 0.0 && s.scale > 1.0 => {
+                (s.scale - 1.0) * (word.width + 2.0 * stroke) / 2.0
+            }
+            _ => 0.0,
+        })
+        .collect();
+    (0..grown.len())
+        .map(|i| grown[..i].iter().sum::<f64>() - grown[i + 1..].iter().sum::<f64>())
+        .collect()
+}
+
 /* ── frame ──────────────────────────────────────────────────────────────── */
 
 /// What a captions layer shows at a layer time (`frame` without the raster
@@ -1110,7 +1131,20 @@ pub fn caption_frame(
             1.0
         },
     );
-    let margin = (style.stroke + layout.size * (growth - 1.0) + 4.0).ceil();
+    // A grown word moves its neighbours out by its growth on their side
+    // (the renderer keeps the gaps), so the outer words can pass the block
+    // by up to half the widest word's growth.
+    let widest = layout
+        .lines
+        .iter()
+        .flat_map(|line| line.words.iter().map(|w| w.width))
+        .fold(0.0, f64::max);
+    let pushed = if animated {
+        (widest + 2.0 * style.stroke) * (growth - 1.0) / 2.0
+    } else {
+        0.0
+    };
+    let margin = (style.stroke + layout.size * (growth - 1.0) + pushed + 4.0).ceil();
     Ok(Some(CaptionFrame {
         cue: index,
         style,
@@ -1173,5 +1207,65 @@ impl<'d> Scope<'_, 'd> {
             Some(f) => f.block,
             None => idle_block(node::member(Some(layer), "d"), w, h),
         })
+    }
+}
+
+#[cfg(test)]
+mod word_shift_tests {
+    use super::*;
+
+    /// The spoken word at 116% in a line of three: its neighbours move out by
+    /// its growth on their side, so no gap closes (w221: "MOSTIMPORTANT").
+    #[test]
+    fn a_grown_word_pushes_its_neighbours_out_and_the_gaps_hold() {
+        let word = |index: usize, x: f64, width: f64| LaidWord {
+            index,
+            text: JsString::from("WORD"),
+            x,
+            width,
+        };
+        // 20 px spaces between words 200, 400 and 100 px wide.
+        let line = LaidLine {
+            words: vec![
+                word(0, 0.0, 200.0),
+                word(1, 220.0, 400.0),
+                word(2, 640.0, 100.0),
+            ],
+            width: 740.0,
+            y: 0.0,
+        };
+        let still = |scale: f64| WordState {
+            alpha: 1.0,
+            scale,
+            highlighted: false,
+        };
+        let stroke = 7.0;
+        let states = [still(1.0), still(1.16), still(1.0)];
+        let shifts = word_shifts(&line, &states, stroke);
+        // Each drawn word's ink (scaled about its centre, with its stroke).
+        let ink = |i: usize| {
+            let w = &line.words[i];
+            let s = states[i].scale;
+            let centre = w.x + shifts[i] + w.width / 2.0;
+            let half = s * (w.width + 2.0 * stroke) / 2.0;
+            (centre - half, centre + half)
+        };
+        for i in 0..2 {
+            let gap = ink(i + 1).0 - ink(i).1;
+            let rest = line.words[i + 1].x - (line.words[i].x + line.words[i].width) - 2.0 * stroke;
+            assert!(gap >= rest - 1e-9, "gap {i}: {gap} < {rest}");
+        }
+        assert_eq!(shifts[1], 0.0, "the grown word stays where it was");
+        // Nothing scaled: nothing moves; a word still popping in (below 100%) pulls nothing in.
+        assert!(
+            word_shifts(&line, &[still(1.0); 3], stroke)
+                .iter()
+                .all(|s| *s == 0.0)
+        );
+        assert!(
+            word_shifts(&line, &[still(0.8), still(1.0), still(1.0)], stroke)
+                .iter()
+                .all(|s| *s == 0.0)
+        );
     }
 }

@@ -189,6 +189,38 @@ fn a_cut_at_the_end_shortens_the_composition_and_outside_ranges_are_refused() {
     assert_eq!(timing(&f.layer("clip")), (10., 2., 1.));
 }
 
+/// Less than a frame past the clip's end (a composition duration rounded
+/// from 337.90457 to 337.905) is the end: the cut clamps it, and a trim to
+/// a duration read from the media clamps the same way (PM-769, w221).
+#[test]
+fn sub_frame_overshoot_at_the_ends_is_clamped_for_cut_and_trim() {
+    let f = Fixture::new();
+    let mut s = f.session();
+    f.clip(&mut s, 10., 10.);
+    let cut = ok(s.call(
+        "edit_video",
+        json!({"operation":"cut","layerId":"clip","ranges":[[18,20.0004]]}),
+    ));
+    assert_eq!(cut["clip"]["compositionDuration"], 18.0, "{cut}");
+    // The clip shows source 0–8 now; the media lasts 30 s. Trim its end to
+    // a hair past the composition's end.
+    ok(s.call(
+        "edit_video",
+        json!({"operation":"trim","layerId":"clip","start":9.9998,"end":18.0003}),
+    ));
+    let (from, dur, _) = timing(&f.layer("clip"));
+    assert!(
+        (from - 10.).abs() < 1e-9 && (dur - 8.).abs() < 1e-9,
+        "{from} {dur}"
+    );
+    // A whole frame past is still refused.
+    let refused = s.call(
+        "edit_video",
+        json!({"operation":"cut","layerId":"clip","ranges":[[17,18.2]]}),
+    );
+    assert_eq!(refused["isError"], true, "{refused}");
+}
+
 /// A speech service, as the app has (a headless host has none).
 struct Heard;
 impl Speech for Heard {

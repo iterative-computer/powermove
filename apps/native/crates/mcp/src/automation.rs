@@ -191,6 +191,9 @@ impl Drop for Fenced<'_> {
 /// Single owner host. Call on a dedicated worker; do not put this behind a mutex
 /// that a UI thread waits for. It never discovers a profile.
 pub struct Automation {
+    /// Each project's `pm.state` between an agent's sessions (see
+    /// `McpSession::start`), by project and agent run.
+    pub(crate) script_states: HashMap<String, std::collections::BTreeMap<String, Value>>,
     backend: Backend,
     /// See [`Fenced`].
     document_fence: Option<u64>,
@@ -272,6 +275,7 @@ impl Automation {
             document_fence: None,
             composition: None,
             composition_selections: HashMap::new(),
+            script_states: HashMap::new(),
             profile,
             exports,
             active: None,
@@ -1317,38 +1321,69 @@ impl Automation {
             other => Err(Error::kernel(other)),
         }
     }
+    /// Keeps a session's `pm.state` for the next session of its project and
+    /// run; an empty one is dropped. At most 64 are kept (each up to 64 KB).
+    pub(crate) fn keep_script_state(
+        &mut self,
+        key: String,
+        state: std::collections::BTreeMap<String, Value>,
+    ) {
+        if state.is_empty() {
+            self.script_states.remove(&key);
+            return;
+        }
+        if self.script_states.len() >= 64 && !self.script_states.contains_key(&key) {
+            self.script_states.clear();
+        }
+        self.script_states.insert(key, state);
+    }
     pub fn save_project(&mut self, id: &str) -> Result<Value> {
         // Pinned main c7f46a056 mcp-project-tools.ts checks filePath before
         // exporting: an associated working file saves like Cmd-S, retaining
         // external links even when their originals are currently offline.
         let view = self.view(id)?;
-        if let Some(path) = view.path {
-            let saved = match self.app() {
-                Some(host) => host.save_document(self.session(id)?, view.document),
-                None => self.save_library(id),
-            };
-            match saved {
-                Ok(()) => {
-                    self.emit(id, "saved");
-                    return Ok(json!({"path":path,"projectId":id}));
-                }
-                // A library project keeps its source's path when it was
-                // recovered or brought in: it has no working file to save in
-                // place. It saves into the library (as Cmd-S does) and hands
-                // off as an exported file, as one with no path does.
-                Err(e) if e.to_string().contains("Library saves") => {
-                    let library = self.save_library(id).is_ok();
-                    if library {
-                        self.emit(id, "saved");
-                    }
-                    let mut out = self.export_project(id)?;
-                    out["savedInLibrary"] = json!(library);
-                    return Ok(out);
-                }
-                Err(e) => return Err(e),
+        if let Some(path) = self.own_file(id, view.path.clone()) {
+            match self.app() {
+                Some(host) => host.save_document(self.session(id)?, view.document)?,
+                None => self.save_library(id)?,
             }
+            self.emit(id, "saved");
+            return Ok(json!({"path":path,"projectId":id}));
+        }
+        // A library project that carries its source's path (recovered or
+        // brought in) has no working file to save in place: it saves into
+        // the library (as Cmd-S does, so its next open needs no recovery)
+        // and hands off as an exported file.
+        if view.path.is_some() {
+            let library = self.save_library(id).is_ok();
+            if library {
+                self.emit(id, "saved");
+            }
+            let mut out = self.export_project(id)?;
+            out["savedInLibrary"] = json!(library);
+            return Ok(out);
         }
         self.export_project(id)
+    }
+
+    /// The file a project saves to in place, as Cmd-S decides: a file
+    /// session's own. A library project can carry a path (a recovered or
+    /// brought-in one keeps its source's) and still saves into the library,
+    /// so an agent's save of it writes a project file (w221; the same
+    /// mistake as manage_project's save, w188).
+    fn own_file(&self, id: &str, path: Option<PathBuf>) -> Option<PathBuf> {
+        use pm_kernel::session::SessionDestination;
+        let destination = match &self.backend {
+            Backend::Owned(kernel) => kernel.session_metadata(id).map(|m| m.destination),
+            Backend::App(host) => host
+                .kernel
+                .published(id)
+                .and_then(|p| p.session.as_ref().map(|s| s.destination.clone())),
+        };
+        match destination {
+            Some(SessionDestination::File(_)) | None => path,
+            Some(SessionDestination::Library(_)) => None,
+        }
     }
 
     pub fn export_project(&mut self, id: &str) -> Result<Value> {

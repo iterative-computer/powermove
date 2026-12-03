@@ -931,13 +931,21 @@
         // original ones when it is cut.
         spans.push(...r.spans);
       }
-      return { removed, cuts, clips, duration, cutIds, snapped, held: placeNow(held, spans), ...(edges.length ? { edges } : {}), ...(skipped.length ? { skipped } : {}) };
+      return withHeld({ removed, cuts, clips, duration, cutIds, snapped, held: placeNow(held, spans), ...(edges.length ? { edges } : {}), ...(skipped.length ? { skipped } : {}) });
+    };
+    // Held ranges are never silent: a count, the seconds kept and a one-line
+    // warning sit at the top of the result (w221: a head cut of 36 s was held
+    // and the call read as success).
+    const withHeld = (r) => {
+      const n = r.held.length;
+      const secs = Number(r.held.reduce((t, h) => t + Math.max(0, (h.range?.[1] ?? 0) - (h.range?.[0] ?? 0)), 0).toFixed(2));
+      return { ok: true, heldCount: n, heldSeconds: secs, ...(n ? { warning: `${n} range${n === 1 ? "" : "s"} held (${secs} s kept, not cut): ${r.held.map((h) => `[${h.range[0]}, ${h.range[1]}]${h.note ? ` ${h.note}` : ""}`).slice(0, 3).join("; ")}. See held for why; cut them on quiet edges or leave them.` } : {}), ...r };
     };
     const cutClip = async (clip, ranges, o, narrow = true) => {
       const fps = call("get_timeline", { limit: 1 }).fps ?? 30;
       const items = noted(ranges, o);
       const keep = (narrow ? unspokenNoted(items, o?.words) : items).filter(({ s, e }) => e - s >= 1 / fps);
-      if (!keep.length) return { removed: 0, cuts: 0, clips: [clip], duration: call("get_timeline", { limit: 1 }).duration ?? 0, cutIds: [], snapped: [], held: [], spans: [], edges: [] };
+      if (!keep.length) return withHeld({ removed: 0, cuts: 0, clips: [clip], duration: call("get_timeline", { limit: 1 }).duration ?? 0, cutIds: [], snapped: [], held: [], spans: [], edges: [] });
       const strip = strips().find((x) => x.id === clip);
       const r = video({
         operation: "cut", layerId: clip, ranges: keep.map(({ s, e }) => [s, e]), notes: keep.map(({ note }) => note),
@@ -948,7 +956,7 @@
       // across clips).
       const toSource = (t) => (strip ? Number(((strip.sourceIn ?? 0) + (t - strip.from) * (strip.speed ?? 1)).toFixed(3)) : null);
       const held = (r.held ?? []).map((h) => ({ ...h, source: [toSource(h.range[0]), toSource(h.range[1])], atSource: toSource(h.at) }));
-      return { removed: r.removedSeconds ?? 0, cuts: (r.cut ?? []).length, clips: r.pieceIds ?? [], duration: r.compositionDuration ?? 0, cutIds: r.cutIds ?? [], snapped: r.snapped ?? [], held: placeNow(held, r.cut ?? []), spans: r.cut ?? [], edges: r.edges ?? [] };
+      return withHeld({ removed: r.removedSeconds ?? 0, cuts: (r.cut ?? []).length, clips: r.pieceIds ?? [], duration: r.compositionDuration ?? 0, cutIds: r.cutIds ?? [], snapped: r.snapped ?? [], held: placeNow(held, r.cut ?? []), spans: r.cut ?? [], edges: r.edges ?? [] });
     };
     // Composition times as they are after `spans` (composition seconds before
     // any of them) closed up.
@@ -1604,8 +1612,10 @@
       const portrait = H > W;
       const narrower = W < srcComp.width;
       const safeMarginPx = Math.round(Math.min(W, H) * 0.06);
+      // The variant's own name (set_composition's name is the project's).
+      if (o.name) await one({ type: "rename_composition", target: copy, name: o.name });
       await pm.compositions.with(copy, async (vp) => {
-        await vp.compositions.set({ name: o.name, width: W, height: H });
+        if (W !== srcComp.width || H !== srcComp.height) await vp.compositions.set({ width: W, height: H });
         const all = await vp.layers.list();
         const visual = all.filter((l) => l.type === "video" || l.type === "image");
         for (const l of visual) await vp.layers.reframe(l.id);
@@ -1725,6 +1735,39 @@
           return await fn(makePm(checked));
         },
         variant: async (o) => variant(o),
+        remove: async (id) => {
+          const target = pm.ids.composition(id);
+          if (compositions().length <= 1) fail("The last composition can't be deleted.");
+          await one({ type: "delete_composition", target });
+        },
+      },
+      // The common request in one call: each range of `asset` becomes its own
+      // vertical composition, filled, tightened, captioned and levelled,
+      // with what was cut reported (w221). Built on the calls below.
+      reels: {
+        make: async (asset, ranges, o = {}) => {
+          const width = o.width ?? 1080, height = o.height ?? 1920;
+          const out = [];
+          for (const [i, r] of ranges.entries()) {
+            if (!(Number.isFinite(r.start) && Number.isFinite(r.end) && r.end > r.start)) fail(`pm.reels.make: range ${i} needs start < end (source seconds).`);
+            const name = r.name ?? `Reel ${i + 1}`;
+            const comp = await pm.compositions.add({ name, width, height, duration: r.end - r.start });
+            out.push(await pm.compositions.with(comp, async (p) => {
+              const [clip] = await p.timeline.assemble([{ media: asset, in: r.start, out: r.end }]);
+              if (o.fill !== false) await p.layers.reframe(clip);
+              const cut = o.tighten === false ? null : await p.timeline.tighten(clip, {
+                deadAir: 0.4, leave: { withinSentence: 0.05, betweenSentences: 0.1 }, punchIn: { scale: 110 },
+                ...(o.tighten ?? {}), ...(r.cuts ? { cuts: r.cuts } : {}),
+              });
+              const clips = cut?.clips?.length ? cut.clips : [clip];
+              const captions = o.captions === false ? null : await p.captions.generate(clips, { style: "pop", maxWords: 3, ...(o.captions ?? {}) });
+              const loudness = o.loudness === false ? null : await p.audio.mixLoudness({ target: o.loudness ?? -14, maxTruePeakDb: -1 });
+              const duration = (await p.project.state()).composition.duration;
+              return { composition: comp, name, source: [r.start, r.end], duration, clips, cut, captions, loudness };
+            }));
+          }
+          return out;
+        },
       },
       layers: {
         list: (filter) => layers(filter),
@@ -2051,7 +2094,7 @@
       },
       captions: {
         generate: async (clips, o) => {
-          const r = waitFor("generate_captions", { layerIds: [...clips], ...(o?.style ? { style: o.style } : {}) });
+          const r = waitFor("generate_captions", { layerIds: [...clips], ...(o?.style ? { style: o.style } : {}), ...(o?.maxWords ? { maxWords: o.maxWords } : {}), ...(o?.replace ? { replace: { ...o.replace } } : {}) });
           if (r.status !== "done") fail(r.message ?? `Captions did not finish: ${JSON.stringify(r)}`);
           return { layer: needId(r.layerId, "pm.captions.generate"), cues: Array.isArray(r.cues) ? r.cues.length : r.cues ?? 0 };
         },
@@ -2424,7 +2467,8 @@
     "cuts.record": [{ cut: { clip: "layer" } }],
     "look.sheet": ["of:sourceOrComposition"], "look.source": ["of:source"],
     "extensions.updateSvg": ["layer:layer"],
-    "compositions.with": ["id:composition"], "compositions.duplicate": ["id:composition"],
+    "reels.make": ["asset:media"],
+    "compositions.with": ["id:composition"], "compositions.duplicate": ["id:composition"], "compositions.remove": ["id:composition"],
     "compositions.variant": [{ options: { from: "composition" } }],
     "exports.video": [{ options: { composition: "composition" } }],
     "review": [{ options: { composition: "composition" } }],

@@ -357,7 +357,12 @@ pub fn plan(
                 l["from"] = json!(at);
             }
             "trim" => {
-                let (asked_start, asked_stop) = (n(a, "start", 0.)?, n(a, "end", 0.)?);
+                let (asked_start, mut asked_stop) = (n(a, "start", 0.)?, n(a, "end", 0.)?);
+                // Under a frame past the composition's end is its end
+                // (a duration read from the media rounds differently, w221).
+                if asked_stop > comp_dur && asked_stop - comp_dur < 1. / fps {
+                    asked_stop = comp_dur;
+                }
                 // Past what the media holds (a container a frame or two
                 // longer than its picture or sound, or a start before the
                 // media's first frame): the edge stops at the media's end or
@@ -629,7 +634,8 @@ pub(crate) fn timing_hand_edited(l: &Value) -> bool {
 
 /// `ranges` (composition seconds) as the spans a cut of the clip
 /// `[from, end]` removes, and how many range edges fell inside a word.
-/// Every range must lie inside the clip. Ranges under a frame apart merge.
+/// Every range must lie inside the clip (less than a frame past an end is
+/// clamped to it). Ranges under a frame apart merge.
 /// `words` are kept, whole: a range loses every part of it a word covers
 /// (an edge inside a word moves off it, a word inside a range splits it).
 /// A cut never removes anything outside its range, and what it keeps

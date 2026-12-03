@@ -74,8 +74,21 @@ pub fn catalog() -> &'static Value {
             if tool["name"] == "apply_commands" {
                 let description = tool["description"].as_str().unwrap();
                 tool["description"] = Value::String(format!(
-                    "{description} add_composition {{id?, name?, width?, height?, fps?, duration?, background?}} adds an empty composition (the open one's settings fill what is left out); duplicate_composition {{target, id?}} copies one with its layers; neither opens it; rename_composition {{target, name}} names one composition (set_composition's name is the project's): pass its id as compositionId to edit or export it. Use add_marker only when requested or when a few sparse structural cues would help. edit_vector accepts target, action, pathId, animatorId, time (composition seconds) and patch. Vector actions are {}. Use zero-based contour and segment indices and stable point IDs. Use set_property or replace_keyframes for Path and animator channels.", crate::vector_commands::ACTIONS
+                    "{description} add_composition {{id?, name?, width?, height?, fps?, duration?, background?}} adds an empty composition (the open one's settings fill what is left out); duplicate_composition {{target, id?}} copies one with its layers; neither opens it; rename_composition {{target, name}} names one (set_composition's name is the project's); delete_composition {{target, fallback?}} removes one with the pre-comp layers that use it (never the last): pass its id as compositionId to edit or export it. Use add_marker only when requested or when a few sparse structural cues would help. edit_vector accepts target, action, pathId, animatorId, time (composition seconds) and patch. Vector actions are {}. Use zero-based contour and segment indices and stable point IDs. Use set_property or replace_keyframes for Path and animator channels.", crate::vector_commands::ACTIONS
                 ));
+            }
+            if tool["name"] == "generate_captions" {
+                // Reels show 1–4 words at a time, and a transcript mishears
+                // names: both asked at generation, not cue by cue (w221).
+                let properties = tool["inputSchema"]["properties"].as_object_mut().unwrap();
+                properties.insert("maxWords".into(), serde_json::json!({
+                    "type":"integer","minimum":1,"maximum":12,
+                    "description":"Most words a cue shows. Default: 3 for the pop style, else as many as fit two lines."
+                }));
+                properties.insert("replace".into(), serde_json::json!({
+                    "type":"object","additionalProperties":{"type":"string","maxLength":80},
+                    "description":"Misheard words or phrases (matched case- and punctuation-insensitively) and what was said, e.g. {\"power move\":\"Powermove\"}. A phrase becomes one word spanning the words it replaced."
+                }));
             }
             if tool["name"] == "render_frames" {
                 tool["inputSchema"]["properties"]["width"]["maximum"] = serde_json::json!(8192);
@@ -96,6 +109,7 @@ pub fn catalog() -> &'static Value {
         value["commandFields"]["add_composition"] = serde_json::json!(["type", "id", "name", "width", "height", "fps", "duration", "background"]);
         value["commandFields"]["duplicate_composition"] = serde_json::json!(["type", "target", "id"]);
         value["commandFields"]["rename_composition"] = serde_json::json!(["type", "target", "name"]);
+        value["commandFields"]["delete_composition"] = serde_json::json!(["type", "target", "fallback"]);
         // Native build tools extend the app subset beside the pinned contract.
         value["app"].as_array_mut().unwrap().extend([
             Value::String("panel_begin".into()),

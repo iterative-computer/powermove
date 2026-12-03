@@ -45,7 +45,7 @@ declare namespace pm {
   /** Not yet built: this message's context pins (playhead, in/out range, selected clips, a point in the viewer). */
   const context: NotYetBuilt<"pm.context(): the pins captured when the person sent the message (w190 phase 3)">;
 
-  /** Small per-session scratchpad (up to 64 KB, 128 keys) that persists between scripts in one session and clears when the session ends. */
+  /** Small scratchpad (64 KB, 128 keys) for this project and agent run: kept across scripts, sessions and connections; a failed script's changes roll back. */
   namespace state {
     function get<T extends Json = Json>(key: string): T | undefined;
     function set(key: string, value: Json): void;
@@ -101,11 +101,18 @@ declare namespace pm {
     duplicate(id: CompositionId, newId?: string): Promise<CompositionId>;
     /** Change the composition being worked on (name, size, rate, duration, background, work area, audio gain…). name names this composition; the project keeps its title. */
     set(patch: CompositionPatch): Promise<void>;
+    /** Delete a composition (one Undo step; never the last). */
+    remove(id: CompositionId): Promise<void>;
     /** Run `fn` with a composition-scoped `pm` handle (safe under `Promise.all`): every read and edit through that handle (layers, captions, edits, looks, reviews) targets `id`, without opening it in the editor. Use the handle it passes, not the outer `pm`: the outer one stays on the open composition. */
     with<T>(id: CompositionId, fn: (pm: ScopedPm) => Promise<T> | T): Promise<T>;
     /** A variant of a composition (an alternative cut or another aspect): a copy at the new size with footage reframed to cover it, portrait captions reflowed, centred titles re-centred, lower-third bars clamped to safe margins, and overlays keeping their distance from their nearest edge. Edit it with compositions.with(); export it with pm.exports.video({ composition }). */
-    variant(options: { name: string; width?: number; height?: number; from?: CompositionId }): Promise<CompositionId>;
+    variant(options: Variant): Promise<CompositionId>;
   };
+
+  namespace reels {
+    /** Each range (source seconds, whole sentences) becomes a 9:16 composition: filled, tightened (reel pauses, the range's word `cuts`, punch-ins), captioned (pop, 3 words) and at -14 LUFS; options override or skip (false) each step. Returns what tighten cut (`cut.ranges`, `cut.review`). */
+    function make(asset: MediaId, reels: readonly ReelRange[], options?: ReelOpts): Promise<Reel[]>;
+  }
 
   // #topic layers
   namespace layers {
@@ -270,10 +277,10 @@ declare namespace pm {
 
   // #topic captions
   namespace captions {
-    /** Transcribe these clips on this Mac and add a styled captions layer on top (waits for the transcription). */
-    function generate(clips: readonly LayerId[], options?: { style?: CaptionPreset }): Promise<CaptionsResult>;
+    /** Transcribe these clips on this Mac and add a styled captions layer on top (waits for the transcription). `maxWords`: the most words a cue shows (reels: 1–4; the pop style shows 3 unless given). `replace`: what the transcript misheard and what was said, words or phrases, e.g. { "power move": "Powermove" }. */
+    function generate(clips: readonly LayerId[], options?: CaptionGen): Promise<CaptionsResult>;
     /** Add a captions layer from cues or SRT/WebVTT text. */
-    function add(source: readonly CueInput[] | { text: string; format?: "srt" | "vtt" | "auto" }, options?: { name?: string; style?: CaptionStyleInput; language?: string }): Promise<LayerId>;
+    function add(source: readonly CueInput[] | { text: string; format?: "srt" | "vtt" | "auto" }, options?: CaptionAddOptions): Promise<LayerId>;
     /** A captions layer's cues (paged reads are done for you). */
     function cues(layer: LayerId): Promise<Cue[]>;
     /** Restyle captions: a preset and/or overrides. */
@@ -593,6 +600,8 @@ interface SkillInfo { name: string; description: string; source: "stock" | "edit
 /** What a cut removed: seconds, how many ranges, the clip's pieces in order, and the composition's new length. */
 interface CutResult {
   removed: Seconds; cuts: number; clips: LayerId[]; duration: Seconds;
+  /** Held ranges at a glance: how many ranges were not cut and the seconds they keep; `warning` says so in one line whenever any were held. */
+  ok: true; heldCount: number; heldSeconds: Seconds; warning?: string;
   /** The recorded cuts (pm.cuts.list() reads them back). */
   cutIds: CutId[];
   /** Edges moved (at most 0.12 s) onto measured quiet because they would have split a sounding word, or (with `crossfade`) to the lowest point between words said in one breath, on a zero crossing, with a short centred audio crossfade at the join: `dipDb` is that point's level, `belowDb` how far under the speech either side. */
@@ -698,6 +707,12 @@ type CaptionEdit =
   | { op: "move"; by: Seconds; ids?: readonly CueId[] }
   | { op: "import"; text: string; format?: "srt" | "vtt" | "auto"; replace?: boolean };
 interface CaptionsResult { layer: LayerId; cues: number }
+interface ReelRange { start: Seconds; end: Seconds; name?: string; cuts?: readonly WordCut[] }
+interface Variant { name: string; width?: number; height?: number; from?: CompositionId }
+interface CaptionAddOptions { name?: string; style?: CaptionStyleInput; language?: string }
+interface CaptionGen { style?: CaptionPreset; maxWords?: number; replace?: { [heard: string]: string } }
+interface ReelOpts { width?: number; height?: number; /** false keeps the footage letterboxed instead of filling the frame. */ fill?: boolean; tighten?: TightenOptions | false; captions?: CaptionGen | false; loudness?: number | false }
+interface Reel { composition: CompositionId; name: string; source: [Seconds, Seconds]; duration: Seconds; clips: LayerId[]; cut: TightenResult | null; captions: CaptionsResult | null; loudness: MixLoudness | null }
 interface MediaAsset { id: MediaId; name: string; kind: string; duration: Seconds | null; status: string; path: string | null; usedBy: LayerId[] }
 /** What a media read looks at: an asset ({ asset }) or a clip ({ clip }). A MediaAsset from pm.media.list(), a Layer from pm.layers.list() or a bare id works too. Ids are checked when the script runs: a wrong shape throws before any tool call. */
 type MediaSource = { asset: MediaId } | { clip: LayerId } | MediaId | LayerId | MediaAsset | Layer;
@@ -796,6 +811,7 @@ type Command = HandEditOption & (
   | { type: "add_composition"; id?: string; name?: string; width?: number; height?: number; fps?: number; duration?: Seconds; background?: Color }
   | { type: "duplicate_composition"; target: CompositionId; id?: string }
   | { type: "rename_composition"; target: CompositionId; name: string }
+  | { type: "delete_composition"; target: CompositionId; fallback?: CompositionId }
   | { type: "add_captions"; id?: string; name?: string; cues?: readonly CueInput[]; text?: string; format?: "srt" | "vtt" | "auto"; offset?: Seconds; style?: CaptionStyleInput; language?: string; from?: Seconds; duration?: Seconds; index?: number; select?: boolean }
   | ({ type: "edit_captions"; target: LayerId } & (CaptionEdit | { op: "style"; style: CaptionStyleInput }))
   | { type: "edit_vector"; target: LayerId; action: VectorAction; pathId?: string; animatorId?: string; time?: Seconds; patch?: { [key: string]: Json } }

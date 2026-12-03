@@ -11,6 +11,7 @@ A reel is one moment a stranger stops for, follows with no setup and watches to 
 - 20–60 s unless the person names a length; never pad a strong 25 s moment to reach a number.
 - 9:16 in its own composition per reel, so the source edit stays as it was: `pm.compositions.variant({ name, width: 1080, height: 1920 })` reframes a copy, and `pm.compositions.with(id, fn)` edits it.
 - Asked for several: pick moments that don't overlap, best first.
+- Once the moments are chosen, `pm.reels.make(asset, [{ start, end, name, cuts }], { captions: { replace } })` makes every reel in one call: its own 9:16 composition, filled, tightened with the word cuts you name, captioned and levelled. It returns what it cut (`cut.ranges`, `cut.review`); check each reel as below, and `pm.compositions.remove(id)` drops one that doesn't work.
 
 ## Choosing the moment
 - Read the whole transcript first.
@@ -31,7 +32,8 @@ A reel is one moment a stranger stops for, follows with no setup and watches to 
 - Something should change every 2–4 s: a cut, a punch-in, a caption, a graphic.
 
 ## Captions
-- The add-captions skill, with these changes: 1–4 words at a time, big and bold, a little below the middle, clear of the bottom fifth and the right edge (the apps' buttons sit there).
+- The add-captions skill, with these changes: 1–4 words at a time (`pm.captions.generate(clips, { style: "pop", maxWords: 3 })`), big and bold, a little below the middle, clear of the bottom fifth and the right edge (the apps' buttons sit there).
+- Fix misheard names and words in the same call: `replace: { "heard": "said" }`.
 
 ## Check
 - Watch the first 3 s as a stranger: if they don't say why to stay, change the opening.

@@ -36,6 +36,7 @@ pub const OPERATIONS: &[&str] = &[
     "add_composition",
     "duplicate_composition",
     "rename_composition",
+    "delete_composition",
     "add_layer",
     "delete_layers",
     "reorder_layer",
@@ -933,6 +934,15 @@ fn plan_on(
                 }
                 .into()
             }
+            "delete_composition" => {
+                let id = required(&c, "target")?;
+                data = json!({"id":id});
+                CompCommand::Delete {
+                    comp_id: id,
+                    fallback: text(&c, "fallback"),
+                }
+                .into()
+            }
             "add_layer" => {
                 let id = text(&c, "id").unwrap_or_else(|| pm_kernel::new_id("L"));
                 let from = number(&c, "from", 0.)?;
@@ -1505,6 +1515,7 @@ pub fn describe(c: &Value) -> String {
         "add_composition" => "New Composition",
         "duplicate_composition" => "Duplicate Composition",
         "rename_composition" => "Rename Composition",
+        "delete_composition" => "Delete Composition",
         "add_layer" => "Add layer",
         "delete_layers" => "Delete",
         "reorder_layer" => "Reorder layer",

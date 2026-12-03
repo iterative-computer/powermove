@@ -609,6 +609,46 @@ fn review_keeps_vertical_captions_in_the_safe_zone() {
     assert_eq!(r["after"], json!([]), "{r}");
 }
 
+/// pm.reels.make: each range becomes its own named vertical composition,
+/// filled and tightened, and the result says what was cut; the project and
+/// the source composition keep their names (w221).
+#[test]
+fn reels_make_builds_one_named_composition_per_range_and_reports_its_cuts() {
+    let f = Fixture::new();
+    let r = f.script(
+        &talk(),
+        "const before = (await pm.project.state()).composition.name;\n\
+         const reels = await pm.reels.make(pm.ids.media(\"a\"), [{ start: 0.8, end: 7.4, name: \"Who I am\" }, { start: 8.0, end: 11.5 }], { fill: false, tighten: { transcript: { words } }, captions: false, loudness: false });\n\
+         const comps = await pm.compositions.list();\n\
+         return { before, after: (await pm.project.state()).composition.name, reels: reels.map((x) => ({ name: x.name, composition: x.composition, duration: x.duration, removed: x.cut?.removed ?? null, ranges: x.cut?.ranges.length ?? null })), comps: comps.map((c) => ({ id: c.id, name: c.name, width: c.width, height: c.height })) };",
+    );
+    assert_eq!(r["after"], r["before"], "{r}");
+    let reels = r["reels"].as_array().unwrap();
+    assert_eq!(reels.len(), 2, "{r}");
+    assert_eq!(reels[0]["name"], "Who I am");
+    assert_eq!(reels[1]["name"], "Reel 2");
+    let comps = r["comps"].as_array().unwrap();
+    for reel in reels {
+        let comp = comps
+            .iter()
+            .find(|c| c["id"] == reel["composition"])
+            .unwrap();
+        assert_eq!(
+            (
+                comp["name"].clone(),
+                comp["width"].clone(),
+                comp["height"].clone()
+            ),
+            (reel["name"].clone(), json!(1080), json!(1920)),
+            "{r}"
+        );
+    }
+    // The 1.5 s pause after "am?" comes down; the reel is shorter than its range.
+    assert!(num(&reels[0]["removed"]) > 1.0, "{r}");
+    assert!(num(&reels[0]["ranges"]) >= 1.0, "{r}");
+    assert!(num(&reels[0]["duration"]) < 6.6 - 1.0, "{r}");
+}
+
 /// A cut gate that holds the range starting at 6 s (an edge in a sounding
 /// word) and passes the rest.
 struct Holds;
@@ -668,6 +708,41 @@ fn held_ranges_come_back_in_current_and_source_times() {
     assert_eq!(pair(&h["source"]), (6.5, 7.), "{r}");
     assert_eq!(num(&h["atNow"]), 5.);
     assert_eq!(pair(&h["quietNow"]), (4.9, 5.2));
+}
+
+/// Held ranges are said at the top of the result and in the trace line, so
+/// a held cut never reads as done (w221: a 36 s head cut was held).
+#[test]
+fn held_ranges_are_counted_and_warned_at_the_top_and_in_the_trace() {
+    let f = Fixture::new();
+    f.host.lock().unwrap().speech = Some(Arc::new(Holds));
+    let mut s = f.session();
+    let out = ok(s.call(
+        "run_script",
+        json!({"script": "const r = await pm.timeline.cut(pm.ids.layer(\"clip\"), [[2, 3], [6, 6.5]]);\nreturn { ok: r.ok, heldCount: r.heldCount, heldSeconds: r.heldSeconds, warning: r.warning ?? null };"}),
+    ));
+    let r = &out["value"];
+    assert_eq!(r["ok"], true, "{out}");
+    assert_eq!(r["heldCount"], 1, "{out}");
+    assert_eq!(num(&r["heldSeconds"]), 0.5, "{out}");
+    assert!(
+        r["warning"]
+            .as_str()
+            .is_some_and(|w| w.contains("1 range held")),
+        "{out}"
+    );
+    let traced = out["trace"].as_array().unwrap().iter().any(|t| {
+        t["label"]
+            .as_str()
+            .is_some_and(|l| l.contains("1 range held, not cut"))
+    });
+    assert!(traced, "{out}");
+    let clean = ok(s.call(
+        "run_script",
+        json!({"script": "const r = await pm.timeline.cut(pm.ids.layer(\"clip\"), [[1, 1.5]]);\nreturn { heldCount: r.heldCount, warning: r.warning ?? null };"}),
+    ));
+    assert_eq!(clean["value"]["heldCount"], 0, "{clean}");
+    assert_eq!(clean["value"]["warning"], Value::Null, "{clean}");
 }
 
 /// A transcript that answers for the asset (source seconds), and an empty

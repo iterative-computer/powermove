@@ -13,13 +13,13 @@ A viewer with the sound off follows every line without rereading.
 - No cue spans a cut that removed words.
 
 ## Wording
-- Write what is said. Fix what the transcript misheard, above all names, products and numbers (`pm.captions.edit`). Leave the speaker's grammar alone.
+- Write what is said. Fix what the transcript misheard, above all names, products and numbers: `replace: { "heard": "said" }` when generating, `pm.captions.edit` for one cue. Leave the speaker's grammar alone.
 - A filler the edit kept can stay out of the caption.
 - Break at phrase ends, never between a name's parts, a number and its unit, or an article and its noun.
 
 ## Size and reading speed
 - Landscape: one or two lines of about 32–42 characters, at most about 15 characters a second.
-- Vertical (reels): 1–4 words at a time, big and bold, the spoken word highlighted when the style allows.
+- Vertical (reels): 1–4 words at a time (`maxWords`), big and bold, the spoken word highlighted when the style allows.
 
 ## Placement and style
 - Inside the title-safe area. Landscape: lower third, clear of faces and on-screen text. Vertical 9:16: a little below the middle, clear of the bottom fifth and the right edge.

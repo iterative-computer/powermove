@@ -87,6 +87,11 @@ pub(crate) fn on_the_persons_view(command: &str) -> bool {
 /// App commands an in-app agent runs on its own: the parts of the app it
 /// owns outright (the keymap, as Settings › Shortcuts writes it).
 pub(crate) const AGENT_UI_COMMANDS: &[&str] = &["shortcuts"];
+/// Where a session's `pm.state` is kept between sessions: its project and
+/// the in-app agent run it belongs to (none for an external client).
+fn state_key(project: &str, run: Option<&str>) -> String {
+    format!("{project}\u{0}{}", run.unwrap_or_default())
+}
 /// The run (and its MCP access, "editor" or "project") a grant token names.
 fn agent(token: Option<&str>, host: &Automation) -> Option<(String, String)> {
     (host.agent_grants.as_ref()?)(token?)
@@ -2066,7 +2071,14 @@ impl McpSession {
         }
         let steer_epoch = project.as_deref().map_or(0, crate::coedit::steer_epoch);
         self.panel_lease = Some(crate::panel_lease::Lease::new());
-        self.script_state.clear();
+        // pm.state carries over from this project's earlier sessions in the
+        // same agent run (an external client's turns are one run each per
+        // project while the host has it): agents run many scripts across turns.
+        let owner = agent(self.agent_token.as_deref(), &host).map(|(run, _)| run);
+        self.script_state = project
+            .as_deref()
+            .and_then(|id| host.script_states.get(&state_key(id, owner.as_deref())).cloned())
+            .unwrap_or_default();
         self.script_overflow = None;
         self.active = Some(Active {
             project,
@@ -2104,7 +2116,13 @@ impl McpSession {
             );
         }
         self.panel_lease = None;
-        self.script_state.clear();
+        let state = std::mem::take(&mut self.script_state);
+        if let Some(active) = &self.active
+            && let Some(id) = &active.project
+            && let Ok(mut host) = self.host.lock()
+        {
+            host.keep_script_state(state_key(id, active.owner.as_deref()), state);
+        }
         self.script_overflow = None;
         let Some(mut session) = self.active.take() else {
             return Ok(json!({"changed":false}));

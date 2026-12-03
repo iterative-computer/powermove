@@ -290,6 +290,7 @@ fn corpus_project_reads_selection_rollback_and_library_management() {
                     "add_composition",
                     "duplicate_composition",
                     "rename_composition",
+                    "delete_composition",
                 ]
                 .iter()
                 .enumerate()
