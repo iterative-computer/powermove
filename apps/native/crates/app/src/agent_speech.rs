@@ -435,14 +435,17 @@ impl AgentSpeech {
             end,
             language: language.clone(),
             word_timestamps: word_timed,
+            background: None,
         };
         let (file, profile) = (path.to_path_buf(), self.profile.clone());
         let whole = word_timed && start.is_none() && end.is_none();
+        // From the clip's cached transcript when it has one, or the job of
+        // it already running (transcribe on import).
+        let transcripts = crate::transcripts::shared(&self.profile);
         let job = Job::start(0, move |job| {
             let progress = job.clone();
-            let transcript = transcription::transcribe(request, job.cancel.clone(), move |p| {
-                progress.report(p)
-            })?;
+            let transcript =
+                transcripts.transcribe(request, job.cancel.clone(), move |p| progress.report(p))?;
             Ok(if whole {
                 crate::dialogue::complete(&file, &profile, transcript, language, job.cancel.clone())
             } else {
@@ -504,7 +507,7 @@ impl AgentSpeech {
                 Err(failed(failure, "read the dialogue"))
             }
             Some(Ok(transcript)) => {
-                crate::dialogue::reading(path, &self.profile, &transcript, language, Arc::default())
+                crate::dialogue::reading(path, &self.profile, &transcript, language, Arc::default(), None)
                     .map(Ok)
                     .map_err(Error::invalid)
             }

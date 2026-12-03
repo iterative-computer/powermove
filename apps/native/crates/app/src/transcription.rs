@@ -9,7 +9,7 @@ use pm_transcribe::{
     runtime::{Model, RunResult, Runtime},
     store::{Store, catalog},
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::{
     path::{Path, PathBuf},
     sync::{
@@ -61,16 +61,29 @@ fn runtime_dir() -> Option<PathBuf> {
     })
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct Request {
     pub path: PathBuf,
     pub start: Option<f64>,
     pub end: Option<f64>,
     pub language: Option<String>,
     pub word_timestamps: bool,
+    /// A background job (transcribe on import): it runs at a lower QoS and
+    /// its gate may hold it between audio blocks.
+    pub background: Option<Gate>,
+}
+/// Holds a background job between audio blocks for as long as it should
+/// wait (playback, an export, a person's job first); it returns when the job
+/// may go on or the cancel flag it is given is set.
+#[derive(Clone)]
+pub struct Gate(pub Arc<dyn Fn(&AtomicBool) + Send + Sync>);
+impl std::fmt::Debug for Gate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Gate")
+    }
 }
 /// Main's `Transcript`.
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Transcript {
     pub model_id: String,
@@ -210,6 +223,12 @@ fn run(
     let tag = model.language(job.language.as_deref());
     let span = pipeline::padded_span(job.request.start, job.request.end);
     let mut audio = Decoded::open(&job.request.path, span.start).map_err(Failure::Failed)?;
+    audio.gate = job
+        .request
+        .background
+        .clone()
+        .map(|gate| (gate, job.cancel.clone()));
+    set_qos(job.request.background.is_some());
     let seconds = audio
         .duration
         .map(|d| span.end.unwrap_or(d).min(d) - span.start)
@@ -255,6 +274,7 @@ struct Decoded {
     at: f64,
     end: Option<f64>,
     duration: Option<f64>,
+    gate: Option<(Gate, Arc<AtomicBool>)>,
 }
 impl Decoded {
     fn open(path: &Path, start: f64) -> Result<Self, String> {
@@ -263,7 +283,7 @@ impl Decoded {
         }
         let mut decoder = pm_media::audio::AudioDecoder::open(path, None).map_err(|e| {
             if e.to_string().contains("no audio stream") {
-                "This file has no audio to transcribe.".to_owned()
+                NO_AUDIO.to_owned()
             } else {
                 "This file’s audio could not be read.".to_owned()
             }
@@ -282,12 +302,16 @@ impl Decoded {
             at: first as f64 / rate,
             end: None,
             duration: info.duration(),
+            gate: None,
             decoder,
         })
     }
 }
 impl Audio for Decoded {
     fn read(&mut self, out: &mut Vec<f32>) -> Result<bool, String> {
+        if let Some((gate, cancel)) = &self.gate {
+            (gate.0)(cancel);
+        }
         let channels = self.decoder.info().channels().max(1);
         let mut block = (self.rate / 2.) as usize;
         if let Some(end) = self.end {
@@ -311,14 +335,77 @@ impl Audio for Decoded {
     }
 }
 
-/// A media file's best audio stream, whole, as 16 kHz mono: the sound the
-/// transcript was heard from (dialogue perception reads its levels).
-pub fn decode_mono(path: &Path) -> Result<Vec<f32>, String> {
-    let mut audio = Decoded::open(path, 0.)?;
-    let mut out = vec![];
-    while audio.read(&mut out)? {}
-    Ok(out)
+/// The model a request runs on, its folder, the language handed to it and
+/// the Spoken Language setting.
+pub struct Resolved {
+    pub model: pm_transcribe::store::Model,
+    pub dir: PathBuf,
+    pub language: Option<String>,
+    setting: String,
 }
+pub fn resolve(word_timestamps: bool, language: Option<&str>) -> Result<Resolved, Failure> {
+    let store = store()
+        .ok_or_else(|| Failure::ModelMissing("Transcription isn’t available here.".into()))?;
+    let Some((model, dir)) = store.model_for(word_timestamps) else {
+        let message = if word_timestamps && store.active().is_some() {
+            "Captions need a speech model that times each word in the spoken language."
+        } else {
+            "No transcription model is installed. Download one in Settings › Transcription."
+        };
+        return Err(Failure::ModelMissing(message.into()));
+    };
+    let setting = store.language();
+    let language = decode_language(&model, language.or(Some(&setting)));
+    Ok(Resolved {
+        model,
+        dir,
+        language,
+        setting,
+    })
+}
+/// The worker's QoS class for the job it starts: utility for a background
+/// job, background class on battery (efficiency cores); default otherwise.
+fn set_qos(background: bool) {
+    #[cfg(target_os = "macos")]
+    {
+        use libc::qos_class_t::*;
+        let class = match (background, background && crate::transcripts::on_battery()) {
+            (false, _) => QOS_CLASS_USER_INITIATED,
+            (true, false) => QOS_CLASS_UTILITY,
+            (true, true) => QOS_CLASS_BACKGROUND,
+        };
+        // SAFETY: sets the calling thread's QoS class; no pointers involved.
+        unsafe { libc::pthread_set_qos_class_self_np(class, 0) };
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = background;
+}
+/// A file's audio as 16 kHz mono: `spans` of source seconds (all of it when
+/// empty), one after another. `None`: the file has no audio stream.
+pub fn listen(path: &Path, spans: &[(f64, f64)]) -> Result<Option<Vec<f32>>, String> {
+    let whole = [(0., f64::INFINITY)];
+    let mut out = vec![];
+    for &(start, end) in if spans.is_empty() { &whole[..] } else { spans } {
+        let mut audio = match Decoded::open(path, start) {
+            Ok(audio) => audio,
+            Err(e) if e == NO_AUDIO => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        audio.end = end.is_finite().then_some(end);
+        while audio.read(&mut out)? {}
+    }
+    Ok(Some(out))
+}
+/// The file's duration in seconds (0 when unknown), if it has an audio
+/// stream.
+pub fn audio_duration(path: &Path) -> Result<Option<f64>, String> {
+    match Decoded::open(path, 0.) {
+        Ok(audio) => Ok(Some(audio.duration.unwrap_or(0.))),
+        Err(e) if e == NO_AUDIO => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+const NO_AUDIO: &str = "This file has no audio to transcribe.";
 
 /// Transcribes `request` on the worker, blocking until it ends. `progress`
 /// runs on the worker with 0…1.
@@ -332,19 +419,13 @@ pub fn transcribe(
             "Transcription needs an absolute path to a media file.".into(),
         ));
     }
-    let store = store()
-        .ok_or_else(|| Failure::ModelMissing("Transcription isn’t available here.".into()))?;
-    let Some((model, dir)) = store.model_for(request.word_timestamps) else {
-        let message = if request.word_timestamps && store.active().is_some() {
-            "Captions need a speech model that times each word in the spoken language."
-        } else {
-            "No transcription model is installed. Download one in Settings › Transcription."
-        };
-        return Err(Failure::ModelMissing(message.into()));
-    };
-    let setting = store.language();
+    let Resolved {
+        model,
+        dir,
+        language,
+        setting,
+    } = resolve(request.word_timestamps, request.language.as_deref())?;
     let requested = request.language.clone();
-    let language = decode_language(&model, requested.as_deref().or(Some(&setting)));
     let file = dir.join(&model.files[0].name);
     let (reply, answer) = mpsc::channel();
     worker()
@@ -415,6 +496,7 @@ mod tests {
             end: None,
             language: None,
             word_timestamps: true,
+            background: None,
         };
         let refused = transcribe(request, Arc::default(), |_| {});
         assert!(matches!(refused, Err(Failure::Failed(_))));

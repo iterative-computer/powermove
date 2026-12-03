@@ -1089,6 +1089,38 @@ fn the_zoom_tool_keeps_the_point_under_the_pointer(cx: &mut TestAppContext) {
     // 200, 100 from centre now lands 400, 200 out: the view moves back by that.
     assert_eq!(pan, [-200., -100.]);
 }
+/// A trackpad's two-finger drag pans the 2D viewer with the fingers, and keeps
+/// gliding through the momentum after they lift; a mouse wheel still zooms.
+#[gpui::test]
+fn a_two_finger_drag_pans_the_viewer(cx: &mut TestAppContext) {
+    let mut s = stage(cx);
+    let at = s.point_of([300., 100.]);
+    let scroll = |dx: f32, dy: f32, is_momentum: bool| gpui::ScrollWheelEvent {
+        is_momentum,
+        position: at,
+        delta: gpui::ScrollDelta::Pixels(point(px(dx), px(dy))),
+        modifiers: Modifiers::none(),
+        touch_phase: gpui::TouchPhase::Moved,
+    };
+    s.vcx.simulate_event(scroll(12., -5., false));
+    s.vcx.simulate_event(scroll(3., -1., true));
+    s.vcx.simulate_event(gpui::ScrollWheelEvent {
+        is_momentum: false,
+        position: at,
+        delta: gpui::ScrollDelta::Lines(point(0., 1.)),
+        modifiers: Modifiers::none(),
+        touch_phase: gpui::TouchPhase::Moved,
+    });
+    let navigation = s.recorder.navigation.borrow().clone();
+    assert_eq!(
+        navigation[..2],
+        [
+            Navigate::Pan(point(px(12.), px(-5.))),
+            Navigate::Pan(point(px(3.), px(-1.))),
+        ]
+    );
+    assert!(matches!(navigation[2..], [Navigate::Zoom { .. }]), "{navigation:?}");
+}
 /// The app's state and its delegate in the shape that panicked: the owner holds
 /// the surface, updates it during its own update, and the host reads the owner.
 struct Owner {

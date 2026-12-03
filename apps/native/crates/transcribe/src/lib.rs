@@ -7,3 +7,4 @@ pub mod perception;
 pub mod pipeline;
 pub mod runtime;
 pub mod store;
+pub mod vad;

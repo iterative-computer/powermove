@@ -152,7 +152,7 @@ pub fn sound(path: &Path, profile: &Path) -> Result<Arc<Sound>, String> {
     if let Some(sound) = cached(&id, |e| e.sound.clone()) {
         return Ok(sound);
     }
-    let pcm = transcription::decode_mono(path)?;
+    let pcm = transcription::listen(path, &[])?.ok_or("This file has no audio.")?;
     let sound = Arc::new(Sound::of(Levels::from_pcm(&pcm, RATE)));
     cached(&id, |e| e.sound = Some(sound.clone()));
     save(profile, &id);
@@ -167,6 +167,7 @@ pub fn reading(
     transcript: &Transcript,
     language: Option<String>,
     cancel: Arc<AtomicBool>,
+    background: Option<transcription::Gate>,
 ) -> Result<Arc<Reading>, String> {
     let id = identity(path).ok_or("The media file could not be found.")?;
     remembered(profile, &id);
@@ -175,7 +176,7 @@ pub fn reading(
         return Ok(r);
     }
     let started = std::time::Instant::now();
-    let pcm = transcription::decode_mono(path)?;
+    let pcm = transcription::listen(path, &[])?.ok_or("This file has no audio.")?;
     let sound = Arc::new(Sound::of(Levels::from_pcm(&pcm, RATE)));
     let (levels, room) = (&sound.levels, &sound.room);
     let heard: Vec<Word> = transcript
@@ -200,6 +201,7 @@ pub fn reading(
                 end: Some(hole.end),
                 language: language.clone(),
                 word_timestamps: true,
+                background: background.clone(),
             };
             let heard: Vec<Word> = transcription::transcribe(request, cancel.clone(), |_| {})
                 .map(|t| t.segments.into_iter().flat_map(|s| s.words).collect())
@@ -266,7 +268,7 @@ pub fn complete(
     language: Option<String>,
     cancel: Arc<AtomicBool>,
 ) -> Transcript {
-    let Ok(reading) = reading(path, profile, &transcript, language, cancel) else {
+    let Ok(reading) = reading(path, profile, &transcript, language, cancel, None) else {
         return transcript;
     };
     if let Ok(sound) = self::sound(path, profile) {

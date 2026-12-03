@@ -1050,12 +1050,11 @@ impl Backend {
         let accounts = self.account_rows();
         let speech = crate::speech::status();
         let mut speech_rows = speech.as_ref().map(crate::speech::rows).unwrap_or_default();
-        if let Some(language) = speech_rows
-            .iter_mut()
-            .find(|row| row["id"] == "speech.language")
-        {
-            let fields = self.fields(&json!(["speech.language"]))?;
-            language["binding"] = fields["speech.language"].clone();
+        for id in ["speech.language", "speech.onImport"] {
+            if let Some(row) = speech_rows.iter_mut().find(|row| row["id"] == id) {
+                let fields = self.fields(&json!([id]))?;
+                row["binding"] = fields[id].clone();
+            }
         }
         let mut publication = json!({"revision":self.native.settings_sequence,"multiWindow":true,"updates":self.native.facts["updates"].as_bool().unwrap_or(false),"rows":accounts,"extensions":extensions,"extensionsState":"ready",
             "accountName":self.native.facts["cloud"]["identity"],
@@ -2685,11 +2684,19 @@ impl Backend {
                     }
                 };
                 if let Some(effect) = effect {
-                    use pm_panel_agentpanel::model::{EffectKind, ShellAction};
+                    use pm_panel_agentpanel::model::{EffectKind, SettingsPage, ShellAction};
                     let now = crate::agent_host::now_ms();
                     let mut store = KernelStore::new(self.kernel.clone(), self.application);
                     let operation = match &effect.kind {
-                        EffectKind::OpenSettings => Some(("agent.settings", Value::Null)),
+                        EffectKind::OpenSettings(page) => Some((
+                            "agent.settings",
+                            json!({
+                                "section": match page {
+                                    SettingsPage::Account => "account",
+                                    SettingsPage::Providers => "providers",
+                                }
+                            }),
+                        )),
                         EffectKind::OpenSpeechSettings => {
                             Some(("agent.settings", json!({"section":"transcription"})))
                         }

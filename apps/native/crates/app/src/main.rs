@@ -165,6 +165,7 @@ mod timeline_surface;
 mod timeline_tests;
 mod transcription;
 mod dialogue;
+mod transcripts;
 mod updates;
 mod whats_new_sheet;
 mod v4_compile;
@@ -648,6 +649,15 @@ fn main() -> Result<()> {
     .join()
     .map_err(|_| anyhow::anyhow!("Engine initialization panicked"))??;
     diag::line(serde_json::json!({"startup":"engine"}));
+    // Transcribe Speech on Import waits while the viewer plays or draws and
+    // while anything exports.
+    let viewer = engine.export_activity().flag();
+    transcripts::install(
+        &profile,
+        Box::new(move || {
+            viewer.load(std::sync::atomic::Ordering::Acquire) || export_coordinator::exporting()
+        }),
+    );
     gpui_macos::launch::mark("engine");
     // Filled once the library is attached; the MCP server waits for that too.
     let server = Arc::new(std::sync::Mutex::new(None));

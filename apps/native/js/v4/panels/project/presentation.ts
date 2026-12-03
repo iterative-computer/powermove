@@ -72,16 +72,26 @@ function rendition(state: unknown, label: string): string | null {
   if ("Failed" in state) return `${label} Failed`;
   return null;
 }
-/** Proxy, optimized media and Always Play Original, as meta text. */
+/** Transcribe Speech on Import, while it works on the clip. */
+function transcript(state: unknown): string | null {
+  if (state === "Waiting") return "Transcript Waiting";
+  if (typeof state === "object" && state !== null && "Transcribing" in state)
+    return `Transcribing ${(state as { Transcribing: { percent: number } }).Transcribing.percent}%`;
+  return null;
+}
+/** Proxy, optimized media, Always Play Original and a transcript in the
+ *  works, as meta text. */
 export function renditions(runtime: {
   proxy: unknown;
   optimized?: unknown;
   play_original?: boolean;
+  transcript?: unknown;
 }): string {
   return [
     rendition(runtime.proxy, "Proxy"),
     rendition(runtime.optimized, "Optimized"),
     runtime.play_original ? "Plays Original" : null,
+    transcript(runtime.transcript),
   ]
     .filter(Boolean)
     .join(" · ");
