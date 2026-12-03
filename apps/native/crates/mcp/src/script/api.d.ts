@@ -368,7 +368,7 @@ declare namespace pm {
   /** Frames to look at, as handles: pm.show them to see them. */
   namespace look {
     /** Render frames of the composition (or the one compositions.with targets) at these times (rendered five at a time). Times at or past the end show the last frame once, and its label says so; width is a maximum (default 720), never above the composition's own. `overlay` tints a preview over the frames (never left in the edit): "safe" the platform's unsafe top 12% / bottom 25% in red; "captions" that, each captions band in yellow and the faces and insets captions keep clear of in blue. */
-    function frames(times: readonly Seconds[], options?: { width?: number; overlay?: "safe" | "captions" }): Promise<FrameHandle[]>;
+    function frames(times: readonly Seconds[], options?: FramesOpts): Promise<FrameHandle[]>;
     /** One contact sheet of a clip, an asset or the whole composition. */
     function sheet(of: MediaSource | "composition", options?: SheetOpts): Promise<FrameHandle>;
     /** Decoded source frames of a clip or asset at up to 8 times. */
@@ -761,6 +761,7 @@ interface CutOptions { words?: readonly Word[]; kind?: CutKind; reason?: string;
 interface Trimmed { start: Seconds; end: Seconds; clamped?: true; note?: string }
 /** Where clips go: a time, or by how much. */
 type Place = { at: Seconds } | { delta: Seconds };
+interface FramesOpts { width?: number; overlay?: "safe" | "captions" }
 interface KeySetOpts { replace?: boolean; preserveHandEdits?: boolean }
 interface SheetOpts { count?: number; columns?: number; start?: Seconds; end?: Seconds }
 interface PunchInOpts { scale?: number; focus?: readonly [number, number]; shots?: readonly Seconds[] }
