@@ -2717,3 +2717,19 @@ fn a_kept_word_is_never_left_after_a_long_pause_by_the_fold() {
     assert!(r["ranges"].as_array().unwrap().iter().any(|x| x["kind"] == "pause"), "{r}");
     assert_eq!(r["folded"], json!([]), "{r}");
 }
+
+/// w233: pm.media.assignSpeaker keeps who says a stretch of words on the
+/// project's media record (applied to every later dialogue read), by the
+/// dialogue read's word indices; a later assignment over it replaces it.
+#[test]
+fn assign_speaker_is_kept_with_the_media() {
+    let (words, heard) = rough();
+    let f = measured(heard);
+    f.host.lock().unwrap().speech = Some(Arc::new(Dialogue { transcript: words.clone(), read: words.clone(), gaps: json!([]) }));
+    let r = f.script(&json!([]), "return await pm.media.assignSpeaker(\"a\" as MediaId, [1, 2], 1);");
+    assert_eq!(r["text"], "today we", "{r}");
+    assert_eq!(r["source"], json!([1.25, 1.8]), "{r}");
+    f.script(&json!([]), "return await pm.media.assignSpeaker(\"a\" as MediaId, [1, 2], 0);");
+    let doc = f.host.lock().unwrap().read_document(&f.id).unwrap();
+    assert_eq!(doc["assets"]["a"]["speakers"], json!([{"start": 1.25, "end": 1.8, "speaker": 0, "text": "today we"}]), "{doc}");
+}

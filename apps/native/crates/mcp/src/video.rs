@@ -32,6 +32,7 @@ pub fn describe(a: &Value) -> String {
         "record_cut" => "Record cut",
         "hold" => "Hold cuts for review",
         "settle_held" => "Settle held cuts",
+        "assign_speaker" => "Assign speaker",
         other => other,
     };
     let target = a["layerId"]
@@ -219,7 +220,7 @@ pub fn plan(
             .duration
             .or_else(|| p["assets"][asset]["dur"].as_f64())
     };
-    if op == "restore_cut" || op == "keep_cuts" || op == "record_cut" || op == "hold" || op == "settle_held" {
+    if op == "restore_cut" || op == "keep_cuts" || op == "record_cut" || op == "hold" || op == "settle_held" || op == "assign_speaker" {
         let (after, clip) = if op == "restore_cut" {
             crate::cut_review::restore(p, a, fps, comp_dur)?
         } else if op == "hold" {
@@ -229,6 +230,8 @@ pub fn plan(
             crate::cut_review::hold(p, a, now)?
         } else if op == "settle_held" {
             crate::cut_review::settle_held(p, a)?
+        } else if op == "assign_speaker" {
+            crate::cut_review::assign_speaker(p, a)?
         } else if op == "record_cut" {
             let now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)

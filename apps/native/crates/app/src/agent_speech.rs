@@ -606,9 +606,12 @@ impl AgentSpeech {
             Ok(r) => r,
             Err(waiting) => return Ok(waiting),
         };
+        // Who says what, as corrected in this project (pm.media.assignSpeaker).
+        let mut value = reading.value.clone();
+        crate::dialogue::assign_speakers(&mut value, &frozen.project["assets"][asset.as_str()]["speakers"]);
         let mut out = match clip {
-            Some(c) => crate::dialogue::in_composition(&reading.value, c),
-            None => reading.value.clone(),
+            Some(c) => crate::dialogue::in_composition(&value, c),
+            None => value,
         };
         out["asset"] = json!({"id": asset});
         out["layer"] = json!(layer);

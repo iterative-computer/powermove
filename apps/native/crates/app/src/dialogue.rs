@@ -18,7 +18,7 @@ use std::{
 };
 
 /// Bump when what a reading holds or how it is measured changes.
-const VERSION: u32 = 9;
+const VERSION: u32 = 10;
 const RATE: f64 = 16000.;
 /// At most this many stretches are read again per file.
 const MOST_HOLES: usize = 200;
@@ -263,6 +263,9 @@ pub fn reading(
         "room": room,
         "words": words.iter().zip(&speakers.per_word).map(|(w, s)| json!([w.text.trim(), w.start, w.end, s])).collect::<Vec<_>>(),
         "speakers": {"count": speakers.count(), "levelsDb": speakers.levels_db, "talkSeconds": speakers.talk_seconds},
+        // Words said over another voice: their times and speaker are a weak
+        // read (cut edges there say so).
+        "overlapped": speakers.overlapped.iter().enumerate().filter(|(_, o)| **o).map(|(i, _)| i).collect::<Vec<_>>(),
         "recoveredWords": recovered.len(),
         "wordsOnSound": on_sound,
         "lengthened": lengthened,
@@ -365,6 +368,34 @@ fn round3(v: f64) -> f64 {
     (v * 1000.).round() / 1000.
 }
 /// A reading in a clip's composition seconds, keeping only what it shows.
+/// Speakers corrected with pm.media.assignSpeaker, kept on the project's
+/// media record (`[{start, end, speaker}]`, media seconds): each word whose
+/// middle falls in one is that speaker's (the latest wins). The count is the
+/// speakers the words now name.
+pub fn assign_speakers(value: &mut Value, assigned: &Value) {
+    let Some(list) = assigned.as_array().filter(|a| !a.is_empty()) else {
+        return;
+    };
+    let Some(words) = value["words"].as_array_mut() else {
+        return;
+    };
+    for w in words.iter_mut() {
+        let (Some(a), Some(b)) = (w.get(1).and_then(Value::as_f64), w.get(2).and_then(Value::as_f64)) else {
+            continue;
+        };
+        let mid = (a + b) / 2.;
+        let hit = list.iter().rev().find(|r| {
+            r["start"].as_f64().is_some_and(|s| s <= mid + 1e-3) && r["end"].as_f64().is_some_and(|e| mid <= e + 1e-3)
+        });
+        if let (Some(r), Some(arr)) = (hit, w.as_array_mut()) {
+            arr.resize(arr.len().max(4), Value::Null);
+            arr[3] = r["speaker"].clone();
+        }
+    }
+    let named: std::collections::BTreeSet<u64> = words.iter().filter_map(|w| w.get(3).and_then(Value::as_u64)).collect();
+    value["speakers"]["count"] = json!(named.len());
+    value["speakers"]["assigned"] = json!(list.len());
+}
 pub fn in_composition(value: &Value, clip: Linear) -> Value {
     let map = |v: &Value| v.as_f64().map(|s| json!(round3(clip.composition(s))));
     let shown = |item: &Value| {
@@ -523,4 +554,14 @@ mod tests {
         assert_eq!(out["retakes"][0]["deliveries"][0]["start"], 10.0);
         assert_eq!(out["cues"], json!([]));
     }
+    #[test]
+    fn assigned_speakers_override_the_read() {
+        let mut v = json!({"words": [["Blood", 57.68, 57.92, 1], ["of", 57.96, 58.03, 1], ["Jesus.", 58.04, 58.32, 1], ["So", 58.42, 58.5, 1]], "speakers": {"count": 2}});
+        assign_speakers(&mut v, &json!([{"start": 57.68, "end": 58.32, "speaker": 0}]));
+        let who: Vec<u64> = v["words"].as_array().unwrap().iter().map(|w| w[3].as_u64().unwrap()).collect();
+        assert_eq!(who, vec![0, 0, 0, 1]);
+        assert_eq!(v["speakers"]["count"], 2);
+        assert_eq!(v["speakers"]["assigned"], 1);
+    }
+
 }

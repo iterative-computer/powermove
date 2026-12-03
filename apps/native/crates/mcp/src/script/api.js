@@ -1853,7 +1853,7 @@
     const dialogueRead = async (asset) => {
       try {
         const d = await settled("transcribe_media", { assetId: asset, perceive: "dialogue" });
-        if (Array.isArray(d.words) && d.words.length) return { read: true, words: d.words.map(([text, start, end, speaker]) => ({ text, start, end, ...(typeof speaker === "number" ? { speaker } : {}) })), gaps: d.gaps ?? [], speakers: d.speakers ?? null };
+        if (Array.isArray(d.words) && d.words.length) return { read: true, words: d.words.map(([text, start, end, speaker]) => ({ text, start, end, ...(typeof speaker === "number" ? { speaker } : {}) })), gaps: d.gaps ?? [], speakers: d.speakers ?? null, overlapped: d.overlapped ?? [] };
       } catch { /* no word-timing model: the transcript below */ }
       return { read: false, words: (await pm.media.transcribe({ asset })).words };
     };
@@ -1889,7 +1889,7 @@
       }
       const out = {
         asset, words: tuples, lines,
-        room: d.room ?? null, speakers: voices, recoveredWords: d.recoveredWords ?? 0,
+        room: d.room ?? null, speakers: voices, recoveredWords: d.recoveredWords ?? 0, ...((d.overlapped ?? []).length ? { overlapped: d.overlapped } : {}),
         // [afterWord, beforeWord, start, end, says]: quiet, or seconds of unexplained sound.
         gaps: (d.gaps ?? []).map((g) => [g.afterWord, g.beforeWord, c2(g.start), c2(g.end), g.quiet ? "quiet" : `sound ${c2((g.sound ?? []).reduce((n, [x, y]) => n + y - x, 0))} s`]),
         // [word (null: heard, no word), text, start, end, by]
@@ -2677,6 +2677,15 @@
         restartOf.set(x, p);
         x.restart = { won: p.wonAlt, does: RESTART_DOES[p.wonAlt], tried: p.rows.map(({ cand, placed, ...y }) => y) };
       });
+      // An edge in a word said over another voice: its times are a weak
+      // read, so the range says so (w233: "Blood of Jesus" over the guest).
+      if (gated && (read.overlapped ?? []).length) {
+        const over = new Set(read.overlapped);
+        for (const x of ranges) {
+          const hit = words.filter((w) => over.has(w.i) && [x.source[0], x.source[1]].some((t) => t > w.start - 0.02 && t < w.end + 0.02));
+          if (hit.length) x.overlap = `${hit.length === 1 ? "an edge sits" : "edges sit"} at "${textOf(hit)}", said over another voice: its times and speaker are a weak read. Listen to this join (pm.look.join) before keeping it.`;
+        }
+      }
       // One range per removal (w233: an aside and the retake it met came back
       // as two ranges with the same span, and the totals counted it twice).
       for (let k = ranges.length - 1; k > 0; k--) {
@@ -3010,6 +3019,7 @@
           (listening.joins ? ` Heard every join: ${Object.entries(listening.heard).map(([k, n]) => `${n} ${k}`).join(", ")}${listening.widened.length ? `; ${listening.widened.length} widened after a clipped word (${listening.widened.map((w) => `"${w.text}"`).join(", ")})` : ""}${listening.restored.length ? `; ${listening.restored.length} put back (${listening.restored.map((w) => `"${w.text}"`).join(", ")})` : ""} (listened).` : "") +
           (airShort ? ` ${airShort} join${airShort === 1 ? " has" : "s have"} less air than asked: the words beside ${airShort === 1 ? "it" : "them"} leave no room (airShort).` : "") +
           (air.length ? ` Dead air beside ${heldPlans.length === 1 ? "the held cut" : "held cuts"} was still trimmed (besideHeld).` : "") +
+          (ranges.some((x) => x.overlap) ? ` ${ranges.filter((x) => x.overlap).length} edge${ranges.filter((x) => x.overlap).length === 1 ? " sits" : "s sit"} in speech said over another voice (overlap): listen there.` : "") +
           (shortKept.length ? ` ${shortKept.length} short piece${shortKept.length === 1 ? " holds a word" : "s hold words"} you kept, left short rather than after a long pause (shortKept).` : "") +
           (review.some((x) => x.held) ? ` Held cuts stay in the project until settled or dismissed (pm.cuts.held()).` : "") + reviewNote() + audioNote,
       };
@@ -4254,6 +4264,18 @@
           clamp("silenceThresholdDb", -90, -10);
           const w = wave(await parallel("media_waveform", { ...source(s), image: false, ...opts }));
           return clamped.length ? { ...w, clamped } : w;
+        },
+        assignSpeaker: async (asset, range, speaker) => {
+          const usage = "pm.media.assignSpeaker(asset, [from, to], speaker): words from..to (inclusive, indices into the dialogue read's words) are said by speaker (0, 1, …).";
+          if (typeof asset !== "string" || !asset) fail(usage);
+          if (!Array.isArray(range) || range.length !== 2 || !range.every((x) => Number.isInteger(x) && x >= 0) || range[1] < range[0]) fail(`${usage} Got range ${JSON.stringify(range)}.`);
+          if (!Number.isInteger(speaker) || speaker < 0 || speaker > 7) fail(`${usage} Got speaker ${JSON.stringify(speaker)}.`);
+          const ws = await dialogueWords(asset);
+          const [a, b] = [ws[range[0]], ws[range[1]]];
+          if (!a || !b) fail(`${usage} This media's dialogue read has ${ws.length} words.`);
+          const text = ws.slice(range[0], range[1] + 1).map((w) => String(w.text).trim()).join(" ");
+          video({ operation: "assign_speaker", assetId: asset, assign: { start: a.start, end: b.end, speaker, text } });
+          return { words: range, text, speaker, source: [Number(a.start.toFixed(3)), Number(b.end.toFixed(3))] };
         },
         words: async (s, o = {}) => {
           if (o.dialogue) {

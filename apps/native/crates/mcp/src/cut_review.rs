@@ -445,6 +445,34 @@ pub(crate) fn hold(p: &Value, a: &Value, now: u64) -> Result<(Value, Value)> {
     Ok((next, json!({"held": ids})))
 }
 
+/// `edit_video` assign_speaker: who says the words of `assetId` in
+/// `assign.start`–`assign.end` (media seconds), kept on the media and
+/// applied to its dialogue read (w233: the speaker read wrong where voices
+/// overlap). A later assignment over the same stretch replaces it.
+pub(crate) fn assign_speaker(p: &Value, a: &Value) -> Result<(Value, Value)> {
+    let asset = a["assetId"].as_str().ok_or_else(|| Error::invalid("assign_speaker needs assetId."))?;
+    let x = &a["assign"];
+    let (Some(start), Some(end), Some(speaker)) = (x["start"].as_f64(), x["end"].as_f64(), x["speaker"].as_u64()) else {
+        return Err(Error::invalid("assign_speaker needs assign {start, end, speaker}."));
+    };
+    if end < start || speaker > 7 {
+        return Err(Error::invalid("assign_speaker: start ≤ end (media seconds) and a speaker 0–7."));
+    }
+    let mut next = p.clone();
+    let record = next["assets"]
+        .get_mut(asset)
+        .filter(|r| r.is_object())
+        .ok_or_else(|| Error::invalid("No such media in this project."))?;
+    if !record["speakers"].is_array() {
+        record["speakers"] = json!([]);
+    }
+    let list = record["speakers"].as_array_mut().expect("array");
+    list.retain(|r| !(r["start"].as_f64().is_some_and(|s| s >= start - 1e-3) && r["end"].as_f64().is_some_and(|e| e <= end + 1e-3)));
+    list.push(json!({"start": round6(start), "end": round6(end), "speaker": speaker, "text": x["text"]}));
+    let n = list.len();
+    Ok((next, json!({"assigned": n})))
+}
+
 /// `edit_video` settle_held: takes the held items `heldIds` out of the
 /// project: settled (a cut made from one of its options) or dismissed (the
 /// agent leaves it as it plays).
