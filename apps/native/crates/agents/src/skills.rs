@@ -14,16 +14,37 @@ use std::{
 
 /// The guides the app ships, in the order the `/` menu lists them.
 const STOCK: &[(&str, &str)] = &[
-    ("dialogue-pass", include_str!("../skills/dialogue-pass/SKILL.md")),
-    ("tighten-pauses", include_str!("../skills/tighten-pauses/SKILL.md")),
+    (
+        "dialogue-pass",
+        include_str!("../skills/dialogue-pass/SKILL.md"),
+    ),
+    (
+        "tighten-pauses",
+        include_str!("../skills/tighten-pauses/SKILL.md"),
+    ),
     ("reels", include_str!("../skills/reels/SKILL.md")),
     ("clips", include_str!("../skills/clips/SKILL.md")),
-    ("add-captions", include_str!("../skills/add-captions/SKILL.md")),
+    (
+        "add-captions",
+        include_str!("../skills/add-captions/SKILL.md"),
+    ),
     ("punch-in", include_str!("../skills/punch-in/SKILL.md")),
-    ("music-under-speech", include_str!("../skills/music-under-speech/SKILL.md")),
-    ("even-levels", include_str!("../skills/even-levels/SKILL.md")),
-    ("color-match", include_str!("../skills/color-match/SKILL.md")),
-    ("split-edits", include_str!("../skills/split-edits/SKILL.md")),
+    (
+        "music-under-speech",
+        include_str!("../skills/music-under-speech/SKILL.md"),
+    ),
+    (
+        "even-levels",
+        include_str!("../skills/even-levels/SKILL.md"),
+    ),
+    (
+        "color-match",
+        include_str!("../skills/color-match/SKILL.md"),
+    ),
+    (
+        "split-edits",
+        include_str!("../skills/split-edits/SKILL.md"),
+    ),
 ];
 /// Where a profile keeps the person's own and edited guides.
 pub const FOLDER: &str = "Skills";
@@ -116,10 +137,12 @@ pub fn library_in(profile: Option<&Path>) -> Vec<Skill> {
     own.sort();
     let mut out: Vec<Skill> = STOCK
         .iter()
-        .map(|(name, text)| match own.iter().position(|(n, _)| n == name) {
-            Some(at) => skill(name, own.remove(at).1, Source::Edited),
-            None => skill(name, (*text).to_owned(), Source::Stock),
-        })
+        .map(
+            |(name, text)| match own.iter().position(|(n, _)| n == name) {
+                Some(at) => skill(name, own.remove(at).1, Source::Edited),
+                None => skill(name, (*text).to_owned(), Source::Stock),
+            },
+        )
         .collect();
     out.extend(own.into_iter().map(|(n, t)| skill(&n, t, Source::Added)));
     out
@@ -208,7 +231,9 @@ mod tests {
         for skill in library_in(None) {
             assert!(valid_name(&skill.name));
             assert!(
-                skill.text.starts_with(&format!("---\nname: {}\n", skill.name)),
+                skill
+                    .text
+                    .starts_with(&format!("---\nname: {}\n", skill.name)),
                 "{} names itself",
                 skill.name
             );
@@ -250,25 +275,46 @@ mod tests {
         assert!(pass.text.contains("Keep the laughs."));
         assert_eq!(pass.description, "My own pass that keeps every laugh.");
         let last = library.last().unwrap();
-        assert_eq!((last.name.as_str(), &last.source), ("house-style", &Source::Added));
+        assert_eq!(
+            (last.name.as_str(), &last.source),
+            ("house-style", &Source::Added)
+        );
         fs::remove_dir_all(profile).unwrap();
     }
 
     #[test]
     fn a_learned_preference_lands_in_the_persons_copy_only() {
         let profile = scratch("learn");
-        let path = learn_in(&profile, "dialogue-pass", "  Keep the laughs,\n even long ones. ").unwrap();
+        let path = learn_in(
+            &profile,
+            "dialogue-pass",
+            "  Keep the laughs,\n even long ones. ",
+        )
+        .unwrap();
         let text = fs::read_to_string(&path).unwrap();
         assert!(text.starts_with("---\nname: dialogue-pass"));
         assert!(text.ends_with("## Your preferences\n\n- Keep the laughs, even long ones.\n"));
         learn_in(&profile, "dialogue-pass", "Leave a beat after each answer.").unwrap();
         let text = fs::read_to_string(&path).unwrap();
         assert_eq!(text.matches(PREFERENCES).count(), 1);
-        assert!(text.ends_with("\n- Keep the laughs, even long ones.\n- Leave a beat after each answer.\n"));
-        assert_eq!(find_in(Some(&profile), "dialogue-pass").unwrap().source, Source::Edited);
+        assert!(text.ends_with(
+            "\n- Keep the laughs, even long ones.\n- Leave a beat after each answer.\n"
+        ));
+        assert_eq!(
+            find_in(Some(&profile), "dialogue-pass").unwrap().source,
+            Source::Edited
+        );
         // The shipped guide is untouched; the others stay stock.
-        assert!(!find_in(None, "dialogue-pass").unwrap().text.contains("laughs"));
-        assert_eq!(find_in(Some(&profile), "punch-in").unwrap().source, Source::Stock);
+        assert!(
+            !find_in(None, "dialogue-pass")
+                .unwrap()
+                .text
+                .contains("laughs")
+        );
+        assert_eq!(
+            find_in(Some(&profile), "punch-in").unwrap().source,
+            Source::Stock
+        );
         assert!(learn_in(&profile, "no-such-skill", "x").is_err());
         assert!(learn_in(&profile, "dialogue-pass", "   ").is_err());
         fs::remove_dir_all(profile).unwrap();
