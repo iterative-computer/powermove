@@ -450,3 +450,39 @@ fn review_keeps_vertical_captions_in_the_safe_zone() {
     );
     assert_eq!(r["after"], json!([]), "{r}");
 }
+
+/// False starts the agent picks go in the same cut as the pauses, their
+/// words whole with air kept either side, and the report says which were
+/// chosen.
+#[test]
+fn chosen_ranges_go_with_the_pauses_and_are_reported() {
+    let f = Fixture::new();
+    let r = f.script(
+        &talk(),
+        "return await pm.timeline.tighten(pm.ids.layer(\"clip\"), { transcript: { words }, remove: [[6.40, 7.30]], punchIn: false });",
+    );
+    let reasons: Vec<_> = r["ranges"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|x| x["reason"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(reasons, ["pause", "asked", "pause"], "{r}");
+    let asked = &r["ranges"][1];
+    assert_eq!(asked["before"], "rich asking people.", "{r}");
+    assert_eq!(asked["after"], "Work hard, stay", "{r}");
+    // "It is simple." (5.9–6.8 in the composition) went whole; the words
+    // around kept their air.
+    let (a, b) = (
+        asked["start"].as_f64().unwrap(),
+        asked["end"].as_f64().unwrap(),
+    );
+    assert!(a > 5.4 + 0.08 && a < 5.9, "{asked}");
+    assert!(b > 6.8 && b < 7.7 - 0.08, "{asked}");
+    for (w0, w1) in spoken() {
+        let gone = w0 >= 5.9 - 1e-6 && w1 <= 6.8 + 1e-6;
+        assert_eq!(gone, a <= w0 && b >= w1, "word {w0}–{w1} vs cut {a}–{b}");
+    }
+    let summary = r["summary"].as_str().unwrap();
+    assert!(summary.contains("and 1 chosen range"), "{summary}");
+}

@@ -699,6 +699,21 @@
         reach = Math.max(reach, words[words.length - 1].end);
         if (s.end - reach >= minPause) ranges.push([reach + pad, s.end]);
       }
+      // Ranges the agent chose to drop (false starts, retakes; source
+      // seconds): the words inside go, with the same air kept beside the
+      // words either side.
+      const asked = [];
+      for (const [a0, b0] of o.remove ?? []) {
+        if (!(b0 > a0)) fail(`Each remove range needs start < end; got [${a0}, ${b0}].`);
+        const [a, b] = [toComp(a0), toComp(b0)];
+        const inside = words.filter((w) => w.start >= a - 0.02 && w.end <= b + 0.02);
+        const from = inside.length ? inside[0].start : a, to = inside.length ? inside[inside.length - 1].end : b;
+        const prev = words.filter((w) => w.end <= from + 1e-3 && !inside.includes(w)).pop();
+        const next = words.find((w) => w.start >= to - 1e-3 && !inside.includes(w));
+        const lo = prev ? prev.end + pad : s.from, hi = next ? next.start - pad : s.end;
+        if (hi > lo) asked.push([Math.max(s.from, lo), Math.min(s.end, hi)]);
+      }
+      ranges.push(...asked);
       const keptNote = kept.length ? `; ${kept.length} shorter pause${kept.length === 1 ? "" : "s"} (under ${minPause} s, ${sec(kept.reduce((n, g) => n + g, 0))} s) are delivery and stay` : "";
       const base = { removed: 0, cuts: 0, clips: [clipId], duration: call("get_timeline", { limit: 1 }).duration ?? 0, ranges: [], shortest: fmt(s.duration), jumps: [], punchedIn: [], littleDeadSpace: true };
       if (!words.length) return { ...base, summary: `${s.name} has no speech, so nothing was tightened.` };
@@ -710,7 +725,10 @@
         before: words.filter((w) => w.end <= a + 1e-3).slice(-3).map((w) => w.text).join(" "),
         after: words.filter((w) => w.start >= b - 1e-3).slice(0, 3).map((w) => w.text).join(" "),
       });
-      const taken = spans.map(([a, b]) => ({ start: fmt(a), end: fmt(b), seconds: fmt(b - a), source: [fmt(toSource(a)), fmt(toSource(b))], ...around(a, b) }));
+      const taken = spans.map(([a, b]) => ({
+        start: fmt(a), end: fmt(b), seconds: fmt(b - a), source: [fmt(toSource(a)), fmt(toSource(b))], ...around(a, b),
+        reason: asked.some(([x, y]) => x < b - 1e-3 && y > a + 1e-3) ? "asked" : "pause",
+      }));
       const now = strips();
       const pieces = (r.pieceIds ?? []).map((id) => now.find((x) => x.id === id)).filter(Boolean).sort((a, b) => a.from - b.from);
       // A cut is a jump unless a shot change (source seconds) falls in what it removed.
@@ -747,9 +765,12 @@
         if (commands.length) await edit(commands);
       }
       const shortest = pieces.reduce((m, x) => Math.min(m, x.duration), Infinity);
-      const little = removed < 0.05 * s.duration;
       const n = spans.length;
-      const what = `${n} pause${n === 1 ? "" : "s"} (${sec(removed)} s of ${sec(s.duration)} s)`;
+      const pauses = taken.filter((x) => x.reason === "pause"), chosen = taken.filter((x) => x.reason === "asked");
+      const total = (list) => list.reduce((m, x) => m + x.seconds, 0);
+      const little = total(pauses) < 0.05 * s.duration;
+      const what = `${pauses.length} pause${pauses.length === 1 ? "" : "s"} (${sec(total(pauses))} s of ${sec(s.duration)} s)` +
+        (chosen.length ? ` and ${chosen.length} chosen range${chosen.length === 1 ? "" : "s"} (${sec(total(chosen))} s)` : "");
       const punchNote = punchedIn.length
         ? ` Every other piece is punched in to ${p.scale}% so the ${jumps.filter((j) => j.jump).length} jump cut${jumps.filter((j) => j.jump).length === 1 ? "" : "s"} read as intended.`
         : "";

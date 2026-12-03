@@ -524,9 +524,10 @@ interface LayerPatch { name?: string; start?: Seconds; duration?: Seconds; visib
 interface Word { text: string; start: Seconds; end: Seconds }
 /** What a cut removed: seconds, how many ranges, the clip's pieces in order, and the composition's new length. */
 interface CutResult { removed: Seconds; cuts: number; clips: LayerId[]; duration: Seconds }
-interface TightenOptions { transcript?: { words: readonly Word[] }; minPause?: Seconds; pad?: Seconds; punchIn?: false | { scale?: number; focus?: readonly [number, number] }; shots?: readonly Seconds[] }
-/** One removed pause: composition time before the cut, its source seconds, and the words either side. */
-interface RemovedRange { start: Seconds; end: Seconds; seconds: Seconds; source: [Seconds, Seconds]; before: string; after: string }
+/** `remove`: source-second ranges you chose to drop as well (false starts, retakes, "let me start again"): their words go with the air down to `pad`, in the same cut and report. */
+interface TightenOptions { transcript?: { words: readonly Word[] }; minPause?: Seconds; pad?: Seconds; punchIn?: false | { scale?: number; focus?: readonly [number, number] }; shots?: readonly Seconds[]; remove?: readonly (readonly [Seconds, Seconds])[] }
+/** One removed pause or chosen range: composition time before the cut, its source seconds, and the words either side. */
+interface RemovedRange { start: Seconds; end: Seconds; seconds: Seconds; source: [Seconds, Seconds]; before: string; after: string; reason: "pause" | "asked" }
 /** What tighten removed (tell the person), the pieces in order on the clip's track, the shortest piece, each cut (a jump or a shot change) and the punched-in pieces. */
 interface TightenResult { removed: Seconds; cuts: number; clips: LayerId[]; duration: Seconds; ranges: RemovedRange[]; shortest: Seconds; jumps: { at: Seconds; jump: boolean }[]; punchedIn: LayerId[]; littleDeadSpace: boolean; summary: string }
 interface Sentence { start: Seconds; end: Seconds; text: string; words: number }
