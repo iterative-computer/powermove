@@ -325,7 +325,32 @@ pub fn locate(words: &[Word], i: usize, pcm: &[f32], rate: f64) -> Option<Locate
                     (h, c)
                 })
         };
-        if let Some((h, confidence)) = best {
+        if let Some((mut h, confidence)) = best {
+            // Its whole sound: the hum is its steady part; the onset before
+            // it and the decay after it (an "m" fading) are the filler's
+            // too, out to where the sound stops, or to the lowest point
+            // before the word beside it when they run together (w244: "but
+            // um"'s decay was left as sound no word explains, and the cut
+            // was held).
+            // A neighbour whose time held the hum gives it up, and the decay
+            // out to where the sound stops; it never gives up its own
+            // sound (no lowest-point fallback into it).
+            let held_prev = prev.is_some_and(|x| x.end > h.start + 1e-6);
+            let held_next = next.is_some_and(|x| x.start < h.end - 1e-6);
+            let lo_t = prev.map_or(lo, |x| if held_prev { x.start } else { x.end }).max(lo);
+            let hi_t = next.map_or(hi, |x| if held_next { x.end } else { x.start }).min(hi);
+            let after: Vec<&Frame> = fr.iter().filter(|f| f.t > h.end && f.t < hi_t).collect();
+            h.end = match after.iter().position(|f| f.db < floor) {
+                Some(k) => r3(after[k].t),
+                None if !held_next => after.iter().min_by(|a, b| a.db.total_cmp(&b.db)).map_or(h.end, |f| r3(f.t)),
+                None => h.end,
+            };
+            let before: Vec<&Frame> = fr.iter().rev().filter(|f| f.t < h.start && f.t > lo_t).collect();
+            h.start = match before.iter().position(|f| f.db < floor) {
+                Some(k) => r3(before[k].t),
+                None if !held_prev => before.iter().min_by(|a, b| a.db.total_cmp(&b.db)).map_or(h.start, |f| r3(f.t)),
+                None => h.start,
+            };
             let note = if overlap(&h) > 0. {
                 format!("held {:.2} s at {:.0} Hz over its transcript time", h.seconds(), h.hz)
             } else {
@@ -461,7 +486,8 @@ pub fn filler_voice(words: &[Word], pcm: &[f32], rate: f64) -> Option<[f32; BAND
 /// A transcript word that sounds like a filler: one of [`HEARD_AS`], whose
 /// sound over its time is one level hum with no glide (a diphthong like
 /// "I'll" or "I" glides; the "uh" the speech model heard as "I'll" doesn't),
-/// shaped like this speaker's own fillers (`voice`, [`filler_voice`]).
+/// shaped like this speaker's own fillers (`voice`, [`filler_voice`]; none
+/// without it).
 /// Returns the hum, how far its vowel is from the speaker's fillers (dB),
 /// and a confidence.
 pub fn heard_as_word(w: &Word, pcm: &[f32], rate: f64, voice: Option<&[f32; BANDS]>) -> Option<(Hum, Option<f64>, f64)> {
@@ -469,8 +495,11 @@ pub fn heard_as_word(w: &Word, pcm: &[f32], rate: f64, voice: Option<&[f32; BAND
     if !HEARD_AS.contains(&k.as_str()) || w.end - w.start > 0.45 {
         return None;
     }
+    // Without the speaker's own fillers to compare with, a level vowel is
+    // no evidence (a flat "I" is a word).
+    let voice = voice?;
     let (hum, covers) = word_hum(w, pcm, rate)?;
-    let like = voice.map(|v| r2(distance(&hum.shape, v)));
+    let like = Some(r2(distance(&hum.shape, voice)));
     let level = hum.wander <= 1. && hum.glide <= HEARD_GLIDE && hum.seconds() >= 0.07 && covers >= 0.45 && like.is_none_or(|d| d <= VOICE_DB);
     level.then(|| {
         let c = r2((0.4 + 0.2 * covers + 0.1 * (HEARD_GLIDE - hum.glide) + like.map_or(0., |d| 0.05 * (VOICE_DB - d))).clamp(0.3, 0.75));
@@ -649,6 +678,7 @@ mod tests {
         let flat = heard_as_word(&words[2], &pcm, RATE, Some(&v));
         assert!(flat.is_some(), "the level hum is a filler");
         assert!(heard_as_word(&words[3], &pcm, RATE, Some(&v)).is_none(), "a diphthong is a word");
+        assert!(heard_as_word(&words[2], &pcm, RATE, None).is_none(), "no fillers to compare with: no call");
         // A level vowel unlike the speaker's fillers is not one either.
         let mut other = room(6.);
         voice(&mut other, 0.5, 0.8, 120., UH, UH, 0.2);

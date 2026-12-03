@@ -280,6 +280,10 @@ pub struct VideoDelivered {
     /// What the person would be told with the file: sound clipped, fine
     /// detail the data rate did not keep.
     pub notes: Vec<String>,
+    /// The codec it was encoded with and its length (s), when known: the
+    /// result reports them with the file's size and data rate (w244).
+    pub codec: Option<String>,
+    pub seconds: Option<f64>,
 }
 impl From<PathBuf> for VideoDelivered {
     fn from(path: PathBuf) -> Self {
@@ -287,6 +291,8 @@ impl From<PathBuf> for VideoDelivered {
             path,
             size: None,
             fps: None,
+            codec: None,
+            seconds: None,
             notes: vec![],
         }
     }
@@ -751,6 +757,18 @@ pub(crate) fn run_video(child: &dyn ExportChild, request: &VideoExportRequest) -
         });
     let fps = delivered.fps.map_or(project["fps"].clone(), |f| json!(f));
     let mut result = json!({"path":path,"projectId":request.snapshot.project_id,"width":width,"height":height,"fps":fps});
+    // What the file is: its codec, size and data rate (w244: an agent
+    // couldn't say what it delivered).
+    let bytes = std::fs::metadata(&canonical)?.len();
+    result["bytes"] = json!(bytes);
+    result["megabytes"] = json!((bytes as f64 / 1e4).round() / 100.);
+    if let Some(codec) = &delivered.codec {
+        result["codec"] = json!(codec);
+    }
+    if let Some(seconds) = delivered.seconds.filter(|s| *s > 0.) {
+        result["seconds"] = json!((seconds * 1000.).round() / 1000.);
+        result["bitrateMbps"] = json!((bytes as f64 * 8. / seconds / 1e4).round() / 100.);
+    }
     // v1's result, with what the person would be told when there is any.
     if !delivered.notes.is_empty() {
         result["notes"] = json!(delivered.notes);

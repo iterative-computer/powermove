@@ -2303,7 +2303,9 @@
       if (comp !== currentCompId()) return makePm(comp).cuts.held();
       const t = call("get_timeline", { limit: 1, cuts: true });
       const tag = (o) => ({ ...o, held: o.held ?? null, composition: comp });
-      return (t.held ?? []).map(({ heldAt, ...h }) => freshItem({ ...h, composition: comp, ...(h.options ? { options: h.options.map((o) => tag({ ...o, held: h.id })) } : {}), ...(h.alternatives ? { alternatives: h.alternatives.map((o) => tag({ ...o, held: h.id })) } : {}) }));
+      // `options` is always a list (w244: typed optional, Sol's settle
+      // script failed the strict check on it).
+      return (t.held ?? []).map(({ heldAt, ...h }) => freshItem({ ...h, composition: comp, options: (h.options ?? []).map((o) => tag({ ...o, held: h.id })), ...(h.alternatives ? { alternatives: h.alternatives.map((o) => tag({ ...o, held: h.id })) } : {}) }));
     };
     // The composition a held id is kept in: this one first, then the others.
     const heldHome = (id) => {
@@ -2474,8 +2476,11 @@
     // A kept word's release (a stop's burst after its closure, a decay) may
     // sound this long past its time; quiet this long ends it (s).
     const RELEASE_REACH = 0.15, RELEASE_GAP = 0.06;
-    // The least air between sentences, natural pacing (s).
-    const BETWEEN_MIN = 0.15;
+    // The least air left between sentences, natural pacing (s). The air
+    // heard runs past it: edges sit on quiet past the words, and air counts
+    // from where a word stops sounding (its release), so 0.15 here (w241)
+    // stacked on w236's centring and round 10 heard 0.19–0.26 (w244).
+    const BETWEEN_MIN = 0.09;
     // A held edge's exact-cut option needs its lowest point this far (dB)
     // under the speech either side.
     const HELD_DIP_DB = 3;
@@ -2557,7 +2562,12 @@
       if (o.cursor !== undefined && !(Number.isInteger(o.cursor) && o.cursor >= 0)) fail(`pm.media.dialogue: cursor is the word index to read from (the last page's nextCursor); got ${JSON.stringify(o.cursor)}.`);
       const d = await dialogueRaw(asset);
       const word = ([text, start, end, speaker]) => ({ text, start: Number(start.toFixed(3)), end: Number(end.toFixed(3)), ...(typeof speaker === "number" ? { speaker } : {}) });
-      if (o.compact === false) return { ...d, words: (d.words ?? []).map(word), holes: (d.holes ?? []).map((h) => ({ ...h, words: (h.words ?? []).map(word) })) };
+      // One name for the restarts in both reads (w244: Sol read `retakes`
+      // off the compact read, `restarts` off the full one): each read has
+      // both, the other name an alias a script can use but that isn't
+      // returned twice.
+      const alias = (x, name, of) => Object.defineProperty(x, name, { get() { return this[of]; }, enumerable: false, configurable: true });
+      if (o.compact === false) return alias({ ...d, words: (d.words ?? []).map(word), holes: (d.holes ?? []).map((h) => ({ ...h, words: (h.words ?? []).map(word) })) }, "restarts", "retakes");
       const c2 = (x) => (typeof x === "number" ? Math.round(x * 100) / 100 : x);
       const words = (d.words ?? []).map(([text, start, end, speaker]) => ({ text: String(text).trim(), start, end, speaker: typeof speaker === "number" ? speaker : 0 }));
       const voices = d.speakers?.count ?? 1;
@@ -2591,7 +2601,7 @@
       // cursor, a run of words with the lines, gaps, fillers, restarts and
       // cues of those words, and the rest of the read.
       const cursor = Math.min(o.cursor ?? 0, tuples.length);
-      if (!tuples.length || (cursor === 0 && JSON.stringify(out).length <= COMPACT_BUDGET)) return { ...out, wordsTotal: tuples.length };
+      if (!tuples.length || (cursor === 0 && JSON.stringify(out).length <= COMPACT_BUDGET)) return alias({ ...out, wordsTotal: tuples.length }, "retakes", "restarts");
       const paged = resultCall({ op: "paginate", value: out, budget: COMPACT_BUDGET, from: cursor });
       const page = { ...(paged.value ?? { ...out, words: [] }), wordsTotal: tuples.length };
       if (cursor > 0) page.cursor = cursor;
@@ -2600,7 +2610,7 @@
         page.nextCursor = paged.next;
         page.note = `Words ${a}–${b} of ${tuples.length}, with their sentence lines, gaps, fillers, restarts and cues (the 16 KB a script returns holds a page). Read the next with pm.media.dialogue(asset, { compact: true, cursor: ${paged.next} }), or a span with pm.media.words(asset, { dialogue: true, start, end }) (each tuple starts with its index).`;
       }
-      return page;
+      return alias(page, "retakes", "restarts");
     };
     // The edit as heard: every word the composition's clips play, in
     // playback order with composition times (the dialogue read's words,
@@ -3207,16 +3217,18 @@
         const lt = String(L.text).trim(), next = sayKey(R.text);
         const gap = R.start - L.end;
         if (ends.has(L.end)) {
-          // Measured edges sit on quiet past the words, so the air heard runs
-          // a little over the leave: centred under 0.15 (w236 scored 0.18).
-          let leave = between - 0.02, why = "the end of a sentence";
+          // Measured edges sit on quiet past the words and air counts from
+          // a word's release, so the air heard runs over the leave: centred
+          // well under 0.15 (w236 scored 0.18 at 0.13; w244: 0.19–0.26 with
+          // the release and a 0.15 floor).
+          let leave = between - 0.045, why = "the end of a sentence";
           if (/\?["'”’)]*$/.test(lt)) [leave, why] = [between + 0.03, "a question lands"];
           else if (/!["'”’)]*$/.test(lt)) [leave, why] = [between + 0.02, "a line that lands"];
           if (NEW_THOUGHT.test(next) || gap >= 1.2) [leave, why] = [leave + 0.02, `${why}, then a breath before a new thought`];
           if (pauseOnly) leave += (rankIn(own.between, gap) - 0.5) * 0.04;
           // Never under BETWEEN_MIN between sentences (w241: a join met the
           // next sentence with no air while it said "then a breath").
-          return { leave: Number(Math.max(BETWEEN_MIN, Math.min(between + 0.06, Math.max(between - 0.04, leave))).toFixed(3)), why };
+          return { leave: Number(Math.max(BETWEEN_MIN, Math.min(between + 0.04, Math.max(between - 0.06, leave))).toFixed(3)), why };
         }
         let leave = within - 0.03, why = "mid-thought";
         if (/[,;:\u2014\u2013-]["'”’)]*$/.test(lt)) [leave, why] = [within, "a clause ends"];
