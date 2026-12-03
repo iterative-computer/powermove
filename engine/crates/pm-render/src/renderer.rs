@@ -2723,7 +2723,7 @@ impl Renderer {
             let held = exec.effects.watchdog.take_held();
             // A frame that gave way never reaches the caller's target.
             let abandoned = exec.effects.slices.as_ref().is_some_and(|s| s.stopped());
-            let complete = !exec.media.still_pending
+            let complete = !exec.media.media_pending
                 && exec.unsupported.is_empty()
                 && exec.fallback_pending.is_empty()
                 && exec.effects.fallback.pending.is_empty()
@@ -2813,7 +2813,7 @@ impl Renderer {
             && !held
             && pending.is_empty()
             && unsupported.is_empty()
-            && !self.media.still_pending
+            && !self.media.media_pending
             && self.effects.fallback.fatal.is_none();
         self.shaders.output.submitted(&self.queue, complete);
         self.binds.end_frame();
@@ -2826,7 +2826,7 @@ impl Renderer {
                 && pending.is_empty()
                 && !abandoned
                 && !held
-                && !self.media.still_pending
+                && !self.media.media_pending
                 && self.effects.fallback.fatal.is_none()
             {
                 self.groups.finish();
@@ -2885,7 +2885,7 @@ impl Renderer {
                 pending.iter().map(|r| (**r).clone()).collect(),
             ));
         }
-        if self.media.still_pending {
+        if self.media.media_pending {
             return Err(RenderError::MediaPending);
         }
         Ok(Rendered {
