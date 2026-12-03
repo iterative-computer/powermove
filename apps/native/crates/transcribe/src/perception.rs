@@ -428,9 +428,17 @@ const WORD_RANGE_DB: f64 = 20.;
 /// dBFS to 69.82, 10 dB over the room the quiet steps measure, and the cut
 /// at its end clipped it): from an edge in sound, out while the level stays
 /// within `WORD_RANGE_DB` of the word's loudest step, up to `REACH_SOUND`
-/// and never into a neighbour. Words `skip` names (fillers placed on their
-/// hum) stay. Returns each word moved: index, was.
-pub fn edges_on_sound(words: &mut [Word], levels: &Levels, skip: &dyn Fn(usize) -> bool) -> Vec<(usize, [f64; 2])> {
+/// and never into a neighbour. With `voice`, only while the sound is voice
+/// (w249: in a street at speaking level, edges ran 0.15 s out into the
+/// noise, closed the pauses between words and held cuts the read made
+/// before): see [`crate::voice`]. Words `skip` names (fillers placed on
+/// their hum) stay. Returns each word moved: index, was.
+pub fn edges_on_sound(
+    words: &mut [Word],
+    levels: &Levels,
+    voice: Option<&crate::voice::Voice>,
+    skip: &dyn Fn(usize) -> bool,
+) -> Vec<(usize, [f64; 2])> {
     let mut out = vec![];
     if levels.rms.is_empty() {
         return out;
@@ -450,7 +458,7 @@ pub fn edges_on_sound(words: &mut [Word], levels: &Levels, skip: &dyn Fn(usize) 
             continue;
         }
         let floor = loud - WORD_RANGE_DB;
-        let sounds = |t: f64| levels.db_at_time(t) >= floor;
+        let sounds = |t: f64| levels.db_at_time(t) >= floor && voice.is_none_or(|v| v.at_time(t));
         let mut end = w.end;
         if sounds(end - step / 2.) {
             let ceiling = after.min(w.end + REACH_SOUND);

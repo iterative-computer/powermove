@@ -1421,7 +1421,7 @@
           // a script returns): each segment's words are the transcript's
           // words again, and the read's re-timed words are its words again.
           transcript: said ? { ...said, segments: said.segments.map(({ words: sw, ...g }) => ({ ...g, ...(o.full ? { words: sw } : {}), speaker: null })) } : null,
-          dialogue: perceived ? (({ lengthened, ...d }) => ({ ...d, ...(o.full ? { lengthened } : {}), words: perceived.words.map(word), holes: perceived.holes.map((h) => ({ ...h, words: h.words.map(word) })) }))(perceived) : null,
+          dialogue: perceived ? (({ lengthened, voice: _voice, ...d }) => ({ ...d, ...(o.full ? { lengthened } : {}), words: perceived.words.map(word), holes: perceived.holes.map((h) => ({ ...h, words: h.words.map(word) })) }))(perceived) : null,
           shots,
           thumbnails: shots.map((x) => x.frame),
         };
@@ -2940,7 +2940,7 @@
     const dialogueRead = async (asset) => {
       try {
         const d = await dialogueRaw(asset);
-        if (Array.isArray(d.words) && d.words.length) return { read: true, words: d.words.map(([text, start, end, speaker]) => ({ text, start, end, ...(typeof speaker === "number" ? { speaker } : {}) })), gaps: d.gaps ?? [], speakers: d.speakers ?? null, overlapped: d.overlapped ?? [] };
+        if (Array.isArray(d.words) && d.words.length) return { read: true, words: d.words.map(([text, start, end, speaker]) => ({ text, start, end, ...(typeof speaker === "number" ? { speaker } : {}) })), gaps: d.gaps ?? [], speakers: d.speakers ?? null, overlapped: d.overlapped ?? [], voice: Array.isArray(d.voice) ? d.voice : null };
       } catch { /* no word-timing model: the transcript below */ }
       return { read: false, words: (await pm.media.transcribe({ asset })).words };
     };
@@ -3182,6 +3182,19 @@
         if (after === null && q.quiet(t + d)) after = Number((t + d).toFixed(3));
       }
       return { quietBefore: before, quietAfter: after };
+    };
+    // A measured quiet (quietOf) that also counts the noise as quiet: sound
+    // that is neither voice nor over the noise's range, by the dialogue
+    // read's stretches (source seconds). Speaking-level sound (keepSound,
+    // voiceOf) must be in them too.
+    const withVoice = (q, runs) => {
+      if (!Array.isArray(runs)) return q;
+      const voiced = (t) => {
+        let lo = 0, hi = runs.length;
+        while (lo < hi) { const m = (lo + hi) >> 1; if (runs[m][1] <= t) lo = m + 1; else hi = m; }
+        return lo < runs.length && runs[lo][0] <= t;
+      };
+      return { ...q, voiced, quiet: (t) => q.quiet(t) || !voiced(t) };
     };
     const measureQuiet = (asset, start, end) =>
       pm.media.waveform({ asset }, { start: Math.max(0, start), end, levels: true, minSilence: 0.3 })
@@ -3629,7 +3642,12 @@
       // are its own: sound at speaking level in a gap is words the
       // transcript missed as often as a breath.
       const gapAfter = gated && heard.length === read.words.length ? new Map((read.gaps ?? []).map((g) => [g.afterWord, g])) : new Map();
-      const q = measured && typeof measured === "object" ? measured : null;
+      // Quiet is no voice as well as low level (w249): in a street at
+      // speaking level the level never drops to the room between words, so
+      // a word's release ran on into the noise, edges found no quiet to sit
+      // on and every join kept up to 0.15 s more air. The dialogue read
+      // says where the sound is voice, against the recording's own noise.
+      const q = measured && typeof measured === "object" ? withVoice(measured, gated ? read.voice : null) : null;
       const audioNote = typeof measured === "string" ? ` The audio could not be measured (${measured}): edges sit on word times and none was checked against the sound.` : "";
       // Word index = position in the transcript's words, as the agent read them.
       const all = heard.map((w, k) => { const x = wordOf(w, k); return { i: x.i, text: String(x.text).trim(), start: x.start, end: x.end }; }).filter((w) => w.text);
@@ -3764,7 +3782,7 @@
       if (o.voice === true && q && gated) {
         for (const w of words) {
           let vs = null, ve = null;
-          for (let t = w.start; t <= w.end + 1e-9; t += q.step) { const v = q.at(t); if (v !== null && v >= q.sound) { vs ??= t; ve = t + q.step; } }
+          for (let t = w.start; t <= w.end + 1e-9; t += q.step) { const v = q.at(t); if (v !== null && v >= q.sound && (!q.voiced || q.voiced(t))) { vs ??= t; ve = t + q.step; } }
           if (vs !== null && ve - vs >= 0.06) voiceOf.set(w.i, [vs, Math.min(ve, w.end)]);
         }
       }
@@ -3794,7 +3812,7 @@
         let s0 = null, s1 = null, run = 0, from = null;
         for (let t = pa + q.step / 2; t < pb - q.step / 2; t += q.step) {
           const db = q.at(t);
-          if (typeof db === "number" && db >= q.sound) {
+          if (typeof db === "number" && db >= q.sound && (!q.voiced || q.voiced(t))) {
             from ??= t; run += q.step;
             if (run >= SPEECH_IN_PAUSE - 1e-9) { s0 ??= from; s1 = t + q.step / 2; }
           } else { run = 0; from = null; }

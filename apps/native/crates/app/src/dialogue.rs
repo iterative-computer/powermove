@@ -19,7 +19,7 @@ use std::{
 };
 
 /// Bump when what a reading holds or how it is measured changes.
-const VERSION: u32 = 16;
+const VERSION: u32 = 17;
 const RATE: f64 = 16000.;
 /// At most this many stretches are read again per file.
 const MOST_HOLES: usize = 200;
@@ -348,7 +348,10 @@ pub fn reading(
         .chain(heard_as.iter().filter_map(|h| h.word))
         .chain((0..words.len()).filter(|&i| heard_words.iter().any(|h| h.start == words[i].start && h.end == words[i].end)))
         .collect();
-    let resettled: Vec<Value> = p::edges_on_sound(&mut words, levels, &|i| by_sound.contains(&i))
+    // Only while the sound is voice, against this recording's own noise
+    // (w249: in a street at speaking level, level alone ran edges into it).
+    let voice = pm_transcribe::voice::Voice::read(&pcm, RATE, &words);
+    let resettled: Vec<Value> = p::edges_on_sound(&mut words, levels, Some(&voice), &|i| by_sound.contains(&i))
         .into_iter()
         .map(|(i, was)| json!({"word": i, "text": words[i].text.trim(), "was": was, "now": [words[i].start, words[i].end]}))
         .collect();
@@ -412,6 +415,11 @@ pub fn reading(
         .collect();
     let value = json!({
         "room": room,
+        // The noise the voice was read against (its level, dBFS).
+        "noiseDb": voice.noise_level_db,
+        // Where the sound is voice, or over the noise's range (the cut's
+        // quiet is everything else; not shown to agents).
+        "voice": voice.runs(levels),
         "words": words.iter().zip(&speakers.per_word).map(|(w, s)| json!([w.text.trim(), w.start, w.end, s])).collect::<Vec<_>>(),
         "speakers": {"count": speakers.count(), "levelsDb": speakers.levels_db, "talkSeconds": speakers.talk_seconds},
         // Words said over another voice: their times and speaker are a weak
@@ -491,6 +499,25 @@ pub fn complete(
 }
 /// A reading kept for the file under any transcript model, without working
 /// one out (the gate never waits for transcription).
+/// The steps a cut counts as quiet: the room's quiet, and, where the
+/// reading read the voice (w249), the noise: steps that are not voice and
+/// within the noise's range (a street or a fan at speaking level is no
+/// word to keep whole; a breath over it stays sound).
+pub fn cut_quiet(sound: &Sound, reading: Option<&Reading>) -> Vec<bool> {
+    let Some(runs) = reading.and_then(|r| r.value["voice"].as_array()) else {
+        return sound.quiet.clone();
+    };
+    let step = sound.levels.step;
+    let mut voice = vec![false; sound.quiet.len()];
+    for r in runs {
+        if let (Some(a), Some(b)) = (r[0].as_f64(), r[1].as_f64()) {
+            let j = ((b / step).round().max(0.) as usize).min(voice.len());
+            let i = ((a / step).round().max(0.) as usize).min(j);
+            voice[i..j].iter_mut().for_each(|v| *v = true);
+        }
+    }
+    sound.quiet.iter().zip(&voice).map(|(q, v)| *q || !v).collect()
+}
 pub fn kept_reading(path: &Path, profile: &Path) -> Option<Arc<Reading>> {
     let id = identity(path)?;
     remembered(profile, &id);

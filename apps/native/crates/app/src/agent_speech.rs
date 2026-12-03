@@ -951,7 +951,10 @@ impl AgentSpeech {
         let sound = crate::dialogue::sound(&path, &self.profile).ok()?;
         // Words said over another voice (source seconds): an edge among them
         // gets a short fade (`OVERLAP_FADE`).
-        let overlapped: Vec<(f64, f64)> = crate::dialogue::kept_reading(&path, &self.profile)
+        let reading = crate::dialogue::kept_reading(&path, &self.profile);
+        let quiet = crate::dialogue::cut_quiet(&sound, reading.as_deref());
+        let overlapped: Vec<(f64, f64)> = reading
+            .as_ref()
             .map(|r| {
                 r.value["overlapped"]
                     .as_array()
@@ -970,7 +973,7 @@ impl AgentSpeech {
         let gate = p::Clip {
             words: &words,
             levels: &sound.levels,
-            quiet: &sound.quiet,
+            quiet: &quiet,
             sound_db: sound.room.sound_db,
             source: &source,
             from: clip.from,
