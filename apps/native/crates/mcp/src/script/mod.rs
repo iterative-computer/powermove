@@ -66,6 +66,7 @@ pub fn script_tools(allowed: impl Fn(&str) -> bool) -> Vec<String> {
     tools.push(crate::session::SCRIPT_UI.to_owned());
     tools.push(crate::session::SCRIPT_SKILLS.to_owned());
     tools.push(crate::session::SCRIPT_CARD.to_owned());
+    tools.push(crate::session::SCRIPT_PROGRESS.to_owned());
     tools
 }
 

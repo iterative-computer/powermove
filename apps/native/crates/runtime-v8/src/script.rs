@@ -334,6 +334,7 @@ pub fn call_op_and_label(tool: &str, args: &Value) -> (String, String) {
             (format!("script.state.{sub}"), format!("Session state ({sub})"))
         }
         "script.card" => ("script.card".into(), "Draw a join card".into()),
+        "script.progress" => ("script.progress".into(), "Report progress".into()),
         "script.result" => {
             let sub = args["op"].as_str().unwrap_or("last");
             (format!("script.result.{sub}"), format!("Last result ({sub})"))

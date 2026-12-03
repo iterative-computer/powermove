@@ -158,7 +158,7 @@ fn the_runtime_pm_is_exactly_the_declared_pm() {
     };
     let mut call = |_: &str, _: Value| Ok(Value::Null);
     let run = pm_runtime_v8::run_script(
-        "const out: string[] = [];\nconst walk = (o: object, at: string) => { for (const [k, v] of Object.entries(o)) { if (typeof v === 'function') out.push(at + k); else if (v && typeof v === 'object') walk(v, at + k + '.'); } };\nwalk(pm, '');\nreturn out.sort();",
+        "const out: string[] = [];\nconst walk = (o: object, at: string) => { for (const [k, v] of Object.entries(o)) { if (typeof v === 'function') { out.push(at + k); walk(v, at + k + '.'); } else if (v && typeof v === 'object') walk(v, at + k + '.'); } };\nwalk(pm, '');\nreturn out.sort();",
         &api,
         &pm_runtime_v8::ScriptLimits::default(),
         &mut call,
@@ -218,8 +218,9 @@ fn the_overview_is_short_and_names_the_catalog() {
     // Main was already at 16.1k before pm.ui (w216) added its ~0.5k, and
     // at 16.95k before pm.look.join and pm.captions.fit / corrections (w232),
     // and under 17.2k before pm.cuts.held / dismiss and
-    // pm.media.assignSpeaker (w233).
-    assert!(text.len() < 17_500, "{}", text.len());
+    // pm.media.assignSpeaker (w233), and under 17.5k before
+    // pm.progress, pm.layers.isClip and the clip list (w238).
+    assert!(text.len() < 17_700, "{}", text.len());
     for expected in [
         "Color:",
         "colorWheels — Lift",
