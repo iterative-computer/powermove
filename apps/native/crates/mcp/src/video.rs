@@ -578,10 +578,13 @@ pub(crate) fn timing_hand_edited(l: &Value) -> bool {
 /// Every range must lie inside the clip. Ranges under a frame apart merge.
 /// `words` are kept, whole: a range loses every part of it a word covers
 /// (an edge inside a word moves off it, a word inside a range splits it).
-/// Each edge then moves to the nearest whole frame of the clip, so a cut
-/// lands within half a frame of what was asked; it moves inward instead
-/// when the nearest frame would take part of a word. A sliver under a frame
-/// left at the clip's end (and clear of words) goes with the cut.
+/// A cut never removes anything outside its range, and what it keeps
+/// lands within a frame of what was asked: each kept piece is a whole
+/// number of frames, so it starts exactly where a range ends (a source time
+/// between frames is fine) and runs on to the first whole frame at or after
+/// where the next range starts. The clip's last piece drops the part of a
+/// frame left at its end (unless a word is there), so the pieces stay on
+/// the composition's frames.
 pub fn cut_spans(
     ranges: &[(f64, f64)],
     words: &[(f64, f64)],
@@ -636,42 +639,36 @@ pub fn cut_spans(
             quiet.push((start, b));
         }
     }
-    // To the nearest whole frame of the clip, never onto a word.
-    let at = |k: f64| (from + k / fps).min(end);
-    let last = ((end - from) * fps + EPS).floor();
+    // Each kept piece a whole number of frames from where it starts.
     let mut spans: Vec<(f64, f64)> = vec![];
+    let mut kept = from;
     for (qa, qb) in quiet {
         let a = if qa <= from + EPS {
             from
         } else {
-            let mut k = ((qa - from) * fps).round();
-            if at(k) < qa && speaks(at(k), qa) {
-                k += 1.;
-            }
-            at(k)
+            kept + ((qa - kept) * fps - EPS).ceil().max(0.) / fps
         };
-        let b = if qb >= end - EPS {
-            end
-        } else {
-            let mut k = ((qb - from) * fps).round().min(last);
-            if at(k) > qb && speaks(qb, at(k)) {
-                k -= 1.;
-            }
-            at(k)
-        };
-        if b - a < frame - EPS {
+        let b = if qb >= end - EPS { end } else { qb };
+        if b - a < frame / 2. {
             continue;
         }
         match spans.last_mut() {
-            Some(prev) if a <= prev.1 + EPS => prev.1 = prev.1.max(b),
+            Some(prev) if a <= prev.1 + EPS => prev.1 = b,
             _ => spans.push((a, b)),
         }
+        kept = b;
     }
-    if let Some(last) = spans.last_mut()
-        && end - last.1 < frame - EPS
-        && !speaks(last.1, end)
+    if let Some(&(_, last)) = spans.last()
+        && last < end - EPS
     {
-        last.1 = end;
+        let stop = last + ((end - last) * fps + EPS).floor() / fps;
+        if !speaks(stop, end) {
+            if stop <= last + EPS {
+                spans.last_mut().unwrap().1 = end;
+            } else if stop < end - EPS {
+                spans.push((stop, end));
+            }
+        }
     }
     Ok((spans, moved))
 }
@@ -974,7 +971,8 @@ fn cut(p: &Value, index: usize, a: &Value, fps: f64, comp_dur: f64) -> Result<Pl
     };
     let mut by_delta: Vec<(f64, Vec<String>)> = vec![];
     for layer in layers.iter().filter(|l| moves(l) && !carried(l)) {
-        let delta = -shift(layer["from"].as_f64().unwrap_or(0.));
+        // A layer inside the clip's time closes up by whole frames.
+        let delta = -(shift(layer["from"].as_f64().unwrap_or(0.)) * fps).round() / fps;
         let lid = layer["id"].as_str().unwrap().to_owned();
         match by_delta.iter_mut().find(|(d, _)| (*d - delta).abs() < 1e-9) {
             Some((_, ids)) => ids.push(lid),
@@ -1091,7 +1089,12 @@ fn cut(p: &Value, index: usize, a: &Value, fps: f64, comp_dur: f64) -> Result<Pl
     let mut clip = json!({
         "layerId": if cut_layers[0].1.is_empty() { Value::Null } else { json!(id) },
         "pieceIds": ids(&cut_layers[0].1),
-        "cut": spans.iter().map(|(a, b)| [round3(*a), round3(*b)]).collect::<Vec<_>>(),
+        // The part of a frame dropped at the clip's end is no cut of its own.
+        "cut": spans
+            .iter()
+            .filter(|(a, b)| spans.len() == 1 || *b < end - 1e-6 || b - a >= 1. / fps - 1e-6)
+            .map(|(a, b)| [round3(*a), round3(*b)])
+            .collect::<Vec<_>>(),
         "removedSeconds": round3(removed),
         "wordsChecked": words.len(),
         "movedOffWords": moved,
@@ -1163,40 +1166,48 @@ mod cut_tests {
             .collect()
     }
 
-    /// Ranges under a frame apart merge; overlapping ones merge; edges land
-    /// on the nearest whole frame of the clip.
+    /// Ranges under a frame apart merge; overlapping ones merge; a cut ends
+    /// exactly where asked and starts on the next whole frame of the piece
+    /// before it.
     #[test]
     fn neighbouring_ranges_merge_on_whole_frames() {
         assert_eq!(
             spans(&[(2., 3.), (3.02, 4.), (3.5, 3.9), (7., 7.5)], &[]),
             vec![(2., 4.), (7., 7.5)]
         );
-        // 1.01 rounds to 1.0, 1.99 to 2.0: within half a frame either way.
-        assert_eq!(spans(&[(1.01, 1.99)], &[]), vec![(1., 2.)]);
+        // 1.01 starts at 1.033; the cut ends at 1.99 exactly, and the clip's
+        // last piece drops the part of a frame left at its end.
+        assert_eq!(spans(&[(1.01, 1.99)], &[]), vec![(1.033, 1.99), (9.99, 10.)]);
         assert_eq!(spans(&[(0.02, 1.)], &[]), vec![(0.033, 1.)]);
         // A clip that ends between frames: a sliver under a frame left at
         // its end goes with the cut.
         let (cut, _) = cut_spans(&[(9., 9.98)], &[], 0., 9.99, 30.).unwrap();
         assert_eq!(cut, vec![(9., 9.99)]);
-        // Under half a frame: nothing to cut.
+        // Under a frame once the piece before it is whole: nothing to cut.
         assert_eq!(spans(&[(5.001, 5.012)], &[]), vec![]);
     }
 
-    /// A 0.10 s pause left between two cuts stays 0.10 s (inward rounding
-    /// made it up to 0.167 s), and every edge is within half a frame of the
-    /// one asked for, at any frame rate.
+    /// A 0.10 s pause left between two cuts stays within a frame of 0.10 s
+    /// (inward rounding made it up to 0.167 s): every cut ends exactly where
+    /// asked and starts less than a frame after, never before, and every
+    /// kept piece is whole frames, at any frame rate.
     #[test]
     fn a_leave_target_lands_within_a_frame() {
         for fps in [24., 25., 29.97, 30., 60.] {
             let ranges = [(1.234, 2.517), (2.617, 3.9), (4.05, 6.33)];
             let (cut, _) = cut_spans(&ranges, &[], 0., 10., fps).unwrap();
-            assert_eq!(cut.len(), 3, "{fps}: {cut:?}");
             for ((a, b), (ra, rb)) in cut.iter().zip(ranges) {
-                assert!((a - ra).abs() <= 0.5 / fps + 1e-9, "{fps}: {a} for {ra}");
-                assert!((b - rb).abs() <= 0.5 / fps + 1e-9, "{fps}: {b} for {rb}");
+                assert!(*a >= ra - 1e-9 && *a < ra + 1. / fps, "{fps}: {a} for {ra}");
+                assert!((b - rb).abs() < 1e-9, "{fps}: {b} for {rb}");
+            }
+            let mut kept = 0.;
+            for (a, b) in &cut {
+                let frames = (a - kept) * fps;
+                assert!((frames - frames.round()).abs() < 1e-6, "{fps}: piece of {frames} frames");
+                kept = *b;
             }
             let leave = cut[1].0 - cut[0].1;
-            assert!((leave - 0.1).abs() <= 1. / fps + 1e-9, "{fps}: leave {leave}");
+            assert!(leave >= 0.1 - 1e-9 && leave < 0.1 + 1. / fps, "{fps}: leave {leave}");
         }
     }
 
@@ -1226,11 +1237,11 @@ mod cut_tests {
         assert_eq!((cut, moved), (vec![], 2));
         let (cut, _) = cut_spans(&[(16.57, 20.9)], &words, 0., 30., 30.).unwrap();
         let cut: Vec<_> = cut.into_iter().map(|(a, b)| (round3(a), round3(b))).collect();
-        assert_eq!(cut, vec![(16.567, 19.4)]);
+        assert_eq!(cut, vec![(16.6, 19.4)]);
     }
 
-    /// A word inside a range splits it, and rounding to frames never takes
-    /// a frame of the word: 0.45 s rounds down to 0.433 s, not up into it.
+    /// A word inside a range splits it and plays whole: the piece holding
+    /// it starts at 0.45 s and runs to the next whole frame, 0.617 s.
     #[test]
     fn frame_alignment_keeps_off_the_word_it_cuts() {
         let (cut, _) = cut_spans(&[(0.3, 0.8)], &[(0.45, 0.6)], 0., 10., 30.).unwrap();
@@ -1238,7 +1249,7 @@ mod cut_tests {
             .into_iter()
             .map(|(a, b)| (round3(a), round3(b)))
             .collect();
-        assert_eq!(cut, vec![(0.3, 0.433), (0.6, 0.8)]);
+        assert_eq!(cut, vec![(0.3, 0.45), (0.617, 0.8)]);
     }
 
     /// Two words with no frame boundary between them: an edge at their
@@ -1250,8 +1261,8 @@ mod cut_tests {
         assert_eq!(round3(cut[0].0), 1.1);
     }
 
-    /// Any ranges, any words: no cut overlaps a word, and every edge is on
-    /// a whole frame of the clip.
+    /// Any ranges, any words: no cut overlaps a word, and every kept piece
+    /// but the clip's last is whole frames.
     #[test]
     fn no_cut_ever_takes_part_of_a_word() {
         let mut seed = 0x9e3779b97f4a7c15u64;
@@ -1277,9 +1288,11 @@ mod cut_tests {
                 })
                 .collect();
             let (cut, _) = cut_spans(&ranges, &words, 0., 10., 30.).unwrap();
+            let mut kept = 0.;
             for (a, b) in cut {
-                assert!(((a * 30.).round() - a * 30.).abs() < 1e-6, "{a} off frame");
-                assert!(b >= 10. - 1e-9 || ((b * 30.).round() - b * 30.).abs() < 1e-6);
+                let frames = (a - kept) * 30.;
+                assert!((frames - frames.round()).abs() < 1e-6, "piece of {frames} frames");
+                kept = b;
                 for &(w0, w1) in &words {
                     assert!(!(a < w1 - 1e-3 && b > w0 + 1e-3), "{a}–{b} takes {w0}–{w1}");
                 }
