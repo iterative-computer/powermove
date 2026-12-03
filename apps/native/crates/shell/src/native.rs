@@ -1718,12 +1718,12 @@ const TOOLS: [(&str, &str, &str); 5] = [
     ("toolSelect", "cursorarrow", "Select (V)"),
     ("toolAnchor", "scope", "Anchor (Y)"),
     ("toolShape", "square.on.circle", "Shape (Q)"),
-    ("toolPen", "pencil.tip", "Pen (P)"),
+    ("toolPen", "pencil.tip", "Pen (G)"),
     ("toolText", "textformat", "Text (⌘T)"),
 ];
 const VECTOR_TOOLS: [(&str, &str, &str); 4] = [
     ("toolEditPoints", "cursorarrow", "Move Points"),
-    ("toolPen", "pencil.tip", "Pen (P)"),
+    ("toolPen", "pencil.tip", "Pen (G)"),
     ("toolBend", "vector.bend", "Bend"),
     ("toolCut", "scissors", "Cut"),
 ];

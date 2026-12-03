@@ -441,12 +441,18 @@ pub(crate) fn project_value(id: &str, values: &NewProject) -> Result<Value, Fail
     }
     // Use the existing JSON bridge and canonical project shape. No float
     // coercion or extension/document rewriting at this presentation boundary.
-    let value = serde_json::json!({
+    let mut value = serde_json::json!({
         "id":id,"compId":pm_kernel::new_id("C"),"compName":"Main","comps":{},
         "name":values.name.trim(),"w":format.width,"h":format.height,"fps":format.fps,
         "dur":format.duration,"work":[0,format.duration],"bg":format.background,
         "assets":{},"layers":[],"params":{},"markers":[],
     });
+    pm_kernel::model::set_new_project_output(
+        &mut value,
+        values.output,
+        f64::from(values.mastering_peak),
+    )
+    .map_err(|_| Failure::Service(ServiceErrorCode::InvalidInput))?;
     pm_model::json::parse(&value.to_string())
         .map_err(|_| Failure::Service(ServiceErrorCode::InvalidData))
 }

@@ -13,7 +13,7 @@ pub use agent_host::AgentCarry;
 pub use models::APPLICATION_AGENT_STORE;
 pub use pm_panel_inspector::EffectClipboard;
 pub use properties::STARTING_EXPRESSION;
-pub use settings::{RESOLUTIONS, set_notification_status};
+pub use settings::{MASTERING_PEAKS, RESOLUTIONS, set_notification_status};
 
 /// Panel state is locked both on the V8 owner thread (every panel and
 /// extension realm runs there) and on host threads. A panic on one thread

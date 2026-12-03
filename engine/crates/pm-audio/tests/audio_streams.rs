@@ -311,3 +311,83 @@ fn layer_document(assets: &str, dur: f64) -> Document {
     );
     Document::new(Some(parse(&text).unwrap()), 1)
 }
+
+/// An iPhone clip with spatial audio: a stereo track and Apple's APAC
+/// spatial track, which this build cannot decode. The clip plays, measures
+/// and transcribes its stereo track, as the phone does: an import lists
+/// only that track, and a project that listed both (imported before) still
+/// plays, measures and draws the stereo track instead of failing.
+#[test]
+fn a_spatial_audio_track_never_silences_the_stereo_one() {
+    let dir = temp_dir("audio-streams-spatial");
+    let wav = dir.join("click.wav");
+    write_wav(&wav, SR, &[clicks(SR as usize, &[CLICKS[0]], 0.9)]);
+    let plain = dir.join("plain.mov");
+    let status = std::process::Command::new(ffmpeg())
+        .args(["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i"])
+        .arg("testsrc2=size=64x64:rate=25:duration=1")
+        .arg("-i")
+        .arg(&wav)
+        .args(["-f", "lavfi", "-i", "sine=f=880:d=1"])
+        .args(["-map", "0:v", "-map", "1:a", "-map", "2:a", "-c:v", "mpeg4"])
+        .args(["-c:a:0", "pcm_s16le", "-c:a:1", "pcm_s24be", "-ac:a:1", "4"])
+        .arg(&plain)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    // The second track's sample entry becomes Apple's spatial codec.
+    let mut bytes = std::fs::read(&plain).unwrap();
+    let stsd = bytes.windows(4).rposition(|w| w == b"stsd").unwrap();
+    let at = stsd + bytes[stsd..].windows(4).position(|w| w == b"lpcm").unwrap();
+    bytes[at..at + 4].copy_from_slice(b"apac");
+    let phone = dir.join("phone.mov");
+    std::fs::write(&phone, bytes).unwrap();
+
+    let probe = pm_media::probe::probe(&phone).unwrap().probe;
+    let codecs: Vec<_> = probe.streams.iter().map(|s| s.codec.as_str()).collect();
+    assert_eq!(codecs, ["mpeg4", "pcm_s16le", "apple_apac"]);
+    // An import lists the stereo track alone (no list: the best stream),
+    // and the best stream is it.
+    let streams = pm_media::facts::audio_streams(&probe);
+    assert_eq!(streams.iter().map(|s| s.index).collect::<Vec<_>>(), [1]);
+    assert_eq!(pm_media::facts::asset_audio_streams(&streams), None);
+    assert_eq!(probe.audio_stream, Some(1));
+    let best = pm_media::audio::AudioDecoder::open(&phone, None).unwrap();
+    assert_eq!(best.info().stream, 1);
+
+    let rig = Rig::new(&[("m", &phone)]);
+    let both = r#"{"m":{"kind":"video","audioStreams":[{"index":1,"channels":1,"sampleRate":48000,"on":true},{"index":2,"channels":4,"sampleRate":48000,"on":true}]}}"#;
+    for assets in [r#"{"m":{"kind":"video"}}"#, both] {
+        // The mix plays the click, and nothing reports a problem.
+        assert_eq!(heard(&rig, document(assets, "video")), [0], "{assets}");
+        let doc = document(assets, "video");
+        assert!(rig.graph(&doc, "C").problems.is_empty(), "{assets}");
+        // The waveform and loudness read the stereo track.
+        let doc = Document::new(Some(parse(assets).unwrap()), 1);
+        let record = doc.root().and_then(|root| root.get("m"));
+        let streams = pm_audio::graph::selected_streams(record);
+        let timing = pm_audio::graph::clip_timing(record);
+        let (envelope, rate) =
+            pm_audio::waveform::clip_envelope(&phone, &streams, timing, 100.0).unwrap();
+        let loudest = envelope
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .unwrap()
+            .0;
+        assert_eq!(loudest, (CLICKS[0] as f64 * rate / f64::from(SR)) as usize);
+        pm_audio::loudness::clip_blocks(&phone, &streams, timing).unwrap();
+    }
+    // A clip with only a spatial track still says why it can't be heard.
+    let only = r#"{"m":{"kind":"video","audioStreams":[{"index":2,"channels":4,"sampleRate":48000,"on":true}]}}"#;
+    let doc = Document::new(Some(parse(only).unwrap()), 1);
+    let record = doc.root().and_then(|root| root.get("m"));
+    let error = pm_audio::waveform::clip_envelope(
+        &phone,
+        &pm_audio::graph::selected_streams(record),
+        pm_audio::graph::clip_timing(record),
+        100.0,
+    )
+    .unwrap_err();
+    assert!(pm_audio::source::undecodable(&error), "{error}");
+}

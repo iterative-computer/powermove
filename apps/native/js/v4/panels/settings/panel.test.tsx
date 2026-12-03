@@ -536,6 +536,23 @@ test("a speech model another app has offers its copy, through Download", async (
   root.dispose();
   f.model.dispose();
 });
+test("the Models group carries the quiet editing-model line only when published", async () => {
+  for (const speechNote of ["Recommended for editing: Parakeet Ultra", null]) {
+    const f = fixture({
+      speech: [{ id: "m", name: "Fixture speech", size: "Fixture size", state: "available" }],
+      speechNote,
+    });
+    f.model.show();
+    f.model.select("transcription");
+    const { root } = recorder();
+    await root.render(<SettingsPanel model={f.model} bindings={bindings} />);
+    const texts = root.inspect().nodes.map((n) => n.text ?? "");
+    expect(texts.includes("Recommended for editing: Parakeet Ultra")).toBe(!!speechNote);
+    expect(() => find(root, "Download", "push-button")).not.toThrow();
+    root.dispose();
+    f.model.dispose();
+  }
+});
 for (const state of ["available", "downloading", "installed", "error"] as const)
   test(`transcription ${state} wire/AX state`, async () => {
     const f = fixture({

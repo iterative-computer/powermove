@@ -1324,8 +1324,8 @@ function SectionContent({
   );
   const rows = searching ? listed.slice(0, SEARCH_ROWS) : listed;
   const groups = [...new Set(rows.map((row) => row.group))];
-  // The recommended models first (Parakeet Unified EN, then Cohere, as
-  // onboarding lists them), then the rest in catalogue order.
+  // The recommended models first (Parakeet Ultra, Parakeet Unified EN, then
+  // Cohere, as onboarding lists them), then the rest in catalogue order.
   const speech = model.publication.speech
     .filter(
       (item) =>
@@ -1381,7 +1381,7 @@ function SectionContent({
       <More count={listed.length - rows.length} title={copy.title} />
       {section === "project" && <MemoryNotes model={model} />}
       {section === "transcription" && speech.length > 0 && (
-        <Group title="Models">
+        <Group title="Models" note={model.publication.speechNote ?? undefined}>
           {speech.map((item) => (
             <SpeechRow key={item.id} item={item} model={model} />
           ))}

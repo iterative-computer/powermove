@@ -420,10 +420,9 @@ impl AgentSpeech {
         language: Option<String>,
         word_timed: bool,
     ) -> (String, Arc<TranscriptJob>) {
-        let model = transcription::store()
-            .and_then(|s| s.model_for(word_timed))
-            .map(|(m, _)| m.id)
-            .unwrap_or_default();
+        // The model as the cache names it: once the aligner lands, a job of
+        // the model's own times is not reused.
+        let model = transcription::cache_id_now(word_timed);
         let key = format!("{}|{start:?}|{end:?}|{language:?}|{model}", path.display());
         let mut jobs = self.transcripts.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(found) = jobs.iter().find(|h| h.key == key) {

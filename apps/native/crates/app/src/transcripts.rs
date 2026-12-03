@@ -197,7 +197,11 @@ fn real_hooks(busy: Box<dyn Fn() -> bool + Send + Sync>) -> Hooks {
             transcription::transcribe(request, cancel, progress)
         }),
         hear: Box::new(hear),
-        busy,
+        // The aligner a new model brings is worth waiting for: a transcript
+        // made before it lands would be made again with it.
+        busy: Box::new(move || {
+            busy() || transcription::store().is_some_and(|s| s.aligner_arriving())
+        }),
         enabled: Box::new(|| {
             transcription::store()
                 .is_some_and(|s| s.transcribes_on_import() && s.active().is_some())
