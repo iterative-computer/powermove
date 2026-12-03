@@ -4065,3 +4065,34 @@ fn a_pause_is_measured_between_the_voices() {
     let ranges = r["ranges"].as_array().unwrap();
     assert!(ranges.iter().any(|x| x["reason"].as_str().unwrap_or("").contains("between the voices")), "{r}");
 }
+
+/// pm.media.locate as a model calls it, through run_script and the tool's
+/// own argument check (w246: the host refused `perceive: "locate"` on every
+/// call in round 11 although the unit tests passed): the speech service
+/// gets the asset and the word, and the script gets its answer.
+struct Locates;
+impl pm_mcp::services::Speech for Locates {
+    fn transcribe(&self, _: &pm_mcp::services::FrozenProject, args: &Value) -> pm_mcp::Result<Value> {
+        assert_eq!(args["perceive"], "locate", "{args}");
+        Ok(json!({"word": args["word"], "asset": args["assetId"], "onset": 69.31, "offset": 69.83, "confidence": 0.8}))
+    }
+    fn captions(&self, _: &pm_mcp::services::FrozenProject, _: &Value, _: u32) -> pm_mcp::Result<Value> {
+        unreachable!()
+    }
+    fn words(&self, _: &pm_mcp::services::FrozenProject, _: Option<&str>, _: &str) -> Option<Vec<(f64, f64)>> {
+        None
+    }
+}
+#[test]
+fn locate_runs_through_run_script() {
+    let f = Fixture::new();
+    f.host.lock().unwrap().speech = Some(Arc::new(Locates));
+    let r = f.script(
+        &json!([]),
+        "const [a, b] = await Promise.all([202, 7].map((w) => pm.media.locate(pm.ids.media(\"a\"), w)));\n\
+         return { a, b };",
+    );
+    assert_eq!(r["a"]["word"], 202, "{r}");
+    assert_eq!(r["a"]["asset"], "a", "{r}");
+    assert_eq!(r["b"]["offset"], 69.83, "{r}");
+}
