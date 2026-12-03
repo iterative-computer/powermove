@@ -438,9 +438,6 @@ pub struct Host {
     pub(crate) steer_dismissed: Option<std::time::Instant>,
     /// The Settings page the next show asks for (Keyboard Shortcuts…).
     pub settings_page: Option<String>,
-    /// The development switch's Powermove harness is on: the Agent panel's
-    /// way to an account is Settings › Providers.
-    pub providers: bool,
     /// The Settings window's AppKit chrome while this editor hosts it, and
     /// where its back and forward go (PM-375).
     pub settings_chrome: Option<std::rc::Rc<pm_shell::settings_window::SettingsChrome>>,
@@ -675,7 +672,6 @@ impl Controller {
         let profile = self.mcp.profile.clone();
         let (environment, open) =
             agent_environment(environment, crate::cloud::aero_account(cx), switch, profile);
-        self.builtins.providers = switch;
         runtime.set_agent_environment(environment, open);
         let observation_kernel = self.kernel.clone();
         runtime.set_agent_capture(Arc::new(move |project, document, revision, time| {
@@ -3741,28 +3737,12 @@ impl Controller {
                     Ok(Value::Null)
                 }
                 "agent.settings" => {
-                    // Aero on Free or out of credits: its plans are on
-                    // Settings › Account (Subscribe…, Upgrade…).
-                    let plans = self
-                        .builtins
-                        .runtime
-                        .as_ref()
-                        .and_then(|r| r.agent_accounts())
-                        .is_some_and(|a| match a.aero() {
-                            pm_agents::inference::Standing::Free(_) => true,
-                            pm_agents::inference::Standing::Ready { billing, .. } => {
-                                billing.out_of_credits()
-                            }
-                            _ => false,
-                        });
-                    if request.input["section"] == "transcription" {
-                        // A tool needs a speech model: where they download.
-                        self.builtins.settings_page = Some("transcription".into());
-                    } else if plans {
-                        self.builtins.settings_page = Some("account".into());
-                    } else if self.builtins.providers {
-                        self.builtins.settings_page = Some("providers".into());
-                    }
+                    let page = match request.input["section"].as_str() {
+                        Some("transcription") => "transcription",
+                        Some("account") => "account",
+                        _ => "providers",
+                    };
+                    self.builtins.settings_page = Some(page.into());
                     self.show_builtin("settings", window, cx);
                     Ok(Value::Null)
                 }
