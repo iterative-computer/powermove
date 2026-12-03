@@ -360,7 +360,7 @@ fn a_connection_lost_mid_script_rolls_back_and_leaves_nothing_to_recover() {
             true,
         );
         let script = "await pm.layers.add('solid', { name: 'Half done' });\n\
-                      const end = Date.now() + 1500; while (Date.now() < end) {}\n\
+                      const end = Date.now() + 8000; while (Date.now() < end) {}\n\
                       return 'done';";
         call(
             &mut stream,
