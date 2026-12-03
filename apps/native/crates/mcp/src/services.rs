@@ -355,7 +355,7 @@ impl Automation {
         let mut safe = |values: Vec<f64>| {
             let mut out = vec![];
             for value in values {
-                if value > last {
+                if value > last && !past_end.contains(&value) {
                     past_end.push(value);
                 }
                 let t = (value.clamp(0., last) * 1000.).round() / 1000.;
@@ -442,11 +442,12 @@ impl Automation {
                 })
             })
             .collect::<Result<Vec<_>>>()?;
-        let mut value = json!({"times":times,"width":width,"rendered":images.len(),"revision":snapshot.revision});
+        let mut value = json!({"times":times,"width":width,"rendered":images.len()});
         if !past_end.is_empty() {
             value["pastEnd"] = json!({"asked":past_end,"lastFrame":last,"duration":duration});
         }
         if let Some(note) = moved {
+            value["revision"] = json!(snapshot.revision);
             value["note"] = json!(note);
         }
         Ok(ToolOutput { value, images })

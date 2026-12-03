@@ -365,7 +365,16 @@ fn source_bodies_match_state_and_timeline_pages() {
         );
         let mut actual = value(session.call(tool, args));
         if tool == "get_project_state" {
-            actual.as_object_mut().unwrap().remove("compositions");
+            // Additive: the compositions, and the project's own id and name.
+            for added in ["compositions", "projectId", "projectName"] {
+                actual.as_object_mut().unwrap().remove(added);
+            }
+            // v1 labelled the project's id and name as the composition's;
+            // a read names the open composition.
+            assert_eq!(actual["composition"]["id"], project["compId"]);
+            assert_eq!(actual["composition"]["name"], project["compName"]);
+            expected["composition"]["id"] = project["compId"].clone();
+            expected["composition"]["name"] = project["compName"].clone();
             let operations = expected["availableOperations"].as_array_mut().unwrap();
             let index = operations
                 .iter()
