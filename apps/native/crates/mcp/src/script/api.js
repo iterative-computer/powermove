@@ -980,6 +980,8 @@
     // reason.
     const TRANSFORM = ["scale.x", "scale.y", "position.x", "position.y"];
     const WORD_KINDS = ["filler", "retake", "aside", "other"];
+    // The narrowest word cut (s): a tiny word's timing is not its sound.
+    const MIN_WORD_CUT = 0.08;
     // Words that can go with a filler said in one breath with them.
     const DISPOSABLE = new Set(["and", "but", "so", "or", "like", "um", "uh", "er", "erm", "ah", "well"]);
     // The asset's words as the dialogue read gives them (aligned, brought
@@ -1069,7 +1071,10 @@
       const all = heard.map((w, i) => (Array.isArray(w) ? { i, text: String(w[0]).trim(), start: w[1], end: w[2] } : { i, text: String(w.text).trim(), start: w.start, end: w.end })).filter((w) => w.text);
       // Words passed in raw come in to the measured sound too (the dialogue
       // read's words already sit on it, so they stay).
-      const words = (q ? fitToAudio(all, quietRuns(q)) : all).filter((w) => w.end > sourceIn + 1e-3 && w.start < sourceOut - 1e-3);
+      // (Never the dialogue read's own words: on a music bed or a noisy
+      // room its quiet runs are not the speaker's, and shrinking words
+      // widened gaps under deadAir into pause cuts through them, w222.)
+      const words = (q && !(gated && !o.transcript?.words) ? fitToAudio(all, quietRuns(q)) : all).filter((w) => w.end > sourceIn + 1e-3 && w.start < sourceOut - 1e-3);
       const ends = new Set(sentencesOf(words).map((x) => x.end));
       const textOf = (list) => list.map((w) => w.text).join(" ");
       // The kept words that play between two source moments.
@@ -1145,7 +1150,10 @@
             kind: specs[0].kind, reason: mixed ? parts.map((x) => `${x.kind}: ${x.reason}`).join("; ") : [...new Set(specs.map((x) => x.reason).filter(Boolean))].join("; ") || `${specs[0].kind} removed`,
             parts: parts.length > 1 ? parts : null, exact: !!(o.exact || specs.some((x) => x.exact)),
             words: [gone[0].i, gone[gone.length - 1].i], text: textOf(gone), gone, L, R, leave, check: specs.find((x) => x.check)?.check,
-            a: L ? Math.min(lo + (R ? leave / 2 : leave), gone[0].start) : sourceIn, b: R ? Math.max(hi - (L ? leave / 2 : leave), gone[gone.length - 1].end) : sourceOut,
+            // A word cut is at least MIN_WORD_CUT wide around its words (a
+            // 20 ms "uh" timed at its onset), within the words either side.
+            a: L ? Math.max(lo, Math.min(lo + (R ? leave / 2 : leave), gone[0].start, (gone[0].start + gone[gone.length - 1].end) / 2 - MIN_WORD_CUT / 2)) : sourceIn,
+            b: R ? Math.min(hi, Math.max(hi - (L ? leave / 2 : leave), gone[gone.length - 1].end, (gone[0].start + gone[gone.length - 1].end) / 2 + MIN_WORD_CUT / 2)) : sourceOut,
             spanA: [lo, gone[0].start], spanB: [gone[gone.length - 1].end, hi],
           });
           return;
@@ -1285,6 +1293,8 @@
           // The gate keeps every edge outside the words this cut names, and
           // takes or keeps a breath at the join whole.
           ...(p.gone ? { named: [toComp(p.gone[0].start), toComp(p.gone[p.gone.length - 1].end)] } : {}),
+          // …and never moves an edge into the words either side it keeps.
+          keep: [p.L ? toComp(p.L.end) : null, p.R ? toComp(p.R.start) : null],
           ...(breaths ? { breaths } : {}),
         })),
       });
@@ -1663,6 +1673,11 @@
           for (const [edge, at] of [["out", c.sourceOut], ["in", c.sourceIn]]) {
             if (typeof at !== "number") continue;
             if (atJoin(c, edge)) continue;
+            // A through-edit (the same media carrying on, nothing removed,
+            // as a restored cut leaves) is not a cut.
+            if (speechClips.some((x) => x !== c && x.assetId === c.assetId && (edge === "out"
+              ? Math.abs(x.from - c.end) < 1 / fps && Math.abs(x.sourceIn - c.sourceOut) < 1 / fps
+              : Math.abs(x.end - c.from) < 1 / fps && Math.abs(x.sourceOut - c.sourceIn) < 1 / fps))) continue;
             if (edge === "in" && c.from < 1 / fps) continue;
             if (edge === "out" && c.end >= compDur - 1 / fps) continue;
             const w = (wordsByAsset.get(c.assetId) ?? []).find((w) => w.start + 0.03 < at && at < w.end - 0.03);

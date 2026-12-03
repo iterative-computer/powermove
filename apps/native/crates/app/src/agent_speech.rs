@@ -629,6 +629,11 @@ impl AgentSpeech {
                 if a.0 == b.0 || (b.2.from - end).abs() > 0.5 / fps {
                     continue;
                 }
+                // A through-edit (the same media carrying on, nothing
+                // removed, as a restored cut leaves) is not a join.
+                if a.3 == b.3 && (a.2.source(end) - b.2.trim).abs() <= 0.5 * a.2.speed / fps {
+                    continue;
+                }
                 let key = (
                     (end * fps).round() as i64,
                     a.3.clone(),
@@ -808,10 +813,13 @@ impl AgentSpeech {
             let named = args["notes"][i]["named"].as_array().map(|n| {
                 (n.first().and_then(Value::as_f64), n.get(1).and_then(Value::as_f64))
             });
+            // The kept words either side (where the one before ends, the one
+            // after starts): no edge moves into them.
+            let keep = &args["notes"][i]["keep"];
             let mut tight_edge = [false; 2];
             for (side, edge) in [("start", 0), ("end", 1)] {
                 let limit = named.and_then(|n| if edge == 0 { n.0 } else { n.1 });
-                match p::place_edge_within(&gate, range[edge], edge == 0, limit) {
+                match p::place_edge_within(&gate, range[edge], edge == 0, limit, keep[edge].as_f64()) {
                     p::Placed::Kept => {}
                     p::Placed::Tight {
                         to,
@@ -887,10 +895,30 @@ impl AgentSpeech {
                     }
                 }
             }
+            // Every applied edge is checked once more where it landed: inside
+            // a sounding word that the range doesn't take whole, it is held.
+            if hold.is_none() {
+                let (sa, sb) = (clip.source(range[0]), clip.source(range[1]));
+                for (side, edge) in [("start", 0), ("end", 1)] {
+                    let x = clip.source(range[edge]);
+                    if let Some(w) = p::splits_word(&gate, x, (sa, sb)) {
+                        let db = (sound.levels.db_at_time(x) * 10.).round() / 10.;
+                        hold = Some(json!({"range":[round(a), round(b)],"edge":side,"at":round(range[edge]),
+                            "sounding":format!("“{}”", w.text.trim()),"db":db,"quietBefore":null,"quietAfter":null,
+                            "note":format!("The {side} edge would land at {:.3} s inside “{}” while it sounds ({db:.1} dBFS). Keep this range, or cut it exactly where you choose.", range[edge], w.text.trim())}));
+                        break;
+                    }
+                }
+            }
             if let Some(h) = hold {
                 held.push(h);
             } else if range[1] - range[0] >= 1. / fps - 1e-6 {
                 kept.push(json!([range[0], range[1]]));
+            } else {
+                // The edges met: nothing would be cut. Said, never dropped.
+                held.push(json!({"range":[round(a), round(b)],"edge":"both","at":round(range[0]),
+                    "sounding":null,"db":null,"quietBefore":null,"quietAfter":null,
+                    "note":format!("The edges met at {:.3} s once placed on the sound, so nothing would be cut (the words are shorter than the quiet around them, or timed off their sound). Cut it exactly where you hear it, or keep it.", range[0])}));
             }
         }
         Some(

@@ -760,7 +760,7 @@ fn an_edge_never_moves_past_the_words_its_cut_names() {
         Placed::Snapped { to, .. } => assert!(to > 1.56, "{to}"),
         other => panic!("{other:?}"),
     }
-    match place_edge_within(&c, 1.5, true, Some(1.5)) {
+    match place_edge_within(&c, 1.5, true, Some(1.5), None) {
         Placed::Snapped { to, .. } | Placed::Tight { to, .. } => assert!(to <= 1.5 + NAMED_SLACK + 1e-6, "{to}"),
         Placed::Held { quiet_after, .. } => assert!(quiet_after.is_some_and(|t| t > 1.56), "{quiet_after:?}"),
         Placed::Kept => panic!("an edge in sounding words is never kept"),
@@ -771,7 +771,7 @@ fn an_edge_never_moves_past_the_words_its_cut_names() {
     let (levels, _, quiet) = read(&pcm);
     let words = [w("crazy", 1.0, 1.5), w("um", 1.5, 1.56)];
     let c = clip(&words, &levels, &quiet, &same);
-    match place_edge_within(&c, 1.49, true, Some(1.5)) {
+    match place_edge_within(&c, 1.49, true, Some(1.5), None) {
         Placed::Snapped { to, .. } => assert!(to > 1.5 && to < 1.6, "{to}"),
         other => panic!("{other:?}"),
     }
@@ -840,4 +840,21 @@ fn a_room_tone_snap_never_lands_inside_the_word_it_keeps() {
         Placed::Held { .. } => {}
         Placed::Kept => panic!("the edge sits where the words run together"),
     }
+}
+
+/// An applied edge inside a word that sounds, which the cut doesn't take
+/// whole, splits it; on quiet, or inside a word the cut takes, it doesn't.
+#[test]
+fn an_edge_splits_a_word_only_while_it_sounds_and_stays() {
+    let pcm = sound(3., &[(1.0, 1.5, "voice"), (1.8, 2.3, "voice")]);
+    let (levels, _, quiet) = read(&pcm);
+    let words = [w("select", 1.0, 1.5), w("few", 1.8, 2.3)];
+    let same = |t: f64| t;
+    let c = clip(&words, &levels, &quiet, &same);
+    // A pause cut 1.45–1.85 reaches into both words.
+    assert_eq!(splits_word(&c, 1.45, (1.45, 1.85)).map(|w| w.text.as_str()), Some("select"));
+    assert_eq!(splits_word(&c, 1.85, (1.45, 1.85)).map(|w| w.text.as_str()), Some("few"));
+    // In the gap, on quiet: fine. Inside a word the cut takes whole: fine.
+    assert!(splits_word(&c, 1.6, (1.6, 1.75)).is_none());
+    assert!(splits_word(&c, 1.2, (0.95, 1.55)).is_none());
 }
