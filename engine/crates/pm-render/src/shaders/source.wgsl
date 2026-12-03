@@ -207,8 +207,11 @@ fn to_working(input: vec3<f32>) -> vec3<f32> {
         if (P.hdr.w == 1.0) {
             // An HDR project keeps the light.
             l = to_709 * pm_hdr_to_working(signal, P.a.y == 6u);
+        } else if (method == 8u) {
+            // The reference conversion (HDR video's default), from the signal.
+            l = pm_reference_sdr(signal, P.a.y == 6u, to_709);
         } else if (method == 6u) {
-            // Perceptual (the default) maps in Rec.709 from the source's light.
+            // Perceptual (HDR stills' default) maps in Rec.709 from the source's light.
             let peak = select(P.hdr.x, 1000.0, P.a.y == 6u);
             l = pm_perceptual_sdr(to_709 * pm_hdr_to_working(signal, P.a.y == 6u), peak);
         } else if (method == 7u) {
@@ -236,7 +239,9 @@ fn to_working(input: vec3<f32>) -> vec3<f32> {
         let method = u32(P.tone.x + 0.5);
         if (method == 7u) {
             l = pm_e_decode3(pm_apple_log_sdr(l));
-        } else if (method == 6u) {
+        } else if (method == 6u || method == 8u) {
+            // The reference conversion is defined for PQ and HLG; a log
+            // that chose it takes perceptual.
             l = pm_perceptual_scene_sdr(l, P.hdr.x);
         } else if (method != 0u) {
             l = pm_cst_tone_sdr(l * 203.0, method, P.hdr.x, P.tone.y);

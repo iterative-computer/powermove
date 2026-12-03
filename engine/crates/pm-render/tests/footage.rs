@@ -185,8 +185,10 @@ fn max_diff(ours: &[f32], want: &[[f64; 3]]) -> f64 {
 }
 
 /// Interpret Footage › Tone Mapping: an HDR source in an SDR project takes
-/// the method chosen for it, each against `pm_color::cst::tone_to_sdr` on
-/// the decoded frame; Automatic is perceptual, the same bits as choosing it.
+/// the method chosen for it, each against `pm_color::cst::tone_to_sdr` (the
+/// reference conversion against `pm_color::reference::to_sdr`) on the
+/// decoded frame; Automatic is the reference conversion, the same bits as
+/// choosing it.
 #[test]
 fn an_hdr_source_takes_the_tone_mapping_chosen_for_it() {
     for (file, transfer) in [("hdr/hdr10.mov", "pq"), ("hdr/hlg.mov", "hlg")] {
@@ -212,9 +214,9 @@ fn an_hdr_source_takes_the_tone_mapping_chosen_for_it() {
         };
         let automatic = draw(None);
         assert_eq!(
-            draw(Some("perceptual")),
+            draw(Some("reference")),
             automatic,
-            "{file}: Automatic is perceptual"
+            "{file}: Automatic is the reference conversion"
         );
         assert_ne!(draw(Some("bt2390")), automatic, "{file}");
         let n = src.select(ticks(0.13).get()).unwrap();
@@ -225,6 +227,11 @@ fn an_hdr_source_takes_the_tone_mapping_chosen_for_it() {
             let want: Vec<[f64; 3]> = rgb
                 .iter()
                 .map(|code| {
+                    if *name == "reference" {
+                        let code = code.map(|v| v.clamp(0., 1.));
+                        return pm_color::reference::to_sdr(signal, code, &bt2020_to_709())
+                            .map(pm_color::transfer::display_encode);
+                    }
                     let nits =
                         pm_color::tonemap::to_working_light(signal, code.map(|v| v.clamp(0., 1.)))
                             .map(|l| l * pm_color::tonemap::SDR_WHITE);

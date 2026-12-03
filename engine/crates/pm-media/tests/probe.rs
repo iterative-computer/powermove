@@ -280,7 +280,11 @@ fn hdr_clips_read_as_hdr_from_their_tags() {
         let tone = r.tone_map.unwrap_or_else(|| panic!("{name}: no tone map"));
         assert_eq!(
             (tone.transfer, tone.peak_nits, tone.method),
-            (transfer, 1000.0, pm_media::interpret::DEFAULT_TONE_MAPPING),
+            (
+                transfer,
+                1000.0,
+                pm_media::interpret::REFERENCE_TONE_MAPPING
+            ),
             "{name}"
         );
     }
