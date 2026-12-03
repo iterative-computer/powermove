@@ -679,11 +679,27 @@
       const toSource = (x) => sourceIn + (x - s.from) * speed;
       const fmt = (x) => Number(x.toFixed(3));
       const sec = (x) => Number(x.toFixed(1));
-      const heard = o.transcript?.words ?? (await pm.media.transcribe({ asset: s.assetId })).words;
+      // The words, and where the audio goes quiet (-40 dB, 0.3 s or more):
+      // speech models stretch word ends over the pause that follows, so each
+      // word edge that runs into a silence is trimmed back to it.
+      const [heard, quiet] = await Promise.all([
+        o.transcript?.words ?? pm.media.transcribe({ asset: s.assetId }).then((t) => t.words),
+        o.audio === false
+          ? []
+          : pm.media.waveform({ asset: s.assetId }, { start: sourceIn, end: toSource(s.end), silenceThresholdDb: -40, minSilence: 0.3 })
+            .then((w) => w.silences.map(([a, b]) => [toComp(a), toComp(b)]), (e) => String(e?.message ?? e)),
+      ]);
       const words = heard
         .map((w) => ({ text: String(w.text).trim(), start: toComp(w.start), end: toComp(w.end) }))
         .filter((w) => w.text && w.end > s.from + 1e-3 && w.start < s.end - 1e-3)
         .sort((a, b) => a.start - b.start);
+      for (const w of words) {
+        for (const [q0, q1] of Array.isArray(quiet) ? quiet : []) {
+          if (w.start < q0 - 1e-3 && w.end > q0 + 1e-3 && w.end <= q1 + 1e-3) w.end = q0;
+          else if (w.start >= q0 - 1e-3 && w.start < q1 - 1e-3 && w.end > q1 + 1e-3) w.start = q1;
+        }
+      }
+      const audioNote = typeof quiet === "string" ? ` The audio could not be measured (${quiet}), so pauses come from word times alone.` : "";
       const ranges = [];
       const kept = [];
       if (words.length) {
@@ -716,8 +732,8 @@
       ranges.push(...asked);
       const keptNote = kept.length ? `; ${kept.length} shorter pause${kept.length === 1 ? "" : "s"} (under ${minPause} s, ${sec(kept.reduce((n, g) => n + g, 0))} s) are delivery and stay` : "";
       const base = { removed: 0, cuts: 0, clips: [clipId], duration: call("get_timeline", { limit: 1 }).duration ?? 0, ranges: [], shortest: fmt(s.duration), jumps: [], punchedIn: [], littleDeadSpace: true };
-      if (!words.length) return { ...base, summary: `${s.name} has no speech, so nothing was tightened.` };
-      if (!ranges.length) return { ...base, summary: `There was little dead space: no pause of ${minPause} s or longer in ${s.name}, so nothing was cut${keptNote}.` };
+      if (!words.length) return { ...base, summary: `${s.name} has no speech, so nothing was tightened.${audioNote}` };
+      if (!ranges.length) return { ...base, summary: `There was little dead space: no pause of ${minPause} s or longer in ${s.name}, so nothing was cut${keptNote}.${audioNote}` };
       const r = video({ operation: "cut", layerId: clipId, ranges: ranges.map(([a, b]) => [fmt(a), fmt(b)]), words: words.map((w) => [w.text, w.start, w.end]) });
       const spans = r.cut ?? [];
       const removed = spans.reduce((n, [a, b]) => n + b - a, 0);
@@ -778,7 +794,7 @@
       return {
         removed: fmt(removed), cuts: n, clips: pieces.map((x) => x.id), duration: r.compositionDuration ?? 0,
         ranges: taken, shortest: fmt(Number.isFinite(shortest) ? shortest : 0), jumps, punchedIn, littleDeadSpace: little,
-        summary: `${little ? "There was little dead space: removed" : "Removed"} ${what}${keptNote}.${punchNote}${skipNote}`,
+        summary: `${little ? "There was little dead space: removed" : "Removed"} ${what}${keptNote}.${punchNote}${skipNote}${audioNote}`,
       };
     };
 

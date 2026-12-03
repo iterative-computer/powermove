@@ -486,3 +486,97 @@ fn chosen_ranges_go_with_the_pauses_and_are_reported() {
     let summary = r["summary"].as_str().unwrap();
     assert!(summary.contains("and 1 chosen range"), "{summary}");
 }
+
+/// The engine's audio measurement, as the app's worker reports it: the
+/// voice stops at 1.0 s and starts again at 3.0 s (source seconds).
+struct Quiet;
+impl pm_mcp::EngineHook for Quiet {
+    fn capture(&self, _: &pm_mcp::CaptureRequest) -> pm_mcp::Result<Value> {
+        unreachable!()
+    }
+    fn resolve_media(
+        &self,
+        _: &pm_mcp::services::MediaRequest,
+    ) -> pm_mcp::Result<pm_mcp::media_tools::MediaSource> {
+        Ok(pm_mcp::media_tools::MediaSource {
+            asset: json!({"id":"a","name":"Synthetic talk","kind":"video"}),
+            duration: Some(60.),
+            proxy: false,
+            layer: None,
+        })
+    }
+    fn probe(
+        &self,
+        _: &pm_mcp::services::MediaRequest,
+        _: &pm_mcp::media_tools::MediaSource,
+    ) -> pm_mcp::Result<pm_mcp::media_tools::Probe> {
+        Ok(pm_mcp::media_tools::Probe {
+            format: Some("mov/mp4".into()),
+            duration: Some(60.),
+            start: 0.,
+            bitrate_kbps: None,
+            video: vec![json!({"index":0,"codec":"h264","width":1080,"height":1920,"fps":30})],
+            audio: vec![json!({"index":1,"codec":"aac","sampleRate":48000,"channels":2})],
+            other_streams: 0,
+        })
+    }
+    fn waveform(
+        &self,
+        r: &pm_mcp::media_tools::WaveformRequest,
+    ) -> pm_mcp::Result<pm_mcp::media_tools::Waveform> {
+        assert_eq!(r.threshold_db, -40.);
+        Ok(pm_mcp::media_tools::Waveform {
+            loudness: json!({}),
+            silences: vec![[1.5, 3.5]],
+            image: None,
+        })
+    }
+}
+
+/// Speech models stretch a word's end over the pause after it: the audio
+/// shows where the voice stops, so the pause is still found and cut with
+/// air kept beside the voice; with `audio: false` only word times count.
+/// Without a measurement the summary says pauses came from word times alone.
+#[test]
+fn pauses_are_measured_where_the_audio_goes_quiet() {
+    // "one" really ends at source 1.5 s; its time runs on to 3.3 s.
+    let words = json!([{"text":"one","start":0.7,"end":3.3},{"text":"two.","start":3.5,"end":4.3}]);
+    let tighten = |f: &Fixture, audio: &str| {
+        f.script(
+            &words,
+            &format!("return await pm.timeline.tighten(pm.ids.layer(\"clip\"), {{ transcript: {{ words }}, punchIn: false{audio} }});"),
+        )
+    };
+    let f = Fixture::new();
+    let unmeasured = tighten(&f, "");
+    assert!(
+        unmeasured["summary"]
+            .as_str()
+            .unwrap()
+            .contains("could not be measured"),
+        "{unmeasured}"
+    );
+    let f = Fixture::new();
+    f.host.lock().unwrap().engine = Some(Arc::new(Quiet));
+    let off = tighten(&f, ", audio: false");
+    let cut = spans(&off);
+    assert!(
+        cut.iter().all(|(a, _)| *a > 3.5),
+        "only the tail goes: {off}"
+    );
+    let f = Fixture::new();
+    f.host.lock().unwrap().engine = Some(Arc::new(Quiet));
+    let on = tighten(&f, "");
+    // Composition time = source − 0.5: the voice stops at 1.0, resumes at 3.0.
+    let cut = spans(&on);
+    assert_eq!(cut.len(), 2, "{on}");
+    assert!((1.08..=1.16).contains(&cut[0].0), "{on}");
+    assert!((2.84..=2.92).contains(&cut[0].1), "{on}");
+    assert!(
+        !on["summary"]
+            .as_str()
+            .unwrap()
+            .contains("could not be measured"),
+        "{on}"
+    );
+}
