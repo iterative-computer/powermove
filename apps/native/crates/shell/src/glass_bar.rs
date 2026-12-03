@@ -1,7 +1,8 @@
 //! A floating glass pill of quiet actions over a panel, in the toolbar's own
-//! material and grammar: the system's Liquid Glass capsule, a label in the
-//! label ink and the toolbar's momentary segments (its symbols at its size,
-//! text segments in its type). A surface raises one while something waits
+//! material and grammar: the system's Liquid Glass capsule at the toolbar
+//! pill's height, a label in the label ink and the toolbar's buttons (its
+//! bezel only under the pointer, its symbols at its size, titles in its
+//! type). A surface raises one while something waits
 //! on the person (the timeline's change bar). The system draws, tracks and
 //! focuses it; GPUI only places it (`NativeControlSlot`).
 use gpui::{prelude::*, *};
@@ -14,19 +15,19 @@ use objc2_app_kit::*;
 use objc2_foundation::{NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString};
 use std::rc::Rc;
 
-use crate::native_control::SegmentedControl;
-
 /// Room round the capsule inside the slot, so the system's glass edge and
 /// shadow are never clipped by the slot's wrapper.
 pub const MARGIN: f64 = 10.;
-/// The capsule's inset round its segments (the toolbar platter's) and the
-/// label's lead.
+/// The toolbar's glass pill (the tools group, the + pill), measured on
+/// macOS 26: the capsule's height.
+const PILL: f64 = 36.;
+/// The buttons' inset from the capsule's trailing end, and the label's lead.
 const INSET: f64 = 4.;
 const LEAD: f64 = 14.;
-/// A symbol segment's width: the toolbar's.
+/// A symbol button's width: the toolbar's tool segment.
 const SYMBOL_SEGMENT: f64 = 34.;
 
-/// One segment: an SF Symbol (or vendored glyph) with its name, or a title.
+/// One button: an SF Symbol (or vendored glyph) with its name, or a title.
 pub enum Item<'a> {
     Symbol(&'a str, &'a str),
     Text(&'a str),
@@ -43,12 +44,10 @@ define_class!(
     struct Target;
     unsafe impl NSObjectProtocol for Target {}
     impl Target {
-        #[unsafe(method(act:))]
-        fn act(&self, sender: &AnyObject) {
-            let index: isize = unsafe { msg_send![sender, selectedSegment] };
-            if index >= 0 {
-                let _ = self.ivars().sender.try_send(index as usize);
-            }
+        #[unsafe(method(press:))]
+        fn press(&self, sender: &AnyObject) {
+            let index: isize = unsafe { msg_send![sender, tag] };
+            let _ = self.ivars().sender.try_send(index as usize);
         }
     }
 );
@@ -57,13 +56,13 @@ pub struct GlassBar {
     root: Retained<NSView>,
     glass: Retained<NSView>,
     label: Retained<NSTextField>,
-    segments: Retained<SegmentedControl>,
+    controls: Retained<NSView>,
     slot: Rc<NativeControlSlot>,
     _target: Retained<Target>,
     text: String,
     size: (f64, f64),
 }
-/// A segment was pressed: its index.
+/// A button was pressed: its index.
 impl EventEmitter<usize> for GlassBar {}
 
 impl GlassBar {
@@ -86,53 +85,82 @@ impl GlassBar {
         let mtm = MainThreadMarker::new().unwrap();
         let (tx, rx) = async_channel::bounded(8);
         let target: Retained<Target> = unsafe {
-            msg_send![super(Target::alloc(mtm).set_ivars(TargetState { sender: tx })), init]
+            msg_send![
+                super(Target::alloc(mtm).set_ivars(TargetState { sender: tx })),
+                init
+            ]
         };
-        // The toolbar's segments: momentary, its symbols, its widths.
-        let segments = SegmentedControl::new(mtm, NSControlSize::Regular, items.len());
-        segments.setTrackingMode(NSSegmentSwitchTracking::Momentary);
-        unsafe {
-            segments.setTarget(Some(&target));
-            segments.setAction(Some(sel!(act:)));
-        }
-        for (i, item) in items.iter().enumerate() {
-            let i = i as isize;
-            match *item {
-                Item::Symbol(symbol, name) => {
-                    let image = crate::native::toolbar_symbol(symbol, name, t);
-                    segments.set_segment_image(i, &image, name);
-                    segments.setToolTip_forSegment(Some(&NSString::from_str(name)), i);
-                    segments.setWidth_forSegment(SYMBOL_SEGMENT, i);
-                    segments.setImageScaling_forSegment(NSImageScaling::ScaleNone, i);
+        // The toolbar's own buttons: its bezel, shown only under the pointer
+        // (no track inside the glass), its symbols at its size; titles in
+        // its type.
+        let controls: Retained<NSView> = {
+            let row = NSView::initWithFrame(NSView::alloc(mtm), NSRect::ZERO);
+            let mut x = 0.;
+            let mut height: f64 = 0.;
+            for (i, item) in items.iter().enumerate() {
+                let button = match *item {
+                    Item::Symbol(symbol, name) => {
+                        let image = crate::native::toolbar_symbol(symbol, name, t);
+                        image.setTemplate(true);
+                        let b = unsafe {
+                            NSButton::buttonWithImage_target_action(
+                                &image,
+                                Some(&target),
+                                Some(sel!(press:)),
+                                mtm,
+                            )
+                        };
+                        b.setToolTip(Some(&NSString::from_str(name)));
+                        b.setAccessibilityLabel(Some(&NSString::from_str(name)));
+                        b
+                    }
+                    Item::Text(title) => unsafe {
+                        NSButton::buttonWithTitle_target_action(
+                            &NSString::from_str(title),
+                            Some(&target),
+                            Some(sel!(press:)),
+                            mtm,
+                        )
+                    },
+                };
+                button.setBezelStyle(NSBezelStyle::Toolbar);
+                button.setShowsBorderOnlyWhileMouseInside(true);
+                button.setTag(i as isize);
+                button.sizeToFit();
+                let mut size = button.frame().size;
+                if matches!(item, Item::Symbol(..)) {
+                    size.width = size.width.max(SYMBOL_SEGMENT);
                 }
-                Item::Text(title) => {
-                    segments.setLabel_forSegment(&NSString::from_str(title), i);
-                }
+                button.setFrame(NSRect::new(NSPoint::new(x, 0.), size));
+                x += size.width;
+                height = height.max(size.height);
+                row.addSubview(&button);
             }
-        }
-        segments.setSelectedSegment(-1);
-        segments.setAccessibilityIdentifier(Some(&NSString::from_str(identifier)));
-        segments.sizeToFit();
+            row.setFrameSize(NSSize::new(x, height));
+            row.setAccessibilityIdentifier(Some(&NSString::from_str(identifier)));
+            row
+        };
         let text = NSTextField::labelWithString(&NSString::from_str(label), mtm);
         text.setFont(Some(&NSFont::systemFontOfSize(t.typography.body as f64)));
         text.setTextColor(Some(&NSColor::labelColor()));
         text.setLineBreakMode(NSLineBreakMode::ByClipping);
-        let glass: Retained<NSView> =
-            if objc2::runtime::AnyClass::get(c"NSGlassEffectView").is_some() {
-                let v = NSGlassEffectView::initWithFrame(NSGlassEffectView::alloc(mtm), NSRect::ZERO);
-                let body = NSView::initWithFrame(NSView::alloc(mtm), NSRect::ZERO);
-                v.setContentView(Some(&body));
-                Retained::into_super(v)
-            } else {
-                let v = NSVisualEffectView::initWithFrame(NSVisualEffectView::alloc(mtm), NSRect::ZERO);
-                v.setMaterial(NSVisualEffectMaterial::HUDWindow);
-                v.setState(NSVisualEffectState::Active);
-                v.setWantsLayer(true);
-                Retained::into_super(v)
-            };
+        let glass: Retained<NSView> = if objc2::runtime::AnyClass::get(c"NSGlassEffectView")
+            .is_some()
+        {
+            let v = NSGlassEffectView::initWithFrame(NSGlassEffectView::alloc(mtm), NSRect::ZERO);
+            let body = NSView::initWithFrame(NSView::alloc(mtm), NSRect::ZERO);
+            v.setContentView(Some(&body));
+            Retained::into_super(v)
+        } else {
+            let v = NSVisualEffectView::initWithFrame(NSVisualEffectView::alloc(mtm), NSRect::ZERO);
+            v.setMaterial(NSVisualEffectMaterial::HUDWindow);
+            v.setState(NSVisualEffectState::Active);
+            v.setWantsLayer(true);
+            Retained::into_super(v)
+        };
         let body = crate::native::contents(&glass);
         body.addSubview(&text);
-        body.addSubview(&segments);
+        body.addSubview(&controls);
         let root = NSView::initWithFrame(NSView::alloc(mtm), NSRect::ZERO);
         root.addSubview(&glass);
         let slot = Rc::new(NativeControlSlot::new(&gpui, root.clone()));
@@ -148,7 +176,7 @@ impl GlassBar {
             root,
             glass,
             label: text,
-            segments,
+            controls,
             slot,
             _target: target,
             text: String::new(),
@@ -164,14 +192,16 @@ impl GlassBar {
         }
         self.text = label.to_owned();
         self.label.setStringValue(&NSString::from_str(label));
-        self.label.setAccessibilityLabel(Some(&NSString::from_str(label)));
+        self.label
+            .setAccessibilityLabel(Some(&NSString::from_str(label)));
         let text = self.label.fittingSize();
-        let seg = self.segments.frame().size;
-        let height = seg.height + 2. * INSET;
+        let seg = self.controls.frame().size;
+        let height = PILL.max(seg.height + 2. * INSET);
         let width = LEAD + text.width.ceil() + LEAD / 2. + seg.width + INSET;
         self.size = (width, height);
         let glass = NSRect::new(NSPoint::new(MARGIN, MARGIN), NSSize::new(width, height));
-        self.root.setFrameSize(NSSize::new(width + 2. * MARGIN, height + 2. * MARGIN));
+        self.root
+            .setFrameSize(NSSize::new(width + 2. * MARGIN, height + 2. * MARGIN));
         self.glass.setFrame(glass);
         if let Some(v) = self.glass.downcast_ref::<NSGlassEffectView>() {
             v.setCornerRadius(height / 2.);
@@ -185,11 +215,22 @@ impl GlassBar {
             NSPoint::new(LEAD, ((height - text.height) / 2.).round()),
             text,
         ));
-        self.segments.setFrameOrigin(NSPoint::new(width - INSET - seg.width, INSET));
+        self.controls.setFrameOrigin(NSPoint::new(
+            width - INSET - seg.width,
+            ((height - seg.height) / 2.).round(),
+        ));
     }
     /// The slot's size: the capsule and its margin all round.
     pub fn size(&self) -> (f32, f32) {
-        ((self.size.0 + 2. * MARGIN) as f32, (self.size.1 + 2. * MARGIN) as f32)
+        (
+            (self.size.0 + 2. * MARGIN) as f32,
+            (self.size.1 + 2. * MARGIN) as f32,
+        )
+    }
+    /// Stages the bar where it last stood: its host's paint was replayed
+    /// from cache this frame.
+    pub fn keep(&self) {
+        self.slot.keep();
     }
     /// The capsule's height.
     pub fn height(&self) -> f32 {

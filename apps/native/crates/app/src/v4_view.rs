@@ -2830,6 +2830,11 @@ impl SurfaceView {
         for field in self.fields.values() {
             field.read(cx).keep(window);
         }
+        // The timeline surface's own slot (its change bar), when its cached
+        // paint was replayed.
+        if let Some(surface) = self.natives.outline.surface.borrow().as_ref().and_then(|s| s.upgrade()) {
+            surface.read(cx).keep_native_slots(cx);
+        }
         if let Some((_, picker, _)) = &self.colour {
             if let Some(bounds) = self.colour_bounds.get() {
                 pm_shell::native_control::occlude_native_overlay(bounds, window);

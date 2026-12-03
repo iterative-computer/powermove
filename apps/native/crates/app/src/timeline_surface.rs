@@ -8358,6 +8358,13 @@ fn faded_line(t: &Tokens, text: impl IntoElement) -> Div {
 }
 /// What an agent's run changed, on the timeline (`see_changes`).
 impl TimelineSurface {
+    /// Re-stages the change bar's glass slot when this surface's cached
+    /// paint is replayed (the panel calls it every frame).
+    pub(crate) fn keep_native_slots(&self, cx: &App) {
+        if let Some((bar, _, _)) = &self.glass_bar {
+            bar.read(cx).keep();
+        }
+    }
     /// The newest review: ghosts, marks and seams are drawn from it.
     pub fn set_review(
         &mut self,
