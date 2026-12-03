@@ -412,12 +412,30 @@ impl Resolved {
     /// whether the aligner timed its words (so turning the aligner or the
     /// cloud on never answers with a transcript made without it).
     pub fn cache_id(&self) -> String {
-        if self.aligner.is_some() {
-            format!("{}+{}", self.model.id, ALIGNED)
-        } else {
-            self.model.id.clone()
-        }
+        cache_name(&self.model.id, self.aligner.is_some())
     }
+}
+fn cache_name(model: &str, aligned: bool) -> String {
+    match aligned {
+        true => format!("{model}+{ALIGNED}"),
+        false => model.to_owned(),
+    }
+}
+/// What a request resolved now would be cached under ([`Resolved::cache_id`]),
+/// without reading the cloud key: an agent's job of a clip is reused only
+/// while the model, the aligner and the cloud choice are the same.
+pub fn cache_id_now(word_timestamps: bool) -> String {
+    let Some(store) = store() else {
+        return String::new();
+    };
+    if store.cloud() {
+        return cloud_model().id;
+    }
+    let model = store
+        .model_for(word_timestamps)
+        .map(|(m, _)| m.id)
+        .unwrap_or_default();
+    cache_name(&model, store.aligner_file().is_some())
 }
 /// The tag aligned transcripts carry beside their model id.
 const ALIGNED: &str = "aligned";
@@ -692,6 +710,13 @@ mod tests {
     use pm_transcribe::store::catalog;
     fn model(id: &str) -> pm_transcribe::store::Model {
         catalog().into_iter().find(|m| m.id == id).unwrap()
+    }
+    /// An aligned transcript is named apart from the model's own, so turning
+    /// the aligner on never answers with words it didn't time.
+    #[test]
+    fn aligned_transcripts_have_their_own_name() {
+        assert_eq!(cache_name("parakeet-ultra", true), "parakeet-ultra+aligned");
+        assert_eq!(cache_name("parakeet-ultra", false), "parakeet-ultra");
     }
     #[test]
     fn decode_and_label_languages_follow_main() {

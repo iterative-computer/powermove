@@ -1,6 +1,7 @@
 //! S018 typed drafts. Invalid input stays visible and never reaches the kernel.
 use super::model::Failure;
-use pm_builtins::RESOLUTIONS;
+use pm_builtins::{MASTERING_PEAKS, RESOLUTIONS};
+pub use pm_protocol::color::ProjectOutput;
 
 pub const NAME_ERROR: &str = "Enter a name.";
 pub const SIZE_ERROR: &str = "Enter a size from 16 to 8192 pixels.";
@@ -10,6 +11,7 @@ pub const DROP_FRAME_ERROR: &str = "Use colons for timecode at this frame rate."
 pub const LINK_AX: &str = "Lock aspect ratio";
 pub const SHEET_TITLE: &str = "New Project";
 pub const CUSTOM_PRESET: &str = "Custom";
+pub const DEFAULT_MASTERING_PEAK: u16 = 1000;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Format {
@@ -25,6 +27,10 @@ pub struct Format {
 pub struct NewProject {
     pub name: String,
     pub format: Format,
+    /// The project's Output, as Settings › Project › Color sets it.
+    pub output: ProjectOutput,
+    /// Nits; read only for an HDR output.
+    pub mastering_peak: u16,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Validation {
@@ -51,6 +57,9 @@ pub struct NewProjectForm {
     /// (2206 frames at 30 fps show `73.53`).
     pub seeded: [(String, f64); 2],
     pub background: String,
+    /// SDR unless the person picks HDR; never seeded from the open project.
+    pub output: ProjectOutput,
+    pub mastering_peak: u16,
     pub preset: Option<usize>,
     /// S018 review answer: inspector Link toggle, initially on.
     pub linked: Option<bool>,
@@ -79,6 +88,8 @@ impl NewProjectForm {
                 (crate::dialogs::number_text(seed.duration), seed.duration),
             ],
             background: seed.background.clone(),
+            output: ProjectOutput::Sdr,
+            mastering_peak: DEFAULT_MASTERING_PEAK,
             preset: RESOLUTIONS
                 .iter()
                 .position(|(_, w, h)| *w == seed.width && *h == seed.height),
@@ -97,6 +108,15 @@ impl NewProjectForm {
             self.height = h.to_string();
         }
         self.preset = index;
+        Ok(())
+    }
+    /// The Output and Mastering Peak pop-ups, by menu index.
+    pub fn choose_output(&mut self, output: usize, peak: usize) -> Result<(), Failure> {
+        if self.submitting {
+            return Err(Failure::Busy);
+        }
+        self.output = *ProjectOutput::ALL.get(output).ok_or(Failure::Stale)?;
+        self.mastering_peak = *MASTERING_PEAKS.get(peak).ok_or(Failure::Stale)?;
         Ok(())
     }
     /// AppKit text notifications call this after native editing. Editing either
@@ -147,6 +167,8 @@ impl NewProjectForm {
                 duration: self.duration_value(fps)?,
                 background: self.background.clone(),
             },
+            output: self.output,
+            mastering_peak: self.mastering_peak,
         })
     }
     /// The frame rate: as it opened while its text is, else as typed.

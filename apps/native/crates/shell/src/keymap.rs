@@ -524,4 +524,54 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn after_effects_layerstrip_shortcuts_do_not_conflict_with_pen_or_vector_commands() {
+        let table = effective(&Keymap::default());
+        // Pen tool uses G (never P, which belongs to Position).
+        assert_eq!(keys(&table, "toolPen", json!([])), ["g"]);
+        assert_eq!(keys(&table, "timeline.revealProperty:p", json!([])), ["p"]);
+        // Every After Effects layerstrip shortcut (plain and Shift+ additive)
+        // keeps its reveal command without tools or vector commands ahead of it.
+        for letter in ["p", "s", "r", "t", "a", "u", "m", "f", "e", "l"] {
+            let reveal = format!("timeline.revealProperty:{letter}");
+            let mut plain: Vec<_> = table.iter().filter(|b| b.chord == letter).collect();
+            plain.sort_by_key(|b| b.priority);
+            let plain_cmds: Vec<&str> = plain.iter().map(|b| b.command.as_str()).collect();
+            assert!(
+                plain_cmds.contains(&reveal.as_str()),
+                "{letter}: missing {reveal} in {plain_cmds:?}"
+            );
+            for cmd in &plain_cmds {
+                assert!(
+                    !cmd.starts_with("tool") && !cmd.starts_with("vector."),
+                    "{letter}: unexpected conflict {cmd} in {plain_cmds:?}"
+                );
+            }
+
+            let shifted = format!("shift+{letter}");
+            let shifted_cmds: Vec<&str> = table
+                .iter()
+                .filter(|b| b.chord == shifted)
+                .map(|b| b.command.as_str())
+                .collect();
+            assert_eq!(
+                shifted_cmds,
+                [reveal.as_str()],
+                "{shifted}: must map solely to {reveal}"
+            );
+        }
+        // Alt+Shift+P/S/R/T/A key the transform property first.
+        for letter in ["p", "s", "r", "t", "a"] {
+            let chord = format!("alt+shift+{letter}");
+            let expected = format!("timeline.keyProperty:{letter}");
+            let mut on: Vec<_> = table.iter().filter(|b| b.chord == chord).collect();
+            on.sort_by_key(|b| b.priority);
+            assert_eq!(
+                on.first().map(|b| b.command.as_str()),
+                Some(expected.as_str()),
+                "{chord}: first binding must be {expected}"
+            );
+        }
+    }
 }

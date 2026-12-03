@@ -361,12 +361,6 @@ mod vector_tests {
     fn vector_panel_shortcuts_yield_to_existing_commands_outside_the_panels() {
         for (chord, first, fallbacks) in [
             (
-                "m",
-                "vector.morphMenu",
-                &["vector.canvasMorphMenu", "toggleLayerStrips"][..],
-            ),
-            ("shift+a", "vector.addAnimator", &["timeline.revealProperty:a"][..]),
-            (
                 "k",
                 "vector.panelKeyPath",
                 &["vector.keyPath", "shuttleStop", "nextVisibleEvent"][..],

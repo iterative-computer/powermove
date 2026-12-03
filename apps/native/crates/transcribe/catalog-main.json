@@ -1,37 +1,6 @@
 {
- "source": "origin/main apps/desktop/src/main/transcription/catalog.ts; native additions: parakeet-ultra and the aligner (speech-model comparison, 2026-12-02)",
+ "source": "origin/main apps/desktop/src/main/transcription/catalog.ts; native additions: parakeet-ultra and the aligner (speech-model comparison, 2026-12-02; Parakeet Ultra first, the default for new installs, owner decision 2026-12-02)",
  "models": [
-  {
-   "id": "parakeet-unified-en-0.6b",
-   "name": "Parakeet Unified EN",
-   "description": "Fast, accurate English.",
-   "family": "parakeet",
-   "languages": "en",
-   "languageCodes": [
-    "en"
-   ],
-   "detectsLanguage": false,
-   "timing": "word",
-   "speed": 0.79,
-   "accuracy": 0.9,
-   "recommended": true,
-   "featured": true,
-   "wordTimestamps": true,
-   "lag": [
-    0.32,
-    0.2,
-    0
-   ],
-   "license": "CC BY 4.0 · NVIDIA",
-   "files": [
-    {
-     "name": "parakeet-unified-en-0.6b-Q8_0.gguf",
-     "size": 731357568,
-     "sha256": "4b50b6dd862bf6e346929aaf4f5eaacec003bfa3f56462d6c874b41ef2f38795",
-     "url": "https://huggingface.co/handy-computer/parakeet-unified-en-0.6b-gguf/resolve/7e948f21b7bdbac698d3318db9d350f1096f3b6c/parakeet-unified-en-0.6b-Q8_0.gguf"
-    }
-   ]
-  },
   {
    "id": "parakeet-ultra",
    "name": "Parakeet Ultra",
@@ -79,6 +48,37 @@
      "size": 740363168,
      "sha256": "007a59761e9258779f189df396b50d12b83bb5b79e66df4b955c230d2f2a0a59",
      "url": "https://huggingface.co/handy-computer/parakeet-ultra-gguf/resolve/a1539be1b849ea7463b88343e5277b373d0c4ea9/parakeet-ultra-Q8_0.gguf"
+    }
+   ]
+  },
+  {
+   "id": "parakeet-unified-en-0.6b",
+   "name": "Parakeet Unified EN",
+   "description": "Fast, accurate English.",
+   "family": "parakeet",
+   "languages": "en",
+   "languageCodes": [
+    "en"
+   ],
+   "detectsLanguage": false,
+   "timing": "word",
+   "speed": 0.79,
+   "accuracy": 0.9,
+   "recommended": true,
+   "featured": true,
+   "wordTimestamps": true,
+   "lag": [
+    0.32,
+    0.2,
+    0
+   ],
+   "license": "CC BY 4.0 · NVIDIA",
+   "files": [
+    {
+     "name": "parakeet-unified-en-0.6b-Q8_0.gguf",
+     "size": 731357568,
+     "sha256": "4b50b6dd862bf6e346929aaf4f5eaacec003bfa3f56462d6c874b41ef2f38795",
+     "url": "https://huggingface.co/handy-computer/parakeet-unified-en-0.6b-gguf/resolve/7e948f21b7bdbac698d3318db9d350f1096f3b6c/parakeet-unified-en-0.6b-Q8_0.gguf"
     }
    ]
   },

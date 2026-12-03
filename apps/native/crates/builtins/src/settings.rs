@@ -79,6 +79,9 @@ const EXPORT_FRAME_RATES: [f64; 8] = [
     60000. / 1001.,
     60.,
 ];
+/// The mastering peaks an HDR project offers, in nits (Settings › Project ›
+/// Color and New Project); 1000 is the default.
+pub const MASTERING_PEAKS: [u16; 4] = [600, 1000, 2000, 4000];
 /// The shipped composition sizes (v1.2.0 RESOLUTION_PRESETS) as (label,
 /// width, height), in menu order. Every size picker offers these, then Custom.
 pub const RESOLUTIONS: [(&str, u32, u32); 6] = [
@@ -677,8 +680,8 @@ impl Backend {
             "label":"Mastering Peak","control":"choice","value":color
                 .and_then(|c| c.get("masteringPeak"))
                 .map(|n| wire(&n.to_value())).unwrap_or(json!(1000)),
-            "options":[{"v":600,"label":"600 nits"},{"v":1000,"label":"1000 nits"},
-                {"v":2000,"label":"2000 nits"},{"v":4000,"label":"4000 nits"}],
+            "options":MASTERING_PEAKS.iter()
+                .map(|p| json!({"v":p,"label":format!("{p} nits")})).collect::<Vec<_>>(),
             "detail":"The brightest light HDR delivery keeps. Brighter sources roll off to it.",
             "binding":fields["project.masteringPeak"],"disabled":!hdr}),
         );

@@ -75,7 +75,10 @@ pub mod native {
     };
     use objc2_app_kit::*;
     use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
-    use std::{cell::OnceCell, collections::BTreeMap};
+    use std::{
+        cell::{Cell, OnceCell, RefCell},
+        collections::BTreeMap,
+    };
     /// A note under a row's title: its label, and the longest text it will
     /// show while the sheet is open (its height is kept for that).
     struct Note {
@@ -96,6 +99,16 @@ pub mod native {
         /// Numbers end before the sheet's unit column, so their right edges
         /// line up whatever their unit.
         numeric: bool,
+        /// Left out of the card while its choice doesn't apply (`show_row`).
+        hidden: Cell<bool>,
+    }
+    impl Row {
+        fn views(&self) -> impl Iterator<Item = &NSView> {
+            std::iter::once(&*self.lead)
+                .chain(self.notes.iter().map(|n| &***n.label))
+                .chain(self.trailing.iter().map(|(v, _)| &**v))
+                .chain(self.unit.as_deref())
+        }
     }
     enum Item {
         /// Text on the text column outside the cards: the title, a section
@@ -119,6 +132,10 @@ pub mod native {
         pub layout: SheetLayout,
         items: Vec<Item>,
         footer_message: OnceCell<Retained<NSTextField>>,
+        /// The footer's button order and leading button, once laid out.
+        buttons_order: RefCell<Option<(Vec<String>, Option<String>)>>,
+        /// The cards and hairlines of the last layout, replaced by the next.
+        placed: RefCell<Vec<Retained<NSBox>>>,
         mtm: MainThreadMarker,
         tokens: Tokens,
     }
@@ -168,6 +185,8 @@ pub mod native {
                 layout,
                 items: Vec::new(),
                 footer_message: OnceCell::new(),
+                buttons_order: RefCell::new(None),
+                placed: RefCell::new(Vec::new()),
                 mtm,
                 tokens: tokens.clone(),
             };
@@ -246,6 +265,7 @@ pub mod native {
                 trailing: Vec::new(),
                 unit: None,
                 numeric: false,
+                hidden: Cell::new(false),
             }));
             match self.items.last_mut() {
                 Some(Item::Row(row)) => row,
@@ -431,6 +451,7 @@ pub mod native {
                 trailing: Vec::new(),
                 unit: None,
                 numeric: false,
+                hidden: Cell::new(false),
             }));
             self.controls.insert(id.into(), control);
         }
@@ -493,6 +514,41 @@ pub mod native {
         /// reading order (Cancel before the default), with a leading tertiary
         /// action. Call it last.
         pub fn footer(&self, order: &[&str], leading: Option<&str>) {
+            *self.buttons_order.borrow_mut() = Some((
+                order.iter().map(|id| (*id).to_owned()).collect(),
+                leading.map(str::to_owned),
+            ));
+            self.place(false);
+        }
+        /// Shows or leaves out the row of control `id` (a choice that applies
+        /// only to another's value). Once laid out, the sheet's height eases
+        /// to fit, its top edge still.
+        pub fn show_row(&self, id: &str, shown: bool) {
+            let Some(control) = self.controls.get(id) else {
+                return;
+            };
+            let control: &NSView = control;
+            let Some(row) = self.items.iter().find_map(|item| match item {
+                Item::Row(row) if row.views().any(|v| std::ptr::eq(v, control)) => Some(row),
+                _ => None,
+            }) else {
+                return;
+            };
+            if row.hidden.replace(!shown) != shown {
+                return;
+            }
+            for view in row.views() {
+                view.setHidden(!shown);
+            }
+            if self.buttons_order.borrow().is_some() {
+                self.place(true);
+            }
+        }
+        fn place(&self, animate: bool) {
+            let order = self.buttons_order.borrow();
+            let Some((order, leading)) = order.as_ref() else {
+                return;
+            };
             let (l, t) = (self.layout, &self.tokens);
             let space = (
                 f64::from(t.space.xs),
@@ -505,7 +561,10 @@ pub mod native {
                 .items
                 .iter()
                 .filter_map(|item| match item {
-                    Item::Row(row) => row.unit.as_ref().map(|u| fitting(u).width),
+                    Item::Row(row) if !row.hidden.get() => {
+                        row.unit.as_ref().map(|u| fitting(u).width)
+                    }
+                    Item::Row(_) => None,
                     Item::Line(_) | Item::Editor(..) => None,
                 })
                 .fold(0., f64::max);
@@ -570,6 +629,7 @@ pub mod native {
                         y += height;
                         after_line = true;
                     }
+                    Item::Row(row) if row.hidden.get() => {}
                     Item::Row(row) => {
                         if card.is_none() {
                             // A card stands a row inset under the title, and
@@ -660,7 +720,7 @@ pub mod native {
             y += space.2;
             let mut x = l.width - l.inset;
             for id in order.iter().rev() {
-                let b = &self.buttons[*id];
+                let b = &self.buttons[id];
                 let mut size = b.frame().size;
                 size.width = size.width.max(2. * l.row);
                 x -= size.width;
@@ -671,25 +731,37 @@ pub mod native {
                 x -= space.1;
             }
             if let Some(id) = leading {
-                let b = &self.buttons[id];
+                let b = &self.buttons[id.as_str()];
                 frames.push((
                     b.clone().into_super().into_super(),
                     NSRect::new(NSPoint::new(l.inset, y), b.frame().size),
                 ));
             }
             let total = (y + tallest + l.inset).ceil();
-            let size = NSSize::new(l.width, total);
-            self.window.setContentSize(size);
-            self.content.setFrameSize(size);
+            // A relayout places everything from the top of the sheet as it
+            // stands, then eases the sheet to its new height: every view
+            // keeps its distance from the top while it does.
+            let height = if animate {
+                self.content.frame().size.height
+            } else {
+                let size = NSSize::new(l.width, total);
+                self.window.setContentSize(size);
+                self.content.setFrameSize(size);
+                total
+            };
             let flipped = |r: NSRect| {
                 NSRect::new(
                     NSPoint::new(
                         r.origin.x.round(),
-                        (total - r.origin.y - r.size.height).round(),
+                        (height - r.origin.y - r.size.height).round(),
                     ),
                     r.size,
                 )
             };
+            for stale in self.placed.borrow_mut().drain(..) {
+                stale.removeFromSuperview();
+            }
+            let mut boxes = Vec::new();
             for (top, bottom) in cards {
                 let card = NSBox::new(self.mtm);
                 card.setBoxType(NSBoxType::Custom);
@@ -701,7 +773,7 @@ pub mod native {
                     NSPoint::new(l.inset, top),
                     NSSize::new(l.card_width(), bottom - top),
                 )));
-                self.content.addSubview(&card);
+                boxes.push(card);
             }
             let hairline = 1. / self.window.backingScaleFactor().max(1.);
             for top in rules {
@@ -714,11 +786,43 @@ pub mod native {
                     NSPoint::new(l.text_x(), top),
                     NSSize::new(l.card_width() - 2. * l.pad, hairline),
                 )));
-                self.content.addSubview(&rule);
+                boxes.push(rule);
             }
+            // Cards, then hairlines, under every control.
+            for placed in boxes.iter().rev() {
+                self.content.addSubview_positioned_relativeTo(
+                    placed,
+                    NSWindowOrderingMode::Below,
+                    None,
+                );
+            }
+            *self.placed.borrow_mut() = boxes;
+            let mut previous: Option<Retained<NSView>> = None;
             for (view, frame) in frames {
                 view.setFrame(flipped(frame));
-                self.content.addSubview(&view);
+                // A view already in the sheet stays put: re-adding it would
+                // end an edit. A row left out until now joins it in reading
+                // order, after the view laid out before it.
+                if !animate {
+                    self.content.addSubview(&view);
+                } else if unsafe { view.superview() }.is_none() {
+                    self.content.addSubview_positioned_relativeTo(
+                        &view,
+                        NSWindowOrderingMode::Above,
+                        previous.as_deref(),
+                    );
+                }
+                previous = Some(view);
+            }
+            if animate {
+                for view in self.content.subviews().iter() {
+                    view.setAutoresizingMask(NSAutoresizingMaskOptions::ViewMinYMargin);
+                }
+                let mut frame = self.window.frame();
+                let grow = total - height;
+                frame.size.height += grow;
+                frame.origin.y -= grow;
+                self.window.setFrame_display_animate(frame, true, true);
             }
         }
         /// Shows a validation message between the rows and buttons, using
