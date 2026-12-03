@@ -3210,7 +3210,7 @@ impl Controller {
             self.start_extensions_for(open_id.clone(), cx);
         }
         let call = ShellCall::PrepareOpen {
-            id: open_id,
+            id: open_id.clone(),
             source,
             electron_profile,
         };
@@ -3241,7 +3241,17 @@ impl Controller {
             kernel.shell(call).await
         };
         let saved = path.as_ref().is_none_or(|p| p.exists());
-        self.settle_open(operation, name, path, saved, created, pending, received, cx);
+        self.settle_open(
+            operation,
+            Some(open_id),
+            name,
+            path,
+            saved,
+            created,
+            pending,
+            received,
+            cx,
+        );
     }
     /// The ghost's picture goes (its own frame is retired at the next draw).
     pub(crate) fn ghost_retire(&mut self) {
@@ -3354,12 +3364,17 @@ impl Controller {
         created: bool,
         cx: &mut Context<Self>,
     ) {
-        if let ShellReply::Opened { session, .. } = &reply {
-            self.stage_open(&session.project);
-        }
+        let adopt_project_id = match &reply {
+            ShellReply::Opened { session, .. } => {
+                self.stage_open(&session.project);
+                Some(session.project.clone())
+            }
+            _ => file.as_ref().map(|p| stable_id(p)),
+        };
         // A library project's saved version is in the library, wherever its file went.
         self.settle_open(
             operation,
+            adopt_project_id,
             name,
             file,
             true,
@@ -3373,6 +3388,7 @@ impl Controller {
     fn settle_open(
         &mut self,
         operation: crate::mcp::Operation,
+        project_id: Option<String>,
         name: String,
         path: Option<PathBuf>,
         saved: bool,
@@ -3385,6 +3401,8 @@ impl Controller {
         // `adopt_reply`): nothing is closed or saved to make room.
         debug_assert!(self.session.is_none());
         let kernel = self.kernel.clone();
+        let mcp = self.mcp.clone();
+        let window_key = self.window_key;
         let after_stop = std::mem::take(&mut self.reopening_stopped);
         // Commands still waiting on an earlier open never reach this project.
         let (open, dropped) = self.after_open.begin(&name);
@@ -3396,7 +3414,7 @@ impl Controller {
         );
         self.begin_ghost(&name, None, cx);
         cx.spawn(async move |this, cx| {
-            let _operation = operation;
+            let mut operation = Some(operation);
             let mut cancelled = false;
             let mut result = pending.await;
             if let Some(Ok(reply @ ShellReply::RecoveryRequired { .. })) = &result {
@@ -3445,7 +3463,10 @@ impl Controller {
                             _ => "none",
                         };
                         v.open_timer.mark("recovery_question", serde_json::json!({"kind":kind}));
-                        v.mcp.awaiting_recovery(Some(name.clone()));
+                        // Scope the recovery guard to THIS window/project so unrelated
+                        // editor windows and disposable workspaces remain usable while
+                        // the affected project stays strictly protected.
+                        v.mcp.mark_window_recovering(window_key, project_id.clone(), name.clone());
                         // Mark the project while its question waits for the front.
                         let hidden = !v.host.borrow().window.isKeyWindow();
                         if hidden {
@@ -3454,6 +3475,9 @@ impl Controller {
                         let answer = recovery.alert.clone().background_sheet(&v.host.borrow().window, cx);
                         (answer, hidden)
                     });
+                    // Release the process-wide transition fence while waiting on
+                    // unbounded human UI input; re-acquire before kernel commit/cancel.
+                    let _ = operation.take();
                     // ... and the window in front says so, once.
                     if let Ok((_, true)) = &answer {
                         let asking = this.entity_id();
@@ -3464,6 +3488,7 @@ impl Controller {
                             Ok(answer) => answer,
                             Err(()) => {
                                 cancelled = true;
+                                operation = Some(crate::mcp::take_fence(&mcp, cx.background_executor()).await);
                                 // Await acknowledgement before releasing the fence:
                                 // no prepared file lock can outlive this open.
                                 let _ = kernel.shell(ShellCall::CancelRecovery { ticket: ticket.clone() }).await;
@@ -3471,14 +3496,14 @@ impl Controller {
                             }
                         },
                         Err(_) => {
+                            operation = Some(crate::mcp::take_fence(&mcp, cx.background_executor()).await);
                             let _ = kernel.shell(ShellCall::CancelRecovery { ticket: ticket.clone() }).await;
                             None
                         },
                     };
-                    let _ = this.update(cx, |v, _| {
-                        v.mcp.awaiting_recovery(None);
-                        v.host.borrow().set_attention(false);
-                    });
+                    if operation.is_none() {
+                        operation = Some(crate::mcp::take_fence(&mcp, cx.background_executor()).await);
+                    }
                     let mut discarded_recovery = false;
                     if let Some(call) = response.and_then(|action| recovery.decision(action)) {
                         discarded_recovery = matches!(
@@ -3493,6 +3518,10 @@ impl Controller {
                     } else if !cancelled {
                         let _ = kernel.shell(ShellCall::CancelRecovery { ticket }).await;
                     }
+                    mcp.clear_window_recovering(window_key);
+                    let _ = this.update(cx, |v, _| {
+                        v.host.borrow().set_attention(false);
+                    });
                     if discarded_recovery
                         && let Some(Ok(ShellReply::Opened { session, .. })) = &result
                     {
@@ -3529,10 +3558,15 @@ impl Controller {
                     let window = this
                         .update(cx, |v, _| {
                             v.recovery_pending = true;
-                            v.mcp.awaiting_recovery(Some(name.clone()));
+                            v.mcp.mark_window_recovering(
+                                window_key,
+                                project_id.clone(),
+                                name.clone(),
+                            );
                             (v.close_window, v.host.borrow().tokens.clone())
                         })
                         .ok();
+                    let _ = operation.take();
                     let rx = window.and_then(|(parent, tokens)| {
                         crate::project_extensions::sheet(frame, tokens, parent?, cx)
                     });
@@ -3540,7 +3574,8 @@ impl Controller {
                         Some(rx) => rx.recv().await.ok(),
                         None => None,
                     };
-                    let _ = this.update(cx, |v, _| v.mcp.awaiting_recovery(None));
+                    operation = Some(crate::mcp::take_fence(&mcp, cx.background_executor()).await);
+                    mcp.clear_window_recovering(window_key);
                     choice.unwrap_or(crate::project_extensions::Choice::Without)
                 } else {
                     crate::project_extensions::Choice::Without
@@ -3564,6 +3599,7 @@ impl Controller {
                     v.settling = None;
                     v.open_timer.mark("cancelled", serde_json::json!({}));
                     v.mcp.awaiting_recovery(None);
+                    v.mcp.clear_window_recovering(window_key);
                     v.after_open.fail();
                     v.end_ghost(cx);
                     v.reset_extensions();

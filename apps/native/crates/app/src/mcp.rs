@@ -167,12 +167,13 @@ pub struct Connection {
     session: McpSession,
 }
 impl Connection {
-    fn admit(&self, name: &str, wait: bool) -> Result<Option<Operation>> {
-        admit(&self.host, name, wait)
+    fn admit(&self, name: &str, args: &Value, wait: bool) -> Result<Option<Operation>> {
+        let active = self.session.active_project();
+        admit_for(&self.host, name, args, active, wait)
     }
     #[cfg(test)]
     pub fn dispatch(&mut self, name: &str, args: &Value) -> Result<Value> {
-        let _operation = self.admit(name, false)?;
+        let _operation = self.admit(name, args, false)?;
         self.session.dispatch(name, args)
     }
 }
@@ -182,7 +183,13 @@ impl Connection {
 /// "A project operation is in progress". `run_script` takes none itself:
 /// each of its calls is admitted here as a direct call is, so opening or
 /// closing a project waits for one call, never for the whole script.
-fn admit(host: &Host, name: &str, wait: bool) -> Result<Option<Operation>> {
+fn admit_for(
+    host: &Host,
+    name: &str,
+    args: &Value,
+    active_project: Option<&str>,
+    wait: bool,
+) -> Result<Option<Operation>> {
     const UNFENCED: [&str; 10] = [
         "run_script",
         "export_video",
@@ -201,6 +208,39 @@ fn admit(host: &Host, name: &str, wait: bool) -> Result<Option<Operation>> {
         "manage_project",
         "save_project",
     ];
+    // Per-project/per-window recovery guard: keep the recovering project
+    // strictly fenced while allowing independent open editor windows and
+    // disposable projects to continue working.
+    if !matches!(
+        name,
+        "list_projects" | "store_search" | "store_extension" | "store_source"
+    ) {
+        let explicit_project = args.get("projectId").and_then(Value::as_str);
+        let check_project = match name {
+            "open_project" => explicit_project,
+            "create_project" => None,
+            "manage_project" => {
+                let op = args.get("operation").and_then(Value::as_str);
+                if matches!(op, Some("list" | "create")) {
+                    None
+                } else {
+                    explicit_project.or(active_project)
+                }
+            }
+            _ => explicit_project.or(active_project),
+        };
+        let skip_default_window_check = name == "create_project"
+            || (name == "manage_project"
+                && matches!(
+                    args.get("operation").and_then(Value::as_str),
+                    Some("list" | "create")
+                ));
+        if !skip_default_window_check
+            && let Some(err) = host.recovering_error_for(check_project)
+        {
+            return Err(err);
+        }
+    }
     let acquire = || {
         if EXCLUSIVE.contains(&name) {
             host.try_operation()
@@ -251,11 +291,12 @@ impl ToolConnection for Connection {
             let _running = agent_scripts::script();
             let host = self.host.clone();
             return Ok(self.session.call_script_with(&args, |session, name, args| {
-                let _operation = admit(&host, name, true)?;
+                let _operation =
+                    admit_for(&host, name, args, session.active_project(), true)?;
                 session.script_call(name, args)
             }));
         }
-        Ok(match self.admit(name, true) {
+        Ok(match self.admit(name, &args, true) {
             Ok(_operation) => self.session.call(name, args),
             Err(error) => pm_mcp::failure(error),
         })

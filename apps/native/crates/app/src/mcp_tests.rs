@@ -763,6 +763,60 @@ fn a_recovery_choice_in_the_window_is_named_and_library_reads_still_run() {
         .unwrap();
 }
 
+#[test]
+fn independent_window_stays_usable_while_another_window_awaits_recovery() {
+    let f = Fixture::new();
+    let session_b = f.host.current().expect("default project session");
+    // Window 1 holds a recovering project; Window 2 holds an independent open project.
+    let _rx1 = f.host.attach_window(1);
+    let _rx2 = f.host.attach_window(2);
+    f.host.bind_window(2, Some(session_b));
+    f.host.mark_window_recovering(
+        1,
+        Some("recovering-ae".into()),
+        "Effect + Logo Panel — Cut".into(),
+    );
+
+    // 1. When Window 1 (the recovering window) is active, default start_session is refused.
+    f.host.activate_window(1);
+    let mut c_a = f.connection();
+    let refused_active = c_a
+        .dispatch("start_session", &json!({"prompt": "blocked"}))
+        .unwrap_err();
+    assert_eq!(refused_active.code, "revision_conflict");
+    assert!(
+        refused_active
+            .message
+            .contains("“Effect + Logo Panel — Cut” has unsaved work"),
+        "{}",
+        refused_active.message
+    );
+
+    // 2. Attempting to open the recovering project explicitly is ALWAYS refused.
+    let refused_open = c_a
+        .dispatch("open_project", &json!({"projectId": "recovering-ae"}))
+        .unwrap_err();
+    assert_eq!(refused_open.code, "revision_conflict");
+    assert!(
+        refused_open
+            .message
+            .contains("“Effect + Logo Panel — Cut” has unsaved work"),
+        "{}",
+        refused_open.message
+    );
+
+    // 3. Independent Window 2 (unrelated open project) starts a session and reads state cleanly.
+    f.host.activate_window(2);
+    let mut c_b = f.connection();
+    start(&mut c_b);
+    c_b.dispatch("get_project_state", &json!({"indexOnly": true}))
+        .unwrap();
+
+    // 4. Clearing Window 1's recovery restores normal behavior.
+    f.host.clear_window_recovering(1);
+    assert!(f.host.recovering_error_for(Some("recovering-ae")).is_none());
+}
+
 #[::core::prelude::v1::test]
 fn only_agent_stills_draw_offline_cards() {
     use crate::mcp_services::Capture;

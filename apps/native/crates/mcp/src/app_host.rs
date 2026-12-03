@@ -83,6 +83,11 @@ struct Windows {
     /// The key editor window: where MCP opens and which project it means by default.
     active: Option<u64>,
 }
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RecoveringWindow {
+    project: Option<String>,
+    name: String,
+}
 #[derive(Default)]
 struct Slot {
     /// What the window shows (it reports it).
@@ -90,11 +95,16 @@ struct Slot {
     /// What MCP placed there and the window hasn't taken yet.
     placed: Option<SessionHandle>,
     changed: Option<async_channel::Sender<()>>,
+    /// Set while this window waits on a human recovery or extension consent choice.
+    recovering: Option<RecoveringWindow>,
 }
 impl Slot {
     /// What the window shows, or is about to.
     fn session(&self) -> Option<&SessionHandle> {
         self.placed.as_ref().or(self.shown.as_ref())
+    }
+    fn is_recovering(&self) -> bool {
+        self.recovering.is_some()
     }
 }
 impl Windows {
@@ -104,20 +114,36 @@ impl Windows {
             .or_else(|| self.slots.keys().copied().find(|w| *w != WINDOWLESS))
             .unwrap_or(WINDOWLESS)
     }
-    /// Where MCP opens a project: the key window if it's empty, else an empty
-    /// window, else the key window (whose project it replaces, as v1's one
-    /// window did).
+    /// Where MCP opens a project: the key window if it's empty and not awaiting
+    /// recovery, else another non-recovering empty window, else the key window
+    /// if not recovering, else another non-recovering window, else WINDOWLESS.
+    /// Never displaces a window currently holding a human recovery choice.
     fn open_target(&self) -> u64 {
         let target = self.target();
-        let empty = |w: &u64| self.slots.get(w).is_some_and(|s| s.session().is_none());
-        if empty(&target) {
+        let empty_free = |w: &u64| {
+            self.slots
+                .get(w)
+                .is_some_and(|s| s.session().is_none() && !s.is_recovering())
+        };
+        if empty_free(&target) {
+            return target;
+        }
+        if let Some(w) = self
+            .slots
+            .keys()
+            .copied()
+            .find(|w| *w != WINDOWLESS && empty_free(w))
+        {
+            return w;
+        }
+        if self.slots.get(&target).is_some_and(|s| !s.is_recovering()) {
             return target;
         }
         self.slots
             .keys()
             .copied()
-            .find(|w| *w != WINDOWLESS && empty(w))
-            .unwrap_or(target)
+            .find(|w| *w != WINDOWLESS && self.slots.get(w).is_some_and(|s| !s.is_recovering()))
+            .unwrap_or(WINDOWLESS)
     }
     fn showing(&self, project: &str) -> Option<(u64, SessionHandle)> {
         self.slots.iter().find_map(|(w, slot)| {
@@ -445,15 +471,63 @@ impl Host {
     pub fn awaiting_recovery(&self, project: Option<String>) {
         *self.deciding.lock().unwrap() = project;
     }
+    /// Marks `window` (and optionally its library/file `project_id`) as awaiting
+    /// a human recovery or extension consent choice, without blocking unrelated
+    /// editor windows or projects.
+    pub fn mark_window_recovering(
+        &self,
+        window: u64,
+        project: Option<String>,
+        name: String,
+    ) {
+        let mut windows = self.windows.lock().unwrap();
+        if let Some(slot) = windows.slots.get_mut(&window) {
+            slot.recovering = Some(RecoveringWindow { project, name });
+        }
+    }
+    /// Clears `window`'s pending recovery marker after the kernel acknowledges
+    /// the user's decision or cancellation.
+    pub fn clear_window_recovering(&self, window: u64) {
+        let mut windows = self.windows.lock().unwrap();
+        if let Some(slot) = windows.slots.get_mut(&window) {
+            slot.recovering = None;
+        }
+    }
+    /// Returns the recovery conflict error if `project` (or, when `None`, the
+    /// active target window) is currently waiting on a human recovery decision.
+    /// Unrelated open projects/windows return `None` so independent workspaces
+    /// remain usable while the affected project stays strictly guarded.
+    pub fn recovering_error_for(&self, project: Option<&str>) -> Option<Error> {
+        let windows = self.windows.lock().unwrap();
+        if let Some(pid) = project {
+            if let Some(rec) = windows.slots.values().find_map(|slot| {
+                slot.recovering
+                    .as_ref()
+                    .filter(|r| r.project.as_deref() == Some(pid))
+            }) {
+                return Some(Self::recovery_conflict_error(&rec.name));
+            }
+            return None;
+        }
+        let target = windows.target();
+        windows
+            .slots
+            .get(&target)
+            .and_then(|slot| slot.recovering.as_ref())
+            .map(|rec| Self::recovery_conflict_error(&rec.name))
+    }
+    fn recovery_conflict_error(project: &str) -> Error {
+        Error::conflict(format!(
+            "“{project}” has unsaved work from a session that ended unexpectedly. \
+             Powermove is waiting for someone to choose what to do with it in its \
+             window, and nothing has changed yet. list_projects and the Store tools \
+             still work. Ask them to choose, then try again."
+        ))
+    }
     /// The reply to a tool the open's fence turned away.
     pub fn fenced(&self) -> Error {
         match self.deciding.lock().unwrap().as_deref() {
-            Some(project) => Error::conflict(format!(
-                "“{project}” has unsaved work from a session that ended unexpectedly. \
-                 Powermove is waiting for someone to choose what to do with it in its \
-                 window, and nothing has changed yet. list_projects and the Store tools \
-                 still work. Ask them to choose, then try again."
-            )),
+            Some(project) => Self::recovery_conflict_error(project),
             None => Error::conflict("A project operation is in progress. Inspect and retry."),
         }
     }
@@ -501,6 +575,9 @@ impl Host {
     /// window, else in the key window, which closes what it showed itself: MCP
     /// never closes a window's project underneath it.
     pub fn open(&self, id: String, source: SessionSource) -> Result<Value> {
+        if let Some(err) = self.recovering_error_for(Some(&id)) {
+            return Err(err);
+        }
         if let Some(window) = self.window_of(&id) {
             self.activate_window(window);
             let p = self.kernel.published(&id).ok_or_else(stopped)?;

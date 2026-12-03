@@ -451,6 +451,13 @@ impl McpSession {
     pub fn connection_lost(&self) -> Arc<std::sync::atomic::AtomicBool> {
         self.connection_lost.clone()
     }
+    /// Project currently pinned to this MCP session (or Aero run), if any.
+    pub fn active_project(&self) -> Option<&str> {
+        self.active
+            .as_ref()
+            .and_then(|active| active.project.as_deref())
+            .or(self.aero_project.as_deref())
+    }
     fn script_halted(&self) -> bool {
         self.script_halt
             .as_ref()
