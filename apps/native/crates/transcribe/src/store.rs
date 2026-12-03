@@ -466,6 +466,14 @@ impl Store {
             self.model_dir(&model.id).join(&model.files[0].name)
         })
     }
+    /// The aligner is downloading: background transcription waits for it, so
+    /// clips imported meanwhile aren't transcribed twice (without, then with).
+    pub fn aligner_arriving(&self) -> bool {
+        let state = self.state.lock().unwrap();
+        self.models
+            .iter()
+            .any(|m| m.is_aligner() && state.downloads.contains_key(&m.id))
+    }
     /// Whether transcription goes to the cloud provider (with the person's key).
     pub fn cloud(&self) -> bool {
         self.state.lock().unwrap().cloud
@@ -1166,6 +1174,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         wait_idle(&store);
+        assert!(!store.aligner_arriving());
         let status = store.status();
         assert_eq!(status["activeModelId"], "parakeet-ultra", "{status}");
         assert_eq!(status["activeModelChosen"], false);

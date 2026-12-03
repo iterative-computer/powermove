@@ -229,6 +229,22 @@ pub(crate) fn models(status: &Value) -> Vec<Value> {
     rows.sort_by_key(|(installed, _)| !installed);
     rows.into_iter().map(|(_, r)| r).collect()
 }
+/// The model new installs start on before Parakeet Ultra led the catalogue.
+const OLD_DEFAULT: &str = "parakeet-unified-en-0.6b";
+/// The Models group's quiet line for a profile still on the old default it
+/// never chose: the editing model by name, beside its own Download row. Never
+/// a prompt, and the model in use stays until the person picks another.
+pub(crate) fn note(status: &Value) -> Option<String> {
+    if status["activeModelId"] != OLD_DEFAULT || status["activeModelChosen"] == true {
+        return None;
+    }
+    let models = status["models"].as_array()?;
+    let first = models
+        .iter()
+        .find(|m| m["recommended"] == true && m["role"] != "aligner")?;
+    let name = first["name"].as_str().filter(|_| first["id"] != OLD_DEFAULT)?;
+    Some(format!("Recommended for editing: {name}"))
+}
 /// Spoken Language and Downloaded Models rows (generic Settings rows).
 pub(crate) fn rows(status: &Value) -> Vec<Value> {
     let models = status["models"].as_array().cloned().unwrap_or_default();
@@ -409,6 +425,27 @@ mod tests {
         let key = settings.iter().find(|r| r["id"] == "speech.cloudKey").unwrap();
         assert_eq!(key["action"], "speech.cloud.key.remove");
         set_cloud_key(None);
+    }
+    /// Only a profile on the old default it never chose hears about the
+    /// editing model; a choice, another model or Ultra itself hears nothing.
+    #[test]
+    fn the_editing_model_is_named_only_to_profiles_on_the_old_default() {
+        let models = json!([
+            {"id":"parakeet-ultra","name":"Parakeet Ultra","recommended":true,"state":"absent"},
+            {"id":OLD_DEFAULT,"name":"Parakeet Unified EN","recommended":true,"state":"ready"},
+            {"id":"w","name":"Word Timing Aligner","recommended":false,"role":"aligner","state":"absent"}
+        ]);
+        let status = |active: &str, chosen: bool| {
+            json!({"activeModelId":active,"activeModelChosen":chosen,"models":models})
+        };
+        assert_eq!(
+            note(&status(OLD_DEFAULT, false)).as_deref(),
+            Some("Recommended for editing: Parakeet Ultra")
+        );
+        assert_eq!(note(&status(OLD_DEFAULT, true)), None);
+        assert_eq!(note(&status("parakeet-ultra", false)), None);
+        assert_eq!(note(&status("cohere-transcribe-03-2026", false)), None);
+        assert_eq!(note(&json!({"activeModelId":null,"models":models})), None);
     }
     #[test]
     fn languages_read_by_name() {
