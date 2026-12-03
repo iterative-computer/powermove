@@ -839,7 +839,7 @@ fn tight_join(join: &mut Value, layers: &[Value], out: &str, into: &str) {
     let measured = record(b, "in").or_else(|| record(a, "out"));
     let crossfade = fade_out + fade_in;
     join["tight"] = json!({
-        "crossfade": round(crossfade),
+        "crossfade": (crossfade * 1000.).round() / 1000.,
         "dipDb": measured.as_ref().map(|m| m["dipDb"].clone()),
         "belowDb": measured.as_ref().map(|m| m["belowDb"].clone()),
         "note": format!("Cut at the lowest point between words said in one breath{}, crossfaded {:.0} ms.",
