@@ -2460,20 +2460,26 @@ test("Aero out of credits says until when in the chooser, and offers the bigger 
       outOfCredits: { resets: "Dec 25", upgrade },
     };
     const asked: Parameters<Menu>[0][] = [];
+    const actions: Action[] = [];
     await root.render(
       <AgentView
         publication={p}
         menu={async (r) => {
           asked.push(r);
-          return null;
+          return upgrade ? "account:" : null;
         }}
-        send={() => {}}
+        send={(a) => actions.push(a)}
       />,
     );
     await root.drive(byId(root, "agent-model").id, "click");
+    await Promise.resolve();
     expect(
       asked[0]!.options.filter((o) => o.kind === "status" || o.kind === "action").map((o) => [o.kind, o.label]),
     ).toEqual(rows);
+    if (upgrade) {
+      expect(asked[0]!.options.find((o) => o.label === "Upgrade to Aero…")?.value).toBe("account:");
+      expect(actions).toEqual([{ type: "openSettings", section: "account" }]);
+    }
     root.dispose();
   }
 });

@@ -343,6 +343,7 @@ function Group({
   symbol,
   muted,
   untitled,
+  note,
   children,
 }: {
   title: string;
@@ -350,6 +351,7 @@ function Group({
   muted?: boolean;
   /** The card's one row says what the title would (Appearance). */
   untitled?: boolean;
+  note?: string;
   children: ComponentChildren;
   key?: string;
 }) {
@@ -372,6 +374,11 @@ function Group({
         ) : heading}
       </div>}
       <UI.FormGroup label={title}>{children}</UI.FormGroup>
+      {note ? (
+        <div metadata={{ settingsLayout: "note" }}>
+          <Copy secondary>{note}</Copy>
+        </div>
+      ) : null}
     </div>
   );
 }
@@ -1337,10 +1344,22 @@ function SectionContent({
       {section === "project" && !model.query.trim() ? (
         <ProjectHeader model={model} bindings={bindings} window={window} />
       ) : null}
+      {section === "providers" && !searching ? (
+        <div metadata={{ settingsLayout: "note" }}>
+          <Copy secondary>
+            Accounts and API keys used by Powermove’s built-in Agent.
+          </Copy>
+        </div>
+      ) : null}
       {groups.map((group) => (
         <Group
           key={group}
           title={group}
+          note={
+            !searching && section === "agents" && group === "MCP Server (External Agent Apps)"
+              ? "Add Powermove’s MCP server to external agent apps so they can control Powermove. To sign in for Powermove’s built-in Agent, use Providers."
+              : undefined
+          }
           untitled={
             rows.filter((row) => row.group === group).length === 1 &&
             rows.find((row) => row.group === group)?.label === group

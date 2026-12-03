@@ -493,7 +493,7 @@ pub enum EffectKind {
     ImportArtifact(Value),
     SelectProvider(String),
     NewThread,
-    OpenSettings,
+    OpenSettings(SettingsPage),
     /// Settings › Transcription: a tool needs a speech model.
     OpenSpeechSettings,
     /// Checkout for Aero's plan, in the browser.
@@ -505,6 +505,11 @@ pub enum EffectKind {
         message: String,
         continue_with_project: bool,
     },
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SettingsPage {
+    Providers,
+    Account,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ShellAction {
@@ -2699,9 +2704,9 @@ impl Panel {
             },
         ))
     }
-    pub fn host_settings(&mut self, thread: &str) -> Result<Effect> {
+    pub fn host_settings(&mut self, thread: &str, page: SettingsPage) -> Result<Effect> {
         let target = self.target(thread)?;
-        Ok(self.effect(target, EffectKind::OpenSettings))
+        Ok(self.effect(target, EffectKind::OpenSettings(page)))
     }
     pub fn host_speech_settings(&mut self, thread: &str) -> Result<Effect> {
         let target = self.target(thread)?;

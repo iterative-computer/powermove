@@ -52,10 +52,15 @@ export const sectionCopy: Record<
   providers: {
     title: "Providers",
     description:
-      "Sign in once; every agent that can use a provider does. Keys stay in your Keychain.",
+      "Accounts and API keys for Powermove’s built-in Agent. Keys stay in your Keychain.",
     symbol: "key",
   },
-  agents: { title: "Agents", description: "", symbol: "sparkles" },
+  agents: {
+    title: "Agents",
+    description:
+      "Permissions for Powermove’s Agent, and MCP connections for external agent apps.",
+    symbol: "sparkles",
+  },
   privacy: {
     title: "Privacy",
     description: "What Powermove shares to get better.",

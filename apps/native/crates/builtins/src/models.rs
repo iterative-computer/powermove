@@ -2685,11 +2685,19 @@ impl Backend {
                     }
                 };
                 if let Some(effect) = effect {
-                    use pm_panel_agentpanel::model::{EffectKind, ShellAction};
+                    use pm_panel_agentpanel::model::{EffectKind, SettingsPage, ShellAction};
                     let now = crate::agent_host::now_ms();
                     let mut store = KernelStore::new(self.kernel.clone(), self.application);
                     let operation = match &effect.kind {
-                        EffectKind::OpenSettings => Some(("agent.settings", Value::Null)),
+                        EffectKind::OpenSettings(page) => Some((
+                            "agent.settings",
+                            json!({
+                                "section": match page {
+                                    SettingsPage::Account => "account",
+                                    SettingsPage::Providers => "providers",
+                                }
+                            }),
+                        )),
                         EffectKind::OpenSpeechSettings => {
                             Some(("agent.settings", json!({"section":"transcription"})))
                         }
