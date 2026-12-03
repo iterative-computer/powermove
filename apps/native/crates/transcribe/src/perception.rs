@@ -26,12 +26,12 @@ pub const DIP_DB: f64 = -44.;
 /// Words said in one breath rarely dip that deep: the cut then goes at the
 /// lowest-energy point between them (this RMS window, seconds), on a zero
 /// crossing, when it sits at least `DIP_BELOW_DB` under the speech either
-/// side (`DIP_SIDE` seconds beyond the window), and the join gets a short
+/// side (the loudest window within `DIP_SIDE` seconds), and the join gets a short
 /// centred fade (`JOIN_FADE` each side). Shallower than that, the dip is
 /// inside a sounding vowel and the edge is held.
 pub const DIP_WINDOW: f64 = 0.01;
 pub const DIP_BELOW_DB: f64 = 6.;
-pub const DIP_SIDE: f64 = 0.06;
+pub const DIP_SIDE: f64 = 0.1;
 pub const JOIN_FADE: f64 = 0.004;
 /// The rate of the sound `Clip::pcm` reads.
 pub const PCM_RATE: f64 = 16000.;
@@ -1044,8 +1044,17 @@ fn deepest_dip(
         .filter_map(|c| Some((c, window(c)?)))
         .min_by(|a, b| a.1.total_cmp(&b.1))?;
     let side = (DIP_SIDE * PCM_RATE).round() as isize;
-    let before = level(c - half - side, c - half)?;
-    let after = level(c + half, c + half + side)?;
+    // The speech either side: its loudest window (a closure or a soft
+    // start right by the dip is not the word's level).
+    let loudest = |a: isize, b: isize| {
+        (a + half..=b - half)
+            .step_by(16)
+            .filter(|c| *c - half >= 0 && ((*c + half) as usize) <= n)
+            .filter_map(|c| window(c))
+            .reduce(f64::max)
+    };
+    let before = loudest(c - half - side, c - half)?;
+    let after = loudest(c + half, c + half + side)?;
     let below = (before - dip).min(after - dip);
     // An in edge goes on the nearest zero crossing (within half the window).
     let mut cut = c;
@@ -1137,10 +1146,16 @@ pub fn place_edge(clip: &Clip, at: f64, out: bool) -> Placed {
     }
     // No dip that deep: the lowest-energy point between the words, near the
     // edge asked or their junction, when it is clearly under the speech.
+    // Within `DIP_REACH` of the edge asked, and of the two words' edges
+    // when their junction is that close (word times can be off: the dip is
+    // looked for near where the cut was asked).
     let mut zones = vec![(s - DIP_REACH, s + DIP_REACH)];
-    let named = clip.junction(s).map(|(_, words)| words);
-    if let Some((a, b)) = clip.touching(s) {
+    let mut named = None;
+    if let Some((a, b)) = clip.touching(s)
+        && ((a + b) / 2. - s).abs() <= DIP_REACH + 1e-6
+    {
         zones.push((a - DIP_REACH, b + DIP_REACH));
+        named = clip.junction(s).map(|(_, words)| format!("between {words}"));
     }
     let (s_from, s_end) = ((clip.source)(clip.from), (clip.source)(clip.end));
     let zones: Vec<(f64, f64)> = zones
@@ -1153,10 +1168,10 @@ pub fn place_edge(clip: &Clip, at: f64, out: bool) -> Placed {
         && t >= clip.from - 1e-6
         && t <= clip.end + 1e-6
     {
-        let between = named.unwrap_or_else(|| word.clone());
+        let place = named.unwrap_or_else(|| format!("by {word}"));
         return Placed::Tight {
             to: (t * 1e6).round() / 1e6,
-            word: format!("the lowest point between {between}"),
+            word: format!("the lowest point {place}"),
             dip_db: r1(dip),
             below_db: r1(below),
         };
