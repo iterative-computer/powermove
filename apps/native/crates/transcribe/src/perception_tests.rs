@@ -629,6 +629,34 @@ fn a_join_says_how_it_sounds_breaths_clicks_and_level_jumps() {
     assert!(j["audio"]["levelJumpDb"].as_f64().unwrap().abs() < 1., "{j}");
 }
 
+/// w236: the air either side of a join, when neither side is speech: a
+/// louder, brighter hiss after the cut than before it is the room changing.
+#[test]
+fn a_join_says_when_the_room_tone_steps_or_changes_tone() {
+    let mut pcm = sound(5., &[(0.5, 1.0, "voice"), (3.0, 3.5, "voice")]);
+    let at = |t: f64| (t * RATE) as usize;
+    let mut seed = 7u32;
+    // White hiss (bright) from 2.5 s on, 20 dB over the room before it.
+    for v in &mut pcm[at(2.5)..at(3.0)] {
+        seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
+        *v += (f64::from((seed >> 9) & 0xffff) / 32768. - 1.) as f32 * 0.004;
+    }
+    let (levels, room, quiet) = read(&pcm);
+    let words = [w("the", 0.5, 1.0), w("cat", 3.0, 3.5)];
+    let side = |edge: f64| Side { words: &words, levels: &levels, room: &room, quiet: &quiet, edge, rate: 1. };
+    let j = join(&side(1.3), &side(2.8));
+    let a = &j["audio"];
+    assert!(a["roomJumpDb"].as_f64().unwrap() >= ROOM_STEP_DB, "{a}");
+    let problems = j["problems"].to_string();
+    assert!(problems.contains("the room tone steps") && problems.contains("up at the cut"), "{problems}");
+    // The same room either side: no step, and the same tone.
+    let j = join(&side(1.3), &side(2.2));
+    assert!(a["toneJumpDb"].is_number() || a["toneJumpDb"].is_null());
+    assert!(j["audio"]["roomJumpDb"].as_f64().unwrap().abs() < ROOM_STEP_DB, "{j}");
+    assert!(!j["problems"].to_string().contains("room tone"), "{j}");
+    assert!(!j["problems"].to_string().contains("the air turns"), "{j}");
+}
+
 #[test]
 fn a_word_timed_late_or_short_takes_its_sound_up_to_its_neighbours() {
     // "um" sounds 1.00–1.40 but is read at 1.12–1.40; "today" sounds
