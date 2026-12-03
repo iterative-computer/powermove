@@ -919,7 +919,7 @@
     // sits in the stretch's lower part (a third of the spare room above
     // it). Null when a layer has no stretch the band fits in.
     const CLEAR_MARGIN = 0.025;
-    const clearBands = (facts, W, H, lo, hi) => {
+    const clearBands = (facts, W, H, lo, hi, askedTop = null) => {
       const freeOf = (f) => {
         const r = bandRect(f.st, W, H), m = H * CLEAR_MARGIN;
         const obs = f.pf.flatMap((q) => [...q.faces, ...q.insets]).filter((q) => q.x0 < r.x1 && r.x0 < q.x1).map((q) => [q.y0 - m, q.y1 + m]).sort((a, b) => a[0] - b[0]);
@@ -933,21 +933,23 @@
       const frees = facts.map(freeOf);
       if (!facts.some((f) => f.pf.some((q) => q.faces.length || q.insets.length))) return null;
       const placeIn = (f, [a, b]) => {
-        const h = heightOf(f), y0 = a + (b - a - h) / 3;
+        const h = heightOf(f), y0 = askedTop === null ? a + (b - a - h) / 3 : Math.min(Math.max(askedTop, a), b - h);
         return { dy: Math.round(y0 - bandRect(f.st, W, H).y0), clearance: Math.round(Math.min(y0 - a, b - y0 - h)) };
       };
       // One stretch every layer shares.
       let common = frees[0];
       for (const fr of frees.slice(1)) common = common.flatMap(([a, b]) => fr.map(([c, d]) => [Math.max(a, c), Math.min(b, d)]).filter(([x, y]) => y > x));
       const need = Math.max(...facts.map(heightOf));
-      const shared = common.filter(([a, b]) => b - a >= need).sort((x, y) => (y[1] - y[0]) - (x[1] - x[0]))[0];
+      // The largest stretch, or with a band asked, the one nearest it.
+      const away = ([a, b], h) => (askedTop === null ? -(b - a) : askedTop < a ? a - askedTop : askedTop > b - h ? askedTop - (b - h) : 0);
+      const shared = common.filter(([a, b]) => b - a >= need).sort((x, y) => away(x, need) - away(y, need))[0];
       const dy = [], clearance = [];
       if (shared) {
         for (const [k, f] of facts.entries()) { const pl = placeIn(f, shared); dy[k] = pl.dy; clearance[k] = pl.clearance + Math.round(H * CLEAR_MARGIN); }
         return { shared: true, dy, clearance };
       }
       for (const [k, f] of facts.entries()) {
-        const own = frees[k].filter(([a, b]) => b - a >= heightOf(f)).sort((x, y) => (y[1] - y[0]) - (x[1] - x[0]))[0];
+        const own = frees[k].filter(([a, b]) => b - a >= heightOf(f)).sort((x, y) => away(x, heightOf(f)) - away(y, heightOf(f)))[0];
         if (!own) return null;
         const pl = placeIn(f, own);
         dy[k] = pl.dy; clearance[k] = pl.clearance + Math.round(H * CLEAR_MARGIN);
@@ -992,8 +994,14 @@
       const band = o.band ?? "lower";
       if (!(band === "lower" || band === "upper" || (isObj(band) && typeof band.y === "number"))) fail(`pm.captions.place(layer, { band }): band is "lower", "upper" or { y } (the band's top in pixels, or a fraction of the height), got ${JSON.stringify(band)}.`);
       const st = captionStyleOf(d);
-      const facts = [{ st, cues: await pm.captions.cues(layer), pf: await pieceFaces(), W, H }];
-      const best = chooseBand(facts, band);
+      const facts = [{ st, cues: await pm.captions.cues(layer), pf: await pieceFaces({ count: REEL_FACE_FRAMES }), W, H }];
+      // In the clear stretch between the faces and insets (w245: with lock,
+      // the least-covered band sat 13 s over a face); a band asked for ({ y })
+      // goes there when clear, else to the nearest clear place.
+      const [lo, hi] = safeZone(W, H);
+      const askedTop = isObj(band) ? (band.y <= 1 ? band.y * H : band.y) : null;
+      const clear = band === "upper" ? null : clearBands(facts, W, H, lo, hi, askedTop);
+      const best = clear ? { dy: clear.dy[0], covered: 0 } : chooseBand(facts, band);
       const offsetY = Math.round((st.offsetY ?? 0) + best.dy);
       if (offsetY !== (st.offsetY ?? 0)) await one({ type: "edit_captions", target: layer, op: "style", style: { offsetY } });
       const set = { baseY: H / 2, lock: o.lock === true, band };
@@ -1001,7 +1009,7 @@
       const placed = await placeCuesByFace(layer, set);
       const r = bandRect({ ...st, offsetY }, W, H);
       return { layer, band: [Math.round(r.y0), Math.round(r.y1)], placed: `one band at ${Math.round(r.y0)}–${Math.round(r.y1)} px (${Math.round((100 * r.y0) / H)}–${Math.round((100 * r.y1) / H)}% of the height)${set.lock ? ", locked: every cue stays there" : ""}`,
-        locked: set.lock, ...(best.covered !== null ? { covered: best.covered } : {}), movedCues: placed.moved, ...(placed.over.length ? { over: placed.over } : {}) };
+        locked: set.lock, ...(best.covered !== null ? { covered: best.covered } : {}), ...(clear ? { clear: true, clearance: clear.clearance[0], ...(askedTop !== null && Math.abs(r.y0 - askedTop) > 1 ? { askedMoved: `the band asked at ${Math.round(askedTop)} px would cross a face or inset: it sits at ${Math.round(r.y0)} px, the nearest clear place` } : {}) } : {}), movedCues: placed.moved, ...(placed.over.length ? { over: placed.over } : {}) };
     };
     // Places a captions layer's band clear of the faces and insets in the
     // footage, inside the frame's safe zone (w232: captions sat on the chin
@@ -2554,6 +2562,12 @@
           at = Number(comp(lo).toFixed(3));
         }
         let applied = cutIds.length > 0;
+        // The join where the cut landed (its edges sit on frames, w245: a
+        // dip between frames put it a frame from `at`, and the listen found no join).
+        if (applied) {
+          const rec = (call("get_timeline", { limit: 1, cuts: true }).cuts ?? []).filter((c) => cutIds.includes(c.id)).sort((x, y) => x.time - y.time)[0];
+          if (rec && typeof rec.time === "number") at = Number(rec.time.toFixed(3));
+        }
         // A crossfaded run-in cut is heard before it stays (w241): a word
         // that comes out clipped, doubled or garbled puts it back, and the
         // held cut stays for the person.
@@ -5143,7 +5157,10 @@
             // them. One band for the set where one stretch clears every reel,
             // else one per reel; each is locked there, so no cue moves. A band
             // asked for (captions.band { y }) stays as asked.
-            const clear = avoid && !isObj(o.captions?.band) ? clearBands(facts.map((f) => ({ ...f, st: styled(f) })), W, H, lo, hi) : null;
+            // A band asked for ({ y }) is where the band goes when it is clear;
+            // else the nearest clear place to it (never onto a face).
+            const askedTop = isObj(o.captions?.band) && typeof o.captions.band.y === "number" ? (o.captions.band.y <= 1 ? o.captions.band.y * H : o.captions.band.y) : null;
+            const clear = avoid && (askedTop !== null || o.captions?.band === undefined || o.captions?.band === "lower") ? clearBands(facts.map((f) => ({ ...f, st: styled(f) })), W, H, lo, hi, askedTop) : null;
             const patchOf = (f) => ({ ...basePatch, offsetY: Math.round((own.offsetY ?? 0) + (clear ? clear.dy[facts.indexOf(f)] : best.dy)) });
             const bandOf = (f) => bandRect({ ...f.st, ...patchOf(f) }, W, H);
             const pct = (y) => Math.round((100 * y) / H);
