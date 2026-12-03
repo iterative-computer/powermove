@@ -24,7 +24,8 @@ Cuts only. Keep what the speaker meant and the order they said it in. Music, gra
 - A pause of about 1 s or more with nothing happening is dead air: bring it down to the beat. Keep a longer pause only where it earns it (a beat before a reveal, a laugh, a result appearing on screen).
 - The speaker's own short pauses (under about 0.3 s) are how they talk: leave them.
 - Leave about 0.05 s of room tone after the last kept word and 0.05 s before the next, so no word is clipped.
-- Don't leave a piece under about 1 s stranded between two cuts: it plays as a stutter. Fold it into one cut or keep more around it.
+- Don't leave a piece under about 1 s stranded between two cuts: it plays as a stutter. Tighten folds one for you (`minPiece: 1`, the default): the pause trim beside it stays out, so the piece joins its neighbour (`folded` lists them).
+- A breath at a join goes whole or stays whole, never half (`breaths: "take"`, the default; `"keep"` for a slower read).
 
 ## How
 - One script, one call, by words, not seconds: `pm.timeline.tighten(clip, { cuts, deadAir: 0.3, leave: { withinSentence: 0.10, betweenSentences: 0.15 } })`. It reads the dialogue words itself (the same indices and edges as `dialogue.words`). Each cut names word indices `{ from, to, kind, reason }` (kind: filler, retake, aside); every pause of `deadAir` or more comes down to `leave` on its own (the pacing above), and `pauses: [{ after, leave }]` keeps a beat that earns it. Tighten only cuts; it punches in only when asked (`punchIn`, the punch-in skill).
@@ -32,7 +33,8 @@ Cuts only. Keep what the speaker meant and the order they said it in. Music, gra
 - A retake: cut the earlier deliveries the dialogue read lists (`fromWord` to the word before the next delivery); the last one plays. A group with `confidence: "low"` is a repeat that may be deliberate (a clarification, emphasis): read the sentence and cut it only if it is a stumble, with `check: "unsure"`.
 - When you can't tell a deliberate rephrase from a stumble, cut it with `check: "unsure"` so it lands under Needs review; a taste call gets `check: "creative"`.
 - Every cut is recorded for the person's review: they keep it or put it back (`pm.cuts.list()`, `pm.cuts.restore(id)`).
-- What tighten couldn't place safely comes back in `review` with each edge's nearest quiet (`edges[].quietNow`, composition time now): cut there with `pm.timeline.cut`, or, when you mean to cut through the sound, pass `exact: true` on that cut (the result reports the level at each edge). Settle each one, or leave it and say so.
+- What tighten couldn't place safely comes back in `review` with each edge's nearest quiet (`edges[].quietNow`, composition time now) and `options`: cut exactly at the lowest point between the words (`now`, with its dB), or take the word the filler runs into too (`cut`, e.g. "but um" when "but" is disposable). Settle each one, or leave it and say so. A cut that still plays a word it named says so (`keptWords`).
+- Read your result as heard: `pm.timeline.transcript()` gives the edit's words in playback order.
 - A range in seconds (a sound no word explains) goes through `pm.timeline.cut(clip, ranges, { words })`, described the same way. To take out a stretch exactly and close up, `pm.timeline.rippleDelete({ start, end, kind, reason })`; the composition shortens with it. Don't rebuild cuts from split, remove and move.
 
 ## Check

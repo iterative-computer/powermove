@@ -1013,6 +1013,10 @@ pub enum Placed {
         db: f64,
         quiet_before: Option<f64>,
         quiet_after: Option<f64>,
+        /// The lowest point near the edge where the words run together
+        /// (composition seconds, dBFS, dB under the speech either side), even
+        /// when it is under `DIP_BELOW_DB`: a cut the agent may take exactly.
+        dip: Option<(f64, f64, f64)>,
     },
 }
 /// What the gate knows about one clip's sound.
@@ -1247,7 +1251,23 @@ impl Clip<'_> {
 /// The gate on one cut edge (composition seconds): `out` for an edge where
 /// a kept piece ends (a range's start), else where one begins.
 pub fn place_edge(clip: &Clip, at: f64, out: bool) -> Placed {
+    place_edge_within(clip, at, out, None)
+}
+/// How far past the words a cut names its edge may move (word times are
+/// aligned to the sound, within about this much).
+pub const NAMED_SLACK: f64 = 0.02;
+/// `place_edge` for a range that names words: `limit` is where its first
+/// word starts (an out edge never moves later) or its last word ends (an in
+/// edge never moves earlier), composition seconds, so the cut never keeps a
+/// word it was asked to take.
+pub fn place_edge_within(clip: &Clip, at: f64, out: bool, limit: Option<f64>) -> Placed {
     let s = (clip.source)(at);
+    // Composition seconds the edge may reach toward the cut's words.
+    let allowed = |t: f64| match limit {
+        Some(n) if out => t <= n.max(at) + NAMED_SLACK + 1e-6,
+        Some(n) => t >= n.min(at) - NAMED_SLACK - 1e-6,
+        None => true,
+    };
     // The media's first or last moment is always a clean edge.
     let half = clip.levels.step / 2.;
     if s <= half || (!clip.levels.rms.is_empty() && s >= clip.levels.duration() - half) {
@@ -1265,6 +1285,10 @@ pub fn place_edge(clip: &Clip, at: f64, out: bool) -> Placed {
             *t >= clip.from - 1e-6 && *t <= clip.end + 1e-6 && (t - at).abs() <= REACH + 1e-6
         })
         .collect();
+    // The quiet either side is reported whatever the words; the edge only
+    // moves where `allowed`.
+    let reported = frames.clone();
+    frames.retain(|t| allowed(*t));
     frames.sort_by(|a, b| (a - at).abs().total_cmp(&(b - at).abs()));
     let quiet = |t: &f64| clip.quiet_at((clip.source)(*t));
     if let Some(&to) = frames
@@ -1321,16 +1345,25 @@ pub fn place_edge(clip: &Clip, at: f64, out: bool) -> Placed {
         named = clip.junction(s).map(|(_, words)| format!("between {words}"));
         keep = if out { (a, f64::INFINITY) } else { (f64::NEG_INFINITY, b) };
     }
+    // The words the cut names stay inside it.
+    if let Some(n) = limit {
+        let n = (clip.source)(n);
+        keep = if out {
+            (keep.0, keep.1.min(n.max(s) + NAMED_SLACK))
+        } else {
+            (keep.0.max(n.min(s) - NAMED_SLACK), keep.1)
+        };
+    }
     let (s_from, s_end) = ((clip.source)(clip.from), (clip.source)(clip.end));
     let zones: Vec<(f64, f64)> = zones
         .into_iter()
         .map(|(a, b)| (a.max(s_from).max(half).max(keep.0), b.min(s_end).min(keep.1)))
         .filter(|(a, b)| a < b)
         .collect();
-    if let Some((t, dip, below)) = deepest_dip(clip, &zones, &frames, out)
+    let lowest = deepest_dip(clip, &zones, &frames, out)
+        .filter(|(t, ..)| *t >= clip.from - 1e-6 && *t <= clip.end + 1e-6);
+    if let Some((t, dip, below)) = lowest
         && below >= DIP_BELOW_DB
-        && t >= clip.from - 1e-6
-        && t <= clip.end + 1e-6
     {
         let place = named.unwrap_or_else(|| format!("by {word}"));
         return Placed::Tight {
@@ -1340,12 +1373,12 @@ pub fn place_edge(clip: &Clip, at: f64, out: bool) -> Placed {
             below_db: r1(below),
         };
     }
-    let before = frames
+    let before = reported
         .iter()
         .copied()
         .filter(|t| *t < at && quiet(t))
         .reduce(f64::max);
-    let after = frames
+    let after = reported
         .iter()
         .copied()
         .filter(|t| *t > at && quiet(t))
@@ -1355,9 +1388,40 @@ pub fn place_edge(clip: &Clip, at: f64, out: bool) -> Placed {
         db: r2(clip.levels.db_at(clip.levels.index(s))),
         quiet_before: before.map(r3),
         quiet_after: after.map(r3),
+        dip: lowest.map(|(t, d, b)| ((t * 1e6).round() / 1e6, r1(d), r1(b))),
     }
 }
 
+/// A breath at a source moment: a run of 0.1 s or more over the room but
+/// under speaking level that no word covers (the join audit's breath),
+/// containing the moment or within one step of it. Its source seconds.
+pub fn breath_around(levels: &Levels, room: &Room, words: &[Word], s: f64) -> Option<(f64, f64)> {
+    let n = levels.rms.len();
+    if n == 0 || s < 0. || s > levels.duration() {
+        return None;
+    }
+    let step = levels.step;
+    let breathy = |i: usize| {
+        let d = levels.db_at(i);
+        let (a, b) = (i as f64 * step, (i + 1) as f64 * step);
+        d >= room.room_db + 8.
+            && d < room.sound_db
+            && !words.iter().any(|w| spoken(w) && w.start < b && a < w.end)
+    };
+    let i0 = levels.index(s);
+    let seed = [i0, i0.saturating_sub(1), (i0 + 1).min(n - 1)]
+        .into_iter()
+        .find(|i| breathy(*i))?;
+    let (mut a, mut b) = (seed, seed);
+    while a > 0 && breathy(a - 1) {
+        a -= 1;
+    }
+    while b + 1 < n && breathy(b + 1) {
+        b += 1;
+    }
+    let (start, end) = (a as f64 * step, (b + 1) as f64 * step);
+    (end - start >= 0.1 - 1e-9).then_some((start, end))
+}
 /// One side of a join: what plays up to the cut (`out`) or from it (`in`).
 pub struct Side<'a> {
     pub words: &'a [Word],
