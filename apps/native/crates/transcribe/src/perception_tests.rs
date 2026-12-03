@@ -806,3 +806,38 @@ fn a_breath_is_found_around_a_moment() {
     assert_eq!(breath_around(&levels, &room, &words, 0.75), None);
     assert_eq!(breath_around(&levels, &room, &words, 2.6), None);
 }
+
+/// A word's own low point is not the room: on a noisy floor, "people" has a
+/// 60 ms stretch down at the street's level (a stop's closure) a frame or
+/// three before the cut, where it runs into "are". The edge where the
+/// piece ends never snaps back into "people" onto that dip (w222: a reel
+/// clipped "people" that way).
+#[test]
+fn a_room_tone_snap_never_lands_inside_the_word_it_keeps() {
+    let n = (3. * RATE) as usize;
+    let mut seed = 9u32;
+    let pcm: Vec<f32> = (0..n)
+        .map(|k| {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
+            let t = k as f64 / RATE;
+            let amp = if (0.3..2.8).contains(&t) { 0.04 } else { 0.0008 };
+            let noise = (f64::from((seed >> 9) & 0xffff) / 32768. - 1.) * amp;
+            let voiced = ((1.6..2.1).contains(&t) && !(1.98..2.04).contains(&t)) || (2.12..2.4).contains(&t);
+            let v = if voiced { 0.3 * (2. * std::f64::consts::PI * 140. * t).sin() } else { 0. };
+            (noise + v) as f32
+        })
+        .collect();
+    let (levels, _, quiet) = read(&pcm);
+    let words = [w("people", 1.6, 2.1), w("are", 2.12, 2.4)];
+    let same = |t: f64| t;
+    let c = clip(&words, &levels, &quiet, &same);
+    // The dip is room tone by the measure, a frame before the edge.
+    assert!(c.room_tone(2.0, &[2.0]).is_some(), "the dip reads as the room");
+    match place_edge(&c, 2.1, true) {
+        Placed::Snapped { to, .. } | Placed::Tight { to, .. } => {
+            assert!(!(1.62..2.08).contains(&to), "{to} is inside \"people\"")
+        }
+        Placed::Held { .. } => {}
+        Placed::Kept => panic!("the edge sits where the words run together"),
+    }
+}

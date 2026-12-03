@@ -720,7 +720,8 @@ interface CaptionsResult { layer: LayerId; cues: number }
 interface ReelRange { start: Seconds; end: Seconds; name?: string; cuts?: readonly WordCut[] }
 interface Variant { name: string; width?: number; height?: number; from?: CompositionId }
 interface CaptionAddOptions { name?: string; style?: CaptionStyleInput; language?: string }
-interface CaptionGen { style?: CaptionPreset; maxWords?: number; replace?: { [heard: string]: string } }
+/** `fromEdit: true`: caption the edit as it plays (every piece's kept words from the dialogue read, in composition time; clips may be []); run it after the cuts, nothing to remap. */
+interface CaptionGen { style?: CaptionPreset; maxWords?: number; replace?: { [heard: string]: string }; fromEdit?: boolean }
 interface ReelOpts { width?: number; height?: number; /** false keeps the footage letterboxed instead of filling the frame. */ fill?: boolean; tighten?: TightenOptions | false; captions?: CaptionGen | false; loudness?: number | false }
 interface Reel { composition: CompositionId; name: string; source: [Seconds, Seconds]; duration: Seconds; clips: LayerId[]; cut: TightenResult | null; captions: CaptionsResult | null; loudness: MixLoudness | null }
 interface MediaAsset { id: MediaId; name: string; kind: string; duration: Seconds | null; status: string; path: string | null; usedBy: LayerId[] }

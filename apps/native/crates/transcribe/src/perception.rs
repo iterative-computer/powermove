@@ -1319,6 +1319,18 @@ pub fn place_edge_within(clip: &Clip, at: f64, out: bool, limit: Option<f64>) ->
     // The quiet either side is reported whatever the words; the edge only
     // moves where `allowed`.
     let reported = frames.clone();
+    // A relative quiet (the room tone) back inside a spoken word of the piece
+    // the edge closes is that word's own low point (the closure before a
+    // "p"), not the room: w222, "people" clipped by a room-tone snap.
+    let inside_kept = |t: f64| {
+        let toward_kept = if out { t < at - 1e-6 } else { t > at + 1e-6 };
+        let x = (clip.source)(t);
+        toward_kept
+            && clip
+                .words
+                .iter()
+                .any(|w| spoken(w) && w.start + 0.02 < x && x < w.end - 0.02)
+    };
     frames.retain(|t| allowed(*t));
     frames.sort_by(|a, b| (a - at).abs().total_cmp(&(b - at).abs()));
     let quiet = |t: &f64| clip.quiet_at((clip.source)(*t));
@@ -1330,7 +1342,8 @@ pub fn place_edge_within(clip: &Clip, at: f64, out: bool, limit: Option<f64>) ->
     }
     // A pause on a noisy floor (a street, a fan): quiet is relative to the
     // pause's own room tone, not an absolute level.
-    if let Some((to, floor, under)) = clip.room_tone(s, &frames) {
+    let roomy: Vec<f64> = frames.iter().copied().filter(|t| !inside_kept(*t)).collect();
+    if let Some((to, floor, under)) = clip.room_tone(s, &roomy) {
         return Placed::Snapped {
             to: r3(to),
             word: format!(

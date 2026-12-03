@@ -32,7 +32,7 @@ A reel is one moment a stranger stops for, follows with no setup and watches to 
 - Something should change every 2–4 s: a cut, a punch-in, a caption, a graphic.
 
 ## Captions
-- The add-captions skill, with these changes: 1–4 words at a time (`pm.captions.generate(clips, { style: "pop", maxWords: 3 })`), big and bold, a little below the middle, clear of the bottom fifth and the right edge (the apps' buttons sit there).
+- The add-captions skill, with these changes: 1–4 words at a time (`pm.captions.generate([], { fromEdit: true, style: "pop", maxWords: 3 })`, after the cuts), big and bold, a little below the middle, clear of the bottom fifth and the right edge (the apps' buttons sit there).
 - Fix misheard names and words in the same call: `replace: { "heard": "said" }`.
 
 ## Check

@@ -1416,3 +1416,40 @@ fn jump_cuts_are_the_seams_where_the_picture_moves() {
     assert_eq!(moved.len(), 2, "{moved:?}");
     assert!(moved[0]["message"].as_str().unwrap().contains("picture moves"), "{moved:?}");
 }
+
+/// Captions the edit as it plays: generate with fromEdit asks for the kept
+/// words of every piece (no clips, nothing to transcribe) and the cues land
+/// as one captions layer; replace and maxWords go along.
+struct Captioner {
+    asked: Mutex<Vec<Value>>,
+}
+impl pm_mcp::services::Speech for Captioner {
+    fn transcribe(&self, _: &pm_mcp::services::FrozenProject, _: &Value) -> pm_mcp::Result<Value> {
+        Err(pm_mcp::Error::invalid("no transcription in this test"))
+    }
+    fn captions(&self, _: &pm_mcp::services::FrozenProject, args: &Value, _: u32) -> pm_mcp::Result<Value> {
+        self.asked.lock().unwrap().push(args.clone());
+        Ok(json!({"status":"done","cues":1,"language":null,"command":{"type":"add_captions","id":"Lcaps","name":"Captions","from":0,
+            "cues":[{"id":"cue1","start":0.5,"end":1.2,"text":"Do you know"}]}}))
+    }
+    fn words(&self, _: &pm_mcp::services::FrozenProject, _: Option<&str>, _: &str) -> Option<Vec<(f64, f64)>> {
+        None
+    }
+}
+#[test]
+fn captions_from_the_edit_need_no_clips_or_remapping() {
+    let f = Fixture::new();
+    let speech = Arc::new(Captioner { asked: Mutex::new(vec![]) });
+    f.host.lock().unwrap().speech = Some(speech.clone());
+    let r = f.script(
+        &json!([]),
+        "return await pm.captions.generate([], { fromEdit: true, style: \"pop\", maxWords: 3, replace: { \"power move\": \"Powermove\" } });",
+    );
+    assert_eq!(r["layer"], "Lcaps", "{r}");
+    let asked = speech.asked.lock().unwrap()[0].clone();
+    assert_eq!(asked["fromEdit"], true, "{asked}");
+    assert!(asked.get("layerIds").is_none(), "{asked}");
+    assert_eq!(asked["maxWords"], 3, "{asked}");
+    assert_eq!(asked["replace"]["power move"], "Powermove", "{asked}");
+    assert!(f.layers().iter().any(|l| l["id"] == "Lcaps" && l["type"] == "captions"));
+}

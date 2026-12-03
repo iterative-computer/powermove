@@ -1144,6 +1144,47 @@ impl pm_mcp::services::Speech for AgentSpeech {
                 "Captions are already being generated (jobId {id}). Call generate_captions with {{ \"jobId\": \"{id}\" }} to keep waiting."
             )));
         }
+        // Reels read 1–4 words at a time: the pop style shows three unless
+        // asked otherwise.
+        let max_words = match args["maxWords"].as_u64() {
+            Some(n) => n as usize,
+            None if args["style"] == "pop" => 3,
+            None => 0,
+        };
+        let wording = captions_generate::Wording {
+            max_words,
+            replace: args["replace"]
+                .as_object()
+                .into_iter()
+                .flatten()
+                .filter_map(|(heard, said)| Some((heard.clone(), said.as_str()?.to_owned())))
+                .collect(),
+        };
+        // fromEdit: the words the edit plays, from each piece's dialogue
+        // read; nothing to transcribe or remap after cuts.
+        if args["fromEdit"] == true {
+            let published = self.published(frozen)?;
+            let (id, comp) = captions_generate::composition(&published, args["compositionId"].as_str())
+                .ok_or_else(|| Error::invalid("Choose a composition from get_project_state."))?;
+            return match captions_generate::from_edit(&published, &comp, &id, &self.profile, &wording)
+                .map_err(|e| failed(e, "caption the edit"))?
+            {
+                Outcome::Empty => Err(Error::invalid("No words play in this composition.")),
+                Outcome::Captions { cues, count, name, .. } => {
+                    let mut command = json!({"type":"add_captions","id":pm_kernel::new_id("L"),"name":name,"from":0,"cues":cues});
+                    if let Some(style) = args["style"].as_str() {
+                        command["style"] = json!({"preset":style});
+                    }
+                    let mut done = json!({"status":"done","command":command,"cues":count,"language":null,"fromEdit":true});
+                    for key in ["label", "compositionId"] {
+                        if let Some(value) = args.get(key).filter(|v| !v.is_null()) {
+                            done[key] = value.clone();
+                        }
+                    }
+                    Ok(done)
+                }
+            };
+        }
         let ids: Vec<String> = args["layerIds"]
             .as_array()
             .into_iter()
@@ -1166,22 +1207,6 @@ impl pm_mcp::services::Speech for AgentSpeech {
             return Err(model_required("time each word"));
         }
         let profile = self.profile.clone();
-        // Reels read 1–4 words at a time: the pop style shows three unless
-        // asked otherwise.
-        let max_words = match args["maxWords"].as_u64() {
-            Some(n) => n as usize,
-            None if args["style"] == "pop" => 3,
-            None => 0,
-        };
-        let wording = captions_generate::Wording {
-            max_words,
-            replace: args["replace"]
-                .as_object()
-                .into_iter()
-                .flatten()
-                .filter_map(|(heard, said)| Some((heard.clone(), said.as_str()?.to_owned())))
-                .collect(),
-        };
         let mut started = json!({});
         for key in ["style", "label", "compositionId"] {
             if let Some(value) = args.get(key).filter(|v| !v.is_null()) {

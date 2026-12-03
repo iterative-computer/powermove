@@ -8,7 +8,7 @@ description: Caption the words that are still in the edit, timed to them, in sho
 A viewer with the sound off follows every line without rereading.
 
 ## Timing
-- Caption the kept words only, timed to them: generate after the cut, never before. `pm.captions.generate(clips, { style })` transcribes what plays.
+- Caption the kept words only, timed to them: generate after the cut, never before. `pm.captions.generate([], { fromEdit: true, style })` builds the cues from the words the edit plays (the dialogue read's kept words, as pm.timeline.transcript reads them), with `replace` for mishearings; `pm.captions.generate(clips, { style })` transcribes the clips instead.
 - A cue appears with its first word and stays at least until its last word ends; hold it a little longer when it would otherwise flash (under about 0.7 s).
 - No cue spans a cut that removed words.
 

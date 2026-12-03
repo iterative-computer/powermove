@@ -1896,7 +1896,7 @@
                 ...(o.tighten ?? {}), ...(r.cuts ? { cuts: r.cuts } : {}),
               });
               const clips = cut?.clips?.length ? cut.clips : [clip];
-              const captions = o.captions === false ? null : await p.captions.generate(clips, { style: "pop", maxWords: 3, ...(o.captions ?? {}) });
+              const captions = o.captions === false ? null : await p.captions.generate(clips, { fromEdit: true, style: "pop", maxWords: 3, ...(o.captions ?? {}) });
               const loudness = o.loudness === false ? null : await p.audio.mixLoudness({ target: o.loudness ?? -14, maxTruePeakDb: -1 });
               const duration = (await p.project.state()).composition.duration;
               return { composition: comp, name, source: [r.start, r.end], duration, clips, cut, captions, loudness };
@@ -2234,7 +2234,11 @@
       },
       captions: {
         generate: async (clips, o) => {
-          const r = waitFor("generate_captions", { layerIds: [...clips], ...(o?.style ? { style: o.style } : {}), ...(o?.maxWords ? { maxWords: o.maxWords } : {}), ...(o?.replace ? { replace: { ...o.replace } } : {}) });
+          if (o?.fromEdit) {
+            // The dialogue read must exist for every piece's media first.
+            for (const a of new Set(strips().filter((x) => (x.type === "video" || x.type === "audio") && x.assetId).map((x) => x.assetId))) await dialogueRead(a).catch(() => null);
+          }
+          const r = waitFor("generate_captions", { ...(o?.fromEdit ? { fromEdit: true } : { layerIds: [...clips] }), ...(o?.style ? { style: o.style } : {}), ...(o?.maxWords ? { maxWords: o.maxWords } : {}), ...(o?.replace ? { replace: { ...o.replace } } : {}) });
           if (r.status !== "done") fail(r.message ?? `Captions did not finish: ${JSON.stringify(r)}`);
           return { layer: needId(r.layerId, "pm.captions.generate"), cues: Array.isArray(r.cues) ? r.cues.length : r.cues ?? 0 };
         },
