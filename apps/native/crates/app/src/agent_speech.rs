@@ -1031,7 +1031,11 @@ fn same_word_join(
     // ends on one): later would skip the start of both deliveries.
     let k = ((clip.composition(m.first) - clip.from) * gate.fps).round();
     let x = clip.from + k / gate.fps;
-    let y_source = p::zero_crossing(read, clip.source(x) + m.lag);
+    // The matching moment of the second, never past its own onset: when the
+    // frame put the start a little into the first delivery, those few ms
+    // play twice rather than the start of the word being skipped (a soft
+    // "th" went short and the join read clipped, w226 snaptik 244.9).
+    let y_source = p::zero_crossing(read, (clip.source(x) + m.lag).min(m.second));
     let y = clip.composition(y_source);
     let ok = x >= gate.from - 1e-6
         && y <= gate.end + 1e-6
