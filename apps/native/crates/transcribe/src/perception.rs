@@ -73,6 +73,13 @@ impl Levels {
     pub fn index(&self, t: f64) -> usize {
         ((t / self.step).floor().max(0.) as usize).min(self.rms.len().saturating_sub(1))
     }
+    /// The level at time `t`, dBFS RMS.
+    pub fn db_at_time(&self, t: f64) -> f64 {
+        if self.rms.is_empty() {
+            return -100.;
+        }
+        self.db_at(self.index(t))
+    }
     fn db_at(&self, i: usize) -> f64 {
         db(f64::from(self.rms[i]))
     }

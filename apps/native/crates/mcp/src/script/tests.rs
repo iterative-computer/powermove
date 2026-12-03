@@ -225,6 +225,8 @@ fn the_overview_is_short_and_names_the_catalog() {
         "Transitions:",
         "Caption presets:",
         "await pm.media.understand()",
+        "pm.skills:",
+        "pm.skills.read(\"dialogue-pass\")",
     ] {
         assert!(text.contains(expected), "{expected}\n{text}");
     }

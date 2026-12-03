@@ -393,6 +393,24 @@ fn edges_that_cannot_leave_sound_come_back_for_review() {
         .find(|x| x["words"] == json!([10, 10]))
         .unwrap();
     assert_eq!(measured["measured"]["floorDb"], -90, "{measured}");
+    // Each edge it couldn't place comes back with the nearest quiet either
+    // side to move it to, in source and composition time.
+    let edges = measured["edges"].as_array().unwrap();
+    assert_eq!(edges.len(), 2, "{measured}");
+    for e in edges {
+        let (before, after) = (num(&e["quietBefore"]), num(&e["quietAfter"]));
+        assert!(before < num(&e["at"]) && after > num(&e["at"]), "{e}");
+        assert!((num(&e["quietNow"][0]) - (before - 0.5)).abs() < 1e-6, "{e}");
+    }
+    let aside = review.iter().find(|x| x["words"] == json!([1, 1])).unwrap();
+    assert!(
+        aside["edges"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["quietAfter"].is_number() || e["quietBefore"].is_number()),
+        "{aside}"
+    );
     assert!(
         r["summary"]
             .as_str()
@@ -516,9 +534,10 @@ fn the_pieces_stay_on_one_track_in_order() {
     assert!(num(&r["shortest"]) > 1.0, "{r}");
 }
 
-/// Jump cuts get an alternating punch-in around the focus point (every
-/// other piece at 110%), so review finds no jump; without the punch-in
-/// review flags each jump. A shot change inside a cut is not a jump.
+/// Asked for, jump cuts get an alternating punch-in around the focus point
+/// (every other piece at 110%), so review finds no jump; by default tighten
+/// only cuts and review flags each jump. A shot change inside a cut is not
+/// a jump.
 #[test]
 fn jump_cuts_get_punch_ins_and_review_flags_the_rest() {
     let review = "const tight = await pm.timeline.tighten(pm.ids.layer(\"clip\"), { transcript: { words }, deadAir: 0.85, OPTIONS });\n\
@@ -526,7 +545,7 @@ fn jump_cuts_get_punch_ins_and_review_flags_the_rest() {
          const r = await pm.review({ frames: false, transcript: false });\n\
          return { tight, framing: pieces.map((p) => ['scale.x', 'position.x', 'position.y'].map((k) => p.properties.find((x) => x.path === k)!.value)), jumps: r.findings.filter((f) => f.kind === 'jump-cut').map((f) => f.time) };";
     let f = Fixture::new();
-    let r = f.script(&talk(), &review.replace("OPTIONS", ""));
+    let r = f.script(&talk(), &review.replace("OPTIONS", "punchIn: true"));
     assert_eq!(r["tight"]["jumps"].as_array().unwrap().len(), 2, "{r}");
     let framing = r["framing"].as_array().unwrap();
     let (x, y) = (num(&framing[0][1]), num(&framing[0][2]));
@@ -540,14 +559,16 @@ fn jump_cuts_get_punch_ins_and_review_flags_the_rest() {
     assert_eq!(r["tight"]["punchedIn"].as_array().unwrap().len(), 1);
     assert_eq!(r["jumps"], json!([]), "{r}");
 
+    // Cuts only unless a punch-in is asked for.
     let f = Fixture::new();
-    let r = f.script(&talk(), &review.replace("OPTIONS", "punchIn: false"));
+    let r = f.script(&talk(), &review.replace("OPTIONS", "leave: {}"));
     assert_eq!(r["jumps"].as_array().unwrap().len(), 2, "{r}");
+    assert_eq!(r["tight"]["punchedIn"], json!([]), "{r}");
 
     // A shot change at source 7.8 s falls in the second cut: that cut is a
     // real cut, so the third piece keeps the second's framing.
     let f = Fixture::new();
-    let r = f.script(&talk(), &review.replace("OPTIONS", "shots: [7.8]"));
+    let r = f.script(&talk(), &review.replace("OPTIONS", "punchIn: true, shots: [7.8]"));
     assert_eq!(r["tight"]["jumps"][1]["jump"], false, "{r}");
     let framing = r["framing"].as_array().unwrap();
     assert_eq!(framing[1][0], 110, "{r}");
@@ -707,4 +728,177 @@ fn review_trusts_measured_quiet_over_word_times() {
             .any(|m| m.as_str().unwrap().contains("really")),
         "{found}"
     );
+}
+
+/// An aside, a retake and a filler in a row go as one cut, and each keeps
+/// its own kind, reason and words: in the result, in the summary and in the
+/// person's record (pm.cuts), not relabelled as the first.
+#[test]
+fn cuts_that_meet_keep_their_own_kinds_and_reasons() {
+    let (words, heard) = rough();
+    let f = measured(heard);
+    let r = f.script(
+        &words,
+        "const t = await pm.timeline.tighten(pm.ids.layer(\"clip\"), { transcript: { words }, deadAir: false, cuts: [\
+           { from: 4, to: 4, kind: \"aside\", reason: \"said to the camera\" },\
+           { from: 5, to: 5, kind: \"retake\", reason: \"said again\" },\
+           { from: 6, to: 6, kind: \"filler\", reason: \"um\" }] });\n\
+         return { t, cuts: await pm.cuts.list() };",
+    );
+    let cut = ranges(&r["t"]);
+    assert_eq!(cut.len(), 1, "{r}");
+    let parts = cut[0]["parts"].as_array().expect("parts");
+    let kinds: Vec<_> = parts.iter().map(|p| (p["kind"].clone(), p["words"].clone(), p["reason"].clone())).collect();
+    assert_eq!(
+        kinds,
+        vec![
+            (json!("aside"), json!("It"), json!("said to the camera")),
+            (json!("retake"), json!("is"), json!("said again")),
+            (json!("filler"), json!("um"), json!("um")),
+        ],
+        "{r}"
+    );
+    let summary = r["t"]["summary"].as_str().unwrap();
+    assert!(summary.contains("1 retake, 1 aside, 1 filler") || summary.contains("1 filler, 1 retake, 1 aside"), "{summary}");
+    let record = &r["cuts"][0];
+    assert_eq!(record["parts"].as_array().unwrap().len(), 3, "{r}");
+    assert_eq!(record["parts"][1]["kind"], "retake", "{r}");
+    assert!(record["reason"].as_str().unwrap().contains("filler: um"), "{r}");
+}
+
+/// exact cuts where it is asked, through running speech if the agent means
+/// it, and says what the level was at each edge; without it the same words
+/// come back for review.
+#[test]
+fn an_exact_cut_lands_where_asked_and_reports_its_edges() {
+    let (words, heard) = rough();
+    let f = measured(heard);
+    let r = tighten(&f, &words, ", deadAir: false, cuts: [{ from: 10, to: 10, kind: \"retake\", reason: \"stumble\", exact: true }]");
+    assert!(r["review"].as_array().unwrap().is_empty(), "{r}");
+    let cut = ranges(&r);
+    assert_eq!(cut.len(), 1, "{r}");
+    assert_eq!(cut[0]["exact"], true, "{r}");
+    let edges = cut[0]["edges"].as_array().unwrap();
+    assert_eq!(edges.len(), 2, "{r}");
+    assert!(edges.iter().all(|e| e["db"].is_number()), "{r}");
+    // pm.timeline.cut takes exact too: the range is cut as given.
+    let (words, heard) = rough();
+    let f = measured(heard);
+    let r = f.script(
+        &words,
+        "return await pm.timeline.cut(pm.ids.layer(\"clip\"), [{ start: 3.62, end: 3.81, kind: \"retake\", reason: \"by hand\", exact: true }], { words: words.map((w) => ({ ...w, start: w.start - 0.5, end: w.end - 0.5 })) });",
+    );
+    assert!((num(&r["removed"]) - 0.2).abs() < 0.04, "{r}");
+}
+
+/// A ripple delete removes the range as given (no snapping), closes up, shortens the
+/// composition and records the cut; a hand-made cut (split, remove, close
+/// the gap) at between-frame edges closes exactly and the composition
+/// follows the content in, so it never ends on black.
+#[test]
+fn ripple_delete_and_close_gap_shorten_the_composition_exactly() {
+    let f = Fixture::new();
+    let r = f.script(
+        &json!([]),
+        "const r = await pm.timeline.rippleDelete({ start: 2.017, end: 3.249, kind: \"aside\", reason: \"off topic\" });\n\
+         return { r, cuts: await pm.cuts.list(), duration: (await pm.project.state()).composition.duration };",
+    );
+    // Exactly there, on the frame grid the cut lands on.
+    assert!((num(&r["r"]["removed"]) - 1.232).abs() < 1. / 30., "{r}");
+    assert!((num(&r["duration"]) - (11.5 - num(&r["r"]["removed"]))).abs() < 1e-3, "{r}");
+    assert_eq!(r["cuts"][0]["kind"], "aside", "{r}");
+
+    let f = Fixture::new();
+    let r = f.script(
+        &json!([]),
+        "const clip = pm.ids.layer(\"clip\");\n\
+         const mid = await pm.timeline.split(clip, 4);\n\
+         const tail = await pm.timeline.split(mid, 5);\n\
+         await pm.timeline.cut(clip, [{ start: 3.517, end: 4, kind: \"pause\", reason: \"air\" }]);\n\
+         await pm.timeline.remove(mid);\n\
+         const ls = await pm.layers.list();\n\
+         const head = ls.find((l) => l.id === clip)!, t = ls.find((l) => l.id === tail)!;\n\
+         await pm.timeline.closeGap([tail], head.end, t.start);\n\
+         const after = (await pm.layers.list()).sort((a, b) => a.start - b.start);\n\
+         return { edges: after.map((l) => [l.start, l.end]), duration: (await pm.project.state()).composition.duration };",
+    );
+    let edges = r["edges"].as_array().unwrap();
+    assert_eq!(edges.len(), 2, "{r}");
+    assert!((num(&edges[0][1]) - num(&edges[1][0])).abs() < 1e-6, "butted exactly: {r}");
+    assert!((num(&r["duration"]) - num(&edges[1][1])).abs() < 1e-6, "ends with its content: {r}");
+}
+
+/// timeline.move onto another clip's between-frame edge lands on it exactly.
+#[test]
+fn a_move_that_butts_against_a_clip_lands_exactly() {
+    let f = Fixture::new();
+    let r = f.script(
+        &json!([]),
+        "const clip = pm.ids.layer(\"clip\");\n\
+         await pm.timeline.cut(clip, [{ start: 3.517, end: 3.9, kind: \"pause\", reason: \"air\" }]);\n\
+         const mid = (await pm.layers.list()).find((l) => l.id !== clip)!.id;\n\
+         const tail = await pm.timeline.split(mid, 6.0);\n\
+         await pm.timeline.remove(mid);\n\
+         const ls = await pm.layers.list();\n\
+         const head = ls.find((l) => l.id === clip)!, t = ls.find((l) => l.id === tail)!;\n\
+         await pm.timeline.move([tail], { delta: head.end - t.start });\n\
+         const after = (await pm.layers.list()).sort((a, b) => a.start - b.start);\n\
+         return after.map((l) => [l.start, l.end]);",
+    );
+    let edges = r.as_array().unwrap();
+    assert!((num(&edges[0][1]) - num(&edges[1][0])).abs() < 1e-6, "{r}");
+}
+
+/// The dialogue read is where tighten and review get their words: its
+/// indices, and its edges on the measured sound (here "yeah" is heard from
+/// 5.30 s although the transcript stretches it back to 4.90 s). An edge in
+/// the transcript's "yeah" but before its sound is no cut in a word.
+struct Dialogue {
+    transcript: Value,
+    read: Value,
+}
+impl pm_mcp::services::Speech for Dialogue {
+    fn transcribe(&self, _: &pm_mcp::services::FrozenProject, args: &Value) -> pm_mcp::Result<Value> {
+        let tuples = |v: &Value| -> Vec<Value> {
+            v.as_array().unwrap().iter().map(|w| json!([w["text"], w["start"], w["end"]])).collect()
+        };
+        Ok(match args["perceive"].as_str() {
+            Some("joins") => json!({"joins": []}),
+            Some("dialogue") => json!({"words": tuples(&self.read)}),
+            _ => json!({"status":"done","language":"en","segments":[{"start":0.0,"end":12.0,"text":"talk","words":tuples(&self.transcript)}]}),
+        })
+    }
+    fn captions(&self, _: &pm_mcp::services::FrozenProject, _: &Value, _: u32) -> pm_mcp::Result<Value> {
+        unreachable!()
+    }
+    fn words(&self, _: &pm_mcp::services::FrozenProject, _: Option<&str>, _: &str) -> Option<Vec<(f64, f64)>> {
+        None
+    }
+}
+#[test]
+fn tighten_and_review_read_the_dialogue_words() {
+    let (words, heard) = rough();
+    let mut read = words.clone();
+    // "really" (7) heard 5.30–5.80 though the transcript has 4.85–5.30.
+    read[7] = json!({"text":"really","start":5.30,"end":5.80});
+    let mut sounds = heard;
+    sounds.voice[7] = (5.30, 5.80, -20.);
+    let f = measured(sounds);
+    f.host.lock().unwrap().speech = Some(Arc::new(Dialogue { transcript: words.clone(), read }));
+    let mut s = f.session();
+    ok(s.call("apply_commands", json!({"commands":[{"type":"set_content","target":"clip","patch":{"embeddedAudio":true}}]})));
+    ok(s.call("finish_session", json!({"commit":true})));
+    // No transcript given: the cut names "um" by the dialogue read's index,
+    // and its end keeps clear of "really" where it is heard.
+    let r = f.script(
+        &json!([]),
+        "const t = await pm.timeline.tighten(pm.ids.layer(\"clip\"), { deadAir: false, cuts: [{ from: 6, to: 6, kind: \"filler\", reason: \"um\" }] });\n\
+         const review = await pm.review({ frames: false });\n\
+         return { t, inWord: review.findings.filter((f) => f.kind === \"cut-in-word\").map((f) => f.message) };",
+    );
+    let cut = ranges(&r["t"]);
+    assert_eq!(cut.len(), 1, "{r}");
+    assert_eq!(cut[0]["text"], "um", "{r}");
+    assert!(num(&cut[0]["source"][1]) > 5.0 && num(&cut[0]["source"][1]) < 5.30, "{r}");
+    assert_eq!(r["inWord"], json!([]), "{r}");
 }

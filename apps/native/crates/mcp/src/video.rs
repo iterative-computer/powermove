@@ -555,6 +555,9 @@ pub fn plan(
                         Origin::Mcp,
                     )
                     .map_err(Error::kernel)?;
+                if let Some(end) = crate::strips::follow_content(p, &mut scratch)? {
+                    clip["compositionDuration"] = json!(round3(end));
+                }
                 next = json_value(&pm_model::canonical::realize_project(
                     scratch.snapshot().document.to_value().unwrap(),
                 ));
@@ -1129,6 +1132,12 @@ fn cut(p: &Value, index: usize, a: &Value, fps: f64, comp_dur: f64) -> Result<Pl
             )
             .map_err(Error::kernel)?;
     }
+    // A composition that ended with its content keeps ending with it.
+    let followed = if shorter {
+        None
+    } else {
+        crate::strips::follow_content(p, &mut scratch)?
+    };
     let next = realize(&scratch);
     let ids = |kept: &[Piece]| {
         kept.iter()
@@ -1147,7 +1156,7 @@ fn cut(p: &Value, index: usize, a: &Value, fps: f64, comp_dur: f64) -> Result<Pl
         "removedSeconds": round3(removed),
         "wordsChecked": words.len(),
         "movedOffWords": moved,
-        "compositionDuration": round3(if shorter { dur } else { comp_dur }),
+        "compositionDuration": round3(followed.unwrap_or(if shorter { dur } else { comp_dur })),
         "cutIds": described.iter().map(|r| r["id"].clone()).collect::<Vec<_>>(),
     });
     if let Some((partner, kept)) = cut_layers.get(1) {

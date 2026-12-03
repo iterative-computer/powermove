@@ -233,15 +233,6 @@ pub fn overview(registry: &Registry) -> String {
         if trimmed.contains(": NotYetBuilt<") {
             continue;
         }
-        // pm.skills is taught by every agent's shared instructions (their
-        // one-line skills index), so the overview leaves it out.
-        if namespace == "skills" && !trimmed.starts_with("namespace ") && !trimmed.starts_with("const ") {
-            continue;
-        }
-        if trimmed == "namespace skills {" {
-            namespace = "skills".into();
-            continue;
-        }
         if let Some(name) = trimmed
             .strip_prefix("namespace ")
             .and_then(|r| r.strip_suffix(" {"))
