@@ -613,6 +613,14 @@ impl McpSession {
                 "The script ran past its time limit during type-checking.",
             ));
         }
+        // A first script compares with the composition open as it starts.
+        let seen_comp = match (&self.seen_comp, &project) {
+            (Some(seen), _) => Some(seen.clone()),
+            (None, Some(id)) => {
+                crate::views::open_composition(&*Automation::fenced(&self.host, document)?, id).ok()
+            }
+            (None, None) => None,
+        };
         self.script_deadline = Some(deadline);
         self.script_halt = halt;
         self.script_frames.lock().unwrap().clear();
@@ -631,6 +639,7 @@ impl McpSession {
             before_tx_changed,
             before_state,
             start,
+            seen_comp,
             frames: self.script_frames.clone(),
             limits: ScriptLimits {
                 wall: remaining,
@@ -763,6 +772,17 @@ impl McpSession {
             &script.label,
         );
         result["typeCheckMs"] = json!(script.checked_ms);
+        // The person opened another composition since the last read, or
+        // while the script ran: the result says so, once.
+        if let Some(id) = &script.project {
+            let host = Automation::fenced(&self.host, script.document)?;
+            let now = crate::views::open_composition(&*host, id)?;
+            if let Some(changed) = crate::views::composition_change(script.seen_comp.as_ref(), &now)
+            {
+                result["compositionChanged"] = changed;
+            }
+            self.seen_comp = Some(now);
+        }
         Ok(result)
     }
 }
@@ -828,6 +848,8 @@ pub(crate) struct Script {
     pub(crate) before_tx_changed: bool,
     pub(crate) before_state: std::collections::BTreeMap<String, Value>,
     start: Option<(ActorHistoryMark, u64)>,
+    /// The open composition at the session's last read before the script.
+    seen_comp: Option<(String, String)>,
     frames: Arc<Mutex<FrameStore>>,
     limits: ScriptLimits,
     stop: Option<Box<dyn Fn() -> bool + Send>>,
@@ -2233,7 +2255,10 @@ mod tests {
         );
         assert_eq!(ran["isError"], false, "{ran}");
         assert_eq!(result(&ran)["value"], json!([1, 2]), "{ran}");
-        assert_eq!(sampled, [json!({"assetId":"clip-1","times":[1, 2],"quality":"small"})]);
+        assert_eq!(
+            sampled,
+            [json!({"assetId":"clip-1","times":[1, 2],"quality":"small"})]
+        );
         sampled.clear();
         let ran = run(
             &mut session,
@@ -2248,7 +2273,101 @@ mod tests {
             ),
             "{out}"
         );
-        assert!(sampled.is_empty(), "no tool call with a wrong shape: {sampled:?}");
+        assert!(
+            sampled.is_empty(),
+            "no tool call with a wrong shape: {sampled:?}"
+        );
         assert!(out["failedCall"].is_null(), "{out}");
+    }
+
+    /// A read names the composition it reads (never the project's id), and
+    /// when the person opens another composition the next read and the
+    /// next script's result say so. The revision is one counter for the
+    /// whole project (opening a composition is one change of it).
+    #[test]
+    fn reads_name_their_composition_and_say_when_the_open_one_changed() {
+        let f = Fixture::new();
+        let mut session = f.session("project");
+        let made = session.call(
+            script::TOOL,
+            json!({"script":"for (let i = 0; i < 40; i++) await pm.layers.add('solid', { name: `Plate ${i}` });\nconst vertical = await pm.compositions.add({ name: 'Vertical', width: 1080, height: 1920, fps: 60 });\nconst s = await pm.project.state();\nreturn { vertical, open: (await pm.compositions.list()).find((c) => c.open), state: { id: s.composition.id, name: s.composition.name, projectId: s.projectId, changed: s.compositionChanged } };"}),
+        );
+        assert_eq!(made["isError"], false, "{made}");
+        let made = result(&made)["value"].clone();
+        let (main, vertical) = (
+            made["open"]["id"].as_str().unwrap().to_owned(),
+            made["vertical"].as_str().unwrap().to_owned(),
+        );
+        assert_eq!(made["state"]["id"], main.as_str(), "{made}");
+        assert_eq!(made["state"]["projectId"], f.project.as_str(), "{made}");
+        assert!(made["state"]["changed"].is_null(), "{made}");
+        // A direct read names the open composition, as the list does.
+        let direct = result(&session.call("get_project_state", json!({"layerLimit":1})));
+        assert_eq!(direct["composition"]["id"], main.as_str(), "{direct}");
+        assert_eq!(
+            direct["composition"]["name"], made["open"]["name"],
+            "{direct}"
+        );
+        assert_eq!(direct["projectId"], f.project.as_str(), "{direct}");
+        assert!(direct.get("compositionChanged").is_none(), "{direct}");
+        // The person opens Vertical.
+        let before = f.revision();
+        {
+            let mut host = f.host.lock().unwrap();
+            let rev = host.revision(&f.project).unwrap();
+            host.apply_commands(
+                &f.project,
+                vec![
+                    pm_kernel::CompCommand::Open {
+                        comp_id: vertical.clone(),
+                    }
+                    .into(),
+                ],
+                "Open Vertical",
+                pm_kernel::Origin::Mcp,
+                rev,
+                9,
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            f.revision(),
+            before + 1,
+            "opening a composition is one change"
+        );
+        let ran = session.call(
+            script::TOOL,
+            json!({"script":"const s = await pm.project.state();\nreturn { id: s.composition.id, name: s.composition.name, height: s.composition.height, changed: s.compositionChanged, revision: s.revision };"}),
+        );
+        assert_eq!(ran["isError"], false, "{ran}");
+        let out = result(&ran);
+        assert_eq!(out["value"]["id"], vertical.as_str(), "{out}");
+        assert_eq!(out["value"]["name"], "Vertical", "{out}");
+        assert_eq!(out["value"]["height"], 1920, "{out}");
+        let said = out["value"]["changed"].as_str().unwrap_or_default();
+        assert!(
+            said.contains("The open composition is now “Vertical”") && said.contains(&main),
+            "{out}"
+        );
+        // The script's result says it too, once.
+        assert_eq!(
+            out["compositionChanged"]["to"]["id"],
+            vertical.as_str(),
+            "{out}"
+        );
+        assert_eq!(
+            out["compositionChanged"]["from"]["id"],
+            main.as_str(),
+            "{out}"
+        );
+        let again = session.call(
+            script::TOOL,
+            json!({"script":"return (await pm.project.state()).compositionChanged;"}),
+        );
+        assert!(result(&again)["value"].is_null(), "{again}");
+        assert!(
+            result(&again).get("compositionChanged").is_none(),
+            "{again}"
+        );
     }
 }

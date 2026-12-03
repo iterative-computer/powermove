@@ -950,7 +950,8 @@
           const comps = s.compositions ?? [];
           const own = (compId !== null ? comps.find((x) => x.id === compId) : comps.find((x) => x.open)) ?? comps[0];
           return {
-            revision: c.revision, projectId: c.id, playhead: c.playhead, selection: s.selection?.layers ?? [], layerCount: s.layerCount,
+            revision: c.revision, projectId: s.projectId ?? c.id, playhead: c.playhead, selection: s.selection?.layers ?? [], layerCount: s.layerCount,
+            compositionChanged: s.compositionChanged?.message ?? null,
             composition: { id: own?.id ?? c.id, name: own?.name ?? c.name, width: c.width, height: c.height, fps: c.fps, duration: c.duration, background: typeof c.background === "string" ? c.background : "", workArea: c.workArea ?? null },
             markers: markers.map((m) => ({ time: m.t ?? m.time ?? 0, name: m.name ?? "" })),
           };

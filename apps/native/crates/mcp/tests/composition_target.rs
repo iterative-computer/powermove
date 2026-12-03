@@ -217,10 +217,10 @@ fn invalid_target_never_falls_back_and_scope_clears_on_error() {
         s.dispatch("get_project_state", &json!({"compositionId":42}))
             .is_err()
     );
-    assert_eq!(
-        s.dispatch("get_project_state", &json!({})).unwrap()["composition"]["id"],
-        f.document()["id"]
-    );
+    // The open composition by its own id; the project's id is projectId.
+    let read = s.dispatch("get_project_state", &json!({})).unwrap();
+    assert_eq!(read["composition"]["id"], f.document()["compId"]);
+    assert_eq!(read["projectId"], f.document()["id"]);
     for name in pm_mcp::catalog::COMPOSITION_TOOLS {
         assert_eq!(
             pm_mcp::catalog::spec(name).unwrap()["inputSchema"]["properties"]["compositionId"]["type"],

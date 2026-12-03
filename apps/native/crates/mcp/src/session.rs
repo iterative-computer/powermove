@@ -160,6 +160,9 @@ pub struct McpSession {
     pub(crate) script_state: std::collections::BTreeMap<String, Value>,
     /// The running script's starting focus, restored when it rolls back.
     pub(crate) script_focus: Option<script::FocusMark>,
+    /// The open composition (id, name) at this session's last read: a read
+    /// after the person opens another one says so.
+    pub(crate) seen_comp: Option<(String, String)>,
     /// Aero's `edit captions`: a finished caption job hands back its
     /// command, which Aero writes as its own checked edit.
     aero_captions: bool,
@@ -244,6 +247,7 @@ impl McpSession {
             script_frames: Arc::new(Mutex::new(FrameStore::default())),
             script_state: std::collections::BTreeMap::new(),
             script_focus: None,
+            seen_comp: None,
         }
     }
     /// Whether this session's close rolled its edits back (the run ended
@@ -1102,7 +1106,7 @@ impl McpSession {
             assert_project(session, &host, &id)?;
         }
         if ["get_project_state", "get_timeline", "list_media"].contains(&name) {
-            let result = if name == "get_project_state" {
+            let mut result = if name == "get_project_state" {
                 views::project_state_at(
                     &host,
                     &id,
@@ -1121,6 +1125,14 @@ impl McpSession {
                 views::timeline(&host, &id, args)?
             };
             if name == "get_project_state" {
+                if args.get("compositionId").is_none() {
+                    let now = views::open_composition(&host, &id)?;
+                    if let Some(changed) = views::composition_change(self.seen_comp.as_ref(), &now)
+                    {
+                        result["compositionChanged"] = changed;
+                    }
+                    self.seen_comp = Some(now);
+                }
                 session.known_layers.extend(
                     result["layers"]
                         .as_array()

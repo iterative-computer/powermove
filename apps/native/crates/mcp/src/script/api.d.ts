@@ -62,7 +62,7 @@ declare namespace pm {
   }
 
   namespace project {
-    /** The open composition, its size, rate, duration, playhead, selection, markers and the project revision. */
+    /** The open composition, its size, rate, duration, playhead, selection, markers and the project revision (one counter for the whole project: it jumps when anything changes, in any composition). Without compositions.with, pm follows the open composition: if the person opens another while you work, the next read says so in compositionChanged. */
     function state(): Promise<ProjectState>;
     /** Lint: blank spans, layers that never show, offline media, clips past their media, clipping audio. Run before finishing. */
     function check(): Promise<ProjectCheck>;
@@ -444,9 +444,13 @@ interface TranscriptMatch { start: Seconds; end: Seconds; text: string; before: 
 /** A shot: from where it begins to the next; `time` is a representative moment. Flags and faces are null until the media index has them. */
 interface Shot { start: Seconds; end: Seconds; time: Seconds; frame: FrameHandle; flags: null; faces: null }
 interface ProjectState {
+  /** The project's revision: one counter for the whole project, never one composition's. Every value written to the project adds one, whoever writes it: your edits, the person's (a slider drag writes one per step, so hundreds), the app's. It only grows and can jump far between reads: a jump only means changes landed somewhere in the project, not that your composition changed. */
   revision: number;
   projectId: string;
+  /** The composition this pm works in: the open one, or the one compositions.with targets. Its id is the one pm.compositions.list() lists. */
   composition: { id: CompositionId; name: string; width: number; height: number; fps: number; duration: Seconds; background: string; workArea: [Seconds, Seconds] | null };
+  /** Set when the open composition changed since this session's last read (the person opened another tab, or a command did): which one it was and which it is now, in words. null otherwise. The script's result says it too. */
+  compositionChanged: string | null;
   playhead: Seconds;
   selection: LayerId[];
   layerCount: number;

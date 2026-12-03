@@ -582,7 +582,7 @@ fn replaced_document_retires_run_archives_authored_stage_and_allows_new_session(
     )
     .unwrap();
     assert_eq!(
-        s.dispatch("get_project_state", &json!({})).unwrap()["composition"]["name"],
+        s.dispatch("get_project_state", &json!({})).unwrap()["projectName"],
         "Replacement document"
     );
     s.dispatch("finish_session", &json!({"commit":true}))
