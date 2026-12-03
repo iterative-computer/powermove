@@ -35,6 +35,7 @@ pub const OPERATIONS: &[&str] = &[
     "set_composition",
     "add_composition",
     "duplicate_composition",
+    "rename_composition",
     "add_layer",
     "delete_layers",
     "reorder_layer",
@@ -910,6 +911,19 @@ fn plan_on(
                 }
                 .into()
             }
+            // One composition's own name (set_composition's name is the
+            // project's, as in v1).
+            "rename_composition" => {
+                let name = required(&c, "name")?;
+                CompCommand::Settings {
+                    comp_id: required(&c, "target")?,
+                    settings: pm_kernel::commands::comps::NewComp {
+                        name: Some(name),
+                        ..Default::default()
+                    },
+                }
+                .into()
+            }
             "duplicate_composition" => {
                 let id = text(&c, "id").unwrap_or_else(|| pm_kernel::new_id("C"));
                 data = json!({"id":id});
@@ -1490,6 +1504,7 @@ pub fn describe(c: &Value) -> String {
         "set_composition" => "Edit composition",
         "add_composition" => "New Composition",
         "duplicate_composition" => "Duplicate Composition",
+        "rename_composition" => "Rename Composition",
         "add_layer" => "Add layer",
         "delete_layers" => "Delete",
         "reorder_layer" => "Reorder layer",

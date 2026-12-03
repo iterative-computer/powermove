@@ -181,6 +181,14 @@ fn fillers_are_found_by_word_and_by_sound() {
     assert!(at(4.45).is_none(), "a hiss is not a filler: {found:?}");
     let drawn = at(6.5).expect("a drawn-out a");
     assert_eq!((drawn.by, drawn.word), ("sound", Some(4)));
+    // The same sound read as a number is a word, not a filler.
+    let mut counted = words.clone();
+    counted[4] = w("21", 6.3, 6.8);
+    let found = fillers(&counted, &gaps, &levels, &pcm, RATE);
+    assert!(
+        !found.iter().any(|f| f.start <= 6.5 && 6.5 <= f.end),
+        "{found:?}"
+    );
     // Words whose pitch moves are not fillers.
     assert!(at(3.45).is_none() && at(0.45).is_none(), "{found:?}");
 }

@@ -907,6 +907,10 @@ fn hum(pcm: &[f32], rate: f64, a: f64, b: f64) -> (f64, Option<f64>, f64) {
 }
 /// Fillers by the transcript's words and by sound. `pcm` is the 16 kHz
 /// mono sound the levels were read from.
+/// Short words a held hesitation is often written as.
+const HESITANT: &[&str] = &[
+    "a", "i", "the", "and", "so", "to", "er", "eh", "ah", "oh", "mm", "an", "but", "or",
+];
 pub fn fillers(
     words: &[Word],
     gaps: &[Gap],
@@ -938,9 +942,10 @@ pub fn fillers(
             continue;
         }
         // A short word drawn out on one level pitch: an "uh" written as
-        // "a" or "I", or a hesitation on "the".
+        // "a" or "I", or a hesitation on "the". Only the words a hesitation
+        // is heard as: never a number ("21") or a name drawn out.
         let d = w.end - w.start;
-        if k.chars().count() <= 3 && d >= 0.35 && !pcm.is_empty() {
+        if HESITANT.contains(&k.as_str()) && d >= 0.35 && !pcm.is_empty() {
             let (voiced, hz, wander) = hum(pcm, rate, w.start, w.end);
             if voiced >= 0.7 && wander <= 2. {
                 out.push(Filler {

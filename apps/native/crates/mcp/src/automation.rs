@@ -1334,9 +1334,17 @@ impl Automation {
                 }
                 // A library project keeps its source's path when it was
                 // recovered or brought in: it has no working file to save in
-                // place, so it hands off as an exported file, as one with
-                // no path does.
-                Err(e) if e.to_string().contains("Library saves") => {}
+                // place. It saves into the library (as Cmd-S does) and hands
+                // off as an exported file, as one with no path does.
+                Err(e) if e.to_string().contains("Library saves") => {
+                    let library = self.save_library(id).is_ok();
+                    if library {
+                        self.emit(id, "saved");
+                    }
+                    let mut out = self.export_project(id)?;
+                    out["savedInLibrary"] = json!(library);
+                    return Ok(out);
+                }
                 Err(e) => return Err(e),
             }
         }
@@ -1344,11 +1352,17 @@ impl Automation {
     }
 
     pub fn export_project(&mut self, id: &str) -> Result<Value> {
+        self.export_project_named(id, None)
+    }
+    /// The export, its file named `name` when given (else the project's).
+    pub fn export_project_named(&mut self, id: &str, name: Option<&str>) -> Result<Value> {
         let view = self.original_view(id)?;
         std::fs::create_dir_all(&self.exports)?;
         let identity = self.project_identity(id)?;
-        let name = identity["name"]
-            .as_str()
+        let name = name
+            .map(str::trim)
+            .filter(|n| !n.is_empty())
+            .or(identity["name"].as_str())
             .unwrap_or("Project")
             .chars()
             .map(|c| {

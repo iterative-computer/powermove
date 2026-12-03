@@ -237,6 +237,30 @@ pub fn generate(
                 target.name
             ))
         })?;
+        // The file's dialogue read, when one is kept: its words are aligned
+        // and on the measured sound, the same edges the cuts were made on,
+        // so captions keep sync across every cut (reading each kept piece
+        // again timed words a little differently at each piece's edges).
+        // A word counts in a piece when most of it plays there.
+        if let Some(reading) = crate::dialogue::kept_reading(&path, profile) {
+            let shown: Vec<CaptionWord> = reading
+                .words
+                .iter()
+                .filter(|w| {
+                    let len = (w.end - w.start).max(1e-6);
+                    w.end.min(end) - w.start.max(start) >= len / 2.
+                })
+                .map(|w| CaptionWord {
+                    text: w.text.trim().into(),
+                    start: w.start,
+                    end: w.end,
+                })
+                .filter(|w| !w.text.is_empty())
+                .collect();
+            heard.extend(map_words_to_composition(&shown, &clip));
+            progress((i as f64 + 1.) / targets.len() as f64);
+            continue;
+        }
         let total = targets.len() as f64;
         let report = progress.clone();
         let transcript = transcripts.transcribe(

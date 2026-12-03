@@ -74,7 +74,7 @@ pub fn catalog() -> &'static Value {
             if tool["name"] == "apply_commands" {
                 let description = tool["description"].as_str().unwrap();
                 tool["description"] = Value::String(format!(
-                    "{description} add_composition {{id?, name?, width?, height?, fps?, duration?, background?}} adds an empty composition (the open one's settings fill what is left out); duplicate_composition {{target, id?}} copies one with its layers; neither opens it: pass its id as compositionId to edit or export it. Use add_marker only when requested or when a few sparse structural cues would help. edit_vector accepts target, action, pathId, animatorId, time (composition seconds) and patch. Vector actions are {}. Use zero-based contour and segment indices and stable point IDs. Use set_property or replace_keyframes for Path and animator channels.", crate::vector_commands::ACTIONS
+                    "{description} add_composition {{id?, name?, width?, height?, fps?, duration?, background?}} adds an empty composition (the open one's settings fill what is left out); duplicate_composition {{target, id?}} copies one with its layers; neither opens it; rename_composition {{target, name}} names one composition (set_composition's name is the project's): pass its id as compositionId to edit or export it. Use add_marker only when requested or when a few sparse structural cues would help. edit_vector accepts target, action, pathId, animatorId, time (composition seconds) and patch. Vector actions are {}. Use zero-based contour and segment indices and stable point IDs. Use set_property or replace_keyframes for Path and animator channels.", crate::vector_commands::ACTIONS
                 ));
             }
             if tool["name"] == "render_frames" {
@@ -95,6 +95,7 @@ pub fn catalog() -> &'static Value {
         // which compositionId then targets.
         value["commandFields"]["add_composition"] = serde_json::json!(["type", "id", "name", "width", "height", "fps", "duration", "background"]);
         value["commandFields"]["duplicate_composition"] = serde_json::json!(["type", "target", "id"]);
+        value["commandFields"]["rename_composition"] = serde_json::json!(["type", "target", "name"]);
         // Native build tools extend the app subset beside the pinned contract.
         value["app"].as_array_mut().unwrap().extend([
             Value::String("panel_begin".into()),

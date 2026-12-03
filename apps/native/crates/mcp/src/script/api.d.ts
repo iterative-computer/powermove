@@ -39,7 +39,7 @@ declare namespace pm {
   /** Hand frames back with the script's result so you see them (at most 16 per script; bytes stay host-side behind opaque ids). */
   function show(...frames: readonly FrameHandle[]): void;
   /** Check the edit like an editor before delivery: flash frames, blank or offline spans, jump cuts (same footage, same framing), vertical captions outside the safe zone, cuts inside words (parallel transcription, skips music-only clips), rendered mix loudness (LUFS, true peak, LRA) and clipping, clips past their media; each problem with a frame to look at. Pass `transcript: false` to skip cut-in-word checks; failures are thrown rather than swallowed. */
-  function review(options?: { composition?: CompositionId; frames?: boolean; transcript?: boolean; rubric?: Rubric }): Promise<Review>;
+  function review(options?: { composition?: CompositionId; frames?: boolean; transcript?: boolean; loudness?: boolean; rubric?: Rubric }): Promise<Review>;
   /** Not yet built: run a named change set (its own Undo step, with its layers) inside a pass. */
   const change: NotYetBuilt<"pm.change(label, why, fn): named Undo steps inside a pass (w190 phase 3)">;
   /** Not yet built: this message's context pins (playhead, in/out range, selected clips, a point in the viewer). */
@@ -99,7 +99,7 @@ declare namespace pm {
     add(options?: CompositionOptions): Promise<CompositionId>;
     /** Copy a composition with its layers. Does not open it. */
     duplicate(id: CompositionId, newId?: string): Promise<CompositionId>;
-    /** Change the composition being worked on (size, rate, duration, background, work area, audio gain…). */
+    /** Change the composition being worked on (name, size, rate, duration, background, work area, audio gain…). name names this composition; the project keeps its title. */
     set(patch: CompositionPatch): Promise<void>;
     /** Run `fn` with a composition-scoped `pm` handle (safe under `Promise.all`): every read and edit through that handle (layers, captions, edits, looks, reviews) targets `id`, without opening it in the editor. Use the handle it passes, not the outer `pm`: the outer one stays on the open composition. */
     with<T>(id: CompositionId, fn: (pm: ScopedPm) => Promise<T> | T): Promise<T>;
@@ -300,7 +300,7 @@ declare namespace pm {
     function words(source: MediaSource, options?: WordsOptions): Promise<WordTuple[]>;
     /** Transcribe speech on this Mac (words with times). For a clip, times are composition seconds. Runs in parallel with other reads. */
     function transcribe(source: MediaSource, options?: { start?: Seconds; end?: Seconds; language?: string }): Promise<Transcript>;
-    /** Move a range onto whole sentences inside it (1 s of slack): it starts on the first sentence that starts in it and ends on the last that ends in it, with 0.12 s of air clear of neighbouring words. Choose reels and excerpts with it: start on a hook, end on a complete thought. */
+    /** Move a range onto whole sentences: it starts on the sentence its start falls in (a hook is never dropped) and ends on the last that ends in it (1 s of slack), with 0.12 s of air clear of neighbouring words. Choose reels and excerpts with it: start on a hook, end on a complete thought. */
     function snapToSentences(range: Span, words: readonly Word[]): Snapped;
     /** Lines of a file's or clip's transcript that match text or a pattern, with `context` lines around each (default 1). */
     function query(source: MediaSource, pattern: string | RegExp, options?: { context?: number }): Promise<TranscriptMatch[]>;
@@ -502,6 +502,8 @@ interface Review {
   findings: Finding[];
   /** Every join of the composition as heard (with `transcript`): check your own cuts with it. */
   joins: Join[];
+  /** Milliseconds per check (check, jumpCuts, captions, transcript, frames; loudness renders alongside them) and in total. Skip what you don't need: transcript: false, loudness: false, frames: false. */
+  took: Record<string, number>;
   /** `unmeasured` says why integratedLufs is null: no clip plays sound, or the rendered mix is silent. */
   /** target: the loudness checked against, from `targetFrom`: the rubric asked for, the target this composition's mix was set to (mixLoudness), or the default -16 LUFS. */
   loudness: { integratedLufs: number | null; deliveryLufs: number | null; truePeakDb: number | null; loudnessRangeLu: number | null; peakDb: number | null; unmeasured: string | null; target: number; targetFrom: "asked" | "mix" | "default" };
@@ -793,6 +795,7 @@ type Command = HandEditOption & (
   | { type: "remove_marker"; index: number }
   | { type: "add_composition"; id?: string; name?: string; width?: number; height?: number; fps?: number; duration?: Seconds; background?: Color }
   | { type: "duplicate_composition"; target: CompositionId; id?: string }
+  | { type: "rename_composition"; target: CompositionId; name: string }
   | { type: "add_captions"; id?: string; name?: string; cues?: readonly CueInput[]; text?: string; format?: "srt" | "vtt" | "auto"; offset?: Seconds; style?: CaptionStyleInput; language?: string; from?: Seconds; duration?: Seconds; index?: number; select?: boolean }
   | ({ type: "edit_captions"; target: LayerId } & (CaptionEdit | { op: "style"; style: CaptionStyleInput }))
   | { type: "edit_vector"; target: LayerId; action: VectorAction; pathId?: string; animatorId?: string; time?: Seconds; patch?: { [key: string]: Json } }

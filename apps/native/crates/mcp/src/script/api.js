@@ -281,10 +281,10 @@
     });
     return split.map((s) => ({ start: s[0].start, end: s[s.length - 1].end, text: s.map((w) => w.text.trim()).join(" "), words: s.length }));
   };
-  // A range moved onto whole sentences, inside it: it starts on the first
-  // sentence that starts in it and ends on the last that ends in it (1 s of
-  // slack either side), with 0.12 s of air kept clear of the neighbouring
-  // words; a range shorter than one sentence takes the nearest.
+  // A range moved onto whole sentences: it starts on the sentence its start
+  // falls in (the hook is never dropped) and ends on the last that ends in it
+  // (1 s of slack), with 0.12 s of air kept clear of the neighbouring words;
+  // a range shorter than one sentence takes the nearest.
   const snapSentences = (range, wlist) => {
     const pad = 0.12;
     const [a, b] = range;
@@ -292,7 +292,9 @@
     const ss = sentencesOf(wlist);
     if (!ss.length) fail("No words to snap to: transcribe the media first (pm.media.transcribe).");
     const nearest = (list, f) => list.reduce((best, s) => (f(s) < f(best) ? s : best));
-    const first = ss.find((s) => s.start >= a - 1) ?? nearest(ss, (s) => Math.abs(s.start - a));
+    // The sentence the chosen start falls in (or the next one, when it falls
+    // between sentences): a hook is never dropped.
+    const first = ss.find((s) => s.end > a + 1e-6) ?? nearest(ss, (s) => Math.abs(s.start - a));
     const later = ss.filter((s) => s.end > first.start);
     const last = later.filter((s) => s.end <= b + 1).pop() ?? nearest(later, (s) => Math.abs(s.end - b));
     const ws = [...wlist].sort((x, y) => x.start - y.start);
@@ -1386,9 +1388,17 @@
       const targetFrom = typeof o.rubric?.loudnessLufs === "number" ? "asked" : typeof mixed === "number" ? "mix" : "default";
       const rubric = { loudnessTolerance: 3, peakDb: -1, flashFrames: 3, ...(o.rubric ?? {}), loudnessLufs: o.rubric?.loudnessLufs ?? (typeof mixed === "number" ? mixed : -16) };
       const targetSays = { asked: "the target asked for", mix: "the target the mix was set to", default: "the usual target for online video (pass rubric.loudnessLufs for another)" }[targetFrom];
+      // Where the time goes (ms per check), so a slow review says why.
+      const took = {};
+      const started = Date.now();
+      let lap = started;
+      const mark = (name) => { const now = Date.now(); took[name] = (took[name] ?? 0) + now - lap; lap = now; };
       const t = call("get_timeline", { limit: 500 });
       const fps = t.fps ?? 30;
       const compDur = t.duration ?? 0;
+      // The mix renders while the other checks run (unless loudness: false).
+      const audible = t.strips.some((x) => x.assetId && x.visible !== false && (x.type === "audio" || x.embeddedAudio));
+      const mixRun = audible && o.loudness !== false ? measureMix({}).then((m) => { took.loudness = Date.now() - started; return m; }) : null;
       const findings = [];
       const add = (kind, message, time, layerId, measured, target) =>
         findings.push({ kind, message, time: time ?? null, layers: layerId ? [layerId] : [], measured: measured ?? null, target: target ?? null, frames: [] });
@@ -1403,6 +1413,7 @@
         const r = (i.ranges ?? [])[0];
         add(KIND[i.code] ?? "other", i.message ?? i.code ?? "", r ? r[0] : null, i.layerId ?? null);
       }
+      mark("check");
       const clips = t.strips.filter((x) => (x.type === "video" || x.type === "image") && x.visible !== false);
       for (const c of clips) {
         if (c.duration < rubric.flashFrames / fps) add("flash-frame", `${c.name} shows for ${Math.round(c.duration * fps)} frame(s) at ${c.from.toFixed(2)} s.`, c.from, c.id, Math.round(c.duration * fps), rubric.flashFrames);
@@ -1432,6 +1443,7 @@
           add("jump-cut", `Jump cut at ${b.from.toFixed(2)} s: ${a.name} to ${b.name} ${skip >= 0 ? `skips ${skip}` : `goes back ${-skip}`} s of the same footage at the same framing. If it is one continuous shot, punch in on every other piece (pm.timeline.tighten does) or cover the cut.`, b.from, b.id, skip, null);
         }
       }
+      mark("jumpCuts");
       // Captions in a vertical frame stay inside the platform safe zone
       // (clear of the top 12% and the bottom 25%, where the app's own text
       // and buttons sit).
@@ -1454,6 +1466,7 @@
           }
         }
       }
+      mark("captions");
       const sound = t.strips.filter((x) => x.assetId && x.visible !== false && (x.type === "audio" || x.embeddedAudio)).sort((a, b) => a.from - b.from);
       // Cuts inside words: transcribe in parallel, skip music-only clips, and
       // never silently swallow transcription failures into empty lists.
@@ -1511,7 +1524,9 @@
 
       }
       // Real rendered mix loudness (BS.1770 LUFS, true peak, LRA): never max-of-clips, never swallowed.
-      const mix = sound.length ? await measureMix({}) : { integratedLufs: null, truePeakDb: null, loudnessRangeLu: null, peakDb: null, clipping: false, note: null };
+      mark("transcript");
+      const mix = mixRun ? await mixRun : { integratedLufs: null, truePeakDb: null, loudnessRangeLu: null, peakDb: null, clipping: false, note: null };
+      lap = Date.now();
       // When nothing was measured, say why (w199): no clip plays sound, or
       // the rendered mix is silent.
       let unmeasured = null;
@@ -1541,19 +1556,23 @@
         add("clipping", `True peak reaches ${peakDb} dBTP (limit ${rubric.peakDb} dBTP).`, null, null, peakDb, rubric.peakDb);
       }
       if (o.frames !== false) {
+        lap = Date.now();
         const timed = findings.filter((f) => f.time !== null).slice(0, 4);
         if (timed.length) {
           const times = timed.flatMap((f) => [Math.max(0, f.time - 1 / fps), Math.max(0, f.time)]);
           const shot = await pm.look.frames(times, { width: 640 });
           timed.forEach((f, n) => { f.frames = [shot[2 * n], shot[2 * n + 1]].filter(Boolean); });
         }
+        mark("frames");
       }
+      took.total = Date.now() - started;
       return {
         ok: findings.length === 0,
         composition: currentCompId(),
         duration: compDur,
         findings,
         joins,
+        took,
         loudness: {
           integratedLufs: mix.integratedLufs,
           deliveryLufs,
@@ -1685,7 +1704,12 @@
         list: async () => compositions(),
         add: async (options) => needId((await one({ type: "add_composition", ...(options ?? {}) })).id ?? options?.id, "pm.compositions.add"),
         duplicate: async (id, newId) => needId((await one({ type: "duplicate_composition", target: id, ...(newId ? { id: newId } : {}) })).id ?? newId, "pm.compositions.duplicate"),
-        set: async (patch) => void (await one({ type: "set_composition", patch })),
+        set: async (patch) => {
+          // The name is this composition's (set_composition's is the project's).
+          const { name, ...rest } = patch ?? {};
+          if (name !== undefined) await one({ type: "rename_composition", target: currentCompId(), name: String(name) });
+          if (Object.keys(rest).length) await one({ type: "set_composition", patch: rest });
+        },
         with: async (id, fn) => {
           const checked = pm.ids.composition(id);
           return await fn(makePm(checked));

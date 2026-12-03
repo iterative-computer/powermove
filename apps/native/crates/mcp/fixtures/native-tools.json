@@ -1,8 +1,8 @@
 [
   {
     "name": "export_project",
-    "description": "Export a portable .pmv copy of the active project with its original media and render-required extensions. Returns the exported path and extension requirements.",
-    "inputSchema": {"type": "object", "additionalProperties": false, "properties": {}}
+    "description": "Export a portable .pmv copy of the active project with its original media and render-required extensions. name names the file (default: the project's name). Returns the exported path and extension requirements.",
+    "inputSchema": {"type": "object", "additionalProperties": false, "properties": {"name": {"type": "string", "minLength": 1, "maxLength": 100}}}
   },
   {
     "name": "list_commands",

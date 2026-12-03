@@ -1516,7 +1516,7 @@ impl McpSession {
                 })
             }
             "save_project" => host.save_project(&id),
-            "export_project" => host.export_project(&id),
+            "export_project" => host.export_project_named(&id, args["name"].as_str()),
             "apply_commands" | "edit_layer_strips" | "edit_video" | "edit_3d" => {
                 let expected = self.aero_revision.unwrap_or_else(|| {
                     session.transaction.as_ref().map_or(session.baseline, |t| t.revision)
