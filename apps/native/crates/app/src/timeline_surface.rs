@@ -2998,19 +2998,23 @@ impl TimelineSurface {
         cx.notify();
     }
     fn time_at(&self, x: f64) -> f64 {
-        // An open ghost's room stands for its join; what is after it, later.
-        let x = match self.opened_room() {
-            Some((join, room)) => {
-                let at = self.view.layer_column + (join - self.view.scroll_time) * self.view.pps;
-                if x >= at + room {
-                    x - room
-                } else {
-                    x.min(at)
+        self.time_mapper()(x)
+    }
+    /// [`Self::time_at`] as a value, for use while the gesture is borrowed.
+    fn time_mapper(&self) -> impl Fn(f64) -> f64 + use<> {
+        let (column, scroll, pps, opened) =
+            (self.view.layer_column, self.view.scroll_time, self.view.pps, self.opened_room());
+        move |x| {
+            // An open ghost's room stands for its join; what is after it, later.
+            let x = match opened {
+                Some((join, room)) => {
+                    let at = column + (join - scroll) * pps;
+                    if x >= at + room { x - room } else { x.min(at) }
                 }
-            }
-            None => x,
-        };
-        self.view.scroll_time + (x - self.view.layer_column) / self.view.pps
+                None => x,
+            };
+            scroll + (x - column) / pps
+        }
     }
     /// The panel x of `seconds`: after an open ghost's join, later by the
     /// room it opened (as the tracks and the ruler draw).
@@ -4744,6 +4748,7 @@ impl TimelineSurface {
             }
             _ => {}
         }
+        let time_at = self.time_mapper();
         match &mut self.gesture {
             Gesture::Dragging {
                 origin,
@@ -4952,7 +4957,7 @@ impl TimelineSurface {
                     let at = event.position - self.bounds.origin;
                     (f32::from(at.x) as f64, 0.)
                 };
-                let time = self.time_at(x);
+                let time = time_at(x);
                 let radius = pm_panel_timeline::snap::tolerances(false, self.view.pps).1;
                 // Only a move to another frame seeks: zoomed in, many moves
                 // land in one frame, and each seek is the viewer's command,

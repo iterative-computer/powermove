@@ -454,6 +454,21 @@ mod tests {
         assert_eq!(l.hit(l.width - 40., from + 2., &t), None);
     }
     #[test]
+    fn a_docked_band_sits_over_the_controls_and_takes_no_input() {
+        let t = Tokens::new(pm_design::Scheme::Dark, pm_design::Accessibility::default());
+        let plain = layout();
+        let mut docked = plain;
+        docked.height += 60.;
+        docked.dock = 60.;
+        let knob = |l: Layout| l.ops(None, &t).into_iter().find(|o| o.id == "zoom-knob").unwrap().bounds;
+        assert_eq!(knob(docked).y, knob(plain).y + 60., "the controls keep the bar's foot");
+        let ground = docked.ops(None, &t).into_iter().find(|o| o.id == "footer").unwrap().bounds;
+        assert_eq!((ground.y, ground.height), (docked.top, docked.height), "the band is bottom chrome");
+        let (from, _) = docked.time_thumb(&t).unwrap();
+        assert_eq!(docked.hit(from + 2., docked.top + 30., &t), None);
+        assert_eq!(docked.hit(from + 2., docked.top + 72., &t), Some(Part::Time));
+    }
+    #[test]
     fn a_narrow_layer_column_gives_up_the_zoom_slider() {
         let (mut l, t) = (
             layout(),
