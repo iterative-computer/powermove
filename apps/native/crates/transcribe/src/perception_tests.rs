@@ -1181,3 +1181,21 @@ fn a_cut_never_takes_a_words_release_and_the_join_says_so() {
     let clean = join(&side(1.7), &side(2.9));
     assert_eq!(clean["edgeInWord"]["out"], Value::Null, "{clean}");
 }
+
+/// w241 (replay of round 9's reels): "people are they", said in one breath.
+/// The kept word's release runs into the words the cut names, so the
+/// release rule steps aside: the edge is never moved onto running speech by
+/// it (it went to "are"'s start, -16.8 dBFS, instead of being held).
+#[test]
+fn a_release_that_runs_into_the_cut_words_moves_nothing() {
+    let pcm = sound(3., &[(1.0, 1.9, "voice")]);
+    let (levels, _, quiet) = read(&pcm);
+    let words = [w("people", 1.0, 1.4), w("are", 1.42, 1.6), w("they", 1.62, 1.9)];
+    let same = |t: f64| t;
+    let c = clip(&words, &levels, &quiet, &same);
+    match place_edge_within(&c, 1.39, true, Some(1.42), Some(1.4)) {
+        Placed::Snapped { word, .. } => assert!(!word.contains("release"), "{word}"),
+        Placed::Kept => panic!("an edge in running speech is never kept"),
+        _ => {}
+    }
+}

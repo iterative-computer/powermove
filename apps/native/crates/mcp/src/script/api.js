@@ -3565,12 +3565,13 @@
           // "uh, most", "people are they" and "but um" had only options that
           // took the neighbour): cut where they run together, with a short
           // crossfade; pm.cuts.apply listens and puts it back if a word
-          // comes out clipped.
+          // comes out clipped. It cuts through sound, so it is last and not
+          // `exact` (no lowest point backs it): a choice to make by ear.
           if (!options.some((x) => x.exact) && h?.edge !== "both") {
             const start = h?.edge === "start";
             const joint = h?.dip ? toSource(h.dip.at) : start ? (near.end + p.gone[0].start) / 2 : (p.gone[p.gone.length - 1].end + near.start) / 2;
             if (start ? p.b - joint > MIN_WORD_CUT / 2 : joint - p.a > MIN_WORD_CUT / 2) {
-              options.unshift({ take: `${p.text} only, keeping "${near.text}": cut where they run together, crossfaded ${Math.round(RUN_IN_FADE * 1000)} ms`, source: start ? [fmt(joint), fmt(p.b)] : [fmt(p.a), fmt(joint)], exact: true, fade: RUN_IN_FADE, fadeEdge: start ? "start" : "end", keeps: near.text,
+              options.push({ take: `${p.text} only, keeping "${near.text}": cut where they run together, crossfaded ${Math.round(RUN_IN_FADE * 1000)} ms`, source: start ? [fmt(joint), fmt(p.b)] : [fmt(p.a), fmt(joint)], fade: RUN_IN_FADE, fadeEdge: start ? "start" : "end", keeps: near.text,
                 asset: s.assetId, kind: p.kind, reason: p.reason, ...(p.text ? { words: p.text } : {}),
                 note: `no quiet between "${p.text}" and "${near.text}": a ${Math.round(RUN_IN_FADE * 1000)} ms crossfade where they run together; pm.cuts.apply listens to the join and puts the cut back if a word comes out clipped` });
             }

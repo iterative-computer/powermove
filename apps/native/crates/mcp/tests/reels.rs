@@ -1442,10 +1442,11 @@ fn a_held_filler_with_no_clean_edge_says_so_plainly() {
     let r = f.script(&words, "return await pm.timeline.tighten(pm.ids.layer(\"clip\"), { transcript: { words }, deadAir: false, cuts: [{ from: 2, to: 2, kind: \"filler\", reason: \"Okay\" }] });");
     let item = &r["review"][0];
     let options = item["options"].as_array().unwrap();
-    // w241: first, keeping "guess.": cut where they run together, crossfaded.
+    // w241: also, keeping "guess.": cut where they run together, crossfaded
+    // (last, and not `exact`: it cuts through sound).
     assert_eq!(options.len(), 2, "{r}");
-    assert!(options[0]["exact"] == true && options[0]["fade"] == 0.03 && options[0]["keeps"] == "guess." && options[0]["fadeEdge"] == "start", "{r}");
-    assert!(options[1]["note"].as_str().unwrap().contains("guess."), "{r}");
+    assert!(options[0]["note"].as_str().unwrap().contains("guess.") && options[0]["cut"].is_object(), "{r}");
+    assert!(options[1]["exact"].is_null() && options[1]["fade"] == 0.03 && options[1]["keeps"] == "guess." && options[1]["fadeEdge"] == "start", "{r}");
     let why = item["why"].as_str().unwrap();
     assert!(why.contains("No clean cut") && why.contains("1.6 dB louder") && why.contains("\"guess.\"") && why.contains("crossfaded"), "{why}");
 }

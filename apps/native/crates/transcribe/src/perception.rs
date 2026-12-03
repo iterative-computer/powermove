@@ -1851,23 +1851,33 @@ pub fn place_edge_within(
     // (w241: on the quiet of a "k"'s closure, it cut the burst after it):
     // it moves to the first frame past the word's measured sound, within
     // the words the cut names.
-    if out
+    // Where the kept word's release ends (composition seconds), when it ends
+    // before the words the cut names: an edge never sits before it. A
+    // release that runs into those words is words said in one breath, for
+    // the junction rules below.
+    let release_floor = if out
         && let Some(k) = kept
         && let Some((tail, w)) = clip.release_of(k)
-        && s < tail - 1e-6
         && s >= w.end - 0.04
     {
         let rate = ((clip.source)(clip.from + 1.) - (clip.source)(clip.from)).abs().max(1e-6);
-        let want = at + (tail - s) / rate;
+        let floor = at + (tail - s) / rate;
+        limit.is_none_or(|n| floor < n.max(at) - 1e-6).then_some((floor, w.text.trim().to_owned(), tail - w.end))
+    } else {
+        None
+    };
+    if let Some((floor, word, by)) = &release_floor
+        && s < (clip.source)(*floor) - 1e-6
+    {
         let frame = 1. / clip.fps;
-        let mut to = clip.from + ((want - clip.from) * clip.fps - 1e-6).ceil() * frame;
+        let mut to = clip.from + ((floor - clip.from) * clip.fps - 1e-6).ceil() * frame;
         if let Some(n) = limit {
             to = to.min(n.max(at));
         }
-        if to > at + 1e-6 && to <= clip.end + 1e-6 {
+        if to > at + 1e-6 && to <= clip.end + 1e-6 && clip.sounding((clip.source)(to)).is_none() {
             return Placed::Snapped {
                 to: r3(to),
-                word: format!("past the release of “{}” (its sound ends {:.2} s after its time)", w.text.trim(), tail - w.end),
+                word: format!("past the release of “{word}” (its sound ends {by:.2} s after its time)"),
             };
         }
     }
@@ -1898,7 +1908,7 @@ pub fn place_edge_within(
                 .iter()
                 .any(|w| spoken(w) && w.start + 0.02 < x && x < w.end - 0.02)
     };
-    frames.retain(|t| allowed(*t));
+    frames.retain(|t| allowed(*t) && release_floor.as_ref().is_none_or(|(floor, ..)| *t >= floor - 1e-6));
     frames.sort_by(|a, b| (a - at).abs().total_cmp(&(b - at).abs()));
     let quiet = |t: &f64| clip.quiet_at((clip.source)(*t));
     if let Some(&to) = frames
