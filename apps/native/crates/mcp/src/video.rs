@@ -633,12 +633,14 @@ pub fn cut_spans(
         }
         asked.push((a.max(from), b.min(end)));
     }
-    // Ranges under a frame apart are one cut.
+    // A cut or a kept piece under two frames would flash: ranges under two
+    // frames apart are one cut.
+    let least = 2. * frame;
     asked.sort_by(|x, y| x.0.total_cmp(&y.0));
     let mut near: Vec<(f64, f64)> = vec![];
     for (a, b) in asked {
         match near.last_mut() {
-            Some(last) if a < last.1 + frame - EPS => last.1 = last.1.max(b),
+            Some(last) if a < last.1 + least - EPS => last.1 = last.1.max(b),
             _ => near.push((a, b)),
         }
     }
@@ -658,17 +660,30 @@ pub fn cut_spans(
             quiet.push((start, b));
         }
     }
-    // Each kept piece a whole number of frames from where it starts.
+    // Each kept piece a whole number of frames from where it starts and at
+    // least two frames long; every cut at least two frames.
     let mut spans: Vec<(f64, f64)> = vec![];
     let mut kept = from;
     for (qa, qb) in quiet {
+        let b = if qb >= end - EPS { end } else { qb };
+        let frames = ((qa - kept) * fps - EPS).ceil().max(0.);
+        let sliver = qa > from + EPS && frames < 2.;
+        if sliver && !speaks(kept, qa) {
+            // Nothing is said in it: the sliver goes with the cut.
+            match spans.last_mut() {
+                Some(prev) => prev.1 = b,
+                None if b - from >= least - EPS => spans.push((from, b)),
+                None => continue,
+            }
+            kept = b;
+            continue;
+        }
         let a = if qa <= from + EPS {
             from
         } else {
-            kept + ((qa - kept) * fps - EPS).ceil().max(0.) / fps
+            kept + frames.max(if sliver { 2. } else { 0. }) / fps
         };
-        let b = if qb >= end - EPS { end } else { qb };
-        if b - a < frame / 2. {
+        if b - a < least - EPS {
             continue;
         }
         match spans.last_mut() {
@@ -677,17 +692,14 @@ pub fn cut_spans(
         }
         kept = b;
     }
-    if let Some(&(_, last)) = spans.last()
-        && last < end - EPS
+    // Under two frames left at the clip's end with nothing said goes with
+    // the last cut (never a cut of its own).
+    if let Some(last) = spans.last_mut()
+        && last.1 < end - EPS
+        && end - last.1 < least - EPS
+        && !speaks(last.1, end)
     {
-        let stop = last + ((end - last) * fps + EPS).floor() / fps;
-        if !speaks(stop, end) {
-            if stop <= last + EPS {
-                spans.last_mut().unwrap().1 = end;
-            } else if stop < end - EPS {
-                spans.push((stop, end));
-            }
-        }
+        last.1 = end;
     }
     Ok((spans, moved))
 }
@@ -1214,15 +1226,37 @@ mod cut_tests {
             vec![(2., 4.), (7., 7.5)]
         );
         // 1.01 starts at 1.033; the cut ends at 1.99 exactly, and the clip's
-        // last piece drops the part of a frame left at its end.
-        assert_eq!(spans(&[(1.01, 1.99)], &[]), vec![(1.033, 1.99), (9.99, 10.)]);
-        assert_eq!(spans(&[(0.02, 1.)], &[]), vec![(0.033, 1.)]);
+        // last piece keeps its part of a frame (never a 0.01 s cut of its own).
+        assert_eq!(spans(&[(1.01, 1.99)], &[]), vec![(1.033, 1.99)]);
+        // A one-frame piece before it would flash: it goes with the cut.
+        assert_eq!(spans(&[(0.02, 1.)], &[]), vec![(0., 1.)]);
         // A clip that ends between frames: a sliver under a frame left at
         // its end goes with the cut.
         let (cut, _) = cut_spans(&[(9., 9.98)], &[], 0., 9.99, 30.).unwrap();
         assert_eq!(cut, vec![(9., 9.99)]);
         // Under a frame once the piece before it is whole: nothing to cut.
         assert_eq!(spans(&[(5.001, 5.012)], &[]), vec![]);
+    }
+
+    /// No flash frames and no slivers: a piece under two frames with nothing
+    /// said goes with the cuts either side; one holding a word keeps two
+    /// frames; no cut is under two frames; a frame's part left at the clip's
+    /// end goes with the last cut.
+    #[test]
+    fn no_cut_or_kept_piece_is_under_two_frames() {
+        // 1.03 s of quiet between two cuts: under two frames, so one cut.
+        assert_eq!(spans(&[(1., 2.), (2.04, 3.)], &[]), vec![(1., 3.)]);
+        // A short word (25 ms) between two cuts keeps a two-frame piece.
+        let (cut, _) = cut_spans(&[(1., 2.)], &[(1.5, 1.525)], 0., 10., 30.).unwrap();
+        let cut: Vec<_> = cut
+            .into_iter()
+            .map(|(a, b)| (round3(a), round3(b)))
+            .collect();
+        assert_eq!(cut, vec![(1., 1.5), (1.567, 2.)]);
+        // A cut asked for 1.5 frames is not made.
+        assert_eq!(spans(&[(4., 4.05)], &[]), vec![]);
+        // 0.02 s left at the end of a 10 s clip goes with the cut.
+        assert_eq!(spans(&[(9., 9.98)], &[]), vec![(9., 10.)]);
     }
 
     /// A 0.10 s pause left between two cuts stays within a frame of 0.10 s

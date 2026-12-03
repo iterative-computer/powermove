@@ -153,13 +153,13 @@ declare namespace pm {
   namespace timeline {
     /** Lay takes end to end from `at` (default 0): each is a media asset from `in` to `out` (source seconds; default the whole file), fitted to the frame. gaps "close" (default) or seconds between takes. The composition grows to fit. Returns the clips in order. */
     function assemble(takes: readonly Take[], options?: { at?: Seconds; gaps?: "close" | Seconds }): Promise<LayerId[]>;
-    /** Remove composition-time ranges from the edit: the clip under each range is cut and everything after it closes up (one Undo). Describe every cut ({ start, end, kind, reason, words?, check? }, or kind/reason in options for them all): the person reviews them, keeps them or puts any one back. With transcript words (composition time), pause (and undescribed) ranges keep to where nobody speaks; filler, retake and aside ranges take their words, and no edge falls inside a word. */
+    /** Remove composition-time ranges from the edit: the clip under each range is cut and everything after it closes up (one Undo). Describe every cut ({ start, end, kind, reason, words?, check? }, or kind/reason in options for them all): the person reviews them, keeps them or puts any one back. With transcript words (composition time), pause (and undescribed) ranges keep to where nobody speaks; filler, retake and aside ranges take their words, and no edge falls inside a word. To clean up talking footage, use tighten (cuts by word index, dead air trimmed to about 0.10 s). */
     function cut(ranges: readonly CutRange[], options?: CutOptions): Promise<CutResult>;
     /** Split a clip at a composition time; returns the new tail clip. */
     function split(clip: LayerId, at: Seconds): Promise<LayerId>;
     /** Remove composition-time ranges from a clip and ripple what follows (one Undo), each described as in cut(ranges). An edge that would split a sounding word moves onto measured quiet (`snapped`) or its range is not cut (`held`, with the measurement). */
     function cut(clip: LayerId, ranges: readonly CutRange[], options?: CutOptions): Promise<CutResult>;
-    /** Tighten talking footage by words (one Undo). `cuts` name transcript words to drop by index (from..to inclusive, with a kind and a one-line reason); `pauses` name the word a pause follows and the air to `leave`. Without one, dead air of `deadAir` (1 s) or more comes down to `leave` (0.10 s inside a sentence, 0.15 s between); shorter pauses are the speaker's rhythm and stay. Every edge is placed on measured quiet (snapped at most 0.12 s); one it can't place safely comes back in `review` with the measurement. Jump cuts inside one shot get an alternating punch-in (110% about `focus`); pass `shots` (pm.media.shots starts) so real shot changes aren't jumps. Returns every cut with its kind, reason and words; each is recorded for the person's review (pm.cuts). Check the joins with pm.review(). */
+    /** The call for "clean this up" on talking footage: dead air, fillers, restarts, asides, by words (one Undo). `cuts` name transcript words to drop by index (from..to inclusive, with a kind and a one-line reason); `pauses` name the word a pause follows and the air to `leave`. Without one, dead air of `deadAir` (1 s) or more comes down to `leave` (0.10 s inside a sentence, 0.15 s between); shorter pauses are the speaker's rhythm and stay. Every edge is placed on measured quiet (snapped at most 0.12 s); one it can't place safely comes back in `review` with the measurement. Jump cuts inside one shot get an alternating punch-in (110% about `focus`); pass `shots` (pm.media.shots starts) so real shot changes aren't jumps. Returns every cut with its kind, reason and words; each is recorded for the person's review (pm.cuts). Check the joins with pm.review(). */
     function tighten(clip: LayerId, options?: TightenOptions): Promise<TightenResult>;
     /** Trim or extend a clip within its source: new composition start and/or end. */
     function trim(clip: LayerId, edges: { start?: Seconds; end?: Seconds }): Promise<void>;
@@ -592,8 +592,10 @@ interface CutResult {
   cutIds: CutId[];
   /** Edges moved (at most 0.12 s) onto measured quiet because they would have split a sounding word. */
   snapped: { range: [Seconds, Seconds]; edge: "start" | "end"; from: Seconds; to: Seconds; note: string }[];
-  /** Ranges not cut: an edge would split a sounding word and no quiet is within 0.12 s. Decide: move the edge to quietBefore/quietAfter, or keep the range. */
-  held: { range: [Seconds, Seconds]; edge: "start" | "end"; at: Seconds; sounding: string; db: number; quietBefore: Seconds | null; quietAfter: Seconds | null; note: string }[];
+  /** Ranges not cut: an edge would split a sounding word, no quiet is within 0.12 s and the words don't dip to -44 dBFS where they meet. Decide: move the edge to quietBefore/quietAfter, or keep the range. */
+  held: { range: [Seconds, Seconds]; edge: "start" | "end"; at: Seconds; sounding: string; db: number; quietBefore: Seconds | null; quietAfter: Seconds | null; note: string;
+    /** The same range in source seconds (stable across cuts), and in composition time now that every cut has closed up. */
+    source: [Seconds | null, Seconds | null]; atSource: Seconds | null; now: [Seconds, Seconds]; atNow: Seconds; quietNow: [Seconds | null, Seconds | null] }[];
 }
 /** What a recording holds around its words. Times are source seconds; word indices point into `words`. Levels are dBFS. */
 interface Dialogue {

@@ -159,6 +159,20 @@ impl pm_mcp::EngineHook for Heard {
             other_streams: 0,
         })
     }
+    fn mix_loudness(
+        &self,
+        _: &pm_mcp::media_tools::MixLoudnessRequest,
+    ) -> pm_mcp::Result<pm_mcp::media_tools::MixLoudness> {
+        Ok(pm_mcp::media_tools::MixLoudness {
+            integrated_lufs: Some(-16.),
+            loudness_range_lu: Some(5.),
+            true_peak_db: Some(-3.),
+            sample_peak_db: Some(-3.),
+            clipping: false,
+            master_gain: 1.,
+            errors: vec![],
+        })
+    }
     fn waveform(
         &self,
         r: &pm_mcp::media_tools::WaveformRequest,
@@ -559,4 +573,138 @@ fn review_keeps_vertical_captions_in_the_safe_zone() {
         "{r}"
     );
     assert_eq!(r["after"], json!([]), "{r}");
+}
+
+/// A cut gate that holds the range starting at 6 s (an edge in a sounding
+/// word) and passes the rest.
+struct Holds;
+impl pm_mcp::services::Speech for Holds {
+    fn transcribe(&self, _: &pm_mcp::services::FrozenProject, _: &Value) -> pm_mcp::Result<Value> {
+        Err(pm_mcp::Error::invalid("no transcription in this test"))
+    }
+    fn captions(
+        &self,
+        _: &pm_mcp::services::FrozenProject,
+        _: &Value,
+        _: u32,
+    ) -> pm_mcp::Result<Value> {
+        unreachable!()
+    }
+    fn words(
+        &self,
+        _: &pm_mcp::services::FrozenProject,
+        _: Option<&str>,
+        _: &str,
+    ) -> Option<Vec<(f64, f64)>> {
+        None
+    }
+    fn gate_cut(&self, _: &pm_mcp::services::FrozenProject, args: &Value) -> Option<Value> {
+        let (mut kept, mut held) = (vec![], vec![]);
+        for r in args["ranges"].as_array()? {
+            if (r[0].as_f64()? - 6.).abs() < 1e-6 {
+                held.push(json!({"range": r, "edge": "start", "at": 6.0, "sounding": "“word”", "db": -20.0,
+                    "quietBefore": 5.9, "quietAfter": 6.2, "note": "held for the test"}));
+            } else {
+                kept.push(r.clone());
+            }
+        }
+        Some(json!({"ranges": kept, "snapped": [], "held": held}))
+    }
+}
+
+/// A held range comes back in source seconds and in composition time after
+/// the other cuts closed up, not only as it was asked.
+#[test]
+fn held_ranges_come_back_in_current_and_source_times() {
+    let f = Fixture::new();
+    f.host.lock().unwrap().speech = Some(Arc::new(Holds));
+    let r = f.script(
+        &json!([]),
+        "const r = await pm.timeline.cut(pm.ids.layer(\"clip\"), [[2, 3], [6, 6.5], [8, 9]]);\nreturn { held: r.held, cuts: r.cuts };",
+    );
+    assert_eq!(r["cuts"], 2, "{r}");
+    let h = &r["held"][0];
+    let pair = |v: &Value| (num(&v[0]), num(&v[1]));
+    assert_eq!(pair(&h["range"]), (6., 6.5), "{r}");
+    assert_eq!(
+        pair(&h["now"]),
+        (5., 5.5),
+        "after the 1 s cut before it: {r}"
+    );
+    assert_eq!(pair(&h["source"]), (6.5, 7.), "{r}");
+    assert_eq!(num(&h["atNow"]), 5.);
+    assert_eq!(pair(&h["quietNow"]), (4.9, 5.2));
+}
+
+/// A transcript that answers for the asset (source seconds), and an empty
+/// join reading.
+struct Transcript(Value);
+impl pm_mcp::services::Speech for Transcript {
+    fn transcribe(
+        &self,
+        _: &pm_mcp::services::FrozenProject,
+        args: &Value,
+    ) -> pm_mcp::Result<Value> {
+        if args["perceive"] == "joins" {
+            return Ok(json!({"joins": []}));
+        }
+        let words: Vec<Value> = self
+            .0
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|w| json!([w["text"], w["start"], w["end"]]))
+            .collect();
+        Ok(
+            json!({"status":"done","language":"en","segments":[{"start":0.0,"end":12.0,"text":"talk","words":words}]}),
+        )
+    }
+    fn captions(
+        &self,
+        _: &pm_mcp::services::FrozenProject,
+        _: &Value,
+        _: u32,
+    ) -> pm_mcp::Result<Value> {
+        unreachable!()
+    }
+    fn words(
+        &self,
+        _: &pm_mcp::services::FrozenProject,
+        _: Option<&str>,
+        _: &str,
+    ) -> Option<Vec<(f64, f64)>> {
+        None
+    }
+}
+
+/// Review's cut-in-word check believes the audio over a word's time: a cut
+/// inside "talk."'s stretched timing but where the voice has stopped is
+/// fine; one inside "really" while it sounds is a finding.
+#[test]
+fn review_trusts_measured_quiet_over_word_times() {
+    let review = |range: &str| {
+        let (words, heard) = rough();
+        let f = measured(heard);
+        f.host.lock().unwrap().speech = Some(Arc::new(Transcript(words.clone())));
+        let mut s = f.session();
+        ok(s.call("apply_commands", json!({"commands":[{"type":"set_content","target":"clip","patch":{"embeddedAudio":true}}]})));
+        ok(s.call("finish_session", json!({"commit":true})));
+        f.script(
+            &words,
+            &format!("await pm.timeline.cut(pm.ids.layer(\"clip\"), [{range}]);\n\
+                      return (await pm.review({{ frames: false }})).findings.filter((f) => f.kind === \"cut-in-word\").map((f) => f.message);"),
+        )
+    };
+    // Source 2.5–3.5: inside "talk."'s timing (to 3.70), after its voice (2.30).
+    assert_eq!(review("[2.0, 3.0]"), json!([]));
+    // Source 5.0–5.1: inside "really" while it sounds.
+    let found = review("[4.5, 4.6]");
+    assert!(
+        found
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m.as_str().unwrap().contains("really")),
+        "{found}"
+    );
 }

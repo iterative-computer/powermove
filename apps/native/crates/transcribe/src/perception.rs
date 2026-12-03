@@ -18,6 +18,11 @@ pub const HOLE_GAP: f64 = 1.;
 pub const SNAP_LIMIT: f64 = 0.12;
 /// How far either side a held edge's nearest quiet is looked for.
 pub const REACH: f64 = 0.75;
+/// Words said in one breath: the cut goes at the deepest step within this
+/// many seconds of their junction...
+pub const DIP_REACH: f64 = 0.05;
+/// ...when it is this quiet or quieter (dBFS RMS).
+pub const DIP_DB: f64 = -44.;
 /// Phrases said again within this many seconds and words are restarts.
 pub const RESTART_WITHIN_SECONDS: f64 = 12.;
 pub const RESTART_WITHIN_WORDS: usize = 12;
@@ -931,13 +936,40 @@ impl Clip<'_> {
         {
             return Some(format!("“{}”", w.text.trim()));
         }
+        if let Some((_, words)) = self.junction(s) {
+            return Some(format!("{words} where they run together"));
+        }
         (self.levels.db_at(self.levels.index(s)) >= self.sound_db)
             .then(|| "sound at speaking level no word explains".to_owned())
+    }
+    /// The nearest junction of two spoken words that touch or nearly touch
+    /// (under 0.1 s apart), within `SNAP_LIMIT` of a source moment: its
+    /// middle, and the two words.
+    pub fn junction(&self, s: f64) -> Option<(f64, String)> {
+        let mut spoken_words: Vec<&Word> = self.words.iter().filter(|w| spoken(w)).collect();
+        spoken_words.sort_by(|a, b| a.start.total_cmp(&b.start));
+        spoken_words
+            .windows(2)
+            .filter(|p| p[1].start - p[0].end < 0.1)
+            .map(|p| ((p[0].end + p[1].start) / 2., p))
+            .filter(|(j, _)| (j - s).abs() <= SNAP_LIMIT + 1e-6)
+            .min_by(|a, b| (a.0 - s).abs().total_cmp(&(b.0 - s).abs()))
+            .map(|(j, p)| {
+                (
+                    j,
+                    format!("“{}” and “{}”", p[0].text.trim(), p[1].text.trim()),
+                )
+            })
     }
 }
 /// The gate on one cut edge (composition seconds).
 pub fn place_edge(clip: &Clip, at: f64) -> Placed {
     let s = (clip.source)(at);
+    // The media's first or last moment is always a clean edge.
+    let half = clip.levels.step / 2.;
+    if s <= half || (!clip.levels.rms.is_empty() && s >= clip.levels.duration() - half) {
+        return Placed::Kept;
+    }
     let Some(word) = clip.sounding(s) else {
         return Placed::Kept;
     };
@@ -957,6 +989,25 @@ pub fn place_edge(clip: &Clip, at: f64) -> Placed {
         .find(|t| (*t - at).abs() <= SNAP_LIMIT + 1e-6 && quiet(t))
     {
         return Placed::Snapped { to: r3(to), word };
+    }
+    // Words said in one breath have no quiet between them: cut at the
+    // deepest frame within `DIP_REACH` of their junction if it dips to
+    // `DIP_DB` or below.
+    if let Some((j, words)) = clip.junction(s) {
+        let dip = frames
+            .iter()
+            .copied()
+            .filter(|t| ((clip.source)(*t) - j).abs() <= DIP_REACH + 1e-6)
+            .map(|t| (t, clip.levels.db_at(clip.levels.index((clip.source)(t)))))
+            .min_by(|a, b| a.1.total_cmp(&b.1));
+        if let Some((t, db)) = dip
+            && db <= DIP_DB
+        {
+            return Placed::Snapped {
+                to: r3(t),
+                word: format!("the dip between {words} ({db:.1} dBFS)"),
+            };
+        }
     }
     let before = frames
         .iter()
