@@ -867,7 +867,10 @@
       for (const c of set.lock ? [] : cues) {
         const mid = (c.start + c.end) / 2;
         const piece = pf.find((p) => p.from <= mid + 1e-3 && p.end > mid - 1e-3);
-        const keep = piece ? [...piece.insets, ...piece.faces] : [];
+        // In a mostly clear lower band (set.lowerOnly, w247) only a face
+        // moves a cue, and only within the safe zone's lower half (never
+        // over the head).
+        const keep = piece ? (set.lowerOnly ? piece.faces : [...piece.insets, ...piece.faces]) : [];
         // Only a face or inset the band runs into, not one it sits just under.
         if (!keep.length || !bandHits(bandRect(st, W, H), keep, H, 0.01)) continue;
         // Never onto a face (w245: a cue moved onto the speaker's mouth): the
@@ -877,6 +880,7 @@
         for (let k = 1; k <= 80; k++) {
           for (const s of [1, -1]) {
             const r = bandRect(st, W, H, s * k * H * 0.01);
+            if (set.lowerOnly && (r.y0 + r.y1) / 2 < (lo + hi) / 2) continue;
             if (r.y0 >= lo - 1 && r.y1 <= hi + 1 && !bandHits(r, [...keep, ...faces], H)) clearAt.push(Math.round(s * k * H * 0.01));
           }
         }
@@ -1000,6 +1004,48 @@
       }
       return cands.sort((x, y) => (Math.round(x.covered / 0.25) - Math.round(y.covered / 0.25)) || (Math.abs(x.dy) - Math.abs(y.dy)) || (pref === "upper" ? x.dy - y.dy : y.dy - x.dy))[0] ?? { dy: 0, covered: null };
     };
+    // The lower band clear of faces and insets for most of the captions
+    // (w247: no stretch of the safe zone cleared every face and inset of a
+    // walking speaker, so cues hopped to the top band whenever a face came
+    // into the lower one; both models' reel 3 had captions over the head):
+    // the band in the lower half of the safe zone under the fewest seconds of
+    // faces, then of insets, nearest the style's own place, kept for the
+    // whole set (else per layer) when it is clear for at least
+    // LOWER_MOSTLY_CLEAR of the cue time. Null when no lower band is.
+    const LOWER_MOSTLY_CLEAR = 0.6;
+    const mostlyClearLower = (facts, W, H, lo, hi) => {
+      const seconds = (f, dy, kind) => f.cues.reduce((m, c) => {
+        const mid = (c.start + c.end) / 2;
+        const piece = f.pf.find((q) => q.from <= mid + 1e-3 && q.end > mid - 1e-3);
+        const keep = piece ? (kind === "faces" ? piece.faces : [...piece.faces, ...piece.insets]) : [];
+        return m + (keep.length && bandHits(bandRect(f.st, W, H, dy), keep, H, 0.01) ? c.end - c.start : 0);
+      }, 0);
+      const total = (f) => f.cues.reduce((m, c) => m + c.end - c.start, 0);
+      const lower = (f) => {
+        const out = [];
+        for (let k = -80; k <= 80; k++) {
+          const dy = Math.round(k * H * 0.01);
+          const r = bandRect(f.st, W, H, dy);
+          if (r.y0 < lo - 1 || r.y1 > hi + 1 || (r.y0 + r.y1) / 2 < (lo + hi) / 2) continue;
+          out.push(dy);
+        }
+        return out;
+      };
+      const score = (dy, fs) => fs.map((f) => ({ faces: seconds(f, dy, "faces"), all: seconds(f, dy, "all"), of: total(f) }));
+      const ok = (sc) => sc.every((x) => x.of <= 0 || 1 - x.all / x.of >= LOWER_MOSTLY_CLEAR);
+      const rank = (a, b) => (a.sc.reduce((n, x) => n + x.faces, 0) - b.sc.reduce((n, x) => n + x.faces, 0)) || (a.sc.reduce((n, x) => n + x.all, 0) - b.sc.reduce((n, x) => n + x.all, 0)) || (Math.abs(a.dy) - Math.abs(b.dy));
+      // One band for the set, when one is mostly clear in every layer.
+      const set = lower(facts[0]).map((dy) => ({ dy, sc: score(dy, facts) })).filter((x) => ok(x.sc)).sort(rank)[0];
+      if (set) return { shared: true, dy: facts.map(() => set.dy), clearFor: set.sc.map((x) => (x.of > 0 ? Number((1 - x.all / x.of).toFixed(2)) : 1)) };
+      const dy = [], clearFor = [];
+      for (const f of facts) {
+        const own = lower(f).map((d) => ({ dy: d, sc: score(d, [f]) })).filter((x) => ok(x.sc)).sort(rank)[0];
+        if (!own) return null;
+        dy.push(own.dy);
+        clearFor.push(own.sc[0].of > 0 ? Number((1 - own.sc[0].all / own.sc[0].of).toFixed(2)) : 1);
+      }
+      return { shared: false, dy, clearFor };
+    };
     // A captions layer's placement asked for (band, lock), kept per layer
     // so a restyle or a re-flow keeps it.
     const placeKey = (layer) => `__captions_place:${layer}`;
@@ -1022,15 +1068,17 @@
       const [lo, hi] = safeZone(W, H);
       const askedTop = isObj(band) ? (band.y <= 1 ? band.y * H : band.y) : null;
       const clear = band === "upper" ? null : clearBands(facts, W, H, lo, hi, askedTop);
-      const best = clear ? { dy: clear.dy[0], covered: 0 } : chooseBand(facts, band);
+      // No clear stretch: the lower band clear for most of the captions (w247).
+      const lowerMost = !clear && band === "lower" ? mostlyClearLower(facts, W, H, lo, hi) : null;
+      const best = clear ? { dy: clear.dy[0], covered: 0 } : lowerMost ? { dy: lowerMost.dy[0], covered: null } : chooseBand(facts, band);
       const offsetY = Math.round((st.offsetY ?? 0) + best.dy);
       if (offsetY !== (st.offsetY ?? 0)) await one({ type: "edit_captions", target: layer, op: "style", style: { offsetY } });
-      const set = { baseY: H / 2, lock: o.lock === true, band };
+      const set = { baseY: H / 2, lock: o.lock === true, band, ...(lowerMost && o.lock !== true ? { lowerOnly: true } : {}) };
       safeStateSet(placeKey(layer), set);
       const placed = await placeCuesByFace(layer, set);
       const r = bandRect({ ...st, offsetY }, W, H);
       return { layer, band: [Math.round(r.y0), Math.round(r.y1)], placed: `one band at ${Math.round(r.y0)}–${Math.round(r.y1)} px (${Math.round((100 * r.y0) / H)}–${Math.round((100 * r.y1) / H)}% of the height)${set.lock ? ", locked: every cue stays there" : ""}`,
-        locked: set.lock, ...(best.covered !== null ? { covered: best.covered } : {}), ...(clear ? { clear: true, clearance: clear.clearance[0], ...(askedTop !== null && Math.abs(r.y0 - askedTop) > 1 ? { askedMoved: `the band asked at ${Math.round(askedTop)} px would cross a face or inset: it sits at ${Math.round(r.y0)} px, the nearest clear place` } : {}) } : {}), movedCues: placed.moved, ...(placed.over.length ? { over: placed.over } : {}) };
+        locked: set.lock, ...(best.covered !== null ? { covered: best.covered } : {}), ...(lowerMost ? { lowerBand: { clearFor: lowerMost.clearFor[0], note: "No stretch clears every face and inset: the lower band clear of them for most of the captions, where a cue meeting a face moves within the safe zone's lower half." } } : {}), ...(clear ? { clear: true, clearance: clear.clearance[0], ...(askedTop !== null && Math.abs(r.y0 - askedTop) > 1 ? { askedMoved: `the band asked at ${Math.round(askedTop)} px would cross a face or inset: it sits at ${Math.round(r.y0)} px, the nearest clear place` } : {}) } : {}), movedCues: placed.moved, ...(placed.over.length ? { over: placed.over } : {}) };
     };
     // Places a captions layer's band clear of the faces and insets in the
     // footage, inside the frame's safe zone (w232: captions sat on the chin
@@ -2580,6 +2628,21 @@
         // 1.8 s of air played): cut again as they were on a put-back.
         const besides = [];
         let removed = 0, duration = 0, at = null;
+        // A sliver of a piece left either side of it (w247: a settled filler
+        // left 3 frames of air between it and a pause cut, a flash frame)
+        // goes with it when no word plays in it, so the cut meets the cut
+        // beside it and is cut as one with it.
+        {
+          const fpsNow = call("get_timeline", { limit: 1 }).fps ?? 30;
+          const spoken = (await dialogueWords(asset).catch(() => [])).map((w, k) => wordOf(w, k)).filter((w) => String(w.text).trim());
+          const wordIn = (x, y) => spoken.some((w) => (w.start + w.end) / 2 > x && (w.start + w.end) / 2 < y);
+          for (const p of parts) {
+            const sp = p.host.speed ?? 1, out = p.host.sourceOut ?? p.host.sourceIn + p.host.duration * sp;
+            const sliver = (x, y) => y - x > 1e-3 && (y - x) / sp < SLIVER_FRAMES / fpsNow && !wordIn(x, y);
+            if (sliver(p.host.sourceIn, p.a)) p.a = p.host.sourceIn;
+            if (sliver(p.b, out)) p.b = out;
+          }
+        }
         // Latest first, so the earlier parts' times hold.
         for (const p of [...parts].sort((x, y) => y.host.from - x.host.from)) {
           let host = p.host, lo = p.a, hi = p.b;
@@ -2722,6 +2785,9 @@
     const DOWNSTREAM_JOINS = 2;
     // The crossfade across a held filler cut where it runs into a word kept (s).
     const RUN_IN_FADE = 0.03;
+    // A piece shorter than this many frames left between two cuts flashes
+    // (review's flash frames are under 3): an applied cut takes it along.
+    const SLIVER_FRAMES = 4;
     // The asset's words as the dialogue read gives them (aligned, brought
     // to the measured sound, with the words its holes held): the same edges
     // and indices as pm.media.understand(…, { dialogue: true }).dialogue.words,
@@ -5023,13 +5089,10 @@
     const rankJoin = (j) => {
       const heard = j.listen?.verdict;
       const clean = heard === "clean";
-      const room = j.audio?.room;
-      const noisyRoom = !!room && typeof room.db === "number" && typeof room.speechDb === "number" && room.speechDb - room.db < NOISY_ROOM_DB;
       const db = (x) => Number((String(x).match(/([\d.]+) dB/) ?? [])[1] ?? 0);
       const rankOf = (x) => {
         if (/^heard: /.test(x)) return /clipped|both sides|come out as|still plays/.test(x) ? "blocking" : "listen";
         if (/cuts into|plays “|on both sides/.test(x)) return clean ? "info" : "blocking";
-        if (/splits a breath/.test(x) && noisyRoom) return "info";
         if (/splits a breath|a click|stops abruptly/.test(x)) return clean ? "info" : "listen";
         if (/louder|quieter|room tone steps/.test(x)) return db(x) >= ROOM_LISTEN_DB ? "listen" : "info";
         return "info";
@@ -5342,10 +5405,13 @@
             // else the nearest clear place to it (never onto a face).
             const askedTop = isObj(o.captions?.band) && typeof o.captions.band.y === "number" ? (o.captions.band.y <= 1 ? o.captions.band.y * H : o.captions.band.y) : null;
             const clear = avoid && (askedTop !== null || o.captions?.band === undefined || o.captions?.band === "lower") ? clearBands(facts.map((f) => ({ ...f, st: styled(f) })), W, H, lo, hi, askedTop) : null;
-            const patchOf = (f) => ({ ...basePatch, offsetY: Math.round((own.offsetY ?? 0) + (clear ? clear.dy[facts.indexOf(f)] : best.dy)) });
+            // No clear stretch: the lower band clear for most of the captions
+            // (w247), kept there; a cue meeting a face moves within the lower half.
+            const lowerMost = !clear && avoid && (o.captions?.band === undefined || o.captions?.band === "lower") ? mostlyClearLower(facts.map((f) => ({ ...f, st: styled(f) })), W, H, lo, hi) : null;
+            const patchOf = (f) => ({ ...basePatch, offsetY: Math.round((own.offsetY ?? 0) + (clear ? clear.dy[facts.indexOf(f)] : lowerMost ? lowerMost.dy[facts.indexOf(f)] : best.dy)) });
             const bandOf = (f) => bandRect({ ...f.st, ...patchOf(f) }, W, H);
             const pct = (y) => Math.round((100 * y) / H);
-            const whereOf = (f) => { const b = bandOf(f); return `${clear && !clear.shared ? "this reel's own band" : "one band for the set"} at ${Math.round(b.y0)}–${Math.round(b.y1)} px (${pct(b.y0)}–${pct(b.y1)}% of the height)${clear ? `, clear of every face and inset read in ${clear.shared ? "the reels" : "it"}` : ""}`; };
+            const whereOf = (f) => { const b = bandOf(f); return `${(clear && !clear.shared) || (lowerMost && !lowerMost.shared) ? "this reel's own band" : "one band for the set"} at ${Math.round(b.y0)}–${Math.round(b.y1)} px (${pct(b.y0)}–${pct(b.y1)}% of the height)${clear ? `, clear of every face and inset read in ${clear.shared ? "the reels" : "it"}` : lowerMost ? `, the lower band, clear of faces and insets for ${Math.round(100 * lowerMost.clearFor[facts.indexOf(f)])}% of the captions (a cue meeting a face moves within the safe zone's lower half)` : ""}`; };
             for (const f of facts) {
               const patch = patchOf(f), band = bandOf(f), where = whereOf(f);
               const res = await pm.compositions.with(f.r.composition, async (p) => {
@@ -5353,7 +5419,7 @@
                 if (Object.entries(patch).some(([k, v]) => stNow[k] !== v)) await p.captions.style(f.r.captions.layer, patch);
                 // From the middle of the frame (w242: a base left elsewhere
                 // put the drawn band away from the one placed names).
-                const set = { baseY: H / 2, lock: o.captions?.lock === true || !avoid || !!clear, band: o.captions?.band ?? "lower" };
+                const set = { baseY: H / 2, lock: o.captions?.lock === true || !avoid || !!clear, band: o.captions?.band ?? "lower", ...(lowerMost && o.captions?.lock !== true ? { lowerOnly: true } : {}) };
                 const placed = await p[INTERNAL].placeCuesByFace(f.r.captions.layer, set);
                 p[INTERNAL].keepPlacement(set, f.r.captions.layer);
                 // The placement on a frame (w238): where a cue moved, else
@@ -5378,7 +5444,8 @@
                 fit: { ...(f.r.captions.fit ?? {}), size, ...(f.st.size > size + 1e-6 ? { shrunk: true, was: f.st.size } : {}) },
                 ...(res.moved.length ? { movedCues: res.moved } : {}),
                 ...(res.over.length ? { over: res.over, note: `${res.over.length} cue${res.over.length === 1 ? "" : "s"} play over a face or inset with no clear band in the safe zone (over): check the frame and move them by hand.` } : {}),
-                shared: { size, sameBand: !clear || clear.shared, from: null, covered: clear ? Number(overSeconds.toFixed(2)) : best.covered, of: Number(total.toFixed(2)), ...(facesIn || insetsIn ? {} : { note: "No face or inset found in this reel's pieces." }) },
+                ...(lowerMost ? { lowerBand: { clearFor: lowerMost.clearFor[facts.indexOf(f)] } } : {}),
+                shared: { size, sameBand: lowerMost ? lowerMost.shared : !clear || clear.shared, from: null, covered: clear ? Number(overSeconds.toFixed(2)) : best.covered, of: Number(total.toFixed(2)), ...(facesIn || insetsIn ? {} : { note: "No face or inset found in this reel's pieces." }) },
                 ...(res.frame ? { frame: res.frame.label } : {}) };
               if (res.frame) shown.push(res.frame);
             }
@@ -5719,7 +5786,8 @@
           // The reel reviewed with listening, its own fixes made, and what
           // is left said (w247).
           async function checkReel(p, i) {
-            const fixed = [];
+            const fixed = [], unfixed = [];
+            let touched = false;
             const look = async () => {
               try { return await p.review({ listen: true, frames: false, cards: false, loudness: false, compact: false }); } catch (e) { return { error: String(e?.message ?? e).replace(/^.*?Error: /, "") }; }
             };
@@ -5754,26 +5822,33 @@
                   ? (side === "out" ? [{ outEdge: 0.04 }, { outEdge: 0.08 }] : side === "in" ? [{ inEdge: -0.04 }, { inEdge: -0.08 }] : [])
                   : [{ outEdge: -0.05 }, { inEdge: 0.05 }, { outEdge: -0.1 }, { inEdge: 0.1 }];
                 const was = [...c.source];
+                const said = (t) => Object.entries(t).map(([k, x]) => `${k} ${x > 0 ? "+" : ""}${x}`).join(", ");
                 let done = null;
+                const heardAs = [];
                 for (const t of tries) {
+                  touched = true;
                   try {
                     await p.cuts.adjust(c.id, t);
                     const r2 = await p.review({ joins: [c.id], cards: false });
                     const h = r2.joins?.[0]?.listen?.verdict ?? null;
-                    if (h === "clean") { done = { ...t, heard: h }; break; }
+                    if (h === "clean") { done = t; break; }
+                    heardAs.push(`${said(t)}: ${h ?? "not heard"}`);
                     await p.cuts.adjust(c.id, { outAt: was[0], inAt: was[1] });
-                  } catch { /* the next try */ }
+                  } catch (e) { heardAs.push(`${said(t)}: ${String(e?.message ?? e).replace(/^.*?Error: /, "").slice(0, 80)}`); }
                 }
-                if (done) fixed.push({ kind: "heard-join", at: Number(j.at.toFixed(2)), cut: c.id, was: v, did: `${Object.entries(done).filter(([k]) => k !== "heard").map(([k, x]) => `${k} ${x > 0 ? "+" : ""}${x}`).join(", ")} s, heard clean` });
+                if (done) fixed.push({ kind: "heard-join", at: Number(j.at.toFixed(2)), cut: c.id, was: v, did: `${said(done)} s, heard clean` });
+                else if (heardAs.length) unfixed.push({ at: Number(j.at.toFixed(2)), cut: c.id, heard: v, tried: heardAs });
               }
             }
-            if (fixed.length) rev = await look();
+            // Heard again whenever it tried anything: what it reports is the
+            // reel as it is now.
+            if (fixed.length || touched) rev = await look();
             if (rev.error) return { review: { ok: null, verdict: `Not reviewed after its fixes: ${rev.error}`, findings: [] }, fixed };
             // Each finding once, short: a join's problems at that join.
             const said = (f) => ({ kind: f.kind, rank: f.rank, at: typeof f.at === "number" ? Number(f.at.toFixed(2)) : null, message: String(f.message).slice(0, 260) });
             const findings = rev.findings.filter((f) => f.kind !== "loudness").map(said);
             const listenJoins = (rev.joins ?? []).filter((j) => j.rank === "listen").length;
-            return { fixed, review: { ok: rev.ok, verdict: rev.verdict, blocking: rev.blocking, ...(rev.joinRanks ? { joinRanks: rev.joinRanks } : {}), findings,
+            return { fixed, review: { ok: rev.ok, verdict: rev.verdict, blocking: rev.blocking, ...(rev.joinRanks ? { joinRanks: rev.joinRanks } : {}), findings, ...(unfixed.length ? { tried: unfixed } : {}),
               ...(findings.length || listenJoins ? { note: `What reels.make couldn't fix itself, as pm.review({ listen: true }) finds it now: ${findings.filter((f) => f.rank === "blocking").length} blocking, ${findings.filter((f) => f.rank !== "blocking").length + listenJoins} worth a listen. Fix those, or say why they stay.` } : {}) } };
           }
         },

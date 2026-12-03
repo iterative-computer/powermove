@@ -4284,3 +4284,76 @@ fn a_breath_cut_says_where_the_breath_is_and_which_edge_to_move() {
         assert_eq!(j["breath"]["noisy"].is_string(), speech_over < 24., "{r}");
     }
 }
+
+/// Vertical footage of a speaker who walks up to the camera: the face high
+/// in the early piece and large and low in the late one, a guest's inset in
+/// the lower right throughout.
+struct WalkingUp;
+impl pm_mcp::EngineHook for WalkingUp {
+    fn capture(&self, _: &pm_mcp::CaptureRequest) -> pm_mcp::Result<Value> {
+        unreachable!()
+    }
+    fn resolve_media(&self, r: &pm_mcp::services::MediaRequest) -> pm_mcp::Result<pm_mcp::media_tools::MediaSource> {
+        PieceFaces.resolve_media(r)
+    }
+    fn probe(&self, r: &pm_mcp::services::MediaRequest, m: &pm_mcp::media_tools::MediaSource) -> pm_mcp::Result<pm_mcp::media_tools::Probe> {
+        PieceFaces.probe(r, m)
+    }
+    fn insets(&self, _: &pm_mcp::media_tools::FrameRequest) -> pm_mcp::Result<Vec<[f64; 4]>> {
+        Ok(vec![[0.55, 0.7, 0.95, 0.95]])
+    }
+    fn faces(&self, r: &pm_mcp::media_tools::FrameRequest) -> pm_mcp::Result<Vec<[f64; 4]>> {
+        let late = r.frames.first().is_some_and(|f| f.source > 4.3);
+        Ok(vec![if late { [0.25, 0.45, 0.75, 0.62] } else { [0.25, 0.05, 0.75, 0.2] }])
+    }
+}
+
+/// w247: no stretch of the safe zone clears every face and inset (the face
+/// comes down into the lower band in one short piece), so the captions keep
+/// the lower band that is clear for most of them; the cue over the low face
+/// never hops above the head into the upper half.
+#[test]
+fn captions_keep_the_lower_band_clear_for_most_of_the_reel() {
+    let f = Fixture::new();
+    f.host.lock().unwrap().engine = Some(Arc::new(WalkingUp));
+    let r = f.script(
+        &talk(),
+        "await pm.timeline.tighten(pm.ids.layer(\"clip\"), { transcript: { words }, deadAir: false, minPiece: false, punchIn: false, audio: false, cuts: [{ from: 6, to: 8, kind: \"retake\", reason: \"retake\" }] });\n\
+         const pieces = await pm.layers.list({ type: \"video\" });\n\
+         const late = pieces.find((p) => p.sourceIn > 4)!;\n\
+         const cap = await pm.captions.add([{ start: 0.6, end: 3.0, text: \"Do you know\" }, { start: late.start + 0.2, end: late.start + 1, text: \"asking people.\" }], { style: \"pop\" });\n\
+         return await pm.captions.place(cap) as unknown as Json;",
+    );
+    let (y0, y1) = (num(&r["band"][0]), num(&r["band"][1]));
+    assert!(r["lowerBand"]["clearFor"].as_f64().unwrap_or(0.) >= 0.6, "{r}");
+    // The safe zone is 12–75% of 1920 px: its lower half from 835 px.
+    assert!((y0 + y1) / 2. >= 835., "the lower half: {r}");
+    // In composition pixels (the 16:9 picture fits 420–1500 px): clear of
+    // the early face (to 636) and the inset (from 1176).
+    assert!(y0 >= 636. && y1 <= 1176., "{r}");
+    for m in r["movedCues"].as_array().unwrap() {
+        assert!(num(&m["by"]) + (y0 + y1) / 2. >= 835., "a cue moved over the head: {r}");
+    }
+}
+
+/// w247: an applied cut that would leave a sliver of a piece (under 4
+/// frames, no word in it) between itself and the cut beside it takes the
+/// sliver along and is cut as one with that cut: no flash frame.
+#[test]
+fn an_applied_cut_takes_a_wordless_sliver_beside_another_cut() {
+    let f = self_check(false, "clean");
+    let r = f.script(
+        &talk(),
+        "await pm.timeline.cut(pm.ids.layer(\"clip\"), [{ start: 2.0, end: 2.4, kind: \"pause\", reason: \"air\", exact: true }]);\n\
+         const a = await pm.cuts.apply({ source: [2.95, 3.3], exact: true, asset: pm.ids.media(\"a\"), kind: \"pause\", reason: \"more air\", take: \"air\" });\n\
+         const pieces = (await pm.layers.list({ type: \"video\" })).map((x) => ({ start: x.start, end: x.end }));\n\
+         return { a, pieces, cuts: (await pm.cuts.list()).map((c) => c.source) };",
+    );
+    assert_eq!(r["a"]["applied"], true, "{r}");
+    for p in r["pieces"].as_array().unwrap() {
+        assert!(num(&p["end"]) - num(&p["start"]) >= 3. / 30. - 1e-6, "a flash piece is left: {r}");
+    }
+    let cuts = r["cuts"].as_array().unwrap();
+    assert_eq!(cuts.len(), 1, "one cut where the two meet: {r}");
+    assert!((num(&cuts[0][0]) - 2.5).abs() < 0.02 && (num(&cuts[0][1]) - 3.3).abs() < 0.02, "{r}");
+}
