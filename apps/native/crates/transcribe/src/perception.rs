@@ -32,6 +32,14 @@ pub const DIP_DB: f64 = -44.;
 pub const DIP_WINDOW: f64 = 0.01;
 pub const DIP_BELOW_DB: f64 = 6.;
 pub const DIP_SIDE: f64 = 0.1;
+/// A tight join needs sound at most this far over speaking level within
+/// `DIP_NEAR` of the cut (its quietest 10 ms): otherwise the voice carries
+/// on through the cut (a filler run into the next word's soft onset), and
+/// the cut is held instead.
+pub const DIP_NEAR_SOUND_DB: f64 = 2.;
+pub const DIP_NEAR: f64 = 0.025;
+/// A dip this close to the lowest point is as low (see `deepest_dip`).
+pub const DIP_PLATEAU_DB: f64 = 2.;
 pub const JOIN_FADE: f64 = 0.004;
 /// The rate of the sound `Clip::pcm` reads.
 pub const PCM_RATE: f64 = 16000.;
@@ -1096,7 +1104,7 @@ fn deepest_dip(
     zones: &[(f64, f64)],
     frames: &[f64],
     out: bool,
-) -> Option<(f64, f64, f64)> {
+) -> Option<(f64, f64, f64, f64)> {
     let read = clip.pcm?;
     let lo = zones.iter().map(|z| z.0).fold(f64::INFINITY, f64::min);
     let hi = zones.iter().map(|z| z.1).fold(f64::NEG_INFINITY, f64::max);
@@ -1138,11 +1146,18 @@ fn deepest_dip(
             .flat_map(|z| at(z.0)..=at(z.1))
             .collect()
     };
-    let (c, dip) = candidates
+    let levels: Vec<(isize, f64)> = candidates
         .into_iter()
         .filter(|c| *c - half >= 0 && ((*c + half) as usize) <= n)
         .filter_map(|c| Some((c, window(c)?)))
-        .min_by(|a, b| a.1.total_cmp(&b.1))?;
+        .collect();
+    let lowest = levels.iter().map(|x| x.1).reduce(f64::min)?;
+    // On a flat low stretch (a word's soft tail running into a soft onset,
+    // an "s"), the end of it farthest from the kept word: the edge in, the
+    // earliest point within `DIP_PLATEAU_DB` of the lowest; the edge out,
+    // the latest.
+    let flat = levels.iter().filter(|x| x.1 <= lowest + DIP_PLATEAU_DB);
+    let (c, dip) = if out { flat.max_by_key(|x| x.0) } else { flat.min_by_key(|x| x.0) }.copied()?;
     let side = (DIP_SIDE * PCM_RATE).round() as isize;
     // The speech either side: its loudest window (a closure or a soft
     // start right by the dip is not the word's level).
@@ -1156,6 +1171,13 @@ fn deepest_dip(
     let before = loudest(c - half - side, c - half)?;
     let after = loudest(c + half, c + half + side)?;
     let below = (before - dip).min(after - dip);
+    // The quietest 10 ms within `DIP_NEAR` of the dip.
+    let reach = ((DIP_NEAR - DIP_WINDOW / 2.) * PCM_RATE).round() as isize;
+    let near = (c - reach..=c + reach)
+        .step_by(16)
+        .filter(|x| *x - half >= 0 && ((*x + half) as usize) <= n)
+        .filter_map(|x| window(x))
+        .fold(dip, f64::min);
     // An in edge goes on the nearest zero crossing (within half the window).
     let mut cut = c;
     if !out {
@@ -1175,7 +1197,7 @@ fn deepest_dip(
     } else {
         comp(start + cut as f64 / PCM_RATE)
     };
-    Some((t, dip, below))
+    Some((t, dip, below, near))
 }
 /// The local room tone sits at least this far under the local speech…
 pub const ROOM_UNDER_DB: f64 = 10.;
@@ -1262,10 +1284,19 @@ pub const NAMED_SLACK: f64 = 0.02;
 /// word it was asked to take.
 pub fn place_edge_within(clip: &Clip, at: f64, out: bool, limit: Option<f64>) -> Placed {
     let s = (clip.source)(at);
-    // Composition seconds the edge may reach toward the cut's words.
+    // Composition seconds the edge may reach toward the cut's words: up to
+    // their first start (out) or last end (in), or past it only through
+    // sound under speaking level (a word timed onto its neighbour's tail or
+    // onto quiet plays nothing there).
+    let unheard = |x: f64, y: f64| {
+        let (x, y) = ((clip.source)(x.min(y)), (clip.source)(x.max(y)));
+        !clip.levels.rms.is_empty()
+            && (clip.levels.index(x.max(0.))..=clip.levels.index(y.max(0.)))
+                .all(|i| clip.levels.db_at(i) < clip.sound_db)
+    };
     let allowed = |t: f64| match limit {
-        Some(n) if out => t <= n.max(at) + NAMED_SLACK + 1e-6,
-        Some(n) => t >= n.min(at) - NAMED_SLACK - 1e-6,
+        Some(n) if out => t <= n.max(at) + NAMED_SLACK + 1e-6 || unheard(n.max(at), t),
+        Some(n) => t >= n.min(at) - NAMED_SLACK - 1e-6 || unheard(t, n.min(at)),
         None => true,
     };
     // The media's first or last moment is always a clean edge.
@@ -1345,7 +1376,8 @@ pub fn place_edge_within(clip: &Clip, at: f64, out: bool, limit: Option<f64>) ->
         named = clip.junction(s).map(|(_, words)| format!("between {words}"));
         keep = if out { (a, f64::INFINITY) } else { (f64::NEG_INFINITY, b) };
     }
-    // The words the cut names stay inside it.
+    // The words the cut names stay inside it (a tight join is always in
+    // sound, so never past them).
     if let Some(n) = limit {
         let n = (clip.source)(n);
         keep = if out {
@@ -1362,8 +1394,9 @@ pub fn place_edge_within(clip: &Clip, at: f64, out: bool, limit: Option<f64>) ->
         .collect();
     let lowest = deepest_dip(clip, &zones, &frames, out)
         .filter(|(t, ..)| *t >= clip.from - 1e-6 && *t <= clip.end + 1e-6);
-    if let Some((t, dip, below)) = lowest
+    if let Some((t, dip, below, near)) = lowest
         && below >= DIP_BELOW_DB
+        && near <= clip.sound_db + DIP_NEAR_SOUND_DB
     {
         let place = named.unwrap_or_else(|| format!("by {word}"));
         return Placed::Tight {
@@ -1388,7 +1421,7 @@ pub fn place_edge_within(clip: &Clip, at: f64, out: bool, limit: Option<f64>) ->
         db: r2(clip.levels.db_at(clip.levels.index(s))),
         quiet_before: before.map(r3),
         quiet_after: after.map(r3),
-        dip: lowest.map(|(t, d, b)| ((t * 1e6).round() / 1e6, r1(d), r1(b))),
+        dip: lowest.map(|(t, d, b, _)| ((t * 1e6).round() / 1e6, r1(d), r1(b))),
     }
 }
 

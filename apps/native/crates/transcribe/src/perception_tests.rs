@@ -765,6 +765,16 @@ fn an_edge_never_moves_past_the_words_its_cut_names() {
         Placed::Held { quiet_after, .. } => assert!(quiet_after.is_some_and(|t| t > 1.56), "{quiet_after:?}"),
         Placed::Kept => panic!("an edge in sounding words is never kept"),
     }
+    // A named word timed onto the quiet after "crazy" plays nothing there:
+    // the edge may snap past its start onto that quiet.
+    let pcm = sound(3., &[(1.0, 1.5, "voice")]);
+    let (levels, _, quiet) = read(&pcm);
+    let words = [w("crazy", 1.0, 1.5), w("um", 1.5, 1.56)];
+    let c = clip(&words, &levels, &quiet, &same);
+    match place_edge_within(&c, 1.49, true, Some(1.5)) {
+        Placed::Snapped { to, .. } => assert!(to > 1.5 && to < 1.6, "{to}"),
+        other => panic!("{other:?}"),
+    }
 }
 
 /// A breath is a run over the room but under speaking level that no word

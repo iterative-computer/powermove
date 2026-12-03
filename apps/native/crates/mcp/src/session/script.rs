@@ -2908,15 +2908,16 @@ mod tests {
             json!({"script":"return (pm.result.last() as { name: string }).name;"}),
         );
         assert_eq!(result(&again)["value"], "IMG_6254", "{again}");
-        // Ending the session clears it.
+        // The next session of the run still reads it (w222: each agent turn
+        // is a new session).
         session.finish(true).unwrap();
         let started = session.call(
             "start_session",
             json!({"prompt":"Next","access":"project","context":"project"}),
         );
         assert_eq!(started["isError"], false, "{started}");
-        let after = session.call(script::TOOL, json!({"script":"return pm.result.last() ?? null;"}));
-        assert_eq!(result(&after)["value"], Value::Null, "{after}");
+        let after = session.call(script::TOOL, json!({"script":"return (pm.result.last() as { name: string }).name;"}));
+        assert_eq!(result(&after)["value"], "IMG_6254", "{after}");
     }
 
     /// The engine a test measures with: a speech recording at −19.3 LUFS whose
