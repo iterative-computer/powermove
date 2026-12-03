@@ -30,9 +30,15 @@ const STRETCH: f64 = 0.6;
 const GAP: f64 = 0.6;
 /// Context either side of a word read again from its own recording.
 const CONTEXT: f64 = 0.3;
-/// Verdicts of joins heard in this process, by what was heard (the window's
-/// sound and the words expected in it); the last 512.
-static HEARD: std::sync::Mutex<Vec<(u64, Value)>> = std::sync::Mutex::new(Vec::new());
+/// A window's words heard before (by the window's sound, the words expected
+/// in it and [`HEARING`]), kept in the profile's media cache so the same
+/// audio gets the same verdict in every review and every session (w233: joins
+/// nobody touched flipped clean and clipped between reviews).
+const HEARING: &str = "listen-3";
+/// Words heard this near the composition's start (seconds) have little sound
+/// before them: the ear alone doesn't call one clipped there (w233: "today"
+/// at 0.63 s was heard "hegos" at three different edges).
+pub const START_CONTEXT: f64 = 1.;
 
 /// A clip whose words can be expected: its media and timing.
 pub struct Piece<'a> {
@@ -121,16 +127,20 @@ fn render(
             &resolver,
         )
         .map_err(|e| e.to_string())?;
-        let mut mixer = pm_audio::Mixer::new(
-            pm_audio::MixFormat::stereo(MIX),
-            published.snapshot.document.clone(),
-            Arc::new(graph),
-            pm_eval::Evaluator::new(),
-            cache.clone(),
-        );
+        let graph = Arc::new(graph);
         spans
             .iter()
             .map(|&(a, b)| {
+                // Each window from a mixer of its own, so its samples depend
+                // on the composition alone, never on the window rendered
+                // before it.
+                let mut mixer = pm_audio::Mixer::new(
+                    pm_audio::MixFormat::stereo(MIX),
+                    published.snapshot.document.clone(),
+                    graph.clone(),
+                    pm_eval::Evaluator::new(),
+                    cache.clone(),
+                );
                 let (first, end) = (
                     (a * f64::from(MIX)).round() as i64,
                     (b * f64::from(MIX)).round() as i64,
@@ -206,60 +216,64 @@ pub fn joins(
     let render_ms = ms(lap);
     // A join heard before, with the same sound around it and the same words
     // expected, keeps its verdict: a later review hears only what changed
-    // (w227: every pass took about 11 s).
-    let keys: Vec<u64> = windows
+    // (w227: every pass took about 11 s), and the same audio always gets the
+    // same verdict (w233). The sound is keyed at 16-bit depth, so a
+    // difference no one can hear doesn't make a new verdict.
+    let store = crate::media::cache_root(profile).join("listen");
+    let keys: Vec<String> = windows
         .iter()
         .zip(&sound)
         .zip(joins.iter())
         .map(|((&(a, b), pcm), join)| {
-            use std::hash::{Hash, Hasher};
-            let mut h = std::collections::hash_map::DefaultHasher::new();
+            let mut h = blake3::Hasher::new();
+            h.update(HEARING.as_bytes());
             for x in pcm {
-                x.to_bits().hash(&mut h);
+                h.update(&((x.clamp(-1., 1.) * 32767.).round() as i16).to_le_bytes());
             }
-            ((join["at"].as_f64().unwrap_or(0.) - a) * 1000.)
-                .round()
-                .to_bits()
-                .hash(&mut h);
+            let ms = |t: f64| ((t * 1000.).round() as i64).to_le_bytes();
+            h.update(&ms(join["at"].as_f64().unwrap_or(0.) - a));
             for w in played.iter().filter(|w| w.said.start < b && w.said.end > a) {
-                w.said.text.hash(&mut h);
-                ((w.said.start - a) * 1000.).round().to_bits().hash(&mut h);
-                ((w.said.kept) * 1000.).round().to_bits().hash(&mut h);
+                h.update(w.said.text.as_bytes());
+                h.update(&ms(w.said.start - a));
+                h.update(&ms(w.said.end - a));
+                h.update(&ms(w.said.kept));
             }
-            h.finish()
+            h.update(join["audio"]["breaths"].to_string().as_bytes());
+            h.update(join["audio"]["clicks"].to_string().as_bytes());
+            h.finalize().to_hex()[..32].to_owned()
         })
         .collect();
-    let cached: Vec<Option<Value>> = {
-        let heard = HEARD.lock().unwrap_or_else(|e| e.into_inner());
-        keys.iter()
-            .map(|k| heard.iter().find(|(x, _)| x == k).map(|(_, v)| v.clone()))
-            .collect()
-    };
+    let cached: Vec<Option<Value>> = keys
+        .iter()
+        .map(|k| {
+            std::fs::read(store.join(format!("{k}.json")))
+                .ok()
+                .and_then(|b| serde_json::from_slice(&b).ok())
+        })
+        .collect();
     let reused = cached.iter().filter(|c| c.is_some()).count();
-    // One job: every window not heard before, a little silence between.
+    // Each window not heard before is heard on its own, with a little
+    // silence either side: what a window hears never depends on the other
+    // windows of the review (one job for all of them chunked them
+    // differently whenever any join changed).
     let lap = Instant::now();
     let gap = vec![0f32; (GAP * RATE) as usize];
-    let mut batch = vec![];
-    let mut offsets = vec![f64::NAN; sound.len()];
+    let mut heard_by: Vec<Vec<Word>> = vec![vec![]; sound.len()];
     for (k, s) in sound.iter().enumerate() {
         if cached[k].is_some() {
             continue;
         }
-        batch.extend_from_slice(&gap);
-        offsets[k] = batch.len() as f64 / RATE;
-        batch.extend_from_slice(s);
-    }
-    batch.extend_from_slice(&gap);
-    let heard_all = if reused == joins.len() {
-        vec![]
-    } else {
-        match transcription::hear(batch, Arc::new(AtomicBool::new(false))) {
-            Ok(w) => w,
+        let mut one = Vec::with_capacity(s.len() + 2 * gap.len());
+        one.extend_from_slice(&gap);
+        one.extend_from_slice(s);
+        one.extend_from_slice(&gap);
+        match transcription::hear(one, Arc::new(AtomicBool::new(false))) {
+            Ok(w) => heard_by[k] = w,
             Err(e) => {
                 return json!({"joins": joins.len(), "error": format!("Listening needs the speech model: {e}")});
             }
         }
-    };
+    }
     let hear_ms = ms(lap);
     let lap = Instant::now();
     let aligner = transcription::word_aligner();
@@ -271,16 +285,16 @@ pub fn joins(
             None => {
                 let at = join["at"].as_f64().unwrap_or(0.) - a;
                 let len = sound[k].len() as f64 / RATE;
-                let mut heard: Vec<Word> = heard_all
+                let mut heard: Vec<Word> = heard_by[k]
                     .iter()
                     .filter(|w| {
-                        let mid = (w.start + w.end) / 2. - offsets[k];
+                        let mid = (w.start + w.end) / 2. - GAP;
                         (-0.05..len + 0.05).contains(&mid)
                     })
                     .map(|w| Word {
                         text: w.text.clone(),
-                        start: (w.start - offsets[k]).max(0.),
-                        end: (w.end - offsets[k]).min(len),
+                        start: (w.start - GAP).max(0.),
+                        end: (w.end - GAP).min(len),
                         confidence: w.confidence,
                     })
                     .collect();
@@ -387,18 +401,47 @@ pub fn joins(
                     v["secondEar"] = l::second_ear(&expected, at, &second);
                 }
                 v["discontinuity"] = l::discontinuity(&sound[k], at);
-                let mut heard = HEARD.lock().unwrap_or_else(|e| e.into_inner());
-                if heard.len() >= 512 {
-                    heard.remove(0);
+                if std::fs::create_dir_all(&store).is_ok() {
+                    let path = store.join(format!("{}.json", keys[k]));
+                    let tmp = path.with_extension("tmp");
+                    if std::fs::write(&tmp, v.to_string()).is_ok() {
+                        let _ = std::fs::rename(&tmp, &path);
+                    }
                 }
-                heard.push((keys[k], v.clone()));
                 v
             }
         };
         v["window"] = json!([r2(a), r2(b)]);
         // One verdict per join (w231): the ear, the second ear, the levels
         // and the words, each said, with whether they agree.
-        let ear = v["verdict"].as_str().unwrap_or("clean").to_owned();
+        let mut ear = v["verdict"].as_str().unwrap_or("clean").to_owned();
+        // A word in the composition's first second has little sound before
+        // it to be heard against: the ear alone doesn't call it clipped (the
+        // second ear or the levels must say so too).
+        if let Some(word) = ear.strip_prefix("clipped:").map(str::to_owned) {
+            let early = played.iter().any(|w| {
+                w.said.start < START_CONTEXT
+                    && w.said.end > a
+                    && w.said.start < b
+                    && p::token(&w.said.text) == p::token(&word)
+            });
+            let side = ["out", "in"]
+                .into_iter()
+                .find(|s| p::token(v["secondEar"][s]["word"].as_str().unwrap_or("")) == p::token(&word));
+            let second = side.and_then(|s| v["secondEar"][s]["verdict"].as_str()).unwrap_or("unheard");
+            if early {
+                if matches!(second, "part" | "missing") {
+                    v["confidence"] = json!(v["confidence"].as_f64().unwrap_or(0.6).min(0.5));
+                } else {
+                    v["unsure"] = json!(format!(
+                        "{ear}: by the ear alone, {} s from the composition's start, where it hears too little before the word; the second ear hears it {second}",
+                        r2(played.iter().find(|w| p::token(&w.said.text) == p::token(&word)).map_or(0., |w| w.said.start))
+                    ));
+                    v["confidence"] = json!(0.35);
+                    ear = "clean".to_owned();
+                }
+            }
+        }
         // A join cut at a dip or on the same word sits in sound by design:
         // the levels don't judge it.
         let tight = join["tight"].is_object();
