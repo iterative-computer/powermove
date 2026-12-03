@@ -1230,6 +1230,7 @@ impl PanelMirror {
         feedback: &PanelFeedback,
         theme: Option<&(String, pm_design::Scheme)>,
         theme_revision: u64,
+        custom_css: Option<&str>,
         fonts: &[PageFace],
     ) {
         if !self.theme_applied
@@ -1239,6 +1240,9 @@ impl PanelMirror {
                 .page
                 .send_native_style(css, *scheme, Some(theme_revision))
                 .is_ok();
+            if let Some(custom) = custom_css {
+                let _ = self.page.send_custom_css(Some(custom));
+            }
         }
         if !fonts.is_empty() {
             let _ = self.page.add_fonts(fonts);
@@ -1453,6 +1457,7 @@ struct PanelRenderers {
     canvases: CanvasCache,
     fonts: BTreeMap<String, PageFace>,
     theme: Option<(String, pm_design::Scheme)>,
+    custom_css: Option<String>,
     snapshots: PanelSnapshotState,
 }
 
@@ -1715,6 +1720,55 @@ impl MacDomHost {
             "snapshot_revision": revision,
             "scheme": if scheme == pm_design::Scheme::Dark { "dark" } else { "light" },
         }))
+    }
+
+    fn send_custom_css(&self, css: Option<&str>) -> Result<()> {
+        let normalized = css.map(str::trim).filter(|s| !s.is_empty());
+        let res = self.shared.send(serde_json::json!({
+            "kind": "custom_css",
+            "css": normalized.unwrap_or(""),
+        }));
+        if self.shared.ready.get() {
+            let escaped =
+                serde_json::to_string(normalized.unwrap_or("")).unwrap_or_else(|_| "\"\"".into());
+            let script = format!(
+                "(()=>{{const c={escaped};const apply=(d)=>{{if(!d||!d.head)return;let e=d.getElementById('pm-agent-custom-css');if(!c){{if(e)e.remove();return;}}if(!e){{e=d.createElement('style');e.id='pm-agent-custom-css';d.head.appendChild(e);}}if(e.textContent!==c)e.textContent=c;}};apply(document);}})()"
+            );
+            let ns = NSString::from_str(&script);
+            unsafe {
+                self.web.evaluateJavaScript_completionHandler(&ns, None);
+            }
+            for child in self.child_web_views() {
+                unsafe {
+                    child.evaluateJavaScript_completionHandler(&ns, None);
+                }
+            }
+        }
+        res
+    }
+
+    /// Injects or removes `<style id="pm-agent-custom-css">` across this page,
+    /// its modal sheets, and all live panel renderers.
+    pub fn set_custom_css(&mut self, css: Option<&str>) {
+        let normalized = css
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        if let Some(renderers) = self.renderers.as_mut() {
+            if renderers.custom_css != normalized {
+                renderers.snapshots.theme += 1;
+                renderers.snapshots.invalidate();
+                renderers.custom_css = normalized.clone();
+            }
+            for mirror in renderers
+                .views
+                .values_mut()
+                .chain(renderers.warm.panes().map(|(_, pane)| pane))
+            {
+                let _ = mirror.page.send_custom_css(normalized.as_deref());
+            }
+        }
+        let _ = self.send_custom_css(normalized.as_deref());
     }
     pub fn web_view(&self) -> &WKWebView {
         &self.web
@@ -1997,6 +2051,7 @@ impl MacDomHost {
             canvases: CanvasCache::default(),
             fonts: BTreeMap::new(),
             theme: None,
+            custom_css: None,
             snapshots: PanelSnapshotState::new(snapshots),
         });
     }
@@ -2306,6 +2361,7 @@ impl MacDomHost {
                 &renderers.feedback,
                 renderers.theme.as_ref(),
                 renderers.snapshots.theme,
+                renderers.custom_css.as_deref(),
                 &fonts,
             );
             mirror.page.load();
@@ -2325,6 +2381,7 @@ impl MacDomHost {
                 &renderers.feedback,
                 renderers.theme.as_ref(),
                 renderers.snapshots.theme,
+                renderers.custom_css.as_deref(),
                 &fonts,
             );
             if mirror.batches.is_empty() {

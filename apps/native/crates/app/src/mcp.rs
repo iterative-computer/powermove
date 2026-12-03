@@ -148,8 +148,10 @@ impl Tools {
         let _ = COMPLETION_HOST.set(self.host.clone());
     }
     pub fn new(host: Arc<Host>, exports: PathBuf) -> Self {
+        let mut automation = Automation::attached(host.clone(), exports);
+        automation.services = Some(Arc::new(crate::mcp_services::LiveBridgeServices));
         Self {
-            automation: Arc::new(Mutex::new(Automation::attached(host.clone(), exports))),
+            automation: Arc::new(Mutex::new(automation)),
             host,
         }
     }

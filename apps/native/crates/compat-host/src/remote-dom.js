@@ -18,6 +18,21 @@
   const sheets = new Map();
   let nativeCSS = document.getElementById("pm-native")?.textContent || "";
   let nativeScheme = document.documentElement.dataset.pmScheme || "light";
+  let customCSS = "";
+  const applyCustomCss = (doc, css) => {
+    if (!doc || !doc.head) return;
+    let style = doc.getElementById("pm-agent-custom-css");
+    if (!css) {
+      if (style) style.remove();
+      return;
+    }
+    if (!style) {
+      style = doc.createElement("style");
+      style.id = "pm-agent-custom-css";
+      doc.head.appendChild(style);
+    }
+    if (style.textContent !== css) style.textContent = css;
+  };
   const nativeStyle = (doc) => {
     const root = doc.documentElement;
     root.dataset.pmScheme = nativeScheme;
@@ -44,6 +59,7 @@
       attributeFilter: ["data-pm-style"],
     });
     nativeStyle(doc);
+    applyCustomCss(doc, customCSS);
   };
   watchNativeStyle(document);
   let scrolling;
@@ -466,6 +482,10 @@
       if (slotOwner !== null && Number.isSafeInteger(event.snapshot_revision)) {
         call({kind:'panel_theme_applied',panel:0,payload:event.snapshot_revision});
       }
+    } else if (event.kind === "custom_css") {
+      customCSS = typeof event.css === "string" ? event.css : "";
+      applyCustomCss(document, customCSS);
+      for (const child of sheets.values()) applyCustomCss(child.document, customCSS);
     } else if (event.kind === "create") {
       if (panel !== null)
         throw Error("Dedicated remote DOM page already owns a panel");

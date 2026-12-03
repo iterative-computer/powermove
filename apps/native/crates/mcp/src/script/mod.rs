@@ -35,25 +35,30 @@ pub use pm_agents::agent_surface::AGENT_TOOLS;
 
 /// Every host tool the `pm` library calls, in first-use order.
 pub fn api_tools() -> Vec<String> {
-    let mut out: Vec<String> = vec![];
-    for marker in [
-        "call(\"",
-        "run(\"",
-        "parallel(\"",
-        "settled(\"",
-        "waitFor(\"",
-    ] {
-        for (at, _) in API_JS.match_indices(marker) {
-            let rest = &API_JS[at + marker.len()..];
-            if let Some(end) = rest.find('"') {
-                let name = &rest[..end];
-                if !out.iter().any(|n| n == name) {
-                    out.push(name.to_owned());
+    static TOOLS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    TOOLS
+        .get_or_init(|| {
+            let mut out: Vec<String> = vec![];
+            for marker in [
+                "call(\"",
+                "run(\"",
+                "parallel(\"",
+                "settled(\"",
+                "waitFor(\"",
+            ] {
+                for (at, _) in API_JS.match_indices(marker) {
+                    let rest = &API_JS[at + marker.len()..];
+                    if let Some(end) = rest.find('"') {
+                        let name = &rest[..end];
+                        if !out.iter().any(|n| n == name) {
+                            out.push(name.to_owned());
+                        }
+                    }
                 }
             }
-        }
-    }
-    out
+            out
+        })
+        .clone()
 }
 
 /// The tools a script's `pm` may call for a harness that reaches `allowed`,
@@ -64,6 +69,7 @@ pub fn script_tools(allowed: impl Fn(&str) -> bool) -> Vec<String> {
     tools.push(crate::session::SCRIPT_STATE.to_owned());
     tools.push(crate::session::SCRIPT_RESULT.to_owned());
     tools.push(crate::session::SCRIPT_UI.to_owned());
+    tools.push(crate::control_plane::CONTROL.to_owned());
     tools.push(crate::session::SCRIPT_SKILLS.to_owned());
     tools
 }
@@ -87,30 +93,60 @@ fn sections() -> Vec<(&'static str, &'static str)> {
 
 /// `interface ToolArgs` for every tool api.d.ts names as `ToolArgs["…"]`,
 /// from the catalog's input schemas.
-fn tool_args() -> String {
-    let mut names: Vec<&str> = API_DTS
-        .match_indices("ToolArgs[\"")
-        .filter_map(|(at, tag)| {
-            let rest = &API_DTS[at + tag.len()..];
-            rest.find('"').map(|end| &rest[..end])
-        })
-        .collect();
-    names.sort();
-    names.dedup();
-    let mut out = String::from(
-        "/** Arguments of the host tools some pm functions take whole (from the catalog's schemas). */\ninterface ToolArgs {\n",
-    );
-    for name in names {
-        let schema = catalog::spec(name).map_or(Value::Null, |s| s["inputSchema"].clone());
-        let _ = writeln!(out, "  {name}: {};", ts_type(&schema, 1, ""));
+fn tool_args() -> &'static str {
+    static ARGS: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    ARGS.get_or_init(|| {
+        let mut names: Vec<&str> = API_DTS
+            .match_indices("ToolArgs[\"")
+            .filter_map(|(at, tag)| {
+                let rest = &API_DTS[at + tag.len()..];
+                rest.find('"').map(|end| &rest[..end])
+            })
+            .collect();
+        names.sort();
+        names.dedup();
+        let mut out = String::from(
+            "/** Arguments of the host tools some pm functions take whole (from the catalog's schemas). */\ninterface ToolArgs {\n",
+        );
+        for name in names {
+            let schema = catalog::spec(name).map_or(Value::Null, |s| s["inputSchema"].clone());
+            let _ = writeln!(out, "  {name}: {};", ts_type(&schema, 1, ""));
+        }
+        out.push_str("}\n");
+        out
+    })
+}
+
+fn cache_key(text: &str, data: &Value) -> u64 {
+    let mut h: u64 = 0x517c_c1b7_2722_0a95 ^ (text.len() as u64);
+    for b in text.as_bytes() {
+        h = (h.rotate_left(5) ^ u64::from(*b)).wrapping_mul(0x517c_c1b7_2722_0a95);
     }
-    out.push_str("}\n");
-    out
+    let ext_count = data["effects"].as_array().map_or(0, Vec::len) as u64;
+    let tr_count = data["transitions"].as_array().map_or(0, Vec::len) as u64;
+    h ^ ext_count.rotate_left(17) ^ tr_count.rotate_left(31)
 }
 
 /// The full declarations the checker uses.
 pub fn declarations(registry: &Registry) -> String {
-    format!("{}\n{}\n{API_DTS}", registry.declarations, tool_args())
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<Vec<(u64, usize, String)>>> =
+        std::sync::OnceLock::new();
+    let cache = CACHE.get_or_init(Default::default);
+    let key = cache_key(&registry.declarations, &registry.data);
+    let len = registry.declarations.len();
+    if let Ok(guard) = cache.lock()
+        && let Some((_, _, hit)) = guard.iter().find(|(k, l, _)| *k == key && *l == len)
+    {
+        return hit.clone();
+    }
+    let full = format!("{}\n{}\n{API_DTS}", registry.declarations, tool_args());
+    if let Ok(mut guard) = cache.lock() {
+        if guard.len() >= 8 {
+            guard.remove(0);
+        }
+        guard.push((key, len, full.clone()));
+    }
+    full
 }
 
 /// One effect's or transition's parameters as an add call.
@@ -195,6 +231,27 @@ pm.show(...review.findings.flatMap((f) => f.frames));
 const vertical = await pm.compositions.variant({ name: "Vertical", width: 1080, height: 1920 });
 return { removed: t.summary, findings: review.findings.map((f) => f.message), loudness: review.loudness, vertical };"#;
 
+/// Compact namespace index included in `start_session` (~450 B).
+pub fn namespace_index() -> Value {
+    json!({
+        "drillIn": "run_script({ types: [\"compact\"|\"overview\"|\"control\"|\"<namespace>\"|\"effect:<id>\"] })",
+        "edit": ["project", "compositions", "layers", "properties", "keyframes", "effects", "transitions", "timeline", "color", "audio", "captions", "text", "media", "review", "look", "markers", "scene3d", "exports", "commands", "extensions", "change", "context"],
+        "control": ["tools", "layout", "workspace", "theme", "chrome", "keymap", "viewport", "timelineUi", "fonts", "panels", "ui"],
+    })
+}
+
+/// Ultra-compact discovery digest (< 1,500 B; >=10x smaller than `overview`).
+pub fn compact_overview(registry: &Registry) -> String {
+    let fx_count = registry.data["effects"].as_array().map_or(0, Vec::len);
+    let tr_count = registry.data["transitions"].as_array().map_or(0, Vec::len);
+    let lt_count = registry.data["layerTypes"].as_array().map_or(0, Vec::len);
+    format!(
+        "Powermove `pm` compact index (strict TS; 1 Undo step/script; atomic rollback unless keepPartial:true).\n\
+Edit: project, compositions, layers, properties, keyframes, effects ({fx_count}), transitions ({tr_count}), layerTypes ({lt_count}), timeline(+ripple/roll/slide/link/unlink), color, audio, captions, text, media(+wait), review, look, markers, scene3d, exports(video/status/project), commands, extensions, change, context.\n\
+Control: tools(get/set/list/Defaults), layout(get/set/movePanel/tabWith/setSizes/collapse/maximize/open/close/popout/dockFloating), workspace(list/get/activate/create/update/rename/duplicate/delete/reset/exportJson/importJson/applyPreset), theme(get/setMode/patch/applyCss/reset), chrome(toolbar/panelHeaders/statusBar/timeline), keymap(get/presets/setPreset/bind/unbind/conflicts/set), viewport, timelineUi, fonts(list/measure), panels(+slots/listRegistered/replace/restore), ui.\n\
+Drill in: run_script({{ types: [\"overview\"|\"control\"|\"effects\"|\"effect:<id>\"|\"<ns>\"] }}) or pm.help(topic)."
+    )
+}
 /// Planned `NotYetBuilt` stubs extracted from `api.d.ts`, served through
 /// `types: ["roadmap"]` / `pm.help("roadmap")` instead of cluttering `overview`.
 pub fn roadmap() -> String {
@@ -225,10 +282,26 @@ pub fn overview(registry: &Registry) -> String {
     // live under `pm.help("roadmap")` / `types: ["roadmap"]` instead of here.
     let mut namespace = String::new();
     let mut in_const_ns = false;
+    let mut in_control = false;
     for line in API_DTS.lines() {
         let trimmed = line.trim();
         if trimmed.starts_with("// #topic results") {
             break;
+        }
+        if trimmed == "// #topic extensions" {
+            out.push_str(
+                "pm.extensions: validateEffect, updateSvg, publish, fork, rebase, store.*\n\
+                 pm.panels: layout, setLayout, open, state, interact, pointer, begin, build, workspace, inspect*, slots, listRegistered, replace, restore\n\
+                 pm.edit(commands, opts?)\n\
+                 pm.ui: surfaces(), read(id), act(...), place(id, placement), bind(...), present(...), presented()\n\
+                 Control (types [\"control\"|\"tools\"|\"layout\"|\"workspace\"|\"theme\"|\"chrome\"|\"keymap\"|\"viewport\"|\"timelineUi\"|\"fonts\"]):\n\
+                 pm.{tools,layout,workspace,theme,chrome,keymap,viewport,timelineUi,fonts}\n",
+            );
+            in_control = true;
+            continue;
+        }
+        if in_control {
+            continue;
         }
         if trimmed.contains(": NotYetBuilt<") {
             continue;
@@ -360,9 +433,21 @@ pub fn overview(registry: &Registry) -> String {
 /// The text of one `types` topic, or why there is none.
 pub fn topic(registry: &Registry, name: &str) -> Result<String, String> {
     match name {
+        "compact" | "overview-compact" => return Ok(compact_overview(registry)),
         "overview" => return Ok(overview(registry)),
         "all" => return Ok(declarations(registry)),
         "roadmap" => return Ok(roadmap()),
+        "control" => {
+            let secs = sections();
+            let joined: Vec<&str> = [
+                "tools", "layout", "workspace", "theme", "chrome", "keymap", "viewport",
+                "timelineUi", "fonts",
+            ]
+            .iter()
+            .filter_map(|t| secs.iter().find(|(n, _)| n == t).map(|(_, b)| *b))
+            .collect();
+            return Ok(joined.join("\n\n"));
+        }
         "registry" | "effects" => {
             return Ok(if name == "effects" {
                 format!(
@@ -377,7 +462,7 @@ pub fn topic(registry: &Registry, name: &str) -> Result<String, String> {
                 registry.declarations.clone()
             });
         }
-        "toolargs" => return Ok(tool_args()),
+        "toolargs" => return Ok(tool_args().to_owned()),
         _ => {}
     }
     for (kind, list) in [("effect", "effects"), ("transition", "transitions")] {
@@ -413,6 +498,8 @@ pub fn topic(registry: &Registry, name: &str) -> Result<String, String> {
 /// Every named topic.
 pub fn topics() -> Vec<&'static str> {
     let mut out: Vec<&str> = sections().into_iter().map(|(n, _)| n).collect();
+    out.push("compact");
+    out.push("control");
     out.push("roadmap");
     out.push("toolargs");
     out
@@ -421,31 +508,70 @@ pub fn topics() -> Vec<&'static str> {
 /// The JavaScript a script's `pm` is: the registry and help text, then the
 /// library.
 pub fn library(registry: &Registry) -> String {
-    let mut help = serde_json::Map::new();
-    help.insert("overview".into(), json!(overview(registry)));
-    for name in topics() {
-        if let Ok(text) = topic(registry, name) {
-            help.insert(name.into(), json!(text));
-        }
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<Vec<(u64, usize, String)>>> =
+        std::sync::OnceLock::new();
+    let cache = CACHE.get_or_init(Default::default);
+    let key = cache_key(&registry.declarations, &registry.data);
+    let len = registry.declarations.len();
+    if let Ok(guard) = cache.lock()
+        && let Some((_, _, hit)) = guard.iter().find(|(k, l, _)| *k == key && *l == len)
+    {
+        return hit.clone();
     }
-    for (kind, list) in [("effect", "effects"), ("transition", "transitions")] {
-        for row in registry.data[list].as_array().into_iter().flatten() {
-            help.insert(
-                format!("{kind}:{}", row["id"].as_str().unwrap_or("")),
-                json!(entry_topic(kind, row)),
-            );
-        }
-    }
-    format!(
-        "{{\nconst __registry = {};\nconst __help = {};\n{API_JS}\n}}",
+    let out = format!(
+        "{{\nconst __registry = {};\n{API_JS}\n}}",
         registry.data,
-        Value::Object(help)
-    )
+    );
+    if let Ok(mut guard) = cache.lock() {
+        if guard.len() >= 8 {
+            guard.remove(0);
+        }
+        guard.push((key, len, out.clone()));
+    }
+    out
 }
+
+type StateRegKey = (usize, usize, Option<String>);
+type StateRegEntry = (
+    StateRegKey,
+    std::sync::Arc<std::collections::BTreeMap<String, Vec<pm_kernel::state::Registration>>>,
+    std::sync::Arc<std::collections::BTreeMap<String, pm_kernel::state::ExtensionEntry>>,
+    Registry,
+);
 
 /// The live registry for `project`.
 pub fn registry(state: &StateSnapshot, project: Option<&str>) -> Registry {
-    registry::generate(state, project)
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<Vec<StateRegEntry>>> =
+        std::sync::OnceLock::new();
+    let cache = CACHE.get_or_init(Default::default);
+    let key = (
+        std::sync::Arc::as_ptr(&state.registries) as usize,
+        std::sync::Arc::as_ptr(&state.extensions) as usize,
+        project.map(str::to_owned),
+    );
+    if let Ok(guard) = cache.lock()
+        && let Some((_, regs, exts, reg)) = guard.iter().find(|(k, r, e, _)| {
+            k == &key
+                && std::sync::Arc::ptr_eq(r, &state.registries)
+                && std::sync::Arc::ptr_eq(e, &state.extensions)
+        })
+    {
+        let _ = (regs, exts);
+        return reg.clone();
+    }
+    let reg = registry::generate(state, project);
+    if let Ok(mut guard) = cache.lock() {
+        if guard.len() >= 16 {
+            guard.remove(0);
+        }
+        guard.push((
+            key,
+            state.registries.clone(),
+            state.extensions.clone(),
+            reg.clone(),
+        ));
+    }
+    reg
 }
 
 /// The tool's listing: short pointer to `types: ["overview"]` (the full

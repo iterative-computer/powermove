@@ -1288,6 +1288,66 @@ fn new_layer(published: &Published, kind: &str, name: &str, centred: bool, time:
         _ => format!("New {name}"),
     };
     let id = new_id("L");
+    let mut content = Map::new();
+    match kind {
+        "text" => {
+            let defaults = pm_kernel::state::tool_defaults_from_ui(&published.ui_state).text;
+            content.insert("font", Value::from(defaults.font.as_str()));
+            content.insert("weight", Value::Number(defaults.weight));
+            content.insert("size", Value::Number(defaults.size));
+            content.insert("color", Value::from(defaults.color.as_str()));
+            content.insert("italic", Value::Bool(defaults.italic));
+            content.insert("align", Value::from(defaults.align.as_str()));
+            content.insert("tracking", Value::Number(defaults.tracking));
+            content.insert("leading", Value::Number(defaults.leading));
+        }
+        "shape" => {
+            let defaults = pm_kernel::state::tool_defaults_from_ui(&published.ui_state).shape;
+            let shape_kind = match defaults.variant.as_str() {
+                "rounded" => "rect",
+                "ellipse" => "ellipse",
+                "polygon" => "polygon",
+                "star" => "star",
+                "line" => "line",
+                _ => "rect",
+            };
+            content.insert("shape", Value::from(shape_kind));
+            content.insert(
+                "color",
+                Value::from(if defaults.fill == "none" {
+                    "#00000000"
+                } else {
+                    defaults.fill.as_str()
+                }),
+            );
+            content.insert(
+                "strokeColor",
+                Value::from(if defaults.stroke == "none" {
+                    "#00000000"
+                } else {
+                    defaults.stroke.as_str()
+                }),
+            );
+            content.insert(
+                "stroke",
+                Value::Number(if defaults.stroke == "none" {
+                    0.0
+                } else {
+                    defaults.stroke_width
+                }),
+            );
+            content.insert(
+                "radius",
+                Value::Number(if matches!(defaults.variant.as_str(), "rect" | "rounded") {
+                    defaults.corner_radius
+                } else {
+                    0.0
+                }),
+            );
+            content.insert("points", Value::Number(f64::from(defaults.sides)));
+        }
+        _ => {}
+    }
     let mut properties = Map::new();
     if centred {
         let size = |key: &str| comp_number(published, key).unwrap_or(0.);
@@ -1312,7 +1372,7 @@ fn new_layer(published: &Published, kind: &str, name: &str, centred: bool, time:
         name: Some(name.into()),
         from,
         duration,
-        content: Map::new(),
+        content,
         properties,
         color: None,
         index: None,
@@ -2734,6 +2794,68 @@ pub(crate) mod commands_tests;
 #[cfg(test)]
 #[path = "layer_commands_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod tool_defaults_tests {
+    use super::*;
+    use pm_kernel::{KernelActor, KernelConfig, OpenSource, state::{StateOp, StateTransaction, UiState, merge_tool_defaults}};
+
+    #[test]
+    fn new_text_and_new_shape_apply_ui_tool_defaults() {
+        let project = pm_model::json::parse(
+            r##"{"id":"P","compId":"C","name":"S","w":1920,"h":1080,"fps":30,"dur":10,"bg":"#000000","assets":{},"comps":{},"layers":[]}"##,
+        )
+        .unwrap();
+        let actor = KernelActor::spawn(KernelConfig::default());
+        let kernel = actor.handle();
+        kernel.open("P", OpenSource::Untitled(project)).wait().unwrap().unwrap();
+        let mut ui = UiState::default();
+        merge_tool_defaults(
+            &mut ui.tool,
+            "text",
+            &pm_model::json::parse(r##"{"font":"Georgia","weight":400,"size":48,"color":"#ABCDEF","italic":true,"align":"center","tracking":2,"leading":1.3}"##).unwrap(),
+        )
+        .unwrap();
+        merge_tool_defaults(
+            &mut ui.tool,
+            "shape",
+            &pm_model::json::parse(r##"{"variant":"rounded","fill":"#123456","stroke":"#654321","strokeWidth":6,"cornerRadius":22,"sides":8}"##).unwrap(),
+        )
+        .unwrap();
+        kernel
+            .state_transaction(StateTransaction {
+                expected_revision: None,
+                ops: vec![StateOp::Ui {
+                    project: "P".into(),
+                    next: ui,
+                }],
+            })
+            .wait()
+            .unwrap()
+            .unwrap();
+        let published = kernel.published("P").unwrap();
+
+        let text_plan = command_plan("newText", &[], &published, 0.).unwrap();
+        let Command::Layer(LayerCommand::Add(text_add)) = &text_plan.commands[0] else {
+            panic!("expected AddLayer");
+        };
+        assert_eq!(text_add.content.get("font").and_then(Value::as_str), Some("Georgia"));
+        assert_eq!(text_add.content.get("align").and_then(Value::as_str), Some("center"));
+        assert_eq!(text_add.content.get("italic").and_then(Value::as_bool), Some(true));
+
+        let shape_plan = command_plan("newShape", &[], &published, 0.).unwrap();
+        let Command::Layer(LayerCommand::Add(shape_add)) = &shape_plan.commands[0] else {
+            panic!("expected AddLayer");
+        };
+        assert_eq!(shape_add.content.get("shape").and_then(Value::as_str), Some("rect"));
+        assert_eq!(shape_add.content.get("color").and_then(Value::as_str), Some("#123456"));
+        assert_eq!(shape_add.content.get("strokeColor").and_then(Value::as_str), Some("#654321"));
+        assert_eq!(shape_add.content.get("stroke").and_then(Value::as_f64), Some(6.0));
+        assert_eq!(shape_add.content.get("radius").and_then(Value::as_f64), Some(22.0));
+        assert_eq!(shape_add.content.get("points").and_then(Value::as_f64), Some(8.0));
+        actor.shutdown();
+    }
+}
 
 #[cfg(test)]
 mod parent_filter_tests {

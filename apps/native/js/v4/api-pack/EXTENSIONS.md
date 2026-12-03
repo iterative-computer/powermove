@@ -7,17 +7,17 @@ For composition work, see [Leave the project ready for hand editing](HANDOFF.md)
 
 ## Start a new panel in its workspace slot
 
-Before writing a new panel, read `get_panel_layout`, choose a sensible location,
-and call `panel_begin` with `title`, `placement` and optional `planned` controls
+Before writing a new panel, read `pm.layout.get()` (or `pm.panels.layout()`) inside `run_script`, choose a sensible location,
+and call `pm.panels.begin` with `title`, `placement` and optional `planned` controls
 (`{kind, label}`). Placement is `{dock: "left" | "right" | "bottom"}`,
 `{beside: "panel-id"}` or `{tab_in: "panel-id"}`. Unsupported locations, including
 `{dock: "floating"}`, fall back to the right dock. Use the returned placement in
 your chat explanation and keep the returned `build_id`.
 
-Send `panel_build {build_id, event: "plan", row, kind, label}` when planning a
+Send `pm.panels.build({ build_id, event: "plan", row, kind, label })` when planning a
 control and `event: "commit"` only after committing its code or definition.
 These events drive the slot's Light sketch animation. Publish normally, then
-send `panel_build {build_id, event: "ready", panelId: "registered-panel-id"}`.
+send `pm.panels.build({ build_id, event: "ready", panelId: "registered-panel-id" })`.
 The slot hands off after the panel's first committed render. Do not separately
 open or dock the finished panel: the reserved slot becomes that panel. On failure
 or cancellation send `event: "error"` or `event: "cancel"` to close the slot.
@@ -31,8 +31,8 @@ This applies to both native generated panels and extension/webview panels.
    folder runs until you publish.
 2. Write or edit one folder per extension in `stagingDirectory`. The folder name
    is the manifest `id`.
-3. `publish_extensions` with every folder you changed:
-   `{"extensions":[{"id":"hello-panel","action":"created","summary":"..."}]}`.
+3. Call `pm.extensions.publish` in `run_script` with every folder you changed:
+   `{ extensions: [{ id: "hello-panel", action: "created", summary: "..." }] }`.
    `action` is `created`, `updated` or `removed`. Powermove checks your report
    against the files, scans for credentials, compiles each extension and runs
    it once in a throwaway runtime. It also compiles the registered effect shaders.
@@ -42,7 +42,7 @@ This applies to both native generated panels and extension/webview panels.
    **Undo Extension Change** in the command palette. The result also has a fresh
    `stagingDirectory` for the next change.
 
-Verify on screen with `get_panel_layout`, `capture_panel` or `render_frames`
+Verify on screen with `pm.layout.get()`, `pm.panels.state()`, `capture_panel` or `render_frames`
 when available, and say honestly what you could not check.
 
 ## Customize the editor
@@ -51,14 +51,26 @@ when available, and say honestly what you could not check.
 status bar, menus, keymap, workspace, themes) with what you can do to it and
 the extension API that reaches it (`extend`). Use the lightest change:
 
-1. Data: `pm.ui.place("workspace", layout)` (read it with
-   `pm.ui.read("workspace")`), `pm.ui.place(panelId, "open" | "close" | { dock })`,
-   `pm.ui.bind("shift+b", commandId)`.
+1. Data & programmatic control via `run_script` (no code, immediately reversible):
+   - **Tools & creation defaults**: `pm.tools.get()`, `pm.tools.set(tool, opts?)`,
+     `pm.tools.getDefaults(kind)`, `pm.tools.setDefaults("text" | "shape" | "pen", defaults)`
+     for pre-placement settings. Never tell the user tool creation settings are internal or require a native change.
+   - **Workspaces & presets**: `pm.workspace` (`list`, `get`, `activate`, `create`,
+     `update`, `rename`, `duplicate`, `delete`, `reset`, `exportJson`, `importJson`,
+     `applyPreset("after-effects" | "premiere-pro" | "davinci-resolve" | "powermove")`).
+   - **Dock & floating layout**: `pm.layout` (`get`, `set` including `fullWidthBottom`,
+     `movePanel`, `tabWith`, `setSizes`, `collapse`, `maximize`, `open`, `close`,
+     `popout`, `dockFloating`), or `pm.ui.place("workspace", layout)` / `pm.ui.place(panelId, placement)`.
+   - **Theme, chrome & keymap**: `pm.theme` (`get`, `setMode`, `patch`, `applyCss`, `reset`),
+     `pm.chrome` (`toolbar`, `panelHeaders`, `statusBar`, `timeline`),
+     `pm.keymap` (`get`, `presets`, `setPreset`, `bind`, `unbind`, `conflicts`, `set`) or `pm.ui.bind("shift+b", commandId)`.
+   - **Viewport, timeline UI & fonts**: `pm.viewport.get/set`, `pm.timelineUi.get/set`, `pm.fonts.list()`.
+   - **Panels & slots**: `pm.panels` (`listRegistered`, `replace`, `restore`, `slots`, `state`, `interact`, `pointer`).
 2. A new extension beside the surface: `toolbar.contribute({ id, label, icon,
    onClick: () => ctx.workspace.runCommand("split") })`, `menuBar.contribute`,
    `commands.register({ id, title, key }, run)`, `themes.register` +
    `themes.activate`, `timeline.chrome({ rowHeight })`, `timeline.paint`,
-   `slots.contribute`, a new panel.
+   `slots.contribute`, `slots.inspectorSection` (`inspector.section:*`), a new panel.
 3. A fork of a built-in (below), when 1 and 2 can't.
 
 Test what you published (`pm.ui.surfaces()`, `capture_panel`,
@@ -170,7 +182,7 @@ the extension's contributions when its realm closes.
 | Status bar | `statusBar.left`, `statusBar.center`, `statusBar.right` |
 | Viewer | `viewer.hud`, `viewer.top`, `viewer.bottom`, `viewer.controls.left`, `viewer.controls.right` |
 | Timeline | `timeline.toolbar`, `timeline.footer`, `timeline.header`, `timeline.top`, `timeline.bottom` |
-| Properties | `inspector.header`, `inspector.top`, `inspector.bottom` |
+| Properties | `inspector.header`, `inspector.top`, `inspector.bottom`, `inspector.section:<id>` (non-destructive inline section via `slots.inspectorSection`) |
 | Project and effects | `assets.toolbar`, `assets.top`, `assets.bottom`, `effects.top`, `effects.bottom`, `layerEffects.top`, `layerEffects.bottom` |
 | Agent, easing, color, export | `agent.toolbar`, `agent.top`, `agent.bottom`, `easing.top`, `easing.bottom`, `color.top`, `color.bottom`, `export.top`, `export.bottom` |
 | Windows | `home.header`, `home.top`, `home.bottom`, `panelLibrary.top`, `panelLibrary.bottom`, `welcome.top`, `welcome.bottom`, `store.top`, `store.bottom` |
@@ -258,7 +270,7 @@ that throws keeps the last tree.
 
 ## Changing a built-in panel
 
-`fork_builtin_extension {"id":"timeline"}` copies the shipped source of a
+Prefer `slots.contribute`, `slots.inspectorSection` (`inspector.section:*`), or `pm.panels.replace(builtinId, panelId)` / `pm.panels.restore(builtinId)` over a full fork. When you do need a fork, call `pm.extensions.fork({ id: "timeline" })` in `run_script` to copy the shipped source of a
 built-in into the stage as `timeline-fork`, with `replaces: ["timeline"]` and a
 pristine copy in `.forked-from/` (the merge base; do not edit it). Edit the
 fork, then publish it with action `created`. The fork draws the built-in's
@@ -268,9 +280,8 @@ panel in its place, with the same data and actions. Built-in ids: `timeline`,
 `export`. Settings ships its source but is reserved: it can't be replaced.
 
 To remove a fork, delete its folder and publish it as `removed`: the built-in
-comes back. When the app ships a newer built-in, `stage_fork_rebase {"id":
-"timeline-fork"}` merges the upstream changes into your fork in the stage and
-lists `conflicts` to resolve by hand (`baseDir` is the old base, `oursDir` the
+comes back. When the app ships a newer built-in, call `pm.extensions.rebase({ id: "timeline-fork" })` in `run_script` to merge the upstream changes into your fork in the stage and
+list `conflicts` to resolve by hand (`baseDir` is the old base, `oursDir` the
 new built-in). Then publish it as `updated`.
 
 Prefer, in order: a new extension; a change to an existing user extension; a

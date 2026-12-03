@@ -18,12 +18,14 @@ mod recipe;
 pub mod settings;
 pub mod sketch;
 mod strip;
+pub mod theme_override;
 pub use color::mix;
 use color::oklch;
 pub use recipe::{Elevation, Shadow, Text, TextStyle};
 use serde::{Deserialize, Serialize};
 pub use settings::{Ink, PickerPalette, Settings, TextSize, TilePalette, Welcome, css, with_alpha};
 pub use strip::{GLOW_REACH, GRID_FADE, Playhead, Strip, StripState, TrimGrip};
+pub use theme_override::{ThemeOverride, TokenSchemaEntry};
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Scheme {
     Light,
@@ -727,6 +729,8 @@ pub struct Tokens {
     pub ink: Ink,
     /// The welcome window and the sign-in sheet ([`Welcome`]).
     pub welcome: Welcome,
+    #[serde(skip)]
+    viewer_patched: bool,
 }
 /// Layer colours, dark then light: the body of a kind badge and the hue a
 /// strip takes. Text on them is `text`.
@@ -934,17 +938,28 @@ macro_rules! patchable {
         $target = $value as f32;
         Ok(())
     }};
+    (@set $target:expr, alpha, $value:ident, $name:ident) => {{
+        if !($value.is_finite() && (0. ..=1.).contains(&$value)) {
+            return Err(PatchError(format!("{} needs a finite opacity in 0..=1", $name)));
+        }
+        $target = $value as f32;
+        Ok(())
+    }};
 }
 impl Tokens {
     /// The ground around the composition in the viewer: the panel tint over
     /// the window ground, as the viewer's own header bar shows it, so the
     /// canvas sits inside its panel instead of in a darker hole.
     pub fn viewer_surround(&self) -> u32 {
-        color::mix(
-            self.colors.window,
-            self.colors.panel,
-            self.translucency.panel,
-        )
+        if self.viewer_patched || self.colors.viewer != Colors::of(self.scheme).viewer {
+            self.colors.viewer
+        } else {
+            color::mix(
+                self.colors.window,
+                self.colors.panel,
+                self.translucency.panel,
+            )
+        }
     }
     /// The glow around the viewer's picture while an agent edits it.
     pub fn agent_glow(&self) -> AgentGlow {
@@ -1298,6 +1313,7 @@ impl Tokens {
                     },
                 }
             },
+            viewer_patched: false,
         };
         tokens.enforce_accessibility();
         tokens.derive_fills();
@@ -1390,6 +1406,15 @@ impl Tokens {
         metrics.kind_badge: size,
         metrics.thumbnail_min: size,
         metrics.status_dot: size,
+        translucency.window: alpha,
+        translucency.panel: alpha,
+        metrics.dock_gap: size,
+        metrics.status: size,
+        metrics.ruler: size,
+        metrics.playhead: size,
+        metrics.clip_radius: size,
+        colors.viewer_guide: color,
+        colors.viewer_grid: color,
     }
     /// Apply a translated theme's `nativePatch` (field name → number). Fields are
     /// applied in order; accessibility overrides are re-applied afterwards, so a
@@ -1399,11 +1424,21 @@ impl Tokens {
         patch: impl IntoIterator<Item = (&'a str, f64)>,
     ) -> Result<(), PatchError> {
         let mut next = self.clone();
+        let mut has_dock_gap = false;
         for (name, value) in patch {
             next.set_field(name, value)?;
+            if name == "metrics.dock_gap" {
+                has_dock_gap = true;
+            }
             // v1 themes have one gap (`--gap`): it spaces the docks too.
-            if name == "metrics.gap" {
+            if name == "metrics.gap" && !has_dock_gap {
                 next.metrics.dock_gap = next.metrics.gap;
+            }
+            if name == "colors.window" {
+                next.translucency.ground = next.colors.window;
+            }
+            if name == "colors.viewer" {
+                next.viewer_patched = true;
             }
         }
         next.enforce_accessibility();

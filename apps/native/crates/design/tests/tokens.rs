@@ -329,3 +329,80 @@ fn two_surface_tones() {
         "the viewer's surround is the content tone"
     );
 }
+
+#[test]
+fn strip_radius_does_not_panic_when_panel_radius_is_zero() {
+    let mut t = Tokens::new(Scheme::Dark, Accessibility::default());
+    t.apply_patch([("metrics.panel_radius", 0.0), ("metrics.inner_radius", 4.0)])
+        .unwrap();
+    assert_eq!(t.metrics.panel_radius, 0.0);
+    assert!(t.metrics.inner_radius > 0.0);
+    assert_eq!(t.strip_radius(26.0), 0.0);
+}
+
+#[test]
+fn window_color_syncs_translucent_ground_and_viewer_surround_honors_patch() {
+    let mut t = Tokens::new(Scheme::Dark, Accessibility::default());
+    assert!(t.translucent());
+    t.apply_patch([("colors.window", 0x121314 as f64)]).unwrap();
+    assert_eq!(t.translucency.ground, 0x121314);
+    assert_eq!(t.ground().0, 0x121314);
+
+    t.apply_patch([("colors.viewer", 0x223344 as f64)]).unwrap();
+    assert_eq!(t.viewer_surround(), 0x223344);
+
+    // Explicit patch to default dark viewer color still uses colors.viewer.
+    let mut exact = Tokens::new(Scheme::Dark, Accessibility::default());
+    let default_viewer = exact.colors.viewer;
+    exact
+        .apply_patch([("colors.viewer", default_viewer as f64)])
+        .unwrap();
+    assert_eq!(exact.viewer_surround(), default_viewer);
+}
+
+#[test]
+fn extended_patchable_tokens_apply_and_appear_in_schema() {
+    let mut t = Tokens::new(Scheme::Dark, Accessibility::default());
+    t.apply_patch([
+        ("translucency.window", 0.65),
+        ("translucency.panel", 0.85),
+        ("metrics.dock_gap", 12.0),
+        ("metrics.status", 28.0),
+        ("metrics.ruler", 20.0),
+        ("metrics.playhead", 2.0),
+        ("metrics.clip_radius", 6.0),
+        ("colors.viewer_guide", 0x11AAFF as f64),
+        ("colors.viewer_grid", 0x445566 as f64),
+    ])
+    .unwrap();
+    assert!((t.translucency.window - 0.65).abs() < 1e-6);
+    assert!((t.translucency.panel - 0.85).abs() < 1e-6);
+    assert_eq!(t.metrics.dock_gap, 12.0);
+    assert_eq!(t.metrics.status, 28.0);
+    assert_eq!(t.metrics.ruler, 20.0);
+    assert_eq!(t.metrics.playhead, 2.0);
+    assert_eq!(t.metrics.clip_radius, 6.0);
+    assert_eq!(t.colors.viewer_guide, 0x11AAFF);
+    assert_eq!(t.colors.viewer_grid, 0x445566);
+
+    assert!(t.apply_patch([("translucency.window", 1.5)]).is_err());
+    assert!(t.apply_patch([("translucency.panel", -0.1)]).is_err());
+
+    let schema = t.schema();
+    for key in [
+        "translucency.window",
+        "translucency.panel",
+        "metrics.dock_gap",
+        "metrics.status",
+        "metrics.ruler",
+        "metrics.playhead",
+        "metrics.clip_radius",
+        "colors.viewer_guide",
+        "colors.viewer_grid",
+    ] {
+        assert!(
+            schema.iter().any(|e| e.name == key),
+            "missing {key} from schema"
+        );
+    }
+}

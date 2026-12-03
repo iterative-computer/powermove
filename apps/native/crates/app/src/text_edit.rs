@@ -1238,20 +1238,33 @@ fn add_text(
     width: Option<f64>,
     time: f64,
 ) -> Vec<Command> {
-    // New text keeps the alignment of the selected or the newest text layer.
-    let align = published.snapshot.root().and_then(|root| {
-        let layers = pm_kernel::model::list_layers(root, None);
-        let texts: Vec<_> = layers.iter().filter(|l| l.kind == "text").collect();
-        let source = published
-            .selection
-            .layers()
-            .iter()
-            .find_map(|s| texts.iter().find(|l| &l.id == s))
-            .or(texts.last())?;
-        let value =
-            crate::text_host::query(published, |q| q.evaluate(None, &source.id, "c.align", time))
-                .ok()?;
-        value.as_str().map(str::to_owned)
+    let defaults = pm_kernel::state::tool_defaults_from_ui(&published.ui_state).text;
+    let explicit_align = published
+        .ui_state
+        .tool
+        .get("defaults")
+        .and_then(|d| d.get("text"))
+        .and_then(|t| t.get("align"))
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    // New text uses configured tool defaults; legacy sessions without tool defaults
+    // keep the alignment of the selected or newest text layer.
+    let align = explicit_align.or_else(|| {
+        published.snapshot.root().and_then(|root| {
+            let layers = pm_kernel::model::list_layers(root, None);
+            let texts: Vec<_> = layers.iter().filter(|l| l.kind == "text").collect();
+            let source = published
+                .selection
+                .layers()
+                .iter()
+                .find_map(|s| texts.iter().find(|l| &l.id == s))
+                .or(texts.last())?;
+            let value = crate::text_host::query(published, |q| {
+                q.evaluate(None, &source.id, "c.align", time)
+            })
+            .ok()?;
+            value.as_str().map(str::to_owned)
+        })
     });
     let align = match align.as_deref() {
         Some("center") => "center",
@@ -1260,7 +1273,14 @@ fn add_text(
     };
     let mut content = Map::new();
     content.insert("text", Value::from(""));
+    content.insert("font", Value::from(defaults.font.as_str()));
+    content.insert("weight", Value::Number(defaults.weight));
+    content.insert("size", Value::Number(defaults.size));
+    content.insert("color", Value::from(defaults.color.as_str()));
+    content.insert("italic", Value::Bool(defaults.italic));
     content.insert("align", Value::from(align));
+    content.insert("tracking", Value::Number(defaults.tracking));
+    content.insert("leading", Value::Number(defaults.leading));
     let mut properties = Map::new();
     properties.insert("position.x", Value::Number(at[0]));
     properties.insert("position.y", Value::Number(at[1]));
@@ -1820,5 +1840,31 @@ mod tests {
         assert_eq!(first_line("\n  Hello  \nthere"), "Hello");
         let long = "x".repeat(50);
         assert_eq!(first_line(&long).chars().count(), 40);
+    }
+    #[test]
+    fn add_text_populates_text_tool_defaults() {
+        let rig = crate::v4_view_tests::rig("timeline", 0);
+        let mut p = (*rig.kernel.published(crate::v4_view_tests::PROJECT).unwrap()).clone();
+        pm_kernel::state::merge_tool_defaults(
+            &mut p.ui_state.tool,
+            "text",
+            &pm_model::json::parse(
+                r##"{"font":"Inter","weight":700,"size":64,"color":"#112233","italic":true,"align":"right","tracking":4.5,"leading":1.5}"##,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let commands = super::add_text(&p, "txt1", [100., 200.], None, 0.);
+        let pm_kernel::Command::Layer(pm_kernel::LayerCommand::Add(add)) = &commands[0] else {
+            panic!("expected text add");
+        };
+        assert_eq!(add.content.get("font").and_then(pm_model::Value::as_str), Some("Inter"));
+        assert_eq!(add.content.get("weight").and_then(pm_model::Value::as_f64), Some(700.0));
+        assert_eq!(add.content.get("size").and_then(pm_model::Value::as_f64), Some(64.0));
+        assert_eq!(add.content.get("color").and_then(pm_model::Value::as_str), Some("#112233"));
+        assert_eq!(add.content.get("italic").and_then(pm_model::Value::as_bool), Some(true));
+        assert_eq!(add.content.get("align").and_then(pm_model::Value::as_str), Some("right"));
+        assert_eq!(add.content.get("tracking").and_then(pm_model::Value::as_f64), Some(4.5));
+        assert_eq!(add.content.get("leading").and_then(pm_model::Value::as_f64), Some(1.5));
     }
 }

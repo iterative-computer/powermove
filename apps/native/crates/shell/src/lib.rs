@@ -18,6 +18,12 @@ pub mod agent_menu;
 pub mod area;
 #[cfg(target_os = "macos")]
 pub mod brand;
+pub mod control_plane;
+pub use control_plane::{
+    EditorChromeState, EditorControlPlane, FloatingPanelRect, PanelHeaderOverride,
+    StatusBarOverride, ToolbarOverride, UiSnapshot, WorkspaceSummary, capture_ui_snapshot,
+    restore_ui_snapshot,
+};
 #[cfg(target_os = "macos")]
 pub mod ease;
 #[cfg(target_os = "macos")]

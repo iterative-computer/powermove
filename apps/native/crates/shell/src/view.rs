@@ -189,6 +189,7 @@ pub struct Editor {
     header_tools_widths: Rc<RefCell<HashMap<String, f32>>>,
     extension_slot_heights: Rc<RefCell<HashMap<String, f32>>>,
     hidden_panel_headers: std::collections::HashSet<String>,
+    pub chrome: crate::control_plane::EditorChromeState,
     #[cfg(test)]
     rendered_tab_labels: HashMap<(usize, usize), Vec<RenderedTabLabel>>,
     deferred_panel_commands: Vec<String>,
@@ -344,6 +345,7 @@ impl Editor {
             header_tools_widths: Rc::default(),
             extension_slot_heights: Rc::default(),
             hidden_panel_headers: Default::default(),
+            chrome: Default::default(),
             #[cfg(test)]
             rendered_tab_labels: HashMap::new(),
             deferred_panel_commands: Vec::new(),
@@ -442,15 +444,11 @@ impl Editor {
     }
     pub fn follow_appearance(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if std::env::var_os("PM_NATIVE_APPEARANCE").is_none() {
-            let tokens = crate::theme::tokens(
-                match window.appearance() {
-                    WindowAppearance::Dark | WindowAppearance::VibrantDark => {
-                        pm_design::Scheme::Dark
-                    }
-                    _ => pm_design::Scheme::Light,
-                },
-                crate::native::settings(),
-            );
+            let fallback = match window.appearance() {
+                WindowAppearance::Dark | WindowAppearance::VibrantDark => pm_design::Scheme::Dark,
+                _ => pm_design::Scheme::Light,
+            };
+            let tokens = crate::theme::effective_tokens(fallback, crate::native::settings());
             // A window's appearance is reported more often than it changes:
             // the same look rebuilds nothing (PM-400).
             if tokens == self.tokens {
@@ -494,11 +492,144 @@ impl Editor {
         }
         cx.notify();
     }
-    fn rebuild_tokens(&mut self) {
-        self.tokens = crate::theme::tokens(self.tokens.scheme, crate::native::settings());
+    pub fn rebuild_tokens(&mut self) {
+        self.tokens =
+            crate::theme::effective_tokens(self.tokens.scheme, crate::native::settings());
         if let Some(h) = &self.host {
             h.borrow_mut().update_tokens(self.tokens.clone());
         }
+    }
+
+    /// Snapshots the live editor UI state into an [`EditorControlPlane`].
+    pub fn control_plane(&self) -> crate::control_plane::EditorControlPlane {
+        crate::control_plane::EditorControlPlane {
+            layout: self.layout.clone(),
+            maximized_panel: self.maximized_panel.clone(),
+            active_tool: self.tool.clone(),
+            active_shape_variant: "rect".into(),
+            chrome: self.chrome.clone(),
+            theme: crate::theme::current_override(),
+            keymap: crate::keymap::active_keymap(),
+            workspaces: self.workspaces.records.clone(),
+            active_workspace_id: self.layout.workspace.clone(),
+            workspace_trash: self.workspaces.trashed.clone(),
+        }
+    }
+
+    /// Applies an [`EditorControlPlane`] atomically to this live editor window.
+    pub fn apply_control_plane(
+        &mut self,
+        plane: &crate::control_plane::EditorControlPlane,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        plane.layout.validate().map_err(|e| e.to_string())?;
+        crate::theme::set_override(plane.theme.clone()).map_err(|e| e.0)?;
+        let table = crate::keymap::set_active_keymap(plane.keymap.clone())?;
+        self.slides.armed = true;
+        self.layout = plane.layout.clone();
+        self.maximized_panel = plane.maximized_panel.clone();
+        self.tool = plane.active_tool.clone();
+        self.chrome = plane.chrome.clone();
+        let store = Rc::make_mut(&mut self.workspaces);
+        store.records = plane.workspaces.clone();
+        store.current = Some(plane.active_workspace_id.clone());
+        store.trashed = plane.workspace_trash.clone();
+        self.rebuild_tokens();
+        if let Some(h) = &self.host {
+            let mut h = h.borrow_mut();
+            h.set_keymap(table);
+            h.select_tool(&self.tool);
+            h.set_shape_variant(&plane.active_shape_variant);
+            h.apply_toolbar_override(&self.chrome.toolbar);
+        }
+        self.save();
+        cx.notify();
+        Ok(())
+    }
+
+    /// Captures a transactional [`UiSnapshot`] from this live editor window.
+    pub fn capture_ui_snapshot(&self) -> crate::control_plane::UiSnapshot {
+        self.control_plane().capture_ui_snapshot()
+    }
+
+    /// Restores a previously captured [`UiSnapshot`] atomically on this editor window.
+    pub fn restore_ui_snapshot(
+        &mut self,
+        snapshot: &crate::control_plane::UiSnapshot,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let mut plane = self.control_plane();
+        plane.restore_ui_snapshot(snapshot)?;
+        self.apply_control_plane(&plane, cx)
+    }
+
+    /// Atomically applies a named editor preset (`"after-effects"`, `"premiere-pro"`,
+    /// `"davinci-resolve"`, `"powermove"`).
+    pub fn apply_named_preset(&mut self, preset_id: &str, cx: &mut Context<Self>) -> Result<(), String> {
+        let mut plane = self.control_plane();
+        plane.apply_named_preset(preset_id)?;
+        self.apply_control_plane(&plane, cx)
+    }
+
+    /// Sets or updates a programmatic panel header override (protects `"settings"`).
+    pub fn set_panel_header_override(
+        &mut self,
+        panel_id: &str,
+        patch: crate::control_plane::PanelHeaderOverride,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        self.chrome.set_panel_header(panel_id, patch)?;
+        cx.notify();
+        Ok(())
+    }
+
+    /// Applies a programmatic toolbar override to this editor window.
+    pub fn set_toolbar_override(
+        &mut self,
+        override_: crate::control_plane::ToolbarOverride,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        self.chrome.set_toolbar(override_)?;
+        if let Some(h) = &self.host {
+            h.borrow_mut().apply_toolbar_override(&self.chrome.toolbar);
+        }
+        cx.notify();
+        Ok(())
+    }
+
+    /// Applies a programmatic status bar override to this editor window.
+    pub fn set_status_bar_override(
+        &mut self,
+        override_: crate::control_plane::StatusBarOverride,
+        cx: &mut Context<Self>,
+    ) {
+        self.chrome.set_status_bar(override_);
+        cx.notify();
+    }
+
+    /// Pops out `panel_id` into a floating panel overlay.
+    pub fn popout_panel(
+        &mut self,
+        panel_id: &str,
+        rect: crate::control_plane::FloatingPanelRect,
+        cx: &mut Context<Self>,
+    ) -> Result<crate::control_plane::FloatingPanelRect, String> {
+        let mut plane = self.control_plane();
+        let stored = plane.popout_panel(panel_id, rect)?;
+        self.apply_control_plane(&plane, cx)?;
+        Ok(stored)
+    }
+
+    /// Docks a floating panel back into `dock_id`.
+    pub fn dock_floating(
+        &mut self,
+        panel_id: &str,
+        dock_id: &str,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let mut plane = self.control_plane();
+        plane.dock_floating(panel_id, dock_id)?;
+        self.apply_control_plane(&plane, cx)
     }
     pub fn bind_project(&mut self, project: String) {
         self.parked.clear();
@@ -1026,11 +1157,19 @@ impl Editor {
     /// nor a panel whose header is hidden).
     fn folded(&self, id: &str) -> bool {
         id != layout::VIEWER
-            && !self.hidden_panel_headers.contains(id)
-            && self
-                .layout
-                .find(id)
-                .is_some_and(|(d, g, _)| self.layout.docks[d].groups[g].collapsed)
+            && self.layout.find(id).is_some_and(|(d, g, _)| {
+                let group = &self.layout.docks[d].groups[g];
+                group.collapsed && !self.group_header_hidden(group)
+            })
+    }
+    /// Only collapse a dock group's tab/header strip when it is a single-tab
+    /// group so multi-tab groups never trap inactive tabs.
+    fn group_header_hidden(&self, group: &crate::layout::Group) -> bool {
+        group.tabs.len() == 1 && self.hidden_panel_headers.contains(group.active())
+    }
+    /// Whether `id`'s header is currently marked hidden in `hidden_panel_headers`.
+    pub fn is_panel_header_hidden(&self, id: &str) -> bool {
+        self.hidden_panel_headers.contains(id)
     }
     fn dock_visible(&self, id: &str) -> bool {
         self.layout.docks.iter().any(|d| {
@@ -2574,10 +2713,7 @@ impl Editor {
     /// The header's window-space rect after column scrolling.
     pub fn panel_header_rect(&self, id: &str) -> Option<Rect> {
         let (dock, group, _) = self.layout.find(id)?;
-        if self
-            .hidden_panel_headers
-            .contains(self.layout.docks[dock].groups[group].active())
-        {
+        if self.group_header_hidden(&self.layout.docks[dock].groups[group]) {
             return None;
         }
         self.geometry
@@ -2652,6 +2788,7 @@ impl Editor {
             version: self.layout.version,
             workspace: workspace::new_id(),
             docks,
+            full_width_bottom: self.layout.full_width_bottom,
         };
         layout.validate()?;
         let taken: Vec<String> = self
@@ -3292,23 +3429,41 @@ impl Editor {
                 .children(toolbar_strip)
                 .into_any_element();
         }
-        let header_mods = header_mods(
-            self.integration
-                .as_ref()
-                .map_or_else(Vec::new, |i| i.panel_header_mods(cx)),
-        );
-        self.hidden_panel_headers = header_mods
-            .iter()
-            .filter(|(_, patch)| patch.hidden == Some(true))
-            .map(|(id, _)| id.clone())
-            .collect();
+        let mut header_patches = self
+            .integration
+            .as_ref()
+            .map_or_else(Vec::new, |i| i.panel_header_mods(cx));
+        for (panel_id, over) in &self.chrome.panel_headers {
+            header_patches.push(PanelHeaderMod {
+                panel_id: panel_id.clone(),
+                title: over.title.clone(),
+                icon: over.icon.clone(),
+                badge: over.badge.clone(),
+                hidden: over.hidden,
+            });
+        }
+        let header_mods = header_mods(header_patches);
+        let mut hidden_headers = std::collections::HashSet::new();
+        for (id, patch) in &header_mods {
+            if patch.hidden == Some(true) {
+                hidden_headers.insert(id.clone());
+                if let Some(alias) = panel_header_alias(id)
+                    && header_mods.get(alias).and_then(|p| p.hidden) != Some(false)
+                {
+                    hidden_headers.insert(alias.to_owned());
+                }
+            }
+        }
+        self.hidden_panel_headers = hidden_headers;
+        let status_visible = self.chrome.status_bar.visible != Some(false);
+        let status_h = if status_visible { m.status } else { 0. };
         // The toolbar band already separates the docks from the window's top
         // edge; the other three sides keep the dock gap.
         self.dock_bounds = Rect {
             x: m.dock_gap,
             y: top,
             w: (f32::from(viewport.width) - m.dock_gap * 2.).max(0.),
-            h: (f32::from(viewport.height) - top - m.status - m.dock_gap).max(0.),
+            h: (f32::from(viewport.height) - top - status_h - m.dock_gap).max(0.),
         };
         // Freeze content measurements during a splitter drag, so every delta
         // uses the same starting geometry. Explicitly resized heights win below.
@@ -3473,7 +3628,7 @@ impl Editor {
             let group = &self.layout.docks[p.dock].groups[p.group];
             let id = group.active();
             if id.eq_ignore_ascii_case("settings")
-                || (group.collapsed && id != "viewer" && !self.hidden_panel_headers.contains(id))
+                || (group.collapsed && id != "viewer" && !self.group_header_hidden(group))
             {
                 continue;
             }
@@ -3497,27 +3652,34 @@ impl Editor {
                 });
             panel_slots.insert(id.to_owned(), slots);
         }
-        let viewer = self
-            .geometry
-            .panels
-            .iter()
-            .find(|p| self.layout.docks[p.dock].groups[p.group].active() == "viewer")
-            .map(|p| {
-                let header = if self.hidden_panel_headers.contains("viewer") {
-                    0.
-                } else {
-                    m.header
-                };
-                let [start, end] = panel_slots
-                    .get("viewer")
-                    .map_or([0., 0.], |slots| [slots[0].1, slots[1].1]);
-                Rect {
-                    x: p.rect.x + m.border,
-                    y: p.rect.y + header + start,
-                    w: (p.rect.w - m.border * 2.).max(0.),
-                    h: (p.rect.h - header - start - end - m.border).max(0.),
-                }
-            });
+        let viewer_replaced = self
+            .integration
+            .as_ref()
+            .is_some_and(|i| i.panel_replaced("viewer", cx));
+        let viewer = if viewer_replaced {
+            None
+        } else {
+            self.geometry
+                .panels
+                .iter()
+                .find(|p| self.layout.docks[p.dock].groups[p.group].active() == "viewer")
+                .map(|p| {
+                    let header = if self.group_header_hidden(&self.layout.docks[p.dock].groups[p.group]) {
+                        0.
+                    } else {
+                        m.header
+                    };
+                    let [start, end] = panel_slots
+                        .get("viewer")
+                        .map_or([0., 0.], |slots| [slots[0].1, slots[1].1]);
+                    Rect {
+                        x: p.rect.x + m.border,
+                        y: p.rect.y + header + start,
+                        w: (p.rect.w - m.border * 2.).max(0.),
+                        h: (p.rect.h - header - start - end - m.border).max(0.),
+                    }
+                })
+        };
         // Studio 3D views split the viewer's body into panes; the first is
         // the main viewer, the host draws the others (3d-studio.md §2).
         let viewer = match (&self.host, viewer) {
@@ -3936,7 +4098,10 @@ impl Editor {
             x: 0.,
             y: 0.,
             w: f32::from(viewport.width),
-            h: (f32::from(viewport.height) - m.status - m.inset).max(0.),
+            h: (f32::from(viewport.height)
+                - status_h
+                - if status_visible { m.inset } else { m.dock_gap })
+            .max(0.),
         };
         // Where each header's tabs are drawn, for drops over a header.
         let mut tab_spans: HashMap<(usize, usize), Vec<(usize, f32, f32)>> = HashMap::new();
@@ -3945,7 +4110,7 @@ impl Editor {
         for p in ordered {
             let group = &self.layout.docks[p.dock].groups[p.group];
             let id = group.active().to_string();
-            let is_viewer = id == "viewer";
+            let is_viewer = id == "viewer" && !viewer_replaced;
             let native_id = self
                 .integration
                 .as_ref()
@@ -3958,21 +4123,21 @@ impl Editor {
             let tabs = group.tabs.clone();
             let active = group.active.min(tabs.len() - 1);
             // Folded to its header (a double-click on the header).
-            let hide_header = self.hidden_panel_headers.contains(&id);
+            let hide_header = self.group_header_hidden(group);
             let header_height = if hide_header { 0. } else { m.header };
             let collapsed = group.collapsed && !is_viewer && !hide_header;
             let multi = tabs.len() > 1;
             let [(top_slot, top_height), (bottom_slot, bottom_height)] =
                 panel_slots.remove(&id).unwrap_or([(None, 0.), (None, 0.)]);
+            let header_mod_for = |tab: &str| panel_header_mod(&header_mods, tab);
             let tab_title = |tab: &str| {
-                header_mods
-                    .get(tab)
+                header_mod_for(tab)
                     .and_then(|patch| patch.title.as_deref())
                     .map(str::to_owned)
                     .unwrap_or_else(|| panels.title(tab).to_owned())
             };
             let tab_decoration = |tab: &str| {
-                let patch = header_mods.get(tab);
+                let patch = header_mod_for(tab);
                 let icon = patch.and_then(|p| p.icon.as_deref());
                 let badge = patch
                     .and_then(|p| p.badge.as_deref())
@@ -4032,14 +4197,16 @@ impl Editor {
                     p.focus_style(|s| s.ring(px(m.border * 2.)).ring_color(rgb(c.focus)))
                 })
                 .accessibility_id(format!("shell.panel.{id}"))
-                .aria_label(panels.title(&id).to_string())
+                .aria_label(tab_title(&id))
                 // A panel is a borderless surface: its edge is the elevation's
                 // hairline, its corner continuous.
                 .corner(&t, m.panel_radius)
                 .elevated(&t, pm_design::Elevation::Panel)
                 // During push-off a header can extend into the dock gap.
                 // Its body clips separately; the dock still clips both.
-                .when(header_offset <= 0., |p| p.overflow_hidden());
+                .when(header_offset <= (shown.h - m.header).max(0.), |p| {
+                    p.overflow_hidden()
+                });
             let native_body_visible = native_id.is_some() && !collapsed;
             if let Some(native_id) = native_id.filter(|_| !collapsed) {
                 // A native body (an extension's web page) takes the pointer
@@ -4115,7 +4282,7 @@ impl Editor {
                 .integration
                 .as_ref()
                 .is_some_and(|i| i.paints_own_ground(&id, cx));
-            let custom_title = header_mods.get(&id).is_some_and(|patch| {
+            let custom_title = header_mod_for(&id).is_some_and(|patch| {
                 patch.title.is_some() || patch.badge.is_some() || patch.icon.is_some()
             });
             let custom = self
@@ -4129,7 +4296,7 @@ impl Editor {
             let mut header = div()
                 .id(format!("header-{}-{}", p.dock, p.group))
                 .role(Role::Group)
-                .aria_label(format!("{} header", panels.title(&id)))
+                .aria_label(format!("{} header", tab_title(&id)))
                 .group(group_name.clone())
                 .flex()
                 .items_center()
@@ -4943,8 +5110,8 @@ impl Editor {
                 content
             };
             if let Some(content) = content {
+                let height = (p.rect.h - header_height).max(0.);
                 if let Some(viewport) = self.geometry.side_docks.get(&p.dock) {
-                    let height = (p.rect.h - header_height).max(0.);
                     let y = p.rect.y + header_height;
                     let clip_start = header_offset.max(viewport.y - y);
                     let clip_end = height.min(viewport.y + viewport.h - y);
@@ -4954,7 +5121,9 @@ impl Editor {
                         div()
                             .relative()
                             .flex_none()
+                            .w_full()
                             .h(px(height))
+                            .overflow_hidden()
                             .child(
                                 div()
                                     .absolute()
@@ -4970,12 +5139,21 @@ impl Editor {
                                             .top(px(-clip_start))
                                             .w_full()
                                             .h(px(height))
+                                            .overflow_hidden()
                                             .child(content),
                                     ),
                             ),
                     );
                 } else {
-                    panel = panel.child(content);
+                    panel = panel.child(
+                        div()
+                            .relative()
+                            .flex_none()
+                            .w_full()
+                            .h(px(height))
+                            .overflow_hidden()
+                            .child(content),
+                    );
                 }
             } else if !native_body_visible {
                 let unknown = format!("No installed extension provides “{id}”.");
@@ -5440,10 +5618,17 @@ impl Editor {
         if matches!(&self.gesture, Some(Gesture::Area(d)) if d.moved) {
             root = root.child(div().absolute().size_full().cursor(CursorStyle::Crosshair));
         }
-        let (status_items_list, status_mods) = self
+        let (mut status_items_list, status_mods) = self
             .integration
             .as_ref()
             .map_or_else(Default::default, |i| i.status_bar_extensions(cx));
+        if let Some(custom_items) = &self.chrome.status_bar.items {
+            for item in custom_items {
+                if let Some(parsed) = parse_status_bar_override_item(item) {
+                    status_items_list.push(parsed);
+                }
+            }
+        }
         let workspace = status_segment(
             &status_mods,
             "workspace",
@@ -5496,7 +5681,7 @@ impl Editor {
                     .gap(px(m.gap))
                     .min_w(px(0.))
                     .overflow_hidden()
-                    .children(items.into_iter().map(|item| {
+                    .children(items.into_iter().enumerate().map(|(idx, item)| {
                         let color = match item.tone.as_str() {
                             "accent" => c.accent,
                             "warning" => c.warning,
@@ -5505,7 +5690,7 @@ impl Editor {
                         };
                         let command = item.command.clone();
                         div()
-                            .id(SharedString::from(format!("status-{}", item.command)))
+                            .id(SharedString::from(format!("status-{}-{}", item.id, idx)))
                             .flex()
                             .items_center()
                             .gap(px(t.space.xs))
@@ -5546,8 +5731,129 @@ impl Editor {
         root = root
             .child(Self::titlebar_band(native_top))
             .children(toolbar_strip);
+        for (float_id, float_rect) in &self.chrome.floating_panels {
+            if !float_rect.visible {
+                continue;
+            }
+            let header_mod = panel_header_mod(&header_mods, float_id);
+            let hide_header = header_mod.and_then(|p| p.hidden) == Some(true)
+                || self.hidden_panel_headers.contains(float_id.as_str());
+            let title = header_mod
+                .and_then(|p| p.title.as_deref())
+                .unwrap_or_else(|| panels.title(float_id))
+                .to_owned();
+            let icon = header_mod.and_then(|p| p.icon.as_deref());
+            let badge = header_mod
+                .and_then(|p| p.badge.as_deref())
+                .filter(|b| !b.is_empty());
+            let header_h = if hide_header { 0. } else { m.header };
+            let body = self
+                .integration
+                .as_ref()
+                .and_then(|i| {
+                    i.panel(
+                        float_id,
+                        Rect {
+                            x: 0.,
+                            y: 0.,
+                            w: float_rect.width,
+                            h: (float_rect.height - header_h).max(0.),
+                        },
+                        w,
+                        cx,
+                    )
+                })
+                .unwrap_or_else(|| div().flex_1().into_any_element());
+            let dock_target_id = float_id.clone();
+            root = root.child(
+                positioned(Rect {
+                    x: float_rect.x,
+                    y: float_rect.y,
+                    w: float_rect.width,
+                    h: float_rect.height,
+                })
+                .id(SharedString::from(format!("floating-{float_id}")))
+                .accessibility_id(format!("shell.floating.{float_id}"))
+                .role(Role::Group)
+                .aria_label(title.clone())
+                .flex()
+                .flex_col()
+                .corner(&t, m.panel_radius)
+                .elevated(&t, pm_design::Elevation::Sheet)
+                .bg(rgb(c.floating))
+                .overflow_hidden()
+                .when(!hide_header, |panel| {
+                    panel.child(
+                        div()
+                            .h(px(m.header))
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .px(px(m.inset))
+                            .border_b_1()
+                            .border_color(rgb(c.separator))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(t.space.xs))
+                                    .min_w(px(0.))
+                                    .overflow_hidden()
+                                    .children(icon.map(|icon| {
+                                        crate::symbol::symbol(
+                                            icon,
+                                            m.symbol_inline,
+                                            crate::symbol::Weight::Medium,
+                                            c.secondary,
+                                            w,
+                                        )
+                                    }))
+                                    .child(
+                                        div()
+                                            .text_size(px(t.typography.title))
+                                            .font_weight(FontWeight(t.typography.medium_weight))
+                                            .text_color(rgb(c.text))
+                                            .child(title),
+                                    )
+                                    .children(badge.map(|badge| {
+                                        div()
+                                            .px(px(t.space.xs))
+                                            .rounded(px(m.control_radius))
+                                            .bg(rgb(c.selected_fill))
+                                            .text_color(rgb(c.accent))
+                                            .text_size(px(t.typography.minimum))
+                                            .child(badge.to_owned())
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("floating-dock-{float_id}")))
+                                    .role(Role::Button)
+                                    .aria_label("Dock panel")
+                                    .px(px(m.gap))
+                                    .h(px(m.hit))
+                                    .flex()
+                                    .items_center()
+                                    .rounded(px(m.control_radius))
+                                    .text_size(px(t.typography.minimum))
+                                    .text_color(rgb(c.secondary))
+                                    .hover_style(|s| s.bg(rgb(c.hover)))
+                                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                        let _ = this.dock_floating(&dock_target_id, "right", cx);
+                                    }))
+                                    .child("Dock"),
+                            ),
+                    )
+                })
+                .child(div().flex_1().min_h(px(0.)).overflow_hidden().child(body)),
+            );
+        }
         if let Some(toast) = self.integration.as_ref().and_then(|i| i.action_toast(cx)) {
             root = root.child(toast);
+        }
+        if !status_visible {
+            return root.into_any_element();
         }
         root.child(
             positioned(Rect {
@@ -9681,6 +9987,67 @@ fn status_items<'a>(
     items
 }
 
+fn parse_status_bar_override_item(value: &serde_json::Value) -> Option<ExtensionStatusBarItem> {
+    let obj = value.as_object()?;
+    let id = obj
+        .get("id")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())?
+        .to_owned();
+    let text = obj
+        .get("text")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_owned();
+    let side = obj
+        .get("side")
+        .and_then(|v| v.as_str())
+        .unwrap_or("right")
+        .to_owned();
+    let command = obj
+        .get("command")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_owned();
+    Some(ExtensionStatusBarItem {
+        id,
+        side,
+        order: obj.get("order").and_then(|v| v.as_i64()).unwrap_or(0) as i32,
+        text,
+        icon: obj.get("icon").and_then(|v| v.as_str()).map(str::to_owned),
+        tooltip: obj
+            .get("tooltip")
+            .and_then(|v| v.as_str())
+            .map(str::to_owned),
+        tone: obj
+            .get("tone")
+            .and_then(|v| v.as_str())
+            .unwrap_or("default")
+            .to_owned(),
+        clickable: obj
+            .get("clickable")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(!command.is_empty()),
+        command,
+    })
+}
+
+fn panel_header_alias(id: &str) -> Option<&'static str> {
+    match id {
+        "assets" => Some("media"),
+        "media" => Some("assets"),
+        _ => None,
+    }
+}
+
+fn panel_header_mod<'a>(
+    mods: &'a HashMap<String, PanelHeaderMod>,
+    id: &str,
+) -> Option<&'a PanelHeaderMod> {
+    mods.get(id)
+        .or_else(|| panel_header_alias(id).and_then(|alias| mods.get(alias)))
+}
+
 fn header_mods(patches: Vec<PanelHeaderMod>) -> HashMap<String, PanelHeaderMod> {
     let mut mods: HashMap<String, PanelHeaderMod> = HashMap::new();
     for patch in patches {
@@ -9848,5 +10215,32 @@ mod extension_chrome_tests {
         assert_eq!(inspector.hidden, Some(true));
         assert_eq!(mods.len(), 1);
         assert!(header_mods(vec![]).is_empty());
+
+        let alias_mods = header_mods(vec![
+            PanelHeaderMod {
+                panel_id: "media".into(),
+                title: Some("Media Bin".into()),
+                icon: Some("folder".into()),
+                badge: Some("2".into()),
+                hidden: Some(true),
+            },
+        ]);
+        assert_eq!(
+            panel_header_mod(&alias_mods, "assets").and_then(|p| p.title.as_deref()),
+            Some("Media Bin")
+        );
+        let reverse_mods = header_mods(vec![
+            PanelHeaderMod {
+                panel_id: "assets".into(),
+                title: Some("Assets".into()),
+                icon: None,
+                badge: None,
+                hidden: Some(true),
+            },
+        ]);
+        assert_eq!(
+            panel_header_mod(&reverse_mods, "media").and_then(|p| p.title.as_deref()),
+            Some("Assets")
+        );
     }
 }

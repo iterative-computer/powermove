@@ -328,6 +328,9 @@ impl Loop {
             if message.calls.is_empty() {
                 let pending = self.directions.lock().unwrap().drain(true);
                 if !pending.is_empty() {
+                    if !message.content.is_empty() {
+                        self.trace(json!({"kind":"answer-end"}))?;
+                    }
                     for (prompt, images) in pending {
                         messages.push(json!({"role":"user","content":user_content(&prompt, &images, saved.vision)?}));
                     }
@@ -340,6 +343,9 @@ impl Loop {
                     );
                 }
                 return Ok(message.content);
+            }
+            if !message.content.is_empty() {
+                self.trace(json!({"kind":"answer-end"}))?;
             }
             let mut images = vec![];
             for call in &message.calls {

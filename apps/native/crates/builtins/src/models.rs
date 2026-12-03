@@ -2920,6 +2920,27 @@ impl Backend {
                     }],
                 }));
             }
+            "theme.schema" => {
+                let scheme = match args["scheme"].as_str() {
+                    Some("light") => pm_design::Scheme::Light,
+                    _ => pm_design::Scheme::Dark,
+                };
+                let override_state: Option<pm_design::ThemeOverride> = if args["override"].is_object() {
+                    Some(
+                        serde_json::from_value(args["override"].clone())
+                            .map_err(|e| format!("Invalid theme override: {e}"))?,
+                    )
+                } else {
+                    self.kernel
+                        .state()
+                        .settings
+                        .get("themeOverride")
+                        .and_then(|v| serde_json::from_value(wire(v)).ok())
+                };
+                json!({
+                    "tokens": crate::settings::theme_tokens_schema(scheme, override_state.as_ref())?
+                })
+            }
             "export.preset.save" => {
                 let state = self.kernel.state();
                 let presets = crate::delivery::save_preset(
@@ -3058,6 +3079,8 @@ fn profile_key(key: &str) -> bool {
     matches!(
         key,
         "themeMode"
+            | "themeOverride"
+            | "chromeOverride"
             | "previewMemoryMiB"
             | "autoDownloadCloudMedia"
             | "restoreWindows"

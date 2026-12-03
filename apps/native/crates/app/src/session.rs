@@ -441,6 +441,8 @@ pub struct Controller {
     pub tool: String,
     /// The Shape tool's variant (`rect`, `rounded`, `ellipse`, `polygon`, `star`).
     pub shape_variant: String,
+    /// Last `{ tool, shapeVariant, defaults }` payload emitted to extension listeners.
+    pub(crate) last_tool_event: Option<serde_json::Value>,
     pub view: crate::gizmo::ViewPlacement,
     /// The pending or running write of `view`.
     pub(crate) view_write: Option<gpui::Task<()>>,
@@ -723,19 +725,27 @@ impl pm_shell::integration::Integration for Bridge {
                     .mark("panel_ready", serde_json::json!({ "panel": id }));
                 v.revealed.insert(id.to_owned(), std::time::Instant::now());
             }
+            let render_id = (!id.eq_ignore_ascii_case("settings"))
+                .then(|| v.extensions.panel_replacements.get(id).cloned())
+                .flatten()
+                .filter(|_| {
+                    !(pm_builtins::builtin_panel(id).is_some()
+                        && v.builtins.has_mounted_surface(id))
+                });
+            let target_id = render_id.as_deref().unwrap_or(id);
             let content = v
-                .extension_panel(id, bounds, cx)
-                .or_else(|| panels::scopes(v, id, cx))
-                .or_else(|| crate::perf_panel::panel(v, id, cx))
-                .or_else(|| crate::mixer_panel::panel(v, id, bounds, cx))
-                .or_else(|| crate::captions_panel::panel(v, id, bounds, w, cx))
-                .or_else(|| crate::transcript_panel::panel(v, id, bounds, w, cx))
-                .or_else(|| crate::shader_panel::panel(v, id, bounds, w, cx))
-                .or_else(|| crate::takes_panel::panel(v, id, bounds, cx))
-                .or_else(|| crate::notes_panel::panel(v, id, bounds, w, cx))
-                .or_else(|| crate::workspaces::panel(v, id, bounds, cx))
-                .or_else(|| crate::generated_panel::panel(v, id, bounds, w, cx))
-                .or_else(|| v.builtin_panel(id, bounds, w, cx))?;
+                .extension_panel(target_id, bounds, cx)
+                .or_else(|| panels::scopes(v, target_id, cx))
+                .or_else(|| crate::perf_panel::panel(v, target_id, cx))
+                .or_else(|| crate::mixer_panel::panel(v, target_id, bounds, cx))
+                .or_else(|| crate::captions_panel::panel(v, target_id, bounds, w, cx))
+                .or_else(|| crate::transcript_panel::panel(v, target_id, bounds, w, cx))
+                .or_else(|| crate::shader_panel::panel(v, target_id, bounds, w, cx))
+                .or_else(|| crate::takes_panel::panel(v, target_id, bounds, cx))
+                .or_else(|| crate::notes_panel::panel(v, target_id, bounds, w, cx))
+                .or_else(|| crate::workspaces::panel(v, target_id, bounds, cx))
+                .or_else(|| crate::generated_panel::panel(v, target_id, bounds, w, cx))
+                .or_else(|| v.builtin_panel(target_id, bounds, w, cx))?;
             let content = crate::generated_panel::extension_build(v, id, content, bounds, w, cx);
             let Some(at) = v.revealed.get(id).copied() else {
                 return Some(content);
@@ -769,15 +779,26 @@ impl pm_shell::integration::Integration for Bridge {
             .map(|v| v.into_any_element())
     }
     fn paints_own_ground(&self, id: &str, cx: &App) -> bool {
-        id == "timeline" && !self.0.read(cx).extensions.owns_panel(id)
+        let c = self.0.read(cx);
+        id == "timeline"
+            && !c.extensions.owns_panel(id)
+            && !c.extensions.panel_replacements.contains_key(id)
+    }
+    fn panel_replaced(&self, id: &str, cx: &App) -> bool {
+        !id.eq_ignore_ascii_case("settings")
+            && self.0.read(cx).extensions.panel_replacements.contains_key(id)
     }
     fn native_panel_id(&self, id: &str, cx: &App) -> String {
-        self.0
-            .read(cx)
-            .agent_panel_builds
-            .get(id)
-            .and_then(|b| b.target.clone())
-            .unwrap_or_else(|| id.to_owned())
+        let c = self.0.read(cx);
+        if let Some(target) = c.agent_panel_builds.get(id).and_then(|b| b.target.clone()) {
+            return target;
+        }
+        if !id.eq_ignore_ascii_case("settings")
+            && let Some(rep) = c.extensions.panel_replacements.get(id)
+        {
+            return rep.clone();
+        }
+        id.to_owned()
     }
     fn native_panel(&self, id: &str, cx: &App) -> bool {
         self.0
@@ -937,7 +958,8 @@ impl pm_shell::integration::Integration for Bridge {
             v.finish_extension_layout(&effective.iter().map(String::as_str).collect::<Vec<_>>());
             // The viewer's transport and timecode follow the timeline's
             // presence: one set of play controls on screen, never two.
-            let timeline = shown.contains(&"timeline");
+            let timeline = shown.contains(&"timeline")
+                && !v.extensions.panel_replacements.contains_key("timeline");
             // A panel not on screen (another one maximised, a workspace
             // without it) leaves no native playhead or timecode behind. Each
             // layout pass clears the places before this runs, so the change
@@ -951,10 +973,12 @@ impl pm_shell::integration::Integration for Bridge {
                 })
                 .detach();
             }
-            if !shown.contains(&"timeline") {
+            if !timeline {
                 gone |= v.builtins.timeline_place.take().is_some();
             }
-            if !shown.contains(&"viewer") {
+            if !shown.contains(&"viewer")
+                || v.extensions.panel_replacements.contains_key("viewer")
+            {
                 gone |= v.builtins.viewer_place.take().is_some();
             }
             if gone && let Some(wake) = &v.playback_wake {
@@ -981,6 +1005,14 @@ impl pm_shell::integration::Integration for Bridge {
         cx: &mut App,
     ) -> Option<AnyElement> {
         self.0.update(cx, |v, cx| {
+            let target_id = (!id.eq_ignore_ascii_case("settings"))
+                .then(|| v.extensions.panel_replacements.get(id).cloned())
+                .flatten()
+                .filter(|_| {
+                    !(pm_builtins::builtin_panel(id).is_some()
+                        && v.builtins.has_mounted_surface(id))
+                });
+            let id = target_id.as_deref().unwrap_or(id);
             if id == "scopes" {
                 return Some(v.scopes_header(cx));
             }
@@ -1799,6 +1831,7 @@ impl Controller {
             gizmo_marks: Vec::new(),
             tool: "toolSelect".into(),
             shape_variant: "rect".into(),
+            last_tool_event: None,
             view: Default::default(),
             view_write: None,
             disabled: crate::layer_commands::disabled_indexed(
@@ -2196,6 +2229,7 @@ impl Controller {
                     && old.fault == p.fault
                     && old.media.shares_entries_with(&p.media)
                     && old.ui_state.session == p.ui_state.session
+                    && old.ui_state.tool == p.ui_state.tool
                     && old.ui_state != p.ui_state
             });
         let render_changed = document_changed
@@ -2419,6 +2453,20 @@ impl Controller {
                 "composition": p.snapshot.open_comp(),
             })
         });
+        let tool_ui_changed = previous
+            .as_ref()
+            .is_none_or(|old| old.ui_state.tool != p.ui_state.tool);
+        if tool_ui_changed
+            && previous.as_ref().is_none_or(|old| {
+                old.ui_state.tool.get("toolShape") != p.ui_state.tool.get("toolShape")
+            })
+            && let Some(variant) = p.ui_state.tool.get("toolShape").and_then(pm_model::Value::as_str)
+            && pm_shell::SHAPES.iter().any(|(v, _, _)| *v == variant)
+            && self.shape_variant != variant
+        {
+            self.shape_variant = variant.to_owned();
+            self.host.borrow().select_shape(&self.shape_variant);
+        }
         // An Undo or a save waits for an agent's edit still applying (PM-718).
         let was_waiting = self.published.as_ref().is_some_and(|q| q.history.waiting);
         if p.history.waiting && !was_waiting {
@@ -2427,6 +2475,9 @@ impl Controller {
             self.message.clear();
         }
         self.published = Some(p);
+        if tool_ui_changed {
+            self.emit_tool_state_events();
+        }
         self.watch_svg_sources(cx);
         if document_changed {
             self.reconcile_missing_definitions();
@@ -5122,18 +5173,12 @@ impl Controller {
             }
             if let Some(runtime) = &self.builtins.runtime {
                 runtime.set_active_tool(None);
-                runtime.emit_event("tool", &serde_json::json!({ "tool": self.tool }));
             }
             // The vector tools show the selection's paths.
             if let Some(gizmos) = self.builtins.gizmos.clone() {
                 gizmos.update(cx, |g, cx| g.refresh(cx));
             }
-            // The `tool` service names it as v1 did: toolSelect is "select".
-            if let Some(host) = &self.extensions.host {
-                let name = &cmd.name[4..];
-                let tool = name[..1].to_lowercase() + &name[1..];
-                host.shell_state(serde_json::json!({ "tool": tool }));
-            }
+            self.sync_tool_state_to_ui(cx);
             return false;
         }
         // The menu or a launch argument during a long open: the project is
@@ -6762,6 +6807,263 @@ mod delete_media_question_tests {
     }
 }
 
+/// Canonical short tool name used by `UiState::tool` and `shell_state` (`"toolSelect"` -> `"select"`).
+pub(crate) fn canonical_tool_name(tool: &str) -> String {
+    if let Some(rest) = tool.strip_prefix("tool")
+        && let Some(first) = rest.chars().next()
+    {
+        let mut out = first.to_lowercase().to_string();
+        out.push_str(&rest[first.len_utf8()..]);
+        return out;
+    }
+    tool.to_owned()
+}
+
+/// Syncs active `tool` and `shape_variant` into `UiState::tool` while preserving `defaults`.
+pub(crate) fn build_synced_ui_tool(
+    current: &pm_model::Value,
+    tool: &str,
+    shape_variant: &str,
+) -> pm_model::Value {
+    let mut next = if current.as_object().is_some() {
+        current.clone()
+    } else {
+        pm_kernel::state::default_tool_state()
+    };
+    if next
+        .get("defaults")
+        .and_then(pm_model::Value::as_object)
+        .is_none()
+    {
+        let mut seed = pm_kernel::state::default_tool_state();
+        if let (Some(dst), Some(src)) = (seed.as_object_mut(), next.as_object()) {
+            for (k, v) in src.iter() {
+                if let Some(key) = k.as_str() {
+                    dst.insert(key, v.clone());
+                }
+            }
+        }
+        next = seed;
+    }
+    if matches!(
+        shape_variant,
+        "rect" | "rounded" | "ellipse" | "polygon" | "star" | "line"
+    ) {
+        let mut patch = pm_model::json::Map::new();
+        patch.insert("variant", pm_model::Value::from(shape_variant));
+        let _ = pm_kernel::state::merge_tool_defaults(
+            &mut next,
+            "shape",
+            &pm_model::Value::Object(patch),
+        );
+    }
+    if let Some(obj) = next.as_object_mut() {
+        let canonical = canonical_tool_name(tool);
+        obj.insert("tool", pm_model::Value::from(canonical.as_str()));
+        obj.insert("toolShape", pm_model::Value::from(shape_variant));
+    }
+    next
+}
+
+impl Controller {
+    /// Current typed pre-placement tool defaults from kernel `UiState::tool` or published snapshot.
+    pub(crate) fn current_tool_defaults(&self) -> pm_kernel::state::ToolDefaults {
+        if let Some(project) = self.session.as_ref().map(|s| s.project.as_str()) {
+            let state = self.kernel.state();
+            if let Some(ui) = state.ui.get(project) {
+                return pm_kernel::state::tool_defaults_from_ui(ui);
+            }
+        }
+        self.published
+            .as_ref()
+            .map(|p| pm_kernel::state::tool_defaults_from_ui(&p.ui_state))
+            .unwrap_or_default()
+    }
+
+    /// Current `{ tool, toolShape, defaults }` state matching the `ToolState` contract.
+    pub fn current_tool_state_json(&self) -> serde_json::Value {
+        let defaults = self.current_tool_defaults();
+        serde_json::json!({
+            "tool": canonical_tool_name(&self.tool),
+            "toolShape": self.shape_variant,
+            "defaults": defaults,
+        })
+    }
+
+    /// Emits enriched `events.on("tool", ...)` and forwards `tool`, `toolShape`, `toolDefaults`
+    /// to `host.shell_state(...)` whenever the effective tool state changed.
+    pub(crate) fn emit_tool_state_events(&mut self) {
+        let defaults = self.current_tool_defaults();
+        let payload = serde_json::json!({
+            "tool": self.tool,
+            "shapeVariant": self.shape_variant,
+            "defaults": defaults,
+        });
+        if self.last_tool_event.as_ref() == Some(&payload) {
+            return;
+        }
+        self.last_tool_event = Some(payload.clone());
+        if let Some(runtime) = &self.builtins.runtime {
+            runtime.emit_event("tool", &payload);
+        }
+        if let Some(host) = &self.extensions.host {
+            host.shell_state(serde_json::json!({
+                "tool": canonical_tool_name(&self.tool),
+                "toolShape": self.shape_variant,
+                "toolDefaults": defaults,
+            }));
+        }
+    }
+
+    /// Commits `self.tool` and `self.shape_variant` into `UiState::tool` (preserving `defaults`),
+    /// emits enriched tool events, and triggers inspector republish + `cx.notify()`.
+    pub(crate) fn sync_tool_state_to_ui(&mut self, cx: &mut Context<Self>) {
+        if let Some(project) = self.session.as_ref().map(|s| s.project.clone()) {
+            let kernel = self.kernel.clone();
+            let tool = self.tool.clone();
+            let shape_variant = self.shape_variant.clone();
+            let fallback_ui = self.published.as_ref().map(|p| p.ui_state.clone());
+            cx.spawn(async move |this, cx| {
+                let mut state = kernel.state();
+                for attempt in 1..=8 {
+                    let mut next_ui = state
+                        .ui
+                        .get(&project)
+                        .cloned()
+                        .or_else(|| fallback_ui.clone())
+                        .unwrap_or_default();
+                    let next_tool = build_synced_ui_tool(&next_ui.tool, &tool, &shape_variant);
+                    if next_ui.tool == next_tool {
+                        break;
+                    }
+                    next_ui.tool = next_tool;
+                    match kernel
+                        .state_transaction(StateTransaction {
+                            expected_revision: Some(state.revision),
+                            ops: vec![StateOp::Ui {
+                                project: project.clone(),
+                                next: next_ui,
+                            }],
+                        })
+                        .await
+                    {
+                        Some(Ok(_)) | None => break,
+                        Some(Err(pm_kernel::KernelFailure::Storage(msg)))
+                            if msg == pm_kernel::state::STATE_CHANGED && attempt < 8 =>
+                        {
+                            state = kernel.state();
+                        }
+                        Some(Err(_)) => break,
+                    }
+                }
+                let _ = this.update(cx, |c, cx| {
+                    c.emit_tool_state_events();
+                    c.update_builtins(cx);
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
+        self.emit_tool_state_events();
+        self.update_builtins(cx);
+        cx.notify();
+    }
+
+    /// Commits a pre-placement defaults patch for `tool_kind` (`"text"`, `"shape"`, `"pen"`)
+    /// into `UiState::tool`, emits `"tool"`, and triggers inspector republish + `cx.notify()`.
+    pub fn set_tool_defaults(
+        &mut self,
+        tool_kind: &str,
+        patch: &serde_json::Value,
+        cx: &mut Context<Self>,
+    ) -> Result<serde_json::Value, String> {
+        let project = self
+            .session
+            .as_ref()
+            .map(|s| s.project.clone())
+            .ok_or_else(|| "No open project".to_owned())?;
+        let patch_model = pm_model::json::parse(&patch.to_string()).map_err(|e| e.to_string())?;
+        let state = self.kernel.state();
+        let mut preview_ui = state
+            .ui
+            .get(&project)
+            .cloned()
+            .or_else(|| self.published.as_ref().map(|p| p.ui_state.clone()))
+            .unwrap_or_default();
+        preview_ui.tool = build_synced_ui_tool(&preview_ui.tool, &self.tool, &self.shape_variant);
+        pm_kernel::state::merge_tool_defaults(&mut preview_ui.tool, tool_kind, &patch_model)?;
+        let defaults = pm_kernel::state::tool_defaults_from_ui(&preview_ui);
+        if matches!(tool_kind, "shape" | "toolShape")
+            && patch.get("variant").is_some()
+            && pm_shell::SHAPES
+                .iter()
+                .any(|(v, _, _)| *v == defaults.shape.variant)
+            && self.shape_variant != defaults.shape.variant
+        {
+            self.shape_variant = defaults.shape.variant.clone();
+            self.host.borrow().select_shape(&self.shape_variant);
+        }
+        let kernel = self.kernel.clone();
+        let tool = self.tool.clone();
+        let shape_variant = self.shape_variant.clone();
+        let tool_kind_owned = tool_kind.to_owned();
+        let fallback_ui = self.published.as_ref().map(|p| p.ui_state.clone());
+        cx.spawn(async move |this, cx| {
+            let mut state = kernel.state();
+            for attempt in 1..=8 {
+                let mut next_ui = state
+                    .ui
+                    .get(&project)
+                    .cloned()
+                    .or_else(|| fallback_ui.clone())
+                    .unwrap_or_default();
+                next_ui.tool = build_synced_ui_tool(&next_ui.tool, &tool, &shape_variant);
+                if pm_kernel::state::merge_tool_defaults(
+                    &mut next_ui.tool,
+                    &tool_kind_owned,
+                    &patch_model,
+                )
+                .is_err()
+                {
+                    break;
+                }
+                match kernel
+                    .state_transaction(StateTransaction {
+                        expected_revision: Some(state.revision),
+                        ops: vec![StateOp::Ui {
+                            project: project.clone(),
+                            next: next_ui,
+                        }],
+                    })
+                    .await
+                {
+                    Some(Ok(_)) | None => break,
+                    Some(Err(pm_kernel::KernelFailure::Storage(msg)))
+                        if msg == pm_kernel::state::STATE_CHANGED && attempt < 8 =>
+                    {
+                        state = kernel.state();
+                    }
+                    Some(Err(_)) => break,
+                }
+            }
+            let _ = this.update(cx, |c, cx| {
+                c.emit_tool_state_events();
+                c.update_builtins(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+        self.emit_tool_state_events();
+        self.update_builtins(cx);
+        cx.notify();
+        Ok(serde_json::json!({
+            "tool": canonical_tool_name(&self.tool),
+            "toolShape": self.shape_variant,
+            "defaults": defaults,
+        }))
+    }
+}
+
 /// A project made with + New Project counts as saved once any save of it
 /// shows, the person's or an agent's over MCP: from then on closing it never
 /// moves it to the Trash. A save in progress, or a clean state with history
@@ -6799,4 +7101,58 @@ fn feed_drag(feed: &DragFeed, kernel: &KernelHandle, engine: &EngineService, pro
     }
     crate::raster_overrides::published(engine, &p);
     let _ = viewer.publish(&p);
+}
+
+#[cfg(test)]
+mod tool_defaults_sync_tests {
+    use super::{build_synced_ui_tool, canonical_tool_name};
+    use pm_kernel::state::{UiState, merge_tool_defaults, tool_defaults_from_ui};
+
+    #[test]
+    fn canonical_tool_name_normalizes_builtin_commands_and_preserves_extensions() {
+        assert_eq!(canonical_tool_name("toolSelect"), "select");
+        assert_eq!(canonical_tool_name("toolText"), "text");
+        assert_eq!(canonical_tool_name("toolShape"), "shape");
+        assert_eq!(canonical_tool_name("toolPen"), "pen");
+        assert_eq!(canonical_tool_name("toolEditPoints"), "editPoints");
+        assert_eq!(
+            canonical_tool_name("extension.v4tool:my-ext:lasso"),
+            "extension.v4tool:my-ext:lasso"
+        );
+    }
+
+    #[test]
+    fn synced_ui_tool_preserves_defaults_across_tool_and_shape_switches() {
+        let mut ui = UiState::default();
+        merge_tool_defaults(
+            &mut ui.tool,
+            "text",
+            &pm_model::json::parse(r#"{"size":72,"font":"Inter"}"#).unwrap(),
+        )
+        .unwrap();
+        merge_tool_defaults(
+            &mut ui.tool,
+            "pen",
+            &pm_model::json::parse(r#"{"strokeWidth":9,"closed":true}"#).unwrap(),
+        )
+        .unwrap();
+
+        ui.tool = build_synced_ui_tool(&ui.tool, "toolShape", "star");
+        assert_eq!(ui.tool.get("tool").and_then(pm_model::Value::as_str), Some("shape"));
+        assert_eq!(
+            ui.tool.get("toolShape").and_then(pm_model::Value::as_str),
+            Some("star")
+        );
+        let defaults = tool_defaults_from_ui(&ui);
+        assert_eq!(defaults.shape.variant, "star");
+        assert_eq!(defaults.text.size, 72.0);
+        assert_eq!(defaults.text.font, "Inter");
+        assert_eq!(defaults.pen.stroke_width, 9.0);
+        assert!(defaults.pen.closed);
+
+        ui.tool = build_synced_ui_tool(&ui.tool, "toolText", "star");
+        assert_eq!(ui.tool.get("tool").and_then(pm_model::Value::as_str), Some("text"));
+        assert_eq!(tool_defaults_from_ui(&ui).shape.variant, "star");
+        assert_eq!(tool_defaults_from_ui(&ui).text.size, 72.0);
+    }
 }

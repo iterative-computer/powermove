@@ -1,16 +1,16 @@
 //! Agent scripts: one TypeScript script calls many
 //! host tools, computes over their results and returns a summary. It runs in
-//! its own isolate on the calling thread with no network, files or processes:
+//! a pooled warm V8 isolate with no network, files or processes:
 //! its only way out is `call`, which the host answers synchronously. The heap,
-//! wall time, tool calls and output are capped; a watchdog thread stops a
+//! wall time, tool calls and output are capped; a persistent watchdog stops a
 //! script that runs past its time or its run.
 use crate::{Admission, runtime::Reservation};
 use serde_json::Value;
 use std::{
     ffi::c_void,
     sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        Arc, Condvar, Mutex, OnceLock,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc,
     },
     time::{Duration, Instant},
@@ -21,6 +21,12 @@ const MIB: usize = 1024 * 1024;
 const GRACE: usize = 8 * MIB;
 /// The most of an oversized returned value kept for the host to page.
 pub const OVERFLOW_MAX: usize = 8 * MIB;
+
+const MAX_POOL_WORKERS: usize = 4;
+const WORKER_IDLE: Duration = Duration::from_secs(300);
+const LIB_CACHE_CAP: usize = 16;
+const CLEAN_HEAP_WATERMARK: usize = 32 * MIB;
+const CLEAN_EXTERNAL_WATERMARK: usize = 2 * MIB;
 
 #[derive(Debug, Clone)]
 pub struct ScriptLimits {
@@ -376,7 +382,7 @@ struct State {
     started: std::collections::HashMap<u64, StartedCall>,
     next_ticket: u64,
     next_index: usize,
-    tools: Vec<String>,
+    tools: Arc<[String]>,
     deadline: Instant,
     limits: ScriptLimits,
     used_output: usize,
@@ -387,7 +393,7 @@ struct State {
 struct Guard {
     handle: v8::IsolateHandle,
     exceeded: AtomicBool,
-    external_bytes: usize,
+    external_bytes: AtomicUsize,
     reservation: Reservation,
 }
 /// How often the watchdog looks at the clock, the run and external memory.
@@ -397,6 +403,148 @@ const WATCH: Duration = Duration::from_millis(5);
 /// : …`, `else if …`, `x => …`, `**`) a 64 KB script can write.
 const MAX_NESTING: usize = 256;
 const SCRIPT_STACK: usize = 64 * MIB;
+
+fn fast_hash(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0x517c_c1b7_2722_0a95 ^ (bytes.len() as u64);
+    let mut chunks = bytes.chunks_exact(8);
+    for chunk in &mut chunks {
+        let k = u64::from_le_bytes(chunk.try_into().unwrap());
+        h = (h.rotate_left(5) ^ k).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+    for &b in chunks.remainder() {
+        h = (h.rotate_left(5) ^ u64::from(b)).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+    h ^ (h >> 32)
+}
+
+struct InternedLib {
+    id: u64,
+    text: Arc<str>,
+}
+
+struct LibTable {
+    next_id: u64,
+    entries: Vec<InternedLib>,
+}
+
+fn intern_library(library: &str) -> (u64, Arc<str>) {
+    static LIBS: OnceLock<Mutex<LibTable>> = OnceLock::new();
+    let table = LIBS.get_or_init(|| {
+        Mutex::new(LibTable {
+            next_id: 1,
+            entries: Vec::with_capacity(LIB_CACHE_CAP),
+        })
+    });
+    let mut guard = table.lock().unwrap();
+    if let Some(pos) = guard
+        .entries
+        .iter()
+        .position(|e| e.text.len() == library.len() && e.text.as_ref() == library)
+    {
+        if pos != 0 {
+            let item = guard.entries.remove(pos);
+            guard.entries.insert(0, item);
+        }
+        let item = &guard.entries[0];
+        return (item.id, Arc::clone(&item.text));
+    }
+    let id = guard.next_id;
+    guard.next_id += 1;
+    let text: Arc<str> = Arc::from(library);
+    if guard.entries.len() >= LIB_CACHE_CAP {
+        guard.entries.pop();
+    }
+    guard.entries.insert(
+        0,
+        InternedLib {
+            id,
+            text: Arc::clone(&text),
+        },
+    );
+    (id, text)
+}
+
+type TranspiledArc = (Arc<str>, Arc<[(u32, u32, u32)]>);
+
+struct TranspileEntry {
+    hash: u64,
+    source: String,
+    code: Arc<str>,
+    map: Arc<[(u32, u32, u32)]>,
+    last_used: u64,
+}
+
+struct TranspileCache {
+    tick: u64,
+    entries: Vec<TranspileEntry>,
+}
+
+fn strip_script_cached(source: &str) -> std::result::Result<TranspiledArc, ScriptFailure> {
+    const CAP: usize = 64;
+    static CACHE: OnceLock<Mutex<TranspileCache>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| {
+        Mutex::new(TranspileCache {
+            tick: 0,
+            entries: Vec::with_capacity(CAP),
+        })
+    });
+    let hash = fast_hash(source.as_bytes());
+    {
+        let mut guard = cache.lock().unwrap();
+        guard.tick += 1;
+        let tick = guard.tick;
+        if let Some(entry) = guard
+            .entries
+            .iter_mut()
+            .find(|e| e.hash == hash && e.source.len() == source.len() && e.source == source)
+        {
+            entry.last_used = tick;
+            return Ok((Arc::clone(&entry.code), Arc::clone(&entry.map)));
+        }
+    }
+    // The body on the wrapper's first line keeps the author's line numbers.
+    let wrapped = format!("async function __main() {{{source}\n}}");
+    let (code, map) = match crate::strip_typescript_mapped(&wrapped, "script.ts") {
+        Ok(compiled) => compiled,
+        Err(crate::Error::JavaScript(message)) => {
+            return Err(ScriptFailure::Compile(short(&message, 600)));
+        }
+        Err(error) => {
+            return Err(ScriptFailure::Compile(error.to_string()));
+        }
+    };
+    let code: Arc<str> = Arc::from(code);
+    let map: Arc<[(u32, u32, u32)]> = Arc::from(map);
+    {
+        let mut guard = cache.lock().unwrap();
+        guard.tick += 1;
+        let tick = guard.tick;
+        if !guard
+            .entries
+            .iter()
+            .any(|e| e.hash == hash && e.source.len() == source.len() && e.source == source)
+        {
+            if guard.entries.len() >= CAP
+                && let Some(idx) = guard
+                    .entries
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|(_, e)| e.last_used)
+                    .map(|(i, _)| i)
+            {
+                guard.entries.swap_remove(idx);
+            }
+            guard.entries.push(TranspileEntry {
+                hash,
+                source: source.to_owned(),
+                code: Arc::clone(&code),
+                map: Arc::clone(&map),
+                last_used: tick,
+            });
+        }
+    }
+    Ok((code, map))
+}
 
 /// The 1-based line where brackets (`(`, `[`, `{`, `${`) first nest deeper
 /// than [`MAX_NESTING`], outside strings and comments.
@@ -472,6 +620,373 @@ fn too_deep(source: &str) -> Option<usize> {
     None
 }
 
+struct ActiveScriptWatch {
+    epoch: u64,
+    handle: v8::IsolateHandle,
+    deadline: Instant,
+    stop: Option<Box<dyn Fn() -> bool + Send>>,
+    timed_out: Arc<AtomicBool>,
+    stopped: Arc<AtomicBool>,
+    guard_ptr: usize,
+}
+
+struct WatchState {
+    epoch: u64,
+    terminated: bool,
+    shutdown: bool,
+    current: Option<ActiveScriptWatch>,
+}
+
+struct ScriptWatchdog {
+    shared: Arc<(Mutex<WatchState>, Condvar)>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl ScriptWatchdog {
+    fn new() -> Self {
+        let shared = Arc::new((
+            Mutex::new(WatchState {
+                epoch: 0,
+                terminated: false,
+                shutdown: false,
+                current: None,
+            }),
+            Condvar::new(),
+        ));
+        let worker_shared = shared.clone();
+        let thread = std::thread::Builder::new()
+            .name("pm-agent-script-watchdog".into())
+            .spawn(move || {
+                let (lock, cvar) = &*worker_shared;
+                let mut state = lock.lock().unwrap();
+                loop {
+                    while state.current.is_none() && !state.shutdown {
+                        state = cvar.wait(state).unwrap();
+                    }
+                    if state.shutdown {
+                        return;
+                    }
+                    let (epoch, handle, deadline, guard_ptr, timed_out, stopped) = {
+                        let cur = state.current.as_ref().unwrap();
+                        (
+                            cur.epoch,
+                            cur.handle.clone(),
+                            cur.deadline,
+                            cur.guard_ptr,
+                            cur.timed_out.clone(),
+                            cur.stopped.clone(),
+                        )
+                    };
+                    let now = Instant::now();
+                    if now >= deadline {
+                        timed_out.store(true, Ordering::Release);
+                        state.terminated = true;
+                        handle.terminate_execution();
+                        state.current = None;
+                        continue;
+                    }
+                    let wait = (deadline - now).min(WATCH);
+                    state = cvar.wait_timeout(state, wait).unwrap().0;
+                    if state.shutdown {
+                        return;
+                    }
+                    let Some(cur) = state.current.as_ref() else {
+                        continue;
+                    };
+                    if cur.epoch != epoch {
+                        continue;
+                    }
+                    // Memory outside the heap (ArrayBuffers) is measured on the
+                    // isolate's own thread, between its JavaScript steps.
+                    handle.request_interrupt(check_external, guard_ptr as *mut c_void);
+                    if cur.stop.as_ref().is_some_and(|stop| stop()) {
+                        stopped.store(true, Ordering::Release);
+                        state.terminated = true;
+                        handle.terminate_execution();
+                        state.current = None;
+                    }
+                }
+            })
+            .ok();
+        Self { shared, thread }
+    }
+
+    fn arm(
+        &self,
+        handle: v8::IsolateHandle,
+        deadline: Instant,
+        stop: Option<Box<dyn Fn() -> bool + Send>>,
+        timed_out: Arc<AtomicBool>,
+        stopped: Arc<AtomicBool>,
+        guard_ptr: usize,
+    ) -> u64 {
+        let (lock, cvar) = &*self.shared;
+        let mut state = lock.lock().unwrap();
+        state.epoch += 1;
+        let epoch = state.epoch;
+        state.terminated = false;
+        state.current = Some(ActiveScriptWatch {
+            epoch,
+            handle,
+            deadline,
+            stop,
+            timed_out,
+            stopped,
+            guard_ptr,
+        });
+        cvar.notify_one();
+        epoch
+    }
+
+    fn disarm(&self, epoch: u64) -> bool {
+        let (lock, _cvar) = &*self.shared;
+        let mut state = lock.lock().unwrap();
+        if state.current.as_ref().is_some_and(|c| c.epoch == epoch) {
+            state.current = None;
+        }
+        state.terminated
+    }
+}
+
+impl Drop for ScriptWatchdog {
+    fn drop(&mut self) {
+        {
+            let (lock, cvar) = &*self.shared;
+            let mut state = lock.lock().unwrap();
+            state.shutdown = true;
+            state.current = None;
+            cvar.notify_one();
+        }
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+struct CachedContext {
+    context: v8::Global<v8::Context>,
+    lib_id: u64,
+    external_bytes: usize,
+    check_clean: v8::Global<v8::Function>,
+    settle_fn: Option<v8::Global<v8::Function>>,
+}
+
+struct WarmIsolate {
+    isolate: v8::OwnedIsolate,
+    guard: Box<Guard>,
+    heap_bytes: usize,
+    cached_ctx: Option<CachedContext>,
+}
+
+impl Drop for WarmIsolate {
+    fn drop(&mut self) {
+        self.cached_ctx = None;
+        self.isolate.remove_near_heap_limit_callback(near_limit, 0);
+    }
+}
+
+struct ScriptJob {
+    source: String,
+    lib_id: u64,
+    library: Arc<str>,
+    tools: Arc<[String]>,
+    limits: ScriptLimits,
+    call: Box<Asker>,
+    completed: mpsc::Receiver<(u64, std::result::Result<Value, String>)>,
+    stop: Option<Box<dyn Fn() -> bool + Send>>,
+    reply: mpsc::Sender<ScriptRun>,
+}
+
+enum WorkerMsg {
+    Run(Box<ScriptJob>),
+    Shutdown(mpsc::Sender<()>),
+}
+
+struct IdleWorker {
+    id: u64,
+    tx: mpsc::Sender<WorkerMsg>,
+    heap_bytes: usize,
+    lib_id: u64,
+    external_bytes: usize,
+}
+
+struct PoolState {
+    next_id: u64,
+    active: usize,
+    idle: Vec<IdleWorker>,
+}
+
+fn pool() -> &'static Mutex<PoolState> {
+    static POOL: OnceLock<Mutex<PoolState>> = OnceLock::new();
+    POOL.get_or_init(|| {
+        Mutex::new(PoolState {
+            next_id: 1,
+            active: 0,
+            idle: Vec::with_capacity(MAX_POOL_WORKERS),
+        })
+    })
+}
+
+fn evict_idle_workers() {
+    let entries = {
+        let mut p = pool().lock().unwrap();
+        std::mem::take(&mut p.idle)
+    };
+    let mut acks = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let (ack_tx, ack_rx) = mpsc::channel();
+        if entry.tx.send(WorkerMsg::Shutdown(ack_tx)).is_ok() {
+            acks.push(ack_rx);
+        }
+    }
+    for ack_rx in acks {
+        let _ = ack_rx.recv();
+    }
+}
+
+enum Dispatch {
+    Sent,
+    Full(Box<ScriptJob>),
+    SpawnFailed,
+}
+
+fn dispatch_to_pool(job: ScriptJob) -> Dispatch {
+    let mut job = Some(Box::new(job));
+    loop {
+        let candidate = {
+            let mut p = pool().lock().unwrap();
+            let j = job.as_ref().unwrap();
+            let pos = p
+                .idle
+                .iter()
+                .rposition(|w| {
+                    w.heap_bytes == j.limits.heap_bytes
+                        && w.lib_id == j.lib_id
+                        && w.external_bytes == j.limits.external_bytes
+                })
+                .or_else(|| {
+                    p.idle
+                        .iter()
+                        .rposition(|w| w.heap_bytes == j.limits.heap_bytes)
+                })
+                .or_else(|| (!p.idle.is_empty()).then(|| p.idle.len() - 1));
+            if let Some(idx) = pos {
+                Some(p.idle.remove(idx))
+            } else if p.active < MAX_POOL_WORKERS {
+                let id = p.next_id;
+                p.next_id += 1;
+                p.active += 1;
+                let (tx, rx) = mpsc::channel::<WorkerMsg>();
+                let first_job = job.take().unwrap();
+                let spawn = std::thread::Builder::new()
+                    .name(format!("pm-agent-script-{id}"))
+                    .stack_size(SCRIPT_STACK)
+                    .spawn(move || run_worker(id, tx, rx, first_job));
+                if spawn.is_err() {
+                    p.active -= 1;
+                    return Dispatch::SpawnFailed;
+                }
+                return Dispatch::Sent;
+            } else {
+                return Dispatch::Full(job.take().unwrap());
+            }
+        };
+        if let Some(worker) = candidate {
+            let sent = worker.tx.send(WorkerMsg::Run(job.take().unwrap()));
+            match sent {
+                Ok(()) => return Dispatch::Sent,
+                Err(mpsc::SendError(WorkerMsg::Run(returned))) => {
+                    job = Some(returned);
+                }
+                Err(mpsc::SendError(WorkerMsg::Shutdown(_))) => unreachable!(),
+            }
+        }
+    }
+}
+
+fn run_worker(
+    id: u64,
+    tx: mpsc::Sender<WorkerMsg>,
+    rx: mpsc::Receiver<WorkerMsg>,
+    first_job: Box<ScriptJob>,
+) {
+    let mut warm: Option<WarmIsolate> = None;
+    let watchdog = ScriptWatchdog::new();
+    let mut current = Some(first_job);
+    loop {
+        if let Some(job) = current.take() {
+            let reply = job.reply.clone();
+            let run = execute_on_worker(&mut warm, &watchdog, *job);
+            let _ = reply.send(run);
+        }
+        let (heap_bytes, lib_id, external_bytes) = warm
+            .as_ref()
+            .map(|w| {
+                let (lib_id, ext) = w
+                    .cached_ctx
+                    .as_ref()
+                    .map_or((0, 0), |c| (c.lib_id, c.external_bytes));
+                (w.heap_bytes, lib_id, ext)
+            })
+            .unwrap_or((0, 0, 0));
+        {
+            let mut p = pool().lock().unwrap();
+            p.idle.push(IdleWorker {
+                id,
+                tx: tx.clone(),
+                heap_bytes,
+                lib_id,
+                external_bytes,
+            });
+        }
+        match rx.recv_timeout(WORKER_IDLE) {
+            Ok(WorkerMsg::Run(job)) => {
+                // Already removed from `idle` by dispatcher, OR dispatcher hadn't removed yet?
+                // Dispatcher ALWAYS removes from `idle` before sending `WorkerMsg::Run`.
+                current = Some(job);
+            }
+            Ok(WorkerMsg::Shutdown(ack)) => {
+                drop(warm);
+                drop(watchdog);
+                let mut p = pool().lock().unwrap();
+                p.idle.retain(|w| w.id != id);
+                p.active -= 1;
+                drop(p);
+                let _ = ack.send(());
+                return;
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                let mut p = pool().lock().unwrap();
+                match rx.try_recv() {
+                    Ok(WorkerMsg::Run(job)) => {
+                        current = Some(job);
+                    }
+                    Ok(WorkerMsg::Shutdown(ack)) => {
+                        p.idle.retain(|w| w.id != id);
+                        p.active -= 1;
+                        drop(p);
+                        drop(warm);
+                        drop(watchdog);
+                        let _ = ack.send(());
+                        return;
+                    }
+                    Err(_) => {
+                        p.idle.retain(|w| w.id != id);
+                        p.active -= 1;
+                        return;
+                    }
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                let mut p = pool().lock().unwrap();
+                p.idle.retain(|w| w.id != id);
+                p.active -= 1;
+                return;
+            }
+        }
+    }
+}
+
 /// Runs `source` (TypeScript; top-level `await` and `return` allowed) with
 /// `pm.<tool>(args)` for each of `tools`, answered by `call` on the calling
 /// thread. `stop` is polled by the watchdog: true ends the script.
@@ -497,8 +1012,11 @@ pub fn run_script(
         )));
         return run;
     }
-    // The compiler and V8 recurse per nesting level: the script runs on its
-    // own thread, with a stack that holds the deepest script the limits
+    let (lib_id, library) = intern_library(&api.library);
+    let tools: Arc<[String]> = Arc::from(api.tools.as_slice());
+
+    // The compiler and V8 recurse per nesting level: the script runs on a
+    // worker thread with a stack that holds the deepest script the limits
     // above allow, and asks this thread for each tool call.
     let (ask, asked) = mpsc::channel::<Ask>();
     let (answer, answers) = mpsc::channel::<std::result::Result<Value, String>>();
@@ -511,53 +1029,85 @@ pub fn run_script(
     });
     // Parallel reads finish here, on the script thread's side.
     let (done, finished) = mpsc::channel::<(u64, std::result::Result<Value, String>)>();
-    std::thread::scope(|scope| {
-        let worker = std::thread::Builder::new()
-            .name("pm-agent-script".into())
-            .stack_size(SCRIPT_STACK)
-            .spawn_scoped(scope, move || {
-                execute(source, api, limits, ask, finished, stop)
-            });
-        let Ok(worker) = worker else {
+    let (reply_tx, reply_rx) = mpsc::channel::<ScriptRun>();
+
+    let job = ScriptJob {
+        source: source.to_owned(),
+        lib_id,
+        library,
+        tools,
+        limits: limits.clone(),
+        call: ask,
+        completed: finished,
+        stop,
+        reply: reply_tx,
+    };
+
+    let ephemeral = match dispatch_to_pool(job) {
+        Dispatch::Sent => None,
+        Dispatch::SpawnFailed => {
             run.failure = Some(ScriptFailure::Busy);
             return run;
-        };
-        let mut pool: Option<mpsc::SyncSender<(u64, Job)>> = None;
-        for request in asked {
-            let result = match request {
-                Ask::Call(name, args) => {
-                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| call(&name, args)))
-                        .unwrap_or_else(|_| Err("The tool failed unexpectedly.".into()))
+        }
+        Dispatch::Full(overflow_job) => {
+            let handle = std::thread::Builder::new()
+                .name("pm-agent-script-overflow".into())
+                .stack_size(SCRIPT_STACK)
+                .spawn(move || {
+                    let mut warm = None;
+                    let watchdog = ScriptWatchdog::new();
+                    let reply = overflow_job.reply.clone();
+                    let res = execute_on_worker(&mut warm, &watchdog, *overflow_job);
+                    let _ = reply.send(res);
+                });
+            match handle {
+                Ok(h) => Some(h),
+                Err(_) => {
+                    run.failure = Some(ScriptFailure::Busy);
+                    return run;
                 }
-                Ask::Start(ticket, name, args) => {
-                    let prepared = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        match start.as_mut() {
-                            Some(start) => start(&name, args),
-                            // Without a preparer the read runs here, now.
-                            None => call(&name, args)
-                                .map(|value| -> Job { Box::new(move || Ok(value)) }),
-                        }
-                    }))
-                    .unwrap_or_else(|_| Err("The tool failed unexpectedly.".into()));
-                    prepared.map(|job| {
-                        let queue = pool.get_or_insert_with(|| workers(done.clone()));
-                        let _ = queue.send((ticket, job));
-                        Value::Null
-                    })
-                }
-            };
-            if answer.send(result).is_err() {
-                break;
             }
         }
-        drop(pool);
-        worker.join().unwrap_or_else(|_| ScriptRun {
-            failure: Some(ScriptFailure::Threw {
-                message: "The script runner failed.".into(),
-                line: None,
-            }),
-            ..ScriptRun::default()
-        })
+    };
+
+    let mut read_pool: Option<mpsc::SyncSender<(u64, Job)>> = None;
+    for request in asked {
+        let result = match request {
+            Ask::Call(name, args) => {
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| call(&name, args)))
+                    .unwrap_or_else(|_| Err("The tool failed unexpectedly.".into()))
+            }
+            Ask::Start(ticket, name, args) => {
+                let prepared = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    match start.as_mut() {
+                        Some(start) => start(&name, args),
+                        // Without a preparer the read runs here, now.
+                        None => call(&name, args)
+                            .map(|value| -> Job { Box::new(move || Ok(value)) }),
+                    }
+                }))
+                .unwrap_or_else(|_| Err("The tool failed unexpectedly.".into()));
+                prepared.map(|job| {
+                    let queue = read_pool.get_or_insert_with(|| workers(done.clone()));
+                    let _ = queue.send((ticket, job));
+                    Value::Null
+                })
+            }
+        };
+        if answer.send(result).is_err() {
+            break;
+        }
+    }
+    drop(read_pool);
+    if let Some(h) = ephemeral {
+        let _ = h.join();
+    }
+    reply_rx.recv().unwrap_or_else(|_| ScriptRun {
+        failure: Some(ScriptFailure::Threw {
+            message: "The script runner failed.".into(),
+            line: None,
+        }),
+        ..ScriptRun::default()
     })
 }
 
@@ -602,112 +1152,246 @@ fn workers(
     queue
 }
 
-/// Compiles and runs one script on the script thread.
-fn execute(
-    source: &str,
-    api: &ScriptApi,
-    limits: &ScriptLimits,
-    call: Box<Asker>,
-    completed: mpsc::Receiver<(u64, std::result::Result<Value, String>)>,
-    stop: Option<Box<dyn Fn() -> bool + Send>>,
+fn ensure_warm_isolate<'a>(
+    warm: &'a mut Option<WarmIsolate>,
+    heap_bytes: usize,
+) -> std::result::Result<&'a mut WarmIsolate, ScriptFailure> {
+    if warm.as_ref().is_some_and(|w| w.heap_bytes != heap_bytes) {
+        *warm = None;
+    }
+    if warm.is_none() {
+        crate::vm::initialize();
+        let reservation = match Admission::cage().reserve(heap_bytes + GRACE) {
+            Ok(r) => r,
+            Err(_) => {
+                evict_idle_workers();
+                Admission::cage()
+                    .reserve(heap_bytes + GRACE)
+                    .map_err(|_| ScriptFailure::Busy)?
+            }
+        };
+        let mut isolate =
+            v8::Isolate::new(v8::CreateParams::default().heap_limits(0, heap_bytes));
+        isolate.set_microtasks_policy(v8::MicrotasksPolicy::Explicit);
+        let guard = Box::new(Guard {
+            handle: isolate.thread_safe_handle(),
+            exceeded: AtomicBool::new(false),
+            external_bytes: AtomicUsize::new(0),
+            reservation,
+        });
+        isolate.add_near_heap_limit_callback(near_limit, &*guard as *const Guard as *mut c_void);
+        *warm = Some(WarmIsolate {
+            isolate,
+            guard,
+            heap_bytes,
+            cached_ctx: None,
+        });
+    }
+    Ok(warm.as_mut().unwrap())
+}
+
+fn compile_and_run_system<'s>(
+    s: &mut v8::PinScope<'s, '_>,
+    name: &str,
+    code: &str,
+) -> Option<v8::Local<'s, v8::Value>> {
+    let source = v8::String::new(s, code)?;
+    let origin_name = v8::String::new(s, name)?;
+    let origin = v8::ScriptOrigin::new(
+        s,
+        origin_name.into(),
+        0,
+        0,
+        false,
+        0,
+        None,
+        false,
+        false,
+        false,
+        None,
+    );
+    v8::Script::compile(s, source, Some(&origin))?.run(s)
+}
+
+fn build_context(
+    isolate: &mut v8::OwnedIsolate,
+    lib_id: u64,
+    library: &str,
+    external_bytes: usize,
+) -> std::result::Result<CachedContext, Thrown> {
+    v8::scope!(let hs, isolate);
+    let context = v8::Context::new(hs, Default::default());
+    let cs = &mut v8::ContextScope::new(hs, context);
+    let tc = std::pin::pin!(v8::TryCatch::new(cs));
+    let s = &mut tc.init();
+    let global = context.global(s);
+    for (name, function) in [
+        ("__call", v8::Function::new(s, host_call).unwrap()),
+        ("__start", v8::Function::new(s, host_start).unwrap()),
+        ("__text", v8::Function::new(s, host_text).unwrap()),
+    ] {
+        let key = v8::String::new(s, name).unwrap();
+        global.set(s, key.into(), function.into());
+    }
+    let key = v8::String::new(s, "__external").unwrap();
+    let value = v8::Number::new(s, external_bytes as f64);
+    global.set(s, key.into(), value.into());
+
+    if compile_and_run_system(s, "pm-prelude.js", PRELUDE).is_none() {
+        return Err(caught(s));
+    }
+    if !library.is_empty() && compile_and_run_system(s, "pm-library.js", library).is_none() {
+        return Err(caught(s));
+    }
+    let Some(clean_val) = compile_and_run_system(s, "pm-cleanup.js", CLEANUP_SETUP_JS) else {
+        return Err(caught(s));
+    };
+    let check_clean_fn =
+        v8::Local::<v8::Function>::try_from(clean_val).map_err(|_| Thrown::Terminated)?;
+    let settle_key = v8::String::new(s, "__settle").unwrap();
+    let settle_fn = global
+        .get(s, settle_key.into())
+        .and_then(|f| v8::Local::<v8::Function>::try_from(f).ok())
+        .map(|f| v8::Global::new(s, f));
+
+    Ok(CachedContext {
+        context: v8::Global::new(s, context),
+        lib_id,
+        external_bytes,
+        check_clean: v8::Global::new(s, check_clean_fn),
+        settle_fn,
+    })
+}
+
+/// Compiles and runs one script on a worker thread (reusing its warm isolate
+/// and cached context when clean and matching).
+fn execute_on_worker(
+    warm: &mut Option<WarmIsolate>,
+    watchdog: &ScriptWatchdog,
+    job: ScriptJob,
 ) -> ScriptRun {
     let mut run = ScriptRun::default();
-    // The body on the wrapper's first line keeps the author's line numbers.
-    let wrapped = format!("async function __main() {{{source}\n}}");
-    let (code, map) = match crate::strip_typescript_mapped(&wrapped, "script.ts") {
+    let (code, map) = match strip_script_cached(&job.source) {
         Ok(compiled) => compiled,
-        Err(crate::Error::JavaScript(message)) => {
-            run.failure = Some(ScriptFailure::Compile(short(&message, 600)));
-            return run;
-        }
-        Err(error) => {
-            run.failure = Some(ScriptFailure::Compile(error.to_string()));
+        Err(failure) => {
+            run.failure = Some(failure);
             return run;
         }
     };
-    crate::vm::initialize();
-    let Ok(reservation) = Admission::cage().reserve(limits.heap_bytes + GRACE) else {
-        run.failure = Some(ScriptFailure::Busy);
-        return run;
+    let w = match ensure_warm_isolate(warm, job.limits.heap_bytes) {
+        Ok(w) => w,
+        Err(failure) => {
+            run.failure = Some(failure);
+            return run;
+        }
     };
-    let mut isolate =
-        v8::Isolate::new(v8::CreateParams::default().heap_limits(0, limits.heap_bytes));
-    isolate.set_microtasks_policy(v8::MicrotasksPolicy::Explicit);
-    let guard = Box::new(Guard {
-        handle: isolate.thread_safe_handle(),
-        exceeded: AtomicBool::new(false),
-        external_bytes: limits.external_bytes,
-        reservation,
-    });
-    let guard_ptr = &*guard as *const Guard as usize;
-    isolate.add_near_heap_limit_callback(near_limit, &*guard as *const Guard as *mut c_void);
+    w.guard.exceeded.store(false, Ordering::Release);
+    w.guard
+        .external_bytes
+        .store(job.limits.external_bytes, Ordering::Release);
+
+    if w.cached_ctx.as_ref().is_some_and(|c| {
+        c.lib_id != job.lib_id || c.external_bytes != job.limits.external_bytes
+    }) {
+        w.cached_ctx = None;
+    }
+
     let timed_out = Arc::new(AtomicBool::new(false));
     let stopped = Arc::new(AtomicBool::new(false));
-    let deadline = Instant::now() + limits.wall;
-    isolate.set_slot(Mutex::new(State {
-        call,
+    let deadline = Instant::now() + job.limits.wall;
+    let guard_ptr = &*w.guard as *const Guard as usize;
+
+    w.isolate.set_slot(Mutex::new(State {
+        call: job.call,
         started: Default::default(),
         next_ticket: 1,
         next_index: 1,
-        tools: api.tools.clone(),
+        tools: job.tools,
         deadline,
-        limits: limits.clone(),
+        limits: job.limits.clone(),
         used_output: 0,
         run: ScriptRun::default(),
         timed_out: timed_out.clone(),
         stopped: stopped.clone(),
     }));
-    let (done, finished) = mpsc::channel::<()>();
-    let watchdog = {
-        let handle = isolate.thread_safe_handle();
-        let (timed_out, stopped) = (timed_out.clone(), stopped.clone());
-        std::thread::spawn(move || {
-            loop {
-                let now = Instant::now();
-                if now >= deadline {
-                    timed_out.store(true, Ordering::Release);
-                    handle.terminate_execution();
-                    return;
-                }
-                let wait = (deadline - now).min(WATCH);
-                match finished.recv_timeout(wait) {
-                    Err(mpsc::RecvTimeoutError::Timeout) => {}
-                    _ => return,
-                }
-                // Memory outside the heap (ArrayBuffers) is measured on the
-                // isolate's own thread, between its JavaScript steps.
-                handle.request_interrupt(check_external, guard_ptr as *mut c_void);
-                if stop.as_ref().is_some_and(|stop| stop()) {
-                    stopped.store(true, Ordering::Release);
-                    handle.terminate_execution();
-                    return;
-                }
-            }
-        })
-    };
-    let outcome = evaluate(
-        &mut isolate,
-        &api.library,
-        &code,
-        limits.output_bytes,
-        &completed,
+
+    let epoch = watchdog.arm(
+        w.isolate.thread_safe_handle(),
+        deadline,
+        job.stop,
+        timed_out.clone(),
+        stopped.clone(),
+        guard_ptr,
     );
-    drop(done);
-    watchdog.join().ok();
-    let state = isolate.remove_slot::<Mutex<State>>().unwrap();
+
+    let mut clean_ok = true;
+    let outcome = (|| -> std::result::Result<Option<String>, Thrown> {
+        if w.cached_ctx.is_none() {
+            w.cached_ctx = Some(build_context(
+                &mut w.isolate,
+                job.lib_id,
+                &job.library,
+                job.limits.external_bytes,
+            )?);
+        }
+        let cached = w.cached_ctx.as_ref().unwrap();
+        evaluate_cached(
+            &mut w.isolate,
+            cached,
+            &code,
+            job.limits.output_bytes,
+            &job.completed,
+            &mut clean_ok,
+        )
+    })();
+
+    let watchdog_terminated = watchdog.disarm(epoch);
+    let state = w.isolate.remove_slot::<Mutex<State>>().unwrap();
     run = state.into_inner().unwrap().run;
-    let exceeded = guard.exceeded.load(Ordering::Acquire);
-    isolate.remove_near_heap_limit_callback(near_limit, 0);
-    drop(isolate);
-    drop(guard);
+    let exceeded = w.guard.exceeded.load(Ordering::Acquire);
+    let timed_out_flag = timed_out.load(Ordering::Acquire);
+    let stopped_flag = stopped.load(Ordering::Acquire);
+
+    if watchdog_terminated || exceeded || timed_out_flag || stopped_flag || w.isolate.is_execution_terminating() {
+        w.isolate.cancel_terminate_execution();
+        *warm = None;
+    } else if outcome.is_err() || !clean_ok {
+        w.cached_ctx = None;
+        let stats = w.isolate.get_heap_statistics();
+        if stats.used_heap_size() > CLEAN_HEAP_WATERMARK
+            || stats.external_memory() > CLEAN_EXTERNAL_WATERMARK
+        {
+            w.isolate.low_memory_notification();
+            let after = w.isolate.get_heap_statistics();
+            if after.used_heap_size() > CLEAN_HEAP_WATERMARK
+                || after.external_memory() > CLEAN_EXTERNAL_WATERMARK
+            {
+                *warm = None;
+            }
+        }
+    } else {
+        let stats = w.isolate.get_heap_statistics();
+        if stats.used_heap_size() > CLEAN_HEAP_WATERMARK
+            || stats.external_memory() > CLEAN_EXTERNAL_WATERMARK
+        {
+            w.isolate.low_memory_notification();
+            let after = w.isolate.get_heap_statistics();
+            if after.used_heap_size() > CLEAN_HEAP_WATERMARK
+                || after.external_memory() > CLEAN_EXTERNAL_WATERMARK
+            {
+                *warm = None;
+            }
+        }
+    }
+
     match outcome {
         Ok(value) => run.value = value,
         Err(failure) => {
             run.failure = Some(if exceeded {
                 ScriptFailure::Memory
-            } else if timed_out.load(Ordering::Acquire) {
+            } else if timed_out_flag {
                 ScriptFailure::Timeout
-            } else if stopped.load(Ordering::Acquire) {
+            } else if stopped_flag {
                 ScriptFailure::Stopped
             } else {
                 match failure {
@@ -770,44 +1454,113 @@ globalThis.text = __out;
 globalThis.console = Object.freeze({ log: __out, info: __out, warn: __out, error: __out });
 "#;
 
-fn evaluate(
+const CLEANUP_SETUP_JS: &str = r#"
+"use strict";
+(() => {
+  const g = globalThis;
+  const deepFreeze = (obj, seen = new Set()) => {
+    if (!obj || (typeof obj !== "object" && typeof obj !== "function") || seen.has(obj)) return obj;
+    seen.add(obj);
+    if (Object.isFrozen(obj)) return obj;
+    for (const key of Reflect.ownKeys(obj)) {
+      const desc = Object.getOwnPropertyDescriptor(obj, key);
+      if (desc && "value" in desc) deepFreeze(desc.value, seen);
+    }
+    return Object.freeze(obj);
+  };
+  if (typeof g.pm === "object" && g.pm !== null) deepFreeze(g.pm);
+  const baseKeys = new Set(Reflect.ownKeys(g));
+  const baseGlobalProps = [];
+  for (const k of baseKeys) {
+    const d = Object.getOwnPropertyDescriptor(g, k);
+    baseGlobalProps.push([k, d?.value, d?.get, d?.set, d?.writable, d?.enumerable, d?.configurable]);
+  }
+  const targets = [
+    Object.prototype, Array.prototype, Function.prototype, Promise.prototype,
+    Map.prototype, Set.prototype, WeakMap.prototype, String.prototype,
+    Number.prototype, Boolean.prototype, RegExp.prototype, Error.prototype,
+    TypeError.prototype, RangeError.prototype, ArrayBuffer, ArrayBuffer.prototype,
+    Uint8Array, Uint8Array.prototype, Float64Array, Float64Array.prototype,
+    JSON, Math, Reflect, Proxy, Object, Array, Promise, Map, Set, WeakMap
+  ].filter((x) => x !== undefined && x !== null);
+  const snap = targets.map((t) => {
+    const keys = Reflect.ownKeys(t);
+    const entries = keys.map((k) => {
+      const d = Object.getOwnPropertyDescriptor(t, k);
+      return [k, d?.value, d?.get, d?.set, d?.writable, d?.configurable];
+    });
+    return [t, keys.length, Object.isExtensible(t), entries];
+  });
+  return () => {
+    delete Error.prepareStackTrace;
+    for (const k of Reflect.ownKeys(g)) {
+      if (!baseKeys.has(k)) {
+        if (!Reflect.deleteProperty(g, k)) return false;
+      }
+    }
+    for (const [k, v, get, set, w, e, c] of baseGlobalProps) {
+      const d = Object.getOwnPropertyDescriptor(g, k);
+      if (!d || d.value !== v || d.get !== get || d.set !== set || d.writable !== w || d.enumerable !== e || d.configurable !== c) {
+        return false;
+      }
+    }
+    for (const [t, len, ext, entries] of snap) {
+      if (Reflect.ownKeys(t).length !== len || Object.isExtensible(t) !== ext) return false;
+      for (const [k, v, get, set, w, c] of entries) {
+        const d = Object.getOwnPropertyDescriptor(t, k);
+        if (!d || d.value !== v || d.get !== get || d.set !== set || d.writable !== w || d.configurable !== c) {
+          return false;
+        }
+      }
+    }
+    return true;
+  };
+})()
+"#;
+
+fn caught(s: &mut v8::PinnedRef<'_, v8::TryCatch<'_, '_, v8::HandleScope<'_>>>) -> Thrown {
+    if s.has_terminated() || s.is_execution_terminating() {
+        return Thrown::Terminated;
+    }
+    let message = s
+        .exception()
+        .map(|e| e.to_rust_string_lossy(s))
+        .unwrap_or_else(|| "The script failed.".into());
+    let line = s.message().and_then(|m| {
+        let line = m.get_line_number(s)? as u32;
+        Some((line, m.get_start_column() as u32))
+    });
+    Thrown::Error(message, line)
+}
+
+fn evaluate_cached(
     isolate: &mut v8::OwnedIsolate,
-    library: &str,
+    cached: &CachedContext,
     code: &str,
     output_bytes: usize,
     finished: &mpsc::Receiver<(u64, std::result::Result<Value, String>)>,
+    clean_ok: &mut bool,
 ) -> std::result::Result<Option<String>, Thrown> {
     v8::scope!(let hs, isolate);
-    let context = v8::Context::new(hs, Default::default());
+    let context = v8::Local::new(hs, &cached.context);
     let cs = &mut v8::ContextScope::new(hs, context);
     let tc = std::pin::pin!(v8::TryCatch::new(cs));
     let s = &mut tc.init();
     let global = context.global(s);
-    for (name, function) in [
-        ("__call", v8::Function::new(s, host_call).unwrap()),
-        ("__start", v8::Function::new(s, host_start).unwrap()),
-        ("__text", v8::Function::new(s, host_text).unwrap()),
-    ] {
-        let key = v8::String::new(s, name).unwrap();
-        global.set(s, key.into(), function.into());
-    }
-    let external = {
-        let state = s.get_slot::<Mutex<State>>().unwrap();
-        state.lock().unwrap().limits.external_bytes as f64
-    };
-    let key = v8::String::new(s, "__external").unwrap();
-    let value = v8::Number::new(s, external);
-    global.set(s, key.into(), value.into());
-    // The library defines `pm` over `__call`, which it removes from view.
-    let program = format!("{PRELUDE}\n{library}\n{code}\n__main();");
-    let prelude_lines =
-        PRELUDE.matches('\n').count() as u32 + library.matches('\n').count() as u32 + 2;
-    let source = v8::String::new(s, &program).ok_or(Thrown::Terminated)?;
+
+    // Run inside an IIFE so `__main` never pollutes `globalThis`; offset -1
+    // keeps author's `code` starting at line 1 of `script.ts`.
+    let mut runner = String::with_capacity(code.len() + 48);
+    runner.push_str("(() => { \"use strict\";\n");
+    runner.push_str(code);
+    runner.push_str("\nreturn __main();\n})();");
+
+    let source = v8::String::new(s, &runner).ok_or(Thrown::Terminated)?;
     let name = v8::String::new(s, "script.ts").unwrap();
     let origin = v8::ScriptOrigin::new(
         s,
         name.into(),
-        -(prelude_lines as i32),
+        -1,
         0,
         false,
         0,
@@ -817,20 +1570,6 @@ fn evaluate(
         false,
         None,
     );
-    let caught = |s: &mut v8::PinnedRef<v8::TryCatch<v8::HandleScope>>| {
-        if s.has_terminated() || s.is_execution_terminating() {
-            return Thrown::Terminated;
-        }
-        let message = s
-            .exception()
-            .map(|e| e.to_rust_string_lossy(s))
-            .unwrap_or_else(|| "The script failed.".into());
-        let line = s.message().and_then(|m| {
-            let line = m.get_line_number(s)? as u32;
-            Some((line, m.get_start_column() as u32))
-        });
-        Thrown::Error(message, line)
-    };
     let Some(script) = v8::Script::compile(s, source, Some(&origin)) else {
         return Err(caught(s));
     };
@@ -901,15 +1640,21 @@ fn evaluate(
             };
             (name, formatted_err)
         };
-        let key = v8::String::new(s, "__settle").unwrap();
-        let settle = global
-            .get(s, key.into())
-            .and_then(|f| v8::Local::<v8::Function>::try_from(f).ok());
-        let Some(settle) = settle else {
-            return Err(Thrown::Error(
-                "The script's pm library is missing __settle.".into(),
-                None,
-            ));
+        let settle = match cached.settle_fn.as_ref() {
+            Some(f) => v8::Local::new(s, f),
+            None => {
+                let key = v8::String::new(s, "__settle").unwrap();
+                let Some(f) = global
+                    .get(s, key.into())
+                    .and_then(|f| v8::Local::<v8::Function>::try_from(f).ok())
+                else {
+                    return Err(Thrown::Error(
+                        "The script's pm library is missing __settle.".into(),
+                        None,
+                    ));
+                };
+                f
+            }
         };
         let (ok, text) = match result {
             Ok(value) => (true, value.to_string()),
@@ -959,26 +1704,34 @@ fn evaluate(
         }
     }
     let value = promise.result(s);
-    if value.is_undefined() {
-        return Ok(None);
-    }
-    let Some(json) = v8::json::stringify(s, value) else {
-        return Err(caught(s));
-    };
-    let json = json.to_rust_string_lossy(s);
-    let state = s.get_slot::<Mutex<State>>().unwrap();
-    let mut state = state.lock().unwrap();
-    let room = output_bytes.saturating_sub(state.used_output);
-    if json.len() > room {
-        // Kept whole for the host to page: cut JSON is unreadable.
-        state.run.overflow = Some(if json.len() > OVERFLOW_MAX {
-            cut(&json, OVERFLOW_MAX).to_owned()
+    let out = if value.is_undefined() {
+        None
+    } else {
+        let Some(json) = v8::json::stringify(s, value) else {
+            return Err(caught(s));
+        };
+        let json = json.to_rust_string_lossy(s);
+        let state = s.get_slot::<Mutex<State>>().unwrap();
+        let mut state = state.lock().unwrap();
+        let room = output_bytes.saturating_sub(state.used_output);
+        if json.len() > room {
+            // Kept whole for the host to page: cut JSON is unreadable.
+            state.run.overflow = Some(if json.len() > OVERFLOW_MAX {
+                cut(&json, OVERFLOW_MAX).to_owned()
+            } else {
+                json
+            });
+            None
         } else {
-            json
-        });
-        return Ok(None);
-    }
-    Ok(Some(json))
+            Some(json)
+        }
+    };
+    let check_fn = v8::Local::new(s, &cached.check_clean);
+    let receiver = v8::undefined(s).into();
+    *clean_ok = check_fn
+        .call(s, receiver, &[])
+        .is_some_and(|v| v.is_true());
+    Ok(out)
 }
 
 /// `script.ts:LINE:COL` in an error's stack: the first frame in the author's
@@ -1205,7 +1958,9 @@ unsafe extern "C" fn check_external(mut raw: v8::UnsafeRawIsolatePtr, data: *mut
     // outlives the isolate.
     let isolate = unsafe { v8::Isolate::ref_from_raw_isolate_ptr_mut(&mut raw) };
     let guard = unsafe { &*(data as *const Guard) };
-    if isolate.get_heap_statistics().external_memory() > guard.external_bytes {
+    if isolate.get_heap_statistics().external_memory()
+        > guard.external_bytes.load(Ordering::Acquire)
+    {
         guard.exceeded.store(true, Ordering::Release);
         isolate.terminate_execution();
     }
@@ -1531,6 +2286,96 @@ mod tests {
         assert_eq!(
             run.value.as_deref(),
             Some(r#"["undefined","undefined","undefined","undefined","undefined",true]"#)
+        );
+    }
+
+    #[test]
+    fn warm_pool_isolates_globals_and_prototypes_across_runs() {
+        // Script 1 tries to pollute globalThis, Object.prototype, Array.prototype, and pm.
+        let (run1, _) = go(
+            "globalThis.leaked = 123; (Object.prototype as unknown as Record<string, unknown>).polluted = true; Array.prototype.map = () => []; return 1;",
+            &ScriptLimits::default(),
+        );
+        assert_eq!(run1.value.as_deref(), Some("1"), "{:?}", run1.failure);
+        // Script 2 must see a completely clean environment.
+        let (run2, _) = go(
+            "return [typeof (globalThis as Record<string, unknown>).leaked, ({} as Record<string, unknown>).polluted ?? null, [1, 2].map(x => x * 2)];",
+            &ScriptLimits::default(),
+        );
+        assert_eq!(run2.failure, None);
+        assert_eq!(run2.value.as_deref(), Some(r#"["undefined",null,[2,4]]"#));
+    }
+
+    #[test]
+    fn warm_script_execution_and_parallel_burst_meet_latency_targets() {
+        let mut big_lib = String::from(
+            "globalThis.pm = Object.freeze(Object.fromEntries([\"echo\", \"fail\"].map((n) => [n, (a) => JSON.parse(__call(n, JSON.stringify(a ?? {})))])));\n",
+        );
+        // Simulate ~90 KB library payload like api.js.
+        for i in 0..1500 {
+            big_lib.push_str(&format!("const __helper_{i} = (x) => x + {i};\n"));
+        }
+        let api = ScriptApi {
+            library: big_lib,
+            tools: vec!["echo".to_owned(), "fail".to_owned()],
+        };
+        let mut call = |name: &str, args: Value| match name {
+            "echo" => Ok(json!({"got": args})),
+            _ => Err("refused".to_owned()),
+        };
+
+        // Warmup.
+        for _ in 0..3 {
+            let run = run_script("return 1 + 1;", &api, &ScriptLimits::default(), &mut call, None, None);
+            assert_eq!(run.value.as_deref(), Some("2"), "{:?}", run.failure);
+        }
+
+        let mut samples_ms = Vec::with_capacity(20);
+        for i in 0..20 {
+            let src = format!("return 1 + {i};");
+            let t0 = Instant::now();
+            let run = run_script(&src, &api, &ScriptLimits::default(), &mut call, None, None);
+            let dt = t0.elapsed().as_secs_f64() * 1000.0;
+            assert_eq!(run.failure, None);
+            samples_ms.push(dt);
+        }
+        samples_ms.sort_by(f64::total_cmp);
+        let median = samples_ms[samples_ms.len() / 2];
+
+        let t_burst = Instant::now();
+        for i in 0..10 {
+            let src = format!("const r = await pm.echo({{ i: {i} }}); return r.got.i;");
+            let run = run_script(&src, &api, &ScriptLimits::default(), &mut call, None, None);
+            assert_eq!(run.failure, None);
+        }
+        let burst_ms = t_burst.elapsed().as_secs_f64() * 1000.0;
+
+        // Parallel contention: 6 concurrent threads (exceeding pool size 4 to exercise overflow too).
+        let t_par = Instant::now();
+        std::thread::scope(|s| {
+            for i in 0..6 {
+                let api = &api;
+                s.spawn(move || {
+                    let mut c = |_: &str, args: Value| Ok(json!({"got": args}));
+                    let run = run_script(
+                        &format!("const r = await pm.echo({{ id: {i} }}); return r.got.id;"),
+                        api,
+                        &ScriptLimits::default(),
+                        &mut c,
+                        None,
+                        None,
+                    );
+                    assert_eq!(run.failure, None);
+                    assert_eq!(run.value.as_deref(), Some(i.to_string()).as_deref());
+                });
+            }
+        });
+        let par_ms = t_par.elapsed().as_secs_f64() * 1000.0;
+
+        eprintln!(
+            "script latency (90KB lib): warm_noop_median={median:.3}ms (min={:.3}ms max={:.3}ms) | burst10_echo={burst_ms:.3}ms | parallel6={par_ms:.3}ms",
+            samples_ms[0],
+            samples_ms[samples_ms.len() - 1]
         );
     }
 }

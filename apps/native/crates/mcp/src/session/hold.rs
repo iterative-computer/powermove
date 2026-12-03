@@ -306,6 +306,8 @@ impl McpSession {
             seen_comp: None,
             presenting: false,
             presented: Vec::new(),
+            control_plane: crate::control_plane::SessionControlPlane::default(),
+            script_ui: None,
         };
         let (send, receive) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
@@ -498,19 +500,34 @@ impl McpSession {
         // The first result waits up to four seconds. Later calls report held
         // until the worker's single queued write resolves.
         let pending = self.pending.take().unwrap();
+        let started = Instant::now();
         match pending
             .receive
             .recv_timeout(Duration::from_millis(crate::coedit::TOOL_WAIT_MS))
         {
             Ok((active, result)) => {
+                if let Some(deadline) = self.script_deadline.as_mut() {
+                    *deadline += started.elapsed();
+                }
                 self.active = active;
                 result.map(Some)
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {
+                if let Some(deadline) = self.script_deadline.as_mut() {
+                    *deadline += started.elapsed();
+                }
                 self.pending = Some(pending);
-                Ok(Some(
-                    json!({"status":"held","reason":"The user is editing this value. Your change will resolve when they finish; do not retry it."}),
-                ))
+                if self.script_deadline.is_some() {
+                    Ok(Some(json!({
+                        "status": "held_by_user_input",
+                        "heldByUserInput": true,
+                        "reason": "The user is editing this value. Write held by user input and decoupled from script timeout; do not retry it."
+                    })))
+                } else {
+                    Ok(Some(
+                        json!({"status":"held","reason":"The user is editing this value. Your change will resolve when they finish; do not retry it."}),
+                    ))
+                }
             }
             Err(_) => Err(Error::unavailable("held write worker stopped")),
         }

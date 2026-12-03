@@ -1558,6 +1558,7 @@ fn drive(
         if completed && let Some((message, next)) = pending.pop_front() {
             checkpoint_session(&mut runtime, &writer, deadline);
             text.clear();
+            trace(json!({"kind":"answer-end"}))?;
             tool_tx
                 .send(Work::Begin)
                 .map_err(|_| "Aero's tool worker stopped.")?;
@@ -1586,6 +1587,7 @@ fn drive(
                         text: "Checking and repairing the result…".into(),
                     })?;
                     text.clear();
+                    trace(json!({"kind":"answer-end"}))?;
                     answer_hook(question, HookAnswer::Continue(&prompt()))?;
                 } else {
                     // The core asks once more after the last continuation;

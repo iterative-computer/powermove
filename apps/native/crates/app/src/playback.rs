@@ -508,7 +508,22 @@ pub fn install(entity: &Entity<Controller>, cx: &mut App) {
                         // The playhead ends where the tracks do, above the bottom bar.
                         let bar=v.builtins.timeline.as_ref().map_or(0.,|t|t.read(cx).bar_height()) as f32;
                         let offset=column+(seconds-scroll_time)*pps;
-                        let viewer_bar=v.builtins.viewer_place;
+                        let viewer_header_hidden = v
+                            .shell
+                            .as_ref()
+                            .and_then(|s| s.upgrade())
+                            .map_or_else(
+                                || {
+                                    v.extensions
+                                        .v4_header_mods
+                                        .iter()
+                                        .rfind(|m| m.panel_id == "viewer")
+                                        .and_then(|m| m.hidden)
+                                        == Some(true)
+                                },
+                                |s| s.read(cx).is_panel_header_hidden("viewer"),
+                            );
+                        let viewer_bar=v.builtins.viewer_place.filter(|_| !viewer_header_hidden);
                         let text:*mut AnyObject=msg_send![&*layers.timecode,string];
                         let _:()=msg_send![&*viewer_time,setString:text];
                         // With a timeline on screen its head shows the time: the viewer shows none.

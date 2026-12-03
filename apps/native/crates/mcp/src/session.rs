@@ -10,8 +10,8 @@ use std::{
     },
 };
 
-mod hold;
-mod script;
+pub(crate) mod hold;
+pub(crate) mod script;
 pub(crate) use script::{
     FrameStore, RESULT as SCRIPT_RESULT, SHOW as SCRIPT_SHOW, SKILLS as SCRIPT_SKILLS, STATE as SCRIPT_STATE,
     UI as SCRIPT_UI,
@@ -101,25 +101,25 @@ const ORCHESTRATION_TOOLS: &[&str] = &[
     "thread_watch",
     "thread_unwatch",
 ];
-struct Transaction {
+pub(crate) struct Transaction {
     /// The document as the run found it (shared with the kernel's
     /// publication, never copied), restored by a rollback.
-    snapshot: pm_kernel::Snapshot,
-    mark: ActorHistoryMark,
-    revision: u64,
-    changed: bool,
-    interleaved: bool,
-    label: String,
+    pub(crate) snapshot: pm_kernel::Snapshot,
+    pub(crate) mark: ActorHistoryMark,
+    pub(crate) revision: u64,
+    pub(crate) changed: bool,
+    pub(crate) interleaved: bool,
+    pub(crate) label: String,
 }
-struct Active {
-    project: Option<String>,
-    document: Option<u64>,
+pub(crate) struct Active {
+    pub(crate) project: Option<String>,
+    pub(crate) document: Option<u64>,
     access: String,
     context: String,
     /// Only a live host-issued Agent-panel grant enables internal editing.
     internal: bool,
     baseline: u64,
-    transaction: Option<Transaction>,
+    pub(crate) transaction: Option<Transaction>,
     workspace: Option<PathBuf>,
     /// The run's extension stage; renewed after each publication.
     stage: Option<crate::extensions::Stage>,
@@ -157,13 +157,13 @@ impl Active {
 /// One connection owns one session and workspace. No session credential is
 /// exposed in MCP results. Drop/disconnect attempts guarded rollback.
 pub struct McpSession {
-    host: Arc<Mutex<Automation>>,
-    active: Option<Active>,
+    pub(crate) host: Arc<Mutex<Automation>>,
+    pub(crate) active: Option<Active>,
     /// The grant token of the provider run that launched this connection
     /// (`--agent-run`), resolved through the host on every use: a token that
     /// doesn't resolve (forged, or its run ended) refuses further calls.
-    agent_token: Option<String>,
-    writer: u32,
+    pub(crate) agent_token: Option<String>,
+    pub(crate) writer: u32,
     closed: bool,
     pending: Option<PendingHold>,
     bypass_hold: bool,
@@ -171,7 +171,7 @@ pub struct McpSession {
     /// Its close rolled the run's edits back ([`Self::take_rolled_back`]).
     rolled_back: bool,
     panel_lease: Option<crate::panel_lease::Lease>,
-    aero_project: Option<String>,
+    pub(crate) aero_project: Option<String>,
     aero_revision: Option<u64>,
     /// While a script runs: when its time is up. Its calls wait at most
     /// until then, and nothing it asked for lands after.
@@ -207,6 +207,25 @@ pub struct McpSession {
     /// What this run showed in the person's view (`pm.ui.present`), in order:
     /// the run's log of every time it acted on their view.
     pub(crate) presented: Vec<Value>,
+    /// Live UI control plane (layout, theme, chrome, keymap, tools, viewport, timeline UI).
+    pub(crate) control_plane: crate::control_plane::SessionControlPlane,
+    /// Captured UI control-plane snapshot before a script runs, for atomic rollback.
+    pub(crate) script_ui: Option<crate::control_plane::UiControlSnapshot>,
+}
+pub(crate) struct ScriptStaging {
+    pub(crate) project: String,
+    pub(crate) composition: Option<String>,
+    pub(crate) base_revision: u64,
+    pub(crate) virtual_revision: u64,
+    pub(crate) base_snapshot: pm_kernel::Snapshot,
+    pub(crate) store: pm_kernel::DocumentStore,
+    pub(crate) gesture: Option<pm_kernel::GestureId>,
+    pub(crate) runtime_state: pm_kernel::state::StateSnapshot,
+    pub(crate) commands: Vec<pm_kernel::Command>,
+    pub(crate) selection: Vec<String>,
+    pub(crate) initial_selection: Vec<String>,
+    pub(crate) known_layers: std::collections::HashSet<String>,
+    pub(crate) label: String,
 }
 fn attach_hold_note(name: &str, result: &mut Value, pending: &mut Option<Value>) {
     let Some(note) = pending.take() else {
@@ -292,6 +311,8 @@ impl McpSession {
             seen_comp: None,
             presenting: false,
             presented: Vec::new(),
+            control_plane: crate::control_plane::SessionControlPlane::default(),
+            script_ui: None,
         }
     }
     /// Whether this session's close rolled its edits back (the run ended
@@ -508,7 +529,389 @@ impl McpSession {
         attach_hold_note(name, &mut result, &mut self.hold_note);
         Ok(result)
     }
+    fn try_staged_script_call(&mut self, name: &str, args: &Value) -> Result<Option<Value>> {
+        if self.closed
+            || self.script_deadline.is_none()
+            || self.agent_token.is_some()
+            || self.aero_project.is_some()
+            || self.pending.is_some()
+        {
+            return Ok(None);
+        }
+        let Some(session) = self.active.as_ref() else {
+            return Ok(None);
+        };
+        if session.access == "editor"
+            || (session.context == "app" && session.project.is_none())
+            || session.panel_actions
+            || session.external_actions
+            || session.transaction.as_ref().is_some_and(|t| t.interleaved)
+        {
+            return Ok(None);
+        }
+        if name == "apply_commands" {
+            let comp_arg = if let Some(value) = args.get("compositionId") {
+                let comp = value
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| Error::invalid("compositionId must be a nonempty string"))?;
+                Some(comp.to_owned())
+            } else {
+                None
+            };
+            let mode = commands::EditMode::parse(args)?;
+            let cleaned = commands::prepare_edits(args, mode)?;
+            let needs_definitions = cleaned.iter().filter_map(|c| c.as_ref().ok()).any(|c| {
+                matches!(c["type"].as_str(), Some("add_effect" | "set_transition"))
+            });
+            let mut staging = self.script_frames.lock().unwrap().staging.take();
+            if staging.is_none() && !self.script_frames.lock().unwrap().script_committed {
+                return Ok(None);
+            }
+            if let Some(st) = staging.as_ref()
+                && st.composition != comp_arg
+            {
+                self.script_frames.lock().unwrap().staging = staging.take();
+                self.flush_script_staging(None)?;
+            }
+            if staging.is_none() {
+                let session = self.active.as_ref().unwrap();
+                let Some(id) = session.project.clone() else {
+                    return Ok(None);
+                };
+                let mut host = Automation::fenced(&self.host, session.document)?;
+                if host.coedit_host().is_some()
+                    || (needs_definitions && host.engine.is_some())
+                {
+                    return Ok(None);
+                }
+                host.composition = comp_arg.clone();
+                let view = host.view(&id)?;
+                if Some(view.document) != session.document {
+                    return Ok(None);
+                }
+                let expected = session
+                    .transaction
+                    .as_ref()
+                    .map_or(session.baseline, |t| t.revision);
+                if expected != view.revision {
+                    return Ok(None);
+                }
+                let runtime_state = host.state().for_project(&id);
+                let mut store = pm_kernel::DocumentStore::scratch(&view.snapshot);
+                store.set_runtime_state(runtime_state.clone(), None);
+                let gesture = store.begin_gesture("ScriptStaging", Origin::Mcp).ok();
+                staging = Some(ScriptStaging {
+                    project: id,
+                    composition: comp_arg,
+                    base_revision: view.revision,
+                    virtual_revision: view.revision,
+                    base_snapshot: view.snapshot,
+                    store,
+                    gesture,
+                    runtime_state,
+                    commands: Vec::new(),
+                    selection: session.focus.clone(),
+                    initial_selection: view.selection.layers().to_vec(),
+                    known_layers: std::collections::HashSet::new(),
+                    label: String::new(),
+                });
+            } else if needs_definitions {
+                let has_engine = self
+                    .host
+                    .lock()
+                    .ok()
+                    .is_some_and(|h| h.engine.is_some());
+                if has_engine {
+                    self.script_frames.lock().unwrap().staging = staging;
+                    self.flush_script_staging(None)?;
+                    return Ok(None);
+                }
+            }
+            let session_time = self.active.as_ref().unwrap().time;
+            let mut staging = staging.unwrap();
+            let prev_snapshot = staging.store.snapshot();
+            let prev_selection = staging.selection.clone();
+            let edits = match commands::plan_edits_on_store(
+                &mut staging.store,
+                staging.gesture,
+                &staging.selection,
+                cleaned.into_iter(),
+                session_time,
+                Some(&staging.runtime_state),
+                Some(mode),
+            ) {
+                Ok(edits) => edits,
+                Err(err) => {
+                    if staging.store.revision() != prev_snapshot.revision {
+                        staging.store = pm_kernel::DocumentStore::scratch(&prev_snapshot);
+                        staging
+                            .store
+                            .set_runtime_state(staging.runtime_state.clone(), None);
+                        staging.gesture = None;
+                    }
+                    staging.selection = prev_selection;
+                    self.script_frames.lock().unwrap().staging = Some(staging);
+                    return Err(err);
+                }
+            };
+            if edits.batch.commands.is_empty() {
+                let rev = staging.virtual_revision;
+                self.script_frames.lock().unwrap().staging = Some(staging);
+                return Ok(Some(json!({
+                    "results": edits.batch.results,
+                    "newIds": [],
+                    "changedLayerIds": [],
+                    "revision": rev
+                })));
+            }
+            staging.commands.extend(edits.batch.commands);
+            staging.selection = edits.batch.selection;
+            staging.virtual_revision += 1;
+            let label = args["label"]
+                .as_str()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("Agent composition edit")
+                .trim()
+                .chars()
+                .take(80)
+                .collect::<String>();
+            staging.label = label.clone();
+            let session = self.active.as_mut().unwrap();
+            session.focus = staging.selection.clone();
+            for id in &edits.new_ids {
+                staging.known_layers.insert(id.clone());
+                session.known_layers.insert(id.clone());
+            }
+            if !mode.verbose {
+                for (_, id) in &edits.activity {
+                    if let Some(id) = id {
+                        staging.known_layers.insert(id.clone());
+                        session.known_layers.insert(id.clone());
+                    }
+                }
+            } else {
+                for r in &edits.batch.results {
+                    if r["ok"] != false
+                        && let Some(id) = r["data"]["id"].as_str()
+                    {
+                        staging.known_layers.insert(id.to_owned());
+                        session.known_layers.insert(id.to_owned());
+                    }
+                }
+            }
+            let rev = staging.virtual_revision;
+            self.script_frames.lock().unwrap().staging = Some(staging);
+            let mut result = json!({
+                "results": edits.batch.results,
+                "newIds": edits.new_ids,
+                "changedLayerIds": edits.changed_layer_ids,
+                "revision": rev
+            });
+            if mode.verbose {
+                result["applied"] = json!(edits.batch.descriptions);
+                result["clip"] = Value::Null;
+                result["message"] = json!(label);
+            }
+            return Ok(Some(result));
+        }
+        if ["get_project_state", "get_timeline", "list_media"].contains(&name) {
+            let staging = self.script_frames.lock().unwrap().staging.take();
+            let Some(staging) = staging else {
+                return Ok(None);
+            };
+            let comp_arg = args.get("compositionId").and_then(Value::as_str);
+            if comp_arg != staging.composition.as_deref()
+                || (name == "get_project_state" && staging.composition.is_some())
+            {
+                self.script_frames.lock().unwrap().staging = Some(staging);
+                self.flush_script_staging(None)?;
+                return Ok(None);
+            }
+            let res = (|| -> Result<Value> {
+                catalog::validate(name, args)?;
+                let snap = staging.store.snapshot();
+                let session = self.active.as_mut().unwrap();
+                if name == "get_project_state" {
+                    let root = snap
+                        .root()
+                        .ok_or_else(|| Error::invalid("Missing document"))?;
+                    let compositions = views::compositions_summary(root);
+                    let has_assets = matches!(
+                        root.get("assets").map(pm_model::Node::kind),
+                        Some(pm_model::NodeKind::Object(a)) if !a.is_empty()
+                    );
+                    let media_reg = if has_assets {
+                        self.host
+                            .lock()
+                            .ok()
+                            .and_then(|h| h.media_registry.clone())
+                    } else {
+                        None
+                    };
+                    let mut result = views::project_state_from_snapshot(
+                        &snap,
+                        compositions,
+                        media_reg.as_deref(),
+                        &staging.project,
+                        args,
+                        json!({"layers": staging.selection, "keys": [], "chan": null}),
+                        session.time,
+                        staging.virtual_revision,
+                    )?;
+                    if args.get("compositionId").is_none()
+                        && let Ok(now) =
+                            views::open_composition_from_snapshot(&snap, &staging.project)
+                    {
+                        if let Some(changed) =
+                            views::composition_change(self.seen_comp.as_ref(), &now)
+                        {
+                            result["compositionChanged"] = changed;
+                        }
+                        self.seen_comp = Some(now);
+                    }
+                    session.known_layers.extend(
+                        result["layers"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter_map(|layer| layer["id"].as_str().map(str::to_owned)),
+                    );
+                    Ok(result)
+                } else if name == "get_timeline" {
+                    views::timeline_from_snapshot(
+                        &snap,
+                        staging.virtual_revision,
+                        json!(staging.selection),
+                        session.time,
+                        args,
+                    )
+                } else {
+                    let doc = crate::automation::document_json(&snap)?;
+                    let media_reg = self
+                        .host
+                        .lock()
+                        .ok()
+                        .and_then(|h| h.media_registry.clone());
+                    Ok(crate::media::list(
+                        &doc,
+                        &staging.project,
+                        args,
+                        media_reg.as_deref(),
+                    ))
+                }
+            })();
+            self.script_frames.lock().unwrap().staging = Some(staging);
+            return res.map(Some);
+        }
+        Ok(None)
+    }
+
+    pub(crate) fn flush_script_staging(&mut self, label_override: Option<&str>) -> Result<bool> {
+        let Some(mut staging) = self.script_frames.lock().unwrap().staging.take() else {
+            return Ok(false);
+        };
+        if staging.commands.is_empty() {
+            return Ok(false);
+        }
+        if let Some(gid) = staging.gesture.take()
+            && staging.store.commit_gesture(gid) == Ok(None)
+        {
+            let session = self
+                .active
+                .as_mut()
+                .ok_or_else(|| Error::invalid("No MCP session is active."))?;
+            let mut host = Automation::fenced(&self.host, session.document)?;
+            host.composition = staging.composition;
+            if staging.selection != staging.initial_selection {
+                host.select_layers(&staging.project, &staging.selection, false, self.writer)?;
+            }
+            session.focus = staging.selection;
+            session.known_layers.extend(staging.known_layers);
+            return Ok(false);
+        }
+        let session = self
+            .active
+            .as_mut()
+            .ok_or_else(|| Error::invalid("No MCP session is active."))?;
+        let mut host = Automation::fenced(&self.host, session.document)?;
+        host.composition = staging.composition;
+        let id = staging.project;
+        let revision = host.revision(&id)?;
+        if staging.base_revision != revision {
+            return Err(Error::conflict(format!(
+                "The project changed during the agent run (expected revision {}, found {revision}). No commands were applied. Read get_project_state, adjust the commands to the current state, and retry.",
+                staging.base_revision
+            )));
+        }
+        let label = label_override
+            .map(str::to_owned)
+            .unwrap_or(staging.label);
+        if session.transaction.is_none() {
+            session.transaction = Some(Transaction {
+                snapshot: host.original_view(&id)?.snapshot,
+                mark: host.history_mark(&id, self.writer)?,
+                revision,
+                changed: false,
+                interleaved: false,
+                label: label.clone(),
+            });
+        }
+        let ack = if host.composition.is_none() {
+            let ops = pm_model::ops::diff_node_ops(
+                staging.base_snapshot.root(),
+                staging.store.snapshot().root(),
+            );
+            host.apply_body(
+                &id,
+                pm_kernel::WriteBody::Ops(ops),
+                &label,
+                revision,
+                self.writer,
+                false,
+            )?
+        } else {
+            host.apply_commands_guarded(
+                &id,
+                staging.commands,
+                &label,
+                Origin::Mcp,
+                revision,
+                self.writer,
+                false,
+            )?
+        };
+        if staging.selection != staging.initial_selection {
+            host.select_layers(&id, &staging.selection, false, self.writer)?;
+        }
+        session.focus = staging.selection;
+        session.known_layers.extend(staging.known_layers);
+        let tx = session.transaction.as_mut().unwrap();
+        tx.revision = ack.revision;
+        tx.label = label;
+        let changed = ack.revision != revision;
+        tx.changed |= changed;
+        tx.interleaved |= ack.folded.is_some();
+        session.baseline = ack.revision;
+        session.observed_revision = ack.revision;
+        observe_foreign(session, &host, &id);
+        if let Some(owner) = &session.owner {
+            let interleaved = session.transaction.as_ref().is_some_and(|tx| tx.interleaved);
+            host.completion_edit(owner, revision, ack.revision, interleaved);
+        }
+        if label_override.is_none() {
+            self.script_frames.lock().unwrap().flushed_to_kernel = true;
+        }
+        Ok(changed)
+    }
+
     fn dispatch_inner(&mut self, name: &str, args: &Value) -> Result<Value> {
+        if let Some(result) = self.try_staged_script_call(name, args)? {
+            return Ok(result);
+        }
+        if self.script_frames.lock().unwrap().staging.is_some() {
+            self.flush_script_staging(None)?;
+        }
         if name == "project_memory" {
             return self
                 .project_memory(args)
@@ -1000,11 +1403,9 @@ impl McpSession {
                     .filter(|s| !s.is_empty())
                     .ok_or_else(|| Error::invalid("compositionId must be a nonempty string"))?;
                 host.composition = Some(comp.to_owned());
-                if let Some(id) = session.project.as_deref() {
-                    host.view(id)?;
-                }
             }
         }
+        let mut current_view: Option<crate::automation::ProjectView> = None;
         if let Some(id) = session.project.as_deref() {
             let view = host.view(id)?;
             if self.agent_token.is_none() {
@@ -1023,6 +1424,7 @@ impl McpSession {
                     session.focus_comp = comp;
                 }
             }
+            current_view = Some(view);
         }
         if name == "export_video" {
             let id = session
@@ -1127,7 +1529,15 @@ impl McpSession {
             .as_ref()
             .ok_or_else(|| Error::invalid("This tool requires an attached project."))?
             .clone();
-        assert_project(session, &host, &id)?;
+        if current_view
+            .as_ref()
+            .map(|view| view.document)
+            != session.document
+        {
+            return Err(Error::conflict(
+                "The bound project closed or reopened. All work was preserved. Start a new agent run in this project.",
+            ));
+        }
         // Publication validates in an isolated realm. A windowless project may
         // not have a live realm yet, and reloads register asynchronously. Use
         // the same loader as captures before reading the kernel's providers.
@@ -1566,7 +1976,10 @@ impl McpSession {
                     .collect::<String>();
                 // Whole-document JSON only for the planners that read it;
                 // apply_commands plans on the published snapshot.
-                let view = host.view(&id)?;
+                let view = match current_view.take() {
+                    Some(v) if !needs_definitions => v,
+                    _ => host.view(&id)?,
+                };
                 let p = if name == "apply_commands" {
                     Value::Null
                 } else {
@@ -1716,10 +2129,14 @@ impl McpSession {
                         self.writer,
                         self.agent_token.is_some() && self.aero_project.is_none(),
                     )?;
-                    if self.agent_token.is_none() && self.aero_project.is_none() {
+                    if self.agent_token.is_none()
+                        && self.aero_project.is_none()
+                        && batch.selection != view.selection.layers()
+                    {
                         host.select_layers(&id, &batch.selection, false, self.writer)?;
                     }
                     session.focus = batch.selection;
+                    let mut after_view: Option<crate::automation::ProjectView> = None;
                     let activity: Box<dyn Iterator<Item = (&Value, Option<&str>)>> =
                         if let Some(activity) = &compact_activity {
                             Box::new(activity.iter().map(|(command, id)| (command, id.as_deref())))
@@ -1744,21 +2161,30 @@ impl McpSession {
                                 "remove_layers" | "delete_layers" => crate::presence::Kind::Remove,
                                 _ => crate::presence::Kind::Set,
                             };
-                            let offset = target
-                                .and_then(|target| {
-                                    host.view(&id).ok().and_then(|v| {
-                                        let root = v.snapshot.root()?;
-                                        let location = pm_kernel::model::find_layer(root, target)?;
-                                        let layer = pm_kernel::model::layer_at(root, &location)?;
-                                        match layer.get("from")?.kind() {
-                                            pm_model::NodeKind::Number(n) => Some(*n),
-                                            _ => None,
+                            let raw_keyframes = command["keyframes"].as_array();
+                            let needs_offset = raw_keyframes.is_some_and(|a| !a.is_empty())
+                                || kind == crate::presence::Kind::Key;
+                            let offset = if needs_offset {
+                                target
+                                    .and_then(|target| {
+                                        if after_view.is_none() {
+                                            after_view = host.view(&id).ok();
                                         }
+                                        after_view.as_ref().and_then(|v| {
+                                            let root = v.snapshot.root()?;
+                                            let location = pm_kernel::model::find_layer(root, target)?;
+                                            let layer = pm_kernel::model::layer_at(root, &location)?;
+                                            match layer.get("from")?.kind() {
+                                                pm_model::NodeKind::Number(n) => Some(*n),
+                                                _ => None,
+                                            }
+                                        })
                                     })
-                                })
-                                .unwrap_or(0.);
-                            let mut times: Vec<f64> = command["keyframes"]
-                                .as_array()
+                                    .unwrap_or(0.)
+                            } else {
+                                0.
+                            };
+                            let mut times: Vec<f64> = raw_keyframes
                                 .into_iter()
                                 .flatten()
                                 .filter_map(|k| k["time"].as_f64())
@@ -1812,6 +2238,9 @@ impl McpSession {
                 } else {
                     &label
                 };
+                if self.script_deadline.is_some() && name == "apply_commands" {
+                    self.script_frames.lock().unwrap().script_committed = true;
+                }
                 let mut result = if let Some((verbose, new_ids, changed_layer_ids)) = edit_summary {
                     let mut result = json!({"results":results,"newIds":new_ids,
                         "changedLayerIds":changed_layer_ids,"revision":ack.revision});
@@ -1946,6 +2375,8 @@ impl McpSession {
         let document = view.as_ref().map(|view| view.document);
         let run_id = format!("mcp-{}", pm_kernel::new_id("run"));
         let mut result = json!({"runId":run_id,"projectId":project.as_deref().unwrap_or("powermove-global"),"access":access});
+        result["editor"] = self.control_plane.summary();
+        result["pm"] = crate::script::namespace_index();
         if let Some(view) = &view {
             result["summary"] = views::session_summary(view)?;
         }
@@ -2604,12 +3035,41 @@ fn publish(
     }
     session.publications += 1;
     let run = format!("{}-{}", session.run, session.publications);
-    let next = crate::extensions::prepare(extensions, &stage.staging, &stage.project, &run)?;
+    let project_name = stage.project.clone();
+    let next = crate::extensions::prepare(extensions, &stage.staging, &project_name, &run)?;
     let staging = next.staging.clone();
     session.stage = Some(next);
-    Ok(
-        json!({"changeSetId":record.map(|r| r["id"].clone()),"extensions":declared,"stagingDirectory":staging}),
-    )
+    let mut out = json!({"changeSetId":record.as_ref().map(|r| r["id"].clone()),"extensions":declared,"stagingDirectory":staging});
+    if record.is_some() {
+        let ids: Vec<String> = declared
+            .iter()
+            .filter(|c| c["action"] != "removed")
+            .filter_map(|c| c["id"].as_str().map(str::to_owned))
+            .collect();
+        let (engine, services, view) = {
+            let host = receipts
+                .lock()
+                .map_err(|_| Error::unavailable("headless host stopped"))?;
+            (
+                host.engine.clone(),
+                host.services.clone(),
+                host.view(&project_name).ok(),
+            )
+        };
+        if let Some(services) = services
+            && let Some(Ok(health)) = services.extension_ready_health(Some(&project_name), &ids)
+        {
+            out["health"] = health;
+        } else {
+            if let (Some(engine), Some(view)) = (engine, view) {
+                let _ = engine.prepare_definitions(&project_name, view.document, view.revision);
+            }
+            if let Ok(health) = extensions.health() {
+                out["health"] = json!(health);
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// N4: retiring an agent workspace must preserve its authored files. Moving

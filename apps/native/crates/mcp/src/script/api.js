@@ -20,7 +20,6 @@
     },
   });
   const REG = __registry;
-  const HELP = __help;
   const fail = (message) => {
     throw new Error(message);
   };
@@ -334,6 +333,7 @@
   // pm.ui: the editor's surfaces as data. Reads no tool answers (the stored
   // keymap, settings) and `present` go through host `script.ui`.
   const uiCall = (args) => JSON.parse(raw("script.ui", JSON.stringify(args)));
+  const control = (op, args = {}) => JSON.parse(raw("script.control", JSON.stringify({ op, args })));
   // Built-ins that ship their source as an extension (fork_builtin_extension).
   // Settings ships source too but is reserved for Powermove.
   const UI_FORKS = ["timeline", "inspector", "layer-effects", "viewer", "assets", "fxbrowser", "color", "easing", "agent", "export"];
@@ -1536,7 +1536,21 @@
         if (ids.length) raw("script.show", JSON.stringify({ ids }));
       },
       review: (o) => review(o ?? {}),
-      help: (topic) => HELP[topic ?? "overview"] ?? fail(`No help topic "${topic}". Topics: ${Object.keys(HELP).filter((t) => !t.startsWith("effect:")).join(", ")}, effect:<id>.`),
+      change: async (label, whyOrFn, maybeFn) => {
+        const fn = typeof whyOrFn === "function" ? whyOrFn : maybeFn;
+        if (typeof fn !== "function") fail("pm.change(label, [why], fn): supply a function.");
+        control("change.begin", { label, ...(typeof whyOrFn === "string" ? { why: whyOrFn } : {}) });
+        try {
+          const res = await fn();
+          control("change.commit", { label });
+          return res;
+        } catch (err) {
+          control("change.rollback", { label });
+          throw err;
+        }
+      },
+      context: async () => control("context.get", {}),
+      help: (topic) => control("script.help", { topic: topic ?? "overview" }).text,
       state: stateApi,
       result: resultApi,
       skills: skillsApi,
@@ -1809,6 +1823,11 @@
         closeGap: async (clips, start, end) => void call("edit_layer_strips", { operation: "close_gap", layerIds: [...clips], start, end }),
         remove: async (clip) => void call("edit_video", { operation: "remove", layerId: clip }),
         separateAudio: async (clip) => needId(video({ operation: "separate_audio", layerId: clip }).audioId, "pm.timeline.separateAudio"),
+        ripple: async (o = {}) => control("timeline.ripple", o),
+        roll: async (o) => control("timeline.roll", o ?? {}),
+        slide: async (o) => control("timeline.slide", o ?? {}),
+        link: async (o) => control("timeline.link", o ?? {}),
+        unlink: async (o) => control("timeline.unlink", o ?? {}),
       },
       properties: {
         set: async (layerId, path, value, o = {}) =>
@@ -2002,6 +2021,7 @@
           }
           return { text: segments.map((g) => g.text.trim()).join(" "), words: segments.flatMap((g) => g.words), segments, language };
         },
+        wait: async (facets, assets, o) => control("media.wait", { facets, ...(assets !== undefined ? { assets } : {}), ...(o ?? {}) }),
         replace: async (asset, path) => void call("replace_media", { assetId: asset, path }),
         rename: async (asset, name) => void call("manage_media", { operation: "rename", assetIds: [asset], name }),
         remove: async (assets) => void call("manage_media", { operation: "delete", assetIds: [...assets] }),
@@ -2057,9 +2077,13 @@
         video: async (o = {}) => {
           const { composition, ...rest } = o;
           let r = call("export_video", composition ? { ...rest, compositionId: composition } : rest);
+          if (rest.background === true || rest.wait === false) {
+            return { ...r, status: r.status ?? "running", path: r.path ?? r.file ?? null };
+          }
           while (r.status === "running" && r.jobId) r = call("export_video", { jobId: r.jobId });
           return { ...r, status: r.status ?? "done", path: r.path ?? r.file ?? null };
         },
+        status: (jobId) => run("export_status", { jobId }),
         project: (o) => run("export_project", o ?? {}),
       },
       commands: {
@@ -2099,6 +2123,91 @@
         workspace: () => run("get_workspace_state", {}),
         inspectWorkspace: (a) => run("inspect_creative_workspace", a),
         inspectExtension: (a) => run("inspect_creative_extension", a),
+        slots: async () => control("panels.slots", {}),
+        listRegistered: async () => control("panels.listRegistered", {}),
+        replace: async (builtinId, replacementId) => control("panels.replace", { builtinId, replacementId }),
+        restore: async (builtinId) => control("panels.restore", { builtinId }),
+      },
+      tools: {
+        get: async () => control("tools.get", {}),
+        set: async (tool, o) => control("tools.set", { tool, ...(o ?? {}) }),
+        list: async () => control("tools.list", {}),
+        getDefaults: async (tool) => control("tools.getDefaults", tool ? { tool } : {}),
+        setDefaults: async (tool, patch) => control("tools.setDefaults", { tool, patch }),
+      },
+      layout: {
+        get: async () => control("layout.get", {}),
+        set: async (spec) => control("layout.set", { spec }),
+        movePanel: async (id, target) => control("layout.movePanel", { id, target }),
+        tabWith: async (id, targetId, index) => control("layout.tabWith", { id, targetId, ...(index !== undefined ? { index } : {}) }),
+        setSizes: async (a, b) => Array.isArray(b) ? control("layout.setSizes", { dockId: a, sizes: b }) : control("layout.setSizes", { sizesByDock: a }),
+        collapse: async (id, collapsed) => control("layout.collapse", { id, collapsed }),
+        maximize: async (id) => control("layout.maximize", { id }),
+        open: async (id) => control("layout.open", { id }),
+        close: async (id) => control("layout.close", { id }),
+        popout: async (id, rect) => control("layout.popout", { id, ...(rect ? { rect } : {}) }),
+        dockFloating: async (id, dockId) => control("layout.dockFloating", { id, ...(dockId ? { dockId } : {}) }),
+      },
+      workspace: {
+        list: async () => control("workspace.list", {}),
+        get: async (id) => control("workspace.get", id ? { id } : {}),
+        activate: async (id) => control("workspace.activate", { id }),
+        create: async (spec) => control("workspace.create", { spec }),
+        update: async (id, patch) => control("workspace.update", { id, patch }),
+        rename: async (id, newName) => control("workspace.rename", { id, newName }),
+        duplicate: async (id, newName) => control("workspace.duplicate", { id, ...(newName !== undefined ? { newName } : {}) }),
+        delete: async (id) => control("workspace.delete", { id }),
+        reset: async (id) => control("workspace.reset", id ? { id } : {}),
+        exportJson: async (id) => control("workspace.exportJson", id ? { id } : {}),
+        importJson: async (json, activate) => control("workspace.importJson", { json, ...(activate !== undefined ? { activate } : {}) }),
+        applyPreset: async (id) => control("workspace.applyPreset", { id }),
+      },
+      theme: {
+        get: async () => control("theme.get", {}),
+        setMode: async (mode) => control("theme.setMode", { mode }),
+        patch: async (tokens, o) => control("theme.patch", { tokens, ...(o ?? {}) }),
+        applyCss: async (css) => control("theme.applyCss", { css }),
+        reset: async (keys) => control("theme.reset", keys ? { keys: [...keys] } : {}),
+      },
+      chrome: {
+        toolbar: {
+          get: async () => control("chrome.toolbar.get", {}),
+          set: async (patch) => control("chrome.toolbar.set", { patch: patch ?? {} }),
+        },
+        panelHeaders: {
+          get: async () => control("chrome.panelHeaders.get", {}),
+          set: async (panelId, patch) => control("chrome.panelHeaders.set", { panelId, patch }),
+          clear: async (panelId) => control("chrome.panelHeaders.clear", panelId ? { panelId } : {}),
+        },
+        statusBar: {
+          get: async () => control("chrome.statusBar.get", {}),
+          set: async (patch) => control("chrome.statusBar.set", { patch }),
+        },
+        timeline: {
+          get: async () => control("chrome.timeline.get", {}),
+          set: async (patch) => control("chrome.timeline.set", { patch }),
+        },
+      },
+      keymap: {
+        get: async () => control("keymap.get", {}),
+        presets: async () => control("keymap.presets", {}),
+        setPreset: async (id) => control("keymap.setPreset", { id }),
+        bind: async (spec) => control("keymap.bind", spec),
+        unbind: async (spec) => control("keymap.unbind", spec),
+        conflicts: async () => control("keymap.conflicts", {}),
+        set: async (keymap) => control("keymap.set", { keymap }),
+      },
+      viewport: {
+        get: async () => control("viewport.get", {}),
+        set: async (patch) => control("viewport.set", { patch }),
+      },
+      timelineUi: {
+        get: async () => control("timelineUi.get", {}),
+        set: async (patch) => control("timelineUi.set", { patch }),
+      },
+      fonts: {
+        list: async () => control("fonts.list", {}),
+        measure: async (spec) => control("fonts.measure", spec),
       },
       ui: (() => {
         const layout = () => call("get_panel_layout", {});
