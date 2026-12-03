@@ -213,6 +213,17 @@ impl Voice {
         }
         out
     }
+    /// The steps that are quiet for edges and cuts: `level_quiet` (the
+    /// room's quiet), and the noise: steps that are neither voice nor over
+    /// the noise's range (see [`Voice::runs`]).
+    pub fn quiet(&self, levels: &p::Levels, level_quiet: &[bool]) -> Vec<bool> {
+        let loud = self.noise_level_db + NOISE_RANGE_DB;
+        level_quiet
+            .iter()
+            .enumerate()
+            .map(|(i, q)| *q || !(self.at(i) || levels.rms.get(i).is_some_and(|v| p::db(f64::from(*v)) > loud)))
+            .collect()
+    }
     /// Whether the step holding time `t` is voice (true with no reading).
     pub fn at_time(&self, t: f64) -> bool {
         self.is_empty() || self.at(self.index(t))

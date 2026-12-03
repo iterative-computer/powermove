@@ -210,8 +210,13 @@ pub fn reading(
         .iter()
         .flat_map(|s| s.words.iter().cloned())
         .collect();
+    // The voice against this recording's own noise (w249): its quiet is the
+    // room's and the noise's, so word times never run on into a street at
+    // speaking level.
+    let voiced = pm_transcribe::voice::Voice::read(&pcm, RATE, &heard);
+    let quiet = voiced.quiet(levels, &sound.quiet);
     // Word times brought in to the sound, so the waits they covered show.
-    let (mut words, on_sound) = p::on_sound(&heard, levels, &sound.quiet);
+    let (mut words, on_sound) = p::on_sound(&heard, levels, &quiet);
     // Speech the transcript skipped: read again on its own, words back in.
     let holes = p::holes(&p::gaps(&words, levels, room, p::GAP_SECONDS));
     let mut reread = vec![];
@@ -350,8 +355,7 @@ pub fn reading(
         .collect();
     // Only while the sound is voice, against this recording's own noise
     // (w249: in a street at speaking level, level alone ran edges into it).
-    let voice = pm_transcribe::voice::Voice::read(&pcm, RATE, &words);
-    let resettled: Vec<Value> = p::edges_on_sound(&mut words, levels, Some(&voice), &|i| by_sound.contains(&i))
+    let resettled: Vec<Value> = p::edges_on_sound(&mut words, levels, Some(&voiced), &|i| by_sound.contains(&i))
         .into_iter()
         .map(|(i, was)| json!({"word": i, "text": words[i].text.trim(), "was": was, "now": [words[i].start, words[i].end]}))
         .collect();
@@ -416,10 +420,10 @@ pub fn reading(
     let value = json!({
         "room": room,
         // The noise the voice was read against (its level, dBFS).
-        "noiseDb": voice.noise_level_db,
+        "noiseDb": voiced.noise_level_db,
         // Where the sound is voice, or over the noise's range (the cut's
         // quiet is everything else; not shown to agents).
-        "voice": voice.runs(levels),
+        "voice": voiced.runs(levels),
         "words": words.iter().zip(&speakers.per_word).map(|(w, s)| json!([w.text.trim(), w.start, w.end, s])).collect::<Vec<_>>(),
         "speakers": {"count": speakers.count(), "levelsDb": speakers.levels_db, "talkSeconds": speakers.talk_seconds},
         // Words said over another voice: their times and speaker are a weak
@@ -468,8 +472,9 @@ pub fn complete(
         return transcript;
     };
     if let Ok(sound) = self::sound(path, profile) {
+        let quiet = cut_quiet(&sound, Some(&reading));
         for segment in &mut transcript.segments {
-            segment.words = p::on_sound(&segment.words, &sound.levels, &sound.quiet).0;
+            segment.words = p::on_sound(&segment.words, &sound.levels, &quiet).0;
             if let (Some(a), Some(b)) = (segment.words.first(), segment.words.last()) {
                 (segment.start, segment.end) = (a.start, b.end);
             }
