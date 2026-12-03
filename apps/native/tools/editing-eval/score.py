@@ -745,6 +745,8 @@ def captions_in_file(comp, video: Path) -> dict:
         if c["words"]:
             at = min(max(c["words"][-1][0] + 0.2, c["start"] + 0.15), c["end"] - 0.05)
             expect = [read_token(w) for t, text in c["words"] if t <= at - 0.1 for w in text.split() if read_token(w)]
+            # A short cue read before its words have settled: at least its first word shows.
+            expect = expect or [read_token(w) for w in c["words"][0][1].split() if read_token(w)]
         else:
             at = (c["start"] + c["end"]) / 2
             expect = [read_token(w) for w in c["text"].split() if read_token(w)]
