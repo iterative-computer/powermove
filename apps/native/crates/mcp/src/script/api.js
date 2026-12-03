@@ -975,7 +975,7 @@
     const dialogueRead = async (asset) => {
       try {
         const d = await settled("transcribe_media", { assetId: asset, perceive: "dialogue" });
-        if (Array.isArray(d.words) && d.words.length) return { read: true, words: d.words.map(([text, start, end]) => ({ text, start, end })) };
+        if (Array.isArray(d.words) && d.words.length) return { read: true, words: d.words.map(([text, start, end]) => ({ text, start, end })), gaps: d.gaps ?? [] };
       } catch { /* no word-timing model: the transcript below */ }
       return { read: false, words: (await pm.media.transcribe({ asset })).words };
     };
@@ -1017,6 +1017,10 @@
       ]);
       const heard = o.transcript?.words ?? read.words ?? fail(`${s.name}'s media has no transcript yet.`);
       const gated = read.read;
+      // The dialogue read's gaps (by the word they follow), when the indices
+      // are its own: sound at speaking level in a gap is words the
+      // transcript missed as often as a breath.
+      const gapAfter = gated && heard.length === read.words.length ? new Map((read.gaps ?? []).map((g) => [g.afterWord, g])) : new Map();
       const q = measured && typeof measured === "object" ? measured : null;
       const audioNote = typeof measured === "string" ? ` The audio could not be measured (${measured}): edges sit on word times and none was checked against the sound.` : "";
       // Word index = position in the transcript's words, as the agent read them.
@@ -1084,7 +1088,10 @@
         if (asked) used.add(asked);
         const edge = !L || !R;
         const leave = asked ? asked.leave : edge ? between : fallback;
-        if (asked ? gap > leave + 0.02 : gap >= deadAir) {
+        const voiced = L && !asked ? (gapAfter.get(L.i)?.sound ?? []).reduce((n, [x, y]) => n + y - x, 0) : 0;
+        if (!asked && gap >= deadAir && voiced >= 0.2) {
+          review.push({ kind: "pause", reason: "", words: [L.i, L.i], text: "", why: `The ${sec(gap)} s gap after "${L.text}" holds ${voiced.toFixed(2)} s of sound at speaking level that no word explains: words the transcript missed, or a laugh. Listen; cut it by time (pm.timeline.cut) or name it in pauses if it should go.`, edges: [] });
+        } else if (asked ? gap > leave + 0.02 : gap >= deadAir) {
           plan.push({
             kind: "pause", reason: asked?.reason ?? (asked ? `pause trimmed to ${leave} s` : soundIn(lo, hi) ? `${sec(gap)} s gap holding a sound no word explains (a held um or a breath)` : `${sec(gap)} s of dead air`), words: null, text: "", L, R, leave,
             parts: null, exact: !!(o.exact || asked?.exact),

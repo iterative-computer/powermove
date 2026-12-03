@@ -892,6 +892,7 @@ fn a_move_that_butts_against_a_clip_lands_exactly() {
 struct Dialogue {
     transcript: Value,
     read: Value,
+    gaps: Value,
 }
 impl pm_mcp::services::Speech for Dialogue {
     fn transcribe(
@@ -908,7 +909,7 @@ impl pm_mcp::services::Speech for Dialogue {
         };
         Ok(match args["perceive"].as_str() {
             Some("joins") => json!({"joins": []}),
-            Some("dialogue") => json!({"words": tuples(&self.read)}),
+            Some("dialogue") => json!({"words": tuples(&self.read), "gaps": self.gaps}),
             _ => {
                 json!({"status":"done","language":"en","segments":[{"start":0.0,"end":12.0,"text":"talk","words":tuples(&self.transcript)}]})
             }
@@ -943,6 +944,7 @@ fn tighten_and_review_read_the_dialogue_words() {
     f.host.lock().unwrap().speech = Some(Arc::new(Dialogue {
         transcript: words.clone(),
         read,
+        gaps: json!([]),
     }));
     let mut s = f.session();
     ok(s.call(
@@ -1133,4 +1135,19 @@ fn audio_false_cuts_on_the_word_times() {
     let exact = cut(", audio: false");
     assert_eq!(exact["cuts"], 1, "{exact}");
     assert_eq!(exact["ranges"][0]["exact"], true, "{exact}");
+}
+
+/// A long gap whose sound the dialogue read heard at speaking level (words
+/// the transcript missed) is not trimmed as dead air: it comes back for
+/// review.
+#[test]
+fn a_gap_holding_unexplained_speech_is_not_trimmed() {
+    let (words, heard) = rough();
+    let f = measured(heard);
+    // After "really" (7): 1.2 s, of which 0.4 s is speech no word explains.
+    let gaps = json!([{"afterWord": 7, "beforeWord": 8, "start": 5.3, "end": 6.5, "quiet": false, "sound": [[5.6, 6.0]]}]);
+    f.host.lock().unwrap().speech = Some(Arc::new(Dialogue { transcript: words.clone(), read: words.clone(), gaps }));
+    let r = f.script(&json!([]), "return await pm.timeline.tighten(pm.ids.layer(\"clip\"), {});");
+    assert!(!ranges(&r).iter().any(|c| c["before"].as_str().is_some_and(|b| b.ends_with("really"))), "{r}");
+    assert!(r["review"].as_array().unwrap().iter().any(|x| x["why"].as_str().unwrap().contains("no word explains")), "{r}");
 }
