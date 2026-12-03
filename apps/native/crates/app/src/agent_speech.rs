@@ -898,8 +898,17 @@ impl AgentSpeech {
             // Every applied edge is checked once more where it landed: inside
             // a sounding word that the range doesn't take whole, it is held.
             if hold.is_none() {
-                let (sa, sb) = (clip.source(range[0]), clip.source(range[1]));
+                // The words the range names count as taken (one kept past an
+                // edge through sound under speaking level is `keptWords`).
+                let (sa, sb) = (
+                    named.and_then(|n| n.0).map_or(clip.source(range[0]), |n| clip.source(n).min(clip.source(range[0]))),
+                    named.and_then(|n| n.1).map_or(clip.source(range[1]), |n| clip.source(n).max(clip.source(range[1]))),
+                );
                 for (side, edge) in [("start", 0), ("end", 1)] {
+                    // A tight join's dip was measured against speaking level already.
+                    if tight_edge[edge] {
+                        continue;
+                    }
                     let x = clip.source(range[edge]);
                     if let Some(w) = p::splits_word(&gate, x, (sa, sb)) {
                         let db = (sound.levels.db_at_time(x) * 10.).round() / 10.;

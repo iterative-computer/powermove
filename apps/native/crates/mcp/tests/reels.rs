@@ -1477,7 +1477,7 @@ fn a_gap_under_dead_air_is_never_cut_by_the_dialogue_words() {
     assert!(num(&first["source"][0]) >= 2.5 - 1e-6 && num(&first["source"][1]) <= 4.0 + 1e-6, "{first}");
     // The gate hears where the kept words end and start.
     let f = Fixture::new();
-    let gate = Arc::new(Gate { notes: Mutex::new(vec![]), hold: false });
+    let gate = Arc::new(Gate { notes: Mutex::new(vec![]), hold: true });
     f.host.lock().unwrap().speech = Some(gate.clone());
     f.script(&talk(), "return await pm.timeline.tighten(pm.ids.layer(\"clip\"), { transcript: { words }, deadAir: false, cuts: [{ from: 12, to: 12, kind: \"filler\", reason: \"is\" }] });");
     let notes = gate.notes.lock().unwrap()[0].clone();
