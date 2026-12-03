@@ -54,6 +54,9 @@ pub struct Outline {
     scroll_y: Cell<f32>,
     recorded_scroll_y: Cell<f32>,
     pub column: Cell<f32>,
+    /// The band the change bar docks in over the bottom bar: the rows stop
+    /// above it, as the tracks do.
+    dock: Cell<f32>,
     handle: ScrollHandle,
     rows: Cell<(usize, usize)>,
     scene: RefCell<Option<Arc<pm_panel_timeline::render::Scene>>>,
@@ -334,6 +337,15 @@ impl Outline {
             }
         }
         stepped
+    }
+    /// The change bar's band over the bottom bar (0 when none docks there).
+    pub fn set_dock(&self, dock: f32, cx: &mut App) {
+        if self.dock.replace(dock) == dock {
+            return;
+        }
+        if let Some(view) = self.view.borrow().as_ref().and_then(|v| v.upgrade()) {
+            view.update(cx, |_, cx| cx.notify());
+        }
     }
     pub fn scrolled(&self, scroll_y: f32, column: f32, rows: Option<(usize, usize)>, cx: &mut App) {
         let mounted = rows.unwrap_or((0, 0));
@@ -5825,7 +5837,7 @@ impl SurfaceView {
             .top_0()
             .left_0()
             .right_0()
-            .bottom_0()
+            .bottom(px(outline.dock.get()))
             .overflow_y_scroll()
             .track_scroll(&outline.handle)
             .scroll_layer_driven()
