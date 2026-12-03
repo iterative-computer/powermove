@@ -6,6 +6,7 @@
 //! on its own and the words heard go back into the transcript.
 use crate::transcription::{self, Transcript};
 use pm_transcribe::{
+    locate as loc,
     perception::{self as p, Levels, Room},
     pipeline::{Segment, Word},
 };
@@ -18,7 +19,7 @@ use std::{
 };
 
 /// Bump when what a reading holds or how it is measured changes.
-const VERSION: u32 = 12;
+const VERSION: u32 = 13;
 const RATE: f64 = 16000.;
 /// At most this many stretches are read again per file.
 const MOST_HOLES: usize = 200;
@@ -266,9 +267,50 @@ pub fn reading(
         .into_iter()
         .map(|(i, (a, b))| json!({"word": i, "text": words[i].text.trim(), "was": [a, b], "now": [words[i].start, words[i].end]}))
         .collect();
+    // Fillers where they sound, not where the aligner put them (w244: "Um"
+    // timed inside "crazy"'s tail sounds a second later, inside the time
+    // given "anyways"): the neighbour gives that part up.
+    let relocated: Vec<Value> = loc::relocate_fillers(&mut words, &pcm, RATE)
+        .into_iter()
+        .map(|l| json!({"word": l.word, "text": l.text, "was": l.was, "now": [l.start, l.end], "confidence": l.confidence, "note": l.note}))
+        .collect();
+    // A hesitation the speech model wrote as a word ("and uh follow" read
+    // "and I'll follow"): a short word whose sound is one level hum shaped
+    // like this speaker's own fillers. Its time is its hum's.
+    let voice = loc::filler_voice(&words, &pcm, RATE);
+    let mut heard_as = vec![];
+    for i in 0..words.len() {
+        if !p::spoken(&words[i]) {
+            continue;
+        }
+        if let Some((hum, like, confidence)) = loc::heard_as_word(&words[i], &pcm, RATE, voice.as_ref()) {
+            let w = &mut words[i];
+            let was = [w.start, w.end];
+            w.start = w.start.max(hum.start - 0.02);
+            w.end = w.end.min(hum.end + 0.02);
+            heard_as.push(p::Filler {
+                start: w.start,
+                end: w.end,
+                by: "sound",
+                text: Some(w.text.trim().into()),
+                word: Some(i),
+                confidence,
+                pitch_hz: Some(hum.hz),
+                level_db: (levels.db_at_time((hum.start + hum.end) / 2.) * 100.).round() / 100.,
+                note: Some(format!(
+                    "written \"{}\" ({:.2}–{:.2} s), but it sounds like this speaker's fillers: one level hum at {:.0} Hz with no glide{}; cutting word {i} cuts the filler",
+                    w.text.trim(), was[0], was[1], hum.hz,
+                    like.map_or(String::new(), |d| format!(", {d:.1} dB from their \"uh\""))
+                )),
+            });
+        }
+    }
     let gaps = p::gaps(&words, levels, room, p::GAP_SECONDS);
     let fine = p::gaps(&words, levels, room, 0.15);
-    let fillers = p::fillers(&words, &fine, levels, &pcm, RATE);
+    let mut fillers = p::fillers(&words, &fine, levels, &pcm, RATE);
+    fillers.retain(|f| !heard_as.iter().any(|h| h.word == f.word));
+    fillers.extend(heard_as);
+    fillers.sort_by(|a, b| a.start.total_cmp(&b.start));
     let mut retakes = p::retakes(&words, levels);
     let read = |a: f64, b: f64| -> Option<Vec<f32>> {
         let (x, y) = ((a.max(0.) * RATE).round() as usize, (b * RATE).round() as usize);
@@ -307,6 +349,8 @@ pub fn reading(
         "reheard": reheard,
         "wordsOnSound": on_sound,
         "lengthened": lengthened,
+        // Fillers moved to where they sound: word, was, now, why.
+        "relocated": relocated,
         "gaps": gaps,
         "holes": reread,
         "fillers": fillers,

@@ -54,7 +54,9 @@ impl ExportChild for Child {
             .create_new(true)
             .open(&path)?;
         out.write_all(b"Synthetic worker output; not a video conformance witness")?;
-        Ok(path.into())
+        // What the file is (w244): its codec and length, for the result's
+        // size and data rate.
+        Ok(pm_mcp::services::VideoDelivered { codec: Some("H.264".into()), seconds: Some(2.), ..path.into() })
     }
     fn video_progress(&self, _: u64) -> Option<Progress> {
         if let Some(signal) = self.progress_started.lock().unwrap().take() {
@@ -155,6 +157,9 @@ fn running_progress_shape_and_missing_progress_match_main_then_result_is_once() 
         f.drain();
         let result = s.dispatch("export_video", &json!({"jobId":id})).unwrap();
         assert!(PathBuf::from(result["path"].as_str().unwrap()).is_file());
+        // The result says what the file is: codec, size and data rate.
+        assert_eq!((result["codec"].as_str(), result["bytes"].as_u64(), result["seconds"].as_f64()), (Some("H.264"), Some(56), Some(2.)), "{result}");
+        assert_eq!(result["bitrateMbps"].as_f64(), Some(0.), "{result}");
         assert_eq!(
             s.dispatch("export_video", &json!({"jobId":id}))
                 .unwrap_err()

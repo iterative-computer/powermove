@@ -1094,6 +1094,12 @@ impl ExportChild for EngineJobs {
             .ok_or_else(|| Error::invalid("Missing render settings"))?;
         // What the file is: the agent may have chosen its size and rate.
         let (settings_size, settings_rate) = (settings.size, settings.frame_rate);
+        let codec_name = match &settings.format {
+            pm_protocol::priority::ExportFormat::ProRes { profile } => format!("ProRes {profile:?}"),
+            pm_protocol::priority::ExportFormat::H264 => "H.264".to_owned(),
+            pm_protocol::priority::ExportFormat::Hevc { ten_bit, .. } => format!("HEVC {}-bit", if *ten_bit { 10 } else { 8 }),
+            other => format!("{other:?}"),
+        };
         // The captions the file should show, read back once it is written
         // (w243: a reel came out bare while every check read the project).
         let burned = {
@@ -1227,6 +1233,7 @@ impl ExportChild for EngineJobs {
         }
         let size = (settings_size.width, settings_size.height);
         let fps = settings_rate.num as f64 / settings_rate.den as f64;
+        let seconds = plan.frames as f64 / fps.max(1e-6);
         let result = finished(handle).and_then(|(path, mut notes)| {
             crate::export_coordinator::write_sidecars(&sidecars, replace).map_err(failed)?;
             let captions = crate::captions_seen::check(&path, &burned, size);
@@ -1236,6 +1243,8 @@ impl ExportChild for EngineJobs {
                 size: Some(size),
                 fps: Some(fps),
                 notes,
+                codec: Some(codec_name),
+                seconds: Some(seconds),
                 captions,
             })
         });

@@ -1253,6 +1253,10 @@ pub struct Filler {
     pub confidence: f64,
     pub pitch_hz: Option<f64>,
     pub level_db: f64,
+    /// Why a word the transcript wrote is heard as a filler (w244: the
+    /// "uh" in "and uh follow" written "I'll").
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
 }
 /// The shape of a held vowel or hum over `[a, b]`: share of steps voiced,
 /// median pitch and how far it wanders (semitones, middle half).
@@ -1315,6 +1319,7 @@ pub fn fillers(
                 confidence: 1.,
                 pitch_hz: None,
                 level_db: level(w.start, w.end),
+                note: None,
             });
             continue;
         }
@@ -1334,6 +1339,7 @@ pub fn fillers(
                     confidence: r2(voiced * 0.8),
                     pitch_hz: hz.map(r2),
                     level_db: level(w.start, w.end),
+                    note: None,
                 });
             }
         }
@@ -1357,6 +1363,7 @@ pub fn fillers(
                         confidence: r2(voiced.min(1.) * (1. - wander / 6.).clamp(0.3, 1.)),
                         pitch_hz: hz.map(r2),
                         level_db: level(r.start, r.end),
+                        note: None,
                     });
                 }
             }

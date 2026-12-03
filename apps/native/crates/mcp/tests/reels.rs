@@ -1430,6 +1430,28 @@ impl pm_mcp::services::Speech for LoudDip {
         Some(json!({"ranges": [], "snapped": [], "held": held}))
     }
 }
+/// LoudDip, with a boundary by sound where the words meet (w244: the gate
+/// measures one where the voice dips or turns into a hiss).
+struct LoudDipBoundary;
+impl pm_mcp::services::Speech for LoudDipBoundary {
+    fn transcribe(&self, f: &pm_mcp::services::FrozenProject, args: &Value) -> pm_mcp::Result<Value> {
+        LoudDip.transcribe(f, args)
+    }
+    fn captions(&self, _: &pm_mcp::services::FrozenProject, _: &Value, _: u32) -> pm_mcp::Result<Value> {
+        unreachable!()
+    }
+    fn words(&self, _: &pm_mcp::services::FrozenProject, _: Option<&str>, _: &str) -> Option<Vec<(f64, f64)>> {
+        None
+    }
+    fn gate_cut(&self, f: &pm_mcp::services::FrozenProject, args: &Value) -> Option<Value> {
+        let mut v = LoudDip.gate_cut(f, args)?;
+        for h in v["held"].as_array_mut()? {
+            let at = h["at"].as_f64()?;
+            h["boundary"] = json!({"at": at + 0.02, "by": "brightness", "strength": 5.2});
+        }
+        Some(v)
+    }
+}
 
 /// w227: a held filler whose lowest point is louder than the speech and
 /// whose neighbour is a word to keep says plainly there is no clean cut; its
@@ -1442,13 +1464,27 @@ fn a_held_filler_with_no_clean_edge_says_so_plainly() {
     let r = f.script(&words, "return await pm.timeline.tighten(pm.ids.layer(\"clip\"), { transcript: { words }, deadAir: false, cuts: [{ from: 2, to: 2, kind: \"filler\", reason: \"Okay\" }] });");
     let item = &r["review"][0];
     let options = item["options"].as_array().unwrap();
-    // w241: also, keeping "guess.": cut where they run together, crossfaded
-    // (last, and not `exact`: it cuts through sound).
-    assert_eq!(options.len(), 2, "{r}");
+    // w244: the words run straight together (no boundary by sound, as
+    // IMG_6254's "but um" and "for like"): no option keeps "guess.", and the
+    // review says why. Its only option takes it too.
+    assert_eq!(options.len(), 1, "{r}");
     assert!(options[0]["note"].as_str().unwrap().contains("guess.") && options[0]["cut"].is_object(), "{r}");
-    assert!(options[1]["exact"].is_null() && options[1]["fade"] == 0.03 && options[1]["keeps"] == "guess." && options[1]["fadeEdge"] == "start", "{r}");
     let why = item["why"].as_str().unwrap();
-    assert!(why.contains("No clean cut") && why.contains("1.6 dB louder") && why.contains("\"guess.\"") && why.contains("crossfaded"), "{why}");
+    assert!(why.contains("No clean cut") && why.contains("1.6 dB louder") && why.contains("\"guess.\"") && why.contains("runs straight into"), "{why}");
+    // Where the sound changes between them, keeping "guess." is offered:
+    // cut at that boundary, crossfaded (last, and not `exact`).
+    let f = Fixture::new();
+    f.host.lock().unwrap().speech = Some(Arc::new(LoudDipBoundary));
+    let r = f.script(&words, "return await pm.timeline.tighten(pm.ids.layer(\"clip\"), { transcript: { words }, deadAir: false, cuts: [{ from: 2, to: 2, kind: \"filler\", reason: \"Okay\" }] });");
+    let item = &r["review"][0];
+    let options = item["options"].as_array().unwrap();
+    assert_eq!(options.len(), 2, "{r}");
+    assert!(options[1]["exact"].is_null() && options[1]["fade"] == 0.03 && options[1]["keeps"] == "guess." && options[1]["fadeEdge"] == "start", "{r}");
+    assert_eq!(options[1]["boundary"]["by"], "brightness", "{r}");
+    // It cuts from the boundary, not the midpoint between the words.
+    let b = options[1]["boundary"]["at"].as_f64().unwrap();
+    assert!((options[1]["source"][0].as_f64().unwrap() - b).abs() < 1e-6, "{r}");
+    assert!(item["why"].as_str().unwrap().contains("crossfaded"), "{r}");
 }
 
 /// LoudDip, with listening that hears every join `verdict`.
@@ -1472,7 +1508,7 @@ impl pm_mcp::services::Speech for LoudDipHeard {
         if args["notes"].as_array().is_some_and(|n| n.iter().all(|x| x["exact"] == true)) {
             return Some(json!({"ranges": args["ranges"].clone(), "snapped": [], "held": []}));
         }
-        LoudDip.gate_cut(f, args)
+        LoudDipBoundary.gate_cut(f, args)
     }
 }
 
@@ -1498,6 +1534,18 @@ fn a_crossfaded_held_option_is_heard_before_it_stays() {
     assert_eq!(r["a"]["applied"], false, "{r}");
     assert!(r["a"]["why"].as_str().unwrap().contains("put back"), "{r}");
     assert_eq!((r["cuts"].as_u64(), r["held"].as_u64()), (Some(0), Some(1)), "{r}");
+    // w244: the filler still heard at the join (a scrap of it left) puts it
+    // back too, said so.
+    let r = run("left:Okay,");
+    assert_eq!(r["a"]["applied"], false, "{r}");
+    assert!(r["a"]["why"].as_str().unwrap().contains("still playing \"Okay,\""), "{r}");
+    assert_eq!((r["cuts"].as_u64(), r["held"].as_u64()), (Some(0), Some(1)), "{r}");
+    // Any other verdict stays, with a warning; clean has none.
+    let r = run("breath-cut");
+    assert_eq!((r["a"]["applied"].as_bool(), r["a"]["heard"].as_str()), (Some(true), Some("breath-cut")), "{r}");
+    assert!(r["a"]["warning"].as_str().unwrap().contains("breath-cut"), "{r}");
+    let r = run("clean");
+    assert!(r["a"]["warning"].is_null(), "{r}");
 }
 
 /// A gate that cuts every range where asked and records the notes.
@@ -3649,8 +3697,8 @@ fn held_cuts_apply_and_dismiss_in_their_own_composition() {
 /// w241: a kept word's release is measured on the sound. "trick." is timed
 /// to 2.00 s, its voice runs to 2.03, its "k" closes until 2.08 and bursts
 /// to 2.12: the pause after it starts past the burst (the edge used to sit
-/// in the closure's quiet and cut the "k"), and the sentences keep at least
-/// 0.15 s of air between them.
+/// in the closure's quiet and cut the "k"), and the sentences keep air
+/// between them (at least 0.09 s left, w244).
 #[test]
 fn a_pause_never_cuts_a_words_release_and_sentences_keep_their_air() {
     let words = json!([{"text":"That's","start":1.0,"end":1.3},{"text":"the","start":1.32,"end":1.45},{"text":"whole","start":1.47,"end":1.7},
@@ -3659,7 +3707,9 @@ fn a_pause_never_cuts_a_words_release_and_sentences_keep_their_air() {
     let r = f.script(&words, "return await pm.timeline.tighten(pm.ids.layer(\"clip\"), { transcript: { words }, punchIn: false, minPiece: false });");
     let pause = ranges(&r).into_iter().find(|x| x["kind"] == "pause" && num(&x["source"][0]) > 1.9 && num(&x["source"][1]) < 4.5).unwrap_or_else(|| panic!("{r}"));
     assert!(num(&pause["source"][0]) >= 2.12, "the cut starts past the burst: {pause}");
-    assert!(num(&pause["left"]) >= 0.14 && num(&pause["leave"]) >= 0.15, "air between the sentences (~0.15 s, on frames): {pause}");
+    // w244: the floor is under the band (heard air runs past the leave:
+    // round 10 heard 0.19–0.26 s with a 0.15 s floor), never none.
+    assert!(num(&pause["left"]) >= 0.08 && num(&pause["leave"]) >= 0.09, "air between the sentences (about 0.1 s left, on frames): {pause}");
 }
 
 /// A picture with no face in it (a ceiling): it changes by `change` across

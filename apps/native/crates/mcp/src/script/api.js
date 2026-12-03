@@ -2434,7 +2434,9 @@
       if (comp !== currentCompId()) return makePm(comp).cuts.held();
       const t = call("get_timeline", { limit: 1, cuts: true });
       const tag = (o) => ({ ...o, held: o.held ?? null, composition: comp });
-      return (t.held ?? []).map(({ heldAt, ...h }) => freshItem({ ...h, composition: comp, ...(h.options ? { options: h.options.map((o) => tag({ ...o, held: h.id })) } : {}), ...(h.alternatives ? { alternatives: h.alternatives.map((o) => tag({ ...o, held: h.id })) } : {}) }));
+      // `options` is always a list (w244: typed optional, Sol's settle
+      // script failed the strict check on it).
+      return (t.held ?? []).map(({ heldAt, ...h }) => freshItem({ ...h, composition: comp, options: (h.options ?? []).map((o) => tag({ ...o, held: h.id })), ...(h.alternatives ? { alternatives: h.alternatives.map((o) => tag({ ...o, held: h.id })) } : {}) }));
     };
     // The composition a held id is kept in: this one first, then the others.
     const heldHome = (id) => {
@@ -2569,26 +2571,29 @@
           const rec = (call("get_timeline", { limit: 1, cuts: true }).cuts ?? []).filter((c) => cutIds.includes(c.id)).sort((x, y) => x.time - y.time)[0];
           if (rec && typeof rec.time === "number") at = Number(rec.time.toFixed(3));
         }
-        // A crossfaded run-in cut is heard before it stays (w241): a word
-        // that comes out clipped, doubled or garbled puts it back, and the
-        // held cut stays for the person.
+        // Every join it makes is heard (w244) and the verdict reported. A
+        // crossfaded run-in cut, or one asked to listen (reels.make settling
+        // its holds, w245), is heard before it stays: a word that comes out
+        // clipped, doubled or garbled, or the cut word still playing, puts it
+        // back, and the held cut stays for the person.
         let heard = null;
-        if (applied && (typeof opt.fade === "number" || opt.listen === true) && at !== null) {
+        if (applied && at !== null) {
           try {
             const j = ((await settled("transcribe_media", { perceive: "joins", compositionId: currentCompId(), listen: true, at: [at] })).joins ?? [])[0];
             heard = j?.listen?.verdict ?? null;
           } catch { heard = null; }
-          if (heard && /^(clipped|doubled|garbled)/.test(heard)) {
+          if ((typeof opt.fade === "number" || opt.listen === true) && heard && /^(clipped|doubled|garbled|left)/.test(heard)) {
             for (const id of [...cutIds].reverse()) { try { video({ operation: "restore_cut", cutId: id }); } catch { /* restored already */ } }
-            return { applied: false, take: opt.take ?? null, cutIds: [], source: [a, b], heard, removed: 0, putBack: true, why: typeof opt.fade === "number" ? `The crossfaded cut was heard ${heard.replace(":", ": ")}, so it was put back and the held cut stays. Keep "${opt.words ?? "it"}", or take "${opt.keeps ?? "the word beside it"}" with it (the item's other option).` : `The cut was heard ${heard.replace(":", ": ")}, so it was put back and the held cut stays.`, duration: call("get_timeline", { limit: 1 }).duration ?? 0 };
+            return { applied: false, take: opt.take ?? null, cutIds: [], source: [a, b], heard, removed: 0, putBack: true, why: `The ${typeof opt.fade === "number" ? "crossfaded " : ""}cut was heard ${heard.startsWith("left:") ? `still playing "${heard.slice(5)}"` : heard.replace(":", ": ")}, so it was put back and the held cut stays.${typeof opt.fade === "number" ? ` Keep "${opt.words ?? "it"}", or take "${opt.keeps ?? "the word beside it"}" with it (the item's other option).` : ""}`, duration: call("get_timeline", { limit: 1 }).duration ?? 0 };
           }
         }
+        const heardNote = heard && heard !== "clean" ? { warning: `The join was heard ${heard.startsWith("left:") ? `still playing "${heard.slice(5)}", a word this cut removes` : heard.replace(":", ": ")}: listen (pm.look.join), nudge it with pm.cuts.adjust, or restore it.` } : {};
         if (applied) settleHeld(opt.held);
         // The join it made is hidden as tighten hides its own (w245: apply
         // left a jump cut that review raised and only realternate fixed).
         const relaid = applied && opt.relay !== false ? await relayJoins(asset, at) : null;
         const trimmed = Math.abs(parts[0].a - a) > 2e-3 || Math.abs(parts[parts.length - 1].b - b) > 2e-3 || parts.length > 1;
-        return { applied, take: opt.take ?? opt.does ?? null, cutIds, source: [a, b], ...(heard ? { heard } : {}), ...(relaid ? { joins: relaid } : {}), ...(trimmed ? { cutSource: parts.map((p) => [Number(p.a.toFixed(3)), Number(p.b.toFixed(3))]), note: "Cuts since had taken part of this range; the part that still played was cut." } : {}), at, removed: Number(removed.toFixed(3)), ...(edges.length ? { edges } : {}), ...(held.length ? { held } : {}), duration };
+        return { applied, take: opt.take ?? opt.does ?? null, cutIds, source: [a, b], heard, ...heardNote, ...(relaid ? { joins: relaid } : {}), ...(trimmed ? { cutSource: parts.map((p) => [Number(p.a.toFixed(3)), Number(p.b.toFixed(3))]), note: "Cuts since had taken part of this range; the part that still played was cut." } : {}), at, removed: Number(removed.toFixed(3)), ...(edges.length ? { edges } : {}), ...(held.length ? { held } : {}), duration };
       }
       // A word cut: the words by their source times when the option has them
       // (indices into whichever words tighten read), else by index.
@@ -2603,7 +2608,13 @@
       const host = covering(first.start, last.end) ?? fail(`No one clip plays "${first.text} … ${last.text}" now (cut or split since): nothing to apply.`);
       const t = await tighten(host.id, { cuts: [{ ...opt.cut, from, to }], deadAir: false, minPiece: false, punchIn: false });
       if (t.cuts > 0) settleHeld(opt.held);
-      return { applied: t.cuts > 0, take: opt.take ?? null, cutIds: t.cutIds, ranges: t.ranges, review: t.review, removed: t.removed, duration: t.duration, summary: t.summary };
+      // What its join sounds like (tighten heard it, or listen now).
+      let heard = (t.ranges ?? []).map((x) => x.heard).find((v) => typeof v === "string" && v !== "clean") ?? (t.ranges ?? []).map((x) => x.heard).find((v) => typeof v === "string") ?? null;
+      const at = (t.ranges ?? []).map((x) => x.at).find((v) => typeof v === "number");
+      if (heard === null && t.cuts > 0 && typeof at === "number") {
+        try { heard = ((await settled("transcribe_media", { perceive: "joins", compositionId: currentCompId(), listen: true, at: [at] })).joins ?? [])[0]?.listen?.verdict ?? null; } catch { heard = null; }
+      }
+      return { applied: t.cuts > 0, take: opt.take ?? null, cutIds: t.cutIds, heard, ...(heard && heard !== "clean" ? { warning: `The join was heard ${heard.startsWith("left:") ? `still playing "${heard.slice(5)}"` : heard.replace(":", ": ")}: listen, nudge it with pm.cuts.adjust, or restore it.` } : {}), ranges: t.ranges, review: t.review, removed: t.removed, duration: t.duration, summary: t.summary };
     };
 
     // Talking footage tightened the way an editor does it, by words: cuts
@@ -2629,8 +2640,11 @@
     // A kept word's release (a stop's burst after its closure, a decay) may
     // sound this long past its time; quiet this long ends it (s).
     const RELEASE_REACH = 0.15, RELEASE_GAP = 0.06;
-    // The least air between sentences, natural pacing (s).
-    const BETWEEN_MIN = 0.15;
+    // The least air left between sentences, natural pacing (s). The air
+    // heard runs past it: edges sit on quiet past the words, and air counts
+    // from where a word stops sounding (its release), so 0.15 here (w241)
+    // stacked on w236's centring and round 10 heard 0.19–0.26 (w244).
+    const BETWEEN_MIN = 0.09;
     // A held edge's exact-cut option needs its lowest point this far (dB)
     // under the speech either side.
     const HELD_DIP_DB = 3;
@@ -2718,7 +2732,12 @@
       if (o.cursor !== undefined && !(Number.isInteger(o.cursor) && o.cursor >= 0)) fail(`pm.media.dialogue: cursor is the word index to read from (the last page's nextCursor); got ${JSON.stringify(o.cursor)}.`);
       const d = await dialogueRaw(asset);
       const word = ([text, start, end, speaker]) => ({ text, start: Number(start.toFixed(3)), end: Number(end.toFixed(3)), ...(typeof speaker === "number" ? { speaker } : {}) });
-      if (o.compact === false) return { ...d, words: (d.words ?? []).map(word), holes: (d.holes ?? []).map((h) => ({ ...h, words: (h.words ?? []).map(word) })) };
+      // One name for the restarts in both reads (w244: Sol read `retakes`
+      // off the compact read, `restarts` off the full one): each read has
+      // both, the other name an alias a script can use but that isn't
+      // returned twice.
+      const alias = (x, name, of) => Object.defineProperty(x, name, { get() { return this[of]; }, enumerable: false, configurable: true });
+      if (o.compact === false) return alias({ ...d, words: (d.words ?? []).map(word), holes: (d.holes ?? []).map((h) => ({ ...h, words: (h.words ?? []).map(word) })) }, "restarts", "retakes");
       const c2 = (x) => (typeof x === "number" ? Math.round(x * 100) / 100 : x);
       const words = (d.words ?? []).map(([text, start, end, speaker]) => ({ text: String(text).trim(), start, end, speaker: typeof speaker === "number" ? speaker : 0 }));
       const voices = d.speakers?.count ?? 1;
@@ -2740,7 +2759,8 @@
         // [afterWord, beforeWord, start, end, says]: quiet, or seconds of unexplained sound.
         gaps: (d.gaps ?? []).map((g) => [g.afterWord, g.beforeWord, c2(g.start), c2(g.end), g.quiet ? "quiet" : `sound ${c2((g.sound ?? []).reduce((n, [x, y]) => n + y - x, 0))} s`]),
         // [word (null: heard, no word), text, start, end, by]
-        fillers: (d.fillers ?? []).map((f) => [f.word ?? null, f.text ?? null, c2(f.start), c2(f.end), f.by]),
+        fillers: (d.fillers ?? []).map((f) => [f.word ?? null, f.text ?? null, c2(f.start), c2(f.end), f.note ? "sound, written as a word" : f.by]),
+        ...((d.relocated ?? []).length ? { relocated: d.relocated.map((r) => [r.word, r.text, c2(r.was[0]), c2(r.now[0]), c2(r.now[1])]) } : {}),
         // Each restart: its kind, the phrase, and its deliveries as [fromWord, toWord] (usually keep the last).
         restarts: (d.retakes ?? []).map((r) => ({ kind: r.kind, phrase: r.phrase, deliveries: (r.deliveries ?? []).map((x) => [x.fromWord, x.toWord]), ...(r.sameWord?.some((x) => x.capable) ? { sameWord: true } : {}) })),
         cues: (d.cues ?? []).map((c) => [c.fromWord, c.toWord, c.text]),
@@ -2751,7 +2771,7 @@
       // cursor, a run of words with the lines, gaps, fillers, restarts and
       // cues of those words, and the rest of the read.
       const cursor = Math.min(o.cursor ?? 0, tuples.length);
-      if (!tuples.length || (cursor === 0 && JSON.stringify(out).length <= COMPACT_BUDGET)) return { ...out, wordsTotal: tuples.length };
+      if (!tuples.length || (cursor === 0 && JSON.stringify(out).length <= COMPACT_BUDGET)) return alias({ ...out, wordsTotal: tuples.length }, "retakes", "restarts");
       const paged = resultCall({ op: "paginate", value: out, budget: COMPACT_BUDGET, from: cursor });
       const page = { ...(paged.value ?? { ...out, words: [] }), wordsTotal: tuples.length };
       if (cursor > 0) page.cursor = cursor;
@@ -2760,7 +2780,7 @@
         page.nextCursor = paged.next;
         page.note = `Words ${a}–${b} of ${tuples.length}, with their sentence lines, gaps, fillers, restarts and cues (the 16 KB a script returns holds a page). Read the next with pm.media.dialogue(asset, { compact: true, cursor: ${paged.next} }), or a span with pm.media.words(asset, { dialogue: true, start, end }) (each tuple starts with its index).`;
       }
-      return page;
+      return alias(page, "retakes", "restarts");
     };
     // The edit as heard: every word the composition's clips play, in
     // playback order with composition times (the dialogue read's words,
@@ -3367,16 +3387,18 @@
         const lt = String(L.text).trim(), next = sayKey(R.text);
         const gap = R.start - L.end;
         if (ends.has(L.end)) {
-          // Measured edges sit on quiet past the words, so the air heard runs
-          // a little over the leave: centred under 0.15 (w236 scored 0.18).
-          let leave = between - 0.02, why = "the end of a sentence";
+          // Measured edges sit on quiet past the words and air counts from
+          // a word's release, so the air heard runs over the leave: centred
+          // well under 0.15 (w236 scored 0.18 at 0.13; w244: 0.19–0.26 with
+          // the release and a 0.15 floor).
+          let leave = between - 0.045, why = "the end of a sentence";
           if (/\?["'”’)]*$/.test(lt)) [leave, why] = [between + 0.03, "a question lands"];
           else if (/!["'”’)]*$/.test(lt)) [leave, why] = [between + 0.02, "a line that lands"];
           if (NEW_THOUGHT.test(next) || gap >= 1.2) [leave, why] = [leave + 0.02, `${why}, then a breath before a new thought`];
           if (pauseOnly) leave += (rankIn(own.between, gap) - 0.5) * 0.04;
           // Never under BETWEEN_MIN between sentences (w241: a join met the
           // next sentence with no air while it said "then a breath").
-          return { leave: Number(Math.max(BETWEEN_MIN, Math.min(between + 0.06, Math.max(between - 0.04, leave))).toFixed(3)), why };
+          return { leave: Number(Math.max(BETWEEN_MIN, Math.min(between + 0.04, Math.max(between - 0.06, leave))).toFixed(3)), why };
         }
         let leave = within - 0.03, why = "mid-thought";
         if (/[,;:\u2014\u2013-]["'”’)]*$/.test(lt)) [leave, why] = [within, "a clause ends"];
@@ -3896,19 +3918,25 @@
           const span = h?.edge === "end" ? [p.gone[0].start, near.end] : [near.start, p.gone[p.gone.length - 1].end];
           options.push({ take: h?.edge === "end" ? `${p.text} ${near.text}` : `${near.text} ${p.text}`, cut: { from, to, kind: p.kind, reason: `${p.reason} (with "${near.text}", said in one breath with it)` }, quietAt: src(h?.edge === "end" ? h.quietAfter : h?.quietBefore), asset: s.assetId, span: [fmt(span[0]), fmt(span[1])],
             ...(keepWord ? { note: `takes "${near.text}" too, a word ${locked.has(near.i) ? "keep locks" : "the sentence may need"}: apply it only if the line reads without it` } : {}) });
-          // Keeping the word it runs into, always offered (w241: "Like I'm",
-          // "uh, most", "people are they" and "but um" had only options that
-          // took the neighbour): cut where they run together, with a short
-          // crossfade; pm.cuts.apply listens and puts it back if a word
-          // comes out clipped. It cuts through sound, so it is last and not
-          // `exact` (no lowest point backs it): a choice to make by ear.
+          // Keeping the word it runs into (w241), only where the sound
+          // changes between them (w244: round 10's crossfade at the midpoint
+          // of "for like" and "but um" left a scrap of the filler or a
+          // clipped "for"): the gate measures the boundary, a dip or voicing
+          // turning into a hiss. Where it runs straight through there is no
+          // such edge, and the option isn't offered. pm.cuts.apply listens
+          // and puts it back if a word comes out clipped or the filler plays.
           if (!options.some((x) => x.exact) && h?.edge !== "both") {
             const start = h?.edge === "start";
-            const joint = h?.dip ? toSource(h.dip.at) : start ? (near.end + p.gone[0].start) / 2 : (p.gone[p.gone.length - 1].end + near.start) / 2;
-            if (start ? p.b - joint > MIN_WORD_CUT / 2 : joint - p.a > MIN_WORD_CUT / 2) {
-              options.push({ take: `${p.text} only, keeping "${near.text}": cut where they run together, crossfaded ${Math.round(RUN_IN_FADE * 1000)} ms`, source: start ? [fmt(joint), fmt(p.b)] : [fmt(p.a), fmt(joint)], fade: RUN_IN_FADE, fadeEdge: start ? "start" : "end", keeps: near.text,
+            const bd = h?.boundary ?? null;
+            const joint = bd ? toSource(bd.at) : null;
+            if (joint !== null && (start ? p.b - joint > MIN_WORD_CUT / 2 : joint - p.a > MIN_WORD_CUT / 2)) {
+              const how = bd.by === "dip" ? `a ${bd.strength} dB dip` : "where the voice turns into a hiss";
+              options.push({ take: `${p.text} only, keeping "${near.text}": cut where the sound changes between them (${how}), crossfaded ${Math.round(RUN_IN_FADE * 1000)} ms`, source: start ? [fmt(joint), fmt(p.b)] : [fmt(p.a), fmt(joint)], fade: RUN_IN_FADE, fadeEdge: start ? "start" : "end", keeps: near.text,
+                boundary: { at: fmt(joint), by: bd.by, strength: bd.strength },
                 asset: s.assetId, kind: p.kind, reason: p.reason, ...(p.text ? { words: p.text } : {}),
-                note: `no quiet between "${p.text}" and "${near.text}": a ${Math.round(RUN_IN_FADE * 1000)} ms crossfade where they run together; pm.cuts.apply listens to the join and puts the cut back if a word comes out clipped` });
+                note: `no quiet between "${p.text}" and "${near.text}", but the sound changes between them (${how}): cut there with a ${Math.round(RUN_IN_FADE * 1000)} ms crossfade; pm.cuts.apply listens to the join and puts the cut back if a word comes out clipped or the filler still plays` });
+            } else {
+              plain.push(`"${p.text}" runs straight into "${near.text}" (no dip and no change of sound between them), so no edge keeps "${near.text}" whole without part of "${p.text}"`);
             }
           }
         }
@@ -4832,6 +4860,12 @@
       // The compact form (asked, or when the whole would pass what a script
       // returns, w232): joins with a problem or a verdict that isn't clean
       // in full, the rest counted.
+      // One count (w244: blocking 3 beside joinRanks.blocking 1 with 2
+      // findings listed): a join with a blocking finding at it is a
+      // blocking join, and `blocking` counts blocking joins plus blocking
+      // findings at no join.
+      const joinOf = (f) => (typeof f.time === "number" ? joins.find((j) => Math.abs(j.at - f.time) < 1e-3) ?? null : null);
+      for (const f of findings) if (f.rank === "blocking") { const j = joinOf(f); if (j) j.rank = "blocking"; }
       const flaggedJoin = (j) => (j.problems?.length ?? 0) > 0 || (j.listen && j.listen.verdict !== "clean") || !!j.doubled;
       const compact = o.compact ?? (JSON.stringify({ findings, joins, listened }).length > 12000);
       // Compact joins carry what to act on (where, the words, the problems,
@@ -4852,12 +4886,12 @@
       // that join's problem, said once there (counted in findingsInJoins).
       // One with frames (a join card) stays, to show.
       const atListedJoin = (f) => compact && (f.kind === "heard-join" || f.kind === "cut-in-word") && !(f.frames?.length) && typeof f.time === "number" && shown.some((j) => Math.abs(j.at - f.time) < 1e-3);
-      const blocking = findings.filter((f) => f.rank === "blocking").length;
       const byRank = (r) => joins.filter((j) => j.rank === r).length;
+      const blocking = byRank("blocking") + findings.filter((f) => f.rank === "blocking" && !joinOf(f)).length;
       return {
         ...(cached.length ? { cached } : {}),
         ok: blocking === 0,
-        verdict: blocking ? `${blocking} blocking finding${blocking === 1 ? "" : "s"} to fix` : findings.length || byRank("listen") ? `nothing blocking; ${findings.length + byRank("listen")} worth a listen` : "nothing to fix",
+        verdict: blocking ? `${blocking} blocking problem${blocking === 1 ? "" : "s"} to fix (${byRank("blocking")} at joins)` : findings.length || byRank("listen") ? `nothing blocking; ${findings.length + byRank("listen")} worth a listen` : "nothing to fix",
         blocking,
         ...(joins.length ? { joinRanks: { blocking: byRank("blocking"), listen: byRank("listen"), info: byRank("info"), clean: byRank("clean") } } : {}),
         composition: currentCompId(),
@@ -4885,7 +4919,7 @@
 
     // Heard verdicts that block (the words come out wrong); a breath cut or
     // a click is worth a listen.
-    const HEARD_BLOCKS = new Set(["clipped", "doubled", "garbled"]);
+    const HEARD_BLOCKS = new Set(["clipped", "doubled", "garbled", "left"]);
     // One join's problems ranked (w241): "blocking" (a word cut while it
     // sounds, words doubled or heard wrong), "listen" (a breath split, a
     // click, an abrupt stop, a level or room step of ROOM_LISTEN_DB or more,
@@ -4897,7 +4931,7 @@
       const clean = heard === "clean";
       const db = (x) => Number((String(x).match(/([\d.]+) dB/) ?? [])[1] ?? 0);
       const rankOf = (x) => {
-        if (/^heard: /.test(x)) return /clipped|both sides|come out as/.test(x) ? "blocking" : "listen";
+        if (/^heard: /.test(x)) return /clipped|both sides|come out as|still plays/.test(x) ? "blocking" : "listen";
         if (/cuts into|plays “|on both sides/.test(x)) return clean ? "info" : "blocking";
         if (/splits a breath|a click|stops abruptly/.test(x)) return clean ? "info" : "listen";
         if (/louder|quieter|room tone steps/.test(x)) return db(x) >= ROOM_LISTEN_DB ? "listen" : "info";
@@ -6014,6 +6048,10 @@
         list: async () => media(),
         understand: async (ids, o = {}) => understand(ids, o),
         dialogue: async (asset, o = {}) => dialogueOf(asset, o),
+        locate: async (asset, word) => {
+          if (typeof asset !== "string" || !asset || !Number.isInteger(word) || word < 0) fail("pm.media.locate(asset, word): a media asset id and a word index into its dialogue read (pm.media.dialogue).");
+          return settled("transcribe_media", { assetId: asset, perceive: "locate", word });
+        },
         shots: async (asset) => shotsOf(media().find((m) => m.id === asset) ?? fail(`No media asset "${asset}". pm.media.list() lists them.`)),
         query: async (s, pattern, o = {}) => {
           const { segments } = await pm.media.transcribe(s);

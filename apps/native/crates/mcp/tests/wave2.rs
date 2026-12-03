@@ -860,7 +860,13 @@ fn exporter_adapter_matches_frozen_tagged_options_and_results() {
                 .unwrap()
                 .replace("$exports", f.root.join("exports").to_str().unwrap())
         );
-        assert_eq!(ok(raw), expected);
+        // w244: the result also says the file's size (frozen results predate it).
+        let mut got = ok(raw);
+        assert!(got["bytes"].as_u64().is_some_and(|b| b > 0) && got["megabytes"].is_number(), "{got}");
+        for key in ["bytes", "megabytes"] {
+            got.as_object_mut().unwrap().remove(key);
+        }
+        assert_eq!(got, expected);
         let requests = child.requests.lock().unwrap();
         let options = &requests[0].options;
         let legacy = &fixture["options"];

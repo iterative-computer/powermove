@@ -34,7 +34,7 @@ const CONTEXT: f64 = 0.3;
 /// in it and [`HEARING`]), kept in the profile's media cache so the same
 /// audio gets the same verdict in every review and every session (w233: joins
 /// nobody touched flipped clean and clipped between reviews).
-const HEARING: &str = "listen-3";
+const HEARING: &str = "listen-4";
 /// Words heard this near the composition's start (seconds) have little sound
 /// before them (w233: "today" at 0.63 s was flagged at three different edges).
 pub const START_CONTEXT: f64 = 1.;
@@ -266,6 +266,7 @@ pub fn joins(
                 h.update(&ms(w.said.end - a));
                 h.update(&ms(w.said.kept));
             }
+            h.update(join["gone"].to_string().as_bytes());
             h.update(join["audio"]["breaths"].to_string().as_bytes());
             h.update(join["audio"]["clicks"].to_string().as_bytes());
             h.finalize().to_hex()[..32].to_owned()
@@ -436,6 +437,7 @@ pub fn joins(
                     .flatten()
                     .filter_map(|x| Some(at + x["at"].as_f64()?))
                     .collect();
+                let gone: Vec<String> = join["gone"].as_array().into_iter().flatten().filter_map(|g| g.as_str().map(str::to_owned)).collect();
                 let mut v = l::verdict(&l::Join {
                     at,
                     expected: &expected,
@@ -444,6 +446,7 @@ pub fn joins(
                     reference: &reference,
                     breaths: &breaths,
                     clicks: &clicks,
+                    gone: &gone,
                 });
                 if !unplaced.is_empty() {
                     v["unplaced"] = json!(unplaced);
@@ -521,6 +524,10 @@ pub fn joins(
                     v["heard"].as_str().unwrap_or("")
                 ),
                 "doubled" => format!("heard: “{word}” plays on both sides of the cut"),
+                "left" => format!(
+                    "heard: “{word}” still plays at the cut, a word the cut removes (heard “{}”): its sound sits outside the range cut (pm.media.locate finds it)",
+                    v["heard"].as_str().unwrap_or("")
+                ),
                 "garbled" => format!(
                     "heard: the words at the cut come out as “{}”, not “{}”",
                     v["heard"].as_str().unwrap_or(""),
