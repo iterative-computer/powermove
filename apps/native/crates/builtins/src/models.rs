@@ -1050,7 +1050,7 @@ impl Backend {
         let accounts = self.account_rows();
         let speech = crate::speech::status();
         let mut speech_rows = speech.as_ref().map(crate::speech::rows).unwrap_or_default();
-        for id in ["speech.language", "speech.onImport"] {
+        for id in ["speech.language", "speech.onImport", "speech.cloud"] {
             if let Some(row) = speech_rows.iter_mut().find(|row| row["id"] == id) {
                 let fields = self.fields(&json!([id]))?;
                 row["binding"] = fields[id].clone();

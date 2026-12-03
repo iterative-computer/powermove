@@ -1035,6 +1035,34 @@ impl Backend {
                 store.set_transcribe_on_import(on)?;
                 Ok(NativeCommand::Value(self.settings_snapshot()?))
             }
+            Some("write") if action["id"] == "speech.cloud" => {
+                let store = crate::speech::store().ok_or("Transcription isn’t available here")?;
+                let on = action["value"]
+                    .as_bool()
+                    .ok_or("Transcribe in the Cloud must be on or off")?;
+                if on && crate::speech::cloud_key().is_none() {
+                    return Err("Add your ElevenLabs API key first.".into());
+                }
+                store.set_cloud(on)?;
+                Ok(NativeCommand::Value(self.settings_snapshot()?))
+            }
+            // The secure field and the Keychain are the app's.
+            Some("row")
+                if matches!(
+                    action["action"].as_str(),
+                    Some("speech.cloud.key" | "speech.cloud.key.remove")
+                ) =>
+            {
+                let name = if action["action"] == "speech.cloud.key" {
+                    "providerKey.elevenlabs"
+                } else {
+                    "speechCloudKeyRemove"
+                };
+                self.native
+                    .platform
+                    .push(("command".into(), json!({ "name": name })));
+                Ok(NativeCommand::Value(self.settings_snapshot()?))
+            }
             Some("write") if action["id"] == "speech.language" => {
                 let store = crate::speech::store().ok_or("Transcription isn’t available here")?;
                 store.set_language(action["value"].as_str().ok_or("Choose a language.")?)?;

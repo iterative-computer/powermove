@@ -11,6 +11,17 @@ use std::sync::{
 
 static STORE: OnceLock<Store> = OnceLock::new();
 static REVISION: AtomicU64 = AtomicU64::new(0);
+/// The saved ElevenLabs key, masked (`sk_…a1b2`), as the app last read it.
+static CLOUD_KEY: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// The app reports whether a cloud key is saved (masked) after reading it.
+pub fn set_cloud_key(masked: Option<String>) {
+    *CLOUD_KEY.lock().unwrap_or_else(|e| e.into_inner()) = masked;
+    changed();
+}
+pub fn cloud_key() -> Option<String> {
+    CLOUD_KEY.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
 
 /// The app's store (profile `models/transcription`), set once at launch.
 pub fn install(store: Store) {
@@ -184,9 +195,17 @@ pub(crate) fn models(status: &Value) -> Vec<Value> {
                     format_bytes(m["size"].as_u64().unwrap_or(0))
                 );
             }
+            let aligner = m["role"] == "aligner";
+            if aligner && state != "downloading" {
+                detail = format!(
+                    "{} · Times every model’s words to the sound",
+                    format_bytes(m["size"].as_u64().unwrap_or(0))
+                );
+            }
+            // The aligner works for every model once it is here: nothing to choose.
             let mut row = json!({"id":m["id"],"name":m["name"],"size":detail,"state":state,
-                "inUse": active.is_some() && m["id"].as_str() == active,
-                "recommended": m["recommended"] == true});
+                "inUse": (active.is_some() && m["id"].as_str() == active) || (aligner && state == "installed"),
+                "recommended": m["recommended"] == true || aligner});
             if let Some(p) = m["progress"].as_f64() {
                 row["progress"] = json!(p);
             }
@@ -216,6 +235,7 @@ pub(crate) fn rows(status: &Value) -> Vec<Value> {
     let active = models
         .iter()
         .find(|m| m["id"].as_str().is_some() && m["id"] == status["activeModelId"]);
+    let cloud = status["cloud"] == true;
     let language = status["language"].as_str().unwrap_or("auto");
     let mut codes: Vec<String> = active
         .and_then(|m| m["languageCodes"].as_array())
@@ -264,8 +284,35 @@ pub(crate) fn rows(status: &Value) -> Vec<Value> {
         json!({"id":"speech.storage","section":"transcription","group":"Storage",
             "label":"Downloaded Models","control":"status",
             "value": if storage > 0 { format!("{} in Powermove’s data folder.", format_bytes(storage)) } else { "No models on this Mac yet.".into() },
-            "detail":"Transcription runs on this Mac and your audio is never uploaded."}),
+            "detail": if cloud {
+                "Transcribe in the Cloud is on: audio goes to ElevenLabs instead of these models."
+            } else {
+                "Transcription runs on this Mac and your audio is never uploaded."
+            }}),
     ]
+    .into_iter()
+    .chain(cloud_rows(cloud))
+    .collect()
+}
+/// Cloud: the switch (off until turned on, and only with a key) and the
+/// person's own ElevenLabs key.
+fn cloud_rows(on: bool) -> Vec<Value> {
+    let key = cloud_key();
+    let switch = json!({"id":"speech.cloud","section":"transcription","group":"Cloud",
+        "label":"Transcribe in the Cloud","control":"switch","value": on && key.is_some(),
+        "disabled": key.is_none() && !on,
+        "detail": format!("Sends the audio of every transcription, including clips transcribed on import, to {} with your key. It keeps every um and restart. Off: nothing leaves this Mac.", pm_transcribe::cloud::SCRIBE_NAME)});
+    let key_row = match key {
+        Some(masked) => json!({"id":"speech.cloudKey","section":"transcription","group":"Cloud",
+            "label":"ElevenLabs API Key","control":"action","action":"speech.cloud.key.remove",
+            "actionLabel":"Remove","target":masked,
+            "detail":format!("{masked} · Saved in your Keychain. Billed to your ElevenLabs account.")}),
+        None => json!({"id":"speech.cloudKey","section":"transcription","group":"Cloud",
+            "label":"ElevenLabs API Key","control":"action","action":"speech.cloud.key",
+            "actionLabel":"Add Key…",
+            "detail":"Not added. Cloud transcription uses your own ElevenLabs account."}),
+    };
+    vec![switch, key_row]
 }
 /// The store's status, or `None` before the app installs it.
 pub(crate) fn status() -> Option<Value> {
@@ -333,6 +380,35 @@ mod tests {
     }
     fn rows_of(status: &Value) -> Vec<Value> {
         rows(status)
+    }
+    #[test]
+    fn the_aligner_row_has_nothing_to_choose_and_the_cloud_is_off_and_labelled() {
+        let status = json!({"activeModelId":"a","language":"auto","storageBytes":1u64,"cloud":false,"models":[
+            {"id":"a","name":"A","size":731_000_000u64,"languages":"en","languageCodes":["en"],"wordTimestamps":true,"state":"ready"},
+            {"id":"w","name":"Word Timing Aligner","size":377_607_901u64,"languages":"en","wordTimestamps":true,"state":"ready","role":"aligner"}
+        ]});
+        let rows = models(&status);
+        let aligner = rows.iter().find(|r| r["id"] == "w").unwrap();
+        assert_eq!(aligner["inUse"], true, "no Use button: it serves every model");
+        assert_eq!(aligner["size"], "378 MB · Times every model’s words to the sound");
+        set_cloud_key(None);
+        let settings = rows_of(&status);
+        let cloud = settings.iter().find(|r| r["id"] == "speech.cloud").unwrap();
+        assert_eq!((cloud["value"].clone(), cloud["disabled"].clone()), (json!(false), json!(true)));
+        assert!(cloud["detail"].as_str().unwrap().contains("Sends the audio"));
+        let key = settings.iter().find(|r| r["id"] == "speech.cloudKey").unwrap();
+        assert_eq!(key["action"], "speech.cloud.key");
+        set_cloud_key(Some("sk_…a1b2".into()));
+        let mut on = status.clone();
+        on["cloud"] = json!(true);
+        let settings = rows_of(&on);
+        let cloud = settings.iter().find(|r| r["id"] == "speech.cloud").unwrap();
+        assert_eq!(cloud["value"], true);
+        let storage = settings.iter().find(|r| r["id"] == "speech.storage").unwrap();
+        assert!(storage["detail"].as_str().unwrap().contains("audio goes to ElevenLabs"));
+        let key = settings.iter().find(|r| r["id"] == "speech.cloudKey").unwrap();
+        assert_eq!(key["action"], "speech.cloud.key.remove");
+        set_cloud_key(None);
     }
     #[test]
     fn languages_read_by_name() {
