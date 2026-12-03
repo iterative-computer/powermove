@@ -27,6 +27,9 @@ pub struct Host {
     >,
     /// 0 = idle, > 0 = active shared read/panel operations, -1 = exclusive session transition.
     operations: Arc<AtomicIsize>,
+    /// The tool that last took the exclusive fence, and when: named when
+    /// another call is turned away while it holds it.
+    exclusive_by: Mutex<Option<(String, std::time::Instant)>>,
     /// The project whose open waits on a person's recovery choice.
     deciding: Mutex<Option<String>>,
     pending_opens: Mutex<crate::recovery::PendingOpens>,
@@ -154,6 +157,7 @@ impl Host {
             windows: Mutex::new(windows),
             presence: Mutex::default(),
             operations: Arc::new(AtomicIsize::new(0)),
+            exclusive_by: Mutex::new(None),
             deciding: Mutex::new(None),
             pending_opens: Mutex::default(),
             closing: AtomicBool::new(false),
@@ -432,6 +436,10 @@ impl Host {
             }
         }
     }
+    /// Names the tool holding the exclusive fence it just took.
+    pub fn exclusive_for(&self, tool: &str) {
+        *self.exclusive_by.lock().unwrap() = Some((tool.to_owned(), std::time::Instant::now()));
+    }
     /// Whether any session transition or active fenced operation holds the fence now.
     pub fn operation_in_progress(&self) -> bool {
         self.operations.load(Ordering::Acquire) != 0
@@ -454,7 +462,20 @@ impl Host {
                  window, and nothing has changed yet. list_projects and the Store tools \
                  still work. Ask them to choose, then try again."
             )),
-            None => Error::conflict("A project operation is in progress. Inspect and retry."),
+            None => {
+                // Say what holds it (w237: finish_session was turned away
+                // twice by a save another call was writing, unsaid).
+                let by = (self.operations.load(Ordering::Acquire) == EXCLUSIVE_OPERATION)
+                    .then(|| self.exclusive_by.lock().unwrap().clone())
+                    .flatten();
+                match by {
+                    Some((tool, since)) => Error::conflict(format!(
+                        "A project operation is in progress: {tool}, running for {:.0} s. Retry when it finishes.",
+                        since.elapsed().as_secs_f64()
+                    )),
+                    None => Error::conflict("A project operation is in progress. Inspect and retry."),
+                }
+            }
         }
     }
     /// The project MCP means by default: the key window's.

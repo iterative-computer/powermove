@@ -22,6 +22,10 @@ use std::{
     time::Duration,
 };
 
+/// The fade (seconds, half each side) across a join whose edge sits among
+/// words said over another voice, and how near (seconds) such a word counts.
+const OVERLAP_FADE: f64 = 0.03;
+const OVERLAP_NEAR: f64 = 0.06;
 const TRANSCRIBE_WAIT: Duration = Duration::from_secs(80);
 const CAPTIONS_WAIT: Duration = Duration::from_secs(60);
 const PAGE_CHARS: usize = 12_000;
@@ -856,6 +860,21 @@ impl AgentSpeech {
             return None;
         }
         let sound = crate::dialogue::sound(&path, &self.profile).ok()?;
+        // Words said over another voice (source seconds): an edge among them
+        // gets a short fade (`OVERLAP_FADE`).
+        let overlapped: Vec<(f64, f64)> = crate::dialogue::kept_reading(&path, &self.profile)
+            .map(|r| {
+                r.value["overlapped"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|i| {
+                        let w = r.value["words"].get(i.as_u64()? as usize)?;
+                        Some((w.get(1)?.as_f64()?, w.get(2)?.as_f64()?))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
         let fps = comp["fps"].as_f64().filter(|f| *f > 0.).unwrap_or(30.);
         let source = |t: f64| clip.source(t);
         let pcm = |a: f64, b: f64| crate::dialogue::pcm(&path, a, b);
@@ -1186,6 +1205,18 @@ impl AgentSpeech {
                     "sounding":null,"db":null,"quietBefore":null,"quietAfter":null,
                     "note":format!("The edges met at {:.3} s once placed on the sound, so nothing would be cut (the words are shorter than the quiet around them, or timed off their sound). Cut it exactly where you hear it, or keep it.", range[0])}));
             }
+            // An edge among words said over another voice (w237: one frame
+            // clipped "decisions." and the next let the other voice's "Lord"
+            // in): a short fade across the join instead of one frame deciding.
+            if hold.is_none() {
+                for edge in [0, 1] {
+                    let x = clip.source(range[edge]);
+                    if !tight_edge[edge] && overlapped.iter().any(|&(s, e)| x > s - OVERLAP_NEAR && x < e + OVERLAP_NEAR) {
+                        tight.push(json!({"at":range[edge],"crossfade":OVERLAP_FADE,"dipDb":null,"belowDb":null,"overlap":true}));
+                        break;
+                    }
+                }
+            }
             out.range = range;
             out.hold = hold;
             out
@@ -1389,6 +1420,16 @@ fn tight_join(join: &mut Value, layers: &[Value], out: &str, into: &str) {
                 !p.contains("edge cuts into") && p != "sound stops abruptly at the cut"
             });
         }
+        return;
+    }
+    // A fade across a join among words said over another voice: no dip,
+    // so the edge's problems stand.
+    if measured.as_ref().is_some_and(|m| m["overlap"] == true) {
+        join["tight"] = json!({
+            "crossfade": (crossfade * 1000.).round() / 1000.,
+            "overlap": true,
+            "note": format!("Faded {:.0} ms across the join: its edge sits among words said over another voice.", crossfade * 1000.),
+        });
         return;
     }
     join["tight"] = json!({

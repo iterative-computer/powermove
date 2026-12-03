@@ -3,8 +3,10 @@
 //! pill's height, a label in the label ink and the toolbar's buttons (its
 //! bezel only under the pointer, its symbols at its size, titles in its
 //! type). A surface raises one while something waits
-//! on the person (the timeline's change bar). The system draws, tracks and
-//! focuses it; GPUI only places it (`NativeControlSlot`).
+//! on the person (the timeline's change bar, and the card under an opened
+//! cut, which adds a quieter second line). Text longer than its room fades
+//! out at its end. The system draws, tracks and focuses it; GPUI only places
+//! it (`NativeControlSlot`).
 use gpui::{prelude::*, *};
 use gpui_macos::native_control::NativeControlSlot;
 use objc2::{
@@ -12,7 +14,10 @@ use objc2::{
     runtime::AnyObject, sel,
 };
 use objc2_app_kit::*;
-use objc2_foundation::{NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString};
+use objc2_foundation::{
+    NSArray, NSNumber, NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString,
+};
+use objc2_quartz_core::CAGradientLayer;
 use std::rc::Rc;
 
 /// Room round the capsule inside the slot, so the system's glass edge and
@@ -26,6 +31,11 @@ const INSET: f64 = 4.;
 const LEAD: f64 = 14.;
 /// A symbol button's width: the toolbar's tool segment.
 const SYMBOL_SEGMENT: f64 = 34.;
+/// How far a line's end fades when it is longer than its room (the
+/// timeline's text fade).
+const FADE: f64 = 20.;
+/// A two-line card's text block inset, top and bottom.
+const BLOCK_INSET: f64 = 7.;
 
 /// One button: an SF Symbol (or vendored glyph) with its name, or a title.
 pub enum Item<'a> {
@@ -56,10 +66,14 @@ pub struct GlassBar {
     root: Retained<NSView>,
     glass: Retained<NSView>,
     label: Retained<NSTextField>,
+    /// The quieter second line (hidden while empty).
+    detail: Retained<NSTextField>,
     controls: Retained<NSView>,
     slot: Rc<NativeControlSlot>,
     _target: Retained<Target>,
-    text: String,
+    text: (String, String, Option<u32>),
+    /// The widest the text may stand before it fades.
+    room: f64,
     size: (f64, f64),
 }
 /// A button was pressed: its index.
@@ -144,6 +158,11 @@ impl GlassBar {
         text.setFont(Some(&NSFont::systemFontOfSize(t.typography.body as f64)));
         text.setTextColor(Some(&NSColor::labelColor()));
         text.setLineBreakMode(NSLineBreakMode::ByClipping);
+        let detail = NSTextField::labelWithString(&NSString::from_str(""), mtm);
+        detail.setFont(Some(&NSFont::systemFontOfSize(t.typography.minimum as f64)));
+        detail.setTextColor(Some(&NSColor::secondaryLabelColor()));
+        detail.setLineBreakMode(NSLineBreakMode::ByClipping);
+        detail.setHidden(true);
         let glass: Retained<NSView> = if objc2::runtime::AnyClass::get(c"NSGlassEffectView")
             .is_some()
         {
@@ -160,6 +179,7 @@ impl GlassBar {
         };
         let body = crate::native::contents(&glass);
         body.addSubview(&text);
+        body.addSubview(&detail);
         body.addSubview(&controls);
         let root = NSView::initWithFrame(NSView::alloc(mtm), NSRect::ZERO);
         root.addSubview(&glass);
@@ -176,10 +196,12 @@ impl GlassBar {
             root,
             glass,
             label: text,
+            detail,
             controls,
             slot,
             _target: target,
-            text: String::new(),
+            text: Default::default(),
+            room: f64::MAX,
             size: (0., 0.),
         };
         bar.set_label(label);
@@ -187,17 +209,50 @@ impl GlassBar {
     }
     /// The label's text; the capsule fits it.
     pub fn set_label(&mut self, label: &str) {
-        if self.text == label && self.size.0 > 0. {
+        self.set_lines(label, "", None);
+    }
+    /// A label and a quieter line under it (in `color`, 0xRRGGBB, or the
+    /// secondary label colour); the capsule fits them.
+    pub fn set_lines(&mut self, label: &str, detail: &str, color: Option<u32>) {
+        let text = (label.to_owned(), detail.to_owned(), color);
+        if self.text == text && self.size.0 > 0. {
             return;
         }
-        self.text = label.to_owned();
         self.label.setStringValue(&NSString::from_str(label));
         self.label
             .setAccessibilityLabel(Some(&NSString::from_str(label)));
-        let text = self.label.fittingSize();
+        self.detail.setStringValue(&NSString::from_str(detail));
+        self.detail.setHidden(detail.is_empty());
+        let ink = color.map_or_else(NSColor::secondaryLabelColor, |c| {
+            let f = |shift: u32| ((c >> shift) & 0xff) as f64 / 255.;
+            NSColor::colorWithSRGBRed_green_blue_alpha(f(16), f(8), f(0), 1.)
+        });
+        self.detail.setTextColor(Some(&ink));
+        self.text = text;
+        self.layout();
+    }
+    /// The widest the text may stand; longer text fades out at its end.
+    pub fn set_text_room(&mut self, room: f64) {
+        if (self.room - room).abs() > 0.5 {
+            self.room = room;
+            self.layout();
+        }
+    }
+    fn layout(&mut self) {
+        let lines: Vec<&Retained<NSTextField>> = if self.text.1.is_empty() {
+            vec![&self.label]
+        } else {
+            vec![&self.label, &self.detail]
+        };
+        let sizes: Vec<NSSize> = lines.iter().map(|l| l.fittingSize()).collect();
+        let fitted = sizes.iter().map(|s| s.width.ceil()).fold(0., f64::max);
+        let room = fitted.min(self.room.max(FADE * 3.));
+        let block: f64 = sizes.iter().map(|s| s.height).sum();
         let seg = self.controls.frame().size;
-        let height = PILL.max(seg.height + 2. * INSET);
-        let width = LEAD + text.width.ceil() + LEAD / 2. + seg.width + INSET;
+        let height = PILL
+            .max(seg.height + 2. * INSET)
+            .max(block + 2. * BLOCK_INSET);
+        let width = LEAD + room + LEAD / 2. + seg.width + INSET;
         self.size = (width, height);
         let glass = NSRect::new(NSPoint::new(MARGIN, MARGIN), NSSize::new(width, height));
         self.root
@@ -211,10 +266,15 @@ impl GlassBar {
         }
         let body = crate::native::contents(&self.glass);
         body.setFrame(NSRect::new(NSPoint::ZERO, NSSize::new(width, height)));
-        self.label.setFrame(NSRect::new(
-            NSPoint::new(LEAD, ((height - text.height) / 2.).round()),
-            text,
-        ));
+        // The lines stand as one block, centred; the first on top (the body
+        // is not flipped).
+        let mut y = ((height + block) / 2.).round();
+        for (line, size) in lines.iter().zip(&sizes) {
+            y -= size.height;
+            let shown = NSSize::new(size.width.min(room), size.height);
+            line.setFrame(NSRect::new(NSPoint::new(LEAD, y), shown));
+            fade_end(line, size.width > room + 0.5);
+        }
         self.controls.setFrameOrigin(NSPoint::new(
             width - INSET - seg.width,
             ((height - seg.height) / 2.).round(),
@@ -261,4 +321,37 @@ impl Render for GlassBar {
             .inset_0(),
         )
     }
+}
+
+/// Fades `line`'s last [`FADE`] points out when it is cut (a mask: the text
+/// never moves), or shows it whole.
+fn fade_end(line: &NSTextField, cut: bool) {
+    line.setWantsLayer(true);
+    let Some(layer) = line.layer() else { return };
+    if !cut {
+        unsafe { layer.setMask(None) };
+        return;
+    }
+    let size = line.frame().size;
+    let fade = CAGradientLayer::new();
+    let (ink, clear) = (
+        crate::native::mask_stop(&NSColor::blackColor()),
+        crate::native::mask_stop(&NSColor::clearColor()),
+    );
+    unsafe {
+        fade.setColors(Some(&NSArray::from_retained_slice(&[
+            ink.clone(),
+            ink,
+            clear.clone(),
+            clear,
+        ])));
+    }
+    let from = ((size.width - FADE) / size.width.max(1.)).clamp(0., 1.);
+    fade.setLocations(Some(&NSArray::from_retained_slice(
+        &[0., from, 1., 1.].map(NSNumber::new_f64),
+    )));
+    fade.setStartPoint(NSPoint::new(0., 0.5));
+    fade.setEndPoint(NSPoint::new(1., 0.5));
+    fade.setFrame(NSRect::new(NSPoint::ZERO, size));
+    unsafe { layer.setMask(Some(&fade)) };
 }

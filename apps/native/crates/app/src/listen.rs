@@ -99,6 +99,35 @@ fn played(
     });
     out
 }
+/// Under the loudest voice of its file by this much (dB), a word's voice is
+/// a quieter one: off-mic, across the room.
+const QUIETER_VOICE_DB: f64 = 6.;
+/// How far (dB) the voice saying `word` (played in [a, b], composition
+/// seconds) sits under its file's loudest voice, when it is a quieter one.
+fn quieter_voice(
+    played: &[Played],
+    words: &HashMap<PathBuf, Arc<crate::dialogue::Reading>>,
+    a: f64,
+    b: f64,
+    word: &str,
+) -> Option<f64> {
+    let w = played
+        .iter()
+        .find(|w| w.said.start < b && w.said.end > a && p::token(&w.said.text) == p::token(word))?;
+    let value = &words.get(&w.path)?.value;
+    let levels: Vec<f64> = value["speakers"]["levelsDb"]
+        .as_array()?
+        .iter()
+        .filter_map(Value::as_f64)
+        .collect();
+    let loudest = levels.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    let speaker = value["words"].as_array()?.iter().find_map(|x| {
+        let start = x.get(1)?.as_f64()?;
+        ((start - w.source.0).abs() < 0.005).then(|| x.get(3)?.as_u64()).flatten()
+    })? as usize;
+    let by = loudest - levels.get(speaker)?;
+    (levels.len() > 1 && by >= QUIETER_VOICE_DB).then_some(by)
+}
 /// The composition's mix over each span (composition seconds), 16 kHz mono.
 fn render(
     published: &Published,
@@ -416,12 +445,31 @@ pub fn joins(
         let ear = v["verdict"].as_str().unwrap_or("clean").to_owned();
         // A join cut at a dip or on the same word sits in sound by design:
         // the levels don't judge it.
-        let tight = join["tight"].is_object();
+        // (A fade over another voice, `overlap`, is no dip: levels judge it.)
+        let tight = join["tight"].is_object() && join["tight"]["overlap"] != true;
         let edge = |side: &str| join["edgeInWord"][side].as_str().filter(|_| !tight).map(str::to_owned);
         let (out_w, in_w) = (edge("out"), edge("in"));
         let doubled = join["doubled"].as_str().map(str::to_owned);
         let (one, judges) = l::one_verdict(&ear, &v["words"], &v["secondEar"], [out_w.as_deref(), in_w.as_deref()], doubled.as_deref(), &v["discontinuity"]);
         v["ear"] = json!(ear);
+        // A word of a quieter voice than the file's main one (w237: an
+        // interviewer's line under the guest's mic was heard "clipped"): the
+        // speech model hears that voice poorly, so its losing the word is no
+        // clip unless the levels put the edge in it.
+        let (one, mut judges) = match one.strip_prefix("clipped:") {
+            Some(word) if judges["levels"] == "clean" => match quieter_voice(&played, words, a, b, word) {
+                Some(by) => {
+                    v["quieterVoice"] = json!(format!("“{word}” is a voice {by:.0} dB under the main one, which the speech model hears poorly; the levels don't put the edge in it"));
+                    v["confidence"] = json!(0.35);
+                    let mut j = judges;
+                    j["unsure"] = json!(one);
+                    j["why"] = json!("a quieter voice: the speech model's miss is no clip, and the levels don't put the edge in it");
+                    ("clean".to_owned(), j)
+                }
+                None => (one, judges),
+            },
+            _ => (one, judges),
+        };
         if let Some(u) = judges["unsure"].as_str() {
             v["unsure"] = json!(format!("{u}: by the letter fits alone; the speech model hears the word and the levels don't put the edge in it"));
             v["confidence"] = json!(0.35);
