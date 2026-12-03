@@ -626,8 +626,10 @@ pub(crate) fn merge_joins(p: &mut Value) -> Vec<(String, String)> {
     let Some(layers) = p["layers"].as_array() else {
         return out;
     };
-    // (holder index, records there as (layer index, record), edge)
-    let mut groups: Vec<(usize, Vec<(usize, Value)>, &str)> = vec![];
+    // The records at one join: (holder index, records as (layer index,
+    // record), edge).
+    type Group<'a> = (usize, Vec<(usize, Value)>, &'a str);
+    let mut groups: Vec<Group> = vec![];
     for (i, l) in layers.iter().enumerate() {
         if !matches!(l["type"].as_str(), Some("video" | "audio")) {
             continue;
@@ -657,7 +659,9 @@ pub(crate) fn merge_joins(p: &mut Value) -> Vec<(String, String)> {
     if groups.is_empty() {
         return out;
     }
-    let mut writes: Vec<(usize, Value, Vec<(usize, String)>)> = vec![];
+    // (holder index, merged record, (layer index, id) of each record it replaces)
+    type Write = (usize, Value, Vec<(usize, String)>);
+    let mut writes: Vec<Write> = vec![];
     for (holder, mut group, edge) in groups {
         let l = &layers[holder];
         group.sort_by(|(_, a), (_, b)| {
