@@ -2181,7 +2181,7 @@ impl McpSession {
         };
         library_boundary(active, host)?;
         if operation == "create" {
-            let result=host.create_project(&json!({"name":name()?,"width":a["w"],"height":a["h"],"fps":a["fps"],"duration":a["dur"]}))?;
+            let result=host.create_project(&json!({"name":name()?,"width":a["w"],"height":a["h"],"fps":a["fps"],"duration":a["dur"],"output":a["output"],"masteringPeak":a["masteringPeak"]}))?;
             active.committed = true;
             if let Some(created) = result["projectId"].as_str() {
                 attach(

@@ -224,3 +224,36 @@ fn an_app_session_refuses_composition_tools_until_it_has_a_project() {
         "{refused}"
     );
 }
+/// Agents create a project with an Output as New Project does, through
+/// create_project and manage_project alike; a bad one is refused.
+#[test]
+fn an_agent_creates_a_project_with_an_output() {
+    let (_root, host, mut session, _) = app_session();
+    let created = ok(session.call(
+        "create_project",
+        json!({"name":"Synthetic HDR","output":"hlg","masteringPeak":600}),
+    ));
+    assert_eq!(created["output"], "hlg");
+    assert_eq!(created["masteringPeak"].as_f64(), Some(600.));
+    let doc = host.lock().unwrap().read_document(created["projectId"].as_str().unwrap()).unwrap();
+    assert_eq!(doc["color"]["mode"], "hdr");
+    assert_eq!(doc["color"]["hdrTransfer"], "hlg");
+    assert_eq!(doc["color"]["masteringPeak"].as_f64(), Some(600.));
+    assert_eq!(doc["colorDepth"].as_f64(), Some(32.));
+    ok(session.call("finish_session", json!({"commit":true})));
+    let (_root, host, mut session, _) = app_session();
+    let created = ok(session.call(
+        "manage_project",
+        json!({"operation":"create","name":"Synthetic PQ","output":"pq"}),
+    ));
+    let doc = host.lock().unwrap().read_document(created["projectId"].as_str().unwrap()).unwrap();
+    assert_eq!(doc["color"]["hdrTransfer"], "pq");
+    assert_eq!(doc["color"]["masteringPeak"].as_f64(), Some(1000.));
+    ok(session.call("finish_session", json!({"commit":true})));
+    let (_root, _host, mut session, _) = app_session();
+    let refused = session.call("create_project", json!({"name":"Synthetic","output":"hdr"}));
+    assert!(refused.to_string().contains("output"), "{refused}");
+    let created = ok(session.call("create_project", json!({"name":"Synthetic SDR"})));
+    assert_eq!(created["output"], "sdr");
+    assert!(created.get("masteringPeak").is_none());
+}
