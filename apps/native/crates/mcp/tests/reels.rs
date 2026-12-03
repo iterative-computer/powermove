@@ -2700,7 +2700,7 @@ impl pm_mcp::services::Speech for EditCaptions {
 /// w238: captions generated from the edit follow it. A restore re-flows them
 /// into the same layer from the words that play, and a cue edited by hand
 /// keeps its text where its words still play as they did; a rewording is
-/// not a correction.
+/// not a correction. A captions layer a ripple moved spans the edit again.
 #[test]
 fn captions_from_the_edit_reflow_after_a_restore_keeping_hand_edits() {
     let f = Fixture::new();
@@ -2713,8 +2713,9 @@ fn captions_from_the_edit_reflow_after_a_restore_keeping_hand_edits() {
          const cues = await pm.captions.cues(caps.layer);\n\
          const edited = await pm.captions.edit(caps.layer, { op: \"update\", cues: [{ id: cues[0].id, text: \"Do you know who I am??\" }] });\n\
          const cut = (await pm.cuts.list())[0];\n\
+         await pm.layers.set(caps.layer, { start: 1 });\n\
          const restored = await pm.cuts.restore(cut.id);\n\
-         return { edited: edited ?? null, restored, after: await pm.captions.cues(caps.layer), corrections: await pm.captions.corrections(), layers: (await pm.layers.list({ type: \"captions\" })).length };",
+         return { edited: edited ?? null, restored, start: (await pm.layers.get(caps.layer)).start, after: await pm.captions.cues(caps.layer), corrections: await pm.captions.corrections(), layers: (await pm.layers.list({ type: \"captions\" })).length };",
     );
     let asked = speech.asked.lock().unwrap().clone();
     assert_eq!(asked.len(), 2, "{asked:?}");
@@ -2730,6 +2731,8 @@ fn captions_from_the_edit_reflow_after_a_restore_keeping_hand_edits() {
     assert_eq!(c["handEdits"], json!(["Do you know who I am??"]), "{r}");
     let texts: Vec<&str> = r["after"].as_array().unwrap().iter().map(|c| c["text"].as_str().unwrap()).collect();
     assert_eq!(texts, ["Do you know who I am??", "I got rich", "asking people."], "{r}");
+    // A ripple had moved the captions layer: it spans the edit again.
+    assert_eq!(num(&r["start"]), 0., "{r}");
 }
 
 /// Faces under each piece: a low face in the first piece's frames, a high

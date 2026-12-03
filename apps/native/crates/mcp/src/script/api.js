@@ -752,13 +752,16 @@
       let grew = false;
       const r3 = (v) => Number(v.toFixed(3));
       const rect = (q) => ({ x0: r3(q.x0), y0: r3(q.y0), x1: r3(q.x1), y1: r3(q.y1) });
-      for (const x of pieces) {
-        if (pieceOf(cache, x)) continue;
-        const a = x.sourceIn, b = typeof x.sourceOut === "number" ? x.sourceOut : x.sourceIn + x.duration * (x.speed ?? 1);
-        let r = null;
-        try { r = call("sample_media_frames", { assetId: x.assetId, start: a, end: b, count: 3, insets: true }); } catch { r = null; }
-        cache.push({ asset: x.assetId, src: [r3(a), r3(b)], faces: (r?.faces ?? []).map(rect), insets: (r?.insets ?? []).map(rect) });
-        grew = true;
+      // Read off the script's thread, four at a time (w238: 38 reads one
+      // after another took 31 s of a reel set).
+      const todo = pieces.filter((x) => !pieceOf(cache, x));
+      for (let k = 0; k < todo.length; k += 4) {
+        await Promise.all(todo.slice(k, k + 4).map(async (x) => {
+          const a = x.sourceIn, b = typeof x.sourceOut === "number" ? x.sourceOut : x.sourceIn + x.duration * (x.speed ?? 1);
+          const r = await parallel("sample_media_frames", { assetId: x.assetId, start: a, end: b, count: 2, insets: true }).catch(() => null);
+          cache.push({ asset: x.assetId, src: [r3(a), r3(b)], faces: (r?.faces ?? []).map(rect), insets: (r?.insets ?? []).map(rect) });
+          grew = true;
+        }));
       }
       if (grew) safeStateSet(FACE_CACHE, cache.slice(-120));
       const details = new Map((pieces.length ? await getLayers(pieces.map((x) => x.id)) : []).map((d) => [d.id, d]));
@@ -975,7 +978,10 @@
     // Tinted preview boxes over the whole composition, on top: the vertical
     // platform's unsafe top 12% and bottom 25% (red), each captions band
     // (yellow) and, for "captions", the faces and insets (blue).
-    const previewOverlay = async (kind) => {
+    const previewOverlay = async (kind, times) => {
+      // Only what shows at the frames asked for (w238: 121 boxes for three
+      // frames took 16 s to add).
+      const shows = (span) => !Array.isArray(times) || !times.length || times.some((t) => t >= span[0] - 1e-3 && t < span[1] + 1e-3);
       const comp = openComp() ?? fail("No composition is open to preview.");
       const [W, H, dur] = [comp.width, comp.height, comp.duration];
       const ids = [];
@@ -1006,7 +1012,7 @@
           const py = d.properties.find((x) => x.path === "position.y");
           const keys = (py?.keyframes ?? []).filter((k) => typeof k.value === "number");
           const spans = keys.length ? keys.map((k, i) => ({ y: k.value, span: [Math.max(0, i ? k.time : 0), i + 1 < keys.length ? keys[i + 1].time : dur] })) : [{ y: typeof py?.value === "number" ? py.value : H / 2, span: [0, dur] }];
-          for (const q of spans) await box(`captions band of ${d.name}`, cx - colW / 2, band.y0 + q.y - H / 2, cx + colW / 2, band.y1 + q.y - H / 2, "#FFD60A", 35, q.span);
+          for (const q of spans.filter((q) => shows(q.span))) await box(`captions band of ${d.name}`, cx - colW / 2, band.y0 + q.y - H / 2, cx + colW / 2, band.y1 + q.y - H / 2, "#FFD60A", 35, q.span);
         }
         if (caps.length) legend.push("each captions band in yellow");
         // Each piece's own faces when they were read (reels.make), else
@@ -1014,7 +1020,7 @@
         const perPiece = await pieceFaces({ cachedOnly: true }).catch(() => null);
         let nf = 0, ni = 0;
         if (perPiece) {
-          for (const q of perPiece) {
+          for (const q of perPiece.filter((q) => shows([q.from, q.end]))) {
             for (const r of q.insets) { ni++; await box("inset", r.x0, r.y0, r.x1, r.y1, "#0A84FF", 35, [q.from, q.end]); }
             for (const r of q.faces) { nf++; await box("face", r.x0, r.y0, r.x1, r.y1, "#0A84FF", 35, [q.from, q.end]); }
           }
@@ -1435,8 +1441,14 @@
     const reflowCaptions = async () => {
       const rec = safeStateGet(captionsEditKey());
       if (!isObj(rec) || typeof rec.layer !== "string") return null;
-      if (!strips().some((x) => x.id === rec.layer && x.type === "captions")) return null;
+      const capNow = strips().find((x) => x.id === rec.layer && x.type === "captions");
+      if (!capNow) return null;
       const before = await pm.captions.cues(rec.layer);
+      // A ripple moves the captions layer with the clips (w238: a restore at
+      // a reel's start pushed it 2.8 s later, and the restored words' cues
+      // fell before it): it spans the composition again first.
+      const compDur = call("get_timeline", { limit: 1 }).duration ?? 0;
+      if (compDur > 0 && (Math.abs(capNow.from ?? 0) > 1e-6 || Math.abs((capNow.duration ?? 0) - compDur) > 1e-3)) await pm.layers.set(rec.layer, { start: 0, duration: compDur });
       const replace = rec.replace === false ? {} : { ...captionCorrections(), ...(isObj(rec.replace) ? rec.replace : {}) };
       let r;
       try {
@@ -4380,7 +4392,7 @@
           // One caption style, size and band across the set (w234: sizes came
           // out 90/65/81 px and placements differed; w238: one reel's went
           // above the guest): the smallest size any reel fits at, and one
-          // shared band, the one under the fewest seconds of faces and
+          // shared lower band, the one under the fewest seconds of faces and
           // insets across every reel's cues (nearest the style's own place
           // among equals). A cue that plays while a face or inset is in that
           // band moves alone (per cue, not per reel), to the nearest clear
@@ -4414,11 +4426,14 @@
               const keep = piece ? [...piece.insets, ...piece.faces] : [];
               return m + (keep.length && bandHits(bandRect(styled(f), f.W, f.H, dy), keep, f.H) ? c.end - c.start : 0);
             }, 0), 0);
+            // A lower band (its middle below the frame's), where captions
+            // read under a talking face (w238: the fewest-covered band was
+            // the top one, 13–25% of the height).
             const cands = [];
             for (let k = -60; k <= 60; k++) {
               const dy = Math.round(k * H * 0.01);
               const r = bandRect(styled(facts[0]), W, H, dy);
-              if (r.y0 < lo - 1 || r.y1 > hi + 1) continue;
+              if (r.y0 < lo - 1 || r.y1 > hi + 1 || (r.y0 + r.y1) / 2 < H / 2) continue;
               const fits = facts.every((f) => captionFit(styled(f), f.cues, f.W).fits);
               if (!fits) continue;
               cands.push({ dy, covered: Number(covered(dy).toFixed(2)) });
@@ -4559,6 +4574,9 @@
               if (o.evenSpeakers !== false) {
                 try { voices = await p.audio.evenSpeakers(clips); } catch { voices = null; }
               }
+              // The limiter on first: a reel at -14 LUFS needs it, and the
+              // loudness is then measured as it plays (one measure fewer).
+              if (o.loudness !== false) await p.compositions.set({ audioLimit: -1 });
               const loudness = o.loudness === false ? null : await p.audio.mixLoudness({ target: o.loudness ?? -14, maxTruePeakDb: -1 });
               const duration = (await p.project.state()).composition.duration;
               // The pace as it plays, by the dialogue read's word times (w234:
@@ -5125,7 +5143,7 @@
           if (o.overlay !== undefined && o.overlay !== false && o.overlay !== "safe" && o.overlay !== "captions") fail(`pm.look.frames overlay is "safe" (the platform's safe zone) or "captions" (that, each captions band, and the faces and insets captions keep clear of); got ${JSON.stringify(o.overlay)}.`);
           // A preview overlay (w230): tinted boxes laid over the frames while
           // they render, then taken off again.
-          const overlay = o.overlay ? await previewOverlay(o.overlay) : null;
+          const overlay = o.overlay ? await previewOverlay(o.overlay, times) : null;
           try {
             const frames = await renderLook(times, o);
             // Relabelled frames stay frames pm.show takes (same image).

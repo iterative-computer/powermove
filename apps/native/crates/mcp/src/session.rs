@@ -1222,7 +1222,11 @@ impl McpSession {
                     _ => MediaOperation::Waveform,
                 };
                 // A script's parallel probe or waveform runs off this thread.
-                if self.defer_reads && matches!(name, "probe_media" | "media_waveform") {
+                // Where faces and insets sit (insets: true) is a read too.
+                if self.defer_reads
+                    && (matches!(name, "probe_media" | "media_waveform")
+                        || (name == "sample_media_frames" && args["insets"] == true))
+                {
                     let job = host.media_job(&id, operation, args)?.1;
                     drop(host);
                     self.deferred = Some(Box::new(move || job()?.content()));

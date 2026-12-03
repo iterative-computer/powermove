@@ -523,6 +523,21 @@ impl pm_mcp::transport::ToolConnection for AdaptiveSession {
         }
     }
 
+    /// A call's progress lines: through the bridge to a running host (the
+    /// headless host in this process has no channel back mid-call).
+    fn invoke_progress(&mut self, name: &str, args: Value, on: &mut dyn FnMut(Value)) -> Result<Value> {
+        let mode_arc = self.mode.clone();
+        let mut mode = mode_arc.lock().unwrap_or_else(|e| e.into_inner());
+        self.ensure_attached(&mut mode)?;
+        match &mut *mode {
+            HeadlessMode::Proxy(bridge) => bridge.invoke_progress(name, args, on),
+            HeadlessMode::Headless(runtime) => runtime.connection.invoke(name, args),
+            HeadlessMode::Idle | HeadlessMode::HandedOff => {
+                Err(Error::unavailable("MCP host failed to attach"))
+            }
+        }
+    }
+
     fn disconnect(&mut self) -> Result<()> {
         for mut server in self.owned_servers.drain(..) {
             server.shutdown();

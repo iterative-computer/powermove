@@ -258,6 +258,9 @@ impl ToolConnection for Connection {
             Err(error) => pm_mcp::failure(error),
         })
     }
+    fn set_progress(&mut self, sink: Option<Box<dyn FnMut(Value) + Send>>) {
+        ToolConnection::set_progress(&mut self.session, sink);
+    }
     fn lost_flag(&self) -> Option<std::sync::Arc<std::sync::atomic::AtomicBool>> {
         Some(self.session.connection_lost())
     }
