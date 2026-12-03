@@ -1173,7 +1173,59 @@ fn deepest_dip(
     };
     Some((t, dip, below))
 }
+/// The local room tone sits at least this far under the local speech…
+pub const ROOM_UNDER_DB: f64 = 10.;
+/// …and a step within this much of it counts as the room.
+pub const ROOM_SPREAD_DB: f64 = 3.;
 impl Clip<'_> {
+    /// The nearest frame within `SNAP_LIMIT` that sounds only the local
+    /// room tone: on a noisy floor (a street, a fan) nothing is quiet by an
+    /// absolute measure, so quiet is relative. Around the edge (±0.3 s) the
+    /// room is the quietest fifth of the steps and the speech the loudest
+    /// tenth; when the room sits `ROOM_UNDER_DB` or more under the speech, a
+    /// frame whose step and both neighbours are within `ROOM_SPREAD_DB` of
+    /// the room is out of every word, whatever the word times say. The
+    /// frame, the room's level and how far under the speech it sits.
+    pub fn room_tone(&self, s: f64, frames: &[f64]) -> Option<(f64, f64, f64)> {
+        if self.levels.rms.is_empty() {
+            return None;
+        }
+        let (a, b) = (
+            self.levels.index((s - 0.3).max(0.)),
+            self.levels.index(s + 0.3),
+        );
+        let mut around: Vec<f64> = (a..=b).map(|i| self.levels.db_at(i)).collect();
+        if around.len() < 10 {
+            return None;
+        }
+        around.sort_by(f64::total_cmp);
+        let floor = around[around.len() / 5];
+        let speech = around[around.len() * 9 / 10];
+        let under = speech - floor;
+        if under < ROOM_UNDER_DB {
+            return None;
+        }
+        let last = self.levels.rms.len() - 1;
+        let room = |x: f64| {
+            let i = self.levels.index(x);
+            [i.saturating_sub(1), i, (i + 1).min(last)]
+                .iter()
+                .all(|&k| self.levels.db_at(k) <= floor + ROOM_SPREAD_DB)
+        };
+        frames
+            .iter()
+            .copied()
+            .filter(|t| {
+                let x = (self.source)(*t);
+                (x - s).abs() <= SNAP_LIMIT + 1e-6 && room(x)
+            })
+            .min_by(|p, q| {
+                ((self.source)(*p) - s)
+                    .abs()
+                    .total_cmp(&((self.source)(*q) - s).abs())
+            })
+            .map(|t| (t, r1(floor), r1(under)))
+    }
     /// The end of one spoken word and the start of the next when they
     /// touch or nearly touch (under 0.1 s apart) within `SNAP_LIMIT` of a
     /// source moment, source seconds.
@@ -1220,6 +1272,16 @@ pub fn place_edge(clip: &Clip, at: f64, out: bool) -> Placed {
         .find(|t| (*t - at).abs() <= SNAP_LIMIT + 1e-6 && quiet(t))
     {
         return Placed::Snapped { to: r3(to), word };
+    }
+    // A pause on a noisy floor (a street, a fan): quiet is relative to the
+    // pause's own room tone, not an absolute level.
+    if let Some((to, floor, under)) = clip.room_tone(s, &frames) {
+        return Placed::Snapped {
+            to: r3(to),
+            word: format!(
+                "the room tone ({floor:.1} dBFS, {under:.1} dB under the speech around it)"
+            ),
+        };
     }
     // Words said in one breath have no quiet between them: cut at the
     // deepest frame within `DIP_REACH` of their junction if it dips to
@@ -1308,9 +1370,21 @@ pub struct Side<'a> {
     pub rate: f64,
 }
 impl Side<'_> {
-    /// Seconds of sound under speaking level between the edge and speech,
-    /// looking back (out) or ahead (in), up to 5 s.
+    /// Seconds between the edge and the nearest word played, looking back
+    /// (out) or ahead (in), up to 5 s: the same word edges (aligned and on
+    /// the measured sound) the dialogue read's gaps and tighten's `left`
+    /// measure. With no word that near, sound under speaking level.
     fn air(&self, ahead: bool) -> f64 {
+        if let Some(w) = self.played(ahead).first() {
+            let gap = if ahead {
+                w.start - self.edge
+            } else {
+                self.edge - w.end
+            };
+            if gap <= 5. * self.rate {
+                return (gap.max(0.) / self.rate).min(5.);
+            }
+        }
         if self.levels.rms.is_empty() {
             return 0.;
         }

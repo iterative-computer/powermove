@@ -1105,29 +1105,32 @@
       // A held edge comes back with the nearest quiet either side of it
       // (source seconds; atNow / quietNow once the cut has closed up).
       const heldEdge = (edge, at) => ({ edge, at: fmt(at), db: q?.at(at) ?? null, ...(q ? quietNear(q, at) : { quietBefore: null, quietAfter: null }) });
+      // audio: false puts every edge on the word times alone: cut exactly there.
+      if (o.audio === false) for (const p of plan) p.exact = true;
       for (const p of plan) {
         let [a, b, near] = [p.a, p.b, null];
-        if (q && !p.exact) {
+        // With the dialogue read, the app's cut gate places every edge (one
+        // measure: quiet, the local room tone, or the dip where words run
+        // together) from where the words and the air asked put it.
+        if (q && !p.exact && !gated) {
           const ea = p.L ? snapEdge(q, p.a, ...p.spanA) : { ok: true, at: p.a, quiet: true };
           const eb = p.R ? snapEdge(q, p.b, ...p.spanB) : { ok: true, at: p.b, quiet: true };
           const measuredAt = { startDb: q.at(p.a), endDb: q.at(p.b), floorDb: q.floor, quietBelowDb: q.thr };
           const item = { kind: p.kind, reason: p.reason, words: p.words, text: p.text, ...(p.parts ? { parts: p.parts } : {}), measured: measuredAt };
-          const deferred = gated && (!ea.ok || !eb.ok || (!ea.quiet && !eb.quiet));
-          if (deferred) [a, b] = [ea.ok ? ea.at : p.a, eb.ok ? eb.at : p.b];
-          else if (!ea.ok || !eb.ok) {
+          if (!ea.ok || !eb.ok) {
             review.push({ ...item, why: `The ${ea.ok ? "end" : "start"} can't leave sound: ${(ea.ok ? eb : ea).why}.`, edges: [...(ea.ok ? [] : [heldEdge("start", p.a)]), ...(eb.ok ? [] : [heldEdge("end", p.b)])] });
             continue;
           }
-          else if (!ea.quiet && !eb.quiet) {
+          if (!ea.quiet && !eb.quiet) {
             review.push({ ...item, why: "Both edges sit in running speech (words said in one breath).", edges: [heldEdge("start", p.a), heldEdge("end", p.b)] });
             continue;
           }
-          if (!deferred) [a, b] = [ea.at, eb.at];
+          [a, b] = [ea.at, eb.at];
           // Off the kept voice, through quiet, toward the air asked for
           // (within the 0.12 s an edge may move).
           const want = Math.min(0.06, (p.L && p.R ? p.leave / 2 : p.leave) - 0.005);
-          if (!deferred && p.L) for (const lim = Math.min(p.spanA[1], p.a + 0.12); toSpeech(q, a, -1) < want && a + q.step <= lim && q.quiet(a + q.step); ) a += q.step;
-          if (!deferred && p.R) for (const lim = Math.max(p.spanB[0], p.b - 0.12); toSpeech(q, b, 1) < want && b - q.step >= lim && q.quiet(b - q.step); ) b -= q.step;
+          if (p.L) for (const lim = Math.min(p.spanA[1], p.a + 0.12); toSpeech(q, a, -1) < want && a + q.step <= lim && q.quiet(a + q.step); ) a += q.step;
+          if (p.R) for (const lim = Math.max(p.spanB[0], p.b - 0.12); toSpeech(q, b, 1) < want && b - q.step >= lim && q.quiet(b - q.step); ) b -= q.step;
         }
         // On the nearest whole frame that stays in quiet (the cut lands on
         // frames; rounding inward would add up to two frames of air).
@@ -1140,9 +1143,9 @@
           }
           return x;
         };
-        [a, b] = [frame(a, !!p.L && !p.exact), frame(b, !!p.R && !p.exact)];
-        if (p.exact) [a, b] = [p.L ? toSource(Math.round((toComp(a) - s.from) * fps) / fps + s.from) : a, p.R ? toSource(Math.round((toComp(b) - s.from) * fps) / fps + s.from) : b];
-        if (q && !p.exact) near = Math.min(p.L ? toSpeech(q, a, -1) : 1, p.R ? toSpeech(q, b, 1) : 1);
+        [a, b] = [frame(a, !!p.L && !p.exact && !gated), frame(b, !!p.R && !p.exact && !gated)];
+        if (p.exact || gated) [a, b] = [p.L ? toSource(Math.round((toComp(a) - s.from) * fps) / fps + s.from) : a, p.R ? toSource(Math.round((toComp(b) - s.from) * fps) / fps + s.from) : b];
+        if (q && !p.exact && !gated) near = Math.min(p.L ? toSpeech(q, a, -1) : 1, p.R ? toSpeech(q, b, 1) : 1);
         if (b - a < Math.max(0.1, 2 / fps)) {
           review.push({ kind: p.kind, reason: p.reason, words: p.words, text: p.text, ...(p.parts ? { parts: p.parts } : {}), why: `Only ${fmt(Math.max(0, b - a))} s would go, under 0.10 s / 2 frames.` });
           continue;

@@ -1078,3 +1078,59 @@ fn a_project_export_takes_a_name() {
         "{r}"
     );
 }
+
+/// A gate that holds every range not cut exactly.
+struct HoldsAllButExact;
+impl pm_mcp::services::Speech for HoldsAllButExact {
+    fn transcribe(&self, _: &pm_mcp::services::FrozenProject, _: &Value) -> pm_mcp::Result<Value> {
+        Err(pm_mcp::Error::invalid("no transcription in this test"))
+    }
+    fn captions(
+        &self,
+        _: &pm_mcp::services::FrozenProject,
+        _: &Value,
+        _: u32,
+    ) -> pm_mcp::Result<Value> {
+        unreachable!()
+    }
+    fn words(
+        &self,
+        _: &pm_mcp::services::FrozenProject,
+        _: Option<&str>,
+        _: &str,
+    ) -> Option<Vec<(f64, f64)>> {
+        None
+    }
+    fn gate_cut(&self, _: &pm_mcp::services::FrozenProject, args: &Value) -> Option<Value> {
+        let (mut kept, mut held) = (vec![], vec![]);
+        for (i, r) in args["ranges"].as_array()?.iter().enumerate() {
+            if args["exact"] == true || args["notes"][i]["exact"] == true {
+                kept.push(r.clone());
+            } else {
+                held.push(json!({"range": r, "edge": "start", "at": r[0], "sounding": "“word”", "db": -20.0,
+                    "quietBefore": null, "quietAfter": null, "note": "held for the test"}));
+            }
+        }
+        Some(json!({"ranges": kept, "snapped": [], "held": held}))
+    }
+}
+
+/// audio: false does what it says: edges on the word times alone, cut
+/// exactly, where the gate would have held them.
+#[test]
+fn audio_false_cuts_on_the_word_times() {
+    let cut = |options: &str| {
+        let f = Fixture::new();
+        f.host.lock().unwrap().speech = Some(Arc::new(HoldsAllButExact));
+        f.script(
+            &talk(),
+            &format!("return await pm.timeline.tighten(pm.ids.layer(\"clip\"), {{ transcript: {{ words }}, deadAir: false, cuts: [{{ from: 11, to: 11, kind: \"filler\", reason: \"It\" }}]{options} }});"),
+        )
+    };
+    let gated = cut("");
+    assert_eq!(gated["cuts"], 0, "{gated}");
+    assert_eq!(gated["review"].as_array().unwrap().len(), 1, "{gated}");
+    let exact = cut(", audio: false");
+    assert_eq!(exact["cuts"], 1, "{exact}");
+    assert_eq!(exact["ranges"][0]["exact"], true, "{exact}");
+}

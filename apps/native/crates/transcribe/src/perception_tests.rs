@@ -694,3 +694,52 @@ fn a_tight_edge_never_enters_the_word_it_keeps() {
         other => panic!("{other:?}"),
     }
 }
+
+#[test]
+fn on_a_noisy_floor_an_edge_snaps_to_the_local_room_tone() {
+    // Street noise (about -33 dBFS) from 0.3 s on, louder than the quiet
+    // start the room is measured from, so no step after it is quiet; "rich"
+    // sounds 0.5–1.0 but is timed to 1.3 (over the pause), "asking"
+    // 1.6–2.1.
+    let n = (3. * RATE) as usize;
+    let mut seed = 5u32;
+    let pcm: Vec<f32> = (0..n)
+        .map(|k| {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
+            let t = k as f64 / RATE;
+            let amp = if (0.3..2.6).contains(&t) {
+                0.04
+            } else {
+                0.0008
+            };
+            let noise = (f64::from((seed >> 9) & 0xffff) / 32768. - 1.) * amp;
+            let voiced = (0.5..1.0).contains(&t) || (1.6..2.1).contains(&t);
+            let v = if voiced {
+                0.3 * (2. * std::f64::consts::PI * 140. * t).sin()
+            } else {
+                0.
+            };
+            (noise + v) as f32
+        })
+        .collect();
+    let (levels, _, quiet) = read(&pcm);
+    assert!(
+        !quiet[levels.index(1.3)],
+        "the street is not quiet by the absolute measure"
+    );
+    let words = [w("rich", 0.5, 1.3), w("asking", 1.6, 2.1)];
+    let same = |t: f64| t;
+    let c = clip(&words, &levels, &quiet, &same);
+    // In "rich"'s timing but only street sound: onto the room tone near it.
+    match place_edge(&c, 1.1, true) {
+        Placed::Snapped { to, word } => {
+            assert!((to - 1.1).abs() <= SNAP_LIMIT + 1e-6 && to > 1.02, "{to}");
+            assert!(word.contains("room tone"), "{word}");
+        }
+        other => panic!("{other:?}"),
+    }
+    // In the middle of the voiced word: no room tone in reach.
+    assert!(
+        !matches!(place_edge(&c, 0.75, true), Placed::Snapped { ref word, .. } if word.contains("room tone"))
+    );
+}
