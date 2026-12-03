@@ -368,7 +368,7 @@
           },
           "captionsBurn": {
             "type": "boolean",
-            "description": "Draw the composition's captions into the picture. Default false."
+            "description": "Draw the composition's captions into the picture, as the viewer shows them. Default true; false leaves them out (deliver them with captionsSidecar instead)."
           },
           "captionsSidecar": {
             "type": "string",

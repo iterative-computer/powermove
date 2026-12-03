@@ -999,7 +999,9 @@ impl EngineJobs {
 }
 /// An agent's export as the Export sheet's options: today's defaults, with
 /// the sheet's options the agent gave laid over them, checked by the same
-/// planner as a person's export.
+/// planner as a person's export. Captions burn in unless the agent says
+/// otherwise: the file shows what the viewer shows (w243: a reel exported
+/// without `captionsBurn` came out with no captions at all).
 fn sheet_options(
     project: &serde_json::Value,
     agent: &pm_mcp::services::VideoOptions,
@@ -1015,7 +1017,7 @@ fn sheet_options(
         "mblur": agent.motion_blur,
         "audio": agent.audio,
         "alpha": agent.alpha,
-        "captionsBurn": false,
+        "captionsBurn": true,
         "captionsSidecar": "none",
     });
     for (key, value) in &agent.sheet {
@@ -3449,7 +3451,7 @@ mod tests {
             (plain.quality.as_str(), plain.range.as_str()),
             ("high", "all")
         );
-        assert!(!plain.use_proxies && !plain.captions_burn);
+        assert!(!plain.use_proxies && plain.captions_burn);
         let prores = agent(json!({
             "format": "prores",
             "profile": "422hq",
