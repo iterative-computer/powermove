@@ -45,7 +45,8 @@
         "query": { "type": "string", "minLength": 1, "maxLength": 200 },
         "context": { "type": "integer", "minimum": 0, "maximum": 5 },
         "output": { "type": "boolean" },
-        "perceive": { "type": "string", "enum": ["dialogue", "joins"] }
+        "perceive": { "type": "string", "enum": ["dialogue", "joins"] },
+        "listen": { "type": "boolean", "description": "With perceive:\"joins\": also hear each join again (the mix around it transcribed on this Mac and forced through the word aligner) and give it a verdict." }
       }
     },
     "media_waveform": {

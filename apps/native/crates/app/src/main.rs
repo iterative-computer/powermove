@@ -96,6 +96,7 @@ mod svg_drop;
 mod svg_source;
 mod media_refresh;
 mod linked_sync;
+mod listen;
 mod media_thumbs;
 mod quick_look;
 mod media_sequence;

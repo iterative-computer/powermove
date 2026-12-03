@@ -2087,7 +2087,10 @@ impl McpSession {
             .as_deref()
             .and_then(|id| host.script_states.get(&state_key(id, owner.as_deref())).cloned())
             .unwrap_or_default();
-        self.script_overflow = None;
+        // So is the last result too big to hand back (pm.result.page).
+        self.script_overflow = project
+            .as_deref()
+            .and_then(|id| host.script_overflows.get(&state_key(id, owner.as_deref())).cloned());
         self.active = Some(Active {
             project,
             document,
@@ -2130,6 +2133,7 @@ impl McpSession {
             && let Ok(mut host) = self.host.lock()
         {
             host.keep_script_state(state_key(id, active.owner.as_deref()), state);
+            host.keep_script_overflow(state_key(id, active.owner.as_deref()), self.script_overflow.take());
         }
         self.script_overflow = None;
         let Some(mut session) = self.active.take() else {

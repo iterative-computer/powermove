@@ -366,7 +366,7 @@ impl McpSession {
             return match args["op"].as_str() {
                 Some("last") => Ok(json!({"value": null})),
                 _ => Err(Error::invalid(
-                    "No earlier script in this session returned more than fits, so there are no pages to read.",
+                    "No earlier script in this agent run on this project returned more than fits, so there are no pages to read.",
                 )),
             };
         };
@@ -2037,6 +2037,30 @@ mod tests {
         assert_eq!(result(&keys)["value"], json!([]));
     }
 
+    /// w222: an oversized result is read by page in the next agent turn,
+    /// which is a new session (and often a new connection) on the project.
+    #[test]
+    fn pm_result_pages_carry_to_the_next_session_of_the_run() {
+        let f = Fixture::new();
+        let mut session = f.session("project");
+        let big = session.call(
+            script::TOOL,
+            json!({"script":"return Array.from({ length: 4000 }, (_, i) => `word ${i}`);"}),
+        );
+        assert_eq!(big["isError"], false, "{big}");
+        session.finish(true).unwrap();
+        drop(session);
+        let mut next = f.session("project");
+        let page = next.call(script::TOOL, json!({"script":"return pm.result.page(2);"}));
+        assert_eq!(page["isError"], false, "{page}");
+        assert!(result(&page)["value"].as_str().unwrap().contains("word "), "{page}");
+        let last = next.call(
+            script::TOOL,
+            json!({"script":"return (pm.result.last() as string[]).length;"}),
+        );
+        assert_eq!(result(&last)["value"], 4000, "{last}");
+    }
+
     /// Item 2: api.js throws on status:"dropped" instead of returning undefined.
     #[test]
     fn api_throws_on_dropped_user_owned_result() {
@@ -2886,15 +2910,16 @@ mod tests {
             json!({"script":"return (pm.result.last() as { name: string }).name;"}),
         );
         assert_eq!(result(&again)["value"], "IMG_6254", "{again}");
-        // Ending the session clears it.
+        // The next session of the run still reads it (w222: each agent turn
+        // is a new session).
         session.finish(true).unwrap();
         let started = session.call(
             "start_session",
             json!({"prompt":"Next","access":"project","context":"project"}),
         );
         assert_eq!(started["isError"], false, "{started}");
-        let after = session.call(script::TOOL, json!({"script":"return pm.result.last() ?? null;"}));
-        assert_eq!(result(&after)["value"], Value::Null, "{after}");
+        let after = session.call(script::TOOL, json!({"script":"return (pm.result.last() as { name: string }).name;"}));
+        assert_eq!(result(&after)["value"], "IMG_6254", "{after}");
     }
 
     /// The engine a test measures with: a speech recording at −19.3 LUFS whose

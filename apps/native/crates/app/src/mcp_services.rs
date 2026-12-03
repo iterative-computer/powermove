@@ -2746,6 +2746,38 @@ impl EngineHook for EngineJobs {
             distinct_states: states.len(),
         })
     }
+    /// The picture's change between two source moments: small frames, the
+    /// mean absolute difference of their 8×8 luma grids (0–1). A still shot
+    /// (a ceiling, a slide) reads near 0; a face or subject that moved, more.
+    fn compare_frames(&self, r: &pm_mcp::media_tools::CompareRequest) -> Result<Vec<f64>> {
+        let times: Vec<f64> = r.pairs.iter().flat_map(|&(a, b)| [a, b]).collect();
+        let frames = self.source_frames(&r.request, &times, (64, 36))?;
+        let grid = |(pixels, w, h): &Rgba| -> Vec<f64> {
+            let (w, h) = (*w as usize, *h as usize);
+            let mut sum = vec![0f64; 64];
+            let mut n = vec![0f64; 64];
+            for y in 0..h {
+                for x in 0..w {
+                    let at = (y * w + x) * 4;
+                    let Some(p) = pixels.get(at..at + 3) else { continue };
+                    let cell = (y * 8 / h.max(1)) * 8 + x * 8 / w.max(1);
+                    sum[cell] += (0.2126 * p[0] as f64 + 0.7152 * p[1] as f64 + 0.0722 * p[2] as f64) / 255.;
+                    n[cell] += 1.;
+                }
+            }
+            sum.iter().zip(&n).map(|(s, c)| s / c.max(1.)).collect()
+        };
+        if frames.len() != times.len() {
+            return Err(Error::invalid("Engine did not return every requested media frame"));
+        }
+        Ok(frames
+            .chunks(2)
+            .map(|pair| {
+                let (a, b) = (grid(&pair[0]), grid(&pair[1]));
+                a.iter().zip(&b).map(|(x, y)| (x - y).abs()).sum::<f64>() / 64.
+            })
+            .collect())
+    }
     fn sample(&self, request: &FrameRequest) -> Result<Vec<Image>> {
         let times: Vec<f64> = request.frames.iter().map(|f| f.source).collect();
         self.source_frames(&request.request, &times, (request.width, request.height))?

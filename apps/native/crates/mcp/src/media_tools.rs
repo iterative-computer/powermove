@@ -68,6 +68,14 @@ pub struct FrameRequest {
     pub width: u32,
     pub height: u32,
 }
+/// Pairs of source moments whose pictures are compared (`sample_media_frames`
+/// with `compare`): how much the picture changes from one to the other.
+#[derive(Clone, Debug)]
+pub struct CompareRequest {
+    pub request: MediaRequest,
+    pub source: MediaSource,
+    pub pairs: Vec<(f64, f64)>,
+}
 #[derive(Clone, Debug)]
 pub struct ScanRequest {
     pub request: MediaRequest,
@@ -615,6 +623,33 @@ pub fn run<E: EngineHook + ?Sized>(engine: &E, r: &MediaRequest) -> Result<ToolO
     } else {
         "source"
     };
+    if r.operation == MediaOperation::SampleFrames
+        && let Some(asked) = a["compare"].as_array()
+    {
+        // Source seconds, as pairs [from, to]: the picture's change between them.
+        let pairs: Vec<(f64, f64)> = asked
+            .iter()
+            .filter_map(|p| {
+                let p = p.as_array()?;
+                Some((p.first()?.as_f64()?.clamp(0., duration), p.get(1)?.as_f64()?.clamp(0., duration)))
+            })
+            .collect();
+        if pairs.is_empty() || pairs.len() > 64 || pairs.len() != asked.len() {
+            return Err(Error::invalid("compare takes 1–64 pairs of source seconds, [from, to]."));
+        }
+        let changes = engine.compare_frames(&CompareRequest {
+            request: r.clone(),
+            source: source.clone(),
+            pairs: pairs.clone(),
+        })?;
+        let compared: Vec<Value> = pairs
+            .iter()
+            .zip(&changes)
+            .map(|(&(x, y), c)| json!({"from": round(x, 3), "to": round(y, 3), "change": round(*c, 4)}))
+            .collect();
+        return Ok(ToolOutput::text(json!({"asset": asset(&source), "timeBase": "source", "compare": compared,
+            "note": "change: the mean difference of the two pictures' 8×8 luma grids, 0 (the same picture) to 1."})));
+    }
     if r.operation == MediaOperation::SampleFrames {
         let (w, h) = size(&probe)?;
         let quality = a["quality"].as_str().unwrap_or("small");

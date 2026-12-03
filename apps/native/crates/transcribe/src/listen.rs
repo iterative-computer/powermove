@@ -1,0 +1,645 @@
+//! Listening to a join: the joined sound around a cut, heard again by the
+//! speech model and forced through the aligner, against the words that
+//! should play there. A word clipped at the cut is missing, heard as a
+//! fragment, or the letters the cut took score far under the same word in
+//! its own recording; a doubled word is heard on both sides of the cut; a
+//! breath the cut splits plays with no word on it.
+use crate::{
+    align::LetterFit,
+    perception::{is_filler, token, uncontract},
+    pipeline::Word,
+};
+use serde_json::{Value, json};
+
+/// Which edge of a word a cut took: none, its end (at an out edge) or its
+/// start (at an in edge).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Cut {
+    Whole,
+    End,
+    Start,
+}
+/// A word that should play in the listened window, window seconds.
+#[derive(Clone, Debug)]
+pub struct Said {
+    pub text: String,
+    pub start: f64,
+    pub end: f64,
+    /// The share of the word that plays (1 when whole), by its transcript times.
+    pub kept: f64,
+    pub cut: Cut,
+}
+/// One join as listened to, all times window seconds.
+pub struct Join<'a> {
+    /// The cut.
+    pub at: f64,
+    pub expected: &'a [Said],
+    /// What the speech model heard, aligned.
+    pub heard: &'a [Word],
+    /// The expected words forced onto the window's sound, index for index.
+    pub fits: &'a [Option<LetterFit>],
+    /// The same words forced onto their own recording, uncut (index for
+    /// index; `None` where not read).
+    pub reference: &'a [Option<LetterFit>],
+    /// Breaths the cut splits.
+    pub breaths: &'a [(f64, f64)],
+    /// Clicks near the cut.
+    pub clicks: &'a [f64],
+}
+
+/// Words this near the cut (seconds) are judged; further out the window
+/// only gives the speech model context.
+pub const NEAR_CUT: f64 = 0.5;
+/// A letter forced onto sound that lacks it scores under this (mean
+/// log-probability; a spoken letter scores near 0).
+pub const LOW: f32 = -3.;
+/// ... and this much under the same letters in the word's own recording.
+pub const DROP: f32 = 2.5;
+/// Under this, the letters are not there at all, whatever the recording.
+pub const LOST: f32 = -7.;
+/// A word the cut left less than this share of is judged only when heard.
+pub const REMNANT: f64 = 0.35;
+/// A word cut this near (seconds) is this join's; further, another join's
+/// in the same window.
+pub const AT_CUT: f64 = 0.04;
+/// A word the cut took a good part of (under [`HALF_KEPT`] plays) is
+/// clipped on a weaker sign: its cut letters under [`SOFT`] and at least
+/// [`SOFT_DROP`] under its own recording.
+pub const HALF_KEPT: f64 = 0.75;
+pub const SOFT: f32 = -2.;
+pub const SOFT_DROP: f32 = 1.5;
+/// Words near the cut scoring under this on average are garbled.
+pub const GARBLED: f32 = -4.5;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Op {
+    Same(usize, usize),
+    Near(usize, usize),
+    Other(usize, usize),
+    Missing(usize),
+    Extra(usize),
+}
+fn compared(text: &str) -> String {
+    let t = token(text);
+    uncontract(&t).to_owned()
+}
+fn edits(a: &str, b: &str) -> usize {
+    let (a, b): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
+    let mut row: Vec<usize> = (0..=b.len()).collect();
+    for i in 1..=a.len() {
+        let mut prev = row[0];
+        row[0] = i;
+        for j in 1..=b.len() {
+            let cur = row[j];
+            row[j] = (prev + usize::from(a[i - 1] != b[j - 1]))
+                .min(row[j] + 1)
+                .min(row[j - 1] + 1);
+            prev = cur;
+        }
+    }
+    row[b.len()]
+}
+/// `heard` is a piece of `said`: its start or its end.
+fn fragment(said: &str, heard: &str) -> bool {
+    heard.len() >= 2
+        && heard.len() < said.len()
+        && (said.starts_with(heard) || said.ends_with(heard))
+}
+fn near(a: &str, b: &str) -> bool {
+    fragment(a, b)
+        || fragment(b, a)
+        || (a.len().max(b.len()) >= 4 && edits(a, b) <= 1)
+        || (a.len().max(b.len()) >= 7 && edits(a, b) <= 2)
+}
+/// The cheapest word-for-word alignment of what was said and what was heard.
+fn align(said: &[String], heard: &[String]) -> Vec<Op> {
+    let (n, m) = (said.len(), heard.len());
+    let cost = |i: usize, j: usize| -> f64 {
+        if said[i] == heard[j] {
+            0.
+        } else if near(&said[i], &heard[j]) {
+            0.5
+        } else {
+            1.
+        }
+    };
+    let mut d = vec![vec![0f64; m + 1]; n + 1];
+    for (i, row) in d.iter_mut().enumerate() {
+        row[0] = i as f64;
+    }
+    for j in 0..=m {
+        d[0][j] = j as f64;
+    }
+    for i in 1..=n {
+        for j in 1..=m {
+            d[i][j] = (d[i - 1][j - 1] + cost(i - 1, j - 1))
+                .min(d[i - 1][j] + 1.)
+                .min(d[i][j - 1] + 1.);
+        }
+    }
+    let (mut i, mut j, mut ops) = (n, m, vec![]);
+    while i > 0 || j > 0 {
+        if i > 0 && j > 0 && (d[i][j] - (d[i - 1][j - 1] + cost(i - 1, j - 1))).abs() < 1e-9 {
+            let c = cost(i - 1, j - 1);
+            ops.push(if c == 0. {
+                Op::Same(i - 1, j - 1)
+            } else if c < 1. {
+                Op::Near(i - 1, j - 1)
+            } else {
+                Op::Other(i - 1, j - 1)
+            });
+            (i, j) = (i - 1, j - 1);
+        } else if i > 0 && (d[i][j] - (d[i - 1][j] + 1.)).abs() < 1e-9 {
+            ops.push(Op::Missing(i - 1));
+            i -= 1;
+        } else {
+            ops.push(Op::Extra(j - 1));
+            j -= 1;
+        }
+    }
+    ops.reverse();
+    ops
+}
+fn r2(v: f64) -> f64 {
+    (v * 100.).round() / 100.
+}
+fn r1(v: f32) -> f64 {
+    (f64::from(v) * 10.).round() / 10.
+}
+fn quote(words: impl Iterator<Item = impl AsRef<str>>) -> String {
+    words
+        .map(|w| w.as_ref().trim().to_owned())
+        .filter(|w| !w.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// What one join sounds like: `verdict` (`clean`, `clipped:<word>`,
+/// `doubled:<word>`, `garbled`, `breath-cut` or `click`), its confidence,
+/// the words heard and expected, and the measurements behind it.
+pub fn verdict(j: &Join) -> Value {
+    let said: Vec<usize> = (0..j.expected.len())
+        .filter(|&i| {
+            let t = compared(&j.expected[i].text);
+            !t.is_empty() && !is_filler(&t)
+        })
+        .collect();
+    let heard: Vec<usize> = (0..j.heard.len())
+        .filter(|&i| {
+            let t = compared(&j.heard[i].text);
+            !t.is_empty() && !is_filler(&t)
+        })
+        .collect();
+    let said_t: Vec<String> = said
+        .iter()
+        .map(|&i| compared(&j.expected[i].text))
+        .collect();
+    let heard_t: Vec<String> = heard.iter().map(|&i| compared(&j.heard[i].text)).collect();
+    let ops = align(&said_t, &heard_t);
+    // What became of expected word `e` (an index into `expected`).
+    let fate = |e: usize| -> Option<Op> {
+        let k = said.iter().position(|&s| s == e)?;
+        ops.iter().copied().find(|op| match *op {
+            Op::Same(a, _) | Op::Near(a, _) | Op::Other(a, _) | Op::Missing(a) => a == k,
+            Op::Extra(_) => false,
+        })
+    };
+    let mid = |w: &Said| (w.start + w.end) / 2.;
+    // A sliver of a word the cut took nearly all of, which nobody hears,
+    // was cut on purpose: not a word to play.
+    let remnant =
+        |e: usize| j.expected[e].kept < REMNANT && matches!(fate(e), Some(Op::Missing(_)) | None);
+    let said: Vec<usize> = said.iter().copied().filter(|&e| !remnant(e)).collect();
+    let said_t: Vec<String> = said
+        .iter()
+        .map(|&i| compared(&j.expected[i].text))
+        .collect();
+    let ops = align(&said_t, &heard_t);
+    let fate = |e: usize| -> Option<Op> {
+        let k = said.iter().position(|&s| s == e)?;
+        ops.iter().copied().find(|op| match *op {
+            Op::Same(a, _) | Op::Near(a, _) | Op::Other(a, _) | Op::Missing(a) => a == k,
+            Op::Extra(_) => false,
+        })
+    };
+    // The words either side of the cut: the one it took the end (or start)
+    // of, else the last one played before it (first after it), when near.
+    let out = said
+        .iter()
+        .copied()
+        .find(|&i| j.expected[i].cut == Cut::End && (j.expected[i].end - j.at).abs() <= AT_CUT)
+        .or_else(|| {
+            said.iter()
+                .copied()
+                .filter(|&i| mid(&j.expected[i]) < j.at && j.at - j.expected[i].end <= NEAR_CUT)
+                .last()
+        });
+    let into = said
+        .iter()
+        .copied()
+        .find(|&i| j.expected[i].cut == Cut::Start && (j.expected[i].start - j.at).abs() <= AT_CUT)
+        .or_else(|| {
+            said.iter()
+                .copied()
+                .find(|&i| mid(&j.expected[i]) > j.at && j.expected[i].start - j.at <= NEAR_CUT)
+        });
+    let mut flags: Vec<(String, f64)> = vec![];
+    let mut sides = serde_json::Map::new();
+    for (name, word) in [("out", out), ("in", into)] {
+        let Some(e) = word else { continue };
+        let w = &j.expected[e];
+        let edge = |f: &LetterFit| if name == "out" { f.tail } else { f.head };
+        let fit = j.fits.get(e).copied().flatten();
+        let reference = j.reference.get(e).copied().flatten();
+        let (heard_as, asr) = match fate(e) {
+            Some(Op::Same(_, h)) => (Some(&j.heard[heard[h]].text), "heard"),
+            Some(Op::Near(_, h)) => {
+                let t = &heard_t[h];
+                let what = if fragment(&said_t[said.iter().position(|&s| s == e).unwrap_or(0)], t) {
+                    "fragment"
+                } else {
+                    "near"
+                };
+                (Some(&j.heard[heard[h]].text), what)
+            }
+            Some(Op::Other(_, h)) => (Some(&j.heard[heard[h]].text), "other"),
+            _ => (None, "missing"),
+        };
+        let at_edge = fit.map(|f| edge(&f));
+        let drop = at_edge.zip(reference.map(|r| edge(&r))).map(|(a, r)| r - a);
+        let fit_bad =
+            at_edge.is_some_and(|a| a < LOST || (a < LOW && drop.is_none_or(|d| d >= DROP)));
+        let asr_bad = matches!(asr, "missing" | "fragment");
+        let kept_bad = w.kept < 0.9;
+        let soft = w.kept < HALF_KEPT
+            && at_edge.is_some_and(|a| a < SOFT)
+            && drop.is_none_or(|d| d >= SOFT_DROP);
+        let clipped = (fit_bad && (asr_bad || kept_bad || at_edge.is_some_and(|a| a < LOST)))
+            || (asr_bad && (kept_bad || at_edge.is_some_and(|a| a < LOW)))
+            || soft;
+        let evidence = [fit_bad || soft, asr_bad, kept_bad]
+            .iter()
+            .filter(|b| **b)
+            .count();
+        if clipped {
+            let confidence = match evidence {
+                3 => 0.95,
+                2 => 0.8,
+                _ => 0.6,
+            };
+            flags.push((format!("clipped:{}", w.text.trim()), confidence));
+        }
+        sides.insert(
+            name.into(),
+            json!({
+                "word": w.text.trim(), "kept": r2(w.kept), "heardAs": heard_as.map(|t| t.trim()),
+                "asr": asr,
+                "edgeScore": at_edge.map(r1), "recordedEdgeScore": reference.map(|r| r1(edge(&r))),
+                "drop": drop.map(r1), "score": fit.map(|f| r1(f.score)),
+            }),
+        );
+    }
+    // Doubled: the same word heard (or forced and found) on both sides of
+    // the cut, or a cut-off start of the word the next side says whole.
+    let near_cut = |a: f64, b: f64| b >= j.at - NEAR_CUT && a <= j.at + NEAR_CUT;
+    let mut doubled = None;
+    for p in heard.windows(2) {
+        let (a, b) = (&j.heard[p[0]], &j.heard[p[1]]);
+        let (ta, tb) = (compared(&a.text), compared(&b.text));
+        let same = ta == tb || (ta.len() >= 2 && tb.len() > ta.len() + 1 && tb.starts_with(&ta));
+        if same && a.start < j.at + 0.1 && b.end > j.at - 0.1 && near_cut(a.start, b.end) {
+            // The speaker's own repeat, played whole on one side, is not the join's.
+            let one_side = said.windows(2).any(|q| {
+                let (x, y) = (&j.expected[q[0]], &j.expected[q[1]]);
+                compared(&x.text) == ta
+                    && (compared(&y.text) == tb)
+                    && ((x.end <= j.at && y.end <= j.at + 0.02)
+                        || (x.start >= j.at - 0.02 && y.start >= j.at))
+            });
+            if !one_side {
+                doubled = Some((b.text.trim().to_owned(), 0.85));
+                break;
+            }
+        }
+    }
+    if doubled.is_none() {
+        for q in said.windows(2) {
+            let (x, y) = (&j.expected[q[0]], &j.expected[q[1]]);
+            let (tx, ty) = (compared(&x.text), compared(&y.text));
+            if tx == ty && mid(x) < j.at && mid(y) > j.at && near_cut(x.start, y.end) {
+                let found = |e: usize| {
+                    j.fits
+                        .get(e)
+                        .copied()
+                        .flatten()
+                        .is_some_and(|f| f.score >= LOW)
+                };
+                if found(q[0]) && found(q[1]) {
+                    doubled = Some((y.text.trim().to_owned(), 0.7));
+                    break;
+                }
+            }
+        }
+    }
+    if let Some((w, c)) = doubled {
+        flags.push((format!("doubled:{w}"), c));
+    }
+    // Garbled: words near the cut heard as something else, or scoring
+    // low throughout where their own recording does not.
+    let explained = |e: usize| Some(e) == out || Some(e) == into;
+    let mut wrong = 0;
+    for op in &ops {
+        match *op {
+            Op::Other(a, _) | Op::Missing(a)
+                if near_cut(j.expected[said[a]].start, j.expected[said[a]].end)
+                    && !explained(said[a]) =>
+            {
+                wrong += 1;
+            }
+            Op::Extra(b) if near_cut(j.heard[heard[b]].start, j.heard[heard[b]].end) => wrong += 1,
+            _ => {}
+        }
+    }
+    let low: Vec<f32> = said
+        .iter()
+        .filter(|&&e| near_cut(j.expected[e].start, j.expected[e].end))
+        .filter_map(|&e| {
+            let f = j.fits.get(e).copied().flatten()?;
+            let fine = j
+                .reference
+                .get(e)
+                .copied()
+                .flatten()
+                .is_none_or(|r| r.score - f.score >= DROP);
+            fine.then_some(f.score)
+        })
+        .collect();
+    let mean_low = (!low.is_empty()).then(|| low.iter().sum::<f32>() / low.len() as f32);
+    if wrong >= 2 || mean_low.is_some_and(|m| m < GARBLED) {
+        flags.push((
+            "garbled".into(),
+            if wrong >= 2 && mean_low.is_some_and(|m| m < GARBLED) {
+                0.8
+            } else {
+                0.55
+            },
+        ));
+    }
+    // A breath the cut splits with no word on it; a click at the cut.
+    let worded = |a: f64, b: f64| j.heard.iter().any(|w| w.start < b && a < w.end);
+    if j.breaths.iter().any(|&(a, b)| !worded(a, b)) {
+        flags.push(("breath-cut".into(), 0.6));
+    }
+    if j.clicks.iter().any(|c| (c - j.at).abs() <= 0.05) {
+        flags.push(("click".into(), 0.6));
+    }
+    let (verdict, confidence) = flags.first().cloned().unwrap_or_else(|| {
+        (
+            "clean".into(),
+            if heard.is_empty() && !said.is_empty() {
+                0.4
+            } else {
+                0.8
+            },
+        )
+    });
+    json!({
+        "verdict": verdict,
+        "confidence": confidence,
+        "heard": quote(j.heard.iter().map(|w| w.text.as_str())),
+        "expected": quote(j.expected.iter().map(|w| w.text.as_str())),
+        "flags": flags.iter().map(|(f, _)| f.as_str()).collect::<Vec<_>>(),
+        "words": sides,
+        "nearCutMismatches": wrong,
+        "nearCutScore": mean_low.map(r1),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn said(text: &str, start: f64, end: f64) -> Said {
+        Said {
+            text: text.into(),
+            start,
+            end,
+            kept: 1.,
+            cut: Cut::Whole,
+        }
+    }
+    fn word(text: &str, start: f64, end: f64) -> Word {
+        Word {
+            text: text.into(),
+            start,
+            end,
+            confidence: None,
+        }
+    }
+    fn fit(start: f64, end: f64, head: f32, tail: f32) -> Option<LetterFit> {
+        Some(LetterFit {
+            start,
+            end,
+            score: (head + tail) / 2.,
+            head,
+            tail,
+        })
+    }
+    fn judge(
+        expected: &[Said],
+        heard: &[Word],
+        fits: &[Option<LetterFit>],
+        reference: &[Option<LetterFit>],
+    ) -> Value {
+        verdict(&Join {
+            at: 1.,
+            expected,
+            heard,
+            fits,
+            reference,
+            breaths: &[],
+            clicks: &[],
+        })
+    }
+    #[test]
+    fn a_join_heard_as_said_is_clean() {
+        let e = [
+            said("we", 0.5, 0.7),
+            said("tried", 0.72, 0.95),
+            said("people", 1.05, 1.4),
+        ];
+        let h = [
+            word("We", 0.5, 0.7),
+            word("tried.", 0.72, 0.95),
+            word("People", 1.05, 1.4),
+        ];
+        let f = [
+            fit(0.5, 0.7, -0.2, -0.2),
+            fit(0.72, 0.95, -0.3, -0.5),
+            fit(1.05, 1.4, -0.4, -0.2),
+        ];
+        let v = judge(&e, &h, &f, &[None, None, None]);
+        assert_eq!(v["verdict"], "clean", "{v}");
+        assert_eq!(v["words"]["in"]["word"], "people");
+    }
+    #[test]
+    fn a_word_whose_start_the_cut_took_is_clipped() {
+        let mut p = said("people", 1.0, 1.3);
+        (p.kept, p.cut) = (0.7, Cut::Start);
+        let e = [said("we", 0.5, 0.7), said("tried", 0.72, 0.95), p];
+        // Heard as a fragment, and its first letters forced onto nothing.
+        let h = [
+            word("we", 0.5, 0.7),
+            word("tried", 0.72, 0.95),
+            word("eople", 1.0, 1.3),
+        ];
+        let f = [
+            fit(0.5, 0.7, -0.2, -0.2),
+            fit(0.72, 0.95, -0.3, -0.5),
+            fit(1.0, 1.3, -8., -0.3),
+        ];
+        let r = [None, None, fit(0., 0.4, -0.5, -0.3)];
+        let v = judge(&e, &h, &f, &r);
+        assert_eq!(v["verdict"], "clipped:people", "{v}");
+        assert_eq!(v["confidence"], 0.95);
+        assert_eq!(v["words"]["in"]["asr"], "fragment");
+        // The model restoring the word from context still leaves the letters.
+        let h = [
+            word("we", 0.5, 0.7),
+            word("tried", 0.72, 0.95),
+            word("people", 1.0, 1.3),
+        ];
+        assert_eq!(judge(&e, &h, &f, &r)["verdict"], "clipped:people");
+        // A word whose own recording scores as low at that letter is not.
+        let r = [None, None, fit(0., 0.4, -7.5, -0.3)];
+        let f = [f[0], f[1], fit(1.0, 1.3, -6., -0.3)];
+        assert_eq!(judge(&e, &h, &f, &r)["verdict"], "clean");
+    }
+    #[test]
+    fn a_word_cut_at_another_join_in_the_window_is_not_this_ones() {
+        let mut s = said("sometimes", 1.8, 2.1);
+        (s.kept, s.cut) = (0.8, Cut::Start);
+        let e = [said("scroll", 0.6, 0.9), said("for", 1.05, 1.2), s];
+        let h = [
+            word("scroll", 0.6, 0.9),
+            word("for", 1.05, 1.2),
+            word("sometimes", 1.8, 2.1),
+        ];
+        let f = [
+            fit(0.6, 0.9, -0.2, -0.2),
+            fit(1.05, 1.2, -0.2, -0.2),
+            fit(1.8, 2.1, -8., -0.2),
+        ];
+        let v = judge(&e, &h, &f, &[None, None, None]);
+        assert_eq!(v["verdict"], "clean", "{v}");
+        assert_eq!(v["words"]["in"]["word"], "for");
+    }
+    #[test]
+    fn half_a_word_with_weak_cut_letters_is_clipped() {
+        let mut l = said("like", 1.0, 1.16);
+        (l.kept, l.cut) = (0.48, Cut::Start);
+        let e = [said("goes", 0.5, 0.8), l];
+        let h = [word("goes", 0.5, 0.8), word("like", 1.0, 1.16)];
+        let f = [fit(0.5, 0.8, -0.2, -0.2), fit(1.0, 1.16, -2.9, -0.2)];
+        assert_eq!(judge(&e, &h, &f, &[None, None])["verdict"], "clipped:like");
+        // Whole, the same score is the speaker's.
+        let e = [said("goes", 0.5, 0.8), said("like", 1.0, 1.3)];
+        assert_eq!(judge(&e, &h, &f, &[None, None])["verdict"], "clean");
+    }
+    #[test]
+    fn a_sliver_of_a_cut_word_nobody_hears_is_not_clipped() {
+        let mut i = said("ill", 0.98, 1.02);
+        (i.kept, i.cut) = (0.14, Cut::Start);
+        let e = [said("comments", 0.4, 0.9), i, said("follow", 1.05, 1.3)];
+        let h = [word("comments", 0.4, 0.9), word("follow", 1.05, 1.3)];
+        let f = [
+            fit(0.4, 0.9, -0.2, -0.2),
+            fit(0.98, 1.02, -11., -11.),
+            fit(1.05, 1.3, -0.2, -0.2),
+        ];
+        let v = judge(&e, &h, &f, &[None, None, None]);
+        assert_eq!(v["verdict"], "clean", "{v}");
+        assert_eq!(v["words"]["in"]["word"], "follow");
+    }
+    #[test]
+    fn a_word_heard_on_both_sides_is_doubled() {
+        let e = [
+            said("the", 0.6, 0.8),
+            said("the", 1.1, 1.25),
+            said("plan", 1.3, 1.6),
+        ];
+        let h = [
+            word("the", 0.6, 0.8),
+            word("the", 1.1, 1.25),
+            word("plan", 1.3, 1.6),
+        ];
+        let f = [
+            fit(0.6, 0.8, -0.2, -0.2),
+            fit(1.1, 1.25, -0.2, -0.2),
+            fit(1.3, 1.6, -0.2, -0.2),
+        ];
+        let v = judge(&e, &h, &f, &[None, None, None]);
+        assert_eq!(v["verdict"], "doubled:the", "{v}");
+        // The model may hear it once; both forced and found still says so.
+        let v = judge(
+            &e,
+            &[word("the", 0.6, 1.25), word("plan", 1.3, 1.6)],
+            &f,
+            &[None, None, None],
+        );
+        assert_eq!(v["verdict"], "doubled:the", "{v}");
+        // The speaker's own "the the" on one side is not the join's.
+        let e = [
+            said("the", 0.3, 0.45),
+            said("the", 0.5, 0.65),
+            said("plan", 1.1, 1.4),
+        ];
+        let h = [
+            word("the", 0.3, 0.45),
+            word("the", 0.5, 0.65),
+            word("plan", 1.1, 1.4),
+        ];
+        let f = [
+            fit(0.3, 0.45, -0.2, -0.2),
+            fit(0.5, 0.65, -0.2, -0.2),
+            fit(1.1, 1.4, -0.2, -0.2),
+        ];
+        assert_eq!(judge(&e, &h, &f, &[None, None, None])["verdict"], "clean");
+    }
+    #[test]
+    fn a_breath_with_no_word_on_it_is_cut_and_noise_near_the_cut_is_garbled() {
+        let e = [said("so", 0.5, 0.7), said("today", 1.2, 1.5)];
+        let h = [word("so", 0.5, 0.7), word("today", 1.2, 1.5)];
+        let f = [fit(0.5, 0.7, -0.2, -0.2), fit(1.2, 1.5, -0.2, -0.2)];
+        let v = verdict(&Join {
+            at: 1.,
+            expected: &e,
+            heard: &h,
+            fits: &f,
+            reference: &[None, None],
+            breaths: &[(0.95, 1.1)],
+            clicks: &[],
+        });
+        assert_eq!(v["verdict"], "breath-cut", "{v}");
+        // Words heard as others either side of a cleanly heard join.
+        let e = [
+            said("we", 0.55, 0.7),
+            said("went", 0.72, 0.95),
+            said("there", 1.05, 1.3),
+            said("quickly", 1.32, 1.6),
+        ];
+        let h = [
+            word("he", 0.55, 0.7),
+            word("went", 0.72, 0.95),
+            word("there", 1.05, 1.3),
+            word("slowly", 1.32, 1.6),
+        ];
+        let f = [
+            fit(0.55, 0.7, -1., -1.),
+            fit(0.72, 0.95, -0.2, -0.2),
+            fit(1.05, 1.3, -0.2, -0.2),
+            fit(1.32, 1.6, -1., -1.),
+        ];
+        let v = judge(&e, &h, &f, &[None, None, None, None]);
+        assert_eq!(v["verdict"], "garbled", "{v}");
+    }
+}
