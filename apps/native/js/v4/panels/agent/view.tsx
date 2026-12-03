@@ -4631,7 +4631,9 @@ export function AgentView({
                   } : undefined}
                 />
               ))}
-            {!setup && !empty && s.runId === null && s.cutReview && s.cutReview.cuts.length > 0 && (
+            {/* Any agent's cuts, this panel's runs or one connected from
+                outside (an empty thread), wait here for review. */}
+            {!setup && s.runId === null && s.cutReview && s.cutReview.cuts.length > 0 && (
               <CutReview cuts={s.cutReview.cuts} send={send} local={local} />
             )}
             {s.stopError && (

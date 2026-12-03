@@ -2942,3 +2942,35 @@ test("a failed script opens to its error, the failing call and its argument shap
     root.dispose();
   }
 });
+
+test("Review Cuts: checks first, safe edits grouped by kind; open, Keep All and Restore send their actions", async () => {
+  const { root, commits } = mount();
+  const actions: Action[] = [];
+  const base = withRows([
+    { id: "u1", commandId: "c", value: { role: "user", text: "Tighten this" }, chosen: {}, open: false },
+    { id: "a1", commandId: "c", value: { role: "assistant", text: "Cut 3 pauses and a restart." }, chosen: {}, open: false },
+  ]);
+  base.snapshot.cutReview = {
+    kept: 0,
+    cuts: [
+      { id: "c1", kind: "pause", reason: "dead air", words: "", check: null, time: 2, length: 0.8, layerId: "v" },
+      { id: "c2", kind: "retake", reason: "restarted the sentence", words: "we went", check: "unsure", time: 5, length: 1.5, layerId: "v" },
+      { id: "c3", kind: "pause", reason: "", words: "", check: null, time: 9, length: 1.2, layerId: "v" },
+    ],
+  };
+  await root.render(<AgentView publication={base} send={(a) => actions.push(a)} />);
+  assertWire(commits);
+  expect(has(root, "Review cuts")).toBe(true);
+  expect(has(root, "Needs review")).toBe(true);
+  expect(has(root, "Removed 2 pauses · 2.0 s")).toBe(true);
+  await root.drive(byLabel(root, "“we went”, restarted the sentence").id, "click");
+  expect(actions).toEqual([{ type: "cutOpen", id: "c2" }]);
+  await root.drive(byLabel(root, "Restore").id, "click");
+  await root.drive(byLabel(root, "Keep All").id, "click");
+  expect(actions.slice(1)).toEqual([
+    { type: "cutRestore", id: "c2" },
+    { type: "cutKeep", ids: ["c1", "c3"] },
+  ]);
+  assertWire(commits);
+  root.dispose();
+});

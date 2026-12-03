@@ -6,12 +6,10 @@
 //! Before plays the restore inside a gesture that is cancelled when the
 //! passage ends, so it never reaches history or the saved project.
 use crate::session::Controller;
-use gpui::Context;
+use gpui::{AppContext, Context};
 use pm_kernel::{Call, Caller, GestureCall, KernelHandle, Published, Reply, Request, WriteBody};
 use pm_protocol::clock::TransportCommand;
-use pm_protocol::common::PlaybackRate;
 use serde_json::{Value, json};
-use std::sync::Arc;
 
 /// How much is heard either side of a join.
 pub const AROUND: f64 = 1.0;
@@ -202,22 +200,6 @@ impl Controller {
         })
         .detach();
     }
-    /// Plays `[from, to]` once (no loop), from wherever the playhead was.
-    pub fn play_passage(&mut self, from: f64, to: f64) {
-        if self.running() {
-            self.transport(TransportCommand::Pause);
-        }
-        self.seek(from.max(0.));
-        self.transport(TransportCommand::Play {
-            rate: PlaybackRate::NORMAL,
-        });
-        if std::mem::take(&mut self.playback.armed)
-            && let Some(v) = &self.viewer
-        {
-            let _ = v.command(TransportCommand::SetLoop { range: None });
-        }
-        self.playback.stop = Some(to.min(self.duration()));
-    }
     /// Each display tick (from `watch_run`): a Before that finished playing
     /// gives the project back as it is.
     pub fn watch_cut_preview(&mut self) {
@@ -245,16 +227,6 @@ impl Controller {
             ));
         }
         self.cut_preview = Preview::default();
-    }
-    /// The published cut list of the open composition (Transcript panel).
-    pub fn cut_list(&self) -> Arc<Vec<Value>> {
-        Arc::new(
-            self.published
-                .as_deref()
-                .and_then(realized)
-                .map(|doc| pm_mcp::cut_review::list(&doc))
-                .unwrap_or_default(),
-        )
     }
 }
 
