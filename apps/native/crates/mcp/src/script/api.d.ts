@@ -130,7 +130,9 @@ declare namespace pm {
     function cut(ranges: readonly (readonly [Seconds, Seconds])[], options?: { words?: readonly Word[] }): Promise<CutResult>;
     /** Split a clip at a composition time; returns the new tail clip. */
     function split(clip: LayerId, at: Seconds): Promise<LayerId>;
-    /** Remove composition-time ranges from a clip and ripple what follows (one Undo). With the transcript's words, only the unspoken parts of the ranges go: no word is cut or cut into. */
+    /** Every join of a composition (default: the open one) as heard: the pause, an edge cutting into a sounding word, the voice's entry after a picture cut, words played on both sides. Check your own cuts with it. */
+    function joins(options?: { composition?: CompositionId }): Promise<{ composition: CompositionId; joins: Join[]; summary: string }>;
+    /** Remove composition-time ranges from a clip and ripple what follows (one Undo). With the transcript's words, only the unspoken parts of the ranges go: no word is cut or cut into. An edge that would split a sounding word moves onto measured quiet (`snapped`) or its range is not cut (`held`, with the measurement). */
     function cut(clip: LayerId, ranges: readonly (readonly [Seconds, Seconds])[], options?: { words?: readonly Word[] }): Promise<CutResult>;
     /** Trim or extend a clip within its source: new composition start and/or end. */
     function trim(clip: LayerId, edges: { start?: Seconds; end?: Seconds }): Promise<void>;
@@ -267,6 +269,8 @@ declare namespace pm {
     function waveform(source: MediaSource, options?: { start?: Seconds; end?: Seconds; silenceThresholdDb?: number; minSilence?: Seconds }): Promise<Waveform>;
     /** Transcribe speech on this Mac (words with times). For a clip, times are composition seconds. Runs in parallel with other reads. */
     function transcribe(source: MediaSource, options?: { start?: Seconds; end?: Seconds; language?: string }): Promise<Transcript>;
+    /** What a recording holds around its words, measured for cutting dialogue: gaps (quiet or sound no word explains), recovered words, fillers by word and by sound, restarts and retakes with each delivery's level, retake cues. Read once per file and kept: later calls answer at once. */
+    function dialogue(source: MediaSource, options?: { language?: string }): Promise<Dialogue>;
     /** Lines of a file's or clip's transcript that match text or a pattern, with `context` lines around each (default 1). */
     function query(source: MediaSource, pattern: string | RegExp, options?: { context?: number }): Promise<TranscriptMatch[]>;
     /** A video file's shots: where each begins and ends, a representative time and a frame. Exposure/blur flags and faces come with the media index. */
@@ -522,7 +526,45 @@ interface AddLayerOptions { name?: string; start?: Seconds; duration?: Seconds; 
 interface LayerPatch { name?: string; start?: Seconds; duration?: Seconds; visible?: boolean; locked?: boolean; shy?: boolean; solo?: boolean; blend?: BlendMode; motionBlur?: boolean; parent?: LayerId | null; color?: Color; threeD?: boolean; matteSource?: LayerId | null }
 interface Word { text: string; start: Seconds; end: Seconds }
 /** What a cut removed: seconds, how many ranges, the clip's pieces in order, and the composition's new length. */
-interface CutResult { removed: Seconds; cuts: number; clips: LayerId[]; duration: Seconds }
+interface CutResult {
+  removed: Seconds; cuts: number; clips: LayerId[]; duration: Seconds;
+  /** Edges moved (at most 0.12 s) onto measured quiet because they would have split a sounding word. */
+  snapped: { range: [Seconds, Seconds]; edge: "start" | "end"; from: Seconds; to: Seconds; note: string }[];
+  /** Ranges not cut: an edge would split a sounding word and no quiet is within 0.12 s. Decide: move the edge to quietBefore/quietAfter, or keep the range. */
+  held: { range: [Seconds, Seconds]; edge: "start" | "end"; at: Seconds; sounding: string; db: number; quietBefore: Seconds | null; quietAfter: Seconds | null; note: string }[];
+}
+/** What a recording holds around its words. Times are source seconds for an asset, composition seconds for a clip; word indices point into `words`. Levels are dBFS. */
+interface Dialogue {
+  /** The room's level, where speech sits, and the level from which sound counts as speaking. */
+  room: { roomDb: number; speechDb: number; soundDb: number };
+  /** The transcript's words with the words recovered from its holes, in time order. */
+  words: Word[];
+  /** Each gap of 0.4 s or more: quiet, or sound at speaking level that no word explains (a word the transcript missed). Don't cut sound as a pause. */
+  gaps: { afterWord: number | null; beforeWord: number | null; start: Seconds; end: Seconds; quiet: boolean; says: string; sound: [Seconds, Seconds][] }[];
+  /** Stretches of 1 s or more with speech but no words, read again on their own; their words are in `words`. */
+  holes: { start: Seconds; end: Seconds; words: Word[] }[];
+  /** Fillers: written by the transcript, or heard (a held, voiced, level-pitched sound no word explains, or a short word drawn out). */
+  fillers: { start: Seconds; end: Seconds; by: "transcript" | "sound"; text: string | null; word: number | null; confidence: number; pitchHz: number | null; levelDb: number }[];
+  /** Phrases said again within about 12 s / 12 words (restart), single-word stumbles within 3 s, and the same word twice (repeat). Each delivery runs to where the next begins. Usually keep the last and cut the earlier ones; the choice is yours. */
+  retakes: { kind: "restart" | "stumble" | "repeat"; phrase: string; deliveries: { fromWord: number; toWord: number; start: Seconds; end: Seconds; text: string; levelDb: number | null }[] }[];
+  /** Words a speaker says when abandoning a take ("let me start over", "sorry", "hold on"). */
+  cues: { text: string; fromWord: number; toWord: number; start: Seconds; end: Seconds }[];
+  timeBase: "source" | "composition";
+}
+/** One join of a composition as heard. */
+interface Join {
+  at: Seconds; outLayer: LayerId; inLayer: LayerId;
+  /** Quiet heard across the join: after the last sound and before the next. */
+  pause: Seconds; airAfter: Seconds; airBefore: Seconds;
+  outWords: string; inWords: string;
+  /** A word an edge cuts into while it sounds. */
+  edgeInWord: { out: string | null; in: string | null };
+  /** Seconds from the picture cut to the first word (video clips). */
+  voiceIn: Seconds | null;
+  /** Words played on both sides of the join ("cat" ‖ "cat", or a cut-off word finished). */
+  doubled: string | null;
+  problems: string[];
+}
 interface TextOptions extends TextPatch { name?: string; start?: Seconds; duration?: Seconds; x?: number; y?: number }
 interface TextPatch { text?: string; font?: string; weight?: number; size?: number; color?: Color; align?: "left" | "center" | "right"; italic?: boolean; tracking?: number; leading?: number; boxWidth?: number }
 type CaptionStyleInput = CaptionPreset | CaptionStyle;

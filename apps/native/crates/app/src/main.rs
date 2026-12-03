@@ -164,6 +164,7 @@ mod timeline_surface;
 #[cfg(test)]
 mod timeline_tests;
 mod transcription;
+mod dialogue;
 mod updates;
 mod whats_new_sheet;
 mod v4_compile;

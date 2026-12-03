@@ -311,6 +311,15 @@ impl Audio for Decoded {
     }
 }
 
+/// A media file's best audio stream, whole, as 16 kHz mono: the sound the
+/// transcript was heard from (dialogue perception reads its levels).
+pub fn decode_mono(path: &Path) -> Result<Vec<f32>, String> {
+    let mut audio = Decoded::open(path, 0.)?;
+    let mut out = vec![];
+    while audio.read(&mut out)? {}
+    Ok(out)
+}
+
 /// Transcribes `request` on the worker, blocking until it ends. `progress`
 /// runs on the worker with 0…1.
 pub fn transcribe(

@@ -32,11 +32,12 @@
       }
     },
     "transcribe_media": {
-      "note": "query returns only the segments whose text contains it (case-insensitive), with context segments around each (default 1). output:true writes the whole transcript with word times to a JSON file in the session workspace and returns its path and counts instead of the text.",
+      "note": "query returns only the segments whose text contains it (case-insensitive), with context segments around each (default 1). output:true writes the whole transcript with word times to a JSON file in the session workspace and returns its path and counts instead of the text. perceive:\"dialogue\" (assetId or layerId) returns what the recording holds around its words instead: each gap of 0.4 s or more (quiet, or sound at speaking level no word explains), stretches read again for words the transcript missed, fillers by word and by sound, restarts and retakes with each delivery's level, and retake cues. perceive:\"joins\" measures every join of the composition as heard: the pause, an edge in a sounding word, the voice's entry after the cut and words played on both sides.",
       "properties": {
         "query": { "type": "string", "minLength": 1, "maxLength": 200 },
         "context": { "type": "integer", "minimum": 0, "maximum": 5 },
-        "output": { "type": "boolean" }
+        "output": { "type": "boolean" },
+        "perceive": { "type": "string", "enum": ["dialogue", "joins"] }
       }
     },
     "media_waveform": {

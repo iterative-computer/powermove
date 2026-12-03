@@ -635,21 +635,23 @@
         }
       }
       let removed = 0, cuts = 0, duration = call("get_timeline", { limit: 1 }).duration ?? 0;
-      const clips = [];
+      const clips = [], snapped = [], held = [];
       for (const { clip, ranges: mine } of [...byClip.values()].sort((a, b) => b.clip.from - a.clip.from)) {
         let r;
         try {
           r = await pm.timeline.cut(clip.id, mine, o);
         } catch (error) {
-          if (/nothing was cut/.test(String(error))) continue;
+          if (/nothing was cut/i.test(String(error))) continue;
           throw error;
         }
         removed += r.removed;
         cuts += r.cuts;
         duration = r.duration;
         clips.push(...r.clips);
+        snapped.push(...r.snapped);
+        held.push(...r.held);
       }
-      return { removed, cuts, clips, duration };
+      return { removed, cuts, clips, duration, snapped, held };
     };
 
     const grade = async (clips, o) => {
@@ -1042,13 +1044,14 @@
           return clips;
         },
         split: async (clip, at) => needId(video({ operation: "split", layerId: clip, at }).tailId, "pm.timeline.split"),
+        joins: async (o = {}) => settled("transcribe_media", { perceive: "joins", ...(o.composition ? { compositionId: o.composition } : {}) }),
         cut: async (clip, ranges, o) => {
           if (Array.isArray(clip)) return cutEdit(clip, ranges);
           const fps = call("get_timeline", { limit: 1 }).fps ?? 30;
           const keep = unspoken(ranges, o?.words).filter(([s, e]) => e - s >= 1 / fps);
           if (!keep.length) return { removed: 0, cuts: 0, clips: [clip], duration: call("get_timeline", { limit: 1 }).duration ?? 0 };
           const r = video({ operation: "cut", layerId: clip, ranges: keep, ...(o?.words ? { words: o.words.map((w) => [w.text, w.start, w.end]) } : {}) });
-          return { removed: r.removedSeconds ?? 0, cuts: (r.cut ?? []).length, clips: r.pieceIds ?? [], duration: r.compositionDuration ?? 0 };
+          return { removed: r.removedSeconds ?? 0, cuts: (r.cut ?? []).length, clips: r.pieceIds ?? [], duration: r.compositionDuration ?? 0, snapped: r.snapped ?? [], held: r.held ?? [] };
         },
         trim: async (clip, e) => {
           const s = strips().find((x) => x.id === clip) ?? fail(`No layer "${clip}".`);
@@ -1346,6 +1349,11 @@
           }
           return { text: segments.map((g) => g.text.trim()).join(" "), words: segments.flatMap((g) => g.words), segments, language };
         },
+        dialogue: async (s, o = {}) => {
+          const r = await settled("transcribe_media", { ...source(s), perceive: "dialogue", ...(o.language ? { language: o.language } : {}) });
+          const word = ([text, start, end]) => ({ text, start, end });
+          return { ...r, words: (r.words ?? []).map(word), holes: (r.holes ?? []).map((h) => ({ ...h, words: h.words.map(word) })) };
+        },
         replace: async (asset, path) => void call("replace_media", { assetId: asset, path }),
         rename: async (asset, name) => void call("manage_media", { operation: "rename", assetIds: [asset], name }),
         remove: async (assets) => void call("manage_media", { operation: "delete", assetIds: [...assets] }),
@@ -1476,7 +1484,7 @@
     "captions.edit": ["layer:layer"], "captions.exportText": ["layer:layer"],
     "media.understand": ["assets:medias?"], "media.shots": ["asset:media"], "media.rename": ["asset:media"],
     "media.replace": ["asset:media"], "media.remove": ["assets:mediaList"],
-    "media.probe": ["source:source"], "media.waveform": ["source:source"], "media.transcribe": ["source:source"], "media.query": ["source:source"],
+    "media.probe": ["source:source"], "media.waveform": ["source:source"], "media.transcribe": ["source:source"], "media.dialogue": ["source:source"], "media.query": ["source:source"],
     "audio.bed": ["music:media"], "audio.duck": ["music:layer"], "audio.set": ["clips:layers"], "audio.loudness": ["source:source"],
     "audio.mixLoudness": [{ options: { composition: "composition" } }],
     "look.sheet": ["of:sourceOrComposition"], "look.source": ["of:source"],
