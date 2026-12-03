@@ -76,6 +76,8 @@ mod agent_commands;
 mod agent_speech;
 mod captions_generate;
 mod captions_panel;
+mod cut_review;
+mod transcript_panel;
 #[cfg(test)]
 mod gizmo_tests;
 mod layer_commands;
@@ -164,6 +166,7 @@ mod timeline_surface;
 #[cfg(test)]
 mod timeline_tests;
 mod transcription;
+mod dialogue;
 mod transcripts;
 mod updates;
 mod whats_new_sheet;

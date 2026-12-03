@@ -1,6 +1,10 @@
-import { expect, test } from "bun:test";
+import { describe, expect, test } from "bun:test";
+import type { ReviewCut } from "./contract";
 import {
   activity,
+  cutGroups,
+  cutLabel,
+  cutSummary,
   breakable,
   durationLabel,
   entries,
@@ -436,4 +440,29 @@ test("calls a turn left unfinished (continued, no endedAt) never read as failed 
   if (skewed.kind !== "tools") throw new Error("skewed");
   expect(skewed.details[0]!.span).toBe("");
   expect(skewed.meta).toBe("");
+});
+
+describe("Review Cuts groups", () => {
+  const cut = (id: string, kind: ReviewCut["kind"], time: number, length: number, extra: Partial<ReviewCut> = {}): ReviewCut => ({
+    id, kind, time, length, reason: "", words: "", check: null, layerId: "v", ...extra,
+  });
+  test("checks come first; the rest group by kind with what they removed", () => {
+    const { needs, safe } = cutGroups([
+      cut("c3", "pause", 9, 1.24),
+      cut("c1", "pause", 2, 0.8),
+      cut("c2", "retake", 5, 1.5, { check: "unsure", words: "we went" }),
+      cut("c4", "filler", 7, 0.3, { words: "um" }),
+      cut("c5", "filler", 8, 0.25, { words: "uh" }),
+    ]);
+    expect(needs.map((c) => c.id)).toEqual(["c2"]);
+    expect(safe.map((g) => [g.kind, g.cuts.map((c) => c.id), g.summary])).toEqual([
+      ["pause", ["c1", "c3"], "Removed 2 pauses · 2.0 s"],
+      ["filler", ["c4", "c5"], "Removed 2 fillers · 0.6 s"],
+    ]);
+  });
+  test("a cut reads as its words, or its kind and length", () => {
+    expect(cutLabel(cut("a", "filler", 0, 0.3, { words: "um" }))).toBe("“um”");
+    expect(cutLabel(cut("b", "pause", 0, 1.26))).toBe("Pause · 1.3 s");
+    expect(cutSummary("retake", [cut("c", "retake", 0, 1)])).toBe("Removed 1 restart · 1.0 s");
+  });
 });

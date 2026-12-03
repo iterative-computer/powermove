@@ -246,6 +246,25 @@ pub trait Speech: Send + Sync {
     /// transcribes, then `{status:"done", command}` with the `add_captions`
     /// command the session applies in its own transaction.
     fn captions(&self, snapshot: &FrozenProject, args: &Value, owner: u32) -> Result<Value>;
+    /// The word spans (composition seconds) of a finished transcript of what
+    /// layer `layer` of `composition` (None: the open one) plays now, for the
+    /// cut gate to measure; None when none is ready.
+    fn words(
+        &self,
+        _snapshot: &FrozenProject,
+        _composition: Option<&str>,
+        _layer: &str,
+    ) -> Option<Vec<(f64, f64)>> {
+        None
+    }
+    /// The cut gate on `edit_video` cut's arguments: `{ranges, snapped,
+    /// held}` with every edge that would split a sounding word (or speech no
+    /// word explains) moved onto measured quiet, at most 0.12 s, or its
+    /// range held back with the measurement. None when the clip's sound and
+    /// words aren't known: the cut then removes exactly the ranges asked.
+    fn gate_cut(&self, _snapshot: &FrozenProject, _args: &Value) -> Option<Value> {
+        None
+    }
 }
 /// Reads the durable agent thread archive, whose format the app owns.
 pub trait ThreadArchive: Send + Sync {

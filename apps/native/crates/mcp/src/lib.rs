@@ -12,6 +12,7 @@ mod vector_commands;
 pub mod coedit;
 pub mod completion;
 pub mod creative;
+pub mod cut_review;
 pub mod effect;
 pub mod effect_lab;
 pub mod export_jobs;

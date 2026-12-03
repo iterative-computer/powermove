@@ -889,6 +889,13 @@ impl Backend {
                 }
             }
         }
+        // The cuts still waiting for review, for the Review Cuts card.
+        if let Some(published) = self.published() {
+            let review = crate::cut_review::review(&published);
+            if !review.is_null() {
+                snapshot["cutReview"] = review;
+            }
+        }
         let session = panel.session(active).map_err(|e| format!("{e:?}"))?;
         let (connection, reason) = self.native.agent_link.connection(provider);
         let signed_out = connection == "unavailable" && self.native.agent_link.signed_out(provider);
@@ -1050,7 +1057,7 @@ impl Backend {
         let accounts = self.account_rows();
         let speech = crate::speech::status();
         let mut speech_rows = speech.as_ref().map(crate::speech::rows).unwrap_or_default();
-        for id in ["speech.language", "speech.onImport"] {
+        for id in ["speech.language", "speech.onImport", "speech.cloud"] {
             if let Some(row) = speech_rows.iter_mut().find(|row| row["id"] == id) {
                 let fields = self.fields(&json!([id]))?;
                 row["binding"] = fields[id].clone();
@@ -2434,6 +2441,18 @@ impl Backend {
                             .platform
                             .push(("agent.attach".into(), Value::Null));
                         link.touch();
+                        return Ok(NativeCommand::Value(self.agent_snapshot()?));
+                    }
+                    if matches!(
+                        action["type"].as_str(),
+                        Some("cutOpen" | "cutPlay" | "cutKeep" | "cutRestore")
+                    ) {
+                        // Review Cuts: the window acts on the open project
+                        // (the playhead, playback, one kernel write).
+                        drop(state);
+                        self.native
+                            .platform
+                            .push(("agent.cut".into(), action.clone()));
                         return Ok(NativeCommand::Value(self.agent_snapshot()?));
                     }
                     if action["type"] == "openMedia" {

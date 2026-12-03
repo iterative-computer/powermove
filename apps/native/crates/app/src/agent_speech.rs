@@ -408,9 +408,401 @@ impl AgentSpeech {
             .and_then(|s| s.model_for(words))
             .is_some()
     }
+    /// The transcription job of `path`'s source `start`–`end`: one already
+    /// asked for with the same file, span, language and model, else a new
+    /// one. A word-timed transcript of the whole file is completed by
+    /// dialogue perception (its holes read again) before it answers.
+    fn job(
+        &self,
+        path: &std::path::Path,
+        start: Option<f64>,
+        end: Option<f64>,
+        language: Option<String>,
+        word_timed: bool,
+    ) -> (String, Arc<TranscriptJob>) {
+        let model = transcription::store()
+            .and_then(|s| s.model_for(word_timed))
+            .map(|(m, _)| m.id)
+            .unwrap_or_default();
+        let key = format!("{}|{start:?}|{end:?}|{language:?}|{model}", path.display());
+        let mut jobs = self.transcripts.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(found) = jobs.iter().find(|h| h.key == key) {
+            return (key, found.job.clone());
+        }
+        let request = transcription::Request {
+            path: path.to_path_buf(),
+            start,
+            end,
+            language: language.clone(),
+            word_timestamps: word_timed,
+            background: None,
+        };
+        let (file, profile) = (path.to_path_buf(), self.profile.clone());
+        let whole = word_timed && start.is_none() && end.is_none();
+        // From the clip's cached transcript when it has one, or the job of
+        // it already running (transcribe on import).
+        let transcripts = crate::transcripts::shared(&self.profile);
+        let job = Job::start(0, move |job| {
+            let progress = job.clone();
+            let transcript =
+                transcripts.transcribe(request, job.cancel.clone(), move |p| progress.report(p))?;
+            Ok(if whole {
+                crate::dialogue::complete(&file, &profile, transcript, language, job.cancel.clone())
+            } else {
+                transcript
+            })
+        });
+        jobs.push(Heard {
+            key: key.clone(),
+            path: path.to_path_buf(),
+            start,
+            end,
+            job: job.clone(),
+        });
+        if jobs.len() > 8 {
+            jobs.remove(0);
+        }
+        (key, job)
+    }
+}
+type FileReading = (Arc<crate::dialogue::Reading>, Arc<crate::dialogue::Sound>);
+/// One side of a join: the file's words and sound at `edge` (source seconds).
+fn side<'a>(
+    readings: &'a HashMap<PathBuf, FileReading>,
+    path: &PathBuf,
+    rate: f64,
+    edge: f64,
+) -> pm_transcribe::perception::Side<'a> {
+    let (reading, sound) = &readings[path];
+    pm_transcribe::perception::Side {
+        words: &reading.words,
+        levels: &sound.levels,
+        room: &sound.room,
+        quiet: &sound.quiet,
+        edge,
+        rate,
+    }
+}
+/// Dialogue perception: `transcribe_media` with `perceive` and the cut gate.
+impl AgentSpeech {
+    /// The words of a finished, word-timed transcript of the whole file, or
+    /// `transcribing` while it runs (it starts if nobody asked for it yet).
+    fn heard_whole(
+        &self,
+        path: &std::path::Path,
+        language: Option<String>,
+        args: &Value,
+    ) -> Result<std::result::Result<Arc<crate::dialogue::Reading>, Value>> {
+        let (key, job) = self.job(path, None, None, language.clone(), true);
+        match job.wait(wait_limit(args, TRANSCRIBE_WAIT)) {
+            None => Ok(Err(
+                json!({"status":"transcribing","progress":job.progress(),
+                "note":"Transcription is still running in Powermove. Call again with the same arguments; it keeps going in the meantime."}),
+            )),
+            Some(Err(failure)) => {
+                self.transcripts
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .retain(|h| h.key != key);
+                Err(failed(failure, "read the dialogue"))
+            }
+            Some(Ok(transcript)) => crate::dialogue::reading(
+                path,
+                &self.profile,
+                &transcript,
+                language,
+                Arc::default(),
+                None,
+            )
+            .map(Ok)
+            .map_err(Error::invalid),
+        }
+    }
+    /// `perceive: "dialogue"`: what an asset's (or a clip's) recording holds
+    /// around its words.
+    fn dialogue(&self, frozen: &FrozenProject, args: &Value) -> Result<Value> {
+        if !Self::ready(true) {
+            return Err(model_required("read the dialogue"));
+        }
+        let started = std::time::Instant::now();
+        let published = self.published(frozen)?;
+        let (asset, clip, layer) = match args["layerId"].as_str().filter(|s| !s.is_empty()) {
+            Some(id) => {
+                let (_, comp) =
+                    captions_generate::composition(&published, args["compositionId"].as_str())
+                        .ok_or_else(|| Error::invalid("No such composition."))?;
+                let target = captions_generate::targets(&comp, &[id.into()])
+                    .pop()
+                    .ok_or_else(|| {
+                        Error::invalid(
+                            "Choose an audio or video layer with media from get_project_state.",
+                        )
+                    })?;
+                let (trim, speed) = target.linear.ok_or_else(|| {
+                    Error::invalid("This clip's timing is remapped or animated: read its asset instead (times are then source seconds).")
+                })?;
+                let clip = crate::dialogue::Linear {
+                    from: target.from,
+                    dur: target.dur,
+                    trim,
+                    speed,
+                };
+                (target.asset, Some(clip), Some(id.to_owned()))
+            }
+            None => (
+                args["assetId"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| Error::invalid("Supply assetId or layerId."))?
+                    .to_owned(),
+                None,
+                None,
+            ),
+        };
+        let path = captions_generate::originals(&published, &self.profile)
+            .remove(&asset)
+            .ok_or_else(|| Error::invalid("This media's original is offline. Relink it first."))?;
+        let language = args["language"].as_str().map(str::to_owned);
+        let reading = match self.heard_whole(&path, language, args)? {
+            Ok(r) => r,
+            Err(waiting) => return Ok(waiting),
+        };
+        let mut out = match clip {
+            Some(c) => crate::dialogue::in_composition(&reading.value, c),
+            None => reading.value.clone(),
+        };
+        out["asset"] = json!({"id": asset});
+        out["layer"] = json!(layer);
+        out["timeBase"] = json!(if clip.is_some() {
+            "composition"
+        } else {
+            "source"
+        });
+        out["readMs"] = json!(started.elapsed().as_millis() as u64);
+        Ok(out)
+    }
+    /// `perceive: "joins"`: every join of a composition's clips, as heard.
+    fn joins(&self, frozen: &FrozenProject, args: &Value) -> Result<Value> {
+        use pm_transcribe::perception as p;
+        if !Self::ready(true) {
+            return Err(model_required("read the joins"));
+        }
+        let started = std::time::Instant::now();
+        let published = self.published(frozen)?;
+        let (comp_id, comp) =
+            captions_generate::composition(&published, args["compositionId"].as_str())
+                .ok_or_else(|| Error::invalid("No such composition."))?;
+        let fps = comp["fps"].as_f64().filter(|f| *f > 0.).unwrap_or(30.);
+        let layers = comp["layers"].as_array().cloned().unwrap_or_default();
+        let ids: Vec<String> = layers
+            .iter()
+            .filter(|l| l["enabled"] != false && l["hidden"] != true)
+            .filter_map(|l| l["id"].as_str().map(str::to_owned))
+            .collect();
+        let originals = captions_generate::originals(&published, &self.profile);
+        let pieces: Vec<_> = captions_generate::targets(&comp, &ids)
+            .into_iter()
+            .filter_map(|t| {
+                let (trim, speed) = t.linear?;
+                let path = originals.get(&t.asset)?.clone();
+                let layer = &layers[t.index];
+                Some((
+                    layer["id"].as_str().unwrap_or_default().to_owned(),
+                    layer["type"] == "video",
+                    crate::dialogue::Linear {
+                        from: t.from,
+                        dur: t.dur,
+                        trim,
+                        speed,
+                    },
+                    path,
+                ))
+            })
+            .collect();
+        // Where one clip ends and another begins (within half a frame); a
+        // linked picture and sound cut together count once.
+        let mut pairs = vec![];
+        let mut seen = std::collections::HashSet::new();
+        for a in &pieces {
+            for b in &pieces {
+                let end = a.2.from + a.2.dur;
+                if a.0 == b.0 || (b.2.from - end).abs() > 0.5 / fps {
+                    continue;
+                }
+                let key = (
+                    (end * fps).round() as i64,
+                    a.3.clone(),
+                    b.3.clone(),
+                    (a.2.source(end) * 100.).round() as i64,
+                    (b.2.trim * 100.).round() as i64,
+                );
+                if seen.insert(key) {
+                    pairs.push((a, b));
+                }
+            }
+        }
+        pairs.sort_by(|x, y| x.1.2.from.total_cmp(&y.1.2.from));
+        let mut readings: HashMap<PathBuf, FileReading> = HashMap::new();
+        for (a, b) in &pairs {
+            for path in [&a.3, &b.3] {
+                if readings.contains_key(path) {
+                    continue;
+                }
+                let language = args["language"].as_str().map(str::to_owned);
+                let reading = match self.heard_whole(path, language, args)? {
+                    Ok(r) => r,
+                    Err(waiting) => return Ok(waiting),
+                };
+                let sound = crate::dialogue::sound(path, &self.profile).map_err(Error::invalid)?;
+                readings.insert(path.clone(), (reading, sound));
+            }
+        }
+        let joins: Vec<Value> = pairs
+            .iter()
+            .map(|(a, b)| {
+                let at = a.2.from + a.2.dur;
+                let mut join = p::join(
+                    &side(&readings, &a.3, a.2.speed, a.2.source(at)),
+                    &side(&readings, &b.3, b.2.speed, b.2.trim),
+                );
+                join["at"] = json!(round(at));
+                join["outLayer"] = json!(a.0);
+                join["inLayer"] = json!(b.0);
+                join["outSource"] = json!(round(a.2.source(at)));
+                join["inSource"] = json!(round(b.2.trim));
+                if !b.1 {
+                    join["voiceIn"] = Value::Null;
+                }
+                join
+            })
+            .collect();
+        let problems = joins
+            .iter()
+            .filter(|j| j["problems"].as_array().is_some_and(|p| !p.is_empty()))
+            .count();
+        Ok(json!({"composition": comp_id, "joins": joins,
+            "summary": format!("{} joins, {problems} with a problem", joins.len()),
+            "readMs": started.elapsed().as_millis() as u64}))
+    }
+    /// The cut gate (`Speech::gate_cut`).
+    fn gate(&self, frozen: &FrozenProject, args: &Value) -> Option<Value> {
+        use pm_transcribe::{perception as p, pipeline::Word};
+        let published = self.published(frozen).ok()?;
+        let (_, comp) = captions_generate::composition(&published, args["compositionId"].as_str())?;
+        let layer = args["layerId"].as_str()?;
+        let target = captions_generate::targets(&comp, &[layer.into()]).pop()?;
+        let (trim, speed) = target.linear?;
+        let clip = crate::dialogue::Linear {
+            from: target.from,
+            dur: target.dur,
+            trim,
+            speed,
+        };
+        let path = captions_generate::originals(&published, &self.profile).remove(&target.asset)?;
+        // [text, start, end] or [start, end], composition seconds.
+        let given: Vec<Word> = args["words"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|w| {
+                let w = w.as_array()?;
+                let at = w.len().checked_sub(2)?;
+                let (a, b) = (w.get(at)?.as_f64()?, w.get(at + 1)?.as_f64()?);
+                Some(Word {
+                    text: w.first().and_then(Value::as_str).unwrap_or("word").into(),
+                    start: clip.source(a),
+                    end: clip.source(b),
+                    confidence: None,
+                })
+            })
+            .collect();
+        let words = if !given.is_empty() {
+            given
+        } else if let Some(r) = crate::dialogue::kept_reading(&path, &self.profile) {
+            r.words.clone()
+        } else {
+            pm_mcp::services::Speech::words(self, frozen, args["compositionId"].as_str(), layer)?
+                .into_iter()
+                .map(|(a, b)| Word {
+                    text: "word".into(),
+                    start: clip.source(a),
+                    end: clip.source(b),
+                    confidence: None,
+                })
+                .collect()
+        };
+        if words.is_empty() {
+            return None;
+        }
+        let sound = crate::dialogue::sound(&path, &self.profile).ok()?;
+        let fps = comp["fps"].as_f64().filter(|f| *f > 0.).unwrap_or(30.);
+        let source = |t: f64| clip.source(t);
+        let gate = p::Clip {
+            words: &words,
+            levels: &sound.levels,
+            quiet: &sound.quiet,
+            sound_db: sound.room.sound_db,
+            source: &source,
+            from: clip.from,
+            end: clip.from + clip.dur,
+            fps,
+        };
+        let (mut kept, mut snapped, mut held) = (vec![], vec![], vec![]);
+        for r in args["ranges"].as_array().into_iter().flatten() {
+            let Some(r) = r.as_array() else { continue };
+            let at = r.len().saturating_sub(2);
+            let (Some(a), Some(b)) = (
+                r.get(at).and_then(Value::as_f64),
+                r.get(at + 1).and_then(Value::as_f64),
+            ) else {
+                continue;
+            };
+            let mut range = [a, b];
+            let mut hold = None;
+            for (side, edge) in [("start", 0), ("end", 1)] {
+                match p::place_edge(&gate, range[edge]) {
+                    p::Placed::Kept => {}
+                    p::Placed::Snapped { to, word } => {
+                        snapped.push(json!({"range":[round(a), round(b)],"edge":side,"from":round(range[edge]),"to":to,
+                            "note":format!("{side} moved {:.2} s onto quiet, off {word}", (to - range[edge]).abs())}));
+                        range[edge] = to;
+                    }
+                    p::Placed::Held {
+                        word,
+                        db,
+                        quiet_before,
+                        quiet_after,
+                    } => {
+                        hold = Some(
+                            json!({"range":[round(a), round(b)],"edge":side,"at":round(range[edge]),
+                            "sounding":word,"db":db,"quietBefore":quiet_before,"quietAfter":quiet_after,
+                            "note":format!("The {side} edge at {:.3} s would cut into {word} ({db:.1} dBFS) and no quiet is within 0.12 s. Move it to the quiet before or after, or keep this range.", range[edge])}),
+                        );
+                        break;
+                    }
+                }
+            }
+            if let Some(h) = hold {
+                held.push(h);
+            } else if range[1] - range[0] >= 1. / fps - 1e-6 {
+                kept.push(json!([range[0], range[1]]));
+            }
+        }
+        Some(json!({"ranges": kept, "snapped": snapped, "held": held}))
+    }
 }
 impl pm_mcp::services::Speech for AgentSpeech {
     fn transcribe(&self, frozen: &FrozenProject, args: &Value) -> Result<Value> {
+        match args["perceive"].as_str() {
+            Some("dialogue") => return self.dialogue(frozen, args),
+            Some("joins") => return self.joins(frozen, args),
+            Some(other) => {
+                return Err(Error::invalid(format!(
+                    "perceive is dialogue or joins, not {other}."
+                )));
+            }
+            None => {}
+        }
         let window = source_window(args)?;
         if !Self::ready(false) {
             return Err(model_required("transcribe speech"));
@@ -466,43 +858,7 @@ impl pm_mcp::services::Speech for AgentSpeech {
         // Word times run on a model that times each word when one is
         // installed, whatever model is active.
         let word_timed = args["format"] == "words" && Self::ready(true);
-        let model = transcription::store()
-            .and_then(|s| s.model_for(word_timed))
-            .map(|(m, _)| m.id)
-            .unwrap_or_default();
-        let key = format!("{}|{start:?}|{end:?}|{language:?}|{model}", path.display());
-        let job = {
-            let mut jobs = self.transcripts.lock().unwrap_or_else(|e| e.into_inner());
-            let found = jobs.iter().find(|h| h.key == key).map(|h| h.job.clone());
-            found.unwrap_or_else(|| {
-                let request = transcription::Request {
-                    path: path.clone(),
-                    start,
-                    end,
-                    language,
-                    word_timestamps: word_timed,
-                    background: None,
-                };
-                // From the clip's cached transcript when it has one, or the
-                // job of it already running (transcribe on import).
-                let transcripts = crate::transcripts::shared(&self.profile);
-                let job = Job::start(0, move |job| {
-                    let progress = job.clone();
-                    transcripts.transcribe(request, job.cancel.clone(), move |p| progress.report(p))
-                });
-                jobs.push(Heard {
-                    key: key.clone(),
-                    path: path.clone(),
-                    start,
-                    end,
-                    job: job.clone(),
-                });
-                if jobs.len() > 8 {
-                    jobs.remove(0);
-                }
-                job
-            })
-        };
+        let (key, job) = self.job(&path, start, end, language, word_timed);
         let header = json!({"asset":{"id":asset,"name":name},"layer":layer});
         match job.wait(wait_limit(args, TRANSCRIBE_WAIT)) {
             None => Ok(
@@ -523,6 +879,48 @@ impl pm_mcp::services::Speech for AgentSpeech {
                 Err(failed(failure, "transcribe speech"))
             }
         }
+    }
+    fn words(
+        &self,
+        frozen: &FrozenProject,
+        composition: Option<&str>,
+        layer: &str,
+    ) -> Option<Vec<(f64, f64)>> {
+        let published = self.published(frozen).ok()?;
+        let (id, comp) = captions_generate::composition(&published, composition)?;
+        let mut target = captions_generate::targets(&comp, &[layer.into()]).pop()?;
+        target.comp = Some(id);
+        let clip = captions_generate::clip_timing(&published, &target).ok()?;
+        let path = captions_generate::originals(&published, &self.profile).remove(&target.asset)?;
+        let [a, b] = clip.visible_source_range();
+        let heard: Vec<_> = self
+            .transcripts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .rev()
+            .filter(|h| {
+                h.path == path
+                    && h.start.unwrap_or(0.) <= a + 1e-3
+                    && h.end.is_none_or(|end| end >= b - 1e-3)
+            })
+            .map(|h| h.job.clone())
+            .collect();
+        let transcript = heard
+            .into_iter()
+            .filter_map(|job| job.wait(Duration::ZERO)?.ok())
+            .find(|t| t.timing == "word")?;
+        Some(
+            transcript
+                .segments
+                .iter()
+                .flat_map(|s| &s.words)
+                .filter_map(|w| to_composition(&clip, w.start, w.end))
+                .collect(),
+        )
+    }
+    fn gate_cut(&self, frozen: &FrozenProject, args: &Value) -> Option<Value> {
+        self.gate(frozen, args)
     }
     fn captions(&self, frozen: &FrozenProject, args: &Value, owner: u32) -> Result<Value> {
         let wait = |id: &str, job: &Arc<CaptionJob>, started: &Value| -> Result<Value> {

@@ -1535,12 +1535,46 @@ impl McpSession {
                     None
                 };
                 let video = if name == "edit_video" {
-                    Some(crate::video::plan(
+                    // The cut gate: no edge splits a sounding word. Its
+                    // ranges replace the call's.
+                    let gate = (args["operation"] == "cut")
+                        .then(|| host.speech.clone()?.gate_cut(&host.freeze(&id).ok()?, args))
+                        .flatten();
+                    if let Some(gate) = &gate
+                        && gate["ranges"].as_array().is_some_and(|r| r.is_empty())
+                    {
+                        return Err(Error::invalid(format!(
+                            "Nothing was cut: every range has an edge in a sounding word with no quiet within 0.12 s. held: {}",
+                            gate["held"]
+                        )));
+                    }
+                    // Without the gate a cut removes exactly the ranges asked
+                    // (PM-768: the app's transcript words once grew cuts).
+                    let cut = gate.as_ref().map(|gate| {
+                        let mut with = args.clone();
+                        with["ranges"] = gate["ranges"].clone();
+                        // Each gated range keeps its note (kind, reason,
+                        // words) for the cut's record.
+                        if let Some(notes) = crate::cut_review::realign(args, &gate["ranges"]) {
+                            with["notes"] = notes;
+                        }
+                        with["words"] = json!([]);
+                        with
+                    });
+                    let mut plan = crate::video::plan(
                         &p,
                         &id,
-                        args,
+                        cut.as_ref().unwrap_or(args),
                         host.media_registry.as_deref(),
-                    )?)
+                    )?;
+                    if let Some(gate) = gate {
+                        for key in ["snapped", "held"] {
+                            if gate[key].as_array().is_some_and(|a| !a.is_empty()) {
+                                plan.clip[key] = gate[key].clone();
+                            }
+                        }
+                    }
+                    Some(plan)
                 } else {
                     None
                 };

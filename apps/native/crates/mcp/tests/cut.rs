@@ -226,6 +226,84 @@ fn a_cut_is_exact_and_given_words_are_kept() {
     assert_eq!(given["clip"]["cut"], json!([[0.6, 1]]));
 }
 
+/// A speech service whose sound and words the cut gate measured: the
+/// edge at 2.0 s sits in a sounding word with quiet 0.1 s on, and the range
+/// starting at 5.0 s can't be placed.
+struct Gated;
+impl Speech for Gated {
+    fn transcribe(&self, _: &FrozenProject, _: &Value) -> Result<Value> {
+        unreachable!()
+    }
+    fn captions(&self, _: &FrozenProject, _: &Value, _: u32) -> Result<Value> {
+        unreachable!()
+    }
+    fn words(&self, _: &FrozenProject, _: Option<&str>, _: &str) -> Option<Vec<(f64, f64)>> {
+        // The gate supersedes the transcript word guard.
+        Some(vec![(2.4, 2.9)])
+    }
+    fn gate_cut(&self, _: &FrozenProject, args: &Value) -> Option<Value> {
+        assert_eq!(args["ranges"], json!([[2.0, 3.0], [5.0, 6.0]]));
+        Some(json!({"ranges": [[2.1, 3.0]],
+            "snapped": [{"range": [2.0, 3.0], "edge": "start", "from": 2.0, "to": 2.1, "note": "start moved 0.10 s onto quiet"}],
+            "held": [{"range": [5.0, 6.0], "edge": "start", "at": 5.0, "sounding": "“word”", "db": -18.0,
+                      "quietBefore": 4.5, "quietAfter": null, "note": "held"}]}))
+    }
+}
+
+/// The cut gate: a cut applies the ranges the gate placed (an edge moved
+/// onto quiet), leaves out a held range and reports both; when every range
+/// is held nothing is cut and the error carries the measurements.
+#[test]
+fn the_cut_gate_moves_edges_onto_quiet_and_holds_what_it_cannot_place() {
+    let f = Fixture::new();
+    f.host.lock().unwrap().speech = Some(Arc::new(Gated));
+    let mut s = f.session();
+    f.clip(&mut s, 0., 10.);
+    let result = ok(s.call(
+        "edit_video",
+        json!({"operation":"cut","layerId":"clip","ranges":[[2.0, 3.0], [5.0, 6.0]]}),
+    ));
+    assert_eq!(result["clip"]["cut"], json!([[2.1, 3]]), "{result}");
+    assert_eq!(result["clip"]["wordsChecked"], 0, "{result}");
+    assert_eq!(result["clip"]["snapped"][0]["to"], 2.1, "{result}");
+    assert_eq!(
+        result["clip"]["held"][0]["range"],
+        json!([5, 6]),
+        "{result}"
+    );
+}
+
+/// Every range held: nothing is cut, and the refusal says why.
+struct AllHeld;
+impl Speech for AllHeld {
+    fn transcribe(&self, _: &FrozenProject, _: &Value) -> Result<Value> {
+        unreachable!()
+    }
+    fn captions(&self, _: &FrozenProject, _: &Value, _: u32) -> Result<Value> {
+        unreachable!()
+    }
+    fn gate_cut(&self, _: &FrozenProject, _: &Value) -> Option<Value> {
+        Some(
+            json!({"ranges": [], "snapped": [], "held": [{"range": [5.0, 6.0], "sounding": "“word”"}]}),
+        )
+    }
+}
+#[test]
+fn a_cut_whose_every_range_is_held_cuts_nothing() {
+    let f = Fixture::new();
+    f.host.lock().unwrap().speech = Some(Arc::new(AllHeld));
+    let mut s = f.session();
+    f.clip(&mut s, 0., 10.);
+    let before = f.layer("clip");
+    let refused = s.call(
+        "edit_video",
+        json!({"operation":"cut","layerId":"clip","ranges":[[5.0, 6.0]]}),
+    );
+    assert_eq!(refused["isError"], true, "{refused}");
+    assert!(refused.to_string().contains("Nothing was cut"), "{refused}");
+    assert_eq!(f.layer("clip"), before);
+}
+
 fn ids_of(f: &Fixture, kind: &str) -> Vec<Value> {
     f.read()["layers"]
         .as_array()

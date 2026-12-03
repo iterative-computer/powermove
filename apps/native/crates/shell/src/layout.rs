@@ -2669,6 +2669,7 @@ pub fn empty_state(
         "scopes" => ("No Picture", "Open a composition to see its scopes.", None),
         "mixer" => ("No Audio", "No audio in this composition.", None),
         "captions" => ("No Captions", "Open a project to see its captions.", None),
+        "transcript" => ("No Transcript", "Open a project to read what its clips say.", None),
         _ => ("Nothing Here", "This panel has nothing to show yet.", None),
     }
 }
@@ -2753,6 +2754,7 @@ fn builtin_title(id: &str) -> &str {
         "scopes" => "Scopes",
         "mixer" => "Mixer",
         "captions" => "Captions",
+        "transcript" => "Transcript",
         "workspaces" => "Workspaces",
         _ => id,
     }
@@ -2768,7 +2770,7 @@ pub fn stacks(id: &str) -> bool {
     id != VIEWER
 }
 /// Every built-in panel, in Window ▸ Panels order.
-pub const PANELS: [&str; 18] = [
+pub const PANELS: [&str; 19] = [
     "assets",
     "layer-effects",
     "viewer",
@@ -2785,6 +2787,7 @@ pub const PANELS: [&str; 18] = [
     "scopes",
     "mixer",
     "captions",
+    "transcript",
     "workspaces",
     // Docked when pinned from its popover (agent-panel.md §1).
     "agent",

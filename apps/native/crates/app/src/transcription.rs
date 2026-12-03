@@ -7,7 +7,7 @@
 use pm_transcribe::{
     pipeline::{self, Audio, Recognizer, Segment, Timing},
     runtime::{Model, RunResult, Runtime},
-    store::{Store, catalog},
+    store::{Store, catalog_with_aligner},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -24,9 +24,13 @@ pub fn install(profile: &Path) {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
         let root = profile.join("models").join("transcription");
-        match Store::open(&root, catalog(), Arc::new(pm_builtins::speech::changed)) {
+        match Store::open(&root, catalog_with_aligner(), Arc::new(pm_builtins::speech::changed)) {
             // Models Handy or Hex already downloaded are offered too.
-            Ok(store) => pm_builtins::speech::install(store.finding(speech_places())),
+            Ok(store) => {
+                pm_builtins::speech::install(store.finding(speech_places()));
+                // Settings shows whether a cloud key is saved; the Keychain is read on a worker.
+                std::thread::spawn(refresh_cloud_key);
+            }
             Err(e) => eprintln!("[transcription] models unavailable: {e}"),
         }
     });
@@ -163,6 +167,8 @@ struct Job {
     request: Request,
     model: pm_transcribe::store::Model,
     file: PathBuf,
+    /// The word-timing aligner's weights, when it is downloaded.
+    aligner: Option<PathBuf>,
     language: Option<String>,
     cancel: Arc<AtomicBool>,
     progress: Box<dyn FnMut(f64) + Send>,
@@ -239,13 +245,15 @@ fn run(
         language: tag,
         cancel: job.cancel.clone(),
     };
-    pipeline::transcribe(
+    let aligner = job.aligner.as_deref().and_then(aligner);
+    pipeline::transcribe_aligned(
         &mut recognizer,
         &mut audio,
         span,
         seconds,
         Timing::of(&job.model.timing),
         job.model.lag,
+        aligner.as_deref().map(|a| a as &dyn pipeline::Refine),
         &job.cancel,
         &mut job.progress,
     )
@@ -253,6 +261,28 @@ fn run(
         pipeline::Failure::Cancelled => Failure::Cancelled,
         pipeline::Failure::Audio(m) | pipeline::Failure::Model(m) => Failure::Failed(m),
     })
+}
+/// The aligner, loaded once per process (about 380 MB) and kept; `None`
+/// when its file can't be read, so words keep the model's own times.
+fn aligner(file: &Path) -> Option<Arc<pm_transcribe::align::Aligner>> {
+    static LOADED: Mutex<Option<(PathBuf, Arc<pm_transcribe::align::Aligner>)>> = Mutex::new(None);
+    let mut loaded = LOADED.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((path, aligner)) = loaded.as_ref()
+        && path == file
+    {
+        return Some(aligner.clone());
+    }
+    match pm_transcribe::align::Aligner::load(file) {
+        Ok(a) => {
+            let a = Arc::new(a);
+            *loaded = Some((file.to_owned(), a.clone()));
+            Some(a)
+        }
+        Err(e) => {
+            eprintln!("[transcription] aligner unavailable: {e}");
+            None
+        }
+    }
 }
 struct Engine<'a, 'r> {
     model: &'a mut Model<'r>,
@@ -342,10 +372,107 @@ pub struct Resolved {
     pub dir: PathBuf,
     pub language: Option<String>,
     setting: String,
+    /// The aligner re-times this model's words (it is downloaded).
+    pub aligner: Option<PathBuf>,
+    /// The person's ElevenLabs key: the request goes to the cloud.
+    cloud_key: Option<String>,
+}
+impl Resolved {
+    /// What a transcript of this request is cached under: the model, and
+    /// whether the aligner timed its words (so turning the aligner or the
+    /// cloud on never answers with a transcript made without it).
+    pub fn cache_id(&self) -> String {
+        if self.aligner.is_some() {
+            format!("{}+{}", self.model.id, ALIGNED)
+        } else {
+            self.model.id.clone()
+        }
+    }
+}
+/// The tag aligned transcripts carry beside their model id.
+const ALIGNED: &str = "aligned";
+/// The cloud provider as a model: timed words in every language Scribe hears.
+fn cloud_model() -> pm_transcribe::store::Model {
+    pm_transcribe::store::Model {
+        id: "elevenlabs-scribe-v3".into(),
+        name: pm_transcribe::cloud::SCRIBE_NAME.into(),
+        description: "Cloud transcription with your ElevenLabs key.".into(),
+        family: "cloud".into(),
+        languages: "multi".into(),
+        language_codes: vec![],
+        detects_language: true,
+        timing: "word".into(),
+        speed: 1.,
+        accuracy: 1.,
+        recommended: false,
+        featured: false,
+        word_timestamps: true,
+        lag: None,
+        license: String::new(),
+        files: vec![],
+    }
+}
+/// The ElevenLabs key's Keychain item (this build's own, as provider keys are).
+fn cloud_key_service() -> String {
+    let id = crate::platform::bundle_id().unwrap_or_else(|| "com.powermove.native.dev".into());
+    format!("{id} ElevenLabs")
+}
+fn read_cloud_key() -> Option<String> {
+    use pm_agents::edge::Secrets as _;
+    let bytes = crate::provider_keys::Keychain
+        .read(&cloud_key_service(), "api-key")
+        .ok()
+        .flatten()?;
+    String::from_utf8(bytes).ok().filter(|k| !k.trim().is_empty())
+}
+/// Tells Settings whether a key is saved (masked). Worker only.
+pub fn refresh_cloud_key() {
+    pm_builtins::speech::set_cloud_key(read_cloud_key().map(|k| pm_agents::keys::mask(&k)));
+}
+/// Saves the person's ElevenLabs key. Worker only.
+pub fn save_cloud_key(key: &str) -> Result<(), String> {
+    use pm_agents::edge::Secrets as _;
+    let key = key.trim();
+    if key.len() < 8 || key.contains(char::is_whitespace) {
+        return Err("That doesn’t look like an ElevenLabs API key.".into());
+    }
+    crate::provider_keys::Keychain.write(&cloud_key_service(), "api-key", key.as_bytes())?;
+    refresh_cloud_key();
+    Ok(())
+}
+/// Forgets the key; cloud transcription turns off with it. Worker only.
+pub fn remove_cloud_key() -> Result<(), String> {
+    use pm_agents::edge::Secrets as _;
+    crate::provider_keys::Keychain.delete(&cloud_key_service(), "api-key")?;
+    if let Some(store) = store() {
+        store.set_cloud(false)?;
+    }
+    refresh_cloud_key();
+    Ok(())
 }
 pub fn resolve(word_timestamps: bool, language: Option<&str>) -> Result<Resolved, Failure> {
     let store = store()
         .ok_or_else(|| Failure::ModelMissing("Transcription isn’t available here.".into()))?;
+    if store.cloud() {
+        let key = read_cloud_key().ok_or_else(|| {
+            Failure::ModelMissing(
+                "Add your ElevenLabs API key in Settings › Transcription, or turn Transcribe in the Cloud off.".into(),
+            )
+        })?;
+        let setting = store.language();
+        let language = language
+            .or(Some(&setting))
+            .filter(|l| *l != "auto")
+            .map(str::to_owned);
+        return Ok(Resolved {
+            model: cloud_model(),
+            dir: PathBuf::new(),
+            language,
+            setting,
+            aligner: None,
+            cloud_key: Some(key),
+        });
+    }
     let Some((model, dir)) = store.model_for(word_timestamps) else {
         let message = if word_timestamps && store.active().is_some() {
             "Captions need a speech model that times each word in the spoken language."
@@ -361,6 +488,8 @@ pub fn resolve(word_timestamps: bool, language: Option<&str>) -> Result<Resolved
         dir,
         language,
         setting,
+        aligner: store.aligner_file(),
+        cloud_key: None,
     })
 }
 /// The worker's QoS class for the job it starts: utility for a background
@@ -419,12 +548,19 @@ pub fn transcribe(
             "Transcription needs an absolute path to a media file.".into(),
         ));
     }
+    let resolved = resolve(request.word_timestamps, request.language.as_deref())?;
+    let model_id = resolved.cache_id();
     let Resolved {
         model,
         dir,
         language,
         setting,
-    } = resolve(request.word_timestamps, request.language.as_deref())?;
+        aligner,
+        cloud_key,
+    } = resolved;
+    if let Some(key) = cloud_key {
+        return transcribe_in_cloud(request, &key, language, model_id, &cancel, progress);
+    }
     let requested = request.language.clone();
     let file = dir.join(&model.files[0].name);
     let (reply, answer) = mpsc::channel();
@@ -435,6 +571,7 @@ pub fn transcribe(
             request,
             model: model.clone(),
             file,
+            aligner,
             language,
             cancel,
             progress: Box::new(progress),
@@ -451,10 +588,71 @@ pub fn transcribe(
             &setting,
             heard.language.as_deref(),
         ),
-        model_id: model.id.clone(),
+        model_id,
         duration: heard.duration,
         segments: heard.segments,
         timing: model.timing.clone(),
+    })
+}
+
+/// Sends the request's audio to ElevenLabs Scribe with the person's key
+/// (Transcribe in the Cloud is on). The span is decoded here, as for a local
+/// model, and the words come back in source seconds.
+fn transcribe_in_cloud(
+    request: Request,
+    key: &str,
+    language: Option<String>,
+    model_id: String,
+    cancel: &AtomicBool,
+    mut progress: impl FnMut(f64),
+) -> Result<Transcript, Failure> {
+    let span = pipeline::padded_span(request.start, request.end);
+    let end = span.end.unwrap_or(f64::INFINITY);
+    let samples = listen(&request.path, &[(span.start, end)])
+        .map_err(Failure::Failed)?
+        .ok_or_else(|| Failure::Failed(NO_AUDIO.into()))?;
+    if cancel.load(Ordering::Relaxed) {
+        return Err(Failure::Cancelled);
+    }
+    progress(0.05);
+    let scratch = std::env::temp_dir().join("pm-cloud-transcription");
+    let heard = pm_transcribe::cloud::scribe(
+        pm_transcribe::cloud::SCRIBE_ENDPOINT,
+        key,
+        &samples,
+        language.as_deref(),
+        &scratch,
+        cancel,
+    )
+    .map_err(|e| {
+        if cancel.load(Ordering::Relaxed) {
+            Failure::Cancelled
+        } else {
+            Failure::Failed(e)
+        }
+    })?;
+    let words: Vec<pipeline::Word> = heard
+        .segments
+        .into_iter()
+        .flat_map(|s| s.words)
+        .map(|w| pipeline::Word {
+            start: w.start + span.start,
+            end: w.end + span.start,
+            ..w
+        })
+        .filter(|w| {
+            let mid = (w.start + w.end) / 2.;
+            mid >= span.keep_from && mid < span.keep_to
+        })
+        .collect();
+    progress(1.);
+    let seconds = samples.len() as f64 / pm_transcribe::runtime::SAMPLE_RATE as f64;
+    Ok(Transcript {
+        model_id,
+        language: heard.language.or(language),
+        duration: ((span.start + seconds).min(span.keep_to) - span.keep_from).max(0.),
+        segments: pipeline::words_to_segments(words),
+        timing: "word".into(),
     })
 }
 
