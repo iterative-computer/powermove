@@ -916,13 +916,21 @@
         // original ones when it is cut.
         spans.push(...r.spans);
       }
-      return { removed, cuts, clips, duration, cutIds, snapped, held: placeNow(held, spans) };
+      return withHeld({ removed, cuts, clips, duration, cutIds, snapped, held: placeNow(held, spans) });
+    };
+    // Held ranges are never silent: a count, the seconds kept and a one-line
+    // warning sit at the top of the result (w221: a head cut of 36 s was held
+    // and the call read as success).
+    const withHeld = (r) => {
+      const n = r.held.length;
+      const secs = Number(r.held.reduce((t, h) => t + Math.max(0, (h.range?.[1] ?? 0) - (h.range?.[0] ?? 0)), 0).toFixed(2));
+      return { ok: true, heldCount: n, heldSeconds: secs, ...(n ? { warning: `${n} range${n === 1 ? "" : "s"} held (${secs} s kept, not cut): ${r.held.map((h) => `[${h.range[0]}, ${h.range[1]}]${h.note ? ` ${h.note}` : ""}`).slice(0, 3).join("; ")}. See held for why; cut them on quiet edges or leave them.` } : {}), ...r };
     };
     const cutClip = async (clip, ranges, o, narrow = true) => {
       const fps = call("get_timeline", { limit: 1 }).fps ?? 30;
       const items = noted(ranges, o);
       const keep = (narrow ? unspokenNoted(items, o?.words) : items).filter(({ s, e }) => e - s >= 1 / fps);
-      if (!keep.length) return { removed: 0, cuts: 0, clips: [clip], duration: call("get_timeline", { limit: 1 }).duration ?? 0, cutIds: [], snapped: [], held: [], spans: [] };
+      if (!keep.length) return withHeld({ removed: 0, cuts: 0, clips: [clip], duration: call("get_timeline", { limit: 1 }).duration ?? 0, cutIds: [], snapped: [], held: [], spans: [] });
       const strip = strips().find((x) => x.id === clip);
       const r = video({
         operation: "cut", layerId: clip, ranges: keep.map(({ s, e }) => [s, e]), notes: keep.map(({ note }) => note),
@@ -933,7 +941,7 @@
       // across clips).
       const toSource = (t) => (strip ? Number(((strip.sourceIn ?? 0) + (t - strip.from) * (strip.speed ?? 1)).toFixed(3)) : null);
       const held = (r.held ?? []).map((h) => ({ ...h, source: [toSource(h.range[0]), toSource(h.range[1])], atSource: toSource(h.at) }));
-      return { removed: r.removedSeconds ?? 0, cuts: (r.cut ?? []).length, clips: r.pieceIds ?? [], duration: r.compositionDuration ?? 0, cutIds: r.cutIds ?? [], snapped: r.snapped ?? [], held: placeNow(held, r.cut ?? []), spans: r.cut ?? [] };
+      return withHeld({ removed: r.removedSeconds ?? 0, cuts: (r.cut ?? []).length, clips: r.pieceIds ?? [], duration: r.compositionDuration ?? 0, cutIds: r.cutIds ?? [], snapped: r.snapped ?? [], held: placeNow(held, r.cut ?? []), spans: r.cut ?? [] });
     };
     // Composition times as they are after `spans` (composition seconds before
     // any of them) closed up.

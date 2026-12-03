@@ -357,16 +357,36 @@ pub fn plan(
                 l["from"] = json!(at);
             }
             "trim" => {
-                let start = n(a, "start", 0.)?;
-                let stop = n(a, "end", 0.)?;
-                if stop > comp_dur || stop - start < 1. / fps - 1e-6 {
+                let frame = 1. / fps;
+                let asset = d["asset"].as_str().unwrap_or("");
+                let mut start = n(a, "start", 0.)?;
+                let mut stop = n(a, "end", 0.)?;
+                // Less than a frame past the composition's end or the
+                // media's ends is that end (a duration read from the media
+                // and the clip's rounded end differ by a fraction of a
+                // frame, PM-769): clamped, not refused.
+                if stop > comp_dur && stop - comp_dur < frame {
+                    stop = comp_dur;
+                }
+                if rate > 0. {
+                    let first = from - trim / rate;
+                    if start < first && first - start < frame {
+                        start = first;
+                    }
+                    if let Some(last) = source_dur(asset).map(|d| from + (d - trim) / rate)
+                        && stop > last
+                        && stop - last < frame
+                    {
+                        stop = last;
+                    }
+                }
+                if stop > comp_dur + 1e-9 || stop - start < frame - 1e-6 {
                     return Err(Error::invalid(
                         "Trim must retain at least one frame inside the composition.",
                     ));
                 }
                 let offset = start - from;
                 let source_in = trim + offset * rate;
-                let asset = d["asset"].as_str().unwrap_or("");
                 if source_in < -1e-6
                     || (start < from || stop > end)
                         && source_dur(asset)
@@ -594,7 +614,8 @@ pub(crate) fn timing_hand_edited(l: &Value) -> bool {
 
 /// `ranges` (composition seconds) as the spans a cut of the clip
 /// `[from, end]` removes, and how many range edges fell inside a word.
-/// Every range must lie inside the clip. Ranges under a frame apart merge.
+/// Every range must lie inside the clip (less than a frame past an end is
+/// clamped to it). Ranges under a frame apart merge.
 /// `words` are kept, whole: a range loses every part of it a word covers
 /// (an edge inside a word moves off it, a word inside a range splits it).
 /// A cut never removes anything outside its range, and what it keeps
@@ -626,7 +647,10 @@ pub fn cut_spans(
                 "Each range needs start < end; got [{a}, {b}]."
             )));
         }
-        if a < from - EPS || b > end + EPS {
+        // Less than a frame past either end is the same end, as rounding
+        // leaves it (a composition's 337.905 against a clip ending at
+        // 337.90457): clamped, not refused.
+        if a < from - frame || b > end + frame || a >= end || b <= from {
             return Err(Error::invalid(format!(
                 "Range [{a}, {b}] is outside the clip, which plays from {from} to {end} s in the composition. Give composition-time ranges inside it."
             )));

@@ -636,6 +636,34 @@ fn held_ranges_come_back_in_current_and_source_times() {
     assert_eq!(pair(&h["quietNow"]), (4.9, 5.2));
 }
 
+/// Held ranges are said at the top of the result and in the trace line, so
+/// a held cut never reads as done (w221: a 36 s head cut was held).
+#[test]
+fn held_ranges_are_counted_and_warned_at_the_top_and_in_the_trace() {
+    let f = Fixture::new();
+    f.host.lock().unwrap().speech = Some(Arc::new(Holds));
+    let mut s = f.session();
+    let out = ok(s.call(
+        "run_script",
+        json!({"script": "const r = await pm.timeline.cut(pm.ids.layer(\"clip\"), [[2, 3], [6, 6.5]]);\nreturn { ok: r.ok, heldCount: r.heldCount, heldSeconds: r.heldSeconds, warning: r.warning ?? null };"}),
+    ));
+    let r = &out["value"];
+    assert_eq!(r["ok"], true, "{out}");
+    assert_eq!(r["heldCount"], 1, "{out}");
+    assert_eq!(num(&r["heldSeconds"]), 0.5, "{out}");
+    assert!(r["warning"].as_str().is_some_and(|w| w.contains("1 range held")), "{out}");
+    let traced = out["trace"].as_array().unwrap().iter().any(|t| {
+        t["label"].as_str().is_some_and(|l| l.contains("1 range held, not cut"))
+    });
+    assert!(traced, "{out}");
+    let clean = ok(s.call(
+        "run_script",
+        json!({"script": "const r = await pm.timeline.cut(pm.ids.layer(\"clip\"), [[1, 1.5]]);\nreturn { heldCount: r.heldCount, warning: r.warning ?? null };"}),
+    ));
+    assert_eq!(clean["value"]["heldCount"], 0, "{clean}");
+    assert_eq!(clean["value"]["warning"], Value::Null, "{clean}");
+}
+
 /// A transcript that answers for the asset (source seconds), and an empty
 /// join reading.
 struct Transcript(Value);

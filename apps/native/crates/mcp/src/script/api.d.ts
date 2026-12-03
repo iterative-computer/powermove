@@ -592,6 +592,8 @@ interface SkillInfo { name: string; description: string; source: "stock" | "edit
 /** What a cut removed: seconds, how many ranges, the clip's pieces in order, and the composition's new length. */
 interface CutResult {
   removed: Seconds; cuts: number; clips: LayerId[]; duration: Seconds;
+  /** Held ranges at a glance: how many ranges were not cut and the seconds they keep; `warning` says so in one line whenever any were held. */
+  ok: true; heldCount: number; heldSeconds: Seconds; warning?: string;
   /** The recorded cuts (pm.cuts.list() reads them back). */
   cutIds: CutId[];
   /** Edges moved (at most 0.12 s) onto measured quiet because they would have split a sounding word, or (with `crossfade`) to the lowest point between words said in one breath, on a zero crossing, with a short centred audio crossfade at the join: `dipDb` is that point's level, `belowDb` how far under the speech either side. */
