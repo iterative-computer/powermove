@@ -264,7 +264,7 @@ mod tests {
         learn_in(&profile, "dialogue-pass", "Leave a beat after each answer.").unwrap();
         let text = fs::read_to_string(&path).unwrap();
         assert_eq!(text.matches(PREFERENCES).count(), 1);
-        assert!(text.ends_with("- Keep the laughs, even long ones.\n\n- Leave a beat after each answer.\n"));
+        assert!(text.ends_with("\n- Keep the laughs, even long ones.\n- Leave a beat after each answer.\n"));
         assert_eq!(find_in(Some(&profile), "dialogue-pass").unwrap().source, Source::Edited);
         // The shipped guide is untouched; the others stay stock.
         assert!(!find_in(None, "dialogue-pass").unwrap().text.contains("laughs"));

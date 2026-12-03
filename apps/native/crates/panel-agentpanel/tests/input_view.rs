@@ -329,6 +329,7 @@ fn each_model_offers_its_own_efforts() {
         claude: false,
         resolves: vec![],
         default_efforts: vec![],
+        skills: vec![],
     };
     assert_eq!(catalog.efforts_for("fast"), vec!["", "low"]);
     assert_eq!(catalog.efforts_for("deep"), vec!["", "low", "xhigh"]);
