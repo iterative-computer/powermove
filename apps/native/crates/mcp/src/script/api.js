@@ -697,6 +697,8 @@
         for (const [q0, q1] of Array.isArray(quiet) ? quiet : []) {
           if (w.start < q0 - 1e-3 && w.end > q0 + 1e-3 && w.end <= q1 + 1e-3) w.end = q0;
           else if (w.start >= q0 - 1e-3 && w.start < q1 - 1e-3 && w.end > q1 + 1e-3) w.start = q1;
+          // Over the whole silence (no word holds 0.3 s of it): keep the larger side.
+          else if (w.start < q0 - 1e-3 && w.end > q1 + 1e-3) [w.start, w.end] = q0 - w.start >= w.end - q1 ? [w.start, q0] : [q1, w.end];
         }
       }
       const audioNote = typeof quiet === "string" ? ` The audio could not be measured (${quiet}), so pauses come from word times alone.` : "";
