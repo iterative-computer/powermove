@@ -391,12 +391,14 @@
         const audible = m.kind === "video" || m.kind === "audio";
         const pr = audible ? await parallel("probe_media", { assetId: m.id }) : null;
         const sound = (pr?.audio ?? []).length > 0;
-        const [heard, said] = await Promise.all([
+        const [heard, said, perceived] = await Promise.all([
           sound ? parallel("media_waveform", { assetId: m.id, image: false }).catch(() => null) : Promise.resolve(null),
           sound && o.transcript !== false
             ? (async () => { try { return await pm.media.transcribe({ asset: m.id }); } catch { return null; } })()
             : Promise.resolve(null),
+          sound && o.dialogue ? settled("transcribe_media", { assetId: m.id, perceive: "dialogue" }) : Promise.resolve(null),
         ]);
+        const word = ([text, start, end]) => ({ text, start, end });
         const v = (pr?.video ?? [])[0];
         const a = (pr?.audio ?? [])[0];
         let shots = [];
@@ -411,6 +413,7 @@
           video: v ? { width: w, height: h, fps: v.fps ?? 0, orientation: w > h ? "landscape" : w < h ? "portrait" : "square", rotation, codec: v.codec ?? "", alpha: !!v.alpha, color: encoding(v) } : null,
           audio: a ? { channels: a.channels ?? 0, sampleRate: a.sampleRate ?? 0, integratedLufs: wv?.integratedLufs ?? null, loudnessRangeLu: wv?.loudnessRangeLu ?? null, peakDb: wv?.peakDb ?? null, clipping: wv?.clipping ?? false, silences: wv?.silences ?? [] } : null,
           transcript: said ? { ...said, segments: said.segments.map((g) => ({ ...g, speaker: null })) } : null,
+          dialogue: perceived ? { ...perceived, words: perceived.words.map(word), holes: perceived.holes.map((h) => ({ ...h, words: h.words.map(word) })) } : null,
           shots,
           thumbnails: shots.map((x) => x.frame),
         };
@@ -635,21 +638,23 @@
         }
       }
       let removed = 0, cuts = 0, duration = call("get_timeline", { limit: 1 }).duration ?? 0;
-      const clips = [];
+      const clips = [], snapped = [], held = [];
       for (const { clip, ranges: mine } of [...byClip.values()].sort((a, b) => b.clip.from - a.clip.from)) {
         let r;
         try {
           r = await pm.timeline.cut(clip.id, mine, o);
         } catch (error) {
-          if (/nothing was cut/.test(String(error))) continue;
+          if (/nothing was cut/i.test(String(error))) continue;
           throw error;
         }
         removed += r.removed;
         cuts += r.cuts;
         duration = r.duration;
         clips.push(...r.clips);
+        snapped.push(...r.snapped);
+        held.push(...r.held);
       }
-      return { removed, cuts, clips, duration };
+      return { removed, cuts, clips, duration, snapped, held };
     };
 
     const grade = async (clips, o) => {
@@ -793,6 +798,7 @@
       const sound = t.strips.filter((x) => x.assetId && x.visible !== false && (x.type === "audio" || x.embeddedAudio)).sort((a, b) => a.from - b.from);
       // Cuts inside words: transcribe in parallel, skip music-only clips, and
       // never silently swallow transcription failures into empty lists.
+      let joins = [];
       if (o.transcript !== false && sound.length) {
         const beds = Array.isArray(safeStateGet("__music_beds")) ? safeStateGet("__music_beds") : [];
         const audioOnlyIds = sound.filter((c) => c.type === "audio").map((c) => c.id);
@@ -813,6 +819,11 @@
             const w = (wordsByAsset.get(c.assetId) ?? []).find((w) => w.start + 0.03 < at && at < w.end - 0.03);
             if (w) add("cut-in-word", `${c.name} ${edge === "out" ? "ends" : "starts"} inside "${w.text}".`, edge === "out" ? c.end : c.from, c.id);
           }
+        }
+        // Every join as heard (pause, edge in a sounding word, voice entry, doubled words).
+        if (speechClips.length) {
+          joins = (await settled("transcribe_media", { perceive: "joins", compositionId: currentCompId() })).joins ?? [];
+          for (const j of joins) if (j.doubled) add("other", `The join at ${j.at.toFixed(2)} s plays "${j.doubled}" on both sides.`, j.at, j.inLayer);
         }
       }
       // Real rendered mix loudness (BS.1770 LUFS, true peak, LRA): never max-of-clips, never swallowed.
@@ -850,6 +861,7 @@
         composition: currentCompId(),
         duration: compDur,
         findings,
+        joins,
         loudness: {
           integratedLufs: mix.integratedLufs,
           deliveryLufs,
@@ -1048,7 +1060,7 @@
           const keep = unspoken(ranges, o?.words).filter(([s, e]) => e - s >= 1 / fps);
           if (!keep.length) return { removed: 0, cuts: 0, clips: [clip], duration: call("get_timeline", { limit: 1 }).duration ?? 0 };
           const r = video({ operation: "cut", layerId: clip, ranges: keep, ...(o?.words ? { words: o.words.map((w) => [w.text, w.start, w.end]) } : {}) });
-          return { removed: r.removedSeconds ?? 0, cuts: (r.cut ?? []).length, clips: r.pieceIds ?? [], duration: r.compositionDuration ?? 0 };
+          return { removed: r.removedSeconds ?? 0, cuts: (r.cut ?? []).length, clips: r.pieceIds ?? [], duration: r.compositionDuration ?? 0, snapped: r.snapped ?? [], held: r.held ?? [] };
         },
         trim: async (clip, e) => {
           const s = strips().find((x) => x.id === clip) ?? fail(`No layer "${clip}".`);

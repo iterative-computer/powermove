@@ -772,6 +772,20 @@ impl Transcripts {
         );
         if let Ok(t) = &answer {
             self.store(&whole, t);
+            // Dialogue perception is read now too, so agents' reads of this
+            // clip answer from its cache (a word-timed transcript only).
+            if t.timing == "word"
+                && let Some(profile) = self.root.parent()
+            {
+                let _ = crate::dialogue::reading(
+                    &item.path,
+                    profile,
+                    t,
+                    None,
+                    flight.cancel.clone(),
+                    Some(self.gate(&flight)),
+                );
+            }
         }
         let yielded =
             matches!(answer, Err(Failure::Cancelled)) && flight.yielded.load(Ordering::Acquire);

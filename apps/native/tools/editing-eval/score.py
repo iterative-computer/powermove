@@ -546,7 +546,9 @@ def score_comp(comps, comp_id, asset_ids, ref: Reference, audio: Audio | None, s
     played_ids = {}
     for p in played:
         played_ids[p.word.i] = played_ids.get(p.word.i, 0) + 1
-    if scope_mode == "span" and pieces:
+    if ":" in scope_mode:  # a selection, in source seconds: "A:B"
+        scope = tuple(float(x) for x in scope_mode.split(":", 1))
+    elif scope_mode == "span" and pieces:
         scope = (min(p.src0 for p in pieces), max(p.src1 for p in pieces))
     else:
         scope = (0.0, duration)
@@ -615,6 +617,9 @@ def score_comp(comps, comp_id, asset_ids, ref: Reference, audio: Audio | None, s
             doubled.append({"timeline": round(b.tl0, 2), "word": fb[0].word.text})
 
     edges, edge_info = edge_flags(pieces, ref, audio, duration)
+    # Cuts outside the scope: an edit asked for "here" changed something elsewhere (only for a selection scope).
+    within = lambda x: scope[0] - 0.2 <= x <= scope[1] + 0.2
+    outside = [round(a.src1, 2) for a, b in joins if ":" in scope_mode and not (within(a.src1) and within(b.src0))]
     kept = sum(p.dur for p in pieces)
     scope_len = scope[1] - scope[0]
     played_src = sum(min(p.src1, scope[1]) - max(p.src0, scope[0]) for p in pieces if p.src1 > scope[0] and p.src0 < scope[1])
@@ -630,7 +635,7 @@ def score_comp(comps, comp_id, asset_ids, ref: Reference, audio: Audio | None, s
         "pacing": {"inside": dist(inside, PACE_INSIDE), "between": dist(between, PACE_BETWEEN), "atJoins": dist(at_joins, PACE_BETWEEN)},
         "doubledAtJoin": len(doubled), "repeatFlags": repeat_flags(played),
         "captions": caption_metrics(comp, played, ref),
-        "pieces": len(pieces), "cuts": len(joins), "keptSeconds": round(kept, 2),
+        "pieces": len(pieces), "cuts": len(joins), "cutsOutsideScope": len(outside), "keptSeconds": round(kept, 2),
         "secondsRemoved": round(max(0.0, scope_len - played_src), 2),
         "shortestPiece": round(min((p.dur for p in pieces), default=0), 3),
         "detail": {"restarts": left["restart"], "offscript": left["offscript"], "edgeInWord": edges, "deadAir": dead,
@@ -666,7 +671,7 @@ def total(comps_scored: list):
         "fillerRecall": round(fr / ft, 3) if ft else None, "fillersLeft": ft - fr,
         "edgeInWord": s("edgeInWord"), "deadAirOver1s": s("deadAirOver1s"), "brokenSentences": s("brokenSentences"),
         "doubledAtJoin": s("doubledAtJoin"), "repeatFlags": sum(len(c["repeatFlags"]) for c in comps_scored),
-        "cuts": s("cuts"), "secondsRemoved": round(s("secondsRemoved"), 2), "keptSeconds": round(s("keptSeconds"), 2),
+        "cuts": s("cuts"), "cutsOutsideScope": s("cutsOutsideScope"), "secondsRemoved": round(s("secondsRemoved"), 2), "keptSeconds": round(s("keptSeconds"), 2),
         "shortestPiece": min((c["shortestPiece"] for c in comps_scored), default=None),
         "paceInsideMedian": _pooled(comps_scored, "inside"), "paceBetweenMedian": _pooled(comps_scored, "between"),
         "captionSyncP90": max((c["syncErrorP90"] for c in caps if c["syncErrorP90"] is not None), default=None),
@@ -699,6 +704,8 @@ def watchable(t: dict):
         fails.append("doubled-at-join")
     if t["safeZoneViolations"]:
         fails.append("caption-safe-zone")
+    if t["cutsOutsideScope"]:
+        fails.append("cut-outside-selection")
     return {"pass": not fails, "failing": fails}
 
 
@@ -768,7 +775,7 @@ def main(argv=None):
     ap.add_argument("--journal", type=Path)
     ap.add_argument("--asset", help="asset id of the clip when names do not match")
     ap.add_argument("--comp", action="append", default=[])
-    ap.add_argument("--scope", choices=["full", "span"])
+    ap.add_argument("--scope", help="full (one edit of the whole clip), span (reels: the part each covers) or A:B (a selection, source seconds)")
     ap.add_argument("--run-log", type=Path)
     ap.add_argument("--wall", type=float)
     ap.add_argument("--label")

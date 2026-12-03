@@ -1535,9 +1535,22 @@ impl McpSession {
                     None
                 };
                 let video = if name == "edit_video" {
+                    // The cut gate: no edge splits a sounding word. Its
+                    // ranges replace the call's; it supersedes the word guard.
+                    let gate = (args["operation"] == "cut")
+                        .then(|| host.speech.clone()?.gate_cut(&host.freeze(&id).ok()?, args))
+                        .flatten();
+                    if let Some(gate) = &gate
+                        && gate["ranges"].as_array().is_some_and(|r| r.is_empty())
+                    {
+                        return Err(Error::invalid(format!(
+                            "Nothing was cut: every range has an edge in a sounding word with no quiet within 0.12 s. held: {}",
+                            gate["held"]
+                        )));
+                    }
                     // A cut keeps off the words of a finished transcript of
                     // the clip when the call names none.
-                    let heard = (args["operation"] == "cut" && args.get("words").is_none())
+                    let heard = (gate.is_none() && args["operation"] == "cut" && args.get("words").is_none())
                         .then(|| {
                             let speech = host.speech.clone()?;
                             speech.words(
@@ -1554,12 +1567,26 @@ impl McpSession {
                             json!(words.iter().map(|(a, b)| [a, b]).collect::<Vec<_>>());
                         cut = Some(with);
                     }
-                    Some(crate::video::plan(
+                    if let Some(gate) = &gate {
+                        let mut with = args.clone();
+                        with["ranges"] = gate["ranges"].clone();
+                        with["words"] = json!([]);
+                        cut = Some(with);
+                    }
+                    let mut plan = crate::video::plan(
                         &p,
                         &id,
                         cut.as_ref().unwrap_or(args),
                         host.media_registry.as_deref(),
-                    )?)
+                    )?;
+                    if let Some(gate) = gate {
+                        for key in ["snapped", "held"] {
+                            if gate[key].as_array().is_some_and(|a| !a.is_empty()) {
+                                plan.clip[key] = gate[key].clone();
+                            }
+                        }
+                    }
+                    Some(plan)
                 } else {
                     None
                 };
