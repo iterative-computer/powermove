@@ -1,0 +1,690 @@
+//! Cut records. Every range a cut removes is written on the piece beside its
+//! join (`cuts` on the layer), so a person can review it, keep it or put it
+//! back on its own, and an agent can read and revise it.
+//!
+//! A record: `id`, `kind` (pause, filler, retake, aside, other), `reason`
+//! (one line in the agent's words), `words` (what was said in it, "" for a
+//! pause), `check` (null, "unsure" or "creative": the agent wants a person to
+//! look), `edge` ("in": the removed source sat just before the piece's source
+//! In; "out": just after its source Out), `source` ([start, end] media
+//! seconds removed), `length` (composition seconds removed), `at` (ms when
+//! cut) and `state` (null, or "kept" once a person kept it). A restored cut's
+//! record goes with the restore; Undo brings both back.
+use crate::{Error, Result, json_value, media, model};
+use pm_kernel::{
+    CompCommand, DocumentStore, LayerCommand, Origin, TimingCommand, commands::comps::CompPatch,
+};
+use serde_json::{Value, json};
+use std::collections::HashSet;
+
+pub const KINDS: [&str; 5] = ["pause", "filler", "retake", "aside", "other"];
+pub const CHECKS: [&str; 2] = ["unsure", "creative"];
+const EPS: f64 = 1e-6;
+/// Source times agree within a millisecond (records are rounded to µs).
+const SAME: f64 = 1e-3;
+
+fn round6(v: f64) -> f64 {
+    (v * 1e6).round() / 1e6
+}
+fn num(v: &Value, fallback: f64) -> f64 {
+    let v = if v.get("kf").is_some() { &v["v"] } else { v };
+    v.as_f64().unwrap_or(fallback)
+}
+fn rate_of(l: &Value) -> f64 {
+    if l["type"] == "video" {
+        num(&l["d"]["speed"], 1.)
+    } else {
+        1.
+    }
+}
+fn trim_of(l: &Value) -> f64 {
+    num(&l["d"]["trim"], 0.)
+}
+fn from_of(l: &Value) -> f64 {
+    l["from"].as_f64().unwrap_or(0.)
+}
+fn end_of(l: &Value) -> f64 {
+    from_of(l) + l["dur"].as_f64().unwrap_or(0.)
+}
+fn records(l: &Value) -> impl Iterator<Item = &Value> {
+    l["cuts"].as_array().into_iter().flatten()
+}
+
+/// What the agent said about each requested range: `notes[i]` describes
+/// `ranges[i]`. Checked before anything is cut.
+struct Note {
+    range: (f64, f64),
+    kind: Option<String>,
+    reason: String,
+    check: Option<String>,
+    words: Option<String>,
+}
+fn notes(a: &Value) -> Result<Vec<Note>> {
+    let ranges = a["ranges"].as_array().cloned().unwrap_or_default();
+    let notes = a["notes"].as_array().cloned().unwrap_or_default();
+    if !notes.is_empty() && notes.len() != ranges.len() {
+        return Err(Error::invalid(
+            "notes describe the ranges one for one: give as many notes as ranges.",
+        ));
+    }
+    let mut out = vec![];
+    for (i, r) in ranges.iter().enumerate() {
+        let Some(r) = r.as_array() else { continue };
+        let Some(at) = r.len().checked_sub(2) else {
+            continue;
+        };
+        let (Some(s), Some(e)) = (r[at].as_f64(), r[at + 1].as_f64()) else {
+            continue;
+        };
+        let n = notes.get(i).cloned().unwrap_or(Value::Null);
+        let kind = n["kind"].as_str().map(str::to_owned);
+        if let Some(k) = &kind
+            && !KINDS.contains(&k.as_str())
+        {
+            return Err(Error::invalid(format!(
+                "A cut's kind is one of {}; got \"{k}\".",
+                KINDS.join(", ")
+            )));
+        }
+        let check = match &n["check"] {
+            Value::Null => None,
+            Value::Bool(false) => None,
+            Value::Bool(true) => Some("unsure".to_owned()),
+            Value::String(c) if CHECKS.contains(&c.as_str()) => Some(c.clone()),
+            other => {
+                return Err(Error::invalid(format!(
+                    "A cut's check is \"unsure\" or \"creative\"; got {other}."
+                )));
+            }
+        };
+        let reason = n["reason"].as_str().unwrap_or("").trim().to_owned();
+        if reason.chars().count() > 300 {
+            return Err(Error::invalid(
+                "A cut's reason is one line (300 characters at most).",
+            ));
+        }
+        out.push(Note {
+            range: (s, e),
+            kind,
+            reason,
+            check,
+            words: n["words"].as_str().map(|w| w.trim().to_owned()),
+        });
+    }
+    Ok(out)
+}
+/// The transcript words (`[text, start, end]`, composition seconds) whose
+/// middle falls inside `[a, b]`.
+fn heard(a: &Value, span: (f64, f64)) -> String {
+    a["words"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|w| {
+            let w = w.as_array()?;
+            let text = w.first()?.as_str()?;
+            let mid = (w.get(1)?.as_f64()? + w.get(2)?.as_f64()?) / 2.;
+            (mid > span.0 && mid < span.1).then(|| text.trim().to_owned())
+        })
+        .filter(|t| !t.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// One record per removed span, from the notes of the ranges it came from.
+pub(crate) fn describe_spans(a: &Value, spans: &[(f64, f64)], frame: f64, now: u64) -> Result<Vec<Value>> {
+    let notes = notes(a)?;
+    Ok(spans
+        .iter()
+        .map(|&(sa, sb)| {
+            let mine: Vec<&Note> = notes
+                .iter()
+                .filter(|n| n.range.1.min(sb) - n.range.0.max(sa) > -frame)
+                .collect();
+            let kind = mine
+                .iter()
+                .find_map(|n| n.kind.clone())
+                .unwrap_or_else(|| "other".into());
+            let mut reasons: Vec<&str> = vec![];
+            for n in &mine {
+                if !n.reason.is_empty() && !reasons.contains(&n.reason.as_str()) {
+                    reasons.push(&n.reason);
+                }
+            }
+            let given: Vec<&str> = mine.iter().filter_map(|n| n.words.as_deref()).collect();
+            let words = if given.is_empty() {
+                heard(a, (sa, sb))
+            } else {
+                given.join(" ")
+            };
+            json!({
+                "id": pm_kernel::new_id("cut"),
+                "kind": kind,
+                "reason": reasons.join("; "),
+                "words": words,
+                "check": mine.iter().find_map(|n| n.check.clone()),
+                "length": round6(sb - sa),
+                "at": now,
+                "state": Value::Null,
+            })
+        })
+        .collect())
+}
+
+/// Writes the records of a cut onto its pieces. `clip` is the layer as it
+/// was; `pieces` are its kept pieces with the composition time each played
+/// before the ripple. A record goes on the piece just after its span (edge
+/// "in") or, when the span ran to the clip's end, the piece before it
+/// ("out"). The clip's earlier records stay at their joins: "in" ones with
+/// the first piece, "out" ones with the last.
+pub(crate) fn place(
+    clip: &Value,
+    pieces: &mut [(Value, f64, f64)],
+    spans: &[(f64, f64)],
+    described: &[Value],
+) {
+    let (rate, trim, from) = (rate_of(clip), trim_of(clip), from_of(clip));
+    let old: Vec<Value> = records(clip).cloned().collect();
+    for (piece, _, _) in pieces.iter_mut() {
+        if let Some(o) = piece.as_object_mut() {
+            o.remove("cuts");
+        }
+    }
+    let add = |piece: &mut Value, record: Value| {
+        if !piece["cuts"].is_array() {
+            piece["cuts"] = json!([]);
+        }
+        piece["cuts"].as_array_mut().unwrap().push(record);
+    };
+    if let Some(first) = pieces.first_mut() {
+        for r in old.iter().filter(|r| r["edge"] == "in") {
+            add(&mut first.0, r.clone());
+        }
+    }
+    if let Some(last) = pieces.last_mut() {
+        for r in old.iter().filter(|r| r["edge"] != "in") {
+            add(&mut last.0, r.clone());
+        }
+    }
+    for (&(sa, sb), record) in spans.iter().zip(described) {
+        let source = json!([round6(trim + (sa - from) * rate), round6(trim + (sb - from) * rate)]);
+        let mut record = record.clone();
+        record["source"] = source;
+        if let Some(piece) = pieces.iter_mut().find(|(_, start, _)| (start - sb).abs() < EPS) {
+            record["edge"] = json!("in");
+            add(&mut piece.0, record);
+        } else if let Some(piece) = pieces.iter_mut().find(|(_, _, stop)| (stop - sa).abs() < EPS)
+        {
+            record["edge"] = json!("out");
+            add(&mut piece.0, record);
+        }
+    }
+    for (piece, _, _) in pieces.iter_mut() {
+        if piece["cuts"].as_array().is_some_and(|c| c.is_empty())
+            && let Some(o) = piece.as_object_mut()
+        {
+            o.remove("cuts");
+        }
+    }
+}
+
+/// Every cut in the composition `p` (realized), in time order: the record,
+/// where its join sits now (`time`), the layer and media that hold it.
+/// A linked pair holds each record twice; the video's copy is listed.
+pub fn list(p: &Value) -> Vec<Value> {
+    let mut out: Vec<Value> = vec![];
+    let mut seen = HashSet::new();
+    let mut layers: Vec<&Value> = p["layers"].as_array().into_iter().flatten().collect();
+    layers.sort_by_key(|l| l["type"] != "video");
+    for l in layers {
+        for r in records(l) {
+            let Some(id) = r["id"].as_str() else { continue };
+            if !seen.insert(id.to_owned()) {
+                continue;
+            }
+            let mut r = r.clone();
+            let time = if r["edge"] == "in" { from_of(l) } else { end_of(l) };
+            r["time"] = json!(round6(time));
+            r["layerId"] = l["id"].clone();
+            r["layerName"] = l["name"].clone();
+            r["mediaId"] = l["d"]["asset"].clone();
+            out.push(r);
+        }
+    }
+    out.sort_by(|a, b| {
+        a["time"]
+            .as_f64()
+            .unwrap_or(0.)
+            .total_cmp(&b["time"].as_f64().unwrap_or(0.))
+    });
+    out
+}
+
+fn protected(l: &Value, layers: &[Value], seen: &mut HashSet<String>) -> bool {
+    if l["lock"] == true {
+        return true;
+    }
+    let Some(group) = l["group"].as_str() else {
+        return false;
+    };
+    if !seen.insert(group.into()) {
+        return true;
+    }
+    layers
+        .iter()
+        .find(|l| l["id"] == group)
+        .is_some_and(|g| protected(g, layers, seen))
+}
+fn holders(p: &Value, id: &str) -> Vec<(usize, Value)> {
+    p["layers"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .enumerate()
+        .filter_map(|(i, l)| Some((i, records(l).find(|r| r["id"] == id)?.clone())))
+        .collect()
+}
+fn shift_keys(l: &mut Value, by: f64) {
+    fn walk(v: &mut Value, by: f64) {
+        match v {
+            Value::Object(o) => {
+                if let Some(Value::Array(keys)) = o.get_mut("kf") {
+                    for k in keys {
+                        if let Some(t) = k["t"].as_f64() {
+                            k["t"] = json!(t + by);
+                        }
+                    }
+                }
+                for (key, child) in o.iter_mut() {
+                    if key != "kf" {
+                        walk(child, by);
+                    }
+                }
+            }
+            Value::Array(a) => a.iter_mut().for_each(|c| walk(c, by)),
+            _ => {}
+        }
+    }
+    for key in ["p", "d", "fx", "masks", "transitionIn", "transitionOut"] {
+        if let Some(v) = l.get_mut(key) {
+            walk(v, by);
+        }
+    }
+}
+fn animated(l: &Value) -> bool {
+    fn any(v: &Value) -> bool {
+        match v {
+            Value::Object(o) => {
+                o.get("kf").and_then(Value::as_array).is_some_and(|k| !k.is_empty())
+                    || o.get("expr").and_then(Value::as_str).is_some_and(|e| !e.is_empty())
+                    || o.values().any(any)
+            }
+            Value::Array(a) => a.iter().any(any),
+            _ => false,
+        }
+    }
+    ["p", "d", "fx", "masks"].iter().any(|k| any(&l[*k]))
+}
+/// Two pieces of one clip that can be one layer again: same media, speed,
+/// look and sound, nothing animated.
+fn same_clip(a: &Value, b: &Value) -> bool {
+    let strip = |l: &Value| {
+        let mut d = l["d"].clone();
+        if let Some(o) = d.as_object_mut() {
+            for key in ["trim", "fadeIn", "fadeOut"] {
+                o.remove(key);
+            }
+        }
+        json!([l["type"], l["p"], d, l["fx"], l["masks"], l["group"], l["parent"], l["lock"]])
+    };
+    !animated(a) && !animated(b) && strip(a) == strip(b)
+}
+fn set_trim(l: &mut Value, trim: f64) {
+    let t = &mut l["d"]["trim"];
+    if t.is_object() {
+        t["v"] = json!(trim);
+    } else {
+        l["d"]["trim"] = json!({"v":trim,"kf":[],"expr":null});
+    }
+}
+fn relink_phase(l: &mut Value) {
+    if l["editLink"].is_object() {
+        let rate = rate_of(l);
+        l["editLink"]["phase"] = json!(from_of(l) - trim_of(l) / rate);
+    }
+}
+fn without(l: &mut Value, id: &str) {
+    if let Some(list) = l["cuts"].as_array_mut() {
+        list.retain(|r| r["id"] != id);
+        if list.is_empty() {
+            l.as_object_mut().unwrap().remove("cuts");
+        }
+    }
+}
+fn append_records(to: &mut Value, from: &Value) {
+    let extra: Vec<Value> = records(from).cloned().collect();
+    if extra.is_empty() {
+        return;
+    }
+    if !to["cuts"].is_array() {
+        to["cuts"] = json!([]);
+    }
+    to["cuts"].as_array_mut().unwrap().extend(extra);
+}
+
+/// `edit_video` restore_cut: puts the cut `cutId` back. The piece holding it
+/// (and its linked partner) gets the removed media again, everything after
+/// the join opens up by that much, captions and adjustment layers over the
+/// join stretch with it, and a piece that meets its neighbour seamlessly
+/// becomes one clip again. One write, one Undo.
+pub(crate) fn restore(p: &Value, a: &Value, fps: f64, comp_dur: f64) -> Result<(Value, Value)> {
+    let id = a["cutId"]
+        .as_str()
+        .ok_or_else(|| Error::invalid("restore_cut needs cutId, from pm.cuts.list()."))?;
+    let layers = p["layers"].as_array().unwrap();
+    let held = holders(p, id);
+    if held.is_empty() {
+        return Err(Error::invalid(format!(
+            "No cut \"{id}\" in this composition. pm.cuts.list() names the cuts that can be put back."
+        )));
+    }
+    let mut len = None::<f64>;
+    let mut at = None::<f64>;
+    for (i, r) in &held {
+        let l = &layers[*i];
+        if protected(l, layers, &mut HashSet::new()) {
+            return Err(Error::invalid("The clip holding this cut is locked. Unlock it first."));
+        }
+        let rate = rate_of(l);
+        let [sa, sb] = [r["source"][0].as_f64(), r["source"][1].as_f64()]
+            .map(|v| v.unwrap_or(f64::NAN));
+        if !(sb > sa) || rate <= 0. {
+            return Err(Error::invalid("This cut's record is damaged and can't be put back."));
+        }
+        let (trim, dur) = (trim_of(l), l["dur"].as_f64().unwrap_or(0.));
+        let joined = if r["edge"] == "in" {
+            (trim - sb).abs() < SAME
+        } else {
+            (trim + dur * rate - sa).abs() < SAME
+        };
+        if !joined {
+            return Err(Error::invalid(
+                "The clip was trimmed or cut again at this join since. Restore the later cut here first, or put the media back by trimming.",
+            ));
+        }
+        let this_len = (sb - sa) / rate;
+        let this_at = if r["edge"] == "in" { from_of(l) } else { end_of(l) };
+        if len.is_some_and(|x| (x - this_len).abs() > SAME)
+            || at.is_some_and(|x| (x - this_at).abs() > SAME)
+        {
+            return Err(Error::invalid(
+                "The linked video and sound were moved apart since this cut. Line them up first.",
+            ));
+        }
+        len.get_or_insert(this_len);
+        at.get_or_insert(this_at);
+    }
+    let (len, t) = (len.unwrap(), at.unwrap());
+    let holder_ids: HashSet<String> = held
+        .iter()
+        .filter_map(|(i, _)| layers[*i]["id"].as_str().map(str::to_owned))
+        .collect();
+    let mut next = p.clone();
+    // The pieces take their media back.
+    let mut merges: Vec<(String, String)> = vec![]; // (survivor, removed)
+    for (i, r) in &held {
+        let l = &mut next["layers"][*i];
+        without(l, id);
+        let rate = rate_of(l);
+        let dur = l["dur"].as_f64().unwrap_or(0.) + len;
+        l["dur"] = json!(dur);
+        if r["edge"] == "in" {
+            set_trim(l, r["source"][0].as_f64().unwrap());
+            shift_keys(l, len);
+        }
+        relink_phase(l);
+        let _ = rate;
+    }
+    // Seamless neighbours become one clip again, when every holder has one.
+    let all = next["layers"].as_array().unwrap().clone();
+    let mut planned = vec![];
+    for (i, r) in &held {
+        let l = &all[*i];
+        let rate = rate_of(l);
+        let neighbour = all.iter().find(|n| {
+            n["id"] != l["id"]
+                && !holder_ids.contains(n["id"].as_str().unwrap_or(""))
+                && same_clip(n, l)
+                && !protected(n, &all, &mut HashSet::new())
+                && if r["edge"] == "in" {
+                    (end_of(n) - t).abs() < SAME
+                        && (trim_of(n) + n["dur"].as_f64().unwrap_or(0.) * rate - trim_of(l)).abs()
+                            < SAME
+                } else {
+                    // Its neighbour still starts at the join (before opening up).
+                    (from_of(n) - t).abs() < SAME
+                        && (trim_of(n) - (trim_of(l) + l["dur"].as_f64().unwrap_or(0.) * rate)).abs()
+                            < SAME
+                }
+        });
+        match neighbour {
+            Some(n) if r["edge"] == "in" => planned.push((n["id"].clone(), l["id"].clone(), true)),
+            Some(n) => planned.push((l["id"].clone(), n["id"].clone(), false)),
+            None => {
+                planned.clear();
+                break;
+            }
+        }
+    }
+    let mut gone: HashSet<String> = HashSet::new();
+    for (survivor, removed, _) in &planned {
+        let list = next["layers"].as_array_mut().unwrap();
+        let Some(r) = list.iter().find(|l| l["id"] == *removed).cloned() else {
+            continue;
+        };
+        let Some(s) = list.iter_mut().find(|l| l["id"] == *survivor) else {
+            continue;
+        };
+        s["dur"] = json!(s["dur"].as_f64().unwrap_or(0.) + r["dur"].as_f64().unwrap_or(0.));
+        s["transitionOut"] = r["transitionOut"].clone();
+        if r["type"] == "audio" {
+            s["d"]["fadeOut"] = r["d"]["fadeOut"].clone();
+        }
+        append_records(s, &r);
+        merges.push((survivor.as_str().unwrap().to_owned(), removed.as_str().unwrap().to_owned()));
+        gone.insert(removed.as_str().unwrap().to_owned());
+    }
+    // Crossfades paired with a removed piece follow the survivor.
+    for (survivor, removed) in &merges {
+        for l in next["layers"].as_array_mut().unwrap() {
+            for edge in ["transitionIn", "transitionOut"] {
+                if l[edge]["paired"] == removed.as_str() {
+                    l[edge]["paired"] = json!(survivor);
+                }
+            }
+        }
+    }
+    // Everything after the join opens up; captions and adjustment layers
+    // over it stretch (their cues after it move).
+    let frame = 1. / fps.max(1.);
+    let mut holding = HashSet::new();
+    for (i, _) in &held {
+        let mut group = layers[*i]["group"].as_str();
+        while let Some(g) = group.filter(|g| holding.insert(g.to_string())) {
+            group = layers.iter().find(|l| l["id"] == g).and_then(|l| l["group"].as_str());
+        }
+    }
+    let moves = |l: &Value| {
+        let lid = l["id"].as_str().unwrap_or("");
+        !holder_ids.contains(lid)
+            && !gone.contains(lid)
+            && !holding.contains(lid)
+            && !protected(l, layers, &mut HashSet::new())
+            && from_of(l) >= t - SAME
+    };
+    let carried = |l: &Value| {
+        let mut seen = HashSet::new();
+        let mut group = l["group"].as_str();
+        while let Some(g) = group.filter(|g| seen.insert(g.to_string())) {
+            let Some(parent) = layers.iter().find(|l| l["id"] == g) else {
+                return false;
+            };
+            if moves(parent) {
+                return true;
+            }
+            group = parent["group"].as_str();
+        }
+        false
+    };
+    let moving: Vec<String> = layers
+        .iter()
+        .filter(|l| moves(l) && !carried(l))
+        .filter_map(|l| l["id"].as_str().map(str::to_owned))
+        .collect();
+    let mut stretched = HashSet::new();
+    for l in next["layers"].as_array_mut().unwrap() {
+        let lid = l["id"].as_str().unwrap_or("").to_owned();
+        let kind = l["type"].as_str().unwrap_or("");
+        if holder_ids.contains(&lid)
+            || gone.contains(&lid)
+            || !matches!(kind, "captions" | "adjustment")
+            || from_of(l) >= t - SAME
+            || end_of(l) <= t + SAME
+            || l["lock"] == true
+        {
+            continue;
+        }
+        if kind == "captions"
+            && let Some(cues) = l["d"]["cues"].as_array_mut()
+        {
+            for cue in cues {
+                for key in ["start", "end"] {
+                    if let Some(v) = cue[key].as_f64().filter(|v| *v >= t - SAME) {
+                        cue[key] = json!(v + len);
+                    }
+                }
+                if let Some(words) = cue["words"].as_array_mut() {
+                    for w in words {
+                        for key in ["start", "end"] {
+                            if let Some(v) = w[key].as_f64().filter(|v| *v >= t - SAME) {
+                                w[key] = json!(v + len);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        l["dur"] = json!(l["dur"].as_f64().unwrap_or(0.) + len);
+        stretched.insert(lid);
+    }
+    // The composition grows by the time put back when what opened up ended
+    // last (as a cut shortened it), and never ends before its content.
+    let last_all = layers.iter().map(end_of).fold(0., f64::max);
+    let opened_last = layers
+        .iter()
+        .filter(|l| {
+            let lid = l["id"].as_str().unwrap_or("");
+            holder_ids.contains(lid) || moves(l) || carried(l) || stretched.contains(lid)
+        })
+        .map(end_of)
+        .fold(0., f64::max)
+        >= last_all - frame + EPS;
+    let content_end = next["layers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|l| !gone.contains(l["id"].as_str().unwrap_or("")))
+        .map(|l| {
+            let lid = l["id"].as_str().unwrap_or("");
+            end_of(l) + if moving.iter().any(|m| m == lid) { len } else { 0. }
+        })
+        .fold(0., f64::max);
+    let mut dur = comp_dur;
+    if opened_last && comp_dur >= last_all - frame {
+        dur = comp_dur + len;
+    }
+    dur = dur.max(content_end);
+    let mut scratch = DocumentStore::new_untitled(model(&next));
+    let mut run =
+        |command: pm_kernel::Command| scratch.execute(command, Origin::Mcp).map_err(Error::kernel);
+    if dur > comp_dur + EPS {
+        let work = p["work"]
+            .as_array()
+            .and_then(|w| Some((w.first()?.as_f64()?, w.get(1)?.as_f64()?)))
+            .map(|(a, b)| (a, if b >= comp_dur - frame { dur } else { b }))
+            .filter(|(a, b)| b > a)
+            .unwrap_or((0., dur));
+        run(CompCommand::Set {
+            patch: Box::new(CompPatch {
+                duration: Some(dur),
+                work_area: Some(work),
+                ..Default::default()
+            }),
+        }
+        .into())?;
+    }
+    if !gone.is_empty() {
+        run(LayerCommand::Delete {
+            layer_ids: gone.iter().cloned().collect(),
+        }
+        .into())?;
+    }
+    if !moving.is_empty() {
+        run(TimingCommand::Move {
+            layer_ids: moving,
+            delta: len,
+        }
+        .into())?;
+    }
+    let after = json_value(&pm_model::canonical::realize_project(
+        scratch.snapshot().document.to_value().unwrap(),
+    ));
+    let survivor = merges
+        .iter()
+        .find(|(_, r)| holder_ids.contains(r))
+        .map(|(s, _)| s.clone())
+        .or_else(|| held.first().and_then(|(i, _)| layers[*i]["id"].as_str().map(str::to_owned)));
+    let reply = json!({
+        "restored": id,
+        "seconds": round6(len),
+        "at": round6(t),
+        "layerId": survivor,
+        "joined": !merges.is_empty(),
+        "compositionDuration": round6(dur.max(comp_dur.min(dur))),
+    });
+    Ok((after, reply))
+}
+
+/// `edit_video` keep_cuts: marks the cuts `cutIds` as reviewed and kept.
+pub(crate) fn keep(p: &Value, a: &Value) -> Result<(Value, Value)> {
+    let ids: HashSet<&str> = a["cutIds"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    if ids.is_empty() {
+        return Err(Error::invalid("keep_cuts needs cutIds, from pm.cuts.list()."));
+    }
+    let mut next = p.clone();
+    let mut kept = HashSet::new();
+    for l in next["layers"].as_array_mut().unwrap() {
+        for r in l["cuts"].as_array_mut().into_iter().flatten() {
+            if let Some(id) = r["id"].as_str().filter(|id| ids.contains(id)) {
+                kept.insert(id.to_owned());
+                r["state"] = json!("kept");
+            }
+        }
+    }
+    if kept.is_empty() {
+        return Err(Error::invalid("None of these cuts are in this composition."));
+    }
+    let mut kept: Vec<String> = kept.into_iter().collect();
+    kept.sort();
+    Ok((next, json!({"kept": kept})))
+}
+
+/// The write that takes `p` to `after`.
+pub(crate) fn body(p: &Value, after: &Value) -> Result<pm_kernel::WriteBody> {
+    media::body(p, after)
+}

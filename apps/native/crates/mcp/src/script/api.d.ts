@@ -123,15 +123,22 @@ declare namespace pm {
   }
 
   // #topic timeline
+  /** The cuts made in this composition, as the person reviews them. */
+  namespace cuts {
+    /** Every recorded cut, in time order: kind, reason, words removed, check, where its join is now, and whether the person kept it. */
+    function list(): Promise<Cut[]>;
+    /** Put one cut back as its own Undo step: its media returns and everything after it opens up. */
+    function restore(id: CutId): Promise<Restored>;
+  }
   namespace timeline {
     /** Lay takes end to end from `at` (default 0): each is a media asset from `in` to `out` (source seconds; default the whole file), fitted to the frame. gaps "close" (default) or seconds between takes. The composition grows to fit. Returns the clips in order. */
     function assemble(takes: readonly Take[], options?: { at?: Seconds; gaps?: "close" | Seconds }): Promise<LayerId[]>;
-    /** Remove composition-time ranges from the edit: the clip under each range is cut and everything after it closes up (one Undo). With transcript words (composition time), only the parts of the ranges where nobody speaks are removed: no word is cut or cut into. */
-    function cut(ranges: readonly (readonly [Seconds, Seconds])[], options?: { words?: readonly Word[] }): Promise<CutResult>;
+    /** Remove composition-time ranges from the edit: the clip under each range is cut and everything after it closes up (one Undo). Describe every cut ({ start, end, kind, reason, words?, check? }, or kind/reason in options for them all): the person reviews them, keeps them or puts any one back. With transcript words (composition time), pause (and undescribed) ranges keep to where nobody speaks; filler, retake and aside ranges take their words, and no edge falls inside a word. */
+    function cut(ranges: readonly CutRange[], options?: CutOptions): Promise<CutResult>;
     /** Split a clip at a composition time; returns the new tail clip. */
     function split(clip: LayerId, at: Seconds): Promise<LayerId>;
-    /** Remove composition-time ranges from a clip and ripple what follows (one Undo). With the transcript's words, only the unspoken parts of the ranges go: no word is cut or cut into. */
-    function cut(clip: LayerId, ranges: readonly (readonly [Seconds, Seconds])[], options?: { words?: readonly Word[] }): Promise<CutResult>;
+    /** Remove composition-time ranges from a clip and ripple what follows (one Undo), each described as in cut(ranges). */
+    function cut(clip: LayerId, ranges: readonly CutRange[], options?: CutOptions): Promise<CutResult>;
     /** Trim or extend a clip within its source: new composition start and/or end. */
     function trim(clip: LayerId, edges: { start?: Seconds; end?: Seconds }): Promise<void>;
     /** Change which part of the source plays, without moving the clip. */
@@ -522,7 +529,16 @@ interface AddLayerOptions { name?: string; start?: Seconds; duration?: Seconds; 
 interface LayerPatch { name?: string; start?: Seconds; duration?: Seconds; visible?: boolean; locked?: boolean; shy?: boolean; solo?: boolean; blend?: BlendMode; motionBlur?: boolean; parent?: LayerId | null; color?: Color; threeD?: boolean; matteSource?: LayerId | null }
 interface Word { text: string; start: Seconds; end: Seconds }
 /** What a cut removed: seconds, how many ranges, the clip's pieces in order, and the composition's new length. */
-interface CutResult { removed: Seconds; cuts: number; clips: LayerId[]; duration: Seconds }
+interface CutResult { removed: Seconds; cuts: number; clips: LayerId[]; duration: Seconds; cutIds: CutId[] }
+type CutId = string;
+type CutKind = "pause" | "filler" | "retake" | "aside" | "other";
+/** [start, end], or a described range. reason: one line in your words. check: "unsure", or "creative" for a taste call, puts it under Needs review. */
+type CutRange = readonly [Seconds, Seconds] | { start: Seconds; end: Seconds; kind?: CutKind; reason?: string; words?: string; check?: "unsure" | "creative" };
+interface CutOptions { words?: readonly Word[]; kind?: CutKind; reason?: string; check?: "unsure" | "creative" }
+/** A recorded cut: time is where its join sits now (composition seconds); source is the media seconds it removed. */
+/** A cut put back: its seconds return at `at`; joined: the pieces either side are one clip again. */
+interface Restored { restored: CutId; seconds: Seconds; at: Seconds; clip: LayerId | null; joined: boolean; duration: Seconds }
+interface Cut { id: CutId; kind: CutKind; reason: string; words: string; check: "unsure" | "creative" | null; time: Seconds; length: Seconds; source: [Seconds, Seconds]; media: MediaId | null; clip: LayerId; kept: boolean }
 interface TextOptions extends TextPatch { name?: string; start?: Seconds; duration?: Seconds; x?: number; y?: number }
 interface TextPatch { text?: string; font?: string; weight?: number; size?: number; color?: Color; align?: "left" | "center" | "right"; italic?: boolean; tracking?: number; leading?: number; boxWidth?: number }
 type CaptionStyleInput = CaptionPreset | CaptionStyle;

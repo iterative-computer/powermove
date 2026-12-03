@@ -484,7 +484,10 @@ pub fn timeline_data(
         }
         strips.push(v);
     }
-    Ok(
-        json!({"projectId":p["id"],"revision":revision,"fps":p["fps"],"duration":p["dur"],"playhead":time,"workArea":p["work"],"selection":selection["layers"],"total":layers.len(),"offset":offset,"nextOffset":if offset.saturating_add(limit)<layers.len(){Some(offset+limit)}else{None},"stackOrder":"Topmost first. Each layer has its own strip; overlaps are composited in stack order.","strips":strips}),
-    )
+    let mut out = json!({"projectId":p["id"],"revision":revision,"fps":p["fps"],"duration":p["dur"],"playhead":time,"workArea":p["work"],"selection":selection["layers"],"total":layers.len(),"offset":offset,"nextOffset":if offset.saturating_add(limit)<layers.len(){Some(offset+limit)}else{None},"stackOrder":"Topmost first. Each layer has its own strip; overlaps are composited in stack order.","strips":strips});
+    // `cuts: true`: every recorded cut in the composition, in time order.
+    if a["cuts"] == true {
+        out["cuts"] = json!(crate::cut_review::list(&p));
+    }
+    Ok(out)
 }

@@ -1,0 +1,427 @@
+//! Cut records: every cut carries its kind, reason, words and check; a person
+//! keeps cuts or restores any one as its own Undo step.
+use pm_kernel::{Command as KernelCommand, MediaCommand, Origin};
+use pm_mcp::{Automation, McpSession};
+use serde_json::{Value, json};
+use std::{
+    path::PathBuf,
+    sync::{Arc, Mutex},
+};
+
+struct Fixture {
+    root: PathBuf,
+    host: Arc<Mutex<Automation>>,
+    id: String,
+}
+impl Fixture {
+    fn new() -> Self {
+        let root = std::env::temp_dir().join(pm_kernel::new_id("mcp-cut-review"));
+        let mut host = Automation::new(root.clone(), root.join("exports")).unwrap();
+        let id = host
+            .create_project(&json!({"name":"Synthetic review","duration":20}))
+            .unwrap()["projectId"]
+            .as_str()
+            .unwrap()
+            .into();
+        let fixture = Self {
+            root,
+            host: Arc::new(Mutex::new(host)),
+            id,
+        };
+        fixture.commands(vec![MediaCommand::AddAsset{asset_id:"a".into(),asset:pm_model::json::parse(r#"{"id":"a","name":"Synthetic talk","kind":"video","dur":30,"w":640,"h":360,"persisted":true,"sourcePath":"/synthetic/talk.mp4"}"#).unwrap()}.into()]);
+        fixture
+    }
+    fn commands(&self, commands: Vec<KernelCommand>) {
+        let mut h = self.host.lock().unwrap();
+        let r = h.revision(&self.id).unwrap();
+        h.apply_commands(&self.id, commands, "Synthetic fixture", Origin::Mcp, r, 1)
+            .unwrap();
+    }
+    fn session(&self) -> McpSession {
+        let mut s = McpSession::new(self.host.clone());
+        ok(s.call("start_session", json!({"prompt":"Synthetic review"})));
+        s
+    }
+    fn read(&self) -> Value {
+        self.host.lock().unwrap().read_document(&self.id).unwrap()
+    }
+    fn undo(&self) {
+        self.host
+            .lock()
+            .unwrap()
+            .undo(&self.id, Origin::Interface, 0)
+            .unwrap();
+    }
+    fn videos(&self) -> Vec<(f64, f64, f64)> {
+        let mut v: Vec<_> = self.read()["layers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|l| l["type"] == "video")
+            .map(timing)
+            .collect();
+        v.sort_by(|a, b| a.0.total_cmp(&b.0));
+        v
+    }
+    fn cuts(&self, s: &mut McpSession) -> Vec<Value> {
+        ok(s.call("get_timeline", json!({"limit":1,"cuts":true})))["cuts"]
+            .as_array()
+            .unwrap()
+            .clone()
+    }
+    /// A 10 s talking clip (source 1–11 s) with a title after it.
+    fn talk(&self) {
+        let mut s = self.session();
+        ok(s.call("apply_commands", json!({"commands":[
+            {"type":"add_layer","id":"clip","layerType":"video","name":"Talk","from":0,"duration":10,
+             "content":{"asset":"a","trim":1,"speed":1,"embeddedAudio":false}},
+            {"type":"add_layer","id":"title","layerType":"solid","from":10,"duration":2}]})));
+        ok(s.call("finish_session", json!({"commit":true})));
+    }
+    /// The agent's pass: a pause, a filler and an unsure restart, one write.
+    fn agent_pass(&self) -> Value {
+        let mut s = self.session();
+        let result = ok(s.call(
+            "edit_video",
+            json!({"operation":"cut","layerId":"clip",
+                "ranges":[[2,3],[5,5.4],[7,8]],
+                "notes":[
+                    {"kind":"pause","reason":"1 s of dead air after the greeting"},
+                    {"kind":"filler","reason":"um before the point","words":"um"},
+                    {"kind":"retake","reason":"restarted the sentence","check":"unsure"}],
+                "words":[["so",6.8,6.95],["we",7.1,7.3],["went",7.4,7.7],["we",8.1,8.3]]}),
+        ));
+        ok(s.call("finish_session", json!({"commit":true})));
+        result
+    }
+}
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+fn ok(v: Value) -> Value {
+    assert_eq!(v["isError"], false, "{v}");
+    serde_json::from_str(v["content"][0]["text"].as_str().unwrap()).unwrap()
+}
+fn src(c: &Value) -> [f64; 2] {
+    [c["source"][0].as_f64().unwrap(), c["source"][1].as_f64().unwrap()]
+}
+fn timing(l: &Value) -> (f64, f64, f64) {
+    let r = |v: f64| (v * 1000.).round() / 1000.;
+    (
+        r(l["from"].as_f64().unwrap()),
+        r(l["dur"].as_f64().unwrap()),
+        r(l["d"]["trim"]["v"].as_f64().or(l["d"]["trim"].as_f64()).unwrap()),
+    )
+}
+
+/// Each removed span is a record: kind, reason, words (given, or heard from
+/// the transcript), check, the media seconds it took and where its join is.
+#[test]
+fn every_cut_is_recorded_with_kind_reason_words_and_check() {
+    let f = Fixture::new();
+    f.talk();
+    let result = f.agent_pass();
+    assert_eq!(result["clip"]["cutIds"].as_array().unwrap().len(), 3, "{result}");
+    let mut s = f.session();
+    let cuts = f.cuts(&mut s);
+    let brief: Vec<_> = cuts
+        .iter()
+        .map(|c| {
+            (
+                c["kind"].as_str().unwrap().to_owned(),
+                c["words"].as_str().unwrap().to_owned(),
+                c["check"].as_str().map(str::to_owned),
+                c["time"].as_f64().unwrap(),
+                c["length"].as_f64().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        brief,
+        vec![
+            ("pause".into(), "".into(), None, 2.0, 1.0),
+            ("filler".into(), "um".into(), None, 4.0, 0.4),
+            // The restart's words come from the transcript passed with it.
+            ("retake".into(), "we went".into(), Some("unsure".into()), 5.6, 1.0),
+        ]
+    );
+    assert_eq!(cuts[0]["reason"], "1 s of dead air after the greeting");
+    assert_eq!(src(&cuts[0]), [3.0, 4.0]);
+    assert_eq!(src(&cuts[2]), [8.0, 9.0]);
+    assert!(cuts.iter().all(|c| c["edge"] == "in" && c["state"].is_null()));
+    assert!(cuts.iter().all(|c| c["mediaId"] == "a"));
+    // The records travel on the pieces; the timeline itself is the cut.
+    assert_eq!(
+        f.videos(),
+        vec![(0., 2., 1.), (2., 2., 4.), (4., 1.6, 6.4), (5.6, 2., 9.)]
+    );
+}
+
+/// A cut that runs to the clip's end is recorded on the last piece ("out").
+#[test]
+fn a_cut_to_the_clips_end_is_recorded_on_the_piece_before_it() {
+    let f = Fixture::new();
+    f.talk();
+    let mut s = f.session();
+    ok(s.call(
+        "edit_video",
+        json!({"operation":"cut","layerId":"clip","ranges":[[8,10]],
+               "notes":[{"kind":"aside","reason":"talks to the camera operator","check":"creative"}]}),
+    ));
+    let cuts = f.cuts(&mut s);
+    assert_eq!(cuts.len(), 1);
+    assert_eq!(cuts[0]["edge"], "out");
+    assert_eq!(cuts[0]["time"], 8.0);
+    assert_eq!(cuts[0]["check"], "creative");
+    assert_eq!(src(&cuts[0]), [9.0, 11.0]);
+}
+
+/// A wrong kind or check is refused before anything is cut.
+#[test]
+fn bad_notes_are_refused_before_anything_is_cut() {
+    let f = Fixture::new();
+    f.talk();
+    let before = f.read();
+    let mut s = f.session();
+    for notes in [
+        json!([{"kind":"breath"}]),
+        json!([{"kind":"pause","check":"maybe"}]),
+        json!([{"kind":"pause"},{"kind":"pause"}]),
+    ] {
+        let refused = s.call(
+            "edit_video",
+            json!({"operation":"cut","layerId":"clip","ranges":[[2,3]],"notes":notes}),
+        );
+        assert_eq!(refused["isError"], true, "{refused}");
+    }
+    assert_eq!(f.read()["layers"], before["layers"]);
+}
+
+/// Restore puts one cut back as its own Undo step: the media returns, the
+/// pieces either side are one clip again, later layers open up, the other
+/// cuts stay; Undo takes back only the restore.
+#[test]
+fn restoring_one_cut_is_its_own_undo_step() {
+    let f = Fixture::new();
+    f.talk();
+    f.agent_pass();
+    let cut_state = f.read();
+    assert_eq!(cut_state["layers"].as_array().unwrap().iter().find(|l| l["id"] == "title").unwrap()["from"], 7.6);
+    let mut s = f.session();
+    let cuts = f.cuts(&mut s);
+    let filler = cuts[1]["id"].as_str().unwrap().to_owned();
+    let restored = ok(s.call(
+        "edit_video",
+        json!({"operation":"restore_cut","cutId":filler}),
+    ));
+    ok(s.call("finish_session", json!({"commit":true})));
+    assert_eq!(restored["clip"]["restored"], filler.as_str(), "{restored}");
+    assert_eq!(restored["clip"]["seconds"], 0.4);
+    assert_eq!(restored["clip"]["joined"], true);
+    // The pieces before and after the filler are one clip again.
+    assert_eq!(f.videos(), vec![(0., 2., 1.), (2., 4., 4.), (6., 2., 9.)]);
+    let doc = f.read();
+    let title = doc["layers"].as_array().unwrap().iter().find(|l| l["id"] == "title").unwrap();
+    assert_eq!(title["from"], 8.0);
+    let mut s = f.session();
+    let left: Vec<_> = f.cuts(&mut s).iter().map(|c| c["kind"].clone()).collect();
+    assert_eq!(left, vec![json!("pause"), json!("retake")]);
+
+    f.undo();
+    let after = f.read();
+    assert_eq!(after["layers"], cut_state["layers"]);
+    assert_eq!(after["dur"], cut_state["dur"]);
+}
+
+/// Restoring every cut, in any order, gives back the clip as it was.
+#[test]
+fn restoring_every_cut_gives_back_the_clip() {
+    let f = Fixture::new();
+    f.talk();
+    let original = f.videos();
+    f.agent_pass();
+    let mut s = f.session();
+    let ids: Vec<String> = f
+        .cuts(&mut s)
+        .iter()
+        .map(|c| c["id"].as_str().unwrap().to_owned())
+        .collect();
+    for id in [&ids[2], &ids[0], &ids[1]] {
+        ok(s.call("edit_video", json!({"operation":"restore_cut","cutId":id})));
+    }
+    ok(s.call("finish_session", json!({"commit":true})));
+    assert_eq!(f.videos(), original);
+    let doc = f.read();
+    let title = doc["layers"].as_array().unwrap().iter().find(|l| l["id"] == "title").unwrap();
+    assert_eq!(title["from"], 10.0);
+    let clip = doc["layers"].as_array().unwrap().iter().find(|l| l["type"] == "video").unwrap();
+    assert!(clip.get("cuts").is_none(), "{clip}");
+    assert_eq!(doc["dur"], 20.0);
+}
+
+/// Restoring a cut at the clip's end grows a composition the cut shortened.
+#[test]
+fn restoring_the_end_cut_grows_the_composition_back() {
+    let f = Fixture::new();
+    let mut s = f.session();
+    ok(s.call("apply_commands", json!({"commands":[
+        {"type":"add_layer","id":"clip","layerType":"video","name":"Talk","from":10,"duration":10,
+         "content":{"asset":"a","trim":1,"speed":1,"embeddedAudio":false}}]})));
+    ok(s.call(
+        "edit_video",
+        json!({"operation":"cut","layerId":"clip","ranges":[[18,20]],"notes":[{"kind":"other","reason":"tail"}]}),
+    ));
+    assert_eq!(f.read()["dur"], 18.0);
+    let id = f.cuts(&mut s)[0]["id"].as_str().unwrap().to_owned();
+    let r = ok(s.call("edit_video", json!({"operation":"restore_cut","cutId":id})));
+    assert_eq!(r["clip"]["compositionDuration"], 20.0, "{r}");
+    assert_eq!(f.read()["dur"], 20.0);
+    assert_eq!(f.videos(), vec![(10., 10., 1.)]);
+}
+
+/// Keep marks cuts reviewed; they stay listed, as kept.
+#[test]
+fn keep_marks_cuts_as_kept() {
+    let f = Fixture::new();
+    f.talk();
+    f.agent_pass();
+    let mut s = f.session();
+    let cuts = f.cuts(&mut s);
+    let pause = cuts[0]["id"].clone();
+    ok(s.call("edit_video", json!({"operation":"keep_cuts","cutIds":[pause]})));
+    let states: Vec<_> = f.cuts(&mut s).iter().map(|c| c["state"].clone()).collect();
+    assert_eq!(states, vec![json!("kept"), Value::Null, Value::Null]);
+    let refused = s.call("edit_video", json!({"operation":"keep_cuts","cutIds":["cut_nope"]}));
+    assert_eq!(refused["isError"], true);
+}
+
+/// A linked pair holds each record on both halves; restore puts both back
+/// and they stay one linked clip.
+#[test]
+fn restoring_a_linked_pair_restores_both_halves() {
+    let f = Fixture::new();
+    let mut s = f.session();
+    ok(s.call("apply_commands", json!({"commands":[
+        {"type":"add_layer","id":"clip","layerType":"video","name":"Talk","from":0,"duration":10,
+         "content":{"asset":"a","trim":1,"speed":1,"embeddedAudio":false}},
+        {"type":"add_layer","id":"sound","layerType":"audio","name":"Talk audio","from":0,"duration":10,
+         "content":{"asset":"a","trim":1}}]})));
+    ok(s.call("finish_session", json!({"commit":true})));
+    f.commands(vec![
+        pm_kernel::commands::ProLinkCommand::Link {
+            video_id: "clip".into(),
+            audio_id: "sound".into(),
+            link_id: "pair".into(),
+        }
+        .into(),
+    ]);
+    let mut s = f.session();
+    ok(s.call(
+        "edit_video",
+        json!({"operation":"cut","layerId":"clip","ranges":[[2,4]],"notes":[{"kind":"pause","reason":"long pause"}]}),
+    ));
+    let cuts = f.cuts(&mut s);
+    assert_eq!(cuts.len(), 1, "one record listed for the pair");
+    let id = cuts[0]["id"].as_str().unwrap().to_owned();
+    ok(s.call("edit_video", json!({"operation":"restore_cut","cutId":id})));
+    let doc = f.read();
+    let kinds: Vec<_> = doc["layers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|l| (l["type"].as_str().unwrap().to_owned(), timing(l), l["editLink"]["id"].clone()))
+        .collect();
+    assert_eq!(kinds.len(), 2, "{kinds:?}");
+    for (_, t, link) in &kinds {
+        assert_eq!(*t, (0., 10., 1.));
+        assert_eq!(*link, kinds[0].2);
+    }
+}
+
+/// A join that was cut again can't be restored out of order: the later cut
+/// goes back first, then the earlier one does.
+#[test]
+fn a_join_cut_again_restores_the_later_cut_first() {
+    let f = Fixture::new();
+    f.talk();
+    let mut s = f.session();
+    ok(s.call(
+        "edit_video",
+        json!({"operation":"cut","layerId":"clip","ranges":[[2,3]],"notes":[{"kind":"pause"}]}),
+    ));
+    let first = f.cuts(&mut s)[0]["id"].as_str().unwrap().to_owned();
+    // The piece after the join now starts at 2; cut its head too.
+    let piece = f.read()["layers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|l| l["type"] == "video" && l["from"] == 2.0)
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    ok(s.call(
+        "edit_video",
+        json!({"operation":"cut","layerId":piece,"ranges":[[2,2.5]],"notes":[{"kind":"filler","words":"uh"}]}),
+    ));
+    let refused = s.call("edit_video", json!({"operation":"restore_cut","cutId":first}));
+    assert_eq!(refused["isError"], true, "{refused}");
+    let second = f
+        .cuts(&mut s)
+        .into_iter()
+        .find(|c| c["id"] != first.as_str())
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    ok(s.call("edit_video", json!({"operation":"restore_cut","cutId":second})));
+    ok(s.call("edit_video", json!({"operation":"restore_cut","cutId":first})));
+    assert_eq!(f.videos(), vec![(0., 10., 1.)]);
+}
+
+/// Through `run_script`: described ranges become records, pm.cuts.list reads
+/// them, pm.cuts.restore puts one back; a filler cut takes its word even with
+/// the transcript passed, while a pause keeps to where nobody speaks.
+#[test]
+fn scripts_describe_list_and_restore_cuts() {
+    let f = Fixture::new();
+    f.talk();
+    let mut s = f.session();
+    let out = ok(s.call(
+        "run_script",
+        json!({"script": r#"
+const words: Word[] = [
+  { text: "hello", start: 1.2, end: 1.8 },
+  { text: "um", start: 5.05, end: 5.35 },
+  { text: "so", start: 5.5, end: 5.8 },
+];
+const clip = pm.ids.layer("clip");
+const r = await pm.timeline.cut(clip, [
+  { start: 1.5, end: 3, kind: "pause", reason: "dead air after hello" },
+  { start: 5, end: 5.4, kind: "filler", reason: "um before the point", words: "um", check: "unsure" },
+], { words });
+const listed = await pm.cuts.list();
+const back = await pm.cuts.restore(listed[0].id);
+return { r, listed, back, after: await pm.cuts.list() };
+"#}),
+    ));
+    assert_eq!(out["ok"], true, "{out}");
+    let v = &out["value"];
+    assert_eq!(v["r"]["cutIds"].as_array().unwrap().len(), 2, "{v}");
+    let listed = v["listed"].as_array().unwrap();
+    assert_eq!(listed.len(), 2, "{v}");
+    assert_eq!(listed[0]["kind"], "pause");
+    // The pause kept off "hello" (ends 1.8, plus 0.05 of air).
+    assert!(listed[0]["length"].as_f64().unwrap() < 1.2, "{v}");
+    assert_eq!(listed[1]["kind"], "filler");
+    assert_eq!(listed[1]["words"], "um");
+    assert_eq!(listed[1]["check"], "unsure");
+    assert_eq!(listed[1]["kept"], false);
+    assert_eq!(v["back"]["restored"], listed[0]["id"]);
+    assert_eq!(v["back"]["joined"], true);
+    let after = v["after"].as_array().unwrap();
+    assert_eq!(after.len(), 1);
+    assert_eq!(after[0]["id"], listed[1]["id"]);
+}
