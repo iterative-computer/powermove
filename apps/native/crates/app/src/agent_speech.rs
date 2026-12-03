@@ -624,10 +624,12 @@ impl AgentSpeech {
                 // spectrum turns most between them, for a crossfaded cut
                 // listening must pass.
                 let (lo, hi) = (x.min(y) - 0.08, x.max(y) + 0.08);
-                let spectral = loc::spectral_boundary(&pcm, 16_000., lo - a, hi - a)
-                    .map(|b| json!({"at": r3(b.at + a), "by": b.by, "strength": b.strength}));
-                json!({"word": o.text.trim(), "joined": true, "boundary": edge((x + y) / 2.), "spectral": spectral,
-                    "note": "said in one breath: boundary is where the sound changes between them (a dip, or voicing into a hiss), null when it runs straight through; spectral is where the spectrum's shape turns most between them (over room noise too), null when it never turns"})
+                let turns: Vec<Value> = loc::spectral_turns(&pcm, 16_000., lo - a, hi - a, 3)
+                    .into_iter()
+                    .map(|b| json!({"at": r3(b.at + a), "by": b.by, "strength": b.strength}))
+                    .collect();
+                json!({"word": o.text.trim(), "joined": true, "boundary": edge((x + y) / 2.), "spectral": turns.first(), "turns": turns,
+                    "note": "said in one breath: boundary is where the sound changes between them (a dip, or voicing into a hiss), null when it runs straight through; spectral is where the spectrum's shape turns most between them (over room noise too), null when it never turns; turns are the strongest few such turns, strongest first"})
             };
         }
         Ok(out)

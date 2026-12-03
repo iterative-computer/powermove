@@ -2702,15 +2702,20 @@
         let l;
         try { l = await settled("transcribe_media", { assetId: h.mediaId, perceive: "locate", word: k }); } catch { continue; }
         const n = l?.[side];
-        const b = n?.joined ? n.boundary ?? n.spectral : null;
-        if (!b || typeof b.at !== "number") continue;
+        if (!n?.joined) continue;
+        // The change of sound first (a dip, a hiss), then the strongest
+        // turns of the spectrum (w247: the strongest can sit inside the
+        // filler's last consonant; listening says which one keeps it out).
+        const cands = [n.boundary, ...(Array.isArray(n.turns) ? n.turns : [n.spectral])].filter((b) => b && typeof b.at === "number");
         const end = side === "after";
-        const src = end ? [h.source[0], b.at] : [b.at, h.source[1]];
-        if (!(src[1] - src[0] > 0.05)) continue;
-        const how = b.by === "spectrum" ? `the spectrum turns (${b.strength} dB)` : b.by === "dip" ? `a ${b.strength} dB dip` : "the voice turns into a hiss";
-        out.push({ take: `"${h.text}" only, keeping "${n.word}": cut where ${how} between them (${r3(b.at)} s), crossfaded ${Math.round(RUN_IN_FADE * 1000)} ms, kept only if both ears hear "${n.word}" whole`,
-          source: src.map(r3), fade: RUN_IN_FADE, fadeEdge: end ? "end" : "start", keeps: n.word, twoEars: true, boundary: { at: r3(b.at), by: b.by, strength: b.strength },
-          asset: h.mediaId, kind: h.kind ?? "filler", reason: h.reason ?? "filler said in one breath with the next word", words: h.text, held: h.id, composition: h.composition });
+        for (const b of cands.filter((x, k) => cands.findIndex((y) => Math.abs(y.at - x.at) < 0.01) === k)) {
+          const src = end ? [h.source[0], b.at] : [b.at, h.source[1]];
+          if (!(src[1] - src[0] > 0.05)) continue;
+          const how = b.by === "spectrum" ? `the spectrum turns (${b.strength} dB)` : b.by === "dip" ? `a ${b.strength} dB dip` : "the voice turns into a hiss";
+          out.push({ take: `"${h.text}" only, keeping "${n.word}": cut where ${how} between them (${r3(b.at)} s), crossfaded ${Math.round(RUN_IN_FADE * 1000)} ms, kept only if both ears hear "${n.word}" whole`,
+            source: src.map(r3), fade: RUN_IN_FADE, fadeEdge: end ? "end" : "start", keeps: n.word, twoEars: true, boundary: { at: r3(b.at), by: b.by, strength: b.strength },
+            asset: h.mediaId, kind: h.kind ?? "filler", reason: h.reason ?? "filler said in one breath with the next word", words: h.text, held: h.id, composition: h.composition });
+        }
       }
       return out;
     };
