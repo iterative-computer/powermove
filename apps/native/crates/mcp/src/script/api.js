@@ -1433,7 +1433,7 @@
       if (typeof asset !== "string" || !asset) fail("pm.media.dialogue(asset, { compact? }): a media asset id (pm.media.list()).");
       const d = await settled("transcribe_media", { assetId: asset, perceive: "dialogue" });
       const word = ([text, start, end, speaker]) => ({ text, start: Number(start.toFixed(3)), end: Number(end.toFixed(3)), ...(typeof speaker === "number" ? { speaker } : {}) });
-      if (!o.compact) return { ...d, words: (d.words ?? []).map(word), holes: (d.holes ?? []).map((h) => ({ ...h, words: (h.words ?? []).map(word) })) };
+      if (o.compact === false) return { ...d, words: (d.words ?? []).map(word), holes: (d.holes ?? []).map((h) => ({ ...h, words: (h.words ?? []).map(word) })) };
       const c2 = (x) => (typeof x === "number" ? Math.round(x * 100) / 100 : x);
       const words = (d.words ?? []).map(([text, start, end, speaker]) => ({ text: String(text).trim(), start, end, speaker: typeof speaker === "number" ? speaker : 0 }));
       const voices = d.speakers?.count ?? 1;

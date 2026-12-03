@@ -151,7 +151,7 @@ declare namespace pm {
   /** The cuts made in this composition, as the person reviews them. */
   namespace punchIn {
     /** Lay the alternating punch-ins again after re-cutting (this composition, or `composition`): each run of pieces of one media that butt with no shot change (`shots`, source seconds) alternates wide and punched in (`scale`, default 110, about `focus`, default [0.5, 0.4]), from the widest framing among them. Pieces with animated framing stay as they are (`skipped`). */
-    function realternate(composition?: CompositionId, options?: { scale?: number; focus?: readonly [number, number]; shots?: readonly Seconds[] }): Promise<{ punchedIn: LayerId[]; wide: LayerId[]; skipped?: LayerId[]; note?: string }>;
+    function realternate(composition?: CompositionId, options?: PunchInOpts): Promise<Realternated>;
   }
   namespace cuts {
     /** Every recorded cut that is in effect, in time order: kind, reason, words removed, check, where its join is now, the two pieces it `joins` (restore by id puts the media back between them), and `approved` (true once the person approved it in review; false until then). A restored cut leaves the list. */
@@ -225,7 +225,7 @@ declare namespace pm {
   // #topic keyframes
   namespace keyframes {
     /** Animate a property with keyframes at composition times: they replace (or with replace:false, merge into) its animation. Pass `preserveHandEdits: false` only after an explicit human steer. */
-    function set(layer: LayerId, path: PropertyPath | EffectParamPath, keys: readonly KeyframeInput[], options?: { replace?: boolean; preserveHandEdits?: boolean }): Promise<void>;
+    function set(layer: LayerId, path: PropertyPath | EffectParamPath, keys: readonly KeyframeInput[], options?: KeySetOpts): Promise<void>;
     /** Remove only provably redundant keyframes. */
     function simplify(layers?: readonly LayerId[]): Promise<SimplifyResult>;
   }
@@ -254,7 +254,7 @@ declare namespace pm {
   // #topic color
   namespace color {
     /** Grade clips with one look (Color Wheels, plus a log-to-Rec.709 Color Space Transform first on log footage such as Apple Log, S-Log3, V-Log, LogC). strength 0–1 (default 1); wheels overrides any Color Wheels parameter. */
-    function grade(clips: readonly LayerId[], options?: { look?: Look; strength?: number; fromLog?: boolean; wheels?: EffectParams["colorWheels"] }): Promise<Effect<"colorWheels">[]>;
+    function grade(clips: readonly LayerId[], options?: GradeOpts): Promise<Effect<"colorWheels">[]>;
     /** The colour effects: wheels, curves, LUT, exposure, levels, balance… (pm.effects.list({ category: "Color" }) plus the LUT and colour-space utilities). */
     function list(): EffectInfo[];
     /** Not yet built: luma percentiles and white balance of a layer at a time. */
@@ -269,7 +269,7 @@ declare namespace pm {
     function list(): TransitionInfo[];
     function describe(transition: TransitionId): TransitionInfo;
     /** Put a transition on a clip's in or out edge. `with` is the adjacent clip it plays across (a crossfade between two cuts: the first clip's "out" with the next); without it the clip transitions from or to what is beneath. */
-    function set<T extends TransitionId>(clip: LayerId, edge: "in" | "out", transition: T, options?: { duration?: Seconds; params?: TransitionParams[T]; with?: LayerId }): Promise<void>;
+    function set<T extends TransitionId>(clip: LayerId, edge: "in" | "out", transition: T, options?: TransitionOpts<T>): Promise<void>;
     function clear(clip: LayerId, edge: "in" | "out"): Promise<void>;
   }
 
@@ -309,9 +309,8 @@ declare namespace pm {
   namespace media {
     /** Everything about footage in one call, per asset (all of them when none given): duration, size, rate, orientation, colour encoding (log or HDR included), loudness and silences, a word-timed transcript, thumbnails, and shots with a frame each when asked (shots: true; seconds of decoding). Runs in parallel; a second call on the same files answers at once. A long transcript with dialogue can pass the 16 KB a script returns: return the parts you need, or pm.media.words for compact words (pm.result reads an oversized return). */
     function understand(assets?: MediaId | readonly MediaId[], options?: { transcript?: boolean; shots?: boolean; dialogue?: boolean }): Promise<Understanding[]>;
-    /** The dialogue read of one asset on its own (what understand's `dialogue: true` adds). `compact: true` is the first read that fits one return: words as [i, text, start, end, speaker?] tuples (speaker with two voices or more), sentences as `lines` ([first word, start, end, text]), and gaps, fillers, restarts and cues by word index. Indices are the ones tighten's `cuts` take. */
-    function dialogue(asset: MediaId, options: { compact: true }): Promise<DialogueCompact>;
-    function dialogue(asset: MediaId, options?: { compact?: false }): Promise<Dialogue>;
+    /** The dialogue read of one asset in one return (understand's `dialogue: true` has the full read): words as [i, text, start, end, speaker?] tuples (speaker with two voices or more), sentences as `lines` ([first word, start, end, text]), and gaps, fillers, restarts and cues by word index. Indices are the ones tighten's `cuts` take. */
+    function dialogue(asset: MediaId, options?: { compact?: true }): Promise<DialogueCompact>;
     /** The project's media with ids, kind, duration, status and where each is used. */
     function list(): Promise<MediaAsset[]>;
     /** Import a file (video, audio, image, SVG, model, LUT) and, unless `place: false`, place it at `at`; placed video and audio are fitted to the composition. Folders (keeping their structure) and de-duplication by hash come with drop-off import (w190 phase 1). */
@@ -371,7 +370,7 @@ declare namespace pm {
     /** Render frames of the composition (or the one compositions.with targets) at these times (rendered five at a time). Times at or past the end show the last frame once, and its label says so; width is a maximum (default 720), never above the composition's own. `overlay` tints a preview over the frames (never left in the edit): "safe" the platform's unsafe top 12% / bottom 25% in red; "captions" that, each captions band in yellow and the faces and insets captions keep clear of in blue. */
     function frames(times: readonly Seconds[], options?: { width?: number; overlay?: "safe" | "captions" }): Promise<FrameHandle[]>;
     /** One contact sheet of a clip, an asset or the whole composition. */
-    function sheet(of: MediaSource | "composition", options?: { count?: number; columns?: number; start?: Seconds; end?: Seconds }): Promise<FrameHandle>;
+    function sheet(of: MediaSource | "composition", options?: SheetOpts): Promise<FrameHandle>;
     /** Decoded source frames of a clip or asset at up to 8 times. */
     function source(of: MediaSource, times: readonly Seconds[], options?: { quality?: "small" | "medium" | "large" }): Promise<FrameHandle[]>;
   }
@@ -754,6 +753,12 @@ interface CutOptions { words?: readonly Word[]; kind?: CutKind; reason?: string;
 interface Trimmed { start: Seconds; end: Seconds; clamped?: true; note?: string }
 /** Where clips go: a time, or by how much. */
 type Place = { at: Seconds } | { delta: Seconds };
+interface KeySetOpts { replace?: boolean; preserveHandEdits?: boolean }
+interface SheetOpts { count?: number; columns?: number; start?: Seconds; end?: Seconds }
+interface PunchInOpts { scale?: number; focus?: readonly [number, number]; shots?: readonly Seconds[] }
+interface Realternated { punchedIn: LayerId[]; wide: LayerId[]; skipped?: LayerId[]; note?: string }
+type GradeOpts = { look?: Look; strength?: number; fromLog?: boolean; wheels?: EffectParams["colorWheels"] };
+type TransitionOpts<T extends TransitionId> = { duration?: Seconds; params?: TransitionParams[T]; with?: LayerId };
 interface CutChange { outEdge?: Seconds; inEdge?: Seconds; leave?: Seconds; exact?: boolean }
 interface SourceAt { source: Seconds; clip: LayerId; media: MediaId }
 interface CutAdjusted { adjusted: boolean; /** the same id the cut always had */ id: CutId | null; /** the removed media now (source seconds) */ source: [Seconds, Seconds]; was?: [Seconds, Seconds]; at?: Seconds; seconds?: Seconds; left?: Seconds; snapped?: JsonObject[]; edges?: JsonObject[]; duration?: Seconds | null; why?: string; held?: JsonObject[];
