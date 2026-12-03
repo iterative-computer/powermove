@@ -490,7 +490,20 @@ fn same_clip(a: &Value, b: &Value) -> bool {
         }
         json!([l["type"], d, l["fx"], l["masks"], l["group"], l["parent"], l["lock"]])
     };
-    !animated(a) && !animated(b) && strip(a) == strip(b)
+    // Keyed gain (voices evened per speaker) heals too; any other
+    // animation, or a gain expression, keeps the pieces apart.
+    let unkeyed = |l: &Value| {
+        let mut l = l.clone();
+        for key in ["audioGain", "gain"] {
+            if let Some(g) = l["d"].get_mut(key).and_then(Value::as_object_mut)
+                && g.get("expr").and_then(Value::as_str).is_none_or(str::is_empty)
+            {
+                g.insert("kf".into(), json!([]));
+            }
+        }
+        l
+    };
+    !animated(&unkeyed(a)) && !animated(&unkeyed(b)) && strip(a) == strip(b)
 }
 /// The framing a healed clip keeps, of its two pieces': the one that still
 /// differs from the pieces cut against it on either side (so those joins keep
@@ -527,21 +540,66 @@ fn heal_framing(survivor: &Value, removed: &Value, layers: &[Value], opened: f64
 fn gain_of(v: &Value) -> f64 {
     v.as_f64().or_else(|| v["v"].as_f64()).unwrap_or(1.)
 }
-/// The healed clip plays each piece at its own gain: a short ramp at the
-/// join (`at`, seconds into the healed clip) when the two differ.
+/// A gain's value at local time `t` (its keys, else its static value).
+fn gain_at(v: &Value, t: f64) -> f64 {
+    let keys: Vec<(f64, f64)> = v["kf"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|k| Some((k["t"].as_f64()?, k["v"].as_f64()?)))
+        .collect();
+    let i = keys.partition_point(|k| k.0 <= t);
+    match (i.checked_sub(1).map(|j| keys[j]), keys.get(i)) {
+        (Some((t0, v0)), Some(&(t1, v1))) if t1 > t0 => v0 + (v1 - v0) * (t - t0) / (t1 - t0),
+        (Some((_, v)), _) | (None, Some(&(_, v))) => v,
+        (None, None) => gain_of(v),
+    }
+}
+/// The healed clip plays each piece at its own gain: each side's keys (the
+/// later piece's shifted by `at`, seconds into the healed clip, where the
+/// join was) meeting in a short ramp at the join when the two differ there.
 fn heal_gain(survivor: &mut Value, removed: &Value, at: f64) {
     for key in ["audioGain", "gain"] {
-        if survivor["d"].get(key).is_none() && removed["d"].get(key).is_none() {
+        let (left, right) = (&survivor["d"][key], &removed["d"][key]);
+        if left.is_null() && right.is_null() {
             continue;
         }
-        let (a, b) = (gain_of(&survivor["d"][key]), gain_of(&removed["d"][key]));
-        if (a - b).abs() < 1e-6 {
+        let keyed = |v: &Value| v["kf"].as_array().is_some_and(|k| !k.is_empty());
+        let (a, b) = (gain_at(left, at), gain_at(right, 0.));
+        if !keyed(left) && !keyed(right) && (a - b).abs() < 1e-6 {
             continue;
         }
         let ramp = 0.02f64
             .min(at / 2.)
             .min(removed["dur"].as_f64().unwrap_or(0.) / 2.);
-        survivor["d"][key] = json!({"v": a, "kf": [{"t": round6(at - ramp), "v": a}, {"t": round6(at + ramp), "v": b}], "expr": null});
+        let mut kf: Vec<Value> = left["kf"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|k| k["t"].as_f64().is_some_and(|t| t < at - ramp))
+            .cloned()
+            .collect();
+        kf.push(json!({"t": round6(at - ramp), "v": a}));
+        kf.push(json!({"t": round6(at + ramp), "v": b}));
+        kf.extend(
+            right["kf"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|k| {
+                    let t = k["t"].as_f64()? + at;
+                    (t > at + ramp).then(|| {
+                        let mut k = k.clone();
+                        k["t"] = json!(round6(t));
+                        k.as_object_mut().map(|o| o.remove("i"));
+                        k
+                    })
+                }),
+        );
+        for k in &mut kf {
+            k.as_object_mut().map(|o| o.remove("i"));
+        }
+        survivor["d"][key] = json!({"v": gain_of(left), "kf": kf, "expr": null});
     }
 }
 fn set_trim(l: &mut Value, trim: f64) {

@@ -589,3 +589,37 @@ fn restoring_a_punched_in_join_heals_it_with_one_framing_and_no_tail() {
     // No blank tail: the composition ends where its content does.
     assert!((doc["dur"].as_f64().unwrap() - 9.6).abs() < 1e-6, "{}", doc["dur"]);
 }
+
+/// Pieces whose gain is keyed (voices evened per speaker, a ramp where the
+/// speaker changes) still heal: each side's keys carry into the one clip.
+#[test]
+fn restoring_between_pieces_with_keyed_gain_heals_and_keeps_the_keys() {
+    let f = Fixture::new();
+    let mut s = f.session();
+    ok(s.call("apply_commands", json!({"commands":[
+        {"type":"add_layer","id":"clip","layerType":"video","name":"Talk","from":0,"duration":10,
+         "content":{"asset":"a","trim":1,"speed":1,"embeddedAudio":true}}]})));
+    ok(s.call(
+        "edit_video",
+        json!({"operation":"cut","layerId":"clip","ranges":[[4,5]],"notes":[{"kind":"pause","reason":"pause"}]}),
+    ));
+    // The first piece ramps from one speaker's gain to the other's.
+    ok(s.call("apply_commands", json!({"commands":[
+        {"type":"replace_keyframes","target":"clip","path":"c.audioGain",
+         "keyframes":[{"time":1.9,"value":0.5},{"time":2.1,"value":2}]}]})));
+    let id = f.cuts(&mut s)[0]["id"].as_str().unwrap().to_owned();
+    let r = ok(s.call("edit_video", json!({"operation":"restore_cut","cutId":id})));
+    assert_eq!(r["clip"]["joined"], true, "{r}");
+    let doc = f.read();
+    let videos: Vec<&Value> = doc["layers"].as_array().unwrap().iter().filter(|l| l["type"] == "video").collect();
+    assert_eq!(videos.len(), 1, "{videos:?}");
+    let keys: Vec<(f64, f64)> = videos[0]["d"]["audioGain"]["kf"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|k| (k["t"].as_f64().unwrap(), k["v"].as_f64().unwrap()))
+        .collect();
+    // Its own ramp stays; the later piece (unset, 1) takes over at the join.
+    assert_eq!(&keys[..2], &[(1.9, 0.5), (2.1, 2.)], "{keys:?}");
+    assert!(keys.iter().any(|k| k.1 == 1.), "{keys:?}");
+}
