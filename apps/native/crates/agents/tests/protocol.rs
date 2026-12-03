@@ -61,6 +61,32 @@ fn framing_drops_entire_oversized_event() {
         ]
     );
 }
+/// A tool result carrying frames is MBs on one line (an owner's run had
+/// 0.6–3.7 MB lines): it still frames, and its row ends.
+#[test]
+fn a_tool_result_with_frames_frames_and_ends_its_row() {
+    let image = json!({"type":"image","source":{"type":"base64","media_type":"image/png","data":"A".repeat(700_000)}});
+    let line = json!({"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_frames",
+        "content":[{"type":"text","text":"{\"ok\":true}"},image.clone(),image.clone(),image.clone(),image.clone(),image]}]}})
+    .to_string();
+    assert!(line.len() > 3_000_000);
+    let mut l = Lines::new(pm_agents::protocol::EVENT_LINE_LIMIT);
+    let mut values = vec![];
+    for chunk in format!("{line}\n").as_bytes().chunks(64 * 1024) {
+        values.extend(l.push(chunk));
+    }
+    assert_eq!(values.len(), 1);
+    let event = values
+        .pop()
+        .unwrap()
+        .expect("framed, not dropped as oversized");
+    let mut c = claude(Access::Project);
+    let e = c.receive(event);
+    assert!(
+        e.events.iter().any(|e| matches!(e, Event::Trace { value, .. } if value["kind"] == "tool-end" && value["itemId"] == "toolu_frames")),
+        "the row ends"
+    );
+}
 #[test]
 fn framing_ignores_nonobjects_and_malformed() {
     let mut l = Lines::new(100);

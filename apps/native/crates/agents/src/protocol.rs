@@ -41,6 +41,12 @@ pub fn normalized_type(v: &Value) -> String {
     v.as_str().unwrap_or("").replace('_', "").to_lowercase()
 }
 
+/// The longest event line a provider runtime may emit. A tool result
+/// carrying frames (render_frames, a script's pm.show) is several MB of base64
+/// on one line; at the old 1 MiB its tool-end was dropped and the row never
+/// finished (sealed "continued").
+pub const EVENT_LINE_LIMIT: usize = 64 * 1024 * 1024;
+
 /// Byte framing survives arbitrary UTF-8 chunk boundaries and discards an entire
 /// oversized line (never interprets its suffix as a fresh permission request).
 pub struct Lines {
