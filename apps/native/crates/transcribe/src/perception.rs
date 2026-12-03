@@ -23,6 +23,18 @@ pub const REACH: f64 = 0.75;
 pub const DIP_REACH: f64 = 0.05;
 /// ...when it is this quiet or quieter (dBFS RMS).
 pub const DIP_DB: f64 = -44.;
+/// Words said in one breath rarely dip that deep: the cut then goes at the
+/// lowest-energy point between them (this RMS window, seconds), on a zero
+/// crossing, when it sits at least `DIP_BELOW_DB` under the speech either
+/// side (`DIP_SIDE` seconds beyond the window), and the join gets a short
+/// centred fade (`JOIN_FADE` each side). Shallower than that, the dip is
+/// inside a sounding vowel and the edge is held.
+pub const DIP_WINDOW: f64 = 0.01;
+pub const DIP_BELOW_DB: f64 = 6.;
+pub const DIP_SIDE: f64 = 0.06;
+pub const JOIN_FADE: f64 = 0.004;
+/// The rate of the sound `Clip::pcm` reads.
+pub const PCM_RATE: f64 = 16000.;
 /// Phrases said again within this many seconds and words are restarts.
 pub const RESTART_WITHIN_SECONDS: f64 = 12.;
 pub const RESTART_WITHIN_WORDS: usize = 12;
@@ -888,6 +900,15 @@ pub enum Placed {
     Kept,
     /// Moved onto measured quiet (at most `SNAP_LIMIT`).
     Snapped { to: f64, word: String },
+    /// Words said in one breath, no quiet within reach: moved to their
+    /// lowest-energy point (`dip_db`, `below_db` under the speech either
+    /// side), for a join with a centred fade.
+    Tight {
+        to: f64,
+        word: String,
+        dip_db: f64,
+        below_db: f64,
+    },
     /// Inside a sounding word with no quiet within `SNAP_LIMIT`: the cut is
     /// held for the agent, with the nearest quiet either side (within
     /// `REACH`) and the words moving there keeps or takes.
@@ -911,6 +932,9 @@ pub struct Clip<'a> {
     pub from: f64,
     pub end: f64,
     pub fps: f64,
+    /// The sound between two source moments at `PCM_RATE` (the first sample
+    /// at the first moment), for a tight join. None: levels only.
+    pub pcm: Option<&'a dyn Fn(f64, f64) -> Option<Vec<f32>>>,
 }
 impl Clip<'_> {
     /// Quiet at a source moment: its step and 10 ms either side.
@@ -962,8 +986,110 @@ impl Clip<'_> {
             })
     }
 }
-/// The gate on one cut edge (composition seconds).
-pub fn place_edge(clip: &Clip, at: f64) -> Placed {
+/// The lowest-energy point for a tight join: within `zones` (source
+/// seconds), or, for an out edge, at one of `frames` (composition seconds)
+/// since the piece before it ends on a frame. Its moment (composition
+/// seconds, on a zero crossing for an in edge), level and depth under the
+/// speech either side; None without sound to read.
+fn deepest_dip(
+    clip: &Clip,
+    zones: &[(f64, f64)],
+    frames: &[f64],
+    out: bool,
+) -> Option<(f64, f64, f64)> {
+    let read = clip.pcm?;
+    let lo = zones.iter().map(|z| z.0).fold(f64::INFINITY, f64::min);
+    let hi = zones.iter().map(|z| z.1).fold(f64::NEG_INFINITY, f64::max);
+    if !(lo < hi) {
+        return None;
+    }
+    let pad = DIP_SIDE + DIP_WINDOW;
+    let start = (lo - pad).max(0.);
+    let pcm = read(start, hi + pad)?;
+    // Running power, so any window's RMS is one subtraction.
+    let mut sum = Vec::with_capacity(pcm.len() + 1);
+    sum.push(0f64);
+    for v in &pcm {
+        sum.push(sum.last().unwrap() + f64::from(*v) * f64::from(*v));
+    }
+    let n = pcm.len();
+    let at = |t: f64| ((t - start) * PCM_RATE).round() as isize;
+    let level = |a: isize, b: isize| -> Option<f64> {
+        let (a, b) = (a.max(0) as usize, (b.max(0) as usize).min(n));
+        (b > a).then(|| db(((sum[b] - sum[a]) / (b - a) as f64).sqrt()))
+    };
+    let half = (DIP_WINDOW * PCM_RATE / 2.).round() as isize;
+    let window = |c: isize| level(c - half, c + half);
+    // Composition seconds from source seconds (the clip is linear).
+    let s0 = (clip.source)(clip.from);
+    let rate = (clip.source)(clip.from + 1.) - s0;
+    let comp = |s: f64| clip.from + (s - s0) / rate;
+    let inside = |s: f64| zones.iter().any(|z| s >= z.0 - 1e-9 && s <= z.1 + 1e-9);
+    let candidates: Vec<isize> = if out {
+        frames
+            .iter()
+            .map(|t| (clip.source)(*t))
+            .filter(|s| inside(*s))
+            .map(at)
+            .collect()
+    } else {
+        zones
+            .iter()
+            .flat_map(|z| at(z.0)..=at(z.1))
+            .collect()
+    };
+    let (c, dip) = candidates
+        .into_iter()
+        .filter(|c| *c - half >= 0 && ((*c + half) as usize) <= n)
+        .filter_map(|c| Some((c, window(c)?)))
+        .min_by(|a, b| a.1.total_cmp(&b.1))?;
+    let side = (DIP_SIDE * PCM_RATE).round() as isize;
+    let before = level(c - half - side, c - half)?;
+    let after = level(c + half, c + half + side)?;
+    let below = (before - dip).min(after - dip);
+    // An in edge goes on the nearest zero crossing (within half the window).
+    let mut cut = c;
+    if !out {
+        let crossing = (c - half..=c + half)
+            .filter(|i| *i >= 1 && (*i as usize) < n)
+            .filter(|i| (pcm[*i as usize - 1] <= 0.) != (pcm[*i as usize] <= 0.))
+            .min_by_key(|i| (i - c).abs());
+        if let Some(i) = crossing {
+            cut = i;
+        }
+    }
+    let t = if out {
+        frames
+            .iter()
+            .copied()
+            .find(|t| at((clip.source)(*t)) == c)?
+    } else {
+        comp(start + cut as f64 / PCM_RATE)
+    };
+    Some((t, dip, below))
+}
+impl Clip<'_> {
+    /// The end of one spoken word and the start of the next when they
+    /// touch or nearly touch (under 0.1 s apart) within `SNAP_LIMIT` of a
+    /// source moment, source seconds.
+    pub fn touching(&self, s: f64) -> Option<(f64, f64)> {
+        let mut spoken_words: Vec<&Word> = self.words.iter().filter(|w| spoken(w)).collect();
+        spoken_words.sort_by(|a, b| a.start.total_cmp(&b.start));
+        spoken_words
+            .windows(2)
+            .filter(|p| p[1].start - p[0].end < 0.1)
+            .map(|p| (p[0].end, p[1].start))
+            .filter(|(a, b)| (((a + b) / 2.) - s).abs() <= SNAP_LIMIT + 1e-6)
+            .min_by(|x, y| {
+                (((x.0 + x.1) / 2.) - s)
+                    .abs()
+                    .total_cmp(&(((y.0 + y.1) / 2.) - s).abs())
+            })
+    }
+}
+/// The gate on one cut edge (composition seconds): `out` for an edge where
+/// a kept piece ends (a range's start), else where one begins.
+pub fn place_edge(clip: &Clip, at: f64, out: bool) -> Placed {
     let s = (clip.source)(at);
     // The media's first or last moment is always a clean edge.
     let half = clip.levels.step / 2.;
@@ -1008,6 +1134,32 @@ pub fn place_edge(clip: &Clip, at: f64) -> Placed {
                 word: format!("the dip between {words} ({db:.1} dBFS)"),
             };
         }
+    }
+    // No dip that deep: the lowest-energy point between the words, near the
+    // edge asked or their junction, when it is clearly under the speech.
+    let mut zones = vec![(s - DIP_REACH, s + DIP_REACH)];
+    let named = clip.junction(s).map(|(_, words)| words);
+    if let Some((a, b)) = clip.touching(s) {
+        zones.push((a - DIP_REACH, b + DIP_REACH));
+    }
+    let (s_from, s_end) = ((clip.source)(clip.from), (clip.source)(clip.end));
+    let zones: Vec<(f64, f64)> = zones
+        .into_iter()
+        .map(|(a, b)| (a.max(s_from).max(half), b.min(s_end)))
+        .filter(|(a, b)| a < b)
+        .collect();
+    if let Some((t, dip, below)) = deepest_dip(clip, &zones, &frames, out)
+        && below >= DIP_BELOW_DB
+        && t >= clip.from - 1e-6
+        && t <= clip.end + 1e-6
+    {
+        let between = named.unwrap_or_else(|| word.clone());
+        return Placed::Tight {
+            to: (t * 1e6).round() / 1e6,
+            word: format!("the lowest point between {between}"),
+            dip_db: r1(dip),
+            below_db: r1(below),
+        };
     }
     let before = frames
         .iter()
