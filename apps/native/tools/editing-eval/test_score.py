@@ -77,6 +77,18 @@ class Restarts(unittest.TestCase):
         self.assertEqual(c["restartsLeft"], 0)
         self.assertEqual(c["repeatFlags"], [])
 
+    def test_gone_when_the_abandoned_delivery_before_the_mark_is_cut(self):
+        # "like i actually [pause] i read now", marked on the second "i": cutting "i actually" whole plays one delivery.
+        words = [("like", 1.0, 1.3), ("i", 1.4, 1.5), ("actually", 1.6, 2.0), ("i", 3.0, 3.1), ("read", 3.2, 3.5), ("now", 3.55, 3.9)]
+        ref = score.Reference.build({"media": {"name": "clip.mov", "duration": DURATION},
+                                     "words": [{"text": t, "start": a, "end": b} for t, a, b in words],
+                                     "sentenceEnds": [5], "marks": [{"kind": "restart", "from": 3}]})
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "p.json"
+            for keep, left in (([(0.9, 1.35), (2.9, 4.0)], 0), ([(0.9, 4.0)], 1), ([(0.9, 1.35), (1.55, 2.05), (2.9, 4.0)], 1)):
+                p.write_text(json.dumps(doc(keep)))
+                self.assertEqual(score.score(p, ref, None)["comps"][0]["restartsLeft"], left, keep)
+
     def test_repeat_flag_reads_the_edit(self):
         self.assertEqual(run(doc(EVERYTHING))["repeatFlags"][0]["text"], "so i so i")
 
@@ -143,6 +155,20 @@ class Pacing(unittest.TestCase):
 
 
 class DoubledAtJoin(unittest.TestCase):
+    def test_not_across_a_sentence_end(self):
+        # "the right people. Because like I said, people will": cutting the aside leaves "people. People will", the
+        # speaker's figure across a sentence end (w233), not a restart. Without the sentence end it is doubled.
+        words = [("right", 1.0, 1.3), ("people.", 1.35, 1.7), ("because", 2.0, 2.3), ("people", 2.5, 2.8), ("will", 2.85, 3.0)]
+        for ends, doubled in (([1, 4], 0), ([4], 1)):
+            ref = score.Reference.build({"media": {"name": "clip.mov", "duration": DURATION},
+                                         "words": [{"text": t, "start": a, "end": b} for t, a, b in words],
+                                         "sentenceEnds": ends, "marks": []})
+            with tempfile.TemporaryDirectory() as d:
+                p = Path(d) / "p.json"
+                p.write_text(json.dumps(doc([(0.9, 1.8), (2.4, 3.1)])))
+                c = score.score(p, ref, None)["comps"][0]
+                self.assertEqual((c["doubledAtJoin"], len(c["repeatFlags"])), (doubled, doubled))
+
     def test_same_word_either_side(self):
         c = run(doc([(3.9, 4.4), (4.9, 6.6)]))  # "so i ‖ so i started": "i" then "so"
         self.assertEqual(c["doubledAtJoin"], 0)

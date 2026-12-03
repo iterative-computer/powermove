@@ -487,7 +487,20 @@ def phone_boundary_edge(at: float, side: str, ref: Reference, audio: Audio, play
     return b if kept.end - PHONE_ONSET <= b <= at + 0.005 else None
 
 
-def repeat_flags(played: list) -> list:
+def abandoned_delivery(ref: Reference, start: int) -> list:
+    """The words of an abandoned delivery that the delivery starting at word `start` says again: from the nearest earlier
+    word that is the same word (within RESTART_REPEAT_WINDOW and 8 words, in the same sentence) up to `start`."""
+    key = norm(ref.words[start].text)
+    for k in range(start - 1, max(-1, start - 9), -1):
+        w = ref.words[k]
+        if k in ref.sentence_ends or ref.words[start].start - w.start > RESTART_REPEAT_WINDOW:
+            return []
+        if key and norm(w.text) == key:
+            return ref.words[k:start]
+    return []
+
+
+def repeat_flags(played: list, sentence_ends=()) -> list:
     """A phrase played twice in a row within a moment (“what i what i”), by the edit's own words."""
     toks = [norm(p.word.text) for p in played]
     flags, i = [], 0
@@ -496,7 +509,10 @@ def repeat_flags(played: list) -> list:
         for n in range(6, 0, -1):
             if i + 2 * n > len(toks) or not all(toks[i:i + 2 * n]):
                 continue
-            if toks[i:i + n] == toks[i + n:i + 2 * n] and played[i + n].t0 - played[i + n - 1].t1 < RESTART_REPEAT_WINDOW:
+            # Across a sentence end ("the right people. People will take") the repeat is the speaker's figure, not a
+            # restart (w233: settled by the sentence end and both words playing whole).
+            if (toks[i:i + n] == toks[i + n:i + 2 * n] and played[i + n].t0 - played[i + n - 1].t1 < RESTART_REPEAT_WINDOW
+                    and played[i + n - 1].word.i not in sentence_ends):
                 hit = n
                 break
         if hit:
@@ -641,6 +657,13 @@ def score_comp(comps, comp_id, asset_ids, ref: Reference, audio: Audio | None, s
                 and [norm(w.text) for w in again] == [norm(w.text) for w in ref.words[m["from"]:m["to"] + 1]]
                 and not any(w.i in played_ids for w in again)):
             continue
+        # A mark on the words that start the delivery again ("like i actually [pause] i read now", the second "i") is
+        # resolved too when the abandoned delivery before it (from the same word said first) is cut whole and the marked
+        # words play once: one delivery plays (w233).
+        if m["kind"] == "restart" and len(on) == len(ws) and all(played_ids.get(w.i) == 1 for w in on):
+            first = abandoned_delivery(ref, m["from"])
+            if first and not any(w.i in played_ids for w in first):
+                continue
         if len(on) >= 2 or (len(ws) <= 2 and on):
             left[m["kind"]].append({"source": round(ws[0].start, 2), "text": text_of(ws), "playing": text_of(on), "note": m.get("note")})
 
@@ -686,7 +709,8 @@ def score_comp(comps, comp_id, asset_ids, ref: Reference, audio: Audio | None, s
     for a, b in joins:
         la = [p for p in played if pieces[p.piece] is a]
         fb = [p for p in played if pieces[p.piece] is b]
-        if la and fb and norm(la[-1].word.text) and norm(la[-1].word.text) == norm(fb[0].word.text):
+        if (la and fb and norm(la[-1].word.text) and norm(la[-1].word.text) == norm(fb[0].word.text)
+                and la[-1].word.i not in ref.sentence_ends):
             doubled.append({"timeline": round(b.tl0, 2), "word": fb[0].word.text})
 
     edges, edge_info = edge_flags(pieces, ref, audio, duration, played_ids)
@@ -706,7 +730,7 @@ def score_comp(comps, comp_id, asset_ids, ref: Reference, audio: Audio | None, s
         "deadAirOver1s": len(dead), "deadAirSeconds": round(sum(d["seconds"] for d in dead), 2),
         "brokenSentences": len(broken), "missingStart": len(no_start),
         "pacing": {"inside": dist(inside, PACE_INSIDE), "between": dist(between, PACE_BETWEEN), "atJoins": dist(at_joins, PACE_BETWEEN)},
-        "doubledAtJoin": len(doubled), "repeatFlags": repeat_flags(played),
+        "doubledAtJoin": len(doubled), "repeatFlags": repeat_flags(played, set(ref.sentence_ends)),
         "captions": caption_metrics(comp, played, ref),
         "pieces": len(pieces), "cuts": len(joins), "cutsOutsideScope": len(outside), "keptSeconds": round(kept, 2),
         "secondsRemoved": round(max(0.0, scope_len - played_src), 2),
