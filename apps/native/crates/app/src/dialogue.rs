@@ -19,8 +19,11 @@ use std::{
 };
 
 /// Bump when what a reading holds or how it is measured changes.
-const VERSION: u32 = 17;
+const VERSION: u32 = 18;
 const RATE: f64 = 16000.;
+/// A gap's sound read again with no words is no speech only when it runs on
+/// at least this long without a break (s): longer than a missed word.
+const NO_SPEECH_RUN: f64 = 1.;
 /// At most this many stretches are read again per file.
 const MOST_HOLES: usize = 200;
 
@@ -387,7 +390,13 @@ pub fn reading(
         let (Some(a), Some(b)) = (g.sound.runs.first(), g.sound.runs.last()) else {
             return false;
         };
-        transcript.timing == "word" && holes.iter().take(MOST_HOLES).any(|h| h.start <= a.start + 1e-6 && b.end <= h.end + 1e-6)
+        // A word the second reading still missed is under a second of sound;
+        // a bed or a held note under the gap runs on longer (w248: podcast-voa's
+        // "dollars", missed by both readings, was trimmed as no speech).
+        let longest = g.sound.runs.iter().map(|r| r.end - r.start).fold(0., f64::max);
+        transcript.timing == "word"
+            && longest >= NO_SPEECH_RUN
+            && holes.iter().take(MOST_HOLES).any(|h| h.start <= a.start + 1e-6 && b.end <= h.end + 1e-6)
     };
     let gaps: Vec<Value> = gaps
         .iter()
