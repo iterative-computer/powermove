@@ -2255,7 +2255,7 @@ mod tests {
             let list = ranges.iter().map(|(a, b)| format!("[{a}, {b}]")).collect::<Vec<_>>().join(", ");
             let ran = session.call(
                 script::TOOL,
-                json!({"script": format!("return await pm.timeline.cut(\"talk\", [{list}]);")}),
+                json!({"script": format!("return await pm.timeline.cut(pm.ids.layer(\"talk\"), [{list}]);")}),
             );
             assert_eq!(ran["isError"], false, "{ran}");
             let doc = f.host.lock().unwrap().read_document(&f.project).unwrap();

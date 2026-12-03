@@ -214,7 +214,7 @@ fn a_cut_is_exact_and_given_words_are_kept() {
         json!({"operation":"cut","layerId":"clip","ranges":[[2.0,3.3]]}),
     ));
     assert_eq!(result["clip"]["wordsChecked"], 0, "{result}");
-    assert_eq!(result["clip"]["cut"], json!([[2.0, 3.3]]));
+    assert_eq!(result["clip"]["cut"], json!([[2, 3.3]]));
 
     let given = ok(s.call(
         "edit_video",
@@ -223,7 +223,7 @@ fn a_cut_is_exact_and_given_words_are_kept() {
     ));
     assert_eq!(given["clip"]["wordsChecked"], 1, "{given}");
     assert_eq!(given["clip"]["movedOffWords"], 1);
-    assert_eq!(given["clip"]["cut"], json!([[0.6, 1.0]]));
+    assert_eq!(given["clip"]["cut"], json!([[0.6, 1]]));
 }
 
 fn ids_of(f: &Fixture, kind: &str) -> Vec<Value> {
