@@ -997,33 +997,28 @@ impl EngineJobs {
         ExportHandle::start_scheduled(&self.executable, session, self.activity.clone())
     }
 }
-/// An agent's export as the Export sheet's options: today's defaults, with
-/// the sheet's options the agent gave laid over them, checked by the same
-/// planner as a person's export. Captions burn in unless the agent says
-/// otherwise: the file shows what the viewer shows (w243: a reel exported
-/// without `captionsBurn` came out with no captions at all).
+/// An agent's export as the Export sheet's options
+/// ([`pm_builtins::delivery::agent_options`]): the composition's size and
+/// rate, with the sheet's options the agent gave laid over them.
 fn sheet_options(
     project: &serde_json::Value,
     agent: &pm_mcp::services::VideoOptions,
 ) -> Result<pm_promedia::export_panel::Options> {
-    let mut sheet = json!({
-        "format": agent.format,
-        "scale": 1,
-        "width": project["w"],
-        "height": project["h"],
-        "fps": project["fps"],
-        "range": agent.range,
-        "quality": "high",
-        "mblur": agent.motion_blur,
-        "audio": agent.audio,
-        "alpha": agent.alpha,
-        "captionsBurn": true,
-        "captionsSidecar": "none",
-    });
-    for (key, value) in &agent.sheet {
-        sheet[key] = value.clone();
+    let mut asked = serde_json::Map::new();
+    for (key, value) in [
+        ("format", json!(agent.format)),
+        ("width", project["w"].clone()),
+        ("height", project["h"].clone()),
+        ("fps", project["fps"].clone()),
+        ("range", json!(agent.range)),
+        ("mblur", json!(agent.motion_blur)),
+        ("audio", json!(agent.audio)),
+        ("alpha", json!(agent.alpha)),
+    ] {
+        asked.insert(key.into(), value);
     }
-    pm_builtins::delivery::options(&sheet).map_err(Error::invalid)
+    asked.extend(agent.sheet.clone());
+    pm_builtins::delivery::agent_options(&asked).map_err(Error::invalid)
 }
 fn failed(error: impl std::fmt::Display) -> Error {
     Error {

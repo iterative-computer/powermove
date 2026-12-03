@@ -37,6 +37,24 @@ pub fn options(value: &Value) -> Result<Options, String> {
     options.validate()?;
     Ok(options)
 }
+
+/// An agent's export as the Export sheet's options: the sheet's defaults with
+/// what the agent asked (under the sheet's own names) laid over them, checked
+/// as a person's export is. Captions burn in unless the agent says otherwise:
+/// the file shows what the viewer shows (w243: a reel exported without
+/// `captionsBurn` came out with no captions at all).
+pub fn agent_options(asked: &serde_json::Map<String, Value>) -> Result<Options, String> {
+    let mut sheet = json!({
+        "scale": 1,
+        "quality": "high",
+        "captionsBurn": true,
+        "captionsSidecar": "none",
+    });
+    for (key, value) in asked {
+        sheet[key] = value.clone();
+    }
+    options(&sheet)
+}
 /// "3D Production, about 6 min" for an export of `frames` at `width`×`height`.
 pub fn studio_estimate(
     comp: &pm_model::Node,
