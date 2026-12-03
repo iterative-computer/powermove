@@ -330,7 +330,7 @@ declare namespace pm {
     /** The transcript's words as compact `[i, text, start, end]` tuples, index first (ms; a clip's in composition seconds), small enough to return or keep in pm.state. `dialogue: true`: the asset's dialogue words (source seconds; `i` is what tighten's cuts take), speaker last. start/end narrow it. */
     function words(source: MediaSource, options?: WordsOptions): Promise<WordTuple[]>;
     /** Correct who says words from..to (indices into the dialogue read's words, inclusive): kept with the media in this project, applied to every later dialogue read (and what reads it: captions, evenSpeakers). For speech said over another voice, or an off-mic line read as someone else. */
-    function assignSpeaker(asset: MediaId, words: readonly [number, number], speaker: number): Promise<{ words: [number, number]; text: string; speaker: number; source: [Seconds, Seconds] }>;
+    function assignSpeaker(asset: MediaId, words: readonly [number, number], speaker: number): Promise<SpeakerSet>;
     /** Transcribe speech on this Mac (words with times). For a clip, times are composition seconds. Runs in parallel with other reads. */
     function transcribe(source: MediaSource, options?: { start?: Seconds; end?: Seconds; language?: string }): Promise<Transcript>;
     /** Move a range onto whole sentences: it starts on the sentence its start falls in (a hook is never dropped) and ends on the last that ends in it (1 s of slack), with 0.12 s of air clear of neighbouring words. Choose reels and excerpts with it: start on a hook, end on a complete thought. */
@@ -811,7 +811,7 @@ type GradeOpts = { look?: Look; strength?: number; fromLog?: boolean; wheels?: E
 type TransitionOpts<T extends TransitionId> = { duration?: Seconds; params?: TransitionParams[T]; with?: LayerId };
 interface CutChange { outEdge?: Seconds; inEdge?: Seconds; /** the out (in) edge at this source time (seconds in the media, within 2 s of where it is), placed exactly */ outAt?: Seconds; inAt?: Seconds; /** "dip": an outAt/inAt edge goes to the lowest level within 0.06 s of the time asked (`dips` says where and how loud) */ snap?: "dip"; leave?: Seconds; exact?: boolean }
 interface SourceAt { source: Seconds; clip: LayerId; media: MediaId }
-interface CutAdjusted { adjusted: boolean; /** the same id the cut always had */ id: CutId | null; /** the removed media now (source seconds) */ source: [Seconds, Seconds]; was?: [Seconds, Seconds]; at?: Seconds; seconds?: Seconds; left?: Seconds; snapped?: JsonObject[]; edges?: JsonObject[]; duration?: Seconds | null; why?: string; /** snap: "dip": where each edge asked for landed (asked, at, db) */ dips?: { edge: "out" | "in"; asked: Seconds; at: Seconds | null; db?: number; note?: string }[]; held?: JsonObject[];
+interface CutAdjusted { adjusted: boolean; /** the same id the cut always had */ id: CutId | null; /** the removed media now (source seconds) */ source: [Seconds, Seconds]; was?: [Seconds, Seconds]; at?: Seconds; seconds?: Seconds; left?: Seconds; snapped?: JsonObject[]; edges?: JsonObject[]; duration?: Seconds | null; why?: string; held?: JsonObject[];
   /** a moved edge placed past a kept word's transcript edge (exactly where asked) */ crossed?: { edge: "out" | "in"; word: string; by: Seconds; note: string }[];
   /** the gate pulled a moved edge back toward where it was (or held it): what it was moved to free may still be clipped */ stillClipped?: true; pulledBack?: { edge: "out" | "in"; asked: Seconds; landed: Seconds; word: string | null }[]; note?: string;
   /** a moved edge that landed off the time asked (cuts sit on whole frames, or the gate placed it): asked, landed, by (landed − asked), moved (in all); framesNote says it in words */ onFrames?: { edge: "out" | "in"; asked: Seconds; landed: Seconds; by: Seconds; moved: Seconds }[]; framesNote?: string;
@@ -820,6 +820,8 @@ interface CutAdjusted { adjusted: boolean; /** the same id the cut always had */
   /** a blank sub-frame tail the adjust left at the composition's end, removed (s) */ trimmedTail?: Seconds }
 /** One way to settle a held cut, from a review item's `options`: `source` (with `exact`) cuts exactly there; `cut` takes the words named (with the word it runs into). Pass it whole to pm.cuts.apply. */
 type HeldId = string;
+/** What pm.media.assignSpeaker set: the words (indices and text), the speaker, and their media range. */
+interface SpeakerSet { words: [number, number]; text: string; speaker: number; source: [Seconds, Seconds] }
 /** A held cut kept in the project: what was asked, why it wasn't cut, and the ways to settle it. */
 interface HeldCut { id: HeldId; kind: string; reason: string; text: string; words: [number, number] | null; /** media seconds */ source: [Seconds, Seconds]; why: string; options?: HeldOption[]; alternatives?: RestartTry[]; heard?: string; mediaId: MediaId; clip: LayerId | null; /** where its range starts now (composition seconds), null when no piece plays it */ at: Seconds | null }
 interface HeldOption { /** the held cut it settles */ held?: HeldId; take: string; source?: [Seconds, Seconds]; now?: [Seconds | null, Seconds | null]; db?: number; belowDb?: number; exact?: true; cut?: WordCut; quietAt?: Seconds | null; asset?: MediaId; kind?: CutKind; reason?: string; words?: string; span?: [Seconds, Seconds] }
