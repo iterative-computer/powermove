@@ -2274,3 +2274,41 @@ fn a_restart_candidate_is_applied_by_its_source_range() {
     assert_eq!(c["words"], "I got", "{r}");
     assert!((num(&c["source"][1]) - 4.35).abs() < 1e-3, "{r}");
 }
+
+/// w231: a filler cut beside a restart keeps its own cut, and the restart
+/// its own handling: "So" goes as a filler, and the restart "I actually …
+/// I read now" keeps its first delivery (c) instead of going with "So" as
+/// one filler cut that drops "actually". The edge where they meet is
+/// chosen once. Named as one restart that opens on "So", the same.
+#[test]
+fn a_filler_beside_a_restart_keeps_its_own_kind() {
+    for cuts in [
+        "[{ from: 0, to: 0, kind: \"filler\", reason: \"So\" }, { from: 1, to: 2, kind: \"retake\", reason: \"begun again\" }]",
+        "[{ from: 0, to: 2, kind: \"restart\", reason: \"So I actually, begun again\" }]",
+    ] {
+        let r = restart_run(vec![], vec![], &format!("const t = await pm.timeline.tighten(pm.ids.layer(\"clip\"), {{ deadAir: false, minPiece: false, cuts: {cuts} }});"));
+        let ranges = r["t"]["ranges"].as_array().unwrap();
+        assert_eq!(ranges.len(), 2, "{r}");
+        let filler = ranges.iter().find(|x| x["kind"] == "filler").expect("the filler's own cut");
+        assert_eq!(filler["text"], "So", "{r}");
+        let restart = ranges.iter().find(|x| x["kind"] == "retake").expect("the restart's own cut");
+        assert_eq!(restart["restart"]["won"], "c", "{r}");
+        assert_eq!(restart["text"], "I", "{r}");
+        let kinds: Vec<&str> = r["cuts"].as_array().unwrap().iter().map(|c| c["kind"].as_str().unwrap()).collect();
+        assert_eq!(kinds.len(), 2, "{r}");
+        assert!(kinds.contains(&"filler") && kinds.contains(&"retake"), "{r}");
+    }
+}
+
+/// w231: keep locks words: no restart candidate takes one (the second "I"
+/// locked, the restart cuts its first delivery instead), and a cut that
+/// names a locked word is refused.
+#[test]
+fn locked_words_are_never_cut() {
+    let r = restart_run(vec![], vec![], "const t = await pm.timeline.tighten(pm.ids.layer(\"clip\"), { deadAir: false, minPiece: false, keep: [3], cuts: [{ from: 1, to: 2, kind: \"retake\", reason: \"begun again\" }] });");
+    let x = &r["t"]["ranges"][0];
+    assert_eq!(x["restart"]["won"], "b", "{r}");
+    assert!(x["restart"]["tried"].as_array().unwrap().iter().all(|y| y["alt"] != "c"), "{r}");
+    let e = restart_run(vec![], vec![], "let t; try { await pm.timeline.tighten(pm.ids.layer(\"clip\"), { keep: [2], cuts: [{ from: 1, to: 2, kind: \"retake\", reason: \"x\" }] }); t = null; } catch (err: any) { t = String(err?.message ?? err); }");
+    assert!(e["t"].as_str().unwrap().contains("locked by keep"), "{e}");
+}

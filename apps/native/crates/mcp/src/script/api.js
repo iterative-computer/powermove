@@ -1662,7 +1662,12 @@
     const restartCandidates = (p, ctx) => {
       if (p.kind !== "retake" || p.exact || !p.gone?.length || !p.L || !p.R) return null;
       const { byIndex, cut, ends, frame } = ctx;
-      const D1 = p.gone;
+      const locked = ctx.locked ?? new Set();
+      // The restart's own words (w231: a filler or aside cut beside it keeps
+      // its own handling; the words after it go with every candidate).
+      const D1 = p.restartGone?.length ? p.restartGone : p.gone;
+      const after = p.gone.filter((w) => w.i > D1[D1.length - 1].i);
+      const lastAll = p.gone[p.gone.length - 1];
       // The second delivery: the kept words from R on, a few past the first's length.
       const D2 = [];
       for (let i = p.R.i; D2.length < D1.length + 4; i++) {
@@ -1682,7 +1687,7 @@
       const lostOf = (gone) => gone.filter((w) => !DISPOSABLE.has(sayKey(w.text)) && !FILLER_WORDS.test(sayKey(w.text)) && !said.has(sayKey(w.text))).map((w) => w.text);
       const half = (p.leave ?? 0.1) / 2;
       const text = (list) => list.map((w) => w.text).join(" ");
-      const cands = [{ alt: "b", a: p.a, b: p.b, gone: D1, L: p.L, R: p.R, text: text(D1), reason: p.reason, lost: lostOf(D1) }];
+      const cands = [{ alt: "b", a: p.a, b: p.b, gone: p.gone, L: p.L, R: p.R, text: text(p.gone), reason: p.reason, lost: lostOf(p.gone) }];
       // (c) Keep the first delivery and cut the second's repeat of it: only
       // when the first is clean (no word doubled inside it, not broken off
       // into a longer word the second says) and what it adds past the
@@ -1697,31 +1702,36 @@
         const next = D2[k];
         if (next && D1.slice(k).every((w) => INSERTABLE.has(k0(w)))) {
           const head = D2.slice(0, k);
-          cands.push({ alt: "c", a: frame(Math.min(last.end + half, head[0].start)), b: frame(Math.max(next.start - half, head[k - 1].end)), gone: head, L: last, R: next, text: text(head),
+          cands.push({ alt: "c", a: frame(Math.min(last.end + half, (after[0] ?? head[0]).start)), b: frame(Math.max(next.start - half, head[k - 1].end)), gone: [...after, ...head], L: last, R: next, text: text([...after, ...head]),
             reason: `${p.reason} (the second delivery's "${text(head)}" cut instead, keeping the first)`, lost: [], keepsFirst: true });
         }
       }
       // (d) Back to where the phrase begins: a sentence or clause end, or a
-      // pause of 0.15 s or more.
-      let start = D1[0];
+      // pause of 0.15 s or more. Never through a kept word nobody named
+      // (w231: "I'm a firm believer" went with a false start): only a
+      // filler or a joiner goes with it.
+      let start = p.gone[0];
       for (let n = 0; n < 6; n++) {
         const prev = byIndex.get(start.i - 1);
         if (!prev || cut(prev.i) || ends.has(prev.end) || /[,;:]$/.test(prev.text) || start.start - prev.end >= 0.15) break;
+        if (locked.has(prev.i) || !(DISPOSABLE.has(k0(prev)) || FILLER_WORDS.test(k0(prev)))) break;
         start = prev;
       }
-      const L = start !== D1[0] ? byIndex.get(start.i - 1) : null;
-      if (L && !cut(L.i)) {
+      const L = start !== p.gone[0] ? byIndex.get(start.i - 1) : null;
+      if (L && !cut(L.i) && p.jointA === undefined) {
         const gone = [];
-        for (let i = start.i; i <= last.i; i++) if (byIndex.get(i)) gone.push(byIndex.get(i));
+        for (let i = start.i; i <= lastAll.i; i++) if (byIndex.get(i)) gone.push(byIndex.get(i));
         cands.push({ alt: "d", a: frame(Math.min(L.end + half, start.start)), b: p.b, gone, L, R: p.R, text: text(gone),
           reason: `${p.reason} (the whole false start, from "${start.text}")`, lost: lostOf(gone) });
       }
       // (e) The deepest point anywhere between the deliveries (the gate
       // measures it; a join there is crossfaded).
-      cands.push({ alt: "e", a: p.a, b: p.b, gone: D1, L: p.L, R: p.R, text: text(D1), reason: p.reason, lost: lostOf(D1),
-        dip: [Math.max((last.start + last.end) / 2, last.end - 0.08), Math.min((p.R.start + p.R.end) / 2, p.R.start + 0.08)] });
-      // Every word kept goes first, then the rest, each group in order.
-      const ordered = [...cands.filter((c) => !c.lost.length), ...cands.filter((c) => c.lost.length)];
+      cands.push({ alt: "e", a: p.a, b: p.b, gone: p.gone, L: p.L, R: p.R, text: text(p.gone), reason: p.reason, lost: lostOf(p.gone),
+        dip: [Math.max((lastAll.start + lastAll.end) / 2, lastAll.end - 0.08), Math.min((p.R.start + p.R.end) / 2, p.R.start + 0.08)] });
+      // Every word kept goes first, then the rest, each group in order; none
+      // that takes a locked word (keep).
+      const free = cands.filter((c) => !c.gone.some((w) => locked.has(w.i)));
+      const ordered = [...free.filter((c) => !c.lost.length), ...free.filter((c) => c.lost.length)];
       return ordered;
     };
     // One candidate's verdict for the person: what it does and how it went.
@@ -1774,8 +1784,18 @@
       const kept_words = (lo, hi) => words.filter((w) => !cutAt.has(w.i) && (w.start + w.end) / 2 > lo && (w.start + w.end) / 2 < hi);
       const review = [];
       const cutAt = new Map();
+      // Words locked against every cut (keep: word indices, for all or on a
+      // cut): no restart candidate, joined filler or folded strand takes them.
+      const locked = new Set();
+      for (const list of [o.keep, ...(o.cuts ?? []).map((c) => c.keep)]) {
+        if (list === undefined) continue;
+        if (!Array.isArray(list) || !list.every((i) => Number.isInteger(i) && i >= 0)) fail(`keep is a list of word indices to lock (never cut); got ${JSON.stringify(list)}.`);
+        for (const i of list) locked.add(i);
+      }
       for (const c of o.cuts ?? []) {
         if (!Number.isInteger(c.from) || !Number.isInteger(c.to) || c.to < c.from) fail(`A cut names words by index, from ≤ to; got ${JSON.stringify(c)}.`);
+        const lockedHere = [...locked].filter((i) => i >= c.from && i <= c.to);
+        if (lockedHere.length) fail(`The cut ${c.from}–${c.to} names word${lockedHere.length === 1 ? "" : "s"} ${lockedHere.join(", ")}, locked by keep. Name the cut without ${lockedHere.length === 1 ? "it" : "them"}, or unlock ${lockedHere.length === 1 ? "it" : "them"}.`);
         // "restart" is a retake whose other ways to cut are tried (w229).
         const kind = c.kind === "restart" ? "retake" : c.kind ?? "retake";
         if (!WORD_KINDS.includes(kind)) fail(`A cut's kind is ${WORD_KINDS.join(", ")} or restart; got ${kind}.`);
@@ -1785,6 +1805,20 @@
           continue;
         }
         const spec = { ...c, kind };
+        // A restart named with the filler or joiner it opens on ("Like | I
+        // actually … I read now"): that word is a filler cut of its own, so
+        // the restart's other ways to cut see the delivery itself (w231).
+        if (kind === "retake") {
+          const nextKept = words.find((w) => w.i > c.to);
+          let k = 0;
+          while (k + 1 < mine.length && (FILLER_WORDS.test(sayKey(mine[k].text)) || DISPOSABLE.has(sayKey(mine[k].text))) && sayKey(mine[k].text) !== sayKey(nextKept?.text)) k++;
+          if (k) {
+            const lead = { kind: "filler", reason: `"${textOf(mine.slice(0, k))}" opening the restart`, leadOf: spec };
+            for (const w of mine.slice(0, k)) cutAt.set(w.i, lead);
+            for (const w of mine.slice(k)) cutAt.set(w.i, spec);
+            continue;
+          }
+        }
         for (const w of mine) cutAt.set(w.i, spec);
       }
       // joined: "take": a filler said in one breath with the conjunction or
@@ -1803,7 +1837,7 @@
           if (spec.kind !== "filler") continue;
           const w = words.find((x) => x.i === i);
           for (const n of [words.find((x) => x.i === i - 1), words.find((x) => x.i === i + 1)]) {
-            if (!n || cutAt.has(n.i) || !DISPOSABLE.has(token(n.text))) continue;
+            if (!n || cutAt.has(n.i) || locked.has(n.i) || !DISPOSABLE.has(token(n.text))) continue;
             if (!(n.i < i ? oneBreath(n, w) : oneBreath(w, n))) continue;
             cutAt.set(n.i, { ...spec, reason: `${spec.reason ?? "filler"} (with "${n.text}", said in one breath with it)` });
             joinedTaken.push({ word: n.i, text: n.text, with: w.text });
@@ -1826,12 +1860,60 @@
       const plan = [];
       const shorter = [];
       const used = new Set();
+      // Where a cut that opens a restart meets it: the quietest moment
+      // between their words, on a frame. Both cuts take this one edge,
+      // pinned (w231: the joint edge is chosen once).
+      const jointOf = (x, y) => {
+        let t = Math.min(y.start, Math.max(x.end, (x.end + y.start) / 2));
+        if (q && y.start - x.end > q.step) {
+          let best = Infinity;
+          for (let u = x.end; u <= y.start + 1e-9; u += q.step) {
+            const db = q.at(u) ?? 0;
+            if (db < best - 1e-9) [best, t] = [db, u];
+          }
+        }
+        return toSource(Math.round((toComp(t) - s.from) * fps) / fps + s.from);
+      };
       const join = (L, R) => {
         const gone = words.filter((w) => cutAt.has(w.i) && (!L || w.i > L.i) && (!R || w.i < R.i));
         const lo = L ? L.end : sourceIn, hi = R ? R.start : sourceOut;
         const fallback = !L || !R || ends.has(L.end) ? between : within;
         if (gone.length) {
-          const specs = [...new Set(gone.map((w) => cutAt.get(w.i)))];
+          let specs = [...new Set(gone.map((w) => cutAt.get(w.i)))];
+          // A restart among cuts that meet keeps its own handling (its other
+          // ways to cut): a cut before it is its own range up to the joint,
+          // the restart (with any cut after it) the next (w231: "Like" + "I
+          // actually" was one filler cut that dropped "actually").
+          const rs = specs.find((c) => c.kind === "retake");
+          const restartGone = rs && specs.length > 1 ? gone.filter((w) => cutAt.get(w.i) === rs) : null;
+          if (restartGone && gated && !o.exact && !rs.exact && R && restartGone.every((w, k) => !k || w.i === restartGone[k - 1].i + 1)) {
+            const pre = gone.filter((w) => w.i < restartGone[0].i);
+            if (pre.length) {
+              const joint = jointOf(pre[pre.length - 1], restartGone[0]);
+              const preSpecs = [...new Set(pre.map((w) => cutAt.get(w.i)))];
+              const preParts = preSpecs.map((c) => ({ kind: c.kind, reason: c.reason ?? `${c.kind} removed`, words: textOf(pre.filter((w) => cutAt.get(w.i) === c)) }));
+              const leave = preSpecs[0].leave ?? fallback;
+              plan.push({
+                kind: preSpecs[0].kind, reason: [...new Set(preSpecs.map((c) => c.reason).filter(Boolean))].join("; ") || `${preSpecs[0].kind} removed`,
+                parts: preParts.length > 1 ? preParts : null, exact: false, words: [pre[0].i, pre[pre.length - 1].i], text: textOf(pre), gone: pre, L, R: restartGone[0], leave,
+                a: L ? Math.max(lo, Math.min(lo + leave / 2, pre[0].start)) : sourceIn, b: joint, pinB: true, jointB: joint, spanA: [lo, pre[0].start], spanB: [joint, joint],
+              });
+              const rest = gone.filter((w) => w.i >= restartGone[0].i);
+              const restSpecs = [...new Set(rest.map((w) => cutAt.get(w.i)))];
+              const restParts = restSpecs.map((c) => ({ kind: c.kind, reason: c.reason ?? `${c.kind} removed`, words: textOf(rest.filter((w) => cutAt.get(w.i) === c)), wordRange: [rest.filter((w) => cutAt.get(w.i) === c)[0].i, rest.filter((w) => cutAt.get(w.i) === c).pop().i] }));
+              const rleave = rs.leave ?? fallback;
+              plan.push({
+                kind: "retake", reason: restSpecs.length > 1 ? restParts.map((x) => `${x.kind}: ${x.reason}`).join("; ") : rs.reason ?? "retake removed",
+                parts: restParts.length > 1 ? restParts : null, exact: false, words: [rest[0].i, rest[rest.length - 1].i], text: textOf(rest), gone: rest, restartGone, L: L ?? pre[pre.length - 1], R, leave: rleave,
+                check: rs.check, a: joint, pinA: true, jointA: joint,
+                b: Math.min(hi, Math.max(hi - rleave / 2, rest[rest.length - 1].end, (rest[0].start + rest[rest.length - 1].end) / 2 + MIN_WORD_CUT / 2)),
+                spanA: [joint, joint], spanB: [rest[rest.length - 1].end, hi], beside: preParts,
+              });
+              return;
+            }
+            // Only cuts after it: one range, handled as the restart it starts with.
+            specs = [rs, ...specs.filter((c) => c !== rs)];
+          }
           const leave = specs[0].leave ?? fallback;
           // Cuts that meet (an aside, a retake, a filler in a row) go as one
           // range, each keeping its own kind, reason and words.
@@ -1843,7 +1925,7 @@
           plan.push({
             kind: specs[0].kind, reason: mixed ? parts.map((x) => `${x.kind}: ${x.reason}`).join("; ") : [...new Set(specs.map((x) => x.reason).filter(Boolean))].join("; ") || `${specs[0].kind} removed`,
             parts: parts.length > 1 ? parts : null, exact: !!(o.exact || specs.some((x) => x.exact)),
-            words: [gone[0].i, gone[gone.length - 1].i], text: textOf(gone), gone, L, R, leave, check: specs.find((x) => x.check)?.check,
+            words: [gone[0].i, gone[gone.length - 1].i], text: textOf(gone), gone, L, R, leave, check: specs.find((x) => x.check)?.check, ...(restartGone && specs[0] === rs ? { restartGone } : {}),
             // A word cut is at least MIN_WORD_CUT wide around its words (a
             // 20 ms "uh" timed at its onset), within the words either side.
             a: L ? Math.max(lo, Math.min(lo + (R ? leave / 2 : leave), gone[0].start, (gone[0].start + gone[gone.length - 1].end) / 2 - MIN_WORD_CUT / 2)) : sourceIn,
@@ -1957,7 +2039,7 @@
       const folded = [];
       // What a restart's candidates are measured on (w229).
       const byIndex = new Map(words.map((w) => [w.i, w]));
-      const rctx = { byIndex, cut: (i) => cutAt.has(i), ends, frame: (x) => toSource(Math.round((toComp(x) - s.from) * fps) / fps + s.from) };
+      const rctx = { byIndex, cut: (i) => cutAt.has(i), ends, locked, frame: (x) => toSource(Math.round((toComp(x) - s.from) * fps) / fps + s.from) };
       for (let again = true; again && minPiece > 0; ) {
         again = false;
         placed.sort((x, y) => x.a - y.a);
@@ -1983,7 +2065,7 @@
           if (gated && [x, y].some((p) => restartCandidates(p, rctx)?.[0]?.alt === "c")) continue;
           const inPiece = words.filter((w) => !cutAt.has(w.i) && w.end > x.b + 1e-3 && w.start < y.a - 1e-3);
           const whole = inPiece.filter((w) => w.start >= x.b - 1e-3 && w.end <= y.a + 1e-3);
-          if (whole.some((w) => !DISPOSABLE.has(w.text.toLowerCase().replace(/[^a-z']/g, "")))) continue;
+          if (whole.some((w) => !DISPOSABLE.has(w.text.toLowerCase().replace(/[^a-z']/g, ""))) || inPiece.some((w) => locked.has(w.i))) continue;
           const partsOf = (p) => p.parts ?? [{ kind: p.kind, reason: p.reason, words: p.text, ...(p.words ? { wordRange: p.words } : {}), ...(p.check ? { check: p.check } : {}) }];
           const word = [x, y].find((p) => p.kind !== "pause") ?? y;
           const fillerish = inPiece.length && inPiece.every((w) => /^(um|uh|er|erm|ah|like|well)$/.test(w.text.toLowerCase().replace(/[^a-z']/g, "")));
@@ -2017,6 +2099,8 @@
       const noteOf = (p, comp = toComp, sp = speed) => ({
         kind: p.kind, reason: p.reason, ...(p.text ? { words: p.text } : {}), ...(p.check ? { check: p.check } : {}),
         ...(p.exact ? { exact: true } : {}), ...(p.parts ? { parts: p.parts.map(({ wordRange, ...x }) => x) } : {}),
+        // A joint with the cut beside it is cut exactly where it was chosen.
+        ...(p.pinA || p.pinB ? { pin: [!!p.pinA, !!p.pinB] } : {}),
         // The gate keeps every edge outside the words this cut names, and
         // takes or keeps a breath at the join whole.
         ...(p.gone ? { named: [comp(p.gone[0].start), comp(p.gone[p.gone.length - 1].end)] } : {}),
@@ -2031,7 +2115,8 @@
       });
       // A restart's candidates (w229): the cut goes to the gate with the
       // others behind it, each placed in turn; the first placed is cut.
-      const candidateOf = (p, c) => ({ ...p, a: c.a, b: c.b, gone: c.gone, L: c.L, R: c.R, text: c.text, words: [c.gone[0].i, c.gone[c.gone.length - 1].i], reason: c.reason, parts: c.alt === "b" ? p.primaryParts : null });
+      const candidateOf = (p, c) => ({ ...p, a: c.a, b: c.b, gone: c.gone, L: c.L, R: c.R, text: c.text, words: [c.gone[0].i, c.gone[c.gone.length - 1].i], reason: c.reason, parts: c.alt === "b" ? p.primaryParts : null,
+        pinA: p.jointA !== undefined && Math.abs(c.a - p.jointA) < 1e-6, pinB: p.jointB !== undefined && Math.abs(c.b - p.jointB) < 1e-6 });
       const candNote = (p, c, comp = toComp, sp = speed) => ({ ...noteOf(candidateOf(p, c), comp, sp), parts: c.alt === "b" && p.primaryParts ? p.primaryParts.map(({ wordRange, ...x }) => x) : null,
         alt: c.alt, sameWord: c.alt === "b", ...(c.dip ? { dipJoin: c.dip.map(comp) } : {}) });
       // The words a candidate takes become the cut's (the first delivery's go back).
