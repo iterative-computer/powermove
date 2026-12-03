@@ -4,7 +4,7 @@
 //! playhead there; Shift-click selects a passage, which Cut removes (one
 //! Undo step) or Change… hands to the Agent as context. Search shows the
 //! paragraphs that say it. Transcripts come from the media's transcript
-//! (made on import, cached with the media), read off the main thread.
+//! (made on import and cached with the media), read off the main thread.
 use crate::session::Controller;
 use gpui::{prelude::*, *};
 use pm_shell::text::{TextEvent, TextField, TextKind};
@@ -176,7 +176,13 @@ impl Controller {
                 word_timestamps: true,
             };
             let work = cx.background_spawn(async move {
-                crate::transcription::transcribe(request, Arc::new(AtomicBool::new(false)), |_| {})
+                let cancel = Arc::new(AtomicBool::new(false));
+                // The media's cached transcript (made on import), or made
+                // now ahead of the import queue.
+                match crate::transcripts::get() {
+                    Some(cache) => cache.transcribe(request, cancel, |_| {}),
+                    None => crate::transcription::transcribe(request, cancel, |_| {}),
+                }
             });
             cx.spawn(async move |this, cx| {
                 let result = work.await;
