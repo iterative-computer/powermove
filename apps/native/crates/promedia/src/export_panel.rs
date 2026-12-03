@@ -226,7 +226,8 @@ impl Options {
             mblur: true,
             audio: true,
             alpha: false,
-            captions_burn: false,
+            // The picture as the viewer shows it: captions layers draw in.
+            captions_burn: true,
             captions_sidecar: "none".into(),
             profile: Profile::default(),
             codec: Codec::default(),
