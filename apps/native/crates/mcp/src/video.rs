@@ -730,7 +730,10 @@ pub fn cut_spans(
     let mut kept = from;
     for (qa, qb) in quiet {
         let b = if qb >= end - EPS { end } else { qb };
-        let frames = ((qa - kept) * fps - EPS).ceil().max(0.);
+        // A thousandth of a frame is rounding (a cut's source times are kept
+        // to the microsecond), never a frame more (w230: re-cutting an edge
+        // read back from its record moved it a whole frame, 0.034 s).
+        let frames = ((qa - kept) * fps - 1e-3).ceil().max(0.);
         let sliver = qa > from + EPS && frames < 2.;
         if sliver && !speaks(kept, qa) {
             // Nothing is said in it: the sliver goes with the cut.

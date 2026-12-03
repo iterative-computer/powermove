@@ -1332,7 +1332,8 @@
       // Words hold a moved edge off them only where the gate isn't asked to
       // leave it be (an exact or pinned edge is cut where it is).
       const holding = inClip.filter((w) => !((exactEdge[0] || !moved[0]) && w === L) && !((exactEdge[1] || !moved[1]) && w === R));
-      const r = video({ operation: "cut", layerId: host.id, ranges: [[comp(sa), comp(sb)]], words: holding.map((w) => [w.text, comp(w.start), comp(w.end)]), notes: [note] });
+      // The out edge not asked about is exactly where the join was.
+      const r = video({ operation: "cut", layerId: host.id, ranges: [[moved[0] ? comp(sa) : Math.max(host.from, at), comp(sb)]], words: holding.map((w) => [w.text, comp(w.start), comp(w.end)]), notes: [note] });
       const toSrc = (t) => Number((host.sourceIn + (t - host.from) * speed).toFixed(3));
       if (!(r.cut ?? []).length) {
         // Held: the cut goes back where it was, exactly, with its id.
@@ -1998,7 +1999,7 @@
               try { a = await adjustCut(c.id, inSide ? { inEdge: step.by, ...(step.exact ? { exact: true } : {}) } : { outEdge: step.by, ...(step.exact ? { exact: true } : {}) }); } catch { break; }
               if (!a.adjusted || !a.id) break;
               plan.push(step.exact ? "quiet" : "gate");
-              swapped.set(c.id, a.id);
+              if (a.id !== c.id) swapped.set(c.id, a.id);
               cutsNow = cutsAt();
               c = cutsNow.find((y) => y.id === a.id) ?? c;
               Object.assign(x, { source: a.source, left: a.left ?? x.left });
@@ -2022,7 +2023,7 @@
               if (movedBy) {
                 try {
                   const back = await adjustCut(c.id, inSide ? { inEdge: startAt - sideOf(c.source), exact: true } : { outEdge: startAt - sideOf(c.source), exact: true });
-                  if (back.adjusted && back.id) { swapped.set(c.id, back.id); Object.assign(x, { source: back.source, left: back.left ?? x.left }); }
+                  if (back.adjusted && back.id) { if (back.id !== c.id) swapped.set(c.id, back.id); Object.assign(x, { source: back.source, left: back.left ?? x.left }); }
                 } catch { /* stays widened */ }
               }
               x.heard = first;
@@ -2082,7 +2083,7 @@
       const sameCount = ranges.filter((x) => x.sameWord).length;
       const jumpCount = jumps.filter((j) => j.jump).length;
       return {
-        removed: fmt(total(ranges)), cuts: ranges.length, clips: pieces.map((x) => x.id), duration: restoredIds.length || swapped.size ? call("get_timeline", { limit: 1 }).duration ?? 0 : r.compositionDuration ?? 0, cutIds: (r.cutIds ?? []).map((id) => { let k = id; while (swapped.has(k)) k = swapped.get(k); return k; }).filter((id) => !restoredIds.includes(id)),
+        removed: fmt(total(ranges)), cuts: ranges.length, clips: pieces.map((x) => x.id), duration: restoredIds.length || swapped.size ? call("get_timeline", { limit: 1 }).duration ?? 0 : r.compositionDuration ?? 0, cutIds: (r.cutIds ?? []).map((id) => { let k = id; for (let n = 0; swapped.has(k) && swapped.get(k) !== k && n < 64; n++) k = swapped.get(k); return k; }).filter((id) => !restoredIds.includes(id)),
         ...(listening.joins ? { listened: listening } : {}),
         ranges, review, shortest: fmt(Number.isFinite(shortest) ? shortest : 0), jumps, punchedIn, littleDeadSpace: little, folded, joinedTaken,
         summary: `${little ? "There was little dead space: " : ""}${little ? what : what[0].toUpperCase() + what.slice(1)}.${keptNote}` +
