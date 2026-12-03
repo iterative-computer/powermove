@@ -195,7 +195,8 @@ impl pm_mcp::EngineHook for Heard {
 /// clip plays from source 0.5 s, so composition = source − 0.5.
 /// - "talk." is timed to 3.70 s, but the voice stops at 2.30 s: 1.6 s of
 ///   dead air between sentences.
-/// - "is" is timed to 4.25 s, but its sound runs to 4.33 s.
+/// - "is" is timed to 4.25 s, but its sound runs to 4.33 s; "um" starts
+///   0.03 s later.
 /// - "um" (6) is a filler; 1.2 s of dead air follows "really" inside the
 ///   sentence; 0.8 s after "simple" is the speaker's rhythm.
 /// - "that that" (10, 11) is said in one breath: -50 dBFS dips, no quiet.
@@ -209,7 +210,7 @@ fn rough() -> (Value, Heard) {
         ("talk.", 1.85, 3.70),
         ("It", 3.90, 4.05),
         ("is", 4.10, 4.25),
-        ("um", 4.40, 4.70),
+        ("um", 4.36, 4.70),
         ("really", 4.85, 5.30),
         ("simple", 6.50, 7.00),
         ("and", 7.80, 8.00),
@@ -247,9 +248,9 @@ fn num(v: &Value) -> f64 {
 }
 
 /// Cuts name transcript words by index; the app resolves the edges: "um"
-/// goes whole, the start lands where "is" really falls quiet (4.33 s, past
-/// its word time), the join keeps about 0.10 s, and the report gives the
-/// kind, reason, words and an edge close to speech.
+/// goes whole, the start lands in the 0.03 s of quiet after "is" really
+/// stops (past its word time) and, with no room for more air, is reported as
+/// near speech; the end keeps about 0.05 s before "really".
 #[test]
 fn cuts_name_words_and_the_app_places_the_edges() {
     let (words, heard) = rough();
@@ -268,7 +269,7 @@ fn cuts_name_words_and_the_app_places_the_edges() {
     assert_eq!(c["text"], "um");
     let (a, b) = (num(&c["source"][0]), num(&c["source"][1]));
     assert!(
-        (4.33..=4.37).contains(&a),
+        (4.33..=4.36).contains(&a),
         "start on quiet after the sound of \"is\": {c}"
     );
     assert!(
@@ -277,7 +278,7 @@ fn cuts_name_words_and_the_app_places_the_edges() {
     );
     assert!(
         c["nearSpeech"].is_number(),
-        "the start sits right after speech: {c}"
+        "no room for more air, so it is reported: {c}"
     );
     assert_eq!(c["before"], "talk. It is");
     assert_eq!(c["after"], "really simple and");

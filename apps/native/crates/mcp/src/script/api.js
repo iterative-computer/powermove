@@ -843,14 +843,14 @@
       const join = (L, R) => {
         const gone = words.filter((w) => cutAt.has(w.i) && (!L || w.i > L.i) && (!R || w.i < R.i));
         const lo = L ? L.end : sourceIn, hi = R ? R.start : sourceOut;
-        const fallback = L && ends.has(L.end) ? between : within;
+        const fallback = !L || !R || ends.has(L.end) ? between : within;
         if (gone.length) {
           const specs = [...new Set(gone.map((w) => cutAt.get(w.i)))];
           const leave = specs[0].leave ?? fallback;
           plan.push({
             kind: specs[0].kind, reason: [...new Set(specs.map((x) => x.reason).filter(Boolean))].join("; ") || `${specs[0].kind} removed`,
             words: [gone[0].i, gone[gone.length - 1].i], text: textOf(gone), L, R, leave,
-            a: L ? Math.min(lo + leave / 2, gone[0].start) : sourceIn, b: R ? Math.max(hi - leave / 2, gone[gone.length - 1].end) : sourceOut,
+            a: L ? Math.min(lo + (R ? leave / 2 : leave), gone[0].start) : sourceIn, b: R ? Math.max(hi - (L ? leave / 2 : leave), gone[gone.length - 1].end) : sourceOut,
             spanA: [lo, gone[0].start], spanB: [gone[gone.length - 1].end, hi],
           });
           return;
@@ -892,6 +892,11 @@
             continue;
           }
           [a, b] = [ea.at, eb.at];
+          // Off the kept voice, through quiet, toward the air asked for
+          // (within the 0.12 s an edge may move).
+          const want = Math.min(0.06, (p.L && p.R ? p.leave / 2 : p.leave) - 0.005);
+          if (p.L) for (const lim = Math.min(p.spanA[1], p.a + 0.12); toSpeech(q, a, -1) < want && a + q.step <= lim && q.quiet(a + q.step); ) a += q.step;
+          if (p.R) for (const lim = Math.max(p.spanB[0], p.b - 0.12); toSpeech(q, b, 1) < want && b - q.step >= lim && q.quiet(b - q.step); ) b -= q.step;
         }
         // On the nearest whole frame that stays in quiet (the cut lands on
         // frames; rounding inward would add up to two frames of air).
