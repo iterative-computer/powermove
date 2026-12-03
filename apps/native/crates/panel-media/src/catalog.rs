@@ -130,6 +130,13 @@ pub enum ProxyStatus {
     Stale,
 }
 
+/// Transcribe Speech on Import's work on a clip, while it lasts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TranscriptStatus {
+    Waiting,
+    Transcribing { percent: u8 },
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct RuntimeState {
     pub availability: Availability,
@@ -148,6 +155,8 @@ pub struct RuntimeState {
     /// "Dolby Vision 8.4"), as the media worker read it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hdr: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transcript: Option<TranscriptStatus>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

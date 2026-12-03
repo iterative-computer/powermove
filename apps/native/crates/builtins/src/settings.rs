@@ -1027,6 +1027,14 @@ impl Backend {
                     .push(("command".into(), json!({ "name": name })));
                 Ok(NativeCommand::Value(self.settings_snapshot()?))
             }
+            Some("write") if action["id"] == "speech.onImport" => {
+                let store = crate::speech::store().ok_or("Transcription isn’t available here")?;
+                let on = action["value"]
+                    .as_bool()
+                    .ok_or("Transcribe Speech on Import must be on or off")?;
+                store.set_transcribe_on_import(on)?;
+                Ok(NativeCommand::Value(self.settings_snapshot()?))
+            }
             Some("write") if action["id"] == "speech.language" => {
                 let store = crate::speech::store().ok_or("Transcription isn’t available here")?;
                 store.set_language(action["value"].as_str().ok_or("Choose a language.")?)?;

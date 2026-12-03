@@ -886,6 +886,7 @@ impl Controller {
             },
             Status::Failed => ProxyStatus::Failed("The task couldn’t be completed.".into()),
         };
+        let transcripts = crate::transcripts::get();
         let observed = if self.builtins.media_observation_current {
             self.builtins.media_runtime.clone()
         } else {
@@ -910,6 +911,16 @@ impl Controller {
                 state.proxy = status(proxy, &state.proxy);
                 state.optimized = status(optimized, &state.optimized);
                 state.play_original = self.pro_media.plays_original(&project, id);
+                // Transcribe Speech on Import, while it works on the clip.
+                use crate::transcripts::Status as Heard;
+                use pm_panel_media::TranscriptStatus;
+                state.transcript = match transcripts.as_ref().and_then(|t| t.status(&project, id)) {
+                    Some(Heard::Waiting) => Some(TranscriptStatus::Waiting),
+                    Some(Heard::Transcribing(percent)) => {
+                        Some(TranscriptStatus::Transcribing { percent })
+                    }
+                    _ => None,
+                };
             })
     }
     /// Readiness depends only on the media inputs, so an edit that left them
