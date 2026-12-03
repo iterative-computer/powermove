@@ -2817,6 +2817,36 @@ impl EngineHook for EngineJobs {
             })
             .collect())
     }
+    /// Each pair in full (w236): the change as `compare_frames` reads it,
+    /// the slide that best lines the two small pictures up (within 4 px of
+    /// 64×36), and each side's faces read at the source's aspect.
+    fn compare_pictures(
+        &self,
+        r: &pm_mcp::media_tools::CompareRequest,
+    ) -> Result<Vec<pm_mcp::media_tools::PictureCompare>> {
+        let changes = self.compare_frames(r)?;
+        let times: Vec<f64> = r.pairs.iter().flat_map(|&(a, b)| [a, b]).collect();
+        let small = self.source_frames(&r.request, &times, (64, 36))?;
+        let (w, h) = r.size.unwrap_or((16., 9.));
+        let k = (384f64.powi(2) / (w * h).max(1.)).sqrt();
+        let face_size = (((w * k / 2.).round().max(8.) as u32) * 2, ((h * k / 2.).round().max(8.) as u32) * 2);
+        let big = self.source_frames(&r.request, &times, face_size)?;
+        if small.len() != times.len() || big.len() != times.len() {
+            return Err(Error::invalid("Engine did not return every requested media frame"));
+        }
+        Ok(changes
+            .into_iter()
+            .enumerate()
+            .map(|(i, change)| pm_mcp::media_tools::PictureCompare {
+                change,
+                shift: Some(picture_shift(&small[2 * i], &small[2 * i + 1])),
+                faces: [
+                    crate::faces::detect(std::slice::from_ref(&big[2 * i])),
+                    crate::faces::detect(std::slice::from_ref(&big[2 * i + 1])),
+                ],
+            })
+            .collect())
+    }
     fn sample(&self, request: &FrameRequest) -> Result<Vec<Image>> {
         let times: Vec<f64> = request.frames.iter().map(|f| f.source).collect();
         self.source_frames(&request.request, &times, (request.width, request.height))?
@@ -3041,6 +3071,39 @@ impl EngineHook for EngineJobs {
 }
 
 pub(crate) type Rgba = (Vec<u8>, u32, u32);
+
+/// How far one small picture slid to the next: the whole-pixel slide (within
+/// 4 px) with the least mean luma difference over the overlap, as a share of
+/// the frame (w236). A still shot reads 0; a jump cut on a handheld or a
+/// lean, more.
+pub(crate) fn picture_shift(a: &Rgba, b: &Rgba) -> f64 {
+    let (w, h) = (a.1 as i64, a.2 as i64);
+    if w == 0 || h == 0 || (b.1, b.2) != (a.1, a.2) {
+        return 0.;
+    }
+    let luma = |p: &[u8], x: i64, y: i64| -> f64 {
+        let at = ((y * w + x) * 4) as usize;
+        p.get(at..at + 3).map_or(0., |c| 0.2126 * c[0] as f64 + 0.7152 * c[1] as f64 + 0.0722 * c[2] as f64)
+    };
+    let mut best = (f64::INFINITY, 0.);
+    for dy in -4i64..=4 {
+        for dx in -4i64..=4 {
+            let (mut sum, mut n) = (0., 0.);
+            for y in dy.max(0)..(h + dy.min(0)) {
+                for x in dx.max(0)..(w + dx.min(0)) {
+                    sum += (luma(&a.0, x - dx, y - dy) - luma(&b.0, x, y)).abs();
+                    n += 1.;
+                }
+            }
+            let mad = sum / n.max(1.);
+            let far = ((dx as f64 / w as f64).powi(2) + (dy as f64 / h as f64).powi(2)).sqrt();
+            if mad < best.0 - 1e-9 || ((mad - best.0).abs() <= 1e-9 && far < best.1) {
+                best = (mad, far);
+            }
+        }
+    }
+    best.1
+}
 pub(crate) fn png(pixels: &[u8], width: u32, height: u32) -> AnyResult<Vec<u8>> {
     let mut bytes = vec![];
     let mut encoder = ::png::Encoder::new(&mut bytes, width, height);
@@ -3296,6 +3359,25 @@ fn decibels(level: f64) -> f64 {
 mod tests {
     use super::*;
     use pm_engine_service::resources::ResourceSnapshot;
+
+    /// A picture slid 2 px right reads as a 2/64 slide; the same picture as 0 (w236).
+    #[test]
+    fn picture_shift_finds_the_slide_between_two_frames() {
+        let (w, h) = (64u32, 36u32);
+        let px = |dx: i64| -> Rgba {
+            let mut v = vec![0u8; (w * h * 4) as usize];
+            for y in 0..h as i64 {
+                for x in 0..w as i64 {
+                    let at = ((y * w as i64 + x) * 4) as usize;
+                    let g = (((x - dx).rem_euclid(64) * 37 + y * 11) % 200) as u8;
+                    v[at..at + 3].copy_from_slice(&[g, g, g]);
+                }
+            }
+            (v, w, h)
+        };
+        assert_eq!(picture_shift(&px(0), &px(0)), 0.);
+        assert!((picture_shift(&px(0), &px(2)) - 2. / 64.).abs() < 1e-9);
+    }
 
     /// Every Export sheet option an agent gives reaches the export as the
     /// sheet sets it; absent ones keep today's defaults.

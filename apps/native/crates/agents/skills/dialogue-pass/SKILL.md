@@ -5,7 +5,7 @@ description: First cut of talking footage: take out fillers, false starts, retak
 
 # Dialogue pass
 
-Cuts only. Keep what the speaker meant and the order they said it in. Music, grading, captions, punch-ins and transitions wait for their own request.
+Keep what the speaker meant and the order they said it in. The edit must look and sound like a person made it, not only be correct: tighten hides the jump cuts it makes and paces the joins like the speech (below). Music, grading, captions and creative transitions wait for their own request.
 
 ## Read first
 - `pm.media.dialogue(asset, { compact: true })` is the first read, sized to fit one return: words as `[i, text, start, end]`, sentences as `lines`, and gaps, fillers, restarts and cues by word index. A long clip's words come in pages, each with its own lines, gaps, fillers, restarts and cues: read the next with `{ compact: true, cursor: nextCursor }`. A gap tuple's first index is the word it follows (`afterWord`). Spelling fixes (`pm.captions.edit`, a captions `replace`) spell the words in every read and in `pm.timeline.transcript()`; indices never change. `pm.media.words(asset, { dialogue: true, start, end })` reads a span, each tuple with its index first. `pm.media.understand(asset, { dialogue: true })` has the full read: words (with the ones recovered from transcript holes), every gap measured as quiet or as sound no word explains, fillers by word and by sound, retakes with each delivery's level, and abandon cues ("let me start over"). Work from these, never from guessed seconds or silence thresholds. A gap with sound in it is not a pause.
@@ -18,9 +18,10 @@ Cuts only. Keep what the speaker meant and the order they said it in. Music, gra
 - **Asides and crew talk.** Muttered self-talk, "is it recording?", "let me do that again" go, with the wait around them. A line said to the viewer at full voice stays.
 - **Noises between lines.** Breaths, sighs, lip smacks, coughs and throat-clears beside a join go with the gap.
 
-## Pacing (numbers to aim for)
-- Inside a sentence: about 0.10 s word to word.
-- Between sentences: about 0.12–0.18 s.
+## Pacing (numbers to aim for, never one length everywhere)
+- Inside a sentence: about 0.10 s word to word; less mid-thought, a little more where a clause ends.
+- Between sentences: about 0.12–0.18 s; more after a line that lands (a question, the end of a point, a laugh), and a breath before a new thought.
+- Tighten does this by default (`rhythm: "natural"`): each join's air comes from its context and from where that pause sat among the speaker's own pauses, so the rhythm keeps their shape, just tighter; each range says what it left and why (`leave`, `paced`). Passing `leave` numbers (or `rhythm: "even"`) gives every join the same air: only for a deliberately even read.
 - A pause of about 1 s or more with nothing happening is dead air: bring it down to the beat. Keep a longer pause only where it earns it (a beat before a reveal, a laugh, a result appearing on screen).
 - The speaker's own short pauses (under about 0.3 s) are how they talk: leave them.
 - Leave about 0.05 s of room tone after the last kept word and 0.05 s before the next, so no word is clipped.
@@ -28,7 +29,8 @@ Cuts only. Keep what the speaker meant and the order they said it in. Music, gra
 - A breath at a join goes whole or stays whole, never half (`breaths: "take"`, the default; `"keep"` for a slower read).
 
 ## How
-- One script, one call, by words, not seconds: `pm.timeline.tighten(clip, { cuts, deadAir: 0.3, leave: { withinSentence: 0.10, betweenSentences: 0.15 }, joined: "take" })`. `joined: "take"` cuts a filler said in one breath with the "but", "and" or "so" beside it together with that word, which has no quiet of its own to cut against (`joinedTaken` lists them). It reads the dialogue words itself (the same indices and edges as `dialogue.words`). Each cut names word indices `{ from, to, kind, reason }` (kind: filler, retake, aside); every pause of `deadAir` or more comes down to `leave` on its own (the pacing above), and `pauses: [{ after, leave }]` keeps a beat that earns it. Tighten only cuts; it punches in only when asked (`punchIn`, the punch-in skill).
+- One script, one call, by words, not seconds: `pm.timeline.tighten(clip, { cuts, deadAir: 0.3, joined: "take" })`. `joined: "take"` cuts a filler said in one breath with the "but", "and" or "so" beside it together with that word, which has no quiet of its own to cut against (`joinedTaken` lists them). It reads the dialogue words itself (the same indices and edges as `dialogue.words`). Each cut names word indices `{ from, to, kind, reason }` (kind: filler, retake, aside); every pause of `deadAir` or more comes down to `leave` on its own (the pacing above), and `pauses: [{ after, leave }]` keeps a beat that earns it. - Joins: every join where the face or picture jumps is hidden per join, from the faces and picture either side (`joins`: `did` and `why` for each): a gentle punch-in framed on the face (112%, alternating in and out) where the jump shows; a 2–4 frame dissolve where the framing is static and the head barely moves, or where a punch would leave a framing under about 1.2 s; nothing where the jump is invisible or lands under a cutaway (an inset, b-roll). The person can say "no punch-ins" (`punchIn: false`: dissolves only) or "just cuts" (`jumpCuts: false`). Tell them what each join got.
+- Sound at the joins: a piece whose voice sits 4 dB or more off the rest, with a step at its join, is evened with clip gain (at most 6 dB); a room-tone or tone step at a join is bridged with a 2-frame crossfade of the clip's own air (`sound`). `pm.review()`'s joins say `roomJumpDb` and `toneJumpDb` too.
 - Cuts that meet (an aside, then a retake, then a filler) become one join; each keeps its own kind and reason (`parts`).
 - A retake: cut the earlier deliveries the dialogue read lists (`fromWord` to the word before the next delivery); the last one plays. A group with `confidence: "low"` is a repeat that may be deliberate (a clarification, emphasis): read the sentence and cut it only if it is a stumble, with `check: "unsure"`.
 - When you can't tell a deliberate rephrase from a stumble, cut it with `check: "unsure"` so it lands under Needs review; a taste call gets `check: "creative"`.

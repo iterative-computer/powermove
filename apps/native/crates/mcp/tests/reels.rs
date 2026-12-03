@@ -252,7 +252,7 @@ fn measured(heard: Heard) -> Fixture {
 fn tighten(f: &Fixture, words: &Value, options: &str) -> Value {
     f.script(
         words,
-        &format!("return await pm.timeline.tighten(pm.ids.layer(\"clip\"), {{ transcript: {{ words }}, punchIn: false{options} }});"),
+        &format!("return await pm.timeline.tighten(pm.ids.layer(\"clip\"), {{ transcript: {{ words }}, punchIn: false, rhythm: \"even\"{options} }});"),
     )
 }
 fn ranges(r: &Value) -> Vec<Value> {
@@ -555,29 +555,35 @@ fn jump_cuts_get_punch_ins_and_review_flags_the_rest() {
          const pieces = await Promise.all(tight.clips.map((id) => pm.layers.get(id)));\n\
          const r = await pm.review({ frames: false, transcript: false });\n\
          return { tight, punch: pieces.map((p) => p.framing?.punchIn ?? null), framing: pieces.map((p) => ['scale.x', 'position.x', 'position.y'].map((k) => p.properties.find((x) => x.path === k)!.value)), jumps: r.findings.filter((f) => f.kind === 'jump-cut').map((f) => f.time) };";
+    // By default (w236): the picture can't be read here, so every jump
+    // counts as showing and is punched in, then back out (112%).
     let f = Fixture::new();
-    let r = f.script(&talk(), &review.replace("OPTIONS", "punchIn: true"));
+    let r = f.script(&talk(), &review.replace("OPTIONS", "leave: {}"));
     assert_eq!(r["tight"]["jumps"].as_array().unwrap().len(), 2, "{r}");
     let framing = r["framing"].as_array().unwrap();
     let (x, y) = (num(&framing[0][1]), num(&framing[0][2]));
     assert_eq!(framing[0][0], 100, "{r}");
-    assert_eq!(framing[1][0], 110, "{r}");
+    assert_eq!(framing[1][0], 112, "{r}");
     assert_eq!(framing[2][0], 100, "{r}");
+    let joins = r["tight"]["joins"].as_array().unwrap();
+    assert_eq!(joins[0]["did"], "punch-in", "{r}");
+    assert_eq!(joins[1]["did"], "punch-out", "{r}");
     // Layer details say the scale relative to the one that fills the frame
     // (this clip isn't reframed: 100% of its size is 56% of a fill), so the
-    // punch-in reads 10% in.
+    // punch-in reads 12% in.
     let punch: Vec<f64> = r["punch"].as_array().unwrap().iter().map(num).collect();
-    assert!((punch[1] / punch[0] - 1.1).abs() < 0.01 && punch[0] == punch[2], "{r}");
-    // Scaled about (0.5, 0.4) of the frame: that point stays put.
-    let (fx, fy) = (540., 768.);
-    assert!((num(&framing[1][1]) - (fx + (x - fx) * 1.1)).abs() < 1e-2);
-    assert!((num(&framing[1][2]) - (fy + (y - fy) * 1.1)).abs() < 1e-2);
+    assert!((punch[1] / punch[0] - 1.12).abs() < 0.01 && punch[0] == punch[2], "{r}");
+    // With no face found, scaled about (0.5, 0.4) of the picture (its own
+    // 1920×1080 at 100%, centred on its position): that point stays put.
+    let (fx, fy) = (x, y + (0.4 - 0.5) * 1080.);
+    assert!((num(&framing[1][1]) - (fx + (x - fx) * 1.12)).abs() < 1e-2);
+    assert!((num(&framing[1][2]) - (fy + (y - fy) * 1.12)).abs() < 1e-2);
     assert_eq!(r["tight"]["punchedIn"].as_array().unwrap().len(), 1);
     assert_eq!(r["jumps"], json!([]), "{r}");
 
-    // Cuts only unless a punch-in is asked for.
+    // Cuts only when asked.
     let f = Fixture::new();
-    let r = f.script(&talk(), &review.replace("OPTIONS", "leave: {}"));
+    let r = f.script(&talk(), &review.replace("OPTIONS", "jumpCuts: false"));
     assert_eq!(r["jumps"].as_array().unwrap().len(), 2, "{r}");
     assert_eq!(r["tight"]["punchedIn"], json!([]), "{r}");
 
@@ -586,12 +592,85 @@ fn jump_cuts_get_punch_ins_and_review_flags_the_rest() {
     let f = Fixture::new();
     let r = f.script(
         &talk(),
-        &review.replace("OPTIONS", "punchIn: true, shots: [7.8]"),
+        &review.replace("OPTIONS", "punchIn: { scale: 110 }, shots: [7.8]"),
     );
     assert_eq!(r["tight"]["jumps"][1]["jump"], false, "{r}");
     let framing = r["framing"].as_array().unwrap();
     assert_eq!(framing[1][0], 110, "{r}");
     assert_eq!(framing[2][0], 110, "{r}");
+}
+
+/// w236: each join is hidden per its measured jump: a face that moves a
+/// fifth of its width is punched in on, framed on the face; one that barely
+/// moves on a still frame dissolves for a few frames; a picture that doesn't
+/// change is left as a cut; `punchIn: false` dissolves instead.
+#[test]
+fn each_join_is_hidden_by_how_far_the_face_jumps() {
+    let run = |change: f64, face: f64, options: &str| {
+        let f = Fixture::new();
+        f.host.lock().unwrap().engine = Some(Arc::new(Faces { change, face }));
+        f.script(
+            &talk(),
+            &format!("const t = await pm.timeline.tighten(pm.ids.layer(\"clip\"), {{ transcript: {{ words }}, deadAir: 0.85, audio: false{options} }});\n\
+             const pieces = await Promise.all(t.clips.map((id) => pm.layers.get(id)));\n\
+             return {{ t, framing: pieces.map((p) => ['scale.x', 'position.x', 'position.y'].map((k) => p.properties.find((x) => x.path === k)!.value)) }};"),
+        )
+    };
+    // The face jumps 0.2 of its width: punched in, about the face's centre
+    // after the cut (x 0.54, y 0.275 of the picture, 1920×1080 at 100%).
+    let r = run(0.05, 0.2, "");
+    let joins = r["t"]["joins"].as_array().unwrap();
+    assert_eq!(joins[0]["did"], "punch-in", "{r}");
+    assert!((num(&joins[0]["faceJump"]) - 0.2).abs() < 1e-3, "{r}");
+    let framing = r["framing"].as_array().unwrap();
+    assert_eq!(framing[1][0], 112, "{r}");
+    let (fx, fy) = (num(&framing[0][1]) + 0.04 * 1920., num(&framing[0][2]) - 0.225 * 1080.);
+    assert!((num(&framing[1][1]) - (fx + (num(&framing[0][1]) - fx) * 1.12)).abs() < 1e-2, "{r}");
+    assert!((num(&framing[1][2]) - (fy + (num(&framing[0][2]) - fy) * 1.12)).abs() < 1e-2, "{r}");
+    // Barely moving on a still frame: a short dissolve, no punch-in.
+    let r = run(0.03, 0.08, "");
+    let joins = r["t"]["joins"].as_array().unwrap();
+    assert!(joins.iter().all(|j| j["did"] == "dissolve"), "{r}");
+    assert!(joins.iter().all(|j| (2..=4).contains(&j["frames"].as_u64().unwrap())), "{r}");
+    assert_eq!(r["t"]["punchedIn"], json!([]), "{r}");
+    assert_eq!(r["t"]["dissolved"].as_array().unwrap().len(), 2, "{r}");
+    // Nothing moves: left as cuts.
+    let r = run(0.002, 0., "");
+    assert!(r["t"]["joins"].as_array().unwrap().iter().all(|j| j["did"] == "none" && j["why"].as_str().unwrap().contains("invisible")), "{r}");
+    // No punch-ins asked: the jump dissolves.
+    let r = run(0.05, 0.2, ", punchIn: false");
+    assert!(r["t"]["joins"].as_array().unwrap().iter().all(|j| j["did"] == "dissolve"), "{r}");
+    assert_eq!(r["t"]["punchedIn"], json!([]), "{r}");
+}
+
+/// w236: without fixed numbers, each join's air follows the speech: more
+/// after a question, a breath before a new thought, less mid-thought; with
+/// `leave` (or rhythm "even") the same air everywhere.
+#[test]
+fn the_air_at_each_join_follows_the_speech() {
+    let words = json!([
+        {"text":"Do","start":1.0,"end":1.2},{"text":"you","start":1.25,"end":1.4},{"text":"know?","start":1.45,"end":1.8},
+        {"text":"So","start":3.3,"end":3.5},{"text":"here","start":3.55,"end":3.8},{"text":"is","start":5.0,"end":5.2},
+        {"text":"the","start":5.25,"end":5.4},{"text":"thing.","start":5.45,"end":5.9},
+        {"text":"It","start":7.0,"end":7.2},{"text":"works,","start":7.25,"end":7.6},{"text":"mostly.","start":8.8,"end":9.3}
+    ]);
+    let leaves = |options: &str| -> Vec<(f64, String)> {
+        let f = Fixture::new();
+        let r = f.script(&words, &format!("return await pm.timeline.tighten(pm.ids.layer(\"clip\"), {{ transcript: {{ words }}, deadAir: 0.8, minPiece: false, punchIn: false, jumpCuts: false{options} }});"));
+        ranges(&r).iter().filter(|x| x["leave"].is_number()).map(|x| (num(&x["leave"]), x["paced"].as_str().unwrap_or("").to_owned())).collect()
+    };
+    let natural = leaves("");
+    assert_eq!(natural.len(), 4, "{natural:?}");
+    // "know?" → "So": a question, then a new thought.
+    assert!(natural[0].0 > 0.18 && natural[0].1.contains("question") && natural[0].1.contains("new thought"), "{natural:?}");
+    // "here" → "is": mid-thought, under the usual 0.10.
+    assert!(natural[1].0 < 0.1 && natural[1].1 == "mid-thought", "{natural:?}");
+    // "thing." → "It": a sentence end.
+    assert!((0.12..=0.2).contains(&natural[2].0), "{natural:?}");
+    // "works," → "mostly.": a clause ends, more than mid-thought.
+    assert!(natural[3].0 > natural[1].0 && natural[3].1 == "a clause ends", "{natural:?}");
+    let even = leaves(", rhythm: \"even\"");
+    assert!(even.iter().all(|(l, why)| (*l == 0.1 || *l == 0.15) && why.is_empty()), "{even:?}");
 }
 
 /// Captions at the bottom of a vertical frame sit under the platform's own
@@ -1556,6 +1635,34 @@ fn the_edits_own_transcript_reads_what_plays() {
 struct Picture {
     change: f64,
 }
+/// The picture with a face either side of each cut: the face before at
+/// x 0.40–0.60, the one after moved `face` of its width to the right (w236).
+struct Faces {
+    change: f64,
+    face: f64,
+}
+impl pm_mcp::EngineHook for Faces {
+    fn capture(&self, _: &pm_mcp::CaptureRequest) -> pm_mcp::Result<Value> {
+        unreachable!()
+    }
+    fn resolve_media(&self, r: &pm_mcp::services::MediaRequest) -> pm_mcp::Result<pm_mcp::media_tools::MediaSource> {
+        Picture { change: self.change }.resolve_media(r)
+    }
+    fn probe(&self, r: &pm_mcp::services::MediaRequest, m: &pm_mcp::media_tools::MediaSource) -> pm_mcp::Result<pm_mcp::media_tools::Probe> {
+        Picture { change: self.change }.probe(r, m)
+    }
+    fn compare_frames(&self, r: &pm_mcp::media_tools::CompareRequest) -> pm_mcp::Result<Vec<f64>> {
+        Ok(r.pairs.iter().map(|_| self.change).collect())
+    }
+    fn compare_pictures(&self, r: &pm_mcp::media_tools::CompareRequest) -> pm_mcp::Result<Vec<pm_mcp::media_tools::PictureCompare>> {
+        let dx = self.face * 0.2;
+        Ok(r.pairs.iter().map(|_| pm_mcp::media_tools::PictureCompare {
+            change: self.change,
+            shift: Some(0.),
+            faces: [vec![[0.4, 0.2, 0.6, 0.35]], vec![[0.4 + dx, 0.2, 0.6 + dx, 0.35]]],
+        }).collect())
+    }
+}
 impl pm_mcp::EngineHook for Picture {
     fn capture(&self, _: &pm_mcp::CaptureRequest) -> pm_mcp::Result<Value> {
         unreachable!()
@@ -1581,7 +1688,7 @@ fn jump_cuts_are_the_seams_where_the_picture_moves() {
         f.host.lock().unwrap().engine = Some(Arc::new(Picture { change }));
         let r = f.script(
             &talk(),
-            "await pm.timeline.tighten(pm.ids.layer(\"clip\"), { transcript: { words }, deadAir: 0.85, audio: false });\n\
+            "await pm.timeline.tighten(pm.ids.layer(\"clip\"), { transcript: { words }, deadAir: 0.85, audio: false, jumpCuts: false });\n\
              return (await pm.review({ frames: false, transcript: false, loudness: false })).findings.filter((f) => f.kind === 'jump-cut');",
         );
         r.as_array().unwrap().clone()
@@ -1757,7 +1864,9 @@ fn a_same_word_join_is_heard_before_it_is_kept() {
             "const t = await pm.timeline.tighten(pm.ids.layer(\"clip\"), { deadAir: false, minPiece: false, cuts: [{ from: 6, to: 8, kind: \"retake\", reason: \"said again\" }] });\n\
              return { t, cuts: await pm.cuts.list(), duration: (await pm.compositions.list())[0].duration };",
         );
-        let asked = speech.asked.lock().unwrap().clone();
+        // Listening's own calls (the join read after the cuts reads the
+        // sound at each join without listening).
+        let asked: Vec<Value> = speech.asked.lock().unwrap().iter().filter(|a| a["listen"] == true).cloned().collect();
         (r, asked)
     };
     let (kept, asked) = run("clean");
@@ -2352,7 +2461,7 @@ fn an_adjust_reports_frames_takes_source_times_and_keeps_punch_ins() {
     // Still alternating wide / punched in / wide.
     let s: Vec<f64> = r["scales"].as_array().unwrap().iter().map(num).collect();
     assert_eq!(s.len(), 3, "{r}");
-    assert!(s[0] == s[2] && (s[1] / s[0] - 1.1).abs() < 1e-3, "{r}");
+    assert!(s[0] == s[2] && (s[1] / s[0] - 1.12).abs() < 1e-3, "{r}");
     let last = r["ends"].as_array().unwrap().iter().map(num).fold(0., f64::max);
     assert!((num(&r["duration"]) - last).abs() < 1e-6, "{r}");
 }
@@ -2895,7 +3004,7 @@ fn a_held_filler_is_kept_in_the_project_and_its_dead_air_still_goes() {
     let air: Vec<&Value> = r["ranges"].as_array().unwrap().iter().filter(|x| x["besideHeld"] == true).collect();
     assert_eq!(air.len(), 1, "{r}");
     assert!(air[0]["source"][0].as_f64().unwrap() >= 1.2 && air[0]["source"][1].as_f64().unwrap() <= 2.0, "{r}");
-    assert!(air.iter().all(|x| x["kind"] == "pause" && x["compStart"].is_number() && x.get("start").is_none()), "{r}");
+    assert!(air.iter().all(|x| x["kind"] == "pause" && x["compStart"].is_number() && x["start"] == x["compStart"]), "{r}");
     let held = f.script(&words, "return await pm.cuts.held();");
     assert_eq!(held.as_array().unwrap().len(), 1, "{held}");
     assert_eq!(held[0]["id"], id.as_str(), "{held}");
@@ -2921,7 +3030,7 @@ fn tighten_reports_what_the_timeline_lost_and_labels_range_times() {
     let sum: f64 = ranges.iter().map(|x| x["seconds"].as_f64().unwrap()).sum();
     assert!((t["removed"].as_f64().unwrap() - sum).abs() < 0.02, "{t}");
     for x in ranges {
-        assert!(x.get("start").is_none() && x["compStart"].is_number() && x["compEnd"].is_number(), "{x}");
+        assert!(x["start"] == x["compStart"] && x["compStart"].is_number() && x["compEnd"].is_number(), "{x}");
         // A join inside the clip says where it is now (a head trim has no piece before it).
         assert!(x["at"].is_number() || x["compStart"] == 0, "{x}");
         assert!((x["compStart"].as_f64().unwrap() - (x["source"][0].as_f64().unwrap() - 0.5)).abs() < 0.04, "{x}");
@@ -2936,7 +3045,7 @@ fn a_kept_word_is_never_left_after_a_long_pause_by_the_fold() {
     let f = Fixture::new();
     f.host.lock().unwrap().speech = Some(Arc::new(Notes(Mutex::new(vec![]))));
     let words = json!([{"text":"simple.","start":1.0,"end":1.5},{"text":"but","start":2.2,"end":2.4},{"text":"um","start":2.45,"end":2.6},{"text":"it","start":2.7,"end":2.9},{"text":"works.","start":3.0,"end":3.5}]);
-    let r = f.script(&words, "return await pm.timeline.tighten(pm.ids.layer(\"clip\"), { transcript: { words }, deadAir: 0.3, minPiece: 1, keep: [1], cuts: [{ from: 2, to: 2, kind: \"filler\", reason: \"um\" }] });");
+    let r = f.script(&words, "return await pm.timeline.tighten(pm.ids.layer(\"clip\"), { transcript: { words }, deadAir: 0.3, minPiece: 1, keep: [1], rhythm: \"even\", cuts: [{ from: 2, to: 2, kind: \"filler\", reason: \"um\" }] });");
     assert!(r["shortKept"].as_array().is_some_and(|x| !x.is_empty()), "{r}");
     assert!(r["ranges"].as_array().unwrap().iter().any(|x| x["kind"] == "pause" && x["source"][1].as_f64().unwrap() > 2.1 && x["source"][0].as_f64().unwrap() < 1.6), "{r}");
     assert!(r["ranges"].as_array().unwrap().iter().any(|x| x["kind"] == "pause"), "{r}");

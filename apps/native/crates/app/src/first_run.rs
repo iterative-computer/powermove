@@ -1473,7 +1473,7 @@ pub(crate) fn step_frame(
         Onboard::Transcription => {
             // Every model in the catalogue, the recommended ones first
             // (Parakeet Ultra, the default for editing, then Parakeet Unified
-            // EN and Cohere Transcribe), then the catalogue's order; each line
+            // EN), then the catalogue's order; each line
             // as Settings › Speech words it (size, languages, captions). None
             // is preselected: nothing downloads unless asked. The word-timing
             // aligner follows the first model that lands, and the note says so.
@@ -2841,16 +2841,9 @@ mod step_frame_tests {
                 "{detail}"
             );
         }
-        // Parakeet Ultra (the default) first, then Parakeet Unified EN and
-        // Cohere Transcribe, all tagged; Nemotron not.
-        assert_eq!(
-            ids[..3],
-            [
-                "parakeet-ultra",
-                "parakeet-unified-en-0.6b",
-                "cohere-transcribe-03-2026"
-            ]
-        );
+        // Parakeet Ultra (the default) first, then Parakeet Unified EN, both
+        // tagged; Nemotron and Cohere Transcribe (it smooths over fillers) not.
+        assert_eq!(ids[..2], ["parakeet-ultra", "parakeet-unified-en-0.6b"]);
         let tagged: Vec<_> = frame
             .choices
             .iter()
@@ -2859,7 +2852,7 @@ mod step_frame_tests {
             .collect();
         assert_eq!(
             tagged,
-            ["Parakeet Ultra", "Parakeet Unified EN", "Cohere Transcribe"]
+            ["Parakeet Ultra", "Parakeet Unified EN"]
         );
         assert_eq!(frame.note, None);
     }
