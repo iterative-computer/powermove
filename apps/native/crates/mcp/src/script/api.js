@@ -862,10 +862,10 @@
         const all = strips();
         const caps = all.filter((x) => x.type === "captions" && x.visible !== false);
         for (const d of caps.length ? await getLayers(caps.map((x) => x.id)) : []) {
-          const band = captionBand(d.content?.style ?? {}, H);
+          const band = captionBand(captionStyleOf(d), H);
           const shift = (d.properties.find((x) => x.path === "position.y")?.value ?? H / 2) - H / 2;
-          const colW = (W * (band.style.maxWidth ?? 80)) / 100;
-          await box(`captions band of ${d.name}`, W / 2 - colW / 2, band.y0 + shift, W / 2 + colW / 2, band.y1 + shift, "#FFD60A", 35);
+          const colW = (W * (band.style.maxWidth ?? 80)) / 100, cx = W / 2 + (band.style.offsetX ?? 0);
+          await box(`captions band of ${d.name}`, cx - colW / 2, band.y0 + shift, cx + colW / 2, band.y1 + shift, "#FFD60A", 35);
         }
         if (caps.length) legend.push("each captions band in yellow");
         const pictures = all.filter((x) => x.type === "video" && x.assetId).map((x) => x.id);
