@@ -1442,10 +1442,61 @@ fn a_held_filler_with_no_clean_edge_says_so_plainly() {
     let r = f.script(&words, "return await pm.timeline.tighten(pm.ids.layer(\"clip\"), { transcript: { words }, deadAir: false, cuts: [{ from: 2, to: 2, kind: \"filler\", reason: \"Okay\" }] });");
     let item = &r["review"][0];
     let options = item["options"].as_array().unwrap();
-    assert_eq!(options.len(), 1, "{r}");
-    assert!(options[0]["note"].as_str().unwrap().contains("guess."), "{r}");
+    // w241: first, keeping "guess.": cut where they run together, crossfaded.
+    assert_eq!(options.len(), 2, "{r}");
+    assert!(options[0]["exact"] == true && options[0]["fade"] == 0.03 && options[0]["keeps"] == "guess." && options[0]["fadeEdge"] == "start", "{r}");
+    assert!(options[1]["note"].as_str().unwrap().contains("guess."), "{r}");
     let why = item["why"].as_str().unwrap();
-    assert!(why.contains("No clean cut") && why.contains("1.6 dB louder") && why.contains("\"guess.\""), "{why}");
+    assert!(why.contains("No clean cut") && why.contains("1.6 dB louder") && why.contains("\"guess.\"") && why.contains("crossfaded"), "{why}");
+}
+
+/// LoudDip, with listening that hears every join `verdict`.
+struct LoudDipHeard {
+    verdict: &'static str,
+}
+impl pm_mcp::services::Speech for LoudDipHeard {
+    fn transcribe(&self, _: &pm_mcp::services::FrozenProject, args: &Value) -> pm_mcp::Result<Value> {
+        match args["perceive"].as_str() {
+            Some("joins") => Ok(json!({"joins": args["at"].as_array().into_iter().flatten().map(|t| json!({"at": t, "problems": [], "listen": {"verdict": self.verdict}})).collect::<Vec<_>>()})),
+            _ => Err(pm_mcp::Error::invalid("no transcription in this test")),
+        }
+    }
+    fn captions(&self, _: &pm_mcp::services::FrozenProject, _: &Value, _: u32) -> pm_mcp::Result<Value> {
+        unreachable!()
+    }
+    fn words(&self, _: &pm_mcp::services::FrozenProject, _: Option<&str>, _: &str) -> Option<Vec<(f64, f64)>> {
+        None
+    }
+    fn gate_cut(&self, f: &pm_mcp::services::FrozenProject, args: &Value) -> Option<Value> {
+        if args["notes"].as_array().is_some_and(|n| n.iter().all(|x| x["exact"] == true)) {
+            return Some(json!({"ranges": args["ranges"].clone(), "snapped": [], "held": []}));
+        }
+        LoudDip.gate_cut(f, args)
+    }
+}
+
+/// w241: the keep-the-neighbour option applies as a crossfaded exact cut
+/// and is listened to: heard clean it stays and settles the held cut;
+/// heard clipped it is put back and the held cut stays.
+#[test]
+fn a_crossfaded_held_option_is_heard_before_it_stays() {
+    let run = |verdict: &'static str| {
+        let f = Fixture::new();
+        f.host.lock().unwrap().speech = Some(Arc::new(LoudDipHeard { verdict }));
+        let words = json!([{"text":"I","start":1.0,"end":1.1},{"text":"guess.","start":1.2,"end":1.54},{"text":"Okay,","start":1.58,"end":1.64},{"text":"bye.","start":2.35,"end":2.68}]);
+        f.script(&words, "const t = await pm.timeline.tighten(pm.ids.layer(\"clip\"), { transcript: { words }, deadAir: false, cuts: [{ from: 2, to: 2, kind: \"filler\", reason: \"Okay\" }] });\n\
+            const opt = (await pm.cuts.held())[0].options!.find((o) => o.fade)!;\n\
+            const a = await pm.cuts.apply(opt);\n\
+            return { a, cuts: (await pm.cuts.list()).length, held: (await pm.cuts.held()).length } as unknown as Json;")
+    };
+    let r = run("clean");
+    assert_eq!(r["a"]["applied"], true, "{r}");
+    assert_eq!(r["a"]["heard"], "clean", "{r}");
+    assert_eq!((r["cuts"].as_u64(), r["held"].as_u64()), (Some(1), Some(0)), "{r}");
+    let r = run("clipped:guess.");
+    assert_eq!(r["a"]["applied"], false, "{r}");
+    assert!(r["a"]["why"].as_str().unwrap().contains("put back"), "{r}");
+    assert_eq!((r["cuts"].as_u64(), r["held"].as_u64()), (Some(0), Some(1)), "{r}");
 }
 
 /// A gate that cuts every range where asked and records the notes.

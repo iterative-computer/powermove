@@ -917,6 +917,13 @@ impl AgentSpeech {
                         "db":(sound.levels.db_at_time(s) * 10.).round() / 10.,"quiet":gate.quiet_at(s),
                         "sounding":gate.sounding(s)}));
                 }
+                // A held filler cut where it runs into a word kept (w241:
+                // "Like I'm", no dip): a short crossfade across the join, and
+                // the levels and the ear still judge it.
+                if let Some(fade) = note["fade"].as_f64().filter(|f| *f > 0.) {
+                    let at = if note["fadeEdge"] == "start" { a } else { b };
+                    out.tight.push(json!({"at":at,"crossfade":fade.min(0.05),"dipDb":null,"belowDb":null,"overlap":true,"runIn":true}));
+                }
                 return out;
             }
             let mut hold = None;
@@ -1424,12 +1431,20 @@ fn tight_join(join: &mut Value, layers: &[Value], out: &str, into: &str) {
     }
     // A fade across a join among words said over another voice: no dip,
     // so the edge's problems stand.
-    if measured.as_ref().is_some_and(|m| m["overlap"] == true) {
+    if let Some(m) = measured.as_ref().filter(|m| m["overlap"] == true) {
+        let run_in = m["runIn"] == true;
         join["tight"] = json!({
             "crossfade": (crossfade * 1000.).round() / 1000.,
             "overlap": true,
-            "note": format!("Faded {:.0} ms across the join: its edge sits among words said over another voice.", crossfade * 1000.),
+            "note": if run_in {
+                format!("Faded {:.0} ms across the join: a filler cut where it runs into a word kept, with no quiet between them.", crossfade * 1000.)
+            } else {
+                format!("Faded {:.0} ms across the join: its edge sits among words said over another voice.", crossfade * 1000.)
+            },
         });
+        if run_in {
+            join["tight"]["runIn"] = json!(true);
+        }
         return;
     }
     join["tight"] = json!({

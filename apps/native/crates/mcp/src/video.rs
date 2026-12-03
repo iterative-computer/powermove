@@ -1150,6 +1150,9 @@ fn cut(
             if t["overlap"] == true {
                 record["tight"]["overlap"] = json!(true);
             }
+            if t["runIn"] == true {
+                record["tight"]["runIn"] = json!(true);
+            }
             Some(fade)
         })
         .collect();

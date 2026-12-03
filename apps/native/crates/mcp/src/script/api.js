@@ -345,6 +345,8 @@
     if (n.words !== undefined) note.words = String(n.words);
     if (check) note.check = check === true ? "unsure" : check;
     if (n.exact ?? o?.exact) note.exact = true;
+    // A short crossfade where a held filler runs into a word kept (w241).
+    if (typeof n.fade === "number" && n.fade > 0 && n.fade <= 0.05) Object.assign(note, { fade: n.fade, fadeEdge: n.fadeEdge === "start" ? "start" : "end" });
     return { s, e, note };
   });
   // Transcript words keep a pause (or an undescribed range) to its unspoken
@@ -2253,7 +2255,8 @@
         // A restart's candidate (review[i].alternatives[k], w229): its source
         // range, cut exactly, recorded as the retake it removes.
         const restart = typeof opt.alt === "string";
-        const note = { kind: opt.kind ?? (restart ? "retake" : "filler"), reason: opt.reason ?? (restart ? `restart (${opt.alt}): ${opt.does ?? "chosen candidate"}` : `held cut settled: ${opt.take ?? "exact"}`), ...(opt.words ?? opt.cuts ? { words: opt.words ?? opt.cuts } : {}), exact: true };
+        const note = { kind: opt.kind ?? (restart ? "retake" : "filler"), reason: opt.reason ?? (restart ? `restart (${opt.alt}): ${opt.does ?? "chosen candidate"}` : `held cut settled: ${opt.take ?? "exact"}`), ...(opt.words ?? opt.cuts ? { words: opt.words ?? opt.cuts } : {}), exact: true,
+          ...(typeof opt.fade === "number" ? { fade: opt.fade, fadeEdge: opt.fadeEdge === "start" ? "start" : "end" } : {}) };
         // Only what still plays of the range is cut (w237: the pass's own
         // dead-air cuts had taken part of it, and the option failed).
         const parts = playingParts(asset, a, b);
@@ -2298,10 +2301,24 @@
           duration = notes.length ? r.compositionDuration ?? 0 : r.duration;
           at = Number(comp(lo).toFixed(3));
         }
-        const applied = cutIds.length > 0;
+        let applied = cutIds.length > 0;
+        // A crossfaded run-in cut is heard before it stays (w241): a word
+        // that comes out clipped, doubled or garbled puts it back, and the
+        // held cut stays for the person.
+        let heard = null;
+        if (applied && typeof opt.fade === "number" && at !== null) {
+          try {
+            const j = ((await settled("transcribe_media", { perceive: "joins", compositionId: currentCompId(), listen: true, at: [at] })).joins ?? [])[0];
+            heard = j?.listen?.verdict ?? null;
+          } catch { heard = null; }
+          if (heard && /^(clipped|doubled|garbled)/.test(heard)) {
+            for (const id of [...cutIds].reverse()) { try { video({ operation: "restore_cut", cutId: id }); } catch { /* restored already */ } }
+            return { applied: false, take: opt.take ?? null, cutIds: [], source: [a, b], heard, removed: 0, why: `The crossfaded cut was heard ${heard.replace(":", ": ")}, so it was put back and the held cut stays. Keep "${opt.words ?? "it"}", or take "${opt.keeps ?? "the word beside it"}" with it (the item's other option).`, duration: call("get_timeline", { limit: 1 }).duration ?? 0 };
+          }
+        }
         if (applied) settleHeld(opt.held);
         const trimmed = Math.abs(parts[0].a - a) > 2e-3 || Math.abs(parts[parts.length - 1].b - b) > 2e-3 || parts.length > 1;
-        return { applied, take: opt.take ?? opt.does ?? null, cutIds, source: [a, b], ...(trimmed ? { cutSource: parts.map((p) => [Number(p.a.toFixed(3)), Number(p.b.toFixed(3))]), note: "Cuts since had taken part of this range; the part that still played was cut." } : {}), at, removed: Number(removed.toFixed(3)), ...(edges.length ? { edges } : {}), ...(held.length ? { held } : {}), duration };
+        return { applied, take: opt.take ?? opt.does ?? null, cutIds, source: [a, b], ...(heard ? { heard } : {}), ...(trimmed ? { cutSource: parts.map((p) => [Number(p.a.toFixed(3)), Number(p.b.toFixed(3))]), note: "Cuts since had taken part of this range; the part that still played was cut." } : {}), at, removed: Number(removed.toFixed(3)), ...(edges.length ? { edges } : {}), ...(held.length ? { held } : {}), duration };
       }
       // A word cut: the words by their source times when the option has them
       // (indices into whichever words tighten read), else by index.
@@ -2345,6 +2362,8 @@
     // A held edge's exact-cut option needs its lowest point this far (dB)
     // under the speech either side.
     const HELD_DIP_DB = 3;
+    // The crossfade across a held filler cut where it runs into a word kept (s).
+    const RUN_IN_FADE = 0.03;
     // The asset's words as the dialogue read gives them (aligned, brought
     // to the measured sound, with the words its holes held): the same edges
     // and indices as pm.media.understand(…, { dialogue: true }).dialogue.words,
@@ -3542,9 +3561,23 @@
           const span = h?.edge === "end" ? [p.gone[0].start, near.end] : [near.start, p.gone[p.gone.length - 1].end];
           options.push({ take: h?.edge === "end" ? `${p.text} ${near.text}` : `${near.text} ${p.text}`, cut: { from, to, kind: p.kind, reason: `${p.reason} (with "${near.text}", said in one breath with it)` }, quietAt: src(h?.edge === "end" ? h.quietAfter : h?.quietBefore), asset: s.assetId, span: [fmt(span[0]), fmt(span[1])],
             ...(keepWord ? { note: `takes "${near.text}" too, a word ${locked.has(near.i) ? "keep locks" : "the sentence may need"}: apply it only if the line reads without it` } : {}) });
+          // Keeping the word it runs into, always offered (w241: "Like I'm",
+          // "uh, most", "people are they" and "but um" had only options that
+          // took the neighbour): cut where they run together, with a short
+          // crossfade; pm.cuts.apply listens and puts it back if a word
+          // comes out clipped.
+          if (!options.some((x) => x.exact) && h?.edge !== "both") {
+            const start = h?.edge === "start";
+            const joint = h?.dip ? toSource(h.dip.at) : start ? (near.end + p.gone[0].start) / 2 : (p.gone[p.gone.length - 1].end + near.start) / 2;
+            if (start ? p.b - joint > MIN_WORD_CUT / 2 : joint - p.a > MIN_WORD_CUT / 2) {
+              options.unshift({ take: `${p.text} only, keeping "${near.text}": cut where they run together, crossfaded ${Math.round(RUN_IN_FADE * 1000)} ms`, source: start ? [fmt(joint), fmt(p.b)] : [fmt(p.a), fmt(joint)], exact: true, fade: RUN_IN_FADE, fadeEdge: start ? "start" : "end", keeps: near.text,
+                asset: s.assetId, kind: p.kind, reason: p.reason, ...(p.text ? { words: p.text } : {}),
+                note: `no quiet between "${p.text}" and "${near.text}": a ${Math.round(RUN_IN_FADE * 1000)} ms crossfade where they run together; pm.cuts.apply listens to the join and puts the cut back if a word comes out clipped` });
+            }
+          }
         }
         review.push({
-          kind: p.kind, reason: p.reason, words: p.words, text: p.text, ...(p.parts ? { parts: p.parts } : {}), why: `The cut held it: ${(h?.note ?? "an edge would split a sounding word").replace(/\.+$/, "")}.${h?.sameWord?.note ? ` ${h.sameWord.note}` : ""}${p.rows ? ` No other way to cut this restart placed safely either: ${p.rows.slice(1).map((x) => `(${x.alt}) ${x.does}: ${x.verdict}`).join("; ")} (alternatives).` : ""}${!options.some((x) => !x.note) && plain.length ? ` No clean cut: ${plain.join(", and ")}. Keep "${p.text || p.kind}"${options.length ? `, or take "${near.text}" with it (options)` : ""}.` : ""}`,
+          kind: p.kind, reason: p.reason, words: p.words, text: p.text, ...(p.parts ? { parts: p.parts } : {}), why: `The cut held it: ${(h?.note ?? "an edge would split a sounding word").replace(/\.+$/, "")}.${h?.sameWord?.note ? ` ${h.sameWord.note}` : ""}${p.rows ? ` No other way to cut this restart placed safely either: ${p.rows.slice(1).map((x) => `(${x.alt}) ${x.does}: ${x.verdict}`).join("; ")} (alternatives).` : ""}${!options.some((x) => !x.note) && plain.length ? ` No clean cut: ${plain.join(", and ")}. Keep "${p.text || p.kind}"${options.some((x) => x.fade) ? `, cut it crossfaded where it runs into "${near.text}" (keeping it)` : ""}${options.some((x) => x.cut) ? `, or take "${near.text}" with it` : ""}${options.length ? " (options)" : ""}.` : ""}`,
           ...(h?.sameWord ? { sameWord: { word: h.sameWord.word, r: h.sameWord.r, offset: h.sameWord.offset, capable: false } } : {}),
           ...(p.rows ? { alternatives: p.rows.map(({ cand, placed, ...x }) => x) } : {}),
           edges: h ? [{ edge: h.edge, at: src(h.at), db: h.db ?? null, quietBefore: src(h.quietBefore), quietAfter: src(h.quietAfter), ...(h.dip ? { dip: { at: src(h.dip.at), db: h.dip.db, belowDb: h.dip.belowDb } } : {}) }] : [heldEdge("start", p.a), heldEdge("end", p.b)],
