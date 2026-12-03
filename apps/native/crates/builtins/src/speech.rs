@@ -245,7 +245,19 @@ pub(crate) fn rows(status: &Value) -> Vec<Value> {
             .into(),
     };
     let storage = status["storageBytes"].as_u64().unwrap_or(0);
+    // With no model nothing runs: the row says so and points at the models.
+    let installed = active.is_some();
+    let on_import = json!({"id":"speech.onImport","section":"transcription","group":"Import",
+    "label":"Transcribe Speech on Import","control":"switch",
+    "value": installed && status["transcribeOnImport"] != false,
+    "disabled": !installed,
+    "detail": if installed {
+        "Clips with speech are transcribed in the background as you import them, so captions and your agent start at once. It waits while you play or export."
+    } else {
+        "Download a model below to transcribe clips with speech as you import them."
+    }});
     vec![
+        on_import,
         json!({"id":"speech.language","section":"transcription","group":"Language",
             "label":"Spoken Language","control":"choice","value":language,"options":options,
             "detail":detail,"disabled":active.is_none() || active.is_some_and(|m| m["languages"] == "en")}),
@@ -295,8 +307,29 @@ mod tests {
             "wordTimestamps":false,"timing":"segment"});
         assert_eq!(facts(&phrases), "831 MB · 2 languages · Phrase timings");
         let settings = rows_of(&status);
-        assert_eq!(settings[0]["disabled"], true);
-        assert_eq!(settings[1]["value"], "731 MB in Powermove’s data folder.");
+        // Transcribe Speech on Import: on by default once a model is in use.
+        assert_eq!(settings[0]["id"], "speech.onImport");
+        assert_eq!(settings[0]["control"], "switch");
+        assert_eq!(settings[0]["value"], true);
+        assert_eq!(settings[0]["disabled"], false);
+        assert_eq!(settings[1]["disabled"], true);
+        assert_eq!(settings[2]["value"], "731 MB in Powermove’s data folder.");
+        let mut off = status.clone();
+        off["transcribeOnImport"] = json!(false);
+        assert_eq!(rows_of(&off)[0]["value"], false);
+        // With no model nothing runs, and the row says so.
+        let none = json!({"activeModelId":null,"language":"auto","models":[]});
+        let row = &rows_of(&none)[0];
+        assert_eq!(
+            (row["value"].clone(), row["disabled"].clone()),
+            (json!(false), json!(true))
+        );
+        assert!(
+            row["detail"]
+                .as_str()
+                .unwrap()
+                .starts_with("Download a model")
+        );
     }
     fn rows_of(status: &Value) -> Vec<Value> {
         rows(status)
