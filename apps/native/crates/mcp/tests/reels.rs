@@ -2312,3 +2312,73 @@ fn locked_words_are_never_cut() {
     let e = restart_run(vec![], vec![], "let t; try { await pm.timeline.tighten(pm.ids.layer(\"clip\"), { keep: [2], cuts: [{ from: 1, to: 2, kind: \"retake\", reason: \"x\" }] }); t = null; } catch (err: any) { t = String(err?.message ?? err); }");
     assert!(e["t"].as_str().unwrap().contains("locked by keep"), "{e}");
 }
+
+/// w231: pm.cuts.adjust says where an edge landed when that isn't where it
+/// was asked (cuts sit on frames), takes an edge at a source time (inAt,
+/// exactly), lays the alternating punch-ins again, and the composition
+/// still ends on its content.
+#[test]
+fn an_adjust_reports_frames_takes_source_times_and_keeps_punch_ins() {
+    let f = Fixture::new();
+    let r = f.script(
+        &talk(),
+        "const t = await pm.timeline.tighten(pm.ids.layer(\"clip\"), { transcript: { words }, deadAir: 0.85, punchIn: true });\n\
+         const c = (await pm.cuts.list())[0];\n\
+         const a = await pm.cuts.adjust(c.id, { outEdge: 0.04 });\n\
+         const b = await pm.cuts.adjust(c.id, { inAt: Number((a.source[1] - 0.1).toFixed(3)) });\n\
+         const clips = (await pm.layers.list()).filter((l) => l.type === \"video\").sort((x, y) => x.start - y.start);\n\
+         const pieces = await Promise.all(clips.map((x) => pm.layers.get(x.id)));\n\
+         return { t, c, a, b, scales: pieces.map((p) => p.properties.find((x) => x.path === 'scale.x')!.value), ends: clips.map((x) => x.end), duration: (await pm.compositions.list())[0].duration };",
+    );
+    assert_eq!(r["a"]["adjusted"], true, "{r}");
+    let landed = &r["a"]["onFrames"][0];
+    assert_eq!(landed["edge"], "out", "{r}");
+    let frames = num(&landed["moved"]) * 30.;
+    assert!((frames - frames.round()).abs() < 0.05, "{r}");
+    assert!(r["a"]["framesNote"].as_str().unwrap().contains("whole frames"), "{r}");
+    // The in edge where asked (to its frame), the out edge where a left it.
+    assert_eq!(r["b"]["adjusted"], true, "{r}");
+    assert!((num(&r["b"]["source"][1]) - (num(&r["a"]["source"][1]) - 0.1)).abs() <= 1. / 60. + 1e-3, "{r}");
+    assert!((num(&r["b"]["source"][0]) - num(&r["a"]["source"][0])).abs() < 1e-3, "{r}");
+    // Still alternating wide / punched in / wide.
+    let s: Vec<f64> = r["scales"].as_array().unwrap().iter().map(num).collect();
+    assert_eq!(s.len(), 3, "{r}");
+    assert!(s[0] == s[2] && (s[1] / s[0] - 1.1).abs() < 1e-3, "{r}");
+    let last = r["ends"].as_array().unwrap().iter().map(num).fold(0., f64::max);
+    assert!((num(&r["duration"]) - last).abs() < 1e-6, "{r}");
+}
+
+/// w231: a word a recorded cut names that still overlaps a piece (the cut's
+/// edge left its middle playing) is marked cut in pm.timeline.transcript()
+/// and left out of its text.
+#[test]
+fn the_edit_transcript_marks_a_cut_word_still_overlapping() {
+    let f = Fixture::new();
+    f.host.lock().unwrap().speech = Some(Arc::new(Dialogue { transcript: talk(), read: talk(), gaps: json!([]) }));
+    let r = f.script(
+        &talk(),
+        "await pm.timeline.cut(pm.ids.layer(\"clip\"), [{ start: 3.8, end: 3.97, kind: \"filler\", reason: \"test\", words: \"rich\", exact: true }]);\n\
+         return await pm.timeline.transcript();",
+    );
+    let rich: Vec<&Value> = r["words"].as_array().unwrap().iter().filter(|w| w["text"] == "rich").collect();
+    assert_eq!(rich.len(), 1, "{r}");
+    assert_eq!(rich[0]["cut"], true, "{r}");
+    assert!(!r["text"].as_str().unwrap().contains("rich"), "{r}");
+    assert!(r["text"].as_str().unwrap().contains("got asking"), "{r}");
+}
+
+/// w231: a pause named after the word before a filler cut sets that join's
+/// air instead of being refused.
+#[test]
+fn a_pause_beside_a_filler_cut_sets_its_air() {
+    let f = Fixture::new();
+    let r = f.script(
+        &talk(),
+        "return await pm.timeline.tighten(pm.ids.layer(\"clip\"), { transcript: { words }, deadAir: false, minPiece: false, cuts: [{ from: 6, to: 6, kind: \"filler\", reason: \"I\" }], pauses: [{ after: 5, leave: 0.4 }] });",
+    );
+    assert!(r["review"].as_array().unwrap().iter().all(|x| !x["why"].as_str().unwrap_or("").contains("No pause after word")), "{r}");
+    // Half the 0.4 s before the cut (0.2 s; the default would leave 0.075),
+    // and what the next word leaves after it.
+    let x = &r["ranges"][0];
+    assert!(num(&x["left"]) > 0.2 && num(&x["left"]) < 0.3, "{r}");
+}

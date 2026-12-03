@@ -1371,12 +1371,19 @@
     // An edge may cross a transcript word's edge (listening beats ASR
     // times): that edge is then placed exactly, and the result says so.
     const adjustCut = async (id, o) => {
-      const usage = "pm.cuts.adjust(id, { outEdge?, inEdge?, leave?, exact? }): outEdge/inEdge move an edge by seconds (+ later, within ±1 s), leave is the air at the join (0–2 s).";
+      const usage = "pm.cuts.adjust(id, { outEdge?, inEdge?, outAt?, inAt?, snap?, leave?, exact? }): outEdge/inEdge move an edge by seconds (+ later, within ±1 s); outAt/inAt put it at a source time (seconds in the media, within 2 s of where it is), exactly, or with snap: \"dip\" on the lowest level within 0.06 s of it; leave is the air at the join (0–2 s).";
       if (typeof id !== "string" || !id) fail(usage);
-      if (!isObj(o) || (o.outEdge === undefined && o.inEdge === undefined && o.leave === undefined)) fail(usage);
+      if (!isObj(o) || ["outEdge", "inEdge", "outAt", "inAt", "leave"].every((k) => o[k] === undefined)) fail(usage);
       for (const k of ["outEdge", "inEdge"]) if (o[k] !== undefined && !(typeof o[k] === "number" && Math.abs(o[k]) <= 1)) fail(`${usage} Got ${k}: ${JSON.stringify(o[k])}.`);
+      for (const k of ["outAt", "inAt"]) if (o[k] !== undefined && !(typeof o[k] === "number" && Number.isFinite(o[k]) && o[k] >= 0)) fail(`${usage} Got ${k}: ${JSON.stringify(o[k])}.`);
+      if ((o.outAt !== undefined && o.outEdge !== undefined) || (o.inAt !== undefined && o.inEdge !== undefined)) fail(`${usage} Give an edge as a move (outEdge/inEdge) or a source time (outAt/inAt), not both.`);
+      if (o.snap !== undefined && o.snap !== "dip") fail(`${usage} snap is "dip"; got ${JSON.stringify(o.snap)}.`);
       if (o.leave !== undefined && !(typeof o.leave === "number" && o.leave >= 0 && o.leave <= 2)) fail(`${usage} Got leave: ${JSON.stringify(o.leave)}.`);
-      const fps = call("get_timeline", { limit: 1 }).fps ?? 30;
+      const tl0 = call("get_timeline", { limit: 1 });
+      const fps = tl0.fps ?? 30;
+      // The composition ended on its content before (no blank tail): it still does after.
+      const contentEnd = () => strips().reduce((m, x) => Math.max(m, x.end ?? 0), 0);
+      const endedOnContent = Math.abs((tl0.duration ?? 0) - contentEnd()) < 1 / fps;
       const cuts = call("get_timeline", { limit: 1, cuts: true }).cuts ?? [];
       const c = cuts.find((x) => x.id === id) ?? fail(`No cut "${id}" in this composition. pm.cuts.list() names the cuts in effect.`);
       const clipNow = strips().find((x) => x.id === c.layerId);
@@ -1394,6 +1401,31 @@
       }
       sa += o.outEdge ?? 0;
       sb += o.inEdge ?? 0;
+      // An edge at a source time: placed exactly there, or on the lowest
+      // level within 0.06 s of it (snap: "dip"), with the level said.
+      const dips = [];
+      for (const [k, edge] of [["outAt", "out"], ["inAt", "in"]]) {
+        if (o[k] === undefined) continue;
+        const was = edge === "out" ? wasA : wasB;
+        if (Math.abs(o[k] - was) > 2) fail(`${usage} ${k} ${o[k]} s is ${Math.abs(o[k] - was).toFixed(2)} s from where the ${edge} edge is (${was} s): adjust moves an edge within 2 s.`);
+        let t = o[k];
+        if (o.snap === "dip") {
+          const q = await measureQuiet(asset, t - 0.2, t + 0.2);
+          if (q && typeof q === "object") {
+            let best = null;
+            for (let d = -0.06; d <= 0.06 + 1e-9; d += q.step) {
+              const db = q.at(t + d);
+              if (typeof db === "number" && (best === null || db < best.db - 1e-9)) best = { at: t + d, db };
+            }
+            if (best) {
+              dips.push({ edge, asked: Number(t.toFixed(3)), at: Number(best.at.toFixed(3)), db: Number(best.db.toFixed(1)) });
+              t = best.at;
+            }
+          } else dips.push({ edge, asked: Number(t.toFixed(3)), at: null, note: `No levels to find a dip in (${q}): placed where asked.` });
+        }
+        if (edge === "out") sa = t;
+        else sb = t;
+      }
       // Only the edges asked about move; the other stays exactly where it is.
       const moved = [Math.abs(sa - wasA) > 1e-6, Math.abs(sb - wasB) > 1e-6];
       if (!moved[0] && !moved[1]) return { adjusted: false, id, source: c.source, why: "Neither edge moves: nothing to do." };
@@ -1402,7 +1434,17 @@
       const crossed = [];
       if (moved[0] && L && sa < L.end - 1e-3) crossed.push({ edge: "out", word: L.text, by: Number((L.end - sa).toFixed(3)), note: `The out edge goes ${(L.end - sa).toFixed(3)} s inside "${L.text}" by its transcript time; placed exactly there (listening's call).` });
       if (moved[1] && R && sb > R.start + 1e-3) crossed.push({ edge: "in", word: R.text, by: Number((sb - R.start).toFixed(3)), note: `The in edge goes ${(sb - R.start).toFixed(3)} s inside "${R.text}" by its transcript time; placed exactly there (listening's call).` });
-      const exactEdge = [!!o.exact || crossed.some((x) => x.edge === "out"), !!o.exact || crossed.some((x) => x.edge === "in")];
+      const exactEdge = [!!o.exact || o.outAt !== undefined || crossed.some((x) => x.edge === "out"), !!o.exact || o.inAt !== undefined || crossed.some((x) => x.edge === "in")];
+      // Alternating punch-ins on this media's pieces before: laid again after
+      // (w231: an adjust left two pieces at one framing).
+      const framingOf = async () => {
+        const vids = strips().filter((x) => x.type === "video" && x.assetId === asset && typeof x.sourceIn === "number");
+        return (await getLayers(vids.map((x) => x.id)).catch(() => [])).map((d) => TRANSFORM.map((path) => d.properties.find((x) => x.path === path)))
+          .filter((t) => t.every((x) => x && typeof x.value === "number" && !x.keyframes.length && !x.expression)).map((t) => t.map((x) => x.value));
+      };
+      const framings = await framingOf();
+      const scales = [...new Set(framings.map((t) => Number(t[0].toFixed(3))))].sort((x, y) => x - y);
+      const alternated = scales.length === 2 && scales[1] / scales[0] > 1.005 && scales[1] / scales[0] <= 1.3;
       const back = video({ operation: "restore_cut", cutId: id });
       const at = back.at;
       const covers = (x) => x.assetId === asset && x.from <= at + 1e-3 && x.end >= at - 1e-3 && (x.type === "video" || x.type === "audio");
@@ -1436,6 +1478,28 @@
       }
       const [x, y] = r.cut[0];
       const landed = [toSrc(x), toSrc(y)];
+      // Where an edge landed when that isn't where it was asked: the cut sits
+      // on whole frames (w231: +0.04 s became 0.066 s, unsaid).
+      const onFrames = [];
+      for (const [k, edge, asked] of [[0, "out", sa], [1, "in", sb]]) {
+        if (!moved[k] || Math.abs(landed[k] - asked) <= 1.5e-3) continue;
+        onFrames.push({ edge, asked: Number(asked.toFixed(3)), landed: landed[k], by: Number((landed[k] - asked).toFixed(3)), moved: Number((landed[k] - (k ? wasB : wasA)).toFixed(3)) });
+      }
+      let realternated = null;
+      if (alternated) {
+        const wide = framings.find((t) => Math.abs(t[0] - scales[0]) < 1e-3), tight = framings.find((t) => Math.abs(t[0] - scales[1]) < 1e-3);
+        const k = scales[1] / scales[0], c = openComp();
+        if (wide && tight && c) {
+          const focus = [(tight[2] - k * wide[2]) / (1 - k) / c.width, (tight[3] - k * wide[3]) / (1 - k) / c.height].map((v) => (Number.isFinite(v) ? Math.min(1, Math.max(0, v)) : 0.5));
+          realternated = await pm.punchIn.realternate(undefined, { scale: Number((k * 100).toFixed(2)), focus }).catch(() => null);
+        }
+      }
+      let trimmedTail = null;
+      const tl1 = call("get_timeline", { limit: 1 });
+      if (endedOnContent && (tl1.duration ?? 0) - contentEnd() > 1e-4) {
+        trimmedTail = Number(((tl1.duration ?? 0) - contentEnd()).toFixed(4));
+        await edit([{ type: "set_composition", patch: { duration: Number(contentEnd().toFixed(6)) } }]);
+      }
       // A moved edge the gate pulled back toward where it was: whatever it
       // was moved to free may still be clipped (never silent).
       const pulled = [];
@@ -1450,7 +1514,10 @@
           stillClipped: true, pulledBack: pulled,
           note: pulled.map((p) => `The gate pulled the ${p.edge} edge back to ${p.landed} s (asked ${p.asked} s) onto the quiet it measured${p.word ? `, so "${p.word}" may still be clipped` : ""}: listen, or pass exact: true to place it where asked.`).join(" "),
         } : {}),
-        ...(r.snapped?.length ? { snapped: r.snapped } : {}), ...(r.edges?.length ? { edges: r.edges } : {}), duration: r.compositionDuration ?? null,
+        ...(onFrames.length ? { onFrames, framesNote: onFrames.map((f) => `The ${f.edge} edge landed at ${f.landed} s, ${Math.abs(f.by)} s ${f.by > 0 ? "later" : "earlier"} than asked (${f.asked} s): ${Math.abs(f.by) < 1 / fps ? "cuts sit on whole frames" : "the gate placed it on measured quiet"}; it moved ${f.moved} s in all.`).join(" ") } : {}),
+        ...(dips.length ? { dips } : {}), ...(realternated ? { realternated: { punchedIn: realternated.punchedIn?.length ?? 0, wide: realternated.wide?.length ?? 0 } } : {}),
+        ...(trimmedTail ? { trimmedTail } : {}),
+        ...(r.snapped?.length ? { snapped: r.snapped } : {}), ...(r.edges?.length ? { edges: r.edges } : {}), duration: trimmedTail ? call("get_timeline", { limit: 1 }).duration ?? null : r.compositionDuration ?? null,
       };
     };
 
@@ -1615,7 +1682,22 @@
       // marked low-confidence instead.
       const unheard = out.filter((w) => w.heard === false);
       for (const w of unheard) w.confidence = "low";
-      return { words: out, text: out.map((w) => w.text).join(" "), duration: call("get_timeline", { limit: 1 }).duration ?? 0, ...(unheard.length ? { unheard: unheard.map((w) => ({ index: w.index, text: w.text, start: w.start, confidence: "low", why: `not heard when the joins were listened to (${w.listened}): the transcript's time for it may hold another word's sound or quiet; it stays in the text, low-confidence` })) } : {}) };
+      // A word a recorded cut names, whose middle still plays because the
+      // cut's edge sits on its quiet tail or onset, plays nothing of itself
+      // (w231: a cut "Um" listed twice): marked cut, and left out of text.
+      const tokOf = (t) => String(t ?? "").toLowerCase().replace(/[^a-z0-9']/g, "");
+      const cutList = call("get_timeline", { limit: 1, cuts: true }).cuts ?? [];
+      for (const w of out) {
+        const c = cutList.find((c) => (c.mediaId ?? c.media) === w.asset && Array.isArray(c.source) && w.source[0] < c.source[1] + 0.02 && w.source[1] > c.source[0] - 0.02
+          && String(c.words ?? "").split(/[\s,]+/).map(tokOf).includes(tokOf(w.text)));
+        if (!c) continue;
+        const played = Math.min(w.source[1], (strips().find((x) => x.id === w.clip)?.sourceOut ?? Infinity)) - Math.max(w.source[0], strips().find((x) => x.id === w.clip)?.sourceIn ?? -Infinity);
+        if (played >= (w.source[1] - w.source[0]) - 1e-3) continue;
+        w.cut = true;
+        w.cutId = c.id;
+      }
+      const shown = out.filter((w) => !w.cut);
+      return { words: out, text: shown.map((w) => w.text).join(" "), duration: call("get_timeline", { limit: 1 }).duration ?? 0, ...(unheard.length ? { unheard: unheard.map((w) => ({ index: w.index, text: w.text, start: w.start, confidence: "low", why: `not heard when the joins were listened to (${w.listened}): the transcript's time for it may hold another word's sound or quiet; it stays in the text, low-confidence` })) } : {}) };
     };
     // The nearest quiet either side of a source moment (within 0.75 s).
     const quietNear = (q, t) => {
@@ -1914,7 +1996,11 @@
             // Only cuts after it: one range, handled as the restart it starts with.
             specs = [rs, ...specs.filter((c) => c !== rs)];
           }
-          const leave = specs[0].leave ?? fallback;
+          // A pause named after the word before the cut (or one of its words)
+          // sets this join's air (w231: it was refused next to a filler cut).
+          const askedHere = (o.pauses ?? []).find((x) => (L && x.after === L.i) || gone.some((w) => w.i === x.after));
+          if (askedHere) used.add(askedHere);
+          const leave = specs[0].leave ?? askedHere?.leave ?? fallback;
           // Cuts that meet (an aside, a retake, a filler in a row) go as one
           // range, each keeping its own kind, reason and words.
           const parts = specs.map((c) => {
