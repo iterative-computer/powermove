@@ -729,3 +729,33 @@ fn a_range_past_the_clip_by_under_a_frame_ends_at_the_clip() {
     );
     assert_eq!(far["isError"], true, "{far}");
 }
+
+/// A clip that ends between frames, cut at its tail and again before its
+/// last piece: the composition ends where the picture does, with no
+/// part-frame of black after it.
+#[test]
+fn a_clip_ending_between_frames_leaves_no_black_tail() {
+    let f = Fixture::new();
+    let mut s = f.session();
+    // The clip on whole frames, the composition the media's length.
+    f.clip(&mut s, 0., 10.);
+    ok(s.call("apply_commands", json!({"commands":[{"type":"set_composition","patch":{"duration":10.018}}]})));
+    ok(s.call("edit_video", json!({"operation":"cut","layerId":"clip","ranges":[[1.0, 2.0], [8.5, 9.0]]})));
+    let last = |f: &Fixture| {
+        ids_of(f, "video")
+            .iter()
+            .map(|l| l["from"].as_f64().unwrap() + l["dur"].as_f64().unwrap())
+            .fold(0., f64::max)
+    };
+    let dur = f.read()["dur"].as_f64().unwrap();
+    assert!((dur - last(&f)).abs() < 1e-6, "{dur} vs {}", last(&f));
+    // A second cut in an earlier piece, by a range off the frame grid.
+    let first = ids_of(&f, "video")
+        .iter()
+        .find(|l| l["from"].as_f64().unwrap() < 1e-6)
+        .and_then(|l| l["id"].as_str().map(str::to_owned))
+        .unwrap();
+    ok(s.call("edit_video", json!({"operation":"cut","layerId":first,"ranges":[[0.2, 0.44]]})));
+    let dur = f.read()["dur"].as_f64().unwrap();
+    assert!((dur - last(&f)).abs() < 1e-6, "{dur} vs {}", last(&f));
+}

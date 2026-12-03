@@ -1203,12 +1203,13 @@ fn cut(p: &Value, index: usize, a: &Value, fps: f64, comp_dur: f64) -> Result<Pl
             .fold(0., f64::max)
     };
     let content_end = ends(true).max(ends(false));
-    // Where what moved ends now, plus any tail the composition had after
-    // it: a clip ending between frames loses its last part-frame with the
-    // cut (no piece of its own), so "less what was removed" left that much
-    // empty at the end (18 ms on a 75.085 s clip at 30 fps).
+    // Where what moved ends now, plus any tail of a frame or more the
+    // composition had after it. Less than a frame is no tail but a clip
+    // ended on a whole frame inside a media-length composition: kept, it
+    // showed 18 ms of black after every cut (75.085 s at 30 fps).
+    let tail = comp_dur - last(true);
     let dur = if moved_last {
-        ends(true) + (comp_dur - last(true)).max(0.)
+        ends(true) + if tail >= frame - 1e-6 { tail } else { 0. }
     } else {
         comp_dur - removed
     }
