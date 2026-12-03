@@ -1041,3 +1041,15 @@ fn a_restarted_clause_lists_its_candidates_keeping_every_word_first() {
     let plain = [w("I", 0., 0.1), w("think", 0.15, 0.4), w("I", 0.45, 0.55), w("can.", 0.6, 0.9)];
     assert!(retakes(&plain, &levels).is_empty());
 }
+
+/// w230: the speaker's own "people. People" across a join (a sentence ends,
+/// the next starts on the same word) is not a doubled word.
+#[test]
+fn a_sentence_ending_and_the_next_starting_on_one_word_is_not_doubled() {
+    let words = vec![w("right", 0.3, 0.5), w("people.", 0.55, 0.9), w("People", 1.6, 1.9), w("will", 1.95, 2.1)];
+    let pcm = sound(3., &[(0.3, 0.9, "voice"), (1.6, 2.1, "voice")]);
+    let (levels, room, quiet) = read(&pcm);
+    let out = Side { words: &words, levels: &levels, room: &room, quiet: &quiet, edge: 1.2, rate: 1. };
+    let into = Side { words: &words, levels: &levels, room: &room, quiet: &quiet, edge: 1.4, rate: 1. };
+    assert_eq!(join(&out, &into)["doubled"], Value::Null);
+}

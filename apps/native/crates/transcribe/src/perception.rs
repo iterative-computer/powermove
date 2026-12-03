@@ -2303,7 +2303,16 @@ pub fn join_in_mix(out: &Side, into: &Side, gain_db: [f64; 2]) -> Value {
             .join(" ")
     };
     let mut doubled = None;
+    // The speaker's own repeat across the join is not the cut's (w230:
+    // "right people. People will take"): the word before the cut ends a
+    // sentence and the next one starts the next.
+    let own = last
+        .first()
+        .is_some_and(|a| a.text.trim().trim_end_matches(['"', '\'', ')', '”', '’']).ends_with(['.', '?', '!']));
     for k in (1..=3).rev() {
+        if own {
+            break;
+        }
         if last.len() >= k && next.len() >= k {
             let a: Vec<String> = last[..k]
                 .iter()
@@ -2321,6 +2330,7 @@ pub fn join_in_mix(out: &Side, into: &Side, gain_db: [f64; 2]) -> Value {
         }
     }
     if doubled.is_none()
+        && !own
         && let (Some(a), Some(b)) = (last.first(), next.first())
     {
         let (ka, kb) = (token(&a.text), token(&b.text));
