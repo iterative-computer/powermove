@@ -8397,11 +8397,12 @@ impl TimelineSurface {
         if self.model.mode == pm_panel_timeline::TimelineMode::Tracks {
             changes::join(frame, &self.review.seams);
         }
+        // Names clear of the pins as at rest, so opening a ghost moves none.
+        changes::clear_names(frame, &self.review, &changes::Looking::default());
         if let Some(g) = self.looking.open.as_deref().and_then(|id| self.review.ghost(id))
         {
             changes::fold_at(frame, g);
         }
-        changes::clear_names(frame, &self.review, &self.looking);
     }
     /// The ghost or changed layer under `(x, y)` (panel points), and its tip.
     fn review_hit(&self, x: f64, y: f64) -> Option<(pm_panel_timeline::changes::Step, String)> {

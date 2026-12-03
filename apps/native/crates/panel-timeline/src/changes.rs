@@ -179,7 +179,7 @@ const PIN_STEM: f64 = 2.;
 const PIN_HEAD: f64 = 7.;
 const MARK_DOT: f64 = 6.;
 /// An open ghost's glass, against the clip's: footage taken out.
-const GHOST_ALPHA: f64 = 0.42;
+const GHOST_ALPHA: f64 = 0.55;
 
 fn clips(frame: &Frame) -> HashMap<&str, &Op> {
     frame
@@ -365,8 +365,9 @@ fn pin_x(frame: &Frame, review: &Review, looking: &Looking, g: &Ghost) -> f64 {
 
 /// Keeps every clip name clear of the pins on its strip: a name a pin
 /// crosses moves to the first stretch between pins it fits in whole (or
-/// else the widest, where it truncates). Pins never cross text. Run on the
-/// prepared (joined, perhaps folded) frame.
+/// else the widest, where it fades out). Pins never cross text. Run on the
+/// joined frame before any fold (`looking` as at rest), so a name stays put
+/// when a ghost opens.
 pub fn clear_names(frame: &mut Frame, review: &Review, looking: &Looking) {
     if review.ghosts.is_empty() {
         return;
@@ -596,14 +597,15 @@ fn slab(g: &Ghost, clip: &Op, r: Rect, tint: u32, t: &Tokens) -> Vec<Op> {
     let size = t.typography.minimum as f64;
     let room = r.width - 2. * inset;
     let words = g.words.trim();
-    let kind = g.kind_name().to_owned();
+    let kind = g.kind_name();
     let said = if words.is_empty() { g.title() } else { format!("“{words}”") };
     let label = if room >= text_width(&said, size).min(96.) {
         said
     } else {
-        kind
+        kind.to_owned()
     };
-    if room >= text_width(&label, size) * 0.6 {
+    // Words fade out at the slab's end; the kind needs room to read.
+    if room >= text_width(kind, size) * 0.6 {
         let light = clip.detail["light"].as_u64().map_or(t.colors.text, |c| c as u32);
         let mut text = Op::new(
             format!("ghost-text:{}", g.id),
@@ -800,9 +802,9 @@ mod tests {
         r.ghosts = vec![Ghost { id: "short".into(), layer: "A".into(), time: 0.4, length: 0.05, kind: "pause".into(), ..Default::default() }];
         join(&mut f, &r.seams);
         let piece = f.ops.iter().find(|o| o.id == "clip:A").unwrap().clone();
+        clear_names(&mut f, &r, &Looking::default());
         fold_at(&mut f, &r.ghosts[0]);
         let open = Looking { hover: None, open: Some("short".into()) };
-        clear_names(&mut f, &r, &open);
         let ops = ops(&f, &r, &open, true, &t);
         let slab = ops.iter().find(|o| o.id == "ghost:short").unwrap();
         assert_eq!((slab.bounds.x, slab.bounds.width), (240., FOLD_LEAST), "a 5 pt cut opens readable");
