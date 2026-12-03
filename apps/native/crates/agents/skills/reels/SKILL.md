@@ -23,7 +23,7 @@ A reel is one moment a stranger stops for, follows with no setup and watches to 
 
 ## Cutting
 - Tighter than the long edit: every filler, restart, aside and breath goes; pauses inside the reel come down to about 0.05–0.10 s; keep a beat only before a reveal.
-- `pm.timeline.tighten(clip, { cuts, deadAir: 0.4, leave: { withinSentence: 0.05, betweenSentences: 0.10 }, punchIn: { scale: 110, focus } })` on each reel's clip, with the fillers and retakes from `pm.media.understand(asset, { dialogue: true })` as word cuts.
+- `pm.timeline.tighten(clip, { cuts, deadAir: 0.4, leave: { withinSentence: 0.05, betweenSentences: 0.10 }, punchIn: { scale: 110, focus } })` on each reel's clip, with the fillers and retakes from `pm.media.dialogue(asset, { compact: true })` as word cuts. A held cut is settled with `pm.cuts.apply(review[i].options[k])`; after re-cutting by hand, `pm.punchIn.realternate()` lays the punch-ins again; check caption placement with `pm.look.frames(times, { overlay: "captions" })`.
 - Every kept word plays whole: tight never means a clipped word.
 
 ## Picture

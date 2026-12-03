@@ -18,7 +18,7 @@ Only pauses change. Words, takes and fillers stay as they are unless the person 
 - A pause before a reveal, after a joke, or while something appears on screen can stay longer: say which ones you kept and why.
 
 ## How
-- `pm.media.understand(asset, { dialogue: true })`: its `gaps` say which are quiet. Only a quiet gap is a pause; one with sound holds a word the transcript missed.
+- `pm.media.dialogue(asset, { compact: true })`: its `gaps` say which are quiet. Only a quiet gap is a pause; one with sound holds a word the transcript missed.
 - `pm.timeline.tighten(clip, { transcript: { words: dialogue.words }, deadAir: 0.7, leave: { withinSentence: 0.10, betweenSentences: 0.15 } })`: only pauses change, every edge lands on measured quiet, one Undo.
 - For a selection, name only its pauses: `pauses: [{ after: wordIndex, leave }]` for the words inside it, with `deadAir: false`.
 

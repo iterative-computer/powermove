@@ -8,7 +8,7 @@ description: First cut of talking footage: take out fillers, false starts, retak
 Cuts only. Keep what the speaker meant and the order they said it in. Music, grading, captions, punch-ins and transitions wait for their own request.
 
 ## Read first
-- `pm.media.understand(asset, { dialogue: true })`: words (with the ones recovered from transcript holes), every gap measured as quiet or as sound no word explains, fillers by word and by sound, retakes with each delivery's level, and abandon cues ("let me start over"). Work from these, never from guessed seconds or silence thresholds. A gap with sound in it is not a pause.
+- `pm.media.dialogue(asset, { compact: true })` is the first read, sized to fit one return: words as `[i, text, start, end]`, sentences as `lines`, and gaps, fillers, restarts and cues by word index. `pm.media.understand(asset, { dialogue: true })` has the full read: words (with the ones recovered from transcript holes), every gap measured as quiet or as sound no word explains, fillers by word and by sound, retakes with each delivery's level, and abandon cues ("let me start over"). Work from these, never from guessed seconds or silence thresholds. A gap with sound in it is not a pause.
 - Read the whole transcript before cutting. A retake can sit a minute after the first try.
 
 ## What goes
