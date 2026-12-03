@@ -4834,13 +4834,14 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                                 } else {
                                     drawable_retry(r.refusals - 1)
                                 };
-                            // A still being read: drawn again when it lands
-                            // (`media_landed`), not by polling a stalled read.
+                            // A still or cold video being decoded: drawn again
+                            // when it lands (`media_landed`), not by polling a
+                            // stalled read.
                             if matches!(
                                 e.downcast_ref::<pm_render::RenderError>(),
                                 Some(pm_render::RenderError::MediaPending)
                             ) {
-                                r.stand_in = Some(landed);
+                                r.stand_in = Some(landed_before);
                                 if spec.moment != policy::Moment::Playing {
                                     r.not_before = now + 1.;
                                 }
@@ -8619,7 +8620,7 @@ fn refusal_kind(error: &anyhow::Error) -> &'static str {
         Some(pm_render::RenderError::CompatPending(_)) => "raster-override",
         Some(pm_render::RenderError::WatchdogPending) => "watchdog",
         Some(pm_render::RenderError::ShaderFallbackPending(_)) => "shader-fallback",
-        Some(pm_render::RenderError::MediaPending) => "still",
+        Some(pm_render::RenderError::MediaPending) => "media",
         _ if error.is::<render::CompilerBusy>() => "shader-compiler",
         _ if error.is::<render::DiskFramePending>() => "disk-frame",
         _ if error.is::<render::DefinitionsPending>() => "definitions",
