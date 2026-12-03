@@ -3,6 +3,7 @@
 //! the pinned Hugging Face GGUF models and main's transcript shape.
 //! Everything here blocks: call it on a worker, never the main thread.
 pub mod align;
+pub mod cloud;
 pub mod found;
 pub mod pipeline;
 pub mod runtime;
