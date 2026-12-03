@@ -246,8 +246,9 @@
     for (let d = 0; d <= 1; d += q.step) if (!q.quiet(t + dir * d)) return d;
     return 1;
   };
-  // Stumbles in a transcript: a phrase (2+ words) said again within 12 s and
-  // 12 words, one word said twice within 3 s, and fillers (um, uh, er…).
+  // Stumbles in a transcript: a phrase of 3+ words (2 when doubled back to
+  // back) said again within 12 s and 12 words before the first delivery
+  // completes a sentence, one word said twice within 3 s, fillers (um, uh…).
   // Each suggests a cut by word index (inclusive): for a repeat, the first
   // delivery. A join between two copies of the same word is marked review.
   const FILLERS = new Set(["um", "uh", "umm", "uhh", "er", "erm", "ah", "hmm", "mm"]);
@@ -266,7 +267,12 @@
       for (let y = x + 1; y < ws.length && y - x <= 12 && ws[y].start - ws[x].start <= 12; y++) {
         let k = 0;
         while (y + k < ws.length && x + k < y && ws[x + k].n === ws[y + k].n) k++;
-        if (k >= 2 || (k === 1 && y === x + 1 && ws[y].start - ws[x].end <= 3)) {
+        // A restart abandons the first delivery: one that completes a
+        // sentence ("It is not that. It is this.") is not a restart.
+        const complete = ws.slice(x, y).some((w) => /[.?!…]["'”’)\]]*$/.test(w.text) && !ABBREV.test(w.text));
+        // Two-word repeats are mostly grammar ("it is because it is"), so a
+        // phrase needs three words unless it is doubled back to back.
+        if (!complete && (k >= 3 || (k === 2 && y === x + 2) || (k === 1 && y === x + 1 && ws[y].start - ws[x].end <= 3))) {
           const before = ws[x - 1];
           out.push({
             from: ws[x].i, to: ws[y - 1].i, kind: "retake",
@@ -908,7 +914,7 @@
       }
       const base = { removed: 0, cuts: 0, clips: [clipId], duration: call("get_timeline", { limit: 1 }).duration ?? 0, ranges: [], review, shortest: fmt(s.duration), jumps: [], punchedIn: [], littleDeadSpace: true };
       const keptNote = shorter.length ? ` ${shorter.length} shorter pause${shorter.length === 1 ? "" : "s"} (under ${deadAir} s, ${sec(shorter.reduce((n, g) => n + g, 0))} s) are the speaker's rhythm and stay.` : "";
-      const reviewNote = review.length ? ` ${review.length} join${review.length === 1 ? "" : "s"} need review (see review).` : "";
+      const reviewNote = review.length ? ` ${review.length} join${review.length === 1 ? " needs" : "s need"} review (see review).` : "";
       if (!words.length) return { ...base, summary: `${s.name} has no speech, so nothing was tightened.${audioNote}` };
       if (!placed.length) return { ...base, summary: `There was little dead space: nothing was cut.${keptNote}${reviewNote}${audioNote}` };
       const compWords = words.filter((w) => !cutAt.has(w.i)).map((w) => [w.text, toComp(w.start), toComp(w.end)]);
@@ -1222,14 +1228,26 @@
           return [assetId, fitToAudio(t.words, quiet)];
         }));
         const wordsByAsset = new Map(transcribed);
+        const suspects = [];
         for (const c of speechClips) {
           for (const [edge, at] of [["out", c.sourceOut], ["in", c.sourceIn]]) {
             if (typeof at !== "number") continue;
             if (edge === "in" && c.from < 1 / fps) continue;
             if (edge === "out" && c.end >= compDur - 1 / fps) continue;
             const w = (wordsByAsset.get(c.assetId) ?? []).find((w) => w.start + 0.03 < at && at < w.end - 0.03);
-            if (w) add("cut-in-word", `${c.name} ${edge === "out" ? "ends" : "starts"} inside "${w.text}".`, edge === "out" ? c.end : c.from, c.id);
+            if (w) suspects.push({ c, edge, at, w });
           }
+        }
+        // A word's time can run long; an edge the 10 ms levels show in quiet
+        // is not inside it.
+        const levelsFor = new Map(await Promise.all([...new Set(suspects.map((x) => x.c.assetId))].map(async (id) => {
+          const ats = suspects.filter((x) => x.c.assetId === id).map((x) => x.at);
+          return [id, await measureQuiet(id, Math.min(...ats) - 1, Math.max(...ats) + 1)];
+        })));
+        for (const { c, edge, at, w } of suspects) {
+          const q = levelsFor.get(c.assetId);
+          if (q && typeof q === "object" && q.quiet(at - 0.005) && q.quiet(at + 0.005)) continue;
+          add("cut-in-word", `${c.name} ${edge === "out" ? "ends" : "starts"} inside "${w.text}".`, edge === "out" ? c.end : c.from, c.id);
         }
       }
       // Real rendered mix loudness (BS.1770 LUFS, true peak, LRA): never max-of-clips, never swallowed.

@@ -272,8 +272,8 @@ declare namespace pm {
     function transcribe(source: MediaSource, options?: { start?: Seconds; end?: Seconds; language?: string }): Promise<Transcript>;
     /** Move a range onto whole sentences inside it (1 s of slack): it starts on the first sentence that starts in it and ends on the last that ends in it, with 0.12 s of air clear of neighbouring words. Choose reels and excerpts with it: start on a hook, end on a complete thought. */
     function snapToSentences(range: Span, words: readonly Word[]): Snapped;
-    /** Restarts, repeats and fillers in a transcript, as cuts for tighten (word indices): a phrase said again within 12 s / 12 words, a word said twice within 3 s (the first delivery goes), um/uh. `review: true` where the join would meet the same word. */
-    function stumbles(words: readonly Word[]): WordCut[];
+    /** Restarts, repeats and fillers in a transcript, as cuts for tighten (word indices): a phrase of 3+ words said again within 12 s / 12 words before the first delivery completes a sentence, a word said twice within 3 s (the first delivery goes), um/uh. `review: true` where the join would meet the same word. */
+    function stumbles(words: readonly Word[]): Stumble[];
     /** Lines of a file's or clip's transcript that match text or a pattern, with `context` lines around each (default 1). */
     function query(source: MediaSource, pattern: string | RegExp, options?: { context?: number }): Promise<TranscriptMatch[]>;
     /** A video file's shots: where each begins and ends, a representative time and a frame. Exposure/blur flags and faces come with the media index. */
@@ -526,6 +526,8 @@ interface LayerPatch { name?: string; start?: Seconds; duration?: Seconds; visib
 interface Word { text: string; start: Seconds; end: Seconds }
 /** What a cut removed: seconds, how many ranges, the clip's pieces in order, and the composition's new length. */
 interface CutResult { removed: Seconds; cuts: number; clips: LayerId[]; duration: Seconds }
+/** A suggested cut from pm.media.stumbles: pass it to tighten's cuts (or decide against it). */
+interface Stumble { from: number; to: number; kind: "filler" | "retake"; reason: string; review: boolean }
 /** A cut by transcript word index (inclusive), with a kind, a one-line reason and the air to `leave` at the join (default by sentence). */
 interface WordCut { from: number; to: number; kind?: "filler" | "retake" | "aside"; reason?: string; leave?: Seconds; review?: boolean }
 /** `transcript`: the clip's media transcript (word indices refer to it; transcribed when left out). `audio: false` places edges on word times alone. */

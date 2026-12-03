@@ -427,6 +427,18 @@ fn stumbles_suggest_cutting_the_first_delivery() {
     );
     let plain = f.script(&talk(), "return pm.media.stumbles(words);");
     assert_eq!(plain, json!([]), "{plain}");
+    // Parallel sentences and ordinary grammar are not restarts.
+    let parallel: Vec<Value> =
+        "It is not because they are lazy. It is because it is big. I want I want to go."
+            .split(' ')
+            .enumerate()
+            .map(|(i, t)| json!({"text": t, "start": i as f64 * 0.4, "end": i as f64 * 0.4 + 0.3}))
+            .collect();
+    let r = f.script(
+        &json!(parallel),
+        "return pm.media.stumbles(words).map((s) => [s.from, s.to]);",
+    );
+    assert_eq!(r, json!([[13, 14]]), "only the doubled \"I want\": {r}");
 }
 
 /// The join audit hears each join: after tighten, the quiet left matches
