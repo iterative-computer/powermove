@@ -2322,6 +2322,218 @@
     };
     // One candidate's verdict for the person: what it does and how it went.
     const restartRow = (c, verdict) => ({ alt: c.alt, does: RESTART_DOES[c.alt], cuts: c.text, source: [Number(c.a.toFixed(3)), Number(c.b.toFixed(3))], ...(c.lost?.length ? { drops: c.lost.join(" ") } : {}), verdict });
+    // ── natural joins (w236) ──
+    // A face that moves by this share of its width across a cut (or changes
+    // size) shows the jump; under JOIN_FACE_SMALL on a static frame a short
+    // dissolve hides it. With no face, the picture's slide and its 8×8 grid
+    // change (the scorer's natural section uses the same numbers).
+    // The slide is read on 64×36 pictures: one pixel (1/64) already shows
+    // on a still shot (w236: a ceiling light moving 1 px showed as a bump).
+    const JOIN_FACE_SEEN = 0.05, JOIN_FACE_SMALL = 0.15, JOIN_SHIFT_SEEN = 0.015, JOIN_SHIFT_SMALL = 0.05, JOIN_CHANGE_SEEN = 0.015, JOIN_CHANGE_SMALL = 0.04, JOIN_NEW_SHOT = 0.15;
+    // A framing held under this long reads as a flash: that join dissolves.
+    const JOIN_MIN_SHOT = 1.2;
+    const faceJumpOf = (fa, fb) => {
+      const big = (f) => f[2] - f[0] >= 0.04;
+      const [xa, xb] = [(fa ?? []).filter(big), (fb ?? []).filter(big)];
+      if (!xa.length || !xb.length) return null;
+      let worst = 0;
+      for (const a of xa) {
+        const wa = a[2] - a[0], ca = [(a[0] + a[2]) / 2, (a[1] + a[3]) / 2];
+        worst = Math.max(worst, Math.min(...xb.map((b) => Math.hypot((b[0] + b[2]) / 2 - ca[0], (b[1] + b[3]) / 2 - ca[1]) / wa + 2 * Math.abs(Math.log(Math.max(1e-3, b[2] - b[0]) / wa)))));
+      }
+      return worst;
+    };
+    const dissolveTransition = () => {
+      const ids = (REG.transitions ?? []).map((t) => t.id);
+      return ids.find((id) => id === "crossfade") ?? ids.find((id) => /dissolve|cross/i.test(id)) ?? null;
+    };
+    // The media either side of a cut that a dissolve of `frames` plays (its
+    // handles): no word there, and quiet where the levels were read.
+    const handlesQuiet = (a, b, frames, o) => {
+      const d = (frames / 2 / o.fps) * (o.speed ?? 1) + 0.01;
+      const spans = [[a.sourceOut, a.sourceOut + d], [b.sourceIn - d, b.sourceIn]];
+      for (const [x, y] of spans) {
+        if ((o.words ?? []).some((w) => w.start < y && w.end > x)) return false;
+        if (o.q) for (let t = x; t <= y + 1e-9; t += o.q.step) if (!o.q.quiet(t)) return false;
+      }
+      return true;
+    };
+    // Each join between a clip's pieces, hidden per its measured jump.
+    const hideJoins = async (s, pieces, o) => {
+      const { fps } = o;
+      const r3 = (x) => (typeof x === "number" ? Number(x.toFixed(3)) : null);
+      const out = { joins: [], jumps: [], punchedIn: [], dissolved: [], skipped: 0, scale: null, summary: "", dissolveId: dissolveTransition() };
+      const pairs = [];
+      for (let i = 0; i + 1 < pieces.length; i++) {
+        const [a, b] = [pieces[i], pieces[i + 1]];
+        const shot = o.shots.some((x) => x > a.sourceOut - 1 / fps && x < b.sourceIn + 1 / fps);
+        out.jumps.push({ at: r3(b.from), jump: !shot });
+        pairs.push({ a, b, shot, butts: Math.abs(b.from - (a.from + a.duration)) < 1.5 / fps });
+      }
+      if (!pairs.length) return out;
+      const opts = typeof o.punchIn === "object" && o.punchIn ? o.punchIn : {};
+      const allowPunch = o.punchIn !== false;
+      const scale = opts.scale ?? 112;
+      if (!(scale > 100 && scale <= 130)) fail(`punchIn.scale is a percentage, 101–130 (110–115 is usual); got ${scale}.`);
+      // The picture either side of each cut: faces, the slide and the change.
+      const measured = new Map();
+      const want = pairs.filter((p) => !p.shot && p.butts);
+      for (let k = 0; k < want.length; k += 64) {
+        const part = want.slice(k, k + 64);
+        try {
+          const r = call("sample_media_frames", { assetId: s.assetId, faces: true, compare: part.map(({ a, b }) => [Math.max(0, a.sourceOut - (a.speed ?? 1) / fps), b.sourceIn + 0.5 * (b.speed ?? 1) / fps]) });
+          part.forEach((p, i) => measured.set(p, r.compare?.[i] ?? null));
+        } catch { /* no picture to read: every jump counts as showing */ }
+      }
+      const all = strips();
+      const order = new Map(all.map((x, i) => [x.id, i]));
+      // Other media over the cut (an inset, b-roll), above the piece.
+      const cutaway = (b) => all.some((x) => (order.get(x.id) ?? 0) < (order.get(b.id) ?? 0) && (x.type === "video" || x.type === "image") && x.assetId && x.assetId !== s.assetId
+        && x.visible !== false && x.from <= b.from + 1e-3 && x.from + x.duration >= b.from - 1e-3);
+      let level = 0, lastChange = pieces[0].from, focus = null;
+      const levels = [0], focusOf = [null];
+      for (const p of pairs) {
+        const m = measured.get(p) ?? null;
+        const row = { at: r3(p.b.from), source: [r3(p.a.sourceOut), r3(p.b.sourceIn)], pieces: [p.a.id, p.b.id] };
+        let did = "none", why;
+        const fj = m ? faceJumpOf(m.faces?.[0], m.faces?.[1]) : null;
+        const shift = m && typeof m.shift === "number" ? m.shift : null, change = m && typeof m.change === "number" ? m.change : null;
+        if (m) Object.assign(row, { faceJump: r3(fj), shift: r3(shift), change: r3(change) });
+        if (p.shot) why = "a shot change (shots)";
+        else if (!p.butts) why = "the pieces don't meet";
+        else if (cutaway(p.b)) why = "it lands under a cutaway (other media plays over it)";
+        else if (change !== null && change >= JOIN_NEW_SHOT && (fj === null || fj >= 1)) why = `the picture changes wholesale (change ${r3(change)}): a new shot, no jump`;
+        else if (change !== null && (fj ?? 0) < JOIN_FACE_SEEN && (shift ?? 0) < JOIN_SHIFT_SEEN && change < JOIN_CHANGE_SEEN) why = `the jump is invisible (${fj !== null ? `face moves ${r3(fj)} of its width, ` : ""}change ${r3(change)})`;
+        else {
+          const small = change !== null && (fj === null || fj < JOIN_FACE_SMALL) && (shift ?? 0) <= JOIN_SHIFT_SMALL && change < JOIN_CHANGE_SMALL;
+          const held = p.b.from - lastChange;
+          const what = change === null ? "the picture could not be read, so the jump counts as showing" : fj !== null ? `the face jumps ${r3(fj)} of its width` : `the picture slides ${r3(shift)} of the frame (change ${r3(change)})`;
+          // A dissolve runs each piece on past the cut by half its length:
+          // only where that is quiet (no word and no sound in the handles).
+          const frames = small && (fj ?? 0) < 0.08 && (shift ?? 0) < 0.02 ? 2 : small ? 3 : 4;
+          const quietHandles = handlesQuiet(p.a, p.b, frames, o);
+          if (out.dissolveId && change !== null && quietHandles && (small || !allowPunch || held < JOIN_MIN_SHOT)) {
+            did = "dissolve";
+            why = small ? `the head barely moves on a static frame (${what})` : !allowPunch ? `${what}; no punch-ins asked, so a dissolve softens it` : `${what}, but a punch here would hold the last framing only ${r3(held)} s`;
+            row.frames = frames;
+          } else if (allowPunch) {
+            did = level ? "punch-out" : "punch-in";
+            const face = (m?.faces?.[1] ?? [])[0];
+            why = did === "punch-in" ? `${what}: a ${scale}% punch-in${face ? " on the face" : ""}` : `${what}: back out to the wide framing`;
+            level = 1 - level;
+            lastChange = p.b.from;
+            // Framed on the face the incoming piece opens on, kept for its run.
+            if (level) focus = face ? [(face[0] + face[2]) / 2, (face[1] + face[3]) / 2] : opts.focus ?? [0.5, 0.4];
+          } else why = `${what}; no punch-ins asked and no dissolve installed, so it shows`;
+        }
+        row.did = did;
+        row.why = why;
+        out.joins.push(row);
+        levels.push(level);
+        focusOf.push(level ? focus : null);
+      }
+      // Punched pieces: scaled about the face (fractions of the frame the
+      // clip fills), so the face stays put and the frame still covers.
+      const comp = call("get_project_state", { layerLimit: 1, propertyLimit: 1, keyframeLimit: 0, cueLimit: 0 }).composition;
+      const k = scale / 100;
+      const commands = [];
+      const ups = pieces.filter((_, i) => levels[i] === 1);
+      if (ups.length) {
+        for (const d of await getLayers(ups.map((x) => x.id))) {
+          const props = TRANSFORM.map((path) => d.properties.find((x) => x.path === path));
+          if (props.some((x) => !x || typeof x.value !== "number" || x.keyframes.length || x.expression)) {
+            out.skipped++;
+            continue;
+          }
+          const f = focusOf[pieces.findIndex((x) => x.id === d.id)] ?? [0.5, 0.4];
+          const [sx, sy, px, py] = props.map((x) => x.value);
+          // The face's place in the composition: the picture as it sits now
+          // (its size at 100%, scaled, centred on its position).
+          let [fx, fy] = [f[0] * comp.width, f[1] * comp.height];
+          try {
+            const [vw, vh] = pictureSize(d.content ?? {}, comp.width, comp.height);
+            [fx, fy] = [px + (f[0] - 0.5) * vw * sx / 100, py + (f[1] - 0.5) * vh * sy / 100];
+          } catch { /* no picture size: the frame's own fractions */ }
+          for (const [path, value] of [["scale.x", sx * k], ["scale.y", sy * k], ["position.x", fx + (px - fx) * k], ["position.y", fy + (py - fy) * k]]) {
+            commands.push({ type: "set_property", target: d.id, path, value: Number(value.toFixed(3)), mode: "static" });
+          }
+          out.punchedIn.push(d.id);
+        }
+        out.scale = scale;
+      }
+      for (const row of out.joins.filter((x) => x.did === "dissolve")) {
+        commands.push({ type: "set_transition", layer: row.pieces[0], edge: "out", pairedWith: row.pieces[1], transition: { type: out.dissolveId, dur: Number((row.frames / fps).toFixed(4)) } });
+        out.dissolved.push(row.at);
+      }
+      if (commands.length) await edit(commands);
+      const count = (did) => out.joins.filter((x) => x.did === did).length;
+      const left = out.joins.filter((x) => x.did === "none");
+      out.summary = [
+        count("punch-in") + count("punch-out") ? `${count("punch-in")} punched in and ${count("punch-out")} back out on the face (${scale}%)` : "",
+        count("dissolve") ? `${count("dissolve")} dissolved (2–4 frames)` : "",
+        left.length ? `${left.length} left as cuts (${[...new Set(left.map((x) => x.why.split(" (")[0].split(":")[0]))].join("; ")})` : "",
+      ].filter(Boolean).join(", ");
+      return out;
+    };
+    // The sound at each join between a clip's pieces (w236), as the join
+    // read hears it: a piece whose voice sits 4 dB or more off the clip's
+    // typical level, with a step at its join, is evened with clip gain
+    // (at most 6 dB); a room-tone or tone step is bridged with a 2-frame
+    // crossfade of the clip's own air either side.
+    const JOIN_LEVEL_FIX_DB = 4, JOIN_GAIN_MAX_DB = 6;
+    const smoothJoins = async (s, pieces, hidden, o) => {
+      let read;
+      try { read = (await settled("transcribe_media", { perceive: "joins", compositionId: currentCompId() })).joins ?? []; } catch { return null; }
+      const ids = new Set(pieces.map((x) => x.id));
+      const mine = read.filter((j) => ids.has(j.outLayer) && ids.has(j.inLayer));
+      if (!mine.length) return null;
+      const r1 = (x) => (typeof x === "number" ? Number(x.toFixed(1)) : null);
+      const heardAt = new Map();
+      for (const j of mine) {
+        for (const [id, db] of [[j.outLayer, j.audio?.speechDb?.out], [j.inLayer, j.audio?.speechDb?.in]]) if (typeof db === "number") heardAt.set(id, [...(heardAt.get(id) ?? []), db]);
+      }
+      const levelOf = new Map([...heardAt].map(([id, xs]) => [id, xs.reduce((a, b) => a + b, 0) / xs.length]));
+      const sorted = [...levelOf.values()].sort((a, b) => a - b);
+      const typical = sorted.length >= 3 ? sorted[Math.floor(sorted.length / 2)] : null;
+      const commands = [], gained = new Map(), rows = [];
+      const stepped = (id) => mine.some((j) => (j.outLayer === id || j.inLayer === id) && Math.abs(j.audio?.levelJumpDb ?? 0) >= JOIN_LEVEL_FIX_DB);
+      if (typical !== null) {
+        const off = pieces.filter((x) => levelOf.has(x.id) && Math.abs(levelOf.get(x.id) - typical) >= JOIN_LEVEL_FIX_DB && stepped(x.id));
+        if (off.length) {
+          for (const d of await getLayers(off.map((x) => x.id))) {
+            const path = d.type === "audio" ? "c.gain" : "c.audioGain";
+            const prop = d.properties.find((x) => x.path === path);
+            if (!prop || typeof prop.value !== "number" || prop.keyframes.length || prop.expression) continue;
+            const db = Math.max(-JOIN_GAIN_MAX_DB, Math.min(JOIN_GAIN_MAX_DB, typical - levelOf.get(d.id)));
+            commands.push({ type: "set_property", target: d.id, path, value: Number(Math.min(4, prop.value * Math.pow(10, db / 20)).toFixed(4)), mode: "static" });
+            gained.set(d.id, r1(db));
+          }
+        }
+      }
+      const dissolved = new Set(hidden.dissolved.map((t) => t.toFixed(3)));
+      for (const j of mine) {
+        const problems = (j.problems ?? []).filter((x) => /room tone steps|the air turns/.test(x));
+        const pa = pieces.find((x) => x.id === j.outLayer), pb = pieces.find((x) => x.id === j.inLayer);
+        const row = { at: j.at, levelJumpDb: r1(j.audio?.levelJumpDb), roomJumpDb: r1(j.audio?.roomJumpDb), toneJumpDb: r1(j.audio?.toneJumpDb), did: [] };
+        if (gained.has(j.inLayer)) row.did.push(`gain ${gained.get(j.inLayer)} dB on the piece after`);
+        if (gained.has(j.outLayer)) row.did.push(`gain ${gained.get(j.outLayer)} dB on the piece before`);
+        if (problems.length) {
+          const covered = dissolved.has(Number(j.at).toFixed(3)) || [...dissolved].some((t) => Math.abs(Number(t) - j.at) < 0.02);
+          if (covered) row.did.push("bridged by the dissolve");
+          else if (!pa || !pb || !handlesQuiet(pa, pb, 2, o)) row.did.push("left: no quiet either side to bridge with");
+          else if (hidden.dissolveId) {
+            commands.push({ type: "set_transition", layer: j.outLayer, edge: "out", pairedWith: j.inLayer, transition: { type: hidden.dissolveId, dur: Number((2 / o.fps).toFixed(4)) } });
+            row.did.push("bridged with a 2-frame crossfade");
+          }
+          row.heard = problems;
+        }
+        rows.push(row);
+      }
+      if (commands.length) await edit(commands);
+      const n = (re) => rows.filter((x) => x.did.some((d) => re.test(d))).length;
+      const parts = [gained.size ? `${gained.size} piece${gained.size === 1 ? "" : "s"} evened with clip gain` : "", n(/crossfade/) ? `${n(/crossfade/)} room-tone step${n(/crossfade/) === 1 ? "" : "s"} bridged` : ""].filter(Boolean);
+      return { joins: rows, summary: parts.length ? parts.join(", ") : "no level or room-tone steps to fix" };
+    };
     const tighten = async (clipId, o = {}) => {
       const fps = call("get_timeline", { limit: 1 }).fps ?? 30;
       const s = strips().find((x) => x.id === clipId) ?? fail(`No layer "${clipId}".`);
@@ -2366,6 +2578,42 @@
       const words = (q && !(gated && !o.transcript?.words) ? fitToAudio(all, quietRuns(q)) : all).filter((w) => w.end > sourceIn + 1e-3 && w.start < sourceOut - 1e-3);
       const ends = new Set(sentencesOf(words).map((x) => x.end));
       const textOf = (list) => list.map((w) => w.text).join(" ");
+      // The air each join leaves (w236: fixed 0.10 / 0.15 s made every beat
+      // the same length). Natural by default: more after a line that lands
+      // (a question, the end of a point), less mid-thought, a breath before a
+      // new thought, each pause kept in the shape of the speaker's own fluent
+      // pauses (its rank among them), around the same 0.10 / 0.15 s. Fixed
+      // numbers when asked (`leave`, or `rhythm: "even"`).
+      if (o.rhythm !== undefined && o.rhythm !== "natural" && o.rhythm !== "even") fail(`rhythm is "natural" (default) or "even"; got ${JSON.stringify(o.rhythm)}.`);
+      const natural = (o.rhythm ?? (o.leave ? "even" : "natural")) === "natural";
+      const own = { inside: [], between: [] };
+      for (let k = 0; k + 1 < words.length; k++) {
+        const [x, y] = [words[k], words[k + 1]];
+        const gap = y.start - x.end;
+        if (gap >= 0.05 && gap < 1 && !FILLER_WORDS.test(sayKey(x.text)) && !FILLER_WORDS.test(sayKey(y.text))) own[ends.has(x.end) ? "between" : "inside"].push(gap);
+      }
+      for (const k of ["inside", "between"]) own[k].sort((a, b) => a - b);
+      const rankIn = (list, g) => (list.length >= 4 ? list.filter((x) => x < g).length / list.length : 0.5);
+      const NEW_THOUGHT = /^(so|now|anyway|anyways|okay|ok|alright|but|first|second|third|next|also|then|finally|because|honestly|look|well)$/;
+      const leaveFor = (L, R, fallback, pauseOnly) => {
+        if (!natural || !L || !R) return { leave: fallback, why: null };
+        const lt = String(L.text).trim(), next = sayKey(R.text);
+        const gap = R.start - L.end;
+        if (ends.has(L.end)) {
+          // Measured edges sit on quiet past the words, so the air heard runs
+          // a little over the leave: centred under 0.15 (w236 scored 0.18).
+          let leave = between - 0.02, why = "the end of a sentence";
+          if (/\?["'”’)]*$/.test(lt)) [leave, why] = [between + 0.03, "a question lands"];
+          else if (/!["'”’)]*$/.test(lt)) [leave, why] = [between + 0.02, "a line that lands"];
+          if (NEW_THOUGHT.test(next) || gap >= 1.2) [leave, why] = [leave + 0.02, `${why}, then a breath before a new thought`];
+          if (pauseOnly) leave += (rankIn(own.between, gap) - 0.5) * 0.04;
+          return { leave: Number(Math.min(between + 0.06, Math.max(between - 0.04, leave)).toFixed(3)), why };
+        }
+        let leave = within - 0.03, why = "mid-thought";
+        if (/[,;:\u2014\u2013-]["'”’)]*$/.test(lt)) [leave, why] = [within, "a clause ends"];
+        if (pauseOnly) leave += (rankIn(own.inside, gap) - 0.5) * 0.03;
+        return { leave: Number(Math.min(within + 0.03, Math.max(within - 0.05, leave)).toFixed(3)), why };
+      };
       // The kept words that play between two source moments.
       const kept_words = (lo, hi) => words.filter((w) => !cutAt.has(w.i) && (w.start + w.end) / 2 > lo && (w.start + w.end) / 2 < hi);
       const review = [];
@@ -2470,7 +2718,8 @@
       const join = (L, R) => {
         const gone = words.filter((w) => cutAt.has(w.i) && (!L || w.i > L.i) && (!R || w.i < R.i));
         const lo = L ? L.end : sourceIn, hi = R ? R.start : sourceOut;
-        const fallback = !L || !R || ends.has(L.end) ? between : within;
+        const paced = leaveFor(L, R, !L || !R || ends.has(L.end) ? between : within, !gone.length);
+        const fallback = paced.leave;
         if (gone.length) {
           let specs = [...new Set(gone.map((w) => cutAt.get(w.i)))];
           // A restart among cuts that meet keeps its own handling (its other
@@ -2523,6 +2772,7 @@
             kind: specs[0].kind, reason: mixed ? parts.map((x) => `${x.kind}: ${x.reason}`).join("; ") : [...new Set(specs.map((x) => x.reason).filter(Boolean))].join("; ") || `${specs[0].kind} removed`,
             parts: parts.length > 1 ? parts : null, exact: !!(o.exact || specs.some((x) => x.exact)),
             words: [gone[0].i, gone[gone.length - 1].i], text: textOf(gone), gone, L, R, leave, check: specs.find((x) => x.check)?.check, ...(restartGone && specs[0] === rs ? { restartGone } : {}),
+            ...(paced.why && leave === fallback ? { paced: paced.why } : {}),
             // A word cut is at least MIN_WORD_CUT wide around its words (a
             // 20 ms "uh" timed at its onset), within the words either side.
             a: L ? Math.max(lo, Math.min(lo + (R ? leave / 2 : leave), gone[0].start, (gone[0].start + gone[gone.length - 1].end) / 2 - MIN_WORD_CUT / 2)) : sourceIn,
@@ -2536,6 +2786,7 @@
         if (asked) used.add(asked);
         const edge = !L || !R;
         const leave = asked ? asked.leave : edge ? between : fallback;
+        const pacedWhy = !asked && !edge ? paced.why : null;
         const voiced = L && !asked ? (gapAfter.get(L.i)?.sound ?? []).reduce((n, [x, y]) => n + y - x, 0) : 0;
         // A gap the dialogue read hears speaking-level sound in (words the
         // transcript missed, a laugh) is never trimmed as a pause, however
@@ -2545,7 +2796,7 @@
         // (w233: a 1.7 s pause holding 0.11 s of voicing stayed in a reel).
         if (!asked && gap >= deadAir && voiced >= 0.05 && voiced < BLIP_SOUND) {
           plan.push({
-            asked: false, kind: "pause", reason: `${sec(gap)} s of dead air holding ${voiced.toFixed(2)} s of sound no word explains (a breath or a "mm")`, words: null, text: "", L, R, leave,
+            asked: false, kind: "pause", reason: `${sec(gap)} s of dead air holding ${voiced.toFixed(2)} s of sound no word explains (a breath or a "mm")`, words: null, text: "", L, R, leave, ...(pacedWhy ? { paced: pacedWhy } : {}),
             parts: null, exact: !!o.exact, a: lo + leave / 2, b: hi - leave / 2, spanA: [lo, hi], spanB: [lo, hi],
           });
         } else if (!asked && gap >= deadAir && voiced >= 0.05) {
@@ -2569,6 +2820,7 @@
           plan.push({
             asked: !!asked,
             kind: "pause", reason: asked?.reason ?? (asked ? `pause trimmed to ${leave} s` : soundIn(lo, hi) ? `${sec(gap)} s gap holding a sound no word explains (a held um or a breath)` : `${sec(gap)} s of dead air`), words: null, text: "", L, R, leave,
+            ...(pacedWhy ? { paced: pacedWhy } : {}),
             parts: null, exact: !!(o.exact || asked?.exact),
             a: pa, b: pb, spanA: [lo, hi], spanB: [lo, hi],
           });
@@ -2876,7 +3128,7 @@
         return {
           kind: p.kind, reason: p.reason, words: p.words, text: p.text, start: fmt(sa), end: fmt(sb), seconds: fmt(sb - sa), source: [fmt(a), fmt(b)],
           before: p.L ? textOf(kept.filter((w) => w.i <= p.L.i && !cutAt.has(w.i)).slice(-3)) : "", after: p.R ? textOf(kept.filter((w) => w.i >= p.R.i && !cutAt.has(w.i)).slice(0, 3)) : "",
-          left: fmt((p.L ? Math.max(0, a - p.L.end) : 0) + (p.R ? Math.max(0, p.R.start - b) : 0)), ...(p.near !== null && p.near < Math.min(0.06, p.leave / 2) - 0.005 ? { nearSpeech: fmt(p.near) } : {}),
+          left: fmt((p.L ? Math.max(0, a - p.L.end) : 0) + (p.R ? Math.max(0, p.R.start - b) : 0)), ...(p.L && p.R ? { leave: fmt(p.leave), ...(p.paced ? { paced: p.paced } : {}) } : {}), ...(p.near !== null && p.near < Math.min(0.06, p.leave / 2) - 0.005 ? { nearSpeech: fmt(p.near) } : {}),
           ...(p.parts ? { parts: p.parts } : {}),
           ...(p.L && p.R && (Math.max(0, a - p.L.end) + Math.max(0, p.R.start - b)) < p.leave - 0.015 ? { airShort: fmt(p.leave) } : {}),
           ...(p.exact ? { exact: true, edges: exactEdges(sa, sb, a, b) } : {}),
@@ -3150,9 +3402,9 @@
       for (const p of heldPlans) {
         if (!p.gone?.length || !Number.isFinite(deadAir)) continue;
         const first = p.gone[0], last = p.gone[p.gone.length - 1];
-        const gapLeave = (L) => (!L || ends.has(L.end) ? between : within);
-        if (p.L && first.start - p.L.end >= deadAir) air.push({ L: p.L, R: first, lo: p.L.end, hi: first.start, leave: gapLeave(p.L), why: `beside the held ${p.kind} "${p.text}"` });
-        if (p.R && p.R.start - last.end >= deadAir) air.push({ L: last, R: p.R, lo: last.end, hi: p.R.start, leave: gapLeave(last), why: `beside the held ${p.kind} "${p.text}"` });
+        const gapLeave = (L, R) => leaveFor(L, R, !L || ends.has(L.end) ? between : within, true).leave;
+        if (p.L && first.start - p.L.end >= deadAir) air.push({ L: p.L, R: first, lo: p.L.end, hi: first.start, leave: gapLeave(p.L, first), why: `beside the held ${p.kind} "${p.text}"` });
+        if (p.R && p.R.start - last.end >= deadAir) air.push({ L: last, R: p.R, lo: last.end, hi: p.R.start, leave: gapLeave(last, p.R), why: `beside the held ${p.kind} "${p.text}"` });
       }
       for (const { drop, beside } of droppedBeside) {
         if (heldPlans.includes(beside) && !air.some((g) => Math.abs(g.lo - drop.L.end) < 1e-3)) air.push({ L: drop.L, R: drop.R, lo: drop.L.end, hi: drop.R.start, leave: drop.leave, why: `put back: the cut beside it ("${beside.text || beside.kind}") was held` });
@@ -3174,40 +3426,22 @@
       }
       const now = strips();
       const pieces = (air.length ? now.filter((x) => x.assetId === s.assetId && x.type === s.type && x.from >= s.from - 1e-3 && x.from < s.from + s.duration - 1e-3) : (r.pieceIds ?? []).map((id) => now.find((x) => x.id === id)).filter(Boolean)).sort((a, b) => a.from - b.from);
-      // A cut is a jump unless a shot change (source seconds) falls in what it removed.
-      const shots = o.shots ?? [];
-      const jumps = [];
-      const levels = [0];
-      for (let i = 0; i + 1 < pieces.length; i++) {
-        const [a, b] = [pieces[i], pieces[i + 1]];
-        const jump = !shots.some((x) => x > a.sourceOut - 1 / fps && x < b.sourceIn + 1 / fps);
-        levels.push(jump ? 1 - levels[i] : levels[i]);
-        jumps.push({ at: fmt(b.from), jump });
-      }
-      // Cuts only, unless a punch-in is asked for (the punch-in skill).
-      const pi = !o.punchIn || s.type !== "video" ? null : { scale: 110, focus: [0.5, 0.4], ...(typeof o.punchIn === "object" ? o.punchIn : {}) };
-      const punchedIn = [];
-      let skipped = 0;
-      if (pi && jumps.some((j) => j.jump)) {
-        if (!(pi.scale > 100 && pi.scale <= 130)) fail(`punchIn.scale is a percentage, 101–130 (about 110 is usual); got ${pi.scale}.`);
-        const comp = call("get_project_state", { layerLimit: 1, propertyLimit: 1, keyframeLimit: 0, cueLimit: 0 }).composition;
-        const [fx, fy] = [pi.focus[0] * comp.width, pi.focus[1] * comp.height];
-        const k = pi.scale / 100;
-        const commands = [];
-        for (const d of await getLayers(pieces.filter((_, i) => levels[i] === 1).map((x) => x.id))) {
-          const props = TRANSFORM.map((path) => d.properties.find((x) => x.path === path));
-          if (props.some((x) => !x || typeof x.value !== "number" || x.keyframes.length || x.expression)) {
-            skipped++;
-            continue;
-          }
-          const [sx, sy, px, py] = props.map((x) => x.value);
-          for (const [path, value] of [["scale.x", sx * k], ["scale.y", sy * k], ["position.x", fx + (px - fx) * k], ["position.y", fy + (py - fy) * k]]) {
-            commands.push({ type: "set_property", target: d.id, path, value: fmt(value), mode: "static" });
-          }
-          punchedIn.push(d.id);
-        }
-        if (commands.length) await edit(commands);
-      }
+      // Every join where the face jumps is hidden the way an editor would
+      // (w236: cleanups left talking heads jumping at every join): a gentle
+      // punch-in framed on the face, alternating, where the jump shows; a
+      // short dissolve where the framing is static and the head barely
+      // moves; nothing where the cut lands on a cutaway or the jump is
+      // invisible. Measured per join (faces and the picture either side).
+      // `punchIn: false`: no punch-ins (dissolves only); `jumpCuts: false`:
+      // cuts only.
+      const hidden = s.type === "video" && o.jumpCuts !== false
+        ? await hideJoins(s, pieces, { shots: o.shots ?? [], punchIn: o.punchIn, fps, speed, words, q })
+        : { joins: [], jumps: [], punchedIn: [], dissolved: [], skipped: 0, scale: null };
+      const { jumps, punchedIn, skipped } = hidden;
+      // The sound at each join (w236): a level step between pieces is
+      // evened with clip gain; a room-tone or tone step is bridged with a
+      // short crossfade (the clip's own air either side).
+      const sound = gated && o.sound !== false && pieces.length > 1 ? await smoothJoins(s, pieces, hidden, { fps, speed, words, q }) : null;
       const shortest = pieces.reduce((m, x) => Math.min(m, x.duration), Infinity);
       // What each range takes now (an edge widened or moved since the cut),
       // and the total from the committed timeline: what this clip's pieces
@@ -3233,18 +3467,19 @@
       const airShort = ranges.filter((x) => x.airShort !== undefined).length;
       const sameCount = ranges.filter((x) => x.sameWord).length;
       const otherWay = ranges.filter((x) => x.restart && x.restart.won !== "a" && x.restart.won !== "b");
-      const jumpCount = jumps.filter((j) => j.jump).length;
       return {
         removed: committed, ...(Math.abs(committed - total(ranges)) > 0.05 ? { rangesTotal: fmt(total(ranges)) } : {}), cuts: ranges.length, clips: pieces.map((x) => x.id), duration: restoredIds.length || swapped.size ? call("get_timeline", { limit: 1 }).duration ?? 0 : r.compositionDuration ?? 0, cutIds: (r.cutIds ?? []).map((id) => { let k = id; for (let n = 0; swapped.has(k) && swapped.get(k) !== k && n < 64; n++) k = swapped.get(k); return k; }).filter((id) => id && !restoredIds.includes(id)),
         ...(listening.joins ? { listened: listening } : {}), ...(shortKept.length ? { shortKept } : {}),
         // Source seconds, plus where each was in the composition when cut
         // (compStart/compEnd) and where its join sits now (at).
         ranges: ranges.map((x) => ({ ...x, compStart: x.start, compEnd: x.end, at: atNow(x) })), review, shortest: fmt(Number.isFinite(shortest) ? shortest : 0), jumps, punchedIn, littleDeadSpace: little, folded, joinedTaken, ...(joinedKept.length ? { joinedKept } : {}),
+        joins: hidden.joins, dissolved: hidden.dissolved, ...(sound ? { sound: sound.joins } : {}), rhythm: natural ? "natural" : "even",
         summary: `${little ? "There was little dead space: " : ""}${little ? what : what[0].toUpperCase() + what.slice(1)}.${keptNote}` +
           (folded.filter((f) => !f.cut).length ? ` ${folded.filter((f) => !f.cut).length} pause${folded.filter((f) => !f.cut).length === 1 ? " was" : "s were"} left in so no piece under ${minPiece} s plays alone (folded).` : "") +
           (folded.filter((f) => f.cut).length ? ` ${folded.filter((f) => f.cut).map((f) => (f.text ? `"${f.text}"` : "a piece with no words")).join(", ")} (under ${minPiece} s, nothing worth keeping) went with the cut${folded.filter((f) => f.cut).length === 1 ? "" : "s"} beside ${folded.filter((f) => f.cut).length === 1 ? "it" : "them"} (folded).` : "") +
           (keptAll.length ? ` Still playing by the transcript's times: ${keptAll.map((k) => `"${k.text}" (${k.sounding ? "audible" : "no sound at speaking level"})`).join(", ")} (keptWords).` : "") +
-          (punchedIn.length ? ` Every other piece is punched in to ${pi.scale}% so the ${jumpCount} jump cut${jumpCount === 1 ? "" : "s"} read as intended.` : "") +
+          (hidden.joins.length ? ` Joins (joins): ${hidden.summary}.` : "") +
+          (sound?.summary ? ` Sound at the joins: ${sound.summary}.` : "") +
           (skipped ? ` ${skipped} piece${skipped === 1 ? " has" : "s have"} animated scale or position, so no punch-in was set there.` : "") +
           (sameCount ? ` ${sameCount} restart${sameCount === 1 ? " said" : "s said"} on the same word with no quiet between ${sameCount === 1 ? "was" : "were"} joined on that word (sameWord).` : "") +
           (otherWay.length ? ` ${otherWay.length} restart${otherWay.length === 1 ? " was" : "s were"} cut another way: ${otherWay.map((x) => `"${x.text}" (${x.restart.won}: ${x.restart.does})`).join(", ")} (restart).` : "") +
@@ -4132,7 +4367,7 @@
               // pause of 0.2 s or more comes down to it, and a piece down to
               // 0.6 s stands between two cuts (at 1 s, folding kept the pauses).
               const cut = o.tighten === false ? null : await p.timeline.tighten(clip, {
-                deadAir: 0.2, leave: { withinSentence: 0.1, betweenSentences: 0.15 }, punchIn: { scale: 110 }, minPiece: 0.6,
+                deadAir: 0.2, minPiece: 0.6,
                 ...(o.tighten ?? {}), ...(cuts.length ? { cuts } : {}),
               });
               let clips = cut?.clips?.length ? cut.clips : [clip];
@@ -4196,7 +4431,7 @@
                   pacing = { inside: med(ins), between: med(betw), gaps: [ins.length, betw.length] };
                   const t = o.tighten ?? {};
                   const loose = (pacing.inside ?? 0) > 0.145 || (pacing.between ?? 0) > 0.185;
-                  if (loose) pacing.note = `Looser than the reels pace (0.10 s inside a sentence, 0.12–0.18 s between)${t.deadAir !== undefined || t.leave || t.minPiece !== undefined ? `: tighten was asked for ${[t.deadAir !== undefined ? `deadAir ${t.deadAir}` : "", t.leave ? `leave ${t.leave.withinSentence ?? 0.1}/${t.leave.betweenSentences ?? 0.15}` : "", t.minPiece !== undefined ? `minPiece ${t.minPiece}` : ""].filter(Boolean).join(", ")} (the reels defaults are deadAir 0.2, leave 0.10/0.15, minPiece 0.6)` : ": the pauses left are held edges or folded pieces (cut.review, cut.folded)"}.`;
+                  if (loose) pacing.note = `Looser than the reels pace (0.10 s inside a sentence, 0.12–0.18 s between)${t.deadAir !== undefined || t.leave || t.minPiece !== undefined ? `: tighten was asked for ${[t.deadAir !== undefined ? `deadAir ${t.deadAir}` : "", t.leave ? `leave ${t.leave.withinSentence ?? 0.1}/${t.leave.betweenSentences ?? 0.15}` : "", t.minPiece !== undefined ? `minPiece ${t.minPiece}` : ""].filter(Boolean).join(", ")} (the reels defaults are deadAir 0.2, the natural leave around 0.10/0.15, minPiece 0.6)` : ": the pauses left are held edges or folded pieces (cut.review, cut.folded)"}.`;
                 } catch { pacing = null; }
               }
               return { composition: comp, name, source: [start, end], ...(snapped ? { snapped } : {}), ...(extended.length ? { extended } : {}), ...(warnings.length ? { warnings } : {}),

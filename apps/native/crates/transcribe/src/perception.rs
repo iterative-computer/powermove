@@ -55,6 +55,11 @@ pub struct Levels {
     pub step: f64,
     pub rms: Vec<f32>,
     pub peak: Vec<f32>,
+    /// RMS of the sample-to-sample difference per step: over `rms`, how
+    /// bright the sound is (a hiss or an "s" high, a hum low). Empty in a
+    /// reading kept before w236.
+    #[serde(default)]
+    pub bright: Vec<f32>,
 }
 pub fn db(v: f64) -> f64 {
     20. * v.max(1e-10).log10()
@@ -70,20 +75,27 @@ impl Levels {
         let size = ((rate * STEP).round() as usize).max(1);
         let mut rms = Vec::with_capacity(pcm.len() / size + 1);
         let mut peak = Vec::with_capacity(rms.capacity());
+        let mut bright = Vec::with_capacity(rms.capacity());
+        let mut last = 0f32;
         for chunk in pcm.chunks(size) {
             let mut sum = 0f64;
+            let mut diff = 0f64;
             let mut top = 0f32;
             for &v in chunk {
                 sum += f64::from(v) * f64::from(v);
+                diff += f64::from(v - last) * f64::from(v - last);
+                last = v;
                 top = top.max(v.abs());
             }
             rms.push((sum / chunk.len() as f64).sqrt() as f32);
+            bright.push((diff / chunk.len() as f64).sqrt() as f32);
             peak.push(top.min(1.));
         }
         Self {
             step: size as f64 / rate,
             rms,
             peak,
+            bright,
         }
     }
     pub fn duration(&self) -> f64 {
@@ -2216,6 +2228,12 @@ impl Side<'_> {
         ws
     }
 }
+/// The air either side of a join stepping this much (dB) is heard as the room
+/// changing, when the louder side stands `ROOM_AUDIBLE_DB` over the room.
+pub const ROOM_STEP_DB: f64 = 6.;
+pub const ROOM_AUDIBLE_DB: f64 = 6.;
+/// The air's brightness changing this much (dB) across a join.
+pub const TONE_STEP_DB: f64 = 6.;
 /// How far either side of a join its sound is summarised, in composition seconds.
 pub const HEARD_SPAN: f64 = 0.3;
 /// The steps of a join's loudness envelope, in composition seconds.
@@ -2253,6 +2271,17 @@ impl Side<'_> {
         let n = r.len() as f64;
         let power: f64 = self.levels.rms[r].iter().map(|v| f64::from(*v).powi(2)).sum();
         Some(db((power / n).sqrt()))
+    }
+    /// How bright the sound of those steps is: the difference's power over
+    /// the sound's, in dB (w236: the room's tone either side of a join).
+    fn tone(&self, ahead: bool, a: f64, b: f64) -> Option<f64> {
+        let r = self.steps(ahead, a, b);
+        if r.is_empty() || self.levels.bright.len() < r.end {
+            return None;
+        }
+        let p: f64 = self.levels.rms[r.clone()].iter().map(|v| f64::from(*v).powi(2)).sum();
+        let d: f64 = self.levels.bright[r].iter().map(|v| f64::from(*v).powi(2)).sum();
+        (p > 0. && d > 0.).then(|| 10. * (d / p).log10())
     }
     /// Where the speech on this side sits (85th percentile of its speaking
     /// steps within 1.5 s), dBFS.
@@ -2386,6 +2415,30 @@ fn heard(out: &Side, into: &Side, gain_db: [f64; 2]) -> (Value, Vec<String>) {
     if ends == "sounding" && starts != "sounding" {
         problems.push("sound stops abruptly at the cut".into());
     }
+    // The room either side (w236): the air the cut abuts, when neither side
+    // is speech, its level and its tone (brightness). A step the louder side
+    // stands clear of the room over is heard as the room changing.
+    let air = ends != "sounding" && starts != "sounding";
+    let room_jump = edge_jump.filter(|_| air);
+    let tone_jump = (air && out_db.zip(in_db).is_some_and(|(a, b)| a.max(b) >= out.room.room_db + ROOM_AUDIBLE_DB))
+        .then(|| out.tone(false, 0., 0.04).zip(into.tone(true, 0., 0.04)).map(|(a, b)| r1(b - a)))
+        .flatten();
+    if let Some(j) = room_jump.filter(|j| j.abs() >= ROOM_STEP_DB)
+        && out_db.zip(in_db).is_some_and(|(a, b)| a.max(b) + gain_out.max(gain_in) >= out.room.room_db + ROOM_AUDIBLE_DB)
+    {
+        problems.push(format!(
+            "the room tone steps {:.1} dB {} at the cut",
+            j.abs(),
+            if j > 0. { "up" } else { "down" }
+        ));
+    }
+    if let Some(j) = tone_jump.filter(|j| j.abs() >= TONE_STEP_DB) {
+        problems.push(format!(
+            "the air turns {:.1} dB {} at the cut",
+            j.abs(),
+            if j > 0. { "brighter" } else { "duller" }
+        ));
+    }
     let audio = json!({
         "envelopeDb": {"step": HEARD_STEP, "out": envelope(out, false), "in": envelope(into, true)},
         "voiceEnds": ends,
@@ -2394,6 +2447,9 @@ fn heard(out: &Side, into: &Side, gain_db: [f64; 2]) -> (Value, Vec<String>) {
         "clicks": clicks,
         "levelJumpDb": level_jump,
         "edgeJumpDb": edge_jump,
+        // The room either side, when neither side is speech (w236).
+        "roomJumpDb": room_jump,
+        "toneJumpDb": tone_jump,
         // Where the speech sits either side in the recording (before gain),
         // so a jump from a change of speaker reads apart from one from gain.
         "speechDb": {"out": out.speech_level(false).map(r1), "in": into.speech_level(true).map(r1)},

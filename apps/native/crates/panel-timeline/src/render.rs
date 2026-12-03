@@ -3189,7 +3189,7 @@ pub struct Marquee {
 #[derive(Clone, Debug)]
 pub struct Frame {
     rows_top: f64,
-    strip_gap: f64,
+    pub(crate) strip_gap: f64,
     pub viewport: Viewport,
     /// The ops before this index (the ground, the column's ground and the
     /// ruler with its grid) stand still while the rows scroll.

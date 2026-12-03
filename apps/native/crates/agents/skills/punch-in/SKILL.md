@@ -15,7 +15,7 @@ Change the framing so a jump cut reads as a new angle and the lines that matter 
 - A long uncut stretch (over about 15 s) can take a framing change on a beat between sentences.
 
 ## How far
-- Jump cut: about 110% of the wide frame.
+- Jump cut: about 110–115% of the wide frame.
 - Emphasis: about 120%. Further only for a deliberate close-up.
 - Don't enlarge past what the source holds: a 1080p source in a 1080p frame softens past about 120%.
 
@@ -24,7 +24,7 @@ Change the framing so a jump cut reads as a new angle and the lines that matter 
 - Place the frame from where the face is through the whole piece (look at its first, middle and last frame), so a lean doesn't take it out.
 
 ## How
-- `pm.timeline.tighten` with `punchIn: { scale: 110, focus: [x, y] }` alternates punch-ins across the jump cuts it makes; `focus` is where the eyes are, as a fraction of the frame. Pass `shots` so real shot changes aren't treated as jumps.
+- `pm.timeline.tighten` hides the jump cuts it makes by default, per join: a punch-in framed on the face where the jump shows (112%; `punchIn: { scale, focus }` changes it, `focus` used where no face is found), a 2–4 frame dissolve where the head barely moves, nothing where it doesn't show. Its `joins` say what each join got and why. Pass `shots` so real shot changes aren't treated as jumps; `punchIn: false` when the person wants no punch-ins.
 - On any piece: `pm.properties.set(clip, "scale.x", 110)`, the same for `"scale.y"`, and `"position.x"` / `"position.y"` to put the eyes a third down. Change framing only on a cut, never mid-word; punch-ins are cuts, not moves.
 
 ## Check
