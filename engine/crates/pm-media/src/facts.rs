@@ -178,12 +178,14 @@ pub fn audio_duration(p: &MediaProbe, timing: ClipTiming) -> Option<f64> {
     })
 }
 
-/// Every audio stream of the file that can be described, in file order.
+/// Every audio stream of the file that can be described and decoded, in
+/// file order: an iPhone clip's spatial APAC track is left out, so the clip
+/// plays its stereo track alone, as the phone does.
 pub fn audio_streams(p: &MediaProbe) -> Vec<AudioStreamFacts> {
     p.streams
         .iter()
         .filter_map(|stream| {
-            let audio = stream.audio.as_ref()?;
+            let audio = stream.audio.as_ref().filter(|a| a.decodable)?;
             Some(AudioStreamFacts {
                 index: stream.index.try_into().ok()?,
                 sample_rate: audio.sample_rate.try_into().ok().filter(|r| *r > 0)?,
@@ -604,6 +606,7 @@ mod tests {
                     channel_layout: Some("5.1(side)".into()),
                     sample_format: None,
                     priming: None,
+                    decodable: true,
                 }),
             }],
             video_stream: None,

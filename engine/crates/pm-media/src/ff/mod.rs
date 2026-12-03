@@ -169,6 +169,11 @@ impl Input {
         unsafe { (*self.par(i)).codec_id }
     }
 
+    /// Whether this FFmpeg build has a decoder for stream `i`'s codec.
+    pub fn decodable(&self, i: usize) -> bool {
+        unsafe { !ff::avcodec_find_decoder(self.codec_id(i)).is_null() }
+    }
+
     pub fn codec_name(&self, i: usize) -> String {
         unsafe { cstr(ff::avcodec_get_name(self.codec_id(i))).unwrap_or_default() }
     }
@@ -215,9 +220,19 @@ impl Input {
         })
     }
 
+    /// FFmpeg's best audio stream among those it can decode (an iPhone
+    /// clip's stereo track, never its spatial APAC one), else among all.
     pub fn best_audio(&self) -> Option<usize> {
+        let mut decoder: *const ff::AVCodec = ptr::null();
         let s = unsafe {
-            ff::av_find_best_stream(self.fmt, ff::AVMEDIA_TYPE_AUDIO, -1, -1, ptr::null_mut(), 0)
+            ff::av_find_best_stream(self.fmt, ff::AVMEDIA_TYPE_AUDIO, -1, -1, &mut decoder, 0)
+        };
+        let s = if s >= 0 {
+            s
+        } else {
+            unsafe {
+                ff::av_find_best_stream(self.fmt, ff::AVMEDIA_TYPE_AUDIO, -1, -1, ptr::null_mut(), 0)
+            }
         };
         (s >= 0).then_some(s as usize)
     }
