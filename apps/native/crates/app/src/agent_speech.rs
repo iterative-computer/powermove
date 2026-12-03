@@ -468,13 +468,14 @@ type FileReading = (Arc<crate::dialogue::Reading>, Arc<crate::dialogue::Sound>);
 /// One side of a join: the file's words and sound at `edge` (source seconds).
 fn side<'a>(
     readings: &'a HashMap<PathBuf, FileReading>,
+    words: &'a [pm_transcribe::pipeline::Word],
     path: &PathBuf,
     rate: f64,
     edge: f64,
 ) -> pm_transcribe::perception::Side<'a> {
-    let (reading, sound) = &readings[path];
+    let (_, sound) = &readings[path];
     pm_transcribe::perception::Side {
-        words: &reading.words,
+        words,
         levels: &sound.levels,
         room: &sound.room,
         quiet: &sound.quiet,
@@ -656,14 +657,42 @@ impl AgentSpeech {
                 readings.insert(path.clone(), (reading, sound));
             }
         }
+        // Each side hears only what its piece plays (a word cut before or
+        // after the piece is not at the join).
+        let played = |path: &PathBuf, l: &crate::dialogue::Linear| -> Vec<pm_transcribe::pipeline::Word> {
+            let (lo, hi) = (l.trim, l.source(l.from + l.dur));
+            readings[path].0.words.iter().filter(|w| w.end > lo + 1e-3 && w.start < hi - 1e-3).cloned().collect()
+        };
+        // The words heard in playback order (composition seconds), each once
+        // (a linked picture and sound play the same words).
+        let mut heard: Vec<(f64, f64, String)> = vec![];
+        for (_, _, l, path) in &pieces {
+            let Some((reading, _)) = readings.get(path) else { continue };
+            let (lo, hi) = (l.trim, l.source(l.from + l.dur));
+            for w in reading.words.iter().filter(|w| p::spoken(w)) {
+                let mid = (w.start + w.end) / 2.;
+                let (x, y) = (l.composition(w.start), l.composition(w.end));
+                if mid > lo && mid < hi && !heard.iter().any(|h| (h.0 - x).abs() < 1e-3 && h.2 == w.text.trim()) {
+                    heard.push((x, y, w.text.trim().to_owned()));
+                }
+            }
+        }
+        heard.sort_by(|x, y| x.0.total_cmp(&y.0));
         let mut joins: Vec<Value> = pairs
             .iter()
             .map(|(a, b)| {
                 let at = a.2.from + a.2.dur;
+                let (wa, wb) = (played(&a.3, &a.2), played(&b.3, &b.2));
                 let mut join = p::join(
-                    &side(&readings, &a.3, a.2.speed, a.2.source(at)),
-                    &side(&readings, &b.3, b.2.speed, b.2.trim),
+                    &side(&readings, &wa, &a.3, a.2.speed, a.2.source(at)),
+                    &side(&readings, &wb, &b.3, b.2.speed, b.2.trim),
                 );
+                // The words heard either side of the join, across pieces.
+                let mid = |h: &(f64, f64, String)| (h.0 + h.1) / 2.;
+                let before: Vec<&str> = heard.iter().filter(|h| mid(h) < at).map(|h| h.2.as_str()).collect();
+                let after: Vec<&str> = heard.iter().filter(|h| mid(h) > at).map(|h| h.2.as_str()).take(3).collect();
+                join["outWords"] = json!(before[before.len().saturating_sub(3)..].join(" "));
+                join["inWords"] = json!(after.join(" "));
                 join["at"] = json!(round(at));
                 join["outLayer"] = json!(a.0);
                 join["inLayer"] = json!(b.0);
@@ -682,7 +711,7 @@ impl AgentSpeech {
                 .iter()
                 .map(|(path, (reading, _))| (path.clone(), reading.clone()))
                 .collect();
-            let heard: Vec<crate::listen::Piece> = pieces
+            let listened_pieces: Vec<crate::listen::Piece> = pieces
                 .iter()
                 .map(|x| crate::listen::Piece {
                     path: &x.3,
@@ -695,7 +724,7 @@ impl AgentSpeech {
                 &self.profile,
                 &comp_id,
                 duration,
-                &heard,
+                &listened_pieces,
                 &words,
                 &mut joins,
             )
@@ -802,8 +831,15 @@ impl AgentSpeech {
                 continue;
             }
             let mut hold = None;
+            // Where the words this range names begin and end (composition
+            // seconds): its edges never move past them into the words.
+            let named = args["notes"][i]["named"].as_array().map(|n| {
+                (n.first().and_then(Value::as_f64), n.get(1).and_then(Value::as_f64))
+            });
+            let mut tight_edge = [false; 2];
             for (side, edge) in [("start", 0), ("end", 1)] {
-                match p::place_edge(&gate, range[edge], edge == 0) {
+                let limit = named.and_then(|n| if edge == 0 { n.0 } else { n.1 });
+                match p::place_edge_within(&gate, range[edge], edge == 0, limit) {
                     p::Placed::Kept => {}
                     p::Placed::Tight {
                         to,
@@ -817,6 +853,7 @@ impl AgentSpeech {
                             "note":format!("{side} moved {:.3} s to {word} ({dip_db:.1} dBFS, {below_db:.1} dB under the speech either side), on a zero crossing, with a {:.0} ms crossfade", (to - range[edge]).abs(), fade * 1000.)}));
                         tight.push(json!({"at":to,"crossfade":fade,"dipDb":dip_db,"belowDb":below_db}));
                         range[edge] = to;
+                        tight_edge[edge] = true;
                     }
                     p::Placed::Snapped { to, word } => {
                         snapped.push(json!({"range":[round(a), round(b)],"edge":side,"from":round(range[edge]),"to":to,
@@ -828,13 +865,53 @@ impl AgentSpeech {
                         db,
                         quiet_before,
                         quiet_after,
+                        dip,
                     } => {
+                        // The lowest point where the words run together, with
+                        // its measurement: a cut there (exact) is the agent's call.
+                        let dip = dip.map(|(t, d, below)| json!({"at":round(t),"db":d,"belowDb":below,
+                            "note":format!("the lowest point by the edge: {d:.1} dBFS, {below:.1} dB under the speech either side (a clean tight join wants {:.0} dB or more)", p::DIP_BELOW_DB)}));
                         hold = Some(
                             json!({"range":[round(a), round(b)],"edge":side,"at":round(range[edge]),
-                            "sounding":word,"db":db,"quietBefore":quiet_before,"quietAfter":quiet_after,
+                            "sounding":word,"db":db,"quietBefore":quiet_before,"quietAfter":quiet_after,"dip":dip,
                             "note":format!("The {side} edge at {:.3} s would cut into {word} ({db:.1} dBFS) and no quiet is within 0.12 s. Move it to the quiet before or after, or keep this range.", range[edge])}),
                         );
                         break;
+                    }
+                }
+            }
+            // A join takes a breath whole or leaves it whole, never half.
+            let mode = args["notes"][i]["breaths"].as_str().filter(|m| *m == "take" || *m == "keep");
+            if hold.is_none()
+                && let Some(mode) = mode
+            {
+                let frame = 1. / fps;
+                let on_frame = |t: f64, up: bool| {
+                    let k = (t - clip.from) * fps;
+                    let k = if (k - k.round()).abs() < 1e-6 { k.round() } else if up { k.ceil() } else { k.floor() };
+                    clip.from + k * frame
+                };
+                for edge in [0, 1] {
+                    if tight_edge[edge] {
+                        continue;
+                    }
+                    let s = clip.source(range[edge]);
+                    let Some((x, y)) = p::breath_around(&sound.levels, &sound.room, &words, s) else {
+                        continue;
+                    };
+                    // Out edge (a kept piece ends): take moves it to the
+                    // breath's start, keep past its end; the in edge the
+                    // other way round.
+                    let to_end = (edge == 0) == (mode == "keep");
+                    let to = if to_end { on_frame(clip.composition(y), true) } else { on_frame(clip.composition(x), false) };
+                    let next = if edge == 0 { [to, range[1]] } else { [range[0], to] };
+                    let clean = gate.sounding(clip.source(to)).is_none();
+                    if next[1] - next[0] >= frame - 1e-6 && clean && (to - range[edge]).abs() > 1e-6 {
+                        let side = if edge == 0 { "start" } else { "end" };
+                        snapped.push(json!({"range":[round(a), round(b)],"edge":side,"from":round(range[edge]),"to":round(to),
+                            "breath":[round(x), round(y)],
+                            "note":format!("{side} moved {:.2} s to {} the {:.2} s breath whole", (to - range[edge]).abs(), if mode == "take" { "take" } else { "keep" }, y - x)}));
+                        range[edge] = to;
                     }
                 }
             }

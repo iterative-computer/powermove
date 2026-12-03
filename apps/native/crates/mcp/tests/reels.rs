@@ -1226,3 +1226,193 @@ fn a_gap_holding_unexplained_speech_is_not_trimmed() {
     assert!(!ranges(&r).iter().any(|c| c["before"].as_str().is_some_and(|b| b.ends_with("really"))), "{r}");
     assert!(r["review"].as_array().unwrap().iter().any(|x| x["why"].as_str().unwrap().contains("no word explains")), "{r}");
 }
+
+/// minPiece: a piece shorter than it, left between a pause trim and a word
+/// cut, keeps the pause beside it instead (folded), so no fragment plays
+/// alone; minPiece: false leaves both cuts.
+#[test]
+fn a_short_piece_between_cuts_keeps_the_pause_beside_it() {
+    // "It is simple." (11–13) sits between the 0.5 s pause after "people."
+    // and the cut of "Work hard," (14–15).
+    let run = |options: &str| {
+        let f = Fixture::new();
+        f.script(
+            &talk(),
+            &format!("return await pm.timeline.tighten(pm.ids.layer(\"clip\"), {{ transcript: {{ words }}, deadAir: 0.3, cuts: [{{ from: 14, to: 15, kind: \"aside\", reason: \"aside\" }}]{options} }});"),
+        )
+    };
+    let folded = run(", minPiece: 1.5");
+    let f = folded["folded"].as_array().unwrap();
+    assert_eq!(f.len(), 1, "{folded}");
+    assert_eq!(f[0]["text"], "It is simple.", "{folded}");
+    assert!(num(&f[0]["piece"]) < 1.5, "{folded}");
+    assert!(!ranges(&folded).iter().any(|c| c["before"] == "rich asking people."), "{folded}");
+    assert!(folded["summary"].as_str().unwrap().contains("folded"), "{folded}");
+    let kept = run(", minPiece: false");
+    assert_eq!(kept["folded"], json!([]), "{kept}");
+    assert!(ranges(&kept).iter().any(|c| c["before"] == "rich asking people."), "{kept}");
+}
+
+/// What the gate saw and how it answers: records each call's notes, holds
+/// a filler's start edge where it runs into the word before it (with the
+/// lowest point there), and otherwise moves a start edge 0.6 s later.
+struct Gate {
+    notes: Mutex<Vec<Value>>,
+    hold: bool,
+}
+impl pm_mcp::services::Speech for Gate {
+    fn transcribe(&self, _: &pm_mcp::services::FrozenProject, _: &Value) -> pm_mcp::Result<Value> {
+        Err(pm_mcp::Error::invalid("no transcription in this test"))
+    }
+    fn captions(&self, _: &pm_mcp::services::FrozenProject, _: &Value, _: u32) -> pm_mcp::Result<Value> {
+        unreachable!()
+    }
+    fn words(&self, _: &pm_mcp::services::FrozenProject, _: Option<&str>, _: &str) -> Option<Vec<(f64, f64)>> {
+        None
+    }
+    fn gate_cut(&self, _: &pm_mcp::services::FrozenProject, args: &Value) -> Option<Value> {
+        self.notes.lock().unwrap().push(args["notes"].clone());
+        let (mut kept, mut held) = (vec![], vec![]);
+        for r in args["ranges"].as_array()? {
+            let (a, b) = (r[0].as_f64()?, r[1].as_f64()?);
+            if self.hold {
+                held.push(json!({"range": r, "edge": "start", "at": a, "sounding": "“It” and “is” where they run together", "db": -21.0,
+                    "quietBefore": a - 0.3, "quietAfter": b + 0.2, "dip": {"at": a + 0.01, "db": -31.0, "belowDb": 4.2}, "note": "held for the test"}));
+            } else {
+                kept.push(json!([a + 0.6, b]));
+            }
+        }
+        Some(json!({"ranges": kept, "snapped": [], "held": held}))
+    }
+}
+
+/// A filler held where it runs into the word before it comes back with what
+/// to do instead: cut exactly at the lowest point (with its measurement and
+/// composition time now), or take that word too ("It is").
+#[test]
+fn a_held_filler_offers_its_dip_and_the_word_it_runs_into() {
+    let f = Fixture::new();
+    f.host.lock().unwrap().speech = Some(Arc::new(Gate { notes: Mutex::new(vec![]), hold: true }));
+    let r = f.script(
+        &talk(),
+        "return await pm.timeline.tighten(pm.ids.layer(\"clip\"), { transcript: { words }, deadAir: false, cuts: [{ from: 12, to: 12, kind: \"filler\", reason: \"is\" }] });",
+    );
+    let item = &r["review"][0];
+    assert_eq!(item["edges"][0]["dip"]["db"], -31.0, "{r}");
+    let options = item["options"].as_array().unwrap();
+    assert!(options[0]["exact"] == true && options[0]["now"][0].is_number(), "{r}");
+    assert_eq!(options[1]["take"], "It is", "{r}");
+    assert_eq!(options[1]["cut"]["from"], 11, "{r}");
+    assert_eq!(options[1]["cut"]["to"], 12, "{r}");
+}
+
+/// The gate hears which words each cut names (it never moves an edge past
+/// them) and how to treat a breath at the join; a cut that still plays a
+/// word it named says exactly which.
+#[test]
+fn a_cut_names_its_words_to_the_gate_and_reports_any_it_kept() {
+    let f = Fixture::new();
+    let gate = Arc::new(Gate { notes: Mutex::new(vec![]), hold: false });
+    f.host.lock().unwrap().speech = Some(gate.clone());
+    let r = f.script(
+        &talk(),
+        "return await pm.timeline.tighten(pm.ids.layer(\"clip\"), { transcript: { words }, deadAir: false, cuts: [{ from: 11, to: 12, kind: \"filler\", reason: \"It is\" }] });",
+    );
+    let notes = gate.notes.lock().unwrap()[0].clone();
+    // "It" starts at source 6.40 s: composition 5.90 s.
+    assert!((num(&notes[0]["named"][0]) - 5.9).abs() < 1e-6, "{notes}");
+    assert!((num(&notes[0]["named"][1]) - 6.25).abs() < 1e-6, "{notes}");
+    assert_eq!(notes[0]["breaths"], "take", "{notes}");
+    let c = &ranges(&r)[0];
+    assert_eq!(c["keptWords"]["words"], json!([11]), "{r}");
+    assert_eq!(c["keptWords"]["text"], "It", "{r}");
+    assert!(r["review"].as_array().unwrap().iter().any(|x| x["why"].as_str().unwrap().contains("kept \"It\"")), "{r}");
+    // breaths: false sends none.
+    let f = Fixture::new();
+    let gate = Arc::new(Gate { notes: Mutex::new(vec![]), hold: false });
+    f.host.lock().unwrap().speech = Some(gate.clone());
+    f.script(&talk(), "return await pm.timeline.tighten(pm.ids.layer(\"clip\"), { transcript: { words }, deadAir: false, breaths: false, cuts: [{ from: 11, to: 12, kind: \"filler\", reason: \"It is\" }] });");
+    assert!(gate.notes.lock().unwrap()[0][0].get("breaths").is_none());
+}
+
+/// pm.cuts.list says which pieces each cut joins, and `approved` (false
+/// until the person approves it) replaces the misleading `kept`.
+#[test]
+fn the_cut_list_names_the_pieces_each_cut_joins() {
+    let f = Fixture::new();
+    let r = f.script(
+        &talk(),
+        "const t = await pm.timeline.tighten(pm.ids.layer(\"clip\"), { transcript: { words }, deadAir: false, minPiece: false, cuts: [{ from: 6, to: 8, kind: \"retake\", reason: \"retake\" }] });\n\
+         const pieces = (await pm.layers.list({ type: \"video\" })).sort((a, b) => a.start - b.start).map((l) => l.id);\n\
+         return { pieces, cuts: await pm.cuts.list() };",
+    );
+    let c = &r["cuts"][0];
+    assert_eq!(c["joins"]["out"], r["pieces"][0], "{r}");
+    assert_eq!(c["joins"]["in"], r["pieces"][1], "{r}");
+    assert_eq!(c["approved"], false, "{r}");
+    assert!(c.get("kept").is_none(), "{r}");
+}
+
+/// pm.timeline.transcript reads the edit as heard: the words that still play,
+/// in playback order, in composition time.
+#[test]
+fn the_edits_own_transcript_reads_what_plays() {
+    let f = Fixture::new();
+    f.host.lock().unwrap().speech = Some(Arc::new(Dialogue { transcript: talk(), read: talk(), gaps: json!([]) }));
+    let r = f.script(
+        &json!([]),
+        "await pm.timeline.tighten(pm.ids.layer(\"clip\"), { deadAir: false, minPiece: false, cuts: [{ from: 6, to: 8, kind: \"retake\", reason: \"retake\" }] });\n\
+         return await pm.timeline.transcript();",
+    );
+    let text = r["text"].as_str().unwrap();
+    assert!(text.starts_with("Do you know who I am? asking people."), "{r}");
+    assert!(!text.contains("rich"), "{r}");
+    let words = r["words"].as_array().unwrap();
+    assert_eq!(words[0]["start"], 0.5, "{r}");
+    assert_eq!(words[6]["text"], "asking", "{r}");
+    assert_eq!(words[6]["index"], 9, "{r}");
+    assert!(num(&words[6]["start"]) < 4.0, "{r}");
+    for pair in words.windows(2) {
+        assert!(num(&pair[0]["start"]) <= num(&pair[1]["start"]), "{r}");
+    }
+}
+
+/// The picture either side of a seam, as the engine compares it.
+struct Picture {
+    change: f64,
+}
+impl pm_mcp::EngineHook for Picture {
+    fn capture(&self, _: &pm_mcp::CaptureRequest) -> pm_mcp::Result<Value> {
+        unreachable!()
+    }
+    fn resolve_media(&self, _: &pm_mcp::services::MediaRequest) -> pm_mcp::Result<pm_mcp::media_tools::MediaSource> {
+        Ok(pm_mcp::media_tools::MediaSource { asset: json!({"id":"a","name":"Synthetic talk","kind":"video"}), duration: Some(60.), proxy: false, layer: None })
+    }
+    fn probe(&self, _: &pm_mcp::services::MediaRequest, _: &pm_mcp::media_tools::MediaSource) -> pm_mcp::Result<pm_mcp::media_tools::Probe> {
+        Ok(pm_mcp::media_tools::Probe { format: Some("mov/mp4".into()), duration: Some(60.), start: 0., bitrate_kbps: None,
+            video: vec![json!({"index":0,"codec":"h264","width":1080,"height":1920,"fps":30})], audio: vec![], other_streams: 0 })
+    }
+    fn compare_frames(&self, r: &pm_mcp::media_tools::CompareRequest) -> pm_mcp::Result<Vec<f64>> {
+        Ok(r.pairs.iter().map(|_| self.change).collect())
+    }
+}
+
+/// Jump cuts come from the picture: a still shot (a ceiling) hides every
+/// seam, a subject that moves across one shows it.
+#[test]
+fn jump_cuts_are_the_seams_where_the_picture_moves() {
+    let jumps = |change: f64| {
+        let f = Fixture::new();
+        f.host.lock().unwrap().engine = Some(Arc::new(Picture { change }));
+        let r = f.script(
+            &talk(),
+            "await pm.timeline.tighten(pm.ids.layer(\"clip\"), { transcript: { words }, deadAir: 0.85, audio: false });\n\
+             return (await pm.review({ frames: false, transcript: false, loudness: false })).findings.filter((f) => f.kind === 'jump-cut');",
+        );
+        r.as_array().unwrap().clone()
+    };
+    assert_eq!(jumps(0.002), Vec::<Value>::new());
+    let moved = jumps(0.08);
+    assert_eq!(moved.len(), 2, "{moved:?}");
+    assert!(moved[0]["message"].as_str().unwrap().contains("picture moves"), "{moved:?}");
+}
