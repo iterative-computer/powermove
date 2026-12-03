@@ -3268,7 +3268,7 @@ mod tests {
         );
     }
 
-    /// pm.media.words: compact [text, start, end] tuples to the millisecond,
+    /// pm.media.words: compact [i, text, start, end] tuples to the millisecond,
     /// across transcript pages, and the dialogue words of an asset.
     #[test]
     fn words_come_back_as_compact_tuples_from_the_transcript_or_dialogue() {
@@ -3282,8 +3282,8 @@ mod tests {
         assert_eq!(
             result(&ran)["value"],
             json!({
-                "w": [["Hello", 0.123, 0.5], ["there", 0.55, 0.988], ["friend", 1.1, 1.667]],
-                "d": [["um", 1.033, 1.467]],
+                "w": [[0, "Hello", 0.123, 0.5], [1, "there", 0.55, 0.988], [2, "friend", 1.1, 1.667]],
+                "d": [[1, "um", 1.033, 1.467]],
             }),
             "{ran}"
         );

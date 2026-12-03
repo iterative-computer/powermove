@@ -2274,3 +2274,181 @@ fn a_restart_candidate_is_applied_by_its_source_range() {
     assert_eq!(c["words"], "I got", "{r}");
     assert!((num(&c["source"][1]) - 4.35).abs() < 1e-3, "{r}");
 }
+
+/// w232: source-second words with a long opening sentence (a question after
+/// a pause), a back-reference ("Like I said"), and sentences opening on "So".
+fn spoken() -> Value {
+    let w = [
+        ("My", 1.00, 1.20), ("brother,", 1.25, 1.60), ("now", 1.70, 1.90), ("tell", 1.95, 2.20), ("me,", 2.25, 2.50),
+        ("what", 3.60, 3.80), ("do", 3.85, 3.95), ("you", 4.00, 4.10), ("do?", 4.15, 4.50),
+        ("Like", 5.00, 5.20), ("I", 5.30, 5.35), ("said,", 5.40, 5.70), ("money", 5.80, 6.10), ("is", 6.15, 6.30), ("not", 6.35, 6.60), ("everything.", 6.65, 7.30),
+        ("So", 7.80, 8.00), ("just", 8.10, 8.30), ("keep", 8.35, 8.60), ("going.", 8.65, 9.10),
+        ("People", 9.60, 10.00), ("matter.", 10.05, 10.60),
+        ("So", 11.00, 11.20), ("think", 11.30, 11.60), ("big.", 11.65, 12.00),
+    ];
+    json!(w.iter().map(|(t, s, e)| json!({"text":t,"start":s,"end":e})).collect::<Vec<_>>())
+}
+
+/// w232: a reel starts on its sentence's start when that is within 4 s (it
+/// started mid-thought on "what do you do?"), never ends on a sentence's
+/// first word (a dangling "So" is left out, even with snap: false), a cut
+/// that would leave a sentence's "So" alone takes it too, and an opening
+/// back-reference ("Like I said") is warned about.
+#[test]
+fn reels_start_and_end_on_whole_sentences_and_warn_on_a_back_reference() {
+    let f = Fixture::new();
+    f.host.lock().unwrap().speech = Some(Arc::new(Dialogue { transcript: spoken(), read: spoken(), gaps: json!([]) }));
+    let r = f.script(
+        &spoken(),
+        "await pm.compositions.set({ duration: 20 });\n\
+         const reels = await pm.reels.make(pm.ids.media(\"a\"), [\n\
+           { start: 3.55, end: 4.6, name: \"Question\" },\n\
+           { start: 4.9, end: 11.25, snap: false, name: \"Dangling\" },\n\
+           { start: 7.7, end: 10.7, name: \"Cut\", cuts: [{ from: 17, to: 19, kind: \"aside\", reason: \"aside\" }] },\n\
+         ], { fill: false, tighten: false, captions: false, loudness: false, evenSpeakers: false });\n\
+         return reels.map((x) => ({ name: x.name, source: x.source, snapped: x.snapped ?? null, warnings: x.warnings ?? [], extended: x.extended ?? [], failed: x.failed ?? false, error: x.error ?? null }));",
+    );
+    let reels = r.as_array().unwrap();
+    for reel in reels {
+        assert_eq!(reel["failed"], false, "{r}");
+    }
+    // The question's sentence starts 2.6 s back: the reel starts there.
+    assert!((num(&reels[0]["source"][0]) - 0.88).abs() < 0.02, "{r}");
+    assert_eq!(reels[0]["snapped"]["first"], "My brother, now tell me, what do you do?", "{r}");
+    // Ending on "So" (11.0–11.2): it is left out and said.
+    assert!(num(&reels[1]["source"][1]) <= 10.8 + 1e-6 && num(&reels[1]["source"][1]) > 10.6, "{r}");
+    let warnings = reels[1]["warnings"].as_array().unwrap();
+    assert!(warnings.iter().any(|w| w["kind"] == "dangling-end" && w["text"] == "So"), "{r}");
+    // It opens on "Like I said": a back-reference.
+    assert!(warnings.iter().any(|w| w["kind"] == "back-reference"), "{r}");
+    // Cutting "just keep going." would leave its "So" alone: the cut takes it.
+    assert_eq!(reels[2]["extended"], json!([{"word":16,"text":"So","cut":[17,19]}]), "{r}");
+    assert!(reels[2]["warnings"].as_array().unwrap().iter().all(|w| w["kind"] != "back-reference"), "{r}");
+}
+
+/// w232: a long clip's compact dialogue comes a page at a time (it returned
+/// no words at all), every page fits a script's return, the pages together
+/// hold every word once, and pm.media.words gives each word its index.
+#[test]
+fn compact_dialogue_pages_its_words_and_word_tuples_carry_their_index() {
+    let f = Fixture::new();
+    let many: Vec<Value> = (0..1500)
+        .map(|i| json!({"text": if i % 9 == 8 { "done." } else { "word" }, "start": 0.2 * i as f64, "end": 0.2 * i as f64 + 0.15}))
+        .collect();
+    f.host.lock().unwrap().speech = Some(Arc::new(Dialogue { transcript: json!(many), read: json!(many), gaps: json!([]) }));
+    let r = f.script(
+        &json!([]),
+        "const a = pm.ids.media(\"a\");\n\
+         const pages = [];\n\
+         let cursor: number | undefined = 0;\n\
+         while (cursor !== undefined && pages.length < 20) {\n\
+           const d = await pm.media.dialogue(a, { compact: true, cursor });\n\
+           pages.push({ size: JSON.stringify(d).length, first: d.words[0]?.[0] ?? null, n: d.words.length, lines: d.lines?.length ?? null, next: d.nextCursor ?? null, total: d.wordsTotal });\n\
+           cursor = d.nextCursor;\n\
+         }\n\
+         const span = await pm.media.words(a, { dialogue: true, start: 100, end: 100.5 });\n\
+         return { pages, span };",
+    );
+    let pages = r["pages"].as_array().unwrap();
+    assert!(pages.len() >= 2, "{r}");
+    assert!(num(&pages[0]["n"]) > 100., "the first page holds words: {r}");
+    let mut next = 0.;
+    for p in pages {
+        assert!(num(&p["size"]) < 14000., "{r}");
+        assert_eq!(num(&p["first"]), next, "{r}");
+        next += num(&p["n"]);
+        assert_eq!(p["total"], 1500, "{r}");
+    }
+    assert_eq!(next, 1500., "{r}");
+    // Word 500 sits at 100 s: its tuple starts with its index.
+    assert_eq!(r["span"][0][0], 500, "{r}");
+    assert_eq!(r["span"][0][1], "word", "{r}");
+}
+
+/// w232: captions whose longest word, highlighted, runs past the column are
+/// found by review and by pm.captions.fit, which gives the size they fit at;
+/// at that size review is clear. A cue corrected by hand is kept as a
+/// correction for the next generate.
+#[test]
+fn captions_that_run_off_the_frame_are_found_and_corrections_are_kept() {
+    let f = Fixture::new();
+    let r = f.script(
+        &json!([]),
+        "const cap = await pm.captions.add([{ start: 0.5, end: 1.5, text: \"Build\" }, { start: 1.5, end: 3, text: \"relationships.\" }, { start: 3, end: 4, text: \"INEV billionaires\" }, { start: 4, end: 5, text: \"his umbility\" }], { style: \"pop\" });\n\
+         const before = await pm.captions.fit(cap);\n\
+         const flagged = (await pm.review({ frames: false, transcript: false, loudness: false })).findings.filter((x) => x.kind === \"caption-fit\").map((x) => x.message);\n\
+         await pm.captions.style(cap, { size: before.fitsAt });\n\
+         const after = await pm.captions.fit(cap);\n\
+         const clear = (await pm.review({ frames: false, transcript: false, loudness: false })).findings.filter((x) => x.kind === \"caption-fit\").length;\n\
+         const cues = await pm.captions.cues(cap);\n\
+         await pm.captions.edit(cap, { op: \"update\", cues: [{ id: cues[2].id, text: \"I interview billionaires\" }, { id: cues[3].id, text: \"his humility\" }] });\n\
+         return { before, flagged, after, clear, corrections: await pm.captions.corrections() };",
+    );
+    assert_eq!(r["before"]["fits"], false, "{r}");
+    assert_eq!(r["before"]["word"], "RELATIONSHIPS.", "{r}");
+    assert!(num(&r["before"]["fitsAt"]) < num(&r["before"]["size"]) * 0.75, "{r}");
+    assert!(r["flagged"][0].as_str().unwrap().contains("RELATIONSHIPS."), "{r}");
+    assert_eq!(r["after"]["fits"], true, "{r}");
+    assert_eq!(r["clear"], 0, "{r}");
+    assert_eq!(r["corrections"], json!({"INEV billionaires": "I interview billionaires", "umbility": "humility"}), "{r}");
+}
+
+/// A speech service whose join audit hears one join clipped among clean ones.
+struct HeardJoins;
+impl pm_mcp::services::Speech for HeardJoins {
+    fn transcribe(&self, _: &pm_mcp::services::FrozenProject, args: &Value) -> pm_mcp::Result<Value> {
+        let tuples: Vec<Value> = talk().as_array().unwrap().iter().map(|w| json!([w["text"], w["start"], w["end"]])).collect();
+        Ok(match args["perceive"].as_str() {
+            Some("joins") => {
+                let listen = args["listen"] == true;
+                let joins: Vec<Value> = (0..30)
+                    .map(|k| {
+                        let clipped = k == 3;
+                        let mut j = json!({"at": 0.2 + 0.3 * k as f64, "outLayer": "clip", "inLayer": "clip", "pause": 0.1, "airAfter": 0.05, "airBefore": 0.05,
+                            "outWords": "who I", "inWords": "am", "edgeInWord": {"out": null, "in": null}, "voiceIn": null, "doubled": null,
+                            "problems": if clipped && listen { json!(["heard: clipped \"I\""]) } else { json!([]) }, "audio": null});
+                        if listen {
+                            j["listen"] = json!({"verdict": if clipped { "clipped:I" } else { "clean" }, "confidence": 0.8, "heard": "who am", "expected": "who I am", "flags": [], "words": {}, "nearCutMismatches": 0, "nearCutScore": null, "window": [0.0, 2.0]});
+                        }
+                        j
+                    })
+                    .collect();
+                json!({"joins": joins, "listened": if listen { json!({"joins": 30, "verdicts": {"clean": 29, "clipped": 1}}) } else { Value::Null }})
+            }
+            Some("dialogue") => json!({"words": tuples, "gaps": []}),
+            _ => json!({"status":"done","language":"en","segments":[{"start":0.0,"end":12.0,"text":"talk","words":tuples}]}),
+        })
+    }
+    fn captions(&self, _: &pm_mcp::services::FrozenProject, _: &Value, _: u32) -> pm_mcp::Result<Value> {
+        unreachable!()
+    }
+    fn words(&self, _: &pm_mcp::services::FrozenProject, _: Option<&str>, _: &str) -> Option<Vec<(f64, f64)>> {
+        None
+    }
+}
+
+/// w232: review's compact form lists only the joins with a problem and
+/// counts the rest; a join heard clipped gets a join card first among its
+/// finding's frames, and pm.look.join draws one for any join.
+#[test]
+fn review_compacts_clean_joins_and_draws_a_card_for_a_join_heard_clipped() {
+    let (_, heard) = rough();
+    let f = measured(heard);
+    f.host.lock().unwrap().speech = Some(Arc::new(HeardJoins));
+    let mut s = f.session();
+    ok(s.call("apply_commands", json!({"commands":[{"type":"set_content","target":"clip","patch":{"embeddedAudio":true}}]})));
+    ok(s.call("finish_session", json!({"commit":true})));
+    let r = f.script(
+        &json!([]),
+        "const rv = await pm.review({ listen: true, frames: false, loudness: false, compact: true });\n\
+         const heard = rv.findings.filter((x) => x.kind === \"heard-join\");\n\
+         const card = await pm.look.join(1.1, { listen: false });\n\
+         return { joins: rv.joins.length, clean: rv.joinsClean, compact: rv.compact, heard: heard.length, label: heard[0]?.frames[0]?.label ?? null, card: card.label };",
+    );
+    assert_eq!(r["compact"], true, "{r}");
+    assert_eq!(r["joins"], 1, "{r}");
+    assert_eq!(r["clean"], 29, "{r}");
+    assert_eq!(r["heard"], 1, "{r}");
+    assert!(r["label"].as_str().unwrap().starts_with("join card at 1.10 s"), "{r}");
+    assert!(r["card"].as_str().unwrap().starts_with("join card at 1.10 s"), "{r}");
+}

@@ -13,7 +13,7 @@ A viewer with the sound off follows every line without rereading.
 - No cue spans a cut that removed words.
 
 ## Wording
-- Write what is said. Fix what the transcript misheard, above all names, products and numbers: `replace: { "heard": "said" }` when generating, `pm.captions.edit` for one cue. Leave the speaker's grammar alone.
+- Write what is said. Fix what the transcript misheard, above all names, products and numbers: `replace: { "heard": "said" }` when generating, `pm.captions.edit` for one cue (the fix is remembered for the next generate: `pm.captions.corrections()`). A name is spelled one way throughout. Leave the speaker's grammar alone.
 - A filler the edit kept can stay out of the caption.
 - Break at phrase ends, never between a name's parts, a number and its unit, or an article and its noun.
 
@@ -28,5 +28,5 @@ A viewer with the sound off follows every line without rereading.
 
 ## Check
 - `pm.captions.cues(layer)` against the transcript: every kept sentence captioned, nothing removed captioned.
-- Check placement on a frame: the whole caption block inside the safe zone above.
+- Check placement on a frame: the whole caption block inside the safe zone above, off faces. Every word must fit the width with its highlight: generate shrinks the captions until it does (`fit`), `pm.captions.fit(layer)` checks a layer and review reports caption-fit.
 - `pm.look.frames` at three cues: spelling, wrapping, what they sit over.
