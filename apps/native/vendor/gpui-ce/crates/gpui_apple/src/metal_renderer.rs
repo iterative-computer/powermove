@@ -1182,47 +1182,9 @@ impl MetalRenderer {
                 (viewport_size.width.ceil() as i32).into(),
                 (viewport_size.height.ceil() as i32).into(),
             );
-            // A display-link layer must not vend drawables: render offscreen.
-            if self.display_link_bound {
-                return self.render_scene_to_image(scene, viewport_size);
-            }
-            let drawable = layer
-                .next_drawable()
-                .ok_or_else(|| anyhow::anyhow!("Failed to get drawable for render_to_image"))?;
-
-            let mut instance_buffer = self.acquire_instance_buffer(scene);
-            let command_buffer =
-                self.draw_primitives(scene, &mut instance_buffer, drawable, viewport_size)?;
-
-            command_buffer.commit();
-            command_buffer.wait_until_completed();
-            self.instance_buffer_pool.lock().release(instance_buffer);
-
-            let texture = drawable.texture();
-            let width = texture.width() as u32;
-            let height = texture.height() as u32;
-            let bytes_per_row = width as usize * 4;
-            let buffer_size = height as usize * bytes_per_row;
-            let mut pixels = vec![0u8; buffer_size];
-            let region = metal::MTLRegion {
-                origin: metal::MTLOrigin { x: 0, y: 0, z: 0 },
-                size: metal::MTLSize {
-                    width: width as u64,
-                    height: height as u64,
-                    depth: 1,
-                },
-            };
-            texture.get_bytes(
-                pixels.as_mut_ptr() as *mut std::ffi::c_void,
-                bytes_per_row as u64,
-                region,
-                0,
-            );
-            for chunk in pixels.chunks_exact_mut(4) {
-                chunk.swap(0, 2);
-            }
-            RgbaImage::from_raw(width, height, pixels)
-                .ok_or_else(|| anyhow::anyhow!("Failed to create RgbaImage from pixel data"))
+            // Render offscreen so captures never steal a CAMetalLayer drawable,
+            // race with display-link/direct presentation, or skip discrete-GPU sync.
+            self.render_scene_to_image(scene, viewport_size)
         })
     }
 

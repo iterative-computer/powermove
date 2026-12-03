@@ -15,11 +15,14 @@ import type {
   AgentModel,
   NativeFacts,
   Publication,
+  ReviewCut,
   Row,
   Snapshot,
 } from "./contract";
 import {
   ACCESS,
+  cutGroups,
+  cutLabel,
   FAMILY_SYMBOL,
   breakable,
   activity,
@@ -2158,6 +2161,156 @@ function Result({
               onClick={() => send({ type: "keepResult" })}
             />
           )}
+        </div>
+      )}
+    </div>
+  );
+}
+/** Review Cuts: what the agent cut, so nothing is lost unseen. Cuts it
+ * wants checked come first; the rest are safe edits grouped by kind, each
+ * group kept at once. Opening a cut moves the playhead to its join and
+ * offers Before / After (a second either side), Keep and Restore. */
+function CutReview({
+  cuts,
+  send,
+  local,
+}: {
+  cuts: ReviewCut[];
+  send: Send;
+  local: Local;
+}) {
+  const { needs, safe } = cutGroups(cuts);
+  return (
+    <div role="group" label="Review cuts" style={card}>
+      <text style={strong}>Review cuts</text>
+      {needs.length > 0 && (
+        <div role="list" label="Needs review" style={column}>
+          <text style={{ ...faint, fontWeight: t("typography.semibold_weight") }}>
+            Needs review
+          </text>
+          {needs.map((c) => (
+            <CutLine key={c.id} c={c} send={send} local={local} />
+          ))}
+        </div>
+      )}
+      {safe.length > 0 && (
+        <div role="list" label="Safe edits" style={column}>
+          <text style={{ ...faint, fontWeight: t("typography.semibold_weight") }}>
+            Safe edits
+          </text>
+          {safe.map((g) => {
+            const key = `cuts:${g.kind}`;
+            const open = local.open[key] ?? false;
+            return (
+              <div key={g.kind} role="group" label={g.summary} style={column}>
+                <div style={{ ...row, gap: t("metrics.gap") }}>
+                  <button
+                    id={`cut-group-${g.kind}`}
+                    role="button"
+                    label={g.summary}
+                    aria-expanded={open}
+                    tabIndex={0}
+                    onClick={() => local.toggle(key, !open)}
+                    metadata={{ hoverGroup: true, hoverStyle: { background: t("colors.hover") } }}
+                    style={{
+                      ...target,
+                      ...row,
+                      flexGrow: 1,
+                      ...shrink,
+                      height: t("metrics.hit"),
+                      borderRadius: t("metrics.inner_radius"),
+                    }}
+                  >
+                    <div style={glyphColumn}>
+                      <Chevron open={open} />
+                    </div>
+                    <text style={{ ...quiet, ...shrink, whiteSpace: "nowrap", textOverflow: "ellipsis" }}>
+                      {g.summary}
+                    </text>
+                  </button>
+                  <UI.PushButton
+                    label="Keep All"
+                    style={cardControl}
+                    onClick={() => send({ type: "cutKeep", ids: g.cuts.map((c) => c.id) })}
+                  />
+                </div>
+                {open && (
+                  <div role="list" label={`${g.summary}, each`} metadata={{ reveal: true }} style={column}>
+                    {g.cuts.map((c) => (
+                      <CutLine key={c.id} c={c} send={send} local={local} />
+                    ))}
+                  </div>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      )}
+    </div>
+  );
+}
+function CutLine({ c, send, local }: { key?: string; c: ReviewCut; send: Send; local: Local }) {
+  const key = `cut:${c.id}`;
+  const open = local.open[key] ?? false;
+  const label = cutLabel(c);
+  return (
+    <div role="listitem" label={label} style={column}>
+      <button
+        id={`cut-${c.id}`}
+        role="button"
+        label={`${label}${c.reason ? `, ${c.reason}` : ""}`}
+        aria-expanded={open}
+        tabIndex={0}
+        onClick={() => {
+          local.toggle(key, !open);
+          if (!open) send({ type: "cutOpen", id: c.id });
+        }}
+        metadata={{ hoverGroup: true, hoverStyle: { background: t("colors.hover") } }}
+        style={{
+          ...target,
+          ...row,
+          height: t("metrics.hit"),
+          paddingRight: t("metrics.gap"),
+          borderRadius: t("metrics.inner_radius"),
+        }}
+      >
+        <div style={glyphColumn}>
+          <Chevron open={open} />
+        </div>
+        <text style={{ ...quiet, ...shrink, whiteSpace: "nowrap", textOverflow: "ellipsis", color: t("colors.text") }}>
+          {label}
+        </text>
+        <div style={{ flexGrow: 1 }} />
+        <text style={{ ...faint, flexShrink: 0, paddingLeft: t("metrics.gap"), fontVariantNumeric: "tabular-nums" }}>
+          {elapsed(c.time * 1000)}
+        </text>
+      </button>
+      {open && (
+        <div metadata={{ reveal: true }} style={{ ...column, gap: t("metrics.text_padding"), paddingLeft: t("metrics.hit") }}>
+          {c.reason && <text style={{ ...faint, ...shrink }}>{c.reason}</text>}
+          <div style={{ ...row, gap: t("metrics.text_padding") }}>
+            <UI.PushButton
+              label="Before"
+              style={cardControl}
+              onClick={() => send({ type: "cutPlay", id: c.id, side: "before" })}
+            />
+            <UI.PushButton
+              label="After"
+              style={cardControl}
+              onClick={() => send({ type: "cutPlay", id: c.id, side: "after" })}
+            />
+            <div style={{ flexGrow: 1 }} />
+            <UI.PushButton
+              label="Restore"
+              style={cardControl}
+              onClick={() => send({ type: "cutRestore", id: c.id })}
+            />
+            <UI.PushButton
+              label="Keep"
+              style={cardControl}
+              onClick={() => send({ type: "cutKeep", ids: [c.id] })}
+            />
+          </div>
         </div>
       )}
     </div>
@@ -4481,6 +4634,11 @@ export function AgentView({
                   } : undefined}
                 />
               ))}
+            {/* Any agent's cuts, this panel's runs or one connected from
+                outside (an empty thread), wait here for review. */}
+            {!setup && s.runId === null && s.cutReview && s.cutReview.cuts.length > 0 && (
+              <CutReview cuts={s.cutReview.cuts} send={send} local={local} />
+            )}
             {s.stopError && (
               <div
                 role="status"

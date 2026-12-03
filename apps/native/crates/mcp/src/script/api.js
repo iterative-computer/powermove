@@ -166,6 +166,29 @@
     return out;
   };
 
+  // A cut range: [start, end] or { start, end, kind, reason, words, check }.
+  // The options' kind/reason/check describe ranges that carry none.
+  const CUT_KINDS = ["pause", "filler", "retake", "aside", "other"];
+  const noted = (ranges, o) => ranges.map((r, i) => {
+    const n = Array.isArray(r) ? {} : (r ?? {});
+    const [s, e] = Array.isArray(r) ? r : [n.start, n.end];
+    if (typeof s !== "number" || typeof e !== "number") fail(`pm.timeline.cut: range ${i} needs start and end seconds ([start, end] or { start, end, kind, reason }).`);
+    const kind = n.kind ?? o?.kind;
+    if (kind !== undefined && !CUT_KINDS.includes(kind)) fail(`pm.timeline.cut: kind is one of ${CUT_KINDS.join(", ")}; got "${kind}".`);
+    const check = n.check ?? o?.check;
+    const note = {};
+    if (kind !== undefined) note.kind = kind;
+    const reason = n.reason ?? o?.reason;
+    if (reason) note.reason = String(reason);
+    if (n.words !== undefined) note.words = String(n.words);
+    if (check) note.check = check === true ? "unsure" : check;
+    return { s, e, note };
+  });
+  // Transcript words keep a pause (or an undescribed range) to its unspoken
+  // parts; a filler, retake or aside cut takes the words it names.
+  const unspokenNoted = (items, wlist) => items.flatMap((it) =>
+    (it.note.kind && it.note.kind !== "pause" ? [[it.s, it.e]] : unspoken([[it.s, it.e]], wlist)).map(([s, e]) => ({ s, e, note: it.note })));
+
   // Per-session scratchpad backed by host `script.state`.
   const stateCall = (args) => JSON.parse(raw("script.state", JSON.stringify(args)));
   const stateApi = Object.freeze({
@@ -606,10 +629,10 @@
 
     const cutEdit = async (ranges, o) => {
       const fps = call("get_timeline", { limit: 1 }).fps ?? 30;
-      const pieces = unspoken(ranges, o?.words).filter(([s, e]) => e - s >= 1 / fps);
+      const pieces = unspokenNoted(noted(ranges, o), o?.words).filter(({ s, e }) => e - s >= 1 / fps);
       const all = strips().filter((x) => (x.type === "video" || x.type === "audio") && !x.group);
       const byClip = new Map();
-      for (const [s, e] of pieces) {
+      for (const { s, e, note } of pieces) {
         // Split [s, e] across every overlapping clip along the timeline (e.g.
         // cutting 4-6 s across clips 0-5 and 5-10 cuts 4-5 on the first and
         // 5-6 on the second, leaving nothing behind).
@@ -631,18 +654,20 @@
           const segEnd = Math.min(e, chosen.end);
           if (segEnd - pos >= 1 / fps) {
             const entry = byClip.get(chosen.id) ?? { clip: chosen, ranges: [] };
-            entry.ranges.push([pos, segEnd]);
+            entry.ranges.push({ start: pos, end: segEnd, ...note });
             byClip.set(chosen.id, entry);
           }
           pos = segEnd;
         }
       }
       let removed = 0, cuts = 0, duration = call("get_timeline", { limit: 1 }).duration ?? 0;
-      const clips = [], snapped = [], held = [];
+      const clips = [], cutIds = [], snapped = [], held = [];
       for (const { clip, ranges: mine } of [...byClip.values()].sort((a, b) => b.clip.from - a.clip.from)) {
         let r;
         try {
-          r = await pm.timeline.cut(clip.id, mine, o);
+          // Already kept to the unspoken parts above: the clip's cut must
+          // not narrow a filler again.
+          r = await cutClip(clip.id, mine, o, false);
         } catch (error) {
           if (/nothing was cut/i.test(String(error))) continue;
           throw error;
@@ -651,10 +676,22 @@
         cuts += r.cuts;
         duration = r.duration;
         clips.push(...r.clips);
+        cutIds.push(...r.cutIds);
         snapped.push(...r.snapped);
         held.push(...r.held);
       }
-      return { removed, cuts, clips, duration, snapped, held };
+      return { removed, cuts, clips, duration, cutIds, snapped, held };
+    };
+    const cutClip = async (clip, ranges, o, narrow = true) => {
+      const fps = call("get_timeline", { limit: 1 }).fps ?? 30;
+      const items = noted(ranges, o);
+      const keep = (narrow ? unspokenNoted(items, o?.words) : items).filter(({ s, e }) => e - s >= 1 / fps);
+      if (!keep.length) return { removed: 0, cuts: 0, clips: [clip], duration: call("get_timeline", { limit: 1 }).duration ?? 0, cutIds: [], snapped: [], held: [] };
+      const r = video({
+        operation: "cut", layerId: clip, ranges: keep.map(({ s, e }) => [s, e]), notes: keep.map(({ note }) => note),
+        ...(o?.words ? { words: o.words.map((w) => [w.text, w.start, w.end]) } : {}),
+      });
+      return { removed: r.removedSeconds ?? 0, cuts: (r.cut ?? []).length, clips: r.pieceIds ?? [], duration: r.compositionDuration ?? 0, cutIds: r.cutIds ?? [], snapped: r.snapped ?? [], held: r.held ?? [] };
     };
 
     const grade = async (clips, o) => {
@@ -1032,6 +1069,17 @@
         },
         select: async (ids, o) => void call("select_layers", { layerIds: [...ids], ...(o?.add ? { add: true } : {}) }),
       },
+      cuts: {
+        list: async () => (call("get_timeline", { limit: 1, cuts: true }).cuts ?? []).map((c) => ({
+          id: c.id, kind: c.kind, reason: c.reason ?? "", words: c.words ?? "", check: c.check ?? null,
+          time: c.time, length: c.length, source: c.source, media: c.mediaId ?? null, clip: c.layerId, kept: c.state === "kept",
+        })),
+        restore: async (id) => {
+          if (typeof id !== "string" || !id) fail("pm.cuts.restore(id): give a cut id from pm.cuts.list().");
+          const r = video({ operation: "restore_cut", cutId: id });
+          return { restored: r.restored, seconds: r.seconds, at: r.at, clip: r.layerId ?? null, joined: r.joined === true, duration: r.compositionDuration };
+        },
+      },
       timeline: {
         assemble: async (takes, o = {}) => {
           const gap = typeof o.gaps === "number" ? o.gaps : 0;
@@ -1056,11 +1104,7 @@
         split: async (clip, at) => needId(video({ operation: "split", layerId: clip, at }).tailId, "pm.timeline.split"),
         cut: async (clip, ranges, o) => {
           if (Array.isArray(clip)) return cutEdit(clip, ranges);
-          const fps = call("get_timeline", { limit: 1 }).fps ?? 30;
-          const keep = unspoken(ranges, o?.words).filter(([s, e]) => e - s >= 1 / fps);
-          if (!keep.length) return { removed: 0, cuts: 0, clips: [clip], duration: call("get_timeline", { limit: 1 }).duration ?? 0 };
-          const r = video({ operation: "cut", layerId: clip, ranges: keep, ...(o?.words ? { words: o.words.map((w) => [w.text, w.start, w.end]) } : {}) });
-          return { removed: r.removedSeconds ?? 0, cuts: (r.cut ?? []).length, clips: r.pieceIds ?? [], duration: r.compositionDuration ?? 0, snapped: r.snapped ?? [], held: r.held ?? [] };
+          return cutClip(clip, ranges, o);
         },
         trim: async (clip, e) => {
           const s = strips().find((x) => x.id === clip) ?? fail(`No layer "${clip}".`);

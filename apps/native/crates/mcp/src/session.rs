@@ -1570,6 +1570,11 @@ impl McpSession {
                     if let Some(gate) = &gate {
                         let mut with = args.clone();
                         with["ranges"] = gate["ranges"].clone();
+                        // Each gated range keeps its note (kind, reason,
+                        // words) for the cut's record.
+                        if let Some(notes) = crate::cut_review::realign(args, &gate["ranges"]) {
+                            with["notes"] = notes;
+                        }
                         with["words"] = json!([]);
                         cut = Some(with);
                     }

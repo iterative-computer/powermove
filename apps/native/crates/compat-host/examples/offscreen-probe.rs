@@ -901,7 +901,7 @@ fn verify_isolated_stack(
                 ),
                 serde_json::json!([theme, "none", [id, 0]])
             );
-            let ticket = page.capture_png(page.generation()).unwrap();
+            let ticket = host.capture_panel_png(id, rect).unwrap();
             let mut bytes = None;
             until(|| {
                 bytes = ticket.try_take();
@@ -917,6 +917,19 @@ fn verify_isolated_stack(
                 has_fixture_fill(&bytes, fill),
                 "{id}, frame {frame}: foreign or empty pixels"
             );
+            if frame == 0 && row == 0 {
+                let read_ticket = host.read_contribution(id).unwrap();
+                let mut read = None;
+                until(|| {
+                    read = read_ticket.try_take();
+                    read.is_some()
+                });
+                let read = read.unwrap().unwrap();
+                assert!(
+                    read["text"].as_str().is_some_and(|t| !t.is_empty()),
+                    "{id}: read_contribution returned empty text: {read}"
+                );
+            }
         }
         if frame == 6 {
             until(|| {

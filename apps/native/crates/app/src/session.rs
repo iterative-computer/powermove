@@ -323,6 +323,9 @@ pub struct Controller {
     /// Cloud media offered and downloading in this window.
     pub cloud: crate::cloud_media::State,
     pub captions: crate::captions_panel::State,
+    /// A cut heard Before, while it plays (Review Cuts).
+    pub cut_preview: crate::cut_review::Preview,
+    pub transcript: crate::transcript_panel::State,
     pub shader: crate::shader_panel::State,
     pub takes: crate::takes_panel::State,
     pub notes: crate::notes_panel::State,
@@ -726,6 +729,7 @@ impl pm_shell::integration::Integration for Bridge {
                 .or_else(|| crate::perf_panel::panel(v, id, cx))
                 .or_else(|| crate::mixer_panel::panel(v, id, bounds, cx))
                 .or_else(|| crate::captions_panel::panel(v, id, bounds, w, cx))
+                .or_else(|| crate::transcript_panel::panel(v, id, bounds, w, cx))
                 .or_else(|| crate::shader_panel::panel(v, id, bounds, w, cx))
                 .or_else(|| crate::takes_panel::panel(v, id, bounds, cx))
                 .or_else(|| crate::notes_panel::panel(v, id, bounds, w, cx))
@@ -1729,6 +1733,8 @@ impl Controller {
             shell: None,
             cloud: Default::default(),
             captions: Default::default(),
+            cut_preview: Default::default(),
+            transcript: Default::default(),
             shader: Default::default(),
             takes: Default::default(),
             notes: Default::default(),
@@ -5071,6 +5077,14 @@ impl Controller {
                 }
             }
             _ => {}
+        }
+        if let Some(id) = cmd.name.strip_prefix("cutRestore:") {
+            self.cut_action(&serde_json::json!({"type":"cutRestore","id":id}), cx);
+            return true;
+        }
+        if let Some(id) = cmd.name.strip_prefix("cutBefore:") {
+            self.cut_action(&serde_json::json!({"type":"cutPlay","side":"before","id":id}), cx);
+            return true;
         }
         if let Some(id) = cmd.name.strip_prefix("takeRestore:") {
             self.restore_take(id, cx);

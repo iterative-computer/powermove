@@ -76,6 +76,8 @@ mod agent_commands;
 mod agent_speech;
 mod captions_generate;
 mod captions_panel;
+mod cut_review;
+mod transcript_panel;
 #[cfg(test)]
 mod gizmo_tests;
 mod layer_commands;
