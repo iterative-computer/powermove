@@ -305,26 +305,18 @@ pub fn reading(
             });
         }
     }
-    // Every word's edges on its sound again, after the passes above re-timed
-    // some (w246: the aligner's re-hearing ended "comments" at 69.72 while
-    // its "s" sounds to 69.82, and the cut clipped it): an edge in sound
-    // reaches out to where the sound stops, a quiet lead or tail comes off.
-    // Fillers placed on their hum keep it.
+    // Every word's edges out to its own sound, after the passes above
+    // re-timed some (w246: "comments" ended at 69.72 while its "s" sounds to
+    // 69.82, and the cut clipped it). Fillers placed on their hum keep it.
     let by_sound: std::collections::HashSet<usize> = relocated
         .iter()
         .filter_map(|r| r["word"].as_u64().map(|i| i as usize))
         .chain(heard_as.iter().filter_map(|h| h.word))
         .collect();
-    let (settled, _) = p::on_sound(&words, levels, &sound.quiet);
-    let mut resettled = vec![];
-    for (i, (w, s)) in words.iter_mut().zip(settled).enumerate() {
-        if by_sound.contains(&i) || !p::spoken(w) || (w.start == s.start && w.end == s.end) {
-            continue;
-        }
-        resettled.push(json!({"word": i, "text": w.text.trim(), "was": [w.start, w.end], "now": [s.start, s.end]}));
-        w.start = s.start;
-        w.end = s.end;
-    }
+    let resettled: Vec<Value> = p::edges_on_sound(&mut words, levels, &|i| by_sound.contains(&i))
+        .into_iter()
+        .map(|(i, was)| json!({"word": i, "text": words[i].text.trim(), "was": was, "now": [words[i].start, words[i].end]}))
+        .collect();
     let gaps = p::gaps(&words, levels, room, p::GAP_SECONDS);
     let fine = p::gaps(&words, levels, room, 0.15);
     let mut fillers = p::fillers(&words, &fine, levels, &pcm, RATE);
