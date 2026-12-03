@@ -407,7 +407,7 @@ declare namespace pm {
   }
 
   // #topic ui
-  /** The whole editor as data. Every surface (panels, viewer, timeline, toolbar, status bar, menus, keymap, workspace, themes) is an extension: read it, run its commands, place it, change its code (pm.extensions.fork → edit → publish) or add a new one beside it. Workspace, panels, keys, looks and extensions are yours to change; the person's playhead, playback, viewer zoom and selection stay theirs (pm.ui.present acts on them only on their explicit ask). pm.panels.* remain as the raw tools. */
+  /** The whole editor as data. Every surface (panels, viewer, timeline, toolbar, status bar, menus, keymap, workspace, themes) is an extension: read it, run its commands, place it, change its code (pm.extensions.fork → edit → publish) or add a new one beside it. Workspace, panels, keys, looks and extensions are yours to change; the person's playhead, playback, viewer zoom and selection stay theirs (pm.ui.present acts on them only on their explicit ask). Use it to build a panel for a repetitive task, arrange the workspace for the job (colour, edit, audio), add the toolbar button, menu item or key the person asked for, restyle a surface (themes, timeline.chrome), and open the panel that shows them the result. pm.panels.* remain as the raw tools. */
   namespace ui {
     /** Every surface with its id, kind, state, commands and what you can do to it (can.read/act/place/fork/extend), the extension API that reaches it, and notes saying why a capability is missing. */
     function surfaces(): Promise<Surface[]>;
