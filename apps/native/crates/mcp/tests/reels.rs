@@ -1326,6 +1326,8 @@ fn a_gap_whose_sound_holds_no_speech_is_trimmed_as_dead_air() {
     let r = f.script(&json!([]), "return await pm.timeline.tighten(pm.ids.layer(\"clip\"), {});");
     let trimmed = ranges(&r).into_iter().find(|c| c["before"].as_str().is_some_and(|b| b.ends_with("really"))).unwrap_or_else(|| panic!("{r}"));
     assert!(trimmed["reason"].as_str().unwrap().contains("no speech"), "{trimmed}");
+    // Its edges sit in the bed where asked: no quiet is waited for.
+    assert_eq!(trimmed["exact"], true, "{trimmed}");
     assert!(!r["review"].as_array().unwrap().iter().any(|x| x["why"].as_str().unwrap().contains("no word explains")), "{r}");
 }
 

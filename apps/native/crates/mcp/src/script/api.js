@@ -3631,11 +3631,13 @@
         // (w233: a 1.7 s pause holding 0.11 s of voicing stayed in a reel).
         // A gap the read heard again with no words in it (a music bed, b-roll
         // sound, noise: `noSpeech`) holds no speech either: dead air (w248).
-        const noSpeech = L && !asked && gapAfter.get(L.i)?.noSpeech === true;
+        // Its edges sit in that sound, where no word is: cut where asked
+        // (exact), not held for a quiet the bed never has.
+        const noSpeech = !asked && gapAfter.get(L ? L.i : null)?.noSpeech === true;
         if (!asked && gap >= deadAir && voiced >= 0.05 && (voiced < BLIP_SOUND || noSpeech)) {
           plan.push({
             asked: false, kind: "pause", reason: noSpeech ? `${sec(gap)} s with no speech (its ${voiced.toFixed(2)} s of sound read again with no words: music or noise)` : `${sec(gap)} s of dead air holding ${voiced.toFixed(2)} s of sound no word explains (a breath or a "mm")`, words: null, text: "", L, R, leave, ...(pacedWhy ? { paced: pacedWhy } : {}),
-            parts: null, exact: !!o.exact, a: la + leave / 2, b: hi - leave / 2, spanA: [lo, hi], spanB: [lo, hi],
+            parts: null, exact: !!o.exact || noSpeech, a: la + leave / 2, b: hi - leave / 2, spanA: [lo, hi], spanB: [lo, hi],
           });
         } else if (!asked && gap >= deadAir && voiced >= 0.05) {
           review.push({ kind: "pause", reason: "", words: [L.i, L.i], text: "", why: `The ${sec(gap)} s gap after "${L.text}" holds ${voiced.toFixed(2)} s of sound at speaking level that no word explains: words the transcript missed, or a laugh. Listen; cut it by time (pm.timeline.cut) or name it in pauses if it should go.`, edges: [] });
@@ -3670,9 +3672,9 @@
           if (L && R && pb - pa < 0.04) { shorter.push(gap); return; }
           plan.push({
             asked: !!asked,
-            kind: "pause", reason: asked?.reason ?? (asked ? `pause trimmed to ${leave} s` : soundIn(lo, hi) ? `${sec(gap)} s gap holding a sound no word explains (a held um or a breath)` : `${sec(gap)} s of dead air`), words: null, text: "", L, R, leave,
+            kind: "pause", reason: asked?.reason ?? (asked ? `pause trimmed to ${leave} s` : noSpeech ? `${sec(gap)} s with no speech (its sound read again with no words: music or noise)` : soundIn(lo, hi) ? `${sec(gap)} s gap holding a sound no word explains (a held um or a breath)` : `${sec(gap)} s of dead air`), words: null, text: "", L, R, leave,
             ...(pacedWhy ? { paced: pacedWhy } : {}),
-            parts: null, exact: !!(o.exact || asked?.exact),
+            parts: null, exact: !!(o.exact || asked?.exact || noSpeech),
             a: pa, b: pb, spanA: [lo, hi], spanB: [lo, hi],
           });
         } else if (L && R && gap >= 0.15) shorter.push(gap);
