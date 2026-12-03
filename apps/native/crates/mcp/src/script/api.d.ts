@@ -306,7 +306,7 @@ declare namespace pm {
   // #topic look
   /** Frames to look at, as handles: pm.show them to see them. */
   namespace look {
-    /** Render frames of the composition (or the one compositions.with targets) at these times (rendered five at a time). */
+    /** Render frames of the composition (or the one compositions.with targets) at these times (rendered five at a time). Times at or past the end show the last frame once, and its label says so; width is a maximum (default 720), never above the composition's own. */
     function frames(times: readonly Seconds[], options?: { width?: number }): Promise<FrameHandle[]>;
     /** One contact sheet of a clip, an asset or the whole composition. */
     function sheet(of: MediaSource | "composition", options?: { count?: number; columns?: number; start?: Seconds; end?: Seconds }): Promise<FrameHandle>;

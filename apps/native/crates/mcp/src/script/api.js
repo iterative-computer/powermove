@@ -1357,7 +1357,13 @@
             const batch = times.slice(i, i + 5);
             const r = call("render_frames", { times: [...batch], ...(o.width ? { width: o.width } : {}) });
             const at = r.times ?? batch;
-            out.push(...framesOf(r, (j) => ({ label: `frame at ${at[j]} s`, time: at[j] })));
+            // Times past the end show the last frame, which says so.
+            const past = r.pastEnd;
+            const label = (t) =>
+              past && t === past.lastFrame
+                ? `frame at ${t} s (the last frame: ${past.asked.join(", ")} s ${past.asked.length === 1 ? "is" : "are"} past the ${past.duration} s end)`
+                : `frame at ${t} s`;
+            out.push(...framesOf(r, (j) => ({ label: label(at[j]), time: at[j] })));
           }
           return out;
         },
