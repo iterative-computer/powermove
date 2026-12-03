@@ -506,11 +506,16 @@ impl AgentSpeech {
                     .retain(|h| h.key != key);
                 Err(failed(failure, "read the dialogue"))
             }
-            Some(Ok(transcript)) => {
-                crate::dialogue::reading(path, &self.profile, &transcript, language, Arc::default(), None)
-                    .map(Ok)
-                    .map_err(Error::invalid)
-            }
+            Some(Ok(transcript)) => crate::dialogue::reading(
+                path,
+                &self.profile,
+                &transcript,
+                language,
+                Arc::default(),
+                None,
+            )
+            .map(Ok)
+            .map_err(Error::invalid),
         }
     }
     /// `perceive: "dialogue"`: what an asset's (or a clip's) recording holds
