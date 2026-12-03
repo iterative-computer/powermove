@@ -970,13 +970,14 @@
     // and indices as pm.media.understand(…, { dialogue: true }).dialogue.words,
     // pm.media.words(…, { dialogue: true }) and the cut gate. Without a
     // word-timing model, the transcript's words.
-    const dialogueWords = async (asset) => {
+    const dialogueRead = async (asset) => {
       try {
         const d = await settled("transcribe_media", { assetId: asset, perceive: "dialogue" });
-        if (Array.isArray(d.words) && d.words.length) return d.words.map(([text, start, end]) => ({ text, start, end }));
+        if (Array.isArray(d.words) && d.words.length) return { read: true, words: d.words.map(([text, start, end]) => ({ text, start, end })) };
       } catch { /* no word-timing model: the transcript below */ }
-      return (await pm.media.transcribe({ asset })).words;
+      return { read: false, words: (await pm.media.transcribe({ asset })).words };
     };
+    const dialogueWords = async (asset) => (await dialogueRead(asset)).words;
     // The nearest quiet either side of a source moment (within 0.75 s).
     const quietNear = (q, t) => {
       let before = null, after = null;
@@ -1004,10 +1005,16 @@
       }
       const fmt = (x) => Number(x.toFixed(3));
       const sec = (x) => Number(x.toFixed(1));
-      const [heard, measured] = await Promise.all([
-        o.transcript?.words ?? dialogueWords(s.assetId),
+      // With the dialogue read, the app's cut gate measures every edge on
+      // the same words and sound: an edge the levels here can't place goes
+      // to it (it cuts words said in one breath at their dip, crossfaded, or
+      // holds the cut with the quiet either side).
+      const [read, measured] = await Promise.all([
+        dialogueRead(s.assetId).catch(() => ({ read: false, words: null })),
         o.audio === false ? null : measureQuiet(s.assetId, sourceIn - 1, sourceOut + 1),
       ]);
+      const heard = o.transcript?.words ?? read.words ?? fail(`${s.name}'s media has no transcript yet.`);
+      const gated = read.read;
       const q = measured && typeof measured === "object" ? measured : null;
       const audioNote = typeof measured === "string" ? ` The audio could not be measured (${measured}): edges sit on word times and none was checked against the sound.` : "";
       // Word index = position in the transcript's words, as the agent read them.
@@ -1103,20 +1110,22 @@
           const eb = p.R ? snapEdge(q, p.b, ...p.spanB) : { ok: true, at: p.b, quiet: true };
           const measuredAt = { startDb: q.at(p.a), endDb: q.at(p.b), floorDb: q.floor, quietBelowDb: q.thr };
           const item = { kind: p.kind, reason: p.reason, words: p.words, text: p.text, ...(p.parts ? { parts: p.parts } : {}), measured: measuredAt };
-          if (!ea.ok || !eb.ok) {
+          const deferred = gated && (!ea.ok || !eb.ok || (!ea.quiet && !eb.quiet));
+          if (deferred) [a, b] = [ea.ok ? ea.at : p.a, eb.ok ? eb.at : p.b];
+          else if (!ea.ok || !eb.ok) {
             review.push({ ...item, why: `The ${ea.ok ? "end" : "start"} can't leave sound: ${(ea.ok ? eb : ea).why}.`, edges: [...(ea.ok ? [] : [heldEdge("start", p.a)]), ...(eb.ok ? [] : [heldEdge("end", p.b)])] });
             continue;
           }
-          if (!ea.quiet && !eb.quiet) {
+          else if (!ea.quiet && !eb.quiet) {
             review.push({ ...item, why: "Both edges sit in running speech (words said in one breath).", edges: [heldEdge("start", p.a), heldEdge("end", p.b)] });
             continue;
           }
-          [a, b] = [ea.at, eb.at];
+          if (!deferred) [a, b] = [ea.at, eb.at];
           // Off the kept voice, through quiet, toward the air asked for
           // (within the 0.12 s an edge may move).
           const want = Math.min(0.06, (p.L && p.R ? p.leave / 2 : p.leave) - 0.005);
-          if (p.L) for (const lim = Math.min(p.spanA[1], p.a + 0.12); toSpeech(q, a, -1) < want && a + q.step <= lim && q.quiet(a + q.step); ) a += q.step;
-          if (p.R) for (const lim = Math.max(p.spanB[0], p.b - 0.12); toSpeech(q, b, 1) < want && b - q.step >= lim && q.quiet(b - q.step); ) b -= q.step;
+          if (!deferred && p.L) for (const lim = Math.min(p.spanA[1], p.a + 0.12); toSpeech(q, a, -1) < want && a + q.step <= lim && q.quiet(a + q.step); ) a += q.step;
+          if (!deferred && p.R) for (const lim = Math.max(p.spanB[0], p.b - 0.12); toSpeech(q, b, 1) < want && b - q.step >= lim && q.quiet(b - q.step); ) b -= q.step;
         }
         // On the nearest whole frame that stays in quiet (the cut lands on
         // frames; rounding inward would add up to two frames of air).
@@ -1156,7 +1165,10 @@
       const reviewNote = () => (review.length ? ` ${review.length} join${review.length === 1 ? " needs" : "s need"} review (see review).` : "");
       if (!words.length) return { ...base, summary: `${s.name} has no speech, so nothing was tightened.${audioNote}` };
       if (!placed.length) return { ...base, summary: `There was little dead space: nothing was cut.${keptNote}${reviewNote()}${audioNote}` };
-      const compWords = words.filter((w) => !cutAt.has(w.i)).map((w) => [w.text, toComp(w.start), toComp(w.end)]);
+      // Every word, the cut ones too: the gate sees where a filler runs
+      // into the next word (the cut's own words don't hold its edges off:
+      // its ranges take them).
+      const compWords = words.map((w) => [w.text, toComp(w.start), toComp(w.end)]);
       // Each cut is recorded with its kind and reason for the person's review.
       const r = video({
         operation: "cut", layerId: clipId, ranges: placed.map((p) => [toComp(p.a), toComp(p.b)]), words: compWords,
