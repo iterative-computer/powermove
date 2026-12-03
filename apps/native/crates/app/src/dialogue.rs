@@ -18,7 +18,7 @@ use std::{
 };
 
 /// Bump when what a reading holds or how it is measured changes.
-const VERSION: u32 = 11;
+const VERSION: u32 = 12;
 const RATE: f64 = 16000.;
 /// At most this many stretches are read again per file.
 const MOST_HOLES: usize = 200;
@@ -225,6 +225,42 @@ pub fn reading(
     }
     words.extend(recovered.iter().cloned());
     words.sort_by(|a, b| a.start.total_cmp(&b.start));
+    // The short-word recovery pass (w242: "I interview" read "INEV", "money
+    // can't" read "money can"): a word that looks misheard, or one whose
+    // "n't" a speech model drops, read again on its own sound by the
+    // aligner (a contraction whose n't is there; the aligner's own decode
+    // where it fits the sound far better).
+    let mut reheard: Vec<Value> = vec![];
+    if transcript.timing == "word"
+        && let Some(aligner) = transcription::word_aligner()
+    {
+        let mut out: Vec<Word> = Vec::with_capacity(words.len());
+        for i in 0..words.len() {
+            let w = &words[i];
+            let next = words.get(i + 1).map_or(f64::INFINITY, |n| n.start);
+            let prev = if i > 0 { words[i - 1].end } else { 0. };
+            if !pm_transcribe::align::worth_rehearing(w, next - w.end) {
+                out.push(w.clone());
+                continue;
+            }
+            let (a, b) = ((w.start - 0.08).max(prev).max(0.), (w.end + 0.3).min(next));
+            let (x, y) = ((a * RATE).round() as usize, ((b * RATE).round() as usize).min(pcm.len()));
+            let local = Word { start: w.start - a, end: w.end - a, ..w.clone() };
+            let again = (y > x + 400)
+                .then(|| aligner.emissions(&pcm[x..y]))
+                .and_then(|em| pm_transcribe::align::rehear(&em, &local));
+            match again {
+                Some(r) => {
+                    let now: Vec<Word> = r.words.into_iter().map(|n| Word { start: (n.start + a).max(prev), end: (n.end + a).min(next), ..n }).collect();
+                    reheard.push(json!({"was": w.text.trim(), "now": now.iter().map(|n| n.text.trim()).collect::<Vec<_>>().join(" "),
+                        "start": w.start, "end": w.end, "why": r.why}));
+                    out.extend(now);
+                }
+                None => out.push(w.clone()),
+            }
+        }
+        words = out;
+    }
     // A word the aligner timed implausibly short, re-timed from the sound (w231).
     let lengthened: Vec<Value> = p::lengthen_short(&mut words, levels)
         .into_iter()
@@ -267,6 +303,8 @@ pub fn reading(
         // read (cut edges there say so).
         "overlapped": speakers.overlapped.iter().enumerate().filter(|(_, o)| **o).map(|(i, _)| i).collect::<Vec<_>>(),
         "recoveredWords": recovered.len(),
+        // Words read again on their own sound (the recovery pass): was, now, why.
+        "reheard": reheard,
         "wordsOnSound": on_sound,
         "lengthened": lengthened,
         "gaps": gaps,

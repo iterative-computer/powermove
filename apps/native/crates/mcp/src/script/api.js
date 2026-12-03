@@ -2488,7 +2488,7 @@
       }
       const out = {
         asset, words: tuples, lines,
-        room: d.room ?? null, speakers: voices, recoveredWords: d.recoveredWords ?? 0, ...((d.overlapped ?? []).length ? { overlapped: d.overlapped } : {}),
+        room: d.room ?? null, speakers: voices, recoveredWords: d.recoveredWords ?? 0, ...((d.reheard ?? []).length ? { reheard: d.reheard } : {}), ...((d.overlapped ?? []).length ? { overlapped: d.overlapped } : {}),
         // [afterWord, beforeWord, start, end, says]: quiet, or seconds of unexplained sound.
         gaps: (d.gaps ?? []).map((g) => [g.afterWord, g.beforeWord, c2(g.start), c2(g.end), g.quiet ? "quiet" : `sound ${c2((g.sound ?? []).reduce((n, [x, y]) => n + y - x, 0))} s`]),
         // [word (null: heard, no word), text, start, end, by]
