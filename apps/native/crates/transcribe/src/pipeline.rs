@@ -554,6 +554,32 @@ pub fn transcribe(
     cancel: &std::sync::atomic::AtomicBool,
     progress: &mut dyn FnMut(f64),
 ) -> Result<Heard, Failure> {
+    transcribe_aligned(recognizer, audio, span, seconds, timing, lag, None, cancel, progress)
+}
+/// Re-times one window's words (seconds from `samples[0]`) on its sound:
+/// [`crate::align::Aligner`] in the app, a stand-in in tests.
+pub trait Refine {
+    fn refine(&self, samples: &[f32], words: &mut [Word]);
+}
+impl Refine for crate::align::Aligner {
+    fn refine(&self, samples: &[f32], words: &mut [Word]) {
+        crate::align::Aligner::refine(self, samples, words);
+    }
+}
+/// [`transcribe`] with each window's words re-timed by `refine` before the
+/// windows are joined, so every model's words land on their sound.
+#[allow(clippy::too_many_arguments)]
+pub fn transcribe_aligned(
+    recognizer: &mut dyn Recognizer,
+    audio: &mut dyn Audio,
+    span: Span,
+    seconds: Option<f64>,
+    timing: Timing,
+    lag: Option<[f64; 3]>,
+    refine: Option<&dyn Refine>,
+    cancel: &std::sync::atomic::AtomicBool,
+    progress: &mut dyn FnMut(f64),
+) -> Result<Heard, Failure> {
     use std::sync::atomic::Ordering;
     let offset = span.start;
     let mut chunker = Chunker::new(chunking_for(timing));
@@ -587,6 +613,20 @@ pub fn transcribe(
             },
             lag,
         );
+        let heard = match refine {
+            Some(refine) if !heard.is_empty() => {
+                let mut local: Vec<Word> = heard
+                    .into_iter()
+                    .map(|w| Word { start: w.start - start, end: w.end - start, ..w })
+                    .collect();
+                refine.refine(&window.samples, &mut local);
+                local
+                    .into_iter()
+                    .map(|w| Word { start: round(w.start + start), end: round(w.end + start), ..w })
+                    .collect()
+            }
+            _ => heard,
+        };
         let owned = if timing == Timing::Word {
             let from = if window.own_from > 0. {
                 window.own_from
@@ -909,6 +949,43 @@ mod tests {
                 }],
             })
         }
+    }
+    /// Moves every word to the first loud sample of the window it gets.
+    struct Loudest;
+    impl Refine for Loudest {
+        fn refine(&self, samples: &[f32], words: &mut [Word]) {
+            let at = samples.iter().position(|v| v.abs() > 0.3).unwrap() as f64 / 16_000.;
+            for w in words {
+                (w.start, w.end) = (at, at + 0.1);
+            }
+        }
+    }
+    #[test]
+    fn refined_words_keep_window_and_span_offsets() {
+        let mut audio: Vec<f32> = vec![0.; samples(60.)];
+        for at in [2., 31., 50.] {
+            for v in &mut audio[samples(at)..samples(at + 0.3)] {
+                *v = 0.4;
+            }
+        }
+        let blocks = audio.chunks(16_000).map(<[f32]>::to_vec).collect();
+        // Decoding starts 2 s into the source.
+        let span = padded_span(Some(3.), None);
+        let heard = transcribe_aligned(
+            &mut Echo(0),
+            &mut Blocks(blocks),
+            span,
+            None,
+            Timing::None,
+            None,
+            Some(&Loudest),
+            &std::sync::atomic::AtomicBool::new(false),
+            &mut |_| {},
+        )
+        .unwrap();
+        let starts: Vec<f64> = heard.segments.iter().flat_map(|s| &s.words).map(|w| w.start).collect();
+        // Bursts at 2, 31 and 50 s of decoded audio are 4, 33 and 52 s of source.
+        assert_eq!(starts, vec![4., 33., 52.]);
     }
     #[test]
     fn a_job_keeps_the_requested_span_and_reports_progress() {

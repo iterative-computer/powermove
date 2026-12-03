@@ -5,6 +5,8 @@
 //!
 //!   cargo run -p pm-transcribe --release --example bakeoff -- \
 //!     <runtime dir> <model.gguf> <audio.wav> <word|segment|none> [onset,inner,end]
+//!
+//! With `PM_ALIGNER=<model.safetensors>` each window's words are re-timed by the aligner.
 use pm_transcribe::pipeline::{self, Audio, Recognizer, Timing};
 use pm_transcribe::runtime::{Model, RunResult, Runtime};
 use std::{path::PathBuf, sync::atomic::AtomicBool, time::Instant};
@@ -54,16 +56,19 @@ fn main() {
         let v: Vec<f64> = s.split(',').map(|x| x.parse().unwrap()).collect();
         [v[0], v[1], v[2]]
     });
+    let aligner = std::env::var_os("PM_ALIGNER")
+        .map(|p| pm_transcribe::align::Aligner::load(p.as_ref()).expect("aligner"));
     let mut engine = Engine(&mut model, AtomicBool::new(false));
     let mut audio = Wav { samples, at: 0 };
     let started = Instant::now();
-    let heard = pipeline::transcribe(
+    let heard = pipeline::transcribe_aligned(
         &mut engine,
         &mut audio,
         pipeline::padded_span(None, None),
         Some(seconds),
         timing,
         lag,
+        aligner.as_ref().map(|a| a as &dyn pipeline::Refine),
         &AtomicBool::new(false),
         &mut |_| {},
     )
