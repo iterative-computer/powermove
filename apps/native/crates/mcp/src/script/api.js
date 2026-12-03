@@ -195,6 +195,8 @@
   // Built-ins that ship their source as an extension (fork_builtin_extension).
   // Settings ships source too but is reserved for Powermove.
   const UI_FORKS = ["timeline", "inspector", "layer-effects", "viewer", "assets", "fxbrowser", "color", "easing", "agent", "export"];
+  // Native panels with no shipped extension source (pm_shell::layout::PANELS less the forkable ones).
+  const UI_NATIVE = ["gradient-controls", "takes", "shader", "perf", "notes", "scopes", "mixer", "captions", "transcript", "workspaces"];
   // The v4 extension API (api/v4/builtin.ts) that reaches each surface without forking it.
   const UI_EXTEND = {
     timeline: "timeline.chrome({ rowHeight, clipRadius, gutterWidth, rulerHeight, keyframeSize }), timeline.paint(clips => shapes) for clip colour and marks, slots timeline.toolbar|header|top|bottom|footer, menus timeline:context",
@@ -234,7 +236,7 @@
     ["statusBar", "statusBar", "Status bar", { read: true, act: false, place: false, fork: false, extend: true }, ["Native chrome: statusBar.contribute / statusBar.modify in an extension."]],
     ["themes", "themes", "Themes and looks", { read: true, act: false, place: false, fork: false, extend: true }, ["A look is an extension: themes.register + themes.activate (reversible on disable); timeline.chrome for timeline geometry."]],
     ["settings", "settings", "Settings", { read: true, act: true, place: false, fork: false, extend: false }, ["Reserved for Powermove: read it as data; the keymap is its writable part (pm.ui.bind). Other settings are the person's to change."]],
-    ["extensions", "extensions", "Extensions", { read: true, act: true, place: false, fork: true, extend: true }, []],
+    ["extensions", "extensions", "Extensions", { read: true, act: true, place: false, fork: true, extend: true }, ["Not a panel itself: place the panels an extension adds by their ids; the Store panel places like any other."]],
   ];
   const uiCommands = (call) => (call("list_commands", {}).commands ?? []);
   const uiNorm = (k) => String(k).toLowerCase().replace(/\s+/g, "");
@@ -1569,9 +1571,9 @@
             const settings = p.id === "settings";
             const notes = [];
             if (settings) notes.push("Settings is reserved for Powermove: it can't be forked, replaced or placed by an agent.");
-            else if (!fork) notes.push(p.id.includes(".") || p.id.includes("-")
-              ? "An extension panel: change it by editing its extension in the staging folder and publishing it (built-in panels fork; extensions are already yours to edit)."
-              : "A native panel with no shipped extension source: build a replacement panel beside it, or extend it through its slots.");
+            else if (!fork) notes.push(UI_NATIVE.includes(p.id)
+              ? "A native panel with no shipped extension source: build a replacement panel beside it, or extend it through its slots and header."
+              : "An extension panel: change it by editing its extension in the staging folder and publishing it (built-in panels fork; extensions are already yours to edit).");
             return {
               id: p.id, kind: "panel", title: p.title ?? p.id,
               state: where ? (where.collapsed ? "collapsed" : "shown") : "closed",
