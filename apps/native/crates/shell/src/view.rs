@@ -4150,7 +4150,8 @@ impl Editor {
                 }
             })
             .on_key_down(cx.listener(|this, e: &KeyDownEvent, window, cx| {
-                if let Some(target) = this.mounted_input_focus.borrow().clone()
+                let focused_target = this.mounted_input_focus.borrow().clone();
+                if let Some(target) = focused_target
                     && !e.keystroke.modifiers.platform
                     && !e.keystroke.modifiers.control
                     && !e.keystroke.modifiers.function

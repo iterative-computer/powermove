@@ -177,6 +177,37 @@ impl Connection {
         self.session.dispatch(name, args)
     }
 }
+/// Resolves the recovery target for `name` using the exact same project routing
+/// that `McpSession::dispatch` uses, so an ignored `projectId` argument can
+/// never bypass a recovering key window.
+/// - `None`: tool never touches a recovering project (`list_projects`, Store reads,
+///   `create_project`, `manage_project(list|create)`).
+/// - `Some(Some(project_id))`: check whether `project_id` is recovering.
+/// - `Some(None)`: check whether the active target window itself is recovering.
+fn recovery_target<'a>(
+    name: &str,
+    args: &'a Value,
+    active_project: Option<&'a str>,
+) -> Option<Option<&'a str>> {
+    match name {
+        "list_projects" | "store_search" | "store_extension" | "store_source" | "create_project" => {
+            None
+        }
+        "open_project" => Some(args.get("projectId").and_then(Value::as_str)),
+        "manage_project" => match args.get("operation").and_then(Value::as_str) {
+            Some("list" | "create") => None,
+            _ => Some(
+                args.get("projectId")
+                    .and_then(Value::as_str)
+                    .or(active_project),
+            ),
+        },
+        // `start_session` and all session-bound tools ignore `args["projectId"]`:
+        // they route strictly to the pinned active project or active target window.
+        _ => Some(active_project),
+    }
+}
+
 /// UI open/close and session-changing MCP requests take the exclusive
 /// fence; inspection, capture, panel, and render tools take a shared fence
 /// so parallel agent calls and subagents never reject each other with
@@ -208,39 +239,16 @@ fn admit_for(
         "manage_project",
         "save_project",
     ];
-    // Per-project/per-window recovery guard: keep the recovering project
-    // strictly fenced while allowing independent open editor windows and
-    // disposable projects to continue working.
-    if !matches!(
-        name,
-        "list_projects" | "store_search" | "store_extension" | "store_source"
-    ) {
-        let explicit_project = args.get("projectId").and_then(Value::as_str);
-        let check_project = match name {
-            "open_project" => explicit_project,
-            "create_project" => None,
-            "manage_project" => {
-                let op = args.get("operation").and_then(Value::as_str);
-                if matches!(op, Some("list" | "create")) {
-                    None
-                } else {
-                    explicit_project.or(active_project)
-                }
-            }
-            _ => explicit_project.or(active_project),
-        };
-        let skip_default_window_check = name == "create_project"
-            || (name == "manage_project"
-                && matches!(
-                    args.get("operation").and_then(Value::as_str),
-                    Some("list" | "create")
-                ));
-        if !skip_default_window_check
-            && let Some(err) = host.recovering_error_for(check_project)
+    let target = recovery_target(name, args, active_project);
+    let check_recovery = || -> Result<()> {
+        if let Some(project) = target
+            && let Some(err) = host.recovering_error_for(project)
         {
             return Err(err);
         }
-    }
+        Ok(())
+    };
+    check_recovery()?;
     let acquire = || {
         if EXCLUSIVE.contains(&name) {
             host.try_operation()
@@ -259,6 +267,7 @@ fn admit_for(
             if host.closing.load(Ordering::Acquire) || host.is_awaiting_recovery() {
                 break;
             }
+            check_recovery()?;
             std::thread::sleep(std::time::Duration::from_millis(25));
             if let Some(op) = acquire() {
                 acquired = Some(op);
@@ -269,6 +278,9 @@ fn admit_for(
     } else {
         Some(acquire().ok_or_else(|| host.fenced())?)
     };
+    // Re-check after acquiring the fence to close any TOCTOU window where the
+    // target project entered recovery while this caller waited for `Operation`.
+    check_recovery()?;
     if host.closing.load(Ordering::Acquire) {
         return Err(Error::conflict(
             "The app is closing. Finish or cancel the close first.",
@@ -292,7 +304,7 @@ impl ToolConnection for Connection {
             let host = self.host.clone();
             return Ok(self.session.call_script_with(&args, |session, name, args| {
                 let _operation =
-                    admit_for(&host, name, args, session.active_project(), true)?;
+                    admit_for(&host, name, &args, session.active_project(), true)?;
                 session.script_call(name, args)
             }));
         }

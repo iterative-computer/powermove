@@ -777,11 +777,15 @@ fn independent_window_stays_usable_while_another_window_awaits_recovery() {
         "Effect + Logo Panel — Cut".into(),
     );
 
-    // 1. When Window 1 (the recovering window) is active, default start_session is refused.
+    // 1. When Window 1 (the recovering window) is active, default start_session
+    //    is refused — even if an ignored `projectId` is smuggled in args.
     f.host.activate_window(1);
     let mut c_a = f.connection();
     let refused_active = c_a
-        .dispatch("start_session", &json!({"prompt": "blocked"}))
+        .dispatch(
+            "start_session",
+            &json!({"prompt": "blocked", "projectId": "unrelated"}),
+        )
         .unwrap_err();
     assert_eq!(refused_active.code, "revision_conflict");
     assert!(
@@ -792,7 +796,7 @@ fn independent_window_stays_usable_while_another_window_awaits_recovery() {
         refused_active.message
     );
 
-    // 2. Attempting to open the recovering project explicitly is ALWAYS refused.
+    // 2. Attempting to open or manage the recovering project explicitly is ALWAYS refused.
     let refused_open = c_a
         .dispatch("open_project", &json!({"projectId": "recovering-ae"}))
         .unwrap_err();
@@ -804,15 +808,55 @@ fn independent_window_stays_usable_while_another_window_awaits_recovery() {
         "{}",
         refused_open.message
     );
+    let refused_manage = c_a
+        .dispatch(
+            "manage_project",
+            &json!({"operation": "trash", "projectId": "recovering-ae"}),
+        )
+        .unwrap_err();
+    assert_eq!(refused_manage.code, "revision_conflict");
 
-    // 3. Independent Window 2 (unrelated open project) starts a session and reads state cleanly.
+    // 3. Re-checking across fence acquisition catches a project entering recovery while waiting.
+    {
+        let held = f.host.try_operation().unwrap();
+        let host_clone = f.host.clone();
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(40));
+            host_clone.mark_window_recovering(
+                1,
+                Some("entered-while-waiting".into()),
+                "Late Recovery".into(),
+            );
+            drop(held);
+        });
+        let err = super::admit_for(
+            &f.host,
+            "open_project",
+            &json!({"projectId": "entered-while-waiting"}),
+            None,
+            true,
+        )
+        .err()
+        .expect("must reject project that entered recovery during fence wait");
+        releaser.join().unwrap();
+        assert_eq!(err.code, "revision_conflict");
+        assert!(err.message.contains("Late Recovery"), "{}", err.message);
+        // Restore Window 1's original recovering project marker.
+        f.host.mark_window_recovering(
+            1,
+            Some("recovering-ae".into()),
+            "Effect + Logo Panel — Cut".into(),
+        );
+    }
+
+    // 4. Independent Window 2 (unrelated open project) starts a session and reads state cleanly.
     f.host.activate_window(2);
     let mut c_b = f.connection();
     start(&mut c_b);
     c_b.dispatch("get_project_state", &json!({"indexOnly": true}))
         .unwrap();
 
-    // 4. Clearing Window 1's recovery restores normal behavior.
+    // 5. Clearing Window 1's recovery restores normal behavior.
     f.host.clear_window_recovering(1);
     assert!(f.host.recovering_error_for(Some("recovering-ae")).is_none());
 }

@@ -151,7 +151,7 @@ fn controls_styling_liquid_glass_presets_mount_and_reset_via_script() {
     // 2. Style toolbar.tools flat/square + verify wants_flat_native_replacement().
     let (ok, tools_body) = run_script(
         &mut session,
-        r#"
+        r##"
         await pm.controls.set("toolbar.tools", {
             material: "flat",
             shape: "square",
@@ -163,18 +163,18 @@ fn controls_styling_liquid_glass_presets_mount_and_reset_via_script() {
             shadow: false,
         });
         return await pm.controls.get("toolbar.tools");
-        "#,
+        "##,
     );
     assert!(ok, "{tools_body}");
     let resolved_val = tools_body["value"]["resolved"].clone();
     assert_eq!(resolved_val["hasOverride"], json!(true));
     assert_eq!(resolved_val["material"], json!("flat"));
     assert_eq!(resolved_val["shape"], json!("square"));
-    assert_eq!(resolved_val["radius"], json!(2.0));
+    assert_eq!(resolved_val["radius"].as_f64(), Some(2.0));
     assert_eq!(resolved_val["fill"], json!("#232323"));
     assert_eq!(resolved_val["activeFill"], json!("#2D8CEB"));
     assert_eq!(resolved_val["borderColor"], json!("#383838"));
-    assert_eq!(resolved_val["borderWidth"], json!(1.0));
+    assert_eq!(resolved_val["borderWidth"].as_f64(), Some(1.0));
     assert_eq!(resolved_val["shadow"], json!(false));
     let resolved_typed: ResolvedControlStyle = serde_json::from_value(resolved_val).unwrap();
     assert!(resolved_typed.wants_flat_native_replacement());
@@ -182,7 +182,7 @@ fn controls_styling_liquid_glass_presets_mount_and_reset_via_script() {
     // 3. Style glass.popover solid + setMany + presets.
     let (ok, batch_body) = run_script(
         &mut session,
-        r#"
+        r##"
         const pop = await pm.controls.set("glass.popover", {
             material: "solid",
             shape: "square",
@@ -194,7 +194,7 @@ fn controls_styling_liquid_glass_presets_mount_and_reset_via_script() {
             "surface:inspector": { paddingX: 8 },
         });
         return { pop, many };
-        "#,
+        "##,
     );
     assert!(ok, "{batch_body}");
     assert_eq!(
@@ -206,20 +206,20 @@ fn controls_styling_liquid_glass_presets_mount_and_reset_via_script() {
         json!("#2F2F2F")
     );
     assert_eq!(
-        batch_body["value"]["many"]["surfaces"]["inspector"]["paddingX"],
-        json!(8.0)
+        batch_body["value"]["many"]["surfaces"]["inspector"]["paddingX"].as_f64(),
+        Some(8.0)
     );
 
     let (ok, presets_body) = run_script(
         &mut session,
-        r#"
+        r##"
         await pm.controls.preset("after-effects");
         const aeTools = await pm.controls.get("toolbar.tools");
         const aeSettings = await pm.controls.get("toolbar.settings");
         await pm.controls.preset("liquid-glass");
         const lgPopover = await pm.controls.get("glass.popover");
         return { aeTools, aeSettings, lgPopover };
-        "#,
+        "##,
     );
     assert!(ok, "{presets_body}");
     assert_eq!(
@@ -250,7 +250,7 @@ fn controls_styling_liquid_glass_presets_mount_and_reset_via_script() {
     // 4. Mount sanctioned UI component tree, unmount, and reset.
     let (ok, mount_body) = run_script(
         &mut session,
-        r#"
+        r##"
         const mounted = await pm.controls.mount(
             "toolbar.tools",
             {
@@ -273,7 +273,7 @@ fn controls_styling_liquid_glass_presets_mount_and_reset_via_script() {
         await pm.controls.reset("toolbar.tools");
         const afterResetAll = await pm.controls.reset();
         return { mounted, unmounted, afterUnmount, afterResetAll };
-        "#,
+        "##,
     );
     assert!(ok, "{mount_body}");
     assert_eq!(
@@ -306,27 +306,27 @@ fn settings_system_and_security_targets_are_rejected_and_leave_state_unmodified(
     // Seed baseline non-protected customization first.
     let (ok, baseline_body) = run_script(
         &mut session,
-        r#"
+        r##"
         await pm.controls.set("toolbar.tools", { material: "flat", shape: "square", radius: 2, fill: "#232323" });
         return await pm.controls.get();
-        "#,
+        "##,
     );
     assert!(ok, "{baseline_body}");
     let baseline = baseline_body["value"].clone();
 
     let rejected_scripts = [
-        r#"return await pm.controls.set("toolbar.settings", { material: "flat", hidden: true });"#,
-        r#"return await pm.controls.set("settings.general", { material: "flat" });"#,
-        r#"return await pm.controls.set("surface:settings", { fill: "#000000" });"#,
-        r#"return await pm.controls.mount("toolbar.settings", { id: "hijack", kind: "button", label: "Fake" });"#,
-        r#"return await pm.controls.mount("settings", { id: "hijack", kind: "button", label: "Fake" });"#,
-        r#"return await pm.controls.mount("toolbar.afterAdd", { id: "hijack", kind: "button", label: "Fake", command: "openSettings" });"#,
-        r#"return await pm.controls.mount("toolbar.ext", { id: "hijack2", kind: "button", label: "Prefs", command: "settings.open" });"#,
-        r#"return await pm.controls.set("system.trafficLights", { hidden: true });"#,
-        r#"return await pm.controls.set("auth.signIn", { hidden: true });"#,
-        r#"return await pm.controls.set("security.consent", { disabled: true });"#,
-        r#"return await pm.controls.unmount("toolbar.settings");"#,
-        r#"return await pm.controls.reset("toolbar.settings");"#,
+        r##"return await pm.controls.set("toolbar.settings", { material: "flat", hidden: true });"##,
+        r##"return await pm.controls.set("settings.general", { material: "flat" });"##,
+        r##"return await pm.controls.set("surface:settings", { fill: "#000000" });"##,
+        r##"return await pm.controls.mount("toolbar.settings", { id: "hijack", kind: "button", label: "Fake" });"##,
+        r##"return await pm.controls.mount("settings", { id: "hijack", kind: "button", label: "Fake" });"##,
+        r##"return await pm.controls.mount("toolbar.afterAdd", { id: "hijack", kind: "button", label: "Fake", command: "openSettings" });"##,
+        r##"return await pm.controls.mount("toolbar.ext", { id: "hijack2", kind: "button", label: "Prefs", command: "settings.open" });"##,
+        r##"return await pm.controls.set("system.trafficLights", { hidden: true });"##,
+        r##"return await pm.controls.set("auth.signIn", { hidden: true });"##,
+        r##"return await pm.controls.set("security.consent", { disabled: true });"##,
+        r##"return await pm.controls.unmount("toolbar.settings");"##,
+        r##"return await pm.controls.reset("toolbar.settings");"##,
     ];
 
     for script in rejected_scripts {
@@ -348,10 +348,10 @@ fn atomic_set_many_script_rollback_and_editor_access_gating() {
 
     let (ok, seed_body) = run_script(
         &mut session,
-        r#"
+        r##"
         await pm.controls.set("toolbar.tools", { material: "flat", radius: 2 });
         return await pm.controls.get();
-        "#,
+        "##,
     );
     assert!(ok, "{seed_body}");
     let baseline = seed_body["value"].clone();
@@ -359,18 +359,18 @@ fn atomic_set_many_script_rollback_and_editor_access_gating() {
     // Atomic setMany: one valid target + toolbar.settings fails and leaves valid target untouched.
     let (ok, batch_err) = run_script(
         &mut session,
-        r#"
+        r##"
         return await pm.controls.setMany({
             "toolbar.export": { fill: "#2D8CEB" },
             "toolbar.settings": { hidden: true },
         });
-        "#,
+        "##,
     );
     assert!(!ok, "setMany with toolbar.settings must fail: {batch_err}");
 
     let (ok, check_batch) = run_script(
         &mut session,
-        r#"return { full: await pm.controls.get(), exportCtrl: await pm.controls.get("toolbar.export") };"#,
+        r##"return { full: await pm.controls.get(), exportCtrl: await pm.controls.get("toolbar.export") };"##,
     );
     assert!(ok, "{check_batch}");
     assert_eq!(check_batch["value"]["full"], baseline);
@@ -382,11 +382,11 @@ fn atomic_set_many_script_rollback_and_editor_access_gating() {
     // Script rollback: mutate via preset + mount, then throw -> rolls back completely.
     let (ok, throw_body) = run_script(
         &mut session,
-        r#"
+        r##"
         await pm.controls.preset("after-effects");
         await pm.controls.mount("toolbar.ext", { id: "temp", kind: "button", label: "Temp" });
         throw new Error("boom");
-        "#,
+        "##,
     );
     assert!(!ok);
     assert_eq!(throw_body["rolledBack"], json!(true), "{throw_body}");
@@ -398,7 +398,7 @@ fn atomic_set_many_script_rollback_and_editor_access_gating() {
     // pm.change sub-transaction rollback inside a caught block leaves outer script intact.
     let (ok, change_body) = run_script(
         &mut session,
-        r#"
+        r##"
         try {
             await pm.change("Controls sub-tx", async () => {
                 await pm.controls.preset("liquid-glass");
@@ -406,7 +406,7 @@ fn atomic_set_many_script_rollback_and_editor_access_gating() {
             });
         } catch (_) {}
         return await pm.controls.get();
-        "#,
+        "##,
     );
     assert!(ok, "{change_body}");
     assert_eq!(change_body["value"], baseline);
@@ -415,22 +415,22 @@ fn atomic_set_many_script_rollback_and_editor_access_gating() {
     let (_edir, mut editor_session) = new_internal_editor_session();
     let (ok, ro_body) = run_script(
         &mut editor_session,
-        r#"
+        r##"
         const inv = await pm.controls.inventory();
         const st = await pm.controls.get("toolbar.tools");
         return { count: inv.controls.length, protected: st.protected };
-        "#,
+        "##,
     );
     assert!(ok, "read-only controls access should succeed: {ro_body}");
     assert!(ro_body["value"]["count"].as_u64().unwrap() >= 50);
 
     for mutating_script in [
-        r#"return await pm.controls.set("toolbar.tools", { material: "flat" });"#,
-        r#"return await pm.controls.setMany({ "toolbar.tools": { material: "flat" } });"#,
-        r#"return await pm.controls.preset("after-effects");"#,
-        r#"return await pm.controls.mount("toolbar.ext", { id: "x", kind: "button", label: "X" });"#,
-        r#"return await pm.controls.unmount("toolbar.ext");"#,
-        r#"return await pm.controls.reset();"#,
+        r##"return await pm.controls.set("toolbar.tools", { material: "flat" });"##,
+        r##"return await pm.controls.setMany({ "toolbar.tools": { material: "flat" } });"##,
+        r##"return await pm.controls.preset("after-effects");"##,
+        r##"return await pm.controls.mount("toolbar.ext", { id: "x", kind: "button", label: "X" });"##,
+        r##"return await pm.controls.unmount("toolbar.ext");"##,
+        r##"return await pm.controls.reset();"##,
     ] {
         let (ok, body) = run_script(&mut editor_session, mutating_script);
         assert!(
@@ -446,16 +446,16 @@ fn controls_validation_rejects_invalid_inputs_cleanly() {
 
     let invalid_scripts = [
         // Runtime invalid hex & typecheck-caught invalid color string
-        r#"return await pm.controls.set("toolbar.tools", { fill: "#12345" });"#,
-        r#"return await pm.controls.set("toolbar.tools", { fill: "notacolor" });"#,
-        r#"return await pm.controls.set("toolbar.tools", { fill: "notacolor" as unknown as Color });"#,
+        r##"return await pm.controls.set("toolbar.tools", { fill: "#12345" });"##,
+        r##"return await pm.controls.set("toolbar.tools", { fill: "notacolor" });"##,
+        r##"return await pm.controls.set("toolbar.tools", { fill: "notacolor" as unknown as Color });"##,
         // Invalid radius
-        r#"return await pm.controls.set("toolbar.tools", { radius: 999 });"#,
+        r##"return await pm.controls.set("toolbar.tools", { radius: 999 });"##,
         // Clickjacking opacity = 0.0
-        r#"return await pm.controls.set("toolbar.tools", { opacity: 0.0 });"#,
+        r##"return await pm.controls.set("toolbar.tools", { opacity: 0.0 });"##,
         // Unknown style key (caught at typecheck and runtime)
-        r#"return await pm.controls.set("toolbar.tools", { unknownStyleKey: 1 });"#,
-        r#"return await pm.controls.set("toolbar.tools", { unknownStyleKey: 1 } as unknown as ControlStylePatch);"#,
+        r##"return await pm.controls.set("toolbar.tools", { unknownStyleKey: 1 });"##,
+        r##"return await pm.controls.set("toolbar.tools", { unknownStyleKey: 1 } as unknown as ControlStylePatch);"##,
     ];
 
     for script in invalid_scripts {
