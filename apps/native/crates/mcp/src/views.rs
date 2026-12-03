@@ -140,6 +140,45 @@ pub(crate) fn session_summary(view: &crate::automation::ProjectView) -> Result<V
     }))
 }
 
+/// The open composition's id and name (a project without compositions is
+/// its own).
+pub fn open_composition(host: &Automation, id: &str) -> Result<(String, String)> {
+    let view = host.original_view(id)?;
+    let root = view
+        .snapshot
+        .root()
+        .ok_or_else(|| Error::invalid("Missing document"))?;
+    let text = |node: Option<&pm_model::Node>| {
+        node.and_then(|n| match n.kind() {
+            pm_model::NodeKind::String(text) => text.as_str().map(str::to_owned),
+            _ => None,
+        })
+    };
+    let open = text(root.get("compId"));
+    let name = open
+        .as_deref()
+        .and_then(|comp| root.get("comps").and_then(|comps| comps.get(comp)))
+        .and_then(|comp| text(comp.get("name")))
+        .or_else(|| text(root.get("compName")))
+        .or_else(|| text(root.get("name")))
+        .unwrap_or_default();
+    Ok((open.unwrap_or_else(|| id.to_owned()), name))
+}
+/// What a read says when the open composition is not the one at the last
+/// read: the person opened another (or a command did). Reads and edits
+/// without a compositionId follow the open composition.
+pub fn composition_change(
+    seen: Option<&(String, String)>,
+    now: &(String, String),
+) -> Option<Value> {
+    let (was, was_name) = seen.filter(|seen| seen.0 != now.0)?;
+    let (id, name) = now;
+    Some(
+        json!({"from":{"id":was,"name":was_name},"to":{"id":id,"name":name},
+        "message":format!("The open composition is now “{name}” ({id}); at your last read it was “{was_name}” ({was}). The person opened it (or a command did): nothing was lost, and “{was_name}” is unchanged. Reads and edits without a compositionId now target “{name}”; pass compositionId \"{was}\" (pm.compositions.with in a script) to keep working in “{was_name}”.")}),
+    )
+}
+
 pub fn project_state(host: &Automation, id: &str, a: &Value) -> Result<Value> {
     project_state_at(host, id, a, host.selection(id)?, host.playhead(id))
 }
@@ -351,7 +390,7 @@ fn project_state_with_document(
         assets.iter().filter(|a|a["kind"]=="video"||a["kind"]=="audio").map(|a|{let mut v=json!({"id":a["id"],"name":a["name"],"kind":a["kind"],"duration":a["dur"],"available":false,"hasAudio":false});for k in ["w","h"]{if let Some(n)=a.get(k){v[if k=="w"{"width"}else{"height"}]=n.clone();}}v}).collect()
     };
     Ok(
-        json!({"composition":{"id":p["id"],"name":p["name"],"width":p["w"],"height":p["h"],"fps":p["fps"],"duration":p["dur"],"workArea":p["work"],"background":p.get("backgroundFill").unwrap_or(&p["bg"]),"playhead":round(time),"revision":revision},"layerCount":layers.len(),"mediaAssets":media,"videoEditingTool":"edit_video","threeDEditingTool":"edit_3d","modelAssets":if index_only{vec![]}else{assets.iter().filter(|a|a["kind"]=="model"||a["kind"]=="image").map(|a|{let mut o=json!({"id":a["id"],"name":a["name"],"kind":a["kind"]});if let Some(f)=a.get("format"){o["format"]=f.clone();}o}).collect::<Vec<_>>()},"selection":selection,"memory":if crate::memory::enabled(&p){crate::memory::index(&p["memory"])}else{json!({"enabled":false})},"layers":page,"parameters":if index_only{json!({})}else{p.get("params").cloned().unwrap_or(json!({}))},"markers":if index_only{json!([])}else{p.get("markers").cloned().unwrap_or(json!([]))},"availableOperations":crate::commands::OPERATIONS,"availableCapabilities":null,"pagination":{"layerOffset":offset,"layerLimit":limit,"matchingLayerCount":matching.len(),"nextLayerOffset":if offset.saturating_add(page.len())<matching.len(){Some(offset+page.len())}else{None},"indexOnly":index_only,"keyframeOffset":key_offset,"propertyOffset":prop_offset,"propertyLimit":prop_limit,"note":"This page is not the whole composition. Discover all targets with indexOnly=true and follow nextLayerOffset until null, or search with layerSearch. Then read layerId and nextPropertyOffset/keyframeOffset for complete target properties. Omitted layers and channels still exist. inputs/powermove-project.json is only the run-start snapshot."}}),
+        json!({"projectId":p["id"],"projectName":p["name"],"composition":{"id":p.get("compId").filter(|v| v.is_string()).unwrap_or(&p["id"]),"name":p.get("compName").filter(|v| v.is_string()).unwrap_or(&p["name"]),"width":p["w"],"height":p["h"],"fps":p["fps"],"duration":p["dur"],"workArea":p["work"],"background":p.get("backgroundFill").unwrap_or(&p["bg"]),"playhead":round(time),"revision":revision},"layerCount":layers.len(),"mediaAssets":media,"videoEditingTool":"edit_video","threeDEditingTool":"edit_3d","modelAssets":if index_only{vec![]}else{assets.iter().filter(|a|a["kind"]=="model"||a["kind"]=="image").map(|a|{let mut o=json!({"id":a["id"],"name":a["name"],"kind":a["kind"]});if let Some(f)=a.get("format"){o["format"]=f.clone();}o}).collect::<Vec<_>>()},"selection":selection,"memory":if crate::memory::enabled(&p){crate::memory::index(&p["memory"])}else{json!({"enabled":false})},"layers":page,"parameters":if index_only{json!({})}else{p.get("params").cloned().unwrap_or(json!({}))},"markers":if index_only{json!([])}else{p.get("markers").cloned().unwrap_or(json!([]))},"availableOperations":crate::commands::OPERATIONS,"availableCapabilities":null,"pagination":{"layerOffset":offset,"layerLimit":limit,"matchingLayerCount":matching.len(),"nextLayerOffset":if offset.saturating_add(page.len())<matching.len(){Some(offset+page.len())}else{None},"indexOnly":index_only,"keyframeOffset":key_offset,"propertyOffset":prop_offset,"propertyLimit":prop_limit,"note":"This page is not the whole composition. Discover all targets with indexOnly=true and follow nextLayerOffset until null, or search with layerSearch. Then read layerId and nextPropertyOffset/keyframeOffset for complete target properties. Omitted layers and channels still exist. inputs/powermove-project.json is only the run-start snapshot."}}),
     )
 }
 fn caption_digest(l: &Value, a: &Value) -> Value {

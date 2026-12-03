@@ -10,7 +10,7 @@ import {
   type MenuOption,
   returnHint,
 } from "./view";
-import { fixture, state, states, withRows } from "./fixtures";
+import { FAILED_SCRIPT, fixture, state, states, withRows } from "./fixtures";
 import type { Action, AgentModel, Publication, Row } from "./contract";
 
 function mount() {
@@ -2898,4 +2898,47 @@ test("a folded turn keeps the person's steer bubbles; opened, each shows once, i
   expect(steers()).toBe(1);
   assertWire(commits);
   await root.dispose();
+});
+
+test("a failed script opens to its error, the failing call and its argument shape; the raw reply waits behind Trace", async () => {
+  const { root, commits } = mount();
+  const trace = { id: "t", durationMs: 4000, steering: false };
+  const rows: Row[] = [
+    turn()[0]!,
+    {
+      id: "history:t/step-0:script",
+      commandId: "history:t/step-0:script",
+      chosen: {},
+      open: false,
+      trace,
+      value: { id: "script", kind: "tool", toolName: "mcp__powermove__run_script", label: "Run script", status: "error", output: FAILED_SCRIPT, startedAt: 1000, endedAt: 1400 },
+    },
+    { id: "history:a", commandId: "history:a", chosen: {}, open: false, trace, value: { id: "a", kind: "text", text: "The frame read failed." } },
+  ];
+  try {
+    await root.render(<AgentView publication={withRows(rows)} send={() => {}} />);
+    const buttons = () => root.inspect().nodes.filter((n) => n.type === "button");
+    const click = async (pick: (l: string) => boolean) => {
+      const button = buttons().find((n) => pick(String(n.props.label ?? "")));
+      expect(button, buttons().map((n) => n.props.label).join(" | ")).toBeDefined();
+      await root.drive(button!.id, "click");
+    };
+    const texts = () => JSON.stringify(root.inspect().nodes.map((n) => [n.text, (n.props.metadata as any)?.quoteText]));
+    await click((l) => l.startsWith("Worked for"));
+    await click((l) => l === "Ran 1 command, Failed");
+    expect(texts()).not.toContain("Supply assetId or layerId.");
+    await click((l) => l === "Run script");
+    // Plain words: the error, the call (line, label, op) and its arguments.
+    expect(texts()).toContain("Supply assetId or layerId.");
+    expect(texts()).toContain("Line 3 · Sample source frames · sample_media_frames");
+    expect(texts()).toContain(JSON.stringify('{"times":[10,90,180,300],"quality":"small"}').slice(1, -1));
+    expect(texts()).not.toContain('\\"trace\\":[');
+    // The whole reply is one press away.
+    await click((l) => l === "Trace");
+    expect(texts()).toContain('\\"trace\\":[');
+    expect(has(root, "Hide trace")).toBe(true);
+    assertWire(commits);
+  } finally {
+    root.dispose();
+  }
 });

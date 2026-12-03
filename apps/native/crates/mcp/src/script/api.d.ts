@@ -56,13 +56,14 @@ declare namespace pm {
 
   /** Check ids read outside the script (a tool result, the person's message): each must exist now. */
   namespace ids {
+    /** A layer of any composition in the project (ids are project-wide); act on one in another composition through pm.compositions.with. */
     function layer(id: string): LayerId;
     function composition(id: string): CompositionId;
     function media(id: string): MediaId;
   }
 
   namespace project {
-    /** The open composition, its size, rate, duration, playhead, selection, markers and the project revision. */
+    /** The open composition, its size, rate, duration, playhead, selection, markers and the project revision (one counter for the whole project: it jumps when anything changes, in any composition). Without compositions.with, pm follows the open composition: if the person opens another while you work, the next read says so in compositionChanged. */
     function state(): Promise<ProjectState>;
     /** Lint: blank spans, layers that never show, offline media, clips past their media, clipping audio. Run before finishing. */
     function check(): Promise<ProjectCheck>;
@@ -82,7 +83,7 @@ declare namespace pm {
     duplicate(id: CompositionId, newId?: string): Promise<CompositionId>;
     /** Change the composition being worked on (size, rate, duration, background, work area, audio gain…). */
     set(patch: CompositionPatch): Promise<void>;
-    /** Run `fn` with a composition-scoped `pm` handle (safe under `Promise.all`): every read and edit through that handle targets `id`, without opening it in the editor. */
+    /** Run `fn` with a composition-scoped `pm` handle (safe under `Promise.all`): every read and edit through that handle (layers, captions, edits, looks, reviews) targets `id`, without opening it in the editor. Use the handle it passes, not the outer `pm`: the outer one stays on the open composition. */
     with<T>(id: CompositionId, fn: (pm: ScopedPm) => Promise<T> | T): Promise<T>;
     /** A variant of a composition (an alternative cut or another aspect): a copy at the new size with footage reframed to cover it, portrait captions reflowed, centred titles re-centred, lower-third bars clamped to safe margins, and overlays keeping their distance from their nearest edge. Edit it with compositions.with(); export it with pm.exports.video({ composition }). */
     variant(options: { name: string; width?: number; height?: number; from?: CompositionId }): Promise<CompositionId>;
@@ -306,7 +307,7 @@ declare namespace pm {
   // #topic look
   /** Frames to look at, as handles: pm.show them to see them. */
   namespace look {
-    /** Render frames of the composition (or the one compositions.with targets) at these times (rendered five at a time). */
+    /** Render frames of the composition (or the one compositions.with targets) at these times (rendered five at a time). Times at or past the end show the last frame once, and its label says so; width is a maximum (default 720), never above the composition's own. */
     function frames(times: readonly Seconds[], options?: { width?: number }): Promise<FrameHandle[]>;
     /** One contact sheet of a clip, an asset or the whole composition. */
     function sheet(of: MediaSource | "composition", options?: { count?: number; columns?: number; start?: Seconds; end?: Seconds }): Promise<FrameHandle>;
@@ -444,9 +445,13 @@ interface TranscriptMatch { start: Seconds; end: Seconds; text: string; before: 
 /** A shot: from where it begins to the next; `time` is a representative moment. Flags and faces are null until the media index has them. */
 interface Shot { start: Seconds; end: Seconds; time: Seconds; frame: FrameHandle; flags: null; faces: null }
 interface ProjectState {
+  /** The project's revision: one counter for the whole project, never one composition's. Every value written to the project adds one, whoever writes it: your edits, the person's (a slider drag writes one per step, so hundreds), the app's. It only grows and can jump far between reads: a jump only means changes landed somewhere in the project, not that your composition changed. */
   revision: number;
   projectId: string;
+  /** The composition this pm works in: the open one, or the one compositions.with targets. Its id is the one pm.compositions.list() lists. */
   composition: { id: CompositionId; name: string; width: number; height: number; fps: number; duration: Seconds; background: string; workArea: [Seconds, Seconds] | null };
+  /** Set when the open composition changed since this session's last read (the person opened another tab, or a command did): which one it was and which it is now, in words. null otherwise. The script's result says it too. */
+  compositionChanged: string | null;
   playhead: Seconds;
   selection: LayerId[];
   layerCount: number;
@@ -532,7 +537,8 @@ type CaptionEdit =
   | { op: "import"; text: string; format?: "srt" | "vtt" | "auto"; replace?: boolean };
 interface CaptionsResult { layer: LayerId; cues: number }
 interface MediaAsset { id: MediaId; name: string; kind: string; duration: Seconds | null; status: string; path: string | null; usedBy: LayerId[] }
-type MediaSource = { asset: MediaId } | { clip: LayerId };
+/** What a media read looks at: an asset ({ asset }) or a clip ({ clip }). A MediaAsset from pm.media.list(), a Layer from pm.layers.list() or a bare id works too. Ids are checked when the script runs: a wrong shape throws before any tool call. */
+type MediaSource = { asset: MediaId } | { clip: LayerId } | MediaId | LayerId | MediaAsset | Layer;
 interface ImportResult { asset: MediaId; layer: LayerId | null }
 interface MediaProbe { duration: Seconds; container: string; bitrateKbps: number | null; video: { codec: string; width: number; height: number; fps: number; alpha: boolean } | null; audio: { codec: string; channels: number; sampleRate: number } | null; raw: JsonObject }
 /** Silent ranges (a clip's in composition seconds), BS.1770 integrated loudness (LUFS) and loudness range (LU) of the window (after the clip's gain), the peak in dBFS and whether it clips. */

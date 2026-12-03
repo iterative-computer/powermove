@@ -326,7 +326,20 @@ impl Automation {
             project,
         })
     }
+    /// Frames of the project: a look, so an edit landing between the
+    /// snapshot and the engine starting on it takes a fresh snapshot, and
+    /// one landing while the frames render keeps them (they say which
+    /// revision they show).
     pub fn render(&self, id: &str, args: &Value) -> Result<ToolOutput> {
+        let mut attempts = 0;
+        loop {
+            match self.render_once(id, args) {
+                Err(error) if error.code == "revision_conflict" && attempts < 3 => attempts += 1,
+                result => return result,
+            }
+        }
+    }
+    fn render_once(&self, id: &str, args: &Value) -> Result<ToolOutput> {
         let snapshot = self.freeze(id)?;
         let p = &snapshot.project;
         let duration = p["dur"]
@@ -334,10 +347,18 @@ impl Automation {
             .filter(|v| *v != 0.)
             .unwrap_or(10.)
             .max(0.1);
-        let safe = |values: Vec<f64>| {
+        // The last frame starts one frame before the end: a time at or past
+        // the end shows it (the end itself is after every layer).
+        let fps = p["fps"].as_f64().filter(|f| *f > 0.).unwrap_or(30.);
+        let last = (((duration * fps).round() - 1.).max(0.) / fps * 1000.).floor() / 1000.;
+        let mut past_end = vec![];
+        let mut safe = |values: Vec<f64>| {
             let mut out = vec![];
             for value in values {
-                let t = (value.clamp(0., duration) * 1000.).round() / 1000.;
+                if value > last && !past_end.contains(&value) {
+                    past_end.push(value);
+                }
+                let t = (value.clamp(0., last) * 1000.).round() / 1000.;
                 if !out.contains(&t) {
                     out.push(t)
                 }
@@ -392,8 +413,8 @@ impl Automation {
         };
         let engine=self.engine.as_ref().ok_or_else(||Error::unavailable("pm-engine-service Headless frame renderer, encoded PNG/JPEG, fonts and original media resolver"))?;
         let result = engine.capture_snapshot(&request, &snapshot)?;
-        // Capture is revision/document-bound even if a host completes work late.
-        self.check_frozen(&snapshot)?;
+        // Capture is document-bound even if a host completes work late.
+        let moved = self.moved_on(&snapshot)?;
         let urls = result["images"]
             .as_array()
             .ok_or_else(|| Error::invalid("Engine capture must return images"))?;
@@ -421,29 +442,55 @@ impl Automation {
                 })
             })
             .collect::<Result<Vec<_>>>()?;
-        Ok(ToolOutput {
-            value: json!({"times":times,"width":width,"rendered":images.len()}),
-            images,
-        })
+        let mut value = json!({"times":times,"width":width,"rendered":images.len()});
+        if !past_end.is_empty() {
+            value["pastEnd"] = json!({"asked":past_end,"lastFrame":last,"duration":duration});
+        }
+        if let Some(note) = moved {
+            value["revision"] = json!(snapshot.revision);
+            value["note"] = json!(note);
+        }
+        Ok(ToolOutput { value, images })
     }
-    fn check_frozen(&self, p: &FrozenProject) -> Result<()> {
+    /// After engine work on a frozen project: an error if the project was
+    /// replaced, and a note if it was edited meanwhile (the work shows it as
+    /// it was frozen).
+    fn moved_on(&self, p: &FrozenProject) -> Result<Option<String>> {
         let view = self.view(&p.project_id)?;
-        if view.document != p.document_id || view.revision != p.revision {
+        if view.document != p.document_id {
             return Err(Error::conflict(
-                "The composition changed during engine work",
+                "The project was replaced during engine work",
             ));
         }
-        Ok(())
+        Ok((view.revision != p.revision).then(|| {
+            format!(
+                "The project changed while this ran (revision {} to {}); it shows the project at revision {}.",
+                p.revision, view.revision, p.revision
+            )
+        }))
     }
+    /// A media read (frames, a contact sheet, a waveform): like `render`, an
+    /// edit before the work starts takes a fresh snapshot, and one during it
+    /// keeps the result with a note.
     pub fn media_tool(
         &self,
         id: &str,
         operation: MediaOperation,
         args: &Value,
     ) -> Result<ToolOutput> {
-        let (snapshot, job) = self.media_job(id, operation, args)?;
-        let result = job()?;
-        self.check_frozen(&snapshot)?;
+        let mut attempts = 0;
+        let (snapshot, mut result) = loop {
+            let (snapshot, job) = self.media_job(id, operation.clone(), args)?;
+            match job() {
+                Err(error) if error.code == "revision_conflict" && attempts < 3 => attempts += 1,
+                result => break (snapshot, result?),
+            }
+        };
+        if let Some(note) = self.moved_on(&snapshot)?
+            && result.value.is_object()
+        {
+            result.value["note"] = json!(note);
+        }
         Ok(result)
     }
     /// A media tool's work, checked and prepared against a frozen project,

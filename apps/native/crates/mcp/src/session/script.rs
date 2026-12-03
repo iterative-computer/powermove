@@ -613,6 +613,14 @@ impl McpSession {
                 "The script ran past its time limit during type-checking.",
             ));
         }
+        // A first script compares with the composition open as it starts.
+        let seen_comp = match (&self.seen_comp, &project) {
+            (Some(seen), _) => Some(seen.clone()),
+            (None, Some(id)) => {
+                crate::views::open_composition(&*Automation::fenced(&self.host, document)?, id).ok()
+            }
+            (None, None) => None,
+        };
         self.script_deadline = Some(deadline);
         self.script_halt = halt;
         self.script_frames.lock().unwrap().clear();
@@ -631,6 +639,7 @@ impl McpSession {
             before_tx_changed,
             before_state,
             start,
+            seen_comp,
             frames: self.script_frames.clone(),
             limits: ScriptLimits {
                 wall: remaining,
@@ -763,6 +772,17 @@ impl McpSession {
             &script.label,
         );
         result["typeCheckMs"] = json!(script.checked_ms);
+        // The person opened another composition since the last read, or
+        // while the script ran: the result says so, once.
+        if let Some(id) = &script.project {
+            let host = Automation::fenced(&self.host, script.document)?;
+            let now = crate::views::open_composition(&*host, id)?;
+            if let Some(changed) = crate::views::composition_change(script.seen_comp.as_ref(), &now)
+            {
+                result["compositionChanged"] = changed;
+            }
+            self.seen_comp = Some(now);
+        }
         Ok(result)
     }
 }
@@ -828,6 +848,8 @@ pub(crate) struct Script {
     pub(crate) before_tx_changed: bool,
     pub(crate) before_state: std::collections::BTreeMap<String, Value>,
     start: Option<(ActorHistoryMark, u64)>,
+    /// The open composition at the session's last read before the script.
+    seen_comp: Option<(String, String)>,
     frames: Arc<Mutex<FrameStore>>,
     limits: ScriptLimits,
     stop: Option<Box<dyn Fn() -> bool + Send>>,
@@ -2197,5 +2219,230 @@ mod tests {
         let duration = val["duration"].as_f64().unwrap();
         assert!((removed - 2.0).abs() < 0.1, "expected 2s removed across both clips: {val}");
         assert!((duration - 8.0).abs() < 0.1, "expected 8s composition remaining: {val}");
+    }
+
+    /// A media read given the wrong shape (a MediaAsset from pm.media.list(),
+    /// `{ asset: undefined }`) once reached the host as `{times, quality}`
+    /// with no id ("Supply assetId or layerId"). A MediaAsset is now taken
+    /// as its asset; a wrong shape throws before any tool call and says what
+    /// the function expects.
+    #[test]
+    fn media_sources_are_checked_before_the_call_and_a_media_asset_is_taken() {
+        let f = Fixture::new();
+        let mut session = f.session("project");
+        let mut sampled = vec![];
+        let run = |session: &mut McpSession, script: &str, sampled: &mut Vec<Value>| {
+            session.call_script_with(&json!({ "script": script }), |_session, name, args| match name {
+                "list_media" => Ok(json!({"assets":[{"id":"clip-1","name":"IMG_0001.MOV","kind":"video","references":[]}],"nextOffset":null})),
+                "sample_media_frames" => {
+                    sampled.push(args.clone());
+                    if args["assetId"].is_null() && args["layerId"].is_null() {
+                        return Err(Error::invalid("Supply assetId or layerId."));
+                    }
+                    Ok(json!([
+                        {"type":"text","text":json!({"frames":[{"time":1},{"time":2}]}).to_string()},
+                        {"type":"image","data":"AAAA","mimeType":"image/jpeg"},
+                        {"type":"image","data":"AAAA","mimeType":"image/jpeg"}
+                    ]))
+                }
+                _ => Err(Error::invalid(format!("unexpected {name}"))),
+            })
+        };
+        let ran = run(
+            &mut session,
+            "const m = (await pm.media.list())[0];\nconst f = await pm.look.source(m, [1, 2], { quality: 'small' });\nreturn f.map((x) => x.time);",
+            &mut sampled,
+        );
+        assert_eq!(ran["isError"], false, "{ran}");
+        assert_eq!(result(&ran)["value"], json!([1, 2]), "{ran}");
+        assert_eq!(
+            sampled,
+            [json!({"assetId":"clip-1","times":[1, 2],"quality":"small"})]
+        );
+        sampled.clear();
+        let ran = run(
+            &mut session,
+            "const m = (await pm.media.list())[0];\nawait pm.look.source({ asset: (m as any).asset }, [10, 90, 180, 300], { quality: 'small' });",
+            &mut sampled,
+        );
+        assert_eq!(ran["isError"], true, "{ran}");
+        let out = result(&ran);
+        assert!(
+            out["error"].as_str().unwrap().contains(
+                "pm.look.source(of): expected { asset: MediaId } or { clip: LayerId }, got { asset: undefined }."
+            ),
+            "{out}"
+        );
+        assert!(
+            sampled.is_empty(),
+            "no tool call with a wrong shape: {sampled:?}"
+        );
+        assert!(out["failedCall"].is_null(), "{out}");
+    }
+
+    /// A read names the composition it reads (never the project's id), and
+    /// when the person opens another composition the next read and the
+    /// next script's result say so. The revision is one counter for the
+    /// whole project (opening a composition is one change of it).
+    #[test]
+    fn reads_name_their_composition_and_say_when_the_open_one_changed() {
+        let f = Fixture::new();
+        let mut session = f.session("project");
+        let made = session.call(
+            script::TOOL,
+            json!({"script":"for (let i = 0; i < 40; i++) await pm.layers.add('solid', { name: `Plate ${i}` });\nconst vertical = await pm.compositions.add({ name: 'Vertical', width: 1080, height: 1920, fps: 60 });\nconst s = await pm.project.state();\nreturn { vertical, open: (await pm.compositions.list()).find((c) => c.open), state: { id: s.composition.id, name: s.composition.name, projectId: s.projectId, changed: s.compositionChanged } };"}),
+        );
+        assert_eq!(made["isError"], false, "{made}");
+        let made = result(&made)["value"].clone();
+        let (main, vertical) = (
+            made["open"]["id"].as_str().unwrap().to_owned(),
+            made["vertical"].as_str().unwrap().to_owned(),
+        );
+        assert_eq!(made["state"]["id"], main.as_str(), "{made}");
+        assert_eq!(made["state"]["projectId"], f.project.as_str(), "{made}");
+        assert!(made["state"]["changed"].is_null(), "{made}");
+        // A direct read names the open composition, as the list does.
+        let direct = result(&session.call("get_project_state", json!({"layerLimit":1})));
+        assert_eq!(direct["composition"]["id"], main.as_str(), "{direct}");
+        assert_eq!(
+            direct["composition"]["name"], made["open"]["name"],
+            "{direct}"
+        );
+        assert_eq!(direct["projectId"], f.project.as_str(), "{direct}");
+        assert!(direct.get("compositionChanged").is_none(), "{direct}");
+        // The person opens Vertical.
+        let before = f.revision();
+        {
+            let mut host = f.host.lock().unwrap();
+            let rev = host.revision(&f.project).unwrap();
+            host.apply_commands(
+                &f.project,
+                vec![
+                    pm_kernel::CompCommand::Open {
+                        comp_id: vertical.clone(),
+                    }
+                    .into(),
+                ],
+                "Open Vertical",
+                pm_kernel::Origin::Mcp,
+                rev,
+                9,
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            f.revision(),
+            before + 1,
+            "opening a composition is one change"
+        );
+        let ran = session.call(
+            script::TOOL,
+            json!({"script":"const s = await pm.project.state();\nreturn { id: s.composition.id, name: s.composition.name, height: s.composition.height, changed: s.compositionChanged, revision: s.revision };"}),
+        );
+        assert_eq!(ran["isError"], false, "{ran}");
+        let out = result(&ran);
+        assert_eq!(out["value"]["id"], vertical.as_str(), "{out}");
+        assert_eq!(out["value"]["name"], "Vertical", "{out}");
+        assert_eq!(out["value"]["height"], 1920, "{out}");
+        let said = out["value"]["changed"].as_str().unwrap_or_default();
+        assert!(
+            said.contains("The open composition is now “Vertical”") && said.contains(&main),
+            "{out}"
+        );
+        // The script's result says it too, once.
+        assert_eq!(
+            out["compositionChanged"]["to"]["id"],
+            vertical.as_str(),
+            "{out}"
+        );
+        assert_eq!(
+            out["compositionChanged"]["from"]["id"],
+            main.as_str(),
+            "{out}"
+        );
+        let again = session.call(
+            script::TOOL,
+            json!({"script":"return (await pm.project.state()).compositionChanged;"}),
+        );
+        assert!(result(&again)["value"].is_null(), "{again}");
+        assert!(
+            result(&again).get("compositionChanged").is_none(),
+            "{again}"
+        );
+    }
+
+    /// Inside `pm.compositions.with(reel, …)` every family acts on the reel
+    /// while Main is open: layers, captions (cues, style, generate), edits
+    /// and looks. Ids checked with the outer `pm.ids.layer` are the
+    /// project's, as an owner's run wrote them (it failed four times with
+    /// "No layer … in this composition").
+    #[test]
+    fn calls_inside_compositions_with_act_on_that_composition() {
+        let f = Fixture::new();
+        let mut session = f.session("project");
+        let made = session.call(
+            script::TOOL,
+            json!({"script":"const reel = await pm.compositions.add({ name: 'Reel', width: 1080, height: 1920 });\nreturn await pm.compositions.with(reel, async (p) => {\n  const clip = await p.layers.add('solid', { name: 'Clip', duration: 4 });\n  const cap = await p.captions.add([{ start: 0, end: 1, text: 'A laugh?' }, { start: 1, end: 2, text: 'Yes.' }]);\n  return { reel, clip, cap };\n});"}),
+        );
+        assert_eq!(made["isError"], false, "{made}");
+        let ids = result(&made)["value"].clone();
+        let (reel, clip, cap) = (
+            ids["reel"].as_str().unwrap(),
+            ids["clip"].as_str().unwrap(),
+            ids["cap"].as_str().unwrap(),
+        );
+        let script = format!(
+            "const reel = pm.ids.composition({reel:?});\n\
+             const cues = await pm.compositions.with(reel, (p) => p.captions.cues(pm.ids.layer({cap:?})));\n\
+             await pm.compositions.with(reel, (p) => p.captions.style(pm.ids.layer({cap:?}), 'pop'));\n\
+             await pm.compositions.with(reel, (p) => p.edit([{{ type: 'edit_captions', target: pm.ids.layer({cap:?}), op: 'style', style: {{ offsetY: -110 }} }}]));\n\
+             await pm.edit([{{ type: 'edit_captions', target: pm.ids.layer({cap:?}), op: 'style', style: {{ offsetY: -120 }} }}], {{ composition: reel }});\n\
+             const gen = await pm.compositions.with(reel, (p) => p.captions.generate([pm.ids.layer({clip:?})], {{ style: 'pop' }}));\n\
+             const frames = await pm.compositions.with(reel, (p) => p.look.frames([0.5]));\n\
+             const names = await pm.compositions.with(reel, async (p) => {{ await p.layers.set(pm.ids.layer({clip:?}), {{ name: 'Renamed in reel' }}); return (await p.layers.list()).map((l) => l.name); }});\n\
+             const detail = await pm.compositions.with(reel, (p) => p.layers.get(pm.ids.layer({cap:?})));\n\
+             return {{ cues: cues.length, gen: gen.layer, frames: frames.length, names, style: JSON.stringify(detail.content), open: (await pm.layers.list()).length }};"
+        );
+        let mut asked = vec![];
+        let ran = session.call_script_with(&json!({ "script": script }), |session, name, args| match name {
+            "generate_captions" | "render_frames" => {
+                asked.push((name.to_owned(), args.clone()));
+                Ok(if name == "render_frames" {
+                    json!([{"type":"text","text":"{\"times\":[0.5]}"},{"type":"image","data":"AAAA","mimeType":"image/png"}])
+                } else {
+                    json!({"status":"done","layerId":"generated","cues":2})
+                })
+            }
+            _ => session.script_call(name, args),
+        });
+        assert_eq!(ran["isError"], false, "{ran}");
+        let out = result(&ran)["value"].clone();
+        assert_eq!(out["cues"], 2, "{out}");
+        assert_eq!(out["gen"], "generated", "{out}");
+        assert_eq!(out["frames"], 1, "{out}");
+        assert!(
+            out["names"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("Renamed in reel")),
+            "{out}"
+        );
+        let style = out["style"].as_str().unwrap();
+        assert!(style.contains("pop") && style.contains("-120"), "{out}");
+        assert_eq!(out["open"], 0, "Main stays untouched: {out}");
+        assert_eq!(asked.len(), 2, "{asked:?}");
+        for (name, args) in &asked {
+            assert_eq!(args["compositionId"], reel, "{name}: {args}");
+        }
+        assert_eq!(asked[0].1["layerIds"], json!([clip]));
+        // An id in no composition still fails, and says where it looked.
+        let missing = session.call(script::TOOL, json!({"script":"pm.ids.layer('Lnowhere');"}));
+        assert!(
+            result(&missing)["error"]
+                .as_str()
+                .unwrap()
+                .contains("No layer \"Lnowhere\" in any composition"),
+            "{missing}"
+        );
     }
 }

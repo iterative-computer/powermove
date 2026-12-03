@@ -86,6 +86,7 @@
   };
   const instanceOf = (e) => ("effect" in e && "layer" in e ? { layer: e.layer, id: e.id } : fail("Pass an effect from pm.effects.add or pm.effects.on."));
   const ease = (e) => e;
+  // A checked MediaSource (see `checkArgs`) as tool arguments.
   const source = (s) => ("asset" in s ? { assetId: s.asset } : { layerId: s.clip });
   const words = (segments) => segments.flatMap((s) => (s.words ?? []).map((w) => (Array.isArray(w) ? { text: w[0], start: w[1], end: w[2] } : w)));
   const AV = /\.(mp4|mov|m4v|mkv|webm|avi|mxf|mts|m2ts|mpg|mpeg|3gp|wmv|flv|wav|mp3|aac|m4a|flac|ogg|oga|opus|aif|aiff|caf|wma)$/i;
@@ -187,6 +188,52 @@
     try { stateApi.set(k, v); } catch { /* ignore if user filled pm.state */ }
   };
 
+  // Run-time argument checks: TypeScript's types end at `as any` and at ids
+  // read from text, so every id and MediaSource a pm function takes is
+  // checked before its tool call. A wrong shape names the function, the
+  // parameter, what it expects and what it got (shape only, never values).
+  const shape = (v, deep = true) => {
+    if (v === null) return "null";
+    if (Array.isArray(v)) return deep ? `[${v.slice(0, 3).map((x) => shape(x, false)).join(", ")}${v.length > 3 ? ", …" : ""}]` : "array";
+    if (typeof v !== "object") return typeof v;
+    if (!deep) return "object";
+    const keys = Object.keys(v);
+    return keys.length ? `{ ${keys.slice(0, 6).map((k) => `${k}: ${shape(v[k], false)}`).join(", ")}${keys.length > 6 ? ", …" : ""} }` : "{}";
+  };
+  const isId = (v) => typeof v === "string" && v.length > 0;
+  const isObj = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
+  // The objects pm hands out, recognised by their own fields.
+  const isLayerObj = (v) => isObj(v) && isId(v.id) && typeof v.type === "string" && "start" in v;
+  const isMediaObj = (v) => isObj(v) && isId(v.id) && "kind" in v && "usedBy" in v;
+  const isCompObj = (v) => isObj(v) && isId(v.id) && typeof v.open === "boolean" && "fps" in v;
+  const EXPECT = {
+    layer: "LayerId (a string from pm.layers.list())",
+    media: "MediaId (a string from pm.media.list())",
+    composition: "CompositionId (a string from pm.compositions.list())",
+    source: "{ asset: MediaId } or { clip: LayerId }",
+  };
+  const badArg = (where, kind, v) => fail(`${where}: expected ${EXPECT[kind]}, got ${shape(v)}.`);
+  const asLayer = (where, v) => (isId(v) ? v : isLayerObj(v) ? v.id : badArg(where, "layer", v));
+  const asMedia = (where, v) =>
+    isId(v) ? v : isMediaObj(v) ? v.id : isObj(v) && isId(v.asset) && !("clip" in v) ? v.asset : badArg(where, "media", v);
+  const asComposition = (where, v) => (isId(v) ? v : isCompObj(v) ? v.id : badArg(where, "composition", v));
+  // `lookup(id)` says whether a bare id is a media asset, a layer, or both.
+  const asSource = (where, v, lookup) => {
+    if (isObj(v)) {
+      const a = "asset" in v, c = "clip" in v;
+      if (a && !c && isId(v.asset)) return { asset: v.asset };
+      if (c && !a && isId(v.clip)) return { clip: v.clip };
+      if (!a && !c && isMediaObj(v)) return { asset: v.id };
+      if (!a && !c && isLayerObj(v)) return { clip: v.id };
+    } else if (isId(v)) {
+      const { media: m, layer: l } = lookup(v);
+      if (m && !l) return { asset: v };
+      if (l && !m) return { clip: v };
+      fail(`${where}: "${v}" is ${m ? "both a media asset and a layer" : "neither a media asset nor a layer in this composition"}; pass { asset: id } or { clip: id }.`);
+    }
+    return badArg(where, "source", v);
+  };
+
   const deepFreeze = (o) => {
     for (const v of Object.values(o)) if (v && typeof v === "object") deepFreeze(v);
     return Object.freeze(o);
@@ -237,11 +284,12 @@
         if (r.jobId && tool === "generate_captions") args = { jobId: r.jobId };
       }
     };
-    const strips = () => {
+    // A composition's layers: this handle's, or `comp`'s when given.
+    const strips = (comp) => {
       const out = [];
       let offset = 0;
       for (;;) {
-        const page = call("get_timeline", { offset, limit: 500 });
+        const page = call("get_timeline", { offset, limit: 500, ...(comp ? { compositionId: comp } : {}) });
         out.push(...page.strips);
         if (page.nextOffset == null) return out;
         offset = page.nextOffset;
@@ -891,7 +939,16 @@
       help: (topic) => HELP[topic ?? "overview"] ?? fail(`No help topic "${topic}". Topics: ${Object.keys(HELP).filter((t) => !t.startsWith("effect:")).join(", ")}, effect:<id>.`),
       state: stateApi,
       ids: {
-        layer: (id) => (strips().some((s) => s.id === id) ? id : fail(`No layer "${id}" in this composition. pm.layers.list() lists them.`)),
+        // Layer ids are the project's: a layer of another composition is a
+        // real id (compositions.with works in it). This handle's
+        // composition is read first, the others only for an id not in it.
+        layer: (id) => {
+          if (strips().some((s) => s.id === id)) return id;
+          const all = compositions();
+          const here = compId ?? all.find((c) => c.open)?.id;
+          if (all.some((c) => c.id !== here && strips(c.id).some((s) => s.id === id))) return id;
+          return fail(`No layer "${id}" in any composition. pm.layers.list() lists a composition's layers (pm.compositions.with(id, …) for another one).`);
+        },
         composition: (id) => (compositions().some((c) => c.id === id) ? id : fail(`No composition "${id}". pm.compositions.list() lists them.`)),
         media: (id) => (media().some((m) => m.id === id) ? id : fail(`No media asset "${id}". pm.media.list() lists them.`)),
       },
@@ -903,7 +960,8 @@
           const comps = s.compositions ?? [];
           const own = (compId !== null ? comps.find((x) => x.id === compId) : comps.find((x) => x.open)) ?? comps[0];
           return {
-            revision: c.revision, projectId: c.id, playhead: c.playhead, selection: s.selection?.layers ?? [], layerCount: s.layerCount,
+            revision: c.revision, projectId: s.projectId ?? c.id, playhead: c.playhead, selection: s.selection?.layers ?? [], layerCount: s.layerCount,
+            compositionChanged: s.compositionChanged?.message ?? null,
             composition: { id: own?.id ?? c.id, name: own?.name ?? c.name, width: c.width, height: c.height, fps: c.fps, duration: c.duration, background: typeof c.background === "string" ? c.background : "", workArea: c.workArea ?? null },
             markers: markers.map((m) => ({ time: m.t ?? m.time ?? 0, name: m.name ?? "" })),
           };
@@ -1309,7 +1367,13 @@
             const batch = times.slice(i, i + 5);
             const r = call("render_frames", { times: [...batch], ...(o.width ? { width: o.width } : {}) });
             const at = r.times ?? batch;
-            out.push(...framesOf(r, (j) => ({ label: `frame at ${at[j]} s`, time: at[j] })));
+            // Times past the end show the last frame, which says so.
+            const past = r.pastEnd;
+            const label = (t) =>
+              past && t === past.lastFrame
+                ? `frame at ${t} s (the last frame: ${past.asked.join(", ")} s ${past.asked.length === 1 ? "is" : "are"} past the ${past.duration} s end)`
+                : `frame at ${t} s`;
+            out.push(...framesOf(r, (j) => ({ label: label(at[j]), time: at[j] })));
           }
           return out;
         },
@@ -1385,7 +1449,99 @@
         return (r.results ?? []).map((x) => ({ ok: x.ok !== false, data: x.data ?? {} }));
       },
     };
+    checkArgs(pm, (id) => ({ media: media().some((m) => m.id === id), layer: strips().some((s) => s.id === id) }));
     return deepFreeze(pm);
+  };
+
+  // Each pm function's id parameters: "name:kind" by position, or
+  // { name: { key: kind } } for an options object. Kinds: layer, layers (one
+  // or a list), layerList, layerOrRanges, media, mediaList, medias (one or a list), source,
+  // sourceOrComposition, composition; "?" allows undefined (and null).
+  const ARGS = {
+    "layers.get": ["ids:layers"], "layers.set": ["ids:layers"], "layers.remove": ["ids:layers"],
+    "layers.group": ["ids:layerList"], "layers.ungroup": ["groups:layerList"], "layers.moveToGroup": ["ids:layerList", "group:layer?"],
+    "layers.reorder": ["id:layer"], "layers.reframe": ["clip:layer"], "layers.select": ["ids:layerList"],
+    "timeline.split": ["clip:layer"], "timeline.cut": ["clip:layerOrRanges"], "timeline.trim": ["clip:layer"], "timeline.slip": ["clip:layer"],
+    "timeline.remap": ["clip:layer"], "timeline.speed": ["clip:layer"], "timeline.remove": ["clip:layer"], "timeline.separateAudio": ["clip:layer"],
+    "timeline.move": ["clips:layers"], "timeline.duplicate": ["clips:layerList"], "timeline.sequence": ["clips:layerList"],
+    "timeline.align": ["clips:layerList"], "timeline.closeGap": ["clips:layerList"], "timeline.restack": ["clips:layerList", "anchor:layer"],
+    "timeline.insert": ["asset:media"],
+    "properties.set": ["layer:layer"], "properties.expression": ["layer:layer"],
+    "keyframes.set": ["layer:layer"], "keyframes.simplify": ["layers:layerList?"],
+    "effects.add": ["layer:layer"], "effects.on": ["layer:layer"], "effects.get": ["layer:layer"],
+    "color.grade": ["clips:layerList"], "color.lut": ["layer:layer"],
+    "transitions.set": ["clip:layer", "edge", "transition", { options: { with: "layer" } }], "transitions.clear": ["clip:layer"],
+    "text.set": ["layer:layer"],
+    "captions.generate": ["clips:layerList"], "captions.cues": ["layer:layer"], "captions.style": ["layer:layer"],
+    "captions.edit": ["layer:layer"], "captions.exportText": ["layer:layer"],
+    "media.understand": ["assets:medias?"], "media.shots": ["asset:media"], "media.rename": ["asset:media"],
+    "media.replace": ["asset:media"], "media.remove": ["assets:mediaList"],
+    "media.probe": ["source:source"], "media.waveform": ["source:source"], "media.transcribe": ["source:source"], "media.query": ["source:source"],
+    "audio.bed": ["music:media"], "audio.duck": ["music:layer"], "audio.set": ["clips:layers"], "audio.loudness": ["source:source"],
+    "audio.mixLoudness": [{ options: { composition: "composition" } }],
+    "look.sheet": ["of:sourceOrComposition"], "look.source": ["of:source"],
+    "extensions.updateSvg": ["layer:layer"],
+    "compositions.with": ["id:composition"], "compositions.duplicate": ["id:composition"],
+    "compositions.variant": [{ options: { from: "composition" } }],
+    "exports.video": [{ options: { composition: "composition" } }],
+    "review": [{ options: { composition: "composition" } }],
+    "edit": ["commands", { options: { composition: "composition" } }],
+  };
+  const checkArgs = (pm, lookup) => {
+    const one = (fn, param, kind, v) => {
+      const where = `${fn}(${param})`;
+      const optional = kind.endsWith("?");
+      const k = optional ? kind.slice(0, -1) : kind;
+      if (optional && (v === undefined || v === null)) return v;
+      const each = (base) => {
+        if (!Array.isArray(v)) fail(`${where}: expected a list of ${EXPECT[base]}, got ${shape(v)}.`);
+        return v.map((x, i) => one(fn, `${param}[${i}]`, base, x));
+      };
+      switch (k) {
+        case "layer": return asLayer(where, v);
+        case "layers": return Array.isArray(v) ? each("layer") : asLayer(where, v);
+        case "layerList": return each("layer");
+        // pm.timeline.cut(ranges) cuts across the composition.
+        case "layerOrRanges": return Array.isArray(v) ? v : asLayer(where, v);
+        case "media": return asMedia(where, v);
+        case "medias": return Array.isArray(v) ? each("media") : asMedia(where, v);
+        case "mediaList": return each("media");
+        case "composition": return asComposition(where, v);
+        case "source": return asSource(where, v, lookup);
+        case "sourceOrComposition": return v === "composition" ? v : asSource(where, v, lookup);
+      }
+      return fail(`pm: no argument kind "${kind}".`);
+    };
+    for (const [path, specs] of Object.entries(ARGS)) {
+      const parts = path.split(".");
+      const holder = parts.length === 1 ? pm : pm[parts[0]];
+      const name = parts.at(-1);
+      const fn = holder?.[name];
+      if (typeof fn !== "function") fail(`pm: no function pm.${path} to check.`);
+      holder[name] = (...args) => {
+        try {
+          specs.forEach((spec, i) => {
+            if (typeof spec === "string") {
+              const [param, kind] = spec.split(":");
+              if (kind) args[i] = one(`pm.${path}`, param, kind, args[i]);
+            } else {
+              const [[param, keys]] = Object.entries(spec);
+              const o = args[i];
+              if (o === undefined || o === null) return;
+              if (!isObj(o)) fail(`pm.${path}(${param}): expected an options object, got ${shape(o)}.`);
+              const fixed = { ...o };
+              for (const [key, kind] of Object.entries(keys)) {
+                if (fixed[key] !== undefined) fixed[key] = one(`pm.${path}`, `${param}.${key}`, kind, fixed[key]);
+              }
+              args[i] = fixed;
+            }
+          });
+        } catch (error) {
+          return Promise.reject(error);
+        }
+        return fn(...args);
+      };
+    }
   };
 
   globalThis.pm = makePm(null);
