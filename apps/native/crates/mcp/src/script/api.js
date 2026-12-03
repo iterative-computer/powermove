@@ -752,13 +752,14 @@
       let grew = false;
       const r3 = (v) => Number(v.toFixed(3));
       const rect = (q) => ({ x0: r3(q.x0), y0: r3(q.y0), x1: r3(q.x1), y1: r3(q.y1) });
-      // Read off the script's thread, four at a time (w238: 38 reads one
-      // after another took 31 s of a reel set).
+      // One frame each (a piece is one framing), read off the script's
+      // thread four at a time (w238: 38 reads of 3 frames one after another
+      // took 31 s of a reel set; the face finder runs about 0.4 s a frame).
       const todo = pieces.filter((x) => !pieceOf(cache, x));
       for (let k = 0; k < todo.length; k += 4) {
         await Promise.all(todo.slice(k, k + 4).map(async (x) => {
           const a = x.sourceIn, b = typeof x.sourceOut === "number" ? x.sourceOut : x.sourceIn + x.duration * (x.speed ?? 1);
-          const r = await parallel("sample_media_frames", { assetId: x.assetId, start: a, end: b, count: 2, insets: true }).catch(() => null);
+          const r = await parallel("sample_media_frames", { assetId: x.assetId, start: a, end: b, count: 1, insets: true }).catch(() => null);
           cache.push({ asset: x.assetId, src: [r3(a), r3(b)], faces: (r?.faces ?? []).map(rect), insets: (r?.insets ?? []).map(rect) });
           grew = true;
         }));
@@ -787,7 +788,9 @@
       return { x0: cx - colW / 2, x1: cx + colW / 2, y0: b.y0 + dy, y1: b.y1 + dy };
     };
     const safeZone = (W, H) => (H > W ? [H * 0.12, H * 0.75] : [H * 0.05, H * 0.95]);
-    const bandHits = (r, list, H) => list.some((q) => q.x0 < r.x1 && r.x0 < q.x1 && q.y0 - H * 0.03 < r.y1 && r.y0 < q.y1 + H * 0.03);
+    // A face or inset is in a band when they overlap or come within `m` of
+    // the height (1% to count as in it); a band moved clear keeps 3%.
+    const bandHits = (r, list, H, m = 0.03) => list.some((q) => q.x0 < r.x1 && r.x0 < q.x1 && q.y0 - H * m < r.y1 && r.y0 < q.y1 + H * m);
     // Per cue, not per layer (w238): the captions keep their band, and only
     // a cue that plays while a face or inset is in that band moves, to the
     // nearest band clear of it inside the safe zone (hold keyframes on the
@@ -808,19 +811,22 @@
         const mid = (c.start + c.end) / 2;
         const piece = pf.find((p) => p.from <= mid + 1e-3 && p.end > mid - 1e-3);
         const keep = piece ? [...piece.insets, ...piece.faces] : [];
-        if (!keep.length || !bandHits(bandRect(st, W, H), keep, H)) continue;
-        let dy = null;
-        for (let k = 1; k <= 80 && dy === null; k++) {
+        // Only a face or inset the band runs into, not one it sits just under.
+        if (!keep.length || !bandHits(bandRect(st, W, H), keep, H, 0.01)) continue;
+        const clearAt = [];
+        for (let k = 1; k <= 80; k++) {
           for (const s of [1, -1]) {
             const r = bandRect(st, W, H, s * k * H * 0.01);
-            if (r.y0 < lo - 1 || r.y1 > hi + 1 || bandHits(r, keep, H)) continue;
-            dy = Math.round(s * k * H * 0.01);
-            break;
+            if (r.y0 >= lo - 1 && r.y1 <= hi + 1 && !bandHits(r, keep, H)) clearAt.push(Math.round(s * k * H * 0.01));
           }
         }
-        if (dy === null) over.push({ cue: c.id, at: Number(c.start.toFixed(3)), text: c.text });
-        else moved.push({ cue: c.id, start: c.start, end: c.end, by: dy, text: c.text });
+        if (!clearAt.length) over.push({ cue: c.id, at: Number(c.start.toFixed(3)), text: c.text });
+        else moved.push({ cue: c.id, start: c.start, end: c.end, by: clearAt[0], clearAt: new Set(clearAt), text: c.text });
       }
+      // One other band for every cue that moves where one clears them all
+      // (the nearest such), so moved cues don't hop between heights.
+      const shared = moved.length > 1 ? [...moved[0].clearAt].sort((x, y) => Math.abs(x) - Math.abs(y)).find((dy) => moved.every((m) => m.clearAt.has(dy))) : undefined;
+      if (shared !== undefined) for (const m of moved) m.by = shared;
       // One hold key per change of band.
       const keys = [];
       let y = base, t = 0;
@@ -4424,7 +4430,7 @@
               const mid = (c.start + c.end) / 2;
               const piece = f.pf.find((q) => q.from <= mid + 1e-3 && q.end > mid - 1e-3);
               const keep = piece ? [...piece.insets, ...piece.faces] : [];
-              return m + (keep.length && bandHits(bandRect(styled(f), f.W, f.H, dy), keep, f.H) ? c.end - c.start : 0);
+              return m + (keep.length && bandHits(bandRect(styled(f), f.W, f.H, dy), keep, f.H, 0.01) ? c.end - c.start : 0);
             }, 0), 0);
             // A lower band (its middle below the frame's), where captions
             // read under a talking face (w238: the fewest-covered band was
