@@ -411,6 +411,43 @@ fn a_cut_edge_in_a_sounding_word_snaps_onto_quiet_or_is_held() {
     assert!(matches!(place_edge(&c, 1.95, false), Placed::Snapped { .. }));
 }
 
+/// w248: the one-breath dip is read against the recording's own speaking
+/// level, so the same words recorded 30 dB quieter (a distant lav) or 30 dB
+/// hotter (a phone held close) are cut at the same place.
+#[test]
+fn the_one_breath_dip_follows_the_recording_level() {
+    let base = sound(
+        4.,
+        &[
+            (0.0, 0.4, "voice"),
+            (1.0, 1.5, "voice"),
+            (1.53, 1.9, "hum"),
+            (2.5, 3.0, "voice"),
+            (3.0, 3.5, "voice"),
+        ],
+    );
+    let words = [
+        w("Okay", 0.0, 0.4),
+        w("but", 1.0, 1.5),
+        w("um", 1.53, 1.9),
+        w("it", 2.5, 3.0),
+        w("goes", 3.0, 3.5),
+    ];
+    for gain in [0.03f32, 1., 30.] {
+        let pcm: Vec<f32> = base.iter().map(|v| v * gain).collect();
+        let (levels, _, quiet) = read(&pcm);
+        let same = |t: f64| t;
+        let c = clip(&words, &levels, &quiet, &same);
+        match place_edge(&c, 1.52, false) {
+            Placed::Snapped { to, word } => {
+                assert!((to - 1.5).abs() < 1e-6, "gain {gain}: {to}");
+                assert!(word.starts_with("the dip between “but” and “um”"), "gain {gain}: {word}");
+            }
+            other => panic!("gain {gain}: {other:?}"),
+        }
+    }
+}
+
 /// Words said in one breath: "but" runs into "um" with only a 30 ms dip of
 /// room tone (no quiet run an edge could sit in). The edge goes at the dip;
 /// where the voice never dips the edge is held, named for the two words, not

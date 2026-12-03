@@ -21,8 +21,12 @@ pub const REACH: f64 = 0.75;
 /// Words said in one breath: the cut goes at the deepest step within this
 /// many seconds of their junction...
 pub const DIP_REACH: f64 = 0.05;
-/// ...when it is this quiet or quieter (dBFS RMS).
-pub const DIP_DB: f64 = -44.;
+/// ...when it is this far (dB) under the clip's speaking level
+/// (`Clip::sound_db`) or quieter. Relative to the recording's own levels
+/// (w248): the fixed −44 dBFS it replaces was 20 dB under the speech of the
+/// clip it was set on, only 12 dB under a quiet studio lav's (inside words),
+/// and under the room of a phone or a street interview (never reached).
+pub const DIP_UNDER_SOUND_DB: f64 = 8.;
 /// Words said in one breath rarely dip that deep: the cut then goes at the
 /// lowest-energy point between them (this RMS window, seconds), on a zero
 /// crossing, when it sits at least `DIP_BELOW_DB` under the speech either
@@ -1976,8 +1980,8 @@ pub fn place_edge_within(
         };
     }
     // Words said in one breath have no quiet between them: cut at the
-    // deepest frame within `DIP_REACH` of their junction if it dips to
-    // `DIP_DB` or below.
+    // deepest frame within `DIP_REACH` of their junction if it dips
+    // `DIP_UNDER_SOUND_DB` under the speaking level or deeper.
     if let Some((j, words)) = clip.junction(s) {
         let dip = frames
             .iter()
@@ -1986,7 +1990,7 @@ pub fn place_edge_within(
             .map(|t| (t, clip.levels.db_at(clip.levels.index((clip.source)(t)))))
             .min_by(|a, b| a.1.total_cmp(&b.1));
         if let Some((t, db)) = dip
-            && db <= DIP_DB
+            && db <= clip.sound_db - DIP_UNDER_SOUND_DB
         {
             return Placed::Snapped {
                 to: r3(t),
