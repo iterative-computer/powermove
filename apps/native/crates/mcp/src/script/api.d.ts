@@ -732,6 +732,14 @@ interface JoinListen {
   /** The words either side of the cut: kept (share played, by transcript times), heardAs, asr (heard, fragment, near, other, missing), edgeScore (mean log-probability of the letters at the cut; near 0 is spoken, under -3 is missing) against recordedEdgeScore (the same word uncut). */
   words: { out?: JoinHeardWord; in?: JoinHeardWord };
   nearCutMismatches: number; nearCutScore: number | null; window: [Seconds, Seconds];
+  /** One verdict from every judge (`verdict` is it): the ear (the speech model and letter fits, `ear`), the second ear (the aligner's own model given no words), the levels (an edge cutting a sounding word) and the words (the same word on both sides). `agree` is false when they differ; `why` says which decided. */
+  judges?: { ear: string; secondEar: string; levels: string; words: string; agree: boolean; why: string };
+  /** The ear's own verdict, before the other judges. */
+  ear?: string;
+  /** The second ear on the words either side: whole, part or missing, with what it heard over each word's time. */
+  secondEar?: { heard: string; out?: { word: string; verdict: "whole" | "part" | "missing"; heard: string } | null; in?: { word: string; verdict: "whole" | "part" | "missing"; heard: string } | null };
+  /** The 10 ms either side of the cut: levels (dBFS), the step across it, and each side's brightness (~0.1 a vowel, 1–3 a hiss). */
+  discontinuity?: { beforeDb: number; afterDb: number; stepDb: number; brightness: [number, number] } | null;
 }
 interface JoinHeardWord { word: string; kept: number; heardAs: string | null; asr: string; edgeScore: number | null; recordedEdgeScore: number | null; drop: number | null; score: number | null }
 /** A join's sound: levels are dBFS, times composition seconds from the cut (negative before it). */
@@ -749,6 +757,10 @@ interface JoinAudio {
   levelJumpDb: number | null;
   /** The level just after the cut minus just before it (40 ms each). */
   edgeJumpDb: number | null;
+  /** Each side's clip gain as the mix plays it at the join (dB): a jump from gain (evenSpeakers, a clip's gain) reads apart from the recording's. */
+  gainDb?: { out: number; in: number };
+  /** Where the speech sits either side in the recording, before gain (dBFS): a change of speaker or of voice across the cut. */
+  speechDb?: { out: number | null; in: number | null };
   clean: boolean;
 }
 type CutId = string;

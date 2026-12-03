@@ -2277,13 +2277,17 @@ fn heard(out: &Side, into: &Side, gain_db: [f64; 2]) -> (Value, Vec<String>) {
     let mut problems = vec![];
     for (s, ahead, side) in [(out, false, "out"), (into, true, "in")] {
         let r = s.steps(ahead, 0., HEARD_SPAN + 0.2);
+        // The step right at the cut: a breath touches the cut only when it
+        // still sounds there (w231: a whole breath that ended 0.01 s before
+        // the cut was flagged as split).
+        let at_cut = if r.is_empty() { None } else if ahead { Some(r.start) } else { Some(r.end - 1) };
         let mut run: Option<(usize, usize)> = None;
         let mut close = |run: &mut Option<(usize, usize)>, breaths: &mut Vec<Value>| {
             if let Some((a, b)) = run.take() {
                 let secs = (b - a) as f64 * s.levels.step / s.rate;
                 if secs >= 0.1 {
                     let (x, y) = (s.offset(a) - 0.01 / s.rate, s.offset(b - 1) + 0.01 / s.rate);
-                    let touches = (if ahead { x } else { -y }) <= s.levels.step / s.rate;
+                    let touches = at_cut.is_some_and(|c| (a..b).contains(&c));
                     breaths.push(json!({"side": side, "start": r2(x), "end": r2(y), "touchesCut": touches}));
                 }
             }
@@ -2342,6 +2346,9 @@ fn heard(out: &Side, into: &Side, gain_db: [f64; 2]) -> (Value, Vec<String>) {
         "clicks": clicks,
         "levelJumpDb": level_jump,
         "edgeJumpDb": edge_jump,
+        // Where the speech sits either side in the recording (before gain),
+        // so a jump from a change of speaker reads apart from one from gain.
+        "speechDb": {"out": out.speech_level(false).map(r1), "in": into.speech_level(true).map(r1)},
         "gainDb": {"out": r1(gain_out), "in": r1(gain_in)},
         "clean": problems.is_empty(),
     });

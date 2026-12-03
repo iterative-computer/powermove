@@ -593,6 +593,12 @@ fn a_join_says_how_it_sounds_breaths_clicks_and_level_jumps() {
     assert_eq!(a["voiceStarts"], "clean", "{a}");
     assert_eq!(a["breaths"][0]["side"], "out", "{a}");
     assert_eq!(a["breaths"][0]["touchesCut"], true, "{a}");
+    // w231: the same breath taken whole, the out edge just past its end:
+    // not split.
+    let whole = join(&side(1.37), &side(2.9));
+    let b = &whole["audio"]["breaths"];
+    assert!(b.as_array().unwrap().iter().all(|x| x["touchesCut"] == false), "{whole}");
+    assert!(whole["audio"]["speechDb"]["in"].as_f64().is_some(), "{whole}");
     assert_eq!(a["clicks"][0]["side"], "in", "{a}");
     assert!((a["clicks"][0]["at"].as_f64().unwrap() - 0.05).abs() <= 0.02, "{a}");
     let jump = a["levelJumpDb"].as_f64().unwrap();
