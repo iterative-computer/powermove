@@ -3311,6 +3311,10 @@ struct ToolbarState {
     tool_groups: RefCell<Option<(Retained<SegmentedControl>, Retained<NSStackView>)>>,
     flat_tools: RefCell<Option<Retained<PMFlatToolsView>>>,
     flat_items: RefCell<HashMap<String, Retained<PMFlatToolbarButton>>>,
+    add_menu: RefCell<Option<Retained<NSMenu>>>,
+    tasks_menu: RefCell<Option<Retained<NSMenu>>>,
+    stock_menu_items: RefCell<HashMap<String, Retained<NSToolbarItem>>>,
+    flat_menu_items: RefCell<HashMap<String, Retained<NSToolbarItem>>>,
     control_styles: RefCell<ControlStyleRegistry>,
 }
 define_class!(
@@ -5012,6 +5016,8 @@ pub struct ToolbarControlProbe {
     pub tools_corner_radius: f64,
     pub tools_button_count: usize,
     pub tools_has_tooltips_and_ax: bool,
+    pub add_is_flat_replacement: bool,
+    pub add_menu_item_count: usize,
     pub add_item_bordered: bool,
     pub export_item_bordered: bool,
     pub settings_item_bordered: bool,
@@ -5046,7 +5052,7 @@ fn count_component_buttons(view: &NSView) -> (usize, bool) {
     (count, all_ok)
 }
 
-fn inspect_toolbar_probe(toolbar: &NSToolbar) -> ToolbarControlProbe {
+fn inspect_toolbar_probe(toolbar: &NSToolbar, delegate: &ToolbarDelegate) -> ToolbarControlProbe {
     let items = toolbar.items().to_vec();
     let find = |id: &str| items.iter().find(|i| i.itemIdentifier().to_string() == id).cloned();
 
@@ -5101,6 +5107,25 @@ fn inspect_toolbar_probe(toolbar: &NSToolbar) -> ToolbarControlProbe {
     };
 
     let add_item = find("add").expect("Add item");
+    let add_view = add_item.view();
+    let add_flat_btn = add_view
+        .as_ref()
+        .and_then(|v| v.downcast_ref::<PMFlatToolbarButton>());
+    let add_is_flat_replacement = add_flat_btn.is_some();
+    let add_menu_item_count = if let Some(btn) = add_flat_btn {
+        let click_menu = btn.ivars().click_menu.borrow();
+        let canonical = delegate.ivars().add_menu.borrow();
+        match (click_menu.as_ref(), canonical.as_ref()) {
+            (Some(cm), Some(am)) if std::ptr::eq(&**cm, &**am) => {
+                am.numberOfItems().max(0) as usize
+            }
+            _ => 0,
+        }
+    } else if let Some(menu_item) = add_item.downcast_ref::<objc2_app_kit::NSMenuToolbarItem>() {
+        menu_item.menu().numberOfItems().max(0) as usize
+    } else {
+        0
+    };
     let export_item = find("export").expect("Export item");
     let settings_item = find("settings");
 
@@ -5111,6 +5136,8 @@ fn inspect_toolbar_probe(toolbar: &NSToolbar) -> ToolbarControlProbe {
         tools_corner_radius,
         tools_button_count,
         tools_has_tooltips_and_ax,
+        add_is_flat_replacement,
+        add_menu_item_count,
         add_item_bordered: add_item.isBordered(),
         export_item_bordered: export_item.isBordered(),
         settings_item_bordered: settings_item.as_ref().is_some_and(|i| i.isBordered()),
@@ -5169,7 +5196,7 @@ pub fn probe_toolbar_with_controls(
     if let Some(view) = window.contentView() {
         view.layoutSubtreeIfNeeded();
     }
-    let probe = inspect_toolbar_probe(&toolbar);
+    let probe = inspect_toolbar_probe(&toolbar, &delegate);
     window.close();
     probe
 }
@@ -5205,6 +5232,47 @@ fn zone_component_mounts<'a>(
         .collect()
 }
 
+fn toolbar_menu_for(
+    delegate: &ToolbarDelegate,
+    toolbar: &NSToolbar,
+    name: &str,
+) -> Option<Retained<NSMenu>> {
+    let canonical = match name {
+        "add" => delegate.ivars().add_menu.borrow().clone(),
+        "tasks" => delegate.ivars().tasks_menu.borrow().clone(),
+        _ => None,
+    };
+    canonical.or_else(|| {
+        toolbar
+            .items()
+            .iter()
+            .find(|item| item.itemIdentifier().to_string() == name)
+            .and_then(|item| item.downcast::<objc2_app_kit::NSMenuToolbarItem>().ok())
+            .map(|item| item.menu())
+    })
+}
+
+fn swap_toolbar_item_in_place(
+    toolbar: &NSToolbar,
+    delegate: &ToolbarDelegate,
+    name: &str,
+    replacement: &Retained<NSToolbarItem>,
+) {
+    delegate
+        .ivars()
+        .items
+        .borrow_mut()
+        .insert(name.to_owned(), replacement.clone());
+    if let Some(idx) = toolbar
+        .items()
+        .iter()
+        .position(|it| it.itemIdentifier().to_string() == name)
+    {
+        toolbar.removeItemAtIndex(idx as isize);
+        toolbar.insertItemWithItemIdentifier_atIndex(&NSString::from_str(name), idx as isize);
+    }
+}
+
 fn sync_flat_button_from_toolbar_item(
     btn: &PMFlatToolbarButton,
     name: &str,
@@ -5214,6 +5282,7 @@ fn sync_flat_button_from_toolbar_item(
     target: &Target,
     export_activity: Option<ExportActivity>,
     shown_task_status: Option<&TaskStatus>,
+    canonical_menu: Option<&NSMenu>,
 ) {
     let image = item.image().or_else(|| base.and_then(|b| b.image.clone()));
     btn.setImage(image.as_deref());
@@ -5221,10 +5290,13 @@ fn sync_flat_button_from_toolbar_item(
         "add" => {
             btn.setTitle(&NSString::from_str(""));
             btn.setImagePosition(NSCellImagePosition::ImageOnly);
-            let menu = item
-                .downcast_ref::<objc2_app_kit::NSMenuToolbarItem>()
-                .map(|m| m.menu());
-            btn.set_click_menu(menu.as_deref(), true);
+            let fallback = if canonical_menu.is_none() {
+                item.downcast_ref::<objc2_app_kit::NSMenuToolbarItem>()
+                    .map(|m| m.menu())
+            } else {
+                None
+            };
+            btn.set_click_menu(canonical_menu.or(fallback.as_deref()), true);
             btn.setAccessibilityIdentifier(Some(&NSString::from_str("shell.toolbar.add")));
         }
         "export" => {
@@ -5265,10 +5337,13 @@ fn sync_flat_button_from_toolbar_item(
             } else {
                 NSCellImagePosition::ImageLeading
             });
-            let menu = item
-                .downcast_ref::<objc2_app_kit::NSMenuToolbarItem>()
-                .map(|m| m.menu());
-            btn.set_click_menu(menu.as_deref(), false);
+            let fallback = if canonical_menu.is_none() {
+                item.downcast_ref::<objc2_app_kit::NSMenuToolbarItem>()
+                    .map(|m| m.menu())
+            } else {
+                None
+            };
+            btn.set_click_menu(canonical_menu.or(fallback.as_deref()), false);
             btn.setAccessibilityIdentifier(Some(&NSString::from_str("shell.toolbar.tasks")));
         }
         _ => {}
@@ -5426,6 +5501,54 @@ fn apply_toolbar_controls_on_delegate(
         ) {
             let class = if name == "add" { "menuButton" } else { "button" };
             let resolved = registry.resolve(tokens, class, "toolbar", &format!("toolbar.{name}"));
+            let mut item = item;
+            if matches!(name.as_str(), "add" | "tasks") {
+                let is_menu_item = item
+                    .downcast_ref::<objc2_app_kit::NSMenuToolbarItem>()
+                    .is_some();
+                if is_menu_item {
+                    delegate
+                        .ivars()
+                        .stock_menu_items
+                        .borrow_mut()
+                        .entry(name.clone())
+                        .or_insert_with(|| item.clone());
+                }
+                if resolved.wants_flat_native_replacement() || mount.is_some() {
+                    let flat_item = {
+                        let mut flat_menu_items = delegate.ivars().flat_menu_items.borrow_mut();
+                        flat_menu_items
+                            .entry(name.clone())
+                            .or_insert_with(|| {
+                                NSToolbarItem::initWithItemIdentifier(
+                                    NSToolbarItem::alloc(mtm),
+                                    &NSString::from_str(&name),
+                                )
+                            })
+                            .clone()
+                    };
+                    if is_menu_item || !std::ptr::eq(&*item, &*flat_item) {
+                        flat_item.setLabel(&item.label());
+                        flat_item.setTitle(&item.title());
+                        flat_item.setToolTip(item.toolTip().as_deref());
+                        flat_item.setImage(item.image().as_deref());
+                        flat_item.setHidden(item.isHidden());
+                        swap_toolbar_item_in_place(toolbar, delegate, &name, &flat_item);
+                        item = flat_item;
+                    }
+                } else if !is_menu_item {
+                    let stock_item = delegate
+                        .ivars()
+                        .stock_menu_items
+                        .borrow()
+                        .get(&name)
+                        .cloned();
+                    if let Some(stock_item) = stock_item {
+                        swap_toolbar_item_in_place(toolbar, delegate, &name, &stock_item);
+                        item = stock_item;
+                    }
+                }
+            }
             if resolved.wants_flat_native_replacement() {
                 let mut flat_items = delegate.ivars().flat_items.borrow_mut();
                 let btn = flat_items
@@ -5433,6 +5556,11 @@ fn apply_toolbar_controls_on_delegate(
                     .or_insert_with(|| PMFlatToolbarButton::new(mtm, tokens, &resolved))
                     .clone();
                 drop(flat_items);
+                let canonical_menu = match name.as_str() {
+                    "add" => delegate.ivars().add_menu.borrow().clone(),
+                    "tasks" => delegate.ivars().tasks_menu.borrow().clone(),
+                    _ => None,
+                };
                 sync_flat_button_from_toolbar_item(
                     &btn,
                     &name,
@@ -5442,6 +5570,7 @@ fn apply_toolbar_controls_on_delegate(
                     target,
                     export_activity,
                     shown_task_status,
+                    canonical_menu.as_deref(),
                 );
                 btn.apply_resolved_style(&resolved, tokens);
                 let btn_view: Retained<NSView> =
@@ -5604,6 +5733,10 @@ impl ToolbarDelegate {
                         tool_groups: RefCell::default(),
                         flat_tools: RefCell::default(),
                         flat_items: RefCell::default(),
+                        add_menu: RefCell::default(),
+                        tasks_menu: RefCell::default(),
+                        stock_menu_items: RefCell::default(),
+                        flat_menu_items: RefCell::default(),
                         control_styles: RefCell::default(),
                     }
                 })),
@@ -5803,7 +5936,13 @@ impl ToolbarDelegate {
             item.setBordered(true);
             item.setLabel(&NSString::from_str("Add"));
             item.setToolTip(Some(&NSString::from_str("Add Layer or Media")));
-            return Some(Retained::into_super(item));
+            *self.ivars().add_menu.borrow_mut() = Some(menu);
+            let item: Retained<NSToolbarItem> = Retained::into_super(item);
+            self.ivars()
+                .stock_menu_items
+                .borrow_mut()
+                .insert(name, item.clone());
+            return Some(item);
         }
         if name == "tasks" {
             // v1's task pill: a ring and the share done while media
@@ -5821,7 +5960,13 @@ impl ToolbarDelegate {
             item.setBordered(true);
             item.setLabel(&NSString::from_str("Tasks"));
             item.setHidden(true);
-            return Some(Retained::into_super(item));
+            *self.ivars().tasks_menu.borrow_mut() = Some(menu);
+            let item: Retained<NSToolbarItem> = Retained::into_super(item);
+            self.ivars()
+                .stock_menu_items
+                .borrow_mut()
+                .insert(name, item.clone());
+            return Some(item);
         }
         if name == "title" {
             // Home and the open projects, as v1 had them in its title bar:
@@ -5984,6 +6129,7 @@ impl Host {
                     &self.tokens,
                     &self._target,
                     Some(activity),
+                    None,
                     None,
                 );
                 btn.update_metrics();
@@ -6418,6 +6564,11 @@ impl Host {
                 .view()
                 .is_some_and(|v| std::ptr::eq(&*v, &**flat_btn as &NSView))
         {
+            let canonical_menu = match target.as_str() {
+                "add" => state.add_menu.borrow().clone(),
+                "tasks" => state.tasks_menu.borrow().clone(),
+                _ => None,
+            };
             sync_flat_button_from_toolbar_item(
                 &flat_btn,
                 &target,
@@ -6427,6 +6578,7 @@ impl Host {
                 &self._target,
                 self.export_activity,
                 task,
+                canonical_menu.as_deref(),
             );
             flat_btn.update_metrics();
             flat_btn.paint_layer();
@@ -6549,17 +6701,10 @@ impl Host {
     }
 
     pub fn set_extension_add_items(&mut self, entries: &[ExtensionAddMenuItem]) {
-        let Some(add) = self
-            ._toolbar
-            .items()
-            .iter()
-            .find(|item| item.itemIdentifier().to_string() == "add")
-            .and_then(|item| item.downcast::<objc2_app_kit::NSMenuToolbarItem>().ok())
-        else {
+        let Some(menu) = toolbar_menu_for(&self._delegate, &self._toolbar, "add") else {
             return;
         };
         let mtm = self._target.mtm();
-        let menu = add.menu();
         for item in menu
             .itemArray()
             .iter()
@@ -7633,7 +7778,7 @@ impl Host {
         else {
             return;
         };
-        let Ok(item) = item.clone().downcast::<objc2_app_kit::NSMenuToolbarItem>() else {
+        let Some(menu) = toolbar_menu_for(&self._delegate, &self._toolbar, "tasks") else {
             return;
         };
         let tokens = self.tokens.clone();
@@ -7648,8 +7793,7 @@ impl Host {
         self.shown_task_status = status.clone();
         self.apply_toolbar_appearance(&item);
         // The menu: what runs, the file, then Cancel.
-        let mtm = MainThreadMarker::from(&*item);
-        let menu = item.menu();
+        let mtm = self._target.mtm();
         menu.removeAllItems();
         let line = |text: &str| {
             let row = unsafe {
@@ -7700,8 +7844,12 @@ impl Host {
                     }
                     let turn = started.elapsed().as_secs_f64() % 1.;
                     let img = task_toolbar_image(&shown, turn, &tokens);
-                    item.setImage(Some(&img));
-                    if let Some(btn) = delegate.ivars().flat_items.borrow().get("tasks") {
+                    if let Some(current) = delegate.ivars().items.borrow().get("tasks").cloned() {
+                        current.setImage(Some(&img));
+                    } else {
+                        item.setImage(Some(&img));
+                    }
+                    if let Some(btn) = delegate.ivars().flat_items.borrow().get("tasks").cloned() {
                         btn.setImage(Some(&img));
                         btn.paint_layer();
                     }
@@ -11166,26 +11314,24 @@ impl Host {
         if let Some(flat) = self._delegate.ivars().flat_tools.borrow().as_ref() {
             flat.sync_enabled(disabled);
         }
-        for item in self._toolbar.items().to_vec() {
-            if item.itemIdentifier().to_string() == "add"
-                && let Ok(add) = item.clone().downcast::<objc2_app_kit::NSMenuToolbarItem>()
-            {
-                let three_d = !disabled.contains("studio.view");
-                for row in add.menu().itemArray().to_vec() {
-                    if row.tag() == ADD_3D_TAG {
-                        row.setHidden(!three_d);
-                        if !row.isSeparatorItem() {
-                            row.setEnabled(three_d);
-                        }
-                        continue;
+        if let Some(add_menu) = toolbar_menu_for(&self._delegate, &self._toolbar, "add") {
+            let three_d = !disabled.contains("studio.view");
+            for row in add_menu.itemArray().to_vec() {
+                if row.tag() == ADD_3D_TAG {
+                    row.setHidden(!three_d);
+                    if !row.isSeparatorItem() {
+                        row.setEnabled(three_d);
                     }
-                    let command: Option<Retained<NSString>> =
-                        unsafe { row.representedObject().map(|o| Retained::cast_unchecked(o)) };
-                    if let Some(command) = command {
-                        row.setEnabled(!disabled.contains(&command.to_string()));
-                    }
+                    continue;
+                }
+                let command: Option<Retained<NSString>> =
+                    unsafe { row.representedObject().map(|o| Retained::cast_unchecked(o)) };
+                if let Some(command) = command {
+                    row.setEnabled(!disabled.contains(&command.to_string()));
                 }
             }
+        }
+        for item in self._toolbar.items().to_vec() {
             if item.itemIdentifier().to_string() == "tools"
                 && let Some((normal, vector)) = self.tool_groups()
             {

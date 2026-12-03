@@ -46,6 +46,14 @@ fn verify_after_effects_flat_toolbar(mtm: objc2::MainThreadMarker) {
     );
     assert_eq!(probe.tools_button_count, 5);
     assert!(probe.tools_has_tooltips_and_ax);
+    assert!(
+        probe.add_is_flat_replacement,
+        "after-effects must replace toolbar.add with PMFlatToolbarButton: {probe:?}"
+    );
+    assert!(
+        probe.add_menu_item_count > 0,
+        "after-effects flat toolbar.add must keep live add_menu items: {probe:?}"
+    );
     assert!(!probe.add_item_bordered, "toolbar.add must be flattened");
     assert!(!probe.export_item_bordered, "toolbar.export must be flattened");
     assert!(probe.settings_present, "settings must remain present in toolbar");
@@ -62,7 +70,9 @@ fn verify_reset_restores_capsule(mtm: objc2::MainThreadMarker) {
     assert!(!probe.tools_is_flat_replacement);
     assert!(probe.tools_border_shape_capsule);
     assert_eq!(probe.tools_button_count, 5);
+    assert!(!probe.add_is_flat_replacement);
     assert!(probe.add_item_bordered);
+    assert!(probe.add_menu_item_count > 0);
     assert!(probe.export_item_bordered);
     assert!(probe.settings_present);
     assert!(probe.settings_item_bordered);

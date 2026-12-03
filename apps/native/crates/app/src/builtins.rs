@@ -547,13 +547,20 @@ impl Controller {
         if !application {
             let delegate = Rc::new(ControllerDelegate(cx.entity().downgrade()));
             let tokens = self.host.borrow().tokens.clone();
+            let controls = self
+                .shell
+                .as_ref()
+                .and_then(|s| s.upgrade())
+                .map(|editor| editor.read(cx).controls.clone())
+                .unwrap_or_default();
             let (kernel, outline) = (self.kernel.clone(), self.builtins.natives.outline.clone());
             let offline = self.offline_media();
             let surface = cx.new(|cx| {
-                crate::timeline_surface::TimelineSurface::new(
+                crate::timeline_surface::TimelineSurface::new_with_controls(
                     kernel,
                     project.clone(),
                     tokens,
+                    controls,
                     delegate,
                     outline,
                     offline,
@@ -2282,6 +2289,15 @@ impl Controller {
                 cx.notify();
             });
         }
+        if let Some(controls) = self
+            .shell
+            .as_ref()
+            .and_then(|s| s.upgrade())
+            .map(|editor| editor.read(cx).controls.clone())
+            && let Some(timeline) = &self.builtins.timeline
+        {
+            timeline.update(cx, |ts, cx| ts.set_control_styles(controls, cx));
+        }
         Some(match &self.builtins.timeline {
             Some(timeline) => panel.child(timeline.clone()).into_any_element(),
             None => panel
@@ -2404,6 +2420,7 @@ impl Controller {
                 if let Some(timeline) = self.builtins.timeline.clone() {
                     timeline.update(cx, |timeline, cx| {
                         timeline.set_tokens(t.clone(), cx);
+                        timeline.set_control_styles(controls.clone(), cx);
                         if restored {
                             timeline.published(cx);
                         }
@@ -5902,6 +5919,9 @@ impl Controller {
         controls: &pm_design::ControlStyleRegistry,
         cx: &mut App,
     ) {
+        if let Some(timeline) = &self.builtins.timeline {
+            timeline.update(cx, |ts, cx| ts.set_control_styles(controls.clone(), cx));
+        }
         for (id, view) in &self.builtins.views {
             let view_tokens = if id == "timeline" {
                 view.read(cx).tokens().clone()

@@ -519,6 +519,7 @@ pub struct SurfaceView {
     /// AppKit controls (like Timeline's `Layers | Tracks` switch) bleed through.
     colour_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     controls: BTreeMap<Id, Entity<crate::v4_control::NativeControl>>,
+    control_kinds: BTreeMap<Id, crate::v4_control::Kind>,
     /// Rows of a long scroller left out of a frame (`v4_cull`).
     cull: cull::Cull,
     /// Pop-ups whose rows the host lists, by the source they were given.
@@ -787,6 +788,7 @@ impl SurfaceView {
             colour: None,
             colour_bounds: Rc::new(Cell::new(None)),
             controls: BTreeMap::new(),
+            control_kinds: BTreeMap::new(),
             cull: Default::default(),
             row_sources: HashMap::new(),
             disclosures: HashMap::new(),
@@ -1051,6 +1053,7 @@ impl SurfaceView {
                 .map(|(id, f)| (*id, f.read(cx).value().to_owned()))
                 .collect();
             self.controls.clear();
+            self.control_kinds.clear();
             self.fields.clear();
             self.leases.clear();
             self.option_sets.clear();
@@ -1130,6 +1133,7 @@ impl SurfaceView {
         controls: pm_design::ControlStyleRegistry,
         cx: &mut Context<Self>,
     ) {
+        self.apply_control_styles_to_live_controls(&controls, &tokens, cx);
         let table = Arc::new(TokenTable::with_controls(tokens, controls));
         // The newest tree handed over, wherever it is: its compile is
         // superseded by this one (only the newest ticket installs), and a
@@ -1139,6 +1143,63 @@ impl SurfaceView {
             .clone()
             .unwrap_or_else(|| self.publication.clone());
         self.compile(publication, table, cx);
+    }
+    fn apply_control_styles_to_live_controls(
+        &self,
+        controls: &pm_design::ControlStyleRegistry,
+        tokens: &pm_design::Tokens,
+        cx: &mut Context<Self>,
+    ) {
+        for (&id, control) in &self.controls {
+            let Some(&kind) = self.control_kinds.get(&id) else {
+                continue;
+            };
+            let resolved = self.resolve_native_control_style_for_node(id, kind, controls, tokens);
+            control.update(cx, |c, _| {
+                c.apply_resolved_style(&resolved, tokens);
+            });
+        }
+    }
+    fn resolve_native_control_style_for_node(
+        &self,
+        id: Id,
+        kind: crate::v4_control::Kind,
+        controls: &pm_design::ControlStyleRegistry,
+        tokens: &pm_design::Tokens,
+    ) -> pm_design::ResolvedControlStyle {
+        let node_protected = self
+            .publication
+            .surface
+            .node(id)
+            .and_then(|n| n.props.get("id"))
+            .and_then(Value::as_str)
+            .is_some_and(|node_id| pm_design::is_protected_ui_target(node_id).is_some());
+        if node_protected {
+            return pm_design::ResolvedControlStyle::unmodified(tokens);
+        }
+        resolve_native_control_style(controls, tokens, &self.publication.panel, kind)
+    }
+    fn resolve_tooltip_style(&self, id: Id) -> Option<pm_design::ResolvedControlStyle> {
+        if self.table.controls.is_empty()
+            || self.publication.panel.eq_ignore_ascii_case("settings")
+            || pm_design::is_protected_ui_target(&self.publication.panel).is_some()
+        {
+            return None;
+        }
+        if self
+            .publication
+            .surface
+            .node(id)
+            .and_then(|n| n.props.get("id"))
+            .and_then(Value::as_str)
+            .is_some_and(|node_id| pm_design::is_protected_ui_target(node_id).is_some())
+        {
+            return None;
+        }
+        let controls = &self.table.controls;
+        let tokens = &self.table.tokens;
+        let resolved = controls.resolve(tokens, "popover", "popover", "kit.tooltip");
+        resolved.has_override.then_some(resolved)
     }
     fn compile(
         &mut self,
@@ -1345,6 +1406,7 @@ impl SurfaceView {
         self.pending_ranges.clear();
         self.pending_samples.clear();
         self.controls.clear();
+        self.control_kinds.clear();
         self.fields.clear();
         self.scrolls.clear();
         self.follow.get_mut().clear();
@@ -1376,6 +1438,7 @@ impl SurfaceView {
         }
 
         self.controls.retain(|id, _| live(id));
+        self.control_kinds.retain(|id, _| live(id));
         if self.pressed.is_some_and(|id| !live(&id)) {
             self.pressed = None;
         }
@@ -1444,6 +1507,7 @@ impl SurfaceView {
                 self.subscriptions.remove(&id);
                 self.fields.remove(&id);
                 self.controls.remove(&id);
+                self.control_kinds.remove(&id);
                 self.leases.insert(id, lease.clone());
                 self.option_sets.insert(id, options);
             }
@@ -1735,7 +1799,15 @@ impl SurfaceView {
         let authored_style = node.props.get("style").unwrap_or(&Value::Null);
         let popup_width = self.table.number(&authored_style["width"]);
         let popup_minimum = self.table.number(&authored_style["minWidth"]);
-        if let Some(control) = self.controls.get(&id) {
+        if let Some(control) = self.controls.get(&id).cloned() {
+            self.control_kinds.insert(id, kind);
+            let resolved = self.resolve_native_control_style_for_node(
+                id,
+                kind,
+                &self.table.controls,
+                &self.table.tokens,
+            );
+            let tokens = &self.table.tokens;
             control.update(cx, |v, _| {
                 v.display(display.as_deref());
                 v.set_tab_index(view.tab_index.unwrap_or(0));
@@ -1753,7 +1825,10 @@ impl SurfaceView {
                 Some((options, _, _)) => options.clone(),
                 None => control_options(kind, node),
             };
-            control.update(cx, |v, cx| v.update(&value, &options, view.disabled, cx));
+            control.update(cx, |v, cx| {
+                v.update(&value, &options, view.disabled, cx);
+                v.apply_resolved_style(&resolved, tokens);
+            });
             // A filter the panel's host applied shows even mid-typing.
             if let Some(revision) = node
                 .props
@@ -1805,6 +1880,12 @@ impl SurfaceView {
                 .and_then(|e| e.get("default"))
                 == Some(&Value::Bool(true));
         let tokens = self.table.tokens.clone();
+        let resolved = self.resolve_native_control_style_for_node(
+            id,
+            kind,
+            &self.table.controls,
+            &tokens,
+        );
         let disabled = view.disabled;
         let control = cx.new(|cx| {
             let mut control = crate::v4_control::NativeControl::new(
@@ -1832,13 +1913,18 @@ impl SurfaceView {
                     // Every segmented control is the kit's one: the system's
                     // Liquid Glass capsule (PM-409); large as a header's mode
                     // switch, small in a row's value well.
-                    glass: header_switch,
+                    glass: header_switch
+                        && !resolved.wants_flat_native_replacement()
+                        && !resolved.material.is_flat_or_solid(),
                 },
                 &tokens,
                 window,
                 cx,
             );
             control.set_tab_index(view.tab_index.unwrap_or(0));
+            if resolved.has_override {
+                control.apply_resolved_style(&resolved, &tokens);
+            }
             control
         });
         let generation = self.publication.generation;
@@ -1916,6 +2002,7 @@ impl SurfaceView {
             control.read(cx).placeholder(&placeholder);
         }
         self.controls.insert(id, control);
+        self.control_kinds.insert(id, kind);
     }
     /// The ink a panel gave a field's value (the accent on a value an
     /// expression drives).
@@ -6643,10 +6730,16 @@ impl SurfaceView {
         // covers its neighbours.
         if let Some(title) = self.tooltip_title(node.id) {
             let tokens = self.table.tokens.clone();
+            let resolved = self.resolve_tooltip_style(node.id);
             let (source, id) = (cx.entity().downgrade(), node.id);
             element = element.tooltip(move |_, cx| {
-                let (title, tokens, source) = (title.clone(), tokens.clone(), source.clone());
-                cx.new(|_| Tooltip::following(source, id, title, tokens))
+                let (title, tokens, source, resolved) = (
+                    title.clone(),
+                    tokens.clone(),
+                    source.clone(),
+                    resolved.clone(),
+                );
+                cx.new(|_| Tooltip::following_with_style(source, id, title, tokens, resolved))
                     .into()
             });
         }
@@ -7586,6 +7679,7 @@ impl Render for SurfaceView {
 pub(crate) struct Tooltip {
     title: SharedString,
     tokens: pm_design::Tokens,
+    resolved: Option<pm_design::ResolvedControlStyle>,
     /// The node it describes: its title is read again at each draw, so a
     /// press that changes it (a disclosure's Expand to Collapse, applied when
     /// the panel republishes) never leaves the old words up while hovered.
@@ -7599,9 +7693,20 @@ impl Tooltip {
         title: SharedString,
         tokens: pm_design::Tokens,
     ) -> Self {
+        Self::following_with_style(view, id, title, tokens, None)
+    }
+    /// A tooltip for node `id` of `view` with an optional resolved control style.
+    pub(crate) fn following_with_style(
+        view: WeakEntity<SurfaceView>,
+        id: Id,
+        title: SharedString,
+        tokens: pm_design::Tokens,
+        resolved: Option<pm_design::ResolvedControlStyle>,
+    ) -> Self {
         Self {
             title,
             tokens,
+            resolved,
             source: Some((view, id)),
         }
     }
@@ -7626,7 +7731,13 @@ impl Render for Tooltip {
             Some((name, help)) => (SharedString::from(name.to_owned()), Some(help.to_owned())),
             None => (self.title.clone(), None),
         };
-        div()
+        let help_color = self
+            .resolved
+            .as_ref()
+            .filter(|cs| cs.has_override)
+            .and_then(|cs| cs.muted_text_color.or(cs.text_color))
+            .unwrap_or(t.colors.secondary);
+        let mut bubble = div()
             .flex()
             .flex_col()
             .px(px(t.metrics.gap))
@@ -7642,8 +7753,44 @@ impl Render for Tooltip {
             .max_w(px(t.metrics.value_column * 2.))
             .child(name)
             .when_some(help, |d, help| {
-                d.child(div().text_color(rgb(t.colors.secondary)).child(help))
-            })
+                d.child(div().text_color(rgb(help_color)).child(help))
+            });
+        if let Some(cs) = self.resolved.as_ref().filter(|cs| cs.has_override) {
+            bubble = bubble.rounded(px(cs.radius));
+            if let Some(fill) = cs.fill {
+                if cs.material.is_glass()
+                    && let Some(alpha) = cs.glass_opacity
+                {
+                    bubble = bubble.bg(pm_shell::kit::ink(fill, alpha));
+                } else {
+                    bubble = bubble.bg(rgb(fill));
+                }
+            } else if cs.material.is_glass()
+                && let Some(tint) = cs.glass_tint
+            {
+                bubble = bubble.bg(pm_shell::kit::ink(tint, cs.glass_opacity.unwrap_or(0.68)));
+            }
+            if let Some(bc) = cs.border_color {
+                let bw = if cs.border_width > 0.0 {
+                    cs.border_width
+                } else {
+                    t.metrics.border.max(1.0)
+                };
+                bubble = bubble.border(px(bw)).border_color(rgb(bc));
+            } else if cs.border_width > 0.0 {
+                bubble = bubble.border(px(cs.border_width));
+            }
+            if let Some(tc) = cs.text_color {
+                bubble = bubble.text_color(rgb(tc));
+            }
+            if (cs.opacity - 1.0).abs() > f32::EPSILON {
+                bubble = bubble.opacity(cs.opacity);
+            }
+            if cs.shadow == Some(false) {
+                bubble = bubble.shadow_none();
+            }
+        }
+        bubble
     }
 }
 /// What to announce: statuses that appeared or changed since the last frame,
@@ -7789,6 +7936,76 @@ fn control_options(kind: crate::v4_control::Kind, node: &pm_surface::Node) -> Ve
         json!({"min":n("min").unwrap_or(0.),"max":n("max").unwrap_or(1.),"step":n("step").unwrap_or(0.),"log":log}),
     ]
 }
+fn v4_control_surface(panel_name: &str) -> &'static str {
+    match panel_name {
+        "inspector" | "layer-effects" => "inspector",
+        "timeline" => "timeline",
+        "viewer" => "viewer",
+        "settings" => "settings",
+        _ => "panel",
+    }
+}
+
+fn has_control_override_entry(controls: &pm_design::ControlStyleRegistry, id: &str) -> bool {
+    controls.controls.get(id).is_some_and(|s| !s.is_empty())
+        || controls.controls.iter().any(|(pattern, style)| {
+            !style.is_empty()
+                && pattern
+                    .strip_suffix('*')
+                    .is_some_and(|prefix| id.starts_with(prefix))
+        })
+}
+
+fn resolve_native_control_style(
+    controls: &pm_design::ControlStyleRegistry,
+    tokens: &pm_design::Tokens,
+    panel: &str,
+    kind: crate::v4_control::Kind,
+) -> pm_design::ResolvedControlStyle {
+    use crate::v4_control::Kind;
+    if controls.is_empty()
+        || panel.eq_ignore_ascii_case("settings")
+        || pm_design::is_protected_ui_target(panel).is_some()
+    {
+        return pm_design::ResolvedControlStyle::unmodified(tokens);
+    }
+    let (class, native_id, v4_id) = match kind {
+        Kind::Popup | Kind::PopupTrigger => ("select", "native.popup", "v4.select"),
+        Kind::Segmented => ("segmented", "native.segmented", "v4.segmented"),
+        Kind::Slider => ("slider", "native.slider", "v4.slider"),
+        Kind::Push => ("button", "native.button", "v4.button"),
+        Kind::Checkbox | Kind::Radio => ("checkbox", "native.button", "v4.checkbox"),
+        Kind::Search => ("input", "native.search", "v4.input"),
+        Kind::Text => ("input", "native.text", "v4.input"),
+        Kind::Well => ("button", "native.well", "v4.button"),
+        Kind::Switch => ("switch", "native.switch", "v4.switch"),
+    };
+    let effective_class = match kind {
+        Kind::Popup | Kind::PopupTrigger
+            if !controls.classes.contains_key("select")
+                && controls.classes.contains_key("popup") =>
+        {
+            "popup"
+        }
+        Kind::Search
+            if !controls.classes.contains_key("input")
+                && controls.classes.contains_key("search") =>
+        {
+            "search"
+        }
+        _ => class,
+    };
+    let surface = v4_control_surface(panel);
+    let target_id = if has_control_override_entry(controls, native_id) {
+        native_id
+    } else if has_control_override_entry(controls, v4_id) {
+        v4_id
+    } else {
+        native_id
+    };
+    controls.resolve(tokens, effective_class, surface, target_id)
+}
+
 fn control_kind(panel: &str, node: &pm_surface::Node) -> Option<crate::v4_control::Kind> {
     use crate::v4_control::Kind;
     match Component::of(node) {

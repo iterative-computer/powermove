@@ -78,6 +78,13 @@ impl Gesture {
         }
     }
 }
+#[derive(Clone, Debug, PartialEq)]
+struct MountedInputTarget {
+    key: String,
+    command: Option<String>,
+    command_args: Option<serde_json::Value>,
+}
+
 pub struct Editor {
     scene: Entity<WorkspaceView>,
     pub integration: Option<Rc<dyn crate::integration::Integration>>,
@@ -192,6 +199,9 @@ pub struct Editor {
     pub chrome: crate::control_plane::EditorChromeState,
     pub controls: pm_design::ControlStyleRegistry,
     component_cmd_tx: Option<async_channel::Sender<Command>>,
+    component_notify_tx: Option<async_channel::Sender<bool>>,
+    mounted_values: Rc<RefCell<serde_json::Map<String, serde_json::Value>>>,
+    mounted_input_focus: Rc<RefCell<Option<MountedInputTarget>>>,
     #[cfg(test)]
     rendered_tab_labels: HashMap<(usize, usize), Vec<RenderedTabLabel>>,
     deferred_panel_commands: Vec<String>,
@@ -350,6 +360,9 @@ impl Editor {
             chrome: Default::default(),
             controls: Default::default(),
             component_cmd_tx: None,
+            component_notify_tx: None,
+            mounted_values: Rc::default(),
+            mounted_input_focus: Rc::default(),
             #[cfg(test)]
             rendered_tab_labels: HashMap::new(),
             deferred_panel_commands: Vec::new(),
@@ -532,6 +545,7 @@ impl Editor {
     /// Sets the live control style registry and forwards it to the native host.
     pub fn set_control_styles(&mut self, registry: pm_design::ControlStyleRegistry) {
         self.controls = registry;
+        self.prune_mounted_component_state();
         if let Some(h) = &self.host {
             h.borrow_mut().apply_control_styles(&self.controls);
         }
@@ -552,6 +566,7 @@ impl Editor {
         self.tool = plane.active_tool.clone();
         self.chrome = plane.chrome.clone();
         self.controls = plane.controls.clone();
+        self.prune_mounted_component_state();
         let store = Rc::make_mut(&mut self.workspaces);
         store.records = plane.workspaces.clone();
         store.current = Some(plane.active_workspace_id.clone());
@@ -568,6 +583,67 @@ impl Editor {
         self.save();
         cx.notify();
         Ok(())
+    }
+
+    fn prune_mounted_component_state(&mut self) {
+        if self.controls.components.is_empty() {
+            self.mounted_values.borrow_mut().clear();
+            *self.mounted_input_focus.borrow_mut() = None;
+            return;
+        }
+        let mut active_keys = std::collections::HashSet::new();
+        let mut active_input_keys = std::collections::HashSet::new();
+        for mount in self.controls.components.values() {
+            collect_mounted_state_keys(
+                &mount.component,
+                1,
+                &mut active_keys,
+                &mut active_input_keys,
+            );
+        }
+        self.mounted_values
+            .borrow_mut()
+            .retain(|k, _| active_keys.contains(k));
+        let mut focus = self.mounted_input_focus.borrow_mut();
+        if focus
+            .as_ref()
+            .is_some_and(|target| !active_input_keys.contains(&target.key))
+        {
+            *focus = None;
+        }
+    }
+
+    fn current_mounted_input_text(&self, key: &str) -> String {
+        if let Some(val) = self
+            .mounted_values
+            .borrow()
+            .get(key)
+            .and_then(|v| v.as_str())
+        {
+            return val.to_owned();
+        }
+        for mount in self.controls.components.values() {
+            if let Some(spec) = find_mounted_component_by_key(&mount.component, key, 1) {
+                if let Some(sk) = spec.state_key.as_deref() {
+                    let from_editor = match sk {
+                        "activeTool" | "tool" => Some(self.tool.as_str()),
+                        "activeWorkspaceId" => Some(self.layout.workspace.as_str()),
+                        "workspace" => Some(workspace::record_name(&self.record)),
+                        "maximizedPanel" => self.maximized_panel.as_deref(),
+                        "status" => Some(self.status.as_str()),
+                        _ => None,
+                    };
+                    if let Some(s) = from_editor {
+                        return s.to_owned();
+                    }
+                }
+                if let Some(s) = spec.value.as_ref().and_then(|v| v.as_str()) {
+                    return s.to_owned();
+                }
+                return String::new();
+            }
+        }
+        String::new()
     }
 
     /// Captures a transactional [`UiSnapshot`] from this live editor window.
@@ -4073,7 +4149,93 @@ impl Editor {
                     }
                 }
             })
-            .on_key_down(cx.listener(|this, e: &KeyDownEvent, _, cx| {
+            .on_key_down(cx.listener(|this, e: &KeyDownEvent, window, cx| {
+                if let Some(target) = this.mounted_input_focus.borrow().clone()
+                    && !e.keystroke.modifiers.platform
+                    && !e.keystroke.modifiers.control
+                    && !e.keystroke.modifiers.function
+                {
+                    if pm_design::is_protected_ui_target(&target.key).is_some()
+                        || pm_design::is_protected_command(&target.key).is_some()
+                    {
+                        *this.mounted_input_focus.borrow_mut() = None;
+                        cx.notify();
+                        return;
+                    }
+                    match e.keystroke.key.as_str() {
+                        "escape" => {
+                            *this.mounted_input_focus.borrow_mut() = None;
+                            cx.stop_propagation();
+                            cx.notify();
+                            return;
+                        }
+                        "enter" => {
+                            let current_text = this.current_mounted_input_text(&target.key);
+                            if let Some(cmd) = target
+                                .command
+                                .as_deref()
+                                .filter(|c| pm_design::is_protected_command(c).is_none())
+                            {
+                                let args = crate::kit::merge_command_args_with_value(
+                                    target.command_args.as_ref(),
+                                    serde_json::json!(current_text),
+                                );
+                                if this.host.is_none() && this.component_cmd_tx.is_none() {
+                                    this.command(
+                                        Command {
+                                            name: cmd.to_owned(),
+                                            args: vec![args],
+                                            token: None,
+                                        },
+                                        window,
+                                        cx,
+                                    );
+                                } else {
+                                    send_mounted_component_command(
+                                        this.host.as_ref(),
+                                        this.component_cmd_tx.as_ref(),
+                                        cmd,
+                                        Some(args),
+                                    );
+                                }
+                            }
+                            *this.mounted_input_focus.borrow_mut() = None;
+                            cx.stop_propagation();
+                            cx.notify();
+                            return;
+                        }
+                        "backspace" => {
+                            let mut text = this.current_mounted_input_text(&target.key);
+                            text.pop();
+                            this.mounted_values
+                                .borrow_mut()
+                                .insert(target.key, serde_json::Value::String(text));
+                            cx.stop_propagation();
+                            cx.notify();
+                            return;
+                        }
+                        _ => {
+                            let key_char = e
+                                .keystroke
+                                .key_char
+                                .as_deref()
+                                .or_else(|| (e.keystroke.key == "space").then_some(" "));
+                            if let Some(ch) = key_char
+                                && !ch.is_empty()
+                                && !ch.chars().any(char::is_control)
+                            {
+                                let mut text = this.current_mounted_input_text(&target.key);
+                                text.push_str(ch);
+                                this.mounted_values
+                                    .borrow_mut()
+                                    .insert(target.key, serde_json::Value::String(text));
+                                cx.stop_propagation();
+                                cx.notify();
+                                return;
+                            }
+                        }
+                    }
+                }
                 if e.keystroke.key == "escape" {
                     this.cancel_gesture(cx);
                     return;
@@ -4148,39 +4310,109 @@ impl Editor {
             })
             .detach();
         }
-        let host_for_cmd = self.host.clone();
-        let cmd_tx_for_comp = self.component_cmd_tx.clone();
-        let on_component_command: Rc<dyn Fn(String, Option<serde_json::Value>)> =
-            Rc::new(move |cmd, args| {
-                if pm_design::is_protected_command(&cmd).is_some() {
-                    return;
-                }
-                let args_vec = match args {
-                    None => Vec::new(),
-                    Some(serde_json::Value::Array(arr)) => arr,
-                    Some(other) => vec![other],
-                };
-                if let Some(host) = &host_for_cmd {
-                    host.borrow().send_command(&cmd, args_vec);
-                } else if let Some(tx) = &cmd_tx_for_comp {
-                    let _ = tx.try_send(Command {
-                        name: cmd,
-                        args: args_vec,
-                        token: None,
+        if self.component_notify_tx.is_none() && !self.controls.components.is_empty() {
+            let (tx, rx) = async_channel::unbounded::<bool>();
+            self.component_notify_tx = Some(tx);
+            let handle = w.window_handle();
+            cx.spawn(async move |this, cx| {
+                while let Ok(focus_editor) = rx.recv().await {
+                    let mut should_focus = focus_editor;
+                    while let Ok(more) = rx.try_recv() {
+                        should_focus |= more;
+                    }
+                    let r = handle.update(cx, |_, window, cx| {
+                        let _ = this.update(cx, |v, cx| {
+                            if should_focus {
+                                window.focus(&v.focus, cx);
+                            }
+                            cx.notify();
+                        });
                     });
+                    if r.is_err() {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
+        let component_interaction = if self.controls.components.is_empty() {
+            crate::kit::ComponentInteraction::command_only(Rc::new(|_, _| {}))
+        } else {
+            let host_for_cmd = self.host.clone();
+            let cmd_tx_for_comp = self.component_cmd_tx.clone();
+            let on_component_command: Rc<dyn Fn(String, Option<serde_json::Value>)> =
+                Rc::new(move |cmd, args| {
+                    send_mounted_component_command(
+                        host_for_cmd.as_ref(),
+                        cmd_tx_for_comp.as_ref(),
+                        &cmd,
+                        args,
+                    );
+                });
+            let mounted_values_for_change = self.mounted_values.clone();
+            let notify_tx_for_change = self.component_notify_tx.clone();
+            let on_value_change: Rc<dyn Fn(String, serde_json::Value)> =
+                Rc::new(move |key, value| {
+                    if pm_design::is_protected_ui_target(&key).is_some()
+                        || pm_design::is_protected_command(&key).is_some()
+                    {
+                        return;
+                    }
+                    mounted_values_for_change.borrow_mut().insert(key, value);
+                    if let Some(tx) = &notify_tx_for_change {
+                        let _ = tx.try_send(false);
+                    }
+                });
+            let mounted_focus_for_cb = self.mounted_input_focus.clone();
+            let notify_tx_for_focus = self.component_notify_tx.clone();
+            let on_focus_input: Rc<
+                dyn Fn(Option<(String, Option<String>, Option<serde_json::Value>)>),
+            > = Rc::new(move |next| {
+                let next_target = next.and_then(|(key, command, command_args)| {
+                    if pm_design::is_protected_ui_target(&key).is_some()
+                        || pm_design::is_protected_command(&key).is_some()
+                    {
+                        return None;
+                    }
+                    let safe_cmd =
+                        command.filter(|c| pm_design::is_protected_command(c).is_none());
+                    Some(MountedInputTarget {
+                        key,
+                        command: safe_cmd,
+                        command_args,
+                    })
+                });
+                let should_focus = next_target.is_some();
+                *mounted_focus_for_cb.borrow_mut() = next_target;
+                if let Some(tx) = &notify_tx_for_focus {
+                    let _ = tx.try_send(should_focus);
                 }
             });
+            let focused_input = self
+                .mounted_input_focus
+                .borrow()
+                .as_ref()
+                .map(|t| t.key.clone());
+            crate::kit::ComponentInteraction {
+                on_command: on_component_command,
+                on_value_change: Some(on_value_change),
+                focused_input,
+                on_focus_input: Some(on_focus_input),
+            }
+        };
         let component_state = if self.controls.components.is_empty() {
             serde_json::Value::Null
         } else {
-            serde_json::json!({
+            let base = serde_json::json!({
                 "activeTool": self.tool,
                 "tool": self.tool,
                 "activeWorkspaceId": self.layout.workspace,
                 "workspace": workspace::record_name(&self.record),
                 "maximizedPanel": self.maximized_panel,
                 "status": self.status,
-            })
+            });
+            let mounted = self.mounted_values.borrow();
+            crate::kit::merge_component_state(&base, &mounted)
         };
         let above_status = Rect {
             x: 0.,
@@ -4533,10 +4765,10 @@ impl Editor {
             if let Some(mount) = header_mount
                 && mount.mode == pm_design::UiMountMode::Prepend
             {
-                header = header.child(kit.render_component(
+                header = header.child(kit.render_component_interactive(
                     &mount.component,
                     &component_state,
-                    &on_component_command,
+                    &component_interaction,
                 ));
             }
             if header_replaced && let Some(mount) = header_mount {
@@ -4546,10 +4778,10 @@ impl Editor {
                         .min_w(px(0.))
                         .flex()
                         .items_center()
-                        .child(kit.render_component(
+                        .child(kit.render_component_interactive(
                             &mount.component,
                             &component_state,
-                            &on_component_command,
+                            &component_interaction,
                         )),
                 );
             }
@@ -5256,10 +5488,10 @@ impl Editor {
             if let Some(mount) = header_mount
                 && mount.mode == pm_design::UiMountMode::Append
             {
-                header = header.child(kit.render_component(
+                header = header.child(kit.render_component_interactive(
                     &mount.component,
                     &component_state,
-                    &on_component_command,
+                    &component_interaction,
                 ));
             }
             // A folded panel says so: an unfold button at the header's
@@ -5401,10 +5633,10 @@ impl Editor {
                 content
             };
             let content = if let Some(mount) = panel_mount {
-                let mounted = kit.render_component(
+                let mounted = kit.render_component_interactive(
                     &mount.component,
                     &component_state,
-                    &on_component_command,
+                    &component_interaction,
                 );
                 let body_h = (p.rect.h - header_height).max(0.);
                 match mount.mode {
@@ -6170,10 +6402,10 @@ impl Editor {
             let body = if !self.controls.is_empty()
                 && let Some(mount) = self.controls.components.get(&float_target)
             {
-                let mounted = kit.render_component(
+                let mounted = kit.render_component_interactive(
                     &mount.component,
                     &component_state,
-                    &on_component_command,
+                    &component_interaction,
                 );
                 match mount.mode {
                     pm_design::UiMountMode::Replace => div()
@@ -6385,10 +6617,10 @@ impl Editor {
                 "chrome.statusBar",
             );
         let leading_el = if let Some(mount) = sb_leading_mount {
-            let mounted = kit.render_component(
+            let mounted = kit.render_component_interactive(
                 &mount.component,
                 &component_state,
-                &on_component_command,
+                &component_interaction,
             );
             match mount.mode {
                 pm_design::UiMountMode::Replace => div()
@@ -6437,28 +6669,28 @@ impl Editor {
                 .items_center()
                 .justify_end()
                 .gap(px(m.gap))
-                .child(kit.render_component(
+                .child(kit.render_component_interactive(
                     &mount.component,
                     &component_state,
-                    &on_component_command,
+                    &component_interaction,
                 ))
         } else {
             let prepended = sb_trailing_mount
                 .filter(|m| m.mode == pm_design::UiMountMode::Prepend)
                 .map(|mount| {
-                    kit.render_component(
+                    kit.render_component_interactive(
                         &mount.component,
                         &component_state,
-                        &on_component_command,
+                        &component_interaction,
                     )
                 });
             let appended = sb_trailing_mount
                 .filter(|m| m.mode == pm_design::UiMountMode::Append)
                 .map(|mount| {
-                    kit.render_component(
+                    kit.render_component_interactive(
                         &mount.component,
                         &component_state,
-                        &on_component_command,
+                        &component_interaction,
                     )
                 });
             div()
@@ -6671,6 +6903,74 @@ fn fill_rounded_off(
         if let Ok(path) = path.build() {
             window.paint_path(path, color);
         }
+    }
+}
+
+fn collect_mounted_state_keys(
+    spec: &pm_design::UiComponentSpec,
+    depth: usize,
+    active_keys: &mut std::collections::HashSet<String>,
+    active_input_keys: &mut std::collections::HashSet<String>,
+) {
+    if depth > pm_design::MAX_COMPONENT_DEPTH
+        || pm_design::is_protected_ui_target(&spec.id).is_some()
+    {
+        return;
+    }
+    if let Some(key) = crate::kit::effective_component_state_key(spec) {
+        if spec.kind == pm_design::UiComponentKind::Input {
+            active_input_keys.insert(key.clone());
+        }
+        active_keys.insert(key);
+    }
+    for child in &spec.children {
+        collect_mounted_state_keys(child, depth + 1, active_keys, active_input_keys);
+    }
+}
+
+fn find_mounted_component_by_key<'a>(
+    spec: &'a pm_design::UiComponentSpec,
+    key: &str,
+    depth: usize,
+) -> Option<&'a pm_design::UiComponentSpec> {
+    if depth > pm_design::MAX_COMPONENT_DEPTH
+        || pm_design::is_protected_ui_target(&spec.id).is_some()
+    {
+        return None;
+    }
+    if crate::kit::effective_component_state_key(spec).as_deref() == Some(key) {
+        return Some(spec);
+    }
+    for child in &spec.children {
+        if let Some(found) = find_mounted_component_by_key(child, key, depth + 1) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn send_mounted_component_command(
+    host: Option<&Rc<RefCell<Host>>>,
+    cmd_tx: Option<&async_channel::Sender<Command>>,
+    cmd: &str,
+    args: Option<serde_json::Value>,
+) {
+    if pm_design::is_protected_command(cmd).is_some() {
+        return;
+    }
+    let args_vec = match args {
+        None => Vec::new(),
+        Some(serde_json::Value::Array(arr)) => arr,
+        Some(other) => vec![other],
+    };
+    if let Some(host) = host {
+        host.borrow().send_command(cmd, args_vec);
+    } else if let Some(tx) = cmd_tx {
+        let _ = tx.try_send(Command {
+            name: cmd.to_owned(),
+            args: args_vec,
+            token: None,
+        });
     }
 }
 

@@ -1694,6 +1694,39 @@ impl Kit {
     }
 }
 
+/// Interactive callbacks and transient UI state passed to
+/// [`Kit::render_component_interactive`].
+#[derive(Clone)]
+pub struct ComponentInteraction {
+    pub on_command: Rc<dyn Fn(String, Option<serde_json::Value>)>,
+    pub on_value_change: Option<Rc<dyn Fn(String, serde_json::Value)>>,
+    pub focused_input: Option<String>,
+    pub on_focus_input:
+        Option<Rc<dyn Fn(Option<(String, Option<String>, Option<serde_json::Value>)>)>>,
+}
+
+impl ComponentInteraction {
+    /// Creates an interaction configuration with only a command dispatcher and no
+    /// local state or focus hooks.
+    pub fn command_only(on_command: Rc<dyn Fn(String, Option<serde_json::Value>)>) -> Self {
+        Self {
+            on_command,
+            on_value_change: None,
+            focused_input: None,
+            on_focus_input: None,
+        }
+    }
+}
+
+/// Parsed numeric range and current value for a mounted `Slider` component.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SliderSpecRange {
+    pub min: f64,
+    pub max: f64,
+    pub step: Option<f64>,
+    pub value: f64,
+}
+
 impl Kit {
     /// Renders a sanctioned [`UiComponentSpec`] tree into GPUI elements,
     /// enforcing protected target/command rules, resolving `spec.style` over
@@ -1705,7 +1738,19 @@ impl Kit {
         state: &serde_json::Value,
         on_command: &Rc<dyn Fn(String, Option<serde_json::Value>)>,
     ) -> AnyElement {
-        self.render_component_node(spec, state, on_command, 1)
+        let interaction = ComponentInteraction::command_only(on_command.clone());
+        self.render_component_node(spec, state, &interaction, 1)
+    }
+
+    /// Renders a sanctioned [`UiComponentSpec`] tree with interactive live
+    /// state and focus callbacks.
+    pub fn render_component_interactive(
+        &self,
+        spec: &UiComponentSpec,
+        state: &serde_json::Value,
+        interaction: &ComponentInteraction,
+    ) -> AnyElement {
+        self.render_component_node(spec, state, interaction, 1)
     }
 
     fn resolve_component_style(
@@ -1725,7 +1770,7 @@ impl Kit {
         &self,
         spec: &UiComponentSpec,
         state: &serde_json::Value,
-        on_command: &Rc<dyn Fn(String, Option<serde_json::Value>)>,
+        interaction: &ComponentInteraction,
         depth: usize,
     ) -> AnyElement {
         if depth > pm_design::MAX_COMPONENT_DEPTH
@@ -1744,12 +1789,15 @@ impl Kit {
         let c = &t.colors;
         let m = &t.metrics;
         let a11y_label = spec.effective_accessibility_label();
-        let live_value = spec
-            .state_key
-            .as_deref()
-            .filter(|k| is_protected_ui_target(k).is_none() && is_protected_command(k).is_none())
-            .and_then(|k| lookup_state_value(state, k))
-            .or(spec.value.as_ref());
+        let state_key = effective_component_state_key(spec);
+        let live_value = if spec.state_key.is_some() || spec.kind.is_interactive() {
+            state_key
+                .as_deref()
+                .and_then(|k| lookup_state_value(state, k))
+        } else {
+            None
+        }
+        .or(spec.value.as_ref());
         let safe_cmd = safe_component_command(spec.command.as_deref());
         let cmd_args = spec.command_args.clone();
         let el_id = SharedString::from(format!("comp-{}", spec.id));
@@ -1769,7 +1817,7 @@ impl Kit {
                     .gap(px(resolved.gap.unwrap_or(t.space.xs)))
                     .aria_label(a11y_label);
                 for child in &spec.children {
-                    d = d.child(self.render_component_node(child, state, on_command, depth + 1));
+                    d = d.child(self.render_component_node(child, state, interaction, depth + 1));
                 }
                 if !explicit_radius && resolved.has_override {
                     let mut r = resolved;
@@ -1787,7 +1835,7 @@ impl Kit {
                     .gap(px(resolved.gap.unwrap_or(t.space.xs)))
                     .aria_label(a11y_label);
                 for child in &spec.children {
-                    d = d.child(self.render_component_node(child, state, on_command, depth + 1));
+                    d = d.child(self.render_component_node(child, state, interaction, depth + 1));
                 }
                 if !explicit_radius && resolved.has_override {
                     let mut r = resolved;
@@ -1800,7 +1848,7 @@ impl Kit {
             UiComponentKind::Stack => {
                 let mut d = div().id(el_id).relative().flex().aria_label(a11y_label);
                 for child in &spec.children {
-                    d = d.child(self.render_component_node(child, state, on_command, depth + 1));
+                    d = d.child(self.render_component_node(child, state, interaction, depth + 1));
                 }
                 apply_resolved_box(d, &resolved).into_any_element()
             }
@@ -1812,7 +1860,7 @@ impl Kit {
                     .gap(px(resolved.gap.unwrap_or(t.space.sm)))
                     .aria_label(a11y_label);
                 for child in &spec.children {
-                    d = d.child(self.render_component_node(child, state, on_command, depth + 1));
+                    d = d.child(self.render_component_node(child, state, interaction, depth + 1));
                 }
                 let mut r = resolved;
                 if !explicit_radius {
@@ -1841,7 +1889,7 @@ impl Kit {
                 if !resolved.disabled
                     && let Some(cmd) = safe_cmd
                 {
-                    let on_cmd = on_command.clone();
+                    let on_cmd = interaction.on_command.clone();
                     hdr = hdr.on_click(move |_, _, _| on_cmd(cmd.clone(), cmd_args.clone()));
                 }
                 let mut d = div()
@@ -1855,7 +1903,7 @@ impl Kit {
                         d = d.child(self.render_component_node(
                             child,
                             state,
-                            on_command,
+                            interaction,
                             depth + 1,
                         ));
                     }
@@ -1912,7 +1960,10 @@ impl Kit {
                     None,
                     &effective,
                 );
-                if active && effective.selected_fill.is_none() && (!effective.has_override || effective.fill.is_none()) {
+                if active
+                    && effective.selected_fill.is_none()
+                    && (!effective.has_override || effective.fill.is_none())
+                {
                     btn = btn.bg(rgb(c.selected_fill));
                 }
                 if is_toggle {
@@ -1928,8 +1979,17 @@ impl Kit {
                 if effective.disabled {
                     self.disabled(btn).into_any_element()
                 } else {
-                    if let Some(cmd) = safe_cmd {
-                        let on_cmd = on_command.clone();
+                    if is_toggle {
+                        btn = attach_boolean_toggle_click(
+                            btn,
+                            !active,
+                            state_key,
+                            safe_cmd,
+                            cmd_args,
+                            interaction,
+                        );
+                    } else if let Some(cmd) = safe_cmd {
+                        let on_cmd = interaction.on_command.clone();
                         btn = btn.on_click(move |_, _, _| on_cmd(cmd.clone(), cmd_args.clone()));
                     }
                     btn.into_any_element()
@@ -1956,7 +2016,7 @@ impl Kit {
                     self.disabled(btn).into_any_element()
                 } else {
                     if let Some(cmd) = safe_cmd {
-                        let on_cmd = on_command.clone();
+                        let on_cmd = interaction.on_command.clone();
                         btn = btn.on_click(move |_, _, _| on_cmd(cmd.clone(), cmd_args.clone()));
                     }
                     btn.into_any_element()
@@ -1971,12 +2031,15 @@ impl Kit {
                 if let Some(tip) = &spec.tooltip {
                     sw = sw.tooltip(self.tooltip(tip.clone()));
                 }
-                if !resolved.disabled
-                    && let Some(cmd) = safe_cmd.clone()
-                {
-                    let on_cmd = on_command.clone();
-                    let args = cmd_args.clone();
-                    sw = sw.on_click(move |_, _, _| on_cmd(cmd.clone(), args.clone()));
+                if !resolved.disabled {
+                    sw = attach_boolean_toggle_click(
+                        sw,
+                        !on,
+                        state_key,
+                        safe_cmd,
+                        cmd_args,
+                        interaction,
+                    );
                 }
                 let sw_el = if resolved.disabled {
                     self.disabled(sw).into_any_element()
@@ -2012,12 +2075,15 @@ impl Kit {
                 if let Some(tip) = &spec.tooltip {
                     chk = chk.tooltip(self.tooltip(tip.clone()));
                 }
-                if !resolved.disabled
-                    && let Some(cmd) = safe_cmd.clone()
-                {
-                    let on_cmd = on_command.clone();
-                    let args = cmd_args.clone();
-                    chk = chk.on_click(move |_, _, _| on_cmd(cmd.clone(), args.clone()));
+                if !resolved.disabled {
+                    chk = attach_boolean_toggle_click(
+                        chk,
+                        !on,
+                        state_key,
+                        safe_cmd,
+                        cmd_args,
+                        interaction,
+                    );
                 }
                 let chk_el = if resolved.disabled {
                     self.disabled(chk).into_any_element()
@@ -2044,15 +2110,13 @@ impl Kit {
                 }
             }
             UiComponentKind::Slider => {
-                let val = live_value
-                    .and_then(|v| v.as_f64())
-                    .map(|v| v as f32)
-                    .unwrap_or(0.5);
+                let range = parse_slider_spec_range(spec.value.as_ref(), live_value);
+                let norm = slider_normalized_value(range);
                 let bounds_cell: Rc<std::cell::Cell<Option<Bounds<Pixels>>>> =
                     Rc::new(std::cell::Cell::new(None));
                 let capture_cell = bounds_cell.clone();
                 let mut sl = self
-                    .slider(el_id, val)
+                    .slider(el_id, norm)
                     .aria_label(a11y_label)
                     .min_w(px(72.))
                     .child(
@@ -2064,43 +2128,83 @@ impl Kit {
                         )
                         .absolute()
                         .size_full(),
-                    )
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
+                    );
                 if let Some(tip) = &spec.tooltip {
                     sl = sl.tooltip(self.tooltip(tip.clone()));
                 }
-                if !resolved.disabled
-                    && let Some(cmd) = safe_cmd
-                {
-                    let on_cmd = on_command.clone();
-                    sl = sl.on_click(move |e: &ClickEvent, _, _| {
-                        let next_args = if cmd_args.is_some() {
-                            cmd_args.clone()
-                        } else if let Some(b) = bounds_cell.get()
-                            && f32::from(b.size.width) > 0.
-                        {
-                            let norm = ((f32::from(e.position().x) - f32::from(b.origin.x))
-                                / f32::from(b.size.width))
-                            .clamp(0., 1.);
-                            Some(serde_json::json!(norm))
-                        } else {
-                            None
-                        };
-                        on_cmd(cmd.clone(), next_args);
-                    });
-                }
                 if resolved.disabled {
+                    sl = sl.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
                     self.disabled(sl).into_any_element()
                 } else {
+                    let last_val = Rc::new(std::cell::Cell::new(range.value));
+                    let emit_slider = {
+                        let bounds_cell = bounds_cell.clone();
+                        let state_key = state_key.clone();
+                        let on_value_change = interaction.on_value_change.clone();
+                        let safe_cmd = safe_cmd.clone();
+                        let cmd_args = cmd_args.clone();
+                        let on_cmd = interaction.on_command.clone();
+                        let min = range.min;
+                        let max = range.max;
+                        let step = range.step;
+                        move |x: Pixels, only_if_changed: bool| {
+                            let Some(b) = bounds_cell.get() else {
+                                return;
+                            };
+                            let w = f32::from(b.size.width);
+                            if w <= 0. {
+                                return;
+                            }
+                            let click_norm =
+                                ((f32::from(x) - f32::from(b.origin.x)) / w).clamp(0., 1.);
+                            let val =
+                                slider_value_from_norm(min, max, step, f64::from(click_norm));
+                            if only_if_changed && (val - last_val.get()).abs() <= f64::EPSILON {
+                                return;
+                            }
+                            last_val.set(val);
+                            let json_val = serde_json::json!(val);
+                            if let (Some(key), Some(on_change)) = (&state_key, &on_value_change) {
+                                on_change(key.clone(), json_val.clone());
+                            }
+                            if let Some(cmd) = &safe_cmd {
+                                let next_args =
+                                    merge_command_args_with_value(cmd_args.as_ref(), json_val);
+                                on_cmd(cmd.clone(), Some(next_args));
+                            }
+                        }
+                    };
+                    let emit_down = emit_slider.clone();
+                    let emit_move = emit_slider;
+                    sl = sl
+                        .on_mouse_down(MouseButton::Left, move |e: &MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            emit_down(e.position.x, false);
+                        })
+                        .on_mouse_move(move |e: &MouseMoveEvent, _, cx| {
+                            if e.pressed_button == Some(MouseButton::Left) {
+                                cx.stop_propagation();
+                                emit_move(e.position.x, true);
+                            }
+                        });
                     sl.into_any_element()
                 }
             }
             UiComponentKind::Input => {
                 let text_val = live_value
                     .and_then(|v| v.as_str())
-                    .or(spec.label.as_deref())
                     .unwrap_or("")
                     .to_owned();
+                let placeholder = spec
+                    .label
+                    .as_deref()
+                    .or(spec.tooltip.as_deref())
+                    .unwrap_or("")
+                    .to_owned();
+                let is_focused = !resolved.disabled
+                    && state_key
+                        .as_deref()
+                        .is_some_and(|k| interaction.focused_input.as_deref() == Some(k));
                 let mut field = div()
                     .id(el_id)
                     .role(Role::TextInput)
@@ -2121,26 +2225,49 @@ impl Kit {
                     }))
                     .children(spec.icon.as_deref().map(|sym| {
                         self.symbol(sym, m.symbol_inline, Weight::Medium, c.muted)
-                    }))
-                    .child(if text_val.is_empty() {
-                        spec.tooltip.clone().unwrap_or_default()
+                    }));
+                if !text_val.is_empty() {
+                    field = field.child(if is_focused {
+                        format!("{text_val}|")
                     } else {
                         text_val
-                    })
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
+                    });
+                } else if is_focused {
+                    field = field.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .child(div().text_color(rgb(c.focus)).child("|"))
+                            .when(!placeholder.is_empty(), |d| {
+                                d.child(div().text_color(rgb(c.faint)).child(placeholder))
+                            }),
+                    );
+                } else {
+                    field = field.child(placeholder);
+                }
+                field = field.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
                 field = apply_resolved_interactive(field, &resolved);
+                if is_focused {
+                    field = field.border(px(1.5)).border_color(rgb(c.focus));
+                }
                 if let Some(tip) = &spec.tooltip {
                     field = field.tooltip(self.tooltip(tip.clone()));
-                }
-                if !resolved.disabled
-                    && let Some(cmd) = safe_cmd
-                {
-                    let on_cmd = on_command.clone();
-                    field = field.on_click(move |_, _, _| on_cmd(cmd.clone(), cmd_args.clone()));
                 }
                 if resolved.disabled {
                     self.disabled(field).into_any_element()
                 } else {
+                    if let (Some(key), Some(on_focus)) =
+                        (state_key.clone(), interaction.on_focus_input.clone())
+                    {
+                        let focus_cmd = safe_cmd.clone();
+                        let focus_args = cmd_args.clone();
+                        field = field.on_click(move |_, _, _| {
+                            on_focus(Some((key.clone(), focus_cmd.clone(), focus_args.clone())));
+                        });
+                    } else if let Some(cmd) = safe_cmd {
+                        let on_cmd = interaction.on_command.clone();
+                        field = field.on_click(move |_, _, _| on_cmd(cmd.clone(), cmd_args.clone()));
+                    }
                     field.into_any_element()
                 }
             }
@@ -2164,7 +2291,7 @@ impl Kit {
                         track = track.child(self.render_component_node(
                             child,
                             state,
-                            on_command,
+                            interaction,
                             depth + 1,
                         ));
                     }
@@ -2179,9 +2306,11 @@ impl Kit {
                     if is_protected_ui_target(&opt.id).is_some() {
                         continue;
                     }
-                    let is_active = opt
-                        .active
-                        .unwrap_or_else(|| selected_id == Some(opt.id.as_str()));
+                    let is_active = if let Some(sid) = selected_id {
+                        sid == opt.id.as_str()
+                    } else {
+                        opt.active.unwrap_or(false)
+                    };
                     let opt_cmd = safe_component_command(
                         opt.command.as_deref().or(spec.command.as_deref()),
                     );
@@ -2234,10 +2363,21 @@ impl Kit {
                         seg = seg.tooltip(self.tooltip(tip.clone()));
                     }
                     if !resolved.disabled
-                        && let Some(cmd) = opt_cmd
+                        && (opt_cmd.is_some()
+                            || (state_key.is_some() && interaction.on_value_change.is_some()))
                     {
-                        let on_cmd = on_command.clone();
-                        seg = seg.on_click(move |_, _, _| on_cmd(cmd.clone(), opt_args.clone()));
+                        let on_cmd = interaction.on_command.clone();
+                        let on_change = interaction.on_value_change.clone();
+                        let key = state_key.clone();
+                        let opt_id = opt.id.clone();
+                        seg = seg.on_click(move |_, _, _| {
+                            if let (Some(k), Some(cb)) = (&key, &on_change) {
+                                cb(k.clone(), serde_json::json!(opt_id));
+                            }
+                            if let Some(cmd) = &opt_cmd {
+                                on_cmd(cmd.clone(), opt_args.clone());
+                            }
+                        });
                     }
                     track = track.child(seg);
                 }
@@ -2250,14 +2390,7 @@ impl Kit {
             UiComponentKind::Select | UiComponentKind::MenuButton => {
                 let is_select = spec.kind == UiComponentKind::Select;
                 let selected_id = live_value.and_then(|v| v.as_str());
-                let selected_opt = spec
-                    .options
-                    .iter()
-                    .find(|o| {
-                        o.active == Some(true)
-                            || selected_id.is_some_and(|sid| sid == o.id.as_str())
-                    })
-                    .or_else(|| spec.options.first());
+                let (selected_opt, next_opt) = select_option_state(&spec.options, selected_id);
                 let display_label = selected_opt
                     .map(|o| o.label.clone())
                     .or_else(|| spec.label.clone())
@@ -2282,14 +2415,39 @@ impl Kit {
                     btn = btn.tooltip(self.tooltip(tip.clone()));
                 }
                 btn = btn.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
-                let effective_cmd = safe_cmd.or_else(|| {
-                    selected_opt.and_then(|o| safe_component_command(o.command.as_deref()))
-                });
                 if resolved.disabled {
                     self.disabled(btn).into_any_element()
+                } else if is_select && let Some(next_opt) = next_opt {
+                    let next_id = next_opt.id.clone();
+                    let next_cmd = safe_component_command(
+                        next_opt.command.as_deref().or(spec.command.as_deref()),
+                    );
+                    if next_cmd.is_some()
+                        || (state_key.is_some() && interaction.on_value_change.is_some())
+                    {
+                        let on_cmd = interaction.on_command.clone();
+                        let on_change = interaction.on_value_change.clone();
+                        let key = state_key.clone();
+                        let base_args = cmd_args;
+                        btn = btn.on_click(move |_, _, _| {
+                            let val = serde_json::json!(next_id);
+                            if let (Some(k), Some(cb)) = (&key, &on_change) {
+                                cb(k.clone(), val.clone());
+                            }
+                            if let Some(cmd) = &next_cmd {
+                                let payload =
+                                    merge_command_args_with_value(base_args.as_ref(), val);
+                                on_cmd(cmd.clone(), Some(payload));
+                            }
+                        });
+                    }
+                    btn.into_any_element()
                 } else {
+                    let effective_cmd = safe_cmd.or_else(|| {
+                        selected_opt.and_then(|o| safe_component_command(o.command.as_deref()))
+                    });
                     if let Some(cmd) = effective_cmd {
-                        let on_cmd = on_command.clone();
+                        let on_cmd = interaction.on_command.clone();
                         btn = btn.on_click(move |_, _, _| on_cmd(cmd.clone(), cmd_args.clone()));
                     }
                     btn.into_any_element()
@@ -2455,6 +2613,231 @@ fn safe_component_command(cmd: Option<&str>) -> Option<String> {
     }
 }
 
+/// Returns the non-protected state key for a [`UiComponentSpec`] (`state_key`
+/// when present, otherwise `spec.id`). Returns `None` if protected or empty.
+pub fn effective_component_state_key(spec: &UiComponentSpec) -> Option<String> {
+    if let Some(raw) = spec.state_key.as_deref() {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty()
+            && is_protected_ui_target(trimmed).is_none()
+            && is_protected_command(trimmed).is_none()
+        {
+            return Some(trimmed.to_owned());
+        }
+        return None;
+    }
+    let id = spec.id.trim();
+    if !id.is_empty()
+        && is_protected_ui_target(id).is_none()
+        && is_protected_command(id).is_none()
+    {
+        Some(id.to_owned())
+    } else {
+        None
+    }
+}
+
+/// Merges live mounted-component interactive overrides on top of `base` editor
+/// state JSON, skipping any protected UI target or command keys.
+pub fn merge_component_state(
+    base: &serde_json::Value,
+    overrides: &serde_json::Map<String, serde_json::Value>,
+) -> serde_json::Value {
+    if overrides.is_empty() {
+        return base.clone();
+    }
+    let mut map = match base {
+        serde_json::Value::Object(obj) => obj.clone(),
+        _ => serde_json::Map::new(),
+    };
+    for (k, v) in overrides {
+        if is_protected_ui_target(k).is_some() || is_protected_command(k).is_some() {
+            continue;
+        }
+        map.insert(k.clone(), v.clone());
+    }
+    serde_json::Value::Object(map)
+}
+
+/// Merges a live interactive `value` into optional `command_args` JSON.
+pub fn merge_command_args_with_value(
+    base: Option<&serde_json::Value>,
+    value: serde_json::Value,
+) -> serde_json::Value {
+    match base {
+        Some(serde_json::Value::Object(map)) => {
+            let mut next = map.clone();
+            next.insert("value".into(), value);
+            serde_json::Value::Object(next)
+        }
+        Some(serde_json::Value::Array(arr)) => {
+            let mut next = arr.clone();
+            next.push(value);
+            serde_json::Value::Array(next)
+        }
+        _ => serde_json::json!({ "value": value }),
+    }
+}
+
+fn merge_command_args_with_checked(
+    base: Option<&serde_json::Value>,
+    checked: bool,
+) -> serde_json::Value {
+    let val = serde_json::Value::Bool(checked);
+    match base {
+        Some(serde_json::Value::Object(map)) => {
+            let mut next = map.clone();
+            next.insert("checked".into(), val.clone());
+            next.insert("value".into(), val);
+            serde_json::Value::Object(next)
+        }
+        _ => serde_json::json!({ "checked": checked, "value": checked }),
+    }
+}
+
+/// Parses optional `{ min, max, step, value }` from `spec_value` (or
+/// `live_value`), falling back to normalized `0.0..=1.0`, and resolves the
+/// clamped current value.
+pub fn parse_slider_spec_range(
+    spec_value: Option<&serde_json::Value>,
+    live_value: Option<&serde_json::Value>,
+) -> SliderSpecRange {
+    let range_obj = spec_value
+        .and_then(|v| v.as_object())
+        .or_else(|| live_value.and_then(|v| v.as_object()));
+    let (min, max, step, default_value) = if let Some(obj) = range_obj {
+        let min = obj
+            .get("min")
+            .and_then(|v| v.as_f64())
+            .filter(|v| v.is_finite())
+            .unwrap_or(0.0);
+        let raw_max = obj
+            .get("max")
+            .and_then(|v| v.as_f64())
+            .filter(|v| v.is_finite())
+            .unwrap_or(1.0);
+        let max = if raw_max > min { raw_max } else { min + 1.0 };
+        let step = obj
+            .get("step")
+            .and_then(|v| v.as_f64())
+            .filter(|s| s.is_finite() && *s > 0.0);
+        let default_val = obj
+            .get("value")
+            .and_then(|v| v.as_f64())
+            .filter(|v| v.is_finite())
+            .unwrap_or((min + max) * 0.5);
+        (min, max, step, default_val)
+    } else {
+        let default_val = spec_value
+            .and_then(|v| v.as_f64())
+            .filter(|v| v.is_finite())
+            .unwrap_or(0.5);
+        (0.0, 1.0, None, default_val)
+    };
+    let current = live_value
+        .and_then(|v| {
+            v.as_f64()
+                .or_else(|| v.get("value").and_then(|inner| inner.as_f64()))
+        })
+        .filter(|v| v.is_finite())
+        .unwrap_or(default_value)
+        .clamp(min, max);
+    SliderSpecRange {
+        min,
+        max,
+        step,
+        value: current,
+    }
+}
+
+/// Converts a [`SliderSpecRange`] current value to normalized `0.0..=1.0`.
+pub fn slider_normalized_value(range: SliderSpecRange) -> f32 {
+    let span = range.max - range.min;
+    if span <= 0.0 || !span.is_finite() {
+        return 0.0;
+    }
+    ((range.value - range.min) / span).clamp(0.0, 1.0) as f32
+}
+
+/// Maps a normalized `0.0..=1.0` pointer ratio into `[min, max]`, snapping to
+/// `step` when positive.
+pub fn slider_value_from_norm(min: f64, max: f64, step: Option<f64>, norm: f64) -> f64 {
+    let norm = if norm.is_finite() {
+        norm.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let max = if max > min && max.is_finite() && min.is_finite() {
+        max
+    } else {
+        min + 1.0
+    };
+    let raw = min + norm * (max - min);
+    let stepped = match step {
+        Some(s) if s.is_finite() && s > 0.0 => {
+            let steps = ((raw - min) / s).round();
+            let snapped = min + steps * s;
+            let clean = (snapped * 1_000_000_000.0).round() / 1_000_000_000.0;
+            if s >= 1e-6 && (clean - snapped).abs() < 1e-12 {
+                clean
+            } else {
+                snapped
+            }
+        }
+        _ => raw,
+    };
+    stepped.clamp(min, max)
+}
+
+fn select_option_state<'a>(
+    options: &'a [pm_design::UiComponentOption],
+    selected_id: Option<&str>,
+) -> (
+    Option<&'a pm_design::UiComponentOption>,
+    Option<&'a pm_design::UiComponentOption>,
+) {
+    let valid: Vec<&pm_design::UiComponentOption> = options
+        .iter()
+        .filter(|o| {
+            is_protected_ui_target(&o.id).is_none() && is_protected_command(&o.id).is_none()
+        })
+        .collect();
+    if valid.is_empty() {
+        return (None, None);
+    }
+    let current_idx = selected_id
+        .and_then(|sid| valid.iter().position(|o| o.id == sid))
+        .or_else(|| valid.iter().position(|o| o.active == Some(true)))
+        .unwrap_or(0);
+    let current = valid[current_idx];
+    let next = valid[(current_idx + 1) % valid.len()];
+    (Some(current), Some(next))
+}
+
+fn attach_boolean_toggle_click(
+    el: Stateful<Div>,
+    next: bool,
+    state_key: Option<String>,
+    safe_cmd: Option<String>,
+    cmd_args: Option<serde_json::Value>,
+    interaction: &ComponentInteraction,
+) -> Stateful<Div> {
+    if safe_cmd.is_none() && (state_key.is_none() || interaction.on_value_change.is_none()) {
+        return el;
+    }
+    let on_cmd = interaction.on_command.clone();
+    let on_change = interaction.on_value_change.clone();
+    el.on_click(move |_, _, _| {
+        if let (Some(k), Some(cb)) = (&state_key, &on_change) {
+            cb(k.clone(), serde_json::json!(next));
+        }
+        if let Some(c) = &safe_cmd {
+            let payload = merge_command_args_with_checked(cmd_args.as_ref(), next);
+            on_cmd(c.clone(), Some(payload));
+        }
+    })
+}
+
 struct Tip {
     text: SharedString,
     tokens: Tokens,
@@ -2609,3 +2992,151 @@ fn empty_state_at_scale(t: &Tokens, scale: f32, symbol: &str, title: &str, detai
         )
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ::core::prelude::v1::test;
+    use pm_design::{UiComponentKind, UiComponentOption, UiComponentSpec};
+
+    fn test_spec(id: &str, kind: UiComponentKind) -> UiComponentSpec {
+        UiComponentSpec {
+            id: id.to_owned(),
+            kind,
+            label: None,
+            icon: None,
+            tooltip: None,
+            accessibility_label: None,
+            command: None,
+            command_args: None,
+            state_key: None,
+            value: None,
+            options: Vec::new(),
+            variant: None,
+            style: None,
+            children: Vec::new(),
+        }
+    }
+
+    fn test_option(id: &str, label: &str, active: Option<bool>) -> UiComponentOption {
+        UiComponentOption {
+            id: id.to_owned(),
+            label: label.to_owned(),
+            icon: None,
+            tooltip: None,
+            command: None,
+            shortcut: None,
+            active,
+        }
+    }
+
+    #[test]
+    fn slider_range_and_step_math() {
+        let default_range = parse_slider_spec_range(None, None);
+        assert_eq!(default_range.min, 0.0);
+        assert_eq!(default_range.max, 1.0);
+        assert_eq!(default_range.step, None);
+        assert_eq!(default_range.value, 0.5);
+        assert!((slider_normalized_value(default_range) - 0.5).abs() < 1e-6);
+
+        let spec_obj = serde_json::json!({
+            "min": -10.0,
+            "max": 10.0,
+            "step": 2.5,
+            "value": 0.0
+        });
+        let live_num = serde_json::json!(5.0);
+        let range = parse_slider_spec_range(Some(&spec_obj), Some(&live_num));
+        assert_eq!(range.min, -10.0);
+        assert_eq!(range.max, 10.0);
+        assert_eq!(range.step, Some(2.5));
+        assert_eq!(range.value, 5.0);
+        assert!((slider_normalized_value(range) - 0.75).abs() < 1e-6);
+
+        assert_eq!(slider_value_from_norm(0.0, 100.0, Some(5.0), 0.24), 25.0);
+        assert_eq!(slider_value_from_norm(0.0, 100.0, Some(5.0), -0.5), 0.0);
+        assert_eq!(slider_value_from_norm(0.0, 100.0, Some(5.0), 1.5), 100.0);
+        assert_eq!(slider_value_from_norm(0.0, 1.0, Some(0.1), 0.31), 0.3);
+
+        let invalid_bounds = serde_json::json!({ "min": 5.0, "max": 2.0, "value": 9.0 });
+        let fallback = parse_slider_spec_range(Some(&invalid_bounds), None);
+        assert_eq!(fallback.min, 5.0);
+        assert_eq!(fallback.max, 6.0);
+        assert_eq!(fallback.value, 6.0);
+    }
+
+    #[test]
+    fn merge_component_state_filters_protected_keys() {
+        let base = serde_json::json!({
+            "tool": "toolSelect",
+            "status": "Ready"
+        });
+        let mut overrides = serde_json::Map::new();
+        overrides.insert("gain".into(), serde_json::json!(0.8));
+        overrides.insert("settings.theme".into(), serde_json::json!("dark"));
+        overrides.insert("auth.token".into(), serde_json::json!("bad"));
+        overrides.insert("chrome.trafficLights".into(), serde_json::json!(false));
+
+        let merged = merge_component_state(&base, &overrides);
+        assert_eq!(merged.get("tool"), Some(&serde_json::json!("toolSelect")));
+        assert_eq!(merged.get("gain"), Some(&serde_json::json!(0.8)));
+        assert_eq!(merged.get("settings.theme"), None);
+        assert_eq!(merged.get("auth.token"), None);
+        assert_eq!(merged.get("chrome.trafficLights"), None);
+    }
+
+    #[test]
+    fn safe_component_command_and_state_key_filtering() {
+        assert_eq!(
+            safe_component_command(Some(" playback.toggle ")),
+            Some("playback.toggle".to_owned())
+        );
+        assert_eq!(safe_component_command(Some("   ")), None);
+        assert_eq!(safe_component_command(Some("app:openSettings")), None);
+        assert_eq!(safe_component_command(Some("settings.open")), None);
+        assert_eq!(safe_component_command(Some("auth.login")), None);
+
+        let mut s1 = test_spec("mySlider", UiComponentKind::Slider);
+        assert_eq!(effective_component_state_key(&s1).as_deref(), Some("mySlider"));
+        s1.state_key = Some("effect.gain".into());
+        assert_eq!(
+            effective_component_state_key(&s1).as_deref(),
+            Some("effect.gain")
+        );
+        s1.state_key = Some("settings.audio".into());
+        assert_eq!(effective_component_state_key(&s1), None);
+
+        let s2 = test_spec("settingsPanel", UiComponentKind::Input);
+        assert_eq!(effective_component_state_key(&s2), None);
+    }
+
+    #[test]
+    fn merge_command_args_and_select_cycling() {
+        assert_eq!(
+            merge_command_args_with_value(None, serde_json::json!(0.4)),
+            serde_json::json!({ "value": 0.4 })
+        );
+        let base = serde_json::json!({ "track": "v1" });
+        assert_eq!(
+            merge_command_args_with_value(Some(&base), serde_json::json!("hello")),
+            serde_json::json!({ "track": "v1", "value": "hello" })
+        );
+        assert_eq!(
+            merge_command_args_with_checked(Some(&base), true),
+            serde_json::json!({ "track": "v1", "checked": true, "value": true })
+        );
+
+        let options = vec![
+            test_option("fit", "Fit", Some(true)),
+            test_option("settings.secret", "Settings", None),
+            test_option("100", "100%", None),
+            test_option("200", "200%", None),
+        ];
+        let (cur, next) = select_option_state(&options, None);
+        assert_eq!(cur.map(|o| o.id.as_str()), Some("fit"));
+        assert_eq!(next.map(|o| o.id.as_str()), Some("100"));
+
+        let (cur2, next2) = select_option_state(&options, Some("200"));
+        assert_eq!(cur2.map(|o| o.id.as_str()), Some("200"));
+        assert_eq!(next2.map(|o| o.id.as_str()), Some("fit"));
+    }
+}
