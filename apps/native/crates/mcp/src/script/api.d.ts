@@ -164,7 +164,7 @@ declare namespace pm {
     /** Delete composition time [start, end] exactly (no snapping): the clip playing there is cut, everything after closes up, the composition shortens with it, and the cut is recorded with its kind and reason. Returns the level at each edge (`edges`). */
     function rippleDelete(range: { start: Seconds; end: Seconds; kind?: CutKind; reason: string; words?: string; check?: "unsure" | "creative" }): Promise<Omit<CutResult, "snapped" | "held">>;
     /** Trim or extend a clip within its source: new composition start and/or end. An edge past what the media holds stops at the media's own start or end (`clamped`, with a note). */
-    function trim(clip: LayerId, edges: { start?: Seconds; end?: Seconds }): Promise<{ start: Seconds; end: Seconds; clamped?: true; note?: string }>;
+    function trim(clip: LayerId, edges: { start?: Seconds; end?: Seconds }): Promise<Trimmed>;
     /** Change which part of the source plays, without moving the clip. */
     function slip(clip: LayerId, sourceIn: Seconds): Promise<void>;
     /** Speed ramp one video clip with a time curve (the inspector's Time › Remap): each key puts a source time (seconds into its media) at a composition time, eased between keys, so the clip runs slow, fast and slow again as one clip (never copies). The clip keeps its start and ends on the last key's frame; the composition grows (or, when it ended with its content, follows). Its own sound follows the curve. null turns remapping off. */
@@ -664,6 +664,8 @@ type CutRange = readonly [Seconds, Seconds] | { start: Seconds; end: Seconds; ki
 interface CutOptions { words?: readonly Word[]; kind?: CutKind; reason?: string; check?: "unsure" | "creative"; exact?: boolean }
 /** A recorded cut: time is where its join sits now (composition seconds); source is the media seconds it removed. */
 /** A cut put back: its seconds return at `at`; joined: the pieces either side are one clip again. */
+/** A clip's edges after a trim; clamped: an edge stopped at what the media holds (note says where). */
+interface Trimmed { start: Seconds; end: Seconds; clamped?: true; note?: string }
 interface Restored { restored: CutId; seconds: Seconds; at: Seconds; clip: LayerId | null; joined: boolean; duration: Seconds }
 /** parts: what one cut removed when ranges of several kinds met (each its own kind, reason and words). */
 interface Cut { id: CutId; kind: CutKind; reason: string; words: string; check: "unsure" | "creative" | null; time: Seconds; length: Seconds; source: [Seconds, Seconds]; media: MediaId | null; clip: LayerId; kept: boolean; parts?: CutPart[] }
