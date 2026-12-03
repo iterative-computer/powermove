@@ -357,22 +357,45 @@ pub fn plan(
                 l["from"] = json!(at);
             }
             "trim" => {
-                let start = n(a, "start", 0.)?;
-                let stop = n(a, "end", 0.)?;
-                if stop > comp_dur || stop - start < 1. / fps - 1e-6 {
+                let (asked_start, asked_stop) = (n(a, "start", 0.)?, n(a, "end", 0.)?);
+                // Past what the media holds (a container a frame or two
+                // longer than its picture or sound, or a start before the
+                // media's first frame): the edge stops at the media's end or
+                // start, and the answer says so. A trim to the length the
+                // media reports never fails.
+                let asset = d["asset"].as_str().unwrap_or("");
+                let first = from - trim / rate;
+                let start = if asked_start < from {
+                    asked_start.max(first)
+                } else {
+                    asked_start
+                };
+                let last = source_dur(asset).map(|dur| from + (dur - trim) / rate);
+                let stop = match last {
+                    Some(last) if asked_stop > end => asked_stop.min(last.max(end)),
+                    None if asked_stop > end => {
+                        return Err(Error::invalid("Trim exceeds available source handles."));
+                    }
+                    _ => asked_stop,
+                };
+                if asked_stop > comp_dur + 1e-6 || stop - start < 1. / fps - 1e-6 {
                     return Err(Error::invalid(
                         "Trim must retain at least one frame inside the composition.",
                     ));
                 }
                 let offset = start - from;
-                let source_in = trim + offset * rate;
-                let asset = d["asset"].as_str().unwrap_or("");
-                if source_in < -1e-6
-                    || (start < from || stop > end)
-                        && source_dur(asset)
-                            .is_none_or(|d| source_in + (stop - start) * rate > d + 1e-6)
-                {
-                    return Err(Error::invalid("Trim exceeds available source handles."));
+                let source_in = (trim + offset * rate).max(0.);
+                if start > asked_start + 1e-6 || stop < asked_stop - 1e-6 {
+                    clip["note"] = json!(format!(
+                        "The media holds {:.3}–{:.3} s here, so the clip runs {:.3}–{:.3} s (asked {:.3}–{:.3} s).",
+                        first.max(0.),
+                        last.unwrap_or(end),
+                        start,
+                        stop,
+                        asked_start,
+                        asked_stop
+                    ));
+                    clip["clamped"] = json!(true);
                 }
                 keys(&mut l, |k| {
                     k["t"] = json!(k["t"].as_f64().unwrap_or(0.) - offset)

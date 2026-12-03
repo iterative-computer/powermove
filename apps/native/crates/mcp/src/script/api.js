@@ -1788,7 +1788,9 @@
         },
         trim: async (clip, e) => {
           const s = strips().find((x) => x.id === clip) ?? fail(`No layer "${clip}".`);
-          void call("edit_video", { operation: "trim", layerId: clip, start: e.start ?? s.from, end: e.end ?? s.end });
+          const r = video({ operation: "trim", layerId: clip, start: e.start ?? s.from, end: e.end ?? s.end });
+          const now = strips().find((x) => x.id === clip);
+          return { start: now?.from ?? e.start ?? s.from, end: now?.end ?? e.end ?? s.end, ...(r.clamped ? { clamped: true, note: r.note } : {}) };
         },
         slip: async (clip, sourceIn) => void call("edit_video", { operation: "slip", layerId: clip, sourceIn }),
         remap: async (clip, keys) => {

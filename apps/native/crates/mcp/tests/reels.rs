@@ -999,3 +999,26 @@ fn sequence_grows_the_composition() {
     );
     assert!((num(&r) - 12.5).abs() < 1e-6, "{r}");
 }
+
+/// A trim to the length the media reports never fails: an end past what
+/// the source holds stops at the media's end, and the answer says so
+/// (PM-769: a container a frame longer than its picture).
+#[test]
+fn a_trim_past_the_media_stops_at_its_end_with_a_note() {
+    let f = Fixture::new();
+    let r = f.script(
+        &json!([]),
+        "await pm.compositions.set({ duration: 60 });\n\
+         return await pm.timeline.trim(pm.ids.layer(\"clip\"), { start: 0, end: 60 });",
+    );
+    // The clip plays from source 0.5 s, so 59.5 s of the 60 s media.
+    assert!((num(&r["end"]) - 59.5).abs() < 1e-6, "{r}");
+    assert_eq!(r["clamped"], true, "{r}");
+    assert!(r["note"].as_str().unwrap().contains("asked"), "{r}");
+    // Within the media nothing is clamped.
+    let r = f.script(
+        &json!([]),
+        "return await pm.timeline.trim(pm.ids.layer(\"clip\"), { start: 1, end: 20 });",
+    );
+    assert!(r.get("clamped").is_none(), "{r}");
+}
