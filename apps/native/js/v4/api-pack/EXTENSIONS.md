@@ -45,6 +45,28 @@ This applies to both native generated panels and extension/webview panels.
 Verify on screen with `get_panel_layout`, `capture_panel` or `render_frames`
 when available, and say honestly what you could not check.
 
+## Customize the editor
+
+`pm.ui.surfaces()` lists every surface (panels, viewer, timeline, toolbar,
+status bar, menus, keymap, workspace, themes) with what you can do to it and
+the extension API that reaches it (`extend`). Use the lightest change:
+
+1. Data: `pm.ui.place("workspace", layout)` (read it with
+   `pm.ui.read("workspace")`), `pm.ui.place(panelId, "open" | "close" | { dock })`,
+   `pm.ui.bind("shift+b", commandId)`.
+2. A new extension beside the surface: `toolbar.contribute({ id, label, icon,
+   onClick: () => ctx.workspace.runCommand("split") })`, `menuBar.contribute`,
+   `commands.register({ id, title, key }, run)`, `themes.register` +
+   `themes.activate`, `timeline.chrome({ rowHeight })`, `timeline.paint`,
+   `slots.contribute`, a new panel.
+3. A fork of a built-in (below), when 1 and 2 can't.
+
+Test what you published (`pm.ui.surfaces()`, `capture_panel`,
+`render_frames`) and keep the way back: **Undo Extension Change**, or delete the
+folder and publish it as `removed`. The person's playhead, playback, viewer
+zoom and selection stay theirs: act on them only on an explicit ask, with
+`pm.ui.present(command, { ask })`.
+
 ## Built-in effects
 
 The read-only [builtin-effects.json](builtin-effects.json) lists the 43 built-in
@@ -242,7 +264,8 @@ pristine copy in `.forked-from/` (the merge base; do not edit it). Edit the
 fork, then publish it with action `created`. The fork draws the built-in's
 panel in its place, with the same data and actions. Built-in ids: `timeline`,
 `inspector` (Properties), `layer-effects` (Effect Controls), `viewer`,
-`assets` (Project), `fxbrowser` (Effects), `agent`, `settings`, `export`.
+`assets` (Project), `fxbrowser` (Effects), `color`, `easing`, `agent` and
+`export`. Settings ships its source but is reserved: it can't be replaced.
 
 To remove a fork, delete its folder and publish it as `removed`: the built-in
 comes back. When the app ships a newer built-in, `stage_fork_rebase {"id":

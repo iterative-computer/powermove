@@ -215,7 +215,8 @@ fn the_overview_example_type_checks() {
 #[test]
 fn the_overview_is_short_and_names_the_catalog() {
     let text = overview(&builtin());
-    assert!(text.len() < 16_000, "{}", text.len());
+    // Main was already at 16.1k before pm.ui (w216) added its ~0.5k.
+    assert!(text.len() < 17_000, "{}", text.len());
     for expected in [
         "Color:",
         "colorWheels — Lift",
@@ -265,4 +266,64 @@ fn no_switch_code_remains() {
         assert!(!source.contains("scripts_enabled"));
         assert!(!source.contains("Agent Scripts"));
     }
+}
+
+/// Every `pm` call an editing skill names is one the API declares: a skill
+/// that sends an agent to a missing function costs a failed script. A call
+/// still marked not built is named only in a skill that says so.
+#[test]
+fn every_pm_call_a_skill_names_is_declared() {
+    let dts = API_DTS;
+    let declared = |namespace: Option<&str>, name: &str| -> Option<bool> {
+        if let Some(ns) = namespace
+            && !dts.contains(&format!("namespace {ns} {{"))
+            && !dts.contains(&format!("const {ns}: {{"))
+        {
+            return None;
+        }
+        if dts.contains(&format!("const {name}: NotYetBuilt")) {
+            return Some(false);
+        }
+        [
+            format!("function {name}("),
+            format!("function {name}<"),
+            format!("    {name}("),
+            format!("    {name}<"),
+            format!("namespace {name} {{"),
+            format!("const {name}: {{"),
+        ]
+        .iter()
+        .any(|form| dts.contains(form.as_str()))
+        .then_some(true)
+    };
+    let mut checked = 0;
+    for skill in pm_agents::skills::library_in(None) {
+        let text = &skill.text;
+        for (at, _) in text.match_indices("pm.") {
+            if at > 0 && text.as_bytes()[at - 1].is_ascii_alphanumeric() {
+                continue;
+            }
+            let path: String = text[at + 3..]
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '.')
+                .collect();
+            let parts: Vec<&str> = path.trim_end_matches('.').split('.').collect();
+            let (namespace, name) = match parts.as_slice() {
+                [name] => (None, *name),
+                [ns, name, ..] => (Some(*ns), *name),
+                [] => continue,
+            };
+            match declared(namespace, name) {
+                Some(true) => {}
+                Some(false) => assert!(
+                    text.contains("Not built yet"),
+                    "{}: pm.{path} is not built yet",
+                    skill.name
+                ),
+                None => panic!("{}: pm.{path} is not declared", skill.name),
+            }
+            checked += 1;
+        }
+    }
+    assert!(checked > 40, "{checked} calls checked");
 }

@@ -1,0 +1,41 @@
+---
+name: dialogue-pass
+description: First cut of talking footage: take out fillers, false starts, retakes and dead air, and pace what is left like a good dialogue editor.
+---
+
+# Dialogue pass
+
+Cuts only. Keep what the speaker meant and the order they said it in. Music, grading, captions, punch-ins and transitions wait for their own request.
+
+## Read first
+- `pm.media.understand(asset, { dialogue: true })`: words (with the ones recovered from transcript holes), every gap measured as quiet or as sound no word explains, fillers by word and by sound, retakes with each delivery's level, and abandon cues ("let me start over"). Work from these, never from guessed seconds or silence thresholds. A gap with sound in it is not a pause.
+- Read the whole transcript before cutting. A retake can sit a minute after the first try.
+
+## What goes
+- **Restarts and retakes.** When a line is started again, cut the first try and keep the last complete one, with any lead-in word the keeper lacks ("so", "and yes"). A restart needn't repeat the words: "these things, that all science…" drops "these things". When a speaker corrects themselves ("wait, actually"), cut the wrong line together with the moment of noticing. Keep a mistake only when it is part of the story.
+- **Stumbles.** In "that that changes", cut the first "that": the join lands where the speaker broke off. Keep doubled words the sentence needs ("checked in in Boston") and repetition used for emphasis.
+- **Fillers.** Cut "um", "uh", "er", and "like"/"you know" used as filler, when the line plays better without them. Keep one that carries hesitation the moment needs.
+- **Asides and crew talk.** Muttered self-talk, "is it recording?", "let me do that again" go, with the wait around them. A line said to the viewer at full voice stays.
+- **Noises between lines.** Breaths, sighs, lip smacks, coughs and throat-clears beside a join go with the gap.
+
+## Pacing (numbers to aim for)
+- Inside a sentence: about 0.10 s word to word.
+- Between sentences: about 0.12–0.18 s.
+- A pause of about 1 s or more with nothing happening is dead air: bring it down to the beat. Keep a longer pause only where it earns it (a beat before a reveal, a laugh, a result appearing on screen).
+- The speaker's own short pauses (under about 0.3 s) are how they talk: leave them.
+- Leave about 0.05 s of room tone after the last kept word and 0.05 s before the next, so no word is clipped.
+- Don't leave a piece under about 1 s stranded between two cuts: it plays as a stutter. Fold it into one cut or keep more around it.
+
+## How
+- One script, one call, by words, not seconds: `pm.timeline.tighten(clip, { transcript: { words: dialogue.words }, cuts, leave: { withinSentence: 0.10, betweenSentences: 0.15 } })`. Each cut names word indices `{ from, to, kind, reason }` (kind: filler, retake, aside); dead air of 1 s or more comes down to `leave` on its own, and `pauses: [{ after, leave }]` sets a particular pause.
+- A retake: cut the earlier deliveries the dialogue read lists (`fromWord` to the word before the next delivery); the last one plays.
+- When you can't tell a deliberate rephrase from a stumble, cut it with `check: "unsure"` so it lands under Needs review; a taste call gets `check: "creative"`.
+- Every cut is recorded for the person's review: they keep it or put it back (`pm.cuts.list()`, `pm.cuts.restore(id)`).
+- What tighten couldn't place safely comes back in `review` with the measurement: settle each one, or leave it and say so.
+- A range in seconds (a sound no word explains) goes through `pm.timeline.cut(clip, ranges, { words })`, described the same way.
+
+## Check
+- `pm.review()`: no cut inside a word, no flash frames, the composition ends where the content ends. Its `joins` are every join as heard: the pause across it, a word an edge cuts into, a word played twice. Fix any join with problems.
+- Read the transcript of the result: every sentence whole, no stray word, questions still meet their answers.
+- `pm.look.frames` at a few joins; listen to any join you doubt.
+- Report: seconds removed, cuts by kind, the longest pause left and why.

@@ -146,6 +146,35 @@ fn slash_model_prefix_and_value_choose_a_catalog_model() {
         Error::UnknownId("unknown".into())
     );
 }
+/// The editing skills sit in the `/` menu after the commands; choosing one
+/// starts the request with `/<skill> ` (the run pins that skill).
+#[test]
+fn slash_menu_lists_the_editing_skills_and_choosing_one_starts_the_request() {
+    let mut p = panel();
+    p.set_catalog(
+        "t",
+        Catalog {
+            skills: vec![
+                ("dialogue-pass".into(), "First cut of talking footage.".into()),
+                ("punch-in".into(), "Punch in on a talking head.".into()),
+            ],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    p.focus_composer("t", true).unwrap();
+    p.draft_mut("t").unwrap().insert_text("/", 1, false);
+    let ids: Vec<String> = p.slash_choices("t").unwrap().into_iter().map(|c| c.id).collect();
+    assert!(ids.ends_with(&["skill-dialogue-pass".into(), "skill-punch-in".into()]), "{ids:?}");
+    p.draft_mut("t").unwrap().insert_text("dia", 2, false);
+    let ids: Vec<String> = p.slash_choices("t").unwrap().into_iter().map(|c| c.id).collect();
+    assert_eq!(ids, ["skill-dialogue-pass"]);
+    p.choose_slash("t", "skill-dialogue-pass", 3).unwrap();
+    assert_eq!(p.session("t").unwrap().draft.request_text(), "/dialogue-pass ");
+    // The request that follows closes the menu; it is sent as typed.
+    p.draft_mut("t").unwrap().insert_text("cut the ums", 4, false);
+    assert!(p.slash_choices("t").unwrap().is_empty());
+}
 #[test]
 fn delayed_file_picker_targets_captured_thread_and_background_draft_is_untouched() {
     let mut p = panel();
@@ -189,6 +218,7 @@ fn frozen_slash_oracle_matches_78_source_executions() {
         claude: true,
         resolves: vec![],
         default_efforts: vec![],
+        skills: vec![],
     };
     let cases = fixture["cases"].as_array().unwrap();
     assert_eq!(cases.len(), 78);

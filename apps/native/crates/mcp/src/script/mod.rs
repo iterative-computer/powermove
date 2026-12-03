@@ -57,11 +57,13 @@ pub fn api_tools() -> Vec<String> {
 }
 
 /// The tools a script's `pm` may call for a harness that reaches `allowed`,
-/// and `pm.show` / `pm.state`'s pseudo-calls.
+/// and `pm.show` / `pm.state` / `pm.ui`'s pseudo-calls.
 pub fn script_tools(allowed: impl Fn(&str) -> bool) -> Vec<String> {
     let mut tools: Vec<String> = api_tools().into_iter().filter(|t| allowed(t)).collect();
     tools.push(crate::session::SCRIPT_SHOW.to_owned());
     tools.push(crate::session::SCRIPT_STATE.to_owned());
+    tools.push(crate::session::SCRIPT_UI.to_owned());
+    tools.push(crate::session::SCRIPT_SKILLS.to_owned());
     tools
 }
 
@@ -228,6 +230,15 @@ pub fn overview(registry: &Registry) -> String {
             break;
         }
         if trimmed.contains(": NotYetBuilt<") {
+            continue;
+        }
+        // pm.skills is taught by every agent's shared instructions (their
+        // one-line skills index), so the overview leaves it out.
+        if namespace == "skills" && !trimmed.starts_with("namespace ") && !trimmed.starts_with("const ") {
+            continue;
+        }
+        if trimmed == "namespace skills {" {
+            namespace = "skills".into();
             continue;
         }
         if let Some(name) = trimmed
@@ -460,7 +471,7 @@ pub fn spec_for(registry: &Registry) -> Value {
             "additionalProperties": false,
             "properties": {
                 "script": {"type": "string", "minLength": 1, "maxLength": 65536, "description": "TypeScript: the body of an async function (top-level await and return work)."},
-                "types": {"type": "array", "items": {"type": "string", "minLength": 1, "maxLength": 80}, "minItems": 1, "maxItems": 8, "description": "Instead of running: the declarations of these topics: overview, all, roadmap, a namespace (project, compositions, layers, timeline, properties, keyframes, effects, color, transitions, presets, text, captions, media, audio, markers, scene3d, exports, commands, extensions, panels, results, commands-raw, registry, toolargs), effect:<id> or transition:<id>."},
+                "types": {"type": "array", "items": {"type": "string", "minLength": 1, "maxLength": 80}, "minItems": 1, "maxItems": 8, "description": "Instead of running: the declarations of these topics: overview, all, roadmap, a namespace (project, compositions, layers, timeline, properties, keyframes, effects, color, transitions, presets, text, captions, media, audio, markers, scene3d, exports, commands, extensions, panels, ui, results, commands-raw, registry, toolargs), effect:<id> or transition:<id>."},
                 "timeoutSeconds": {"type": "integer", "minimum": 1, "maximum": MAX_SECONDS, "description": format!("Wall time limit; default {DEFAULT_SECONDS}.")},
                 "label": {"type": "string", "maxLength": 80, "description": "The Undo step's name."},
                 "keepPartial": {"type": "boolean", "default": false, "description": "Keep changes applied before an error instead of rolling back atomically."}

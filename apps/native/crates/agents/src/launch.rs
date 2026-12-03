@@ -422,6 +422,10 @@ impl Request {
     }
 }
 pub fn launch(environment: &Environment, mut request: Request) -> Result<Handle, String> {
+    // "/dialogue-pass …" from the composer's menu: the run gets that skill.
+    if let Some(pinned) = crate::skills::pin_in(Some(&environment.profile), &request.prompt) {
+        request.prompt = pinned;
+    }
     if !request.files.is_empty() {
         request.prompt = format!(
             "{}\n\nATTACHED FILES\n{}",

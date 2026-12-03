@@ -127,7 +127,7 @@ pub fn coding_tools(access: Access) -> Vec<Tool<'static>> {
         ),
         (
             "skill",
-            "List or read installed skills (action: list|read, name, path).",
+            "List or read skills, editing skills first (action: list|read, name, path).",
             r#"{"type":"object","properties":{"action":{"type":"string","enum":["list","read"]},"name":{"type":"string"},"path":{"type":"string"}}}"#,
             true,
             false,
@@ -1366,12 +1366,21 @@ fn discover_skills(workspace: &Path) -> BTreeMap<String, PathBuf> {
 
 fn run_skill(args: &Value, ctx: &Context<'_>) -> Result<ToolResult, String> {
     let action = args["action"].as_str().unwrap_or("list");
+    // The editing skills every agent shares come first (pm.skills reads the
+    // same library); workspace and home skill folders follow.
+    let editing = crate::skills::library();
     let skills = discover_skills(ctx.workspace);
     match action {
         "list" => {
-            let list: Vec<Value> = skills
+            let list: Vec<Value> = editing
                 .iter()
-                .map(|(name, path)| json!({"name": name, "path": path.display().to_string()}))
+                .map(|s| json!({"name": s.name, "description": s.description, "source": s.source.name()}))
+                .chain(
+                    skills
+                        .iter()
+                        .filter(|(name, _)| !editing.iter().any(|s| &s.name == *name))
+                        .map(|(name, path)| json!({"name": name, "path": path.display().to_string()})),
+                )
                 .collect();
             Ok(ToolResult::text(json!({"skills": list}).to_string()))
         }
@@ -1379,6 +1388,9 @@ fn run_skill(args: &Value, ctx: &Context<'_>) -> Result<ToolResult, String> {
             let path = if let Some(raw) = args["path"].as_str().filter(|s| !s.is_empty()) {
                 resolve_path(ctx.workspace, raw)
             } else if let Some(name) = args["name"].as_str().filter(|s| !s.is_empty()) {
+                if let Some(skill) = editing.into_iter().find(|s| s.name == name) {
+                    return Ok(ToolResult::text(clip_utf8(&skill.text, MAX_READ_BYTES)));
+                }
                 skills
                     .get(name)
                     .cloned()
