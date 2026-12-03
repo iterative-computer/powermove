@@ -140,6 +140,10 @@ struct State {
     partial: BTreeMap<String, u64>,
     /// Why the last automatic choice of active model wasn't saved.
     settings_error: Option<String>,
+    /// The person picked the active model (Use); `false` when it was picked
+    /// for them (the first model ready), as on every profile from before the
+    /// flag. Settings recommends the editing model only to the latter.
+    chosen: bool,
     /// Models another app already has, by id: the app's name.
     found: BTreeMap<String, &'static str>,
     /// Copies that failed verification: never offered again.
@@ -210,6 +214,7 @@ impl Store {
             .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
             .is_some_and(|v| v["provider"] == CLOUD_PROVIDER);
         state.active = settings["activeModelId"].as_str().map(str::to_owned);
+        state.chosen = settings["activeModelChosen"] == true;
         if let Some(language) = settings["language"].as_str().filter(|l| valid_language(l)) {
             state.language = language.into();
         }
@@ -240,6 +245,7 @@ impl Store {
             state.active = None;
         }
         if state.active.is_none() {
+            state.chosen = false;
             state.active = store
                 .models
                 .iter()
@@ -417,7 +423,8 @@ impl Store {
             })
             .collect();
         let active = state.active.clone().filter(|id| state.ready.contains(id));
-        let mut status = json!({"models":models,"activeModelId":active,"available":true,"language":state.language,
+        let chosen = active.is_some() && state.chosen;
+        let mut status = json!({"models":models,"activeModelId":active,"activeModelChosen":chosen,"available":true,"language":state.language,
             "transcribeOnImport":state.on_import,"storageBytes":storage,"cloud":state.cloud});
         if let Some(error) = &state.settings_error {
             status["settingsError"] = json!(error);
@@ -490,14 +497,20 @@ impl Store {
     }
     pub fn set_transcribe_on_import(&self, on: bool) -> Result<(), String> {
         let mut state = self.state.lock().unwrap();
-        self.persist(state.active.as_deref(), &state.language, on)?;
+        self.persist(state.active.as_deref(), state.chosen, &state.language, on)?;
         state.on_import = on;
         drop(state);
         (self.changed)();
         Ok(())
     }
     /// Writes the settings file; the caller publishes them only once it is saved.
-    fn persist(&self, active: Option<&str>, language: &str, on_import: bool) -> Result<(), String> {
+    fn persist(
+        &self,
+        active: Option<&str>,
+        chosen: bool,
+        language: &str,
+        on_import: bool,
+    ) -> Result<(), String> {
         std::fs::create_dir_all(&self.root)
             .map_err(|e| format!("Transcription settings couldn’t be saved: {e}"))?;
         let file = self.root.join("settings.json");
@@ -506,7 +519,7 @@ impl Store {
             .join(format!("settings.json.{}.tmp", std::process::id()));
         let text = format!(
             "{}\n",
-            json!({"activeModelId":active,"language":language,"transcribeOnImport":on_import})
+            json!({"activeModelId":active,"activeModelChosen":chosen,"language":language,"transcribeOnImport":on_import})
         );
         std::fs::write(&staged, text)
             .and_then(|()| std::fs::rename(&staged, &file))
@@ -530,8 +543,9 @@ impl Store {
             .iter()
             .find(|m| !m.is_aligner() && state.ready.contains(&m.id))
             .map(|m| m.id.clone());
+        state.chosen = false;
         state.settings_error = self
-            .persist(state.active.as_deref(), &state.language, state.on_import)
+            .persist(state.active.as_deref(), false, &state.language, state.on_import)
             .err();
     }
     pub fn set_active(&self, id: &str) -> Result<(), String> {
@@ -542,8 +556,9 @@ impl Store {
         if !state.ready.contains(id) {
             return Err("Download this model before using it.".into());
         }
-        self.persist(Some(id), &state.language, state.on_import)?;
+        self.persist(Some(id), true, &state.language, state.on_import)?;
         state.active = Some(id.into());
+        state.chosen = true;
         state.settings_error = None;
         drop(state);
         (self.changed)();
@@ -554,7 +569,7 @@ impl Store {
             return Err("Choose a language.".into());
         }
         let mut state = self.state.lock().unwrap();
-        self.persist(state.active.as_deref(), language, state.on_import)?;
+        self.persist(state.active.as_deref(), state.chosen, language, state.on_import)?;
         state.language = language.into();
         state.settings_error = None;
         drop(state);
@@ -562,13 +577,22 @@ impl Store {
         Ok(())
     }
     /// Start (or join) a download on a worker. What arrived stays on disk, so
-    /// a cancelled or failed download resumes where it stopped.
+    /// a cancelled or failed download resumes where it stopped. A speech model
+    /// that lands brings the word-timing aligner after it, when it isn't here
+    /// yet: the aligner is on by default and times every model's words.
     pub fn download(&self, id: &str) -> Result<(), String> {
         let model = self.model(id)?.clone();
         let mut state = self.state.lock().unwrap();
         if state.ready.contains(id) || state.downloads.contains_key(id) {
             return Ok(());
         }
+        let (received, cancel) = Self::begin(&mut state, id);
+        drop(state);
+        (self.changed)();
+        self.spawn_fetch(model, received, cancel)
+    }
+    /// Registers a download in `state`, so it shows (and is awaited) at once.
+    fn begin(state: &mut State, id: &str) -> (Arc<AtomicU64>, Arc<AtomicBool>) {
         let received = Arc::new(AtomicU64::new(state.partial.get(id).copied().unwrap_or(0)));
         let cancel = Arc::new(AtomicBool::new(false));
         state.errors.remove(id);
@@ -579,8 +603,23 @@ impl Store {
                 cancel: cancel.clone(),
             },
         );
-        drop(state);
-        (self.changed)();
+        (received, cancel)
+    }
+    /// The aligner, when the store holds one that isn't here or arriving.
+    fn aligner_wanted(&self, state: &State) -> Option<Model> {
+        self.models
+            .iter()
+            .find(|m| m.is_aligner())
+            .filter(|m| !state.ready.contains(&m.id) && !state.downloads.contains_key(&m.id))
+            .cloned()
+    }
+    fn spawn_fetch(
+        &self,
+        model: Model,
+        received: Arc<AtomicU64>,
+        cancel: Arc<AtomicBool>,
+    ) -> Result<(), String> {
+        let id = model.id.clone();
         let store = self.clone();
         let spawned = std::thread::Builder::new()
             .name("pm-transcription-download".into())
@@ -588,11 +627,20 @@ impl Store {
                 let outcome = store.fetch(&model, &received, &cancel);
                 let mut state = store.state.lock().unwrap();
                 state.downloads.remove(&model.id);
+                let mut next = None;
                 match outcome {
                     Ok(()) => {
                         state.ready.insert(model.id.clone());
                         state.partial.remove(&model.id);
                         store.reselect(&mut state);
+                        // Registered under the same lock, so a queue waiting
+                        // on this model sees the aligner arriving too.
+                        if !model.is_aligner()
+                            && let Some(aligner) = store.aligner_wanted(&state)
+                        {
+                            let (received, cancel) = Self::begin(&mut state, &aligner.id);
+                            next = Some((aligner, received, cancel));
+                        }
                     }
                     Err(error) => {
                         state
@@ -606,9 +654,14 @@ impl Store {
                 store.finished.notify_all();
                 drop(state);
                 (store.changed)();
+                if let Some((aligner, received, cancel)) = next
+                    && let Err(error) = store.spawn_fetch(aligner, received, cancel)
+                {
+                    eprintln!("[transcription] the aligner couldn’t start downloading: {error}");
+                }
             });
         if let Err(e) = spawned {
-            self.state.lock().unwrap().downloads.remove(id);
+            self.state.lock().unwrap().downloads.remove(&id);
             self.finished.notify_all();
             (self.changed)();
             return Err(format!("The download couldn’t start: {e}"));
@@ -627,11 +680,16 @@ impl Store {
                         eprintln!("[transcription] {id} couldn’t start downloading: {error}");
                         continue;
                     }
+                    // One at a time: the aligner a model brings counts too.
+                    let aligner = store.models.iter().find(|m| m.is_aligner()).map(|m| m.id.clone());
                     let state = store.state.lock().unwrap();
                     drop(
                         store
                             .finished
-                            .wait_while(state, |s| s.downloads.contains_key(&id))
+                            .wait_while(state, |s| {
+                                s.downloads.contains_key(&id)
+                                    || aligner.as_ref().is_some_and(|a| s.downloads.contains_key(a))
+                            })
                             .unwrap(),
                     );
                 }
@@ -950,7 +1008,7 @@ mod tests {
         let root = base.join("models").join("transcription");
         let store = Store::open(&root, Vec::new(), Arc::new(|| {})).unwrap();
         assert!(!base.join("models").exists());
-        store.persist(None, "auto", true).unwrap();
+        store.persist(None, false, "auto", true).unwrap();
         assert!(root.join("settings.json").is_file());
     }
     fn fixture(dir: &Path, bytes: &[u8]) -> Model {
@@ -1025,15 +1083,17 @@ mod tests {
     fn the_pinned_catalog_is_mains() {
         let models = catalog();
         assert_eq!(models.len(), 8);
-        // Main's catalogue, but for one owner decision (2026-11-25): the
-        // native catalogue recommends Parakeet Unified EN and Cohere
-        // Transcribe (not Nemotron). The speech-model comparison (2026-12-02)
-        // adds Parakeet Ultra, which keeps every filler and restart, second,
-        // so the default (the first model ready, as `reselect` picks it) is
-        // still Parakeet Unified EN.
+        // Main's catalogue, but for two owner decisions: the native catalogue
+        // recommends Parakeet Unified EN and Cohere Transcribe, not Nemotron
+        // (2026-11-25); and Parakeet Ultra, which keeps every filler and
+        // restart, leads it (2026-12-02), so it is the default for a new
+        // install (the first model ready, as `reselect` picks it).
         let first = &models[0];
-        assert_eq!(first.id, "parakeet-unified-en-0.6b");
+        assert_eq!(first.id, "parakeet-ultra");
         assert!(first.recommended && first.featured && first.word_timestamps);
+        let unified = &models[1];
+        assert_eq!(unified.id, "parakeet-unified-en-0.6b");
+        assert_eq!(unified.lag, Some([0.32, 0.2, 0.]));
         let recommended: Vec<_> = models
             .iter()
             .filter(|m| m.recommended)
@@ -1041,9 +1101,8 @@ mod tests {
             .collect();
         assert_eq!(
             recommended,
-            ["parakeet-unified-en-0.6b", "parakeet-ultra", "cohere-transcribe-03-2026"]
+            ["parakeet-ultra", "parakeet-unified-en-0.6b", "cohere-transcribe-03-2026"]
         );
-        assert_eq!(first.lag, Some([0.32, 0.2, 0.]));
         for model in catalog_with_aligner() {
             let file = &model.files[0];
             assert!(file.url.starts_with("https://huggingface.co/"), "{}", file.url);
@@ -1051,12 +1110,102 @@ mod tests {
             assert!(file.url.contains("/resolve/") && !file.url.contains("/resolve/main/"));
             assert_eq!(file.sha256.len(), 64);
         }
-        let ultra = &models[1];
-        assert_eq!((ultra.id.as_str(), ultra.timing.as_str()), ("parakeet-ultra", "word"));
+        let ultra = first;
+        assert_eq!(ultra.timing, "word");
         assert!(ultra.detects_language && ultra.language_codes.len() == 25);
         assert!(models.iter().all(|m| !m.is_aligner()));
         assert!(aligner().is_aligner());
         assert_eq!(aligner().files[0].size, 377_607_901);
+    }
+    /// The catalogue model `id`, fetched from a local file of `bytes`.
+    fn local(dir: &Path, id: &str, bytes: &[u8]) -> Model {
+        let mut model = catalog_with_aligner()
+            .into_iter()
+            .find(|m| m.id == id)
+            .unwrap();
+        let source = dir.join(format!("{id}.source"));
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(&source, bytes).unwrap();
+        model.files = vec![File {
+            name: model.files[0].name.clone(),
+            url: format!("file://{}", source.display()),
+            size: bytes.len() as u64,
+            sha256: format!("{:x}", Sha256::digest(bytes)),
+        }];
+        model
+    }
+    fn editing_catalog(dir: &Path) -> Vec<Model> {
+        vec![
+            local(dir, "parakeet-ultra", &[1u8; 6000]),
+            local(dir, "parakeet-unified-en-0.6b", &[2u8; 5000]),
+            local(dir, "wav2vec2-base-960h", &[3u8; 4000]),
+        ]
+    }
+    fn wait_idle(store: &Store) {
+        let state = store.state.lock().unwrap();
+        drop(
+            store
+                .finished
+                .wait_timeout_while(state, Duration::from_secs(30), |s| !s.downloads.is_empty())
+                .unwrap(),
+        );
+    }
+    /// A new install: the first model downloaded is the one in use, picked
+    /// for the person, and the aligner arrives after it unasked. Downloading
+    /// Ultra from Settings then leaves Unified in use: nothing switches.
+    #[test]
+    fn a_fresh_profile_gets_the_aligner_with_its_model() {
+        let root = scratch("fresh-default");
+        let store =
+            Store::open(&root.join("models"), editing_catalog(&root), Arc::new(|| {})).unwrap();
+        store.download_in_turn(vec!["parakeet-ultra".into()]);
+        for _ in 0..500 {
+            if store.aligner_file().is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        wait_idle(&store);
+        let status = store.status();
+        assert_eq!(status["activeModelId"], "parakeet-ultra", "{status}");
+        assert_eq!(status["activeModelChosen"], false);
+        assert!(store.aligner_file().is_some(), "{status}");
+        // The aligner's own landing brings nothing more.
+        assert!(store.state.lock().unwrap().downloads.is_empty());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    /// An existing profile keeps the model it's on, chosen or not, when the
+    /// recommended one is here too; a Use marks the choice, and it is kept.
+    #[test]
+    fn an_existing_profile_keeps_its_model_and_its_choice_is_remembered() {
+        let root = scratch("existing-default");
+        let models = root.join("models");
+        let store = Store::open(&models, editing_catalog(&root), Arc::new(|| {})).unwrap();
+        store.download("parakeet-unified-en-0.6b").unwrap();
+        wait(&store, "parakeet-unified-en-0.6b");
+        wait_idle(&store);
+        store.download("parakeet-ultra").unwrap();
+        wait(&store, "parakeet-ultra");
+        // A profile from before the flag: Unified, picked for the person.
+        std::fs::write(
+            models.join("settings.json"),
+            r#"{"activeModelId":"parakeet-unified-en-0.6b","language":"auto"}"#,
+        )
+        .unwrap();
+        let again = Store::open(&models, editing_catalog(&root), Arc::new(|| {})).unwrap();
+        let status = again.status();
+        assert_eq!(status["activeModelId"], "parakeet-unified-en-0.6b");
+        assert_eq!(status["activeModelChosen"], false);
+        // Other settings keep the model and leave the choice unmarked.
+        again.set_language("en").unwrap();
+        assert_eq!(again.status()["activeModelChosen"], false);
+        again.set_active("parakeet-unified-en-0.6b").unwrap();
+        assert_eq!(again.status()["activeModelChosen"], true);
+        let third = Store::open(&models, editing_catalog(&root), Arc::new(|| {})).unwrap();
+        let status = third.status();
+        assert_eq!(status["activeModelId"], "parakeet-unified-en-0.6b");
+        assert_eq!(status["activeModelChosen"], true);
+        std::fs::remove_dir_all(root).unwrap();
     }
     #[test]
     fn cloud_transcription_is_off_until_turned_on_and_the_choice_is_kept() {
