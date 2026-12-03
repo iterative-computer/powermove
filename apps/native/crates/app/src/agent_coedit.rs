@@ -342,6 +342,7 @@ impl Controller {
         self.builtins.steer_dismissed = Some(std::time::Instant::now());
     }
 
+    #[allow(dead_code)]
     pub(crate) fn open_agent_steer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let dismissed = self.builtins.steer_dismissed.take();
         match steer_toggle(self.steer_open(cx), dismissed.map(|at| at.elapsed())) {

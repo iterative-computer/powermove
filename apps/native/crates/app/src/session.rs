@@ -5591,7 +5591,9 @@ impl Controller {
                 .detach();
             }
             "agent.undoTurn" => self.undo_agent_turn(cx),
-            "agent.steer" => self.open_agent_steer(window, cx),
+            // Clicking the working agent pill or invoking steer opens the Agent
+            // panel directly instead of popping up the floating steer box.
+            "agent.steer" => self.toggle_agent(window, cx),
             "agent.pause" => {
                 let Some(session) = &self.session else {
                     return false;

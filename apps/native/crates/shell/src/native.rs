@@ -1050,6 +1050,15 @@ struct TargetState {
     /// Active segment index -> index in `TOOLS` (defaults to `0..TOOLS.len()`).
     tool_segments: RefCell<Vec<usize>>,
 }
+pub(crate) fn coedit_command(tag: isize) -> &'static str {
+    match tag {
+        1 => "agent.undoTurn",
+        2 => "agent.pause",
+        3 => "agent.stop",
+        _ => "agent",
+    }
+}
+
 define_class!(
     #[unsafe(super(NSObject))]
     #[thread_kind = MainThreadOnly]
@@ -1060,12 +1069,7 @@ define_class!(
     impl Target {
         #[unsafe(method(coedit:))]
         fn coedit(&self, sender: &NSButton) {
-            let name = match sender.tag() {
-                1 => "agent.undoTurn",
-                2 => "agent.pause",
-                3 => "agent.stop",
-                _ => "agent.steer",
-            };
+            let name = coedit_command(sender.tag());
             crate::telemetry::command(name, pm_telemetry::Via::Toolbar);
             self.send(Command { name: name.into(), args: vec![], token: None });
         }

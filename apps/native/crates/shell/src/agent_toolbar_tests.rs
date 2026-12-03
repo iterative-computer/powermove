@@ -436,3 +436,11 @@ fn the_pill_says_the_runs_state_when_it_is_not_working() {
         "Agent run stopped"
     );
 }
+
+#[test]
+fn clicking_the_working_agent_pill_opens_agent_panel_without_steer_popup() {
+    assert_eq!(super::coedit_command(0), "agent");
+    assert_eq!(super::coedit_command(1), "agent.undoTurn");
+    assert_eq!(super::coedit_command(2), "agent.pause");
+    assert_eq!(super::coedit_command(3), "agent.stop");
+}
