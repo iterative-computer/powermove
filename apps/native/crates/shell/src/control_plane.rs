@@ -1071,6 +1071,7 @@ fn after_effects_toolbar() -> ToolbarOverride {
             "tools".into(),
             "add".into(),
             "title".into(),
+            "flexibleSpace".into(),
             "agent".into(),
             "export".into(),
             "panelLibrary".into(),
@@ -1298,6 +1299,15 @@ mod tests {
         assert_eq!(
             plane.chrome.toolbar.style.as_deref(),
             Some("unifiedCompact")
+        );
+        assert!(
+            plane
+                .chrome
+                .toolbar
+                .order
+                .as_deref()
+                .is_some_and(|o| o.iter().any(|item| item == "flexibleSpace")),
+            "AE toolbar keeps agent/export/settings trailing right via flexibleSpace"
         );
 
         // Unknown style / displayMode rejected with clear error listing valid options.
