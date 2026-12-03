@@ -1626,8 +1626,7 @@ impl McpSession {
                                 }
                             }
                         }
-                    }
-                    Some(plan)
+                        Some(plan)
                     }
                 } else {
                     None
