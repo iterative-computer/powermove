@@ -100,6 +100,7 @@ export function publication(
     !record(c) ||
     !pairs(c.models) ||
     !pairs(c.providers) ||
+    (c.skills !== undefined && !pairs(c.skills)) ||
     !strings(c.efforts) ||
     !record(slash) ||
     typeof slash.visible !== "boolean" ||

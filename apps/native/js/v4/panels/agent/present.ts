@@ -1407,6 +1407,10 @@ export function slashCopy(
 ): { label: string; description: string } {
   if (value !== null) {
     const command = id.slice(0, id.indexOf("-"));
+    if (command === "skill") {
+      const described = s.catalog.skills?.find(([name]) => name === value)?.[1];
+      return { label: `/${value}`, description: described ?? "Use this skill" };
+    }
     const named =
       command === "model"
         ? s.catalog.models.find(([v]) => v === value)?.[1]

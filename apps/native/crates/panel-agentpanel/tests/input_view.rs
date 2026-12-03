@@ -127,6 +127,7 @@ fn slash_choices_follow_phase_and_provider_catalog_without_new_copy() {
         claude: true,
         resolves: vec![],
         default_efforts: vec![],
+        skills: vec![],
     };
     assert_eq!(slash_choices("/", &catalog, false, false).len(), 6);
     assert_eq!(slash_choices("/", &catalog, true, false).len(), 7);

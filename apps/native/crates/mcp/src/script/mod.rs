@@ -62,6 +62,7 @@ pub fn script_tools(allowed: impl Fn(&str) -> bool) -> Vec<String> {
     let mut tools: Vec<String> = api_tools().into_iter().filter(|t| allowed(t)).collect();
     tools.push(crate::session::SCRIPT_SHOW.to_owned());
     tools.push(crate::session::SCRIPT_STATE.to_owned());
+    tools.push(crate::session::SCRIPT_SKILLS.to_owned());
     tools
 }
 

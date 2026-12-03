@@ -54,6 +54,16 @@ declare namespace pm {
     function clear(): void;
   }
 
+  /** The editing skills: the person's editable taste for a kind of work (how tight a pause, how far a punch-in). Read the one that fits before that work; the person's request wins where they differ. */
+  namespace skills {
+    /** Every skill: the shipped ones (source "edited" when the person changed it) and the person's own ("added"). */
+    function list(): SkillInfo[];
+    /** One skill's full text. */
+    function read(name: string): string;
+    /** Add one line the person said yes to (a lasting preference such as "keep the laughs") to their copy of a skill. Only after they agree. */
+    function learn(name: string, preference: string): void;
+  }
+
   /** Check ids read outside the script (a tool result, the person's message): each must exist now. */
   namespace ids {
     /** A layer of any composition in the project (ids are project-wide); act on one in another composition through pm.compositions.with. */
@@ -521,6 +531,8 @@ type AddableLayerType = Exclude<LayerType, "video" | "audio" | "image" | "precom
 interface AddLayerOptions { name?: string; start?: Seconds; duration?: Seconds; index?: number; parent?: LayerId; blend?: BlendMode; color?: Color; content?: { [key: string]: Json }; properties?: { [P in PropertyPath]?: number | string | boolean } }
 interface LayerPatch { name?: string; start?: Seconds; duration?: Seconds; visible?: boolean; locked?: boolean; shy?: boolean; solo?: boolean; blend?: BlendMode; motionBlur?: boolean; parent?: LayerId | null; color?: Color; threeD?: boolean; matteSource?: LayerId | null }
 interface Word { text: string; start: Seconds; end: Seconds }
+/** One editing skill (pm.skills.list). */
+interface SkillInfo { name: string; description: string; source: "stock" | "edited" | "added" }
 /** What a cut removed: seconds, how many ranges, the clip's pieces in order, and the composition's new length. */
 interface CutResult { removed: Seconds; cuts: number; clips: LayerId[]; duration: Seconds }
 interface TextOptions extends TextPatch { name?: string; start?: Seconds; duration?: Seconds; x?: number; y?: number }
