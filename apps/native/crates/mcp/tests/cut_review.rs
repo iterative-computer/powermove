@@ -445,3 +445,19 @@ fn a_filler_between_touching_words_takes_only_itself() {
     assert!(a >= 1.64 - 1e-6 && b <= 2.12 + 1e-6, "{cut}");
     assert!(b - a > 0.4, "{cut}");
 }
+
+/// The cut gate's ranges (edges moved onto quiet, a range held back) keep
+/// the notes of the ranges they came from.
+#[test]
+fn gated_ranges_keep_their_notes() {
+    let a = json!({"ranges":[[2,3],[5,5.4],[7,8]],
+        "notes":[{"kind":"pause"},{"kind":"filler","words":"um"},{"kind":"retake","check":"unsure"}],
+        "words":[["we",7.1,7.3],["went",7.4,7.7]]});
+    // The filler was held; the restart's start moved onto quiet.
+    let notes = pm_mcp::cut_review::realign(&a, &json!([[2.0,3.0],[6.95,8.0]])).unwrap();
+    assert_eq!(notes[0]["kind"], "pause");
+    assert_eq!(notes[1]["kind"], "retake");
+    assert_eq!(notes[1]["check"], "unsure");
+    assert_eq!(notes[1]["words"], "we went");
+    assert!(pm_mcp::cut_review::realign(&json!({"ranges":[[1,2]]}), &json!([[1,2]])).is_none());
+}

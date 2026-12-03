@@ -127,6 +127,45 @@ pub(crate) fn taking(a: &Value) -> Vec<(f64, f64)> {
         .map(|n| n.range)
         .collect()
 }
+/// The notes for `ranges` that replace the call's own (the cut gate moves
+/// edges onto quiet and holds some ranges back): each new range takes the
+/// note of the requested range it overlaps most, with the words heard in it
+/// when the note named none. `None` when the call carried no notes.
+pub fn realign(a: &Value, ranges: &Value) -> Option<Value> {
+    let notes = a["notes"].as_array()?;
+    let asked = a["ranges"].as_array()?;
+    let span = |r: &Value| -> Option<(f64, f64)> {
+        let r = r.as_array()?;
+        let at = r.len().checked_sub(2)?;
+        Some((r[at].as_f64()?, r[at + 1].as_f64()?))
+    };
+    let out = ranges
+        .as_array()?
+        .iter()
+        .map(|r| {
+            let Some((s, e)) = span(r) else {
+                return json!({});
+            };
+            let best = asked
+                .iter()
+                .enumerate()
+                .filter_map(|(i, q)| Some((i, span(q)?)))
+                .map(|(i, (qs, qe))| (i, qe.min(e) - qs.max(s)))
+                .max_by(|x, y| x.1.total_cmp(&y.1))
+                .filter(|(_, overlap)| *overlap > -0.2)
+                .map(|(i, _)| i);
+            let mut note = best.and_then(|i| notes.get(i).cloned()).unwrap_or(json!({}));
+            if note.is_object() && note.get("words").is_none() {
+                let words = heard(a, (s, e));
+                if !words.is_empty() {
+                    note["words"] = json!(words);
+                }
+            }
+            note
+        })
+        .collect();
+    Some(Value::Array(out))
+}
 /// The transcript words (`[text, start, end]`, composition seconds) whose
 /// middle falls inside `[a, b]`.
 fn heard(a: &Value, span: (f64, f64)) -> String {

@@ -2,7 +2,10 @@
 //! the transcribe.cpp runtime (ggml, Metal on Apple Silicon) loaded natively,
 //! the pinned Hugging Face GGUF models and main's transcript shape.
 //! Everything here blocks: call it on a worker, never the main thread.
+pub mod align;
+pub mod cloud;
 pub mod found;
+pub mod perception;
 pub mod pipeline;
 pub mod runtime;
 pub mod store;

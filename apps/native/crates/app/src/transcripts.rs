@@ -191,7 +191,7 @@ fn real_hooks(busy: Box<dyn Fn() -> bool + Send + Sync>) -> Hooks {
     Hooks {
         resolve: Box::new(|words, language| {
             let r = transcription::resolve(words, language)?;
-            Ok((r.model.id, r.language.unwrap_or_else(|| "auto".into())))
+            Ok((r.cache_id(), r.language.unwrap_or_else(|| "auto".into())))
         }),
         run: Box::new(|request, cancel, progress| {
             transcription::transcribe(request, cancel, progress)
@@ -772,6 +772,20 @@ impl Transcripts {
         );
         if let Ok(t) = &answer {
             self.store(&whole, t);
+            // Dialogue perception is read now too, so agents' reads of this
+            // clip answer from its cache (a word-timed transcript only).
+            if t.timing == "word"
+                && let Some(profile) = self.root.parent()
+            {
+                let _ = crate::dialogue::reading(
+                    &item.path,
+                    profile,
+                    t,
+                    None,
+                    flight.cancel.clone(),
+                    Some(self.gate(&flight)),
+                );
+            }
         }
         let yielded =
             matches!(answer, Err(Failure::Cancelled)) && flight.yielded.load(Ordering::Acquire);

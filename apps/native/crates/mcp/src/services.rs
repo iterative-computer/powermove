@@ -257,6 +257,14 @@ pub trait Speech: Send + Sync {
     ) -> Option<Vec<(f64, f64)>> {
         None
     }
+    /// The cut gate on `edit_video` cut's arguments: `{ranges, snapped,
+    /// held}` with every edge that would split a sounding word (or speech no
+    /// word explains) moved onto measured quiet, at most 0.12 s, or its
+    /// range held back with the measurement. None when the clip's sound and
+    /// words aren't known: the cut then keeps off the transcript's words.
+    fn gate_cut(&self, _snapshot: &FrozenProject, _args: &Value) -> Option<Value> {
+        None
+    }
 }
 /// Reads the durable agent thread archive, whose format the app owns.
 pub trait ThreadArchive: Send + Sync {
