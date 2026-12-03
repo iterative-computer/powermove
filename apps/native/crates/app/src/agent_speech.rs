@@ -481,12 +481,14 @@ impl pm_mcp::services::Speech for AgentSpeech {
                     end,
                     language,
                     word_timestamps: word_timed,
+                    background: None,
                 };
+                // From the clip's cached transcript when it has one, or the
+                // job of it already running (transcribe on import).
+                let transcripts = crate::transcripts::shared(&self.profile);
                 let job = Job::start(0, move |job| {
                     let progress = job.clone();
-                    transcription::transcribe(request, job.cancel.clone(), move |p| {
-                        progress.report(p)
-                    })
+                    transcripts.transcribe(request, job.cancel.clone(), move |p| progress.report(p))
                 });
                 jobs.push(Heard {
                     key: key.clone(),

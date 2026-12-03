@@ -6,3 +6,4 @@ pub mod found;
 pub mod pipeline;
 pub mod runtime;
 pub mod store;
+pub mod vad;

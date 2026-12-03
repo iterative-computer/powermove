@@ -110,6 +110,7 @@ const EXPLAINED = new Set([
   "media.backgroundRender",
   "media.backgroundDelay",
   "timeline.skimming",
+  "speech.onImport",
   "cloud-media",
   "media.proxyCreate",
   "media.renderLimit",
