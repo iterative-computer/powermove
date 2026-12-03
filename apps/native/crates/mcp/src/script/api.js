@@ -858,7 +858,7 @@
         }
       }
       let removed = 0, cuts = 0, duration = call("get_timeline", { limit: 1 }).duration ?? 0;
-      const clips = [], cutIds = [], snapped = [], held = [];
+      const clips = [], cutIds = [], snapped = [], held = [], spans = [];
       for (const { clip, ranges: mine } of [...byClip.values()].sort((a, b) => b.clip.from - a.clip.from)) {
         let r;
         try {
@@ -876,19 +876,35 @@
         cutIds.push(...r.cutIds);
         snapped.push(...r.snapped);
         held.push(...r.held);
+        // Clips go last to first, so every clip's times are still the
+        // original ones when it is cut.
+        spans.push(...r.spans);
       }
-      return { removed, cuts, clips, duration, cutIds, snapped, held };
+      return { removed, cuts, clips, duration, cutIds, snapped, held: placeNow(held, spans) };
     };
     const cutClip = async (clip, ranges, o, narrow = true) => {
       const fps = call("get_timeline", { limit: 1 }).fps ?? 30;
       const items = noted(ranges, o);
       const keep = (narrow ? unspokenNoted(items, o?.words) : items).filter(({ s, e }) => e - s >= 1 / fps);
-      if (!keep.length) return { removed: 0, cuts: 0, clips: [clip], duration: call("get_timeline", { limit: 1 }).duration ?? 0, cutIds: [], snapped: [], held: [] };
+      if (!keep.length) return { removed: 0, cuts: 0, clips: [clip], duration: call("get_timeline", { limit: 1 }).duration ?? 0, cutIds: [], snapped: [], held: [], spans: [] };
+      const strip = strips().find((x) => x.id === clip);
       const r = video({
         operation: "cut", layerId: clip, ranges: keep.map(({ s, e }) => [s, e]), notes: keep.map(({ note }) => note),
         ...(o?.words ? { words: o.words.map((w) => [w.text, w.start, w.end]) } : {}),
       });
-      return { removed: r.removedSeconds ?? 0, cuts: (r.cut ?? []).length, clips: r.pieceIds ?? [], duration: r.compositionDuration ?? 0, cutIds: r.cutIds ?? [], snapped: r.snapped ?? [], held: r.held ?? [] };
+      // Held ranges also in source seconds (stable across later cuts) and in
+      // composition time now that the cut has closed up (cutEdit recounts
+      // across clips).
+      const toSource = (t) => (strip ? Number(((strip.sourceIn ?? 0) + (t - strip.from) * (strip.speed ?? 1)).toFixed(3)) : null);
+      const held = (r.held ?? []).map((h) => ({ ...h, source: [toSource(h.range[0]), toSource(h.range[1])], atSource: toSource(h.at) }));
+      return { removed: r.removedSeconds ?? 0, cuts: (r.cut ?? []).length, clips: r.pieceIds ?? [], duration: r.compositionDuration ?? 0, cutIds: r.cutIds ?? [], snapped: r.snapped ?? [], held: placeNow(held, r.cut ?? []), spans: r.cut ?? [] };
+    };
+    // Composition times as they are after `spans` (composition seconds before
+    // any of them) closed up.
+    const placeNow = (held, spans) => {
+      const now = (t) => Number((t - spans.filter(([, b]) => b <= t + 1e-6).reduce((n, [a, b]) => n + b - a, 0)).toFixed(3));
+      const maybe = (t) => (typeof t === "number" ? now(t) : null);
+      return held.map((h) => ({ ...h, now: [now(h.range[0]), now(h.range[1])], atNow: now(h.at), quietNow: [maybe(h.quietBefore), maybe(h.quietAfter)] }));
     };
 
     // Talking footage tightened the way an editor does it, by words: cuts
@@ -1596,7 +1612,8 @@
         split: async (clip, at) => needId(video({ operation: "split", layerId: clip, at }).tailId, "pm.timeline.split"),
         cut: async (clip, ranges, o) => {
           if (Array.isArray(clip)) return cutEdit(clip, ranges);
-          return cutClip(clip, ranges, o);
+          const { spans, ...r } = await cutClip(clip, ranges, o);
+          return r;
         },
         tighten: async (clip, o) => tighten(clip, o ?? {}),
         trim: async (clip, e) => {
