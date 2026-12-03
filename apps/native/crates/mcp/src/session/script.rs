@@ -2035,6 +2035,54 @@ mod tests {
         assert_eq!(result(&keys)["value"], json!([]));
     }
 
+    /// pm.state carries across connections exactly as an external client's
+    /// turns run them: open the project, start, run, save, finish (w224: a
+    /// value set by one turn read as undefined in the next).
+    #[test]
+    fn pm_state_carries_across_turns_that_open_save_and_finish() {
+        let f = Fixture::new();
+        let turn = |script: &str| {
+            let mut session = McpSession::new(f.host.clone());
+            let opened = session.call("open_project", json!({"projectId": f.project}));
+            assert_eq!(opened["isError"], false, "{opened}");
+            let started = session.call("start_session", json!({"prompt":"turn","access":"project"}));
+            assert_eq!(started["isError"], false, "{started}");
+            let ran = session.call(script::TOOL, json!({"script": script, "label": "turn"}));
+            assert_eq!(ran["isError"], false, "{ran}");
+            let saved = session.call("save_project", json!({}));
+            assert_eq!(saved["isError"], false, "{saved}");
+            let finished = session.call("finish_session", json!({"commit": true}));
+            assert_eq!(finished["isError"], false, "{finished}");
+            result(&ran)["value"].clone()
+        };
+        turn("await pm.layers.add('solid');\npm.state.set('lines', ['a', 'b']);\nreturn 1;");
+        assert_eq!(turn("return pm.state.get('lines') ?? null;"), json!(["a", "b"]));
+    }
+
+    /// Reading every skill at once comes in pages that fit a script's return
+    /// (w224: reading the skills overflowed the 16 KB limit).
+    #[test]
+    fn reading_all_skills_comes_in_pages_that_fit_a_return() {
+        let first = super::script_skills_call(&json!({"op":"read","name":"all"})).unwrap();
+        let pages = first["pages"].as_u64().unwrap();
+        assert!(pages >= 2, "{}", first["pages"]);
+        let mut seen = String::new();
+        for page in 1..=pages {
+            let read = super::script_skills_call(&json!({"op":"read","name":"all","page":page})).unwrap();
+            let text = read["text"].as_str().unwrap();
+            assert!(text.len() <= 12 * 1024, "page {page}: {} bytes", text.len());
+            assert_eq!(text.contains("pm.skills.read(names, { page:"), page < pages, "{text}");
+            seen.push_str(text);
+        }
+        for skill in pm_agents::skills::library() {
+            assert!(seen.contains(&format!("# skill: {}", skill.name)), "{}", skill.name);
+        }
+        let two = super::script_skills_call(&json!({"op":"read","names":["reels","punch-in"]})).unwrap();
+        assert_eq!(two["pages"], 1);
+        let listed = super::script_skills_call(&json!({"op":"list"})).unwrap();
+        assert!(listed[0]["bytes"].as_u64().unwrap() > 0, "{listed}");
+    }
+
     /// Item 2: api.js throws on status:"dropped" instead of returning undefined.
     #[test]
     fn api_throws_on_dropped_user_owned_result() {
@@ -2959,6 +3007,7 @@ mod tests {
                 true_peak_db: Some(held),
                 sample_peak_db: Some(held),
                 clipping: false,
+                peak_p99_db: Some((-7.0 + db).min(held)),
                 master_gain: gain,
                 errors: vec![],
             })
@@ -3084,6 +3133,16 @@ mod tests {
         let lufs = limited["integratedLufs"].as_f64().unwrap();
         assert!((lufs + 16.0).abs() <= 0.3, "{limited}");
         assert!(limited["truePeakDb"].as_f64().unwrap() <= -1.0, "{limited}");
+        assert_eq!(limited["reached"], true, "{limited}");
+        // −14 LUFS at −1 dBTP takes more limiting on the transients than the
+        // old 9 dB cap allowed; the body of the speech stays under 4 dB.
+        let louder = session.call(
+            script::TOOL,
+            json!({"script":"return await pm.audio.mixLoudness({ target: -14, maxTruePeakDb: -1 });"}),
+        );
+        let louder = result(&louder)["value"].clone();
+        assert_eq!(louder["reached"], true, "{louder}");
+        assert!((louder["integratedLufs"].as_f64().unwrap() + 14.0).abs() <= 0.5, "{louder}");
         // The ceiling is the composition's: set_composition turns it off.
         let off = session.call(
             script::TOOL,
@@ -3154,6 +3213,9 @@ return await pm.cuts.record({ at: 2, kind: 'pause', reason: 'x' });"}),
 
 /// `pm.skills`: list, read and (after the person's OK) learn into the
 /// editing skills, from the one library Aero's `skill` tool also reads.
+/// The most a page of `pm.skills.read([...])` holds: well inside a
+/// script's 16 KB return with whatever else the script returns.
+const SKILL_PAGE: usize = 10 * 1024;
 fn script_skills_call(args: &Value) -> Result<Value> {
     use pm_agents::skills;
     let name = || {
@@ -3167,9 +3229,48 @@ fn script_skills_call(args: &Value) -> Result<Value> {
         Some("list") => Ok(Value::Array(
             skills::library()
                 .into_iter()
-                .map(|s| json!({"name": s.name, "description": s.description, "source": s.source.name()}))
+                .map(|s| json!({"name": s.name, "description": s.description, "source": s.source.name(), "bytes": s.text.len()}))
                 .collect(),
         )),
+        Some("read") if args["names"].is_array() || args["name"] == "all" => {
+            // Several skills, a page at a time, each whole, so a read fits a
+            // script's return (pages of SKILL_PAGE bytes).
+            let all = skills::library();
+            let names: Vec<String> = if args["name"] == "all" {
+                all.iter().map(|s| s.name.to_string()).collect()
+            } else {
+                args["names"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|n| n.as_str().map(str::to_owned))
+                    .collect()
+            };
+            let mut pages: Vec<String> = vec![String::new()];
+            for n in &names {
+                let skill = skills::find(n).ok_or_else(|| missing(n))?;
+                let part = format!("# skill: {n}\n\n{}\n\n", skill.text.trim_end());
+                let last = pages.last_mut().unwrap();
+                if !last.is_empty() && last.len() + part.len() > SKILL_PAGE {
+                    pages.push(part);
+                } else {
+                    last.push_str(&part);
+                }
+            }
+            let count = pages.len();
+            let page = args["page"].as_u64().unwrap_or(1).max(1) as usize;
+            let mut text = pages
+                .get(page - 1)
+                .cloned()
+                .ok_or_else(|| Error::invalid(format!("Skill reads have {count} page(s); page {page} is past the last.")))?;
+            if page < count {
+                text.push_str(&format!(
+                    "(page {page} of {count}: the rest with pm.skills.read(names, {{ page: {} }}))\n",
+                    page + 1
+                ));
+            }
+            Ok(json!({"text": text, "page": page, "pages": count}))
+        }
         Some("read") => {
             let n = name()?;
             let skill = skills::find(n).ok_or_else(|| missing(n))?;

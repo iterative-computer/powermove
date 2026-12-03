@@ -1520,7 +1520,10 @@ impl Side<'_> {
 /// What a join sounds like, for a model that can't hear it: the loudness
 /// envelope [`HEARD_SPAN`] either side, whether the voice stops and starts
 /// cleanly, breaths and clicks near the cut, and the jump in level across it.
-fn heard(out: &Side, into: &Side) -> (Value, Vec<String>) {
+///
+/// `gain_db`: each side's clip gain as the mix plays it (out, in), so the
+/// jump is the one heard in the mix, not in the recording.
+fn heard(out: &Side, into: &Side, gain_db: [f64; 2]) -> (Value, Vec<String>) {
     if out.levels.rms.is_empty() || into.levels.rms.is_empty() {
         return (Value::Null, vec![]);
     }
@@ -1590,11 +1593,14 @@ fn heard(out: &Side, into: &Side) -> (Value, Vec<String>) {
         }
         close(&mut run, &mut breaths);
     }
+    let [gain_out, gain_in] = gain_db;
     let level_jump = match (out.speech_level(false), into.speech_level(true)) {
-        (Some(a), Some(b)) => Some(r1(b - a)),
+        (Some(a), Some(b)) => Some(r1(b + gain_in - (a + gain_out))),
         _ => None,
     };
-    let edge_jump = out_db.zip(in_db).map(|(a, b)| r1(b - a));
+    let edge_jump = out_db
+        .zip(in_db)
+        .map(|(a, b)| r1(b + gain_in - (a + gain_out)));
     if let Some(j) = level_jump.filter(|j| j.abs() >= 4.) {
         problems.push(format!(
             "the voice is {:.1} dB {} after the cut",
@@ -1623,6 +1629,7 @@ fn heard(out: &Side, into: &Side) -> (Value, Vec<String>) {
         "clicks": clicks,
         "levelJumpDb": level_jump,
         "edgeJumpDb": edge_jump,
+        "gainDb": {"out": r1(gain_out), "in": r1(gain_in)},
         "clean": problems.is_empty(),
     });
     (audio, problems)
@@ -1634,6 +1641,11 @@ fn r1(v: f64) -> f64 {
 /// voice's entry after the cut, words said on both sides of it, and what it
 /// sounds like (`audio`, see [`heard`]).
 pub fn join(out: &Side, into: &Side) -> Value {
+    join_in_mix(out, into, [0., 0.])
+}
+/// As [`join`], with each side's clip gain in dB (out, in) as the mix plays
+/// it: the level jump is measured as heard in the mix.
+pub fn join_in_mix(out: &Side, into: &Side, gain_db: [f64; 2]) -> Value {
     let after = r2(out.air(false));
     let before = r2(into.air(true));
     let last = out.played(false);
@@ -1693,7 +1705,7 @@ pub fn join(out: &Side, into: &Side) -> Value {
     if let Some(d) = &doubled {
         problems.push(format!("plays “{d}” on both sides"));
     }
-    let (audio, heard_problems) = heard(out, into);
+    let (audio, heard_problems) = heard(out, into, gain_db);
     problems.extend(heard_problems);
     json!({
         "pause": r2(after + before), "airAfter": after, "airBefore": before,

@@ -112,10 +112,24 @@ pub struct MixLoudness {
     pub sample_peak_db: Option<f64>,
     /// Whether true peak or sample peak reached 0 dBFS / 0 dBTP (linear ≥ 1.0).
     pub clipping: bool,
+    /// The 99th percentile of the sounding 10 ms blocks' sample peaks in
+    /// dBFS: how loud the body of the mix peaks, past its rare transients
+    /// (`None` when silent).
+    pub peak_p99_db: Option<f64>,
     /// Rendered voice errors, if any.
     pub errors: Vec<(String, String)>,
 }
 
+/// The `q` quantile of the blocks' peaks that sound (over −60 dBFS), in dB.
+fn peak_percentile_db(mut peaks: Vec<f32>, q: f64) -> Option<f64> {
+    peaks.retain(|p| *p > 1e-3);
+    if peaks.is_empty() {
+        return None;
+    }
+    peaks.sort_by(f32::total_cmp);
+    let i = ((peaks.len() - 1) as f64 * q).round() as usize;
+    peak_db(f64::from(peaks[i]))
+}
 fn peak_db(linear: f64) -> Option<f64> {
     (linear > 1e-10).then(|| 20.0 * linear.log10())
 }
@@ -132,8 +146,19 @@ pub fn measure_mix(
     let mut meter = Meter::new(format.sample_rate, channels);
     let mut peak = TruePeak::new(channels);
     let mut scratch = vec![Vec::<f32>::new(); channels];
+    let block = (format.sample_rate as usize / 100).max(1);
+    let mut blocks_peak: Vec<f32> = vec![];
+    let (mut run, mut run_peak) = (0usize, 0f32);
     let summary = crate::offline::render(mixer, first, end, 4096, |_, inter| {
         let frames = inter.len() / channels.max(1);
+        for frame in inter.chunks(channels.max(1)) {
+            run_peak = frame.iter().fold(run_peak, |m, v| m.max(v.abs()));
+            run += 1;
+            if run == block {
+                blocks_peak.push(run_peak);
+                (run, run_peak) = (0, 0.);
+            }
+        }
         for (c, buf) in scratch.iter_mut().enumerate() {
             buf.clear();
             buf.reserve(frames);
@@ -150,6 +175,7 @@ pub fn measure_mix(
     let measured = blocks.loudness(0, usize::MAX);
     let (true_peak, sample_peak) = peak.finish();
     Ok(MixLoudness {
+        peak_p99_db: peak_percentile_db(blocks_peak, 0.99),
         integrated_lufs: measured.integrated,
         loudness_range_lu: measured.range,
         true_peak_db: peak_db(true_peak),

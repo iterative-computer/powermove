@@ -89,6 +89,16 @@ pub fn catalog() -> &'static Value {
                     "type":"object","additionalProperties":{"type":"string","maxLength":80},
                     "description":"Misheard words or phrases (matched case- and punctuation-insensitively) and what was said, e.g. {\"power move\":\"Powermove\"}. A phrase becomes one word spanning the words it replaced."
                 }));
+                properties.insert("fromWords".into(), serde_json::json!({
+                    "type":"boolean",
+                    "description":"Time cues to the media's kept dialogue read (its aligned words) only: never transcribe; refused when a clip's media has none yet."
+                }));
+            }
+            if tool["name"] == "sample_media_frames" {
+                tool["inputSchema"]["properties"]["insets"] = serde_json::json!({
+                    "type":"boolean",
+                    "description":"Return where a picture-in-picture inset (a call's face, a webcam) sits across the sampled frames, as fractions of the frame, instead of the frames."
+                });
             }
             if tool["name"] == "render_frames" {
                 tool["inputSchema"]["properties"]["width"]["maximum"] = serde_json::json!(8192);

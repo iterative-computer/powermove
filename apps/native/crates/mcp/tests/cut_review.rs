@@ -533,3 +533,51 @@ fn gated_ranges_keep_their_notes() {
     assert_eq!(notes[1]["words"], "we went");
     assert!(pm_mcp::cut_review::realign(&json!({"ranges":[[1,2]]}), &json!([[1,2]])).is_none());
 }
+
+/// A restore heals the through-edit: two pieces whose framing differs only by
+/// a punch-in become one clip with one framing (no zoom in the middle of a
+/// word), and a composition that ended with its content still does.
+#[test]
+fn restoring_a_punched_in_join_heals_it_with_one_framing_and_no_tail() {
+    let f = Fixture::new();
+    let mut s = f.session();
+    ok(s.call("apply_commands", json!({"commands":[
+        {"type":"add_layer","id":"clip","layerType":"video","name":"Talk","from":0,"duration":10,
+         "content":{"asset":"a","trim":1,"speed":1,"embeddedAudio":false}}]})));
+    ok(s.call("apply_commands", json!({"commands":[
+        {"type":"set_composition","patch":{"duration":10}}]})));
+    ok(s.call(
+        "edit_video",
+        json!({"operation":"cut","layerId":"clip","ranges":[[3,3.5],[6,6.4]],
+            "notes":[{"kind":"pause","reason":"pause"},{"kind":"pause","reason":"pause"}]}),
+    ));
+    assert!((f.read()["dur"].as_f64().unwrap() - 9.1).abs() < 1e-6, "{}", f.read()["dur"]);
+    // Punch in on the middle piece, as tighten's punch-in does.
+    let middle = f.read()["layers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|l| l["type"] == "video" && (l["from"].as_f64().unwrap() - 3.).abs() < 1e-6)
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    ok(s.call("apply_commands", json!({"commands":[
+        {"type":"set_property","target":middle,"path":"scale.x","value":110,"mode":"static"},
+        {"type":"set_property","target":middle,"path":"scale.y","value":110,"mode":"static"}]})));
+    let cuts = f.cuts(&mut s);
+    let first = cuts[0]["id"].as_str().unwrap().to_owned();
+    let r = ok(s.call("edit_video", json!({"operation":"restore_cut","cutId":first})));
+    assert_eq!(r["clip"]["joined"], true, "{r}");
+    let doc = f.read();
+    let videos: Vec<&Value> = doc["layers"].as_array().unwrap().iter().filter(|l| l["type"] == "video").collect();
+    assert_eq!(videos.len(), 2, "the two pieces are one clip again: {videos:?}");
+    // The healed clip keeps the framing that still differs from the piece
+    // cut against it (the last piece, unpunched): the punch-in.
+    let healed = videos.iter().find(|l| l["from"] == 0.0).unwrap();
+    let last = videos.iter().find(|l| l["from"] != 0.0).unwrap();
+    assert_ne!(healed["p"], last["p"], "the remaining join still reads as a punch-in");
+    assert_eq!(f.videos(), vec![(0., 6., 1.), (6., 3.6, 7.4)]);
+    // No blank tail: the composition ends where its content does.
+    assert!((doc["dur"].as_f64().unwrap() - 9.6).abs() < 1e-6, "{}", doc["dur"]);
+}

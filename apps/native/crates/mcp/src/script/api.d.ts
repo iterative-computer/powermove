@@ -66,8 +66,8 @@ declare namespace pm {
   namespace skills {
     /** Shipped skills ("edited" when the person changed one) and their own ("added"). */
     function list(): SkillInfo[];
-    /** One skill's full text. */
-    function read(name: string): string;
+    /** One skill's full text; several (`["reels", "add-captions"]`) or `"all"` come a page at a time (each about 10 KB, whole skills, so a read fits a script's return): the text ends with how to read the next page. */
+    function read(name: string | string[], options?: { page?: number }): string;
     /** Add a lasting preference ("keep the laughs") to their copy, only after they agree. */
     function learn(name: string, preference: string): void;
   }
@@ -279,6 +279,8 @@ declare namespace pm {
   namespace captions {
     /** Transcribe these clips on this Mac and add a styled captions layer on top (waits for the transcription). `maxWords`: the most words a cue shows (reels: 1–4; the pop style shows 3 unless given). `replace`: what the transcript misheard and what was said, words or phrases, e.g. { "power move": "Powermove" }. */
     function generate(clips: readonly LayerId[], options?: CaptionGen): Promise<CaptionsResult>;
+    /** As generate, timed to the media's kept dialogue read (the same aligned words the cuts were made on) with no transcription; refused when the media has no dialogue read yet. Both never let a cue run across a cut, and keep the captions clear of a picture-in-picture inset in the footage (`insets`, `moved`; `avoidInsets: false` leaves them where the style puts them). */
+    function fromWords(clips: LayerId | readonly LayerId[], options?: CaptionGen): Promise<CaptionsResult>;
     /** Add a captions layer from cues or SRT/WebVTT text. */
     function add(source: readonly CueInput[] | { text: string; format?: "srt" | "vtt" | "auto" }, options?: CaptionAddOptions): Promise<LayerId>;
     /** A captions layer's cues (paged reads are done for you). */
@@ -303,7 +305,7 @@ declare namespace pm {
     function probe(source: MediaSource): Promise<MediaProbe>;
     /** Silent ranges, integrated loudness (LUFS), loudness range, peak and clipping. Runs in parallel with other reads. */
     function waveform(source: MediaSource, options?: WaveformOptions): Promise<Waveform>;
-    /** The transcript's words as compact `[text, start, end]` tuples (times to the millisecond; a clip's in composition seconds): about 25 bytes a word, small enough to return whole or keep in pm.state. `dialogue: true` reads the asset's dialogue words instead (the transcript's plus those recovered from its holes; source seconds). start/end narrow it. */
+    /** The transcript's words as compact `[text, start, end]` tuples (times to the millisecond; a clip's in composition seconds): about 25 bytes a word, small enough to return whole or keep in pm.state. `dialogue: true` reads the asset's dialogue words instead (the transcript's plus those recovered from its holes; source seconds), each with its speaker as a fourth element. start/end narrow it. */
     function words(source: MediaSource, options?: WordsOptions): Promise<WordTuple[]>;
     /** Transcribe speech on this Mac (words with times). For a clip, times are composition seconds. Runs in parallel with other reads. */
     function transcribe(source: MediaSource, options?: { start?: Seconds; end?: Seconds; language?: string }): Promise<Transcript>;
@@ -336,8 +338,10 @@ declare namespace pm {
     function set(clips: LayerId | readonly LayerId[], options: { gain?: number; fadeIn?: Seconds; fadeOut?: Seconds }): Promise<void>;
     /** Lower music under speech: its gain dips `depth` dB (default 8) while anyone speaks, with `attack`/`release` ramps in seconds (default 0.25 / 0.6). Re-running replaces earlier duck keys instead of failing. */
     function duck(music: LayerId, options?: { depth?: number; attack?: Seconds; release?: Seconds }): Promise<{ dips: number }>;
-    /** Measure the composition's rendered audio mix (BS.1770 integrated LUFS, 4× oversampled true peak dBTP, LRA LU). When `target` (LUFS) is given, adjusts master (and clip gains if needed) and re-measures; when the peaks would pass `maxTruePeakDb` (default −1 dBTP) first, it turns on the composition's master limiter at that ceiling (`limiter` in the result; at most 9 dB of limiting, else `peakLimited` with a note). Speech reaches −16 LUFS this way. */
+    /** Measure the composition's rendered audio mix (BS.1770 integrated LUFS, 4× oversampled true peak dBTP, LRA LU). When `target` (LUFS) is given, adjusts master (and clip gains if needed) and re-measures; when the peaks would pass `maxTruePeakDb` (default −1 dBTP) first, it turns on the composition's master limiter at that ceiling (`limiter` in the result). Rare transients take any limiting; the loudest 1% of the speech (`peakP99Db`, its 10 ms peaks) takes at most 4 dB, so speech reaches −14 and −16 LUFS at −1 dBTP. `reached` says whether the target was met; when not, `peakLimited` and a `note` say why and what to do. */
     function mixLoudness(options?: MixLoudnessOptions): Promise<MixLoudness>;
+    /** Even the voices of an interview or call: each speaker the dialogue read tells apart (Dialogue.speakers) comes to the mean of their speech levels (or `targetDb`), at most ±12 dB. A piece one person speaks gets one gain; a piece where the speaker changes gets a short ramp in the gap between turns (c.gain / c.audioGain keys). Then set loudness with mixLoudness. */
+    function evenSpeakers(clips: LayerId | readonly LayerId[], options?: { targetDb?: number }): Promise<{ speakers: { asset: MediaId; speaker: number; levelDb: number; gainDb: number; talkSeconds: Seconds }[]; clips: number; keyed: number; note?: string }>;
     /** Loudness (LUFS), range, peak and clipping of a clip or asset (same as pm.media.waveform). */
     function loudness(source: MediaSource): Promise<Waveform>;
     /** Not yet built: constant-power audio crossfades between adjacent clips. */
@@ -500,7 +504,7 @@ type ScriptCommandId = "transport.play" | "transport.pause" | "transport.seek" |
 /** Options for measuring (and optionally normalizing) the rendered composition audio mix. */
 interface MixLoudnessOptions { composition?: CompositionId; start?: Seconds; end?: Seconds; /** Target integrated loudness in LUFS (e.g. -16): adjusts master/clip gains and re-measures. */ target?: number; /** True-peak ceiling in dBTP when normalizing to `target` (default -1). */ maxTruePeakDb?: number; /** false keeps the master limiter off: the gain then stops where the peaks reach the ceiling. */ limit?: boolean }
 /** BS.1770-4 rendered composition mix loudness: integrated LUFS, 4× true peak (dBTP), loudness range (LRA), sample peak and clipping. */
-interface MixLoudness { integratedLufs: number | null; truePeakDb: number | null; loudnessRangeLu: number | null; peakDb: number | null; clipping: boolean; audioGain: number; /** The master limiter's true-peak ceiling (dBTP) when it is on (set_composition audioLimit; null turns it off). */ limiter: number | null; adjusted?: boolean; /** The target was out of reach: `note` says why and what to do. */ peakLimited?: boolean; note?: string | null }
+interface MixLoudness { integratedLufs: number | null; truePeakDb: number | null; loudnessRangeLu: number | null; peakDb: number | null; /** The 99th percentile of the mix's sounding 10 ms peaks (dBFS): how loud its body peaks, past rare transients. */ peakP99Db: number | null; clipping: boolean; audioGain: number; /** The master limiter's true-peak ceiling (dBTP) when it is on (set_composition audioLimit; null turns it off). */ limiter: number | null; adjusted?: boolean; /** With a target: whether the mix reached it (within 0.5 LU). */ reached?: boolean; /** The target was out of reach: `note` says why and what to do. */ peakLimited?: boolean; note?: string | null }
 /** What pm.review found. ok is true when nothing needs fixing. */
 interface Review {
   ok: boolean;
@@ -567,6 +571,8 @@ interface LayerDetail extends Layer {
   properties: PropertyState[];
   effects: AppliedEffect[];
   content: { [key: string]: Json };
+  /** Video and image clips: `fill` is the scale.x that fills the frame (reframe's), `punchIn` the scale past it in percent (100 = filled, 110 = punched in 10%). */
+  framing?: { fill: number; punchIn: number };
 }
 interface AppliedEffect { id: EffectInstanceId; layer: LayerId; effect: string; label: string; enabled: boolean }
 /** An effect on a layer, returned by pm.effects.add. */
@@ -596,7 +602,7 @@ interface AddLayerOptions { name?: string; start?: Seconds; duration?: Seconds; 
 interface LayerPatch { name?: string; start?: Seconds; duration?: Seconds; visible?: boolean; locked?: boolean; shy?: boolean; solo?: boolean; blend?: BlendMode; motionBlur?: boolean; parent?: LayerId | null; color?: Color; threeD?: boolean; matteSource?: LayerId | null }
 interface Word { text: string; start: Seconds; end: Seconds }
 /** One editing skill (pm.skills.list). */
-interface SkillInfo { name: string; description: string; source: "stock" | "edited" | "added" }
+interface SkillInfo { name: string; description: string; source: "stock" | "edited" | "added"; /** Its text's size. */ bytes: number }
 /** What a cut removed: seconds, how many ranges, the clip's pieces in order, and the composition's new length. */
 interface CutResult {
   removed: Seconds; cuts: number; clips: LayerId[]; duration: Seconds;
@@ -619,8 +625,10 @@ interface CutResult {
 interface Dialogue {
   /** The room's level, where speech sits, and the level from which sound counts as speaking. */
   room: { roomDb: number; speechDb: number; soundDb: number };
-  /** The transcript's words with the words recovered from its holes, in time order. */
-  words: Word[];
+  /** The transcript's words with the words recovered from its holes, in time order; `speaker` says who (0 talks most), from the speakers below. */
+  words: (Word & { speaker?: number })[];
+  /** Speaker separation on the recording's sound (no model): how many voices, each one's speech level (dBFS) and talk time. pm.audio.evenSpeakers evens them. */
+  speakers?: { count: number; levelsDb: number[]; talkSeconds: Seconds[] };
   /** Each gap of 0.4 s or more: quiet, or sound at speaking level that no word explains (a word the transcript missed). Don't cut sound as a pause. */
   gaps: { afterWord: number | null; beforeWord: number | null; start: Seconds; end: Seconds; quiet: boolean; says: string; sound: [Seconds, Seconds][] }[];
   /** Stretches of 1 s or more with speech but no words, read again on their own; their words are in `words`. */
@@ -706,11 +714,11 @@ type CaptionEdit =
   | { op: "split"; id: CueId; at: Seconds }
   | { op: "move"; by: Seconds; ids?: readonly CueId[] }
   | { op: "import"; text: string; format?: "srt" | "vtt" | "auto"; replace?: boolean };
-interface CaptionsResult { layer: LayerId; cues: number }
+interface CaptionsResult { layer: LayerId; cues: number; /** Insets found in the footage (composition pixels). */ insets?: { x0: number; y0: number; x1: number; y1: number }[]; /** Where the captions moved to keep clear of them. */ moved?: { offsetY: number }; note?: string }
 interface ReelRange { start: Seconds; end: Seconds; name?: string; cuts?: readonly WordCut[] }
 interface Variant { name: string; width?: number; height?: number; from?: CompositionId }
 interface CaptionAddOptions { name?: string; style?: CaptionStyleInput; language?: string }
-interface CaptionGen { style?: CaptionPreset; maxWords?: number; replace?: { [heard: string]: string } }
+interface CaptionGen { style?: CaptionPreset; maxWords?: number; replace?: { [heard: string]: string }; avoidInsets?: boolean }
 interface ReelOpts { width?: number; height?: number; /** false keeps the footage letterboxed instead of filling the frame. */ fill?: boolean; tighten?: TightenOptions | false; captions?: CaptionGen | false; loudness?: number | false }
 interface Reel { composition: CompositionId; name: string; source: [Seconds, Seconds]; duration: Seconds; clips: LayerId[]; cut: TightenResult | null; captions: CaptionsResult | null; loudness: MixLoudness | null }
 interface MediaAsset { id: MediaId; name: string; kind: string; duration: Seconds | null; status: string; path: string | null; usedBy: LayerId[] }
@@ -732,7 +740,7 @@ interface WaveformOptions {
   levels?: boolean;
 }
 /** A word as `[text, start, end]`. */
-type WordTuple = [string, Seconds, Seconds];
+type WordTuple = [string, Seconds, Seconds] | [string, Seconds, Seconds, number];
 /** pm.properties.set: a keyframe at `time` (composition seconds) or a static value. */
 interface PropertySetOptions { time?: Seconds; mode?: "auto" | "static" | "keyframe"; ease?: Ease; hold?: boolean; preserveHandEdits?: boolean }
 interface WordsOptions { start?: Seconds; end?: Seconds; dialogue?: boolean }

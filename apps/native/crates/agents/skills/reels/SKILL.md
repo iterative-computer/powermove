@@ -32,8 +32,12 @@ A reel is one moment a stranger stops for, follows with no setup and watches to 
 - Something should change every 2–4 s: a cut, a punch-in, a caption, a graphic.
 
 ## Captions
-- The add-captions skill, with these changes: 1–4 words at a time (`pm.captions.generate(clips, { style: "pop", maxWords: 3 })`), big and bold, a little below the middle, clear of the bottom fifth and the right edge (the apps' buttons sit there).
+- The add-captions skill, with these changes: 1–4 words at a time (`pm.captions.fromWords(clips, { style: "pop" })` after cutting: timed to the same kept words the cuts were made on, 3 a cue for pop), big and bold, a little below the middle, clear of the bottom fifth and the right edge (the apps' buttons sit there).
+- Captions keep clear of a picture-in-picture inset in the footage (a caller's face) on their own: the result's `insets` and `moved` say where; no cue runs across a cut.
 - Fix misheard names and words in the same call: `replace: { "heard": "said" }`.
+
+## Sound
+- Two voices (an interview): `pm.audio.evenSpeakers(clips)`, then `pm.audio.mixLoudness({ target: -14, maxTruePeakDb: -1 })`.
 
 ## Check
 - Watch the first 3 s as a stranger: if they don't say why to stay, change the opening.

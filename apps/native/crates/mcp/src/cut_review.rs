@@ -466,7 +466,9 @@ fn animated(l: &Value) -> bool {
     ["p", "d", "fx", "masks"].iter().any(|k| any(&l[*k]))
 }
 /// Two pieces of one clip that can be one layer again: same media, speed,
-/// look and sound, nothing animated.
+/// look and sound, nothing animated. Their framing may differ: a punch-in
+/// set on every other piece only hid the join that a restore takes away, so
+/// the healed clip keeps one framing (see `heal_framing`).
 fn same_clip(a: &Value, b: &Value) -> bool {
     let strip = |l: &Value| {
         let mut d = l["d"].clone();
@@ -475,9 +477,40 @@ fn same_clip(a: &Value, b: &Value) -> bool {
                 o.remove(key);
             }
         }
-        json!([l["type"], l["p"], d, l["fx"], l["masks"], l["group"], l["parent"], l["lock"]])
+        json!([l["type"], d, l["fx"], l["masks"], l["group"], l["parent"], l["lock"]])
     };
     !animated(a) && !animated(b) && strip(a) == strip(b)
+}
+/// The framing a healed clip keeps, of its two pieces': the one that still
+/// differs from the pieces cut against it on either side (so those joins keep
+/// reading as intended punch-ins), else the longer piece's.
+/// `opened`: the seconds put back, which the pieces after have not moved by yet.
+fn heal_framing(survivor: &Value, removed: &Value, layers: &[Value], opened: f64) -> Value {
+    if survivor["p"] == removed["p"] {
+        return survivor["p"].clone();
+    }
+    let (start, end) = (from_of(survivor), end_of(removed));
+    let outer: Vec<&Value> = layers
+        .iter()
+        .filter(|n| n["id"] != survivor["id"] && n["id"] != removed["id"] && n["type"] == survivor["type"])
+        .filter(|n| {
+            (end_of(n) - start).abs() < SAME
+                || (from_of(n) - end).abs() < SAME
+                || (from_of(n) + opened - end).abs() < SAME
+        })
+        .collect();
+    let clashes = |p: &Value| outer.iter().filter(|n| n["p"] == *p).count();
+    let longer = if removed["dur"].as_f64().unwrap_or(0.) > survivor["dur"].as_f64().unwrap_or(0.) {
+        removed
+    } else {
+        survivor
+    };
+    let other = if std::ptr::eq(longer, removed) { survivor } else { removed };
+    if clashes(&other["p"]) < clashes(&longer["p"]) {
+        other["p"].clone()
+    } else {
+        longer["p"].clone()
+    }
 }
 fn set_trim(l: &mut Value, trim: f64) {
     let t = &mut l["d"]["trim"];
@@ -622,9 +655,17 @@ pub(crate) fn restore(p: &Value, a: &Value, fps: f64, comp_dur: f64) -> Result<(
         let Some(r) = list.iter().find(|l| l["id"] == *removed).cloned() else {
             continue;
         };
+        let Some(framing) = list
+            .iter()
+            .find(|l| l["id"] == *survivor)
+            .map(|s| heal_framing(s, &r, list, len))
+        else {
+            continue;
+        };
         let Some(s) = list.iter_mut().find(|l| l["id"] == *survivor) else {
             continue;
         };
+        s["p"] = framing;
         s["dur"] = json!(s["dur"].as_f64().unwrap_or(0.) + r["dur"].as_f64().unwrap_or(0.));
         s["transitionOut"] = r["transitionOut"].clone();
         if r["type"] == "audio" {
@@ -749,14 +790,18 @@ pub(crate) fn restore(p: &Value, a: &Value, fps: f64, comp_dur: f64) -> Result<(
         dur = comp_dur + len;
     }
     dur = dur.max(content_end);
+    // A composition that ended with its content still does: no blank tail.
+    if (comp_dur - last_all).abs() <= frame + EPS {
+        dur = content_end;
+    }
     let mut scratch = DocumentStore::new_untitled(model(&next));
     let mut run =
         |command: pm_kernel::Command| scratch.execute(command, Origin::Mcp).map_err(Error::kernel);
-    if dur > comp_dur + EPS {
+    if (dur - comp_dur).abs() > EPS {
         let work = p["work"]
             .as_array()
             .and_then(|w| Some((w.first()?.as_f64()?, w.get(1)?.as_f64()?)))
-            .map(|(a, b)| (a, if b >= comp_dur - frame { dur } else { b }))
+            .map(|(a, b)| (a, if b >= comp_dur - frame { dur } else { b.min(dur) }))
             .filter(|(a, b)| b > a)
             .unwrap_or((0., dur));
         run(CompCommand::Set {

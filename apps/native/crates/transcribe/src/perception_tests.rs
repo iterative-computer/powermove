@@ -596,6 +596,10 @@ fn a_join_says_how_it_sounds_breaths_clicks_and_level_jumps() {
     assert!((a["clicks"][0]["at"].as_f64().unwrap() - 0.05).abs() <= 0.02, "{a}");
     let jump = a["levelJumpDb"].as_f64().unwrap();
     assert!((jump - 6.).abs() <= 1., "{a}");
+    // Evened in the mix (the louder side's clip at -6 dB): no jump is heard.
+    let mixed = join_in_mix(&side(1.2), &side(2.9), [0., -6.]);
+    assert!(mixed["audio"]["levelJumpDb"].as_f64().unwrap().abs() <= 1., "{mixed}");
+    assert!(!mixed["problems"].to_string().contains("dB louder"), "{mixed}");
     assert_eq!(a["clean"], false);
     let problems: Vec<&str> = j["problems"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
     assert!(problems.contains(&"the cut splits a breath"), "{problems:?}");

@@ -13,6 +13,7 @@ use pm_captions::{
     CaptionWord,
     generate::{
         ClipTiming, SegmentOptions, map_words_to_composition, replace_words, segment_words,
+        segment_words_at_joins,
     },
 };
 use pm_kernel::Published;
@@ -194,6 +195,9 @@ fn words(transcript: &transcription::Transcript) -> Vec<CaptionWord> {
 pub struct Wording {
     pub max_words: usize,
     pub replace: Vec<(String, String)>,
+    /// Only the file's kept dialogue read (its aligned words): never
+    /// transcribe, and say so when a clip's media has none.
+    pub words_only: bool,
 }
 #[derive(Clone)]
 pub enum Outcome {
@@ -271,6 +275,12 @@ pub fn generate(
             progress((i as f64 + 1.) / targets.len() as f64);
             continue;
         }
+        if wording.words_only {
+            return Err(Failure::Failed(format!(
+                "“{}” has no dialogue read yet: run pm.media.understand(asset, {{ dialogue: true }}) first, or use captions.generate, which transcribes.",
+                target.name
+            )));
+        }
         let total = targets.len() as f64;
         let report = progress.clone();
         let transcript = transcripts.transcribe(
@@ -301,7 +311,12 @@ pub fn generate(
         max_words: wording.max_words,
         ..segment_options(aspect)
     };
-    let cues = segment_words(&heard, options, &mut || pm_kernel::new_id("cue"));
+    // Each clip's edges are joins: a cue never reads across a cut.
+    let joins: Vec<f64> = targets
+        .iter()
+        .flat_map(|t| [t.from, t.from + t.dur])
+        .collect();
+    let cues = segment_words_at_joins(&heard, options, &joins, &mut || pm_kernel::new_id("cue"));
     let name = match targets {
         [one] => format!("{} Captions", one.name),
         _ => "Captions".into(),

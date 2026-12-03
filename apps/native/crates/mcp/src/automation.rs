@@ -86,6 +86,12 @@ pub trait EngineHook: Send + Sync {
     fn scan(&self, _: &crate::media_tools::ScanRequest) -> Result<crate::media_tools::Scan> {
         Err(Error::unavailable("engine informative source-frame scan"))
     }
+    /// Picture-in-picture insets the frames show throughout (a phone call's
+    /// face, a screen recording's webcam): `[x0, y0, x1, y1]` as fractions
+    /// of the source frame.
+    fn insets(&self, _: &crate::media_tools::FrameRequest) -> Result<Vec<[f64; 4]>> {
+        Err(Error::unavailable("engine inset detection"))
+    }
     fn sheet(&self, _: &crate::media_tools::SheetRequest) -> Result<crate::services::Image> {
         Err(Error::unavailable(
             "engine labelled contact-sheet assembler",
