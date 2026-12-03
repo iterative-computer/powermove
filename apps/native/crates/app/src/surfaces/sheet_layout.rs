@@ -805,7 +805,7 @@ pub mod native {
                 // order, after the view laid out before it.
                 if !animate {
                     self.content.addSubview(&view);
-                } else if view.superview().is_none() {
+                } else if unsafe { view.superview() }.is_none() {
                     self.content.addSubview_positioned_relativeTo(
                         &view,
                         NSWindowOrderingMode::Above,
