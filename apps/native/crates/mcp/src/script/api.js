@@ -1469,8 +1469,10 @@
       const portrait = H > W;
       const narrower = W < srcComp.width;
       const safeMarginPx = Math.round(Math.min(W, H) * 0.06);
+      // The variant's own name (set_composition's name is the project's).
+      if (o.name) await one({ type: "rename_composition", target: copy, name: o.name });
       await pm.compositions.with(copy, async (vp) => {
-        await vp.compositions.set({ name: o.name, width: W, height: H });
+        if (W !== srcComp.width || H !== srcComp.height) await vp.compositions.set({ width: W, height: H });
         const all = await vp.layers.list();
         const visual = all.filter((l) => l.type === "video" || l.type === "image");
         for (const l of visual) await vp.layers.reframe(l.id);
@@ -1585,6 +1587,12 @@
           return await fn(makePm(checked));
         },
         variant: async (o) => variant(o),
+        rename: async (id, name) => void (await one({ type: "rename_composition", target: pm.ids.composition(id), name })),
+        remove: async (id) => {
+          const target = pm.ids.composition(id);
+          if (compositions().length <= 1) fail("The last composition can't be deleted.");
+          await one({ type: "delete_composition", target });
+        },
       },
       layers: {
         list: (filter) => layers(filter),
@@ -2273,7 +2281,7 @@
     "cuts.record": [{ cut: { clip: "layer" } }],
     "look.sheet": ["of:sourceOrComposition"], "look.source": ["of:source"],
     "extensions.updateSvg": ["layer:layer"],
-    "compositions.with": ["id:composition"], "compositions.duplicate": ["id:composition"],
+    "compositions.with": ["id:composition"], "compositions.duplicate": ["id:composition"], "compositions.rename": ["id:composition"], "compositions.remove": ["id:composition"],
     "compositions.variant": [{ options: { from: "composition" } }],
     "exports.video": [{ options: { composition: "composition" } }],
     "review": [{ options: { composition: "composition" } }],

@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 const SCRIPT_WAIT: Duration = Duration::from_secs(5);
 /// The pseudo-call `pm.show` makes: images the script hands back.
 pub const SHOW: &str = "script.show";
-/// The pseudo-call `pm.state` makes: small per-session scratchpad.
+/// The pseudo-call `pm.state` makes: a small scratchpad kept per project and agent run.
 pub const STATE: &str = "script.state";
 /// The pseudo-call `pm.result` makes: the last oversized returned value.
 pub const RESULT: &str = "script.result";
@@ -296,8 +296,8 @@ impl McpSession {
         Ok(json!({"shown": self.script_shown.len()}))
     }
 
-    /// `pm.state`: small per-session scratchpad persisted between scripts in
-    /// one session, size-bounded and cleared when the session ends.
+    /// `pm.state`: small scratchpad persisted between scripts and sessions of
+    /// an agent run's project (see `McpSession::start`), size-bounded.
     pub(crate) fn script_state_call(&mut self, args: &Value) -> Result<Value> {
         match args["op"].as_str() {
             Some("get") => {
@@ -1965,10 +1965,11 @@ mod tests {
         assert!(!shaped.to_string().contains("iVBORw0KGgoAAA"), "{shaped}");
     }
 
-    /// Item 7: pm.state persists across scripts in one session, enforces size
-    /// bounds, rolls back on script failure, and clears when the session ends.
+    /// Item 7: pm.state persists across scripts, sessions and connections of
+    /// one project, enforces size bounds, rolls back on script failure, and
+    /// clear() empties it.
     #[test]
-    fn pm_state_persists_within_session_bounds_size_and_clears_on_end() {
+    fn pm_state_persists_across_sessions_bounds_size_and_clears_on_request() {
         let f = Fixture::new();
         let mut session = f.session("project");
         let s1 = session.call(
@@ -2008,7 +2009,8 @@ mod tests {
             json!({"script":"return pm.state.get('temp') ?? null;"}),
         );
         assert_eq!(result(&check_temp)["value"], Value::Null);
-        // Ending the session clears pm.state.
+        // The next session of this project keeps it (w221: each agent turn
+        // is a new session, and often a new connection).
         session.finish(true).unwrap();
         let started = session.call(
             "start_session",
@@ -2019,7 +2021,18 @@ mod tests {
             script::TOOL,
             json!({"script":"return pm.state.keys();"}),
         );
-        assert_eq!(result(&after_end)["value"], json!([]));
+        assert_eq!(result(&after_end)["value"], json!(["note"]));
+        drop(session);
+        let mut next = f.session("project");
+        let reconnected = next.call(
+            script::TOOL,
+            json!({"script":"const n = pm.state.get<{ count: number }>('note')?.count; pm.state.clear(); return n;"}),
+        );
+        assert_eq!(result(&reconnected)["value"], 3, "{reconnected}");
+        next.finish(true).unwrap();
+        let mut cleared = f.session("project");
+        let keys = cleared.call(script::TOOL, json!({"script":"return pm.state.keys();"}));
+        assert_eq!(result(&keys)["value"], json!([]));
     }
 
     /// Item 2: api.js throws on status:"dropped" instead of returning undefined.
@@ -2230,6 +2243,31 @@ mod tests {
         assert_eq!(v["s1"]["y"], 1440.0, "{v}");
         assert_eq!(v["s2"]["h"], 1080, "{v}");
         assert_eq!(v["s2"]["y"], 600.0, "{v}");
+    }
+
+    /// w221: a variant takes the name it was given (reels came out as
+    /// "Main 2–4" and the project took the variant's name), and remove()
+    /// deletes one composition as one step, never the last.
+    #[test]
+    fn variants_take_their_names_and_remove_deletes_one_composition() {
+        let f = Fixture::new();
+        let mut session = f.session("project");
+        let ran = session.call(
+            script::TOOL,
+            json!({"script":"const before = (await pm.project.state()).composition.name;\nconst a = await pm.compositions.variant({ name: 'Reel 1', width: 1080, height: 1920 });\nconst b = await pm.compositions.variant({ name: 'Reel 2' });\nconst names = (await pm.compositions.list()).map((c) => c.name);\nawait pm.compositions.remove(b);\nconst after = (await pm.compositions.list()).map((c) => c.id);\nconst project = (await pm.project.state()).composition.name;\nreturn { before, names, a, b, after, project };"}),
+        );
+        assert_eq!(ran["isError"], false, "{ran}");
+        let v = &result(&ran)["value"];
+        let names: Vec<&str> = v["names"].as_array().unwrap().iter().map(|n| n.as_str().unwrap()).collect();
+        assert!(names.contains(&"Reel 1") && names.contains(&"Reel 2"), "{v}");
+        assert_eq!(v["project"], v["before"], "the open composition keeps its name: {v}");
+        let after = v["after"].as_array().unwrap();
+        assert!(after.contains(&v["a"]) && !after.contains(&v["b"]), "{v}");
+        let last = session.call(
+            script::TOOL,
+            json!({"script":"for (const c of await pm.compositions.list()) await pm.compositions.remove(c.id);"}),
+        );
+        assert_eq!(last["isError"], true, "the last composition stays: {last}");
     }
 
     /// Sol #9: audio reads inside pm.compositions.with send compositionId.

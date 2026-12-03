@@ -45,7 +45,7 @@ declare namespace pm {
   /** Not yet built: this message's context pins (playhead, in/out range, selected clips, a point in the viewer). */
   const context: NotYetBuilt<"pm.context(): the pins captured when the person sent the message (w190 phase 3)">;
 
-  /** Small per-session scratchpad (up to 64 KB, 128 keys) that persists between scripts in one session and clears when the session ends. */
+  /** Small scratchpad for this project (up to 64 KB, 128 keys): it persists between scripts and between sessions and connections of one agent run (an in-app agent's run; an external client's for as long as the app has the project open), and a new run starts empty. A failed script's changes to it roll back with its edits. clear() empties it. */
   namespace state {
     function get<T extends Json = Json>(key: string): T | undefined;
     function set(key: string, value: Json): void;
@@ -99,8 +99,12 @@ declare namespace pm {
     add(options?: CompositionOptions): Promise<CompositionId>;
     /** Copy a composition with its layers. Does not open it. */
     duplicate(id: CompositionId, newId?: string): Promise<CompositionId>;
-    /** Change the composition being worked on (size, rate, duration, background, work area, audio gain…). */
+    /** Change the composition being worked on (size, rate, duration, background, work area, audio gain…). `name` here names the project; rename() names a composition. */
     set(patch: CompositionPatch): Promise<void>;
+    /** Name a composition (unique among the project's; the project keeps its own name). */
+    rename(id: CompositionId, name: string): Promise<void>;
+    /** Delete a composition, as one Undo step: a variant you no longer want. Pre-comp layers that use it go with it; the last composition can't be deleted; deleting the open one opens another. */
+    remove(id: CompositionId): Promise<void>;
     /** Run `fn` with a composition-scoped `pm` handle (safe under `Promise.all`): every read and edit through that handle (layers, captions, edits, looks, reviews) targets `id`, without opening it in the editor. Use the handle it passes, not the outer `pm`: the outer one stays on the open composition. */
     with<T>(id: CompositionId, fn: (pm: ScopedPm) => Promise<T> | T): Promise<T>;
     /** A variant of a composition (an alternative cut or another aspect): a copy at the new size with footage reframed to cover it, portrait captions reflowed, centred titles re-centred, lower-third bars clamped to safe margins, and overlays keeping their distance from their nearest edge. Edit it with compositions.with(); export it with pm.exports.video({ composition }). */
@@ -781,6 +785,8 @@ type Command = HandEditOption & (
   | { type: "remove_marker"; index: number }
   | { type: "add_composition"; id?: string; name?: string; width?: number; height?: number; fps?: number; duration?: Seconds; background?: Color }
   | { type: "duplicate_composition"; target: CompositionId; id?: string }
+  | { type: "rename_composition"; target: CompositionId; name: string }
+  | { type: "delete_composition"; target: CompositionId; fallback?: CompositionId }
   | { type: "add_captions"; id?: string; name?: string; cues?: readonly CueInput[]; text?: string; format?: "srt" | "vtt" | "auto"; offset?: Seconds; style?: CaptionStyleInput; language?: string; from?: Seconds; duration?: Seconds; index?: number; select?: boolean }
   | ({ type: "edit_captions"; target: LayerId } & (CaptionEdit | { op: "style"; style: CaptionStyleInput }))
   | { type: "edit_vector"; target: LayerId; action: VectorAction; pathId?: string; animatorId?: string; time?: Seconds; patch?: { [key: string]: Json } }
