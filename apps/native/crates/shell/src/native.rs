@@ -1701,12 +1701,12 @@ const TOOLS: [(&str, &str, &str); 5] = [
     ("toolSelect", "cursorarrow", "Select (V)"),
     ("toolAnchor", "scope", "Anchor (Y)"),
     ("toolShape", "square.on.circle", "Shape (Q)"),
-    ("toolPen", "pencil.tip", "Pen (P)"),
+    ("toolPen", "pencil.tip", "Pen (G)"),
     ("toolText", "textformat", "Text (⌘T)"),
 ];
 const VECTOR_TOOLS: [(&str, &str, &str); 4] = [
     ("toolEditPoints", "cursorarrow", "Move Points"),
-    ("toolPen", "pencil.tip", "Pen (P)"),
+    ("toolPen", "pencil.tip", "Pen (G)"),
     ("toolBend", "vector.bend", "Bend"),
     ("toolCut", "scissors", "Cut"),
 ];
@@ -7907,6 +7907,24 @@ impl Host {
             }
             self.last_geometry = Some(geometry);
         }
+        let native_changed = self.sync_native_panels();
+        let mut order = vec![
+            gpui_macos::composition::AccessibilityItem::RemainingGpui,
+            gpui_macos::composition::AccessibilityItem::Native(self.viewer.clone()),
+        ];
+        order.extend(
+            self.native_accessibility
+                .iter()
+                .cloned()
+                .map(gpui_macos::composition::AccessibilityItem::Native),
+        );
+        gpui_macos::composition::publish_accessibility(&self.gpui, order);
+        (moved || native_changed).into()
+    }
+    /// Commit staged native panel geometry and run `native_present`, even when
+    /// the compositor is not presenting frames (e.g. an occluded window
+    /// answering an agent `capture_panel` or `get_panel_state` call).
+    pub fn sync_native_panels(&mut self) -> bool {
         let panels = self.staged_native_panels.get_mut().take();
         let panels_moved = panels.is_some();
         if let Some(panels) = panels {
@@ -7919,18 +7937,7 @@ impl Host {
             .native_present
             .as_ref()
             .is_some_and(|present| present(bounds.width, bounds.height));
-        let mut order = vec![
-            gpui_macos::composition::AccessibilityItem::RemainingGpui,
-            gpui_macos::composition::AccessibilityItem::Native(self.viewer.clone()),
-        ];
-        order.extend(
-            self.native_accessibility
-                .iter()
-                .cloned()
-                .map(gpui_macos::composition::AccessibilityItem::Native),
-        );
-        gpui_macos::composition::publish_accessibility(&self.gpui, order);
-        (moved || panels_moved || native).into()
+        panels_moved || native
     }
     /// Where the window stands. A tab the group is not showing keeps the
     /// frame it had when it was last shown: its group's frame is the shown

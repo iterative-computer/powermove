@@ -1,6 +1,56 @@
 {
- "source": "origin/main apps/desktop/src/main/transcription/catalog.ts",
+ "source": "origin/main apps/desktop/src/main/transcription/catalog.ts; native additions: parakeet-ultra and the aligner (speech-model comparison, 2026-12-02; Parakeet Ultra first, the default for new installs, owner decision 2026-12-02)",
  "models": [
+  {
+   "id": "parakeet-ultra",
+   "name": "Parakeet Ultra",
+   "description": "Keeps every um, restart and repeat. 25 languages.",
+   "family": "parakeet",
+   "languages": "multi",
+   "languageCodes": [
+    "en",
+    "de",
+    "fr",
+    "es",
+    "it",
+    "pt",
+    "ru",
+    "uk",
+    "hr",
+    "sl",
+    "lv",
+    "lt",
+    "et",
+    "fi",
+    "sv",
+    "da",
+    "nl",
+    "pl",
+    "cs",
+    "sk",
+    "hu",
+    "ro",
+    "bg",
+    "el",
+    "mt"
+   ],
+   "detectsLanguage": true,
+   "timing": "word",
+   "speed": 0.79,
+   "accuracy": 0.92,
+   "recommended": true,
+   "featured": true,
+   "wordTimestamps": true,
+   "license": "CC BY 4.0 · Moondream, from NVIDIA Parakeet",
+   "files": [
+    {
+     "name": "parakeet-ultra-Q8_0.gguf",
+     "size": 740363168,
+     "sha256": "007a59761e9258779f189df396b50d12b83bb5b79e66df4b955c230d2f2a0a59",
+     "url": "https://huggingface.co/handy-computer/parakeet-ultra-gguf/resolve/a1539be1b849ea7463b88343e5277b373d0c4ea9/parakeet-ultra-Q8_0.gguf"
+    }
+   ]
+  },
   {
    "id": "parakeet-unified-en-0.6b",
    "name": "Parakeet Unified EN",
@@ -358,5 +408,31 @@
     }
    ]
   }
- ]
+ ],
+ "aligner": {
+  "id": "wav2vec2-base-960h",
+  "name": "Word Timing Aligner",
+  "description": "Times every model's words to the sound.",
+  "family": "aligner",
+  "languages": "en",
+  "languageCodes": [
+   "en"
+  ],
+  "detectsLanguage": false,
+  "timing": "word",
+  "speed": 1.0,
+  "accuracy": 1.0,
+  "recommended": false,
+  "featured": false,
+  "wordTimestamps": true,
+  "license": "Apache-2.0 · Meta",
+  "files": [
+   {
+    "name": "model.safetensors",
+    "size": 377607901,
+    "sha256": "8aa76ab2243c81747a1f832954586bc566090c83a0ac167df6f31f0fa917d74a",
+    "url": "https://huggingface.co/facebook/wav2vec2-base-960h/resolve/22aad52d435eb6dbaf354bdad9b0da84ce7d6156/model.safetensors"
+   }
+  ]
+ }
 }

@@ -76,6 +76,8 @@ mod agent_commands;
 mod agent_speech;
 mod captions_generate;
 mod captions_panel;
+mod cut_review;
+mod transcript_panel;
 #[cfg(test)]
 mod gizmo_tests;
 mod layer_commands;
@@ -164,6 +166,8 @@ mod timeline_surface;
 #[cfg(test)]
 mod timeline_tests;
 mod transcription;
+mod dialogue;
+mod transcripts;
 mod updates;
 mod whats_new_sheet;
 mod v4_compile;
@@ -522,6 +526,8 @@ fn main() -> Result<()> {
         let checked = first_run::Plan::resolve(Some(profile.clone()), None, std::env::var_os("HOME"))
             .context("Use an isolated native eval profile")?;
         anyhow::ensure!(checked.launch != pm_first_launch::Launch::Migrate, "Eval never migrates a profile");
+        // Headless hosts transcribe with the profile's speech models, as the app does.
+        transcription::install(&profile);
         pm_agents::skills::install(&profile);
         return mcp_services::headless(profile, exports, launch, None, true);
     }
@@ -574,6 +580,7 @@ fn main() -> Result<()> {
             plan.launch != pm_first_launch::Launch::Migrate,
             "Open Powermove once to finish copying your library"
         );
+        transcription::install(&profile);
         return mcp_services::headless(profile, exports, launch, agent_run, false);
     }
     std::fs::create_dir_all(&profile)?;
@@ -651,6 +658,15 @@ fn main() -> Result<()> {
     .join()
     .map_err(|_| anyhow::anyhow!("Engine initialization panicked"))??;
     diag::line(serde_json::json!({"startup":"engine"}));
+    // Transcribe Speech on Import waits while the viewer plays or draws and
+    // while anything exports.
+    let viewer = engine.export_activity().flag();
+    transcripts::install(
+        &profile,
+        Box::new(move || {
+            viewer.load(std::sync::atomic::Ordering::Acquire) || export_coordinator::exporting()
+        }),
+    );
     gpui_macos::launch::mark("engine");
     // Filled once the library is attached; the MCP server waits for that too.
     let server = Arc::new(std::sync::Mutex::new(None));

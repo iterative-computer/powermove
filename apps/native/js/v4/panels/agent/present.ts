@@ -5,7 +5,7 @@
  * slash-commands.ts and the conversation's copy).
  */
 import type { Json } from "../../src/protocol";
-import type { Row, Snapshot, ThreadSummary } from "./contract";
+import type { CutKind, ReviewCut, Row, Snapshot, ThreadSummary } from "./contract";
 
 type Obj = Record<string, Json>;
 const obj = (v: unknown): Obj =>
@@ -1450,4 +1450,44 @@ export function providerName(provider: string) {
     : provider === "claude"
       ? "Claude"
       : "ChatGPT";
+}
+
+/** Review Cuts: cuts the agent asked a person to check come first (in time
+ * order); the rest are safe edits, grouped by kind with what they removed. */
+export interface CutGroup {
+  kind: CutKind;
+  cuts: ReviewCut[];
+  summary: string;
+}
+const CUT_NOUN: Record<CutKind, [string, string]> = {
+  pause: ["pause", "pauses"],
+  filler: ["filler", "fillers"],
+  retake: ["restart", "restarts"],
+  aside: ["aside", "asides"],
+  other: ["other cut", "other cuts"],
+};
+const CUT_ORDER: CutKind[] = ["pause", "filler", "retake", "aside", "other"];
+export function seconds(s: number) {
+  return `${(Math.round(s * 10) / 10).toFixed(1)} s`;
+}
+export function cutSummary(kind: CutKind, cuts: readonly ReviewCut[]) {
+  const total = cuts.reduce((sum, c) => sum + c.length, 0);
+  const [one, many] = CUT_NOUN[kind] ?? CUT_NOUN.other;
+  return `Removed ${cuts.length} ${cuts.length === 1 ? one : many} · ${seconds(total)}`;
+}
+/** One cut's line: what it took out, or its kind for a pause. */
+export function cutLabel(c: ReviewCut) {
+  const words = c.words.trim();
+  if (words) return `“${words}”`;
+  const [one] = CUT_NOUN[c.kind] ?? CUT_NOUN.other;
+  return `${one[0].toUpperCase()}${one.slice(1)} · ${seconds(c.length)}`;
+}
+export function cutGroups(cuts: readonly ReviewCut[]): { needs: ReviewCut[]; safe: CutGroup[] } {
+  const byTime = [...cuts].sort((a, b) => a.time - b.time);
+  const needs = byTime.filter((c) => c.check !== null && c.check !== undefined);
+  const safe = CUT_ORDER.map((kind) => {
+    const mine = byTime.filter((c) => !c.check && (CUT_NOUN[c.kind] ? c.kind : "other") === kind);
+    return { kind, cuts: mine, summary: cutSummary(kind, mine) };
+  }).filter((g) => g.cuts.length > 0);
+  return { needs, safe };
 }

@@ -129,6 +129,8 @@ export interface Publication {
   extensions: readonly Extension[];
   extensionsState: "ready" | "loading" | "error" | "unavailable";
   speech: readonly SpeechModel[];
+  /** The Models group's quiet line (a profile on the old default model). */
+  speechNote?: string | null;
 }
 export type Action =
   | { type: "row"; id: string; action: string; plan?: string }

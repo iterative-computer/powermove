@@ -503,6 +503,32 @@ impl SourceCache {
 
     /// [`Self::open`] as an asset with `timing` reads the file. Each reading
     /// is its own source: decoded blocks are clip samples.
+    /// `streams` of `path`, opened, leaving out a stream this build can't
+    /// decode while another opens: an iPhone clip plays its stereo track
+    /// without the spatial APAC one, as the phone does.
+    pub fn open_heard(
+        &self,
+        path: &Path,
+        streams: &[Option<usize>],
+        timing: ClipTiming,
+    ) -> Result<Vec<(Option<usize>, Arc<Source>)>> {
+        let mut opened = vec![];
+        let mut skipped = None;
+        for &stream in streams {
+            match self.open_as(path, stream, timing) {
+                Ok(source) => opened.push((stream, source)),
+                Err(e) if undecodable(&e) => {
+                    skipped.get_or_insert(e);
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        match skipped {
+            Some(e) if opened.is_empty() => Err(e),
+            _ => Ok(opened),
+        }
+    }
+
     pub fn open_as(
         &self,
         path: &Path,
@@ -1052,6 +1078,11 @@ impl Drop for SourceCache {
         self.stop.store(true, Ordering::SeqCst);
         self.work.notify_all();
     }
+}
+
+/// The stream failed only because this build has no decoder for its codec.
+pub fn undecodable(e: &AudioError) -> bool {
+    matches!(e, AudioError::Media(pm_media::MediaError::Unsupported(m)) if m.starts_with("no FFmpeg decoder"))
 }
 
 #[cfg(test)]

@@ -554,6 +554,48 @@ pub fn transcribe(
     cancel: &std::sync::atomic::AtomicBool,
     progress: &mut dyn FnMut(f64),
 ) -> Result<Heard, Failure> {
+    transcribe_aligned(recognizer, audio, span, seconds, timing, lag, None, cancel, progress)
+}
+/// Re-times a transcript's words on its sound: it hears the audio as it is
+/// decoded and fits the joined words at the end ([`crate::align::Aligner`]
+/// in the app, a stand-in in tests).
+pub trait Refine {
+    fn begin(&self) -> Box<dyn Refining + '_>;
+}
+pub trait Refining {
+    /// The next decoded samples, in order from the decoded start.
+    fn push(&mut self, samples: &[f32]);
+    /// Re-times `words` (seconds from the decoded start).
+    fn finish(self: Box<Self>, words: &mut [Word]);
+}
+impl Refine for crate::align::Aligner {
+    fn begin(&self) -> Box<dyn Refining + '_> {
+        Box::new(self.stream())
+    }
+}
+impl Refining for crate::align::Stream<'_> {
+    fn push(&mut self, samples: &[f32]) {
+        crate::align::Stream::push(self, samples);
+    }
+    fn finish(self: Box<Self>, words: &mut [Word]) {
+        let emissions = crate::align::Stream::finish(*self);
+        crate::align::refine(&emissions, words);
+    }
+}
+/// [`transcribe`] with the joined words re-timed by `refine`, so every
+/// model's words land on their sound.
+#[allow(clippy::too_many_arguments)]
+pub fn transcribe_aligned(
+    recognizer: &mut dyn Recognizer,
+    audio: &mut dyn Audio,
+    span: Span,
+    seconds: Option<f64>,
+    timing: Timing,
+    lag: Option<[f64; 3]>,
+    refine: Option<&dyn Refine>,
+    cancel: &std::sync::atomic::AtomicBool,
+    progress: &mut dyn FnMut(f64),
+) -> Result<Heard, Failure> {
     use std::sync::atomic::Ordering;
     let offset = span.start;
     let mut chunker = Chunker::new(chunking_for(timing));
@@ -615,6 +657,7 @@ pub fn transcribe(
         }
         Ok(())
     };
+    let mut refining = refine.map(|r| r.begin());
     let mut buffer = vec![];
     loop {
         if cancel.load(Ordering::Relaxed) {
@@ -622,6 +665,9 @@ pub fn transcribe(
         }
         buffer.clear();
         let more = audio.read(&mut buffer).map_err(Failure::Audio)?;
+        if let Some(r) = refining.as_mut() {
+            r.push(&buffer);
+        }
         for window in chunker.push(&buffer) {
             let own_to = window.own_to;
             run(window, &mut words, &mut language)?;
@@ -644,6 +690,15 @@ pub fn transcribe(
     }
     if cancel.load(Ordering::Relaxed) {
         return Err(Failure::Cancelled);
+    }
+    if let Some(r) = refining {
+        for w in words.iter_mut() {
+            (w.start, w.end) = (w.start - offset, w.end - offset);
+        }
+        r.finish(&mut words);
+        for w in words.iter_mut() {
+            (w.start, w.end) = (round(w.start + offset), round(w.end + offset));
+        }
     }
     let duration =
         round(((offset + chunker.received()).min(span.keep_to) - span.keep_from).max(0.));
@@ -909,6 +964,56 @@ mod tests {
                 }],
             })
         }
+    }
+    /// Hears all the audio, then moves each word to the loud sample nearest it, plus 0.1 s.
+    struct Loudest;
+    struct Listened(Vec<f32>);
+    impl Refine for Loudest {
+        fn begin(&self) -> Box<dyn Refining + '_> {
+            Box::new(Listened(vec![]))
+        }
+    }
+    impl Refining for Listened {
+        fn push(&mut self, samples: &[f32]) {
+            self.0.extend_from_slice(samples);
+        }
+        fn finish(self: Box<Self>, words: &mut [Word]) {
+            let onsets: Vec<f64> = (1..self.0.len())
+                .filter(|&i| self.0[i].abs() > 0.3 && self.0[i - 1].abs() <= 0.3)
+                .map(|i| i as f64 / 16_000.)
+                .collect();
+            for w in words {
+                let at = onsets.iter().copied().min_by(|a, b| (a - w.start).abs().total_cmp(&(b - w.start).abs())).unwrap();
+                (w.start, w.end) = (at + 0.1, at + 0.2);
+            }
+        }
+    }
+    #[test]
+    fn refined_words_keep_window_and_span_offsets() {
+        let mut audio: Vec<f32> = vec![0.; samples(60.)];
+        for at in [2., 31., 50.] {
+            for v in &mut audio[samples(at)..samples(at + 0.3)] {
+                *v = 0.4;
+            }
+        }
+        let blocks = audio.chunks(16_000).map(<[f32]>::to_vec).collect();
+        // Decoding starts 2 s into the source.
+        let span = padded_span(Some(3.), None);
+        let heard = transcribe_aligned(
+            &mut Echo(0),
+            &mut Blocks(blocks),
+            span,
+            None,
+            Timing::None,
+            None,
+            Some(&Loudest),
+            &std::sync::atomic::AtomicBool::new(false),
+            &mut |_| {},
+        )
+        .unwrap();
+        let starts: Vec<f64> = heard.segments.iter().flat_map(|s| &s.words).map(|w| w.start).collect();
+        // Bursts at 2, 31 and 50 s of decoded audio are 4, 33 and 52 s of source.
+        assert_eq!(starts, vec![4.1, 33.1, 52.1]);
     }
     #[test]
     fn a_job_keeps_the_requested_span_and_reports_progress() {

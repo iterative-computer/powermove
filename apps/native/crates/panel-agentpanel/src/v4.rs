@@ -499,7 +499,14 @@ fn dispatch_composer(
         "openSettings" if action["section"] == "transcription" => {
             Some(panel.host_speech_settings(thread)?)
         }
-        "openSettings" => Some(panel.host_settings(thread)?),
+        "openSettings" => {
+            let page = match action["section"].as_str() {
+                Some("account") => crate::model::SettingsPage::Account,
+                Some("providers") | None => crate::model::SettingsPage::Providers,
+                Some(_) => return Err(Error::Invalid("unknown settings section")),
+            };
+            Some(panel.host_settings(thread, page)?)
+        }
         "subscribe" => Some(panel.host_subscribe(thread)?),
         "submit" if panel.session(thread)?.editing.is_some() => {
             if composer {
@@ -1815,5 +1822,57 @@ mod scoped_tests {
                 .record()["text"],
             "synthetic-attachment-body"
         );
+    }
+    #[test]
+    fn open_settings_routes_providers_and_account_sections() {
+        let mut panel = Panel::load(&mut Memory::default(), "p", "t", 0).unwrap();
+        let ctx = || Context {
+            run: "r",
+            request: "q",
+            new_thread: "n",
+            now: 0,
+            popover_open: true,
+            catalogs: &|_| Default::default(),
+        };
+        let default_effect = dispatch(&mut panel, "t", &json!({"type": "openSettings"}), ctx())
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            default_effect.kind,
+            EffectKind::OpenSettings(crate::model::SettingsPage::Providers)
+        ));
+        let providers_effect = dispatch(
+            &mut panel,
+            "t",
+            &json!({"type": "openSettings", "section": "providers"}),
+            ctx(),
+        )
+        .unwrap()
+        .unwrap();
+        assert!(matches!(
+            providers_effect.kind,
+            EffectKind::OpenSettings(crate::model::SettingsPage::Providers)
+        ));
+        let account_effect = dispatch(
+            &mut panel,
+            "t",
+            &json!({"type": "openSettings", "section": "account"}),
+            ctx(),
+        )
+        .unwrap()
+        .unwrap();
+        assert!(matches!(
+            account_effect.kind,
+            EffectKind::OpenSettings(crate::model::SettingsPage::Account)
+        ));
+        assert!(matches!(
+            dispatch(
+                &mut panel,
+                "t",
+                &json!({"type": "openSettings", "section": "bogus"}),
+                ctx(),
+            ),
+            Err(Error::Invalid("unknown settings section"))
+        ));
     }
 }

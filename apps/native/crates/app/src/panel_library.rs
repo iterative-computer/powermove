@@ -283,12 +283,15 @@ impl PanelLibrary {
                 let (_, body) = bodies.iter().find(|(id, _)| id == &card.id)?;
                 let ticket = page
                     .borrow()
-                    .capture_rect_png(pm_compat_host::Rect::new(
-                        body.x as f64,
-                        body.y as f64,
-                        body.w as f64,
-                        body.h as f64,
-                    ))
+                    .capture_panel_png(
+                        &card.id,
+                        pm_compat_host::Rect::new(
+                            body.x as f64,
+                            body.y as f64,
+                            body.w as f64,
+                            body.h as f64,
+                        ),
+                    )
                     .ok()?;
                 Some((card.id.clone(), ticket))
             })

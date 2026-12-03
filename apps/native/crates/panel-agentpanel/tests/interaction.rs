@@ -112,7 +112,7 @@ fn slash_tab_and_pointer_share_choice_handler_and_escape_does_not_send() {
     p.draft_mut("t").unwrap().insert_text("/settings", 3, false);
     assert!(matches!(
         p.choose_slash("t", "settings", 4).unwrap().unwrap().kind,
-        EffectKind::OpenSettings
+        EffectKind::OpenSettings(pm_panel_agentpanel::model::SettingsPage::Providers)
     ));
     p.draft_mut("t").unwrap().insert_text("/", 5, false);
     let e = p.composer_key("t", &key("Escape"), true, ids(), 6).unwrap();

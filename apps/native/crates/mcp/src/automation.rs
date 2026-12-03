@@ -1133,7 +1133,18 @@ impl Automation {
         let h = args["height"].as_u64().unwrap_or(1080);
         let fps = args["fps"].as_f64().unwrap_or(30.0);
         let dur = args["duration"].as_f64().unwrap_or(10.0);
-        let value = json!({"id":id,"compId":pm_kernel::new_id("C"),"compName":"Main","comps":{},"name":name,"w":w,"h":h,"fps":fps,"dur":dur,"work":[0,dur],"bg":"#000000","layers":[],"assets":{},"params":{},"markers":[]});
+        // Settings › Project › Color › Output: SDR unless asked.
+        let output = match args.get("output") {
+            None | Some(Value::Null) => pm_kernel::commands::comps::ProjectOutput::Sdr,
+            Some(o) => o
+                .as_str()
+                .and_then(pm_kernel::commands::comps::ProjectOutput::parse)
+                .ok_or_else(|| Error::invalid("output must be sdr, pq or hlg"))?,
+        };
+        let peak = args["masteringPeak"].as_f64().unwrap_or(1000.0);
+        let mut value = json!({"id":id,"compId":pm_kernel::new_id("C"),"compName":"Main","comps":{},"name":name,"w":w,"h":h,"fps":fps,"dur":dur,"work":[0,dur],"bg":"#000000","layers":[],"assets":{},"params":{},"markers":[]});
+        pm_kernel::model::set_new_project_output(&mut value, output, peak)
+            .map_err(Error::invalid)?;
         if let Some(host) = self.app() {
             host.open(id.clone(), SessionSource::New(model(&value)))?;
         } else {
@@ -1145,7 +1156,11 @@ impl Automation {
             self.adopt(reply)?;
         }
         self.save_library(&id)?;
-        Ok(json!({"projectId":id,"name":name,"width":w,"height":h,"fps":fps,"duration":dur}))
+        let mut result = json!({"projectId":id,"name":name,"width":w,"height":h,"fps":fps,"duration":dur,"output":output.id()});
+        if output.hdr() {
+            result["masteringPeak"] = json!(peak);
+        }
+        Ok(result)
     }
     fn adopt(&mut self, reply: ShellReply) -> Result<String> {
         match reply {

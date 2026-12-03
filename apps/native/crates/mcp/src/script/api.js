@@ -166,6 +166,29 @@
     return out;
   };
 
+  // A cut range: [start, end] or { start, end, kind, reason, words, check }.
+  // The options' kind/reason/check describe ranges that carry none.
+  const CUT_KINDS = ["pause", "filler", "retake", "aside", "other"];
+  const noted = (ranges, o) => ranges.map((r, i) => {
+    const n = Array.isArray(r) ? {} : (r ?? {});
+    const [s, e] = Array.isArray(r) ? r : [n.start, n.end];
+    if (typeof s !== "number" || typeof e !== "number") fail(`pm.timeline.cut: range ${i} needs start and end seconds ([start, end] or { start, end, kind, reason }).`);
+    const kind = n.kind ?? o?.kind;
+    if (kind !== undefined && !CUT_KINDS.includes(kind)) fail(`pm.timeline.cut: kind is one of ${CUT_KINDS.join(", ")}; got "${kind}".`);
+    const check = n.check ?? o?.check;
+    const note = {};
+    if (kind !== undefined) note.kind = kind;
+    const reason = n.reason ?? o?.reason;
+    if (reason) note.reason = String(reason);
+    if (n.words !== undefined) note.words = String(n.words);
+    if (check) note.check = check === true ? "unsure" : check;
+    return { s, e, note };
+  });
+  // Transcript words keep a pause (or an undescribed range) to its unspoken
+  // parts; a filler, retake or aside cut takes the words it names.
+  const unspokenNoted = (items, wlist) => items.flatMap((it) =>
+    (it.note.kind && it.note.kind !== "pause" ? [[it.s, it.e]] : unspoken([[it.s, it.e]], wlist)).map(([s, e]) => ({ s, e, note: it.note })));
+
   // Per-session scratchpad backed by host `script.state`.
   const stateCall = (args) => JSON.parse(raw("script.state", JSON.stringify(args)));
   const skillsCall = (args) => JSON.parse(raw("script.skills", JSON.stringify(args)));
@@ -397,12 +420,14 @@
         const audible = m.kind === "video" || m.kind === "audio";
         const pr = audible ? await parallel("probe_media", { assetId: m.id }) : null;
         const sound = (pr?.audio ?? []).length > 0;
-        const [heard, said] = await Promise.all([
+        const [heard, said, perceived] = await Promise.all([
           sound ? parallel("media_waveform", { assetId: m.id, image: false }).catch(() => null) : Promise.resolve(null),
           sound && o.transcript !== false
             ? (async () => { try { return await pm.media.transcribe({ asset: m.id }); } catch { return null; } })()
             : Promise.resolve(null),
+          sound && o.dialogue ? settled("transcribe_media", { assetId: m.id, perceive: "dialogue" }) : Promise.resolve(null),
         ]);
+        const word = ([text, start, end]) => ({ text, start, end });
         const v = (pr?.video ?? [])[0];
         const a = (pr?.audio ?? [])[0];
         let shots = [];
@@ -417,6 +442,7 @@
           video: v ? { width: w, height: h, fps: v.fps ?? 0, orientation: w > h ? "landscape" : w < h ? "portrait" : "square", rotation, codec: v.codec ?? "", alpha: !!v.alpha, color: encoding(v) } : null,
           audio: a ? { channels: a.channels ?? 0, sampleRate: a.sampleRate ?? 0, integratedLufs: wv?.integratedLufs ?? null, loudnessRangeLu: wv?.loudnessRangeLu ?? null, peakDb: wv?.peakDb ?? null, clipping: wv?.clipping ?? false, silences: wv?.silences ?? [] } : null,
           transcript: said ? { ...said, segments: said.segments.map((g) => ({ ...g, speaker: null })) } : null,
+          dialogue: perceived ? { ...perceived, words: perceived.words.map(word), holes: perceived.holes.map((h) => ({ ...h, words: h.words.map(word) })) } : null,
           shots,
           thumbnails: shots.map((x) => x.frame),
         };
@@ -609,10 +635,10 @@
 
     const cutEdit = async (ranges, o) => {
       const fps = call("get_timeline", { limit: 1 }).fps ?? 30;
-      const pieces = unspoken(ranges, o?.words).filter(([s, e]) => e - s >= 1 / fps);
+      const pieces = unspokenNoted(noted(ranges, o), o?.words).filter(({ s, e }) => e - s >= 1 / fps);
       const all = strips().filter((x) => (x.type === "video" || x.type === "audio") && !x.group);
       const byClip = new Map();
-      for (const [s, e] of pieces) {
+      for (const { s, e, note } of pieces) {
         // Split [s, e] across every overlapping clip along the timeline (e.g.
         // cutting 4-6 s across clips 0-5 and 5-10 cuts 4-5 on the first and
         // 5-6 on the second, leaving nothing behind).
@@ -634,28 +660,44 @@
           const segEnd = Math.min(e, chosen.end);
           if (segEnd - pos >= 1 / fps) {
             const entry = byClip.get(chosen.id) ?? { clip: chosen, ranges: [] };
-            entry.ranges.push([pos, segEnd]);
+            entry.ranges.push({ start: pos, end: segEnd, ...note });
             byClip.set(chosen.id, entry);
           }
           pos = segEnd;
         }
       }
       let removed = 0, cuts = 0, duration = call("get_timeline", { limit: 1 }).duration ?? 0;
-      const clips = [];
+      const clips = [], cutIds = [], snapped = [], held = [];
       for (const { clip, ranges: mine } of [...byClip.values()].sort((a, b) => b.clip.from - a.clip.from)) {
         let r;
         try {
-          r = await pm.timeline.cut(clip.id, mine, o);
+          // Already kept to the unspoken parts above: the clip's cut must
+          // not narrow a filler again.
+          r = await cutClip(clip.id, mine, o, false);
         } catch (error) {
-          if (/nothing was cut/.test(String(error))) continue;
+          if (/nothing was cut/i.test(String(error))) continue;
           throw error;
         }
         removed += r.removed;
         cuts += r.cuts;
         duration = r.duration;
         clips.push(...r.clips);
+        cutIds.push(...r.cutIds);
+        snapped.push(...r.snapped);
+        held.push(...r.held);
       }
-      return { removed, cuts, clips, duration };
+      return { removed, cuts, clips, duration, cutIds, snapped, held };
+    };
+    const cutClip = async (clip, ranges, o, narrow = true) => {
+      const fps = call("get_timeline", { limit: 1 }).fps ?? 30;
+      const items = noted(ranges, o);
+      const keep = (narrow ? unspokenNoted(items, o?.words) : items).filter(({ s, e }) => e - s >= 1 / fps);
+      if (!keep.length) return { removed: 0, cuts: 0, clips: [clip], duration: call("get_timeline", { limit: 1 }).duration ?? 0, cutIds: [], snapped: [], held: [] };
+      const r = video({
+        operation: "cut", layerId: clip, ranges: keep.map(({ s, e }) => [s, e]), notes: keep.map(({ note }) => note),
+        ...(o?.words ? { words: o.words.map((w) => [w.text, w.start, w.end]) } : {}),
+      });
+      return { removed: r.removedSeconds ?? 0, cuts: (r.cut ?? []).length, clips: r.pieceIds ?? [], duration: r.compositionDuration ?? 0, cutIds: r.cutIds ?? [], snapped: r.snapped ?? [], held: r.held ?? [] };
     };
 
     const grade = async (clips, o) => {
@@ -799,6 +841,7 @@
       const sound = t.strips.filter((x) => x.assetId && x.visible !== false && (x.type === "audio" || x.embeddedAudio)).sort((a, b) => a.from - b.from);
       // Cuts inside words: transcribe in parallel, skip music-only clips, and
       // never silently swallow transcription failures into empty lists.
+      let joins = [];
       if (o.transcript !== false && sound.length) {
         const beds = Array.isArray(safeStateGet("__music_beds")) ? safeStateGet("__music_beds") : [];
         const audioOnlyIds = sound.filter((c) => c.type === "audio").map((c) => c.id);
@@ -819,6 +862,11 @@
             const w = (wordsByAsset.get(c.assetId) ?? []).find((w) => w.start + 0.03 < at && at < w.end - 0.03);
             if (w) add("cut-in-word", `${c.name} ${edge === "out" ? "ends" : "starts"} inside "${w.text}".`, edge === "out" ? c.end : c.from, c.id);
           }
+        }
+        // Every join as heard (pause, edge in a sounding word, voice entry, doubled words).
+        if (speechClips.length) {
+          joins = (await settled("transcribe_media", { perceive: "joins", compositionId: currentCompId() })).joins ?? [];
+          for (const j of joins) if (j.doubled) add("other", `The join at ${j.at.toFixed(2)} s plays "${j.doubled}" on both sides.`, j.at, j.inLayer);
         }
       }
       // Real rendered mix loudness (BS.1770 LUFS, true peak, LRA): never max-of-clips, never swallowed.
@@ -856,6 +904,7 @@
         composition: currentCompId(),
         duration: compDur,
         findings,
+        joins,
         loudness: {
           integratedLufs: mix.integratedLufs,
           deliveryLufs,
@@ -1027,6 +1076,17 @@
         },
         select: async (ids, o) => void call("select_layers", { layerIds: [...ids], ...(o?.add ? { add: true } : {}) }),
       },
+      cuts: {
+        list: async () => (call("get_timeline", { limit: 1, cuts: true }).cuts ?? []).map((c) => ({
+          id: c.id, kind: c.kind, reason: c.reason ?? "", words: c.words ?? "", check: c.check ?? null,
+          time: c.time, length: c.length, source: c.source, media: c.mediaId ?? null, clip: c.layerId, kept: c.state === "kept",
+        })),
+        restore: async (id) => {
+          if (typeof id !== "string" || !id) fail("pm.cuts.restore(id): give a cut id from pm.cuts.list().");
+          const r = video({ operation: "restore_cut", cutId: id });
+          return { restored: r.restored, seconds: r.seconds, at: r.at, clip: r.layerId ?? null, joined: r.joined === true, duration: r.compositionDuration };
+        },
+      },
       timeline: {
         assemble: async (takes, o = {}) => {
           const gap = typeof o.gaps === "number" ? o.gaps : 0;
@@ -1051,11 +1111,7 @@
         split: async (clip, at) => needId(video({ operation: "split", layerId: clip, at }).tailId, "pm.timeline.split"),
         cut: async (clip, ranges, o) => {
           if (Array.isArray(clip)) return cutEdit(clip, ranges);
-          const fps = call("get_timeline", { limit: 1 }).fps ?? 30;
-          const keep = unspoken(ranges, o?.words).filter(([s, e]) => e - s >= 1 / fps);
-          if (!keep.length) return { removed: 0, cuts: 0, clips: [clip], duration: call("get_timeline", { limit: 1 }).duration ?? 0 };
-          const r = video({ operation: "cut", layerId: clip, ranges: keep, ...(o?.words ? { words: o.words.map((w) => [w.text, w.start, w.end]) } : {}) });
-          return { removed: r.removedSeconds ?? 0, cuts: (r.cut ?? []).length, clips: r.pieceIds ?? [], duration: r.compositionDuration ?? 0 };
+          return cutClip(clip, ranges, o);
         },
         trim: async (clip, e) => {
           const s = strips().find((x) => x.id === clip) ?? fail(`No layer "${clip}".`);

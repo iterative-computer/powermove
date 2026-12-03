@@ -2226,6 +2226,84 @@ mod tests {
         assert!((duration - 8.0).abs() < 0.1, "expected 8s composition remaining: {val}");
     }
 
+    /// The same `pm.timeline.cut` script cuts the same way in the app (a
+    /// speech service with the clip's transcript) and a headless host (none):
+    /// exactly the ranges asked for, so the same words stay, every pause it
+    /// leaves within a frame of its target, and no kept word loses a frame
+    /// (PM-768: the app took "morning like completely").
+    #[test]
+    fn a_cut_is_the_same_in_the_app_and_headless() {
+        // Composition seconds of a talk clip (from 0, trim 0).
+        let words: Vec<(&str, f64, f64)> = vec![
+            ("so", 0.40, 0.62), ("um", 1.10, 1.38), ("this", 2.00, 2.31),
+            ("morning", 3.30, 3.82), ("like", 3.90, 4.10), ("completely", 4.18, 4.95),
+            ("uh", 5.60, 5.81), ("changed", 6.70, 7.12), ("everything", 7.20, 7.90),
+        ];
+        // Dead air to 0.10 s and the two fillers, at times off the frame grid.
+        let ranges = [
+            (0.671, 1.951), (2.361, 3.249), (5.003, 6.648), (7.951, 9.5),
+        ];
+        let run = |speech: bool| {
+            let f = Fixture::new();
+            if speech {
+                f.host.lock().unwrap().speech = Some(Arc::new(TimedSpeech(Duration::ZERO)));
+            }
+            let doc = json!({
+                "id": f.project, "name": "Talk", "compId": "c", "w": 1080, "h": 1920, "fps": 30, "dur": 10,
+                "bg": "#000000", "comps": {},
+                "assets": {"v": {"id":"v","name":"talk.mov","kind":"video","w":1080,"h":1920,"fps":30,"dur":10,"fingerprint":"fv"}},
+                "layers": [{"id":"talk","type":"video","name":"Talk","from":0,"dur":10,"on":true,"d":{"asset":"v","trim":0}}]
+            });
+            let rev = f.revision();
+            f.host.lock().unwrap().restore(&f.project, doc, rev, 7).unwrap();
+            let mut session = f.session("project");
+            let list = ranges.iter().map(|(a, b)| format!("[{a}, {b}]")).collect::<Vec<_>>().join(", ");
+            let ran = session.call(
+                script::TOOL,
+                json!({"script": format!("return await pm.timeline.cut(pm.ids.layer(\"talk\"), [{list}]);")}),
+            );
+            assert_eq!(ran["isError"], false, "{ran}");
+            let doc = f.host.lock().unwrap().read_document(&f.project).unwrap();
+            // (source start, source end, composition start) of each piece.
+            let mut pieces: Vec<(f64, f64, f64)> = doc["layers"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|l| l["type"] == "video")
+                .map(|l| {
+                    let trim = l["d"]["trim"]["v"].as_f64().or(l["d"]["trim"].as_f64()).unwrap();
+                    (trim, trim + l["dur"].as_f64().unwrap(), l["from"].as_f64().unwrap())
+                })
+                .collect();
+            pieces.sort_by(|x, y| x.0.total_cmp(&y.0));
+            pieces
+        };
+        let app = run(true);
+        let headless = run(false);
+        assert_eq!(app, headless, "the hosts cut differently");
+        let kept = |pieces: &[(f64, f64, f64)]| -> Vec<&str> {
+            words
+                .iter()
+                .filter(|(_, a, b)| pieces.iter().any(|(s, e, _)| *s <= a + 1e-9 && *e >= b - 1e-9))
+                .map(|(w, _, _)| *w)
+                .collect()
+        };
+        assert_eq!(kept(&app), ["so", "this", "morning", "like", "completely", "changed", "everything"]);
+        // No word is partly cut.
+        for (w, a, b) in &words {
+            let heard: f64 = app.iter().map(|(s, e, _)| (e.min(*b) - s.max(*a)).max(0.)).sum();
+            assert!(heard < 1e-9 || (heard - (b - a)).abs() < 1e-9, "{w} partly cut: {heard}");
+        }
+        // Each pause the cut leaves is within a frame of 0.10 s.
+        let at = |t: f64| app.iter().find(|(s, e, _)| t >= s - 1e-9 && t <= e + 1e-9).map(|(s, _, from)| from + t - s).unwrap();
+        for (before, after) in [("so", "this"), ("this", "morning"), ("completely", "changed")] {
+            let end = words.iter().find(|w| w.0 == before).unwrap().2;
+            let start = words.iter().find(|w| w.0 == after).unwrap().1;
+            let pause = at(start) - at(end);
+            assert!((pause - 0.1).abs() <= 1. / 30. + 1e-9, "{before}–{after}: {pause}");
+        }
+    }
+
     /// A media read given the wrong shape (a MediaAsset from pm.media.list(),
     /// `{ asset: undefined }`) once reached the host as `{times, quality}`
     /// with no id ("Supply assetId or layerId"). A MediaAsset is now taken

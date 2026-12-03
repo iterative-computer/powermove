@@ -1,0 +1,805 @@
+#!/usr/bin/env python3
+"""Score an edited Powermove project against a reference transcript of its talking clip.
+
+    score.py <project> --reference <ref.json> [--audio <media or mono s16le>] [--comp ID|NAME]... [--scope full|span]
+             [--run-log calls.jsonl] [--wall SECONDS] [--label L --model M --prompt P --commit C] [--scoreboard FILE]
+             [--out result.json]
+
+<project> is a saved `.pmv` (plain JSON or PMV4), a document JSON, or a kernel checkpoint (`checkpoint-*.json`), which is
+brought up to date with the journal beside it (`--journal` names another). Every figure is read from what the edit plays:
+the reference words whose middle falls inside a piece of the clip on the composition, and the clip's own audio at each edge.
+
+The reference (JSON, kept outside the repository) holds the clip's words in source seconds, where its sentences end, and
+hand marks over word ranges: `filler` (um, uh), `restart` (an abandoned attempt said again), `offscript` (setup and
+production talk), `soft` (optional trims, never scored). See README.md for the format.
+
+Standard library only; audio is decoded with ffmpeg (`$PM_FFMPEG` or the one on PATH) unless a 16 kHz mono s16le file
+is given. Prints the result JSON; with --scoreboard appends one row to that Markdown table.
+"""
+from __future__ import annotations
+
+import argparse
+import array
+import difflib
+import hashlib
+import json
+import math
+import os
+import re
+import shutil
+import statistics
+import struct
+import subprocess
+import sys
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+
+# ── thresholds (the goal's definition of watchable) ──────────────────────────────────────────────────────────────────
+DEAD_AIR = 1.0  # s without a played word
+IN_WORD = 0.03  # an edge more than this inside a word's transcript span
+EDGE_NEAR_WORD = 0.06  # an audio-sounding edge counts when a word is this close
+EDGE_WINDOW = 0.015  # ±s of audio read at an edge
+EDGE_SIDE = 0.025  # s of audio read on each side of an edge: sound on both sides means the cut chops a sound
+SOUNDING_BELOW_SPEECH = 12  # dB under the clip's typical speech level that still counts as a sounding word
+JOIN_MEETS = 0.2  # pieces this close on the timeline make a join
+FILLER_RECALL_GOAL = 0.9
+PACE_INSIDE = (0.06, 0.14)  # about 0.10 s inside a sentence
+PACE_BETWEEN = (0.12, 0.18)
+PAUSE_FLOOR = 0.15  # a gap this long inside kept footage is a pause the pacing counts
+RESTART_REPEAT_WINDOW = 3.0
+SAFE_VERTICAL = (0.12, 0.75)  # share of the height a 9:16 caption block must stay within
+SAFE_SIDE = 0.06
+SAFE_HORIZONTAL = 0.10  # title-safe margin on landscape compositions
+SCORED_KINDS = ("filler", "restart", "offscript")
+
+
+# ── project documents ────────────────────────────────────────────────────────────────────────────────────────────────
+def read_pmv(raw: bytes):
+    body = raw[3:] if raw.startswith(b"\xef\xbb\xbf") else raw
+    if not body.startswith(b"PMV4\n"):
+        return json.loads(body)
+    footer = raw[-64:]
+    if footer[:8] != b"PMV4END\n":
+        raise ValueError("PMV4 footer magic missing")
+    index_at = int(struct.unpack("<d", footer[8:16])[0])
+    index_len = struct.unpack("<I", footer[16:20])[0]
+    index = raw[index_at:index_at + index_len]
+    if hashlib.sha256(index).hexdigest() != footer[32:64].hex():
+        raise ValueError("PMV4 index checksum mismatch")
+    rec = json.loads(index)["document"]
+    doc = raw[rec["offset"]:rec["offset"] + rec["length"]]
+    if rec.get("sha256") and hashlib.sha256(doc).hexdigest() != rec["sha256"]:
+        raise ValueError("PMV4 document checksum mismatch")
+    return json.loads(doc)
+
+
+def _set_path(doc, path, exists, value):
+    node = doc
+    for key in path[:-1]:
+        if isinstance(node, list):
+            node = node[int(key)]
+        else:
+            node = node.setdefault(key, {})
+    last = path[-1]
+    if isinstance(node, list):
+        i = int(last)
+        if exists:
+            if i == len(node):
+                node.append(value)
+            else:
+                node[i] = value
+        elif i < len(node):
+            node.pop(i)
+    elif exists:
+        node[last] = value
+    else:
+        node.pop(last, None)
+
+
+def replay_journal(doc, revision, journal: Path):
+    """Apply the journal's revisions after `revision` (lines `<hash> <json>`, `t: rev` with path ops)."""
+    for line in journal.read_text().splitlines():
+        _, _, body = line.partition(" ")
+        if not body.strip():
+            continue
+        rec = json.loads(body)
+        if rec.get("t") != "rev" or rec.get("b") != revision:
+            continue
+        for op in rec["ops"]:
+            _set_path(doc, op["path"], op.get("exists", True), op.get("value"))
+        revision = rec["r"]
+    return doc, revision
+
+
+def load_document(path: Path, journal: Path | None = None):
+    raw = path.read_bytes()
+    if raw.startswith(b'{"base"') and b"powermove-kernel-checkpoint" in raw[:4096]:
+        head, _, rest = raw.partition(b"\n")
+        header = json.loads(head)
+        doc = json.loads(rest.split(b"\n", 1)[0])
+        if journal is None:
+            beside = path.with_name(path.name.replace("checkpoint-", "journal-").replace(".json", ".log"))
+            journal = beside if beside.exists() else None
+        if journal is not None:
+            doc, _ = replay_journal(doc, header.get("revision"), journal)
+        return doc
+    return read_pmv(raw)
+
+
+def val(x, default=None):
+    """A property value: plain, or animatable `{v, kf, expr}` (its static value)."""
+    if isinstance(x, dict) and "v" in x:
+        return x["v"]
+    return default if x is None else x
+
+
+def compositions(doc) -> dict:
+    """Every composition by id; a PMV4 document's root composition is `proj` (or the document itself)."""
+    root = doc.get("proj") if isinstance(doc.get("proj"), dict) else doc
+    comps = {}
+    for source in (doc.get("comps"), root.get("comps") if root is not doc else None):
+        if isinstance(source, dict):
+            comps.update(source)
+    if isinstance(root.get("layers"), list) and root.get("layers"):
+        comps.setdefault(root.get("compId") or root.get("id") or "root", {**root, "name": root.get("compName") or root.get("name") or "Main"})
+    return comps
+
+
+def assets_of(doc) -> dict:
+    root = doc.get("proj") if isinstance(doc.get("proj"), dict) else doc
+    return {**(root.get("assets") or {}), **(doc.get("assets") or {})}
+
+
+# ── reference ────────────────────────────────────────────────────────────────────────────────────────────────────────
+@dataclass
+class Word:
+    i: int
+    text: str
+    start: float
+    end: float
+    sentence: int
+    kind: str | None = None  # filler | restart | offscript | soft
+    mark: int | None = None
+    heard: tuple | None = None  # (start, end) refined by the audio, when there is audio
+
+    @property
+    def s(self):
+        return self.heard[0] if self.heard else self.start
+
+    @property
+    def e(self):
+        return self.heard[1] if self.heard else self.end
+
+    @property
+    def mid(self):
+        return (self.start + self.end) / 2
+
+
+def norm(t: str) -> str:
+    return re.sub(r"[^a-z0-9']", "", t.lower().replace("’", "'"))
+
+
+@dataclass
+class Reference:
+    media: dict
+    words: list
+    marks: list
+    sentence_ends: list
+
+    @staticmethod
+    def load(path: Path) -> "Reference":
+        d = json.loads(path.read_text())
+        return Reference.build(d)
+
+    @staticmethod
+    def build(d) -> "Reference":
+        ends = sorted(set(d.get("sentenceEnds") or []))
+        words, s = [], 0
+        for i, w in enumerate(d["words"]):
+            words.append(Word(i, w["text"], float(w["start"]), float(w["end"]), s))
+            if i in ends:
+                s += 1
+        marks = []
+        for m_i, m in enumerate(d.get("marks") or []):
+            lo, hi = m["from"], m.get("to", m["from"])
+            marks.append({**m, "from": lo, "to": hi, "id": m_i})
+            for w in words[lo:hi + 1]:
+                # A narrower mark inside a wider one names its words (a filler inside a restart stays a filler).
+                if w.kind is None or w.mark is None or (hi - lo) < (marks[w.mark]["to"] - marks[w.mark]["from"]):
+                    w.kind, w.mark = m["kind"], m_i
+        return Reference(d.get("media") or {}, words, marks, ends)
+
+
+# ── audio ────────────────────────────────────────────────────────────────────────────────────────────────────────────
+class Audio:
+    """10 ms RMS levels in dBFS of the clip's first audio stream at 16 kHz mono, with its floor and speech level."""
+
+    HOP = 0.01
+
+    def __init__(self, levels: list):
+        self.levels = levels
+        srt = sorted(levels) or [-120.0]
+        self.floor = srt[int(0.15 * (len(srt) - 1))]
+        self.speech = srt[int(0.85 * (len(srt) - 1))]
+        self.silent_below = self.floor + 8
+        self.sounding_from = max(self.speech - SOUNDING_BELOW_SPEECH, self.floor + 12)
+
+    @staticmethod
+    def from_samples(samples, rate=16000):
+        n = int(rate * Audio.HOP)
+        out = []
+        for i in range(0, len(samples) - n + 1, n):
+            s = 0
+            for x in samples[i:i + n]:
+                s += x * x
+            out.append(10 * math.log10(s / n / (32768.0 * 32768.0) + 1e-12))
+        return Audio(out)
+
+    @staticmethod
+    def load(path: Path):
+        if path.suffix in (".s16", ".pcm", ".raw"):
+            data = path.read_bytes()
+        else:
+            ffmpeg = os.environ.get("PM_FFMPEG") or shutil.which("ffmpeg")
+            if not ffmpeg:
+                raise RuntimeError("no ffmpeg: set PM_FFMPEG or pass --audio <16 kHz mono s16le>")
+            data = subprocess.run([ffmpeg, "-v", "error", "-i", str(path), "-map", "0:a:0", "-ac", "1", "-ar", "16000",
+                                   "-f", "s16le", "-"], check=True, capture_output=True).stdout
+        samples = array.array("h")
+        samples.frombytes(data[: len(data) // 2 * 2])
+        if sys.byteorder != "little":
+            samples.byteswap()
+        return Audio.from_samples(samples)
+
+    def frame(self, t: float) -> int:
+        return int(math.floor(t / self.HOP + 1e-6))
+
+    def peak(self, t: float, half=EDGE_WINDOW) -> float:
+        a = max(0, self.frame(t - half))
+        b = min(len(self.levels), self.frame(t + half) + 1)
+        return max(self.levels[a:b]) if b > a else -120.0
+
+    def refine(self, words: list, reach=0.3):
+        """Word bounds where the sound is: an end moves later (a start earlier) while the audio stays above near-silence,
+        up to `reach` and never into the neighbouring word. Transcript ends often fall before a word's last sound."""
+        quiet = self.silent_below + 4
+        for k, w in enumerate(words):
+            nxt = words[k + 1].start if k + 1 < len(words) else w.end + reach
+            prv = words[k - 1].end if k else w.start - reach
+            level = lambda t: self.levels[self.frame(t)] if 0 <= self.frame(t) < len(self.levels) else -120.0
+            end = w.end
+            while end + self.HOP <= min(w.end + reach, nxt) and level(end) >= quiet:  # the frame just after `end`
+                end += self.HOP
+            start = w.start
+            while start - self.HOP >= max(w.start - reach, prv) and level(start - self.HOP) >= quiet:
+                start -= self.HOP
+            w.heard = (round(start, 3), round(end, 3))
+
+    def quietest(self, a: float, b: float) -> float:
+        i, j = self.frame(min(a, b)), self.frame(max(a, b))
+        span = self.levels[max(0, i):max(0, j) + 1]
+        return min(span) if span else -120.0
+
+    def sounding(self, t: float) -> bool:
+        """Sound continues across t: the quietest frame on each side (EDGE_SIDE) is still at speech level."""
+        return min(self.quietest(t - EDGE_SIDE, t - 0.005), self.quietest(t + 0.005, t + EDGE_SIDE)) >= self.sounding_from
+
+
+# ── what an edit plays ───────────────────────────────────────────────────────────────────────────────────────────────
+@dataclass
+class Piece:
+    layer: str
+    tl0: float
+    tl1: float
+    src0: float
+    src1: float
+    speed: float = 1.0
+
+    @property
+    def dur(self):
+        return self.tl1 - self.tl0
+
+    def to_tl(self, s):
+        return self.tl0 + (s - self.src0) / self.speed
+
+
+@dataclass
+class Played:
+    word: Word
+    t0: float
+    t1: float
+    piece: int
+
+
+def match_assets(doc, ref: Reference, asset_id: str | None = None) -> set:
+    assets = assets_of(doc)
+    if asset_id:
+        return {asset_id}
+    name = (ref.media.get("name") or "").lower()
+    fp = ref.media.get("fingerprint")
+    found = {aid for aid, a in assets.items() if name and (
+        str(a.get("name", "")).lower() == name or Path(str(a.get("sourcePath", ""))).name.lower() == name)}
+    found |= {aid for aid, a in assets.items() if fp and a.get("fingerprint") == fp}
+    if not found and ref.media.get("duration"):
+        found = {aid for aid, a in assets.items() if abs(float(a.get("dur") or 0) - float(ref.media["duration"])) < 0.05}
+    return found
+
+
+def pieces_of(comps: dict, comp_id: str, asset_ids: set, offset=0.0, window=(0.0, math.inf), depth=0) -> list:
+    """Audible pieces of the clip on a composition, in its time, nested compositions flattened."""
+    comp = comps[comp_id]
+    dur = float(val(comp.get("dur"), math.inf) or math.inf)
+    lo, hi = max(window[0], offset), min(window[1], offset + dur)
+    out = []
+    for layer in comp.get("layers") or []:
+        if layer.get("on") is False or layer.get("enabled") is False:
+            continue
+        d = layer.get("d") or {}
+        start = float(val(layer.get("from"), 0) or 0) + offset
+        length = float(val(layer.get("dur"), 0) or 0)
+        speed = float(val(d.get("speed"), 1) or 1)
+        trim = float(val(d.get("trim"), 0) or 0)
+        nested = d.get("comp") or d.get("compId")
+        if isinstance(nested, str) and nested in comps and depth < 8:
+            out += pieces_of(comps, nested, asset_ids, start - trim / speed, (max(lo, start), min(hi, start + length)), depth + 1)
+            continue
+        if d.get("asset") not in asset_ids:
+            continue
+        if layer.get("type") == "video" and d.get("embeddedAudio") is False:
+            continue
+        if d.get("muted") or val(d.get("volume"), 1) == 0 or val(d.get("gain"), 1) == 0:
+            continue
+        a, b = max(start, lo), min(start + length, hi)
+        if b - a <= 1e-6:
+            continue
+        p = Piece(layer.get("id", "?"), a, b, trim + (a - start) * speed, trim + (b - start) * speed, speed)
+        out.append(p)
+    # A picture layer and its separated sound play the same thing: count it once.
+    uniq = {}
+    for p in out:
+        uniq.setdefault((round(p.tl0, 3), round(p.tl1, 3), round(p.src0, 3)), p)
+    return sorted(uniq.values(), key=lambda p: (p.tl0, p.src0))
+
+
+def played_words(pieces: list, ref: Reference) -> list:
+    out = []
+    for k, p in enumerate(pieces):
+        for w in ref.words:
+            if p.src0 <= w.mid < p.src1:
+                out.append(Played(w, p.to_tl(max(w.s, p.src0)), p.to_tl(min(w.e, p.src1)), k))
+    return sorted(out, key=lambda x: x.t0)
+
+
+def joins_of(pieces: list) -> list:
+    """Consecutive pieces that meet on the timeline and skip source time (real cuts)."""
+    out = []
+    for a, b in zip(pieces, pieces[1:]):
+        if abs(b.tl0 - a.tl1) <= JOIN_MEETS and abs(b.src0 - a.src1) > 1e-3:
+            out.append((a, b))
+    return out
+
+
+# ── metrics ──────────────────────────────────────────────────────────────────────────────────────────────────────────
+def pct(xs, q):
+    if not xs:
+        return None
+    xs = sorted(xs)
+    k = (len(xs) - 1) * q
+    f, c = math.floor(k), math.ceil(k)
+    return round(xs[f] + (xs[c] - xs[f]) * (k - f), 3)
+
+
+def dist(xs, band):
+    if not xs:
+        return {"n": 0}
+    return {"n": len(xs), "median": pct(xs, 0.5), "p10": pct(xs, 0.1), "p90": pct(xs, 0.9),
+            "inBand": round(sum(band[0] - 0.005 <= x <= band[1] + 0.005 for x in xs) / len(xs), 3), "band": list(band)}
+
+
+def text_of(words):
+    return " ".join(w.text for w in words)
+
+
+def edge_flags(pieces, ref: Reference, audio: Audio | None, duration: float):
+    """Every piece edge that is a cut into the recording (not its very start or end)."""
+    flags, transcript_only, audio_only, edges = [], 0, 0, 0
+    for p in pieces:
+        for side, at in (("in", p.src0), ("out", p.src1)):
+            if at <= 0.01 or at >= duration - 0.01:
+                continue
+            edges += 1
+            inside = next((w for w in ref.words if w.start + IN_WORD < at < w.end - IN_WORD), None)
+            near = next((w for w in ref.words if w.start - EDGE_NEAR_WORD < at < w.end + EDGE_NEAR_WORD), None)
+            sounding = audio.sounding(at) if audio else None
+            hit = (sounding and near is not None) if audio else inside is not None
+            transcript_only += inside is not None and not hit
+            audio_only += bool(sounding) and near is None
+            if hit:
+                w = inside or near
+                flags.append({"source": round(at, 3), "timeline": round(p.to_tl(at), 3), "side": side, "word": w.text,
+                              "levelDb": round(audio.quietest(at - EDGE_SIDE, at + EDGE_SIDE), 1) if audio else None})
+    return flags, {"edges": edges, "transcriptOnly": transcript_only, "soundingAwayFromWords": audio_only}
+
+
+def repeat_flags(played: list) -> list:
+    """A phrase played twice in a row within a moment (“what i what i”), by the edit's own words."""
+    toks = [norm(p.word.text) for p in played]
+    flags, i = [], 0
+    while i < len(toks):
+        hit = None
+        for n in range(6, 0, -1):
+            if i + 2 * n > len(toks) or not all(toks[i:i + 2 * n]):
+                continue
+            if toks[i:i + n] == toks[i + n:i + 2 * n] and played[i + n].t0 - played[i + n - 1].t1 < RESTART_REPEAT_WINDOW:
+                hit = n
+                break
+        if hit:
+            flags.append({"timeline": round(played[i].t0, 3), "text": " ".join(toks[i:i + 2 * hit])})
+            i += 2 * hit
+        else:
+            i += 1
+    return flags
+
+
+def caption_metrics(comp, played: list, ref: Reference):
+    layers = [l for l in comp.get("layers") or [] if l.get("type") == "captions" and l.get("on") is not False]
+    if not layers:
+        return None
+    w, h = float(comp.get("w") or 1920), float(comp.get("h") or 1080)
+    cues, unsafe = [], []
+    for layer in layers:
+        d = layer.get("d") or {}
+        raw = d.get("cues")
+        raw = json.loads(raw) if isinstance(raw, str) else raw or []
+        style = d.get("style")
+        style = json.loads(style) if isinstance(style, str) else style or {}
+        off = float(val(layer.get("from"), 0) or 0)
+        tf = layer.get("p") or {}
+        for c in raw:
+            cue = {"start": float(c["start"]) + off, "end": float(c["end"]) + off, "text": c.get("text", "")}
+            cues.append(cue)
+            box = caption_block(cue["text"], style, w, h, tf)
+            bad = block_unsafe(box, w, h)
+            if bad:
+                unsafe.append({"start": round(cue["start"], 3), "text": cue["text"], "why": bad})
+    cues.sort(key=lambda c: c["start"])
+    ctoks = [(ci, norm(t)) for ci, c in enumerate(cues) for t in c["text"].split() if norm(t)]
+    ptoks = [norm(p.word.text) for p in played]
+    sm = difflib.SequenceMatcher(None, [t for _, t in ctoks], ptoks, autojunk=False)
+    matched = {}
+    for a, b, n in sm.get_matching_blocks():
+        for k in range(n):
+            matched[a + k] = b + k
+    start_err, outside = [], 0
+    first_of = {}
+    for ci_tok, pi in sorted(matched.items()):
+        ci = ctoks[ci_tok][0]
+        p = played[pi]
+        first_of.setdefault(ci, p)
+        mid = (p.t0 + p.t1) / 2
+        c = cues[ci]
+        if mid < c["start"] - 0.1 or mid > c["end"] + 0.1:
+            outside += 1
+    for ci, p in first_of.items():
+        start_err.append(abs(cues[ci]["start"] - p.t0))
+    spoken = [p for p in played if p.word.kind not in ("filler",)]
+    captioned = set(matched.values())
+    return {
+        "cues": len(cues),
+        "syncErrorMedian": pct(start_err, 0.5), "syncErrorP90": pct(start_err, 0.9),
+        "syncErrorMax": round(max(start_err), 3) if start_err else None,
+        "wordsOutsideTheirCue": outside,
+        "ghostWords": len(ctoks) - len(matched),  # captioned words the edit does not play
+        "uncaptionedWords": sum(1 for k, p in enumerate(played) if k not in captioned and p in spoken),
+        "safeZoneViolations": len(unsafe), "unsafe": unsafe[:10],
+    }
+
+
+def caption_block(text, style, w, h, tf):
+    size = float(style.get("size", 72) or 72)
+    leading = float(style.get("leading", 1.2) or 1.2)
+    max_lines = int(style.get("maxLines", 2) or 2)
+    column = w * float(style.get("maxWidth", 80) or 80) / 100
+    pad = float(style.get("boxPadding", 0) or 0) if style.get("box") else 0.0
+    upper = style.get("textCase") == "upper"
+    text_w = len(text) * size * (0.62 if upper else 0.52)
+    lines = max(1, min(max_lines, math.ceil(text_w / max(1.0, column - pad * 2))))
+    bw = min(text_w, column) + pad * 2
+    bh = lines * size * leading + pad * 2
+    safe = h * float(style.get("safeMargin", 8) or 0) / 100
+    align = style.get("align", "center")
+    x0 = -column / 2 if align == "left" else (column / 2 - bw if align == "right" else -bw / 2)
+    placement = style.get("placement", "bottom")
+    y0 = -h / 2 + safe if placement == "top" else (-bh / 2 if placement == "middle" else h / 2 - safe - bh)
+    x0 += float(style.get("offsetX", 0) or 0)
+    y0 += float(style.get("offsetY", 0) or 0)
+    sx = float(val(tf.get("scale.x"), 100) or 100) / 100
+    sy = float(val(tf.get("scale.y"), 100) or 100) / 100
+    px = float(val(tf.get("position.x"), w / 2) or 0)
+    py = float(val(tf.get("position.y"), h / 2) or 0)
+    return (px + x0 * sx, py + y0 * sy, px + (x0 + bw) * sx, py + (y0 + bh) * sy)
+
+
+def block_unsafe(box, w, h):
+    x0, y0, x1, y1 = box
+    if h > w:
+        lo, hi = SAFE_VERTICAL[0] * h, SAFE_VERTICAL[1] * h
+        side = SAFE_SIDE * w
+    else:
+        lo, hi, side = SAFE_HORIZONTAL * h, (1 - SAFE_HORIZONTAL) * h, SAFE_HORIZONTAL * w
+    why = []
+    if y0 < lo - 0.5:
+        why.append(f"top {y0:.0f} < {lo:.0f}")
+    if y1 > hi + 0.5:
+        why.append(f"bottom {y1:.0f} > {hi:.0f}")
+    if x0 < side - 0.5 or x1 > w - side + 0.5:
+        why.append("sides")
+    return ", ".join(why)
+
+
+def score_comp(comps, comp_id, asset_ids, ref: Reference, audio: Audio | None, scope_mode: str):
+    comp = comps[comp_id]
+    duration = float(ref.media.get("duration") or max(w.end for w in ref.words) + 0.5)
+    pieces = pieces_of(comps, comp_id, asset_ids)
+    played = played_words(pieces, ref)
+    played_ids = {}
+    for p in played:
+        played_ids[p.word.i] = played_ids.get(p.word.i, 0) + 1
+    if ":" in scope_mode:  # a selection, in source seconds: "A:B"
+        scope = tuple(float(x) for x in scope_mode.split(":", 1))
+    elif scope_mode == "span" and pieces:
+        scope = (min(p.src0 for p in pieces), max(p.src1 for p in pieces))
+    else:
+        scope = (0.0, duration)
+    in_scope = [w for w in ref.words if scope[0] <= w.mid < scope[1]]
+    scoped = {w.i for w in in_scope}
+
+    # Hand marks: what of each should be gone, and what still plays.
+    left = {k: [] for k in SCORED_KINDS}
+    fillers_total = fillers_removed = 0
+    for m in ref.marks:
+        ws = [w for w in ref.words[m["from"]:m["to"] + 1] if w.i in scoped and (m["kind"] != "filler" or w.kind == "filler")]
+        if not ws or m["kind"] not in SCORED_KINDS:
+            continue
+        on = [w for w in ws if w.i in played_ids]
+        if m["kind"] == "filler":
+            fillers_total += len(ws)
+            fillers_removed += len(ws) - len(on)
+            left["filler"] += [{"source": round(w.start, 2), "text": w.text} for w in on]
+            continue
+        if len(on) >= 2 or (len(ws) <= 2 and on):
+            left[m["kind"]].append({"source": round(ws[0].start, 2), "text": text_of(ws), "playing": text_of(on), "note": m.get("note")})
+
+    # Dead air: the edit plays no word for over a second, from the first piece's start to the last piece's end.
+    dead = []
+    if pieces:
+        stamps = [(pieces[0].tl0, pieces[0].tl0)] + [(p.t0, p.t1) for p in played] + [(pieces[-1].tl1, pieces[-1].tl1)]
+        last_end = stamps[0][1]
+        for s, e in stamps[1:]:
+            if s - last_end > DEAD_AIR:
+                dead.append({"timeline": round(last_end, 2), "seconds": round(s - last_end, 2)})
+            last_end = max(last_end, e)
+
+    # Broken sentences: a sentence whose kept words play without its end (or without its start).
+    sentences = {}
+    for w in in_scope:
+        if w.kind is None:
+            sentences.setdefault(w.sentence, []).append(w)
+    broken, no_start = [], []
+    for s, ws in sentences.items():
+        on = [w for w in ws if w.i in played_ids]
+        if not on or len(on) == len(ws):
+            continue
+        if ws[-1].i not in played_ids:
+            broken.append({"source": round(ws[0].start, 2), "text": text_of(ws), "playing": text_of(on)})
+        elif ws[0].i not in played_ids:
+            no_start.append({"source": round(ws[0].start, 2), "text": text_of(ws), "playing": text_of(on)})
+
+    # Pacing: the gap at every join, and every pause of PAUSE_FLOOR or more left inside kept footage.
+    inside, between, at_joins = [], [], []
+    for a, b in zip(played, played[1:]):
+        gap = b.t0 - a.t1
+        joined = a.piece != b.piece
+        if not joined and gap < PAUSE_FLOOR:
+            continue
+        same = a.word.sentence == b.word.sentence and a.word.i not in ref.sentence_ends
+        (inside if same else between).append(round(max(0.0, gap), 3))
+        if joined:
+            at_joins.append(round(gap, 3))
+
+    joins = joins_of(pieces)
+    doubled = []
+    for a, b in joins:
+        la = [p for p in played if pieces[p.piece] is a]
+        fb = [p for p in played if pieces[p.piece] is b]
+        if la and fb and norm(la[-1].word.text) and norm(la[-1].word.text) == norm(fb[0].word.text):
+            doubled.append({"timeline": round(b.tl0, 2), "word": fb[0].word.text})
+
+    edges, edge_info = edge_flags(pieces, ref, audio, duration)
+    # Cuts outside the scope: an edit asked for "here" changed something elsewhere (only for a selection scope).
+    within = lambda x: scope[0] - 0.2 <= x <= scope[1] + 0.2
+    outside = [round(a.src1, 2) for a, b in joins if ":" in scope_mode and not (within(a.src1) and within(b.src0))]
+    kept = sum(p.dur for p in pieces)
+    scope_len = scope[1] - scope[0]
+    played_src = sum(min(p.src1, scope[1]) - max(p.src0, scope[0]) for p in pieces if p.src1 > scope[0] and p.src0 < scope[1])
+    return {
+        "id": comp_id, "name": comp.get("name"), "size": [comp.get("w"), comp.get("h")],
+        "scope": [round(scope[0], 2), round(scope[1], 2)],
+        "restartsLeft": len(left["restart"]), "offscriptLeft": len(left["offscript"]),
+        "fillers": {"total": fillers_total, "removed": fillers_removed,
+                    "recall": round(fillers_removed / fillers_total, 3) if fillers_total else None, "left": left["filler"]},
+        "edgeInWord": len(edges), "edgeDetail": edge_info,
+        "deadAirOver1s": len(dead), "deadAirSeconds": round(sum(d["seconds"] for d in dead), 2),
+        "brokenSentences": len(broken), "missingStart": len(no_start),
+        "pacing": {"inside": dist(inside, PACE_INSIDE), "between": dist(between, PACE_BETWEEN), "atJoins": dist(at_joins, PACE_BETWEEN)},
+        "doubledAtJoin": len(doubled), "repeatFlags": repeat_flags(played),
+        "captions": caption_metrics(comp, played, ref),
+        "pieces": len(pieces), "cuts": len(joins), "cutsOutsideScope": len(outside), "keptSeconds": round(kept, 2),
+        "secondsRemoved": round(max(0.0, scope_len - played_src), 2),
+        "shortestPiece": round(min((p.dur for p in pieces), default=0), 3),
+        "detail": {"restarts": left["restart"], "offscript": left["offscript"], "edgeInWord": edges, "deadAir": dead,
+                   "broken": broken, "missingStart": no_start, "doubled": doubled},
+    }
+
+
+def run_log_metrics(path: Path | None, wall: float | None):
+    out = {"failedCalls": None, "calls": None, "scriptCalls": None, "wallSeconds": wall}
+    if not path or not path.exists():
+        return out
+    rows = [json.loads(l) for l in path.read_text().splitlines() if l.strip()]
+    calls = [r for r in rows if r.get("tool")]
+    out["calls"] = len(calls)
+    out["failedCalls"] = sum(1 for r in calls if r.get("error"))
+    out["scriptCalls"] = sum(1 for r in calls if r.get("tool") == "run_script")
+    out["failed"] = [{"tool": r["tool"], "why": str(r.get("result", ""))[:200]} for r in calls if r.get("error")][:10]
+    if wall is None:
+        starts = [r["ts"] for r in calls if "ts" in r]
+        ends = [r["ts"] + r.get("secs", 0) for r in calls if "ts" in r]
+        if starts:
+            out["wallSeconds"] = round(max(ends) - min(starts), 1)
+    return out
+
+
+def total(comps_scored: list):
+    s = lambda k: sum(c[k] for c in comps_scored)
+    ft = sum(c["fillers"]["total"] for c in comps_scored)
+    fr = sum(c["fillers"]["removed"] for c in comps_scored)
+    caps = [c["captions"] for c in comps_scored if c["captions"]]
+    return {
+        "restartsLeft": s("restartsLeft"), "offscriptLeft": s("offscriptLeft"),
+        "fillerRecall": round(fr / ft, 3) if ft else None, "fillersLeft": ft - fr,
+        "edgeInWord": s("edgeInWord"), "deadAirOver1s": s("deadAirOver1s"), "brokenSentences": s("brokenSentences"),
+        "doubledAtJoin": s("doubledAtJoin"), "repeatFlags": sum(len(c["repeatFlags"]) for c in comps_scored),
+        "cuts": s("cuts"), "cutsOutsideScope": s("cutsOutsideScope"), "secondsRemoved": round(s("secondsRemoved"), 2), "keptSeconds": round(s("keptSeconds"), 2),
+        "shortestPiece": min((c["shortestPiece"] for c in comps_scored), default=None),
+        "paceInsideMedian": _pooled(comps_scored, "inside"), "paceBetweenMedian": _pooled(comps_scored, "between"),
+        "captionSyncP90": max((c["syncErrorP90"] for c in caps if c["syncErrorP90"] is not None), default=None),
+        "captionGhostWords": sum(c["ghostWords"] for c in caps) if caps else None,
+        "safeZoneViolations": sum(c["safeZoneViolations"] for c in caps) if caps else None,
+    }
+
+
+def _pooled(comps_scored, key):
+    meds = [(c["pacing"][key]["median"], c["pacing"][key]["n"]) for c in comps_scored if c["pacing"][key]["n"]]
+    if not meds:
+        return None
+    n = sum(k for _, k in meds)
+    return round(sum(m * k for m, k in meds) / n, 3)
+
+
+def watchable(t: dict):
+    fails = []
+    if t["restartsLeft"] or t["offscriptLeft"]:
+        fails.append("restarts")
+    if t["edgeInWord"]:
+        fails.append("edge-in-word")
+    if t["deadAirOver1s"]:
+        fails.append("dead-air")
+    if t["brokenSentences"]:
+        fails.append("broken-sentence")
+    if t["fillerRecall"] is not None and t["fillerRecall"] < FILLER_RECALL_GOAL:
+        fails.append("fillers")
+    if t["doubledAtJoin"]:
+        fails.append("doubled-at-join")
+    if t["safeZoneViolations"]:
+        fails.append("caption-safe-zone")
+    if t["cutsOutsideScope"]:
+        fails.append("cut-outside-selection")
+    return {"pass": not fails, "failing": fails}
+
+
+def score(project: Path, ref: Reference, audio: Audio | None, comp_sel=(), scope=None, journal=None, asset=None):
+    doc = load_document(project, journal)
+    if audio:
+        audio.refine(ref.words)
+    comps = compositions(doc)
+    asset_ids = match_assets(doc, ref, asset)
+    if not asset_ids:
+        raise SystemExit(f"no asset in {project} matches the reference media {ref.media.get('name')}")
+    duration = float(ref.media.get("duration") or 0)
+    if comp_sel:
+        chosen = [cid for cid, c in comps.items() if cid in comp_sel or c.get("name") in comp_sel]
+    else:
+        playing = {cid: pieces_of(comps, cid, asset_ids) for cid in comps}
+        playing = {cid: ps for cid, ps in playing.items() if ps}
+        untouched = {cid for cid, ps in playing.items() if len(ps) == 1 and duration and ps[0].src1 - ps[0].src0 >= 0.98 * duration}
+        chosen = [cid for cid in playing if cid not in untouched] or list(playing)
+    if not chosen:
+        raise SystemExit("no composition plays the reference media")
+    scope = scope or ("span" if len(chosen) > 1 else "full")
+    scored = [score_comp(comps, cid, asset_ids, ref, audio, scope) for cid in chosen]
+    return {"project": str(project), "media": ref.media.get("name"), "scope": scope, "comps": scored, "totals": total(scored)}
+
+
+# ── scoreboard ───────────────────────────────────────────────────────────────────────────────────────────────────────
+HEADER = ("| when | label | model | prompt | clip | comps | restarts left | filler recall | edge in word | dead air >1s | "
+          "broken | pace in/between (s) | doubled | caption sync p90 / unsafe | cuts | removed s | shortest s | "
+          "failed calls | wall | watchable | commit |")
+
+
+def fmt(x, nd=2):
+    if x is None:
+        return "–"
+    return f"{x:.{nd}f}" if isinstance(x, float) else str(x)
+
+
+def scoreboard_row(result, label, model, prompt, commit):
+    t, r = result["totals"], result["run"]
+    restarts = t["restartsLeft"] + t["offscriptLeft"]
+    cap = "–" if t["captionSyncP90"] is None and t["safeZoneViolations"] is None else f"{fmt(t['captionSyncP90'])} / {fmt(t['safeZoneViolations'])}"
+    cells = [time.strftime("%Y-%m-%d %H:%M"), label or "", model or "", (prompt or "")[:60], result["media"] or "",
+             str(len(result["comps"])), str(restarts), fmt(t["fillerRecall"]), str(t["edgeInWord"]), str(t["deadAirOver1s"]),
+             str(t["brokenSentences"]), f"{fmt(t['paceInsideMedian'])} / {fmt(t['paceBetweenMedian'])}", str(t["doubledAtJoin"]),
+             cap, str(t["cuts"]), fmt(t["secondsRemoved"], 1), fmt(t["shortestPiece"]), fmt(r["failedCalls"]),
+             fmt(r["wallSeconds"], 0) if r["wallSeconds"] is not None else "–",
+             "yes" if result["watchable"]["pass"] else "no: " + ", ".join(result["watchable"]["failing"]), commit or ""]
+    return "| " + " | ".join(c.replace("|", "/") for c in cells) + " |"
+
+
+def append_scoreboard(path: Path, row: str):
+    if not path.exists() or not path.read_text().strip():
+        path.write_text("# Editing scoreboard\n\nOne row per eval run (`apps/native/tools/editing-eval/score.py`). "
+                        "Watchable = no restarts, no edge in a word, no dead air over 1 s, no broken sentence, filler "
+                        "recall ≥ 0.9, no doubled word at a join, captions in the safe zone.\n\n" + HEADER + "\n" +
+                        "|" + "---|" * HEADER.count(" | ") + "---|\n")
+    with path.open("a") as f:
+        f.write(row + "\n")
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("project", type=Path)
+    ap.add_argument("--reference", type=Path, required=True)
+    ap.add_argument("--audio", type=Path, help="the clip (or its 16 kHz mono s16le) for edge levels")
+    ap.add_argument("--journal", type=Path)
+    ap.add_argument("--asset", help="asset id of the clip when names do not match")
+    ap.add_argument("--comp", action="append", default=[])
+    ap.add_argument("--scope", help="full (one edit of the whole clip), span (reels: the part each covers) or A:B (a selection, source seconds)")
+    ap.add_argument("--run-log", type=Path)
+    ap.add_argument("--wall", type=float)
+    ap.add_argument("--label")
+    ap.add_argument("--model")
+    ap.add_argument("--prompt")
+    ap.add_argument("--commit")
+    ap.add_argument("--scoreboard", type=Path)
+    ap.add_argument("--out", type=Path)
+    a = ap.parse_args(argv)
+    ref = Reference.load(a.reference)
+    audio_path = a.audio or (Path(ref.media["audio"]) if ref.media.get("audio") else None)
+    audio = Audio.load(audio_path) if audio_path else None
+    result = score(a.project, ref, audio, tuple(a.comp), a.scope, a.journal, a.asset)
+    result["audio"] = {"floorDb": round(audio.floor, 1), "speechDb": round(audio.speech, 1)} if audio else None
+    result["run"] = run_log_metrics(a.run_log, a.wall)
+    result["watchable"] = watchable(result["totals"])
+    result["meta"] = {"label": a.label, "model": a.model, "prompt": a.prompt, "commit": a.commit}
+    text = json.dumps(result, indent=1)
+    if a.out:
+        a.out.write_text(text)
+    print(text)
+    if a.scoreboard:
+        append_scoreboard(a.scoreboard, scoreboard_row(result, a.label, a.model, a.prompt, a.commit))
+
+
+if __name__ == "__main__":
+    main()

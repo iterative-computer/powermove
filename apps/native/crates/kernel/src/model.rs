@@ -166,6 +166,34 @@ pub fn project_output(root: &Node) -> pm_protocol::color::ProjectOutput {
     }
 }
 
+/// A new project's Output, written into its JSON as Settings › Project ›
+/// Color › Output writes it (`set_composition`): HDR sets `color.mode`,
+/// `color.hdrTransfer` and `color.masteringPeak` (400–10000 nits) and moves
+/// the project to 32-bit float; SDR, the default, writes nothing.
+pub fn set_new_project_output(
+    project: &mut serde_json::Value,
+    output: pm_protocol::color::ProjectOutput,
+    mastering_peak: f64,
+) -> Result<(), &'static str> {
+    use pm_protocol::color::ProjectOutput;
+    if !output.hdr() {
+        return Ok(());
+    }
+    if !(400.0..=10000.0).contains(&mastering_peak) {
+        return Err("Mastering peak must be 400 to 10000 nits");
+    }
+    let transfer = if output == ProjectOutput::Hlg {
+        "hlg"
+    } else {
+        "pq"
+    };
+    project["color"] = serde_json::json!({
+        "mode": "hdr", "hdrTransfer": transfer, "masteringPeak": mastering_peak,
+    });
+    project["colorDepth"] = serde_json::json!(32);
+    Ok(())
+}
+
 /// The composition node: `comps/<id>`, or the root itself when `comp_id` is
 /// `None`.
 pub fn comp_node<'a>(root: &'a Node, comp_id: Option<&str>) -> Option<&'a Node> {
@@ -1141,5 +1169,33 @@ mod derived_key_tests {
         let read_back = reopen(&written.root().unwrap().to_value());
         assert_eq!(reopened_hash(&moved), read_back.canonical_hash());
         assert_ne!(reopened_hash(&moved), moved.canonical_hash());
+    }
+}
+
+#[cfg(test)]
+mod new_project_output_tests {
+    use super::*;
+    use pm_protocol::color::ProjectOutput;
+
+    /// A project created with each Output reads back as that Output, as
+    /// Settings › Project › Color › Output would have set it.
+    #[test]
+    fn each_output_writes_the_fields_settings_reads() {
+        for output in ProjectOutput::ALL {
+            let mut value = serde_json::json!({"id":"P","w":16,"h":16,"fps":30,"dur":1});
+            set_new_project_output(&mut value, output, 2000.).unwrap();
+            let root = pm_model::json::parse(&value.to_string()).unwrap();
+            let node = pm_model::Document::new(Some(to_canonical(root)), 1);
+            assert_eq!(project_output(node.root().unwrap()), output);
+            if output.hdr() {
+                assert_eq!(value["color"]["masteringPeak"], 2000.);
+                assert_eq!(value["colorDepth"], 32);
+            } else {
+                assert!(value.get("color").is_none() && value.get("colorDepth").is_none());
+            }
+        }
+        let mut value = serde_json::json!({});
+        assert!(set_new_project_output(&mut value, ProjectOutput::Pq, 100.).is_err());
+        assert!(set_new_project_output(&mut value, ProjectOutput::Sdr, 100.).is_ok());
     }
 }

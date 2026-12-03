@@ -11,6 +11,17 @@ use std::sync::{
 
 static STORE: OnceLock<Store> = OnceLock::new();
 static REVISION: AtomicU64 = AtomicU64::new(0);
+/// The saved ElevenLabs key, masked (`sk_…a1b2`), as the app last read it.
+static CLOUD_KEY: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// The app reports whether a cloud key is saved (masked) after reading it.
+pub fn set_cloud_key(masked: Option<String>) {
+    *CLOUD_KEY.lock().unwrap_or_else(|e| e.into_inner()) = masked;
+    changed();
+}
+pub fn cloud_key() -> Option<String> {
+    CLOUD_KEY.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
 
 /// The app's store (profile `models/transcription`), set once at launch.
 pub fn install(store: Store) {
@@ -184,9 +195,17 @@ pub(crate) fn models(status: &Value) -> Vec<Value> {
                     format_bytes(m["size"].as_u64().unwrap_or(0))
                 );
             }
+            let aligner = m["role"] == "aligner";
+            if aligner && state != "downloading" {
+                detail = format!(
+                    "{} · Times every model’s words to the sound",
+                    format_bytes(m["size"].as_u64().unwrap_or(0))
+                );
+            }
+            // The aligner works for every model once it is here: nothing to choose.
             let mut row = json!({"id":m["id"],"name":m["name"],"size":detail,"state":state,
-                "inUse": active.is_some() && m["id"].as_str() == active,
-                "recommended": m["recommended"] == true});
+                "inUse": (active.is_some() && m["id"].as_str() == active) || (aligner && state == "installed"),
+                "recommended": m["recommended"] == true || aligner});
             if let Some(p) = m["progress"].as_f64() {
                 row["progress"] = json!(p);
             }
@@ -210,12 +229,31 @@ pub(crate) fn models(status: &Value) -> Vec<Value> {
     rows.sort_by_key(|(installed, _)| !installed);
     rows.into_iter().map(|(_, r)| r).collect()
 }
+/// The model new installs start on before Parakeet Ultra led the catalogue.
+const OLD_DEFAULT: &str = "parakeet-unified-en-0.6b";
+/// The Models group's quiet line for a profile still on the old default it
+/// never chose: the editing model by name, beside its own Download row. Never
+/// a prompt, and the model in use stays until the person picks another.
+pub(crate) fn note(status: &Value) -> Option<String> {
+    if status["activeModelId"] != OLD_DEFAULT || status["activeModelChosen"] == true {
+        return None;
+    }
+    let models = status["models"].as_array()?;
+    let first = models
+        .iter()
+        .find(|m| m["recommended"] == true && m["role"] != "aligner")?;
+    let name = first["name"]
+        .as_str()
+        .filter(|_| first["id"] != OLD_DEFAULT)?;
+    Some(format!("Recommended for editing: {name}"))
+}
 /// Spoken Language and Downloaded Models rows (generic Settings rows).
 pub(crate) fn rows(status: &Value) -> Vec<Value> {
     let models = status["models"].as_array().cloned().unwrap_or_default();
     let active = models
         .iter()
         .find(|m| m["id"].as_str().is_some() && m["id"] == status["activeModelId"]);
+    let cloud = status["cloud"] == true;
     let language = status["language"].as_str().unwrap_or("auto");
     let mut codes: Vec<String> = active
         .and_then(|m| m["languageCodes"].as_array())
@@ -245,15 +283,54 @@ pub(crate) fn rows(status: &Value) -> Vec<Value> {
             .into(),
     };
     let storage = status["storageBytes"].as_u64().unwrap_or(0);
+    // With no model nothing runs: the row says so and points at the models.
+    let installed = active.is_some();
+    let on_import = json!({"id":"speech.onImport","section":"transcription","group":"Import",
+    "label":"Transcribe Speech on Import","control":"switch",
+    "value": installed && status["transcribeOnImport"] != false,
+    "disabled": !installed,
+    "detail": if installed {
+        "Clips with speech are transcribed in the background as you import them, so captions and your agent start at once. It waits while you play or export."
+    } else {
+        "Download a model below to transcribe clips with speech as you import them."
+    }});
     vec![
+        on_import,
         json!({"id":"speech.language","section":"transcription","group":"Language",
             "label":"Spoken Language","control":"choice","value":language,"options":options,
             "detail":detail,"disabled":active.is_none() || active.is_some_and(|m| m["languages"] == "en")}),
         json!({"id":"speech.storage","section":"transcription","group":"Storage",
             "label":"Downloaded Models","control":"status",
             "value": if storage > 0 { format!("{} in Powermove’s data folder.", format_bytes(storage)) } else { "No models on this Mac yet.".into() },
-            "detail":"Transcription runs on this Mac and your audio is never uploaded."}),
+            "detail": if cloud {
+                "Transcribe in the Cloud is on: audio goes to ElevenLabs instead of these models."
+            } else {
+                "Transcription runs on this Mac and your audio is never uploaded."
+            }}),
     ]
+    .into_iter()
+    .chain(cloud_rows(cloud))
+    .collect()
+}
+/// Cloud: the switch (off until turned on, and only with a key) and the
+/// person's own ElevenLabs key.
+fn cloud_rows(on: bool) -> Vec<Value> {
+    let key = cloud_key();
+    let switch = json!({"id":"speech.cloud","section":"transcription","group":"Cloud",
+        "label":"Transcribe in the Cloud","control":"switch","value": on && key.is_some(),
+        "disabled": key.is_none() && !on,
+        "detail": format!("Sends the audio of every transcription, including clips transcribed on import, to {} with your key. It keeps every um and restart. Off: nothing leaves this Mac.", pm_transcribe::cloud::SCRIBE_NAME)});
+    let key_row = match key {
+        Some(masked) => json!({"id":"speech.cloudKey","section":"transcription","group":"Cloud",
+            "label":"ElevenLabs API Key","control":"action","action":"speech.cloud.key.remove",
+            "actionLabel":"Remove","target":masked,
+            "detail":format!("{masked} · Saved in your Keychain. Billed to your ElevenLabs account.")}),
+        None => json!({"id":"speech.cloudKey","section":"transcription","group":"Cloud",
+            "label":"ElevenLabs API Key","control":"action","action":"speech.cloud.key",
+            "actionLabel":"Add Key…",
+            "detail":"Not added. Cloud transcription uses your own ElevenLabs account."}),
+    };
+    vec![switch, key_row]
 }
 /// The store's status, or `None` before the app installs it.
 pub(crate) fn status() -> Option<Value> {
@@ -295,11 +372,80 @@ mod tests {
             "wordTimestamps":false,"timing":"segment"});
         assert_eq!(facts(&phrases), "831 MB · 2 languages · Phrase timings");
         let settings = rows_of(&status);
-        assert_eq!(settings[0]["disabled"], true);
-        assert_eq!(settings[1]["value"], "731 MB in Powermove’s data folder.");
+        // Transcribe Speech on Import: on by default once a model is in use.
+        assert_eq!(settings[0]["id"], "speech.onImport");
+        assert_eq!(settings[0]["control"], "switch");
+        assert_eq!(settings[0]["value"], true);
+        assert_eq!(settings[0]["disabled"], false);
+        assert_eq!(settings[1]["disabled"], true);
+        assert_eq!(settings[2]["value"], "731 MB in Powermove’s data folder.");
+        let mut off = status.clone();
+        off["transcribeOnImport"] = json!(false);
+        assert_eq!(rows_of(&off)[0]["value"], false);
+        // With no model nothing runs, and the row says so.
+        let none = json!({"activeModelId":null,"language":"auto","models":[]});
+        let row = &rows_of(&none)[0];
+        assert_eq!(
+            (row["value"].clone(), row["disabled"].clone()),
+            (json!(false), json!(true))
+        );
+        assert!(
+            row["detail"]
+                .as_str()
+                .unwrap()
+                .starts_with("Download a model")
+        );
     }
     fn rows_of(status: &Value) -> Vec<Value> {
         rows(status)
+    }
+    #[test]
+    fn the_aligner_row_has_nothing_to_choose_and_the_cloud_is_off_and_labelled() {
+        let status = json!({"activeModelId":"a","language":"auto","storageBytes":1u64,"cloud":false,"models":[
+            {"id":"a","name":"A","size":731_000_000u64,"languages":"en","languageCodes":["en"],"wordTimestamps":true,"state":"ready"},
+            {"id":"w","name":"Word Timing Aligner","size":377_607_901u64,"languages":"en","wordTimestamps":true,"state":"ready","role":"aligner"}
+        ]});
+        let rows = models(&status);
+        let aligner = rows.iter().find(|r| r["id"] == "w").unwrap();
+        assert_eq!(aligner["inUse"], true, "no Use button: it serves every model");
+        assert_eq!(aligner["size"], "378 MB · Times every model’s words to the sound");
+        set_cloud_key(None);
+        let settings = rows_of(&status);
+        let cloud = settings.iter().find(|r| r["id"] == "speech.cloud").unwrap();
+        assert_eq!((cloud["value"].clone(), cloud["disabled"].clone()), (json!(false), json!(true)));
+        assert!(cloud["detail"].as_str().unwrap().contains("Sends the audio"));
+        let key = settings.iter().find(|r| r["id"] == "speech.cloudKey").unwrap();
+        assert_eq!(key["action"], "speech.cloud.key");
+        set_cloud_key(Some("sk_…a1b2".into()));
+        let mut on = status.clone();
+        on["cloud"] = json!(true);
+        let settings = rows_of(&on);
+        let cloud = settings.iter().find(|r| r["id"] == "speech.cloud").unwrap();
+        assert_eq!(cloud["value"], true);
+        let storage = settings.iter().find(|r| r["id"] == "speech.storage").unwrap();
+        assert!(storage["detail"].as_str().unwrap().contains("audio goes to ElevenLabs"));
+        let key = settings.iter().find(|r| r["id"] == "speech.cloudKey").unwrap();
+        assert_eq!(key["action"], "speech.cloud.key.remove");
+        set_cloud_key(None);
+    }
+    /// Only a profile on the old default it never chose hears about the
+    /// editing model; a choice, another model or Ultra itself hears nothing.
+    #[test]
+    fn the_editing_model_is_named_only_to_profiles_on_the_old_default() {
+        let models = json!([
+            {"id":"parakeet-ultra","name":"Parakeet Ultra","recommended":true,"state":"absent"},
+            {"id":OLD_DEFAULT,"name":"Parakeet Unified EN","recommended":true,"state":"ready"},
+            {"id":"w","name":"Word Timing Aligner","recommended":false,"role":"aligner","state":"absent"}
+        ]);
+        let status = |active: &str, chosen: bool| json!({"activeModelId":active,"activeModelChosen":chosen,"models":models});
+        assert_eq!(
+            note(&status(OLD_DEFAULT, false)).as_deref(),
+            Some("Recommended for editing: Parakeet Ultra")
+        );
+        assert_eq!(note(&status(OLD_DEFAULT, true)), None);
+        assert_eq!(note(&status("parakeet-ultra", false)), None);
+        assert_eq!(note(&status("cohere-transcribe-03-2026", false)), None);
+        assert_eq!(note(&json!({"activeModelId":null,"models":models})), None);
     }
     #[test]
     fn languages_read_by_name() {
