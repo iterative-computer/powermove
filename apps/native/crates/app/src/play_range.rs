@@ -194,6 +194,7 @@ impl Controller {
     /// Each display tick: a run stops at the work area's end when Loop is
     /// off, and one that ended by itself gives up its loop.
     pub fn watch_run(&mut self, clock: &pm_protocol::clock::ClockSample) {
+        self.watch_cut_preview();
         if !self.running() {
             if self.playback.armed || self.playback.stop.is_some() {
                 self.end_run();

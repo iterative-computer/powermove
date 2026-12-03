@@ -58,6 +58,8 @@ struct Note {
     reason: String,
     check: Option<String>,
     words: Option<String>,
+    /// A person's own cut (the Transcript panel): nothing to review.
+    kept: bool,
 }
 fn notes(a: &Value) -> Result<Vec<Note>> {
     let ranges = a["ranges"].as_array().cloned().unwrap_or_default();
@@ -109,6 +111,7 @@ fn notes(a: &Value) -> Result<Vec<Note>> {
             reason,
             check,
             words: n["words"].as_str().map(|w| w.trim().to_owned()),
+            kept: n["kept"] == true,
         });
     }
     Ok(out)
@@ -165,7 +168,7 @@ pub(crate) fn describe_spans(a: &Value, spans: &[(f64, f64)], frame: f64, now: u
                 "check": mine.iter().find_map(|n| n.check.clone()),
                 "length": round6(sb - sa),
                 "at": now,
-                "state": Value::Null,
+                "state": if mine.iter().any(|n| n.kept) { json!("kept") } else { Value::Null },
             })
         })
         .collect())

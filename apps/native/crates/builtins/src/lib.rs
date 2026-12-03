@@ -8,6 +8,7 @@ mod presets;
 pub use agent_host::NoticeSink;
 mod agent_tasks;
 mod chrome;
+mod cut_review;
 pub use agent_host::AgentCarry;
 pub use models::APPLICATION_AGENT_STORE;
 pub use pm_panel_inspector::EffectClipboard;
@@ -957,6 +958,44 @@ impl Builtins {
                     ),
                     now,
                 )
+                .map_err(failed)?;
+        }
+        link.touch();
+        link.publish_now();
+        Ok(())
+    }
+    /// Puts `text` in the open Agent thread's composer, after whatever is
+    /// typed there, without sending (the Transcript panel's "Change this
+    /// passage"). Call it off the main thread.
+    pub fn draft_agent_context(&self, text: &str) -> std::result::Result<(), String> {
+        let closed = || "Open the Agent panel first.".to_owned();
+        let failed = |e: pm_panel_agentpanel::Error| format!("{e:?}");
+        let (agent, link) = {
+            let backend = self.backend("agent").map_err(|_| closed())?;
+            let backend = backend.shared();
+            let agent = backend.native.agent.clone().ok_or_else(closed)?;
+            (agent, backend.native.agent_link.clone())
+        };
+        let now = agent_host::now_ms();
+        {
+            let mut state = agent.shared();
+            let thread = state.panel.active_id().to_owned();
+            let typed = state
+                .panel
+                .session(&thread)
+                .map_err(failed)?
+                .draft
+                .text()
+                .trim_end()
+                .to_owned();
+            let draft = if typed.is_empty() {
+                text.to_owned()
+            } else {
+                format!("{typed}\n\n{text}")
+            };
+            state
+                .panel
+                .set_draft_text(&thread, &draft, now)
                 .map_err(failed)?;
         }
         link.touch();

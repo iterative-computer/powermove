@@ -3975,6 +3975,10 @@ impl Controller {
                     .detach();
                     Ok(Value::Null)
                 }
+                "agent.cut" => {
+                    self.cut_action(&request.input, cx);
+                    Ok(Value::Null)
+                }
                 "agent.open" => {
                     self.show_builtin("agent", window, cx);
                     Ok(Value::Null)
