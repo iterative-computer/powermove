@@ -52,7 +52,7 @@ pub struct State {
 }
 
 fn num(v: &Value, fallback: f64) -> f64 {
-    let v = if v.get("kf").is_some() { &v["v"] } else { v };
+    let v = if v.is_object() { &v["v"] } else { v };
     v.as_f64().unwrap_or(fallback)
 }
 
@@ -641,7 +641,8 @@ fn render(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{HashMap, Value, Words, agent_context, paragraphs, rows, selected_ranges};
+    use std::sync::Arc;
 
     fn heard() -> HashMap<String, Words> {
         let words = vec![
@@ -656,12 +657,15 @@ mod tests {
     /// The clip after a filler cut: the filler struck at its join, the rest
     /// at composition time, in order.
     fn doc() -> Value {
-        json!({"layers":[
+        serde_json::from_str(
+            r#"{"layers":[
             {"id":"v1","type":"video","from":0.0,"dur":0.3,"d":{"asset":"a","trim":{"v":1.0},"speed":{"v":1.0}}},
             {"id":"v2","type":"video","from":0.3,"dur":3.0,"d":{"asset":"a","trim":{"v":1.65},"speed":{"v":1.0}},
              "cuts":[{"id":"cut_1","edge":"in","kind":"filler","length":0.35,"source":[1.3,1.65]}]},
             {"id":"s1","type":"audio","from":0.0,"dur":0.3,"d":{"asset":"a","trim":{"v":1.0}}}
-        ]})
+            ]}"#,
+        )
+        .unwrap()
     }
 
     #[test]

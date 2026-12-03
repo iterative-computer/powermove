@@ -236,10 +236,11 @@ mod tests {
 
     #[test]
     fn a_listed_cut_is_found_by_id_with_its_join() {
-        let doc = json!({"layers":[
-            {"id":"v2","type":"video","from":2.0,"dur":3.0,"d":{"asset":"a"},
-             "cuts":[{"id":"cut_1","edge":"in","kind":"pause","length":1.0,"source":[3.0,4.0]}]}
-        ]});
+        let doc: Value = serde_json::from_str(
+            r#"{"layers":[{"id":"v2","type":"video","from":2.0,"dur":3.0,"d":{"asset":"a"},
+            "cuts":[{"id":"cut_1","edge":"in","kind":"pause","length":1.0,"source":[3.0,4.0]}]}]}"#,
+        )
+        .unwrap();
         let cut = find(&doc, "cut_1").unwrap();
         assert_eq!(cut["time"], 2.0);
         assert_eq!(cut["layerId"], "v2");
