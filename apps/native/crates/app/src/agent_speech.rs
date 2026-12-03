@@ -524,45 +524,6 @@ impl pm_mcp::services::Speech for AgentSpeech {
             }
         }
     }
-    fn words(
-        &self,
-        frozen: &FrozenProject,
-        composition: Option<&str>,
-        layer: &str,
-    ) -> Option<Vec<(f64, f64)>> {
-        let published = self.published(frozen).ok()?;
-        let (id, comp) = captions_generate::composition(&published, composition)?;
-        let mut target = captions_generate::targets(&comp, &[layer.into()]).pop()?;
-        target.comp = Some(id);
-        let clip = captions_generate::clip_timing(&published, &target).ok()?;
-        let path = captions_generate::originals(&published, &self.profile).remove(&target.asset)?;
-        let [a, b] = clip.visible_source_range();
-        let heard: Vec<_> = self
-            .transcripts
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .iter()
-            .rev()
-            .filter(|h| {
-                h.path == path
-                    && h.start.unwrap_or(0.) <= a + 1e-3
-                    && h.end.is_none_or(|end| end >= b - 1e-3)
-            })
-            .map(|h| h.job.clone())
-            .collect();
-        let transcript = heard
-            .into_iter()
-            .filter_map(|job| job.wait(Duration::ZERO)?.ok())
-            .find(|t| t.timing == "word")?;
-        Some(
-            transcript
-                .segments
-                .iter()
-                .flat_map(|s| &s.words)
-                .filter_map(|w| to_composition(&clip, w.start, w.end))
-                .collect(),
-        )
-    }
     fn captions(&self, frozen: &FrozenProject, args: &Value, owner: u32) -> Result<Value> {
         let wait = |id: &str, job: &Arc<CaptionJob>, started: &Value| -> Result<Value> {
             match job.wait(wait_limit(args, CAPTIONS_WAIT)) {

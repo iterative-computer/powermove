@@ -1535,29 +1535,10 @@ impl McpSession {
                     None
                 };
                 let video = if name == "edit_video" {
-                    // A cut keeps off the words of a finished transcript of
-                    // the clip when the call names none.
-                    let heard = (args["operation"] == "cut" && args.get("words").is_none())
-                        .then(|| {
-                            let speech = host.speech.clone()?;
-                            speech.words(
-                                &host.freeze(&id).ok()?,
-                                args["compositionId"].as_str(),
-                                args["layerId"].as_str()?,
-                            )
-                        })
-                        .flatten();
-                    let mut cut = None;
-                    if let Some(words) = heard {
-                        let mut with = args.clone();
-                        with["words"] =
-                            json!(words.iter().map(|(a, b)| [a, b]).collect::<Vec<_>>());
-                        cut = Some(with);
-                    }
                     Some(crate::video::plan(
                         &p,
                         &id,
-                        cut.as_ref().unwrap_or(args),
+                        args,
                         host.media_registry.as_deref(),
                     )?)
                 } else {

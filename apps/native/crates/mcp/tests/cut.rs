@@ -189,7 +189,7 @@ fn a_cut_at_the_end_shortens_the_composition_and_outside_ranges_are_refused() {
     assert_eq!(timing(&f.layer("clip")), (10., 2., 1.));
 }
 
-/// A speech service with a finished, word-timed transcript of the clip.
+/// A speech service, as the app has (a headless host has none).
 struct Heard;
 impl Speech for Heard {
     fn transcribe(&self, _: &FrozenProject, _: &Value) -> Result<Value> {
@@ -198,16 +198,13 @@ impl Speech for Heard {
     fn captions(&self, _: &FrozenProject, _: &Value, _: u32) -> Result<Value> {
         unreachable!()
     }
-    fn words(&self, _: &FrozenProject, _: Option<&str>, layer: &str) -> Option<Vec<(f64, f64)>> {
-        (layer == "clip").then(|| vec![(1.9, 2.3), (3.2, 3.6)])
-    }
 }
 
-/// With a finished transcript of the clip, a cut whose edges fall inside
-/// words keeps or takes each word whole, on whole frames; given words take
-/// its place.
+/// A cut removes exactly the ranges it names, whatever transcript the host
+/// holds (PM-768); words given with it are kept whole, the edges moving off
+/// them.
 #[test]
-fn a_transcript_keeps_cut_edges_off_words() {
+fn a_cut_is_exact_and_given_words_are_kept() {
     let f = Fixture::new();
     f.host.lock().unwrap().speech = Some(Arc::new(Heard));
     let mut s = f.session();
@@ -216,9 +213,8 @@ fn a_transcript_keeps_cut_edges_off_words() {
         "edit_video",
         json!({"operation":"cut","layerId":"clip","ranges":[[2.0,3.3]]}),
     ));
-    assert_eq!(result["clip"]["wordsChecked"], 2, "{result}");
-    assert_eq!(result["clip"]["movedOffWords"], 2);
-    assert_eq!(result["clip"]["cut"], json!([[1.9, 3.2]]));
+    assert_eq!(result["clip"]["wordsChecked"], 0, "{result}");
+    assert_eq!(result["clip"]["cut"], json!([[2.0, 3.3]]));
 
     let given = ok(s.call(
         "edit_video",
@@ -226,8 +222,8 @@ fn a_transcript_keeps_cut_edges_off_words() {
                "words":[["so", 0.4, 0.6]]}),
     ));
     assert_eq!(given["clip"]["wordsChecked"], 1, "{given}");
-    // A tie takes the word.
-    assert_eq!(given["clip"]["cut"], json!([[0.4, 1]]));
+    assert_eq!(given["clip"]["movedOffWords"], 1);
+    assert_eq!(given["clip"]["cut"], json!([[0.6, 1.0]]));
 }
 
 fn ids_of(f: &Fixture, kind: &str) -> Vec<Value> {
