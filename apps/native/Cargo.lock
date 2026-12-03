@@ -6808,6 +6808,7 @@ version = "0.1.0"
 dependencies = [
  "libc",
  "libloading",
+ "realfft",
  "serde",
  "serde_json",
  "sha2",

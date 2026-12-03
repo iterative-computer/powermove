@@ -102,6 +102,12 @@ pub fn catalog() -> &'static Value {
                     "description":"Misheard words or phrases (matched case- and punctuation-insensitively) and what was said, e.g. {\"power move\":\"Powermove\"}. A phrase becomes one word spanning the words it replaced."
                 }));
             }
+            if tool["name"] == "sample_media_frames" {
+                tool["inputSchema"]["properties"]["insets"] = serde_json::json!({
+                    "type":"boolean",
+                    "description":"Return where a picture-in-picture inset (a call's face, a webcam) sits across the sampled frames, as fractions of the frame, instead of the frames."
+                });
+            }
             if tool["name"] == "render_frames" {
                 tool["inputSchema"]["properties"]["width"]["maximum"] = serde_json::json!(8192);
             }

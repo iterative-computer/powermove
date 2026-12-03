@@ -169,6 +169,7 @@ impl pm_mcp::EngineHook for Heard {
             true_peak_db: Some(-3.),
             sample_peak_db: Some(-3.),
             clipping: false,
+            peak_p95_db: Some(-9.),
             master_gain: 1.,
             errors: vec![],
         })
@@ -553,7 +554,7 @@ fn jump_cuts_get_punch_ins_and_review_flags_the_rest() {
     let review = "const tight = await pm.timeline.tighten(pm.ids.layer(\"clip\"), { transcript: { words }, deadAir: 0.85, OPTIONS });\n\
          const pieces = await Promise.all(tight.clips.map((id) => pm.layers.get(id)));\n\
          const r = await pm.review({ frames: false, transcript: false });\n\
-         return { tight, framing: pieces.map((p) => ['scale.x', 'position.x', 'position.y'].map((k) => p.properties.find((x) => x.path === k)!.value)), jumps: r.findings.filter((f) => f.kind === 'jump-cut').map((f) => f.time) };";
+         return { tight, punch: pieces.map((p) => p.framing?.punchIn ?? null), framing: pieces.map((p) => ['scale.x', 'position.x', 'position.y'].map((k) => p.properties.find((x) => x.path === k)!.value)), jumps: r.findings.filter((f) => f.kind === 'jump-cut').map((f) => f.time) };";
     let f = Fixture::new();
     let r = f.script(&talk(), &review.replace("OPTIONS", "punchIn: true"));
     assert_eq!(r["tight"]["jumps"].as_array().unwrap().len(), 2, "{r}");
@@ -562,6 +563,11 @@ fn jump_cuts_get_punch_ins_and_review_flags_the_rest() {
     assert_eq!(framing[0][0], 100, "{r}");
     assert_eq!(framing[1][0], 110, "{r}");
     assert_eq!(framing[2][0], 100, "{r}");
+    // Layer details say the scale relative to the one that fills the frame
+    // (this clip isn't reframed: 100% of its size is 56% of a fill), so the
+    // punch-in reads 10% in.
+    let punch: Vec<f64> = r["punch"].as_array().unwrap().iter().map(num).collect();
+    assert!((punch[1] / punch[0] - 1.1).abs() < 0.01 && punch[0] == punch[2], "{r}");
     // Scaled about (0.5, 0.4) of the frame: that point stays put.
     let (fx, fy) = (540., 768.);
     assert!((num(&framing[1][1]) - (fx + (x - fx) * 1.1)).abs() < 1e-2);

@@ -2785,6 +2785,11 @@ impl EngineHook for EngineJobs {
             .map(|(pixels, w, h)| image(pixels, *w, *h))
             .collect()
     }
+    fn insets(&self, request: &FrameRequest) -> Result<Vec<[f64; 4]>> {
+        let times: Vec<f64> = request.frames.iter().map(|f| f.source).collect();
+        let frames = self.source_frames(&request.request, &times, (request.width, request.height))?;
+        Ok(crate::insets::detect(&frames))
+    }
     fn sheet(&self, request: &SheetRequest) -> Result<Image> {
         let times: Vec<f64> = request.cells.iter().map(|c| c.source).collect();
         let size = (request.plan.cell_width, request.plan.cell_height);
@@ -2964,6 +2969,7 @@ impl EngineHook for EngineJobs {
                     true_peak_db: None,
                     sample_peak_db: None,
                     clipping: false,
+                    peak_p95_db: None,
                     master_gain,
                     errors: vec![],
                 });
@@ -2988,6 +2994,7 @@ impl EngineHook for EngineJobs {
                 true_peak_db: measured.true_peak_db,
                 sample_peak_db: measured.sample_peak_db,
                 clipping: measured.clipping,
+                peak_p95_db: measured.peak_p95_db,
                 master_gain,
                 errors,
             })

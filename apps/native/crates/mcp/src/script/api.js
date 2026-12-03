@@ -394,7 +394,9 @@
   const skillsCall = (args) => JSON.parse(raw("script.skills", JSON.stringify(args)));
   const skillsApi = Object.freeze({
     list: () => skillsCall({ op: "list" }),
-    read: (name) => skillsCall({ op: "read", name }).text,
+    read: (name, o = {}) => Array.isArray(name)
+      ? skillsCall({ op: "read", names: [...name], page: o.page ?? 1 }).text
+      : skillsCall({ op: "read", name, ...(name === "all" ? { page: o.page ?? 1 } : {}) }).text,
     learn: (name, preference) => void skillsCall({ op: "learn", name, preference }),
   });
   const stateApi = Object.freeze({
@@ -556,7 +558,124 @@
         offset = page.nextOffset;
       }
     };
-    const detailOf = (s, item) => {
+    // The scale (percent) at which a clip's picture fills a W×H frame, as
+    // reframe sets it: the base a punch-in is measured from.
+    const pictureSize = (content, W, H) => {
+      const num = (x, d) => (typeof x === "number" ? x : typeof x?.v === "number" ? x.v : d);
+      let [vw, vh] = [num(content.w, W), num(content.h, H)];
+      if ((content.fit?.v ?? content.fit) === "contain" && content.asset) {
+        const v = (call("probe_media", { assetId: content.asset }).video ?? [])[0];
+        if (v?.width && v?.height) {
+          const [sw, sh] = Math.abs(v.rotation ?? 0) % 180 === 90 ? [v.height, v.width] : [v.width, v.height];
+          const k = Math.min(vw / sw, vh / sh);
+          [vw, vh] = [sw * k, sh * k];
+        }
+      }
+      return [vw, vh];
+    };
+    const fillScale = (content, W, H) => {
+      const [vw, vh] = pictureSize(content, W, H);
+      return Number((100 * Math.max(W / vw, H / vh)).toFixed(2));
+    };
+    // Caption presets' band (stored style over these): size, leading, lines,
+    // placement and offset decide where a cue's block sits.
+    const CAPTION_BASE = { size: 54, leading: 1.2, placement: "bottom", offsetY: 0, safeMargin: 8, maxLines: 2, stroke: 3, box: false, boxPadding: 14 };
+    const CAPTION_PRESETS = {
+      boxed: { size: 48, box: true }, whisper: { size: 38, leading: 1.3, maxLines: 1, safeMargin: 7 },
+      spotlight: { size: 64, leading: 1.1, placement: "middle", offsetY: 220 },
+      pop: { size: 82, leading: 1.05, placement: "middle", offsetY: 160, stroke: 7 }, paper: { size: 46, leading: 1.25, boxPadding: 16 },
+    };
+    const captionBand = (style, H) => {
+      const st = { ...CAPTION_BASE, ...(CAPTION_PRESETS[style.preset] ?? {}), ...style };
+      const h = st.size * st.leading * st.maxLines + 2 * st.stroke + (st.box ? 2 * st.boxPadding : 0);
+      const safe = (H * st.safeMargin) / 100;
+      const y0 = (st.placement === "top" ? safe : st.placement === "middle" ? H / 2 - h / 2 : H - safe - h) + st.offsetY;
+      return { y0, y1: y0 + h, style: st };
+    };
+    // Picture-in-picture insets the clips show, in composition pixels: each
+    // asset's frames over the source its pieces play, mapped through each
+    // piece's framing (centred, scaled).
+    const insetsOver = async (clips) => {
+      const comp = openComp();
+      if (!comp?.width) return [];
+      const all = strips();
+      const pieces = clips.map((id) => all.find((x) => x.id === id)).filter((x) => x?.assetId && x.type === "video");
+      const out = [];
+      for (const asset of [...new Set(pieces.map((x) => x.assetId))]) {
+        const mine = pieces.filter((x) => x.assetId === asset);
+        const ins = mine.map((x) => x.sourceIn).filter((v) => typeof v === "number");
+        const outs = mine.map((x) => x.sourceOut).filter((v) => typeof v === "number");
+        const span = ins.length && outs.length ? { start: Math.min(...ins), end: Math.max(...outs) } : {};
+        let found;
+        try {
+          found = call("sample_media_frames", { assetId: asset, ...span, count: 8, insets: true }).insets ?? [];
+        } catch {
+          continue;
+        }
+        if (!found.length) continue;
+        for (const d of await getLayers(mine.map((x) => x.id))) {
+          const v = (path, dflt) => { const q = d.properties.find((x) => x.path === path)?.value; return typeof q === "number" ? q : dflt; };
+          const [px, py, sx, sy] = [v("position.x", comp.width / 2), v("position.y", comp.height / 2), v("scale.x", 100) / 100, v("scale.y", 100) / 100];
+          let vw, vh;
+          try { [vw, vh] = pictureSize(d.content ?? {}, comp.width, comp.height); } catch { continue; }
+          for (const r of found) {
+            out.push({ x0: px + (r.x0 - 0.5) * vw * sx, y0: py + (r.y0 - 0.5) * vh * sy, x1: px + (r.x1 - 0.5) * vw * sx, y1: py + (r.y1 - 0.5) * vh * sy });
+          }
+        }
+      }
+      // One rectangle per inset: the union of where the pieces put it.
+      const merged = [];
+      for (const r of out) {
+        const m = merged.find((k) => r.x0 < k.x1 && k.x0 < r.x1 && r.y0 < k.y1 && k.y0 < r.y1);
+        if (m) Object.assign(m, { x0: Math.min(m.x0, r.x0), y0: Math.min(m.y0, r.y0), x1: Math.max(m.x1, r.x1), y1: Math.max(m.y1, r.y1) });
+        else merged.push({ ...r });
+      }
+      return merged.map((r) => ({ x0: Math.round(r.x0), y0: Math.round(r.y0), x1: Math.round(r.x1), y1: Math.round(r.y1) }));
+    };
+    // Moves a captions layer's band clear of the insets (above, else below),
+    // inside the frame's safe zone; returns what it did.
+    const captionsClearOf = async (layer, clips) => {
+      const comp = openComp();
+      const insets = await insetsOver(clips);
+      if (!insets.length || !comp?.height) return { insets };
+      const [W, H] = [comp.width, comp.height];
+      const d = await getLayers(layer);
+      const stored = d.content?.style ?? {};
+      const band = captionBand(stored, H);
+      const colW = (W * (band.style.maxWidth ?? 80)) / 100;
+      const [cx0, cx1] = [W / 2 - colW / 2, W / 2 + colW / 2];
+      const margin = H * 0.02;
+      const hits = insets.filter((r) => r.x0 < cx1 && cx0 < r.x1 && r.y0 - margin < band.y1 && band.y0 < r.y1 + margin);
+      if (!hits.length) return { insets };
+      const [lo, hi] = H > W ? [H * 0.12, H * 0.75] : [H * 0.05, H * 0.95];
+      const top = Math.min(...hits.map((r) => r.y0)) - margin, bottom = Math.max(...hits.map((r) => r.y1)) + margin;
+      const h = band.y1 - band.y0;
+      const options = [top - band.y1, bottom - band.y0].filter((dy) => band.y0 + dy >= lo - 1 && band.y1 + dy <= hi + 1 && !insets.some((r) => r.x0 < cx1 && cx0 < r.x1 && r.y0 - margin < band.y1 + dy && band.y0 + dy < r.y1 + margin));
+      if (!options.length) return { insets, note: `Captions overlap an inset at ${hits.map((r) => `${r.x0},${r.y0}–${r.x1},${r.y1}`).join("; ")} and no band of ${Math.round(h)} px fits clear of it inside the safe zone: set placement or offsetY by hand.` };
+      const dy = options.sort((a, b) => Math.abs(a) - Math.abs(b))[0];
+      const offsetY = Math.round(band.style.offsetY + dy);
+      await one({ type: "edit_captions", target: layer, op: "style", style: { offsetY } });
+      return { insets, moved: { offsetY } };
+    };
+    // A picture's framing: the scale that fills the frame and the punch-in
+    // past it (110 = 10% in), so a filled 9:16 clip reads 100, not 177.78.
+    const openComp = () => {
+      const all = compositions();
+      return all.find((c) => c.id === (compId ?? all.find((x) => x.open)?.id));
+    };
+    const framingOf = (s, content, props, comp) => {
+      if (s.type !== "video" && s.type !== "image") return undefined;
+      comp = typeof comp === "function" ? comp() : comp ?? openComp();
+      const sx = props.find((p) => p.path === "scale.x")?.value;
+      if (!comp?.width || !comp?.height || typeof sx !== "number") return undefined;
+      try {
+        const fill = fillScale(content, comp.width, comp.height);
+        return { fill, punchIn: Number(((100 * sx) / fill).toFixed(1)) };
+      } catch {
+        return undefined;
+      }
+    };
+    const detailOf = (s, item, comp) => {
       const props = [...(item.properties ?? [])];
       let nextOffset = item.nextPropertyOffset;
       while (nextOffset != null) {
@@ -571,6 +690,7 @@
         properties: props.map((p) => ({ path: p.path, value: p.value, keyframes: (p.keyframes ?? []).map((k) => ({ time: k.compositionTime ?? k.time, value: k.value })), expression: p.expression ?? null })),
         effects: (item.effects ?? []).map((e) => ({ id: e.id, layer: s.id, effect: e.type, label: effectInfo(e.type)?.label ?? e.type, enabled: e.enabled !== false })),
         content: item.content ?? {},
+        ...((f) => (f ? { framing: f } : {}))(framingOf(s, item.content ?? {}, props, comp)),
       };
     };
     const getLayers = async (idOrIds) => {
@@ -591,9 +711,11 @@
         const r = call("get_project_state", { layerIds: chunk, layerLimit: chunk.length, propertyOffset: 0, propertyLimit: 200, keyframeLimit: 200 });
         for (const item of r.layers ?? []) byId.set(item.id, item);
       }
+      let comp;
+      const compOnce = () => (comp ??= openComp());
       return wanted.map((id) => {
         const item = byId.get(id) ?? fail(`No layer "${id}".`);
-        return detailOf(allStrips.get(id), item);
+        return detailOf(allStrips.get(id), item, compOnce);
       });
     };
     const handle = (layerId, instance, effect) => {
@@ -636,7 +758,7 @@
             : Promise.resolve(null),
           sound && o.dialogue ? settled("transcribe_media", { assetId: m.id, perceive: "dialogue" }) : Promise.resolve(null),
         ]);
-        const word = ([text, start, end]) => ({ text, start: ms(start), end: ms(end) });
+        const word = ([text, start, end, speaker]) => ({ text, start: ms(start), end: ms(end), ...(typeof speaker === "number" ? { speaker } : {}) });
         const v = (pr?.video ?? [])[0];
         const a = (pr?.audio ?? [])[0];
         let shots = [];
@@ -762,6 +884,7 @@
         truePeakDb: typeof l.truePeakDb === "number" ? l.truePeakDb : null,
         loudnessRangeLu: typeof l.loudnessRangeLu === "number" ? l.loudnessRangeLu : null,
         peakDb: typeof l.peakDb === "number" ? l.peakDb : null,
+        peakP95Db: typeof l.peakP95Db === "number" ? l.peakP95Db : null,
         clipping: !!l.clipping,
         audioGain: typeof r.audioGain === "number" ? r.audioGain : 1,
         limiter: typeof r.audioLimit === "number" ? r.audioLimit : null,
@@ -790,9 +913,12 @@
       }
     };
 
-    // The most limiting mixLoudness adds past the peaks' own headroom: more
-    // squashes speech audibly.
-    const LIMIT_MAX_DB = 9;
+    // How far mixLoudness may lean on the master limiter. Rare transients
+    // (plosives, a laugh, a clap) take any limiting unheard; the body of the
+    // speech does not: the loudest 5% of its 10 ms peaks is limited by at
+    // most LIMIT_BODY_DB, and nothing by more than LIMIT_MAX_DB.
+    const LIMIT_BODY_DB = 4;
+    const LIMIT_MAX_DB = 20;
     const mixLoudness = async (o = {}) => {
       if (o.composition !== undefined && o.composition !== compId) {
         return pm.compositions.with(o.composition, (p) => p.audio.mixLoudness({ ...o, composition: undefined }));
@@ -806,12 +932,14 @@
       const peak0 = measured.truePeakDb ?? measured.peakDb;
       // Gain the peaks allow before the limiter, and the most this call adds.
       const room0 = peak0 !== null ? ceiling - peak0 : Infinity;
-      const most = mayLimit ? room0 + LIMIT_MAX_DB : room0;
+      const p99 = measured.peakP95Db;
+      const body = p99 !== null ? ceiling - p99 + LIMIT_BODY_DB : room0 + 9;
+      const most = mayLimit ? Math.max(room0, Math.min(room0 + LIMIT_MAX_DB, body)) : room0;
       let applied = 0;
       let peakLimited = false;
       let limiter = measured.limiter;
       let note;
-      for (let pass = 0; pass < 4; pass++) {
+      for (let pass = 0; pass < 6; pass++) {
         const deltaDb = o.target - measured.integratedLufs;
         let applyDb = deltaDb;
         if (applied + applyDb > most) {
@@ -837,12 +965,85 @@
         if (Math.abs(measured.integratedLufs - o.target) <= 0.3) break;
         if (peakLimited) break;
       }
-      if (peakLimited) {
+      const reached = measured.integratedLufs !== null && Math.abs(measured.integratedLufs - o.target) <= 0.5;
+      if (peakLimited && !reached) {
+        const short = measured.integratedLufs === null ? null : Number((o.target - measured.integratedLufs).toFixed(1));
         note = mayLimit
-          ? `The target needs more than ${LIMIT_MAX_DB} dB of limiting past the peaks; stopped at ${measured.integratedLufs} LUFS. Lower the loudest moments (clip gain) or ask for a lower target.`
-          : `Peaks reach the ${ceiling} dBTP ceiling at ${measured.integratedLufs} LUFS (limit: false keeps the limiter off).`;
+          ? `${o.target} LUFS isn't reachable at ${ceiling} dBTP without squashing the speech: the loudest 5% of it would need about ${short === null ? "more" : (LIMIT_BODY_DB + short).toFixed(1)} dB of limiting (at most ${LIMIT_BODY_DB}). Stopped at ${measured.integratedLufs} LUFS. Lower the loudest passages (clip gain) or ask for a lower target (−16 LUFS is usual for speech).`
+          : `${o.target} LUFS isn't reachable with the limiter off (limit: false): peaks reach the ${ceiling} dBTP ceiling at ${measured.integratedLufs} LUFS.`;
       }
-      return { ...measured, adjusted: true, peakLimited, limiter, ...(note ? { note } : {}) };
+      return { ...measured, adjusted: true, reached, peakLimited: peakLimited && !reached, limiter, ...(note ? { note } : {}) };
+    };
+
+    // Captions over clips (transcribed) or the edit as it plays (fromEdit:
+    // the media's kept dialogue read); never across a cut; clear of insets
+    // in the footage unless avoidInsets: false.
+    const captionsFrom = async (clips, o) => {
+      if (o?.fromEdit) {
+        // The dialogue read must exist for every piece's media first.
+        for (const a of new Set(strips().filter((x) => (x.type === "video" || x.type === "audio") && x.assetId).map((x) => x.assetId))) await dialogueRead(a).catch(() => null);
+      }
+      const r = waitFor("generate_captions", { ...(o?.fromEdit ? { fromEdit: true } : { layerIds: [...clips] }), ...(o?.style ? { style: o.style } : {}), ...(o?.maxWords ? { maxWords: o.maxWords } : {}), ...(o?.replace ? { replace: { ...o.replace } } : {}) });
+      if (r.status !== "done") fail(r.message ?? `Captions did not finish: ${JSON.stringify(r)}`);
+      const layer = needId(r.layerId, "pm.captions.generate");
+      const pictures = o?.fromEdit ? strips().filter((x) => x.type === "video" && x.assetId).map((x) => x.id) : [...clips];
+      const placed = o?.avoidInsets === false ? null : await captionsClearOf(layer, pictures);
+      return { layer, cues: Array.isArray(r.cues) ? r.cues.length : r.cues ?? 0, ...(placed?.insets?.length ? { insets: placed.insets } : {}), ...(placed?.moved ? { moved: placed.moved } : {}), ...(placed?.note ? { note: placed.note } : {}) };
+    };
+
+    // Evens the voices of an interview or call: each speaker the dialogue
+    // read tells apart is brought to the mean of their speech levels. A
+    // piece where one person talks gets one gain; a piece where the speaker
+    // changes gets a short ramp in the gap between their words.
+    const SPEAKER_GAIN_MAX_DB = 12;
+    const evenSpeakers = async (clips, o = {}) => {
+      const all = strips();
+      const pieces = list(clips).map((id) => all.find((x) => x.id === id) ?? fail(`No layer "${id}".`));
+      const sounding = pieces.filter((x) => x.assetId && (x.type === "audio" || x.embeddedAudio));
+      if (!sounding.length) fail("pm.audio.evenSpeakers: give clips with sound (a video's own sound, or audio clips).");
+      const out = { speakers: [], clips: 0, keyed: 0 };
+      for (const asset of [...new Set(sounding.map((x) => x.assetId))]) {
+        const read = await dialogueRead(asset);
+        const sp = read.speakers;
+        if (!read.read || !sp || sp.count < 2) {
+          out.note = `${read.read ? "One voice" : "No dialogue read (no word-timing model)"} in ${media().find((m) => m.id === asset)?.name ?? asset}: nothing to even.`;
+          continue;
+        }
+        const target = typeof o.targetDb === "number" ? o.targetDb : sp.levelsDb.reduce((a, b) => a + b, 0) / sp.count;
+        const gainDb = sp.levelsDb.map((l) => Math.max(-SPEAKER_GAIN_MAX_DB, Math.min(SPEAKER_GAIN_MAX_DB, target - l)));
+        const linear = (db) => Number(Math.pow(10, db / 20).toFixed(4));
+        sp.levelsDb.forEach((l, i) => out.speakers.push({ asset, speaker: i, levelDb: l, gainDb: Number(gainDb[i].toFixed(1)), talkSeconds: sp.talkSeconds[i] }));
+        const words = read.words.filter((w) => typeof w.speaker === "number");
+        for (const c of sounding.filter((x) => x.assetId === asset)) {
+          const path = c.type === "audio" ? "c.gain" : "c.audioGain";
+          const speed = c.speed ?? 1;
+          const at = (src) => c.from + (src - (c.sourceIn ?? 0)) / speed;
+          const mine = words.filter((w) => w.end > (c.sourceIn ?? 0) && w.start < (c.sourceOut ?? Infinity));
+          if (!mine.length) continue;
+          // Turns: where the speaker changes, the middle of the gap.
+          const turns = [];
+          for (let i = 1; i < mine.length; i++) {
+            if (mine[i].speaker !== mine[i - 1].speaker) turns.push({ at: at((mine[i - 1].end + mine[i].start) / 2), half: Math.min(0.04, Math.max(0.005, (mine[i].start - mine[i - 1].end) / 2 / speed)), to: mine[i].speaker });
+          }
+          out.clips++;
+          if (!turns.length) {
+            await pm.keyframes.set(c.id, path, []);
+            await pm.properties.set(c.id, path, linear(gainDb[mine[0].speaker]), { mode: "static" });
+            continue;
+          }
+          let keys = [{ time: c.from, value: linear(gainDb[mine[0].speaker]) }];
+          let was = mine[0].speaker;
+          for (const t of turns) {
+            keys.push({ time: t.at - t.half, value: linear(gainDb[was]) }, { time: t.at + t.half, value: linear(gainDb[t.to]) });
+            was = t.to;
+          }
+          keys.push({ time: c.end, value: linear(gainDb[was]) });
+          keys = keys.filter((k) => k.time >= c.from - 1e-6 && k.time <= c.end + 1e-6).map((k) => ({ time: Number(k.time.toFixed(3)), value: k.value }));
+          await pm.keyframes.set(c.id, path, keys);
+          out.keyed++;
+        }
+      }
+      return out;
     };
 
     const reframe = async (id) => {
@@ -850,17 +1051,7 @@
       if (l.type !== "video" && l.type !== "image") fail(`${l.name} is a ${l.type} layer; reframe fills the frame with a video or image clip.`);
       const s = call("get_project_state", { layerLimit: 1, propertyLimit: 1, keyframeLimit: 0, cueLimit: 0 }).composition;
       const [W, H] = [s.width, s.height];
-      const num = (x, d) => (typeof x === "number" ? x : typeof x?.v === "number" ? x.v : d);
-      let [vw, vh] = [num(l.content.w, W), num(l.content.h, H)];
-      if ((l.content.fit?.v ?? l.content.fit) === "contain" && l.content.asset) {
-        const v = (call("probe_media", { assetId: l.content.asset }).video ?? [])[0];
-        if (v?.width && v?.height) {
-          const [sw, sh] = Math.abs(v.rotation ?? 0) % 180 === 90 ? [v.height, v.width] : [v.width, v.height];
-          const k = Math.min(vw / sw, vh / sh);
-          [vw, vh] = [sw * k, sh * k];
-        }
-      }
-      const scale = Number((100 * Math.max(W / vw, H / vh)).toFixed(2));
+      const scale = fillScale(l.content, W, H);
       await edit([
         { type: "set_property", target: id, path: "position.x", value: W / 2, mode: "static" },
         { type: "set_property", target: id, path: "position.y", value: H / 2, mode: "static" },
@@ -993,7 +1184,7 @@
     const dialogueRead = async (asset) => {
       try {
         const d = await settled("transcribe_media", { assetId: asset, perceive: "dialogue" });
-        if (Array.isArray(d.words) && d.words.length) return { read: true, words: d.words.map(([text, start, end]) => ({ text, start, end })), gaps: d.gaps ?? [] };
+        if (Array.isArray(d.words) && d.words.length) return { read: true, words: d.words.map(([text, start, end, speaker]) => ({ text, start, end, ...(typeof speaker === "number" ? { speaker } : {}) })), gaps: d.gaps ?? [], speakers: d.speakers ?? null };
       } catch { /* no word-timing model: the transcript below */ }
       return { read: false, words: (await pm.media.transcribe({ asset })).words };
     };
@@ -1737,8 +1928,9 @@
       if (deliveryLufs !== null && Math.abs(deliveryLufs - target) > rubric.loudnessTolerance) {
         // What mixLoudness can reach: the peaks' headroom to the ceiling plus
         // the limiting it may add (none is needed to turn a mix down).
+        const lean = mix.peakP95Db !== null && mix.peakP95Db !== undefined ? Math.min(LIMIT_MAX_DB, peakDb - mix.peakP95Db + LIMIT_BODY_DB) : 9;
         const reach = peakDb !== null && deliveryLufs < target
-          ? Math.round((deliveryLufs + (rubric.peakDb - peakDb) + LIMIT_MAX_DB) * 10) / 10
+          ? Math.round((deliveryLufs + (rubric.peakDb - peakDb) + Math.max(0, lean)) * 10) / 10
           : target;
         add("loudness", reach >= target - rubric.loudnessTolerance
           ? `Mix plays at ${deliveryLufs} LUFS; ${target} LUFS is ${targetSays}. Run pm.audio.mixLoudness({ target: ${target} })${peakDb !== null && deliveryLufs < target && target - deliveryLufs > rubric.peakDb - peakDb ? " (its master limiter holds the peaks)" : ""}.`
@@ -1937,9 +2129,14 @@
               });
               const clips = cut?.clips?.length ? cut.clips : [clip];
               const captions = o.captions === false ? null : await p.captions.generate(clips, { fromEdit: true, style: "pop", maxWords: 3, ...(o.captions ?? {}) });
+              // Two voices (an interview) at one level before the mix is set.
+              let voices = null;
+              if (o.evenSpeakers !== false) {
+                try { voices = await p.audio.evenSpeakers(clips); } catch { voices = null; }
+              }
               const loudness = o.loudness === false ? null : await p.audio.mixLoudness({ target: o.loudness ?? -14, maxTruePeakDb: -1 });
               const duration = (await p.project.state()).composition.duration;
-              return { composition: comp, name, source: [r.start, r.end], duration, clips, cut, captions, loudness };
+              return { composition: comp, name, source: [r.start, r.end], duration, clips, cut, captions, voices, loudness };
             }));
           }
           return out;
@@ -2274,15 +2471,7 @@
         set: async (layerId, patch) => void (await one({ type: "set_content", target: layerId, patch: { ...patch } })),
       },
       captions: {
-        generate: async (clips, o) => {
-          if (o?.fromEdit) {
-            // The dialogue read must exist for every piece's media first.
-            for (const a of new Set(strips().filter((x) => (x.type === "video" || x.type === "audio") && x.assetId).map((x) => x.assetId))) await dialogueRead(a).catch(() => null);
-          }
-          const r = waitFor("generate_captions", { ...(o?.fromEdit ? { fromEdit: true } : { layerIds: [...clips] }), ...(o?.style ? { style: o.style } : {}), ...(o?.maxWords ? { maxWords: o.maxWords } : {}), ...(o?.replace ? { replace: { ...o.replace } } : {}) });
-          if (r.status !== "done") fail(r.message ?? `Captions did not finish: ${JSON.stringify(r)}`);
-          return { layer: needId(r.layerId, "pm.captions.generate"), cues: Array.isArray(r.cues) ? r.cues.length : r.cues ?? 0 };
-        },
+        generate: async (clips, o) => captionsFrom(clips, o),
         add: async (src, o = {}) => {
           const body = Array.isArray(src) ? { cues: src.map((c) => ({ ...c })) } : { text: src.text, ...(src.format ? { format: src.format } : {}) };
           const r = await one({ type: "add_captions", ...body, ...(o.name ? { name: o.name } : {}), ...(o.style ? { style: typeof o.style === "string" ? { preset: o.style } : o.style } : {}), ...(o.language ? { language: o.language } : {}) });
@@ -2354,7 +2543,7 @@
             const args = source(s);
             if (!args.assetId) fail("pm.media.words(source, { dialogue: true }) reads a media asset: pass the clip's asset (layer.asset).");
             const d = await settled("transcribe_media", { assetId: args.assetId, perceive: "dialogue" });
-            return (d.words ?? []).map(tuple).filter(([, a, b]) => (o.start === undefined || b > o.start) && (o.end === undefined || a < o.end));
+            return (d.words ?? []).map((w) => (typeof w[3] === "number" ? [...tuple(w), w[3]] : tuple(w))).filter(([, a, b]) => (o.start === undefined || b > o.start) && (o.end === undefined || a < o.end));
           }
           const out = [];
           let cursor;
@@ -2389,6 +2578,7 @@
         bed: async (music, o = {}) => bed(music, o),
         duck: async (music, o = {}) => duck(music, o),
         mixLoudness: async (o = {}) => mixLoudness(o),
+        evenSpeakers: async (clips, o) => evenSpeakers(clips, o),
         set: async (clips, o) => {
           for (const layerId of list(clips)) call("edit_video", { operation: "audio", layerId, ...o });
         },
@@ -2647,7 +2837,7 @@
     "media.understand": ["assets:medias?"], "media.shots": ["asset:media"], "media.rename": ["asset:media"],
     "media.replace": ["asset:media"], "media.remove": ["assets:mediaList"],
     "media.probe": ["source:source"], "media.waveform": ["source:source"], "media.words": ["source:source"], "media.transcribe": ["source:source"], "media.query": ["source:source"],
-    "audio.bed": ["music:media"], "audio.duck": ["music:layer"], "audio.set": ["clips:layers"], "audio.loudness": ["source:source"],
+    "audio.bed": ["music:media"], "audio.duck": ["music:layer"], "audio.set": ["clips:layers"], "audio.evenSpeakers": ["clips:layers"], "audio.loudness": ["source:source"],
     "audio.mixLoudness": [{ options: { composition: "composition" } }],
     "cuts.record": [{ cut: { clip: "layer" } }],
     "look.sheet": ["of:sourceOrComposition"], "look.source": ["of:source"],

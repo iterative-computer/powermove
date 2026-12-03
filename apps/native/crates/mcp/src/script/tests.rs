@@ -334,7 +334,7 @@ fn every_pm_call_a_skill_names_is_declared() {
 #[test]
 fn types_take_any_declared_name() {
     for (name, expected) in [
-        ("skills", "function read(name: string): string;"),
+        ("skills", "function read(name: string | string[], options?: SkillPage): string;"),
         ("review", "function review("),
         ("pm.cuts", "function restore(id: CutId)"),
         ("TightenOptions", "interface TightenOptions"),

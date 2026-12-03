@@ -474,19 +474,133 @@ fn animated(l: &Value) -> bool {
     }
     ["p", "d", "fx", "masks"].iter().any(|k| any(&l[*k]))
 }
-/// Two pieces of one clip that can be one layer again: same media, speed,
-/// look and sound, nothing animated.
+/// Two pieces of one clip that can be one layer again: same media, speed
+/// and look, nothing animated. Their framing may differ: a punch-in set on
+/// every other piece only hid the join that a restore takes away, so the
+/// healed clip keeps one framing (see `heal_framing`). So may their gain
+/// (voices evened per speaker): the healed clip keeps each side's, keyed at
+/// the join (see `heal_gain`).
 fn same_clip(a: &Value, b: &Value) -> bool {
     let strip = |l: &Value| {
         let mut d = l["d"].clone();
         if let Some(o) = d.as_object_mut() {
-            for key in ["trim", "fadeIn", "fadeOut", "audioFadeIn", "audioFadeOut"] {
+            for key in ["trim", "fadeIn", "fadeOut", "audioFadeIn", "audioFadeOut", "audioGain", "gain"] {
                 o.remove(key);
             }
         }
-        json!([l["type"], l["p"], d, l["fx"], l["masks"], l["group"], l["parent"], l["lock"]])
+        json!([l["type"], d, l["fx"], l["masks"], l["group"], l["parent"], l["lock"]])
     };
-    !animated(a) && !animated(b) && strip(a) == strip(b)
+    // Keyed gain (voices evened per speaker) heals too; any other
+    // animation, or a gain expression, keeps the pieces apart.
+    let unkeyed = |l: &Value| {
+        let mut l = l.clone();
+        for key in ["audioGain", "gain"] {
+            if let Some(g) = l["d"].get_mut(key).and_then(Value::as_object_mut)
+                && g.get("expr").and_then(Value::as_str).is_none_or(str::is_empty)
+            {
+                g.insert("kf".into(), json!([]));
+            }
+        }
+        l
+    };
+    !animated(&unkeyed(a)) && !animated(&unkeyed(b)) && strip(a) == strip(b)
+}
+/// The framing a healed clip keeps, of its two pieces': the one that still
+/// differs from the pieces cut against it on either side (so those joins keep
+/// reading as intended punch-ins), else the longer piece's.
+/// `opened`: the seconds put back, which the pieces after have not moved by yet.
+fn heal_framing(survivor: &Value, removed: &Value, layers: &[Value], opened: f64) -> Value {
+    if survivor["p"] == removed["p"] {
+        return survivor["p"].clone();
+    }
+    let (start, end) = (from_of(survivor), end_of(removed));
+    let outer: Vec<&Value> = layers
+        .iter()
+        .filter(|n| n["id"] != survivor["id"] && n["id"] != removed["id"] && n["type"] == survivor["type"])
+        .filter(|n| {
+            (end_of(n) - start).abs() < SAME
+                || (from_of(n) - end).abs() < SAME
+                || (from_of(n) + opened - end).abs() < SAME
+        })
+        .collect();
+    let clashes = |p: &Value| outer.iter().filter(|n| n["p"] == *p).count();
+    let longer = if removed["dur"].as_f64().unwrap_or(0.) > survivor["dur"].as_f64().unwrap_or(0.) {
+        removed
+    } else {
+        survivor
+    };
+    let other = if std::ptr::eq(longer, removed) { survivor } else { removed };
+    if clashes(&other["p"]) < clashes(&longer["p"]) {
+        other["p"].clone()
+    } else {
+        longer["p"].clone()
+    }
+}
+/// A static gain's value (1 when unset).
+fn gain_of(v: &Value) -> f64 {
+    v.as_f64().or_else(|| v["v"].as_f64()).unwrap_or(1.)
+}
+/// A gain's value at local time `t` (its keys, else its static value).
+fn gain_at(v: &Value, t: f64) -> f64 {
+    let keys: Vec<(f64, f64)> = v["kf"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|k| Some((k["t"].as_f64()?, k["v"].as_f64()?)))
+        .collect();
+    let i = keys.partition_point(|k| k.0 <= t);
+    match (i.checked_sub(1).map(|j| keys[j]), keys.get(i)) {
+        (Some((t0, v0)), Some(&(t1, v1))) if t1 > t0 => v0 + (v1 - v0) * (t - t0) / (t1 - t0),
+        (Some((_, v)), _) | (None, Some(&(_, v))) => v,
+        (None, None) => gain_of(v),
+    }
+}
+/// The healed clip plays each piece at its own gain: each side's keys (the
+/// later piece's shifted by `at`, seconds into the healed clip, where the
+/// join was) meeting in a short ramp at the join when the two differ there.
+fn heal_gain(survivor: &mut Value, removed: &Value, at: f64) {
+    for key in ["audioGain", "gain"] {
+        let (left, right) = (&survivor["d"][key], &removed["d"][key]);
+        if left.is_null() && right.is_null() {
+            continue;
+        }
+        let keyed = |v: &Value| v["kf"].as_array().is_some_and(|k| !k.is_empty());
+        let (a, b) = (gain_at(left, at), gain_at(right, 0.));
+        if !keyed(left) && !keyed(right) && (a - b).abs() < 1e-6 {
+            continue;
+        }
+        let ramp = 0.02f64
+            .min(at / 2.)
+            .min(removed["dur"].as_f64().unwrap_or(0.) / 2.);
+        let mut kf: Vec<Value> = left["kf"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|k| k["t"].as_f64().is_some_and(|t| t < at - ramp))
+            .cloned()
+            .collect();
+        kf.push(json!({"t": round6(at - ramp), "v": a}));
+        kf.push(json!({"t": round6(at + ramp), "v": b}));
+        kf.extend(
+            right["kf"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|k| {
+                    let t = k["t"].as_f64()? + at;
+                    (t > at + ramp).then(|| {
+                        let mut k = k.clone();
+                        k["t"] = json!(round6(t));
+                        k.as_object_mut().map(|o| o.remove("i"));
+                        k
+                    })
+                }),
+        );
+        for k in &mut kf {
+            k.as_object_mut().map(|o| o.remove("i"));
+        }
+        survivor["d"][key] = json!({"v": gain_of(left), "kf": kf, "expr": null});
+    }
 }
 fn set_trim(l: &mut Value, trim: f64) {
     let t = &mut l["d"]["trim"];
@@ -631,10 +745,20 @@ pub(crate) fn restore(p: &Value, a: &Value, fps: f64, comp_dur: f64) -> Result<(
         let Some(r) = list.iter().find(|l| l["id"] == *removed).cloned() else {
             continue;
         };
+        let Some(framing) = list
+            .iter()
+            .find(|l| l["id"] == *survivor)
+            .map(|s| heal_framing(s, &r, list, len))
+        else {
+            continue;
+        };
         let Some(s) = list.iter_mut().find(|l| l["id"] == *survivor) else {
             continue;
         };
-        s["dur"] = json!(s["dur"].as_f64().unwrap_or(0.) + r["dur"].as_f64().unwrap_or(0.));
+        s["p"] = framing;
+        let join = s["dur"].as_f64().unwrap_or(0.);
+        heal_gain(s, &r, join);
+        s["dur"] = json!(join + r["dur"].as_f64().unwrap_or(0.));
         s["transitionOut"] = r["transitionOut"].clone();
         if r["type"] == "audio" {
             s["d"]["fadeOut"] = r["d"]["fadeOut"].clone();
@@ -711,16 +835,20 @@ pub(crate) fn restore(p: &Value, a: &Value, fps: f64, comp_dur: f64) -> Result<(
         if kind == "captions"
             && let Some(cues) = l["d"]["cues"].as_array_mut()
         {
+            // A time at the join stays when it ends there (a cue that
+            // stopped at the cut stops where the put-back media starts) and
+            // moves when it starts there.
+            let after = |key: &str, v: f64| if key == "end" { v > t + SAME } else { v >= t - SAME };
             for cue in cues {
                 for key in ["start", "end"] {
-                    if let Some(v) = cue[key].as_f64().filter(|v| *v >= t - SAME) {
+                    if let Some(v) = cue[key].as_f64().filter(|v| after(key, *v)) {
                         cue[key] = json!(v + len);
                     }
                 }
                 if let Some(words) = cue["words"].as_array_mut() {
                     for w in words {
                         for key in ["start", "end"] {
-                            if let Some(v) = w[key].as_f64().filter(|v| *v >= t - SAME) {
+                            if let Some(v) = w[key].as_f64().filter(|v| after(key, *v)) {
                                 w[key] = json!(v + len);
                             }
                         }
@@ -758,14 +886,18 @@ pub(crate) fn restore(p: &Value, a: &Value, fps: f64, comp_dur: f64) -> Result<(
         dur = comp_dur + len;
     }
     dur = dur.max(content_end);
+    // A composition that ended with its content still does: no blank tail.
+    if (comp_dur - last_all).abs() <= frame + EPS {
+        dur = content_end;
+    }
     let mut scratch = DocumentStore::new_untitled(model(&next));
     let mut run =
         |command: pm_kernel::Command| scratch.execute(command, Origin::Mcp).map_err(Error::kernel);
-    if dur > comp_dur + EPS {
+    if (dur - comp_dur).abs() > EPS {
         let work = p["work"]
             .as_array()
             .and_then(|w| Some((w.first()?.as_f64()?, w.get(1)?.as_f64()?)))
-            .map(|(a, b)| (a, if b >= comp_dur - frame { dur } else { b }))
+            .map(|(a, b)| (a, if b >= comp_dur - frame { dur } else { b.min(dur) }))
             .filter(|(a, b)| b > a)
             .unwrap_or((0., dur));
         run(CompCommand::Set {

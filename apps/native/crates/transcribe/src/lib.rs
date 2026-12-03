@@ -10,4 +10,5 @@ pub mod perception;
 pub mod pipeline;
 pub mod runtime;
 pub mod store;
+pub mod speakers;
 pub mod vad;

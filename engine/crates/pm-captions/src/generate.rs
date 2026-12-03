@@ -208,6 +208,25 @@ pub fn segment_words(
     options: SegmentOptions,
     make_id: &mut impl FnMut() -> String,
 ) -> Vec<CaptionCue> {
+    segment_words_at_joins(input, options, &[], make_id)
+}
+/// As [`segment_words`], with the composition times where one clip cuts to
+/// the next: a cue never spans a join (its words would read across a cut)
+/// and never lingers past one.
+pub fn segment_words_at_joins(
+    input: &[CaptionWord],
+    options: SegmentOptions,
+    joins: &[f64],
+    make_id: &mut impl FnMut() -> String,
+) -> Vec<CaptionCue> {
+    // The first join after `t`, with a little slack for words clipped to it.
+    let join_after = |t: f64| {
+        joins
+            .iter()
+            .copied()
+            .filter(|j| *j > t + 1e-3)
+            .fold(f64::INFINITY, f64::min)
+    };
     let capacity = options.max_chars_per_line.max(8) * options.max_lines.max(1);
     let mut words: Vec<CaptionWord> = input
         .iter()
@@ -229,6 +248,7 @@ pub fn segment_words(
             let length = display_length(&text_of(&grown));
             let duration = word.end - current[0].start;
             if gap >= options.pause
+                || word.start >= join_after(last.start) - 1e-3
                 || sentence_end(&last.text) && display_length(&text_of(&current)) >= 12
             {
                 groups.push(std::mem::take(&mut current));
@@ -295,7 +315,9 @@ pub fn segment_words(
     // Linger and the minimum duration only ever extend into free time.
     for i in 0..cues.len() {
         let next = cues.get(i + 1).map(|c| c.start);
-        let limit = next.unwrap_or(f64::INFINITY);
+        let limit = next
+            .unwrap_or(f64::INFINITY)
+            .min(join_after(cues[i].start).max(cues[i].end));
         let lingers = next.is_none_or(|n| n - cues[i].end >= options.pause);
         let wanted = (cues[i].end + if lingers { options.linger } else { 0. })
             .max(cues[i].start + options.min_duration);
@@ -367,6 +389,28 @@ mod tests {
         assert_eq!(texts[1], "thing,", "a clause mark ends the cue");
         let all: Vec<_> = cues.iter().flat_map(|c| c.words.clone().unwrap()).collect();
         assert_eq!(all.len(), words.len());
+    }
+    #[test]
+    fn a_cue_never_spans_or_lingers_past_a_join() {
+        // Two pieces cut together at 1.0 s, words running across the join
+        // with no pause: the cut starts a new cue, and the cue before it
+        // stops at the join instead of lingering over the next shot.
+        let words = [
+            w("you", 0.2, 0.4),
+            w("look", 0.45, 0.7),
+            w("like", 1.02, 1.2),
+            w("your", 1.25, 1.4),
+        ];
+        let options = SegmentOptions {
+            max_words: 3,
+            ..SegmentOptions::default()
+        };
+        let cues = segment_words_at_joins(&words, options, &[1.0], &mut ids());
+        let texts: Vec<&str> = cues.iter().map(|c| c.text.as_str()).collect();
+        assert_eq!(texts, ["you look", "like your"]);
+        assert!(cues[0].end <= 1.0 + 1e-9, "{}", cues[0].end);
+        // Without joins the first cue reads across the cut.
+        assert_eq!(segment_words(&words, options, &mut ids())[0].text, "you look like");
     }
     #[test]
     fn misheard_words_and_phrases_are_replaced_keeping_their_times() {

@@ -13,6 +13,7 @@ use pm_captions::{
     CaptionWord,
     generate::{
         ClipTiming, SegmentOptions, map_words_to_composition, replace_words, segment_words,
+        segment_words_at_joins,
     },
 };
 use pm_kernel::Published;
@@ -301,7 +302,12 @@ pub fn generate(
         max_words: wording.max_words,
         ..segment_options(aspect)
     };
-    let cues = segment_words(&heard, options, &mut || pm_kernel::new_id("cue"));
+    // Each clip's edges are joins: a cue never reads across a cut.
+    let joins: Vec<f64> = targets
+        .iter()
+        .flat_map(|t| [t.from, t.from + t.dur])
+        .collect();
+    let cues = segment_words_at_joins(&heard, options, &joins, &mut || pm_kernel::new_id("cue"));
     let name = match targets {
         [one] => format!("{} Captions", one.name),
         _ => "Captions".into(),
@@ -377,7 +383,12 @@ pub fn from_edit(
         max_words: wording.max_words,
         ..segment_options(aspect)
     };
-    let cues = segment_words(&heard, options, &mut || pm_kernel::new_id("cue"));
+    // Each piece's edges are joins: a cue never reads across a cut.
+    let joins: Vec<f64> = targets
+        .iter()
+        .flat_map(|t| [t.from, t.from + t.dur])
+        .collect();
+    let cues = segment_words_at_joins(&heard, options, &joins, &mut || pm_kernel::new_id("cue"));
     Ok(Outcome::Captions {
         count: cues.len(),
         cues: serde_json::to_value(&cues).unwrap_or_default(),

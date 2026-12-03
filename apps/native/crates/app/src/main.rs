@@ -75,6 +75,7 @@ mod preview;
 mod agent_commands;
 mod agent_speech;
 mod captions_generate;
+mod insets;
 mod captions_panel;
 mod cut_review;
 mod transcript_panel;

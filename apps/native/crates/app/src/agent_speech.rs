@@ -465,6 +465,45 @@ impl AgentSpeech {
     }
 }
 type FileReading = (Arc<crate::dialogue::Reading>, Arc<crate::dialogue::Sound>);
+/// A clip's gain in dB as the mix plays it at composition time `t`: an
+/// audio clip's `gain` or a video clip's `audioGain`, static or keyed
+/// (layer-local key times), muted as very quiet.
+fn clip_gain_db(layer: &Value, t: f64) -> f64 {
+    let d = &layer["d"];
+    if d["audioMuted"] == true || d["muted"] == true {
+        return -60.;
+    }
+    let prop = if layer["type"] == "audio" { &d["gain"] } else { &d["audioGain"] };
+    let local = t - layer["from"].as_f64().unwrap_or(0.);
+    let linear = match prop {
+        Value::Number(n) => n.as_f64().unwrap_or(1.),
+        Value::Object(o) => {
+            let keys: Vec<(f64, f64)> = o
+                .get("kf")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|k| Some((k["t"].as_f64()?, k["v"].as_f64()?)))
+                .collect();
+            match keys.as_slice() {
+                [] => o.get("v").and_then(Value::as_f64).unwrap_or(1.),
+                [(_, v)] => *v,
+                _ => {
+                    let i = keys.partition_point(|(kt, _)| *kt <= local);
+                    match (i.checked_sub(1).map(|j| keys[j]), keys.get(i)) {
+                        (Some((t0, v0)), Some(&(t1, v1))) if t1 > t0 => {
+                            v0 + (v1 - v0) * (local - t0) / (t1 - t0)
+                        }
+                        (Some((_, v)), _) | (None, Some(&(_, v))) => v,
+                        (None, None) => 1.,
+                    }
+                }
+            }
+        }
+        _ => 1.,
+    };
+    20. * linear.max(1e-3).log10()
+}
 /// One side of a join: the file's words and sound at `edge` (source seconds).
 fn side<'a>(
     readings: &'a HashMap<PathBuf, FileReading>,
@@ -687,10 +726,17 @@ impl AgentSpeech {
             .iter()
             .map(|(a, b)| {
                 let at = a.2.from + a.2.dur;
+                let gain = |id: &str, t: f64| {
+                    layers
+                        .iter()
+                        .find(|l| l["id"] == id)
+                        .map_or(0., |l| clip_gain_db(l, t))
+                };
                 let (wa, wb) = (played(&a.3, &a.2), played(&b.3, &b.2));
-                let mut join = p::join(
+                let mut join = p::join_in_mix(
                     &side(&readings, &wa, &a.3, a.2.speed, a.2.source(at)),
                     &side(&readings, &wb, &b.3, b.2.speed, b.2.trim),
+                    [gain(&a.0, at), gain(&b.0, at)],
                 );
                 // The words heard either side of the join, across pieces.
                 let mid = |h: &(f64, f64, String)| (h.0 + h.1) / 2.;
@@ -1273,6 +1319,8 @@ impl pm_mcp::services::Speech for AgentSpeech {
                             }
                             if let Some(style) = started["style"].as_str() {
                                 command["style"] = json!({"preset":style});
+                            } else if started["style"].is_object() {
+                                command["style"] = started["style"].clone();
                             }
                             let mut done = json!({"status":"done","command":command,"cues":count,"language":language});
                             for key in ["label", "compositionId"] {
@@ -1314,9 +1362,13 @@ impl pm_mcp::services::Speech for AgentSpeech {
         }
         // Reels read 1–4 words at a time: the pop style shows three unless
         // asked otherwise.
+        // The preset, given by name or as a style object's `preset`.
+        let preset = args["style"]
+            .as_str()
+            .or_else(|| args["style"]["preset"].as_str());
         let max_words = match args["maxWords"].as_u64() {
             Some(n) => n as usize,
-            None if args["style"] == "pop" => 3,
+            None if preset == Some("pop") => 3,
             None => 0,
         };
         let wording = captions_generate::Wording {

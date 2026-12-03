@@ -1073,6 +1073,36 @@ pub fn word_shifts(line: &LaidLine, states: &[WordState], stroke: f64) -> Vec<f6
         .collect()
 }
 
+/// Pop reveals a line word by word: the words shown so far sit where a line
+/// of just them would (centred, or against their aligned edge), so the first
+/// word pops in at the centre rather than where the whole line will put it.
+/// Words still to come keep their place after the shown ones.
+pub fn centre_shown_words(layout: &mut CaptionLayout, states: &[WordState], align: Align) {
+    let width = layout.width;
+    for line in &mut layout.lines {
+        let shown: Vec<&LaidWord> = line
+            .words
+            .iter()
+            .filter(|w| states.get(w.index).is_some_and(|s| s.alpha > 0.0))
+            .collect();
+        let (Some(first), Some(last)) = (shown.first(), shown.last()) else {
+            continue;
+        };
+        if shown.len() == line.words.len() {
+            continue;
+        }
+        let (left, right) = (first.x, last.x + last.width);
+        let shift = match align {
+            Align::Center => (width - (right - left)) / 2.0 - left,
+            Align::Left => -left,
+            Align::Right => width - right,
+        };
+        for word in &mut line.words {
+            word.x += shift;
+        }
+    }
+}
+
 /* ── frame ──────────────────────────────────────────────────────────────── */
 
 /// What a captions layer shows at a layer time (`frame` without the raster
@@ -1109,13 +1139,16 @@ pub fn caption_frame(
     let mut m = |text: &JsString, size: f64| {
         measure.spaced_width(&measure_content(&style, size), &text.to_string_lossy())
     };
-    let layout = layout_caption(cue, &style, &mut m, composition_width, true)?;
+    let mut layout = layout_caption(cue, &style, &mut m, composition_width, true)?;
     let animated = style.highlight || style.word_animation != WordAnimation::None;
     let states = if animated {
         word_states(&layout.words, &style, local)
     } else {
         Vec::new()
     };
+    if style.word_animation == WordAnimation::Pop {
+        centre_shown_words(&mut layout, &states, style.align);
+    }
     let block = place_block(
         layout.width,
         layout.height,
@@ -1267,5 +1300,50 @@ mod word_shift_tests {
                 .iter()
                 .all(|s| *s == 0.0)
         );
+    }
+
+    /// Pop: the first word of a three-word line pops in at the centre, the
+    /// shown words stay centred as the next ones arrive, and the full line
+    /// sits as laid out.
+    #[test]
+    fn pop_centres_the_words_shown_so_far() {
+        let word = |index: usize, x: f64, width: f64| LaidWord {
+            index,
+            text: JsString::from("WORD"),
+            x,
+            width,
+        };
+        let laid = || CaptionLayout {
+            size: 80.0,
+            line_height: 96.0,
+            lines: vec![LaidLine {
+                words: vec![word(0, 0.0, 200.0), word(1, 220.0, 400.0), word(2, 640.0, 100.0)],
+                width: 740.0,
+                y: 0.0,
+            }],
+            width: 740.0,
+            height: 96.0,
+            words: vec![],
+        };
+        let shown = |n: usize| -> Vec<WordState> {
+            (0..3)
+                .map(|i| WordState {
+                    alpha: if i < n { 1.0 } else { 0.0 },
+                    scale: 1.0,
+                    highlighted: false,
+                })
+                .collect()
+        };
+        let centre = |n: usize| {
+            let mut l = laid();
+            centre_shown_words(&mut l, &shown(n), Align::Center);
+            let w = &l.lines[0].words;
+            (w[0].x + w[n - 1].x + w[n - 1].width) / 2.0
+        };
+        assert_eq!(centre(1), 370.0, "the first word alone sits at the centre");
+        assert_eq!(centre(2), 370.0);
+        let mut full = laid();
+        centre_shown_words(&mut full, &shown(3), Align::Center);
+        assert_eq!(full, laid(), "the whole line keeps its layout");
     }
 }

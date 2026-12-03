@@ -18,7 +18,7 @@ use std::{
 };
 
 /// Bump when what a reading holds or how it is measured changes.
-const VERSION: u32 = 4;
+const VERSION: u32 = 7;
 const RATE: f64 = 16000.;
 /// At most this many stretches are read again per file.
 const MOST_HOLES: usize = 200;
@@ -235,6 +235,8 @@ pub fn reading(
     };
     p::same_word_joins(&mut retakes, &words, levels, &sound.quiet, &read);
     let cues = p::cues(&words);
+    // Who says each word (speaker separation on the file's own sound).
+    let speakers = pm_transcribe::speakers::speakers(&words, &pcm, RATE);
     let gaps: Vec<Value> = gaps
         .iter()
         .map(|g| {
@@ -253,7 +255,8 @@ pub fn reading(
         .collect();
     let value = json!({
         "room": room,
-        "words": words.iter().map(|w| json!([w.text.trim(), w.start, w.end])).collect::<Vec<_>>(),
+        "words": words.iter().zip(&speakers.per_word).map(|(w, s)| json!([w.text.trim(), w.start, w.end, s])).collect::<Vec<_>>(),
+        "speakers": {"count": speakers.count(), "levelsDb": speakers.levels_db, "talkSeconds": speakers.talk_seconds},
         "recoveredWords": recovered.len(),
         "wordsOnSound": on_sound,
         "gaps": gaps,
