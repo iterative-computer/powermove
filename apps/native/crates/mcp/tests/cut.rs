@@ -379,12 +379,17 @@ fn a_cut_whose_every_range_is_held_cuts_nothing() {
     let mut s = f.session();
     f.clip(&mut s, 0., 10.);
     let before = f.layer("clip");
-    let refused = s.call(
+    // Held is an outcome, not a failed call: the answer lists the range.
+    let held = s.call(
         "edit_video",
         json!({"operation":"cut","layerId":"clip","ranges":[[5.0, 6.0]]}),
     );
-    assert_eq!(refused["isError"], true, "{refused}");
-    assert!(refused.to_string().contains("Nothing was cut"), "{refused}");
+    assert_eq!(held["isError"], false, "{held}");
+    assert!(held.to_string().contains("Nothing was cut"), "{held}");
+    assert!(
+        held.to_string().contains("[5.0,6.0]") || held.to_string().contains("[5,6]"),
+        "{held}"
+    );
     assert_eq!(f.layer("clip"), before);
 }
 
@@ -697,4 +702,23 @@ fn transitions_take_dur_and_show_in_the_state() {
     let shown = &state["layers"][0]["transitions"]["in"];
     assert_eq!(shown["type"], "crossfade", "{state}");
     assert_eq!(shown["dur"], 0.5, "{state}");
+}
+
+/// A range to the media's own end, a few milliseconds past a clip that ends
+/// on a frame, cuts to the clip's end.
+#[test]
+fn a_range_past_the_clip_by_under_a_frame_ends_at_the_clip() {
+    let f = Fixture::new();
+    let mut s = f.session();
+    f.clip(&mut s, 0., 10.);
+    let r = ok(s.call(
+        "edit_video",
+        json!({"operation":"cut","layerId":"clip","ranges":[[9.0, 10.018]]}),
+    ));
+    assert_eq!(r["clip"]["removedSeconds"], 1.0, "{r}");
+    let far = s.call(
+        "edit_video",
+        json!({"operation":"cut","layerId":"clip","ranges":[[5.0, 9.5]]}),
+    );
+    assert_eq!(far["isError"], true, "{far}");
 }

@@ -60,6 +60,12 @@ struct Note {
     words: Option<String>,
     /// A person's own cut (the Transcript panel): nothing to review.
     kept: bool,
+    /// Cut exactly where asked, words or not.
+    exact: bool,
+    /// What one range removes when it holds pieces of several kinds (a
+    /// tighten join that takes an aside, a retake and a filler at once):
+    /// each with its own kind, reason and words.
+    parts: Vec<Value>,
 }
 fn notes(a: &Value) -> Result<Vec<Note>> {
     let ranges = a["ranges"].as_array().cloned().unwrap_or_default();
@@ -112,6 +118,18 @@ fn notes(a: &Value) -> Result<Vec<Note>> {
             check,
             words: n["words"].as_str().map(|w| w.trim().to_owned()),
             kept: n["kept"] == true,
+            exact: n["exact"] == true,
+            parts: n["parts"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|p| p["kind"].as_str().is_some_and(|k| KINDS.contains(&k)))
+                .map(|p| {
+                    json!({"kind": p["kind"], "reason": p["reason"].as_str().unwrap_or("").trim(),
+                        "words": p["words"].as_str().unwrap_or("").trim(),
+                        "check": if p["check"].is_string() { p["check"].clone() } else { Value::Null }})
+                })
+                .collect(),
         });
     }
     Ok(out)
@@ -123,7 +141,7 @@ pub(crate) fn taking(a: &Value) -> Vec<(f64, f64)> {
     notes(a)
         .unwrap_or_default()
         .into_iter()
-        .filter(|n| n.kind.as_deref().is_some_and(|k| k != "pause"))
+        .filter(|n| n.exact || n.kind.as_deref().is_some_and(|k| k != "pause"))
         .map(|n| n.range)
         .collect()
 }
@@ -210,16 +228,42 @@ pub(crate) fn describe_spans(a: &Value, spans: &[(f64, f64)], frame: f64, now: u
             } else {
                 given.join(" ")
             };
-            json!({
+            // Ranges joined into one span keep their own kinds and reasons.
+            let parts: Vec<Value> = mine
+                .iter()
+                .flat_map(|n| {
+                    if n.parts.is_empty() {
+                        vec![json!({"kind": n.kind.clone().unwrap_or_else(|| "other".into()),
+                            "reason": n.reason, "words": n.words.clone().unwrap_or_default(), "check": n.check})]
+                    } else {
+                        n.parts.clone()
+                    }
+                })
+                .collect();
+            let mixed = parts.len() > 1;
+            let reason = if mixed && parts.iter().any(|p| p["kind"] != parts[0]["kind"]) {
+                parts
+                    .iter()
+                    .map(|p| format!("{}: {}", p["kind"].as_str().unwrap_or(""), p["reason"].as_str().unwrap_or("")))
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            } else {
+                reasons.join("; ")
+            };
+            let mut record = json!({
                 "id": pm_kernel::new_id("cut"),
                 "kind": kind,
-                "reason": reasons.join("; "),
+                "reason": reason,
                 "words": words,
                 "check": mine.iter().find_map(|n| n.check.clone()),
                 "length": round6(sb - sa),
                 "at": now,
                 "state": if mine.iter().any(|n| n.kept) { json!("kept") } else { Value::Null },
-            })
+            });
+            if mixed {
+                record["parts"] = json!(parts);
+            }
+            record
         })
         .collect())
 }
@@ -298,6 +342,14 @@ pub fn list(p: &Value) -> Vec<Value> {
             let mut r = r.clone();
             let time = if r["edge"] == "in" { from_of(l) } else { end_of(l) };
             r["time"] = json!(round6(time));
+            // The media the join leaves out now, read from the pieces either
+            // side (a trim or slip since the cut moves it with them).
+            if let Some((s0, s1)) = join_source(p, l, r["edge"] == "in")
+                && s1 > s0 + EPS
+            {
+                r["source"] = json!([round6(s0), round6(s1)]);
+                r["length"] = json!(round6((s1 - s0) / rate_of(l)));
+            }
             r["layerId"] = l["id"].clone();
             r["layerName"] = l["name"].clone();
             r["mediaId"] = l["d"]["asset"].clone();
@@ -311,6 +363,41 @@ pub fn list(p: &Value) -> Vec<Value> {
             .total_cmp(&b["time"].as_f64().unwrap_or(0.))
     });
     out
+}
+
+/// The source seconds a join leaves out: from the end of the piece of the
+/// same media that ends where `l` begins (edge in) to `l`'s first frame, or
+/// from `l`'s last frame to the start of the piece that begins where it ends
+/// (edge out). None without such a neighbour.
+fn join_source(p: &Value, l: &Value, edge_in: bool) -> Option<(f64, f64)> {
+    let fps = p["fps"].as_f64().filter(|f| *f > 0.).unwrap_or(30.);
+    let half = 0.5 / fps;
+    let rate = rate_of(l);
+    let layers = p["layers"].as_array()?;
+    let same = |n: &&Value| {
+        n["id"] != l["id"] && n["type"] == l["type"] && n["d"]["asset"] == l["d"]["asset"]
+    };
+    if edge_in {
+        let at = from_of(l);
+        let n = layers
+            .iter()
+            .filter(same)
+            .find(|n| (end_of(n) - at).abs() <= half)?;
+        Some((
+            trim_of(n) + n["dur"].as_f64().unwrap_or(0.) * rate_of(n),
+            trim_of(l),
+        ))
+    } else {
+        let at = end_of(l);
+        let n = layers
+            .iter()
+            .filter(same)
+            .find(|n| (from_of(n) - at).abs() <= half)?;
+        Some((
+            trim_of(l) + l["dur"].as_f64().unwrap_or(0.) * rate,
+            trim_of(n),
+        ))
+    }
 }
 
 fn protected(l: &Value, layers: &[Value], seen: &mut HashSet<String>) -> bool {
@@ -807,11 +894,26 @@ pub(crate) fn record(p: &Value, a: &Value, fps: f64, now: u64) -> Result<(Value,
             l["cuts"] = json!([]);
         }
         let cuts = l["cuts"].as_array_mut().unwrap();
+        // A record of this join already (the same media left out, or a part
+        // of it before the cut was revised) is the one updated: one join,
+        // one record.
         let same = |r: &Value| {
             r["edge"] == "in"
-                && r["source"][0].as_f64().is_some_and(|x| (x - source.0).abs() < SAME)
-                && r["source"][1].as_f64().is_some_and(|x| (x - source.1).abs() < SAME)
+                && r["source"][0].as_f64().is_some_and(|x| x < source.1 - SAME)
+                && r["source"][1].as_f64().is_some_and(|x| x > source.0 + SAME)
         };
+        if let Some(first) = cuts.iter().position(same) {
+            let mut k = first + 1;
+            while k < cuts.len() {
+                if same(&cuts[k]) {
+                    cuts.remove(k);
+                } else {
+                    k += 1;
+                }
+            }
+            cuts[first]["source"] = json!([source.0, source.1]);
+            cuts[first]["length"] = json!(round6((source.1 - source.0) / rate));
+        }
         let record = match cuts.iter_mut().find(|r| same(r)) {
             Some(r) => r,
             None => {

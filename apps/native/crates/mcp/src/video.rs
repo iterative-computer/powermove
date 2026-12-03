@@ -357,42 +357,50 @@ pub fn plan(
                 l["from"] = json!(at);
             }
             "trim" => {
-                let frame = 1. / fps;
+                let (asked_start, mut asked_stop) = (n(a, "start", 0.)?, n(a, "end", 0.)?);
+                // Under a frame past the composition's end is its end
+                // (a duration read from the media rounds differently, w221).
+                if asked_stop > comp_dur && asked_stop - comp_dur < 1. / fps {
+                    asked_stop = comp_dur;
+                }
+                // Past what the media holds (a container a frame or two
+                // longer than its picture or sound, or a start before the
+                // media's first frame): the edge stops at the media's end or
+                // start, and the answer says so. A trim to the length the
+                // media reports never fails.
                 let asset = d["asset"].as_str().unwrap_or("");
-                let mut start = n(a, "start", 0.)?;
-                let mut stop = n(a, "end", 0.)?;
-                // Less than a frame past the composition's end or the
-                // media's ends is that end (a duration read from the media
-                // and the clip's rounded end differ by a fraction of a
-                // frame, PM-769): clamped, not refused.
-                if stop > comp_dur && stop - comp_dur < frame {
-                    stop = comp_dur;
-                }
-                if rate > 0. {
-                    let first = from - trim / rate;
-                    if start < first && first - start < frame {
-                        start = first;
+                let first = from - trim / rate;
+                let start = if asked_start < from {
+                    asked_start.max(first)
+                } else {
+                    asked_start
+                };
+                let last = source_dur(asset).map(|dur| from + (dur - trim) / rate);
+                let stop = match last {
+                    Some(last) if asked_stop > end => asked_stop.min(last.max(end)),
+                    None if asked_stop > end => {
+                        return Err(Error::invalid("Trim exceeds available source handles."));
                     }
-                    if let Some(last) = source_dur(asset).map(|d| from + (d - trim) / rate)
-                        && stop > last
-                        && stop - last < frame
-                    {
-                        stop = last;
-                    }
-                }
-                if stop > comp_dur + 1e-9 || stop - start < frame - 1e-6 {
+                    _ => asked_stop,
+                };
+                if asked_stop > comp_dur + 1e-6 || stop - start < 1. / fps - 1e-6 {
                     return Err(Error::invalid(
                         "Trim must retain at least one frame inside the composition.",
                     ));
                 }
                 let offset = start - from;
-                let source_in = trim + offset * rate;
-                if source_in < -1e-6
-                    || (start < from || stop > end)
-                        && source_dur(asset)
-                            .is_none_or(|d| source_in + (stop - start) * rate > d + 1e-6)
-                {
-                    return Err(Error::invalid("Trim exceeds available source handles."));
+                let source_in = (trim + offset * rate).max(0.);
+                if start > asked_start + 1e-6 || stop < asked_stop - 1e-6 {
+                    clip["note"] = json!(format!(
+                        "The media holds {:.3}–{:.3} s here, so the clip runs {:.3}–{:.3} s (asked {:.3}–{:.3} s).",
+                        first.max(0.),
+                        last.unwrap_or(end),
+                        start,
+                        stop,
+                        asked_start,
+                        asked_stop
+                    ));
+                    clip["clamped"] = json!(true);
                 }
                 keys(&mut l, |k| {
                     k["t"] = json!(k["t"].as_f64().unwrap_or(0.) - offset)
@@ -575,6 +583,9 @@ pub fn plan(
                         Origin::Mcp,
                     )
                     .map_err(Error::kernel)?;
+                if let Some(end) = crate::strips::follow_content(p, &mut scratch)? {
+                    clip["compositionDuration"] = json!(round3(end));
+                }
                 next = json_value(&pm_model::canonical::realize_project(
                     scratch.snapshot().document.to_value().unwrap(),
                 ));
@@ -647,10 +658,9 @@ pub fn cut_spans(
                 "Each range needs start < end; got [{a}, {b}]."
             )));
         }
-        // Less than a frame past either end is the same end, as rounding
-        // leaves it (a composition's 337.905 against a clip ending at
-        // 337.90457): clamped, not refused.
-        if a < from - frame || b > end + frame || a >= end || b <= from {
+        // Past the clip by under a frame (a range to the media's own end
+        // when the clip ends on a frame) is the clip's edge.
+        if a < from - frame - EPS || b > end + frame + EPS {
             return Err(Error::invalid(format!(
                 "Range [{a}, {b}] is outside the clip, which plays from {from} to {end} s in the composition. Give composition-time ranges inside it."
             )));
@@ -1194,6 +1204,12 @@ fn cut(p: &Value, index: usize, a: &Value, fps: f64, comp_dur: f64) -> Result<Pl
             )
             .map_err(Error::kernel)?;
     }
+    // A composition that ended with its content keeps ending with it.
+    let followed = if shorter {
+        None
+    } else {
+        crate::strips::follow_content(p, &mut scratch)?
+    };
     let next = realize(&scratch);
     let ids = |kept: &[Piece]| {
         kept.iter()
@@ -1212,7 +1228,7 @@ fn cut(p: &Value, index: usize, a: &Value, fps: f64, comp_dur: f64) -> Result<Pl
         "removedSeconds": round3(removed),
         "wordsChecked": words.len(),
         "movedOffWords": moved,
-        "compositionDuration": round3(if shorter { dur } else { comp_dur }),
+        "compositionDuration": round3(followed.unwrap_or(if shorter { dur } else { comp_dur })),
         "cutIds": described.iter().map(|r| r["id"].clone()).collect::<Vec<_>>(),
     });
     if let Some((partner, kept)) = cut_layers.get(1) {

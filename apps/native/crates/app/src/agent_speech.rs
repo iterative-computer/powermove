@@ -749,8 +749,9 @@ impl AgentSpeech {
             fps,
             pcm: Some(&pcm),
         };
-        let (mut kept, mut snapped, mut held, mut tight) = (vec![], vec![], vec![], vec![]);
-        for r in args["ranges"].as_array().into_iter().flatten() {
+        let (mut kept, mut snapped, mut held, mut tight, mut edges) =
+            (vec![], vec![], vec![], vec![], vec![]);
+        for (i, r) in args["ranges"].as_array().into_iter().flatten().enumerate() {
             let Some(r) = r.as_array() else { continue };
             let at = r.len().saturating_sub(2);
             let (Some(a), Some(b)) = (
@@ -760,6 +761,18 @@ impl AgentSpeech {
                 continue;
             };
             let mut range = [a, b];
+            // An exact range is cut where asked; the level at each edge
+            // says what the agent chose to cut through.
+            if args["exact"] == true || args["notes"][i]["exact"] == true {
+                for (side, at) in [("start", a), ("end", b)] {
+                    let s = clip.source(at);
+                    edges.push(json!({"range":[round(a), round(b)],"edge":side,"at":round(at),
+                        "db":(sound.levels.db_at_time(s) * 10.).round() / 10.,"quiet":gate.quiet_at(s),
+                        "sounding":gate.sounding(s)}));
+                }
+                kept.push(json!([a, b]));
+                continue;
+            }
             let mut hold = None;
             for (side, edge) in [("start", 0), ("end", 1)] {
                 match p::place_edge(&gate, range[edge], edge == 0) {
@@ -803,7 +816,9 @@ impl AgentSpeech {
                 kept.push(json!([range[0], range[1]]));
             }
         }
-        Some(json!({"ranges": kept, "snapped": snapped, "held": held, "tight": tight}))
+        Some(
+            json!({"ranges": kept, "snapped": snapped, "held": held, "tight": tight, "edges": edges}),
+        )
     }
 }
 /// A join the cut gate put at the lowest point between words said in one

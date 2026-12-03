@@ -233,15 +233,6 @@ pub fn overview(registry: &Registry) -> String {
         if trimmed.contains(": NotYetBuilt<") {
             continue;
         }
-        // pm.skills is taught by every agent's shared instructions (their
-        // one-line skills index), so the overview leaves it out.
-        if namespace == "skills" && !trimmed.starts_with("namespace ") && !trimmed.starts_with("const ") {
-            continue;
-        }
-        if trimmed == "namespace skills {" {
-            namespace = "skills".into();
-            continue;
-        }
         if let Some(name) = trimmed
             .strip_prefix("namespace ")
             .and_then(|r| r.strip_suffix(" {"))
@@ -402,12 +393,61 @@ pub fn topic(registry: &Registry, name: &str) -> Result<String, String> {
         .into_iter()
         .find(|(n, _)| *n == name)
         .map(|(_, body)| body.to_owned())
+        .or_else(|| member(name.strip_prefix("pm.").unwrap_or(name)))
         .ok_or_else(|| {
             format!(
-                "No topic \"{name}\". Topics: overview, all, {}, effect:<id>, transition:<id>.",
+                "No topic \"{name}\". Topics: overview, all, {}, effect:<id>, transition:<id>, or any pm namespace, function or type by name (skills, review, cuts, TightenOptions).",
                 topics().join(", ")
             )
         })
+}
+
+/// A namespace, function or type declared in api.d.ts, by name ("skills",
+/// "review", "timeline.tighten", "TightenOptions"): its declaration with the
+/// doc comment above it.
+fn member(name: &str) -> Option<String> {
+    let last = name.rsplit('.').next().filter(|n| !n.is_empty())?;
+    let lines: Vec<&str> = API_DTS.lines().collect();
+    let starts = |t: &str| {
+        t.strip_prefix("namespace ")
+            .or_else(|| t.strip_prefix("function "))
+            .or_else(|| t.strip_prefix("interface "))
+            .or_else(|| t.strip_prefix("type "))
+            .or_else(|| t.strip_prefix("const "))
+            .is_some_and(|r| {
+                r.starts_with(last) && r[last.len()..].starts_with([' ', '(', '<', ':', '{', '='])
+            })
+    };
+    let mut out = vec![];
+    for (i, line) in lines.iter().enumerate() {
+        if !starts(line.trim()) {
+            continue;
+        }
+        // The doc comment right above.
+        let mut top = i;
+        while top > 0 && {
+            let t = lines[top - 1].trim();
+            t.starts_with("/**")
+                || t.starts_with('*')
+                || t.starts_with("//") && !t.starts_with("// #topic")
+        } {
+            top -= 1;
+        }
+        // A namespace or an interface runs to its closing brace.
+        let mut end = i;
+        if line.trim_end().ends_with('{') {
+            let indent = line.len() - line.trim_start().len();
+            while end + 1 < lines.len() {
+                end += 1;
+                let l = lines[end];
+                if l.trim_start().starts_with('}') && l.len() - l.trim_start().len() == indent {
+                    break;
+                }
+            }
+        }
+        out.push(lines[top..=end].join("\n"));
+    }
+    (!out.is_empty()).then(|| out.join("\n\n"))
 }
 
 /// Every named topic.

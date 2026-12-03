@@ -260,7 +260,9 @@ fn video_rejects_unsafe_edits_without_partial_work() {
     f.seed_video(&mut s);
     for args in [
         json!({"operation":"split","layerId":"clip","at":2}),
-        json!({"operation":"trim","layerId":"clip","start":0,"end":8}),
+        // Past the media a trim stops at its edge with a note (PM-769);
+        // past the composition it is refused.
+        json!({"operation":"trim","layerId":"clip","start":1,"end":999}),
         json!({"operation":"speed","layerId":"clip","speed":2}),
         json!({"operation":"slip","layerId":"clip","sourceIn":29}),
         // A fade on a clip's own sound still needs separated audio; its

@@ -85,6 +85,13 @@ impl Levels {
     pub fn index(&self, t: f64) -> usize {
         ((t / self.step).floor().max(0.) as usize).min(self.rms.len().saturating_sub(1))
     }
+    /// The level at time `t`, dBFS RMS.
+    pub fn db_at_time(&self, t: f64) -> f64 {
+        if self.rms.is_empty() {
+            return -100.;
+        }
+        self.db_at(self.index(t))
+    }
     fn db_at(&self, i: usize) -> f64 {
         db(f64::from(self.rms[i]))
     }
@@ -258,9 +265,63 @@ fn timeline(words: &[Word]) -> Vec<usize> {
 /// quarter second or more of quiet at a word's start, or after its sound
 /// began, is a wait the timing covers, not the word: some models time each
 /// word up to the next one's start, which hides the pause (and any filler)
-/// after it. A word quiet throughout keeps its times. Returns the words and
-/// how many moved.
+/// after it. A word quiet throughout keeps its times. A word timed late or
+/// short (its sound starts up to `REACH_SOUND` before its start, or runs on
+/// past its end, unbroken) takes that sound, up to the next word either
+/// side: so the read, the cut and the gate all see one set of word edges on
+/// the measured sound. Returns the words and how many moved.
 pub fn on_sound(words: &[Word], levels: &Levels, quiet: &[bool]) -> (Vec<Word>, usize) {
+    let (mut out, mut moved) = brought_in(words, levels, quiet);
+    if levels.rms.is_empty() || quiet.is_empty() {
+        return (out, moved);
+    }
+    let step = levels.step;
+    let order = timeline(&out);
+    let quiet_at = |t: f64| {
+        let i = ((t / step).floor().max(0.) as usize).min(quiet.len() - 1);
+        quiet[i]
+    };
+    for (k, &i) in order.iter().enumerate() {
+        let before = k.checked_sub(1).map(|j| out[order[j]].end);
+        let after = order.get(k + 1).map(|&j| out[j].start);
+        let w = out[i].clone();
+        let mut start = w.start;
+        // Back from the start through unbroken sound to the quiet before it.
+        if !quiet_at(w.start + step / 2.) {
+            let floor = before.unwrap_or(0.).max(w.start - REACH_SOUND);
+            let mut t = w.start;
+            while t - step >= floor - 1e-9 && !quiet_at(t - step / 2.) {
+                t -= step;
+            }
+            if quiet_at(t - step / 2.) && t < w.start - 1e-9 {
+                start = t;
+            }
+        }
+        let mut end = w.end;
+        if !quiet_at(w.end - step / 2.) {
+            let ceiling = after.unwrap_or(levels.duration()).min(w.end + REACH_SOUND);
+            let mut t = w.end;
+            while t + step <= ceiling + 1e-9 && !quiet_at(t + step / 2.) {
+                t += step;
+            }
+            if quiet_at(t + step / 2.) && t > w.end + 1e-9 {
+                end = t;
+            }
+        }
+        if start != w.start || end != w.end {
+            if out[i] == words[i] {
+                moved += 1;
+            }
+            out[i].start = r3(start);
+            out[i].end = r3(end);
+        }
+    }
+    (out, moved)
+}
+/// How far a word's start or end reaches out to sound its timing missed.
+pub const REACH_SOUND: f64 = 0.15;
+/// `on_sound`'s first half: quiet at a word's edges taken off it.
+fn brought_in(words: &[Word], levels: &Levels, quiet: &[bool]) -> (Vec<Word>, usize) {
     const EDGE_QUIET: f64 = 0.25;
     const MIN_WORD: f64 = 0.05;
     let step = levels.step;
@@ -570,7 +631,16 @@ pub struct Retake {
     pub kind: &'static str,
     pub phrase: String,
     pub deliveries: Vec<Delivery>,
+    /// "high": said again where the first saying broke off; "low": the
+    /// first saying finished its sentence (or ran on several words) before
+    /// the phrase came back, which is as often a clarification or emphasis
+    /// as a retake. A low one is a repeat, possibly deliberate: listen
+    /// before cutting.
+    pub confidence: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<&'static str>,
 }
+const POSSIBLY_DELIBERATE: &str = "repeat (possibly deliberate): the first saying finished its sentence before the phrase came back, as a clarification or emphasis does. Listen before cutting.";
 /// Restarts as retake groups: each saying with its words and level. A
 /// first saying runs to where the next begins (what a cut of it takes);
 /// a third saying of the same phrase joins the group.
@@ -623,12 +693,25 @@ pub fn retakes(words: &[Word], levels: &Levels) -> Vec<Retake> {
             *last = r.next;
             continue;
         }
-        let kind = if r.length == 1 { "stumble" } else { "restart" };
+        let first = delivery(r.at, r.next);
+        // The first saying ran on and closed a sentence before the phrase
+        // came back: maybe a clarification, not a retake.
+        let ran_on = r.next - (r.at + r.length) > 3
+            || order[r.at..r.next].iter().any(|&i| closes(&words[i].text));
+        let kind = if ran_on {
+            "repeat"
+        } else if r.length == 1 {
+            "stumble"
+        } else {
+            "restart"
+        };
         groups.push((
             Retake {
                 kind,
                 phrase: text(r.at, r.at + r.length),
-                deliveries: vec![delivery(r.at, r.next), second],
+                deliveries: vec![first, second],
+                confidence: if ran_on { "low" } else { "high" },
+                note: ran_on.then_some(POSSIBLY_DELIBERATE),
             },
             r.next,
         ));
@@ -654,6 +737,8 @@ pub fn retakes(words: &[Word], levels: &Levels) -> Vec<Retake> {
                         kind: "repeat",
                         phrase: a.text.trim().to_owned(),
                         deliveries: vec![delivery(k, k + 1), delivery(k + 1, k + 2)],
+                        confidence: "high",
+                        note: None,
                     },
                     k + 1,
                 ));
@@ -663,6 +748,12 @@ pub fn retakes(words: &[Word], levels: &Levels) -> Vec<Retake> {
     let mut out: Vec<Retake> = groups.into_iter().map(|(g, _)| g).collect();
     out.sort_by(|a, b| a.deliveries[0].start.total_cmp(&b.deliveries[0].start));
     out
+}
+/// A word that ends a sentence ("kitchen.", "right?"); trailing off
+/// ("started...") does not.
+fn closes(text: &str) -> bool {
+    let t = text.trim().trim_end_matches(['"', '\'', '”', '’', ')']);
+    t.ends_with(['.', '?', '!']) && !t.ends_with("..")
 }
 /// Words a speaker says when they abandon a take.
 const CUES: &[&str] = &[
@@ -1151,16 +1242,22 @@ pub fn place_edge(clip: &Clip, at: f64, out: bool) -> Placed {
     // looked for near where the cut was asked).
     let mut zones = vec![(s - DIP_REACH, s + DIP_REACH)];
     let mut named = None;
+    // Never into the word the cut keeps, by its timing (aligned to the
+    // sound): where a piece ends, not before the kept word's end; where one
+    // begins, not past the kept word's start. A word's quiet onset (an "s")
+    // is the lowest point between two words, and cutting it clips the word.
+    let mut keep = (f64::NEG_INFINITY, f64::INFINITY);
     if let Some((a, b)) = clip.touching(s)
         && ((a + b) / 2. - s).abs() <= DIP_REACH + 1e-6
     {
         zones.push((a - DIP_REACH, b + DIP_REACH));
         named = clip.junction(s).map(|(_, words)| format!("between {words}"));
+        keep = if out { (a, f64::INFINITY) } else { (f64::NEG_INFINITY, b) };
     }
     let (s_from, s_end) = ((clip.source)(clip.from), (clip.source)(clip.end));
     let zones: Vec<(f64, f64)> = zones
         .into_iter()
-        .map(|(a, b)| (a.max(s_from).max(half), b.min(s_end)))
+        .map(|(a, b)| (a.max(s_from).max(half).max(keep.0), b.min(s_end).min(keep.1)))
         .filter(|(a, b)| a < b)
         .collect();
     if let Some((t, dip, below)) = deepest_dip(clip, &zones, &frames, out)
