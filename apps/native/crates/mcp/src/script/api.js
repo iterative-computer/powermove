@@ -1838,6 +1838,9 @@
     // The narrowest word cut (s): a tiny word's timing is not its sound.
     const MIN_WORD_CUT = 0.08;
     // Words that can go with a filler said in one breath with them.
+    // Speaking-level sound in a gap under this (seconds, all told) is a blip,
+    // not words the transcript missed.
+    const BLIP_SOUND = 0.2;
     const DISPOSABLE = new Set(["and", "but", "so", "or", "like", "um", "uh", "er", "erm", "ah", "well"]);
     // A held edge's exact-cut option needs its lowest point this far (dB)
     // under the speech either side.
@@ -2319,7 +2322,15 @@
         // A gap the dialogue read hears speaking-level sound in (words the
         // transcript missed, a laugh) is never trimmed as a pause, however
         // short: it goes to review.
-        if (!asked && gap >= deadAir && voiced >= 0.05) {
+        // A blip under BLIP_SOUND (a "mm", a lip smack) in a long gap is no
+        // missed word: the gap is trimmed, and its reason says what it held
+        // (w233: a 1.7 s pause holding 0.11 s of voicing stayed in a reel).
+        if (!asked && gap >= deadAir && voiced >= 0.05 && voiced < BLIP_SOUND) {
+          plan.push({
+            asked: false, kind: "pause", reason: `${sec(gap)} s of dead air holding ${voiced.toFixed(2)} s of sound no word explains (a breath or a "mm")`, words: null, text: "", L, R, leave,
+            parts: null, exact: !!o.exact, a: lo + leave / 2, b: hi - leave / 2, spanA: [lo, hi], spanB: [lo, hi],
+          });
+        } else if (!asked && gap >= deadAir && voiced >= 0.05) {
           review.push({ kind: "pause", reason: "", words: [L.i, L.i], text: "", why: `The ${sec(gap)} s gap after "${L.text}" holds ${voiced.toFixed(2)} s of sound at speaking level that no word explains: words the transcript missed, or a laugh. Listen; cut it by time (pm.timeline.cut) or name it in pauses if it should go.`, edges: [] });
         } else if (asked ? gap > leave + 0.02 : gap >= deadAir) {
           plan.push({

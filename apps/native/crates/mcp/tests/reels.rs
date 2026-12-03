@@ -1235,6 +1235,19 @@ fn a_gap_holding_unexplained_speech_is_not_trimmed() {
     assert!(r["review"].as_array().unwrap().iter().any(|x| x["why"].as_str().unwrap().contains("no word explains")), "{r}");
 }
 
+/// w233: a gap whose only sound is a blip (0.1 s of a "mm") is dead air all
+/// the same: trimmed, with what it held in the reason.
+#[test]
+fn a_gap_holding_only_a_blip_is_trimmed() {
+    let (words, heard) = rough();
+    let f = measured(heard);
+    let gaps = json!([{"afterWord": 7, "beforeWord": 8, "start": 5.3, "end": 6.5, "quiet": false, "sound": [[5.6, 5.7]]}]);
+    f.host.lock().unwrap().speech = Some(Arc::new(Dialogue { transcript: words.clone(), read: words.clone(), gaps }));
+    let r = f.script(&json!([]), "return await pm.timeline.tighten(pm.ids.layer(\"clip\"), {});");
+    let trimmed = ranges(&r).into_iter().find(|c| c["before"].as_str().is_some_and(|b| b.ends_with("really")));
+    assert!(trimmed.is_some_and(|c| c["reason"].as_str().unwrap().contains("no word explains")), "{r}");
+}
+
 /// minPiece: a piece shorter than it, left between a pause trim and a word
 /// cut, keeps the pause beside it instead (folded), so no fragment plays
 /// alone; minPiece: false leaves both cuts.
