@@ -163,43 +163,46 @@ fn mcp_recovery_can_be_accepted_or_declined_with_a_project_bound_ticket() {
 /// including after a turn left work to recover.
 #[test]
 fn each_connection_saves_the_project_it_opened() {
-  for attached in [true, false] {
-    let root = std::env::temp_dir().join(pm_kernel::new_id("mcp-turn-saves"));
-    let (automation, actor) = host(&root, attached);
-    let mut session = McpSession::new(automation.clone());
-    let id = create_edited(&mut session);
-    drop(session);
-    // A host that went down mid-session: the next open recovers the work,
-    // and the recovered project carries a path while it stays a library
-    // project (w221: every save after that failed with a Storage error).
-    stop(automation, actor, false);
-    let (automation, actor) = host(&root, attached);
-    let mut recovered = false;
-    for turn in 0..4 {
+    for attached in [true, false] {
+        let root = std::env::temp_dir().join(pm_kernel::new_id("mcp-turn-saves"));
+        let (automation, actor) = host(&root, attached);
         let mut session = McpSession::new(automation.clone());
-        let opened = session
-            .dispatch("open_project", &json!({"projectId":id}))
-            .unwrap();
-        if opened["recoveryRequired"] == true {
-            recovered = true;
-            let args = json!({"projectId":id,"recovery":{"ticket":opened["ticket"],"decision":"recover"}});
-            session.dispatch("open_project", &args).unwrap();
-        }
-        session
-            .dispatch("start_session", &json!({"prompt":"turn","access":"project"}))
-            .unwrap();
-        session.dispatch("apply_commands", &json!({"commands":[{"type":"add_layer","id":format!("turn{turn}"),"layerType":"solid","name":"Turn"}]})).unwrap();
-        let saved = session.dispatch("save_project", &json!({}));
-        let saved = saved.unwrap_or_else(|e| panic!("turn {turn}: {e:?}"));
-        let path = std::path::PathBuf::from(saved["path"].as_str().unwrap());
-        assert!(path.is_file(), "turn {turn}: {saved}");
-        session
-            .dispatch("finish_session", &json!({"commit":true}))
-            .unwrap();
+        let id = create_edited(&mut session);
         drop(session);
+        // A host that went down mid-session: the next open recovers the work,
+        // and the recovered project carries a path while it stays a library
+        // project (w221: every save after that failed with a Storage error).
+        stop(automation, actor, false);
+        let (automation, actor) = host(&root, attached);
+        let mut recovered = false;
+        for turn in 0..4 {
+            let mut session = McpSession::new(automation.clone());
+            let opened = session
+                .dispatch("open_project", &json!({"projectId":id}))
+                .unwrap();
+            if opened["recoveryRequired"] == true {
+                recovered = true;
+                let args = json!({"projectId":id,"recovery":{"ticket":opened["ticket"],"decision":"recover"}});
+                session.dispatch("open_project", &args).unwrap();
+            }
+            session
+                .dispatch(
+                    "start_session",
+                    &json!({"prompt":"turn","access":"project"}),
+                )
+                .unwrap();
+            session.dispatch("apply_commands", &json!({"commands":[{"type":"add_layer","id":format!("turn{turn}"),"layerType":"solid","name":"Turn"}]})).unwrap();
+            let saved = session.dispatch("save_project", &json!({}));
+            let saved = saved.unwrap_or_else(|e| panic!("turn {turn}: {e:?}"));
+            let path = std::path::PathBuf::from(saved["path"].as_str().unwrap());
+            assert!(path.is_file(), "turn {turn}: {saved}");
+            session
+                .dispatch("finish_session", &json!({"commit":true}))
+                .unwrap();
+            drop(session);
+        }
+        assert!(recovered, "the unclean stop left work to recover");
+        stop(automation, actor, true);
+        std::fs::remove_dir_all(root).unwrap();
     }
-    assert!(recovered, "the unclean stop left work to recover");
-    stop(automation, actor, true);
-    std::fs::remove_dir_all(root).unwrap();
-  }
 }

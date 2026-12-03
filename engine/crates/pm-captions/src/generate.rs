@@ -160,7 +160,12 @@ pub fn replace_words(words: &[CaptionWord], replace: &[(String, String)]) -> Vec
     }
     let rules: Vec<(Vec<String>, &str)> = replace
         .iter()
-        .map(|(from, to)| (from.split_whitespace().map(bare).collect::<Vec<_>>(), to.as_str()))
+        .map(|(from, to)| {
+            (
+                from.split_whitespace().map(bare).collect::<Vec<_>>(),
+                to.as_str(),
+            )
+        })
         .filter(|(from, _)| !from.is_empty() && from.iter().all(|w| !w.is_empty()))
         .collect();
     let mut out = Vec::with_capacity(words.len());
@@ -173,7 +178,11 @@ pub fn replace_words(words: &[CaptionWord], replace: &[(String, String)]) -> Vec
                 let last = &words[i + n - 1].text;
                 let lead: String = first.chars().take_while(|c| !c.is_alphanumeric()).collect();
                 let trail: String = {
-                    let mut t: Vec<char> = last.chars().rev().take_while(|c| !c.is_alphanumeric()).collect();
+                    let mut t: Vec<char> = last
+                        .chars()
+                        .rev()
+                        .take_while(|c| !c.is_alphanumeric())
+                        .collect();
                     t.reverse();
                     t.into_iter().collect()
                 };
@@ -350,7 +359,10 @@ mod tests {
         };
         let cues = segment_words(&words, options, &mut ids());
         let texts: Vec<&str> = cues.iter().map(|c| c.text.as_str()).collect();
-        assert!(cues.iter().all(|c| c.words.as_ref().unwrap().len() <= 3), "{texts:?}");
+        assert!(
+            cues.iter().all(|c| c.words.as_ref().unwrap().len() <= 3),
+            "{texts:?}"
+        );
         assert_eq!(texts[0], "The most important");
         assert_eq!(texts[1], "thing,", "a clause mark ends the cue");
         let all: Vec<_> = cues.iter().flat_map(|c| c.words.clone().unwrap()).collect();
@@ -358,10 +370,19 @@ mod tests {
     }
     #[test]
     fn misheard_words_and_phrases_are_replaced_keeping_their_times() {
-        let words = [w("I", 0., 0.1), w("used", 0.1, 0.3), w("power", 0.3, 0.6), w("move,", 0.6, 0.9), w("Chiki.", 1.0, 1.4)];
+        let words = [
+            w("I", 0., 0.1),
+            w("used", 0.1, 0.3),
+            w("power", 0.3, 0.6),
+            w("move,", 0.6, 0.9),
+            w("Chiki.", 1.0, 1.4),
+        ];
         let fixed = replace_words(
             &words,
-            &[("power move".into(), "Powermove".into()), ("chiki".into(), "Chike".into())],
+            &[
+                ("power move".into(), "Powermove".into()),
+                ("chiki".into(), "Chike".into()),
+            ],
         );
         let texts: Vec<_> = fixed.iter().map(|w| w.text.as_str()).collect();
         assert_eq!(texts, ["I", "used", "Powermove,", "Chike."]);

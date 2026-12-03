@@ -345,7 +345,14 @@ impl Controller {
         let job = cx.background_executor().spawn(async move {
             let progress: Arc<dyn Fn(f64) + Send + Sync> =
                 Arc::new(move |p| row.progress((p * total as f64) as u64, total));
-            generate(&published, &targets, &profile, &cancel, progress, &Wording::default())
+            generate(
+                &published,
+                &targets,
+                &profile,
+                &cancel,
+                progress,
+                &Wording::default(),
+            )
         });
         cx.spawn(async move |this, cx| {
             let result = job.await;

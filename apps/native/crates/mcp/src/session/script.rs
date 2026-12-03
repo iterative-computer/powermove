@@ -2258,9 +2258,20 @@ mod tests {
         );
         assert_eq!(ran["isError"], false, "{ran}");
         let v = &result(&ran)["value"];
-        let names: Vec<&str> = v["names"].as_array().unwrap().iter().map(|n| n.as_str().unwrap()).collect();
-        assert!(names.contains(&"Reel 1") && names.contains(&"Reel 2"), "{v}");
-        assert_eq!(v["project"], v["before"], "the open composition keeps its name: {v}");
+        let names: Vec<&str> = v["names"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|n| n.as_str().unwrap())
+            .collect();
+        assert!(
+            names.contains(&"Reel 1") && names.contains(&"Reel 2"),
+            "{v}"
+        );
+        assert_eq!(
+            v["project"], v["before"],
+            "the open composition keeps its name: {v}"
+        );
         let after = v["after"].as_array().unwrap();
         assert!(after.contains(&v["a"]) && !after.contains(&v["b"]), "{v}");
         let last = session.call(

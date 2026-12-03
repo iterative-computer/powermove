@@ -1226,11 +1226,19 @@ mod word_shift_tests {
         };
         // 20 px spaces between words 200, 400 and 100 px wide.
         let line = LaidLine {
-            words: vec![word(0, 0.0, 200.0), word(1, 220.0, 400.0), word(2, 640.0, 100.0)],
+            words: vec![
+                word(0, 0.0, 200.0),
+                word(1, 220.0, 400.0),
+                word(2, 640.0, 100.0),
+            ],
             width: 740.0,
             y: 0.0,
         };
-        let still = |scale: f64| WordState { alpha: 1.0, scale, highlighted: false };
+        let still = |scale: f64| WordState {
+            alpha: 1.0,
+            scale,
+            highlighted: false,
+        };
         let stroke = 7.0;
         let states = [still(1.0), still(1.16), still(1.0)];
         let shifts = word_shifts(&line, &states, stroke);
@@ -1249,7 +1257,15 @@ mod word_shift_tests {
         }
         assert_eq!(shifts[1], 0.0, "the grown word stays where it was");
         // Nothing scaled: nothing moves; a word still popping in (below 100%) pulls nothing in.
-        assert!(word_shifts(&line, &[still(1.0); 3], stroke).iter().all(|s| *s == 0.0));
-        assert!(word_shifts(&line, &[still(0.8), still(1.0), still(1.0)], stroke).iter().all(|s| *s == 0.0));
+        assert!(
+            word_shifts(&line, &[still(1.0); 3], stroke)
+                .iter()
+                .all(|s| *s == 0.0)
+        );
+        assert!(
+            word_shifts(&line, &[still(0.8), still(1.0), still(1.0)], stroke)
+                .iter()
+                .all(|s| *s == 0.0)
+        );
     }
 }

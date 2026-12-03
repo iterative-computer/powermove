@@ -209,7 +209,10 @@ fn sub_frame_overshoot_at_the_ends_is_clamped_for_cut_and_trim() {
         json!({"operation":"trim","layerId":"clip","start":9.9998,"end":18.0003}),
     ));
     let (from, dur, _) = timing(&f.layer("clip"));
-    assert!((from - 10.).abs() < 1e-9 && (dur - 8.).abs() < 1e-9, "{from} {dur}");
+    assert!(
+        (from - 10.).abs() < 1e-9 && (dur - 8.).abs() < 1e-9,
+        "{from} {dur}"
+    );
     // A whole frame past is still refused.
     let refused = s.call(
         "edit_video",

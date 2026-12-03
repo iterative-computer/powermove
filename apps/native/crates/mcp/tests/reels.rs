@@ -595,8 +595,19 @@ fn reels_make_builds_one_named_composition_per_range_and_reports_its_cuts() {
     assert_eq!(reels[1]["name"], "Reel 2");
     let comps = r["comps"].as_array().unwrap();
     for reel in reels {
-        let comp = comps.iter().find(|c| c["id"] == reel["composition"]).unwrap();
-        assert_eq!((comp["name"].clone(), comp["width"].clone(), comp["height"].clone()), (reel["name"].clone(), json!(1080), json!(1920)), "{r}");
+        let comp = comps
+            .iter()
+            .find(|c| c["id"] == reel["composition"])
+            .unwrap();
+        assert_eq!(
+            (
+                comp["name"].clone(),
+                comp["width"].clone(),
+                comp["height"].clone()
+            ),
+            (reel["name"].clone(), json!(1080), json!(1920)),
+            "{r}"
+        );
     }
     // The 1.5 s pause after "am?" comes down; the reel is shorter than its range.
     assert!(num(&reels[0]["removed"]) > 1.0, "{r}");
@@ -680,9 +691,16 @@ fn held_ranges_are_counted_and_warned_at_the_top_and_in_the_trace() {
     assert_eq!(r["ok"], true, "{out}");
     assert_eq!(r["heldCount"], 1, "{out}");
     assert_eq!(num(&r["heldSeconds"]), 0.5, "{out}");
-    assert!(r["warning"].as_str().is_some_and(|w| w.contains("1 range held")), "{out}");
+    assert!(
+        r["warning"]
+            .as_str()
+            .is_some_and(|w| w.contains("1 range held")),
+        "{out}"
+    );
     let traced = out["trace"].as_array().unwrap().iter().any(|t| {
-        t["label"].as_str().is_some_and(|l| l.contains("1 range held, not cut"))
+        t["label"]
+            .as_str()
+            .is_some_and(|l| l.contains("1 range held, not cut"))
     });
     assert!(traced, "{out}");
     let clean = ok(s.call(
