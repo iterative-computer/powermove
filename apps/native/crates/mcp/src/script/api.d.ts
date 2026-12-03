@@ -54,13 +54,13 @@ declare namespace pm {
     function clear(): void;
   }
 
-  /** The editing skills: the person's editable taste for a kind of work (how tight a pause, how far a punch-in). Read the one that fits before that work; the person's request wins where they differ. */
+  /** Editing skills: the person's editable taste (how tight a pause, how far a punch-in). Read one before that work. */
   namespace skills {
-    /** Every skill: the shipped ones (source "edited" when the person changed it) and the person's own ("added"). */
+    /** Shipped skills ("edited" when the person changed one) and their own ("added"). */
     function list(): SkillInfo[];
     /** One skill's full text. */
     function read(name: string): string;
-    /** Add one line the person said yes to (a lasting preference such as "keep the laughs") to their copy of a skill. Only after they agree. */
+    /** Add a lasting preference ("keep the laughs") to their copy, only after they agree. */
     function learn(name: string, preference: string): void;
   }
 

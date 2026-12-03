@@ -3351,6 +3351,10 @@ fn every_agent_sees_the_same_skills_and_the_persons_copy_wins() {
             session.set_agent_run("synthetic-grant");
         }
         let mut rpc = pm_mcp::transport::Rpc::new(session);
+        let init = rpc
+            .handle(json!({"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}))
+            .unwrap();
+        assert!(init["result"]["instructions"].as_str().unwrap().contains("pm.skills.read"));
         let mut id = 0;
         let mut call = |name: &str, args: Value| {
             id += 1;
