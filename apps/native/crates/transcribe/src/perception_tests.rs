@@ -179,6 +179,7 @@ fn clip<'a>(words: &'a [Word], levels: &'a Levels, quiet: &'a [bool], source: &'
         words,
         levels,
         quiet,
+        sound_db: room(levels).sound_db,
         source,
         from: 0.,
         end: levels.duration(),
@@ -200,7 +201,7 @@ fn a_cut_edge_in_a_sounding_word_snaps_onto_quiet_or_is_held() {
     // 1.46 s is in "alpha" while it sounds; quiet starts a frame or two on.
     match place_edge(&c, 1.46) {
         Placed::Snapped { to, word } => {
-            assert_eq!(word, "alpha");
+            assert_eq!(word, "“alpha”");
             assert!(to > 1.5 && to - 1.46 <= SNAP_LIMIT + 1e-6, "{to}");
             assert!(c.quiet_at(to));
         }
@@ -209,13 +210,22 @@ fn a_cut_edge_in_a_sounding_word_snaps_onto_quiet_or_is_held() {
     // The middle of "beta": quiet is over half a second away either side.
     match place_edge(&c, 2.3) {
         Placed::Held { word, quiet_before, quiet_after, db } => {
-            assert_eq!(word, "beta");
+            assert_eq!(word, "“beta”");
             assert!(db > -20.);
             assert!(quiet_after.is_some_and(|t| (t - 2.83).abs() < 0.05), "{quiet_after:?}");
             assert!(quiet_before.is_some_and(|t| (t - 1.77).abs() < 0.05), "{quiet_before:?}");
         }
         other => panic!("{other:?}"),
     }
+    // Speech the transcript has no word for is not cut into either.
+    let missed = sound(4., &[(1.0, 2.0, "voice")]);
+    let (levels, _, quiet) = read(&missed);
+    let c = clip(&[], &levels, &quiet, &same);
+    match place_edge(&c, 1.5) {
+        Placed::Held { word, .. } => assert_eq!(word, "sound at speaking level no word explains"),
+        other => panic!("{other:?}"),
+    }
+    assert!(matches!(place_edge(&c, 1.95), Placed::Snapped { .. }));
 }
 
 #[test]
@@ -245,4 +255,21 @@ fn a_join_reports_its_pause_clipped_edges_voice_entry_and_doubled_words() {
     assert_eq!(clipped["edgeInWord"]["out"], "the", "{clipped}");
     assert_eq!(clipped["edgeInWord"]["in"], "sat", "{clipped}");
     assert_eq!(clipped["problems"].as_array().unwrap().len(), 2, "{clipped}");
+}
+
+#[test]
+fn word_timings_that_run_over_quiet_come_in_to_the_sound() {
+    // "crazy" sounds 1.0–1.4, then a wait, then an "um" (2.4–2.7) inside its
+    // timing, which runs to the next word at 3.0.
+    let pcm = sound(4., &[(1.0, 1.4, "voice"), (2.4, 2.7, "hum"), (3.0, 3.5, "voice")]);
+    let (levels, room, quiet) = read(&pcm);
+    let words = [w("crazy.", 0.5, 3.0), w("Anyways,", 3.0, 3.5), w("so", 3.5, 3.52)];
+    let (moved, n) = on_sound(&words, &levels, &quiet);
+    assert_eq!(n, 1);
+    assert!((moved[0].start - 1.0).abs() <= 0.03 && (moved[0].end - 1.4).abs() <= 0.03, "{:?}", moved[0]);
+    assert_eq!(moved[1], words[1]);
+    // The wait and the "um" it hid are now a gap the reads see.
+    let gaps = gaps(&moved, &levels, &room, GAP_SECONDS);
+    let g = gaps.iter().find(|g| g.after_word == Some(0)).expect("gap after crazy");
+    assert!(g.sound.runs.iter().any(|r| r.start <= 2.45 && r.end >= 2.65), "{g:?}");
 }

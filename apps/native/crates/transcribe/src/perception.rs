@@ -237,6 +237,67 @@ fn timeline(words: &[Word]) -> Vec<usize> {
     order
 }
 
+/// Words whose timing runs over quiet, brought in to their sound. A
+/// quarter second or more of quiet at a word's start, or after its sound
+/// began, is a wait the timing covers, not the word: some models time each
+/// word up to the next one's start, which hides the pause (and any filler)
+/// after it. A word quiet throughout keeps its times. Returns the words and
+/// how many moved.
+pub fn on_sound(words: &[Word], levels: &Levels, quiet: &[bool]) -> (Vec<Word>, usize) {
+    const EDGE_QUIET: f64 = 0.25;
+    const MIN_WORD: f64 = 0.05;
+    let step = levels.step;
+    let mut moved = 0;
+    let out = words
+        .iter()
+        .map(|w| {
+            if !spoken(w) || w.end - w.start < EDGE_QUIET + MIN_WORD || levels.rms.is_empty() {
+                return w.clone();
+            }
+            let first = ((w.start / step) - 1e-6).ceil().max(0.) as usize;
+            let last = (((w.end / step) + 1e-6).floor() as usize).min(quiet.len());
+            if first >= last {
+                return w.clone();
+            }
+            let mut lead = first;
+            while lead < last && quiet[lead] {
+                lead += 1;
+            }
+            let start = if (lead - first) as f64 * step >= EDGE_QUIET {
+                lead as f64 * step
+            } else {
+                w.start
+            };
+            let mut end = w.end;
+            let mut i = lead;
+            while i < last {
+                if !quiet[i] {
+                    i += 1;
+                    continue;
+                }
+                let run = i;
+                while i < last && quiet[i] {
+                    i += 1;
+                }
+                if (i - run) as f64 * step >= EDGE_QUIET {
+                    end = run as f64 * step;
+                    break;
+                }
+            }
+            if (start == w.start && end == w.end) || end - start < MIN_WORD {
+                return w.clone();
+            }
+            moved += 1;
+            Word {
+                start: r3(start),
+                end: r3(end),
+                ..w.clone()
+            }
+        })
+        .collect();
+    (out, moved)
+}
+
 /// A gap of `GAP_SECONDS` or more between words and what sounds in it.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -548,11 +609,12 @@ pub fn retakes(words: &[Word], levels: &Levels) -> Vec<Retake> {
             r.next,
         ));
     }
-    // The same word twice in a row ("I I", "okay, okay"): a stumble too.
+    // The same word twice in a row within `STUMBLE_WITHIN_SECONDS` ("I I",
+    // "okay, okay", "hi. Hi."): a repeat.
     for k in 0..order.len().saturating_sub(1) {
         let (a, b) = (&words[order[k]], &words[order[k + 1]]);
         let (ka, kb) = (token(&a.text), token(&b.text));
-        if !ka.is_empty() && ka == kb && b.start - a.end <= 1. && !is_filler(&ka) {
+        if !ka.is_empty() && ka == kb && b.start - a.end <= STUMBLE_WITHIN_SECONDS && !is_filler(&ka) {
             let covered = groups.iter().any(|(g, _)| {
                 g.deliveries
                     .iter()
@@ -809,6 +871,8 @@ pub struct Clip<'a> {
     pub words: &'a [Word],
     pub levels: &'a Levels,
     pub quiet: &'a [bool],
+    /// Sound at or over this is at speaking level (`Room::sound_db`).
+    pub sound_db: f64,
     /// Composition seconds to source seconds.
     pub source: &'a dyn Fn(f64) -> f64,
     /// The clip's first frame and its end, composition seconds.
@@ -826,23 +890,34 @@ impl Clip<'_> {
             .iter()
             .all(|t| self.quiet[self.levels.index(t.max(0.))])
     }
-    /// The word sounding at a source moment, if any.
-    pub fn sounding_word(&self, s: f64) -> Option<&Word> {
-        self.words
+    /// What sounds at a source moment that an edge must not split: a word
+    /// while it sounds, or sound at speaking level that no word explains (a
+    /// word the transcript missed or timed short). None: safe to cut.
+    pub fn sounding(&self, s: f64) -> Option<String> {
+        if self.levels.rms.is_empty() || self.quiet_at(s) {
+            return None;
+        }
+        if let Some(w) = self
+            .words
             .iter()
             .find(|w| spoken(w) && w.start + 0.02 < s && s < w.end - 0.02)
-            .filter(|_| !self.quiet_at(s))
+        {
+            return Some(format!("“{}”", w.text.trim()));
+        }
+        (self.levels.db_at(self.levels.index(s)) >= self.sound_db)
+            .then(|| "sound at speaking level no word explains".to_owned())
     }
 }
 /// The gate on one cut edge (composition seconds).
 pub fn place_edge(clip: &Clip, at: f64) -> Placed {
     let s = (clip.source)(at);
-    let Some(word) = clip.sounding_word(s) else {
+    let Some(word) = clip.sounding(s) else {
         return Placed::Kept;
     };
     let frame = 1. / clip.fps;
     let k0 = ((at - clip.from) * clip.fps).round();
-    let mut frames: Vec<f64> = (-((REACH * clip.fps).ceil() as i64)..=(REACH * clip.fps).ceil() as i64)
+    let reach = (REACH * clip.fps).ceil() as i64;
+    let mut frames: Vec<f64> = (-reach..=reach)
         .map(|d| clip.from + (k0 + d as f64) * frame)
         .filter(|t| *t >= clip.from - 1e-6 && *t <= clip.end + 1e-6 && (t - at).abs() <= REACH + 1e-6)
         .collect();
@@ -852,15 +927,12 @@ pub fn place_edge(clip: &Clip, at: f64) -> Placed {
         .iter()
         .find(|t| (*t - at).abs() <= SNAP_LIMIT + 1e-6 && quiet(t))
     {
-        return Placed::Snapped {
-            to: r3(to),
-            word: word.text.trim().into(),
-        };
+        return Placed::Snapped { to: r3(to), word };
     }
-    let before = frames.iter().copied().filter(|t| *t < at && quiet(t)).fold(None, |m: Option<f64>, t| Some(m.map_or(t, |m| m.max(t))));
-    let after = frames.iter().copied().filter(|t| *t > at && quiet(t)).fold(None, |m: Option<f64>, t| Some(m.map_or(t, |m| m.min(t))));
+    let before = frames.iter().copied().filter(|t| *t < at && quiet(t)).reduce(f64::max);
+    let after = frames.iter().copied().filter(|t| *t > at && quiet(t)).reduce(f64::min);
     Placed::Held {
-        word: word.text.trim().into(),
+        word,
         db: r2(clip.levels.db_at(clip.levels.index(s))),
         quiet_before: before.map(r3),
         quiet_after: after.map(r3),
