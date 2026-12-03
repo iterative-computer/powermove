@@ -1053,3 +1053,24 @@ fn a_sentence_ending_and_the_next_starting_on_one_word_is_not_doubled() {
     let into = Side { words: &words, levels: &levels, room: &room, quiet: &quiet, edge: 1.4, rate: 1. };
     assert_eq!(join(&out, &into)["doubled"], Value::Null);
 }
+
+/// w231: a word the aligner put on one frame ("I", 20 ms) is re-timed from
+/// the sound: from its onset (the rise out of the dip after the word
+/// before) to at least its plausible length, ending at the dip before the
+/// next word; a word of plausible length stays.
+#[test]
+fn an_implausibly_short_word_is_retimed_from_its_onset() {
+    let pcm = sound(3., &[(0.3, 0.7, "voice"), (1.04, 1.2, "voice"), (1.3, 1.8, "voice")]);
+    let levels = Levels::from_pcm(&pcm, RATE);
+    let mut words = vec![w("never,", 0.3, 0.7), w("I", 1.1, 1.12), w("never", 1.3, 1.8)];
+    let moved = lengthen_short(&mut words, &levels);
+    assert_eq!(moved.len(), 1, "{words:?}");
+    assert_eq!(moved[0], (1, (1.1, 1.12)));
+    let i = &words[1];
+    assert!((i.start - 1.04).abs() <= 0.021, "{i:?}");
+    assert!(i.end - i.start >= plausible_length("I") - 1e-9, "{i:?}");
+    assert!(i.end <= 1.3 + 1e-9 && i.end >= 1.18, "{i:?}");
+    assert_eq!((words[0].start, words[0].end), (0.3, 0.7));
+    assert_eq!((words[2].start, words[2].end), (1.3, 1.8));
+    assert!(plausible_length("I") >= SHORT_FLOOR && plausible_length("genuinely") <= SHORT_CAP);
+}

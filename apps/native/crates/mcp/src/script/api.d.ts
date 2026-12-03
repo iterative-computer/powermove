@@ -679,6 +679,8 @@ interface Dialogue {
   recoveredWords: number;
   /** How many words were moved onto the measured sound. */
   wordsOnSound?: number;
+  /** Words the aligner timed implausibly short (a frame or two), re-timed from the sound: from the onset after the word before, at least their plausible length, to the dip before the next word. */
+  lengthened?: { word: number; text: string; was: [Seconds, Seconds]; now: [Seconds, Seconds] }[];
   /** The room's level, where speech sits, and the level from which sound counts as speaking. */
   room: { roomDb: number; speechDb: number; soundDb: number };
   /** The transcript's words with the words recovered from its holes, in time order; `speaker` says who (0 talks most), from the speakers below. */

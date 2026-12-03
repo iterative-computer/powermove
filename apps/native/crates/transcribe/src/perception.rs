@@ -262,6 +262,73 @@ fn speaking_at(levels: &Levels, room: &Room) -> impl Fn(f64) -> f64 {
     move |t: f64| chunks[((t / CHUNK).floor().max(0.) as usize).min(chunks.len() - 1)]
 }
 
+/// A word timed shorter than this per letter (never under
+/// [`SHORT_FLOOR`], at most [`SHORT_CAP`]) is implausibly short: the
+/// aligner put its letters on a frame or two (w231: "I" timed 59.56–59.58
+/// s on a talk over music, heard clipped at every edge tried before it).
+pub const SHORT_PER_LETTER: f64 = 0.035;
+pub const SHORT_FLOOR: f64 = 0.06;
+pub const SHORT_CAP: f64 = 0.15;
+/// The onset of a short word: where the level rises this much out of the
+/// lowest point between the word before and its start (within
+/// [`ONSET_REACH`] of its start).
+const ONSET_RISE_DB: f64 = 6.;
+const ONSET_REACH: f64 = 0.15;
+/// How far past its plausible length a short word's end may go, to the
+/// lowest point before the next word.
+const END_REACH: f64 = 0.25;
+/// The shortest a word with `text` plausibly lasts.
+pub fn plausible_length(text: &str) -> f64 {
+    let letters = token(text).chars().filter(|c| c.is_alphanumeric()).count();
+    (SHORT_PER_LETTER * letters as f64).clamp(SHORT_FLOOR, SHORT_CAP)
+}
+/// Implausibly short words re-timed from the sound: the start goes back to
+/// the acoustic onset (the rise of [`ONSET_RISE_DB`] out of the lowest
+/// point since the word before), the end on to the word's plausible length
+/// and then to the lowest point before the next word. Never into a
+/// neighbour. Returns each word moved: its index and its times before.
+pub fn lengthen_short(words: &mut [Word], levels: &Levels) -> Vec<(usize, (f64, f64))> {
+    let mut moved = vec![];
+    if levels.rms.is_empty() {
+        return moved;
+    }
+    let order = timeline(words);
+    let step = levels.step;
+    for (k, &i) in order.iter().enumerate() {
+        let w = words[i].clone();
+        let want = plausible_length(&w.text);
+        if token(&w.text).is_empty() || w.end - w.start >= want - 1e-9 {
+            continue;
+        }
+        let prev_end = k.checked_sub(1).map_or(w.start - ONSET_REACH, |j| words[order[j]].end);
+        let next_start = order.get(k + 1).map_or(w.end + END_REACH, |&j| words[j].start);
+        // The onset: out of the lowest point between the word before and this start.
+        let (a, b) = (levels.index(prev_end.max(w.start - ONSET_REACH)), levels.index(w.start));
+        let valley = (a..=b).min_by(|&x, &y| levels.db_at(x).total_cmp(&levels.db_at(y))).unwrap_or(b);
+        let start = (valley + 1..=b)
+            .find(|&j| levels.db_at(j) >= levels.db_at(valley) + ONSET_RISE_DB)
+            .map_or(w.start, |j| (j as f64 * step).max(prev_end).min(w.start));
+        // The end: at least the plausible length, on to the lowest point before the next word.
+        let mut end = w.end.max(start + want);
+        if end >= next_start {
+            end = next_start;
+        } else {
+            let (c, d) = (levels.index(end), levels.index(next_start.min(start + END_REACH)));
+            if d > c {
+                let low = (c..d).min_by(|&x, &y| levels.db_at(x).total_cmp(&levels.db_at(y))).unwrap_or(c);
+                end = end.max(low as f64 * step).min(next_start);
+            }
+        }
+        let (start, end) = (r3(start), r3(end));
+        if (start, end) != (w.start, w.end) && end > start {
+            words[i].start = start;
+            words[i].end = end;
+            moved.push((i, (w.start, w.end)));
+        }
+    }
+    moved
+}
+
 /// The spoken words in time order, as indices into `words`.
 fn timeline(words: &[Word]) -> Vec<usize> {
     let mut order: Vec<usize> = (0..words.len()).filter(|&i| spoken(&words[i])).collect();
