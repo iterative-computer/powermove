@@ -1386,10 +1386,38 @@ impl Automation {
     /// project and run (at most 16 are kept).
     pub(crate) fn keep_script_overflow(&mut self, key: String, whole: Option<String>) {
         let Some(whole) = whole else { return };
+        if self.script_overflows.get(&key) == Some(&whole) {
+            return;
+        }
+        // Also on disk, in the profile: a host that stops between two turns
+        // (and the one that takes over for the next) still has it (w227).
+        let file = self.script_overflow_file(&key);
+        if let Some(dir) = file.parent()
+            && std::fs::create_dir_all(dir).is_ok()
+        {
+            let _ = std::fs::write(&file, &whole);
+        }
         if self.script_overflows.len() >= 16 && !self.script_overflows.contains_key(&key) {
             self.script_overflows.clear();
         }
         self.script_overflows.insert(key, whole);
+    }
+    /// The kept oversized result of a project and run: this host's, else
+    /// the one a host before it kept in the profile.
+    pub(crate) fn script_overflow(&self, key: &str) -> Option<String> {
+        self.script_overflows
+            .get(key)
+            .cloned()
+            .or_else(|| std::fs::read_to_string(self.script_overflow_file(key)).ok())
+    }
+    fn script_overflow_file(&self, key: &str) -> PathBuf {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        key.hash(&mut h);
+        self.profile
+            .join("mcp")
+            .join("results")
+            .join(format!("{:016x}.json", h.finish()))
     }
     pub fn save_project(&mut self, id: &str) -> Result<Value> {
         // Pinned main c7f46a056 mcp-project-tools.ts checks filePath before

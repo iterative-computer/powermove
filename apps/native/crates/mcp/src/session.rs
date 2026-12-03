@@ -2090,7 +2090,7 @@ impl McpSession {
         // So is the last result too big to hand back (pm.result.page).
         self.script_overflow = project
             .as_deref()
-            .and_then(|id| host.script_overflows.get(&state_key(id, owner.as_deref())).cloned());
+            .and_then(|id| host.script_overflow(&state_key(id, owner.as_deref())));
         self.active = Some(Active {
             project,
             document,

@@ -974,6 +974,17 @@ impl McpSession {
         );
         if let Some(whole) = overflow {
             result["value"] = overflow_page(&whole);
+            // Kept for the run at once, not only when the session finishes:
+            // the next turn may come to another host (w227).
+            if let Some(active) = &self.active
+                && let Some(id) = &active.project
+                && let Ok(mut host) = self.host.lock()
+            {
+                host.keep_script_overflow(
+                    super::state_key(id, active.owner.as_deref()),
+                    Some(whole.clone()),
+                );
+            }
             self.script_overflow = Some(whole);
         }
         result["typeCheckMs"] = json!(script.checked_ms);
@@ -2083,6 +2094,30 @@ mod tests {
         assert_eq!(two["pages"], 1);
         let listed = super::script_skills_call(&json!({"op":"list"})).unwrap();
         assert!(listed[0]["bytes"].as_u64().unwrap() > 0, "{listed}");
+    }
+
+    /// w227: the host that ran the script stopped before the session
+    /// finished (round 4: its next turn came to another host on the same
+    /// profile). The overflowed value is kept on disk at once, so
+    /// pm.result.last() still holds it.
+    #[test]
+    fn pm_result_survives_a_host_that_stops_mid_session() {
+        let f = Fixture::new();
+        let mut session = f.session("project");
+        let big = session.call(
+            script::TOOL,
+            json!({"script":"return Array.from({ length: 4000 }, (_, i) => `word ${i}`);"}),
+        );
+        assert_eq!(big["isError"], false, "{big}");
+        // No finish: the host is gone, and the next one remembers nothing.
+        drop(session);
+        f.host.lock().unwrap().script_overflows.clear();
+        let mut next = f.session("project");
+        let last = next.call(
+            script::TOOL,
+            json!({"script":"return (pm.result.last() as string[]).length;"}),
+        );
+        assert_eq!(result(&last)["value"], 4000, "{last}");
     }
 
     /// w222: an oversized result is read by page in the next agent turn,
