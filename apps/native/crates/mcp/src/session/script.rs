@@ -2370,4 +2370,79 @@ mod tests {
             "{again}"
         );
     }
+
+    /// Inside `pm.compositions.with(reel, …)` every family acts on the reel
+    /// while Main is open: layers, captions (cues, style, generate), edits
+    /// and looks. Ids checked with the outer `pm.ids.layer` are the
+    /// project's, as an owner's run wrote them (it failed four times with
+    /// "No layer … in this composition").
+    #[test]
+    fn calls_inside_compositions_with_act_on_that_composition() {
+        let f = Fixture::new();
+        let mut session = f.session("project");
+        let made = session.call(
+            script::TOOL,
+            json!({"script":"const reel = await pm.compositions.add({ name: 'Reel', width: 1080, height: 1920 });\nreturn await pm.compositions.with(reel, async (p) => {\n  const clip = await p.layers.add('solid', { name: 'Clip', duration: 4 });\n  const cap = await p.captions.add([{ start: 0, end: 1, text: 'A laugh?' }, { start: 1, end: 2, text: 'Yes.' }]);\n  return { reel, clip, cap };\n});"}),
+        );
+        assert_eq!(made["isError"], false, "{made}");
+        let ids = result(&made)["value"].clone();
+        let (reel, clip, cap) = (
+            ids["reel"].as_str().unwrap(),
+            ids["clip"].as_str().unwrap(),
+            ids["cap"].as_str().unwrap(),
+        );
+        let script = format!(
+            "const reel = pm.ids.composition({reel:?});\n\
+             const cues = await pm.compositions.with(reel, (p) => p.captions.cues(pm.ids.layer({cap:?})));\n\
+             await pm.compositions.with(reel, (p) => p.captions.style(pm.ids.layer({cap:?}), 'pop'));\n\
+             await pm.compositions.with(reel, (p) => p.edit([{{ type: 'edit_captions', target: pm.ids.layer({cap:?}), op: 'style', style: {{ offsetY: -110 }} }}]));\n\
+             await pm.edit([{{ type: 'edit_captions', target: pm.ids.layer({cap:?}), op: 'style', style: {{ offsetY: -120 }} }}], {{ composition: reel }});\n\
+             const gen = await pm.compositions.with(reel, (p) => p.captions.generate([pm.ids.layer({clip:?})], {{ style: 'pop' }}));\n\
+             const frames = await pm.compositions.with(reel, (p) => p.look.frames([0.5]));\n\
+             const names = await pm.compositions.with(reel, async (p) => {{ await p.layers.set(pm.ids.layer({clip:?}), {{ name: 'Renamed in reel' }}); return (await p.layers.list()).map((l) => l.name); }});\n\
+             const detail = await pm.compositions.with(reel, (p) => p.layers.get(pm.ids.layer({cap:?})));\n\
+             return {{ cues: cues.length, gen: gen.layer, frames: frames.length, names, style: JSON.stringify(detail.content), open: (await pm.layers.list()).length }};"
+        );
+        let mut asked = vec![];
+        let ran = session.call_script_with(&json!({ "script": script }), |session, name, args| match name {
+            "generate_captions" | "render_frames" => {
+                asked.push((name.to_owned(), args.clone()));
+                Ok(if name == "render_frames" {
+                    json!([{"type":"text","text":"{\"times\":[0.5]}"},{"type":"image","data":"AAAA","mimeType":"image/png"}])
+                } else {
+                    json!({"status":"done","layerId":"generated","cues":2})
+                })
+            }
+            _ => session.script_call(name, args),
+        });
+        assert_eq!(ran["isError"], false, "{ran}");
+        let out = result(&ran)["value"].clone();
+        assert_eq!(out["cues"], 2, "{out}");
+        assert_eq!(out["gen"], "generated", "{out}");
+        assert_eq!(out["frames"], 1, "{out}");
+        assert!(
+            out["names"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("Renamed in reel")),
+            "{out}"
+        );
+        let style = out["style"].as_str().unwrap();
+        assert!(style.contains("pop") && style.contains("-120"), "{out}");
+        assert_eq!(out["open"], 0, "Main stays untouched: {out}");
+        assert_eq!(asked.len(), 2, "{asked:?}");
+        for (name, args) in &asked {
+            assert_eq!(args["compositionId"], reel, "{name}: {args}");
+        }
+        assert_eq!(asked[0].1["layerIds"], json!([clip]));
+        // An id in no composition still fails, and says where it looked.
+        let missing = session.call(script::TOOL, json!({"script":"pm.ids.layer('Lnowhere');"}));
+        assert!(
+            result(&missing)["error"]
+                .as_str()
+                .unwrap()
+                .contains("No layer \"Lnowhere\" in any composition"),
+            "{missing}"
+        );
+    }
 }

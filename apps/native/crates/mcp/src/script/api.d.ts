@@ -56,6 +56,7 @@ declare namespace pm {
 
   /** Check ids read outside the script (a tool result, the person's message): each must exist now. */
   namespace ids {
+    /** A layer of any composition in the project (ids are project-wide); act on one in another composition through pm.compositions.with. */
     function layer(id: string): LayerId;
     function composition(id: string): CompositionId;
     function media(id: string): MediaId;
@@ -82,7 +83,7 @@ declare namespace pm {
     duplicate(id: CompositionId, newId?: string): Promise<CompositionId>;
     /** Change the composition being worked on (size, rate, duration, background, work area, audio gain…). */
     set(patch: CompositionPatch): Promise<void>;
-    /** Run `fn` with a composition-scoped `pm` handle (safe under `Promise.all`): every read and edit through that handle targets `id`, without opening it in the editor. */
+    /** Run `fn` with a composition-scoped `pm` handle (safe under `Promise.all`): every read and edit through that handle (layers, captions, edits, looks, reviews) targets `id`, without opening it in the editor. Use the handle it passes, not the outer `pm`: the outer one stays on the open composition. */
     with<T>(id: CompositionId, fn: (pm: ScopedPm) => Promise<T> | T): Promise<T>;
     /** A variant of a composition (an alternative cut or another aspect): a copy at the new size with footage reframed to cover it, portrait captions reflowed, centred titles re-centred, lower-third bars clamped to safe margins, and overlays keeping their distance from their nearest edge. Edit it with compositions.with(); export it with pm.exports.video({ composition }). */
     variant(options: { name: string; width?: number; height?: number; from?: CompositionId }): Promise<CompositionId>;

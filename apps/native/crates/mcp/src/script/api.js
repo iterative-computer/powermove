@@ -284,11 +284,12 @@
         if (r.jobId && tool === "generate_captions") args = { jobId: r.jobId };
       }
     };
-    const strips = () => {
+    // A composition's layers: this handle's, or `comp`'s when given.
+    const strips = (comp) => {
       const out = [];
       let offset = 0;
       for (;;) {
-        const page = call("get_timeline", { offset, limit: 500 });
+        const page = call("get_timeline", { offset, limit: 500, ...(comp ? { compositionId: comp } : {}) });
         out.push(...page.strips);
         if (page.nextOffset == null) return out;
         offset = page.nextOffset;
@@ -938,7 +939,16 @@
       help: (topic) => HELP[topic ?? "overview"] ?? fail(`No help topic "${topic}". Topics: ${Object.keys(HELP).filter((t) => !t.startsWith("effect:")).join(", ")}, effect:<id>.`),
       state: stateApi,
       ids: {
-        layer: (id) => (strips().some((s) => s.id === id) ? id : fail(`No layer "${id}" in this composition. pm.layers.list() lists them.`)),
+        // Layer ids are the project's: a layer of another composition is a
+        // real id (compositions.with works in it). This handle's
+        // composition is read first, the others only for an id not in it.
+        layer: (id) => {
+          if (strips().some((s) => s.id === id)) return id;
+          const all = compositions();
+          const here = compId ?? all.find((c) => c.open)?.id;
+          if (all.some((c) => c.id !== here && strips(c.id).some((s) => s.id === id))) return id;
+          return fail(`No layer "${id}" in any composition. pm.layers.list() lists a composition's layers (pm.compositions.with(id, …) for another one).`);
+        },
         composition: (id) => (compositions().some((c) => c.id === id) ? id : fail(`No composition "${id}". pm.compositions.list() lists them.`)),
         media: (id) => (media().some((m) => m.id === id) ? id : fail(`No media asset "${id}". pm.media.list() lists them.`)),
       },
