@@ -14,15 +14,6 @@ use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-/// How ghosts stand at their joins: a pin, or a fold
-/// (`PM_CHANGE_GHOSTS=fold`).
-pub fn variant() -> pm_panel_timeline::changes::Variant {
-    match std::env::var("PM_CHANGE_GHOSTS").as_deref() {
-        Ok("fold") => pm_panel_timeline::changes::Variant::Fold,
-        _ => pm_panel_timeline::changes::Variant::Pin,
-    }
-}
-
 /// The latest turn's layers before it (by id, the open composition's) and
 /// the layer ids its steps wrote.
 #[derive(Default)]
@@ -175,17 +166,31 @@ pub fn build(layers: &[Value], before: Option<&Before>) -> Review {
     review.ghosts.sort_by(|a, b| a.time.total_cmp(&b.time).then(a.id.cmp(&b.id)));
     review.seams = seams;
     if let Some(before) = before {
-        let assets: HashSet<&Value> = before
-            .layers
-            .values()
-            .map(|l| &l["d"]["asset"])
-            .filter(|a| !a.is_null())
-            .collect();
+        // The clip each media came from (a cut's new pieces are made from it).
+        let mut origins: HashMap<&Value, &Value> = HashMap::new();
+        for l in before.layers.values() {
+            if !l["d"]["asset"].is_null() {
+                origins.entry(&l["d"]["asset"]).or_insert(l);
+            }
+        }
         for l in layers {
             let Some(id) = l["id"].as_str() else { continue };
             match before.layers.get(id) {
-                // A cut's new piece is the same media, not something added.
-                None if assets.contains(&l["d"]["asset"]) => {}
+                // A cut's new piece is the same media, not something added:
+                // what the run did to it (a punch-in) is read against the clip
+                // it was cut from.
+                None if origins.contains_key(&l["d"]["asset"]) => {
+                    let mut piece = l.clone();
+                    piece["name"] = origins[&l["d"]["asset"]]["name"].clone();
+                    let lines = differences(origins[&l["d"]["asset"]], &piece);
+                    if !lines.is_empty() {
+                        review.marks.push(Mark {
+                            layer: id.to_owned(),
+                            treatment: Treatment::Changed,
+                            lines,
+                        });
+                    }
+                }
                 None => review.marks.push(Mark {
                     layer: id.to_owned(),
                     treatment: Treatment::Added,
@@ -486,12 +491,17 @@ mod tests {
             json!({"id": "A", "type": "video", "from": 0, "dur": 4, "d": {"asset": "m1", "gain": 0.708},
                 "p": {"scale": {"v": [110, 110], "kf": [], "expr": null}}}),
             json!({"id": "A2", "type": "video", "from": 4, "dur": 4, "d": {"asset": "m1", "gain": 1}}),
+            json!({"id": "A3", "type": "video", "name": "A 3", "from": 8, "dur": 1, "d": {"asset": "m1", "gain": 1},
+                "p": {"scale": {"v": [110, 110], "kf": [], "expr": null}}}),
             json!({"id": "T", "type": "captions", "from": 0, "dur": 8, "d": {}}),
         ];
         let r = build(&layers, Some(&before));
         let mark = |id: &str| r.marks.iter().find(|m| m.layer == id).cloned();
         assert_eq!(mark("T").map(|m| m.treatment), Some(Treatment::Added));
         assert!(mark("A2").is_none(), "a piece of the same media is not new");
+        let punched = mark("A3").unwrap();
+        assert_eq!(punched.treatment, Treatment::Changed);
+        assert_eq!(punched.lines, vec!["Scale 100% → 110%".to_owned()], "read against the clip it was cut from");
         let a = mark("A").unwrap();
         assert_eq!(a.treatment, Treatment::Changed);
         assert!(a.lines.contains(&"Scale 100% → 110%".to_owned()), "{:?}", a.lines);

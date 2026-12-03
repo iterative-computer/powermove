@@ -1,10 +1,11 @@
 //! What an agent's run changed, drawn on the timeline itself.
 //!
 //! - A cut's removed media stays where it was, ghosted at its join: a slim
-//!   pin ([`Variant::Pin`]) that opens into the removed clip under the
-//!   pointer, or a fold ([`Variant::Fold`]) that opens the timeline to show
-//!   it in place. Its colour follows the cut's kind; one an agent asked a
-//!   person to check carries a ring.
+//!   pin in the cut kind's colour (ringed when the agent asked a person to
+//!   check it); opened, the timeline makes room and the removed clip stands
+//!   in place, at its own length. (A pin that opened over its neighbours and
+//!   a fold glyph at rest were tried and left: the overlay hid the footage
+//!   either side, the glyph read as a trim grip.)
 //! - Layers the run added or whose properties it changed carry a quiet mark,
 //!   and say what changed under the pointer.
 //! - In Tracks, the pieces a cut left read as one clip with seams.
@@ -150,18 +151,6 @@ impl Review {
     }
 }
 
-/// How a ghost stands at its join until it is opened.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum Variant {
-    /// A slim pin; under the pointer it opens into the removed clip, over its
-    /// neighbours.
-    #[default]
-    Pin,
-    /// A fold; opened, the timeline makes room and the removed clip stands
-    /// in place.
-    Fold,
-}
-
 /// The kind's colour: a pause the pale grey of a rim's light, the others
 /// their label hue's luminous foot (filler yellow, retake orange, aside
 /// violet).
@@ -177,13 +166,10 @@ pub fn kind_color(kind: &str, t: &Tokens) -> u32 {
     t.strip(hue, StripState::Rest).bottom
 }
 
-/// The least width an open ghost takes, in points.
-const OPEN_LEAST: f64 = 56.;
-/// An open fold's least room, in points.
+/// An open ghost's least room, in points.
 const FOLD_LEAST: f64 = 12.;
 const PIN_STEM: f64 = 2.;
 const PIN_HEAD: f64 = 7.;
-const FOLD_WIDTH: f64 = 7.;
 const MARK_DOT: f64 = 6.;
 
 fn clips(frame: &Frame) -> HashMap<&str, &Op> {
@@ -219,6 +205,18 @@ pub fn fold(frame: &mut Frame, x: f64, width: f64) {
     };
     let right = frame.viewport.width;
     for op in &mut frame.ops {
+        // A label moves with what it names (its middle), never stretched.
+        if op.shape == "text" {
+            if op.bounds.x + op.bounds.width / 2. >= x {
+                op.bounds.x += width;
+                if let Some(c) = &mut op.clip
+                    && c.x >= x - 0.5
+                {
+                    c.x += width;
+                }
+            }
+            continue;
+        }
         // The grounds and the panel-wide masks stay put.
         let whole = op.bounds.x <= frame.viewport.layer_column + 0.5 && op.bounds.x + op.bounds.width >= right - 0.5;
         if !whole {
@@ -318,8 +316,8 @@ pub fn join(frame: &mut Frame, seams: &[(String, String)]) {
     }
 }
 
-/// What the pointer has open: the ghost under it (a pin opens while hovered)
-/// and the one a press opened.
+/// What the pointer has open: the ghost under it and the one a press opened
+/// (the frame is [`fold_at`] it).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Looking {
     pub hover: Option<String>,
@@ -332,7 +330,6 @@ pub struct Looking {
 pub fn ops(
     frame: &Frame,
     review: &Review,
-    variant: Variant,
     looking: &Looking,
     tracks: bool,
     t: &Tokens,
@@ -397,91 +394,50 @@ pub fn ops(
             out.push(dot);
         }
     }
-    // Ghosts; the one under the pointer or opened last, over the others.
-    let lifted = |g: &&Ghost| {
-        looking.open.as_deref() == Some(g.id.as_str()) || looking.hover.as_deref() == Some(g.id.as_str())
-    };
-    let ghosts = review.ghosts.iter().filter(|g| !lifted(g)).chain(review.ghosts.iter().filter(lifted));
-    for g in ghosts {
+    // Ghosts. An open one has the room the frame was folded open by: those
+    // after it stand that much later.
+    let opened = looking.open.as_deref().and_then(|id| review.ghost(id));
+    for g in &review.ghosts {
         let Some(op) = clips.get(g.layer.as_str()) else { continue };
         let b = op.bounds;
-        let x = v.x(g.time);
-        let tint = kind_color(&g.kind, t);
-        let open = looking.open.as_deref() == Some(&g.id);
-        let hovered = looking.hover.as_deref() == Some(&g.id);
-        let check = |op: &mut Op| {
-            if g.check {
-                op.detail["keyline"] = json!(t.colors.warning);
-                op.detail["keylineWidth"] = json!(1.5);
-            }
-        };
-        match variant {
-            Variant::Fold if open => {
-                let w = fold_width(g, frame);
-                out.extend(slab(g, op, Rect::new(x, b.y, w, b.height), false, tint, t));
-            }
-            Variant::Pin if open || hovered => {
-                let w = (g.length * v.pps).max(OPEN_LEAST);
-                out.extend(slab(g, op, Rect::new(x - w / 2., b.y, w, b.height), true, tint, t));
-            }
-            Variant::Pin => {
-                let mut stem = Op::new(
-                    format!("ghost:{}", g.id),
-                    "rounded-rect",
-                    Rect::new(x - PIN_STEM / 2., b.y - 1., PIN_STEM, b.height + 2.),
-                    tint,
-                );
-                stem.radius = PIN_STEM / 2.;
-                stem.opacity = 0.95;
-                stem.detail = json!({"tooltip": g.title()});
-                out.push(stem);
-                let mut head = Op::new(
-                    format!("ghost-head:{}", g.id),
-                    "circle",
-                    Rect::new(x - PIN_HEAD / 2., b.y + 2., PIN_HEAD, PIN_HEAD),
-                    tint,
-                );
-                check(&mut head);
-                head.decorative = true;
-                out.push(head);
-            }
-            Variant::Fold => {
-                let mut fold = Op::new(
-                    format!("ghost:{}", g.id),
-                    "rounded-rect",
-                    Rect::new(x - FOLD_WIDTH / 2., b.y - 1., FOLD_WIDTH, b.height + 2.),
-                    tint,
-                );
-                fold.radius = FOLD_WIDTH / 2.;
-                fold.opacity = 0.9;
-                fold.detail = json!({"tooltip": g.title()});
-                out.push(fold);
-                // Its crease: two short lines of the panel's ground.
-                for (i, dx) in [-1.25, 1.25].into_iter().enumerate() {
-                    let mut crease = Op::new(
-                        format!("ghost-crease{i}:{}", g.id),
-                        "rect",
-                        Rect::new(x + dx - 0.5, b.y + b.height * 0.32, 1., b.height * 0.36),
-                        t.colors.panel,
-                    );
-                    crease.opacity = 0.75;
-                    crease.decorative = true;
-                    out.push(crease);
-                }
-                if g.check {
-                    let mut ring = Op::new(
-                        format!("ghost-check:{}", g.id),
-                        "outside-ring",
-                        Rect::new(x - FOLD_WIDTH / 2., b.y - 1., FOLD_WIDTH, b.height + 2.),
-                        t.colors.warning,
-                    );
-                    ring.stroke = 1.5;
-                    ring.radius = FOLD_WIDTH / 2. + 1.5;
-                    ring.decorative = true;
-                    out.push(ring);
-                }
-            }
+        let mut x = v.x(g.time);
+        if let Some(o) = opened
+            && o.id != g.id
+            && g.time > o.time + 1e-6
+        {
+            x += fold_width(o, frame);
         }
+        let tint = kind_color(&g.kind, t);
+        if opened.is_some_and(|o| o.id == g.id) {
+            let w = fold_width(g, frame);
+            out.extend(slab(g, op, Rect::new(x, b.y, w, b.height), tint, t));
+            continue;
+        }
+        let hovered = looking.hover.as_deref() == Some(&g.id);
+        let mut stem = Op::new(
+            format!("ghost:{}", g.id),
+            "rounded-rect",
+            Rect::new(x - PIN_STEM / 2., b.y - 1., PIN_STEM, b.height + 2.),
+            tint,
+        );
+        stem.radius = PIN_STEM / 2.;
+        stem.opacity = if hovered { 1. } else { 0.9 };
+        stem.detail = json!({"tooltip": g.title()});
+        out.push(stem);
+        // The head grows a little under the pointer: a press opens it.
+        let d = if hovered { PIN_HEAD + 2. } else { PIN_HEAD };
+        let mut head = Op::new(
+            format!("ghost-head:{}", g.id),
+            "circle",
+            Rect::new(x - d / 2., b.y + 2. - (d - PIN_HEAD) / 2., d, d),
+            tint,
+        );
+        if g.check {
+            head.detail["keyline"] = json!(t.colors.warning);
+            head.detail["keylineWidth"] = json!(1.5);
+        }
+        head.decorative = true;
+        out.push(head);
     }
     // Everything stays inside the tracks, as the clips do.
     if let Some(area) = clips.values().find_map(|o| o.clip) {
@@ -494,18 +450,11 @@ pub fn ops(
     out
 }
 
-/// The removed clip, ghosted in `r`: the strip's own glass gone pale and
-/// thin, a rim in the kind's colour and what it said. `over` stands it over
-/// its neighbours (on the panel's ground).
-fn slab(g: &Ghost, clip: &Op, r: Rect, over: bool, tint: u32, t: &Tokens) -> Vec<Op> {
+/// The removed clip, ghosted in the room `r` opened for it: the strip's own
+/// glass, thin, a rim in the kind's colour and what was said.
+fn slab(g: &Ghost, clip: &Op, r: Rect, tint: u32, t: &Tokens) -> Vec<Op> {
     let mut out = vec![];
     let radius = clip.radius.min(r.height / 2.);
-    if over {
-        let mut ground = Op::new(format!("ghost-ground:{}", g.id), "rounded-rect", r, t.colors.panel);
-        ground.radius = radius;
-        ground.decorative = true;
-        out.push(ground);
-    }
     // The clip's own glass, thinned: the footage that was there.
     let material = t.strip(clip.color, StripState::Rest);
     let mut body = Op::new(format!("ghost:{}", g.id), "clip", r, clip.color);
@@ -667,48 +616,39 @@ mod tests {
     }
 
     #[test]
-    fn a_pin_marks_the_join_and_opens_into_the_removed_clip() {
+    fn a_pin_marks_the_join_and_opening_it_makes_room_for_the_removed_clip() {
         let (mut f, t) = frame();
-        let r = review();
+        let mut r = review();
+        r.ghosts.push(Ghost { id: "cut2".into(), layer: "C".into(), time: 5., length: 0.5, kind: "filler".into(), ..Default::default() });
         join(&mut f, &r.seams);
-        let ops = ops(&f, &r, Variant::Pin, &Looking::default(), true, &t);
+        let ops = ops(&f, &r, &Looking::default(), true, &t);
         let pin = ops.iter().find(|o| o.id == "ghost:cut1").unwrap();
         assert!(pin.bounds.width <= 3. && (pin.bounds.x + pin.bounds.width / 2. - 400.).abs() < 1e-9);
         let head = ops.iter().find(|o| o.id == "ghost-head:cut1").unwrap();
         assert_eq!(head.detail["keyline"], json!(t.colors.warning), "asked to check: ringed");
+        assert_ne!(head.color, ops.iter().find(|o| o.id == "ghost-head:cut2").unwrap().color, "by kind");
         assert!(ops.iter().any(|o| o.id == "seam:A"));
         assert_eq!(hit(&ops, 402., pin.bounds.y + 4.).map(|h| h.0), Some(Step::Ghost("cut1".into())));
-        let open = Looking { hover: Some("cut1".into()), open: None };
-        let ops = super::ops(&f, &r, Variant::Pin, &open, true, &t);
-        let slab = ops.iter().find(|o| o.id == "ghost:cut1").unwrap();
-        assert_eq!(slab.shape, "clip");
-        assert!((slab.bounds.width - 80.).abs() < 1e-9, "0.8 s at 100 pt/s");
-        assert!(ops.iter().any(|o| o.id == "ghost-ground:cut1"), "over its neighbours");
-    }
-
-    #[test]
-    fn an_open_fold_makes_room_for_the_removed_clip() {
-        let (mut f, t) = frame();
-        let r = review();
-        join(&mut f, &r.seams);
+        // Opened: the frame folds open at the join and the clip stands in it.
         let before_c = bounds(&f, "C");
-        let w = fold_width(&r.ghosts[0], &f);
-        fold(&mut f, 400., w);
+        fold_at(&mut f, &r.ghosts[0]);
         assert!((bounds(&f, "C").x - before_c.x - 80.).abs() < 1e-9, "after the join moves right");
         assert!((bounds(&f, "B").x - 480.).abs() < 1e-9);
         assert!((bounds(&f, "A").x + bounds(&f, "A").width - 400.).abs() < 1e-9, "before it stays");
         let open = Looking { hover: None, open: Some("cut1".into()) };
-        let ops = ops(&f, &r, Variant::Fold, &open, true, &t);
+        let ops = super::ops(&f, &r, &open, true, &t);
         let slab = ops.iter().find(|o| o.id == "ghost:cut1").unwrap();
-        assert_eq!((slab.bounds.x, slab.bounds.width), (400., 80.));
-        assert!(!ops.iter().any(|o| o.id == "ghost-ground:cut1"), "in its own room");
+        assert_eq!((slab.shape, slab.bounds.x, slab.bounds.width), ("clip", 400., 80.), "0.8 s at 100 pt/s");
+        let later = ops.iter().find(|o| o.id == "ghost:cut2").unwrap();
+        assert!((later.bounds.x + later.bounds.width / 2. - 780.).abs() < 1e-9, "a later pin moves with the room");
+        assert_eq!(hit(&ops, 450., slab.bounds.y + 4.).map(|h| h.0), Some(Step::Ghost("cut1".into())));
     }
 
     #[test]
     fn marks_say_what_changed_and_the_bar_counts_and_steps() {
         let (f, t) = frame();
         let r = review();
-        let ops = ops(&f, &r, Variant::Pin, &Looking::default(), false, &t);
+        let ops = ops(&f, &r, &Looking::default(), false, &t);
         let c = bounds(&f, "C");
         let (step, tip) = hit(&ops, c.x + c.width / 2., c.y + c.height / 2.).unwrap();
         assert_eq!(step, Step::Mark("C".into()));

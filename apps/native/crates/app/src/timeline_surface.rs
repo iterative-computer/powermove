@@ -663,13 +663,14 @@ pub struct TimelineSurface {
     effect_over: Option<Point<Pixels>>,
     /// What the latest agent run changed (`see_changes`), each changed
     /// layer's In for stepping, the ghost under the pointer and the one
-    /// opened, how ghosts stand, the change the bar last stepped to, and the
+    /// opened, the change the bar last stepped to, and the
     /// bar's and card's control motion.
     review: Arc<pm_panel_timeline::changes::Review>,
     review_starts: std::collections::HashMap<String, f64>,
     looking: pm_panel_timeline::changes::Looking,
-    review_variant: pm_panel_timeline::changes::Variant,
     review_step: Option<usize>,
+    /// The changed layer the bar last stepped to: its card says what changed.
+    review_mark: Option<String>,
     review_motion: pm_shell::motion::Motion<u64>,
 }
 const WHEEL_ZOOM: f64 = 0.01;
@@ -810,8 +811,8 @@ impl TimelineSurface {
             review: Default::default(),
             review_starts: Default::default(),
             looking: Default::default(),
-            review_variant: crate::see_changes::variant(),
             review_step: None,
+            review_mark: None,
             review_motion: Default::default(),
             late: None,
         };
@@ -7224,10 +7225,9 @@ impl Render for TimelineSurface {
         let region = self.graph_region();
         let column = self.view.layer_column;
         let decorations = self.decorations.clone();
-        let (review, looking, variant, tracks_mode) = (
+        let (review, looking, tracks_mode) = (
             self.review.clone(),
             self.looking.clone(),
-            self.review_variant,
             self.model.mode == pm_panel_timeline::TimelineMode::Tracks,
         );
         let hover_clip = (self.tool.get() != EditTool::Split).then(|| self.hover_clip.clone()).flatten();
@@ -7456,10 +7456,9 @@ impl Render for TimelineSurface {
         let ruler_tokens = self.tokens.clone();
         let time_thumb_tokens = self.tokens.clone();
         let rows_thumb_tokens = self.tokens.clone();
-        let (ax_review, ax_looking, ax_variant, ax_tracks, ax_tokens) = (
+        let (ax_review, ax_looking, ax_tracks, ax_tokens) = (
             self.review.clone(),
             self.looking.clone(),
-            self.review_variant,
             self.model.mode == pm_panel_timeline::TimelineMode::Tracks,
             self.tokens.clone(),
         );
@@ -7507,7 +7506,7 @@ impl Render for TimelineSurface {
                 }
                 // A cut's ghost: a button over its join, pressed at its centre.
                 for op in pm_panel_timeline::changes::ops(
-                    &frame, &ax_review, ax_variant, &ax_looking, ax_tracks, &ax_tokens,
+                    &frame, &ax_review, &ax_looking, ax_tracks, &ax_tokens,
                 ) {
                     let Some(cut) = op.id.strip_prefix("ghost:") else { continue };
                     if region.is_some_and(|r| op.bounds.y >= r.y) {
@@ -7883,7 +7882,7 @@ impl Render for TimelineSurface {
                                 }
                                 if !review.is_empty() || !review.seams.is_empty() {
                                     for op in pm_panel_timeline::changes::ops(
-                                        &frame, &review, variant, &looking, tracks_mode, &tracks_tokens,
+                                        &frame, &review, &looking, tracks_mode, &tracks_tokens,
                                     ) {
                                         paint(&op, origin, &tracks_tokens, window, cx);
                                     }
@@ -8301,8 +8300,7 @@ impl TimelineSurface {
         if self.model.mode == pm_panel_timeline::TimelineMode::Tracks {
             changes::join(frame, &self.review.seams);
         }
-        if self.review_variant == changes::Variant::Fold
-            && let Some(g) = self.looking.open.as_deref().and_then(|id| self.review.ghost(id))
+        if let Some(g) = self.looking.open.as_deref().and_then(|id| self.review.ghost(id))
         {
             changes::fold_at(frame, g);
         }
@@ -8317,7 +8315,6 @@ impl TimelineSurface {
         let ops = pm_panel_timeline::changes::ops(
             frame,
             &self.review,
-            self.review_variant,
             &self.looking,
             self.model.mode == pm_panel_timeline::TimelineMode::Tracks,
             &self.tokens,
@@ -8326,14 +8323,16 @@ impl TimelineSurface {
     }
     /// Opens ghost `id` (the playhead goes to its join) or closes the open one.
     fn open_ghost(&mut self, id: Option<String>, cx: &mut Context<Self>) {
+        if self.review_mark.take().is_some() {
+            cx.notify();
+        }
         if self.looking.open == id {
             return;
         }
         self.looking.open = id.clone();
-        if self.review_variant == pm_panel_timeline::changes::Variant::Fold {
-            self.frame = None;
-            self.rows = None;
-        }
+        // An open ghost folds the frame open at its join.
+        self.frame = None;
+        self.rows = None;
         if let Some(id) = id {
             self.delegate
                 .review_action(serde_json::json!({"type": "cutOpen", "id": id}), cx);
@@ -8361,6 +8360,7 @@ impl TimelineSurface {
             Step::Ghost(id) => self.open_ghost(Some(id), cx),
             Step::Mark(layer) => {
                 self.open_ghost(None, cx);
+                self.review_mark = Some(layer.clone());
                 self.delegate.seek(time, cx);
                 self.queue.push_back(Job::SelectLayer(layer, Mods::default()));
                 self.pump(cx);
@@ -8373,6 +8373,9 @@ impl TimelineSurface {
     /// Restore and Keep (the Review Cuts card's, one Undo step each).
     fn ghost_card(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         use pm_shell::kit::{Button, Kit, Recipes as _};
+        if self.looking.open.is_none() {
+            return self.mark_card(window, cx);
+        }
         let id = self.looking.open.clone()?;
         let ghost = self.review.ghost(&id)?.clone();
         // The frame is prepared lazily (at paint): the card needs it now.
@@ -8381,7 +8384,6 @@ impl TimelineSurface {
         let ops = pm_panel_timeline::changes::ops(
             &frame,
             &self.review,
-            self.review_variant,
             &self.looking,
             self.model.mode == pm_panel_timeline::TimelineMode::Tracks,
             &self.tokens,
@@ -8475,6 +8477,53 @@ impl TimelineSurface {
                 .child(answers)
                 .occlude()
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .into_any_element(),
+        )
+    }
+    /// The changed layer the bar stepped to: what the agent did to it, in
+    /// the ghost card's place and look (the strip's hover says the same).
+    fn mark_card(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        use pm_shell::kit::{Kit, Recipes as _};
+        let layer = self.review_mark.clone()?;
+        let mark = self.review.mark(&layer)?.clone();
+        self.ensure_frame(cx);
+        let frame = self.frame.clone()?;
+        let at = frame.ops.iter().find(|o| o.id == format!("clip:{layer}"))?.bounds;
+        let kit = Kit::new(&self.tokens, &self.review_motion, |s: &mut Self| &mut s.review_motion, window, cx);
+        let t = &kit.t;
+        let width = f32::from(self.bounds.size.width) as f64;
+        let left = at.x.max(self.view.layer_column + 4.).min(width - 420.).max(self.view.layer_column + 4.);
+        let title = match mark.treatment {
+            pm_panel_timeline::changes::Treatment::Added => "Added by the agent",
+            pm_panel_timeline::changes::Treatment::Changed => "Changed by the agent",
+        };
+        let line = |text: String, quiet: bool| {
+            div()
+                .whitespace_nowrap()
+                .overflow_hidden()
+                .text_ellipsis()
+                .when(quiet, |d| d.text_size(px(t.typography.minimum)).text_color(rgb(t.colors.secondary)))
+                .child(text)
+        };
+        Some(
+            div()
+                .id("change-card")
+                .absolute()
+                .left(px(left as f32))
+                .top(px((at.y + at.height + 6.) as f32))
+                .max_w(px(412.))
+                .flex()
+                .flex_col()
+                .py(px(t.space.md))
+                .px(px(t.space.md * 2.))
+                .bg(rgb(t.colors.floating))
+                .text_color(rgb(t.colors.text))
+                .text_role(t, pm_design::Text::Label)
+                .corner(t, t.radius.lg)
+                .elevated(t, pm_design::Elevation::Menu)
+                .child(line(title.into(), false))
+                .when(!mark.lines.is_empty(), |d| d.child(line(mark.lines.join(", "), true)))
+                .occlude()
                 .into_any_element(),
         )
     }
