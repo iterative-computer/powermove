@@ -270,7 +270,7 @@ declare namespace pm {
     function transcribe(source: MediaSource, options?: { start?: Seconds; end?: Seconds; language?: string }): Promise<Transcript>;
     /** A transcript's words as sentences (closed by . ? ! or …; by pauses of 0.7 s or more when it has no punctuation). Times are the words' own. */
     function sentences(words: readonly Word[]): Sentence[];
-    /** Move a range onto whole sentences: it starts on the sentence start nearest its start and ends on the nearest sentence end, with 0.12 s of air clear of neighbouring words. Choose reels and excerpts with it: start on a hook, end on a complete thought. */
+    /** Move a range onto whole sentences inside it (1 s of slack): it starts on the first sentence that starts in it and ends on the last that ends in it, with 0.12 s of air clear of neighbouring words. Choose reels and excerpts with it: start on a hook, end on a complete thought. */
     function snapToSentences(range: readonly [Seconds, Seconds], words: readonly Word[]): SentenceRange;
     /** Lines of a file's or clip's transcript that match text or a pattern, with `context` lines around each (default 1). */
     function query(source: MediaSource, pattern: string | RegExp, options?: { context?: number }): Promise<TranscriptMatch[]>;

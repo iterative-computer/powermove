@@ -185,9 +185,10 @@
     if (cur.length) out.push(cur);
     return out.map((s) => ({ start: s[0].start, end: s[s.length - 1].end, text: s.map((w) => w.text.trim()).join(" "), words: s.length }));
   };
-  // A range moved onto whole sentences: it starts on the sentence start
-  // nearest its start and ends on the nearest sentence end after that, with
-  // 0.12 s of air kept clear of the neighbouring words.
+  // A range moved onto whole sentences, inside it: it starts on the first
+  // sentence that starts in it and ends on the last that ends in it (1 s of
+  // slack either side), with 0.12 s of air kept clear of the neighbouring
+  // words; a range shorter than one sentence takes the nearest.
   const snapSentences = (range, wlist) => {
     const pad = 0.12;
     const [a, b] = range;
@@ -195,8 +196,9 @@
     const ss = sentencesOf(wlist);
     if (!ss.length) fail("No words to snap to: transcribe the media first (pm.media.transcribe).");
     const nearest = (list, f) => list.reduce((best, s) => (f(s) < f(best) ? s : best));
-    const first = nearest(ss, (s) => Math.abs(s.start - a));
-    const last = nearest(ss.filter((s) => s.end > first.start), (s) => Math.abs(s.end - b));
+    const first = ss.find((s) => s.start >= a - 1) ?? nearest(ss, (s) => Math.abs(s.start - a));
+    const later = ss.filter((s) => s.end > first.start);
+    const last = later.filter((s) => s.end <= b + 1).pop() ?? nearest(later, (s) => Math.abs(s.end - b));
     const ws = [...wlist].sort((x, y) => x.start - y.start);
     const before = ws.filter((w) => w.end <= first.start + 1e-6).pop();
     const after = ws.find((w) => w.start >= last.end - 1e-6);

@@ -316,12 +316,13 @@ fn ranges_snap_to_sentence_boundaries() {
     assert_eq!(r[0]["end"], 6.02, "{r}");
     assert_eq!(r[0]["sentences"], 2);
     assert_eq!(r[0]["last"], "I got rich asking people.");
-    // Starts mid-sentence: back to "I got rich…", no further than halfway
-    // into the pause before it; ends on the sentence nearest 9 s.
+    // Starts 0.3 s into a sentence: back to "I got rich…" (within the 1 s
+    // slack), no further than halfway into the pause before it; ends on the
+    // last sentence that ends inside the range, not one running past it.
     assert_eq!(r[1]["start"], 3.88, "{r}");
-    assert_eq!(r[1]["end"], 10.52, "{r}");
+    assert_eq!(r[1]["end"], 7.42, "{r}");
     assert_eq!(r[1]["first"], "I got rich asking people.");
-    assert_eq!(r[1]["last"], "Work hard, stay humble.");
+    assert_eq!(r[1]["last"], "It is simple.");
     assert_eq!(
         r[2],
         json!([
