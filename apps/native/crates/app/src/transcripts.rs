@@ -422,6 +422,9 @@ impl Transcripts {
             .status
             .insert((item.project.clone(), item.asset.clone()), status);
         if before != Some(status) {
+            crate::diag::line(
+                serde_json::json!({"transcript":format!("{status:?}"),"asset":item.asset}),
+            );
             self.changed();
         }
     }
@@ -561,6 +564,7 @@ impl Transcripts {
             None => t,
         };
         if let Some(t) = self.load(&whole) {
+            crate::diag::line(serde_json::json!({"transcript":"cached","key":whole}));
             return Ok(clip(t));
         }
         let own = span.map_or_else(
@@ -671,11 +675,19 @@ impl Transcripts {
             if (service.hooks.on_battery)() && flight.waiters.load(Ordering::Acquire) == 0 {
                 std::thread::sleep(worked.min(Duration::from_secs(2)));
             }
+            let mut held = false;
             while !cancel.load(Ordering::Acquire)
                 && flight.waiters.load(Ordering::Acquire) == 0
                 && (service.hooks.busy)()
             {
+                if !held {
+                    held = true;
+                    crate::diag::line(serde_json::json!({"transcript":"held"}));
+                }
                 std::thread::sleep(Duration::from_millis(100));
+            }
+            if held {
+                crate::diag::line(serde_json::json!({"transcript":"resumed"}));
             }
             if let Ok(mut t) = worked_since.lock() {
                 *t = Instant::now();
