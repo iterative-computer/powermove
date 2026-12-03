@@ -1034,18 +1034,30 @@
       const score = (dy, fs) => fs.map((f) => ({ faces: seconds(f, dy, "faces"), all: seconds(f, dy, "all"), of: total(f) }));
       const ok = (sc) => sc.every((x) => x.of <= 0 || 1 - x.all / x.of >= LOWER_MOSTLY_CLEAR);
       const rank = (a, b) => (a.sc.reduce((n, x) => n + x.faces, 0) - b.sc.reduce((n, x) => n + x.faces, 0)) || (a.sc.reduce((n, x) => n + x.all, 0) - b.sc.reduce((n, x) => n + x.all, 0)) || (Math.abs(a.dy) - Math.abs(b.dy));
-      // One band for the set, when one is mostly clear in every layer.
+      // One band for the set, when one is mostly clear in every layer;
+      // else each layer's own (null for a layer with none).
       const set = lower(facts[0]).map((dy) => ({ dy, sc: score(dy, facts) })).filter((x) => ok(x.sc)).sort(rank)[0];
       if (set) return { shared: true, dy: facts.map(() => set.dy), clearFor: set.sc.map((x) => (x.of > 0 ? Number((1 - x.all / x.of).toFixed(2)) : 1)) };
       const dy = [], clearFor = [];
       for (const f of facts) {
         const own = lower(f).map((d) => ({ dy: d, sc: score(d, [f]) })).filter((x) => ok(x.sc)).sort(rank)[0];
-        if (!own) return null;
-        dy.push(own.dy);
-        clearFor.push(own.sc[0].of > 0 ? Number((1 - own.sc[0].all / own.sc[0].of).toFixed(2)) : 1);
+        dy.push(own ? own.dy : null);
+        clearFor.push(own ? (own.sc[0].of > 0 ? Number((1 - own.sc[0].all / own.sc[0].of).toFixed(2)) : 1) : null);
       }
-      return { shared: false, dy, clearFor };
+      return dy.some((x) => x !== null) ? { shared: false, dy, clearFor } : null;
     };
+    // Where each layer's captions go (w247: the largest clear stretch was
+    // above the head in reel 3, and both models' captions went there): a
+    // clear band in the safe zone's lower half; else the lower band clear
+    // for most of the captions (a cue meeting a face moves within the
+    // lower half); else the clear band, wherever it is; else `fallback`.
+    const bandPlan = (facts, W, H, lo, hi, clear, lowerMost, fallback) => facts.map((f, k) => {
+      const lowerHalf = (dy) => { const r = bandRect(f.st, W, H, dy); return (r.y0 + r.y1) / 2 >= (lo + hi) / 2; };
+      if (clear && lowerHalf(clear.dy[k])) return { mode: "clear", dy: clear.dy[k] };
+      if (lowerMost && lowerMost.dy[k] !== null) return { mode: "lower", dy: lowerMost.dy[k], clearFor: lowerMost.clearFor[k] };
+      if (clear) return { mode: "clear", dy: clear.dy[k] };
+      return { mode: "fallback", dy: fallback };
+    });
     // A captions layer's placement asked for (band, lock), kept per layer
     // so a restyle or a re-flow keeps it.
     const placeKey = (layer) => `__captions_place:${layer}`;
@@ -1068,17 +1080,19 @@
       const [lo, hi] = safeZone(W, H);
       const askedTop = isObj(band) ? (band.y <= 1 ? band.y * H : band.y) : null;
       const clear = band === "upper" ? null : clearBands(facts, W, H, lo, hi, askedTop);
-      // No clear stretch: the lower band clear for most of the captions (w247).
-      const lowerMost = !clear && band === "lower" ? mostlyClearLower(facts, W, H, lo, hi) : null;
-      const best = clear ? { dy: clear.dy[0], covered: 0 } : lowerMost ? { dy: lowerMost.dy[0], covered: null } : chooseBand(facts, band);
+      // The lower band first (w247): a clear one, else the one clear for
+      // most of the captions; an upper clear band only when neither is.
+      const lowerMost = band === "lower" ? mostlyClearLower(facts, W, H, lo, hi) : null;
+      const pl = band === "lower" ? bandPlan(facts, W, H, lo, hi, clear, lowerMost, null)[0] : clear ? { mode: "clear", dy: clear.dy[0] } : { mode: "fallback", dy: null };
+      const best = pl.mode === "clear" ? { dy: pl.dy, covered: 0 } : pl.mode === "lower" ? { dy: pl.dy, covered: null } : chooseBand(facts, band);
       const offsetY = Math.round((st.offsetY ?? 0) + best.dy);
       if (offsetY !== (st.offsetY ?? 0)) await one({ type: "edit_captions", target: layer, op: "style", style: { offsetY } });
-      const set = { baseY: H / 2, lock: o.lock === true, band, ...(lowerMost && o.lock !== true ? { lowerOnly: true } : {}) };
+      const set = { baseY: H / 2, lock: o.lock === true, band, ...(pl.mode === "lower" && o.lock !== true ? { lowerOnly: true } : {}) };
       safeStateSet(placeKey(layer), set);
       const placed = await placeCuesByFace(layer, set);
       const r = bandRect({ ...st, offsetY }, W, H);
       return { layer, band: [Math.round(r.y0), Math.round(r.y1)], placed: `one band at ${Math.round(r.y0)}–${Math.round(r.y1)} px (${Math.round((100 * r.y0) / H)}–${Math.round((100 * r.y1) / H)}% of the height)${set.lock ? ", locked: every cue stays there" : ""}`,
-        locked: set.lock, ...(best.covered !== null ? { covered: best.covered } : {}), ...(lowerMost ? { lowerBand: { clearFor: lowerMost.clearFor[0], note: "No stretch clears every face and inset: the lower band clear of them for most of the captions, where a cue meeting a face moves within the safe zone's lower half." } } : {}), ...(clear ? { clear: true, clearance: clear.clearance[0], ...(askedTop !== null && Math.abs(r.y0 - askedTop) > 1 ? { askedMoved: `the band asked at ${Math.round(askedTop)} px would cross a face or inset: it sits at ${Math.round(r.y0)} px, the nearest clear place` } : {}) } : {}), movedCues: placed.moved, ...(placed.over.length ? { over: placed.over } : {}) };
+        locked: set.lock, ...(best.covered !== null ? { covered: best.covered } : {}), ...(pl.mode === "lower" ? { lowerBand: { clearFor: pl.clearFor, note: "No band in the lower half clears every face and inset: the lower band clear of them for most of the captions, where a cue meeting a face moves within the safe zone's lower half." } } : {}), ...(pl.mode === "clear" ? { clear: true, clearance: clear.clearance[0], ...(askedTop !== null && Math.abs(r.y0 - askedTop) > 1 ? { askedMoved: `the band asked at ${Math.round(askedTop)} px would cross a face or inset: it sits at ${Math.round(r.y0)} px, the nearest clear place` } : {}) } : {}), movedCues: placed.moved, ...(placed.over.length ? { over: placed.over } : {}) };
     };
     // Places a captions layer's band clear of the faces and insets in the
     // footage, inside the frame's safe zone (w232: captions sat on the chin
@@ -5568,13 +5582,15 @@
             // else the nearest clear place to it (never onto a face).
             const askedTop = isObj(o.captions?.band) && typeof o.captions.band.y === "number" ? (o.captions.band.y <= 1 ? o.captions.band.y * H : o.captions.band.y) : null;
             const clear = avoid && (askedTop !== null || o.captions?.band === undefined || o.captions?.band === "lower") ? clearBands(facts.map((f) => ({ ...f, st: styled(f) })), W, H, lo, hi, askedTop) : null;
-            // No clear stretch: the lower band clear for most of the captions
-            // (w247), kept there; a cue meeting a face moves within the lower half.
-            const lowerMost = !clear && avoid && (o.captions?.band === undefined || o.captions?.band === "lower") ? mostlyClearLower(facts.map((f) => ({ ...f, st: styled(f) })), W, H, lo, hi) : null;
-            const patchOf = (f) => ({ ...basePatch, offsetY: Math.round((own.offsetY ?? 0) + (clear ? clear.dy[facts.indexOf(f)] : lowerMost ? lowerMost.dy[facts.indexOf(f)] : best.dy)) });
+            // The lower band first (w247): a clear one, else the one clear for
+            // most of the captions; an upper clear band only when neither is.
+            const lowerMost = avoid && (o.captions?.band === undefined || o.captions?.band === "lower") ? mostlyClearLower(facts.map((f) => ({ ...f, st: styled(f) })), W, H, lo, hi) : null;
+            const plan = askedTop !== null ? facts.map((f, k) => (clear ? { mode: "clear", dy: clear.dy[k] } : { mode: "fallback", dy: best.dy })) : bandPlan(facts.map((f) => ({ ...f, st: styled(f) })), W, H, lo, hi, clear, lowerMost, best.dy);
+            const sameBand = plan.every((x) => x.dy === plan[0].dy);
+            const patchOf = (f) => ({ ...basePatch, offsetY: Math.round((own.offsetY ?? 0) + plan[facts.indexOf(f)].dy) });
             const bandOf = (f) => bandRect({ ...f.st, ...patchOf(f) }, W, H);
             const pct = (y) => Math.round((100 * y) / H);
-            const whereOf = (f) => { const b = bandOf(f); return `${(clear && !clear.shared) || (lowerMost && !lowerMost.shared) ? "this reel's own band" : "one band for the set"} at ${Math.round(b.y0)}–${Math.round(b.y1)} px (${pct(b.y0)}–${pct(b.y1)}% of the height)${clear ? `, clear of every face and inset read in ${clear.shared ? "the reels" : "it"}` : lowerMost ? `, the lower band, clear of faces and insets for ${Math.round(100 * lowerMost.clearFor[facts.indexOf(f)])}% of the captions (a cue meeting a face moves within the safe zone's lower half)` : ""}`; };
+            const whereOf = (f) => { const b = bandOf(f), pl = plan[facts.indexOf(f)]; return `${sameBand ? "one band for the set" : "this reel's own band"} at ${Math.round(b.y0)}–${Math.round(b.y1)} px (${pct(b.y0)}–${pct(b.y1)}% of the height)${pl.mode === "clear" ? ", clear of every face and inset read in it" : pl.mode === "lower" ? `, the lower band, clear of faces and insets for ${Math.round(100 * pl.clearFor)}% of the captions (a cue meeting a face moves within the safe zone's lower half)` : ""}`; };
             for (const f of facts) {
               const patch = patchOf(f), band = bandOf(f), where = whereOf(f);
               const res = await pm.compositions.with(f.r.composition, async (p) => {
@@ -5582,7 +5598,8 @@
                 if (Object.entries(patch).some(([k, v]) => stNow[k] !== v)) await p.captions.style(f.r.captions.layer, patch);
                 // From the middle of the frame (w242: a base left elsewhere
                 // put the drawn band away from the one placed names).
-                const set = { baseY: H / 2, lock: o.captions?.lock === true || !avoid || !!clear, band: o.captions?.band ?? "lower", ...(lowerMost && o.captions?.lock !== true ? { lowerOnly: true } : {}) };
+                const pl = plan[facts.indexOf(f)];
+                const set = { baseY: H / 2, lock: o.captions?.lock === true || !avoid || pl.mode === "clear", band: o.captions?.band ?? "lower", ...(pl.mode === "lower" && o.captions?.lock !== true ? { lowerOnly: true } : {}) };
                 const placed = await p[INTERNAL].placeCuesByFace(f.r.captions.layer, set);
                 p[INTERNAL].keepPlacement(set, f.r.captions.layer);
                 // The placement on a frame (w238): where a cue moved, else
@@ -5603,12 +5620,12 @@
                 const piece = f.pf.find((q) => q.from <= mid + 1e-3 && q.end > mid - 1e-3);
                 return m + (piece && bandHits(band, [...piece.faces, ...piece.insets], H, 0) ? c.end - c.start : 0);
               }, 0);
-              f.r.captions = { ...f.r.captions, placed: where, band: [Math.round(band.y0), Math.round(band.y1)], overlap: { seconds: Number(overSeconds.toFixed(2)), of: Number(f.cues.reduce((m, c) => m + c.end - c.start, 0).toFixed(2)), ...(clear ? { clearance: clear.clearance[facts.indexOf(f)] } : {}) },
+              f.r.captions = { ...f.r.captions, placed: where, band: [Math.round(band.y0), Math.round(band.y1)], overlap: { seconds: Number(overSeconds.toFixed(2)), of: Number(f.cues.reduce((m, c) => m + c.end - c.start, 0).toFixed(2)), ...(clear && plan[facts.indexOf(f)].mode === "clear" ? { clearance: clear.clearance[facts.indexOf(f)] } : {}) },
                 fit: { ...(f.r.captions.fit ?? {}), size, ...(f.st.size > size + 1e-6 ? { shrunk: true, was: f.st.size } : {}) },
                 ...(res.moved.length ? { movedCues: res.moved } : {}),
                 ...(res.over.length ? { over: res.over, note: `${res.over.length} cue${res.over.length === 1 ? "" : "s"} play over a face or inset with no clear band in the safe zone (over): check the frame and move them by hand.` } : {}),
-                ...(lowerMost ? { lowerBand: { clearFor: lowerMost.clearFor[facts.indexOf(f)] } } : {}),
-                shared: { size, sameBand: lowerMost ? lowerMost.shared : !clear || clear.shared, from: null, covered: clear ? Number(overSeconds.toFixed(2)) : best.covered, of: Number(total.toFixed(2)), ...(facesIn || insetsIn ? {} : { note: "No face or inset found in this reel's pieces." }) },
+                ...(plan[facts.indexOf(f)].mode === "lower" ? { lowerBand: { clearFor: plan[facts.indexOf(f)].clearFor } } : {}),
+                shared: { size, sameBand, from: null, covered: clear ? Number(overSeconds.toFixed(2)) : best.covered, of: Number(total.toFixed(2)), ...(facesIn || insetsIn ? {} : { note: "No face or inset found in this reel's pieces." }) },
                 ...(res.frame ? { frame: res.frame.label } : {}) };
               if (res.frame) shown.push(res.frame);
             }

@@ -4413,3 +4413,47 @@ fn an_applied_cut_takes_a_wordless_sliver_beside_another_cut() {
     assert_eq!(cuts.len(), 1, "one cut where the two meet: {r}");
     assert!((num(&cuts[0][0]) - 2.5).abs() < 0.02 && (num(&cuts[0][1]) - 3.3).abs() < 0.02, "{r}");
 }
+
+/// A speaker whose face sits low (under it, only the inset): the one
+/// stretch clear of every face and inset is above the head, while the band
+/// under the chin is clear for most of the captions.
+struct LowFace;
+impl pm_mcp::EngineHook for LowFace {
+    fn capture(&self, _: &pm_mcp::CaptureRequest) -> pm_mcp::Result<Value> {
+        unreachable!()
+    }
+    fn resolve_media(&self, r: &pm_mcp::services::MediaRequest) -> pm_mcp::Result<pm_mcp::media_tools::MediaSource> {
+        PieceFaces.resolve_media(r)
+    }
+    fn probe(&self, r: &pm_mcp::services::MediaRequest, m: &pm_mcp::media_tools::MediaSource) -> pm_mcp::Result<pm_mcp::media_tools::Probe> {
+        PieceFaces.probe(r, m)
+    }
+    fn insets(&self, _: &pm_mcp::media_tools::FrameRequest) -> pm_mcp::Result<Vec<[f64; 4]>> {
+        Ok(vec![[0.55, 0.7, 0.95, 0.95]])
+    }
+    fn faces(&self, r: &pm_mcp::media_tools::FrameRequest) -> pm_mcp::Result<Vec<[f64; 4]>> {
+        let late = r.frames.first().is_some_and(|f| f.source > 4.3);
+        Ok(vec![if late { [0.25, 0.42, 0.75, 0.6] } else { [0.25, 0.05, 0.75, 0.25] }])
+    }
+}
+
+/// w247 (Sol's round-11 reel 3): a stretch clear of every face and inset
+/// above the head loses to the lower band clear for most of the captions.
+#[test]
+fn a_lower_band_clear_for_most_beats_a_clear_band_over_the_head() {
+    let f = Fixture::new();
+    f.host.lock().unwrap().engine = Some(Arc::new(LowFace));
+    let r = f.script(
+        &talk(),
+        "await pm.timeline.tighten(pm.ids.layer(\"clip\"), { transcript: { words }, deadAir: false, minPiece: false, punchIn: false, audio: false, cuts: [{ from: 6, to: 8, kind: \"retake\", reason: \"retake\" }] });\n\
+         const pieces = await pm.layers.list({ type: \"video\" });\n\
+         const late = pieces.find((p) => p.sourceIn > 4)!;\n\
+         const cap = await pm.captions.add([{ start: 0.6, end: 3.0, text: \"Do you\" }, { start: late.start + 0.2, end: late.start + 1, text: \"asking\" }], { style: { preset: \"pop\", maxLines: 1 } });\n\
+         return await pm.captions.place(cap) as unknown as Json;",
+    );
+    let (y0, y1) = (num(&r["band"][0]), num(&r["band"][1]));
+    assert!((y0 + y1) / 2. >= 835., "the band went over the head: {r}");
+    assert!(r["lowerBand"]["clearFor"].as_f64().unwrap_or(0.) >= 0.6, "{r}");
+    // Clear of the early face (to 0.25 of the 16:9 picture: 690 px) and the inset (from 1176).
+    assert!(y0 >= 690. && y1 <= 1176., "{r}");
+}
