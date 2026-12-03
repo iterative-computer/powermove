@@ -360,8 +360,11 @@ fn a_graded_picture_sets_the_files_light_and_its_master_holds_it() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// An HDR project's SDR delivery tone maps by perceptual, as an SDR project
+/// does at input when Interpret Footage chooses perceptual (HDR video's
+/// default there is the reference conversion, `pm_color::reference`).
 #[test]
-fn sdr_delivery_of_an_hdr_project_equals_input_tone_mapping_in_an_sdr_project() {
+fn sdr_delivery_of_an_hdr_project_equals_perceptual_input_tone_mapping_in_an_sdr_project() {
     let Some(path) = source() else {
         return;
     };
@@ -397,7 +400,10 @@ fn sdr_delivery_of_an_hdr_project_equals_input_tone_mapping_in_an_sdr_project() 
     let (tone, tone_mapped) = frame(&project_doc(true));
     let tone = tone.expect("SDR delivery of HDR light needs BT.2390");
     assert_eq!((tone.source_peak, tone.target_peak), (1000.0, 203.0));
-    let (none, reference) = frame(&project_doc(false));
+    let mut sdr = project_doc(false);
+    sdr["assets"]["clip"]["interpret"] = json!({ "toneMapping": "perceptual" });
+    sdr["requiresEngine"] = json!("native");
+    let (none, reference) = frame(&sdr);
     assert_eq!(none, None, "SDR projects tone map at input");
     let (index, worst) = tone_mapped
         .iter()

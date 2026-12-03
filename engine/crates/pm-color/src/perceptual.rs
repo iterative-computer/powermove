@@ -450,7 +450,7 @@ fn f(v: f64) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::primaries::{apply, conversion};
     use crate::tonemap::{HLG_PEAK, HdrSignal, to_working_light};
@@ -465,7 +465,7 @@ mod tests {
     }
 
     /// CIELAB (D65, white 1.0) of linear Rec.709.
-    fn lab(c: [f64; 3]) -> [f64; 3] {
+    pub(crate) fn lab(c: [f64; 3]) -> [f64; 3] {
         let xyz = mul(
             &[
                 [0.4124, 0.3576, 0.1805],
@@ -487,7 +487,7 @@ mod tests {
     }
 
     /// CIEDE2000 (Sharma, Wu and Dalal's formulation).
-    fn de2000(p: [f64; 3], q: [f64; 3]) -> f64 {
+    pub(crate) fn de2000(p: [f64; 3], q: [f64; 3]) -> f64 {
         let (l1, a1, b1, l2, a2, b2) = (p[0], p[1], p[2], q[0], q[1], q[2]);
         let cb = (a1.hypot(b1) + a2.hypot(b2)) / 2.0;
         let g = 0.5 * (1.0 - (cb.powi(7) / (cb.powi(7) + 25f64.powi(7))).sqrt());

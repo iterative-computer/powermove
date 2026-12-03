@@ -15,6 +15,7 @@
 //! | [`tonemap`] | BT.2100 light and the BT.2390 EETF, applied where the target cannot hold HDR |
 //! | [`perceptual`] | The default HDR to SDR: a luminance shoulder and hue-preserving OKLab gamut compression |
 //! | [`apple_log`] | Apple Log to Rec.709: the look of Apple's LUT, as an analytic model |
+//! | [`reference`] | PQ and HLG video to SDR as professional editors convert it: the default for HDR video in an SDR project |
 //! | [`camera_log`] | Apple Log, S-Log3, V-Log, LogC3 and LogC4 from the vendors' transforms |
 //! | [`lut`] | Strict `.cube` reading, tetrahedral evaluation in f64 and the GPU table layout |
 //! | [`scopes`] | Waveform, parade, vectorscope and histogram in f64: the reference for the GPU scopes |
@@ -44,6 +45,7 @@ pub mod linear;
 pub mod lut;
 pub mod perceptual;
 pub mod primaries;
+pub mod reference;
 pub mod scopes;
 pub mod standard;
 pub mod tonemap;
