@@ -4343,6 +4343,10 @@
         ...(j.listen ? { listen: { verdict: j.listen.verdict, confidence: j.listen.confidence, ...(j.listen.heard !== undefined ? { heard: j.listen.heard } : {}), ...(j.listen.expected !== undefined ? { expected: j.listen.expected } : {}) } } : {}),
       });
       const shown = compact ? joins.filter(flaggedJoin).map(slimJoin) : joins;
+      // Compact: a heard-join or cut-in-word finding at a listed join is
+      // that join's problem, said once there (counted in findingsInJoins).
+      // One with frames (a join card) stays, to show.
+      const atListedJoin = (f) => compact && (f.kind === "heard-join" || f.kind === "cut-in-word") && !(f.frames?.length) && typeof f.time === "number" && shown.some((j) => Math.abs(j.at - f.time) < 1e-3);
       return {
         ...(cached.length ? { cached } : {}),
         ok: findings.length === 0,
@@ -4350,9 +4354,10 @@
         duration: compDur,
         // Compact: a finding at a listed join says what and where; how to
         // fix it is said once in the note.
-        findings: compact ? findings.map((f) => f.kind === "heard-join" ? { ...f, message: f.message.replace(/ Move the edge onto the quiet.*$/, "") } : f) : findings,
+        findings: compact ? findings.filter((f) => !atListedJoin(f)) : findings,
         joins: shown,
-        ...(compact ? { compact: true, joinsClean: joins.length - shown.length, note: `${joins.length - shown.length} of ${joins.length} joins are clean and counted, not listed (compact); every join with a problem is in joins, without its sound measures (audio, the listen details). A join heard not clean: move its edge onto the quiet beside the word (pm.cuts.adjust with the cut id), or restore the cut (pm.cuts.restore). review({ compact: false }) lists them all whole${o.compact === undefined ? " (it would pass the 16 KB a script returns: read it with pm.result.last() or pm.result.page(n) in the next script)" : ""}.` } : {}),
+        ...(compact && findings.some(atListedJoin) ? { findingsInJoins: findings.filter(atListedJoin).length } : {}),
+        ...(compact ? { compact: true, joinsClean: joins.length - shown.length, note: `${joins.length - shown.length} of ${joins.length} joins are clean and counted, not listed (compact); every join with a problem is in joins, without its sound measures (audio, the listen details). Heard-join and cut-in-word findings at a listed join are its problems there (findingsInJoins counts them). A join heard not clean: move its edge onto the quiet beside the word (pm.cuts.adjust with the cut id), or restore the cut (pm.cuts.restore). review({ compact: false }) lists them all whole${o.compact === undefined ? " (it would pass the 16 KB a script returns: read it with pm.result.last() or pm.result.page(n) in the next script)" : ""}.` } : {}),
         ...(listened ? { listened } : {}),
         took,
         loudness: {

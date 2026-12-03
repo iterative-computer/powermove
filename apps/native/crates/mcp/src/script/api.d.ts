@@ -571,6 +571,8 @@ interface Review {
   joins: Join[];
   /** The compact form: joins lists only those with a problem, and joinsClean counts the rest. */
   compact?: true; joinsClean?: number; note?: string;
+  /** Compact: heard-join and cut-in-word findings left out of findings because they are a listed join's problems (ok stays false). */
+  findingsInJoins?: number;
   /** With `listen: true`: how many joins got each verdict and the ms it took (render, hear, align), or why it could not listen (`error`). */
   listened?: { joins: number; verdicts?: Record<string, number>; aligned?: boolean; ms?: Record<string, number>; error?: string };
   /** Milliseconds per check (check, jumpCuts, captions, transcript, frames; loudness renders alongside them) and in total. Skip what you don't need: transcript: false, loudness: false, frames: false. */
