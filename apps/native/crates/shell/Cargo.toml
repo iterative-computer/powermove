@@ -63,6 +63,9 @@ harness = false
 name = "window_tabs"
 harness = false
 [[test]]
+name = "toolbar_tools"
+harness = false
+[[test]]
 name = "modal_sheets"
 harness = false
 

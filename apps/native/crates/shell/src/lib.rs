@@ -92,6 +92,9 @@ pub use macos::{
 #[cfg(debug_assertions)]
 pub use macos::capture_app;
 #[cfg(target_os = "macos")]
+#[doc(hidden)]
+pub use native::{ToolsGeometry, tools_geometry};
+#[cfg(target_os = "macos")]
 pub use native::{
     AgentStatus, viewer_preference, set_viewer_preference, apply_tabs_mode, editor_window_tabbing, front_window_id,
     live_window_ids, opens_in_place, project_menu_entries,
