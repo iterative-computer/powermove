@@ -229,11 +229,7 @@ pub fn joins(
             cuts_at.push(end);
         }
     }
-    // Each window: a second either side of the cut, out to a gap, never
-    // past the joins either side (w247: restoring a pause cut 0.6 s before
-    // an "and" join changed that join's window and its verdict flipped
-    // clean to clipped): a join is heard on its own two pieces only, so a
-    // change elsewhere in the edit can't change what it sounds like.
+    // Each window: a second either side of the cut, out to a gap.
     let windows: Vec<(f64, f64)> = joins
         .iter()
         .map(|j| {
@@ -247,15 +243,23 @@ pub fn joins(
                     b = (w.said.end + 0.05).min(duration.max(at));
                 }
             }
-            for &c in &cuts_at {
-                if c < at - 1e-3 && c > a {
-                    a = c;
-                }
-                if c > at + 1e-3 && c < b {
-                    b = c;
-                }
-            }
             (a, b)
+        })
+        .collect();
+    // Each join's own stretch of the window: never past the joins either
+    // side (w247: restoring a pause cut 0.6 s before an "and" join changed
+    // that join's window, and its verdict flipped clean to clipped). The
+    // verdict is kept by the sound and words of its own two pieces, so a
+    // change elsewhere in the edit keeps it; the ear still hears the whole
+    // window for context.
+    let own: Vec<(f64, f64)> = joins
+        .iter()
+        .zip(&windows)
+        .map(|(j, &(a, b))| {
+            let at = j["at"].as_f64().unwrap_or(0.);
+            let lo = cuts_at.iter().copied().filter(|&c| c < at - 1e-3 && c > a).fold(a, f64::max);
+            let hi = cuts_at.iter().copied().filter(|&c| c > at + 1e-3 && c < b).fold(b, f64::min);
+            (lo, hi)
         })
         .collect();
     let lap = Instant::now();
@@ -274,12 +278,14 @@ pub fn joins(
     let store = crate::media::cache_root(profile).join("listen");
     let keys: Vec<String> = windows
         .iter()
+        .zip(&own)
         .zip(&sound)
         .zip(joins.iter())
-        .map(|((&(a, b), pcm), join)| {
+        .map(|(((&(wa, _), &(a, b)), pcm), join)| {
             let mut h = blake3::Hasher::new();
             h.update(HEARING.as_bytes());
-            for x in pcm {
+            let (i, k) = (((a - wa) * RATE).round().max(0.) as usize, ((b - wa) * RATE).round().max(0.) as usize);
+            for x in &pcm[i.min(pcm.len())..k.min(pcm.len())] {
                 h.update(&((x.clamp(-1., 1.) * 32767.).round() as i16).to_le_bytes());
             }
             let ms = |t: f64| ((t * 1000.).round() as i64).to_le_bytes();

@@ -2668,8 +2668,19 @@
           besides.push(...notes);
           const sp = host.speed ?? 1, comp = (t) => host.from + (t - host.sourceIn) / sp;
           // The cuts put back keep their ids and parts: straight to the cut.
+          // Ranges that meet meet exactly (w247: a cut put back and cut again
+          // beside this one, its source times rounded, left a microsecond of
+          // piece between them, and a blank frame where it fell out).
+          const meet = (rs) => {
+            const order = rs.map((x, k) => [x, k]).sort((x, y) => x[0][0] - y[0][0]);
+            for (let k = 1; k < order.length; k++) {
+              const [prev, cur] = [order[k - 1][0], order[k][0]];
+              if (Math.abs(cur[0] - prev[1]) < 1e-3) cur[0] = prev[1];
+            }
+            return rs;
+          };
           const r = notes.length
-            ? video({ operation: "cut", layerId: host.id, ranges: [[comp(p.a), comp(p.b)], ...notes.map((n) => [comp(n.range[0]), comp(n.range[1])])], notes: [note, ...notes.map((n) => n.note)] })
+            ? video({ operation: "cut", layerId: host.id, ranges: meet([[comp(p.a), comp(p.b)], ...notes.map((n) => [comp(n.range[0]), comp(n.range[1])])]), notes: [note, ...notes.map((n) => n.note)] })
             : await cutClip(host.id, [{ start: comp(p.a), end: comp(p.b), ...note }], undefined, false);
           cutIds.push(...(r.cutIds ?? []));
           edges.push(...(r.edges ?? []));
@@ -5788,6 +5799,23 @@
           async function checkReel(p, i) {
             const fixed = [], unfixed = [];
             let touched = false;
+            // Pieces that don't quite meet (w247: a piece ended 1 µs before
+            // the next began, off a 29.97 fps frame, and that frame showed
+            // black): each ends exactly where the next of its media begins.
+            {
+              const fps = (await p.project.state()).composition.fps ?? 30;
+              const all = (await p.layers.list()).filter((x) => (x.type === "video" || x.type === "audio") && x.asset);
+              const patches = [];
+              for (const key of new Set(all.map((x) => `${x.type}:${x.asset}`))) {
+                const mine = all.filter((x) => `${x.type}:${x.asset}` === key).sort((x, y) => x.start - y.start);
+                for (let k = 0; k + 1 < mine.length; k++) {
+                  const g = mine[k + 1].start - mine[k].end;
+                  if (Math.abs(g) > 1e-9 && Math.abs(g) < 0.5 / fps) patches.push({ id: mine[k].id, duration: mine[k + 1].start - mine[k].start, at: mine[k + 1].start });
+                }
+              }
+              for (const x of patches) await p.layers.set(x.id, { duration: x.duration });
+              if (patches.length) fixed.push({ kind: "gap", at: patches.map((x) => Number(x.at.toFixed(2))), did: `${patches.length} piece${patches.length === 1 ? "" : "s"} made to end exactly where the next begins` });
+            }
             const look = async () => {
               try { return await p.review({ listen: true, frames: false, cards: false, loudness: false, compact: false }); } catch (e) { return { error: String(e?.message ?? e).replace(/^.*?Error: /, "") }; }
             };
@@ -5805,7 +5833,8 @@
             // A join the ear hears clipping a word, or still playing one the
             // cut removes: its edge on that side moves (keeping more of the
             // clipped word, or taking more of the left one), heard each
-            // time, and stays only when clean; else it goes back as it was.
+            // time, and stays only when nothing blocking is heard there;
+            // else it goes back as it was.
             const blockingJoins = (rev.joins ?? []).filter((j) => j.rank === "blocking" && /^(clipped|left):/.test(String(j.listen?.verdict ?? "")));
             if (blockingJoins.length) {
               let cuts = [];
@@ -5831,12 +5860,14 @@
                     await p.cuts.adjust(c.id, t);
                     const r2 = await p.review({ joins: [c.id], cards: false });
                     const h = r2.joins?.[0]?.listen?.verdict ?? null;
-                    if (h === "clean") { done = t; break; }
+                    // Kept when nothing blocks there any more (a breath or
+                    // click left is worth a listen, and said).
+                    if (h && !HEARD_BLOCKS.has(h.split(":")[0])) { done = { ...t, heard: h }; break; }
                     heardAs.push(`${said(t)}: ${h ?? "not heard"}`);
                     await p.cuts.adjust(c.id, { outAt: was[0], inAt: was[1] });
                   } catch (e) { heardAs.push(`${said(t)}: ${String(e?.message ?? e).replace(/^.*?Error: /, "").slice(0, 80)}`); }
                 }
-                if (done) fixed.push({ kind: "heard-join", at: Number(j.at.toFixed(2)), cut: c.id, was: v, did: `${said(done)} s, heard clean` });
+                if (done) { const { heard: now, ...move } = done; fixed.push({ kind: "heard-join", at: Number(j.at.toFixed(2)), cut: c.id, was: v, did: `${said(move)} s, heard ${now}` }); }
                 else if (heardAs.length) unfixed.push({ at: Number(j.at.toFixed(2)), cut: c.id, heard: v, tried: heardAs });
               }
             }
