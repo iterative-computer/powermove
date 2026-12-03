@@ -319,7 +319,7 @@ declare namespace pm {
     function cues(layer: LayerId): Promise<Cue[]>;
     /** Restyle captions: a preset and/or overrides. A layer placed by reels.make or pm.captions.place keeps its placement (its cue moves are made again for the new band). */
     function style(layer: LayerId, style: CaptionStyleInput): Promise<void>;
-    /** One steady band for the whole layer: "lower" (default: below the face, clear of insets, inside the safe zone), "upper", or { y }. Only a cue that would cover a face or inset glides off it and back (eased, never a jump); `lock: true` keeps every cue in the band. `band` in the result is where the captions draw. */
+    /** One steady band for the whole layer: "lower" (default: below the face, clear of insets, inside the safe zone), "upper", or { y } (the band's top: composition pixels, or a fraction of the height). Only a cue that would cover a face or inset glides off it and back (eased, never a jump); `lock: true` keeps every cue in the band. `band` in the result is where the captions draw. */
     function place(layer: LayerId, options?: { band?: CaptionBand; lock?: boolean }): Promise<CaptionPlaced>;
     /** Edit cues: replace, insert, update, delete, merge, split, move or import. A cue's text changed by hand stays that cue's (captions made fromEdit keep it when they re-flow after cuts.adjust/restore/apply, while its words still play); only a respelling of words the transcript misheard ("umbility" → "humility") is kept as a correction for later generates and the transcript (`corrections` in the result), never a rewording (in → It's, can → can't). */
     function edit(layer: LayerId, edit: CaptionEdit): Promise<CaptionEdited>;
@@ -1020,7 +1020,7 @@ interface HandCut { at: Seconds; kind: CutKind; reason: string; words?: string; 
 interface Transcript { text: string; words: Word[]; segments: { start: Seconds; end: Seconds; text: string; words: Word[] }[]; language: string | null }
 interface Marker { time: Seconds; name: string }
 /** A finished export: `path` is the file written (in the project's export folder, named by `name`; `replace: true` overwrites an earlier file of that name). There is no option to write elsewhere: copy the file from `path`. */
-interface ExportResult { status: "done" | "running" | "failed" | string; /** the exported file, absolute; null until done */ path: string | null; projectId?: string; width?: number; height?: number; fps?: number; /** what the person would be told about the export */ notes?: string[]; jobId?: string; [key: string]: Json | undefined }
+interface ExportResult { status: "done" | "running" | "failed" | string; /** the exported file, absolute; null until done */ path: string | null; projectId?: string; width?: number; height?: number; fps?: number; /** what the person would be told about the export */ notes?: string[]; /** burned-in captions read back from the written file (on-device text recognition at up to 6 cues): ok false means captions the project shows are missing from the file or cut off; each finding is blocking */ captions?: { ok: boolean; checked: number; seen: number; findings: { kind: "caption-missing" | "caption-cut-off"; rank: "blocking"; message: string; time: Seconds; expected: string; read: string }[] }; jobId?: string; [key: string]: Json | undefined }
 interface AppCommand { id: string; title: string; menu: string; keys: string[]; enabled: boolean; checked: boolean; args: Json[] }
 interface CommandResult { ok: boolean; data: { [key: string]: Json } }
 type JsonObject = { [key: string]: Json };

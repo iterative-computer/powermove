@@ -48,6 +48,14 @@ Word bounds used for pauses and dead air are moved to where the audio actually f
 often come early). Every count is a flag from the transcript and the audio, to listen to: references are as good as
 their word timings.
 
+## Captions in the rendered file
+
+When a composition has a rendered MP4 (`--watch <file or folder>`, default `watch/` beside the project; matched by
+duration and name), its captions are measured from the file: `captionread.swift` reads each cue back with Vision at a
+frame where its words have appeared (`inFile`: cues seen, missing), and the frames around its start give when it first
+shows, which the caption sync figures then use (`measuredFrom: "file"`). Under 90 % of the cues in the file fails
+`watchable` (`captions-missing-in-file`). `--no-video` measures the project only.
+
 ## Natural (reported, not gating)
 
 Correct is the floor; `natural` says whether the edit looks and sounds like a person made it. It needs the clip's

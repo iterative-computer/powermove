@@ -284,6 +284,9 @@ pub struct VideoDelivered {
     /// result reports them with the file's size and data rate (w244).
     pub codec: Option<String>,
     pub seconds: Option<f64>,
+    /// The burned-in captions read back from the written file (w243): `ok`,
+    /// cues checked and seen, and blocking findings for missing ones.
+    pub captions: Option<Value>,
 }
 impl From<PathBuf> for VideoDelivered {
     fn from(path: PathBuf) -> Self {
@@ -294,6 +297,7 @@ impl From<PathBuf> for VideoDelivered {
             codec: None,
             seconds: None,
             notes: vec![],
+            captions: None,
         }
     }
 }
@@ -772,6 +776,9 @@ pub(crate) fn run_video(child: &dyn ExportChild, request: &VideoExportRequest) -
     // v1's result, with what the person would be told when there is any.
     if !delivered.notes.is_empty() {
         result["notes"] = json!(delivered.notes);
+    }
+    if let Some(captions) = &delivered.captions {
+        result["captions"] = captions.clone();
     }
     Ok(result)
 }

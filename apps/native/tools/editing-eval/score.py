@@ -562,7 +562,26 @@ def repeat_flags(played: list, sentence_ends=()) -> list:
     return flags
 
 
-def caption_metrics(comp, played: list, ref: Reference):
+def caption_cues(comp):
+    """Every cue of the composition's captions layers, in composition seconds, with its words' times and its layer's
+    style and transform."""
+    cues = []
+    for layer in comp.get("layers") or []:
+        if layer.get("type") != "captions" or layer.get("on") is False:
+            continue
+        d = layer.get("d") or {}
+        raw = d.get("cues")
+        raw = json.loads(raw) if isinstance(raw, str) else raw or []
+        off = float(val(layer.get("from"), 0) or 0)
+        for c in raw:
+            words = [(float(w["start"]) + off, w.get("text", "")) for w in c.get("words") or [] if "start" in w]
+            cues.append({"start": float(c["start"]) + off, "end": float(c["end"]) + off, "text": c.get("text", ""),
+                         "words": words})
+    cues.sort(key=lambda c: c["start"])
+    return cues
+
+
+def caption_metrics(comp, played: list, ref: Reference, video: dict | None = None):
     layers = [l for l in comp.get("layers") or [] if l.get("type") == "captions" and l.get("on") is not False]
     if not layers:
         return None
@@ -601,12 +620,19 @@ def caption_metrics(comp, played: list, ref: Reference):
         c = cues[ci]
         if mid < c["start"] - 0.1 or mid > c["end"] + 0.1:
             outside += 1
+    # From the rendered file when there is one (w243): when each cue first shows in it, and whether it shows at all.
+    shown_at = (video or {}).get("appear") or {}
     for ci, p in first_of.items():
-        start_err.append(abs(cues[ci]["start"] - p.t0))
+        if video is None:
+            start_err.append(abs(cues[ci]["start"] - p.t0))
+        elif shown_at.get(ci) is not None:
+            start_err.append(abs(shown_at[ci] - p.t0))
     spoken = [p for p in played if p.word.kind not in ("filler",)]
     captioned = set(matched.values())
     return {
         "cues": len(cues),
+        "measuredFrom": "file" if video else "project",
+        "inFile": {k: v for k, v in video.items() if k != "appear"} if video else None,
         "syncErrorMedian": pct(start_err, 0.5), "syncErrorP90": pct(start_err, 0.9),
         "syncErrorMax": round(max(start_err), 3) if start_err else None,
         "wordsOutsideTheirCue": outside,
@@ -656,6 +682,106 @@ def block_unsafe(box, w, h):
     if x0 < side - 0.5 or x1 > w - side + 0.5:
         why.append("sides")
     return ", ".join(why)
+
+
+# ── captions in the rendered file (w243) ─────────────────────────────────────────────────────────────────────────────
+# Round 9's reels: the project's captions measured well while the exported MP4 had none. A composition with a rendered
+# file is measured from the file: each cue is read back (Vision, `captionread.swift`) at a frame where its words have
+# appeared, and the frames around its start say when it first shows.
+CAPTIONREAD = Path(__file__).with_name("captionread.swift")
+IN_FILE_GOAL = 0.9  # share of the cues the file must show
+APPEAR_WINDOW = range(-3, 10)  # frames around a cue's start searched for its first showing
+
+
+def read_token(t: str) -> str:
+    """A word as recognized text compares it: capitals and digits, with 1/I and 0/O read alike."""
+    return re.sub(r"[^A-Z0-9]", "", t.upper()).replace("1", "I").replace("0", "O")
+
+
+def same_word(a: str, b: str) -> bool:
+    if a == b:
+        return True
+    if min(len(a), len(b)) < 4 or abs(len(a) - len(b)) > 1:
+        return False
+    return difflib.SequenceMatcher(None, a, b).ratio() >= 1 - 1.5 / max(len(a), len(b))
+
+
+def read_video(path: Path, times: list) -> dict:
+    """`captionread.swift` on `path` at `times`: size, duration and the lines read at each time."""
+    import tempfile
+    with tempfile.TemporaryDirectory() as tmp:
+        t, out = Path(tmp, "times.json"), Path(tmp, "out.json")
+        t.write_text(json.dumps([round(x, 4) for x in times]))
+        subprocess.run(["swift", str(CAPTIONREAD), str(path), str(out), str(t)], check=True, capture_output=True)
+        return json.loads(out.read_text())
+
+
+def match_videos(comps: dict, chosen: list, videos: list) -> dict:
+    """Each scored composition's rendered file among `videos`: the same duration (within 0.3 s), the closest name."""
+    stem = lambda n: " ".join(re.findall(r"[a-z0-9]+", re.sub(r"-export[a-z0-9]+$", "", n.lower())))
+    info = [(v, read_video(v, [])) for v in videos]
+    out, used = {}, set()
+    for cid in chosen:
+        c = comps[cid]
+        dur = float(c.get("dur") or 0)
+        fits = [(difflib.SequenceMatcher(None, stem(c.get("name") or ""), stem(v.stem)).ratio(), v) for v, i in info
+                if v not in used and abs(float(i.get("duration") or 0) - dur) <= 0.3]
+        if fits:
+            best = max(fits, key=lambda f: f[0])[1]
+            out[cid] = best
+            used.add(best)
+    return out
+
+
+def captions_in_file(comp, video: Path) -> dict:
+    cues = caption_cues(comp)
+    fps = float(comp.get("fps") or 30)
+    frame = lambda t: (math.floor(t * fps + 1e-6) + 0.5) / fps
+    plan, times = [], set()
+    for c in cues:
+        if c["end"] - c["start"] < 0.1:
+            plan.append(None)
+            continue
+        if c["words"]:
+            at = min(max(c["words"][-1][0] + 0.2, c["start"] + 0.15), c["end"] - 0.05)
+            expect = [read_token(w) for t, text in c["words"] if t <= at - 0.1 for w in text.split() if read_token(w)]
+            # A short cue read before its words have settled: at least its first word shows.
+            expect = expect or [read_token(w) for w in c["words"][0][1].split() if read_token(w)]
+        else:
+            at = (c["start"] + c["end"]) / 2
+            expect = [read_token(w) for w in c["text"].split() if read_token(w)]
+        window = [frame(c["start"] + k / fps) for k in APPEAR_WINDOW if c["start"] + k / fps >= 0]
+        plan.append((frame(at), expect, window))
+        times.update(window + [frame(at)])
+    asked = sorted(times)
+    # The helper answers in the order asked.
+    lines = {t: l or [] for t, (_, l) in zip(asked, read_video(video, asked)["frames"])}
+    read = lambda t: [read_token(w) for line in lines.get(t, []) for w in line[0].split() if read_token(w)]
+    seen, missing, appear = 0, [], {}
+    for ci, (c, p) in enumerate(zip(cues, plan)):
+        if not p:
+            continue
+        at, expect, window = p
+        words = read(at)
+        hits = sum(1 for e in expect if any(same_word(e, r) for r in words))
+        if expect and hits * 2 >= len(expect) and hits:
+            seen += 1
+        else:
+            missing.append({"start": round(c["start"], 3), "text": c["text"], "read": " / ".join(
+                l[0] for l in lines.get(at, []))})
+        # First showing: the first frame of the window that reads more of this cue's words than of the one before.
+        own = [read_token(w) for w in c["text"].split() if read_token(w)]
+        before = [read_token(w) for w in cues[ci - 1]["text"].split() if read_token(w)] if ci else []
+        for t in window:
+            r = read(t)
+            mine = sum(1 for w in r if any(same_word(w, o) for o in own))
+            theirs = sum(1 for w in r if any(same_word(w, o) for o in before))
+            if mine and mine > theirs:
+                appear[ci] = round(t - 0.5 / fps, 3)
+                break
+    checked = sum(1 for p in plan if p)
+    return {"file": video.name, "cues": checked, "seen": seen,
+            "present": round(seen / checked, 3) if checked else None, "missing": missing[:10], "appear": appear}
 
 
 # ── natural, not just correct (w236) ─────────────────────────────────────────────────────────────────────────────────
@@ -888,7 +1014,8 @@ def natural_of(comp, pieces: list, played: list, ref: Reference, audio: Audio | 
     }
 
 
-def score_comp(comps, comp_id, asset_ids, ref: Reference, audio: Audio | None, scope_mode: str, frames: Frames | None = None):
+def score_comp(comps, comp_id, asset_ids, ref: Reference, audio: Audio | None, scope_mode: str, frames: Frames | None = None,
+               video: Path | None = None):
     comp = comps[comp_id]
     duration = float(ref.media.get("duration") or max(w.end for w in ref.words) + 0.5)
     pieces = pieces_of(comps, comp_id, asset_ids)
@@ -1000,7 +1127,7 @@ def score_comp(comps, comp_id, asset_ids, ref: Reference, audio: Audio | None, s
         "brokenSentences": len(broken), "missingStart": len(no_start),
         "pacing": {"inside": dist(inside, PACE_INSIDE), "between": dist(between, PACE_BETWEEN), "atJoins": dist(at_joins, PACE_BETWEEN)},
         "doubledAtJoin": len(doubled), "repeatFlags": repeat_flags(played, set(ref.sentence_ends)),
-        "captions": caption_metrics(comp, played, ref),
+        "captions": caption_metrics(comp, played, ref, captions_in_file(comp, video) if video and caption_cues(comp) else None),
         "pieces": len(pieces), "cuts": len(joins), "cutsOutsideScope": len(outside), "keptSeconds": round(kept, 2),
         "secondsRemoved": round(max(0.0, scope_len - played_src), 2),
         "shortestPiece": round(min((p.dur for p in pieces), default=0), 3),
@@ -1044,6 +1171,7 @@ def total(comps_scored: list):
         "captionSyncP90": max((c["syncErrorP90"] for c in caps if c["syncErrorP90"] is not None), default=None),
         "captionGhostWords": sum(c["ghostWords"] for c in caps) if caps else None,
         "safeZoneViolations": sum(c["safeZoneViolations"] for c in caps) if caps else None,
+        "captionsInFile": _in_file(caps),
         "natural": natural_total(comps_scored),
     }
 
@@ -1065,6 +1193,14 @@ def natural_total(comps_scored):
         "shortestShot": min((n["shortestShot"] for n in ns if n["shortestShot"] is not None), default=None),
         "shotsUnder1s": sum(n["shotsUnder1s"] for n in ns),
     }
+
+
+def _in_file(caps):
+    files = [c["inFile"] for c in caps if c.get("inFile")]
+    if not files:
+        return None
+    cues, seen = sum(f["cues"] for f in files), sum(f["seen"] for f in files)
+    return {"files": len(files), "cues": cues, "seen": seen, "present": round(seen / cues, 3) if cues else None}
 
 
 def _pooled(comps_scored, key):
@@ -1091,12 +1227,15 @@ def watchable(t: dict):
         fails.append("doubled-at-join")
     if t["safeZoneViolations"]:
         fails.append("caption-safe-zone")
+    if t.get("captionsInFile") and (t["captionsInFile"]["present"] or 0) < IN_FILE_GOAL:
+        fails.append("captions-missing-in-file")
     if t["cutsOutsideScope"]:
         fails.append("cut-outside-selection")
     return {"pass": not fails, "failing": fails}
 
 
-def score(project: Path, ref: Reference, audio: Audio | None, comp_sel=(), scope=None, journal=None, asset=None, frames=None):
+def score(project: Path, ref: Reference, audio: Audio | None, comp_sel=(), scope=None, journal=None, asset=None, frames=None,
+          videos=()):
     doc = load_document(project, journal)
     if audio:
         audio.refine(ref.words)
@@ -1115,8 +1254,11 @@ def score(project: Path, ref: Reference, audio: Audio | None, comp_sel=(), scope
     if not chosen:
         raise SystemExit("no composition plays the reference media")
     scope = scope or ("span" if len(chosen) > 1 else "full")
-    scored = [score_comp(comps, cid, asset_ids, ref, audio, scope, frames) for cid in chosen]
-    return {"project": str(project), "media": ref.media.get("name"), "scope": scope, "comps": scored, "totals": total(scored)}
+    files = match_videos(comps, chosen, list(videos)) if videos else {}
+    scored = [score_comp(comps, cid, asset_ids, ref, audio, scope, frames, files.get(cid)) for cid in chosen]
+    return {"project": str(project), "media": ref.media.get("name"), "scope": scope, "comps": scored, "totals": total(scored),
+            "videos": {"matched": {cid: v.name for cid, v in files.items()},
+                       "unmatched": sorted(v.name for v in videos if v not in files.values())}}
 
 
 # ── scoreboard ───────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -1135,6 +1277,8 @@ def scoreboard_row(result, label, model, prompt, commit):
     t, r = result["totals"], result["run"]
     restarts = t["restartsLeft"] + t["offscriptLeft"]
     cap = "–" if t["captionSyncP90"] is None and t["safeZoneViolations"] is None else f"{fmt(t['captionSyncP90'])} / {fmt(t['safeZoneViolations'])}"
+    if t.get("captionsInFile"):
+        cap += f" / in file {t['captionsInFile']['seen']}/{t['captionsInFile']['cues']}"
     cells = [time.strftime("%Y-%m-%d %H:%M"), label or "", model or "", (prompt or "")[:60], result["media"] or "",
              str(len(result["comps"])), str(restarts), fmt(t["fillerRecall"]), str(t["edgeInWord"]), str(t["deadAirOver1s"]),
              str(t["brokenSentences"]), f"{fmt(t['paceInsideMedian'])} / {fmt(t['paceBetweenMedian'])}", str(t["doubledAtJoin"]),
@@ -1181,6 +1325,10 @@ def main(argv=None):
     ap.add_argument("--asset", help="asset id of the clip when names do not match")
     ap.add_argument("--comp", action="append", default=[])
     ap.add_argument("--scope", help="full (one edit of the whole clip), span (reels: the part each covers) or A:B (a selection, source seconds)")
+    ap.add_argument("--watch", type=Path, action="append", default=[],
+                    help="a rendered MP4, or a folder of them (default: watch/ beside the project): captions are measured "
+                         "from the file of each composition")
+    ap.add_argument("--no-video", action="store_true", help="measure captions from the project only")
     ap.add_argument("--run-log", type=Path)
     ap.add_argument("--wall", type=float)
     ap.add_argument("--label")
@@ -1195,7 +1343,9 @@ def main(argv=None):
     audio = Audio.load(audio_path) if audio_path else None
     frames_path = a.frames or (Path(ref.media["frames"]) if ref.media.get("frames") else None)
     frames = Frames.load(frames_path) if frames_path else None
-    result = score(a.project, ref, audio, tuple(a.comp), a.scope, a.journal, a.asset, frames)
+    watch = a.watch or [a.project.parent / "watch"]
+    videos = [] if a.no_video else sorted({v for w in watch if w.exists() for v in ([w] if w.is_file() else w.glob("*.mp4"))})
+    result = score(a.project, ref, audio, tuple(a.comp), a.scope, a.journal, a.asset, frames, videos)
     result["audio"] = {"floorDb": round(audio.floor, 1), "speechDb": round(audio.speech, 1)} if audio else None
     result["run"] = run_log_metrics(a.run_log, a.wall)
     result["watchable"] = watchable(result["totals"])

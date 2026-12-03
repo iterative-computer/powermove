@@ -75,6 +75,7 @@ mod preview;
 mod agent_commands;
 mod agent_speech;
 mod captions_generate;
+mod captions_seen;
 mod faces;
 mod insets;
 mod captions_panel;

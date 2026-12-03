@@ -426,3 +426,46 @@ class Natural(unittest.TestCase):
             p.write_text(json.dumps(doc([(0.9, 2.5), (4.95, 6.7)])))
             n = score.score(p, reference(), a)["comps"][0]["natural"]
         self.assertEqual(n["soundSteps"]["room"], 1, n["joins"])
+
+
+class CaptionsInFile(unittest.TestCase):
+    """w243: captions are measured from the rendered file. The reader (captionread.swift) is replaced by what it would
+    read: a file that shows the cues, and one with none."""
+
+    comp = {"fps": 30, "layers": [{"type": "captions", "from": 0, "d": {"cues": [
+        {"start": 0.1, "end": 1.0, "text": "I got rich", "words": [
+            {"text": "I", "start": 0.1}, {"text": "got", "start": 0.3}, {"text": "rich", "start": 0.6}]},
+        {"start": 1.0, "end": 2.0, "text": "asking people"}]}}]}
+
+    def read(self, shows):
+        def fake(path, times):
+            frames = []
+            for t in times:
+                text = shows(t)
+                frames.append([t, [[text, 0.2, 0.55, 0.8, 0.6, 1.0]] if text else []])
+            return {"w": 1080, "h": 1920, "duration": 2.0, "frames": frames}
+        return fake
+
+    def measure(self, shows):
+        real = score.read_video
+        score.read_video = self.read(shows)
+        try:
+            return score.captions_in_file(self.comp, Path("reel.mp4"))
+        finally:
+            score.read_video = real
+
+    def test_a_file_showing_the_cues_counts_them_and_says_when_each_first_shows(self):
+        # The first cue shows from 0.2 s, read with 1 for I as a reader does.
+        r = self.measure(lambda t: "1 GOT RICH" if 0.2 <= t < 1.0 else "ASKING PEOPLE" if t >= 1.0 else "")
+        self.assertEqual((r["cues"], r["seen"], r["present"]), (2, 2, 1.0))
+        self.assertAlmostEqual(r["appear"][0], 0.2, places=2)
+        self.assertAlmostEqual(r["appear"][1], 1.0, places=2)
+
+    def test_a_bare_file_shows_none(self):
+        r = self.measure(lambda t: "")
+        self.assertEqual((r["seen"], r["present"], r["appear"]), (0, 0.0, {}))
+        self.assertEqual([m["text"] for m in r["missing"]], ["I got rich", "asking people"])
+        self.assertIn("captions-missing-in-file", score.watchable({**{k: 0 for k in (
+            "restartsLeft", "offscriptLeft", "edgeInWord", "deadAirOver1s", "brokenSentences", "doubledAtJoin",
+            "safeZoneViolations", "cutsOutsideScope")}, "fillerRecall": None,
+            "captionsInFile": {"files": 1, "cues": 2, "seen": 0, "present": 0.0}})["failing"])
