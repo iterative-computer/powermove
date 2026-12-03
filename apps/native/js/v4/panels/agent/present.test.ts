@@ -411,3 +411,29 @@ test("a failed script reads as its error, the failing call and its argument shap
   expect(scriptFailure("Permission denied")).toBeUndefined();
   expect(scriptFailure('{"error":"x"}')).toBeUndefined();
 });
+
+test("calls a turn left unfinished (continued, no endedAt) never read as failed or as a negative time", () => {
+  const rows = activity([
+    step("s1", { kind: "tool", toolName: "mcp__powermove__run_script", label: "Run script", status: "done", startedAt: 1000, endedAt: 1400 }),
+    step("r1", { kind: "tool", toolName: "mcp__powermove__render_frames", label: "Render frames", detail: "Cwc6zcaq", status: "continued", startedAt: 5000 }),
+    step("s2", { kind: "tool", toolName: "mcp__powermove__run_script", label: "Run script", status: "continued", startedAt: 9000 }),
+  ]);
+  const group = rows[0]!;
+  if (group.kind !== "tools") throw new Error("group");
+  expect(group.status).toBe("done");
+  expect(group.failedCount).toBe(0);
+  expect(group.meta).not.toContain("failed");
+  expect(group.meta).not.toContain("-");
+  expect(group.tooltip).not.toContain("Failed");
+  const continued = group.details.filter((d) => d.status === "continued");
+  expect(continued).toHaveLength(2);
+  for (const d of continued) {
+    expect(d.span).toBe("");
+    expect(d.failure).toBeUndefined();
+  }
+  // Out of order clocks never make a negative time either.
+  const skewed = activity([step("x", { kind: "tool", toolName: "bash", label: "Run", status: "done", startedAt: 5000, endedAt: 1000 })])[0]!;
+  if (skewed.kind !== "tools") throw new Error("skewed");
+  expect(skewed.details[0]!.span).toBe("");
+  expect(skewed.meta).toBe("");
+});
