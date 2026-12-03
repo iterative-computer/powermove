@@ -1242,16 +1242,22 @@ pub fn place_edge(clip: &Clip, at: f64, out: bool) -> Placed {
     // looked for near where the cut was asked).
     let mut zones = vec![(s - DIP_REACH, s + DIP_REACH)];
     let mut named = None;
+    // Never into the word the cut keeps, by its timing (aligned to the
+    // sound): where a piece ends, not before the kept word's end; where one
+    // begins, not past the kept word's start. A word's quiet onset (an "s")
+    // is the lowest point between two words, and cutting it clips the word.
+    let mut keep = (f64::NEG_INFINITY, f64::INFINITY);
     if let Some((a, b)) = clip.touching(s)
         && ((a + b) / 2. - s).abs() <= DIP_REACH + 1e-6
     {
         zones.push((a - DIP_REACH, b + DIP_REACH));
         named = clip.junction(s).map(|(_, words)| format!("between {words}"));
+        keep = if out { (a, f64::INFINITY) } else { (f64::NEG_INFINITY, b) };
     }
     let (s_from, s_end) = ((clip.source)(clip.from), (clip.source)(clip.end));
     let zones: Vec<(f64, f64)> = zones
         .into_iter()
-        .map(|(a, b)| (a.max(s_from).max(half), b.min(s_end)))
+        .map(|(a, b)| (a.max(s_from).max(half).max(keep.0), b.min(s_end).min(keep.1)))
         .filter(|(a, b)| a < b)
         .collect();
     if let Some((t, dip, below)) = deepest_dip(clip, &zones, &frames, out)

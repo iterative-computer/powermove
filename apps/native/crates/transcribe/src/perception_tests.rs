@@ -642,3 +642,47 @@ fn a_word_timed_late_or_short_takes_its_sound_up_to_its_neighbours() {
     assert_eq!(again, moved);
     assert_eq!(m, 0);
 }
+
+#[test]
+fn a_tight_edge_never_enters_the_word_it_keeps() {
+    // "um" then "today" in one breath, the lowest point at 1.50 s, but the
+    // aligned words say "today" starts at 1.47 and "um" ends at 1.46: the
+    // dip is in "today"'s onset.
+    let n = (3. * RATE) as usize;
+    let mut seed = 11u32;
+    let mut phase = 0f64;
+    let pcm: Vec<f32> = (0..n)
+        .map(|k| {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
+            let room = (f64::from((seed >> 9) & 0xffff) / 32768. - 1.) * 0.0008;
+            let t = k as f64 / RATE;
+            if !(1.0..2.0).contains(&t) {
+                return room as f32;
+            }
+            let hz = if t < 1.5 { 118. } else { 150. + 50. * ((t - 1.5) * 7.).sin() };
+            phase += 2. * std::f64::consts::PI * hz / RATE;
+            let ramp = ((t - 1.0) / 0.01).min((2.0 - t) / 0.01).min(1.);
+            let dip = 0.12 + 0.88 * ((t - 1.5).abs() / 0.012).min(1.);
+            (room + 0.25 * ramp * dip * (phase.sin() + 0.3 * (2. * phase).sin())) as f32
+        })
+        .collect();
+    let (levels, _, quiet) = read(&pcm);
+    let words = [w("um", 1.0, 1.46), w("today", 1.47, 2.0)];
+    let same = |t: f64| t;
+    let slice = |a: f64, b: f64| {
+        let (i, j) = ((a * RATE).round() as usize, ((b * RATE).round() as usize).min(n));
+        (j > i).then(|| pcm[i..j].to_vec())
+    };
+    let mut c = clip(&words, &levels, &quiet, &same);
+    c.pcm = Some(&slice);
+    // Where "today" begins (the um is cut): not past 1.47.
+    match place_edge(&c, 1.47, false) {
+        Placed::Tight { to, .. } | Placed::Snapped { to, .. } => assert!(to <= 1.47 + 1e-6, "{to}"),
+        _ => {}
+    }
+    // Where a kept "um" ends (today is cut): free to go to 1.50.
+    match place_edge(&c, 1.47, true) {
+        Placed::Tight { to, .. } => assert!(to >= 1.46 - 1e-6, "{to}"),
+        other => panic!("{other:?}"),
+    }
+}
