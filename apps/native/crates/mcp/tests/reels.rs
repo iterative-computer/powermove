@@ -2758,6 +2758,56 @@ impl pm_mcp::EngineHook for PieceFaces {
     }
 }
 
+/// Footage with a guest's picture-in-picture baked into its lower right
+/// (as this 16:9 picture sits in the 9:16 frame: its right edge at 1078 of 1080 px).
+struct BakedInset;
+impl pm_mcp::EngineHook for BakedInset {
+    fn capture(&self, _: &pm_mcp::CaptureRequest) -> pm_mcp::Result<Value> {
+        unreachable!()
+    }
+    fn resolve_media(&self, _: &pm_mcp::services::MediaRequest) -> pm_mcp::Result<pm_mcp::media_tools::MediaSource> {
+        Ok(pm_mcp::media_tools::MediaSource { asset: json!({"id":"a","name":"Synthetic talk","kind":"video"}), duration: Some(60.), proxy: false, layer: None })
+    }
+    fn probe(&self, _: &pm_mcp::services::MediaRequest, _: &pm_mcp::media_tools::MediaSource) -> pm_mcp::Result<pm_mcp::media_tools::Probe> {
+        Ok(pm_mcp::media_tools::Probe { format: Some("mov/mp4".into()), duration: Some(60.), start: 0., bitrate_kbps: None,
+            video: vec![json!({"index":0,"codec":"h264","width":1920,"height":1080,"fps":30})], audio: vec![], other_streams: 0 })
+    }
+    fn insets(&self, _: &pm_mcp::media_tools::FrameRequest) -> pm_mcp::Result<Vec<[f64; 4]>> {
+        Ok(vec![[0.55, 0.6, 0.78, 0.95]])
+    }
+    fn faces(&self, _: &pm_mcp::media_tools::FrameRequest) -> pm_mcp::Result<Vec<[f64; 4]>> {
+        Ok(vec![[0.3, 0.15, 0.5, 0.45]])
+    }
+}
+
+/// w242 (open since w236): a punch-in scales about a point that keeps an
+/// inset baked into the footage whole, rather than cropping it at the edge.
+#[test]
+fn punch_ins_keep_a_baked_in_inset_whole() {
+    let f = Fixture::new();
+    f.host.lock().unwrap().engine = Some(Arc::new(BakedInset));
+    let r = f.script(
+        &talk(),
+        "const tight = await pm.timeline.tighten(pm.ids.layer(\"clip\"), { transcript: { words }, deadAir: 0.85, leave: {}, audio: false });\n\
+         const pieces = await Promise.all(tight.clips.map((id) => pm.layers.get(id)));\n\
+         const c = (await pm.project.state()).composition;\n\
+         return { punched: tight.punchedIn.length, W: c.width, H: c.height, framing: pieces.map((p) => ['scale.x', 'position.x', 'position.y'].map((k) => p.properties.find((x) => x.path === k)!.value)) };",
+    );
+    let (w, h) = (num(&r["W"]), num(&r["H"]));
+    let mut punched = 0;
+    for fr in r["framing"].as_array().unwrap() {
+        let (sc, px, py) = (num(&fr[0]) / 100., num(&fr[1]), num(&fr[2]));
+        if sc > 1.0001 {
+            punched += 1;
+        }
+        // The inset's corners where this piece draws them.
+        let (x0, x1) = (px + (0.55 - 0.5) * 1920. * sc, px + (0.78 - 0.5) * 1920. * sc);
+        let (y0, y1) = (py + (0.6 - 0.5) * 1080. * sc, py + (0.95 - 0.5) * 1080. * sc);
+        assert!(x0 >= -0.5 && x1 <= w + 0.5 && y0 >= -0.5 && y1 <= h + 0.5, "inset cropped: {x0},{y0}–{x1},{y1} in {w}×{h}: {r}");
+    }
+    assert!(punched >= 1, "a punch-in still happens: {r}");
+}
+
 /// w238: captions keep one band, and only a cue playing while a face is in
 /// that band moves (hold keys on the layer's position.y): per cue, not per
 /// layer.
