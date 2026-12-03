@@ -17,6 +17,14 @@ pub const STATE: &str = "script.state";
 pub const RESULT: &str = "script.result";
 /// One page of an oversized returned value, leaving room for logs.
 const RESULT_PAGE_BYTES: usize = 12 * 1024;
+/// The pseudo-call `pm.ui` makes for what no tool answers: the stored keymap,
+/// the app's settings as data, and `present` (acting in the person's view on
+/// their explicit ask).
+pub const UI: &str = "script.ui";
+/// The most times one run acts in the person's view.
+const PRESENT_MAX: usize = 32;
+/// The pseudo-call `pm.skills` makes: the editing skills every agent shares.
+pub const SKILLS: &str = "script.skills";
 /// The most images one script hands back with its result.
 const SHOWN_MAX: usize = 16;
 /// Byte and entry caps for `pm.state`.
@@ -40,6 +48,7 @@ const KEPT_READS: &[&str] = &[
 /// Commands safe to run via `pm.commands.run` inside a script. History
 /// commands (`undo`, `redo`) are excluded because they break Undo squashing.
 pub const SCRIPT_ALLOWED_COMMANDS: &[&str] = &[
+    "shortcuts",
     "transport.play",
     "transport.pause",
     "transport.seek",
@@ -54,6 +63,7 @@ pub const SCRIPT_ALLOWED_COMMANDS: &[&str] = &[
 
 /// What each script-runnable command does, for a host with no window.
 const SCRIPT_COMMAND_LABELS: &[(&str, &str, &str)] = &[
+    ("shortcuts", "Keyboard Shortcuts (set the keymap)", "Settings"),
     ("transport.play", "Play (this session's evaluation time only)", "Transport"),
     ("transport.pause", "Pause (this session's evaluation time only)", "Transport"),
     ("transport.seek", "Seek this session's evaluation time", "Transport"),
@@ -201,6 +211,14 @@ fn keep(key: &str, value: &Value) {
         return;
     }
     kept().lock().unwrap().insert(key, value);
+}
+
+/// Settings that read as credentials or sign-ins stay out of `pm.ui.read("settings")`.
+fn sensitive_setting(key: &str) -> bool {
+    let key = key.to_ascii_lowercase();
+    ["token", "secret", "password", "credential", "auth", "apikey", "api_key", "cookie", "session", "account", "signin", "license"]
+        .iter()
+        .any(|word| key.contains(word))
 }
 
 /// Checks `run_command` allowlist inside scripts so history commands (`undo`,
@@ -371,6 +389,106 @@ impl McpSession {
         }
     }
 
+    /// `pm.ui`'s reads no tool answers, and `present`.
+    pub(crate) fn script_ui_call(&mut self, args: &Value) -> Result<Value> {
+        match args["op"].as_str() {
+            // The keymap as stored: the preset and the person's own keys.
+            Some("keymap") => {
+                let host = self
+                    .host
+                    .lock()
+                    .map_err(|_| Error::unavailable("headless host stopped"))?;
+                let stored = host
+                    .state()
+                    .settings
+                    .get("keymap")
+                    .map(json_value)
+                    .filter(Value::is_object)
+                    .unwrap_or_else(|| json!({"preset":"after-effects","bindings":[]}));
+                Ok(json!({"keymap": stored,
+                    "presets": ["after-effects", "premiere-pro", "final-cut-pro", "davinci-resolve"]}))
+            }
+            // The app's settings as data, without anything that reads as a
+            // credential. Settings is the person's: the agent writes the
+            // keymap (pm.ui.bind) and looks (theme extensions), not these.
+            Some("settings") => {
+                let host = self
+                    .host
+                    .lock()
+                    .map_err(|_| Error::unavailable("headless host stopped"))?;
+                let state = host.state();
+                let mut out = serde_json::Map::new();
+                for (key, value) in state.settings.iter() {
+                    if sensitive_setting(key) {
+                        continue;
+                    }
+                    out.insert(key.clone(), json_value(value));
+                }
+                Ok(Value::Object(out))
+            }
+            Some("present") => self.present(args),
+            Some("presented") => Ok(json!({"presented": self.presented})),
+            _ => Err(Error::invalid("Unknown pm.ui operation.")),
+        }
+    }
+
+    /// `pm.ui.present`: one command run in the person's own view (playback
+    /// from the top, a panel shown, the timeline zoomed), only for an in-app
+    /// run the person started and only on their explicit ask, which the agent
+    /// quotes in `ask`. Every use is logged in the run (`pm.ui.presented()`,
+    /// and `presented` in finish_session's result).
+    fn present(&mut self, args: &Value) -> Result<Value> {
+        let command = args["command"]
+            .as_str()
+            .filter(|c| !c.is_empty() && c.len() <= 200)
+            .ok_or_else(|| Error::invalid("pm.ui.present needs a command id."))?
+            .to_owned();
+        let ask = args["ask"]
+            .as_str()
+            .map(str::trim)
+            .filter(|a| !a.is_empty() && a.len() <= 500)
+            .ok_or_else(|| {
+                Error::invalid(
+                    "pm.ui.present acts on the person's own view: quote their request in `ask` (only when they asked to be shown, played or zoomed).",
+                )
+            })?
+            .to_owned();
+        let run = {
+            let host = self
+                .host
+                .lock()
+                .map_err(|_| Error::unavailable("headless host stopped"))?;
+            agent(self.agent_token.as_deref(), &host).map(|(run, _)| run)
+        };
+        let Some(run) = run else {
+            return Err(Error::invalid(
+                "pm.ui.present is only for an in-app run the person started: their view and transport stay theirs. Look privately with pm.look.frames, or tell the person what to play.",
+            ));
+        };
+        if !super::on_the_persons_view(&command) {
+            return Err(Error::invalid(format!(
+                "pm.ui.present runs view and transport commands (play, transport.seek, viewer.*, timeline.*); {command} is not one. Open or focus panels with pm.ui.place, edit with pm.edit."
+            )));
+        }
+        if self.presented.len() >= PRESENT_MAX {
+            return Err(Error::invalid(format!(
+                "A run acts in the person's view at most {PRESENT_MAX} times."
+            )));
+        }
+        let mut call = json!({"command": command});
+        if let Some(list) = args["args"].as_array() {
+            call["args"] = json!(list);
+        }
+        self.presenting = true;
+        let result = self.dispatch("run_command", &call);
+        self.presenting = false;
+        let result = result?;
+        let entry = json!({"run": run, "command": command, "args": call["args"],
+            "ask": ask, "ran": result["ran"] != false});
+        self.presented.push(entry.clone());
+        Ok(json!({"presented": entry, "result": result}))
+    }
+
     /// The script's result as MCP content: its text, then the images it
     /// showed.
     pub(crate) fn with_shown(&mut self, result: &Value) -> Vec<Value> {
@@ -416,6 +534,12 @@ impl McpSession {
         }
         if name == RESULT {
             return self.script_result_call(args).map(Ok);
+        }
+        if name == UI {
+            return self.script_ui_call(args).map(Ok);
+        }
+        if name == SKILLS {
+            return script_skills_call(args).map(Ok);
         }
         check_script_command(name, args)?;
         self.wait_for_pause()?;
@@ -2300,6 +2424,7 @@ mod tests {
                     loudness: json!({"integratedLufs":-18.0,"peakDb":-3.0,"clipping":false}),
                     silences: vec![],
                     image: None,
+                    levels: None,
                 })
             }
         }
@@ -2767,6 +2892,7 @@ mod tests {
                 loudness: json!({"integratedLufs":-19.3,"peakDb":-1.0,"clipping":false}),
                 silences: vec![],
                 image: None,
+                levels: None,
             })
         }
         fn mix_loudness(
@@ -2974,5 +3100,38 @@ return await pm.cuts.record({ at: 2, kind: 'pause', reason: 'x' });"}),
         let listed = headless_commands("seek");
         assert_eq!(listed["commands"][0]["command"], "transport.seek", "{listed}");
         assert_eq!(headless_commands("")["commands"].as_array().unwrap().len(), SCRIPT_ALLOWED_COMMANDS.len());
+    }
+}
+
+/// `pm.skills`: list, read and (after the person's OK) learn into the
+/// editing skills, from the one library Aero's `skill` tool also reads.
+fn script_skills_call(args: &Value) -> Result<Value> {
+    use pm_agents::skills;
+    let name = || {
+        args["name"]
+            .as_str()
+            .filter(|n| skills::valid_name(n))
+            .ok_or_else(|| Error::invalid("A skill name is lowercase letters, digits and dashes (pm.skills.list() names them)."))
+    };
+    let missing = |n: &str| Error::invalid(format!("No skill named \"{n}\". pm.skills.list() names them all."));
+    match args["op"].as_str() {
+        Some("list") => Ok(Value::Array(
+            skills::library()
+                .into_iter()
+                .map(|s| json!({"name": s.name, "description": s.description, "source": s.source.name()}))
+                .collect(),
+        )),
+        Some("read") => {
+            let n = name()?;
+            let skill = skills::find(n).ok_or_else(|| missing(n))?;
+            Ok(json!({"text": skill.text}))
+        }
+        Some("learn") => {
+            let n = name()?;
+            let preference = args["preference"].as_str().unwrap_or_default();
+            skills::learn(n, preference).map_err(|e| Error::invalid(e.to_string()))?;
+            Ok(json!({"learned": n}))
+        }
+        _ => Err(Error::invalid("pm.skills: use list, read or learn.")),
     }
 }

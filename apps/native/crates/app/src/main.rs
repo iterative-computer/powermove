@@ -528,6 +528,7 @@ fn main() -> Result<()> {
         anyhow::ensure!(checked.launch != pm_first_launch::Launch::Migrate, "Eval never migrates a profile");
         // Headless hosts transcribe with the profile's speech models, as the app does.
         transcription::install(&profile);
+        pm_agents::skills::install(&profile);
         return mcp_services::headless(profile, exports, launch, None, true);
     }
     // A person's app is never started with a profile or a lane flag.
@@ -550,6 +551,9 @@ fn main() -> Result<()> {
     )
     .context("HOME is required when no native profile override is provided")?;
     let profile = plan.profile.clone();
+    // The editing skills every agent reads: the shipped ones, then the
+    // person's own in this profile.
+    pm_agents::skills::install(&profile);
     // Development builds: a profile holding `cage-report.json` gets the cage
     // account written there each second, for memory reviews of many windows.
     if cfg!(debug_assertions) && profile.join("cage-report.json").exists() {

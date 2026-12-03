@@ -459,6 +459,7 @@ fn provider_cannot_switch_during_run_and_model_uses_catalog_ids() {
         claude: true,
         resolves: vec![],
         default_efforts: vec![],
+        skills: vec![],
     };
     p.set_provider("t", Provider::Claude, "sonnet".into(), catalog.clone())
         .unwrap();
@@ -1264,6 +1265,7 @@ fn new_ui_thread_preserves_provider_model_effort_and_requires_its_own_computer_g
             claude: true,
             resolves: vec![],
             default_efforts: vec![],
+            skills: vec![],
         },
     )
     .unwrap();
@@ -1321,6 +1323,7 @@ fn switching_models_keeps_only_an_effort_the_new_model_takes() {
         claude: false,
         resolves: vec![],
         default_efforts: vec![],
+        skills: vec![],
     };
     p.set_provider("t", Provider::Chatgpt, "deep".into(), catalog)
         .unwrap();
@@ -1402,6 +1405,7 @@ fn a_thread_saved_with_no_model_or_default_reads_as_the_providers_default_model(
             ("claude-opus-5-5".into(), "opus".into()),
         ],
         default_efforts: vec![],
+        skills: vec![],
     };
     assert!(
         !catalog
@@ -1445,6 +1449,7 @@ fn a_thread_saved_with_no_model_or_default_reads_as_the_providers_default_model(
     let unflagged = Catalog {
         resolves: vec![],
         default_efforts: vec![],
+        skills: vec![],
         ..catalog.clone()
     };
     assert_eq!(unflagged.resolve(""), "opus");
@@ -1473,6 +1478,7 @@ fn effort_catalog() -> Catalog {
         resolves: vec![("".into(), "sol".into())],
         // The provider names Sol's default; Astra's is left to the usual one.
         default_efforts: vec![("sol".into(), "xhigh".into())],
+        skills: vec![],
     }
 }
 #[test]
@@ -1491,6 +1497,7 @@ fn the_effort_picker_offers_only_the_models_efforts_and_names_its_default() {
     }
     let usual = Catalog {
         default_efforts: vec![],
+        skills: vec![],
         ..catalog.clone()
     };
     assert_eq!(usual.resolve_effort("sol", ""), "medium");

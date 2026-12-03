@@ -118,12 +118,16 @@ pub struct WaveformRequest {
     pub min_silence: f64,
     pub width: u32,
     pub image: bool,
+    /// Also return the 10 ms peak envelope of the window, in dBFS.
+    pub levels: bool,
 }
 #[derive(Clone, Debug)]
 pub struct Waveform {
     pub loudness: Value,
     pub silences: Vec<[f64; 2]>,
     pub image: Option<Image>,
+    /// The window's peak level per 10 ms, dBFS (when asked for).
+    pub levels: Option<Vec<f32>>,
 }
 #[derive(Clone, Debug)]
 pub struct MixLoudnessRequest {
@@ -790,6 +794,12 @@ pub fn run<E: EngineHook + ?Sized>(engine: &E, r: &MediaRequest) -> Result<ToolO
         .clamp(-90., -10.);
     let min = a["minSilence"].as_f64().unwrap_or(0.4).clamp(0.05, 10.);
     let image = a["image"] != false;
+    let levels = a["levels"] == true;
+    if levels && to - from > 600. {
+        return Err(Error::invalid(
+            "levels covers at most 600 s at a time: pass start and end.",
+        ));
+    }
     let wave = engine.waveform(&WaveformRequest {
         request: r.clone(),
         source: source.clone(),
@@ -799,6 +809,7 @@ pub fn run<E: EngineHook + ?Sized>(engine: &E, r: &MediaRequest) -> Result<ToolO
         min_silence: min,
         width: count(a, "width", 1200).clamp(400, 1600) as u32,
         image,
+        levels,
     })?;
     let mut loudness = wave.loudness;
     clean(&mut loudness);
@@ -829,6 +840,9 @@ pub fn run<E: EngineHook + ?Sized>(engine: &E, r: &MediaRequest) -> Result<ToolO
     }
     let silent = wave.silences.iter().map(|s| s[1] - s[0]).sum::<f64>();
     let mut result = json!({"asset":asset(&source),"window":{"start":from,"end":to},"silence":{"thresholdDb":threshold,"minDuration":min},"loudness":loudness,"silentSeconds":round(silent,2),"silences":wave.silences.iter().take(300).collect::<Vec<_>>()});
+    if let Some(db) = &wave.levels {
+        result["levels"] = json!({"start": from, "rate": 100, "db": db});
+    }
     if wave.silences.len() > 300 {
         result["silencesOmitted"] = json!(wave.silences.len() - 300);
     }
@@ -905,6 +919,7 @@ mod clip_tests {
                 loudness: json!({}),
                 silences: vec![[7., 8.]],
                 image: None,
+                levels: None,
             })
         }
     }
@@ -996,6 +1011,7 @@ mod clip_tests {
                 loudness: json!({"integratedLufs":-27.8,"peakDb":-17.5,"clipping":false}),
                 silences: vec![],
                 image: None,
+                levels: None,
             })
         }
     }

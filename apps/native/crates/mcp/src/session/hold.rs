@@ -304,6 +304,8 @@ impl McpSession {
             script_overflow: None,
             script_focus: None,
             seen_comp: None,
+            presenting: false,
+            presented: Vec::new(),
         };
         let (send, receive) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));

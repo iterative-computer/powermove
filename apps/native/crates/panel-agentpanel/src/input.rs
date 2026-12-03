@@ -133,6 +133,9 @@ pub enum SlashAction {
     Attach,
     Stop,
     Settings,
+    /// An editing skill: the draft becomes `/<name> ` and the request that
+    /// follows runs with that skill pinned.
+    Skill,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Choice {
@@ -156,6 +159,8 @@ pub struct Catalog {
     /// The effort each listed model runs at when none is chosen, where the
     /// provider says (Codex's `defaultReasoningEffort`).
     pub default_efforts: Vec<(String, String)>,
+    /// The editing skills, by name with their one-line description.
+    pub skills: Vec<(String, String)>,
 }
 /// The effort a model runs at when its provider names none: Claude Code's
 /// documented default for its current models.
@@ -319,6 +324,17 @@ pub fn slash_choices_for(
         action,
         value: None,
     })
+    .chain(
+        catalog
+            .skills
+            .iter()
+            .filter(|(name, _)| name.starts_with(&lower))
+            .map(|(name, _)| Choice {
+                id: format!("skill-{name}"),
+                action: SlashAction::Skill,
+                value: Some(name.clone()),
+            }),
+    )
     .collect()
 }
 pub fn valid_claude_id(id: &str) -> bool {

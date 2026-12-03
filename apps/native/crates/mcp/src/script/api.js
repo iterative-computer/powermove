@@ -129,6 +129,7 @@
     loudnessRangeLu: r.loudness?.loudnessRangeLu ?? null,
     peakDb: r.loudness?.peakDb ?? null,
     clipping: !!r.loudness?.clipping,
+    levels: r.levels ?? null,
     raw: r,
   });
   const layer = (s) => {
@@ -168,6 +169,144 @@
     }
     return out;
   };
+  // Word edges aligned to where the audio goes quiet (silences of 0.3 s or
+  // more at -40 dB, same time base as the words): speech models stretch a
+  // word over the pause after it or start the next one late. A word that
+  // ends within 0.3 s of a silence (or inside it) ends where it starts; one
+  // that starts inside or within 0.3 s after it starts where it ends; one
+  // timed across a whole silence is split there, keeping its larger side.
+  // Words wholly inside a silence are left as they are.
+  const fitToAudio = (wlist, silences) => {
+    const ws = wlist.map((w) => ({ ...w })).sort((a, b) => a.start - b.start);
+    for (const [q0, q1] of silences) {
+      const across = ws.find((w) => w.start < q0 - 1e-3 && w.end > q1 + 1e-3);
+      if (across) {
+        if (q0 - across.start >= across.end - q1) across.end = q0;
+        else across.start = q1;
+      }
+      const before = ws.filter((w) => w.start < q0 - 1e-3).pop();
+      if (before && before.end >= q0 - 0.3 && before.end <= q1 + 1e-3 && !ws.some((w) => w.start > before.end && w.start < q0)) before.end = q0;
+      const after = ws.find((w) => w.start >= q0 - 1e-3 && w.end > q1 + 1e-3);
+      if (after && after.start <= q1 + 0.3 && !ws.some((w) => w !== after && w.end > q1 && w.end < after.start)) after.start = q1;
+    }
+    return ws;
+  };
+  // Measured quiet from a 10 ms peak envelope (dBFS): the recording's floor
+  // is its 10th-percentile level; quiet is within 20 dB of it and no louder
+  // than -38 dBFS (a noisy floor gets 6 dB), so no voice is there.
+  const quietOf = (lv) => {
+    const db = lv.db;
+    const sorted = db.filter(Number.isFinite).slice().sort((a, b) => a - b);
+    const floor = sorted.length ? sorted[Math.floor(sorted.length * 0.1)] : -100;
+    const thr = floor > -44 ? floor + 6 : Math.min(floor + 20, -38);
+    const at = (t) => {
+      const i = Math.round((t - lv.start) * lv.rate);
+      return i >= 0 && i < db.length ? db[i] : null;
+    };
+    return { db, start: lv.start, rate: lv.rate, step: 1 / lv.rate, floor, thr, at, quiet: (t) => { const v = at(t); return v !== null && v <= thr; } };
+  };
+  // Quiet stretches of `min` seconds or more, [start, end] in the envelope's time.
+  const quietRuns = (q, min = 0.3) => {
+    const out = [];
+    let from = null;
+    q.db.forEach((v, i) => {
+      const t = q.start + i / q.rate;
+      if (v <= q.thr) from ??= t;
+      else if (from !== null) {
+        if (t - from >= min) out.push([from, t]);
+        from = null;
+      }
+    });
+    if (from !== null && q.start + q.db.length / q.rate - from >= min) out.push([from, q.start + q.db.length / q.rate]);
+    return out;
+  };
+  // An edge moved onto measured quiet within [lo, hi]: the nearest quiet
+  // 10 ms within 0.75 s if it is at most 0.12 s away; else, between words
+  // said in one breath, the deepest dip within 0.12 s if it is -44 dBFS or
+  // quieter. Otherwise not placed, with why.
+  const snapEdge = (q, t, lo, hi) => {
+    if (hi < lo - 1e-6) return { ok: false, why: "there is no room between the words" };
+    const c = Math.min(hi, Math.max(lo, t));
+    let found = null;
+    for (let d = 0; d <= 0.75 + 1e-9 && found === null; d += q.step) {
+      for (const x of d ? [c - d, c + d] : [c]) {
+        if (x >= lo - 1e-9 && x <= hi + 1e-9 && q.quiet(x)) {
+          found = x;
+          break;
+        }
+      }
+    }
+    if (found !== null && Math.abs(found - c) <= 0.12 + 1e-9) return { ok: true, at: found, quiet: true };
+    let dip = null;
+    for (let x = Math.max(lo, c - 0.12); x <= Math.min(hi, c + 0.12) + 1e-9; x += q.step) {
+      const v = q.at(x);
+      if (v !== null && (dip === null || v < dip.db)) dip = { at: x, db: v };
+    }
+    if (dip && dip.db <= -44) return { ok: true, at: dip.at, quiet: false };
+    return { ok: false, why: found !== null ? `the nearest quiet is ${Math.abs(found - c).toFixed(2)} s away` : `it sits in running sound (deepest dip ${dip ? dip.db : "unknown"} dBFS)` };
+  };
+  // Seconds from t to the nearest sound in one direction (up to 1 s).
+  const toSpeech = (q, t, dir) => {
+    for (let d = 0; d <= 1; d += q.step) if (!q.quiet(t + dir * d)) return d;
+    return 1;
+  };
+  // Sentences from timed words: a word ending in . ? ! or … closes one
+  // (titles like "Mr." don't); a transcript with no such marks, or a run-on
+  // over 12 s (fast speech often loses its marks), splits at pauses of 0.7 s
+  // or more.
+  const ABBREV = /^(mr|mrs|ms|dr|st|vs|etc|jr|sr|mt|no)\.$/i;
+  const sentencesOf = (wlist) => {
+    const ws = [...wlist].filter((w) => String(w.text).trim()).sort((a, b) => a.start - b.start);
+    const closes = (w) => /[.?!…]["'”’)\]]*$/.test(w.text.trim()) && !ABBREV.test(w.text.trim());
+    const marked = ws.some(closes);
+    const out = [];
+    let cur = [];
+    ws.forEach((w, i) => {
+      cur.push(w);
+      const next = ws[i + 1];
+      if (marked ? closes(w) : !next || next.start - w.end >= 0.7) {
+        out.push(cur);
+        cur = [];
+      }
+    });
+    if (cur.length) out.push(cur);
+    const split = out.flatMap((s) => {
+      if (!marked || s[s.length - 1].end - s[0].start <= 12) return [s];
+      const parts = [[s[0]]];
+      for (let i = 1; i < s.length; i++) {
+        if (s[i].start - s[i - 1].end >= 0.7) parts.push([]);
+        parts[parts.length - 1].push(s[i]);
+      }
+      return parts;
+    });
+    return split.map((s) => ({ start: s[0].start, end: s[s.length - 1].end, text: s.map((w) => w.text.trim()).join(" "), words: s.length }));
+  };
+  // A range moved onto whole sentences, inside it: it starts on the first
+  // sentence that starts in it and ends on the last that ends in it (1 s of
+  // slack either side), with 0.12 s of air kept clear of the neighbouring
+  // words; a range shorter than one sentence takes the nearest.
+  const snapSentences = (range, wlist) => {
+    const pad = 0.12;
+    const [a, b] = range;
+    if (!(b > a)) fail(`A range needs start < end; got [${a}, ${b}].`);
+    const ss = sentencesOf(wlist);
+    if (!ss.length) fail("No words to snap to: transcribe the media first (pm.media.transcribe).");
+    const nearest = (list, f) => list.reduce((best, s) => (f(s) < f(best) ? s : best));
+    const first = ss.find((s) => s.start >= a - 1) ?? nearest(ss, (s) => Math.abs(s.start - a));
+    const later = ss.filter((s) => s.end > first.start);
+    const last = later.filter((s) => s.end <= b + 1).pop() ?? nearest(later, (s) => Math.abs(s.end - b));
+    const ws = [...wlist].sort((x, y) => x.start - y.start);
+    const before = ws.filter((w) => w.end <= first.start + 1e-6).pop();
+    const after = ws.find((w) => w.start >= last.end - 1e-6);
+    const start = Math.max(0, before ? Math.max(first.start - pad, (before.end + first.start) / 2) : first.start - pad);
+    const end = after ? Math.min(last.end + pad, (last.end + after.start) / 2) : last.end + pad;
+    const inside = ss.filter((s) => s.start >= first.start && s.end <= last.end);
+    return {
+      start: Number(start.toFixed(3)), end: Number(end.toFixed(3)),
+      sentences: inside.length, first: first.text, last: last.text,
+      text: inside.map((s) => s.text).join(" "),
+    };
+  };
 
   // A cut range: [start, end] or { start, end, kind, reason, words, check }.
   // The options' kind/reason/check describe ranges that carry none.
@@ -192,8 +331,66 @@
   const unspokenNoted = (items, wlist) => items.flatMap((it) =>
     (it.note.kind && it.note.kind !== "pause" ? [[it.s, it.e]] : unspoken([[it.s, it.e]], wlist)).map(([s, e]) => ({ s, e, note: it.note })));
 
+  // pm.ui: the editor's surfaces as data. Reads no tool answers (the stored
+  // keymap, settings) and `present` go through host `script.ui`.
+  const uiCall = (args) => JSON.parse(raw("script.ui", JSON.stringify(args)));
+  // Built-ins that ship their source as an extension (fork_builtin_extension).
+  // Settings ships source too but is reserved for Powermove.
+  const UI_FORKS = ["timeline", "inspector", "layer-effects", "viewer", "assets", "fxbrowser", "color", "easing", "agent", "export"];
+  // Native panels with no shipped extension source (pm_shell::layout::PANELS less the forkable ones).
+  const UI_NATIVE = ["gradient-controls", "takes", "shader", "perf", "notes", "scopes", "mixer", "captions", "transcript", "workspaces"];
+  // The v4 extension API (api/v4/builtin.ts) that reaches each surface without forking it.
+  const UI_EXTEND = {
+    timeline: "timeline.chrome({ rowHeight, clipRadius, gutterWidth, rulerHeight, keyframeSize }), timeline.paint(clips => shapes) for clip colour and marks, slots timeline.toolbar|header|top|bottom|footer, menus timeline:context",
+    viewer: "overlays.viewer, tools.register (viewer tools and gizmos), slots viewer.hud|top|bottom|controls.left|controls.right, menus viewer:context",
+    inspector: "slots inspector.header|top|bottom, menus inspector:context",
+    "layer-effects": "slots layerEffects.top|bottom, effects.register",
+    assets: "slots assets.toolbar|top|bottom, menus assets:context, media.importFiles",
+    fxbrowser: "effects.register, transitions.register, slots effects.top|bottom, menus effects:context",
+    color: "slots color.top|bottom",
+    easing: "slots easing.top|bottom",
+    agent: "slots agent.toolbar|top|bottom",
+    export: "slots export.top|bottom",
+    workspace: "workspace.openPanel|closePanel|focusPanel|setLayout in an extension; or pm.ui.place",
+    keymap: "commands.register({ id, title, key }) binds an extension command's key; or pm.ui.bind",
+    commands: "commands.register (palette and keys), menuBar.contribute (menu bar)",
+    menus: "menuBar.contribute(menu, items), menus.contribute(location, ctx => items) for panel, layer, timeline, viewer, assets, inspector, effects, home, toolbar and statusBar context menus",
+    toolbar: "toolbar.contribute({ id, label, icon, zone, onClick }) adds a button; toolbar.modify(target, patch) restyles title|tools|add|tasks|agent|export|panelLibrary; toolbar.contributeAddItem adds to +; slots toolbar.leading|center|trailing",
+    statusBar: "statusBar.contribute({ id, side, text, onClick }), statusBar.modify(state|offline|dimensions|workspace, patch), slots statusBar.left|center|right",
+    themes: "themes.register({ id, title, tokens }) and themes.activate(id) restyle the whole window (tokens are the --pm-* custom properties); timeline.chrome for timeline geometry",
+    settings: "none: Settings is reserved for Powermove",
+    extensions: "pm.extensions.fork / rebase / publish, pm.extensions.store.*",
+  };
+  const UI_PANEL_EXTEND = (id) => UI_EXTEND[id] ?? `slots panel:${id}.top|bottom, panelHeader.contribute("${id}", …) and panelHeader.modify, menus panel:context`;
+  // Which app commands belong to which surface, by id.
+  const UI_COMMAND_SURFACE = (c) =>
+    c.startsWith("timeline.") ? "timeline"
+      : c.startsWith("viewer.") || c.startsWith("transport.") || ["play", "pause", "gotoStart", "gotoEnd", "toggleLoop", "stepFrames", "fitView", "fitComposition", "fitComp"].includes(c) ? "viewer"
+        : c.startsWith("color.") ? "color"
+          : c === "shortcuts" ? "keymap"
+            : null;
+  const UI_CHROME = [
+    ["workspace", "workspace", "Workspace (dock layout)", { read: true, act: false, place: true, fork: false, extend: true }, ["The layout is data, not code: write it whole with pm.ui.place(\"workspace\", layout)."]],
+    ["keymap", "keymap", "Keyboard Shortcuts", { read: true, act: true, place: false, fork: false, extend: true }, ["Keys are data: pm.ui.bind(keys, command). Not a panel to place."]],
+    ["commands", "commands", "Commands (menu bar, palette, keys)", { read: true, act: true, place: false, fork: false, extend: true }, ["Commands on the person's view and transport answer ran:false (pm.ui.present on an explicit ask). Add new ones with commands.register in an extension."]],
+    ["menus", "menus", "Menu bar and context menus", { read: true, act: true, place: false, fork: false, extend: true }, ["The shipped menus are native: add items with menuBar.contribute / menus.contribute; run any item through pm.ui.act(\"commands\", id)."]],
+    ["toolbar", "toolbar", "Window toolbar", { read: true, act: false, place: false, fork: false, extend: true }, ["The toolbar is native chrome, not a forkable panel: add buttons with toolbar.contribute and restyle built-in items with toolbar.modify in an extension; its buttons run commands, which pm.ui.act runs directly."]],
+    ["statusBar", "statusBar", "Status bar", { read: true, act: false, place: false, fork: false, extend: true }, ["Native chrome: statusBar.contribute / statusBar.modify in an extension."]],
+    ["themes", "themes", "Themes and looks", { read: true, act: false, place: false, fork: false, extend: true }, ["A look is an extension: themes.register + themes.activate (reversible on disable); timeline.chrome for timeline geometry."]],
+    ["settings", "settings", "Settings", { read: true, act: true, place: false, fork: false, extend: false }, ["Reserved for Powermove: read it as data; the keymap is its writable part (pm.ui.bind). Other settings are the person's to change."]],
+    ["extensions", "extensions", "Extensions", { read: true, act: true, place: false, fork: true, extend: true }, ["Not a panel itself: place the panels an extension adds by their ids; the Store panel places like any other."]],
+  ];
+  const uiCommands = (call) => (call("list_commands", {}).commands ?? []);
+  const uiNorm = (k) => String(k).toLowerCase().replace(/\s+/g, "");
+
   // Per-session scratchpad backed by host `script.state`.
   const stateCall = (args) => JSON.parse(raw("script.state", JSON.stringify(args)));
+  const skillsCall = (args) => JSON.parse(raw("script.skills", JSON.stringify(args)));
+  const skillsApi = Object.freeze({
+    list: () => skillsCall({ op: "list" }),
+    read: (name) => skillsCall({ op: "read", name }).text,
+    learn: (name, preference) => void skillsCall({ op: "learn", name, preference }),
+  });
   const stateApi = Object.freeze({
     get: (key) => {
       const r = stateCall({ op: "get", key });
@@ -730,6 +927,233 @@
       return { removed: r.removedSeconds ?? 0, cuts: (r.cut ?? []).length, clips: r.pieceIds ?? [], duration: r.compositionDuration ?? 0, cutIds: r.cutIds ?? [], snapped: r.snapped ?? [], held: r.held ?? [] };
     };
 
+    // Talking footage tightened the way an editor does it, by words: cuts
+    // name transcript words (from..to, inclusive) and pauses name the word
+    // they follow and how much air to leave. The app places every edge on
+    // measured quiet; an edge it can't place safely comes back for review
+    // with the measurement. Jump cuts inside one shot get an alternating
+    // punch-in. Returns exactly what was taken out, each with a kind and a
+    // reason.
+    const TRANSFORM = ["scale.x", "scale.y", "position.x", "position.y"];
+    const WORD_KINDS = ["filler", "retake", "aside", "other"];
+    const measureQuiet = (asset, start, end) =>
+      pm.media.waveform({ asset }, { start: Math.max(0, start), end, levels: true, minSilence: 0.3 })
+        .then((w) => (w.levels ? quietOf(w.levels) : "no levels came back"), (e) => String(e?.message ?? e));
+    const tighten = async (clipId, o = {}) => {
+      const fps = call("get_timeline", { limit: 1 }).fps ?? 30;
+      const s = strips().find((x) => x.id === clipId) ?? fail(`No layer "${clipId}".`);
+      if (!s.assetId || (s.type !== "video" && s.type !== "audio")) fail(`${s.name} is a ${s.type} layer; tighten works on a video or audio clip with media.`);
+      const speed = s.speed ?? 1, sourceIn = s.sourceIn ?? 0;
+      const toComp = (x) => s.from + (x - sourceIn) / speed;
+      const toSource = (x) => sourceIn + (x - s.from) * speed;
+      const sourceOut = toSource(s.end);
+      const deadAir = o.deadAir === false ? Infinity : o.deadAir ?? 1;
+      const within = o.leave?.withinSentence ?? 0.1, between = o.leave?.betweenSentences ?? 0.15;
+      for (const v of [within, between, ...(o.pauses ?? []).map((x) => x.leave), ...(o.cuts ?? []).map((x) => x.leave ?? 0)]) {
+        if (!(v >= 0 && v <= 2)) fail(`A leave is the air kept at a join, 0–2 s (0.1–0.18 s is usual); got ${v}.`);
+      }
+      const fmt = (x) => Number(x.toFixed(3));
+      const sec = (x) => Number(x.toFixed(1));
+      const [heard, measured] = await Promise.all([
+        o.transcript?.words ?? pm.media.transcribe({ asset: s.assetId }).then((t) => t.words),
+        o.audio === false ? null : measureQuiet(s.assetId, sourceIn - 1, sourceOut + 1),
+      ]);
+      const q = measured && typeof measured === "object" ? measured : null;
+      const audioNote = typeof measured === "string" ? ` The audio could not be measured (${measured}): edges sit on word times and none was checked against the sound.` : "";
+      // Word index = position in the transcript's words, as the agent read them.
+      const all = heard.map((w, i) => ({ i, text: String(w.text).trim(), start: w.start, end: w.end })).filter((w) => w.text);
+      const words = (q ? fitToAudio(all, quietRuns(q)) : all).filter((w) => w.end > sourceIn + 1e-3 && w.start < sourceOut - 1e-3);
+      const ends = new Set(sentencesOf(words).map((x) => x.end));
+      const textOf = (list) => list.map((w) => w.text).join(" ");
+      const review = [];
+      const cutAt = new Map();
+      for (const c of o.cuts ?? []) {
+        if (!Number.isInteger(c.from) || !Number.isInteger(c.to) || c.to < c.from) fail(`A cut names words by index, from ≤ to; got ${JSON.stringify(c)}.`);
+        const kind = c.kind ?? "retake";
+        if (!WORD_KINDS.includes(kind)) fail(`A cut's kind is ${WORD_KINDS.join(", ")}; got ${kind}.`);
+        const mine = words.filter((w) => w.i >= c.from && w.i <= c.to);
+        if (!mine.length) {
+          review.push({ kind, reason: c.reason ?? "", words: [c.from, c.to], text: "", why: "None of these words play in this clip." });
+          continue;
+        }
+        for (const w of mine) cutAt.set(w.i, { ...c, kind });
+      }
+      const kept = words.filter((w) => !cutAt.has(w.i));
+      // The joins to make: between each pair of kept words (and at the
+      // clip's head and tail), what goes and the air to leave.
+      // Sound of 0.15 s or more inside a gap that no word explains.
+      const soundIn = (lo, hi) => {
+        if (!q) return false;
+        let run = 0;
+        for (let t = lo + 0.1; t < hi - 0.1; t += q.step) {
+          run = q.quiet(t) ? 0 : run + q.step;
+          if (run >= 0.15) return true;
+        }
+        return false;
+      };
+      const plan = [];
+      const shorter = [];
+      const used = new Set();
+      const join = (L, R) => {
+        const gone = words.filter((w) => cutAt.has(w.i) && (!L || w.i > L.i) && (!R || w.i < R.i));
+        const lo = L ? L.end : sourceIn, hi = R ? R.start : sourceOut;
+        const fallback = !L || !R || ends.has(L.end) ? between : within;
+        if (gone.length) {
+          const specs = [...new Set(gone.map((w) => cutAt.get(w.i)))];
+          const leave = specs[0].leave ?? fallback;
+          plan.push({
+            kind: specs[0].kind, reason: [...new Set(specs.map((x) => x.reason).filter(Boolean))].join("; ") || `${specs[0].kind} removed`,
+            words: [gone[0].i, gone[gone.length - 1].i], text: textOf(gone), L, R, leave, check: specs.find((x) => x.check)?.check,
+            a: L ? Math.min(lo + (R ? leave / 2 : leave), gone[0].start) : sourceIn, b: R ? Math.max(hi - (L ? leave / 2 : leave), gone[gone.length - 1].end) : sourceOut,
+            spanA: [lo, gone[0].start], spanB: [gone[gone.length - 1].end, hi],
+          });
+          return;
+        }
+        const gap = hi - lo;
+        const asked = L && (o.pauses ?? []).find((x) => x.after === L.i);
+        if (asked) used.add(asked);
+        const edge = !L || !R;
+        const leave = asked ? asked.leave : edge ? between : fallback;
+        if (asked ? gap > leave + 0.02 : gap >= deadAir) {
+          plan.push({
+            kind: "pause", reason: asked?.reason ?? (asked ? `pause trimmed to ${leave} s` : soundIn(lo, hi) ? `${sec(gap)} s gap holding a sound no word explains (a held um or a breath)` : `${sec(gap)} s of dead air`), words: null, text: "", L, R, leave,
+            a: L ? lo + (R ? leave / 2 : leave) : sourceIn, b: R ? hi - (L ? leave / 2 : leave) : sourceOut, spanA: [lo, hi], spanB: [lo, hi],
+          });
+        } else if (L && R && gap >= 0.15) shorter.push(gap);
+      };
+      if (kept.length) {
+        join(null, kept[0]);
+        for (let k = 0; k + 1 < kept.length; k++) join(kept[k], kept[k + 1]);
+        join(kept[kept.length - 1], null);
+      }
+      for (const x of o.pauses ?? []) {
+        if (!used.has(x)) review.push({ kind: "pause", reason: x.reason ?? "", words: [x.after, x.after], text: "", why: `No pause after word ${x.after} to trim here: it is next to a cut (whose leave sets that join), has no word after it, or is outside this clip.` });
+      }
+      // Edges onto measured quiet; what can't be placed safely is handed back.
+      const placed = [];
+      for (const p of plan) {
+        let [a, b, near] = [p.a, p.b, null];
+        if (q) {
+          const ea = p.L ? snapEdge(q, p.a, ...p.spanA) : { ok: true, at: p.a, quiet: true };
+          const eb = p.R ? snapEdge(q, p.b, ...p.spanB) : { ok: true, at: p.b, quiet: true };
+          const measuredAt = { startDb: q.at(p.a), endDb: q.at(p.b), floorDb: q.floor, quietBelowDb: q.thr };
+          if (!ea.ok || !eb.ok) {
+            review.push({ kind: p.kind, reason: p.reason, words: p.words, text: p.text, why: `The ${ea.ok ? "end" : "start"} can't leave sound: ${(ea.ok ? eb : ea).why}.`, measured: measuredAt });
+            continue;
+          }
+          if (!ea.quiet && !eb.quiet) {
+            review.push({ kind: p.kind, reason: p.reason, words: p.words, text: p.text, why: "Both edges sit in running speech (words said in one breath).", measured: measuredAt });
+            continue;
+          }
+          [a, b] = [ea.at, eb.at];
+          // Off the kept voice, through quiet, toward the air asked for
+          // (within the 0.12 s an edge may move).
+          const want = Math.min(0.06, (p.L && p.R ? p.leave / 2 : p.leave) - 0.005);
+          if (p.L) for (const lim = Math.min(p.spanA[1], p.a + 0.12); toSpeech(q, a, -1) < want && a + q.step <= lim && q.quiet(a + q.step); ) a += q.step;
+          if (p.R) for (const lim = Math.max(p.spanB[0], p.b - 0.12); toSpeech(q, b, 1) < want && b - q.step >= lim && q.quiet(b - q.step); ) b -= q.step;
+        }
+        // On the nearest whole frame that stays in quiet (the cut lands on
+        // frames; rounding inward would add up to two frames of air).
+        const frame = (x, keep) => {
+          if (!keep) return x;
+          const k = (toComp(x) - s.from) * fps;
+          for (const f of Math.abs(k - Math.round(k)) < 1e-6 ? [Math.round(k)] : [Math.round(k), Math.round(k) === Math.floor(k) ? Math.ceil(k) : Math.floor(k)]) {
+            const y = toSource(s.from + f / fps);
+            if (!q || q.quiet(y)) return y;
+          }
+          return x;
+        };
+        [a, b] = [frame(a, !!p.L), frame(b, !!p.R)];
+        if (q) near = Math.min(p.L ? toSpeech(q, a, -1) : 1, p.R ? toSpeech(q, b, 1) : 1);
+        if (b - a < Math.max(0.1, 2 / fps)) {
+          review.push({ kind: p.kind, reason: p.reason, words: p.words, text: p.text, why: `Only ${fmt(Math.max(0, b - a))} s would go, under 0.10 s / 2 frames.` });
+          continue;
+        }
+        placed.push({ ...p, a, b, near });
+      }
+      const base = { removed: 0, cuts: 0, cutIds: [], clips: [clipId], duration: call("get_timeline", { limit: 1 }).duration ?? 0, ranges: [], review, shortest: fmt(s.duration), jumps: [], punchedIn: [], littleDeadSpace: true };
+      const keptNote = shorter.length ? ` ${shorter.length} shorter pause${shorter.length === 1 ? "" : "s"} (under ${deadAir} s, ${sec(shorter.reduce((n, g) => n + g, 0))} s) ${shorter.length === 1 ? "is the speaker's rhythm and stays" : "are the speaker's rhythm and stay"}.` : "";
+      const reviewNote = () => (review.length ? ` ${review.length} join${review.length === 1 ? " needs" : "s need"} review (see review).` : "");
+      if (!words.length) return { ...base, summary: `${s.name} has no speech, so nothing was tightened.${audioNote}` };
+      if (!placed.length) return { ...base, summary: `There was little dead space: nothing was cut.${keptNote}${reviewNote()}${audioNote}` };
+      const compWords = words.filter((w) => !cutAt.has(w.i)).map((w) => [w.text, toComp(w.start), toComp(w.end)]);
+      // Each cut is recorded with its kind and reason for the person's review.
+      const r = video({
+        operation: "cut", layerId: clipId, ranges: placed.map((p) => [toComp(p.a), toComp(p.b)]), words: compWords,
+        notes: placed.map((p) => ({ kind: p.kind, reason: p.reason, ...(p.text ? { words: p.text } : {}), ...(p.check ? { check: p.check } : {}) })),
+      });
+
+      const spans = r.cut ?? [];
+      const overlap = (p) => ([x, y]) => x < toComp(p.b) - 1e-3 && y > toComp(p.a) + 1e-3;
+      // A range the cut held (an edge would split a sounding word) goes to review.
+      for (const p of placed.filter((p) => !spans.some(overlap(p)))) {
+        const h = (r.held ?? []).find((h) => h.range && h.range[0] < toComp(p.b) && h.range[1] > toComp(p.a));
+        review.push({ kind: p.kind, reason: p.reason, words: p.words, text: p.text, why: `The cut held it: ${h?.note ?? "an edge would split a sounding word"}.` });
+      }
+      const ranges = placed.filter((p) => spans.some(overlap(p))).map((p) => {
+        const [sa, sb] = spans.find(overlap(p));
+        const [a, b] = [toSource(sa), toSource(sb)];
+        return {
+          kind: p.kind, reason: p.reason, words: p.words, text: p.text, start: fmt(sa), end: fmt(sb), seconds: fmt(sb - sa), source: [fmt(a), fmt(b)],
+          before: p.L ? textOf(kept.filter((w) => w.i <= p.L.i).slice(-3)) : "", after: p.R ? textOf(kept.filter((w) => w.i >= p.R.i).slice(0, 3)) : "",
+          left: fmt((p.L ? a - p.L.end : 0) + (p.R ? p.R.start - b : 0)), ...(p.near !== null && p.near < Math.min(0.06, p.leave / 2) - 0.005 ? { nearSpeech: fmt(p.near) } : {}),
+        };
+      });
+      const now = strips();
+      const pieces = (r.pieceIds ?? []).map((id) => now.find((x) => x.id === id)).filter(Boolean).sort((a, b) => a.from - b.from);
+      // A cut is a jump unless a shot change (source seconds) falls in what it removed.
+      const shots = o.shots ?? [];
+      const jumps = [];
+      const levels = [0];
+      for (let i = 0; i + 1 < pieces.length; i++) {
+        const [a, b] = [pieces[i], pieces[i + 1]];
+        const jump = !shots.some((x) => x > a.sourceOut - 1 / fps && x < b.sourceIn + 1 / fps);
+        levels.push(jump ? 1 - levels[i] : levels[i]);
+        jumps.push({ at: fmt(b.from), jump });
+      }
+      const pi = o.punchIn === false || s.type !== "video" ? null : { scale: 110, focus: [0.5, 0.4], ...(typeof o.punchIn === "object" ? o.punchIn : {}) };
+      const punchedIn = [];
+      let skipped = 0;
+      if (pi && jumps.some((j) => j.jump)) {
+        if (!(pi.scale > 100 && pi.scale <= 130)) fail(`punchIn.scale is a percentage, 101–130 (about 110 is usual); got ${pi.scale}.`);
+        const comp = call("get_project_state", { layerLimit: 1, propertyLimit: 1, keyframeLimit: 0, cueLimit: 0 }).composition;
+        const [fx, fy] = [pi.focus[0] * comp.width, pi.focus[1] * comp.height];
+        const k = pi.scale / 100;
+        const commands = [];
+        for (const d of await getLayers(pieces.filter((_, i) => levels[i] === 1).map((x) => x.id))) {
+          const props = TRANSFORM.map((path) => d.properties.find((x) => x.path === path));
+          if (props.some((x) => !x || typeof x.value !== "number" || x.keyframes.length || x.expression)) {
+            skipped++;
+            continue;
+          }
+          const [sx, sy, px, py] = props.map((x) => x.value);
+          for (const [path, value] of [["scale.x", sx * k], ["scale.y", sy * k], ["position.x", fx + (px - fx) * k], ["position.y", fy + (py - fy) * k]]) {
+            commands.push({ type: "set_property", target: d.id, path, value: fmt(value), mode: "static" });
+          }
+          punchedIn.push(d.id);
+        }
+        if (commands.length) await edit(commands);
+      }
+      const shortest = pieces.reduce((m, x) => Math.min(m, x.duration), Infinity);
+      const total = (list) => list.reduce((m, x) => m + x.seconds, 0);
+      const pauses = ranges.filter((x) => x.kind === "pause"), others = ranges.filter((x) => x.kind !== "pause");
+      const little = total(pauses) < 0.05 * s.duration;
+      const count = (kind) => others.filter((x) => x.kind === kind).length;
+      const kinds = WORD_KINDS.filter(count).map((kind) => `${count(kind)} ${kind}${count(kind) === 1 ? "" : "s"}`).join(", ");
+      const what = `${pauses.length ? `trimmed ${pauses.length} pause${pauses.length === 1 ? "" : "s"} of dead air (${sec(total(pauses))} s of ${sec(s.duration)} s)` : "trimmed no pauses"}` +
+        (others.length ? ` and cut ${kinds} (${sec(total(others))} s)` : "");
+      const near = ranges.filter((x) => x.nearSpeech !== undefined).length;
+      const jumpCount = jumps.filter((j) => j.jump).length;
+      return {
+        removed: fmt(total(ranges)), cuts: ranges.length, clips: pieces.map((x) => x.id), duration: r.compositionDuration ?? 0, cutIds: r.cutIds ?? [],
+        ranges, review, shortest: fmt(Number.isFinite(shortest) ? shortest : 0), jumps, punchedIn, littleDeadSpace: little,
+        summary: `${little ? "There was little dead space: " : ""}${little ? what : what[0].toUpperCase() + what.slice(1)}.${keptNote}` +
+          (punchedIn.length ? ` Every other piece is punched in to ${pi.scale}% so the ${jumpCount} jump cut${jumpCount === 1 ? "" : "s"} read as intended.` : "") +
+          (skipped ? ` ${skipped} piece${skipped === 1 ? " has" : "s have"} animated scale or position, so no punch-in was set there.` : "") +
+          (near ? ` ${near} edge${near === 1 ? " sits" : "s sit"} within 0.06 s of speech (nearSpeech).` : "") + reviewNote() + audioNote,
+      };
+    };
+
     const grade = async (clips, o) => {
       const look = LOOKS[o.look ?? "natural"] ?? fail(`No look "${o.look}". Looks: ${Object.keys(LOOKS).join(", ")}.`);
       const k = Math.min(1, Math.max(0, o.strength ?? 1));
@@ -868,6 +1292,53 @@
       for (const c of clips) {
         if (c.duration < rubric.flashFrames / fps) add("flash-frame", `${c.name} shows for ${Math.round(c.duration * fps)} frame(s) at ${c.from.toFixed(2)} s.`, c.from, c.id, Math.round(c.duration * fps), rubric.flashFrames);
       }
+      // Jump cuts: back-to-back pieces of the same footage that skip source
+      // time at the same framing. The frames on both sides show whether it
+      // is one continuous shot.
+      const seams = [];
+      if (rubric.jumpCuts !== false) {
+        const vids = clips.filter((x) => x.type === "video" && x.assetId && typeof x.sourceIn === "number" && typeof x.sourceOut === "number");
+        for (const a of vids) {
+          const b = vids.find((x) => x !== a && x.assetId === a.assetId && Math.abs(x.from - a.end) < 1.5 / fps);
+          if (b && Math.abs(b.sourceIn - a.sourceOut) >= 1 / fps) seams.push([a, b]);
+        }
+      }
+      if (seams.length) {
+        const framing = new Map((await getLayers([...new Set(seams.flat().map((x) => x.id))])).map((d) => [
+          d.id,
+          JSON.stringify(TRANSFORM.map((path) => {
+            const p = d.properties.find((x) => x.path === path);
+            return p ? [p.value, p.keyframes.length ? p.keyframes : null, p.expression] : null;
+          })),
+        ]));
+        for (const [a, b] of seams.sort((x, y) => x[1].from - y[1].from)) {
+          if (framing.get(a.id) !== framing.get(b.id)) continue;
+          const skip = Number((b.sourceIn - a.sourceOut).toFixed(2));
+          add("jump-cut", `Jump cut at ${b.from.toFixed(2)} s: ${a.name} to ${b.name} ${skip >= 0 ? `skips ${skip}` : `goes back ${-skip}`} s of the same footage at the same framing. If it is one continuous shot, punch in on every other piece (pm.timeline.tighten does) or cover the cut.`, b.from, b.id, skip, null);
+        }
+      }
+      // Captions in a vertical frame stay inside the platform safe zone
+      // (clear of the top 12% and the bottom 25%, where the app's own text
+      // and buttons sit).
+      const W = t.width ?? compositions().find((c) => c.id === currentCompId())?.width ?? 0;
+      const H = t.height ?? compositions().find((c) => c.id === currentCompId())?.height ?? 0;
+      const captionLayers = t.strips.filter((x) => x.type === "captions" && x.visible !== false);
+      if (rubric.captionSafeZone !== false && H > W && captionLayers.length) {
+        for (const d of await getLayers(captionLayers.map((x) => x.id))) {
+          const raw = d.content?.style ?? {};
+          const v = (k, dflt) => raw[k]?.v ?? raw[k] ?? dflt;
+          const leading = v("leading", 1.2), size = v("size", 54), lines = v("maxLines", 2);
+          const h = lines * size * leading + (v("box", false) ? 2 * v("boxPadding", 14) : 0);
+          const safe = (H * v("safeMargin", 8)) / 100;
+          const placement = v("placement", "bottom");
+          const top0 = placement === "top" ? safe : placement === "middle" ? H / 2 - h / 2 : H - safe - h;
+          const shift = (d.properties.find((x) => x.path === "position.y")?.value ?? H / 2) - H / 2;
+          const [y0, y1] = [top0 + v("offsetY", 0) + (typeof shift === "number" ? shift : 0), top0 + h + v("offsetY", 0) + (typeof shift === "number" ? shift : 0)];
+          if (y0 < 0.12 * H || y1 > 0.75 * H) {
+            add("caption-safe-zone", `${d.name} sits ${y1 > 0.75 * H ? `down to ${Math.round((100 * y1) / H)}% of the frame height, under the bottom 25%` : `up at ${Math.round((100 * y0) / H)}% of the frame height, inside the top 12%`} where a vertical platform puts its own text and buttons. Use placement "middle" with offsetY about ${Math.round(H * 0.1)} (clear of any inset in the footage), or a larger safeMargin.`, d.start, d.id, Number((y1 > 0.75 * H ? y1 / H : y0 / H).toFixed(3)), y1 > 0.75 * H ? 0.75 : 0.12);
+          }
+        }
+      }
       const sound = t.strips.filter((x) => x.assetId && x.visible !== false && (x.type === "audio" || x.embeddedAudio)).sort((a, b) => a.from - b.from);
       // Cuts inside words: transcribe in parallel, skip music-only clips, and
       // never silently swallow transcription failures into empty lists.
@@ -882,16 +1353,36 @@
           return !isMusicOnly(c, audioDetails.get(c.id), beds);
         });
         const uniqueAssets = [...new Set(speechClips.map((c) => c.assetId))];
-        const transcribed = await Promise.all(uniqueAssets.map(async (assetId) => [assetId, (await pm.media.transcribe({ asset: assetId })).words]));
+        // Word times aligned to the measured audio, as tighten cuts them; a
+        // file whose audio can't be measured is checked on its word times.
+        const transcribed = await Promise.all(uniqueAssets.map(async (assetId) => {
+          const [t, quiet] = await Promise.all([
+            pm.media.transcribe({ asset: assetId }),
+            pm.media.waveform({ asset: assetId }, { silenceThresholdDb: -40, minSilence: 0.3 }).then((w) => w.silences, () => []),
+          ]);
+          return [assetId, fitToAudio(t.words, quiet)];
+        }));
         const wordsByAsset = new Map(transcribed);
+        const suspects = [];
         for (const c of speechClips) {
           for (const [edge, at] of [["out", c.sourceOut], ["in", c.sourceIn]]) {
             if (typeof at !== "number") continue;
             if (edge === "in" && c.from < 1 / fps) continue;
             if (edge === "out" && c.end >= compDur - 1 / fps) continue;
             const w = (wordsByAsset.get(c.assetId) ?? []).find((w) => w.start + 0.03 < at && at < w.end - 0.03);
-            if (w) add("cut-in-word", `${c.name} ${edge === "out" ? "ends" : "starts"} inside "${w.text}".`, edge === "out" ? c.end : c.from, c.id);
+            if (w) suspects.push({ c, edge, at, w });
           }
+        }
+        // A word's time can run long; an edge the 10 ms levels show in quiet
+        // is not inside it.
+        const levelsFor = new Map(await Promise.all([...new Set(suspects.map((x) => x.c.assetId))].map(async (id) => {
+          const ats = suspects.filter((x) => x.c.assetId === id).map((x) => x.at);
+          return [id, await measureQuiet(id, Math.min(...ats) - 1, Math.max(...ats) + 1)];
+        })));
+        for (const { c, edge, at, w } of suspects) {
+          const q = levelsFor.get(c.assetId);
+          if (q && typeof q === "object" && q.quiet(at - 0.005) && q.quiet(at + 0.005)) continue;
+          add("cut-in-word", `${c.name} ${edge === "out" ? "ends" : "starts"} inside "${w.text}".`, edge === "out" ? c.end : c.from, c.id);
         }
         // Every join as heard (pause, edge in a sounding word, voice entry, doubled words).
         if (speechClips.length) {
@@ -1032,6 +1523,7 @@
       help: (topic) => HELP[topic ?? "overview"] ?? fail(`No help topic "${topic}". Topics: ${Object.keys(HELP).filter((t) => !t.startsWith("effect:")).join(", ")}, effect:<id>.`),
       state: stateApi,
       result: resultApi,
+      skills: skillsApi,
       ids: {
         // Layer ids are the project's: a layer of another composition is a
         // real id (compositions.with works in it). This handle's
@@ -1161,6 +1653,7 @@
           if (Array.isArray(clip)) return cutEdit(clip, ranges);
           return cutClip(clip, ranges, o);
         },
+        tighten: async (clip, o) => tighten(clip, o ?? {}),
         trim: async (clip, e) => {
           const s = strips().find((x) => x.id === clip) ?? fail(`No layer "${clip}".`);
           void call("edit_video", { operation: "trim", layerId: clip, start: e.start ?? s.from, end: e.end ?? s.end });
@@ -1442,6 +1935,7 @@
           return { asset: needId(r.assetId, "pm.media.add"), layer: r.layerId ?? null };
         },
         probe: async (s) => probe(await parallel("probe_media", source(s))),
+        snapToSentences: (range, ws) => snapSentences(range, ws),
         waveform: async (s, o) => {
           // The measurement's limits (api.d.ts WaveformOptions): out-of-range values clamp, and the result says so.
           const opts = { ...(o ?? {}) };
@@ -1589,6 +2083,141 @@
         inspectWorkspace: (a) => run("inspect_creative_workspace", a),
         inspectExtension: (a) => run("inspect_creative_extension", a),
       },
+      ui: (() => {
+        const layout = () => call("get_panel_layout", {});
+        const docked = (l) => {
+          const at = new Map();
+          for (const d of l.docks ?? []) (d.panels ?? []).forEach((p, index) => at.set(p.id, { id: d.id, index, collapsed: !!p.collapsed }));
+          return at;
+        };
+        const surfaces = async () => {
+          const l = layout();
+          const at = docked(l);
+          const commands = uiCommands(call);
+          const of = (id) => commands.map((c) => c.command).filter((c, i, all) => UI_COMMAND_SURFACE(c) === id && all.indexOf(c) === i);
+          // Settings is listed once, as data (its panel is reserved).
+          const panels = (l.registeredPanels ?? []).filter((p) => !UI_CHROME.some(([id]) => id === p.id)).map((p) => {
+            const where = at.get(p.id);
+            const fork = UI_FORKS.includes(p.id) ? p.id : null;
+            const settings = p.id === "settings";
+            const notes = [];
+            if (settings) notes.push("Settings is reserved for Powermove: it can't be forked, replaced or placed by an agent.");
+            else if (!fork) notes.push(UI_NATIVE.includes(p.id)
+              ? "A native panel with no shipped extension source: build a replacement panel beside it, or extend it through its slots and header."
+              : "An extension panel: change it by editing its extension in the staging folder and publishing it (built-in panels fork; extensions are already yours to edit).");
+            return {
+              id: p.id, kind: "panel", title: p.title ?? p.id,
+              state: where ? (where.collapsed ? "collapsed" : "shown") : "closed",
+              dock: where ? { id: where.id, index: where.index } : null,
+              commands: of(p.id),
+              can: { read: true, act: true, place: !settings, fork: !!fork, extend: !settings },
+              fork, extend: settings ? UI_EXTEND.settings : UI_PANEL_EXTEND(p.id), notes,
+            };
+          });
+          const chrome = UI_CHROME.map(([id, kind, title, can, notes]) => ({
+            id, kind, title, state: "live", dock: null,
+            commands: id === "commands" || id === "menus" ? [] : of(id),
+            can: { ...can }, fork: null, extend: UI_EXTEND[id], notes: [...notes],
+          }));
+          return [...panels, ...chrome];
+        };
+        const keymap = () => {
+          const stored = uiCall({ op: "keymap" });
+          const rows = uiCommands(call).filter((c) => (c.keys ?? []).length).map((c) => ({ command: c.command, args: c.args ?? [], label: c.label ?? c.command, keys: c.keys }));
+          return { preset: stored.keymap.preset, presets: stored.presets, own: stored.keymap.bindings ?? [], commands: rows };
+        };
+        const bind = async (keys, command, args) => {
+          if (typeof command !== "string" || !command) fail("pm.ui.bind(keys, command): name a command id from pm.ui.read(\"commands\").");
+          const list = (typeof keys === "string" ? [keys] : [...(keys ?? [])]).map((k) => String(k).trim()).filter(Boolean);
+          const a = [...(args ?? [])];
+          const stored = uiCall({ op: "keymap" }).keymap;
+          const same = (b) => b.command === command && JSON.stringify(b.args ?? []) === JSON.stringify(a);
+          // A key held by another of the person's own bindings moves here.
+          const others = (stored.bindings ?? []).filter((b) => !same(b)).map((b) => ({ ...b, keys: (b.keys ?? []).filter((k) => !list.some((n) => uiNorm(n) === uiNorm(k))) }));
+          const value = { preset: stored.preset, bindings: [...others, { command, args: a, keys: list }] };
+          const r = call("run_command", { command: "shortcuts", args: [{ op: "set", value }] });
+          if (r.ran === false) fail(r.reason ?? "The keymap was not written.");
+          const after = uiCall({ op: "keymap" }).keymap;
+          const mine = (after.bindings ?? []).find(same);
+          return { command, args: a, keys: mine?.keys ?? list, preset: after.preset };
+        };
+        const control = (panel, ref) => {
+          const read = call("get_panel_state", { panelId: panel });
+          const all = read.controls ?? [];
+          const want = uiNorm(ref);
+          const found = all.find((c) => c.ref === ref) ?? all.find((c) => uiNorm(c.label ?? "") === want) ?? all.find((c) => uiNorm(c.label ?? "").includes(want));
+          if (!found) fail(`No control "${ref}" in ${panel}. Its controls: ${all.slice(0, 24).map((c) => JSON.stringify(c.label ?? c.ref)).join(", ")}.`);
+          return found.ref;
+        };
+        const act = async (id, command, args) => {
+          if (id === "keymap" && command === "bind") {
+            if (!isObj(args)) fail("pm.ui.act(\"keymap\", \"bind\", { keys, command, args? })");
+            return bind(args.keys, args.command, args.args);
+          }
+          if (["click", "fill", "select", "press"].includes(command) && isObj(args) && typeof args.control === "string") {
+            const ref = control(id, args.control);
+            return call("interact_panel", { panelId: id, ref, action: command, ...(args.value !== undefined ? { value: String(args.value) } : {}), ...(args.key ? { key: args.key } : {}) });
+          }
+          if (args !== undefined && !Array.isArray(args)) fail(`pm.ui.act(${JSON.stringify(id)}, ${JSON.stringify(command)}, args): app command args are a list.`);
+          return call("run_command", { command, ...(args ? { args: [...args] } : {}) });
+        };
+        const write = (name, docks) => call("set_panel_layout", {
+          name: String(name).slice(0, 80),
+          docks: docks.filter((d) => d.id === "center" || (d.panels ?? []).length).map((d) => ({
+            id: d.id,
+            ...(d.id !== "center" && typeof d.size === "number" ? { size: Math.min(720, Math.max(160, d.size)) } : {}),
+            panels: (d.panels ?? []).map((p) => ({ id: p.id, ...(typeof p.size === "number" && p.flex !== true ? { size: Math.min(1200, Math.max(72, p.size)) } : { flex: true }) })),
+          })),
+        });
+        const place = async (id, placement) => {
+          if (id === "workspace") {
+            if (!isObj(placement) || !Array.isArray(placement.docks)) fail("pm.ui.place(\"workspace\", layout): pass { name?, docks } as pm.ui.read(\"workspace\") returns it.");
+            return write(placement.name ?? `${placement.workspace?.name ?? "Workspace"} (agent)`, placement.docks);
+          }
+          if (placement === "open" || placement === "focus") return call("open_panel", { panelId: id });
+          const l = layout();
+          const docks = ["left", "center", "right", "bottom"].map((dock) => {
+            const d = (l.docks ?? []).find((x) => x.id === dock);
+            return { id: dock, size: d?.size ?? null, panels: (d?.panels ?? []).filter((p) => p.id !== id).map((p) => ({ id: p.id, size: p.size, flex: p.flex })) };
+          });
+          const name = l.workspace?.name ?? "Workspace";
+          if (placement === "close") {
+            if (!(l.docks ?? []).some((d) => (d.panels ?? []).some((p) => p.id === id))) return { panelId: id, closed: true, note: "It was not docked." };
+            return write(`${name} (agent)`, docks);
+          }
+          if (!isObj(placement) || !["left", "center", "right", "bottom"].includes(placement.dock)) fail(`pm.ui.place(${JSON.stringify(id)}, placement): "open", "focus", "close" or { dock: "left" | "center" | "right" | "bottom", index?, size?, dockSize? }.`);
+          const target = docks.find((d) => d.id === placement.dock);
+          const index = Math.max(0, Math.min(target.panels.length, placement.index ?? target.panels.length));
+          target.panels.splice(index, 0, { id, size: placement.size, flex: placement.size === undefined });
+          if (typeof placement.dockSize === "number") target.size = placement.dockSize;
+          return write(`${name} (agent)`, docks);
+        };
+        const read = async (id) => {
+          switch (id) {
+            case "workspace": return layout();
+            case "keymap": return keymap();
+            case "commands":
+            case "menus": return { commands: uiCommands(call).map((c) => ({ id: c.command, title: c.label ?? c.command, menu: c.menu ?? "", keys: c.keys ?? [], enabled: c.enabled !== false, checked: !!c.checked, args: c.args ?? [] })), extend: UI_EXTEND[id] };
+            case "settings": return { settings: uiCall({ op: "settings" }), note: "Settings is the person's; the keymap is its writable part (pm.ui.bind). Credentials are left out." };
+            case "toolbar":
+            case "statusBar":
+            case "themes": {
+              const settings = uiCall({ op: "settings" });
+              return { surface: id, extend: UI_EXTEND[id], ...(id === "themes" ? { themeMode: settings.themeMode ?? null } : {}),
+                note: "Contributions live in the extensions that add them: list them with pm.ui.read(\"extensions\") and edit their source in the staging folder." };
+            }
+            case "extensions": return { installed: call("store_library", {}), forkable: UI_FORKS, note: "Fork a built-in with pm.extensions.fork({ id }), edit it in the staging folder, publish with pm.extensions.publish; delete the folder and publish it as removed to roll back." };
+          }
+          if (typeof id !== "string" || !id) fail("pm.ui.read(id): a surface id from pm.ui.surfaces().");
+          return call("get_panel_state", { panelId: id });
+        };
+        const present = async (command, o) => {
+          if (!isObj(o) || typeof o.ask !== "string") fail("pm.ui.present(command, { ask }): quote the person's request in ask.");
+          return uiCall({ op: "present", command, ask: o.ask, ...(o.args ? { args: [...o.args] } : {}) });
+        };
+        const presented = async () => uiCall({ op: "presented" }).presented ?? [];
+        return { surfaces, read, act, place, bind, present, presented };
+      })(),
       edit: async (commands, o) => {
         const r = call("apply_commands", { commands: [...commands], ...(o?.label ? { label: o.label } : {}), ...(o?.composition ? { compositionId: o.composition } : {}) });
         return (r.results ?? []).map((x) => ({ ok: x.ok !== false, data: x.data ?? {} }));

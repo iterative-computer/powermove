@@ -57,12 +57,14 @@ pub fn api_tools() -> Vec<String> {
 }
 
 /// The tools a script's `pm` may call for a harness that reaches `allowed`,
-/// and `pm.show` / `pm.state` / `pm.result`'s pseudo-calls.
+/// and `pm.show` / `pm.state` / `pm.result` / `pm.ui`'s pseudo-calls.
 pub fn script_tools(allowed: impl Fn(&str) -> bool) -> Vec<String> {
     let mut tools: Vec<String> = api_tools().into_iter().filter(|t| allowed(t)).collect();
     tools.push(crate::session::SCRIPT_SHOW.to_owned());
     tools.push(crate::session::SCRIPT_STATE.to_owned());
     tools.push(crate::session::SCRIPT_RESULT.to_owned());
+    tools.push(crate::session::SCRIPT_UI.to_owned());
+    tools.push(crate::session::SCRIPT_SKILLS.to_owned());
     tools
 }
 
@@ -180,12 +182,10 @@ fn entry_topic(kind: &str, row: &Value) -> String {
 const LOOP_EXAMPLE: &str = r#"// Example: understand, assemble, tighten, finish, review.
 const files = await pm.media.understand();
 const talk = files.find((f) => f.transcript && f.video)!;
-await pm.timeline.assemble([{ media: talk.asset }]);
-const pauses = talk.audio!.silences.filter(([s, e]) => e - s > 0.6).map(([s, e]) => [s + 0.15, e - 0.15] as const);
-await pm.timeline.cut(pauses, { words: talk.transcript!.words });
-const clips = (await pm.layers.list({ type: "video" })).map((c) => c.id);
-await pm.captions.generate(clips, { style: "boxed" });
-await pm.color.grade(clips, { look: "cinematic" });
+const [clip] = await pm.timeline.assemble([{ media: talk.asset }]);
+const t = await pm.timeline.tighten(clip);
+await pm.captions.generate(t.clips, { style: "boxed" });
+await pm.color.grade(t.clips, { look: "cinematic" });
 await pm.text.title("Anne McClain", { kind: "lowerThird", subtitle: "NASA astronaut", at: 4 });
 const music = files.find((f) => f.kind === "audio");
 if (music) await pm.audio.duck(await pm.audio.bed(music.asset));
@@ -193,7 +193,7 @@ await pm.audio.mixLoudness({ target: -16 });
 const review = await pm.review();
 pm.show(...review.findings.flatMap((f) => f.frames));
 const vertical = await pm.compositions.variant({ name: "Vertical", width: 1080, height: 1920 });
-return { findings: review.findings.map((f) => f.message), loudness: review.loudness, vertical };"#;
+return { removed: t.summary, findings: review.findings.map((f) => f.message), loudness: review.loudness, vertical };"#;
 
 /// Planned `NotYetBuilt` stubs extracted from `api.d.ts`, served through
 /// `types: ["roadmap"]` / `pm.help("roadmap")` instead of cluttering `overview`.
@@ -231,6 +231,15 @@ pub fn overview(registry: &Registry) -> String {
             break;
         }
         if trimmed.contains(": NotYetBuilt<") {
+            continue;
+        }
+        // pm.skills is taught by every agent's shared instructions (their
+        // one-line skills index), so the overview leaves it out.
+        if namespace == "skills" && !trimmed.starts_with("namespace ") && !trimmed.starts_with("const ") {
+            continue;
+        }
+        if trimmed == "namespace skills {" {
+            namespace = "skills".into();
             continue;
         }
         if let Some(name) = trimmed
@@ -463,7 +472,7 @@ pub fn spec_for(registry: &Registry) -> Value {
             "additionalProperties": false,
             "properties": {
                 "script": {"type": "string", "minLength": 1, "maxLength": 65536, "description": "TypeScript: the body of an async function (top-level await and return work)."},
-                "types": {"type": "array", "items": {"type": "string", "minLength": 1, "maxLength": 80}, "minItems": 1, "maxItems": 8, "description": "Instead of running: the declarations of these topics: overview, all, roadmap, a namespace (project, compositions, layers, timeline, properties, keyframes, effects, color, transitions, presets, text, captions, media, audio, markers, scene3d, exports, commands, extensions, panels, results, commands-raw, registry, toolargs), effect:<id> or transition:<id>."},
+                "types": {"type": "array", "items": {"type": "string", "minLength": 1, "maxLength": 80}, "minItems": 1, "maxItems": 8, "description": "Instead of running: the declarations of these topics: overview, all, roadmap, a namespace (project, compositions, layers, timeline, properties, keyframes, effects, color, transitions, presets, text, captions, media, audio, markers, scene3d, exports, commands, extensions, panels, ui, results, commands-raw, registry, toolargs), effect:<id> or transition:<id>."},
                 "timeoutSeconds": {"type": "integer", "minimum": 1, "maximum": MAX_SECONDS, "description": format!("Wall time limit; default {DEFAULT_SECONDS}.")},
                 "label": {"type": "string", "maxLength": 80, "description": "The Undo step's name."},
                 "keepPartial": {"type": "boolean", "default": false, "description": "Keep changes applied before an error instead of rolling back atomically."}

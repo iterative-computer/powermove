@@ -38,7 +38,7 @@ declare namespace pm {
   function help(topic?: string): string;
   /** Hand frames back with the script's result so you see them (at most 16 per script; bytes stay host-side behind opaque ids). */
   function show(...frames: readonly FrameHandle[]): void;
-  /** Check the edit like an editor before delivery: flash frames, blank or offline spans, cuts inside words (parallel transcription, skips music-only clips), rendered mix loudness (LUFS, true peak, LRA) and clipping, clips past their media; each problem with a frame to look at. Pass `transcript: false` to skip cut-in-word checks; failures are thrown rather than swallowed. */
+  /** Check the edit like an editor before delivery: flash frames, blank or offline spans, jump cuts (same footage, same framing), vertical captions outside the safe zone, cuts inside words (parallel transcription, skips music-only clips), rendered mix loudness (LUFS, true peak, LRA) and clipping, clips past their media; each problem with a frame to look at. Pass `transcript: false` to skip cut-in-word checks; failures are thrown rather than swallowed. */
   function review(options?: { composition?: CompositionId; frames?: boolean; transcript?: boolean; rubric?: Rubric }): Promise<Review>;
   /** Not yet built: run a named change set (its own Undo step, with its layers) inside a pass. */
   const change: NotYetBuilt<"pm.change(label, why, fn): named Undo steps inside a pass (w190 phase 3)">;
@@ -60,6 +60,16 @@ declare namespace pm {
     function last<T = Json>(): T | undefined;
     /** Page `n` (from 1; pages are 12 KB) of the last oversized value as JSON text. */
     function page(n?: number): string;
+  }
+
+  /** Editing skills: the person's editable taste (how tight a pause, how far a punch-in). Read one before that work. */
+  namespace skills {
+    /** Shipped skills ("edited" when the person changed one) and their own ("added"). */
+    function list(): SkillInfo[];
+    /** One skill's full text. */
+    function read(name: string): string;
+    /** Add a lasting preference ("keep the laughs") to their copy, only after they agree. */
+    function learn(name: string, preference: string): void;
   }
 
   /** Check ids read outside the script (a tool result, the person's message): each must exist now. */
@@ -149,6 +159,8 @@ declare namespace pm {
     function split(clip: LayerId, at: Seconds): Promise<LayerId>;
     /** Remove composition-time ranges from a clip and ripple what follows (one Undo), each described as in cut(ranges). An edge that would split a sounding word moves onto measured quiet (`snapped`) or its range is not cut (`held`, with the measurement). */
     function cut(clip: LayerId, ranges: readonly CutRange[], options?: CutOptions): Promise<CutResult>;
+    /** Tighten talking footage by words (one Undo). `cuts` name transcript words to drop by index (from..to inclusive, with a kind and a one-line reason); `pauses` name the word a pause follows and the air to `leave`. Without one, dead air of `deadAir` (1 s) or more comes down to `leave` (0.10 s inside a sentence, 0.15 s between); shorter pauses are the speaker's rhythm and stay. Every edge is placed on measured quiet (snapped at most 0.12 s); one it can't place safely comes back in `review` with the measurement. Jump cuts inside one shot get an alternating punch-in (110% about `focus`); pass `shots` (pm.media.shots starts) so real shot changes aren't jumps. Returns every cut with its kind, reason and words; each is recorded for the person's review (pm.cuts). Check the joins with pm.review(). */
+    function tighten(clip: LayerId, options?: TightenOptions): Promise<TightenResult>;
     /** Trim or extend a clip within its source: new composition start and/or end. */
     function trim(clip: LayerId, edges: { start?: Seconds; end?: Seconds }): Promise<void>;
     /** Change which part of the source plays, without moving the clip. */
@@ -286,6 +298,8 @@ declare namespace pm {
     function words(source: MediaSource, options?: WordsOptions): Promise<WordTuple[]>;
     /** Transcribe speech on this Mac (words with times). For a clip, times are composition seconds. Runs in parallel with other reads. */
     function transcribe(source: MediaSource, options?: { start?: Seconds; end?: Seconds; language?: string }): Promise<Transcript>;
+    /** Move a range onto whole sentences inside it (1 s of slack): it starts on the first sentence that starts in it and ends on the last that ends in it, with 0.12 s of air clear of neighbouring words. Choose reels and excerpts with it: start on a hook, end on a complete thought. */
+    function snapToSentences(range: Span, words: readonly Word[]): Snapped;
     /** Lines of a file's or clip's transcript that match text or a pattern, with `context` lines around each (default 1). */
     function query(source: MediaSource, pattern: string | RegExp, options?: { context?: number }): Promise<TranscriptMatch[]>;
     /** A video file's shots: where each begins and ends, a representative time and a frame. Exposure/blur flags and faces come with the media index. */
@@ -414,6 +428,31 @@ declare namespace pm {
     function inspectExtension(args: ToolArgs["inspect_creative_extension"]): Promise<JsonObject>;
   }
 
+  // #topic ui
+  /** The whole editor as data. Every surface (panels, viewer, timeline, toolbar, status bar, menus, keymap, workspace, themes) is an extension: read it, run its commands, place it, change its code (pm.extensions.fork → edit → publish) or add a new one beside it. Workspace, panels, keys, looks and extensions are yours to change; the person's playhead, playback, viewer zoom and selection stay theirs (pm.ui.present acts on them only on their explicit ask). Use it to build a panel for a repetitive task, arrange the workspace for the job (colour, edit, audio), add the toolbar button, menu item or key the person asked for, restyle a surface (themes, timeline.chrome), and open the panel that shows them the result. pm.panels.* remain as the raw tools. */
+  namespace ui {
+    /** Every surface with its id, kind, state, commands and what you can do to it (can.read/act/place/fork/extend), the extension API that reaches it, and notes saying why a capability is missing. */
+    function surfaces(): Promise<Surface[]>;
+    /** One surface's live state: a panel's text and controls (ids from surfaces()), "workspace" (the dock layout, as place("workspace") takes it), "keymap" (preset, the person's own keys, every command's keys), "commands" (menus, palette and keys), "settings" (the app's settings as data), "toolbar" | "statusBar" | "menus" | "themes" (where extensions reach and how), "extensions" (installed and forkable built-ins). */
+    function read(id: SurfaceId): Promise<JsonObject>;
+    /** Give a command keys, kept with the person's other keys: pm.ui.act("keymap", "bind", { keys: "shift+b", command: "timeline.tool:split" }). */
+    function act(id: "keymap", command: "bind", args: KeyBind): Promise<KeyBinding>;
+    /** Use a panel control by its label or ref from pm.ui.read(panel): click, fill, select (value) or press (key). */
+    function act(id: SurfaceId, command: PanelAction, args: PanelInput): Promise<JsonObject>;
+    /** Run an app command (an id from pm.ui.read("commands")) as its menu row runs it. View and transport commands answer ran:false: they are the person's (present them on an explicit ask). */
+    function act(id: SurfaceId, command: string, args?: readonly Json[]): Promise<JsonObject>;
+    /** Open, focus or close a panel, or dock it ({ dock, index?, size?, dockSize? }). Changing the docks saves and shows a new named workspace (earlier ones stay in Window ▸ Workspace), so change several panels at once with place("workspace", layout). */
+    function place(id: SurfaceId, placement: Placement): Promise<JsonObject>;
+    /** Write the whole dock layout as one object (read it with pm.ui.read("workspace"), change it, write it back). The viewer stays in the center dock and the timeline stays in. */
+    function place(id: "workspace", layout: WorkspaceLayout): Promise<JsonObject>;
+    /** Shorthand for act("keymap", "bind"): keys like "shift+b", "cmd+alt+k"; [] removes the command's keys. */
+    function bind(keys: Keys, command: string, args?: readonly Json[]): Promise<KeyBinding>;
+    /** Act in the person's own view on their explicit ask ("play it from the top", "zoom the timeline to the cut"), quoting it in `ask`: play, pause, gotoStart, transport.seek [seconds], transport.play, viewer.*, timeline.* commands. In-app runs only; every use is logged in the run. Open a panel for them with place(id, "open"). */
+    function present(command: string, options: PresentOptions): Promise<Presented>;
+    /** What this run did in the person's view so far. */
+    function presented(): Promise<PresentLog[]>;
+  }
+
   /** Apply typed edit commands as one batch (one Undo step with the rest of the script); `composition` edits a composition that isn't open. */
   function edit(commands: readonly Command[], options?: { label?: string; composition?: CompositionId }): Promise<CommandResult[]>;
 }
@@ -443,10 +482,10 @@ interface Understanding {
   shots: Shot[];
   thumbnails: FrameHandle[];
 }
-/** The targets pm.review checks against (defaults: loudness −16 LUFS ±3, peaks under −1 dBFS, flash frames under 3 frames). */
-interface Rubric { loudnessLufs?: number; loudnessTolerance?: number; peakDb?: number; flashFrames?: number }
+/** The targets pm.review checks against (defaults: loudness −16 LUFS ±3, peaks under −1 dBFS, flash frames under 3 frames, jump cuts and vertical caption safe zone checked). */
+interface Rubric { loudnessLufs?: number; loudnessTolerance?: number; peakDb?: number; flashFrames?: number; jumpCuts?: boolean; captionSafeZone?: boolean }
 /** One problem pm.review found: what, when, which layers, the measured value against its target, and frames to look at. */
-interface Finding { kind: "flash-frame" | "blank" | "offline-media" | "past-media" | "hidden-layer" | "cut-in-word" | "loudness" | "clipping" | "other"; message: string; time: Seconds | null; layers: LayerId[]; measured: number | null; target: number | null; frames: FrameHandle[] }
+interface Finding { kind: "flash-frame" | "blank" | "offline-media" | "past-media" | "hidden-layer" | "cut-in-word" | "jump-cut" | "caption-safe-zone" | "loudness" | "clipping" | "other"; message: string; time: Seconds | null; layers: LayerId[]; measured: number | null; target: number | null; frames: FrameHandle[] }
 /** `transport.*` act on this session's private evaluation time only, never the user's playhead or playback. */
 type ScriptCommandId = "transport.play" | "transport.pause" | "transport.seek" | "transport.loop" | "workArea.set" | "precompose.selection" | "composition.new" | "footage.interpret" | "color.importCdlFile" | "color.exportCdlFile";
 /** Options for measuring (and optionally normalizing) the rendered composition audio mix. */
@@ -544,6 +583,8 @@ type AddableLayerType = Exclude<LayerType, "video" | "audio" | "image" | "precom
 interface AddLayerOptions { name?: string; start?: Seconds; duration?: Seconds; index?: number; parent?: LayerId; blend?: BlendMode; color?: Color; content?: { [key: string]: Json }; properties?: { [P in PropertyPath]?: number | string | boolean } }
 interface LayerPatch { name?: string; start?: Seconds; duration?: Seconds; visible?: boolean; locked?: boolean; shy?: boolean; solo?: boolean; blend?: BlendMode; motionBlur?: boolean; parent?: LayerId | null; color?: Color; threeD?: boolean; matteSource?: LayerId | null }
 interface Word { text: string; start: Seconds; end: Seconds }
+/** One editing skill (pm.skills.list). */
+interface SkillInfo { name: string; description: string; source: "stock" | "edited" | "added" }
 /** What a cut removed: seconds, how many ranges, the clip's pieces in order, and the composition's new length. */
 interface CutResult {
   removed: Seconds; cuts: number; clips: LayerId[]; duration: Seconds;
@@ -613,6 +654,19 @@ interface CutOptions { words?: readonly Word[]; kind?: CutKind; reason?: string;
 /** A cut put back: its seconds return at `at`; joined: the pieces either side are one clip again. */
 interface Restored { restored: CutId; seconds: Seconds; at: Seconds; clip: LayerId | null; joined: boolean; duration: Seconds }
 interface Cut { id: CutId; kind: CutKind; reason: string; words: string; check: "unsure" | "creative" | null; time: Seconds; length: Seconds; source: [Seconds, Seconds]; media: MediaId | null; clip: LayerId; kept: boolean }
+/** A cut by transcript word index (inclusive), with a kind, a one-line reason and the air to `leave` at the join (default by sentence). */
+interface WordCut { from: number; to: number; kind?: Exclude<CutKind, "pause">; reason?: string; leave?: Seconds; check?: "unsure" | "creative" }
+/** `transcript`: the clip's media transcript (word indices refer to it; transcribed when left out). `audio: false` places edges on word times alone. */
+interface TightenOptions { transcript?: { words: readonly Word[] }; cuts?: readonly WordCut[]; pauses?: readonly { after: number; leave: Seconds; reason?: string }[]; deadAir?: Seconds | false; leave?: { withinSentence?: Seconds; betweenSentences?: Seconds }; punchIn?: false | { scale?: number; focus?: readonly [number, number] }; shots?: readonly Seconds[]; audio?: false }
+/** One cut: its kind and reason, the words it took (indices and text), composition time before the cut, source seconds, the words either side, the air left at the join, and `nearSpeech` when an edge sits within 0.06 s of speech, closer than the air asked for. */
+interface RemovedRange { kind: CutKind; reason: string; words: [number, number] | null; text: string; start: Seconds; end: Seconds; seconds: Seconds; source: [Seconds, Seconds]; before: string; after: string; left: Seconds; nearSpeech?: Seconds }
+/** A cut or pause tighten did not apply, why, and what was measured (dBFS). */
+interface NeedsReview { kind: string; reason: string; words: [number, number] | null; text: string; why: string; measured?: { startDb: number | null; endDb: number | null; floorDb: number; quietBelowDb: number } }
+/** What tighten did (tell the person), what it handed back, the pieces in order on the clip's track, the shortest piece, each cut (a jump or a shot change) and the punched-in pieces. */
+interface TightenResult { removed: Seconds; cuts: number; clips: LayerId[]; duration: Seconds; cutIds: CutId[]; ranges: RemovedRange[]; review: NeedsReview[]; shortest: Seconds; jumps: { at: Seconds; jump: boolean }[]; punchedIn: LayerId[]; littleDeadSpace: boolean; summary: string }
+/** A [start, end] range in seconds. */
+type Span = readonly [Seconds, Seconds];
+interface Snapped { start: Seconds; end: Seconds; sentences: number; first: string; last: string; text: string }
 interface TextOptions extends TextPatch { name?: string; start?: Seconds; duration?: Seconds; x?: number; y?: number }
 interface TextPatch { text?: string; font?: string; weight?: number; size?: number; color?: Color; align?: "left" | "center" | "right"; italic?: boolean; tracking?: number; leading?: number; boxWidth?: number }
 type CaptionStyleInput = CaptionPreset | CaptionStyle;
@@ -632,7 +686,7 @@ type MediaSource = { asset: MediaId } | { clip: LayerId } | MediaId | LayerId | 
 interface ImportResult { asset: MediaId; layer: LayerId | null }
 interface MediaProbe { duration: Seconds; container: string; bitrateKbps: number | null; video: { codec: string; width: number; height: number; fps: number; alpha: boolean } | null; audio: { codec: string; channels: number; sampleRate: number } | null; raw: JsonObject }
 /** Silent ranges (a clip's in composition seconds), BS.1770 integrated loudness (LUFS) and loudness range (LU) of the window (after the clip's gain), the peak in dBFS and whether it clips. */
-interface Waveform { silences: [Seconds, Seconds][]; integratedLufs: number | null; loudnessRangeLu: number | null; peakDb: number | null; clipping: boolean; raw: JsonObject; /** Options outside their limits, clamped: "minSilence 0.03 → 0.05 (limits 0.05 to 10)". */ clamped?: string[] }
+interface Waveform { silences: [Seconds, Seconds][]; integratedLufs: number | null; loudnessRangeLu: number | null; peakDb: number | null; clipping: boolean; /** With levels: true, the peak level per 10 ms (dBFS) from `start` (source seconds). */ levels: { start: Seconds; rate: number; db: number[] } | null; raw: JsonObject; /** Options outside their limits, clamped: "minSilence 0.03 → 0.05 (limits 0.05 to 10)". */ clamped?: string[] }
 /** Options of a waveform read. Values outside a limit are clamped (the result's `clamped` says so); a window under 0.05 s is refused. */
 interface WaveformOptions {
   /** Window start and end (a clip's in composition seconds, an asset's in source seconds); default the whole clip or file. The window must be at least 0.05 s. */
@@ -641,6 +695,8 @@ interface WaveformOptions {
   silenceThresholdDb?: number;
   /** Shortest silence reported, in seconds: 0.05 to 10, default 0.4. For gaps between words read the transcript, or pm.review().joins. */
   minSilence?: Seconds;
+  /** Also the peak level per 10 ms (`levels` in the result). */
+  levels?: boolean;
 }
 /** A word as `[text, start, end]`. */
 type WordTuple = [string, Seconds, Seconds];
@@ -655,6 +711,44 @@ interface ExportResult { status: string; path: string | null; [key: string]: Jso
 interface AppCommand { id: string; title: string; menu: string; keys: string[]; enabled: boolean; checked: boolean; args: Json[] }
 interface CommandResult { ok: boolean; data: { [key: string]: Json } }
 type JsonObject = { [key: string]: Json };
+/** A surface id from pm.ui.surfaces(): a panel id ("timeline", "viewer", "color", an extension's panel…) or "workspace", "keymap", "commands", "menus", "toolbar", "statusBar", "themes", "settings", "extensions". */
+type SurfaceId = string;
+type SurfaceKind = "panel" | "workspace" | "keymap" | "commands" | "menus" | "toolbar" | "statusBar" | "themes" | "settings" | "extensions";
+interface Surface {
+  id: SurfaceId;
+  kind: SurfaceKind;
+  title: string;
+  /** Panels: "shown", "collapsed" (a background tab or folded dock) or "closed". Others: "live". */
+  state: "shown" | "collapsed" | "closed" | "live";
+  /** Where a docked panel sits. */
+  dock: { id: string; index: number } | null;
+  /** App commands that belong to it (pm.ui.act(id, command)). */
+  commands: string[];
+  can: { read: boolean; act: boolean; place: boolean; fork: boolean; extend: boolean };
+  /** The built-in extension to fork (pm.extensions.fork({ id })) to change its own code. */
+  fork: string | null;
+  /** The v4 extension API that reaches it without forking (api/v4/builtin.ts). */
+  extend: string;
+  /** Why a capability is missing, and the way around it. */
+  notes: string[];
+}
+type PanelAction = "click" | "fill" | "select" | "press";
+type PanelKey = "Enter" | "Escape" | "ArrowUp" | "ArrowDown" | "ArrowLeft" | "ArrowRight" | " ";
+type DockId = "left" | "center" | "right" | "bottom";
+/** Dock a panel: which dock, its position there (default last), its size in px (height in a column, width in the bottom dock), and the dock's own size. */
+interface PanelPlacement { dock: DockId; index?: number; size?: number; dockSize?: number }
+/** The dock layout as pm.ui.read("workspace") returns it. `name` names the new workspace this writes. */
+interface WorkspaceLayout { name?: string; workspace?: { id: string; name: string }; docks: { id: DockId; size?: number | null; panels: { id: string; size?: number | null; flex?: boolean; collapsed?: boolean; title?: string }[] }[] }
+type Keys = string | readonly string[];
+interface KeyBind { keys: Keys; command: string; args?: readonly Json[] }
+/** A panel control by its label or ref, the value to fill or select, the key to press. */
+interface PanelInput { control: string; value?: string; key?: PanelKey }
+type Placement = "open" | "focus" | "close" | PanelPlacement;
+/** `ask`: the person's request, in their words. */
+interface PresentOptions { ask: string; args?: readonly Json[] }
+interface PresentLog { run: string; command: string; args: Json; ask: string; ran: boolean }
+interface KeyBinding { command: string; args: Json[]; keys: string[]; preset: string }
+interface Presented { presented: PresentLog; result: JsonObject }
 
 // #topic commands-raw
 /** Co-edit protection option accepted by edit commands: defaults to true (protects user hand-edited / user-owned values). Set `preserveHandEdits: false` only after an explicit human steer asking to overwrite those specific values. */

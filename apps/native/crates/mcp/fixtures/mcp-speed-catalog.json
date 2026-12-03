@@ -51,7 +51,8 @@
     "media_waveform": {
       "note": "Pass target:\"composition\" to measure the composition's rendered audio mix (integrated LUFS, true peak dBTP, loudness range LU, sample peak and clipping).",
       "properties": {
-        "target": { "type": "string", "enum": ["composition"] }
+        "target": { "type": "string", "enum": ["composition"] },
+        "levels": { "type": "boolean", "description": "Also return the window's peak level per 10 ms in dBFS (levels {start, rate, db}); at most 600 s per call." }
       }
     },
     "get_project_state": {
