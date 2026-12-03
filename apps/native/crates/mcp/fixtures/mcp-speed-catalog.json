@@ -49,8 +49,8 @@
         "context": { "type": "integer", "minimum": 0, "maximum": 5 },
         "output": { "type": "boolean" },
         "perceive": { "type": "string", "enum": ["dialogue", "joins", "locate"] },
-        "listen": { "type": "boolean", "description": "With perceive:\"joins\": also hear each join again (the mix around it transcribed on this Mac and forced through the word aligner) and give it a verdict." }, "at": {"type": "array", "items": {"type": "number"}, "maxItems": 200, "description": "With perceive:\"joins\": only the joins at these composition times (within 0.02 s)."},
-        "word": { "type": "integer", "minimum": 0, "description": "With perceive:\"locate\" (and assetId): the index of a word in the dialogue read, found where it sounds." }
+        "word": { "type": "integer", "minimum": 0, "description": "With perceive:\"locate\": the index of a word in the media's dialogue read (pm.media.dialogue): where it sounds (onset and offset by level), with confidence and the boundary to each neighbour." },
+        "listen": { "type": "boolean", "description": "With perceive:\"joins\": also hear each join again (the mix around it transcribed on this Mac and forced through the word aligner) and give it a verdict." }, "at": {"type": "array", "items": {"type": "number"}, "maxItems": 200, "description": "With perceive:\"joins\": only the joins at these composition times (within 0.02 s)."}
       }
     },
     "media_waveform": {

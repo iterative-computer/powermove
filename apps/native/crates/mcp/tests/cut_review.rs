@@ -414,14 +414,18 @@ fn restoring_a_linked_pair_restores_both_halves() {
 
 /// A join that was cut again can't be restored out of order: the later cut
 /// goes back first, then the earlier one does.
+/// One record per join (w246): a cut made at a join that already has one
+/// (a filler cut beside the pause cut before it) joins that record, with
+/// both cuts' kinds in `parts` and the later id in `merged`. Either id
+/// reaches it; restoring puts the whole join back in one step.
 #[test]
-fn a_join_cut_again_restores_the_later_cut_first() {
+fn cuts_meeting_at_one_join_are_one_record() {
     let f = Fixture::new();
     f.talk();
     let mut s = f.session();
     ok(s.call(
         "edit_video",
-        json!({"operation":"cut","layerId":"clip","ranges":[[2,3]],"notes":[{"kind":"pause"}]}),
+        json!({"operation":"cut","layerId":"clip","ranges":[[2,3]],"notes":[{"kind":"pause","reason":"dead air"}]}),
     ));
     let first = f.cuts(&mut s)[0]["id"].as_str().unwrap().to_owned();
     // The piece after the join now starts at 2; cut its head too.
@@ -434,22 +438,55 @@ fn a_join_cut_again_restores_the_later_cut_first() {
         .as_str()
         .unwrap()
         .to_owned();
+    let r = ok(s.call(
+        "edit_video",
+        json!({"operation":"cut","layerId":piece,"ranges":[[2,2.5]],"notes":[{"kind":"filler","reason":"uh","words":"uh"}]}),
+    ))["clip"]
+        .clone();
+    assert_eq!(r["cutIds"], json!([first]), "{r}");
+    let second = r["merged"][0]["cut"].as_str().unwrap().to_owned();
+    assert_eq!(r["merged"][0]["into"], first.as_str(), "{r}");
+    let cuts = f.cuts(&mut s);
+    assert_eq!(cuts.len(), 1, "{cuts:?}");
+    let c = &cuts[0];
+    assert_eq!(c["id"], first.as_str());
+    assert_eq!(c["merged"], json!([second]));
+    assert_eq!(c["kind"], "filler");
+    assert_eq!(c["words"], "uh");
+    assert_eq!(src(c), [3., 4.5]);
+    assert_eq!(c["parts"].as_array().unwrap().len(), 2, "{c}");
+    // Only one record holds the join's media.
+    let held: usize = f.read()["layers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|l| l["cuts"].as_array().map_or(0, Vec::len))
+        .sum();
+    assert_eq!(held, 1);
+    // Restore by the id that was merged away: the whole join comes back.
+    ok(s.call("edit_video", json!({"operation":"restore_cut","cutId":second})));
+    assert_eq!(f.videos(), vec![(0., 10., 1.)]);
+}
+
+/// A cut that takes the tail of the piece before a join (an out edge moved
+/// earlier) joins the record the piece after it holds.
+#[test]
+fn a_cut_into_the_piece_before_a_join_joins_its_record() {
+    let f = Fixture::new();
+    f.talk();
+    let mut s = f.session();
     ok(s.call(
         "edit_video",
-        json!({"operation":"cut","layerId":piece,"ranges":[[2,2.5]],"notes":[{"kind":"filler","words":"uh"}]}),
+        json!({"operation":"cut","layerId":"clip","ranges":[[4,5]],"notes":[{"kind":"pause","reason":"dead air"}]}),
     ));
-    let refused = s.call("edit_video", json!({"operation":"restore_cut","cutId":first}));
-    assert_eq!(refused["isError"], true, "{refused}");
-    let second = f
-        .cuts(&mut s)
-        .into_iter()
-        .find(|c| c["id"] != first.as_str())
-        .unwrap()["id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    ok(s.call("edit_video", json!({"operation":"restore_cut","cutId":second})));
-    ok(s.call("edit_video", json!({"operation":"restore_cut","cutId":first})));
+    let r = ok(s.call(
+        "edit_video",
+        json!({"operation":"cut","layerId":"clip","ranges":[[3.5,4]],"notes":[{"kind":"filler","reason":"um","words":"um","exact":true}]}),
+    ));
+    let cuts = f.cuts(&mut s);
+    assert_eq!(cuts.len(), 1, "{r} {cuts:?}");
+    assert_eq!(src(&cuts[0]), [4.5, 6.]);
+    ok(s.call("edit_video", json!({"operation":"restore_cut","cutId":cuts[0]["id"]})));
     assert_eq!(f.videos(), vec![(0., 10., 1.)]);
 }
 

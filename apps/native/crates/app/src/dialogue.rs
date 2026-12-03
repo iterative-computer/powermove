@@ -19,7 +19,7 @@ use std::{
 };
 
 /// Bump when what a reading holds or how it is measured changes.
-const VERSION: u32 = 13;
+const VERSION: u32 = 14;
 const RATE: f64 = 16000.;
 /// At most this many stretches are read again per file.
 const MOST_HOLES: usize = 200;
@@ -305,6 +305,18 @@ pub fn reading(
             });
         }
     }
+    // Every word's edges out to its own sound, after the passes above
+    // re-timed some (w246: "comments" ended at 69.72 while its "s" sounds to
+    // 69.82, and the cut clipped it). Fillers placed on their hum keep it.
+    let by_sound: std::collections::HashSet<usize> = relocated
+        .iter()
+        .filter_map(|r| r["word"].as_u64().map(|i| i as usize))
+        .chain(heard_as.iter().filter_map(|h| h.word))
+        .collect();
+    let resettled: Vec<Value> = p::edges_on_sound(&mut words, levels, &|i| by_sound.contains(&i))
+        .into_iter()
+        .map(|(i, was)| json!({"word": i, "text": words[i].text.trim(), "was": was, "now": [words[i].start, words[i].end]}))
+        .collect();
     let gaps = p::gaps(&words, levels, room, p::GAP_SECONDS);
     let fine = p::gaps(&words, levels, room, 0.15);
     let mut fillers = p::fillers(&words, &fine, levels, &pcm, RATE);
@@ -351,6 +363,8 @@ pub fn reading(
         "lengthened": lengthened,
         // Fillers moved to where they sound: word, was, now, why.
         "relocated": relocated,
+        // Word edges put back on the sound after the passes that re-timed them.
+        "resettled": resettled,
         "gaps": gaps,
         "holes": reread,
         "fillers": fillers,

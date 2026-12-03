@@ -153,6 +153,22 @@ class Pacing(unittest.TestCase):
     def test_untouched_short_gaps_are_not_pauses(self):
         self.assertEqual(run(doc([(0.95, 2.5)]))["pacing"]["inside"]["n"], 0)
 
+    def test_gaps_are_measured_from_the_voice(self):
+        # w246: the reference starts "bye" at 8.00, but its voice starts at 7.80 (a short closure at 7.90 stops the
+        # word-edge refinement at 7.93). The join "friends ‖ bye" plays 0.10 s of air after "friends" and 0.05 s before
+        # the voice: 0.15 s heard, where the words' times say 0.28 s.
+        a = audio()
+        for i in range(780, 800):
+            a.levels[i] = -20.0
+        for i in range(790, 793):
+            a.levels[i] = -60.0
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "p.json"
+            p.write_text(json.dumps(doc([(0.95, 2.5), (7.75, 8.8)])))
+            c = score.score(p, reference(), a)["comps"][0]
+        self.assertEqual(c["pacing"]["by"], "sound")
+        self.assertAlmostEqual(c["pacing"]["between"]["median"], 0.15, places=2)
+
 
 class DoubledAtJoin(unittest.TestCase):
     def test_not_across_a_sentence_end(self):
