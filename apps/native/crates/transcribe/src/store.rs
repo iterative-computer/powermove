@@ -1108,8 +1108,9 @@ mod tests {
         let models = catalog();
         assert_eq!(models.len(), 8);
         // Main's catalogue, but for two owner decisions: the native catalogue
-        // recommends Parakeet Unified EN and Cohere Transcribe, not Nemotron
-        // (2026-11-25); and Parakeet Ultra, which keeps every filler and
+        // recommends Parakeet Unified EN, not Nemotron (2026-11-25), nor Cohere
+        // Transcribe, which smooths over fillers (2026-12-03); and Parakeet
+        // Ultra, which keeps every filler and
         // restart, leads it (2026-12-02), so it is the default for a new
         // install (the first model ready, as `reselect` picks it).
         let first = &models[0];
@@ -1127,8 +1128,7 @@ mod tests {
             recommended,
             [
                 "parakeet-ultra",
-                "parakeet-unified-en-0.6b",
-                "cohere-transcribe-03-2026"
+                "parakeet-unified-en-0.6b"
             ]
         );
         for model in catalog_with_aligner() {

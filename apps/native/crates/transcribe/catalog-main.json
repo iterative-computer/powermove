@@ -1,5 +1,5 @@
 {
- "source": "origin/main apps/desktop/src/main/transcription/catalog.ts; native additions: parakeet-ultra and the aligner (speech-model comparison, 2026-12-02; Parakeet Ultra first, the default for new installs, owner decision 2026-12-02)",
+ "source": "origin/main apps/desktop/src/main/transcription/catalog.ts; native additions: parakeet-ultra and the aligner (speech-model comparison, 2026-12-02; Parakeet Ultra first, the default for new installs, owner decision 2026-12-02; Cohere Transcribe no longer recommended: it smooths over ums and restarts, owner decision 2026-12-03)",
  "models": [
   {
    "id": "parakeet-ultra",
@@ -372,7 +372,7 @@
   {
    "id": "cohere-transcribe-03-2026",
    "name": "Cohere Transcribe",
-   "description": "The most accurate in 14 languages, and slower.",
+   "description": "Accurate on clean speech in 14 languages, and slower. Smooths over ums and restarts, so it is not the one for cutting dialogue.",
    "family": "cohere",
    "languages": "multi",
    "languageCodes": [
@@ -395,7 +395,7 @@
    "timing": "none",
    "speed": 0.63,
    "accuracy": 0.92,
-   "recommended": true,
+   "recommended": false,
    "featured": false,
    "wordTimestamps": false,
    "license": "Apache 2.0 · Cohere",
