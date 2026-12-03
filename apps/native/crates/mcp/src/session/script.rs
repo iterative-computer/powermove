@@ -2129,6 +2129,7 @@ mod tests {
                     loudness: json!({"integratedLufs":-18.0,"peakDb":-3.0,"clipping":false}),
                     silences: vec![],
                     image: None,
+                    levels: None,
                 })
             }
         }

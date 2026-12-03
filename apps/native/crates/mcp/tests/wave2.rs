@@ -525,6 +525,7 @@ impl EngineHook for HeadlessDouble {
             } else {
                 None
             },
+            levels: None,
         })
     }
 }

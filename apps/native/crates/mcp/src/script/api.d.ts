@@ -131,8 +131,10 @@ declare namespace pm {
     function split(clip: LayerId, at: Seconds): Promise<LayerId>;
     /** Remove composition-time ranges from a clip and ripple what follows (one Undo). With the transcript's words, only the unspoken parts of the ranges go: no word is cut or cut into. */
     function cut(clip: LayerId, ranges: readonly (readonly [Seconds, Seconds])[], options?: { words?: readonly Word[] }): Promise<CutResult>;
-    /** Remove dead space from a talking clip like an editor (one Undo): only pauses of `minPause` (default 0.7 s) or longer go, each cut keeps `pad` (default 0.12 s) of air beside the words and never lands in one, shorter pauses stay as delivery. Jump cuts inside one shot get an alternating punch-in (`punchIn`, default 112% around `focus` [0.5, 0.4] of the frame; `false` for none); pass `shots` (source seconds where shots change, from pm.media.shots) so real shot changes aren't treated as jumps. `transcript` is the clip's media transcript (source seconds; transcribed when left out). Returns every removed range with the words around it, and a summary that says when there was little dead space. */
+    /** Tighten talking footage by words (one Undo). `cuts` name transcript words to drop by index (from..to inclusive, with a kind and a one-line reason); `pauses` name the word a pause follows and the air to `leave`. Without one, dead air of `deadAir` (1 s) or more comes down to `leave` (0.10 s inside a sentence, 0.15 s between); shorter pauses are the speaker's rhythm and stay. Every edge is placed on measured quiet (snapped at most 0.12 s); one it can't place safely comes back in `review` with the measurement. Jump cuts inside one shot get an alternating punch-in (110% about `focus`); pass `shots` (pm.media.shots starts) so real shot changes aren't jumps. Returns every cut with its kind, reason and words. */
     function tighten(clip: LayerId, options?: TightenOptions): Promise<TightenResult>;
+    /** Every join between back-to-back pieces of one file, as heard: quiet left across it, an edge that cuts into sound, how soon the voice comes in after the cut. Check it before finishing. */
+    function joins(): Promise<Join[]>;
     /** Trim or extend a clip within its source: new composition start and/or end. */
     function trim(clip: LayerId, edges: { start?: Seconds; end?: Seconds }): Promise<void>;
     /** Change which part of the source plays, without moving the clip. */
@@ -265,13 +267,13 @@ declare namespace pm {
     /** Container, bitrate, codecs, size, rate, alpha, audio channels. Runs in parallel with other reads. */
     function probe(source: MediaSource): Promise<MediaProbe>;
     /** Silent ranges, integrated loudness (LUFS), loudness range, peak and clipping. Runs in parallel with other reads. */
-    function waveform(source: MediaSource, options?: { start?: Seconds; end?: Seconds; silenceThresholdDb?: number; minSilence?: Seconds }): Promise<Waveform>;
+    function waveform(source: MediaSource, options?: { start?: Seconds; end?: Seconds; silenceThresholdDb?: number; minSilence?: Seconds; levels?: boolean }): Promise<Waveform>;
     /** Transcribe speech on this Mac (words with times). For a clip, times are composition seconds. Runs in parallel with other reads. */
     function transcribe(source: MediaSource, options?: { start?: Seconds; end?: Seconds; language?: string }): Promise<Transcript>;
-    /** A transcript's words as sentences (closed by . ? ! or …; by pauses of 0.7 s or more when it has no punctuation, or inside a run-on over 12 s). Times are the words' own. */
-    function sentences(words: readonly Word[]): Sentence[];
     /** Move a range onto whole sentences inside it (1 s of slack): it starts on the first sentence that starts in it and ends on the last that ends in it, with 0.12 s of air clear of neighbouring words. Choose reels and excerpts with it: start on a hook, end on a complete thought. */
-    function snapToSentences(range: readonly [Seconds, Seconds], words: readonly Word[]): SentenceRange;
+    function snapToSentences(range: Span, words: readonly Word[]): Snapped;
+    /** Restarts, repeats and fillers in a transcript, as cuts for tighten (word indices): a phrase said again within 12 s / 12 words, a word said twice within 3 s (the first delivery goes), um/uh. `review: true` where the join would meet the same word. */
+    function stumbles(words: readonly Word[]): WordCut[];
     /** Lines of a file's or clip's transcript that match text or a pattern, with `context` lines around each (default 1). */
     function query(source: MediaSource, pattern: string | RegExp, options?: { context?: number }): Promise<TranscriptMatch[]>;
     /** A video file's shots: where each begins and ends, a representative time and a frame. Exposure/blur flags and faces come with the media index. */
@@ -524,14 +526,21 @@ interface LayerPatch { name?: string; start?: Seconds; duration?: Seconds; visib
 interface Word { text: string; start: Seconds; end: Seconds }
 /** What a cut removed: seconds, how many ranges, the clip's pieces in order, and the composition's new length. */
 interface CutResult { removed: Seconds; cuts: number; clips: LayerId[]; duration: Seconds }
-/** Pauses are measured where the audio goes quiet (-40 dB) as well as from word times (speech models stretch words over pauses); `audio: false` uses word times alone. `remove`: source-second ranges you chose to drop as well (false starts, retakes, "let me start again"): their words go with the air down to `pad`, in the same cut and report. */
-interface TightenOptions { transcript?: { words: readonly Word[] }; minPause?: Seconds; pad?: Seconds; punchIn?: false | { scale?: number; focus?: readonly [number, number] }; shots?: readonly Seconds[]; remove?: readonly (readonly [Seconds, Seconds])[]; audio?: false }
-/** One removed pause or chosen range: composition time before the cut, its source seconds, and the words either side. */
-interface RemovedRange { start: Seconds; end: Seconds; seconds: Seconds; source: [Seconds, Seconds]; before: string; after: string; reason: "pause" | "asked" }
-/** What tighten removed (tell the person), the pieces in order on the clip's track, the shortest piece, each cut (a jump or a shot change) and the punched-in pieces. */
-interface TightenResult { removed: Seconds; cuts: number; clips: LayerId[]; duration: Seconds; ranges: RemovedRange[]; shortest: Seconds; jumps: { at: Seconds; jump: boolean }[]; punchedIn: LayerId[]; littleDeadSpace: boolean; summary: string }
-interface Sentence { start: Seconds; end: Seconds; text: string; words: number }
-interface SentenceRange { start: Seconds; end: Seconds; sentences: number; first: string; last: string; text: string }
+/** A cut by transcript word index (inclusive), with a kind, a one-line reason and the air to `leave` at the join (default by sentence). */
+interface WordCut { from: number; to: number; kind?: "filler" | "retake" | "aside"; reason?: string; leave?: Seconds; review?: boolean }
+/** `transcript`: the clip's media transcript (word indices refer to it; transcribed when left out). `audio: false` places edges on word times alone. */
+interface TightenOptions { transcript?: { words: readonly Word[] }; cuts?: readonly WordCut[]; pauses?: readonly { after: number; leave: Seconds; reason?: string }[]; deadAir?: Seconds | false; leave?: { withinSentence?: Seconds; betweenSentences?: Seconds }; punchIn?: false | { scale?: number; focus?: readonly [number, number] }; shots?: readonly Seconds[]; audio?: false }
+/** One cut: its kind and reason, the words it took (indices and text), composition time before the cut, source seconds, the words either side, the air left at the join, and `nearSpeech` when an edge sits within 0.06 s of speech, closer than the air asked for. */
+interface RemovedRange { kind: "pause" | "filler" | "retake" | "aside"; reason: string; words: [number, number] | null; text: string; start: Seconds; end: Seconds; seconds: Seconds; source: [Seconds, Seconds]; before: string; after: string; left: Seconds; nearSpeech?: Seconds }
+/** A cut or pause tighten did not apply, why, and what was measured (dBFS). */
+interface NeedsReview { kind: string; reason: string; words: [number, number] | null; text: string; why: string; measured?: { startDb: number | null; endDb: number | null; floorDb: number; quietBelowDb: number } }
+/** What tighten did (tell the person), what it handed back, the pieces in order on the clip's track, the shortest piece, each cut (a jump or a shot change) and the punched-in pieces. */
+interface TightenResult { removed: Seconds; cuts: number; clips: LayerId[]; duration: Seconds; ranges: RemovedRange[]; review: NeedsReview[]; shortest: Seconds; jumps: { at: Seconds; jump: boolean }[]; punchedIn: LayerId[]; littleDeadSpace: boolean; summary: string }
+/** One join as heard: seconds of quiet left across it, voice entry after the cut, which edge cuts into sound, edge levels (dBFS), and what's wrong in `note`. */
+interface Join { at: Seconds; gap: Seconds | null; voiceEntry: Seconds | null; clips: "out" | "in" | "both" | null; outDb?: number | null; inDb?: number | null; ok: boolean; note: string }
+/** A [start, end] range in seconds. */
+type Span = readonly [Seconds, Seconds];
+interface Snapped { start: Seconds; end: Seconds; sentences: number; first: string; last: string; text: string }
 interface TextOptions extends TextPatch { name?: string; start?: Seconds; duration?: Seconds; x?: number; y?: number }
 interface TextPatch { text?: string; font?: string; weight?: number; size?: number; color?: Color; align?: "left" | "center" | "right"; italic?: boolean; tracking?: number; leading?: number; boxWidth?: number }
 type CaptionStyleInput = CaptionPreset | CaptionStyle;
@@ -550,7 +559,7 @@ type MediaSource = { asset: MediaId } | { clip: LayerId };
 interface ImportResult { asset: MediaId; layer: LayerId | null }
 interface MediaProbe { duration: Seconds; container: string; bitrateKbps: number | null; video: { codec: string; width: number; height: number; fps: number; alpha: boolean } | null; audio: { codec: string; channels: number; sampleRate: number } | null; raw: JsonObject }
 /** Silent ranges (a clip's in composition seconds), BS.1770 integrated loudness (LUFS) and loudness range (LU) of the window (after the clip's gain), the peak in dBFS and whether it clips. */
-interface Waveform { silences: [Seconds, Seconds][]; integratedLufs: number | null; loudnessRangeLu: number | null; peakDb: number | null; clipping: boolean; raw: JsonObject }
+interface Waveform { silences: [Seconds, Seconds][]; integratedLufs: number | null; loudnessRangeLu: number | null; peakDb: number | null; clipping: boolean; /** With levels: true, the peak level per 10 ms (dBFS) from `start` (source seconds). */ levels: { start: Seconds; rate: number; db: number[] } | null; raw: JsonObject }
 interface Transcript { text: string; words: Word[]; segments: { start: Seconds; end: Seconds; text: string; words: Word[] }[]; language: string | null }
 interface Marker { time: Seconds; name: string }
 interface ExportResult { status: string; path: string | null; [key: string]: Json }

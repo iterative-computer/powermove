@@ -180,9 +180,9 @@ const LOOP_EXAMPLE: &str = r#"// Example: understand, assemble, tighten, finish,
 const files = await pm.media.understand();
 const talk = files.find((f) => f.transcript && f.video)!;
 const [clip] = await pm.timeline.assemble([{ media: talk.asset }]);
-const tight = await pm.timeline.tighten(clip);
-await pm.captions.generate(tight.clips, { style: "boxed" });
-await pm.color.grade(tight.clips, { look: "cinematic" });
+const t = await pm.timeline.tighten(clip);
+await pm.captions.generate(t.clips, { style: "boxed" });
+await pm.color.grade(t.clips, { look: "cinematic" });
 await pm.text.title("Anne McClain", { kind: "lowerThird", subtitle: "NASA astronaut", at: 4 });
 const music = files.find((f) => f.kind === "audio");
 if (music) await pm.audio.duck(await pm.audio.bed(music.asset));
@@ -190,7 +190,7 @@ await pm.audio.mixLoudness({ target: -16 });
 const review = await pm.review();
 pm.show(...review.findings.flatMap((f) => f.frames));
 const vertical = await pm.compositions.variant({ name: "Vertical", width: 1080, height: 1920 });
-return { removed: tight.summary, findings: review.findings.map((f) => f.message), loudness: review.loudness, vertical };"#;
+return { removed: t.summary, findings: review.findings.map((f) => f.message), loudness: review.loudness, vertical };"#;
 
 /// Planned `NotYetBuilt` stubs extracted from `api.d.ts`, served through
 /// `types: ["roadmap"]` / `pm.help("roadmap")` instead of cluttering `overview`.

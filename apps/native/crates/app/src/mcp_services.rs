@@ -2815,10 +2815,27 @@ impl EngineHook for EngineJobs {
         if measured.integrated.is_none() {
             loudness["note"] = json!("Every 400 ms block is under the −70 LUFS gate: silence.");
         }
+        // The peak envelope itself, dBFS per 10 ms (the loudest bucket in
+        // each), for edge placement.
+        let levels = request.levels.then(|| {
+            let slots = ((request.end - request.start) * 100.).round().max(0.) as usize;
+            (0..slots)
+                .map(|i| {
+                    let t = request.start + i as f64 / 100.;
+                    let (a, b) = (bucket_at(t), bucket_at(t + 0.01).max(bucket_at(t) + 1));
+                    let peak = envelope[a.min(envelope.len())..b.min(envelope.len())]
+                        .iter()
+                        .copied()
+                        .fold(0., f64::max);
+                    ((20. * peak.max(1e-5).log10()) * 10.).round() as f32 / 10.
+                })
+                .collect()
+        });
         Ok(Waveform {
             loudness,
             silences,
             image: picture,
+            levels,
         })
     }
     /// Measures the composition's rendered audio mix through the app's own
