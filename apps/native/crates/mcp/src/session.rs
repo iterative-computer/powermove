@@ -13,8 +13,8 @@ use std::{
 mod hold;
 mod script;
 pub(crate) use script::{
-    CARD as SCRIPT_CARD, FrameStore, RESULT as SCRIPT_RESULT, SHOW as SCRIPT_SHOW, SKILLS as SCRIPT_SKILLS,
-    STATE as SCRIPT_STATE, UI as SCRIPT_UI,
+    CARD as SCRIPT_CARD, FrameStore, PROGRESS as SCRIPT_PROGRESS, RESULT as SCRIPT_RESULT, SHOW as SCRIPT_SHOW,
+    SKILLS as SCRIPT_SKILLS, STATE as SCRIPT_STATE, UI as SCRIPT_UI,
 };
 #[path = "aero_tools.rs"]
 pub mod aero_tools;

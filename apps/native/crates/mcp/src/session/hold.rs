@@ -300,6 +300,7 @@ impl McpSession {
             defer_reads: false,
             deferred: None,
             script_shown: Vec::new(),
+            progress_sink: None,
             script_frames: Arc::new(Mutex::new(FrameStore::default())),
             script_state: std::collections::BTreeMap::new(),
             script_overflow: None,

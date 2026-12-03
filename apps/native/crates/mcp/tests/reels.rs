@@ -2626,7 +2626,7 @@ fn captions_from_the_edit_reflow_after_a_restore_keeping_hand_edits() {
 /// Faces under each piece: a low face in the first piece's frames, a high
 /// one in the second's (source times past 4.3 s).
 struct PieceFaces;
-impl pm_mcp::MediaEngine for PieceFaces {
+impl pm_mcp::EngineHook for PieceFaces {
     fn capture(&self, _: &pm_mcp::CaptureRequest) -> pm_mcp::Result<Value> {
         unreachable!()
     }
@@ -2883,7 +2883,7 @@ fn a_reel_set_shares_one_caption_size_and_band() {
     let r = f.script(
         &json!([]),
         "await pm.compositions.set({ duration: 20 });\n\
-         const reels = await pm.reels.make(pm.ids.media(\"a\"), [{ start: 0.8, end: 2.6 }, { start: 3.9, end: 7.4 }], { tighten: false, loudness: false, evenSpeakers: false, captions: { style: \"pop\", size: 150 } });\n\
+         const reels = await pm.reels.make(pm.ids.media(\"a\"), [{ start: 0.8, end: 2.6 }, { start: 3.9, end: 7.4 }], { tighten: false, loudness: false, evenSpeakers: false, frames: false, captions: { style: \"pop\", size: 150 } });\n\
          const sizes = [];\n\
          if (reels.some((x) => x.failed)) return { errors: reels.map((x) => x.error ?? null) } as unknown as Json;\n\
          for (const x of reels) sizes.push(await pm.compositions.with(x.composition, async (p) => (await p.captions.fit(x.captions!.layer)).size));\n\
@@ -3076,4 +3076,59 @@ fn assign_speaker_is_kept_with_the_media() {
     f.script(&json!([]), "return await pm.media.assignSpeaker(\"a\" as MediaId, [1, 2], 0);");
     let doc = f.host.lock().unwrap().read_document(&f.id).unwrap();
     assert_eq!(doc["assets"]["a"]["speakers"], json!([{"start": 1.25, "end": 1.8, "speaker": 0, "text": "today we"}]), "{doc}");
+}
+
+/// w238: pm.progress lines reach the call's client while the script runs:
+/// the session hands them to its sink, and the stdio server writes each as
+/// an MCP progress notification under the client's progressToken.
+#[test]
+fn script_progress_reaches_the_client_as_notifications() {
+    use pm_mcp::transport::{Rpc, ToolConnection};
+    let f = Fixture::new();
+    let mut s = f.session();
+    let lines = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let seen = lines.clone();
+    s.set_progress(Some(Box::new(move |p| seen.lock().unwrap().push(p))));
+    let out = ok(s.call("run_script", json!({"script": "pm.progress(\"Reel 1 of 2\", 0, 2); pm.progress(\"Reel 2 of 2\", 1, 2); return 1;"})));
+    assert_eq!(out["ok"], true, "{out}");
+    let got = lines.lock().unwrap().clone();
+    assert_eq!(got.len(), 2, "{got:?}");
+    assert_eq!(got[1]["message"], "Reel 2 of 2", "{got:?}");
+    assert_eq!(got[1]["total"], 2, "{got:?}");
+
+    /// A connection whose call reports two progress lines.
+    struct Talky;
+    impl ToolConnection for Talky {
+        fn list(&mut self) -> pm_mcp::Result<Value> {
+            Ok(json!([]))
+        }
+        fn invoke(&mut self, _: &str, _: Value) -> pm_mcp::Result<Value> {
+            Ok(json!({"content":[]}))
+        }
+        fn invoke_progress(&mut self, n: &str, a: Value, on: &mut dyn FnMut(Value)) -> pm_mcp::Result<Value> {
+            on(json!({"message":"one"}));
+            on(json!({"message":"two"}));
+            self.invoke(n, a)
+        }
+        fn disconnect(&mut self) -> pm_mcp::Result<()> {
+            Ok(())
+        }
+    }
+    let mut rpc = Rpc::new(Talky);
+    rpc.handle(json!({"jsonrpc":"2.0","id":0,"method":"initialize","params":{}}));
+    let mut sent = vec![];
+    let reply = rpc.handle_with(
+        json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"run_script","arguments":{},"_meta":{"progressToken":"t1"}}}),
+        &mut |n| sent.push(n),
+    );
+    assert_eq!(reply.unwrap()["id"], 1);
+    assert_eq!(sent.len(), 2, "{sent:?}");
+    assert_eq!(sent[0]["method"], "notifications/progress");
+    assert_eq!(sent[0]["params"]["progressToken"], "t1");
+    assert_eq!(sent[1]["params"]["progress"], 2);
+    assert_eq!(sent[1]["params"]["message"], "two");
+    // Without a token, no notifications.
+    let mut none = vec![];
+    rpc.handle_with(json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"run_script","arguments":{}}}), &mut |n| none.push(n));
+    assert!(none.is_empty());
 }

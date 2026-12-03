@@ -123,10 +123,9 @@ declare namespace pm {
   // #topic layers
   namespace layers {
     /** Every layer, topmost first, with timing, source range and links; filter by type, name or time. */
-    function list(filter: LayerFilter & { type: ClipType | readonly ClipType[] }): Promise<ClipLayer[]>;
+    function list(filter: ClipFilter): Promise<ClipLayer[]>;
     function list(filter?: LayerFilter): Promise<Layer[]>;
-    /** The layers a test keeps: `pm.layers.where(l => l.type === "video" && l.duration > 2)`; with a type guard, typed (`pm.layers.where(pm.layers.isClip)`). */
-    function where<T extends Layer>(test: (layer: Layer) => layer is T): Promise<T[]>;
+    /** The layers a test keeps: `pm.layers.where(l => l.type === "video" && l.duration > 2)`. */
     function where(test: (layer: Layer) => boolean): Promise<Layer[]>;
     /** A video or audio clip: its media and the source range it plays are known (`sourceIn`, `sourceOut`, `speed`). Narrows a Layer or LayerDetail. */
     function isClip<L extends Layer>(layer: L): layer is L & ClipLayer;
@@ -314,13 +313,17 @@ declare namespace pm {
     /** Restyle captions: a preset and/or overrides. */
     function style(layer: LayerId, style: CaptionStyleInput): Promise<void>;
     /** Edit cues: replace, insert, update, delete, merge, split, move or import. A cue's text changed by hand stays that cue's (captions made fromEdit keep it when they re-flow after cuts.adjust/restore/apply, while its words still play); only a respelling of words the transcript misheard ("umbility" → "humility") is kept as a correction for later generates and the transcript (`corrections` in the result), never a rewording (in → It's, can → can't). */
-    function edit(layer: LayerId, edit: CaptionEdit): Promise<{ corrections?: Replace } | undefined>;
-    /** This run's caption corrections, heard → said; `.remove(heard)` takes one or more out (the transcript and later generates spell those words as heard again). */
-    const corrections: { (): Promise<Replace>; remove(heard: string | readonly string[]): Promise<{ removed: string[]; corrections: Replace }> };
+    function edit(layer: LayerId, edit: CaptionEdit): Promise<CaptionEdited>;
+    /** This run's caption corrections, heard → said; pm.captions.corrections.remove(heard) takes one or more out. */
+    function corrections(): Promise<Replace>;
     /** Whether every cue fits the column, highlight and all, and the size it fits at. */
     function fit(layer: LayerId): Promise<CaptionFit>;
     /** The captions as SRT or WebVTT text. */
     function exportText(layer: LayerId, format: "srt" | "vtt"): Promise<string>;
+    namespace corrections {
+      /** Take corrections out by their heard words: the transcript and later generates spell those words as heard again. */
+      function remove(heard: string | readonly string[]): Promise<{ removed: string[]; corrections: Replace }>;
+    }
   }
 
   // #topic media
@@ -418,7 +421,7 @@ declare namespace pm {
   // #topic exports
   namespace exports {
     /** Render the composition to MP4, ProRes or WebM with its audio; waits until the file is written. */
-    function video(options?: Omit<ToolArgs["export_video"], "jobId" | "compositionId"> & { composition?: CompositionId; /** The file's name ("Reel 1.mp4"; .mp4/.mov/.webm sets the format): files land in the project's export folder, and the result's `path` is the whole path. */ path?: string }): Promise<ExportResult>;
+    function video(options?: ExportVideoOpts): Promise<ExportResult>;
     /** Package a portable .pmv copy with its original media. */
     function project(options?: ToolArgs["export_project"]): Promise<JsonObject>;
   }
@@ -616,7 +619,13 @@ interface Layer {
   speed?: number;
   hasAudio?: boolean;
 }
+/** `path`: the file's name ("Reel 1.mp4"; .mp4/.mov/.webm sets the format): files land in the project's export folder, and the result's `path` is the whole path. */
+type ExportVideoOpts = Omit<ToolArgs["export_video"], "jobId" | "compositionId"> & { composition?: CompositionId; path?: string };
+/** `corrections`: respellings this edit kept for later generates (a rewording stays in its cue). */
+type CaptionEdited = { corrections?: Replace } | undefined;
 type ClipType = "video" | "audio";
+/** A layer filter by clip type: the layers come back as clips. */
+type ClipFilter = LayerFilter & { type: ClipType | readonly ClipType[] };
 /** A clip: a video or audio layer playing media, where it plays in it always known. */
 interface ClipLayer extends Layer { type: ClipType; asset: MediaId; sourceIn: Seconds; sourceOut: Seconds; speed: number }
 interface PropertyState { path: string; value: Json; keyframes: { time: Seconds; value: Json }[]; expression: string | null }
