@@ -519,6 +519,10 @@ impl Host {
     pub fn pending_recoveries(&self) -> Value {
         self.pending_opens.lock().unwrap().list()
     }
+    /// See [`crate::recovery::PendingOpens::resolve`].
+    pub fn pending_choice(&self, id: &str, choice: &Value) -> Option<Value> {
+        self.pending_opens.lock().unwrap().resolve(id, choice)
+    }
     pub fn decide_recovery(&self, id: &str, choice: &Value) -> Result<Value> {
         let (ticket, decision) = self.pending_opens.lock().unwrap().take(id, choice)?;
         let reply = self.shell(ShellCall::DecideRecovery { ticket, decision })?;
@@ -526,11 +530,12 @@ impl Host {
     }
     fn finish_open(&self, id: &str, reply: ShellReply) -> Result<Value> {
         if let ShellReply::RecoveryRequired { ticket, recovery } = reply {
+            let work = pm_kernel::journal::pending_work(&self.profile.join("journals").join(id));
             return Ok(self
                 .pending_opens
                 .lock()
                 .unwrap()
-                .required(id, ticket, recovery));
+                .required(id, ticket, recovery, work));
         }
         let ShellReply::Opened {
             session,
@@ -623,7 +628,14 @@ impl Host {
                 .kernel
                 .published(&session.project)
                 .ok_or_else(stopped)?;
-            let call = if p.path.is_some() && p.dirty {
+            // A library project carrying its source's path (recovered or
+            // brought in) closes into the library: deferring left its work
+            // to recovery after every headless exit (w223).
+            let own_file = !matches!(
+                p.session.as_ref().map(|s| &s.destination),
+                Some(pm_kernel::session::SessionDestination::Library(_))
+            );
+            let call = if own_file && p.path.is_some() && p.dirty {
                 ShellCall::DeferClose(session)
             } else {
                 ShellCall::Close(session)

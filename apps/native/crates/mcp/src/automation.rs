@@ -1203,10 +1203,36 @@ impl Automation {
         {
             return Err(Error::invalid("Invalid projectId"));
         }
+        if let Some(choice) = choice {
+            // A decision names this host's pending offer. Without one (its
+            // ticket expired, or a host that stopped made it) the project is
+            // opened again and the decision answers the new offer, if any.
+            let pending = match self.app() {
+                Some(host) => host.pending_choice(id, choice),
+                None => self.pending_opens.resolve(id, choice),
+            };
+            let choice = match pending {
+                Some(choice) => choice,
+                None => {
+                    let opened = self.open_project_choice(id, None)?;
+                    if opened["recoveryRequired"] != true {
+                        return Ok(opened);
+                    }
+                    let mut choice = choice.clone();
+                    choice["ticket"] = opened["ticket"].clone();
+                    choice
+                }
+            };
+            return match self.app() {
+                Some(host) => host.decide_recovery(id, &choice),
+                None => {
+                    let (ticket, decision) = self.pending_opens.take(id, &choice)?;
+                    let reply = self.shell(ShellCall::DecideRecovery { ticket, decision })?;
+                    self.finish_open(id, reply)
+                }
+            };
+        }
         if let Some(host) = self.app() {
-            if let Some(choice) = choice {
-                return host.decide_recovery(id, choice);
-            }
             if host.current().is_none_or(|session| session.project != id) {
                 return host.open(
                     id.into(),
@@ -1217,11 +1243,6 @@ impl Automation {
                 );
             }
             return self.project_identity(id);
-        }
-        if let Some(choice) = choice {
-            let (ticket, decision) = self.pending_opens.take(id, choice)?;
-            let reply = self.shell(ShellCall::DecideRecovery { ticket, decision })?;
-            return self.finish_open(id, reply);
         }
         if !self.sessions.contains_key(id) {
             let reply = self.shell(ShellCall::PrepareOpen {
@@ -1239,7 +1260,8 @@ impl Automation {
     }
     fn finish_open(&mut self, id: &str, reply: ShellReply) -> Result<Value> {
         if let ShellReply::RecoveryRequired { ticket, recovery } = reply {
-            return Ok(self.pending_opens.required(id, ticket, recovery));
+            let work = pm_kernel::journal::pending_work(&self.profile.join("journals").join(id));
+            return Ok(self.pending_opens.required(id, ticket, recovery, work));
         }
         let report = if let ShellReply::Opened { info, .. } = &reply {
             crate::project_extensions::open_report(&info.extension_bundle, &self.profile).0
@@ -1282,7 +1304,12 @@ impl Automation {
         let sessions = self.sessions.values().cloned().collect::<Vec<_>>();
         for session in sessions {
             let store = self.store(&session.project)?;
-            let call = if store.path().is_some() && store.is_dirty() {
+            // Only a working file of its own is left to recovery; a library
+            // project carrying its source's path closes into the library.
+            let own_file = self
+                .own_file(&session.project, store.path().map(Into::into))
+                .is_some();
+            let call = if own_file && store.is_dirty() {
                 ShellCall::DeferClose(session.clone())
             } else {
                 ShellCall::Close(session.clone())

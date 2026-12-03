@@ -1666,6 +1666,16 @@ pub fn lost_work(session: &Path) -> LostWork {
     lost
 }
 
+/// What a recovery offer would bring back: [`lost_work`] of the newest
+/// session [`recover_from`] would replay, if any.
+pub fn pending_work(project_dir: &Path) -> Option<LostWork> {
+    sessions(project_dir)
+        .into_iter()
+        .rev()
+        .find(|s| published(s))
+        .map(|s| lost_work(&s))
+}
+
 /// Recovers the newest session of a project. `current_base`: the canonical
 /// hash of what the library slot or file holds now (`None`: unknown, adopt).
 /// `base_document`: that document, used only when no checkpoint landed yet
