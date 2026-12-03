@@ -10,6 +10,17 @@
   // Parallel reads: the host runs them off the script's thread and settles
   // each by its ticket, so `Promise.all` over them runs them together.
   const waiting = new Map();
+  // A media file's probe doesn't change while a script runs (w247: three
+  // reels probed the one file 547 times and passed the 2000 calls a script
+  // may make): each probe is asked once a script.
+  const probed = new Map();
+  // The document's reads (the timeline, the project state) are answered
+  // again from the last read while nothing has changed it: any call not on
+  // this list may change the document and clears them (w247: three reels
+  // read the timeline 739 times).
+  const read = new Map();
+  const PURE = new Set(["get_timeline", "get_project_state", "probe_media", "transcribe_media", "media_waveform", "sample_media_frames", "list_media", "check_project", "render_frames", "script.state", "script.progress", "script.card", "script.show", "script.result", "script.skills", "media_contact_sheet", "list_commands", "get_panel_state", "get_panel_layout"]);
+  const CACHED = new Set(["get_timeline", "get_project_state"]);
   Object.defineProperty(globalThis, "__settle", {
     value: (id, ok, text) => {
       const w = waiting.get(id);
@@ -523,10 +534,19 @@
         && !(tool === "export_video" && (args ?? {}).jobId !== undefined)
         ? { ...(args ?? {}), compositionId: compId }
         : args ?? {};
-    const call = (tool, args) => checkDropped(tool, JSON.parse(raw(tool, JSON.stringify(scoped(tool, args)))));
+    const call = (tool, args) => {
+      if (!PURE.has(tool)) read.clear();
+      const memo = tool === "probe_media" ? probed : CACHED.has(tool) ? read : null;
+      if (!memo) return checkDropped(tool, JSON.parse(raw(tool, JSON.stringify(scoped(tool, args)))));
+      const asked = JSON.stringify(scoped(tool, args));
+      const key = `${tool} ${asked}`;
+      if (!memo.has(key)) memo.set(key, raw(tool, asked));
+      return checkDropped(tool, JSON.parse(memo.get(key)));
+    };
     const run = (tool, args) => new Promise((resolve) => resolve(call(tool, args)));
     const parallel = (tool, args) =>
       new Promise((resolve, reject) => {
+        if (!PURE.has(tool)) read.clear();
         const id = begin(tool, JSON.stringify(scoped(tool, args)));
         waiting.set(id, {
           resolve: (r) => {
