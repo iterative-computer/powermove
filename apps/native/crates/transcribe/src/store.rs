@@ -1,7 +1,7 @@
 //! Downloaded speech models on disk, in main's layout (`models.ts`), so a
 //! migrated profile's models are found as they are:
 //!
-//!   <root>/settings.json             active model + language
+//!   <root>/settings.json             active model, language, transcribe on import
 //!   <root>/<id>/…                    a complete model; model.json is written last
 //!   <root>/.partial/<id>/<file>.part a file still arriving (resumed with Range)
 //!   <root>/.partial/<id>/<file>      a file that arrived and matched its SHA-256
@@ -131,6 +131,9 @@ struct Download {
 struct State {
     active: Option<String>,
     language: String,
+    /// Settings › Transcription › Transcribe Speech on Import (on unless
+    /// turned off).
+    on_import: bool,
     ready: BTreeSet<String>,
     downloads: BTreeMap<String, Download>,
     errors: BTreeMap<String, String>,
@@ -182,6 +185,7 @@ impl Store {
             models: Arc::new(models),
             state: Arc::new(Mutex::new(State {
                 language: "auto".into(),
+                on_import: true,
                 ..Default::default()
             })),
             finished: Arc::new(Condvar::new()),
@@ -209,6 +213,7 @@ impl Store {
         if let Some(language) = settings["language"].as_str().filter(|l| valid_language(l)) {
             state.language = language.into();
         }
+        state.on_import = settings["transcribeOnImport"].as_bool().unwrap_or(true);
         for model in store.models.iter() {
             if store.complete(model) {
                 state.ready.insert(model.id.clone());
@@ -412,7 +417,8 @@ impl Store {
             })
             .collect();
         let active = state.active.clone().filter(|id| state.ready.contains(id));
-        let mut status = json!({"models":models,"activeModelId":active,"available":true,"language":state.language,"storageBytes":storage,"cloud":state.cloud});
+        let mut status = json!({"models":models,"activeModelId":active,"available":true,"language":state.language,
+            "transcribeOnImport":state.on_import,"storageBytes":storage,"cloud":state.cloud});
         if let Some(error) = &state.settings_error {
             status["settingsError"] = json!(error);
         }
@@ -478,15 +484,30 @@ impl Store {
     pub fn language(&self) -> String {
         self.state.lock().unwrap().language.clone()
     }
+    /// Whether clips with speech are transcribed in the background on import.
+    pub fn transcribes_on_import(&self) -> bool {
+        self.state.lock().unwrap().on_import
+    }
+    pub fn set_transcribe_on_import(&self, on: bool) -> Result<(), String> {
+        let mut state = self.state.lock().unwrap();
+        self.persist(state.active.as_deref(), &state.language, on)?;
+        state.on_import = on;
+        drop(state);
+        (self.changed)();
+        Ok(())
+    }
     /// Writes the settings file; the caller publishes them only once it is saved.
-    fn persist(&self, active: Option<&str>, language: &str) -> Result<(), String> {
+    fn persist(&self, active: Option<&str>, language: &str, on_import: bool) -> Result<(), String> {
         std::fs::create_dir_all(&self.root)
             .map_err(|e| format!("Transcription settings couldn’t be saved: {e}"))?;
         let file = self.root.join("settings.json");
         let staged = self
             .root
             .join(format!("settings.json.{}.tmp", std::process::id()));
-        let text = format!("{}\n", json!({"activeModelId":active,"language":language}));
+        let text = format!(
+            "{}\n",
+            json!({"activeModelId":active,"language":language,"transcribeOnImport":on_import})
+        );
         std::fs::write(&staged, text)
             .and_then(|()| std::fs::rename(&staged, &file))
             .map_err(|e| {
@@ -509,7 +530,9 @@ impl Store {
             .iter()
             .find(|m| !m.is_aligner() && state.ready.contains(&m.id))
             .map(|m| m.id.clone());
-        state.settings_error = self.persist(state.active.as_deref(), &state.language).err();
+        state.settings_error = self
+            .persist(state.active.as_deref(), &state.language, state.on_import)
+            .err();
     }
     pub fn set_active(&self, id: &str) -> Result<(), String> {
         if self.model(id)?.is_aligner() {
@@ -519,7 +542,7 @@ impl Store {
         if !state.ready.contains(id) {
             return Err("Download this model before using it.".into());
         }
-        self.persist(Some(id), &state.language)?;
+        self.persist(Some(id), &state.language, state.on_import)?;
         state.active = Some(id.into());
         state.settings_error = None;
         drop(state);
@@ -531,7 +554,7 @@ impl Store {
             return Err("Choose a language.".into());
         }
         let mut state = self.state.lock().unwrap();
-        self.persist(state.active.as_deref(), language)?;
+        self.persist(state.active.as_deref(), language, state.on_import)?;
         state.language = language.into();
         state.settings_error = None;
         drop(state);
@@ -927,7 +950,7 @@ mod tests {
         let root = base.join("models").join("transcription");
         let store = Store::open(&root, Vec::new(), Arc::new(|| {})).unwrap();
         assert!(!base.join("models").exists());
-        store.persist(None, "auto").unwrap();
+        store.persist(None, "auto", true).unwrap();
         assert!(root.join("settings.json").is_file());
     }
     fn fixture(dir: &Path, bytes: &[u8]) -> Model {
@@ -1151,6 +1174,23 @@ mod tests {
             "pt-BR"
         );
         assert_eq!(format_bytes(731_357_568), "731 MB");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn transcribe_on_import_is_on_until_turned_off_and_kept() {
+        let root = scratch("on-import");
+        let store = Store::open(&root, catalog(), Arc::new(|| {})).unwrap();
+        assert!(store.transcribes_on_import());
+        assert_eq!(store.status()["transcribeOnImport"], true);
+        store.set_language("de").unwrap();
+        store.set_transcribe_on_import(false).unwrap();
+        let again = Store::open(&root, catalog(), Arc::new(|| {})).unwrap();
+        assert!(!again.transcribes_on_import());
+        // Other settings keep it.
+        again.set_language("fr").unwrap();
+        let third = Store::open(&root, catalog(), Arc::new(|| {})).unwrap();
+        assert!(!third.transcribes_on_import());
+        assert_eq!(third.language(), "fr");
         std::fs::remove_dir_all(root).unwrap();
     }
     #[test]

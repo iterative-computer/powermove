@@ -163,7 +163,10 @@ impl Panel {
                 EffectKind::SelectProvider(choice.value.ok_or(Error::Stale)?),
             ))),
             SlashAction::Attach => Ok(Some(self.effect(target, EffectKind::ChooseFiles))),
-            SlashAction::Settings => Ok(Some(self.effect(target, EffectKind::OpenSettings))),
+            SlashAction::Settings => Ok(Some(self.effect(
+                target,
+                EffectKind::OpenSettings(crate::model::SettingsPage::Providers),
+            ))),
             SlashAction::New => Ok(Some(self.effect(target, EffectKind::NewThread))),
             SlashAction::Stop => self.stop(thread).map(Some),
         }

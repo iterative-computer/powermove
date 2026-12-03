@@ -20,12 +20,20 @@ fn main() {
     let t = Instant::now();
     let emissions = aligner.emissions(&samples);
     let emissions_s = t.elapsed().as_secs_f64();
+    // The same audio in odd-sized pieces, as decoding hands it over, gives the same frames.
+    let mut stream = aligner.stream();
+    for piece in samples.chunks(7_919) {
+        stream.push(piece);
+    }
+    let streamed = stream.finish();
+    assert_eq!(streamed.probs, emissions.probs, "streamed emissions differ");
+    assert_eq!(streamed.db, emissions.db, "streamed energy differs");
     if let Some(i) = args.iter().position(|a| a == "--emissions") {
-        let raw: Vec<u8> = emissions.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let raw: Vec<u8> = emissions.probs.iter().flat_map(|v| v.to_le_bytes()).collect();
         std::fs::write(&args[i + 1], raw).unwrap();
     }
     let t = Instant::now();
-    pm_transcribe::align::refine_with(&emissions, &samples, &mut words);
+    pm_transcribe::align::refine(&emissions, &mut words);
     let fit_s = t.elapsed().as_secs_f64();
     let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
     unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut usage) };

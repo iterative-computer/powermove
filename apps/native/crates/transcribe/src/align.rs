@@ -244,33 +244,16 @@ impl Aligner {
         Ok(Self { conv, group_norm, projection_norm, projection, position, encoder_norm, layers, head })
     }
 
-    /// Log-probabilities `[frames × 32]` for 16 kHz mono `samples`, inferred
-    /// in windows; frame `f` covers the 20 ms from `f × 320` samples.
-    pub fn emissions(&self, samples: &[f32]) -> Vec<f32> {
-        let total = frames_for(samples.len());
-        let mut out = vec![0f32; total * CLASSES];
-        let core = (WINDOW_SECONDS * 16_000.) as usize / HOP * HOP;
-        let context = (CONTEXT_SECONDS * 16_000.) as usize / HOP * HOP;
-        let mut at = 0;
-        while at < samples.len() && at / HOP < total {
-            let from = at.saturating_sub(context);
-            let to = (at + core + context).min(samples.len());
-            let rows = self.forward(&samples[from..to]);
-            let first = from / HOP;
-            let keep = (at / HOP)..((at + core) / HOP).min(total);
-            for f in keep {
-                let local = f - first;
-                if local < rows.len() / CLASSES {
-                    out[f * CLASSES..(f + 1) * CLASSES]
-                        .copy_from_slice(&rows[local * CLASSES..(local + 1) * CLASSES]);
-                } else if f > 0 {
-                    let (done, rest) = out.split_at_mut(f * CLASSES);
-                    rest[..CLASSES].copy_from_slice(&done[(f - 1) * CLASSES..]);
-                }
-            }
-            at += core;
-        }
-        out
+    /// Emissions and energy of all of `samples` (16 kHz mono).
+    pub fn emissions(&self, samples: &[f32]) -> Emissions {
+        let mut stream = self.stream();
+        stream.push(samples);
+        stream.finish()
+    }
+    /// Reads audio as it arrives: the network runs on each 15 s as soon as
+    /// the second after it is here, so a long file never sits in memory.
+    pub fn stream(&self) -> Stream<'_> {
+        Stream { aligner: self, samples: vec![], base: 0, received: 0, out: Emissions::default() }
     }
 
     /// One window through the network.
@@ -441,12 +424,133 @@ impl Aligner {
         logits
     }
 
-    /// Re-times `words` (seconds from the start of `samples`) on the sound.
-    /// Words the model can't spell (numbers, other scripts) sit between their
-    /// neighbours; when the letters can't fit the frames, nothing changes.
-    pub fn refine(&self, samples: &[f32], words: &mut [Word]) {
-        let emissions = self.emissions(samples);
-        refine_with(&emissions, samples, words);
+}
+
+/// What the aligner heard: log-probabilities `[frames × 32]` (frame `f` is
+/// the 20 ms from `f × 320` samples) and 10 ms energy in dB (frame `i`
+/// centred on `i × 10 ms`).
+#[derive(Clone, Debug, Default)]
+pub struct Emissions {
+    pub probs: Vec<f32>,
+    pub db: Vec<f32>,
+}
+impl Emissions {
+    pub fn frames(&self) -> usize {
+        self.probs.len() / CLASSES
+    }
+}
+/// [`Aligner::stream`]: push audio in order, then finish.
+pub struct Stream<'a> {
+    aligner: &'a Aligner,
+    /// Audio from sample `base` on.
+    samples: Vec<f32>,
+    base: usize,
+    received: usize,
+    out: Emissions,
+}
+impl Stream<'_> {
+    fn core() -> usize {
+        (WINDOW_SECONDS * 16_000.) as usize / HOP * HOP
+    }
+    fn context() -> usize {
+        (CONTEXT_SECONDS * 16_000.) as usize / HOP * HOP
+    }
+    pub fn push(&mut self, more: &[f32]) {
+        self.samples.extend_from_slice(more);
+        self.received += more.len();
+        while self.received >= self.next_core() + Self::core() + Self::context() {
+            self.run_core(false);
+        }
+        self.energy(false);
+    }
+    /// Absolute sample where the next core starts.
+    fn next_core(&self) -> usize {
+        self.out.frames() * HOP
+    }
+    fn run_core(&mut self, last: bool) {
+        let at = self.next_core();
+        let from = at.saturating_sub(Self::context());
+        let to = (at + Self::core() + Self::context()).min(self.received);
+        let rows = self.aligner.forward(&self.samples[from - self.base..to - self.base]);
+        let first = from / HOP;
+        let end = if last { frames_for(self.received) } else { (at + Self::core()) / HOP };
+        for f in at / HOP..end.max(at / HOP) {
+            let local = f - first;
+            let row = if local < rows.len() / CLASSES {
+                rows[local * CLASSES..(local + 1) * CLASSES].to_vec()
+            } else if f > 0 {
+                self.out.probs[(f - 1) * CLASSES..f * CLASSES].to_vec()
+            } else {
+                let mut blank = vec![-20f32; CLASSES];
+                blank[BLANK] = 0.;
+                blank
+            };
+            self.out.probs.extend(row);
+        }
+        self.trim();
+    }
+    /// 10 ms energy for every frame whose 25 ms window has arrived.
+    fn energy(&mut self, last: bool) {
+        loop {
+            let i = self.out.db.len();
+            let (c, ) = (i * 160,);
+            if !last && c + 200 > self.received {
+                break;
+            }
+            if last && c > self.received {
+                break;
+            }
+            let a = c.saturating_sub(200).max(self.base);
+            let b = (c + 200).min(self.received);
+            let e = self.samples[a - self.base..b.max(a) - self.base].iter().map(|s| s * s).sum::<f32>() / 400.;
+            self.out.db.push(10. * (e + 1e-10).log10());
+        }
+        self.trim();
+    }
+    /// Drops audio both the network and the energy are done with.
+    fn trim(&mut self) {
+        let keep = self
+            .next_core()
+            .saturating_sub(Self::context())
+            .min((self.out.db.len() * 160).saturating_sub(200));
+        if keep > self.base + (1 << 20) {
+            self.samples.drain(..keep - self.base);
+            self.base = keep;
+        }
+    }
+    pub fn finish(mut self) -> Emissions {
+        while self.out.frames() < frames_for(self.received) {
+            let last = self.next_core() + Self::core() >= self.received;
+            self.run_core(last);
+        }
+        self.energy(true);
+        self.out
+    }
+}
+/// Words this far apart (by the speech model's own times) are fitted apart.
+const BLOCK_PAUSE: f64 = 0.3;
+/// Room each block gets past its words' own times, seconds.
+const BLOCK_MARGIN: f64 = 0.6;
+/// Re-times `words` (seconds from the first sample) on `emissions`: in
+/// blocks cut where the speech model heard a pause, each fitted to its own
+/// frames (plus a margin, never into the next block's).
+pub fn refine(emissions: &Emissions, words: &mut [Word]) {
+    let total = emissions.frames() as f64 * FRAME_SECONDS;
+    let mut from = 0;
+    while from < words.len() {
+        let mut to = from + 1;
+        while to < words.len() && words[to].start - words[to - 1].end < BLOCK_PAUSE && to - from < 400 {
+            to += 1;
+        }
+        let before = if from > 0 { (words[from - 1].end + words[from].start) / 2. } else { 0. };
+        let after = if to < words.len() { (words[to - 1].end + words[to].start) / 2. } else { total };
+        let a = (words[from].start - BLOCK_MARGIN).max(before).max(0.);
+        let b = (words[to - 1].end + BLOCK_MARGIN).min(after).min(total);
+        let (fa, fb) = ((a / FRAME_SECONDS) as usize, ((b / FRAME_SECONDS).ceil() as usize).min(emissions.frames()));
+        if fb > fa {
+            fit(&emissions.probs[fa * CLASSES..fb * CLASSES], &emissions.db, fa, &mut words[from..to]);
+        }
+        from = to;
     }
 }
 
@@ -524,7 +628,8 @@ pub fn viterbi(emissions: &[f32], labels: &[usize]) -> Option<Vec<(usize, usize)
     }
     spans.into_iter().collect()
 }
-/// 10 ms energy in dB, frame `i` centred on `i × 10 ms`.
+/// 10 ms energy in dB, frame `i` centred on `i × 10 ms` (as [`Stream`] keeps it).
+#[cfg(test)]
 fn energy_db(samples: &[f32]) -> Vec<f32> {
     let n = samples.len().div_ceil(160) + 1;
     (0..n)
@@ -536,8 +641,10 @@ fn energy_db(samples: &[f32]) -> Vec<f32> {
         })
         .collect()
 }
-/// Fits `words` to `emissions` of `samples` (both from the same start).
-pub fn refine_with(emissions: &[f32], samples: &[f32], words: &mut [Word]) {
+/// Fits `words` to `probs` (frames from `first` on) and the whole energy
+/// `db`; times come out in seconds from frame 0.
+fn fit(probs: &[f32], db: &[f32], first: usize, words: &mut [Word]) {
+    let emissions = probs;
     let spelled: Vec<Vec<usize>> = words.iter().map(|w| spell(&w.text)).collect();
     let labels: Vec<usize> = spelled.iter().flatten().copied().collect();
     let Some(spans) = viterbi(emissions, &labels) else {
@@ -555,15 +662,17 @@ pub fn refine_with(emissions: &[f32], samples: &[f32], words: &mut [Word]) {
         while s.len() > 1 && s[s.len() - 1].0.saturating_sub(s[s.len() - 2].1) > gap {
             s = &s[..s.len() - 1];
         }
-        timed.push(s.first().map(|first| {
-            (first.0 as f64 * FRAME_SECONDS, (s[s.len() - 1].1 + 1) as f64 * FRAME_SECONDS)
+        timed.push(s.first().map(|head| {
+            (
+                (first + head.0) as f64 * FRAME_SECONDS,
+                (first + s[s.len() - 1].1 + 1) as f64 * FRAME_SECONDS,
+            )
         }));
     }
     // A word after a pause starts where the sound rises 12 dB over the pause.
-    let db = energy_db(samples);
-    let mut previous_end = 0.;
+    let mut previous_end = first as f64 * FRAME_SECONDS;
     for t in timed.iter_mut().flatten() {
-        if t.0 - previous_end >= SNAP_PAUSE {
+        if !db.is_empty() && t.0 - previous_end >= SNAP_PAUSE {
             let a = ((t.0 - 0.12).max(0.) * 100.) as usize;
             let b = (((t.0 + 0.06) * 100.) as usize).min(db.len());
             let before = &db[a.saturating_sub(20)..=a.min(db.len() - 1)];
@@ -586,7 +695,10 @@ pub fn refine_with(emissions: &[f32], samples: &[f32], words: &mut [Word]) {
     // Unspellable words sit between their timed neighbours.
     for i in 0..words.len() {
         if timed[i].is_none() {
-            let before = (0..i).rev().find_map(|j| timed[j].map(|t| t.1)).unwrap_or(0.);
+            let before = (0..i)
+                .rev()
+                .find_map(|j| timed[j].map(|t| t.1))
+                .unwrap_or(first as f64 * FRAME_SECONDS);
             let after = (i + 1..words.len()).find_map(|j| timed[j].map(|t| t.0)).unwrap_or(before);
             words[i].start = round(before.min(after));
             words[i].end = round(after.max(before));
@@ -641,7 +753,7 @@ mod tests {
         let e = sure(&plan);
         let samples = vec![0f32; 120 * HOP];
         let mut words = vec![word("hi", 0., 0.5), word("hi", 0.5, 1.)];
-        refine_with(&e, &samples, &mut words);
+        fit(&e, &energy_db(&samples), 0, &mut words);
         assert_eq!((words[0].start, words[0].end), (0.2, 0.26));
         // The path takes the H at 0.8 s; the guard starts the word at its I.
         assert_eq!((words[1].start, words[1].end), (2.04, 2.06));
@@ -658,9 +770,22 @@ mod tests {
             .map(|n| if n >= 18_400 { (n as f32 * 0.1).sin() * 0.3 } else { 0. })
             .collect();
         let mut words = vec![word("ok", 0., 1.)];
-        refine_with(&e, &samples, &mut words);
+        fit(&e, &energy_db(&samples), 0, &mut words);
         assert!((words[0].start - 1.15).abs() <= 0.011, "{:?}", words[0]);
         assert_eq!(words[0].end, 1.24);
+    }
+    #[test]
+    fn blocks_cut_at_the_models_pauses_and_never_reach_into_each_other() {
+        let (o, k) = (spell("O")[0], spell("K")[0]);
+        // "ok" said at 1.0 s and at 1.6 s; the speech model put the second
+        // 0.4 s early, but past a pause, so each is fitted on its own frames.
+        let mut plan = vec![0; 150];
+        (plan[50], plan[51], plan[80], plan[81]) = (o, k, o, k);
+        let em = Emissions { probs: sure(&plan), db: vec![] };
+        let mut words = vec![word("ok", 0.9, 1.0), word("ok", 1.3, 1.4)];
+        refine(&em, &mut words);
+        assert_eq!((words[0].start, words[0].end), (1.0, 1.04));
+        assert_eq!((words[1].start, words[1].end), (1.6, 1.64));
     }
     #[test]
     fn unspellable_words_sit_between_neighbours_and_impossible_fits_change_nothing() {
@@ -668,10 +793,10 @@ mod tests {
         let e = sure(&[0, a, 0, 0, 0, a, 0]);
         let samples = vec![0f32; 7 * HOP];
         let mut words = vec![word("a", 0., 0.1), word("150", 0.1, 0.2), word("a", 0.2, 0.3)];
-        refine_with(&e, &samples, &mut words);
+        fit(&e, &energy_db(&samples), 0, &mut words);
         assert_eq!((words[1].start, words[1].end), (0.04, 0.1));
         let mut long = vec![word("abcdefgh", 0., 0.1)];
-        refine_with(&e, &samples, &mut long);
+        fit(&e, &energy_db(&samples), 0, &mut long);
         assert_eq!((long[0].start, long[0].end), (0., 0.1));
     }
 }

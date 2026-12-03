@@ -278,12 +278,18 @@ impl Backend {
                     "Try Again",
                     claude.detail.clone().unwrap_or_default(),
                 ),
-                State::Disconnected => action(
-                    row("claude", ANTHROPIC, "Sign in with Claude"),
-                    "providers.claude.sign-in",
-                    "Sign In…",
-                    format!("Signed out. {terms}"),
-                ),
+                State::Disconnected => {
+                    let detail = claude.detail.as_deref().map_or_else(
+                        || format!("Signed out. {terms}"),
+                        |d| format!("Signed out. {d}"),
+                    );
+                    action(
+                        row("claude", ANTHROPIC, "Sign in with Claude"),
+                        "providers.claude.sign-in",
+                        "Sign In…",
+                        detail,
+                    )
+                }
                 State::Checking => {
                     let mut r = row("claude", ANTHROPIC, "Sign in with Claude");
                     r["value"] = json!("Checking…");
@@ -1019,6 +1025,14 @@ impl Backend {
                 self.native
                     .platform
                     .push(("command".into(), json!({ "name": name })));
+                Ok(NativeCommand::Value(self.settings_snapshot()?))
+            }
+            Some("write") if action["id"] == "speech.onImport" => {
+                let store = crate::speech::store().ok_or("Transcription isn’t available here")?;
+                let on = action["value"]
+                    .as_bool()
+                    .ok_or("Transcribe Speech on Import must be on or off")?;
+                store.set_transcribe_on_import(on)?;
                 Ok(NativeCommand::Value(self.settings_snapshot()?))
             }
             Some("write") if action["id"] == "speech.language" => {
@@ -1832,8 +1846,15 @@ pub(crate) fn agent_client_rows(agents: &Value) -> Vec<Value> {
                 _ if custom => "Powermove is set up in this app.".into(),
                 _ => client["detail"].as_str().unwrap_or_default().into(),
             });
-        let mut row = json!({"id":format!("agents.{id}"),"section":"agents","group":"Other Agent Apps",
-            "label":client["name"],"detail":detail,"disabled":busy.is_some()});
+        let label = match id {
+            "claude-desktop" => "Claude Desktop",
+            _ => client["name"].as_str().unwrap_or_default(),
+        };
+        let mut row = json!({"id":format!("agents.{id}"),"section":"agents","group":"MCP Server (External Agent Apps)",
+            "label":label,"detail":detail,"disabled":busy.is_some()});
+        if let Some(error) = agents["errors"][id].as_str().filter(|e| !e.is_empty()) {
+            row["error"] = json!(error);
+        }
         let working = busy == Some(id);
         match (client["state"].as_str(), custom) {
             (Some("connected"), false) => {
@@ -1861,8 +1882,8 @@ pub(crate) fn agent_client_rows(agents: &Value) -> Vec<Value> {
         }
         rows.push(row);
     }
-    rows.push(json!({"id":"agents.other","section":"agents","group":"Other Agent Apps",
-        "label":"Any Other Agent","control":"action","action":"agents.copy",
+    rows.push(json!({"id":"agents.other","section":"agents","group":"MCP Server (External Agent Apps)",
+        "label":"Any Other MCP App","control":"action","action":"agents.copy",
         "actionLabel":if agents["notes"]["other"] == "Copied." { "Copied" } else { "Copy Setup" },
         "detail":"Paste into any app that supports MCP servers, such as Cline, Roo Code or Kiro. It runs on that app’s own plan."}));
     rows
@@ -2364,10 +2385,21 @@ mod agent_client_tests {
             {"id":"vscode","name":"VS Code","detail":"","state":"connected","custom":true}],
             "notes":{"claude-desktop":"Quit and reopen Claude to use it."}}));
         assert_eq!(rows.len(), 4);
+        assert_eq!(rows[0]["group"], "MCP Server (External Agent Apps)");
         assert_eq!(rows[0]["actionLabel"], "Add Powermove");
+        assert_eq!(rows[1]["label"], "Claude Desktop");
         assert_eq!(rows[1]["action"], "agents.remove");
         assert_eq!(rows[1]["detail"], "Quit and reopen Claude to use it.");
         assert_eq!(rows[2]["value"], "Added");
         assert_eq!(rows[3]["action"], "agents.copy");
+    }
+    #[test]
+    fn agent_app_rows_surface_errors_visibly() {
+        let rows = agent_client_rows(&json!({"revision":2,"clients":[
+            {"id":"claude-code","name":"Claude Code","detail":"Your Claude plan.","state":"connected","custom":false}],
+            "notes":{},
+            "errors":{"claude-code":"Claude Code could not change its settings."}}));
+        assert_eq!(rows[0]["id"], "agents.claude-code");
+        assert_eq!(rows[0]["error"], "Claude Code could not change its settings.");
     }
 }

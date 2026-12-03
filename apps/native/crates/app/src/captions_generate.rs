@@ -222,6 +222,7 @@ pub fn generate(
     progress: Arc<dyn Fn(f64) + Send + Sync>,
 ) -> Result<Outcome, Failure> {
     let originals = originals(published, profile);
+    let transcripts = crate::transcripts::shared(profile);
     let mut heard = vec![];
     let mut language = None;
     for (i, target) in targets.iter().enumerate() {
@@ -238,13 +239,14 @@ pub fn generate(
         })?;
         let total = targets.len() as f64;
         let report = progress.clone();
-        let transcript = transcription::transcribe(
+        let transcript = transcripts.transcribe(
             transcription::Request {
                 path,
                 start: (start > 0.).then_some(start),
                 end: (end > start).then_some(end),
                 language: None,
                 word_timestamps: true,
+                background: None,
             },
             cancel.clone(),
             move |p| report((i as f64 + p.clamp(0., 1.)) / total),
