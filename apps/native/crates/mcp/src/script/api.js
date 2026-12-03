@@ -2932,6 +2932,9 @@
     // A piece shorter than this many frames left between two cuts flashes
     // (review's flash frames are under 3): an applied cut takes it along.
     const SLIVER_FRAMES = 4;
+    // A pause trimmed less for a short piece beside it (folded) still cuts
+    // at least this much (s); less, it is kept whole.
+    const MIN_FOLD_TRIM = 0.06;
     // The asset's words as the dialogue read gives them (aligned, brought
     // to the measured sound, with the words its holes held): the same edges
     // and indices as pm.media.understand(…, { dialogue: true }).dialogue.words,
@@ -4105,6 +4108,19 @@
             if (!shortKept.some((z) => Math.abs(z.source - x.b) < 1e-3)) shortKept.push({ source: fmt(x.b), piece: fmt(piece), text: textOf(kept_words(x.b, y.a)), why: `folding would leave a ${sec((drop.R.start - drop.L.end) / speed)} s pause beside "${lockedWord.text}", a word you kept (keep), so the piece plays at ${fmt(piece)} s` });
             continue;
           }
+          // Trimmed less, not kept whole (w249: reels kept every pause
+          // beside a short piece, 0.2–0.5 s each): the pause keeps just the
+          // air the piece needs to reach minPiece, when the rest of its trim
+          // is still worth cutting.
+          const need = (minPiece - piece) * speed + 1e-3;
+          if (drop && !drop.trimmedLess && (drop === x ? x.b - need - x.a : y.b - (y.a + need)) >= MIN_FOLD_TRIM) {
+            if (drop === x) x.b = x.b - need;
+            else y.a = y.a + need;
+            drop.trimmedLess = fmt(need / speed);
+            folded.push({ source: fmt(drop.a), at: fmt(drop.a), pause: fmt((drop.b - drop.a) / speed), piece: fmt(piece), text: textOf(kept_words(x.b, y.a)), joined: "", trimmedLess: fmt(need / speed) });
+            again = true;
+            break;
+          }
           if (drop) {
             droppedBeside.push({ drop, beside: drop === x ? y : x });
             const lo = drop === x ? x.a : x.b, hi = drop === x ? y.a : y.b;
@@ -4667,7 +4683,8 @@
         ranges: ranges.map((x) => ({ ...x, compStart: x.start, compEnd: x.end, at: atNow(x) })), review, shortest: fmt(Number.isFinite(shortest) ? shortest : 0), jumps, punchedIn, littleDeadSpace: little, folded, joinedTaken, ...(joinedKept.length ? { joinedKept } : {}),
         joins: hidden.joins, dissolved: hidden.dissolved, ...(hidden.insetKept ? { insetKept: hidden.insetKept } : {}), ...(sound ? { sound: sound.joins } : {}), rhythm: natural ? "natural" : "even",
         summary: `${little ? "There was little dead space: " : ""}${little ? what : what[0].toUpperCase() + what.slice(1)}.${keptNote}` +
-          (folded.filter((f) => !f.cut).length ? ` ${folded.filter((f) => !f.cut).length} pause${folded.filter((f) => !f.cut).length === 1 ? " was" : "s were"} left in so no piece under ${minPiece} s plays alone (folded).` : "") +
+          (folded.filter((f) => !f.cut && !f.trimmedLess).length ? ` ${folded.filter((f) => !f.cut && !f.trimmedLess).length} pause${folded.filter((f) => !f.cut && !f.trimmedLess).length === 1 ? " was" : "s were"} left in so no piece under ${minPiece} s plays alone (folded).` : "") +
+          (folded.filter((f) => f.trimmedLess).length ? ` ${folded.filter((f) => f.trimmedLess).length} pause${folded.filter((f) => f.trimmedLess).length === 1 ? " keeps" : "s keep"} a little more air so no piece under ${minPiece} s plays alone (folded, trimmedLess).` : "") +
           (folded.filter((f) => f.cut).length ? ` ${folded.filter((f) => f.cut).map((f) => (f.text ? `"${f.text}"` : "a piece with no words")).join(", ")} (under ${minPiece} s, nothing worth keeping) went with the cut${folded.filter((f) => f.cut).length === 1 ? "" : "s"} beside ${folded.filter((f) => f.cut).length === 1 ? "it" : "them"} (folded).` : "") +
           (keptAll.length ? ` Still playing by the transcript's times: ${keptAll.map((k) => `"${k.text}" (${k.sounding ? "audible" : "no sound at speaking level"})`).join(", ")} (keptWords).` : "") +
           (hidden.joins.length ? ` Joins (joins): ${hidden.summary}.` : "") +

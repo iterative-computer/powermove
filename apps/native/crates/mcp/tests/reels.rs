@@ -1357,6 +1357,28 @@ fn a_short_piece_between_cuts_keeps_the_pause_beside_it() {
     assert!(ranges(&kept).iter().any(|c| c["before"] == "rich asking people."), "{kept}");
 }
 
+/// w249: a short piece that needs only a little more air to reach minPiece
+/// gets it from the pause beside it, trimmed less (`trimmedLess`), instead of
+/// keeping the whole pause: reels kept every such pause whole (0.2–0.5 s).
+#[test]
+fn a_short_piece_takes_only_the_air_it_needs_from_the_pause_beside_it() {
+    let run = |options: &str| {
+        let f = Fixture::new();
+        f.script(
+            &talk(),
+            &format!("return await pm.timeline.tighten(pm.ids.layer(\"clip\"), {{ transcript: {{ words }}, deadAir: 0.3, cuts: [{{ from: 14, to: 15, kind: \"aside\", reason: \"aside\" }}]{options} }});"),
+        )
+    };
+    let piece = num(&run(", minPiece: 1.5")["folded"][0]["piece"]);
+    let r = run(&format!(", minPiece: {}", piece + 0.1));
+    let f = r["folded"].as_array().unwrap();
+    assert_eq!(f.len(), 1, "{r}");
+    assert!((num(&f[0]["trimmedLess"]) - 0.1).abs() < 0.01, "{r}");
+    // The pause after "people." is still trimmed, by 0.1 s less.
+    assert!(ranges(&r).iter().any(|c| c["before"] == "rich asking people."), "{r}");
+    assert!(r["summary"].as_str().unwrap().contains("a little more air"), "{r}");
+}
+
 /// What the gate saw and how it answers: records each call's notes, holds
 /// a filler's start edge where it runs into the word before it (with the
 /// lowest point there), and otherwise moves a start edge 0.6 s later.
