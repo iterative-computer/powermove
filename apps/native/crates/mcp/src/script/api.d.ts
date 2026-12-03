@@ -409,7 +409,7 @@ declare namespace pm {
 
   // #topic exports
   namespace exports {
-    /** Render the composition to MP4, ProRes or WebM with its audio; waits until the file is written. */
+    /** Render the composition to MP4, ProRes or WebM with its audio; waits until the file is written and returns its path (ExportResult.path, in the project's export folder). */
     function video(options?: Omit<ToolArgs["export_video"], "jobId" | "compositionId"> & { composition?: CompositionId }): Promise<ExportResult>;
     /** Package a portable .pmv copy with its original media. */
     function project(options?: ToolArgs["export_project"]): Promise<JsonObject>;
@@ -529,7 +529,7 @@ interface Understanding {
   note?: string;
 }
 /** pm.review: listen hears every join again (the speech model on the rendered mix) and adds a verdict to each (`Join.listen`); transcript: false, loudness: false, frames: false skip those checks. */
-interface ReviewOptions { composition?: CompositionId; frames?: boolean; transcript?: boolean; loudness?: boolean; listen?: boolean; rubric?: Rubric; /** true: only joins with a problem in `joins`, the clean ones counted (`joinsClean`); the default when the whole would pass the 16 KB a script returns. false: every join. */ compact?: boolean; /** false: no join cards on heard-join findings */ cards?: boolean }
+interface ReviewOptions { composition?: CompositionId; frames?: boolean; transcript?: boolean; loudness?: boolean; listen?: boolean; rubric?: Rubric; /** true: only joins with a problem in `joins`, the clean ones counted (`joinsClean`); the default when the whole would pass the 16 KB a script returns. false: every join. */ compact?: boolean; /** false: no join cards on heard-join findings */ cards?: boolean; /** hear only these joins again (cut ids, or join times in composition seconds) after a fix: listening is on, and frames and loudness are off unless asked; `joins` lists just these */ joins?: readonly (CutId | Seconds)[] }
 /** The targets pm.review checks against (defaults: loudness −16 LUFS ±3, peaks under −1 dBFS, flash frames under 3 frames, jump cuts and vertical caption safe zone checked). */
 interface Rubric { loudnessLufs?: number; loudnessTolerance?: number; peakDb?: number; flashFrames?: number; jumpCuts?: boolean; captionSafeZone?: boolean }
 /** One problem pm.review found: what, when, which layers, the measured value against its target, and frames to look at. */
@@ -823,7 +823,7 @@ interface CutChange { outEdge?: Seconds; inEdge?: Seconds; /** the out (in) edge
 interface SourceAt { source: Seconds; clip: LayerId; media: MediaId }
 interface CutAdjusted { adjusted: boolean; /** the same id the cut always had */ id: CutId | null; /** the removed media now (source seconds) */ source: [Seconds, Seconds]; was?: [Seconds, Seconds]; at?: Seconds; seconds?: Seconds; left?: Seconds; snapped?: JsonObject[]; edges?: JsonObject[]; duration?: Seconds | null; why?: string; held?: JsonObject[];
   /** a moved edge placed past a kept word's transcript edge (exactly where asked) */ crossed?: { edge: "out" | "in"; word: string; by: Seconds; note: string }[];
-  /** the gate pulled a moved edge back toward where it was (or held it): what it was moved to free may still be clipped */ stillClipped?: true; pulledBack?: { edge: "out" | "in"; asked: Seconds; landed: Seconds; word: string | null }[]; note?: string;
+  /** the gate pulled a moved edge back toward where it was (or held it): what it was moved to free may still be clipped */ stillClipped?: true; /** first in the result when the gate pulled a moved edge back toward where it was */ pulledBack?: { edge: "out" | "in"; asked: Seconds; landed: Seconds; word: string | null }[]; /** one line saying so, with pulledBack */ warning?: string; note?: string;
   /** a moved edge that landed off the time asked (cuts sit on whole frames, or the gate placed it): asked, landed, by (landed − asked), moved (in all); framesNote says it in words */ onFrames?: { edge: "out" | "in"; asked: Seconds; landed: Seconds; by: Seconds; moved: Seconds }[]; framesNote?: string;
   /** snap: "dip": where each edge went and the level there */ dips?: { edge: "out" | "in"; asked: Seconds; at: Seconds | null; db?: number; note?: string }[];
   /** this media's alternating punch-ins were laid again (pm.punchIn.realternate) */ realternated?: { punchedIn: number; wide: number };
@@ -939,7 +939,8 @@ interface WordsOptions { start?: Seconds; end?: Seconds; dialogue?: boolean }
 interface HandCut { at: Seconds; kind: CutKind; reason: string; words?: string; check?: "unsure" | "creative"; clip?: LayerId }
 interface Transcript { text: string; words: Word[]; segments: { start: Seconds; end: Seconds; text: string; words: Word[] }[]; language: string | null }
 interface Marker { time: Seconds; name: string }
-interface ExportResult { status: string; path: string | null; [key: string]: Json }
+/** A finished export: `path` is the file written (in the project's export folder, named by `name`; `replace: true` overwrites an earlier file of that name). There is no option to write elsewhere: copy the file from `path`. */
+interface ExportResult { status: "done" | "running" | "failed" | string; /** the exported file, absolute; null until done */ path: string | null; projectId?: string; width?: number; height?: number; fps?: number; /** what the person would be told about the export */ notes?: string[]; jobId?: string; [key: string]: Json | undefined }
 interface AppCommand { id: string; title: string; menu: string; keys: string[]; enabled: boolean; checked: boolean; args: Json[] }
 interface CommandResult { ok: boolean; data: { [key: string]: Json } }
 type JsonObject = { [key: string]: Json };

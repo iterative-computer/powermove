@@ -201,17 +201,24 @@ fn admit(host: &Host, name: &str, wait: bool) -> Result<Option<Operation>> {
     ];
     let acquire = || {
         if EXCLUSIVE.contains(&name) {
-            host.try_operation()
+            let op = host.try_operation();
+            if op.is_some() {
+                host.exclusive_for(name);
+            }
+            op
         } else {
             host.try_shared_operation()
         }
     };
+    // Finishing waits out a save or an open another call is making (w237:
+    // two finish_session calls failed while a parallel save wrote for 5-7 s).
+    let patience = if name == "finish_session" { 120 } else { 2 };
     let operation = if UNFENCED.contains(&name) {
         None
     } else if let Some(op) = acquire() {
         Some(op)
     } else if wait && !host.closing.load(Ordering::Acquire) && !host.is_awaiting_recovery() {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(patience);
         let mut acquired = None;
         while std::time::Instant::now() < deadline {
             if host.closing.load(Ordering::Acquire) || host.is_awaiting_recovery() {
