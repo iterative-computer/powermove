@@ -313,6 +313,48 @@ fn a_cut_edge_in_a_sounding_word_snaps_onto_quiet_or_is_held() {
     assert!(matches!(place_edge(&c, 1.95), Placed::Snapped { .. }));
 }
 
+/// Words said in one breath: "but" runs into "um" with only a 30 ms dip of
+/// room tone (no quiet run an edge could sit in). The edge goes at the dip;
+/// where the voice never dips the edge is held, named for the two words, not
+/// as sound no word explains. The media's first moment is always an edge.
+#[test]
+fn an_edge_between_words_said_in_one_breath_goes_at_their_dip() {
+    let pcm = sound(
+        4.,
+        &[
+            (0.0, 0.4, "voice"),
+            (1.0, 1.5, "voice"),
+            (1.53, 1.9, "hum"),
+            (2.5, 3.0, "voice"),
+            (3.0, 3.5, "voice"),
+        ],
+    );
+    let (levels, _, quiet) = read(&pcm);
+    let words = [
+        w("Okay", 0.0, 0.4),
+        w("but", 1.0, 1.5),
+        w("um", 1.53, 1.9),
+        w("it", 2.5, 3.0),
+        w("goes", 3.0, 3.5),
+    ];
+    let same = |t: f64| t;
+    let c = clip(&words, &levels, &quiet, &same);
+    assert!(!c.quiet_at(1.51), "no quiet run at the junction");
+    match place_edge(&c, 1.52) {
+        Placed::Snapped { to, word } => {
+            assert!((to - 1.5).abs() < 1e-6, "{to}");
+            assert!(word.starts_with("the dip between “but” and “um”"), "{word}");
+        }
+        other => panic!("{other:?}"),
+    }
+    match place_edge(&c, 3.0) {
+        Placed::Held { word, .. } => assert_eq!(word, "“it” and “goes” where they run together"),
+        other => panic!("{other:?}"),
+    }
+    // The clip's very first word starts at the media's first moment.
+    assert_eq!(place_edge(&c, 0.0), Placed::Kept);
+}
+
 #[test]
 fn a_join_reports_its_pause_clipped_edges_voice_entry_and_doubled_words() {
     let pcm = sound(

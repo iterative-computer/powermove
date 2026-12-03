@@ -763,7 +763,7 @@ impl AgentSpeech {
                     p::Placed::Kept => {}
                     p::Placed::Snapped { to, word } => {
                         snapped.push(json!({"range":[round(a), round(b)],"edge":side,"from":round(range[edge]),"to":to,
-                            "note":format!("{side} moved {:.2} s onto quiet, off {word}", (to - range[edge]).abs())}));
+                            "note":if word.starts_with("the dip") { format!("{side} moved {:.2} s to {word}", (to - range[edge]).abs()) } else { format!("{side} moved {:.2} s onto quiet, off {word}", (to - range[edge]).abs()) }}));
                         range[edge] = to;
                     }
                     p::Placed::Held {
