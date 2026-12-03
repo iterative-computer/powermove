@@ -2873,6 +2873,9 @@
     // (at most 6 dB); a room-tone or tone step is bridged with a 2-frame
     // crossfade of the clip's own air either side.
     const JOIN_LEVEL_FIX_DB = 4, JOIN_GAIN_MAX_DB = 6;
+    // A voice step at one join this big (dB) is eased there (JOIN_RAMP_HOLD s
+    // at the new level next to the join, JOIN_RAMP s back to the piece's own).
+    const JOIN_STEP_DB = 6, JOIN_RAMP_HOLD = 1, JOIN_RAMP = 0.5;
     const smoothJoins = async (s, pieces, hidden, o) => {
       let read;
       try { read = (await settled("transcribe_media", { perceive: "joins", compositionId: currentCompId() })).joins ?? []; } catch { return null; }
@@ -2888,11 +2891,24 @@
       const sorted = [...levelOf.values()].sort((a, b) => a - b);
       const typical = sorted.length >= 3 ? sorted[Math.floor(sorted.length / 2)] : null;
       const commands = [], gained = new Map(), rows = [];
+      // A clip's sound has a gain property only once something set it (w241:
+      // IMG_6254's pieces had none, so no level fix ever applied): it is
+      // made at unity first.
+      const gainLayers = async (ids) => {
+        const gainPath = (d) => (d.type === "audio" ? "c.gain" : "c.audioGain");
+        let ds = await getLayers(ids);
+        const bare = ds.filter((d) => !d.properties.some((x) => x.path === gainPath(d)));
+        if (bare.length) {
+          for (const d of bare) { try { video({ operation: "audio", layerId: d.id, gain: 1 }); } catch { /* no sound to gain */ } }
+          ds = await getLayers(ids);
+        }
+        return ds;
+      };
       const stepped = (id) => mine.some((j) => (j.outLayer === id || j.inLayer === id) && Math.abs(j.audio?.levelJumpDb ?? 0) >= JOIN_LEVEL_FIX_DB);
       if (typical !== null) {
         const off = pieces.filter((x) => levelOf.has(x.id) && Math.abs(levelOf.get(x.id) - typical) >= JOIN_LEVEL_FIX_DB && stepped(x.id));
         if (off.length) {
-          for (const d of await getLayers(off.map((x) => x.id))) {
+          for (const d of await gainLayers(off.map((x) => x.id))) {
             const path = d.type === "audio" ? "c.gain" : "c.audioGain";
             const prop = d.properties.find((x) => x.path === path);
             if (!prop || typeof prop.value !== "number" || prop.keyframes.length || prop.expression) continue;
@@ -2902,6 +2918,39 @@
           }
         }
       }
+      // A voice step at one join that per-piece gain leaves (w241: "like
+      // completely." trailed off at -27 dB and "So basically" came in at
+      // -17, a 9.4 dB step, while both pieces sat at the clip's level):
+      // the quieter side is raised and the louder lowered next to the join,
+      // half each, until the step is JOIN_LEVEL_FIX_DB, easing back to the
+      // piece's own level.
+      const ramps = new Map(), eased = new Map();
+      for (const j of mine) {
+        const step = j.audio?.levelJumpDb;
+        if (typeof step !== "number" || Math.abs(step) < JOIN_STEP_DB || gained.has(j.outLayer) || gained.has(j.inLayer)) continue;
+        const half = (Math.sign(step) * Math.min(2 * JOIN_GAIN_MAX_DB, Math.abs(step) - JOIN_LEVEL_FIX_DB)) / 2;
+        ramps.set(j.outLayer, { ...(ramps.get(j.outLayer) ?? {}), tail: half });
+        ramps.set(j.inLayer, { ...(ramps.get(j.inLayer) ?? {}), head: -half });
+        eased.set(j.at, r1(half));
+      }
+      if (ramps.size) {
+        for (const d of await gainLayers([...ramps.keys()])) {
+          const path = d.type === "audio" ? "c.gain" : "c.audioGain";
+          const prop = d.properties.find((x) => x.path === path);
+          if (!prop || typeof prop.value !== "number" || prop.keyframes.length || prop.expression) { for (const j of mine) if (j.outLayer === d.id || j.inLayer === d.id) eased.delete(j.at); continue; }
+          const { head, tail } = ramps.get(d.id), dur = d.end - d.start, base = prop.value;
+          const ramp = Math.min(JOIN_RAMP, dur / 2), hold = Math.max(0, Math.min(JOIN_RAMP_HOLD, dur / 2 - ramp));
+          const at = (db) => Number(Math.min(4, base * Math.pow(10, db / 20)).toFixed(4));
+          const keys = [];
+          if (head !== undefined) keys.push([0, at(head)], [hold, at(head)], [hold + ramp, base]);
+          else keys.push([0, base]);
+          if (tail !== undefined) keys.push([dur - hold - ramp, base], [dur - hold, at(tail)], [dur, at(tail)]);
+          else keys.push([dur, base]);
+          const seen = new Set();
+          const kf = keys.map(([t, v]) => [Number(Math.max(0, Math.min(dur, t)).toFixed(4)), v]).sort((x, y) => x[0] - y[0]).filter(([t]) => (seen.has(t) ? false : (seen.add(t), true)));
+          commands.push({ type: "replace_keyframes", target: d.id, path, keyframes: kf.map(([time, value]) => ({ time, value })) });
+        }
+      }
       const dissolved = new Set(hidden.dissolved.map((t) => t.toFixed(3)));
       for (const j of mine) {
         const problems = (j.problems ?? []).filter((x) => /room tone steps|the air turns/.test(x));
@@ -2909,6 +2958,7 @@
         const row = { at: j.at, levelJumpDb: r1(j.audio?.levelJumpDb), roomJumpDb: r1(j.audio?.roomJumpDb), toneJumpDb: r1(j.audio?.toneJumpDb), did: [] };
         if (gained.has(j.inLayer)) row.did.push(`gain ${gained.get(j.inLayer)} dB on the piece after`);
         if (gained.has(j.outLayer)) row.did.push(`gain ${gained.get(j.outLayer)} dB on the piece before`);
+        if (eased.has(j.at)) row.did.push(`voice step eased: ${eased.get(j.at) > 0 ? "+" : ""}${eased.get(j.at)} dB on the piece before and ${eased.get(j.at) > 0 ? "" : "+"}${-eased.get(j.at)} dB on the piece after, next to the join`);
         if (problems.length) {
           const covered = dissolved.has(Number(j.at).toFixed(3)) || [...dissolved].some((t) => Math.abs(Number(t) - j.at) < 0.02);
           if (covered) row.did.push("bridged by the dissolve");
@@ -2923,7 +2973,7 @@
       }
       if (commands.length) await edit(commands);
       const n = (re) => rows.filter((x) => x.did.some((d) => re.test(d))).length;
-      const parts = [gained.size ? `${gained.size} piece${gained.size === 1 ? "" : "s"} evened with clip gain` : "", n(/crossfade/) ? `${n(/crossfade/)} room-tone step${n(/crossfade/) === 1 ? "" : "s"} bridged` : ""].filter(Boolean);
+      const parts = [gained.size ? `${gained.size} piece${gained.size === 1 ? "" : "s"} evened with clip gain` : "", eased.size ? `${eased.size} voice step${eased.size === 1 ? "" : "s"} eased at the join` : "", n(/crossfade/) ? `${n(/crossfade/)} room-tone step${n(/crossfade/) === 1 ? "" : "s"} bridged` : ""].filter(Boolean);
       return { joins: rows, summary: parts.length ? parts.join(", ") : "no level or room-tone steps to fix" };
     };
     const tighten = async (clipId, o = {}) => {

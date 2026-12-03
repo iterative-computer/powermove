@@ -3592,3 +3592,59 @@ fn review_ranks_join_problems_and_ok_means_nothing_blocking() {
     assert_eq!(r["joins"][0]["rank"], "blocking", "{r}");
     assert!(r["findings"].as_array().unwrap().iter().any(|f| f["kind"] == "cut-in-word" && f["rank"] == "blocking"), "{r}");
 }
+
+/// A dialogue read of talk() and a join audit that hears a 9.4 dB voice
+/// step at the first join between the open composition's pieces (the voice
+/// trails off before it and comes in loud after), none at the second; each
+/// piece's voice on average sits at the clip's level.
+struct StepJoins;
+impl pm_mcp::services::Speech for StepJoins {
+    fn transcribe(&self, f: &pm_mcp::services::FrozenProject, args: &Value) -> pm_mcp::Result<Value> {
+        let tuples: Vec<Value> = talk().as_array().unwrap().iter().map(|w| json!([w["text"], w["start"], w["end"]])).collect();
+        Ok(match args["perceive"].as_str() {
+            Some("joins") => {
+                let mut pieces: Vec<&Value> = f.project["layers"].as_array().into_iter().flatten().filter(|l| l["type"] == "video").collect();
+                pieces.sort_by(|a, b| a["from"].as_f64().unwrap_or(0.).total_cmp(&b["from"].as_f64().unwrap_or(0.)));
+                let joins: Vec<Value> = pieces.windows(2).enumerate().map(|(k, p)| {
+                    let step = if k == 0 { 9.4 } else { 0. };
+                    json!({"at": p[1]["from"], "outLayer": p[0]["id"], "inLayer": p[1]["id"], "problems": [], "edgeInWord": {"out": null, "in": null},
+                        "audio": {"levelJumpDb": step, "speechDb": if k == 0 { json!({"out": -27.0, "in": -17.6}) } else { json!({"out": -36.0, "in": -36.0}) }}})
+                }).collect();
+                json!({"joins": joins})
+            }
+            Some("dialogue") => json!({"words": tuples, "gaps": []}),
+            _ => json!({"status":"done","language":"en","segments":[{"start":0.0,"end":12.0,"text":"talk","words":tuples}]}),
+        })
+    }
+    fn captions(&self, _: &pm_mcp::services::FrozenProject, _: &Value, _: u32) -> pm_mcp::Result<Value> {
+        unreachable!()
+    }
+    fn words(&self, _: &pm_mcp::services::FrozenProject, _: Option<&str>, _: &str) -> Option<Vec<(f64, f64)>> {
+        None
+    }
+}
+
+/// w241: a voice step at one join that per-piece gain leaves (both pieces
+/// at the clip's level) is eased there: the quieter side up and the louder
+/// down next to the join, half each, back to unity away from it.
+#[test]
+fn a_voice_step_at_one_join_is_eased_there() {
+    let f = Fixture::new();
+    f.host.lock().unwrap().speech = Some(Arc::new(StepJoins));
+    let mut s = f.session();
+    ok(s.call("apply_commands", json!({"commands":[{"type":"set_content","target":"clip","patch":{"embeddedAudio":true}}]})));
+    ok(s.call("finish_session", json!({"commit":true})));
+    let r = f.script(
+        &json!([]),
+        "const t = await pm.timeline.tighten(pm.ids.layer(\"clip\"), { deadAir: 0.85, punchIn: false, minPiece: false });\n\
+         const pieces = await Promise.all(t.clips.map((id) => pm.layers.get(id)));\n\
+         return { sound: t.sound ?? null, summary: t.summary, keys: pieces.map((p) => p.properties.find((x) => x.path === 'c.audioGain')?.keyframes.map((k) => k.value) ?? null) } as unknown as Json;",
+    );
+    let keys = r["keys"].as_array().unwrap();
+    let first: Vec<f64> = keys[0].as_array().unwrap_or_else(|| panic!("{r}")).iter().map(num).collect();
+    let second: Vec<f64> = keys[1].as_array().unwrap_or_else(|| panic!("{r}")).iter().map(num).collect();
+    // (9.4 - 4) / 2 = 2.7 dB each side: ×1.365 on the tail before, ×0.733 on the head after.
+    assert!((first.last().unwrap() - 1.365).abs() < 0.01 && (first[0] - 1.).abs() < 1e-6, "{r}");
+    assert!((second[0] - 0.733).abs() < 0.01 && (second.last().unwrap() - 1.).abs() < 1e-6, "{r}");
+    assert!(r["summary"].as_str().unwrap().contains("voice step"), "{r}");
+}
