@@ -420,6 +420,59 @@ pub fn on_sound(words: &[Word], levels: &Levels, quiet: &[bool]) -> (Vec<Word>, 
 }
 /// How far a word's start or end reaches out to sound its timing missed.
 pub const REACH_SOUND: f64 = 0.15;
+/// Under a word's own loudest step by this, its sound has stopped (its
+/// onset has not begun).
+const WORD_RANGE_DB: f64 = 20.;
+/// Each word's edges out to where its own sound starts and stops (w246:
+/// "comments" read as ending at 69.72 while its "s" sounds at −24 to −31
+/// dBFS to 69.82, 10 dB over the room the quiet steps measure, and the cut
+/// at its end clipped it): from an edge in sound, out while the level stays
+/// within `WORD_RANGE_DB` of the word's loudest step, up to `REACH_SOUND`
+/// and never into a neighbour. Words `skip` names (fillers placed on their
+/// hum) stay. Returns each word moved: index, was.
+pub fn edges_on_sound(words: &mut [Word], levels: &Levels, skip: &dyn Fn(usize) -> bool) -> Vec<(usize, [f64; 2])> {
+    let mut out = vec![];
+    if levels.rms.is_empty() {
+        return out;
+    }
+    let step = levels.step;
+    let order = timeline(words);
+    for (k, &i) in order.iter().enumerate() {
+        if skip(i) || !spoken(&words[i]) {
+            continue;
+        }
+        let before = k.checked_sub(1).map_or(0., |j| words[order[j]].end);
+        let after = order.get(k + 1).map_or(levels.duration(), |&j| words[j].start);
+        let w = &words[i];
+        let (a, b) = (levels.index(w.start), levels.index(w.end).max(levels.index(w.start) + 1));
+        let loud = (a..b.min(levels.rms.len())).map(|x| levels.db_at(x)).fold(f64::NEG_INFINITY, f64::max);
+        if !loud.is_finite() {
+            continue;
+        }
+        let floor = loud - WORD_RANGE_DB;
+        let sounds = |t: f64| levels.db_at_time(t) >= floor;
+        let mut end = w.end;
+        if sounds(end - step / 2.) {
+            let ceiling = after.min(w.end + REACH_SOUND);
+            while end + step <= ceiling + 1e-9 && sounds(end + step / 2.) {
+                end += step;
+            }
+        }
+        let mut start = w.start;
+        if sounds(start + step / 2.) {
+            let ground = before.max(w.start - REACH_SOUND).max(0.);
+            while start - step >= ground - 1e-9 && sounds(start - step / 2.) {
+                start -= step;
+            }
+        }
+        if end > w.end + 1e-6 || start < w.start - 1e-6 {
+            out.push((i, [w.start, w.end]));
+            words[i].start = r3(start);
+            words[i].end = r3(end);
+        }
+    }
+    out
+}
 /// `on_sound`'s first half: quiet at a word's edges taken off it.
 fn brought_in(words: &[Word], levels: &Levels, quiet: &[bool]) -> (Vec<Word>, usize) {
     const EDGE_QUIET: f64 = 0.25;
@@ -2654,6 +2707,10 @@ fn heard(out: &Side, into: &Side, gain_db: [f64; 2]) -> (Value, Vec<String>) {
         // so a jump from a change of speaker reads apart from one from gain.
         "speechDb": {"out": out.speech_level(false).map(r1), "in": into.speech_level(true).map(r1)},
         "gainDb": {"out": r1(gain_out), "in": r1(gain_in)},
+        // The recording's room floor and speech (w247: over street noise a
+        // "breath" can be the street; how far the speech stands over the
+        // room says how much a breath call is worth).
+        "room": {"db": r1(out.room.room_db), "speechDb": r1(out.room.speech_db)},
         "clean": problems.is_empty(),
     });
     (audio, problems)

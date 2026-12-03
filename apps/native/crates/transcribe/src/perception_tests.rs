@@ -1300,3 +1300,24 @@ fn a_release_that_runs_into_the_cut_words_moves_nothing() {
         _ => {}
     }
 }
+
+/// w246: a word whose timing stops before its soft last sound (an "s" 10 dB
+/// under the vowel, well over the room) reaches out to where it stops, never
+/// into the next word; a word the caller skips (a filler on its hum) stays.
+#[test]
+fn word_edges_reach_out_to_their_own_sound() {
+    let mut pcm = sound(4., &[(1.0, 1.4, "voice"), (1.4, 1.52, "hiss"), (1.6, 2.2, "voice")]);
+    for v in &mut pcm[(1.4 * RATE) as usize..(1.52 * RATE) as usize] {
+        *v *= 0.3;
+    }
+    let (levels, _, _) = read(&pcm);
+    let mut words = [w("comments", 1.0, 1.38), w("and", 1.6, 2.2)];
+    let moved = edges_on_sound(&mut words, &levels, &|_| false);
+    assert_eq!(moved.len(), 1, "{moved:?}");
+    assert!((words[0].end - 1.52).abs() <= 0.03, "{:?}", words[0]);
+    assert!(words[0].end <= words[1].start);
+    assert_eq!(words[1].start, 1.6);
+    let mut kept = [w("comments", 1.0, 1.38), w("and", 1.6, 2.2)];
+    assert!(edges_on_sound(&mut kept, &levels, &|i| i == 0).is_empty());
+    assert_eq!(kept[0].end, 1.38);
+}

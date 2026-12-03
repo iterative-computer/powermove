@@ -374,6 +374,13 @@ pub fn verdict(j: &Join) -> Value {
             .filter(|w| w.end >= j.at - NEAR_CUT && w.start <= j.at + NEAR_CUT && compared(&w.text) == t)
             .count()
     };
+    // A same-word join (w247: "that that", one delivery cut and the other
+    // kept) plays the word on purpose; the speech model times it a little
+    // off the transcript, so one near-cut window can count it where the
+    // other doesn't. Such a word is left only when the whole window is
+    // heard saying it more often than it should play.
+    let count_heard = |t: &str| j.heard.iter().filter(|h| compared(&h.text) == t).count();
+    let count_said = |t: &str| j.expected.iter().filter(|w| compared(&w.text) == t).count();
     let mut seen = vec![];
     for g in j.gone {
         let t = compared(g);
@@ -381,7 +388,16 @@ pub fn verdict(j: &Join) -> Value {
             continue;
         }
         seen.push(t.clone());
-        if near_heard(&t) > near_said(&t) {
+        let kept_here = j
+            .expected
+            .iter()
+            .any(|w| compared(&w.text) == t && w.end >= j.at - NEAR_CUT - 0.25 && w.start <= j.at + NEAR_CUT + 0.25);
+        let left = if kept_here {
+            count_heard(&t) > count_said(&t)
+        } else {
+            near_heard(&t) > near_said(&t)
+        };
+        if left {
             flags.push((format!("left:{}", g.trim().trim_matches(|c: char| !c.is_alphanumeric() && c != '\'')), if is_filler(&t) { 0.75 } else { 0.6 }));
             break;
         }
@@ -762,6 +778,20 @@ mod tests {
         let gone3 = ["so".to_owned()];
         let v = verdict(&Join { at: 1., expected: &e3, heard: &h3, fits: &[fit(0.4, 0.6, -0.2, -0.2), fit(1.2, 1.4, -0.2, -0.2)], reference: &[None, None], breaths: &[], clicks: &[], gone: &gone3 });
         assert!(!v["verdict"].as_str().unwrap_or("").starts_with("left"), "{v}");
+        // w247: "that that", the first cut and the second kept: the speech
+        // model hears the kept one early, inside the near-cut window, while
+        // the transcript times it just past it. Heard equals expected: one
+        // delivery plays, which is no word left.
+        let e4 = [said("know", 0.2, 0.45), said("that", 1.56, 1.75), said("works", 1.8, 2.1)];
+        let h4 = [word("know", 0.2, 0.45), word("that", 1.42, 1.6), word("works", 1.8, 2.1)];
+        let gone4 = ["that".to_owned()];
+        let f4 = [fit(0.2, 0.45, -0.2, -0.2), fit(1.56, 1.75, -0.2, -0.2), fit(1.8, 2.1, -0.2, -0.2)];
+        let v = verdict(&Join { at: 1., expected: &e4, heard: &h4, fits: &f4, reference: &[None, None, None], breaths: &[], clicks: &[], gone: &gone4 });
+        assert!(!v["verdict"].as_str().unwrap_or("").starts_with("left"), "{v}");
+        // Both deliveries heard where one should play: that one is left.
+        let h5 = [word("know", 0.2, 0.45), word("that", 0.9, 1.0), word("that", 1.42, 1.6), word("works", 1.8, 2.1)];
+        let v = verdict(&Join { at: 1., expected: &e4, heard: &h5, fits: &f4, reference: &[None, None, None], breaths: &[], clicks: &[], gone: &gone4 });
+        assert!(v["flags"].as_array().unwrap().iter().any(|f| f == "left:that"), "{v}");
         // One verdict: the ear's "left" stands.
         let (one, _) = one_verdict("left:Um", &json!({}), &json!({}), [None, None], None, &json!({}));
         assert_eq!(one, "left:Um");

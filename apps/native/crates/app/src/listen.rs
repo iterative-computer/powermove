@@ -34,7 +34,7 @@ const CONTEXT: f64 = 0.3;
 /// in it and [`HEARING`]), kept in the profile's media cache so the same
 /// audio gets the same verdict in every review and every session (w233: joins
 /// nobody touched flipped clean and clipped between reviews).
-const HEARING: &str = "listen-4";
+const HEARING: &str = "listen-5";
 /// Words heard this near the composition's start (seconds) have little sound
 /// before them (w233: "today" at 0.63 s was flagged at three different edges).
 pub const START_CONTEXT: f64 = 1.;
@@ -217,6 +217,18 @@ pub fn joins(
         return json!({"joins": 0, "ms": 0});
     }
     let played = played(pieces, words);
+    // Every join of the composition (a piece of a media meeting another that
+    // skips its source), whether or not it is listened to now.
+    let mut cuts_at: Vec<f64> = vec![];
+    for p in pieces {
+        let end = p.clip.from + p.clip.dur;
+        let skips = pieces.iter().any(|q| {
+            q.path == p.path && (q.clip.from - end).abs() < 1e-3 && (q.clip.trim - p.clip.source(end)).abs() > 1e-3
+        });
+        if skips {
+            cuts_at.push(end);
+        }
+    }
     // Each window: a second either side of the cut, out to a gap.
     let windows: Vec<(f64, f64)> = joins
         .iter()
@@ -232,6 +244,22 @@ pub fn joins(
                 }
             }
             (a, b)
+        })
+        .collect();
+    // Each join's own stretch of the window: never past the joins either
+    // side (w247: restoring a pause cut 0.6 s before an "and" join changed
+    // that join's window, and its verdict flipped clean to clipped). The
+    // verdict is kept by the sound and words of its own two pieces, so a
+    // change elsewhere in the edit keeps it; the ear still hears the whole
+    // window for context.
+    let own: Vec<(f64, f64)> = joins
+        .iter()
+        .zip(&windows)
+        .map(|(j, &(a, b))| {
+            let at = j["at"].as_f64().unwrap_or(0.);
+            let lo = cuts_at.iter().copied().filter(|&c| c < at - 1e-3 && c > a).fold(a, f64::max);
+            let hi = cuts_at.iter().copied().filter(|&c| c > at + 1e-3 && c < b).fold(b, f64::min);
+            (lo, hi)
         })
         .collect();
     let lap = Instant::now();
@@ -250,12 +278,14 @@ pub fn joins(
     let store = crate::media::cache_root(profile).join("listen");
     let keys: Vec<String> = windows
         .iter()
+        .zip(&own)
         .zip(&sound)
         .zip(joins.iter())
-        .map(|((&(a, b), pcm), join)| {
+        .map(|(((&(wa, _), &(a, b)), pcm), join)| {
             let mut h = blake3::Hasher::new();
             h.update(HEARING.as_bytes());
-            for x in pcm {
+            let (i, k) = (((a - wa) * RATE).round().max(0.) as usize, ((b - wa) * RATE).round().max(0.) as usize);
+            for x in &pcm[i.min(pcm.len())..k.min(pcm.len())] {
                 h.update(&((x.clamp(-1., 1.) * 32767.).round() as i16).to_le_bytes());
             }
             let ms = |t: f64| ((t * 1000.).round() as i64).to_le_bytes();

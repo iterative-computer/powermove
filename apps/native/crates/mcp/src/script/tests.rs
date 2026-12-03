@@ -212,6 +212,20 @@ fn the_overview_example_type_checks() {
     assert!(found.is_empty(), "{found:?}");
 }
 
+/// w247: review's loudness field names are said in the overview, and every
+/// name it says is a field of `Review` in api.d.ts.
+#[test]
+fn the_overview_names_reviews_loudness_fields_as_typed() {
+    let text = overview(&builtin());
+    assert!(text.contains("loudness: { integratedLufs, deliveryLufs, truePeakDb"), "{text}");
+    let dts = include_str!("api.d.ts");
+    let typed = dts.lines().find(|l| l.trim_start().starts_with("loudness: { integratedLufs")).expect("Review.loudness in api.d.ts");
+    let said = super::REVIEW_FIELDS.split("loudness: {").nth(1).unwrap().split('}').next().unwrap();
+    for f in said.split(',').map(str::trim) {
+        assert!(typed.contains(&format!("{f}:")), "{f} is not a Review.loudness field: {typed}");
+    }
+}
+
 #[test]
 fn the_overview_is_short_and_names_the_catalog() {
     let text = overview(&builtin());
@@ -221,8 +235,12 @@ fn the_overview_is_short_and_names_the_catalog() {
     // pm.media.assignSpeaker (w233), and under 17.5k before
     // pm.progress, pm.layers.isClip and the clip list (w238), and under
     // 17.7k before pm.isClip, pm.result.get and the fail-soft state/show
-    // returns (w242).
-    assert!(text.len() < 18_300, "{}", text.len());
+    // returns (w242), and under 18.3k before the editing calls' option
+    // fields (w246).
+    assert!(text.len() < 20_000, "{}", text.len());
+    for shape in ["TightenOptions: voice?, transcript?, cuts?", "CutChange: outEdge?, inEdge?, outAt?, inAt?, snap?, leave?, exact?", "WordsOptions: start?, end?, dialogue?"] {
+        assert!(text.contains(shape), "{shape}\n{text}");
+    }
     assert!(text.contains("isClip"), "{text}");
     for expected in [
         "Color:",

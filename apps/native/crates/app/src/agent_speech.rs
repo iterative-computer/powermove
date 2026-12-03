@@ -619,8 +619,15 @@ impl AgentSpeech {
             out[side] = if quiet_between(x - 0.01, y + 0.01) || y - x > 0.08 {
                 json!({"word": o.text.trim(), "joined": false})
             } else {
-                json!({"word": o.text.trim(), "joined": true, "boundary": edge((x + y) / 2.),
-                    "note": "said in one breath: boundary is where the sound changes between them (a dip, or voicing into a hiss); null when it runs straight through and no edge keeps one whole without the other"})
+                // Over a noisy room there may be no dip and no hiss (w247:
+                // "uh, most", "Like I'm" over street noise): where the
+                // spectrum turns most between them, for a crossfaded cut
+                // listening must pass.
+                let (lo, hi) = (x.min(y) - 0.08, x.max(y) + 0.08);
+                let spectral = loc::spectral_boundary(&pcm, 16_000., lo - a, hi - a)
+                    .map(|b| json!({"at": r3(b.at + a), "by": b.by, "strength": b.strength}));
+                json!({"word": o.text.trim(), "joined": true, "boundary": edge((x + y) / 2.), "spectral": spectral,
+                    "note": "said in one breath: boundary is where the sound changes between them (a dip, or voicing into a hiss), null when it runs straight through; spectral is where the spectrum's shape turns most between them (over room noise too), null when it never turns"})
             };
         }
         Ok(out)

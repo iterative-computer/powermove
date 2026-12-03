@@ -472,6 +472,28 @@ def dist(xs, band):
             "inBand": round(sum(band[0] - 0.005 <= x <= band[1] + 0.005 for x in xs) / len(xs), 3), "band": list(band)}
 
 
+def sound_gap(pieces: list, a, b, audio: Audio) -> float:
+    """The pause heard between two played words (w246): the longest stretch near silence between their middles,
+    read through the pieces that play it (a stretch no piece plays is silence). Reference word times on machine-transcribed
+    clips run short of the voice ("understand" sounds from 219.80, the reference starts it at 220.04), which read reels as
+    loose that aren't; the voice's own onset and offset don't. A blip of one frame over the line (a click) stays in the pause."""
+    t, stop = (a.t0 + a.t1) / 2, (b.t0 + b.t1) / 2
+    quiet = []
+    while t < stop:
+        p = next((x for x in pieces if x.tl0 <= t < x.tl1), None)
+        f = audio.frame(p.src0 + (t - p.tl0) * p.speed) if p else -1
+        quiet.append(p is None or not (0 <= f < len(audio.levels)) or audio.levels[f] < audio.silent_below + 4)
+        t += Audio.HOP
+    for k in range(1, len(quiet) - 1):
+        if not quiet[k] and quiet[k - 1] and quiet[k + 1]:
+            quiet[k] = True
+    best = run = 0
+    for q in quiet:
+        run = run + 1 if q else 0
+        best = max(best, run)
+    return round(best * Audio.HOP, 3)
+
+
 def text_of(words):
     return " ".join(w.text for w in words)
 
@@ -1088,10 +1110,13 @@ def score_comp(comps, comp_id, asset_ids, ref: Reference, audio: Audio | None, s
         elif ws[0].i not in played_ids:
             no_start.append({"source": round(ws[0].start, 2), "text": text_of(ws), "playing": text_of(on)})
 
-    # Pacing: the gap at every join, and every pause of PAUSE_FLOOR or more left inside kept footage.
+    # Pacing: the gap at every join, and every pause of PAUSE_FLOOR or more left inside kept footage. With the clip's
+    # audio, each gap is the pause heard (voice offset to onset, by level), not the reference words' times.
     inside, between, at_joins = [], [], []
     for a, b in zip(played, played[1:]):
-        gap = b.t0 - a.t1
+        # The shorter of the words' gap and the one heard: reference times that run short of the voice read long by
+        # words; a stop's closure ("like | completely") reads long by sound.
+        gap = min(b.t0 - a.t1, sound_gap(pieces, a, b, audio)) if audio else b.t0 - a.t1
         joined = a.piece != b.piece
         if not joined and gap < PAUSE_FLOOR:
             continue
@@ -1125,7 +1150,8 @@ def score_comp(comps, comp_id, asset_ids, ref: Reference, audio: Audio | None, s
         "edgeInWord": len(edges), "edgeDetail": edge_info,
         "deadAirOver1s": len(dead), "deadAirSeconds": round(sum(d["seconds"] for d in dead), 2),
         "brokenSentences": len(broken), "missingStart": len(no_start),
-        "pacing": {"inside": dist(inside, PACE_INSIDE), "between": dist(between, PACE_BETWEEN), "atJoins": dist(at_joins, PACE_BETWEEN)},
+        "pacing": {"inside": dist(inside, PACE_INSIDE), "between": dist(between, PACE_BETWEEN), "atJoins": dist(at_joins, PACE_BETWEEN),
+                   "by": "sound" if audio else "words"},
         "doubledAtJoin": len(doubled), "repeatFlags": repeat_flags(played, set(ref.sentence_ends)),
         "captions": caption_metrics(comp, played, ref, captions_in_file(comp, video) if video and caption_cues(comp) else None),
         "pieces": len(pieces), "cuts": len(joins), "cutsOutsideScope": len(outside), "keptSeconds": round(kept, 2),
