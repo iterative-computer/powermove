@@ -713,7 +713,7 @@
     // Picture-in-picture insets the clips show, in composition pixels: each
     // asset's frames over the source its pieces play, mapped through each
     // piece's framing (centred, scaled).
-    const insetsOver = async (clips) => {
+    const insetsOver = async (clips, o = {}) => {
       const comp = openComp();
       if (!comp?.width) return { insets: [], faces: [] };
       const all = strips();
@@ -723,7 +723,9 @@
         const mine = pieces.filter((x) => x.assetId === asset);
         const ins = mine.map((x) => x.sourceIn).filter((v) => typeof v === "number");
         const outs = mine.map((x) => x.sourceOut).filter((v) => typeof v === "number");
-        const span = ins.length && outs.length ? { start: Math.min(...ins), end: Math.max(...outs) } : {};
+        // whole: the media's whole length, one read kept for every later
+        // call (a baked-in inset sits where it sits all through).
+        const span = !o.whole && ins.length && outs.length ? { start: Math.min(...ins), end: Math.max(...outs) } : {};
         let found, faceFound;
         try {
           const r = call("sample_media_frames", { assetId: asset, ...span, count: 8, insets: true });
@@ -781,8 +783,8 @@
       // thread four at a time (w238: 38 reads of 3 frames one after another
       // took 31 s of a reel set; the face finder runs about 0.4 s a frame).
       const todo = pieces.filter((x) => !pieceOf(cache, x));
-      for (let k = 0; k < todo.length; k += 4) {
-        await Promise.all(todo.slice(k, k + 4).map(async (x) => {
+      for (let k = 0; k < todo.length; k += 6) {
+        await Promise.all(todo.slice(k, k + 6).map(async (x) => {
           const a = x.sourceIn, b = typeof x.sourceOut === "number" ? x.sourceOut : x.sourceIn + x.duration * (x.speed ?? 1);
           const r = await parallel("sample_media_frames", { assetId: x.assetId, start: a, end: b, count: 1, insets: true }).catch(() => null);
           cache.push({ asset: x.assetId, src: [r3(a), r3(b)], faces: (r?.faces ?? []).map(rect), insets: (r?.insets ?? []).map(rect) });
@@ -1427,9 +1429,13 @@
       let peakLimited = false;
       let limiter = measured.limiter;
       let note;
+      // How much a dB of gain moved the measured loudness last pass: under
+      // the limiter less than one (w242: three passes of a full mix render
+      // each to settle a reel), so the next step is scaled by it.
+      let response = 1;
       for (let pass = 0; pass < 6; pass++) {
         const deltaDb = o.target - measured.integratedLufs;
-        let applyDb = deltaDb;
+        let applyDb = deltaDb / response;
         if (applied + applyDb > most) {
           applyDb = most - applied;
           peakLimited = true;
@@ -1454,8 +1460,10 @@
           await scaleAudibleClips(desiredMaster / 4);
         }
         applied += applyDb;
+        const was = measured.integratedLufs;
         measured = await measureMix(o);
         if (measured.integratedLufs === null) break;
+        if (Math.abs(applyDb) >= 0.5) response = Math.min(1, Math.max(0.35, (measured.integratedLufs - was) / applyDb));
         if (Math.abs(measured.integratedLufs - o.target) <= 0.3) break;
         if (peakLimited) break;
       }
@@ -2817,7 +2825,7 @@
       // a point that keeps them in frame, or isn't made at all.
       let insets = [];
       if (allowPunch) {
-        try { insets = (await insetsOver(pieces.map((x) => x.id))).insets ?? []; } catch { insets = []; }
+        try { insets = (await insetsOver(pieces.map((x) => x.id), { whole: true })).insets ?? []; } catch { insets = []; }
         const c0 = openComp();
         if (insets.length && c0?.width && insetSafeFocus(c0.width / 2, c0.height / 2, scale / 100, insets, c0.width, c0.height) === null) {
           allowPunch = false;
@@ -4655,7 +4663,7 @@
           let [fx, fy] = [pi.focus[0] * c.width, pi.focus[1] * c.height];
           // A baked-in inset stays whole (w242), as in tighten.
           let insets = [];
-          try { insets = (await insetsOver(strips().filter((x) => x.type === "video" && x.assetId).map((x) => x.id))).insets ?? []; } catch { insets = []; }
+          try { insets = (await insetsOver(strips().filter((x) => x.type === "video" && x.assetId).map((x) => x.id), { whole: true })).insets ?? []; } catch { insets = []; }
           const safe = insetSafeFocus(fx, fy, k, insets, c.width, c.height);
           if (safe === null) return { punchedIn: [], wide: [], insetKept: `A ${pi.scale}% punch-in would crop the inset in the footage: no punch-ins were laid.` };
           [fx, fy] = safe;
