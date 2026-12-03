@@ -1879,6 +1879,9 @@ pub const SAME_WORD_R: f64 = 0.6;
 /// ...with the second's onset lined up within this many seconds of where the
 /// word times put the first's...
 pub const SAME_WORD_SEARCH: f64 = 0.12;
+/// A match from the vowel stands only when the first delivery's onset it
+/// implies is this near that word's start (seconds).
+pub const SAME_WORD_VOWEL_SLIP: f64 = 0.06;
 /// ...on 16 kHz envelopes (`SAME_WORD_HOP` steps of `SAME_WORD_WINDOW` RMS)
 /// floored here, so the depth of a silence doesn't decide the match.
 pub const SAME_WORD_FLOOR_DB: f64 = -60.;
@@ -1976,36 +1979,58 @@ pub fn same_word(read: &dyn Fn(f64, f64) -> Option<Vec<f32>>, first: &Word, seco
         .map(|k| (k, env[k as usize]))
         .min_by(|a, b| a.1.total_cmp(&b.1))?;
     let onset = onset as usize;
-    // The second delivery from its onset, as much as the match reads.
-    let span = (SAME_WORD_SPAN.min(second.end - time(onset)) / SAME_WORD_HOP).floor() as usize;
     let shortest = (SAME_WORD_SHORTEST / SAME_WORD_HOP).round() as usize;
-    if span < shortest || onset + span > env.len() {
-        return None;
-    }
-    let heard = &env[onset..onset + span];
-    // A flat stretch says nothing about its shape.
-    let mean = heard.iter().sum::<f64>() / span as f64;
-    if (heard.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / span as f64).sqrt() < 1. {
-        return None;
-    }
     let search = (SAME_WORD_SEARCH / SAME_WORD_HOP).round() as isize;
     let timed_steps = (timed / SAME_WORD_HOP).round() as isize;
-    let mut best: Option<(isize, f64)> = None;
-    for d in (timed_steps - search).max(shortest as isize)..=timed_steps + search {
-        let start = onset as isize - d;
-        if start < 0 {
-            continue;
+    // The second delivery from step `from` on, matched against the sound
+    // before it: the lag with the best r.
+    let matched = |from: usize| -> Option<(isize, f64)> {
+        // As much of the second delivery as the match reads.
+        let span = (SAME_WORD_SPAN.min(second.end - time(from)) / SAME_WORD_HOP).floor() as usize;
+        if span < shortest || from + span > env.len() {
+            return None;
         }
-        // Never into the second delivery itself.
-        let len = span.min(d as usize);
-        if len < shortest {
-            continue;
+        let heard = &env[from..from + span];
+        // A flat stretch says nothing about its shape.
+        let mean = heard.iter().sum::<f64>() / span as f64;
+        if (heard.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / span as f64).sqrt() < 1. {
+            return None;
         }
-        let x = &env[start as usize..start as usize + len];
-        if let Some(r) = pearson(x, &heard[..len])
-            && best.is_none_or(|b| r > b.1 + 1e-9)
+        let mut best: Option<(isize, f64)> = None;
+        for d in (timed_steps - search).max(shortest as isize)..=timed_steps + search {
+            let start = from as isize - d;
+            if start < 0 {
+                continue;
+            }
+            // Never into the second delivery itself.
+            let len = span.min(d as usize);
+            if len < shortest {
+                continue;
+            }
+            let x = &env[start as usize..start as usize + len];
+            if let Some(r) = pearson(x, &heard[..len])
+                && best.is_none_or(|b| r > b.1 + 1e-9)
+            {
+                best = Some((d, r));
+            }
+        }
+        best
+    };
+    let mut best = matched(onset);
+    // Matched from the onset below the bar, the second delivery is matched
+    // again from its vowel (where the level rises 6 dB out of the onset): a
+    // music bed under a soft "th" or "a" says little (w231: snaptik "and
+    // and" r 0.44 from the onset, 0.67 from the vowel). The lag found there
+    // cuts at the onsets as before.
+    if best.is_none_or(|b| b.1 < SAME_WORD_R) {
+        let rise = (0.1 / SAME_WORD_HOP) as usize;
+        if let Some(vowel) = (onset + 1..(onset + rise).min(env.len())).find(|&k| env[k] >= env[onset] + 6.)
+            && let Some(v) = matched(vowel)
+            && best.is_none_or(|b| v.1 > b.1 + 1e-9)
+            // ... only where it puts the first delivery's onset at that word's start.
+            && (time(onset) - v.0 as f64 * SAME_WORD_HOP - first.start).abs() <= SAME_WORD_VOWEL_SLIP
         {
-            best = Some((d, r));
+            best = Some(v);
         }
     }
     let (d, r) = best?;

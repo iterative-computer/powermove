@@ -1080,3 +1080,29 @@ fn an_implausibly_short_word_is_retimed_from_its_onset() {
     assert_eq!((words[2].start, words[2].end), (1.3, 1.8));
     assert!(plausible_length("I") >= SHORT_FLOOR && plausible_length("genuinely") <= SHORT_CAP);
 }
+
+/// w231: "and and" over a music bed: the bed rises under the first
+/// delivery's soft onset and falls under the second's, so their onsets don't
+/// match, but their vowels do: matched from the second's vowel, the lag
+/// still cuts at the onsets.
+#[test]
+fn two_deliveries_under_a_bed_match_from_the_vowel() {
+    let and = |f: f64| if f < 0.3 { 0.01 } else if f < 0.75 { 0.3 } else { 0.3 * (1. - f) / 0.25 + 0.01 };
+    let mut pcm = sound(3., &[]);
+    // The bed: a low hum, louder under the first onset than under the second.
+    let (x, y) = ((0.5 * RATE) as usize, (2.0 * RATE) as usize);
+    for (k, v) in pcm[x..y].iter_mut().enumerate() {
+        let t = 0.5 + k as f64 / RATE;
+        let level = if (1.0..1.07).contains(&t) { 0.06 * (t - 1.0) / 0.07 } else if (1.22..1.29).contains(&t) { 0.06 * (1. - (t - 1.22) / 0.07) } else { 0.01 };
+        *v += (level * (2. * std::f64::consts::PI * 61. * t).sin()) as f32;
+    }
+    say(&mut pcm, 1.00, 1.22, &and);
+    say(&mut pcm, 1.22, 1.44, &and);
+    let read = |a: f64, b: f64| -> Option<Vec<f32>> {
+        let (x, y) = ((a.max(0.) * RATE) as usize, ((b * RATE) as usize).min(pcm.len()));
+        (x < y).then(|| pcm[x..y].to_vec())
+    };
+    let m = same_word(&read, &w("and", 1.0, 1.2), &w("and", 1.24, 1.44)).unwrap();
+    assert!(m.matched(), "{m:?}");
+    assert!((m.lag - 0.22).abs() <= 0.016, "{m:?}");
+}

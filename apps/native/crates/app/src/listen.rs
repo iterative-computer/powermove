@@ -399,7 +399,10 @@ pub fn joins(
         // One verdict per join (w231): the ear, the second ear, the levels
         // and the words, each said, with whether they agree.
         let ear = v["verdict"].as_str().unwrap_or("clean").to_owned();
-        let edge = |side: &str| join["edgeInWord"][side].as_str().map(str::to_owned);
+        // A join cut at a dip or on the same word sits in sound by design:
+        // the levels don't judge it.
+        let tight = join["tight"].is_object();
+        let edge = |side: &str| join["edgeInWord"][side].as_str().filter(|_| !tight).map(str::to_owned);
         let (out_w, in_w) = (edge("out"), edge("in"));
         let doubled = join["doubled"].as_str().map(str::to_owned);
         let (one, judges) = l::one_verdict(&ear, &v["secondEar"], [out_w.as_deref(), in_w.as_deref()], doubled.as_deref(), &v["discontinuity"]);
