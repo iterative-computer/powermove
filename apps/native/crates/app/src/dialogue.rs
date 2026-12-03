@@ -49,6 +49,20 @@ pub struct Reading {
     pub recovered: Vec<Word>,
     pub value: Value,
 }
+impl Reading {
+    /// Whether a word of this reading is a filler the read heard but no
+    /// transcript wrote (w248, put in as "uh" so cuts can name it): captions
+    /// show what was said in words, not these.
+    pub fn heard_only(&self, w: &Word) -> bool {
+        self.value["fillers"].as_array().is_some_and(|fs| {
+            fs.iter().any(|f| {
+                f["note"].as_str().is_some_and(|n| n.starts_with("heard, not written"))
+                    && f["start"].as_f64().is_some_and(|a| (a - w.start).abs() < 1e-3)
+                    && f["end"].as_f64().is_some_and(|b| (b - w.end).abs() < 1e-3)
+            })
+        })
+    }
+}
 #[derive(Default)]
 struct Entry {
     sound: Option<Arc<Sound>>,
@@ -709,4 +723,21 @@ mod tests {
         assert_eq!(v["speakers"]["assigned"], 1);
     }
 
+
+    /// w248: a filler only heard (put into the words so a cut can name it) is
+    /// not a word captions show; one the transcript wrote is.
+    #[test]
+    fn a_heard_only_filler_is_known_by_its_times() {
+        let w = |t: &str, a: f64, b: f64| Word { text: t.into(), start: a, end: b, confidence: None };
+        let reading = Reading {
+            words: vec![w("I", 1.0, 1.2), w("uh", 1.5, 1.8), w("um", 2.5, 2.8)],
+            recovered: vec![],
+            value: json!({"fillers": [
+                {"start": 1.5, "end": 1.8, "by": "sound", "word": 1, "note": "heard, not written: a level hum the transcript has no word for"},
+                {"start": 2.5, "end": 2.8, "by": "transcript", "word": 2}
+            ]}),
+        };
+        assert!(reading.heard_only(&reading.words[1]));
+        assert!(!reading.heard_only(&reading.words[2]) && !reading.heard_only(&reading.words[0]));
+    }
 }

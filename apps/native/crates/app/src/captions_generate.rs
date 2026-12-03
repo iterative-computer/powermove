@@ -260,7 +260,7 @@ pub fn generate(
                 .iter()
                 .filter(|w| {
                     let len = (w.end - w.start).max(1e-6);
-                    w.end.min(end) - w.start.max(start) >= len / 2.
+                    w.end.min(end) - w.start.max(start) >= len / 2. && !reading.heard_only(w)
                 })
                 .map(|w| CaptionWord {
                     text: w.text.trim().into(),
@@ -375,7 +375,7 @@ pub fn from_edit(
                 // A sliver under 50 ms at a piece's edge is what a cut left
                 // of a word, not a word that plays (w227: "uh," 0.02 s).
                 let sliver = w.end - w.start < 0.05 && (w.start - start < 0.01 || end - w.end < 0.01);
-                mid > start && mid < end && !sliver
+                mid > start && mid < end && !sliver && !reading.heard_only(w)
             })
             .map(|w| CaptionWord { text: w.text.trim().into(), start: w.start, end: w.end })
             .filter(|w| !w.text.is_empty())
