@@ -213,6 +213,7 @@ fn comp_patch(v: &Value) -> Result<CompPatch> {
         "output",
         "masteringPeak",
         "audioGain",
+        "audioLimit",
     ];
     let o = v
         .as_object()
@@ -266,6 +267,11 @@ fn comp_patch(v: &Value) -> Result<CompPatch> {
             })
             .transpose()?,
         audio_gain: num("audioGain")?,
+        audio_limit: match v.get("audioLimit") {
+            None => None,
+            Some(Value::Null) => Some(None),
+            Some(_) => Some(Some(number(v, "audioLimit", 0.)?)),
+        },
         export_defaults: None,
     })
 }

@@ -57,10 +57,11 @@ pub const COMP_FIELDS: [&str; 12] = [
     "audioGain",
 ];
 
-/// Native Studio extends the frozen legacy field set with composition quality.
+/// Native Studio extends the frozen legacy field set with composition quality
+/// and the master limiter's ceiling (`audioLimit`).
 /// Keep COMP_FIELDS as the v1 reference inventory; all persistence/projection
 /// paths use COMPOSITION_FIELDS so the current composition retains this data.
-pub const COMPOSITION_FIELDS: [&str; 13] = [
+pub const COMPOSITION_FIELDS: [&str; 14] = [
     "w",
     "h",
     "fps",
@@ -73,12 +74,13 @@ pub const COMPOSITION_FIELDS: [&str; 13] = [
     "work",
     "shutter",
     "audioGain",
+    "audioLimit",
     "studioQuality",
 ];
 
 /// Composition fields that may be absent; cleared rather than inherited when
 /// the open composition changes.
-pub const OPTIONAL_COMP_FIELDS: [&str; 3] = ["fpsRational", "audioGain", "studioQuality"];
+pub const OPTIONAL_COMP_FIELDS: [&str; 4] = ["fpsRational", "audioGain", "audioLimit", "studioQuality"];
 
 fn is_comp_field(key: &str) -> bool {
     COMPOSITION_FIELDS.contains(&key)

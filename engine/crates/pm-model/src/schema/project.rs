@@ -184,6 +184,9 @@ record! {
         created: f64 = "created",
         shutter: f64 = "shutter",
         audio_gain: f64 = "audioGain",
+        /// Additive: the master limiter's true-peak ceiling in dBFS; absent
+        /// leaves it off (`pm_audio::limiter`).
+        audio_limit: f64 = "audioLimit",
         /// Ingested as it is (section 6).
         render3d: Render3D = "render3d",
         export_defaults: ExportDefaults = "exportDefaults",

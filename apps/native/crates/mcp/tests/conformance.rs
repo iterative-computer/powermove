@@ -1454,13 +1454,18 @@ fn internal_project_or_full_access_run_does_not_downgrade_when_passing_editor_ac
         json!({"prompt":"Switch workspace theme","access":"editor"}),
     ));
     assert_eq!(started["access"], "project", "{started}");
-    // Editor-wide tools must not be blocked as inspection-only or Composition-only.
-    let err = s.dispatch("list_commands", &json!({})).unwrap_err();
+    // Editor-wide tools must not be blocked as inspection-only or Composition-only:
+    // a host with no window lists the commands a script runs.
+    let listed = s.dispatch("list_commands", &json!({})).unwrap();
     assert!(
-        !err.message.contains("only inspect") && !err.message.contains("Composition-only"),
-        "expected backing-availability check, not access refusal: {}",
-        err.message
+        listed["commands"]
+            .as_array()
+            .is_some_and(|c| c.iter().any(|c| c["command"] == "workArea.set")),
+        "{listed}"
     );
+    assert!(listed["note"].as_str().unwrap().contains("no window"), "{listed}");
+    let found = s.dispatch("list_commands", &json!({"query": "cdl"})).unwrap();
+    assert_eq!(found["commands"].as_array().unwrap().len(), 2, "{found}");
 }
 
 #[test]

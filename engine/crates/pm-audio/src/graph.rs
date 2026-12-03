@@ -228,6 +228,9 @@ pub struct MixGraph {
     pub strips: Vec<String>,
     /// The master fader (`audioGain` of the open composition).
     pub master: f64,
+    /// The master limiter's true-peak ceiling in dBFS (`audioLimit` of the
+    /// open composition); none leaves it off ([`crate::limiter`]).
+    pub limit: Option<f64>,
     /// Media that could not be opened: (layer name, asset, reason).
     pub problems: Vec<(String, String, String)>,
 }
@@ -824,6 +827,10 @@ impl MixGraph {
             .ok_or_else(|| AudioError::invalid("the document is empty"))?;
         let open = Comp::resolve(doc, comp_id)?;
         let master = level_of_node(open.member("audioGain"));
+        let limit = crate::limiter::ceiling_of(match open.member("audioLimit").map(Node::kind) {
+            Some(NodeKind::Number(v)) => Some(*v),
+            _ => None,
+        });
         let mut walk = Walk {
             doc,
             root,
@@ -858,6 +865,7 @@ impl MixGraph {
             voices: walk.voices,
             strips,
             master,
+            limit,
             problems: walk.problems,
         })
     }

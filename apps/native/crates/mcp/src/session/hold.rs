@@ -301,6 +301,7 @@ impl McpSession {
             script_shown: Vec::new(),
             script_frames: Arc::new(Mutex::new(FrameStore::default())),
             script_state: std::collections::BTreeMap::new(),
+            script_overflow: None,
             script_focus: None,
             seen_comp: None,
         };

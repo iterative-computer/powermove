@@ -88,7 +88,10 @@
   const ease = (e) => e;
   // A checked MediaSource (see `checkArgs`) as tool arguments.
   const source = (s) => ("asset" in s ? { assetId: s.asset } : { layerId: s.clip });
-  const words = (segments) => segments.flatMap((s) => (s.words ?? []).map((w) => (Array.isArray(w) ? { text: w[0], start: w[1], end: w[2] } : w)));
+  // Times to the millisecond: a read stays small enough to return or keep.
+  const ms = (t) => (typeof t === "number" ? Math.round(t * 1000) / 1000 : t);
+  const words = (segments) => segments.flatMap((s) => (s.words ?? []).map((w) => (Array.isArray(w) ? { text: w[0], start: ms(w[1]), end: ms(w[2]) } : { ...w, start: ms(w.start), end: ms(w.end) })));
+  const tuple = (w) => (Array.isArray(w) ? [w[0], ms(w[1]), ms(w[2])] : [w.text, ms(w.start), ms(w.end)]);
   const AV = /\.(mp4|mov|m4v|mkv|webm|avi|mxf|mts|m2ts|mpg|mpeg|3gp|wmv|flv|wav|mp3|aac|m4a|flac|ogg|oga|opus|aif|aiff|caf|wma)$/i;
   const LOG = { appleLog: [12, 9], sLog3: [6, 10], vLog: [7, 11], logC3: [8, 12], logC4: [9, 13] };
   const GAMUT = { appleWideGamut: 12, sGamut3: 5, sGamut3Cine: 6, vGamut: 7, awgGen3: 8, awgGen4: 9, bt2020: 2, displayP3: 1, bt709: 0 };
@@ -200,6 +203,15 @@
     remove: (key) => void stateCall({ op: "remove", key }),
     keys: () => stateCall({ op: "keys" }).keys ?? [],
     clear: () => void stateCall({ op: "clear" }),
+  });
+  // The last oversized returned value, backed by host `script.result`.
+  const resultCall = (args) => JSON.parse(raw("script.result", JSON.stringify(args)));
+  const resultApi = Object.freeze({
+    last: () => resultCall({ op: "last" }).value ?? undefined,
+    page: (n) => {
+      if (n !== undefined && !(Number.isInteger(n) && n >= 1)) fail(`pm.result.page(n): n is a page number from 1, got ${JSON.stringify(n)}.`);
+      return resultCall({ op: "page", page: n ?? 1 }).text;
+    },
   });
 
   // Session-local tracking (best-effort through pm.state when room allows)
@@ -421,7 +433,7 @@
             : Promise.resolve(null),
           sound && o.dialogue ? settled("transcribe_media", { assetId: m.id, perceive: "dialogue" }) : Promise.resolve(null),
         ]);
-        const word = ([text, start, end]) => ({ text, start, end });
+        const word = ([text, start, end]) => ({ text, start: ms(start), end: ms(end) });
         const v = (pr?.video ?? [])[0];
         const a = (pr?.audio ?? [])[0];
         let shots = [];
@@ -547,6 +559,7 @@
         peakDb: typeof l.peakDb === "number" ? l.peakDb : null,
         clipping: !!l.clipping,
         audioGain: typeof r.audioGain === "number" ? r.audioGain : 1,
+        limiter: typeof r.audioLimit === "number" ? r.audioLimit : null,
         note: typeof l.note === "string" ? l.note : null,
       };
     };
@@ -572,6 +585,9 @@
       }
     };
 
+    // The most limiting mixLoudness adds past the peaks' own headroom: more
+    // squashes speech audibly.
+    const LIMIT_MAX_DB = 9;
     const mixLoudness = async (o = {}) => {
       if (o.composition !== undefined && o.composition !== compId) {
         return pm.compositions.with(o.composition, (p) => p.audio.mixLoudness({ ...o, composition: undefined }));
@@ -580,13 +596,26 @@
       if (o.target === undefined) return measured;
       if (measured.integratedLufs === null) return { ...measured, adjusted: false };
       const ceiling = o.maxTruePeakDb ?? -1;
+      const mayLimit = o.limit !== false;
+      const peak0 = measured.truePeakDb ?? measured.peakDb;
+      // Gain the peaks allow before the limiter, and the most this call adds.
+      const room0 = peak0 !== null ? ceiling - peak0 : Infinity;
+      const most = mayLimit ? room0 + LIMIT_MAX_DB : room0;
+      let applied = 0;
       let peakLimited = false;
-      for (let pass = 0; pass < 2; pass++) {
+      let limiter = measured.limiter;
+      let note;
+      for (let pass = 0; pass < 4; pass++) {
         const deltaDb = o.target - measured.integratedLufs;
-        const peakNow = measured.truePeakDb ?? measured.peakDb;
-        const headroomDb = peakNow !== null ? ceiling - peakNow : deltaDb;
-        if (deltaDb > headroomDb) peakLimited = true;
-        const applyDb = Math.min(deltaDb, headroomDb);
+        let applyDb = deltaDb;
+        if (applied + applyDb > most) {
+          applyDb = most - applied;
+          peakLimited = true;
+        }
+        if (mayLimit && applied + applyDb > room0 + 0.05 && limiter !== ceiling) {
+          await one({ type: "set_composition", patch: { audioLimit: ceiling } });
+          limiter = ceiling;
+        }
         if (Math.abs(applyDb) < 0.15) break;
         const scale = Math.pow(10, applyDb / 20);
         const desiredMaster = measured.audioGain * scale;
@@ -596,11 +625,18 @@
           if (measured.audioGain < 4) await one({ type: "set_composition", patch: { audioGain: 4 } });
           await scaleAudibleClips(desiredMaster / 4);
         }
+        applied += applyDb;
         measured = await measureMix(o);
-        if (measured.integratedLufs === null || deltaDb > headroomDb) break;
+        if (measured.integratedLufs === null) break;
         if (Math.abs(measured.integratedLufs - o.target) <= 0.3) break;
+        if (peakLimited) break;
       }
-      return { ...measured, adjusted: true, peakLimited };
+      if (peakLimited) {
+        note = mayLimit
+          ? `The target needs more than ${LIMIT_MAX_DB} dB of limiting past the peaks; stopped at ${measured.integratedLufs} LUFS. Lower the loudest moments (clip gain) or ask for a lower target.`
+          : `Peaks reach the ${ceiling} dBTP ceiling at ${measured.integratedLufs} LUFS (limit: false keeps the limiter off).`;
+      }
+      return { ...measured, adjusted: true, peakLimited, limiter, ...(note ? { note } : {}) };
     };
 
     const reframe = async (id) => {
@@ -880,7 +916,15 @@
       const peakDb = mix.truePeakDb ?? mix.peakDb;
       const target = rubric.loudnessLufs;
       if (deliveryLufs !== null && Math.abs(deliveryLufs - target) > rubric.loudnessTolerance) {
-        add("loudness", `Mix plays at ${deliveryLufs} LUFS; delivery wants ${target}. Run pm.audio.mixLoudness({ target: ${target} }).`, null, null, deliveryLufs, target);
+        // What mixLoudness can reach: the peaks' headroom to the ceiling plus
+        // the limiting it may add (none is needed to turn a mix down).
+        const reach = peakDb !== null && deliveryLufs < target
+          ? Math.round((deliveryLufs + (rubric.peakDb - peakDb) + LIMIT_MAX_DB) * 10) / 10
+          : target;
+        add("loudness", reach >= target - rubric.loudnessTolerance
+          ? `Mix plays at ${deliveryLufs} LUFS; delivery wants ${target}. Run pm.audio.mixLoudness({ target: ${target} })${peakDb !== null && deliveryLufs < target && target - deliveryLufs > rubric.peakDb - peakDb ? " (its master limiter holds the peaks)" : ""}.`
+          : `Mix plays at ${deliveryLufs} LUFS; delivery wants ${target}, but its peaks allow about ${reach} LUFS even with the master limiter. Lower the loudest moments (clip gain), then run pm.audio.mixLoudness({ target: ${target} }).`,
+          null, null, deliveryLufs, target);
       }
       if (peakDb !== null && peakDb > rubric.peakDb) {
         add("clipping", `True peak reaches ${peakDb} dBTP (limit ${rubric.peakDb} dBTP).`, null, null, peakDb, rubric.peakDb);
@@ -987,6 +1031,7 @@
       review: (o) => review(o ?? {}),
       help: (topic) => HELP[topic ?? "overview"] ?? fail(`No help topic "${topic}". Topics: ${Object.keys(HELP).filter((t) => !t.startsWith("effect:")).join(", ")}, effect:<id>.`),
       state: stateApi,
+      result: resultApi,
       ids: {
         // Layer ids are the project's: a layer of another composition is a
         // real id (compositions.with works in it). This handle's
@@ -1387,7 +1432,41 @@
           return { asset: needId(r.assetId, "pm.media.add"), layer: r.layerId ?? null };
         },
         probe: async (s) => probe(await parallel("probe_media", source(s))),
-        waveform: async (s, o) => wave(await parallel("media_waveform", { ...source(s), image: false, ...(o ?? {}) })),
+        waveform: async (s, o) => {
+          // The measurement's limits (api.d.ts WaveformOptions): out-of-range values clamp, and the result says so.
+          const opts = { ...(o ?? {}) };
+          const clamped = [];
+          const clamp = (key, lo, hi) => {
+            const v = opts[key];
+            if (v === undefined) return;
+            if (typeof v !== "number" || !Number.isFinite(v)) fail(`pm.media.waveform: ${key} must be a number, got ${JSON.stringify(v)}.`);
+            const c = Math.min(hi, Math.max(lo, v));
+            if (c !== v) clamped.push(`${key} ${v} → ${c} (limits ${lo} to ${hi})`);
+            opts[key] = c;
+          };
+          clamp("minSilence", 0.05, 10);
+          clamp("silenceThresholdDb", -90, -10);
+          const w = wave(await parallel("media_waveform", { ...source(s), image: false, ...opts }));
+          return clamped.length ? { ...w, clamped } : w;
+        },
+        words: async (s, o = {}) => {
+          if (o.dialogue) {
+            const args = source(s);
+            if (!args.assetId) fail("pm.media.words(source, { dialogue: true }) reads a media asset: pass the clip's asset (layer.asset).");
+            const d = await settled("transcribe_media", { assetId: args.assetId, perceive: "dialogue" });
+            return (d.words ?? []).map(tuple).filter(([, a, b]) => (o.start === undefined || b > o.start) && (o.end === undefined || a < o.end));
+          }
+          const out = [];
+          let cursor;
+          for (;;) {
+            const r = await settled("transcribe_media", { ...source(s), format: "words", ...(o.start !== undefined ? { start: o.start } : {}), ...(o.end !== undefined ? { end: o.end } : {}), ...(cursor !== undefined ? { cursor } : {}) });
+            if (r.status && r.status !== "done" && !r.segments) fail(r.message ?? `Transcription did not finish: ${JSON.stringify(r).slice(0, 300)}`);
+            for (const g of r.segments ?? []) for (const w of g.words ?? []) out.push(tuple(w));
+            if (r.nextCursor == null) break;
+            cursor = r.nextCursor;
+          }
+          return out;
+        },
         transcribe: async (s, o) => {
           const segments = [];
           let cursor;
@@ -1396,7 +1475,7 @@
             const r = await settled("transcribe_media", { ...source(s), format: "words", ...(o ?? {}), ...(cursor !== undefined ? { cursor } : {}) });
             if (r.status && r.status !== "done" && !r.segments) fail(r.message ?? `Transcription did not finish: ${JSON.stringify(r).slice(0, 300)}`);
             language = r.language ?? language;
-            segments.push(...(r.segments ?? []).map((g) => ({ start: g.start, end: g.end, text: g.text, words: words([g]) })));
+            segments.push(...(r.segments ?? []).map((g) => ({ start: ms(g.start), end: ms(g.end), text: g.text, words: words([g]) })));
             if (r.nextCursor == null) break;
             cursor = r.nextCursor;
           }
@@ -1532,7 +1611,7 @@
     "captions.edit": ["layer:layer"], "captions.exportText": ["layer:layer"],
     "media.understand": ["assets:medias?"], "media.shots": ["asset:media"], "media.rename": ["asset:media"],
     "media.replace": ["asset:media"], "media.remove": ["assets:mediaList"],
-    "media.probe": ["source:source"], "media.waveform": ["source:source"], "media.transcribe": ["source:source"], "media.query": ["source:source"],
+    "media.probe": ["source:source"], "media.waveform": ["source:source"], "media.words": ["source:source"], "media.transcribe": ["source:source"], "media.query": ["source:source"],
     "audio.bed": ["music:media"], "audio.duck": ["music:layer"], "audio.set": ["clips:layers"], "audio.loudness": ["source:source"],
     "audio.mixLoudness": [{ options: { composition: "composition" } }],
     "look.sheet": ["of:sourceOrComposition"], "look.source": ["of:source"],

@@ -12,7 +12,7 @@ use std::{
 
 mod hold;
 mod script;
-pub(crate) use script::{FrameStore, SHOW as SCRIPT_SHOW, STATE as SCRIPT_STATE};
+pub(crate) use script::{FrameStore, RESULT as SCRIPT_RESULT, SHOW as SCRIPT_SHOW, STATE as SCRIPT_STATE};
 #[path = "aero_tools.rs"]
 pub mod aero_tools;
 use hold::PendingHold;
@@ -158,6 +158,9 @@ pub struct McpSession {
     /// Per-session bounded scratchpad (`pm.state`), persists across scripts
     /// in one session and clears when the session ends.
     pub(crate) script_state: std::collections::BTreeMap<String, Value>,
+    /// The last script's returned value as JSON when it was too big to hand
+    /// back whole (`pm.result.last()` / `pm.result.page(n)` read it).
+    pub(crate) script_overflow: Option<String>,
     /// The running script's starting focus, restored when it rolls back.
     pub(crate) script_focus: Option<script::FocusMark>,
     /// The open composition (id, name) at this session's last read: a read
@@ -246,6 +249,7 @@ impl McpSession {
             script_shown: Vec::new(),
             script_frames: Arc::new(Mutex::new(FrameStore::default())),
             script_state: std::collections::BTreeMap::new(),
+            script_overflow: None,
             script_focus: None,
             seen_comp: None,
         }
@@ -730,6 +734,14 @@ impl McpSession {
             ));
         }
         if PANEL_TOOLS.contains(&name) {
+            // A host without a window (headless) still lists the commands a
+            // script can run, saying the menu and key commands need one.
+            if name == "list_commands" && host.surfaces.is_none() {
+                catalog::validate(name, args)?;
+                return Ok(script::headless_commands(
+                    args["query"].as_str().unwrap_or_default(),
+                ));
+            }
             // As with the Store reads, a host without the capability says so
             // before arguments are parsed.
             if host.surfaces.is_none() {
@@ -2014,6 +2026,7 @@ impl McpSession {
         let steer_epoch = project.as_deref().map_or(0, crate::coedit::steer_epoch);
         self.panel_lease = Some(crate::panel_lease::Lease::new());
         self.script_state.clear();
+        self.script_overflow = None;
         self.active = Some(Active {
             project,
             document,
@@ -2051,6 +2064,7 @@ impl McpSession {
         }
         self.panel_lease = None;
         self.script_state.clear();
+        self.script_overflow = None;
         let Some(mut session) = self.active.take() else {
             return Ok(json!({"changed":false}));
         };

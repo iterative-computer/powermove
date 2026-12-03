@@ -242,6 +242,8 @@ pub struct Mixer {
     taps: Vec<Tap>,
     master_tap: Tap,
     master_gain: f32,
+    /// The master limiter's gain between renders (`MixGraph::limit`).
+    limiter: crate::limiter::Limiter,
     // Scratch.
     gains: Vec<f32>,
     locals: Vec<f64>,
@@ -860,6 +862,7 @@ impl Mixer {
             voices: vec![],
             taps: vec![],
             master_gain: graph.master as f32,
+            limiter: crate::limiter::Limiter::default(),
             gains: vec![],
             locals: vec![],
             positions: vec![],
@@ -1750,6 +1753,13 @@ impl Mixer {
             std::mem::swap(&mut self.strips, &mut self.glide_strips);
             self.render_glides(start, frames, out, options, &mut report);
             std::mem::swap(&mut self.strips, &mut self.glide_strips);
+        }
+        // The limiter is the mix's last stage; a starved render is retried,
+        // so only a complete one moves its gain on.
+        if let Some(ceiling) = self.graph.limit {
+            let commit = report.waiting_voices.is_empty();
+            self.limiter
+                .apply(start, frames, out, ceiling, self.format.sample_rate, commit);
         }
         // A starved render is retried (playback) or not heard as rendered:
         // the meters take only complete renders, once each.

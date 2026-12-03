@@ -45,6 +45,10 @@ pub struct CompPatch {
     pub color_depth: Option<u32>,
     /// Master gain, 0–4.
     pub audio_gain: Option<f64>,
+    /// The master limiter's true-peak ceiling in dBFS (`audioLimit`,
+    /// −24–0): the mix's last stage holds peaks under it, so a loudness
+    /// target is reachable. `Some(None)` turns it off.
+    pub audio_limit: Option<Option<f64>>,
     /// HDR working light (`color.mode`). Turning it on moves the project to
     /// 32-bit float, where BT.2020 colours survive Rec.709 working primaries.
     pub hdr: Option<bool>,
@@ -473,6 +477,14 @@ fn set_composition(cx: &mut Cx<'_>, p: &CompPatch) -> Result<(), CommandError> {
             at("audioGain"),
             n(values::clamp(values::finite(g, "audio gain")?, 0.0, 4.0)),
         )?;
+    }
+    match p.audio_limit {
+        Some(Some(db)) => cx.set(
+            at("audioLimit"),
+            n(values::clamp(values::finite(db, "audio limit")?, -24.0, 0.0)),
+        )?,
+        Some(None) if cx.lookup(&at("audioLimit")).is_some() => cx.remove(at("audioLimit"))?,
+        _ => {}
     }
     if let Some((start, end)) = p.work_area {
         let dur = cx.duration(None);

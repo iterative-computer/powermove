@@ -947,6 +947,7 @@ impl Playback {
             voices: vec![],
             strips: vec![],
             master: 1.0,
+            limit: None,
             problems: vec![],
         });
         let mut mixer = Mixer::new(

@@ -54,6 +54,14 @@ declare namespace pm {
     function clear(): void;
   }
 
+  /** A script returns at most 16 KB with its logs. A bigger value comes back as an outline (each part's size) with its first page, and is kept until a later one overflows: read it here from the next script. Keep what you need small (pm.media.words, pm.state) rather than returning whole reads. */
+  namespace result {
+    /** The last oversized returned value, whole: slice it and return only what you need (undefined when none overflowed in this session). */
+    function last<T extends Json = Json>(): T | undefined;
+    /** Page `n` (from 1; pages are 12 KB) of the last oversized value as JSON text. */
+    function page(n?: number): string;
+  }
+
   /** Check ids read outside the script (a tool result, the person's message): each must exist now. */
   namespace ids {
     /** A layer of any composition in the project (ids are project-wide); act on one in another composition through pm.compositions.with. */
@@ -262,7 +270,7 @@ declare namespace pm {
 
   // #topic media
   namespace media {
-    /** Everything about footage in one call, per asset (all of them when none given): duration, size, rate, orientation, colour encoding (log or HDR included), loudness and silences, a word-timed transcript, shots with a frame each, and thumbnails. Runs in parallel; a second call on the same files answers at once. */
+    /** Everything about footage in one call, per asset (all of them when none given): duration, size, rate, orientation, colour encoding (log or HDR included), loudness and silences, a word-timed transcript, shots with a frame each, and thumbnails. Runs in parallel; a second call on the same files answers at once. A long transcript with dialogue can pass the 16 KB a script returns: return the parts you need, or pm.media.words for compact words (pm.result reads an oversized return). */
     function understand(assets?: MediaId | readonly MediaId[], options?: { transcript?: boolean; shots?: boolean; dialogue?: boolean }): Promise<Understanding[]>;
     /** The project's media with ids, kind, duration, status and where each is used. */
     function list(): Promise<MediaAsset[]>;
@@ -271,7 +279,9 @@ declare namespace pm {
     /** Container, bitrate, codecs, size, rate, alpha, audio channels. Runs in parallel with other reads. */
     function probe(source: MediaSource): Promise<MediaProbe>;
     /** Silent ranges, integrated loudness (LUFS), loudness range, peak and clipping. Runs in parallel with other reads. */
-    function waveform(source: MediaSource, options?: { start?: Seconds; end?: Seconds; silenceThresholdDb?: number; minSilence?: Seconds }): Promise<Waveform>;
+    function waveform(source: MediaSource, options?: WaveformOptions): Promise<Waveform>;
+    /** The transcript's words as compact `[text, start, end]` tuples (times to the millisecond; a clip's in composition seconds): about 25 bytes a word, small enough to return whole or keep in pm.state. `dialogue: true` reads the asset's dialogue words instead (the transcript's plus those recovered from its holes; source seconds). start/end narrow it. */
+    function words(source: MediaSource, options?: { start?: Seconds; end?: Seconds; dialogue?: boolean }): Promise<WordTuple[]>;
     /** Transcribe speech on this Mac (words with times). For a clip, times are composition seconds. Runs in parallel with other reads. */
     function transcribe(source: MediaSource, options?: { start?: Seconds; end?: Seconds; language?: string }): Promise<Transcript>;
     /** Lines of a file's or clip's transcript that match text or a pattern, with `context` lines around each (default 1). */
@@ -301,7 +311,7 @@ declare namespace pm {
     function set(clips: LayerId | readonly LayerId[], options: { gain?: number; fadeIn?: Seconds; fadeOut?: Seconds }): Promise<void>;
     /** Lower music under speech: its gain dips `depth` dB (default 8) while anyone speaks, with `attack`/`release` ramps in seconds (default 0.25 / 0.6). Re-running replaces earlier duck keys instead of failing. */
     function duck(music: LayerId, options?: { depth?: number; attack?: Seconds; release?: Seconds }): Promise<{ dips: number }>;
-    /** Measure the composition's rendered audio mix (BS.1770 integrated LUFS, 4× oversampled true peak dBTP, LRA LU). When `target` (LUFS) is given, adjusts master (and clip gains if needed) respecting `maxTruePeakDb` (default −1 dBTP) and re-measures. */
+    /** Measure the composition's rendered audio mix (BS.1770 integrated LUFS, 4× oversampled true peak dBTP, LRA LU). When `target` (LUFS) is given, adjusts master (and clip gains if needed) and re-measures; when the peaks would pass `maxTruePeakDb` (default −1 dBTP) first, it turns on the composition's master limiter at that ceiling (`limiter` in the result; at most 9 dB of limiting, else `peakLimited` with a note). Speech reaches −16 LUFS this way. */
     function mixLoudness(options?: MixLoudnessOptions): Promise<MixLoudness>;
     /** Loudness (LUFS), range, peak and clipping of a clip or asset (same as pm.media.waveform). */
     function loudness(source: MediaSource): Promise<Waveform>;
@@ -350,7 +360,7 @@ declare namespace pm {
 
   // #topic commands
   namespace commands {
-    /** Every menu, palette and key command in this window, optionally those matching text. */
+    /** Every menu, palette and key command in this window, optionally those matching text. A host with no window (headless) lists only the commands pm.commands.run can run, with a note. */
     function list(query?: string): Promise<AppCommand[]>;
     /** Run an allowlisted safe command inside a script (work area, precompose, footage interpret, CDL import/export). History commands (`undo`/`redo`) are forbidden in scripts because they break Undo squashing.
      * Transport commands are private: the user's playhead and playback never move. `transport.seek` sets only this session's evaluation time (`{ran: true, scope: "agent", time}`); `transport.play`, `transport.pause` and `transport.loop` answer `{ran: false, scope: "agent"}`. Look at other times with `pm.look.frames(times)`. */
@@ -438,9 +448,9 @@ interface Finding { kind: "flash-frame" | "blank" | "offline-media" | "past-medi
 /** `transport.*` act on this session's private evaluation time only, never the user's playhead or playback. */
 type ScriptCommandId = "transport.play" | "transport.pause" | "transport.seek" | "transport.loop" | "workArea.set" | "precompose.selection" | "composition.new" | "footage.interpret" | "color.importCdlFile" | "color.exportCdlFile";
 /** Options for measuring (and optionally normalizing) the rendered composition audio mix. */
-interface MixLoudnessOptions { composition?: CompositionId; start?: Seconds; end?: Seconds; /** Target integrated loudness in LUFS (e.g. -16): adjusts master/clip gains and re-measures. */ target?: number; /** True-peak ceiling in dBTP when normalizing to `target` (default -1). */ maxTruePeakDb?: number }
+interface MixLoudnessOptions { composition?: CompositionId; start?: Seconds; end?: Seconds; /** Target integrated loudness in LUFS (e.g. -16): adjusts master/clip gains and re-measures. */ target?: number; /** True-peak ceiling in dBTP when normalizing to `target` (default -1). */ maxTruePeakDb?: number; /** false keeps the master limiter off: the gain then stops where the peaks reach the ceiling. */ limit?: boolean }
 /** BS.1770-4 rendered composition mix loudness: integrated LUFS, 4× true peak (dBTP), loudness range (LRA), sample peak and clipping. */
-interface MixLoudness { integratedLufs: number | null; truePeakDb: number | null; loudnessRangeLu: number | null; peakDb: number | null; clipping: boolean; audioGain: number; adjusted?: boolean; peakLimited?: boolean }
+interface MixLoudness { integratedLufs: number | null; truePeakDb: number | null; loudnessRangeLu: number | null; peakDb: number | null; clipping: boolean; audioGain: number; /** The master limiter's true-peak ceiling (dBTP) when it is on (set_composition audioLimit; null turns it off). */ limiter: number | null; adjusted?: boolean; /** The target was out of reach: `note` says why and what to do. */ peakLimited?: boolean; note?: string | null }
 /** What pm.review found. ok is true when nothing needs fixing. */
 interface Review {
   ok: boolean;
@@ -475,7 +485,7 @@ interface ProjectCheck {
 interface ProjectMemory { [section: string]: Json }
 interface Composition { id: CompositionId; name: string; width: number; height: number; fps: number; duration: Seconds; open: boolean }
 interface CompositionOptions { id?: string; name?: string; width?: number; height?: number; fps?: number; duration?: Seconds; background?: Color }
-interface CompositionPatch { name?: string; width?: number; height?: number; fps?: number; duration?: Seconds; background?: Color; workArea?: [Seconds, Seconds]; audioGain?: number; colorDepth?: 8 | 16 | 32; shutter?: number }
+interface CompositionPatch { name?: string; width?: number; height?: number; fps?: number; duration?: Seconds; background?: Color; workArea?: [Seconds, Seconds]; audioGain?: number; /** The master limiter's true-peak ceiling in dBTP (−24 to 0), the mix's last stage; null turns it off. */ audioLimit?: number | null; colorDepth?: 8 | 16 | 32; shutter?: number }
 interface LayerFilter { type?: LayerType | readonly LayerType[]; name?: string | RegExp; at?: Seconds; group?: LayerId }
 /** One layer as the timeline shows it. Times are composition seconds. */
 interface Layer {
@@ -601,7 +611,18 @@ type MediaSource = { asset: MediaId } | { clip: LayerId } | MediaId | LayerId | 
 interface ImportResult { asset: MediaId; layer: LayerId | null }
 interface MediaProbe { duration: Seconds; container: string; bitrateKbps: number | null; video: { codec: string; width: number; height: number; fps: number; alpha: boolean } | null; audio: { codec: string; channels: number; sampleRate: number } | null; raw: JsonObject }
 /** Silent ranges (a clip's in composition seconds), BS.1770 integrated loudness (LUFS) and loudness range (LU) of the window (after the clip's gain), the peak in dBFS and whether it clips. */
-interface Waveform { silences: [Seconds, Seconds][]; integratedLufs: number | null; loudnessRangeLu: number | null; peakDb: number | null; clipping: boolean; raw: JsonObject }
+interface Waveform { silences: [Seconds, Seconds][]; integratedLufs: number | null; loudnessRangeLu: number | null; peakDb: number | null; clipping: boolean; raw: JsonObject; /** Options outside their limits, clamped: "minSilence 0.03 → 0.05 (limits 0.05 to 10)". */ clamped?: string[] }
+/** Options of a waveform read. Values outside a limit are clamped (the result's `clamped` says so); a window under 0.05 s is refused. */
+interface WaveformOptions {
+  /** Window start and end (a clip's in composition seconds, an asset's in source seconds); default the whole clip or file. The window must be at least 0.05 s. */
+  start?: Seconds; end?: Seconds;
+  /** Level (dBFS) under which sound counts as silence: −90 to −10, default −40. */
+  silenceThresholdDb?: number;
+  /** Shortest silence reported, in seconds: 0.05 to 10, default 0.4. For gaps between words read the transcript, or pm.review().joins. */
+  minSilence?: Seconds;
+}
+/** A word as `[text, start, end]`. */
+type WordTuple = [string, Seconds, Seconds];
 interface Transcript { text: string; words: Word[]; segments: { start: Seconds; end: Seconds; text: string; words: Word[] }[]; language: string | null }
 interface Marker { time: Seconds; name: string }
 interface ExportResult { status: string; path: string | null; [key: string]: Json }

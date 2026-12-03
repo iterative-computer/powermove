@@ -532,6 +532,10 @@ pub fn run<E: EngineHook + ?Sized>(engine: &E, r: &MediaRequest) -> Result<ToolO
             "audioGain": round(measured.master_gain, 4),
             "loudness": loudness,
         });
+        // The master limiter's ceiling (dBTP) when it is on.
+        if let Some(limit) = r.snapshot.project["audioLimit"].as_f64() {
+            result["audioLimit"] = json!(limit);
+        }
         if !measured.errors.is_empty() {
             result["errors"] = json!(
                 measured

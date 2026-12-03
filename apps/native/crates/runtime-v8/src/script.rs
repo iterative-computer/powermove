@@ -19,6 +19,8 @@ use std::{
 const MIB: usize = 1024 * 1024;
 /// What a terminating isolate may still allocate while it unwinds.
 const GRACE: usize = 8 * MIB;
+/// The most of an oversized returned value kept for the host to page.
+pub const OVERFLOW_MAX: usize = 8 * MIB;
 
 #[derive(Debug, Clone)]
 pub struct ScriptLimits {
@@ -315,6 +317,10 @@ pub fn call_op_and_label(tool: &str, args: &Value) -> (String, String) {
             let sub = args["op"].as_str().unwrap_or("state");
             (format!("script.state.{sub}"), format!("Session state ({sub})"))
         }
+        "script.result" => {
+            let sub = args["op"].as_str().unwrap_or("last");
+            (format!("script.result.{sub}"), format!("Last result ({sub})"))
+        }
         _ => (tool.into(), tool.replace('_', " ")),
     }
 }
@@ -328,6 +334,10 @@ pub struct ScriptRun {
     pub logs: Vec<String>,
     /// Output past the limit was dropped.
     pub truncated: bool,
+    /// The whole returned value as JSON when it did not fit the output
+    /// limit (up to [`OVERFLOW_MAX`] bytes): `value` is then none, so the
+    /// host can page or summarise it instead of handing back cut JSON.
+    pub overflow: Option<String>,
     /// Every tool call the script made, in order, and whether it succeeded.
     pub calls: Vec<(String, bool)>,
     /// Structured per-call trace in execution order (no raw media bytes).
@@ -960,8 +970,13 @@ fn evaluate(
     let mut state = state.lock().unwrap();
     let room = output_bytes.saturating_sub(state.used_output);
     if json.len() > room {
-        state.run.truncated = true;
-        return Ok(Some(cut(&json, room).to_owned()));
+        // Kept whole for the host to page: cut JSON is unreadable.
+        state.run.overflow = Some(if json.len() > OVERFLOW_MAX {
+            cut(&json, OVERFLOW_MAX).to_owned()
+        } else {
+            json
+        });
+        return Ok(None);
     }
     Ok(Some(json))
 }
@@ -1386,7 +1401,25 @@ mod tests {
         );
         let logged: usize = run.logs.iter().map(|l| l.len() + 1).sum::<usize>();
         assert!(logged < 100 + 30, "{logged}");
-        assert!(run.value.unwrap().len() <= 100);
+        // The value past the limit is kept whole for the host to page.
+        assert_eq!(run.value, None);
+        assert_eq!(run.overflow.as_deref().map(str::len), Some(502));
+    }
+
+    #[test]
+    fn a_value_past_the_limit_is_kept_whole_not_cut() {
+        let limits = ScriptLimits {
+            output_bytes: 100,
+            ..Default::default()
+        };
+        let (run, _) = go("return { words: Array(50).fill(['um', 1.25, 1.5]) };", &limits);
+        assert!(!run.truncated, "no log was cut");
+        assert_eq!(run.value, None);
+        let whole: serde_json::Value = serde_json::from_str(run.overflow.as_deref().unwrap()).unwrap();
+        assert_eq!(whole["words"].as_array().unwrap().len(), 50);
+        let (run, _) = go("return 'short'", &limits);
+        assert_eq!(run.value.as_deref(), Some(r#""short""#));
+        assert_eq!(run.overflow, None);
     }
 
     #[test]

@@ -11,6 +11,7 @@
 //! * [`mixer`]: voices → strips → master in f32 at `audioSampleRate`, a
 //!   pure function of the sample range.
 //! * [`layout`]: channel layouts and down-mix matrices.
+//! * [`limiter`]: the opt-in master peak limiter (`audioLimit`).
 //! * [`offline`]: export render, PCM 24-bit and 32-bit float, 16-bit with
 //!   TPDF dither, a streaming WAV/RF64 writer.
 //! * [`meter`], [`waveform`]: level taps and waveform data.
@@ -30,6 +31,7 @@ pub mod error;
 pub mod graph;
 pub mod kernel;
 pub mod layout;
+pub mod limiter;
 pub mod loudness;
 pub mod meter;
 pub mod mixer;

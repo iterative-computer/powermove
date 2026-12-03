@@ -13,6 +13,10 @@ const SCRIPT_WAIT: Duration = Duration::from_secs(5);
 pub const SHOW: &str = "script.show";
 /// The pseudo-call `pm.state` makes: small per-session scratchpad.
 pub const STATE: &str = "script.state";
+/// The pseudo-call `pm.result` makes: the last oversized returned value.
+pub const RESULT: &str = "script.result";
+/// One page of an oversized returned value, leaving room for logs.
+const RESULT_PAGE_BYTES: usize = 12 * 1024;
 /// The most images one script hands back with its result.
 const SHOWN_MAX: usize = 16;
 /// Byte and entry caps for `pm.state`.
@@ -47,6 +51,43 @@ pub const SCRIPT_ALLOWED_COMMANDS: &[&str] = &[
     "color.importCdlFile",
     "color.exportCdlFile",
 ];
+
+/// What each script-runnable command does, for a host with no window.
+const SCRIPT_COMMAND_LABELS: &[(&str, &str, &str)] = &[
+    ("transport.play", "Play (this session's evaluation time only)", "Transport"),
+    ("transport.pause", "Pause (this session's evaluation time only)", "Transport"),
+    ("transport.seek", "Seek this session's evaluation time", "Transport"),
+    ("transport.loop", "Loop (this session's evaluation time only)", "Transport"),
+    ("workArea.set", "Set Work Area", "Composition"),
+    ("precompose.selection", "Pre-compose Selection", "Layer"),
+    ("composition.new", "New Composition", "Composition"),
+    ("footage.interpret", "Interpret Footage", "File"),
+    ("color.importCdlFile", "Import CDL", "Color"),
+    ("color.exportCdlFile", "Export CDL", "Color"),
+];
+
+/// `list_commands` on a host with no window: the commands a script runs
+/// (pm.commands.run), in the shape the window's list has.
+pub(crate) fn headless_commands(query: &str) -> Value {
+    let q = query.to_lowercase();
+    let commands: Vec<Value> = SCRIPT_ALLOWED_COMMANDS
+        .iter()
+        .filter_map(|id| SCRIPT_COMMAND_LABELS.iter().find(|(c, ..)| c == id))
+        .filter(|(id, label, menu)| {
+            q.is_empty()
+                || [id, label, menu]
+                    .iter()
+                    .any(|t| t.to_lowercase().contains(&q))
+        })
+        .map(|(id, label, menu)| {
+            json!({"command": id, "label": label, "menu": menu, "keys": [], "enabled": true, "args": []})
+        })
+        .collect();
+    json!({
+        "commands": commands,
+        "note": "This host has no window, so only the commands a script runs (pm.commands.run) are listed; menu and key commands need the app's window. Saving is save_project; edits are pm functions.",
+    })
+}
 
 /// Host-side image store behind opaque frame ids (`frame-1`, …) so raw image
 /// bytes never enter the V8 heap.
@@ -300,6 +341,36 @@ impl McpSession {
         }
     }
 
+    /// `pm.result`: the last script's returned value that was too big to
+    /// hand back whole, parsed (`last`) or as text pages (`page`).
+    pub(crate) fn script_result_call(&mut self, args: &Value) -> Result<Value> {
+        let Some(whole) = &self.script_overflow else {
+            return match args["op"].as_str() {
+                Some("last") => Ok(json!({"value": null})),
+                _ => Err(Error::invalid(
+                    "No earlier script in this session returned more than fits, so there are no pages to read.",
+                )),
+            };
+        };
+        match args["op"].as_str() {
+            Some("last") => Ok(json!({
+                "value": serde_json::from_str::<Value>(whole).unwrap_or_else(|_| json!(whole)),
+            })),
+            Some("page") => {
+                let pages = result_pages(whole);
+                let n = args["page"].as_u64().unwrap_or(1).max(1) as usize;
+                let Some(&(from, to)) = pages.get(n - 1) else {
+                    return Err(Error::invalid(format!(
+                        "pm.result.page({n}): the last result has {} page(s).",
+                        pages.len()
+                    )));
+                };
+                Ok(json!({"page": n, "pages": pages.len(), "text": &whole[from..to]}))
+            }
+            _ => Err(Error::invalid("Unknown pm.result operation.")),
+        }
+    }
+
     /// The script's result as MCP content: its text, then the images it
     /// showed.
     pub(crate) fn with_shown(&mut self, result: &Value) -> Vec<Value> {
@@ -342,6 +413,9 @@ impl McpSession {
         }
         if name == STATE {
             return self.script_state_call(args).map(Ok);
+        }
+        if name == RESULT {
+            return self.script_result_call(args).map(Ok);
         }
         check_script_command(name, args)?;
         self.wait_for_pause()?;
@@ -705,7 +779,8 @@ impl McpSession {
 
     /// Makes everything the script changed one Undo step (or rolls it back
     /// atomically on failure unless `keepPartial: true`), and reports.
-    pub(crate) fn settle_script(&mut self, script: Script, run: ScriptRun) -> Result<Value> {
+    pub(crate) fn settle_script(&mut self, script: Script, mut run: ScriptRun) -> Result<Value> {
+        let overflow = run.overflow.take();
         // Nothing the script asked for lands after it: a write still held
         // is dropped now.
         self.script_deadline = Some(Instant::now());
@@ -771,6 +846,10 @@ impl McpSession {
             grouping,
             &script.label,
         );
+        if let Some(whole) = overflow {
+            result["value"] = overflow_page(&whole);
+            self.script_overflow = Some(whole);
+        }
         result["typeCheckMs"] = json!(script.checked_ms);
         // The person opened another composition since the last read, or
         // while the script ran: the result says so, once.
@@ -913,6 +992,76 @@ pub(crate) fn script_value_with_frames(value: Value, frames: &Arc<Mutex<FrameSto
         data["__images"] = json!(images);
     }
     data
+}
+
+/// Byte ranges of an oversized value's pages, each ending on a char boundary.
+fn result_pages(whole: &str) -> Vec<(usize, usize)> {
+    let mut pages = vec![];
+    let mut from = 0;
+    while from < whole.len() {
+        let mut to = (from + RESULT_PAGE_BYTES).min(whole.len());
+        while !whole.is_char_boundary(to) {
+            to -= 1;
+        }
+        pages.push((from, to));
+        from = to;
+    }
+    pages
+}
+
+/// What a script gets back in place of a value too big to return: its size,
+/// an outline of its shape with each part's size, the first page, and how to
+/// read the rest from the next script.
+fn overflow_page(whole: &str) -> Value {
+    let pages = result_pages(whole);
+    let first = pages.first().map_or("", |&(a, b)| &whole[a..b]);
+    let parsed = serde_json::from_str::<Value>(whole).ok();
+    let kb = |n: usize| format!("{:.1} KB", n as f64 / 1024.);
+    json!({
+        "overflow": format!(
+            "The returned value is {}, more than a script can return ({} with its logs). Its outline is below with page 1 of {}. In the next script, `pm.result.last()` gives the whole value back to slice (return only what you need), or `return pm.result.page(2)` reads the next page.",
+            kb(whole.len()),
+            kb(pm_runtime_v8::ScriptLimits::default().output_bytes),
+            pages.len()
+        ),
+        "bytes": whole.len(),
+        "pages": pages.len(),
+        "outline": parsed.as_ref().map(|v| outline(v, 0)),
+        "page1": first,
+    })
+}
+
+/// A value's shape to two levels: keys and lengths with each sizeable part's
+/// size, never the data.
+fn outline(value: &Value, depth: usize) -> Value {
+    let size = |v: &Value| v.to_string().len();
+    let label = |v: &Value| -> Value {
+        let n = size(v);
+        match v {
+            Value::Array(a) => json!(format!("array of {} ({:.1} KB)", a.len(), n as f64 / 1024.)),
+            Value::Object(o) if depth >= 1 => json!(format!("object of {} keys ({:.1} KB)", o.len(), n as f64 / 1024.)),
+            Value::String(s) if s.len() > 80 => json!(format!("text ({:.1} KB)", n as f64 / 1024.)),
+            _ => v.clone(),
+        }
+    };
+    match value {
+        Value::Object(o) => Value::Object(
+            o.iter()
+                .map(|(k, v)| {
+                    let shown = match v {
+                        Value::Object(_) if depth == 0 => outline(v, depth + 1),
+                        _ => label(v),
+                    };
+                    (k.clone(), shown)
+                })
+                .collect(),
+        ),
+        Value::Array(a) if depth == 0 => json!({
+            "array": a.len(),
+            "first": a.first().map(|v| outline(v, depth + 1)),
+        }),
+        _ => label(value),
+    }
 }
 
 fn trace_json(trace: &[pm_runtime_v8::ScriptCallRecord]) -> Vec<Value> {
@@ -2522,5 +2671,257 @@ mod tests {
                 .contains("No layer \"Lnowhere\" in any composition"),
             "{missing}"
         );
+    }
+
+    /// A returned value past the 16 KB a script returns comes back as an
+    /// outline with page 1, and the next script reads it whole or by page.
+    #[test]
+    fn an_oversized_return_comes_back_outlined_and_pages_from_the_next_script() {
+        let f = Fixture::new();
+        let mut session = f.session("project");
+        let big = session.call(
+            script::TOOL,
+            json!({"script":"return { name: 'IMG_6254', words: Array(3000).fill(['hello', 1.234, 1.5]) };"}),
+        );
+        assert_eq!(big["isError"], false, "{big}");
+        let out = result(&big);
+        let value = &out["value"];
+        assert!(value["overflow"].as_str().unwrap().contains("pm.result.last()"), "{value}");
+        assert!(value["pages"].as_u64().unwrap() >= 5, "{value}");
+        assert_eq!(value["outline"]["name"], "IMG_6254", "{value}");
+        assert!(value["outline"]["words"].as_str().unwrap().starts_with("array of 3000"), "{value}");
+        assert!(value["page1"].as_str().unwrap().len() <= RESULT_PAGE_BYTES);
+        assert!(out["truncated"].is_null(), "no log was cut: {out}");
+        let sliced = session.call(
+            script::TOOL,
+            json!({"script":"const v = pm.result.last<{ words: [string, number, number][] }>();\nreturn v?.words.length;"}),
+        );
+        assert_eq!(result(&sliced)["value"], 3000, "{sliced}");
+        let page = session.call(script::TOOL, json!({"script":"return pm.result.page(2);"}));
+        let text = result(&page)["value"].as_str().unwrap().to_owned();
+        assert!(text.contains("hello"), "{page}");
+        let past = session.call(script::TOOL, json!({"script":"return pm.result.page(99);"}));
+        assert_eq!(past["isError"], true, "{past}");
+        assert!(result(&past)["error"].as_str().unwrap().contains("page(s)"), "{past}");
+        // A small return keeps the last oversized value readable.
+        session.call(script::TOOL, json!({"script":"return 1;"}));
+        let again = session.call(
+            script::TOOL,
+            json!({"script":"return (pm.result.last() as { name: string }).name;"}),
+        );
+        assert_eq!(result(&again)["value"], "IMG_6254", "{again}");
+        // Ending the session clears it.
+        session.finish(true).unwrap();
+        let started = session.call(
+            "start_session",
+            json!({"prompt":"Next","access":"project","context":"project"}),
+        );
+        assert_eq!(started["isError"], false, "{started}");
+        let after = session.call(script::TOOL, json!({"script":"return pm.result.last() ?? null;"}));
+        assert_eq!(result(&after)["value"], Value::Null, "{after}");
+    }
+
+    /// The engine a test measures with: a speech recording at −19.3 LUFS whose
+    /// peaks reach −1 dBTP, mixed with the composition's own master gain and
+    /// limiter, as the app's mixer does (limiting costs 0.1 LU per dB held).
+    struct MeasuredEngine(Mutex<Vec<Value>>);
+    impl crate::EngineHook for MeasuredEngine {
+        fn capture(&self, _: &crate::CaptureRequest) -> Result<Value> {
+            Ok(json!({}))
+        }
+        fn resolve_media(
+            &self,
+            r: &crate::services::MediaRequest,
+        ) -> Result<crate::media_tools::MediaSource> {
+            Ok(crate::media_tools::MediaSource {
+                asset: r.asset.clone().unwrap_or_default(),
+                duration: Some(10.0),
+                proxy: false,
+                layer: None,
+            })
+        }
+        fn probe(
+            &self,
+            _: &crate::services::MediaRequest,
+            _: &crate::media_tools::MediaSource,
+        ) -> Result<crate::media_tools::Probe> {
+            Ok(crate::media_tools::Probe {
+                format: Some("mov".into()),
+                duration: Some(10.0),
+                start: 0.0,
+                bitrate_kbps: None,
+                video: vec![],
+                audio: vec![json!({"channels":2,"sampleRate":48000})],
+                other_streams: 0,
+            })
+        }
+        fn waveform(
+            &self,
+            r: &crate::media_tools::WaveformRequest,
+        ) -> Result<crate::media_tools::Waveform> {
+            self.0
+                .lock()
+                .unwrap()
+                .push(json!({"minSilence": r.min_silence, "thresholdDb": r.threshold_db}));
+            Ok(crate::media_tools::Waveform {
+                loudness: json!({"integratedLufs":-19.3,"peakDb":-1.0,"clipping":false}),
+                silences: vec![],
+                image: None,
+            })
+        }
+        fn mix_loudness(
+            &self,
+            r: &crate::media_tools::MixLoudnessRequest,
+        ) -> Result<crate::media_tools::MixLoudness> {
+            let comp = &r.request.snapshot.project;
+            let gain = comp["audioGain"].as_f64().unwrap_or(1.0);
+            let db = 20.0 * gain.log10();
+            let peak = -1.0 + db;
+            let held = comp["audioLimit"].as_f64().map_or(peak, |c| peak.min(c));
+            Ok(crate::media_tools::MixLoudness {
+                integrated_lufs: Some(-19.3 + db - 0.1 * (peak - held)),
+                loudness_range_lu: Some(6.0),
+                true_peak_db: Some(held),
+                sample_peak_db: Some(held),
+                clipping: false,
+                master_gain: gain,
+                errors: vec![],
+            })
+        }
+    }
+    struct Words;
+    impl crate::services::Speech for Words {
+        fn transcribe(&self, _: &crate::services::FrozenProject, args: &Value) -> Result<Value> {
+            Ok(if args["perceive"] == "dialogue" {
+                json!({"words": [["so", 0.2, 0.4], ["um", 1.0333333333, 1.4666666667]]})
+            } else if args["cursor"].is_null() {
+                json!({"status": "done", "nextCursor": 2, "segments": [{"start": 0.0, "end": 1.0, "text": "Hello there",
+                    "words": [["Hello", 0.1234567, 0.5], ["there", 0.55, 0.9876543]]}]})
+            } else {
+                json!({"status": "done", "nextCursor": null, "segments": [{"start": 1.0, "end": 2.0, "text": "friend",
+                    "words": [["friend", 1.1, 1.6666666]]}]})
+            })
+        }
+        fn captions(&self, _: &crate::services::FrozenProject, _: &Value, _: u32) -> Result<Value> {
+            Err(Error::invalid("no captions here"))
+        }
+    }
+    /// A project with one talking asset (`voice-1`) measured by
+    /// [`MeasuredEngine`] and transcribed by [`Words`].
+    fn talking() -> (Fixture, Arc<MeasuredEngine>) {
+        let f = Fixture::new();
+        let engine = Arc::new(MeasuredEngine(Mutex::default()));
+        {
+            let mut host = f.host.lock().unwrap();
+            host.engine = Some(engine.clone());
+            host.speech = Some(Arc::new(Words));
+        }
+        let doc = json!({
+            "id": f.project, "name": "Talk", "compId": "c", "w": 1920, "h": 1080, "fps": 30, "dur": 10,
+            "bg": "#000000", "comps": {},
+            "assets": {"voice-1": {"id":"voice-1","name":"IMG_6254.MOV","kind":"video","w":1920,"h":1080,"fps":30,"dur":10,"fingerprint":"fv"}},
+            "layers": []
+        });
+        let rev = f.revision();
+        f.host.lock().unwrap().restore(&f.project, doc, rev, 7).unwrap();
+        (f, engine)
+    }
+
+    /// Waveform options outside the measurement's limits clamp and say so,
+    /// rather than failing the script.
+    #[test]
+    fn waveform_options_past_their_limits_clamp_with_a_note() {
+        let (f, engine) = talking();
+        let mut session = f.session("project");
+        let ran = session.call(
+            script::TOOL,
+            json!({"script":"const w = await pm.media.waveform({ asset: pm.ids.media('voice-1') }, { minSilence: 0.03, silenceThresholdDb: -36 });\nreturn w.clamped ?? null;"}),
+        );
+        assert_eq!(ran["isError"], false, "{ran}");
+        assert_eq!(
+            result(&ran)["value"],
+            json!(["minSilence 0.03 → 0.05 (limits 0.05 to 10)"]),
+            "{ran}"
+        );
+        assert_eq!(
+            engine.0.lock().unwrap()[0],
+            json!({"minSilence": 0.05, "thresholdDb": -36.0})
+        );
+    }
+
+    /// pm.media.words: compact [text, start, end] tuples to the millisecond,
+    /// across transcript pages, and the dialogue words of an asset.
+    #[test]
+    fn words_come_back_as_compact_tuples_from_the_transcript_or_dialogue() {
+        let (f, _) = talking();
+        let mut session = f.session("project");
+        let ran = session.call(
+            script::TOOL,
+            json!({"script":"const id = pm.ids.media('voice-1');\nconst w = await pm.media.words(id);\nconst d = await pm.media.words(id, { dialogue: true, start: 1 });\nreturn { w, d };"}),
+        );
+        assert_eq!(ran["isError"], false, "{ran}");
+        assert_eq!(
+            result(&ran)["value"],
+            json!({
+                "w": [["Hello", 0.123, 0.5], ["there", 0.55, 0.988], ["friend", 1.1, 1.667]],
+                "d": [["um", 1.033, 1.467]],
+            }),
+            "{ran}"
+        );
+    }
+
+    /// mixLoudness reaches a target the peaks would stop by turning on the
+    /// composition's master limiter at the ceiling; `limit: false` stops at
+    /// the peaks, and review's advice says which.
+    #[test]
+    fn mix_loudness_turns_on_the_limiter_when_peaks_stop_the_gain() {
+        let (f, _) = talking();
+        let mut session = f.session("project");
+        let placed = session.call(
+            "apply_commands",
+            json!({"commands":[{"type":"add_layer","id":"voice","layerType":"video","name":"Voice","from":0,"duration":10,
+                "content":{"asset":"voice-1","trim":{"v":0,"kf":[],"expr":null},"speed":{"v":1,"kf":[],"expr":null},"embeddedAudio":true}}]}),
+        );
+        assert_eq!(placed["isError"], false, "{placed}");
+        let review = session.call(
+            script::TOOL,
+            json!({"script":"return (await pm.review({ frames: false, transcript: false })).findings.map((x) => x.message);"}),
+        );
+        let advice = result(&review)["value"].to_string();
+        assert_eq!(review["isError"], false, "{review}");
+        assert!(advice.contains("its master limiter holds the peaks"), "{advice}");
+        let held = session.call(
+            script::TOOL,
+            json!({"script":"return await pm.audio.mixLoudness({ target: -16, limit: false });"}),
+        );
+        let held = result(&held)["value"].clone();
+        assert_eq!(held["peakLimited"], true, "{held}");
+        assert_eq!(held["limiter"], Value::Null, "{held}");
+        assert!(held["note"].as_str().unwrap().contains("limit: false"), "{held}");
+        let ran = session.call(
+            script::TOOL,
+            json!({"script":"return await pm.audio.mixLoudness({ target: -16 });"}),
+        );
+        assert_eq!(ran["isError"], false, "{ran}");
+        let limited = result(&ran)["value"].clone();
+        assert_eq!(limited["limiter"], -1.0, "{limited}");
+        assert_eq!(limited["peakLimited"], false, "{limited}");
+        let lufs = limited["integratedLufs"].as_f64().unwrap();
+        assert!((lufs + 16.0).abs() <= 0.3, "{limited}");
+        assert!(limited["truePeakDb"].as_f64().unwrap() <= -1.0, "{limited}");
+        // The ceiling is the composition's: set_composition turns it off.
+        let off = session.call(
+            script::TOOL,
+            json!({"script":"await pm.compositions.set({ audioLimit: null });\nreturn (await pm.audio.mixLoudness()).limiter;"}),
+        );
+        assert_eq!(result(&off)["value"], Value::Null, "{off}");
+    }
+
+    /// A host with no window lists the commands a script runs.
+    #[test]
+    fn list_commands_answers_headless_with_the_script_commands() {
+        let listed = headless_commands("seek");
+        assert_eq!(listed["commands"][0]["command"], "transport.seek", "{listed}");
+        assert_eq!(headless_commands("")["commands"].as_array().unwrap().len(), SCRIPT_ALLOWED_COMMANDS.len());
     }
 }
