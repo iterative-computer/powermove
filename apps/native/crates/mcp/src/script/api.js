@@ -3455,6 +3455,24 @@
         }
       }
       const kept = words.filter((w) => !cutAt.has(w.i));
+      // Where each word's voice is (w245, reels: `voice: true`): the read
+      // times a word onto the sound around it, so a 0.2–0.4 s pause whose
+      // air is a room or music bed under speaking level read as 0.02–0.12 s
+      // and stayed (reels ran 0.21 s inside sentences). A word's voice runs
+      // from its first to its last moment at speaking level; a pause is
+      // measured between voices, and its edges may sit in the bed under it
+      // (listening checks the joins).
+      const voiceOf = new Map();
+      if (o.voice === true && q && gated) {
+        for (const w of words) {
+          let vs = null, ve = null;
+          for (let t = w.start; t <= w.end + 1e-9; t += q.step) { const v = q.at(t); if (v !== null && v >= q.sound) { vs ??= t; ve = t + q.step; } }
+          if (vs !== null && ve - vs >= 0.06) voiceOf.set(w.i, [vs, Math.min(ve, w.end)]);
+        }
+      }
+      const vStart = (w) => Math.max(w.start, voiceOf.get(w.i)?.[0] ?? w.start), vEnd = (w) => Math.min(w.end, voiceOf.get(w.i)?.[1] ?? w.end);
+      // Words whose edge a voice pause moved, for the gate's word list.
+      const shrunkEnd = new Set(), shrunkStart = new Set();
       // The joins to make: between each pair of kept words (and at the
       // clip's head and tail), what goes and the air to leave.
       // Sound of 0.15 s or more inside a gap that no word explains.
@@ -3585,6 +3603,17 @@
           });
         } else if (!asked && gap >= deadAir && voiced >= 0.05) {
           review.push({ kind: "pause", reason: "", words: [L.i, L.i], text: "", why: `The ${sec(gap)} s gap after "${L.text}" holds ${voiced.toFixed(2)} s of sound at speaking level that no word explains: words the transcript missed, or a laugh. Listen; cut it by time (pm.timeline.cut) or name it in pauses if it should go.`, edges: [] });
+        } else if (!asked && voiceOf.size && L && R && gap < deadAir && vStart(R) - vEnd(L) >= deadAir && (() => {
+          // Only a bed under speaking level all through (no word missed in it).
+          for (let t = vEnd(L) + 0.02; t <= vStart(R) - 0.02 + 1e-9; t += q.step) if ((q.at(t) ?? 0) >= q.sound) return false;
+          return true;
+        })()) {
+          const [vl, vr] = [vEnd(L), vStart(R)];
+          shrunkEnd.add(L.i); shrunkStart.add(R.i);
+          plan.push({
+            asked: false, kind: "pause", reason: `${sec(vr - vl)} s between the voices (the words' times ran into the room under them)`, words: null, text: "", L: { ...L, end: vl }, R: { ...R, start: vr }, leave, voice: true,
+            ...(pacedWhy ? { paced: pacedWhy } : {}), parts: null, exact: !!o.exact, a: vl + leave / 2, b: vr - leave / 2, spanA: [vl, vr], spanB: [vl, vr],
+          });
         } else if (asked ? gap > leave + 0.02 : gap >= deadAir) {
           let [pa, pb] = [L ? la + (R ? leave / 2 : leave) : sourceIn, R ? hi - (L ? leave / 2 : leave) : sourceOut];
           // A word that sounds past its transcript time (or before it) holds
@@ -3768,7 +3797,7 @@
       // Every word, the cut ones too: the gate sees where a filler runs
       // into the next word (the cut's own words don't hold its edges off:
       // its ranges take them).
-      const compWords = words.map((w) => [w.text, toComp(w.start), toComp(w.end)]);
+      const compWords = words.map((w) => [w.text, toComp(shrunkStart.has(w.i) ? vStart(w) : w.start), toComp(shrunkEnd.has(w.i) ? vEnd(w) : w.end)]);
       // A cut's note for the gate, in the composition times `comp` gives.
       const noteOf = (p, comp = toComp, sp = speed) => ({
         kind: p.kind, reason: p.reason, ...(p.text ? { words: p.text } : {}), ...(p.check ? { check: p.check } : {}),
@@ -5353,10 +5382,16 @@
                 let keepAt = -1;
                 ds.forEach((d, k) => { if (norm(d.text).startsWith(phrase.split(" ")[0])) keepAt = k; });
                 if (keepAt < 1) continue;
+                // Only a false start: the same word said twice, a stumble, or a
+                // short first delivery the kept one says again from its start
+                // (w245: "more than any college degree, more than any
+                // knowledge" is a parallel, not a restart).
+                const keptText = norm(ds[keepAt].text);
+                const falseStart = (d, n) => rt.kind === "stumble" || (rt.sameWord ?? []).some((x) => x.capable) || (n <= 3 && keptText.startsWith(norm(d.text)));
                 for (const d of ds.slice(0, keepAt)) {
                   const idx = [];
                   for (let k = d.fromWord; k <= d.toWord; k++) if (byI.has(k)) idx.push(k);
-                  if (!idx.length || idx.some((k) => named(k) || locked.has(k))) continue;
+                  if (!idx.length || idx.some((k) => named(k) || locked.has(k)) || !falseStart(d, idx.length)) continue;
                   const [w0, w1] = [byI.get(idx[0]), byI.get(idx[idx.length - 1])];
                   if (w0.start < start - 1e-3 || w1.end > end + 1e-3) continue;
                   const text = idx.map((k) => byI.get(k).text).join(" ");
@@ -5398,7 +5433,7 @@
               if (typeof tt.deadAir === "number" && tt.deadAir > REEL_DEAD_AIR) { paceCapped.push(`deadAir ${tt.deadAir} → ${REEL_DEAD_AIR}`); tt.deadAir = REEL_DEAD_AIR; }
               if (typeof tt.minPiece === "number" && tt.minPiece > REEL_MIN_PIECE) { paceCapped.push(`minPiece ${tt.minPiece} → ${REEL_MIN_PIECE}`); tt.minPiece = REEL_MIN_PIECE; }
               const cut = o.tighten === false ? null : await p.timeline.tighten(clip, {
-                deadAir: REEL_DEAD_AIR, minPiece: REEL_MIN_PIECE,
+                deadAir: REEL_DEAD_AIR, minPiece: REEL_MIN_PIECE, voice: true,
                 ...(o.quick ? { listen: false } : {}), ...tt, ...(cuts.length ? { cuts } : {}),
               });
               // The reel settles its own holds (w245: round 10 left 3–5 held
@@ -5410,7 +5445,7 @@
               // after them. Every one is listened to and put back unless
               // heard clean; what still holds is said with what was tried.
               const settledHolds = [], stillHeld = [];
-              if (cut && o.settle !== false && !o.quick) {
+              if (cut && o.settle !== false) {
                 let items = [];
                 try { items = await p.cuts.held(); } catch { items = []; }
                 for (const h of items) {
