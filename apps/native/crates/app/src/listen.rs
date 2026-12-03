@@ -43,10 +43,15 @@ struct Played {
     path: PathBuf,
     source: (f64, f64),
 }
-fn played(pieces: &[Piece], words: &HashMap<PathBuf, Arc<crate::dialogue::Reading>>) -> Vec<Played> {
+fn played(
+    pieces: &[Piece],
+    words: &HashMap<PathBuf, Arc<crate::dialogue::Reading>>,
+) -> Vec<Played> {
     let mut out: Vec<Played> = vec![];
     for piece in pieces {
-        let Some(reading) = words.get(piece.path) else { continue };
+        let Some(reading) = words.get(piece.path) else {
+            continue;
+        };
         let c = piece.clip;
         let (s0, s1) = (c.trim, c.source(c.from + c.dur));
         for w in reading.words.iter().filter(|w| p::spoken(w)) {
@@ -80,11 +85,19 @@ fn played(pieces: &[Piece], words: &HashMap<PathBuf, Arc<crate::dialogue::Readin
     }
     out.sort_by(|a, b| a.said.start.total_cmp(&b.said.start));
     // A picture and its separated sound play the same words once.
-    out.dedup_by(|b, a| p::token(&a.said.text) == p::token(&b.said.text) && (a.said.start - b.said.start).abs() < 0.02);
+    out.dedup_by(|b, a| {
+        p::token(&a.said.text) == p::token(&b.said.text)
+            && (a.said.start - b.said.start).abs() < 0.02
+    });
     out
 }
 /// The composition's mix over each span (composition seconds), 16 kHz mono.
-fn render(published: &Published, profile: &Path, comp: &str, spans: &[(f64, f64)]) -> Result<Vec<Vec<f32>>, String> {
+fn render(
+    published: &Published,
+    profile: &Path,
+    comp: &str,
+    spans: &[(f64, f64)],
+) -> Result<Vec<Vec<f32>>, String> {
     const MIX: u32 = 48_000;
     let media = crate::media::for_session(
         &published.snapshot,
@@ -115,7 +128,10 @@ fn render(published: &Published, profile: &Path, comp: &str, spans: &[(f64, f64)
         spans
             .iter()
             .map(|&(a, b)| {
-                let (first, end) = ((a * f64::from(MIX)).round() as i64, (b * f64::from(MIX)).round() as i64);
+                let (first, end) = (
+                    (a * f64::from(MIX)).round() as i64,
+                    (b * f64::from(MIX)).round() as i64,
+                );
                 let mut resampler = Resampler::new(MIX);
                 let mut out = Vec::with_capacity(((b - a) * RATE) as usize + 64);
                 let mut planes = vec![vec![], vec![]];
@@ -180,7 +196,9 @@ pub fn joins(
     let lap = Instant::now();
     let sound = match render(published, profile, comp, &windows) {
         Ok(s) => s,
-        Err(e) => return json!({"joins": joins.len(), "error": format!("The mix could not be rendered: {e}")}),
+        Err(e) => {
+            return json!({"joins": joins.len(), "error": format!("The mix could not be rendered: {e}")});
+        }
     };
     let render_ms = ms(lap);
     // One job: every window, a little silence between.
@@ -196,7 +214,9 @@ pub fn joins(
     batch.extend_from_slice(&gap);
     let heard_all = match transcription::hear(batch, Arc::new(AtomicBool::new(false))) {
         Ok(w) => w,
-        Err(e) => return json!({"joins": joins.len(), "error": format!("Listening needs the speech model: {e}")}),
+        Err(e) => {
+            return json!({"joins": joins.len(), "error": format!("Listening needs the speech model: {e}")});
+        }
     };
     let hear_ms = ms(lap);
     let lap = Instant::now();
@@ -219,7 +239,10 @@ pub fn joins(
                 confidence: w.confidence,
             })
             .collect();
-        let mut here: Vec<&Played> = played.iter().filter(|w| w.said.start < b && w.said.end > a).collect();
+        let mut here: Vec<&Played> = played
+            .iter()
+            .filter(|w| w.said.start < b && w.said.end > a)
+            .collect();
         let mut expected: Vec<Said> = here
             .iter()
             .map(|w| Said {
@@ -239,27 +262,41 @@ pub fn joins(
             // A word near the cut that scores low is read again in its own
             // recording, uncut: a speaker's own soft edge is not the cut's.
             for (i, w) in here.iter().enumerate() {
-                let near = expected[i].end >= at - l::NEAR_CUT && expected[i].start <= at + l::NEAR_CUT;
-                let weak = if expected[i].kept < l::HALF_KEPT { l::SOFT } else { l::LOW };
-                let suspect = fits[i].is_none_or(|f| f.head < weak || f.tail < weak || f.score < l::GARBLED);
+                let near =
+                    expected[i].end >= at - l::NEAR_CUT && expected[i].start <= at + l::NEAR_CUT;
+                let weak = if expected[i].kept < l::HALF_KEPT {
+                    l::SOFT
+                } else {
+                    l::LOW
+                };
+                let suspect =
+                    fits[i].is_none_or(|f| f.head < weak || f.tail < weak || f.score < l::GARBLED);
                 if !near || !suspect || fits[i].is_none() {
                     continue;
                 }
                 let from = (w.source.0 - CONTEXT).max(0.);
                 if let Some(pcm) = crate::dialogue::pcm(&w.path, from, w.source.1 + CONTEXT) {
-                    reference[i] = align::letter_fits(&aligner.emissions(&pcm), &[w.said.text.as_str()])[0];
+                    reference[i] =
+                        align::letter_fits(&aligner.emissions(&pcm), &[w.said.text.as_str()])[0];
                 }
             }
             // A word nobody hears that doesn't sound like itself in its own
             // recording either has the wrong times in the transcript: it
             // can't be expected here, and forcing it would push its
             // neighbours.
-            let said = |i: usize| heard.iter().any(|h| p::token(&h.text) == p::token(&expected[i].text));
+            let said = |i: usize| {
+                heard
+                    .iter()
+                    .any(|h| p::token(&h.text) == p::token(&expected[i].text))
+            };
             let misplaced: Vec<usize> = (0..expected.len())
                 .filter(|&i| reference[i].is_some_and(|r| r.score < l::LOW) && !said(i))
                 .collect();
             if !misplaced.is_empty() {
-                unplaced = misplaced.iter().map(|&i| expected[i].text.clone()).collect();
+                unplaced = misplaced
+                    .iter()
+                    .map(|&i| expected[i].text.clone())
+                    .collect();
                 for &i in misplaced.iter().rev() {
                     expected.remove(i);
                     here.remove(i);
@@ -297,11 +334,16 @@ pub fn joins(
             v["unplaced"] = json!(unplaced);
         }
         let verdict = v["verdict"].as_str().unwrap_or("clean").to_owned();
-        *counts.entry(verdict.split(':').next().unwrap_or("clean").to_owned()).or_default() += 1;
+        *counts
+            .entry(verdict.split(':').next().unwrap_or("clean").to_owned())
+            .or_default() += 1;
         if verdict != "clean" {
             let (kind, word) = verdict.split_once(':').unwrap_or((&verdict, ""));
             let problem = match kind {
-                "clipped" => format!("heard: “{word}” sounds clipped at the cut (heard “{}”)", v["heard"].as_str().unwrap_or("")),
+                "clipped" => format!(
+                    "heard: “{word}” sounds clipped at the cut (heard “{}”)",
+                    v["heard"].as_str().unwrap_or("")
+                ),
                 "doubled" => format!("heard: “{word}” plays on both sides of the cut"),
                 "garbled" => format!(
                     "heard: the words at the cut come out as “{}”, not “{}”",

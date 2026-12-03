@@ -39,7 +39,7 @@ declare namespace pm {
   /** Hand frames back with the script's result so you see them (at most 16 per script; bytes stay host-side behind opaque ids). */
   function show(...frames: readonly FrameHandle[]): void;
   /** Check the edit like an editor before delivery: flash frames, blank or offline spans, jump cuts (same footage, same framing), vertical captions outside the safe zone, cuts inside words (parallel transcription, skips music-only clips), rendered mix loudness (LUFS, true peak, LRA) and clipping, clips past their media; each problem with a frame to look at. Pass `transcript: false` to skip cut-in-word checks; failures are thrown rather than swallowed. */
-  function review(options?: { composition?: CompositionId; frames?: boolean; transcript?: boolean; loudness?: boolean; listen?: boolean; rubric?: Rubric }): Promise<Review>;
+  function review(options?: ReviewOptions): Promise<Review>;
   /** Not yet built: run a named change set (its own Undo step, with its layers) inside a pass. */
   const change: NotYetBuilt<"pm.change(label, why, fn): named Undo steps inside a pass (w190 phase 3)">;
   /** Not yet built: this message's context pins (playhead, in/out range, selected clips, a point in the viewer). */
@@ -491,6 +491,8 @@ interface Understanding {
   shots: Shot[];
   thumbnails: FrameHandle[];
 }
+/** pm.review: listen hears every join again (the speech model on the rendered mix) and adds a verdict to each (`Join.listen`); transcript: false, loudness: false, frames: false skip those checks. */
+interface ReviewOptions { composition?: CompositionId; frames?: boolean; transcript?: boolean; loudness?: boolean; listen?: boolean; rubric?: Rubric }
 /** The targets pm.review checks against (defaults: loudness −16 LUFS ±3, peaks under −1 dBFS, flash frames under 3 frames, jump cuts and vertical caption safe zone checked). */
 interface Rubric { loudnessLufs?: number; loudnessTolerance?: number; peakDb?: number; flashFrames?: number; jumpCuts?: boolean; captionSafeZone?: boolean }
 /** One problem pm.review found: what, when, which layers, the measured value against its target, and frames to look at. */

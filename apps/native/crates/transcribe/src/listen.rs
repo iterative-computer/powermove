@@ -190,7 +190,10 @@ pub fn verdict(j: &Join) -> Value {
             !t.is_empty() && !is_filler(&t)
         })
         .collect();
-    let said_t: Vec<String> = said.iter().map(|&i| compared(&j.expected[i].text)).collect();
+    let said_t: Vec<String> = said
+        .iter()
+        .map(|&i| compared(&j.expected[i].text))
+        .collect();
     let heard_t: Vec<String> = heard.iter().map(|&i| compared(&j.heard[i].text)).collect();
     let ops = align(&said_t, &heard_t);
     // What became of expected word `e` (an index into `expected`).
@@ -204,9 +207,13 @@ pub fn verdict(j: &Join) -> Value {
     let mid = |w: &Said| (w.start + w.end) / 2.;
     // A sliver of a word the cut took nearly all of, which nobody hears,
     // was cut on purpose: not a word to play.
-    let remnant = |e: usize| j.expected[e].kept < REMNANT && matches!(fate(e), Some(Op::Missing(_)) | None);
+    let remnant =
+        |e: usize| j.expected[e].kept < REMNANT && matches!(fate(e), Some(Op::Missing(_)) | None);
     let said: Vec<usize> = said.iter().copied().filter(|&e| !remnant(e)).collect();
-    let said_t: Vec<String> = said.iter().map(|&i| compared(&j.expected[i].text)).collect();
+    let said_t: Vec<String> = said
+        .iter()
+        .map(|&i| compared(&j.expected[i].text))
+        .collect();
     let ops = align(&said_t, &heard_t);
     let fate = |e: usize| -> Option<Op> {
         let k = said.iter().position(|&s| s == e)?;
@@ -260,9 +267,8 @@ pub fn verdict(j: &Join) -> Value {
         };
         let at_edge = fit.map(|f| edge(&f));
         let drop = at_edge.zip(reference.map(|r| edge(&r))).map(|(a, r)| r - a);
-        let fit_bad = at_edge.is_some_and(|a| {
-            a < LOST || (a < LOW && drop.is_none_or(|d| d >= DROP))
-        });
+        let fit_bad =
+            at_edge.is_some_and(|a| a < LOST || (a < LOW && drop.is_none_or(|d| d >= DROP)));
         let asr_bad = matches!(asr, "missing" | "fragment");
         let kept_bad = w.kept < 0.9;
         let soft = w.kept < HALF_KEPT
@@ -271,7 +277,10 @@ pub fn verdict(j: &Join) -> Value {
         let clipped = (fit_bad && (asr_bad || kept_bad || at_edge.is_some_and(|a| a < LOST)))
             || (asr_bad && (kept_bad || at_edge.is_some_and(|a| a < LOW)))
             || soft;
-        let evidence = [fit_bad || soft, asr_bad, kept_bad].iter().filter(|b| **b).count();
+        let evidence = [fit_bad || soft, asr_bad, kept_bad]
+            .iter()
+            .filter(|b| **b)
+            .count();
         if clipped {
             let confidence = match evidence {
                 3 => 0.95,
@@ -304,7 +313,8 @@ pub fn verdict(j: &Join) -> Value {
                 let (x, y) = (&j.expected[q[0]], &j.expected[q[1]]);
                 compared(&x.text) == ta
                     && (compared(&y.text) == tb)
-                    && ((x.end <= j.at && y.end <= j.at + 0.02) || (x.start >= j.at - 0.02 && y.start >= j.at))
+                    && ((x.end <= j.at && y.end <= j.at + 0.02)
+                        || (x.start >= j.at - 0.02 && y.start >= j.at))
             });
             if !one_side {
                 doubled = Some((b.text.trim().to_owned(), 0.85));
@@ -317,7 +327,13 @@ pub fn verdict(j: &Join) -> Value {
             let (x, y) = (&j.expected[q[0]], &j.expected[q[1]]);
             let (tx, ty) = (compared(&x.text), compared(&y.text));
             if tx == ty && mid(x) < j.at && mid(y) > j.at && near_cut(x.start, y.end) {
-                let found = |e: usize| j.fits.get(e).copied().flatten().is_some_and(|f| f.score >= LOW);
+                let found = |e: usize| {
+                    j.fits
+                        .get(e)
+                        .copied()
+                        .flatten()
+                        .is_some_and(|f| f.score >= LOW)
+                };
                 if found(q[0]) && found(q[1]) {
                     doubled = Some((y.text.trim().to_owned(), 0.7));
                     break;
@@ -335,7 +351,8 @@ pub fn verdict(j: &Join) -> Value {
     for op in &ops {
         match *op {
             Op::Other(a, _) | Op::Missing(a)
-                if near_cut(j.expected[said[a]].start, j.expected[said[a]].end) && !explained(said[a]) =>
+                if near_cut(j.expected[said[a]].start, j.expected[said[a]].end)
+                    && !explained(said[a]) =>
             {
                 wrong += 1;
             }
@@ -348,13 +365,25 @@ pub fn verdict(j: &Join) -> Value {
         .filter(|&&e| near_cut(j.expected[e].start, j.expected[e].end))
         .filter_map(|&e| {
             let f = j.fits.get(e).copied().flatten()?;
-            let fine = j.reference.get(e).copied().flatten().is_none_or(|r| r.score - f.score >= DROP);
+            let fine = j
+                .reference
+                .get(e)
+                .copied()
+                .flatten()
+                .is_none_or(|r| r.score - f.score >= DROP);
             fine.then_some(f.score)
         })
         .collect();
     let mean_low = (!low.is_empty()).then(|| low.iter().sum::<f32>() / low.len() as f32);
     if wrong >= 2 || mean_low.is_some_and(|m| m < GARBLED) {
-        flags.push(("garbled".into(), if wrong >= 2 && mean_low.is_some_and(|m| m < GARBLED) { 0.8 } else { 0.55 }));
+        flags.push((
+            "garbled".into(),
+            if wrong >= 2 && mean_low.is_some_and(|m| m < GARBLED) {
+                0.8
+            } else {
+                0.55
+            },
+        ));
     }
     // A breath the cut splits with no word on it; a click at the cut.
     let worded = |a: f64, b: f64| j.heard.iter().any(|w| w.start < b && a < w.end);
@@ -364,10 +393,16 @@ pub fn verdict(j: &Join) -> Value {
     if j.clicks.iter().any(|c| (c - j.at).abs() <= 0.05) {
         flags.push(("click".into(), 0.6));
     }
-    let (verdict, confidence) = flags
-        .first()
-        .cloned()
-        .unwrap_or_else(|| ("clean".into(), if heard.is_empty() && !said.is_empty() { 0.4 } else { 0.8 }));
+    let (verdict, confidence) = flags.first().cloned().unwrap_or_else(|| {
+        (
+            "clean".into(),
+            if heard.is_empty() && !said.is_empty() {
+                0.4
+            } else {
+                0.8
+            },
+        )
+    });
     json!({
         "verdict": verdict,
         "confidence": confidence,
@@ -384,22 +419,64 @@ pub fn verdict(j: &Join) -> Value {
 mod tests {
     use super::*;
     fn said(text: &str, start: f64, end: f64) -> Said {
-        Said { text: text.into(), start, end, kept: 1., cut: Cut::Whole }
+        Said {
+            text: text.into(),
+            start,
+            end,
+            kept: 1.,
+            cut: Cut::Whole,
+        }
     }
     fn word(text: &str, start: f64, end: f64) -> Word {
-        Word { text: text.into(), start, end, confidence: None }
+        Word {
+            text: text.into(),
+            start,
+            end,
+            confidence: None,
+        }
     }
     fn fit(start: f64, end: f64, head: f32, tail: f32) -> Option<LetterFit> {
-        Some(LetterFit { start, end, score: (head + tail) / 2., head, tail })
+        Some(LetterFit {
+            start,
+            end,
+            score: (head + tail) / 2.,
+            head,
+            tail,
+        })
     }
-    fn judge(expected: &[Said], heard: &[Word], fits: &[Option<LetterFit>], reference: &[Option<LetterFit>]) -> Value {
-        verdict(&Join { at: 1., expected, heard, fits, reference, breaths: &[], clicks: &[] })
+    fn judge(
+        expected: &[Said],
+        heard: &[Word],
+        fits: &[Option<LetterFit>],
+        reference: &[Option<LetterFit>],
+    ) -> Value {
+        verdict(&Join {
+            at: 1.,
+            expected,
+            heard,
+            fits,
+            reference,
+            breaths: &[],
+            clicks: &[],
+        })
     }
     #[test]
     fn a_join_heard_as_said_is_clean() {
-        let e = [said("we", 0.5, 0.7), said("tried", 0.72, 0.95), said("people", 1.05, 1.4)];
-        let h = [word("We", 0.5, 0.7), word("tried.", 0.72, 0.95), word("People", 1.05, 1.4)];
-        let f = [fit(0.5, 0.7, -0.2, -0.2), fit(0.72, 0.95, -0.3, -0.5), fit(1.05, 1.4, -0.4, -0.2)];
+        let e = [
+            said("we", 0.5, 0.7),
+            said("tried", 0.72, 0.95),
+            said("people", 1.05, 1.4),
+        ];
+        let h = [
+            word("We", 0.5, 0.7),
+            word("tried.", 0.72, 0.95),
+            word("People", 1.05, 1.4),
+        ];
+        let f = [
+            fit(0.5, 0.7, -0.2, -0.2),
+            fit(0.72, 0.95, -0.3, -0.5),
+            fit(1.05, 1.4, -0.4, -0.2),
+        ];
         let v = judge(&e, &h, &f, &[None, None, None]);
         assert_eq!(v["verdict"], "clean", "{v}");
         assert_eq!(v["words"]["in"]["word"], "people");
@@ -410,15 +487,27 @@ mod tests {
         (p.kept, p.cut) = (0.7, Cut::Start);
         let e = [said("we", 0.5, 0.7), said("tried", 0.72, 0.95), p];
         // Heard as a fragment, and its first letters forced onto nothing.
-        let h = [word("we", 0.5, 0.7), word("tried", 0.72, 0.95), word("eople", 1.0, 1.3)];
-        let f = [fit(0.5, 0.7, -0.2, -0.2), fit(0.72, 0.95, -0.3, -0.5), fit(1.0, 1.3, -8., -0.3)];
+        let h = [
+            word("we", 0.5, 0.7),
+            word("tried", 0.72, 0.95),
+            word("eople", 1.0, 1.3),
+        ];
+        let f = [
+            fit(0.5, 0.7, -0.2, -0.2),
+            fit(0.72, 0.95, -0.3, -0.5),
+            fit(1.0, 1.3, -8., -0.3),
+        ];
         let r = [None, None, fit(0., 0.4, -0.5, -0.3)];
         let v = judge(&e, &h, &f, &r);
         assert_eq!(v["verdict"], "clipped:people", "{v}");
         assert_eq!(v["confidence"], 0.95);
         assert_eq!(v["words"]["in"]["asr"], "fragment");
         // The model restoring the word from context still leaves the letters.
-        let h = [word("we", 0.5, 0.7), word("tried", 0.72, 0.95), word("people", 1.0, 1.3)];
+        let h = [
+            word("we", 0.5, 0.7),
+            word("tried", 0.72, 0.95),
+            word("people", 1.0, 1.3),
+        ];
         assert_eq!(judge(&e, &h, &f, &r)["verdict"], "clipped:people");
         // A word whose own recording scores as low at that letter is not.
         let r = [None, None, fit(0., 0.4, -7.5, -0.3)];
@@ -430,8 +519,16 @@ mod tests {
         let mut s = said("sometimes", 1.8, 2.1);
         (s.kept, s.cut) = (0.8, Cut::Start);
         let e = [said("scroll", 0.6, 0.9), said("for", 1.05, 1.2), s];
-        let h = [word("scroll", 0.6, 0.9), word("for", 1.05, 1.2), word("sometimes", 1.8, 2.1)];
-        let f = [fit(0.6, 0.9, -0.2, -0.2), fit(1.05, 1.2, -0.2, -0.2), fit(1.8, 2.1, -8., -0.2)];
+        let h = [
+            word("scroll", 0.6, 0.9),
+            word("for", 1.05, 1.2),
+            word("sometimes", 1.8, 2.1),
+        ];
+        let f = [
+            fit(0.6, 0.9, -0.2, -0.2),
+            fit(1.05, 1.2, -0.2, -0.2),
+            fit(1.8, 2.1, -8., -0.2),
+        ];
         let v = judge(&e, &h, &f, &[None, None, None]);
         assert_eq!(v["verdict"], "clean", "{v}");
         assert_eq!(v["words"]["in"]["word"], "for");
@@ -454,25 +551,58 @@ mod tests {
         (i.kept, i.cut) = (0.14, Cut::Start);
         let e = [said("comments", 0.4, 0.9), i, said("follow", 1.05, 1.3)];
         let h = [word("comments", 0.4, 0.9), word("follow", 1.05, 1.3)];
-        let f = [fit(0.4, 0.9, -0.2, -0.2), fit(0.98, 1.02, -11., -11.), fit(1.05, 1.3, -0.2, -0.2)];
+        let f = [
+            fit(0.4, 0.9, -0.2, -0.2),
+            fit(0.98, 1.02, -11., -11.),
+            fit(1.05, 1.3, -0.2, -0.2),
+        ];
         let v = judge(&e, &h, &f, &[None, None, None]);
         assert_eq!(v["verdict"], "clean", "{v}");
         assert_eq!(v["words"]["in"]["word"], "follow");
     }
     #[test]
     fn a_word_heard_on_both_sides_is_doubled() {
-        let e = [said("the", 0.6, 0.8), said("the", 1.1, 1.25), said("plan", 1.3, 1.6)];
-        let h = [word("the", 0.6, 0.8), word("the", 1.1, 1.25), word("plan", 1.3, 1.6)];
-        let f = [fit(0.6, 0.8, -0.2, -0.2), fit(1.1, 1.25, -0.2, -0.2), fit(1.3, 1.6, -0.2, -0.2)];
+        let e = [
+            said("the", 0.6, 0.8),
+            said("the", 1.1, 1.25),
+            said("plan", 1.3, 1.6),
+        ];
+        let h = [
+            word("the", 0.6, 0.8),
+            word("the", 1.1, 1.25),
+            word("plan", 1.3, 1.6),
+        ];
+        let f = [
+            fit(0.6, 0.8, -0.2, -0.2),
+            fit(1.1, 1.25, -0.2, -0.2),
+            fit(1.3, 1.6, -0.2, -0.2),
+        ];
         let v = judge(&e, &h, &f, &[None, None, None]);
         assert_eq!(v["verdict"], "doubled:the", "{v}");
         // The model may hear it once; both forced and found still says so.
-        let v = judge(&e, &[word("the", 0.6, 1.25), word("plan", 1.3, 1.6)], &f, &[None, None, None]);
+        let v = judge(
+            &e,
+            &[word("the", 0.6, 1.25), word("plan", 1.3, 1.6)],
+            &f,
+            &[None, None, None],
+        );
         assert_eq!(v["verdict"], "doubled:the", "{v}");
         // The speaker's own "the the" on one side is not the join's.
-        let e = [said("the", 0.3, 0.45), said("the", 0.5, 0.65), said("plan", 1.1, 1.4)];
-        let h = [word("the", 0.3, 0.45), word("the", 0.5, 0.65), word("plan", 1.1, 1.4)];
-        let f = [fit(0.3, 0.45, -0.2, -0.2), fit(0.5, 0.65, -0.2, -0.2), fit(1.1, 1.4, -0.2, -0.2)];
+        let e = [
+            said("the", 0.3, 0.45),
+            said("the", 0.5, 0.65),
+            said("plan", 1.1, 1.4),
+        ];
+        let h = [
+            word("the", 0.3, 0.45),
+            word("the", 0.5, 0.65),
+            word("plan", 1.1, 1.4),
+        ];
+        let f = [
+            fit(0.3, 0.45, -0.2, -0.2),
+            fit(0.5, 0.65, -0.2, -0.2),
+            fit(1.1, 1.4, -0.2, -0.2),
+        ];
         assert_eq!(judge(&e, &h, &f, &[None, None, None])["verdict"], "clean");
     }
     #[test]
@@ -480,13 +610,35 @@ mod tests {
         let e = [said("so", 0.5, 0.7), said("today", 1.2, 1.5)];
         let h = [word("so", 0.5, 0.7), word("today", 1.2, 1.5)];
         let f = [fit(0.5, 0.7, -0.2, -0.2), fit(1.2, 1.5, -0.2, -0.2)];
-        let v = verdict(&Join { at: 1., expected: &e, heard: &h, fits: &f, reference: &[None, None],
-            breaths: &[(0.95, 1.1)], clicks: &[] });
+        let v = verdict(&Join {
+            at: 1.,
+            expected: &e,
+            heard: &h,
+            fits: &f,
+            reference: &[None, None],
+            breaths: &[(0.95, 1.1)],
+            clicks: &[],
+        });
         assert_eq!(v["verdict"], "breath-cut", "{v}");
         // Words heard as others either side of a cleanly heard join.
-        let e = [said("we", 0.55, 0.7), said("went", 0.72, 0.95), said("there", 1.05, 1.3), said("quickly", 1.32, 1.6)];
-        let h = [word("he", 0.55, 0.7), word("went", 0.72, 0.95), word("there", 1.05, 1.3), word("slowly", 1.32, 1.6)];
-        let f = [fit(0.55, 0.7, -1., -1.), fit(0.72, 0.95, -0.2, -0.2), fit(1.05, 1.3, -0.2, -0.2), fit(1.32, 1.6, -1., -1.)];
+        let e = [
+            said("we", 0.55, 0.7),
+            said("went", 0.72, 0.95),
+            said("there", 1.05, 1.3),
+            said("quickly", 1.32, 1.6),
+        ];
+        let h = [
+            word("he", 0.55, 0.7),
+            word("went", 0.72, 0.95),
+            word("there", 1.05, 1.3),
+            word("slowly", 1.32, 1.6),
+        ];
+        let f = [
+            fit(0.55, 0.7, -1., -1.),
+            fit(0.72, 0.95, -0.2, -0.2),
+            fit(1.05, 1.3, -0.2, -0.2),
+            fit(1.32, 1.6, -1., -1.),
+        ];
         let v = judge(&e, &h, &f, &[None, None, None, None]);
         assert_eq!(v["verdict"], "garbled", "{v}");
     }

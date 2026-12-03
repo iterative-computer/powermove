@@ -684,10 +684,21 @@ impl AgentSpeech {
                 .collect();
             let heard: Vec<crate::listen::Piece> = pieces
                 .iter()
-                .map(|x| crate::listen::Piece { path: &x.3, clip: x.2 })
+                .map(|x| crate::listen::Piece {
+                    path: &x.3,
+                    clip: x.2,
+                })
                 .collect();
             let duration = comp["dur"].as_f64().unwrap_or(f64::INFINITY);
-            crate::listen::joins(&published, &self.profile, &comp_id, duration, &heard, &words, &mut joins)
+            crate::listen::joins(
+                &published,
+                &self.profile,
+                &comp_id,
+                duration,
+                &heard,
+                &words,
+                &mut joins,
+            )
         });
         let problems = joins
             .iter()
