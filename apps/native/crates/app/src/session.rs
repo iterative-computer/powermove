@@ -196,6 +196,9 @@ pub struct Controller {
     composition_views: std::collections::BTreeMap<(u64, String), CompositionView>,
     pub kernel: KernelHandle,
     pub engine: Arc<EngineService>,
+    /// The viewer a drag's publications reach from the kernel's event
+    /// thread (`feed_drag`), and its project.
+    drag_feed: DragFeed,
     pub host: Rc<RefCell<Host>>,
     pub profile: PathBuf,
     /// The original app's profile, when this Mac has one. A file it might hold
@@ -385,6 +388,8 @@ pub struct Controller {
     pub(crate) restoring: bool,
     /// Wakes the playback loop, which places the playhead layers.
     pub(crate) playback_wake: Option<async_channel::Sender<()>>,
+    /// The agent's glow around the viewer's picture.
+    pub(crate) agent_glow: crate::agent_glow::Glow,
     pub errors: crate::error_log::Shared,
     pub rate: pm_time::Rate,
     pub dimensions: [f64; 2],
@@ -422,7 +427,11 @@ pub struct Controller {
     pub closing_note: Option<String>,
     pub close_window: Option<gpui::AnyWindowHandle>,
     pub close_operation: Option<crate::mcp::Operation>,
-    pub gizmo_layer: Option<crate::gizmo_layer::GizmoLayer>,
+    /// The outline's layers, shown with the picture of the revision they
+    /// show (`gizmo_layer::Lock`).
+    pub gizmo_lock: crate::gizmo_layer::Lock,
+    /// The document revision the gizmo's next lines show (`set_gizmos`).
+    pub gizmo_depicts: crate::gizmo_layer::Depicts,
     /// The gizmo's marks, sent just before its lines (`set_gizmos`).
     pub gizmo_marks: Vec<crate::gizmo_layer::Mark>,
     /// The toolbar tool, mirrored from shell commands for native surfaces.
@@ -1103,7 +1112,9 @@ impl Controller {
             if snapping {
                 on.insert("timeline.toggleSnapping".to_owned());
             }
-            on.insert(timeline.read(cx).edit_tool().command());
+            if let Some(tool) = &v.builtins.timeline_edit_tool {
+                on.insert(tool.get().command());
+            }
             if timeline.read(cx).graph_merged() {
                 on.insert("graph.merge".to_owned());
             }
@@ -1545,12 +1556,18 @@ impl Controller {
             }
         })
         .detach();
-        // The profile's Appearance, from launch on.
+        // The profile's Appearance and Download Updates Automatically, from launch on.
         crate::appearance::follow(&kernel.state());
+        crate::updates::follow(&kernel.state(), cx);
         let events = kernel.subscribe();
         let (tx, rx) = async_channel::unbounded();
+        let drag_feed = DragFeed::default();
+        let feed = (drag_feed.clone(), kernel.clone(), engine.clone());
         std::thread::spawn(move || {
             while let Ok(e) = events.recv() {
+                if let KernelEvent::Published { project, .. } = &e {
+                    feed_drag(&feed.0, &feed.1, &feed.2, project);
+                }
                 if tx.send_blocking(e).is_err() {
                     break;
                 }
@@ -1598,6 +1615,7 @@ impl Controller {
                                     if !matches!(change, pm_kernel::state::StateChange::Ui { .. }) {
                                         force_panels = true;
                                         crate::appearance::follow(&v.kernel.state());
+                                        crate::updates::follow(&v.kernel.state(), cx);
                                     }
                                 }
                                 _ => {}
@@ -1635,6 +1653,7 @@ impl Controller {
             composition_views: Default::default(),
             kernel,
             engine,
+            drag_feed,
             profile,
             electron,
             waiting_folders: vec![],
@@ -1733,6 +1752,7 @@ impl Controller {
             reopening: false,
             restoring: false,
             playback_wake: None,
+            agent_glow: Default::default(),
             errors: crate::error_log::shared(cx),
             rate: pm_time::Rate::FPS_30,
             dimensions: [1920., 1080.],
@@ -1752,7 +1772,8 @@ impl Controller {
             closing_note: None,
             close_window: None,
             close_operation: None,
-            gizmo_layer: None,
+            gizmo_lock: Default::default(),
+            gizmo_depicts: crate::gizmo_layer::Depicts::Now,
             gizmo_marks: Vec::new(),
             tool: "toolSelect".into(),
             shape_variant: "rect".into(),
@@ -2168,6 +2189,9 @@ impl Controller {
             || previous.as_ref().is_some_and(|old| {
                 old.ui_state.viewer != p.ui_state.viewer || old.ui_state.tool != p.ui_state.tool
             });
+        if document_changed {
+            self.agent_glow_published(previous.as_deref(), &p, cx);
+        }
         if self.telemetry_open.as_ref().is_some_and(|o| o.settled)
             && let Some(opening) = self.telemetry_open.take()
         {
@@ -2256,7 +2280,13 @@ impl Controller {
         if render_changed {
             crate::raster_overrides::published(&self.engine, &p);
         }
-        if render_changed && let Some(viewer) = &self.viewer {
+        if render_changed
+            && let Some(viewer) = &self.viewer
+            // A drag's newer step may have reached it already (`feed_drag`).
+            && viewer
+                .stamp()
+                .is_none_or(|s| s.doc_id != p.snapshot.doc_id || s.revision <= p.snapshot.revision)
+        {
             let _span = crate::diag::span("refresh.publish");
             if let Err(e) = viewer.publish(&p) {
                 self.message = e.to_string();
@@ -4208,6 +4238,7 @@ impl Controller {
         // without a view for a moment, and the engine closes a document
         // without views (its override answers, caches and programs go).
         let old = self.viewer.take();
+        *self.drag_feed.lock().unwrap() = None;
         let retire = |old: Option<Viewer>| {
             if let Some(viewer) = old {
                 viewer.retire();
@@ -4264,6 +4295,13 @@ impl Controller {
             Ok(viewer) => {
                 // The editor's viewer drags a slow project at reduced resolution.
                 let _ = viewer.adapt_drags(true);
+                // The outline goes on screen with its revision's picture.
+                self.gizmo_lock.restart();
+                let _ = viewer.present_sync(Some(self.gizmo_lock.sync()));
+                *self.drag_feed.lock().unwrap() = self
+                    .session
+                    .as_ref()
+                    .map(|s| (s.project.clone(), viewer.clone()));
                 let _ = viewer.skim_audio(self.skimming.on && self.skimming.audio);
                 self.skimming.at = None;
                 self.viewer = Some(viewer)
@@ -6700,4 +6738,35 @@ mod delete_media_question_tests {
 /// behind it, is one.
 pub(crate) fn shows_a_save(p: &pm_kernel::Published) -> bool {
     p.saving || (!p.dirty && p.history.entries > 0)
+}
+
+/// See `Controller::drag_feed`.
+type DragFeed = Arc<std::sync::Mutex<Option<(String, Viewer)>>>;
+/// A drag step published: the viewer draws it now, on the kernel's event
+/// thread, not after the main thread's refresh of every panel (which kept
+/// the dragged picture tens of milliseconds behind the pointer). Only an
+/// open gesture whose changes since the viewer's revision are transform
+/// values alone: anything else waits for the refresh, which also rebinds
+/// the viewer when it must.
+fn feed_drag(feed: &DragFeed, kernel: &KernelHandle, engine: &EngineService, project: &str) {
+    let Some(viewer) = feed
+        .lock()
+        .unwrap()
+        .as_ref()
+        .filter(|(fed, _)| fed == project)
+        .map(|(_, viewer)| viewer.clone())
+    else {
+        return;
+    };
+    let (Some(p), Some(stamp)) = (kernel.published(project), viewer.stamp()) else {
+        return;
+    };
+    if p.entry.is_none()
+        || p.snapshot.revision <= stamp.revision
+        || !p.only_transform_values_since(stamp.doc_id, stamp.revision)
+    {
+        return;
+    }
+    crate::raster_overrides::published(engine, &p);
+    let _ = viewer.publish(&p);
 }

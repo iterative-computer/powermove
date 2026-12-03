@@ -1,6 +1,8 @@
-//! Opt-in main-thread diagnostics (`PM_NATIVE_MAIN_TRACE=1`). Off by default:
-//! no timer, probe or output in normal runs. Lines go to stderr as
-//! `PM_MAIN {json}` so stdout stays reserved for MCP and the perf gate.
+//! Opt-in main-thread diagnostics (`PM_NATIVE_MAIN_TRACE=1`, or a file path
+//! for an app LaunchServices started, whose stderr goes nowhere). Off by
+//! default: no timer, probe or output in normal runs. Lines go to stderr (or
+//! that file) as `PM_MAIN {json}` so stdout stays reserved for MCP and the
+//! perf gate.
 use std::{
     sync::OnceLock,
     time::{Duration, Instant},
@@ -8,7 +10,7 @@ use std::{
 
 pub fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("PM_NATIVE_MAIN_TRACE").as_deref() == Ok("1"))
+    *ON.get_or_init(|| std::env::var("PM_NATIVE_MAIN_TRACE").is_ok_and(|v| v == "1" || v.starts_with('/')))
 }
 
 /// The process clock the lines carry (`t`, ms since the first diagnostic
@@ -43,8 +45,19 @@ pub fn line(value: serde_json::Value) {
             std::thread::Builder::new()
                 .name("pm-diag".into())
                 .spawn(move || {
+                    use std::io::Write;
+                    let file = std::env::var("PM_NATIVE_MAIN_TRACE")
+                        .ok()
+                        .filter(|v| v.starts_with('/'))
+                        .and_then(|path| {
+                            std::fs::OpenOptions::new().create(true).append(true).open(path).ok()
+                        });
+                    let mut out: Box<dyn Write> = match file {
+                        Some(file) => Box::new(file),
+                        None => Box::new(std::io::stderr()),
+                    };
                     for line in rx {
-                        eprintln!("{line}");
+                        let _ = writeln!(out, "{line}");
                     }
                 })
                 .ok()

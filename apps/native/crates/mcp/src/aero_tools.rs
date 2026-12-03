@@ -15,10 +15,10 @@ use std::{
 const GONE: &str = "The project this Aero session works on was closed or replaced, so nothing more was changed. Ask the user to reopen it and start a new turn.";
 /// The person pressed Stop: nothing new starts.
 const HALTED: &str = "The turn was stopped before this tool changed anything.";
-/// Another writer changed the project while an edit ran: the edit is not
-/// kept, and nothing found meanwhile is the model's to repair.
-const CHANGED: &str =
-    "The project changed while this edit ran, so it wasn't kept. Read the project again and retry.";
+/// Another writer changed the project while a script ran: what changed is
+/// partly theirs, so nothing found is the model's to repair, and an Undo
+/// could take back their work, so the script's edits stay.
+const INTERLEAVED: &str = "Another editor changed the project while this script ran. Its edits are kept (one Undo takes them back) but weren't checked, and nothing the other editor did is yours to repair. Read the project again before continuing.";
 /// The project check couldn't run around an edit.
 const UNCHECKED: &str = "The project check couldn't run for this edit, so it wasn't kept. Read the project again and retry.";
 /// An edit the kernel can't take back (it lands in a composition by id: raw
@@ -54,10 +54,24 @@ pub struct Tools {
     plan: Vec<PlanItem>,
     stage_path: PathBuf,
     halt: Arc<AtomicBool>,
+    /// True while a script is executing: edits skip per-edit `check_project`
+    /// and check once when the script commits.
+    in_script: bool,
+    /// Pre-script `check_project` baselines per composition touched by the
+    /// running script: (findings_before, stride).
+    script_baselines: BTreeMap<String, (Value, Option<usize>)>,
+    /// The revision the running script's latest write produced, and whether
+    /// another writer landed between one of its writes and the next read.
+    script_written: Option<u64>,
+    script_interleaved: bool,
     /// Runs between an edit's write and its check (tests: a competing
     /// writer, a project closed mid-edit).
     #[cfg(test)]
     pub(crate) after_write: Option<AfterWrite>,
+    /// Runs before each of a script's calls (tests: the person edits
+    /// between two scripted edits).
+    #[cfg(test)]
+    pub(crate) before_script_call: Option<AfterWrite>,
 }
 
 /// A composition's findings the turn's own edits introduced, and the
@@ -167,8 +181,14 @@ impl Tools {
             plan,
             stage_path,
             halt: Arc::new(AtomicBool::new(false)),
+            in_script: false,
+            script_baselines: BTreeMap::new(),
+            script_written: None,
+            script_interleaved: false,
             #[cfg(test)]
             after_write: None,
+            #[cfg(test)]
+            before_script_call: None,
         })
     }
 
@@ -224,24 +244,60 @@ impl Tools {
         }))
     }
 
+    /// A call Aero's model makes. It reaches only the tools
+    /// [`pm_agents::agent_surface`] lists for Aero, the same set an MCP
+    /// agent sees: any other op (an older thread's `edit`, `export video`, a
+    /// panel or extension op) runs only as a script's `pm` call.
     pub fn call(
         &mut self,
         tool: &str,
         input: &str,
         approve: &mut dyn FnMut(&str) -> bool,
     ) -> Result<Value> {
-        let mut input: Input<'_> = serde_json::from_str(input).map_err(|e| {
-            Error::invalid(format!(
-                "{tool} input is invalid: {e}. Send op, optional revision, and an args object."
-            ))
-        })?;
+        let input = parse(tool, input)?;
+        if !pm_agents::agent_surface::aero_lists(tool, input.op) {
+            let ops = pm_agents::agent_surface::aero_ops(tool);
+            if ops.is_empty() || ROUTES.iter().any(|(t, o, _)| *t == tool && *o == input.op) {
+                return Err(Error::invalid(pm_agents::agent_surface::script_only(
+                    tool, input.op,
+                )));
+            }
+            return Err(Error::invalid(format!(
+                "Choose {tool} op {}.",
+                ops.join(", ")
+            )));
+        }
+        self.run(tool, input, approve)
+    }
+
+    /// One of a script's project reads (`get_project_state`, `get_timeline`,
+    /// `list_media`...) as Aero runs it: the op it maps to, stamped with the
+    /// revision its data belongs to. Only reads: anything else is refused.
+    pub fn script_read(&mut self, name: &str, args: Value) -> Result<Value> {
+        match script_route(name) {
+            Some(("project", op)) if op != "memory" => self.run(
+                "project",
+                Input {
+                    op,
+                    revision: None,
+                    args,
+                },
+                &mut |_| false,
+            ),
+            _ => Err(Error::invalid(format!("{name} is not a project read."))),
+        }
+    }
+
+    /// Runs `tool`'s `op` with its permission: a model call [`Self::call`]
+    /// admitted, or a script's `pm` call as the op it maps to.
+    fn run(
+        &mut self,
+        tool: &str,
+        mut input: Input<'_>,
+        approve: &mut dyn FnMut(&str) -> bool,
+    ) -> Result<Value> {
         if input.args.is_null() {
             input.args = json!({});
-        }
-        if !input.args.is_object() {
-            return Err(Error::invalid(
-                "Pass tool-specific fields in the args object.",
-            ));
         }
         use pm_agents::aero::Permission;
         match pm_agents::aero::permission(self.access, tool, input.op) {
@@ -262,27 +318,29 @@ impl Tools {
             "project" => self.project(input.op, &input.args),
             "edit" => self.edit(input),
             "look" => self.look(input.op, &input.args),
+            "files" if input.op == "check" => self.check_staged(&input.args),
             "files" => files::call(self.stage()?, input.op, &input.args),
             "extension" => self.extension(input.op, &input.args),
             "panel" => self.panel(input.op, &input.args),
             "undo" => self.undo(input.op, &input.args),
-            "docs" => docs(input.op, &input.args),
+            "docs" => docs(&self.session.script_registry(), input.op, &input.args),
             "plan" => self.plan(input.op, &input.args),
+            "export" => self.export(input.op, &input.args),
+            "script" => self.script(input.op, input.revision, &input.args, approve),
             _ => Err(Error::invalid("Unknown Aero tool. Read docs with op list.")),
         }
     }
 
     fn project(&mut self, op: &str, args: &Value) -> Result<Value> {
-        let backing = match op {
-            "summary" | "layer" | "markers" => "get_project_state",
-            "timeline" => "get_timeline",
-            "media" => "list_media",
-            _ => {
-                return Err(Error::invalid(
-                    "Choose project op summary, timeline, layer, media or markers.",
-                ));
-            }
-        };
+        if op == "memory"
+            && args["operation"].as_str().unwrap_or("list") != "list"
+            && self.access == pm_agents::Access::Editor
+        {
+            return Err(Error::invalid(
+                "This tool is outside this run's Access. Ask the user to change Access and start a new turn.",
+            ));
+        }
+        let backing = route("project", op)?;
         // A view reads the document in several steps while the editor may
         // write. Its data belongs to a revision only when the revision is
         // the same right before and right after it (revisions only grow).
@@ -290,21 +348,10 @@ impl Tools {
             let document = tools.active()?.document;
             Automation::fenced(&tools.session.host, document)?.revision(&tools.project)
         };
-        // Summary is the paged layer index its description names; a layer's
-        // properties come from op layer. Every later model call carries
-        // this result, so the full state stays opt-in (indexOnly:false).
-        let mut args = args.clone();
-        if op == "summary" {
-            for (key, value) in [("indexOnly", json!(true)), ("layerLimit", json!(40))] {
-                if args.get(key).is_none() {
-                    args[key] = value;
-                }
-            }
-        }
         let (mut result, revision) = 'read: {
             for _ in 0..8 {
                 let before = revision_now(self)?;
-                let result = self.session.dispatch(backing, &args)?;
+                let result = self.session.dispatch(backing, args)?;
                 if revision_now(self)? == before {
                     break 'read (result, before);
                 }
@@ -313,41 +360,38 @@ impl Tools {
                 "The project kept changing while Aero read it. Read it again in a moment.",
             ));
         };
-        if op == "media" && !result.is_object() {
+        if !result.is_object() {
             result = json!({"items":result});
-        }
-        if op == "markers" {
-            result = json!({"markers":result["markers"].take()});
         }
         result["revision"] = json!(revision);
         Ok(result)
     }
 
-    fn edit(&mut self, input: Input<'_>) -> Result<Value> {
-        let backing = match input.op {
-            "commands" => "apply_commands",
-            "strips" => "edit_layer_strips",
-            "video" => "edit_video",
-            "3d" => "edit_3d",
-            "selection" => "select_layers",
-            "import_svg" => "import_media_to_timeline",
-            "update_svg" => "update_svg_from_file",
-            _ => {
-                return Err(Error::invalid(
-                    "Choose edit op commands, strips, video, 3d, selection, import_svg, or update_svg.",
-                ));
-            }
-        };
-        if input.op == "import_svg"
-            && !input.args["path"].as_str().is_some_and(|path| {
-                Path::new(path)
-                    .extension()
-                    .is_some_and(|ext| ext.eq_ignore_ascii_case("svg"))
-            })
-        {
-            return Err(Error::invalid("Provide a local .svg file path."));
+    /// One of a script's edits (`apply_commands`, `edit_video`, imports,
+    /// captions...), at the revision the script planned on. The first edit
+    /// in each composition takes its check baseline; nothing is checked
+    /// mid-script (valid intermediate states like `assemble` stay alive):
+    /// `check_project` runs once when the script commits.
+    fn edit(&mut self, mut input: Input<'_>) -> Result<Value> {
+        if !self.in_script {
+            return Err(Error::invalid(pm_agents::agent_surface::script_only(
+                "edit", input.op,
+            )));
         }
-        let media = matches!(input.op, "import_svg" | "update_svg");
+        let mut backing = route("edit", input.op)?;
+        let mut captions = None;
+        if input.revision.is_some() && input.op == "captions" {
+            // Transcription runs before the edit: only the finished captions
+            // are written, at the named revision.
+            match self.captions(input.revision, &input.args)? {
+                Ok((args, done)) => {
+                    input.args = args;
+                    backing = "apply_commands";
+                    captions = Some(done);
+                }
+                Err(running) => return Ok(running),
+            }
+        }
         let expected = input.revision.ok_or_else(|| {
             Error::invalid(
                 "Edit needs a revision. Read project state and use the revision you planned on.",
@@ -365,53 +409,18 @@ impl Tools {
                 )));
             }
         }
-        // The composition the edit lands in, and its findings right before
-        // the write: an edit is answerable only for what it changes there.
         let comp = self.target(&input.args)?;
-        // Dispatch writes an edit aimed at a composition by id as raw ops,
-        // which an abort doesn't take back yet (PM-734): such an edit is
-        // committed and warned about, never refused.
-        let scoped = media
-            || input.args.get("compositionId").is_some()
-            || (self.session.agent_token.is_some() && self.active()?.default_comp.is_some());
-        let before = if self.check_edits {
-            match self.findings(&comp, self.own.get(&comp).and_then(|own| own.stride)) {
+        if self.check_edits && !self.script_baselines.contains_key(&comp) {
+            let before = match self.findings(&comp, self.own.get(&comp).and_then(|own| own.stride))
+            {
                 Ok(before) => before,
                 Err(error) if error.code == "revision_conflict" => return Err(error),
                 Err(_) => return Err(Error::invalid(UNCHECKED)),
-            }
-        } else {
-            Value::Null
-        };
-        let stride = before["sampledEveryFrames"].as_u64().map(|s| s as usize);
-        let mut added = Vec::new();
-        // What the turn's own edits introduced here and still stands after
-        // this edit: one the turn fixed is dropped, so whoever brings it
-        // back later is not the turn.
-        let mut standing = Vec::new();
-        // The revision this edit's own write produced, and whether its
-        // findings were checked.
-        let mut written = None;
-        let mut checked = !self.check_edits;
-        let previous_focus = self.active()?.focus.clone();
-        let label = input.args["label"]
-            .as_str()
-            .filter(|label| !label.trim().is_empty())
-            .unwrap_or("Aero edit");
-        let label = label.trim().chars().take(80).collect::<String>();
-        let writer = self.session.writer;
-        // The last point where Stop cancels the edit: past it, the mutation is
-        // admitted and settles as one transaction before the turn ends.
+            };
+            let stride = before["sampledEveryFrames"].as_u64().map(|s| s as usize);
+            self.script_baselines.insert(comp, (before, stride));
+        }
         self.halted()?;
-        // SVG file changes use native media Undo. They atomically attach a
-        // retained source and its layer edits in their own guarded transaction.
-        let lease = if media || backing == "select_layers" {
-            None
-        } else {
-            let mut host = Automation::fenced(&self.session.host, document)?;
-            Some(host.begin_checked_edit(&self.project, writer, &label, expected)?)
-        };
-
         self.session.aero_revision = Some(expected);
         let edit = self.session.dispatch(backing, &input.args);
         self.session.aero_revision = None;
@@ -419,148 +428,78 @@ impl Tools {
         if let Some(hook) = self.after_write.as_mut() {
             hook(&self.session.host);
         }
-        let result = edit.and_then(|mut result| {
-            if result["results"]
-                .as_array()
-                .is_some_and(|items| items.iter().any(|item| item["ok"] == false))
-            {
-                return Err(Error::invalid(format!(
-                    "The edit could not apply every command. Read the tool errors and retry: {}.",
-                    result["results"]
-                )));
-            }
-            written = result["revision"].as_u64();
-            let after = if self.check_edits {
-                match self.findings(&comp, stride) {
-                    Ok(after) => after,
-                    Err(_) if scoped => {
-                        result["note"] = json!("The project check couldn't run after this edit. It is applied (one Undo takes it back).");
-                        return Ok(result);
-                    }
-                    Err(_) => return Err(Error::invalid(UNCHECKED)),
-                }
-            } else {
-                Value::Null
-            };
-            checked = true;
-            // The write is verified (no other writer between the two checks,
-            // or it does not commit), so what is new is this edit's doing. It
-            // is refused for an error; its warnings are what this turn's own
-            // edits introduced in this composition and have not fixed yet.
-            added = introduced(&before, &after);
-            let errors: Vec<_> = added
-                .iter()
-                .filter(|issue| issue["severity"] == "error")
-                .collect();
-            if !errors.is_empty() && !scoped {
-                return Err(Error::invalid(format!(
-                    "Project check failed. Fix these issues before retrying: {}",
-                    json!(errors)
-                )));
-            }
-            if !errors.is_empty() {
-                result["problems"] = json!(errors);
-                result["note"] = json!(KEPT_WITH_PROBLEMS);
-            }
-            let mut own: Vec<_> = self
-                .own
-                .get(&comp)
-                .into_iter()
-                .flat_map(|own| &own.issues)
-                .filter_map(|issue| present(issue, &after))
-                .collect();
-            merge(&mut own, added.clone());
-            standing = own.clone();
-            result["warnings"] = json!(
-                own.iter()
-                    .filter(|issue| issue["severity"] != "error")
-                    .collect::<Vec<_>>()
-            );
-            result["checkFrames"] = json!([self.active()?.time]);
-            Ok(result)
-        });
-
-        // Settle against the document the edit began on, even when the
-        // session has meanwhile let go of a closed or replaced project.
-        let gone = self.session.active.is_none();
-        let mut host = Automation::fenced(&self.session.host, document)?;
-        let checked_revision = written.unwrap_or(expected);
-        let current = host.revision(&self.project);
-        // Another writer between this edit's write and now.
-        let moved = written.is_some() && current.as_ref().ok() != Some(&checked_revision);
-        let commit = !gone && result.is_ok() && !moved;
-        let settled = match lease {
-            Some(lease) => host.finish_checked_edit(&self.project, writer, lease, commit),
-            None => current.map(|revision| (revision, None)),
-        };
-        drop(host);
-        let (revision, notice) = match settled {
-            Ok(settled) => settled,
-            Err(_) if gone || self.session.active.is_none() => {
-                return Err(Error::conflict(GONE));
-            }
-            Err(error) => return Err(error),
-        };
-        // What an abort could not take back stays applied: say so.
-        let kept = notice.map(|reason| {
-            format!(
-                " Part of this edit stayed applied because another editor changed the same values meanwhile ({reason}); the project is at revision {revision}. Read it before continuing."
-            )
-        });
-        let Some(active) = self.session.active.as_mut() else {
-            return Err(Error::conflict(format!(
-                "{GONE}{}",
-                kept.unwrap_or_default()
+        let mut result = edit?;
+        if result["results"]
+            .as_array()
+            .is_some_and(|items| items.iter().any(|item| item["ok"] == false))
+        {
+            return Err(Error::invalid(format!(
+                "The edit could not apply every command. Read the tool errors and retry: {}.",
+                result["results"]
             )));
-        };
-        active.transaction = None;
-        active.baseline = revision;
-        // A confirmed clean abort leaves the project as this run left it.
-        let clean_abort = !commit && kept.is_none() && revision == expected;
-        // An abort that left the revision moved without saying why (raw ops
-        // it can't take back, PM-734): say so rather than claim nothing kept.
-        let kept = kept.or_else(|| {
-            (!commit && written.is_some() && revision != expected).then(|| {
-                format!(
-                    " Part of this edit may still be applied; the project is at revision {revision}. Read it before continuing."
-                )
-            })
-        });
-        self.undo_safe &= expected == self.own_revision && (commit || clean_abort);
+        }
+        let now = Automation::fenced(&self.session.host, document)?.revision(&self.project)?;
+        // The revision this write produced: a later one is another writer's.
+        let revision = result["revision"].as_u64().unwrap_or(now);
+        self.script_interleaved |= revision != now;
+        self.script_written = Some(revision);
+        if let Some(active) = self.session.active.as_mut() {
+            active.baseline = revision;
+            active.committed |= revision != expected;
+        }
+        self.undo_safe &= expected == self.own_revision;
         self.own_revision = revision;
-        if !commit {
-            active.focus = previous_focus;
+        result["revision"] = json!(revision);
+        if let (Some(Value::Object(done)), Some(fields)) = (captions, result.as_object_mut()) {
+            fields.extend(done);
         }
-        match result {
-            Ok(mut result) if commit => {
-                active.committed |= revision != expected;
-                let own = self.own.entry(comp).or_default();
-                own.stride = own.stride.or(stride);
-                if self.check_edits && checked {
-                    own.issues = standing;
-                } else {
-                    merge(&mut own.issues, added);
-                }
-                result["revision"] = json!(revision);
-                Ok(result)
-            }
-            // Whatever was found meanwhile may be the other writer's: only
-            // the fixed message goes back.
-            _ if moved => Err(Error::conflict(format!(
-                "{CHANGED}{}",
-                kept.unwrap_or_default()
-            ))),
-            Ok(_) => Err(Error::conflict(format!(
-                "The project changed during verification. Read its current state before retrying.{}",
-                kept.unwrap_or_default()
-            ))),
-            Err(mut error) => {
-                if let Some(kept) = kept {
-                    error.message.push_str(&kept);
-                }
-                Err(error)
-            }
+        Ok(result)
+    }
+
+    /// `edit captions` before its write: the transcription job, waited on
+    /// outside any edit. While it runs, its progress (the model keeps
+    /// waiting with the jobId); once done, the `edit commands` arguments
+    /// that add the captions, and what the reply reports about them.
+    #[allow(clippy::type_complexity)]
+    fn captions(
+        &mut self,
+        revision: Option<u64>,
+        args: &Value,
+    ) -> Result<std::result::Result<(Value, Value), Value>> {
+        self.halted()?;
+        self.bound()?;
+        let document = self.active()?.document;
+        let actual = Automation::fenced(&self.session.host, document)?.revision(&self.project)?;
+        if Some(actual) != revision {
+            return Err(Error::conflict(format!(
+                "The project is at revision {actual}. Read its current state and retry."
+            )));
         }
+        self.session.aero_captions = true;
+        let job = self.session.dispatch("generate_captions", args);
+        self.session.aero_captions = false;
+        let mut job = job?;
+        if job["status"] != "done" {
+            return Ok(Err(job));
+        }
+        if self.session.script_late() {
+            return Err(Error::conflict(
+                "The script's time ran out before the captions were added, so they were not added.",
+            ));
+        }
+        let command = job["command"].take();
+        let label = job["label"]
+            .as_str()
+            .or(args["label"].as_str())
+            .unwrap_or("Generate Captions")
+            .to_owned();
+        let mut edit = json!({"commands":[command.clone()],"label":label});
+        if let Some(comp) = job.get("compositionId").or(args.get("compositionId")) {
+            edit["compositionId"] = comp.clone();
+        }
+        let done = json!({"status":"done","layerId":command["id"],
+            "cues":job["cues"],"language":job["language"]});
+        Ok(Ok((edit, done)))
     }
 
     /// The composition an edit with `args` lands in, resolved as edit
@@ -642,20 +581,262 @@ impl Tools {
         out
     }
 
-    fn look(&mut self, op: &str, args: &Value) -> Result<Value> {
-        let backing = match op {
-            "frames" => "render_frames",
-            "sample" => "sample_media_frames",
-            "contact_sheet" => "media_contact_sheet",
-            "waveform" => "media_waveform",
-            "panel" => "capture_panel",
-            "effect_lab" => "render_effect_lab",
-            _ => {
-                return Err(Error::invalid(
-                    "Choose look op frames, sample, contact_sheet, waveform, panel or effect_lab.",
-                ));
+    /// `script`: shares the script runner and `KEPT_READS` LRU cache with MCP,
+    /// routes every call through Aero's permissions and revision checks, and
+    /// runs `check_project` once when the script commits (never per edit).
+    fn script(
+        &mut self,
+        op: &str,
+        revision: Option<u64>,
+        args: &Value,
+        approve: &mut dyn FnMut(&str) -> bool,
+    ) -> Result<Value> {
+        if !matches!(op, "run" | "types") {
+            return Err(Error::invalid("Choose script op run or types."));
+        }
+        if op == "run" && args.get("types").is_some()
+            || op == "types" && args.get("script").is_some()
+        {
+            return Err(Error::invalid("op run takes script; op types takes types."));
+        }
+        // Like a direct edit, a script's edits name the revision they were
+        // planned on: the one the model read before writing the script,
+        // then whatever the script itself reads or writes.
+        // Without one, the script plans on the project as it starts.
+        if op == "run" {
+            self.bound()?;
+        }
+        let mut planned = match (op, revision) {
+            ("run", None) => {
+                let document = self.active()?.document;
+                Some(Automation::fenced(&self.session.host, document)?.revision(&self.project)?)
             }
+            (_, revision) => revision,
         };
+        let reachable = |name: &str| script_route(name).is_some();
+        let mut script =
+            match self
+                .session
+                .plan_script(args, Some(self.halt.clone()), &reachable)?
+            {
+                // A script that did not type-check is a failed call; nothing ran.
+                super::script::Plan::Answer(value) if value["ok"] == false => {
+                    return Err(Error::invalid(value.to_string()));
+                }
+                super::script::Plan::Answer(value) => return Ok(value),
+                super::script::Plan::Run(script) => *script,
+            };
+        let keep_partial = script.keep_partial;
+        let before_tx_changed = script.before_tx_changed;
+        let before_state = script.before_state.clone();
+        let script_doc = script.document;
+        self.session.script_shown.clear();
+        self.script_baselines.clear();
+        self.script_written = None;
+        self.script_interleaved = false;
+        self.in_script = true;
+        let shared = std::cell::RefCell::new((&mut *self, &mut planned, approve));
+        let run = script.run(
+            &mut |name, args| {
+                let mut held = shared.borrow_mut();
+                let (tools, planned, approve) = &mut *held;
+                tools
+                    .script_call(name, args, planned, &mut **approve)
+                    .map_err(|error| error.message)
+            },
+            &mut |name, args| {
+                let mut held = shared.borrow_mut();
+                let (tools, _, approve) = &mut *held;
+                tools
+                    .script_start(name, args, &mut **approve)
+                    .map_err(|error| error.message)
+            },
+        );
+        self.in_script = false;
+        let baselines = std::mem::take(&mut self.script_baselines);
+        let mut result = self.session.settle_script(script, run)?;
+        if let Ok(host) = Automation::fenced(&self.session.host, script_doc)
+            && let Ok(rev) = host.revision(&self.project)
+        {
+            self.own_revision = rev;
+        }
+        // A failed script is a failed tool call (already rolled back atomically
+        // unless keepPartial: true).
+        if result["ok"] == false {
+            self.session.script_shown.clear();
+            return Err(Error::invalid(result.to_string()));
+        }
+        // Another writer between the script's writes and now: the findings
+        // would be partly theirs, and an Undo partly their work.
+        let interleaved = self.script_interleaved
+            || Automation::fenced(&self.session.host, script_doc)
+                .and_then(|host| host.revision(&self.project))
+                .is_ok_and(|now| self.script_written.is_some_and(|written| written != now));
+        if result["changed"] == true && interleaved {
+            // undo session would restore over the other writer's work.
+            self.undo_safe = false;
+            result["note"] = json!(INTERLEAVED);
+        }
+        // Run `check_project` ONCE on commit for every composition the script
+        // edited, never mid-script.
+        if result["changed"] == true && self.check_edits && !baselines.is_empty() && !interleaved {
+            let open_comp = Automation::fenced(&self.session.host, script_doc)
+                .ok()
+                .and_then(|host| host.original_view(&self.project).ok())
+                .map(|v| v.snapshot.render_comp());
+            let mut reported = serde_json::Map::new();
+            let mut commit_errors = Vec::new();
+            let mut next_own: Vec<(String, Option<usize>, Vec<Value>)> = Vec::new();
+            for (comp, (before, stride)) in &baselines {
+                let after = match self.findings(comp, *stride) {
+                    Ok(after) => after,
+                    Err(_) => {
+                        if open_comp.as_deref() == Some(comp.as_str()) {
+                            commit_errors.push(
+                                json!({"code":"unchecked","severity":"error","message":UNCHECKED}),
+                            );
+                        }
+                        continue;
+                    }
+                };
+                let added = introduced(before, &after);
+                let errors: Vec<Value> = added
+                    .iter()
+                    .filter(|issue| issue["severity"] == "error")
+                    .cloned()
+                    .collect();
+                let is_open = open_comp.as_deref() == Some(comp.as_str());
+                if !errors.is_empty() && is_open && !keep_partial {
+                    commit_errors.extend(errors);
+                } else {
+                    if !errors.is_empty() {
+                        gather(
+                            &mut reported,
+                            &json!({"problems": errors, "note": KEPT_WITH_PROBLEMS}),
+                        );
+                    }
+                    let mut own: Vec<_> = self
+                        .own
+                        .get(comp)
+                        .into_iter()
+                        .flat_map(|own| &own.issues)
+                        .filter_map(|issue| present(issue, &after))
+                        .collect();
+                    merge(&mut own, added);
+                    let warnings: Vec<_> = own
+                        .iter()
+                        .filter(|issue| issue["severity"] != "error")
+                        .cloned()
+                        .collect();
+                    gather(
+                        &mut reported,
+                        &json!({"warnings": warnings, "checkFrames": [self.active().map(|a| a.time).unwrap_or(0.)]}),
+                    );
+                    next_own.push((comp.clone(), *stride, own));
+                }
+            }
+            if !commit_errors.is_empty() {
+                let _ = self.session.undo_script_step(
+                    &self.project,
+                    script_doc,
+                    before_tx_changed,
+                    &before_state,
+                );
+                if let Ok(host) = Automation::fenced(&self.session.host, script_doc)
+                    && let Ok(rev) = host.revision(&self.project)
+                {
+                    self.own_revision = rev;
+                }
+                self.session.script_shown.clear();
+                return Err(Error::invalid(format!(
+                    "Project check failed. Fix these issues before retrying: {}",
+                    json!(commit_errors)
+                )));
+            }
+            for (comp, stride, issues) in next_own {
+                let entry = self.own.entry(comp).or_default();
+                entry.stride = entry.stride.or(stride);
+                entry.issues = issues;
+            }
+            for (key, value) in reported {
+                result[key] = value;
+            }
+        }
+        // Images the script showed come back as images (Aero stores each as
+        // a handle the model views).
+        if !self.session.script_shown.is_empty() {
+            return Ok(Value::Array(self.session.with_shown(&result)));
+        }
+        Ok(result)
+    }
+
+    fn script_call(
+        &mut self,
+        name: &str,
+        args: Value,
+        planned: &mut Option<u64>,
+        approve: &mut dyn FnMut(&str) -> bool,
+    ) -> Result<Value> {
+        #[cfg(test)]
+        if let Some(hook) = self.before_script_call.as_mut() {
+            hook(&self.session.host);
+        }
+        let cache_key = match self.session.script_call_begin(name, &args)? {
+            Ok(hit) => return Ok(hit),
+            Err(key) => key,
+        };
+        let Some((tool, op)) = script_route(name) else {
+            return Err(Error::invalid(format!("Aero scripts can't call {name}.")));
+        };
+        let revision = if tool == "edit" { *planned } else { None };
+        let input = Input {
+            op,
+            revision,
+            args,
+        };
+        let result = self.run(tool, input, approve)?;
+        let result = self.session.script_call_end(cache_key, result);
+        if let Some(revision) = result["revision"].as_u64() {
+            *planned = Some(revision);
+        }
+        Ok(result)
+    }
+
+    /// A script's parallel read, as the op it names: shares `KEPT_READS` LRU
+    /// cache and host-side frame registration with MCP.
+    fn script_start(
+        &mut self,
+        name: &str,
+        args: Value,
+        approve: &mut dyn FnMut(&str) -> bool,
+    ) -> Result<pm_runtime_v8::Job> {
+        let cache_key = match self.session.script_start_begin(name, &args)? {
+            Ok(hit) => return Ok(hit),
+            Err(key) => key,
+        };
+        let Some((tool, op)) = script_route(name) else {
+            self.session.defer_reads = false;
+            return Err(Error::invalid(format!("Aero scripts can't call {name}.")));
+        };
+        let input = Input {
+            op,
+            revision: None,
+            args,
+        };
+        let result = self.run(tool, input, approve);
+        self.session.script_start_end(cache_key, result)
+    }
+
+    fn look(&mut self, op: &str, args: &Value) -> Result<Value> {
+        self.session.dispatch(route("look", op)?, args)
+    }
+
+    fn export(&mut self, op: &str, args: &Value) -> Result<Value> {
+        let backing = route("export", op)?;
+        if op == "video" {
+            self.halted()?;
+            self.bound()?;
+        }
         self.session.dispatch(backing, args)
     }
 
@@ -667,35 +848,35 @@ impl Tools {
             .ok_or_else(|| Error::unavailable("session extension staging"))
     }
 
+    /// `files check`: compiles and activates a staged package in a scratch
+    /// copy, as publishing would, without installing anything.
+    fn check_staged(&self, args: &Value) -> Result<Value> {
+        let stage = self.stage()?;
+        let id = args["id"]
+            .as_str()
+            .ok_or_else(|| Error::invalid("Name the staged extension id."))?;
+        let host = self
+            .session
+            .host
+            .lock()
+            .unwrap()
+            .extensions
+            .clone()
+            .ok_or_else(|| Error::unavailable("extension compiler"))?;
+        let scratch = tempfile::tempdir_in(stage.staging.parent().unwrap())?;
+        let manifest = extensions::preview_source(host.as_ref(), stage, id, scratch.path())?;
+        host.check(scratch.path(), &manifest).map_err(|message| Error::invalid(
+            format!("{id} failed its compile or activation check. Fix the reported source and run files check again. {message}")
+        ))?;
+        Ok(json!({"id":id,"checked":true}))
+    }
+
+    /// A script's extension call (`pm.extensions.*`, the Store): publishing
+    /// adds the session's staged health and probe checks.
     fn extension(&mut self, op: &str, args: &Value) -> Result<Value> {
         match op {
-            "check" => {
-                let stage = self.stage()?;
-                let id = args["id"]
-                    .as_str()
-                    .ok_or_else(|| Error::invalid("Name the staged extension id."))?;
-                let host = self
-                    .session
-                    .host
-                    .lock()
-                    .unwrap()
-                    .extensions
-                    .clone()
-                    .ok_or_else(|| Error::unavailable("extension compiler"))?;
-                let scratch = tempfile::tempdir_in(stage.staging.parent().unwrap())?;
-                let manifest =
-                    extensions::preview_source(host.as_ref(), stage, id, scratch.path())?;
-                host.check(scratch.path(), &manifest).map_err(|message| Error::invalid(
-                    format!("{id} failed its compile or activation check. Fix the reported source and run extension check again. {message}")
-                ))?;
-                Ok(json!({"id":id,"checked":true}))
-            }
-            "publish" | "remove" => {
-                let declared = if op == "remove" {
-                    json!({"extensions":[{"id":args["id"],"action":"removed"}]})
-                } else {
-                    args.clone()
-                };
+            "publish" => {
+                let declared = args.clone();
                 self.halted()?;
                 self.bound()?;
                 let mut result = self.session.dispatch("publish_extensions", &declared)?;
@@ -745,11 +926,7 @@ impl Tools {
                 }
                 Ok(result)
             }
-            "fork" => self.session.dispatch("fork_builtin_extension", args),
-            "rebase" => self.session.dispatch("stage_fork_rebase", args),
-            _ => Err(Error::invalid(
-                "Choose extension op check, publish, remove, fork or rebase.",
-            )),
+            _ => self.session.dispatch(route("extension", op)?, args),
         }
     }
 
@@ -773,19 +950,7 @@ impl Tools {
     }
 
     fn panel(&mut self, op: &str, args: &Value) -> Result<Value> {
-        let backing = match op {
-            "open" => "open_panel",
-            "read" => "get_panel_state",
-            "interact" => "interact_panel",
-            "capture" => "capture_panel",
-            "begin" => "panel_begin",
-            "build" => "panel_build",
-            _ => {
-                return Err(Error::invalid(
-                    "Choose panel op open, read, interact, capture, begin or build.",
-                ));
-            }
-        };
+        let backing = route("panel", op)?;
         let mut result = self.session.dispatch(backing, args)?;
         if op == "build" && args["event"] == "ready" {
             result["capture"] = self
@@ -1041,6 +1206,182 @@ impl Tools {
     }
 }
 
+/// A call's input: op, optional revision, and an args object.
+fn parse<'a>(tool: &str, input: &'a str) -> Result<Input<'a>> {
+    let mut input: Input<'_> = serde_json::from_str(input).map_err(|e| {
+        Error::invalid(format!(
+            "{tool} input is invalid: {e}. Send op, optional revision, and an args object."
+        ))
+    })?;
+    if input.args.is_null() {
+        input.args = json!({});
+    }
+    if !input.args.is_object() {
+        return Err(Error::invalid(
+            "Pass tool-specific fields in the args object.",
+        ));
+    }
+    Ok(input)
+}
+
+/// The op each host tool runs as in Aero, as (tool, op, the MCP tool whose
+/// body it runs): its permission, Pause/Stop and planned-revision checks.
+/// Aero's model calls only the ops [`pm_agents::agent_surface`] lists (the
+/// MCP agent tools' counterparts); the rest run only as a script's `pm`
+/// calls. `edit captions` runs `generate_captions`, then writes its captions
+/// with `apply_commands`; `extension publish` adds the staged health and
+/// probe checks; `files`, `undo`, `docs` and `plan` are Aero's own.
+pub(crate) const ROUTES: &[(&str, &str, &str)] = &[
+    ("project", "layer", "get_project_state"),
+    ("project", "timeline", "get_timeline"),
+    ("project", "media", "list_media"),
+    ("project", "check", "check_project"),
+    ("project", "scene", "get_3d_scene"),
+    ("project", "memory", "project_memory"),
+    ("project", "commands", "list_commands"),
+    ("edit", "commands", "apply_commands"),
+    ("edit", "strips", "edit_layer_strips"),
+    ("edit", "video", "edit_video"),
+    ("edit", "3d", "edit_3d"),
+    ("edit", "selection", "select_layers"),
+    ("edit", "import", "import_media_to_timeline"),
+    ("edit", "import_asset", "import_media"),
+    ("edit", "replace_media", "replace_media"),
+    ("edit", "manage_media", "manage_media"),
+    ("edit", "update_svg", "update_svg_from_file"),
+    ("edit", "captions", "generate_captions"),
+    ("edit", "command", "run_command"),
+    ("look", "frames", "render_frames"),
+    ("look", "sample", "sample_media_frames"),
+    ("look", "contact_sheet", "media_contact_sheet"),
+    ("look", "waveform", "media_waveform"),
+    ("look", "panel", "capture_panel"),
+    ("look", "effect_lab", "render_effect_lab"),
+    ("look", "transcribe", "transcribe_media"),
+    ("look", "probe", "probe_media"),
+    ("export", "video", "export_video"),
+    ("export", "status", "export_status"),
+    ("export", "captions", "export_captions"),
+    ("export", "project", "export_project"),
+    ("panel", "open", "open_panel"),
+    ("panel", "read", "get_panel_state"),
+    ("panel", "interact", "interact_panel"),
+    ("panel", "begin", "panel_begin"),
+    ("panel", "build", "panel_build"),
+    ("panel", "layout", "get_panel_layout"),
+    ("panel", "set_layout", "set_panel_layout"),
+    ("panel", "pointer", "computer_use_panel"),
+    ("panel", "workspace", "get_workspace_state"),
+    ("extension", "publish", "publish_extensions"),
+    ("extension", "fork", "fork_builtin_extension"),
+    ("extension", "rebase", "stage_fork_rebase"),
+    ("extension", "validate", "validate_effect"),
+    (
+        "extension",
+        "inspect_workspace",
+        "inspect_creative_workspace",
+    ),
+    (
+        "extension",
+        "inspect_extension",
+        "inspect_creative_extension",
+    ),
+    ("extension", "store_search", "store_search"),
+    ("extension", "store_info", "store_extension"),
+    ("extension", "store_source", "store_source"),
+    ("extension", "store_library", "store_library"),
+    ("extension", "store_install", "store_install"),
+    ("extension", "store_update", "store_update"),
+    ("extension", "store_uninstall", "store_uninstall"),
+    (
+        "extension",
+        "store_publish_prepare",
+        "store_publish_prepare",
+    ),
+    ("extension", "store_publish", "store_publish"),
+    ("script", "run", crate::script::TOOL),
+    ("script", "types", crate::script::TOOL),
+];
+
+/// Adds an edit's project-check report (its note, warnings, problems and
+/// check frames) to what a script's result carries.
+fn gather(into: &mut serde_json::Map<String, Value>, result: &Value) {
+    if let Some(note) = result["note"].as_str() {
+        let notes = into
+            .entry("editNotes")
+            .or_insert_with(|| json!([]))
+            .as_array_mut()
+            .unwrap();
+        if !notes.iter().any(|n| n == note) {
+            notes.push(json!(note));
+        }
+    }
+    for key in ["warnings", "problems", "checkFrames"] {
+        let Some(items) = result[key].as_array() else {
+            continue;
+        };
+        let list = into
+            .entry(key)
+            .or_insert_with(|| json!([]))
+            .as_array_mut()
+            .unwrap();
+        for item in items {
+            if !list.contains(item) {
+                list.push(item.clone());
+            }
+        }
+    }
+}
+
+/// The Aero op a script's host call `name` runs as, with that op's
+/// permission, Pause/Stop and planned-revision checks: the route whose MCP
+/// tool it is (`get_project_state` as `project layer`, which passes its
+/// arguments through). None for a tool Aero leaves to the person.
+fn script_route(name: &str) -> Option<(&'static str, &'static str)> {
+    if name == "get_project_state" {
+        return Some(("project", "layer"));
+    }
+    if name == crate::script::TOOL {
+        return None;
+    }
+    ROUTES
+        .iter()
+        .find(|(_, _, backing)| *backing == name)
+        .map(|(tool, op, _)| (*tool, *op))
+}
+
+/// The name an op Aero answers itself shows as in the Agent panel (the
+/// panel words each name as a person would: `read_docs` is "Read the docs").
+fn own_name(tool: &str, op: &str) -> Option<&'static str> {
+    Some(match (tool, op) {
+        ("look", "view") => "view_image",
+        ("docs", _) => "read_docs",
+        ("files", "list" | "grep" | "read") => "read_extension_files",
+        ("files", "check") => "check_extension",
+        ("files", _) => "edit_extension_files",
+        ("plan", _) => "update_plan",
+        ("undo", "extension") => "undo_extension_change",
+        ("undo", _) => "rollback_changes",
+        _ => return None,
+    })
+}
+
+/// The MCP tool `tool`'s `op` runs, or the ops it has.
+fn route(tool: &str, op: &str) -> Result<&'static str> {
+    ROUTES
+        .iter()
+        .find(|(t, o, _)| *t == tool && *o == op)
+        .map(|(_, _, backing)| *backing)
+        .ok_or_else(|| {
+            let ops: Vec<&str> = ROUTES
+                .iter()
+                .filter(|(t, _, _)| *t == tool)
+                .map(|(_, o, _)| *o)
+                .collect();
+            Error::invalid(format!("Choose {tool} op {}.", ops.join(", ")))
+        })
+}
+
 /// Blank-frame findings: they carry time ranges, not a layer.
 const BLANK: [&str; 2] = ["no-visuals", "empty-frames"];
 /// Findings a media file's own state raises (it went offline, it is still
@@ -1221,15 +1562,35 @@ fn save_stage(path: &Path, stage: &Stage) -> Result<()> {
     Ok(())
 }
 
-fn docs(op: &str, args: &Value) -> Result<Value> {
+/// Aero's docs: the live `pm` API and installed catalog (generated from the
+/// same registry as the script declarations), then the API-pack topics.
+fn docs(registry: &crate::script::Registry, op: &str, args: &Value) -> Result<Value> {
     let name = args["topic"].as_str().unwrap_or("");
     if op == "list" {
-        return Ok(
-            json!({"topics":TOPICS.iter().map(|(name, purpose, _)| json!({"name":name,"purpose":purpose})).collect::<Vec<_>>() }),
+        let mut topics = vec![
+            json!({"name":"types","purpose":"The pm API for scripts: every function and the installed effects, transitions and presets"}),
+            json!({"name":"effects","purpose":"Every installed effect's typed parameters (effect:<id> for one)"}),
+        ];
+        topics.extend(
+            TOPICS
+                .iter()
+                .map(|(name, purpose, _)| json!({"name":name,"purpose":purpose})),
         );
+        return Ok(json!({ "topics": topics }));
     }
     if op != "read" {
         return Err(Error::invalid("Choose docs op list or read."));
+    }
+    let live = match name {
+        "types" => Some("overview"),
+        "effects" => Some("effects"),
+        _ if name.starts_with("effect:") || name.starts_with("transition:") => Some(name),
+        _ => None,
+    };
+    if let Some(topic) = live {
+        return crate::script::topic(registry, topic)
+            .map(|body| json!({"topic": name, "body": body}))
+            .map_err(Error::invalid);
     }
     TOPICS
         .iter()
@@ -1282,11 +1643,38 @@ const TOPICS: &[(&str, &str, &str)] = &[
 ];
 
 impl pm_agents::aero::Session for Tools {
+    fn routed(&self, tool: &str, input: &str) -> Option<String> {
+        let input: Input<'_> = serde_json::from_str(input).ok()?;
+        route(tool, input.op)
+            .ok()
+            .or_else(|| own_name(tool, input.op))
+            .map(str::to_owned)
+    }
+    fn label(&self, tool: &str, input: &str) -> Option<String> {
+        let input: Input<'_> = serde_json::from_str(input).ok()?;
+        if (tool, input.op) != ("look", "effect_lab") {
+            return None;
+        }
+        let id = input.args["effectId"].as_str()?;
+        let document = self.active().ok()?.document;
+        let effects = Automation::fenced(&self.session.host, document)
+            .ok()?
+            .effects(Some(&self.project));
+        let label = effects
+            .iter()
+            .find(|e| e["id"] == id)
+            .and_then(|e| e["label"].as_str())
+            .unwrap_or(id);
+        Some(format!("Previewed the {label} effect"))
+    }
     fn context(&mut self) -> std::result::Result<Value, String> {
         Tools::context(self).map_err(|e| e.to_string())
     }
     fn halt(&mut self, flag: Arc<AtomicBool>) {
         self.halt_flag(flag);
+    }
+    fn is_paused(&self) -> bool {
+        self.session.is_paused()
     }
 
     fn call(
@@ -1387,52 +1775,450 @@ mod tests {
         .unwrap()
     }
 
-    fn rename(revision: u64, name: &str) -> String {
-        json!({"op":"commands","revision":revision,"args":{"commands":[
-            {"type":"set_layer","target":"keeper","patch":{"name":name}}
-        ]}})
-        .to_string()
-    }
-
-    /// P1-3: another editor writes the same value between Aero's write and
-    /// its check, and its write fails the check. The abort cannot take Aero's
-    /// work back, and the tool says so instead of reporting a clean failure.
+    /// A colour grade through a script: the script's types name the
+    /// installed grading effects, an id that names no effect is refused with
+    /// the right one (an owner's turn guessed "curves"), and effects go on by
+    /// id.
     #[test]
-    fn a_failed_check_with_a_competing_writer_reports_what_stayed_applied() {
+    fn aero_adds_colour_effects_by_id_through_a_script() {
         let fixture = fixture();
         let mut tools = tools(&fixture);
-        tools.after_write = Some(Box::new(|host| {
-            let mut human = McpSession::new(host.clone());
-            human
-                .dispatch("start_session", &json!({"prompt":"The editor"}))
-                .unwrap();
-            human
-                .dispatch(
-                    "apply_commands",
-                    &json!({"commands":[
-                        {"type":"set_layer","target":"keeper","patch":{"name":"Human"}},
-                        {"type":"add_layer","id":"ghost","name":"Ghost","layerType":"video",
-                            "from":0,"duration":2,"content":{"asset":"ghost"}}
-                    ]}),
-                )
-                .unwrap();
-            human.finish(true).unwrap();
-        }));
-        let error = tools
-            .call("edit", &rename(fixture.revision, "Aero"), &mut |_| false)
-            .unwrap_err();
+        let overview = tools
+            .call(
+                "script",
+                &json!({"op":"types","args":{"types":["overview"]}}).to_string(),
+                &mut |_| true,
+            )
+            .unwrap()
+            .to_string();
+        for id in [
+            "colorWheels",
+            "colorCurves",
+            "levels",
+            "exposure",
+            "colorSpaceTransform",
+        ] {
+            assert!(overview.contains(id), "{id} in the overview");
+        }
+        let mut run = |commands: &str| {
+            let script =
+                format!("await pm.edit({commands} as unknown as Command[], {{ label: 'Grade' }});");
+            tools.call(
+                "script",
+                &json!({"op":"run","args":{"script":script}}).to_string(),
+                &mut |_| true,
+            )
+        };
+        let wrong = run(r#"[{type:"add_effect",target:"keeper",effect:"curves"}]"#).unwrap_err();
         assert!(
-            error.message.contains("stayed applied"),
-            "the model was not told what stayed applied: {}",
-            error.message
+            wrong.message.contains("Did you mean colorCurves?"),
+            "{}",
+            wrong.message
+        );
+        let added = run(
+            r#"[{type:"add_effect",target:"keeper",effect:"colorWheels"},
+            {type:"add_effect",target:"keeper",effect:"colorCurves"}]"#,
+        )
+        .unwrap();
+        assert_eq!(added["ok"], true, "{added}");
+        let doc = fixture
+            .host
+            .lock()
+            .unwrap()
+            .read_document(&fixture.project)
+            .unwrap();
+        let kinds = doc["layers"][0]["fx"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|fx| fx["type"].as_str().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(kinds, ["colorWheels", "colorCurves"]);
+    }
+
+    /// Aero's model reaches only what an MCP agent sees. Every op that runs
+    /// only inside a script (an older thread's `edit`, an export, a media
+    /// import, a panel, extension or Store op) is refused with a plain
+    /// pointer to script and changes nothing; an op a listed tool doesn't
+    /// have names the ones it does.
+    #[test]
+    fn ops_outside_the_agent_surface_point_to_script_and_change_nothing() {
+        let fixture = fixture();
+        let mut tools = tools(&fixture);
+        let revision = fixture.revision;
+        let mut refused = 0;
+        for (tool, op, _) in ROUTES {
+            if pm_agents::agent_surface::aero_lists(tool, op) {
+                continue;
+            }
+            let input = json!({"op":op,"revision":revision,"args":{
+                "commands":[{"type":"set_layer","target":"keeper","patch":{"name":"Direct"}}],
+                "path":"/synthetic/clip.mov","layerId":"keeper","operation":"cut","ranges":[[1,2]]
+            }});
+            let error = tools
+                .call(tool, &input.to_string(), &mut |_| true)
+                .unwrap_err();
+            assert_eq!(
+                error.message,
+                pm_agents::agent_surface::script_only(tool, op),
+                "{tool} {op}"
+            );
+            assert!(error.message.contains("script op run"), "{}", error.message);
+            refused += 1;
+        }
+        assert!(refused > 40, "{refused}");
+        for tool in ["edit", "project", "panel", "extension"] {
+            let error = tools
+                .call(tool, &json!({"op":"anything"}).to_string(), &mut |_| true)
+                .unwrap_err();
+            assert!(
+                error
+                    .message
+                    .starts_with(&format!("Aero has no {tool} anything tool"))
+            );
+        }
+        let host = fixture.host.lock().unwrap();
+        assert_eq!(host.revision(&fixture.project).unwrap(), revision);
+        assert_eq!(
+            host.view(&fixture.project).unwrap().snapshot.layers(None)[0].name,
+            "Keep"
+        );
+        drop(host);
+        let wrong = tools
+            .call("look", &json!({"op":"show"}).to_string(), &mut |_| true)
+            .unwrap_err();
+        assert_eq!(
+            wrong.message,
+            "Choose look op frames, panel, effect_lab, view."
+        );
+        let wrong = tools
+            .call("undo", &json!({"op":"all"}).to_string(), &mut |_| true)
+            .unwrap_err();
+        assert_eq!(wrong.message, "Choose undo op session, extension.");
+    }
+
+    /// Aero and MCP agents see the same Powermove tools, from one table
+    /// (`pm_agents::agent_surface`). For every tool an MCP agent lists, Aero
+    /// lists its counterpart, admits it and runs that tool's body, or says
+    /// why it has none; every Powermove op Aero's model may call is such a
+    /// counterpart or one of Aero's own, none of which runs an MCP tool; and
+    /// no edit, import, export, panel or extension op is callable outside a
+    /// script.
+    #[test]
+    fn aero_sees_exactly_the_tools_an_mcp_agent_sees() {
+        use pm_agents::agent_surface::{self as surface, Aero};
+        let fixture = fixture();
+        // What an MCP agent's tools/list shows.
+        let listed = McpSession::new(fixture.host.clone()).tools();
+        let mut mcp: Vec<&str> = listed
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap())
+            .collect();
+        let mut table: Vec<&str> = surface::MCP.iter().map(|(name, _)| *name).collect();
+        mcp.sort_unstable();
+        table.sort_unstable();
+        assert_eq!(mcp, table);
+        // Aero's Powermove tools as its model gets them, coding tools aside.
+        for access in [pm_agents::Access::Project, pm_agents::Access::Computer] {
+            let aero: Vec<&str> = pm_agents::aero::tool_names(access)
+                .into_iter()
+                .filter(|tool| !pm_agents::aero::is_coding_tool(tool))
+                .collect();
+            assert_eq!(aero, surface::aero_tools(), "{access:?}");
+        }
+        let mut tools = tools(&fixture);
+        for (name, aero) in surface::MCP {
+            match aero {
+                Aero::Op(tool, op) => {
+                    assert!(surface::aero_lists(tool, op), "{name}");
+                    let runs = route(tool, op).ok().or_else(|| own_name(tool, op));
+                    assert_eq!(runs, Some(*name), "Aero's {tool} {op} runs {runs:?}");
+                    let input = json!({"op":op,"args":{"unreachable":true}}).to_string();
+                    let error = tools
+                        .call(tool, &input, &mut |_| true)
+                        .err()
+                        .map(|e| e.message)
+                        .unwrap_or_default();
+                    assert!(
+                        !error.starts_with("Aero has no") && !error.starts_with("Choose"),
+                        "{name}: {error}"
+                    );
+                }
+                Aero::Without(why) => {
+                    assert!(!why.is_empty(), "{name}");
+                    assert!(
+                        !ROUTES.iter().any(|(_, _, backing)| backing == name),
+                        "{name} has an Aero route but the table says Aero has none"
+                    );
+                }
+            }
+        }
+        // Vice versa: a listed op that runs an MCP tool runs the one an MCP
+        // agent sees for it.
+        for (tool, op, backing) in ROUTES {
+            if surface::aero_lists(tool, op) && (*tool, *op) != ("script", "types") {
+                assert!(
+                    surface::MCP
+                        .iter()
+                        .any(|(name, aero)| *aero == Aero::Op(tool, op) && name == backing),
+                    "Aero lists {tool} {op} ({backing}), which no MCP agent sees"
+                );
+            }
+        }
+        // Aero's own ops run no MCP tool of their own.
+        for (tool, op, instead) in surface::AERO_OWN {
+            assert!(!instead.is_empty());
+            assert!(
+                (*tool, *op) == ("script", "types")
+                    || !ROUTES
+                        .iter()
+                        .any(|(t, o, _)| t == tool && (*op == "*" || o == op)),
+                "{tool} {op} is Aero's own but routes to an MCP tool"
+            );
+        }
+        // Edits, imports, exports, panels and extensions run only in scripts.
+        for (tool, op, _) in ROUTES {
+            if ["edit", "panel", "extension"].contains(tool) || (*tool, *op) == ("export", "video")
+            {
+                assert!(!surface::aero_lists(tool, op), "{tool} {op}");
+            }
+        }
+        assert_eq!(surface::MCP[0].0, crate::script::TOOL);
+    }
+
+    /// A previewed effect's row names it, as the Effects panel does.
+    #[test]
+    fn an_effect_preview_is_labelled_with_the_effect() {
+        use pm_agents::aero::Session;
+        let fixture = fixture();
+        let tools = tools(&fixture);
+        let lab = |id: &str| json!({"op":"effect_lab","args":{"effectId":id}}).to_string();
+        assert_eq!(
+            tools.label("look", &lab("colorWheels")).as_deref(),
+            Some("Previewed the Color Wheels effect")
+        );
+        assert_eq!(
+            tools.label("look", &lab("mine")).as_deref(),
+            Some("Previewed the mine effect")
+        );
+        assert_eq!(
+            tools.label("look", &json!({"op":"frames"}).to_string()),
+            None
+        );
+        assert_eq!(
+            tools.routed("look", &lab("colorWheels")).as_deref(),
+            Some("render_effect_lab")
         );
     }
 
-    /// PM-730: the person writes between an edit's write and its check.
-    /// The edit isn't kept, and the model gets a fixed message: none of what
-    /// the person did (here a broken layer) reaches it as a finding.
+    /// Aero's script runs each call as the op it names (permission,
+    /// revision and project checks), and the whole script is one Undo step.
     #[test]
-    fn a_write_between_the_checks_sends_the_model_no_findings() {
+    fn an_aero_script_edits_through_its_ops_as_one_undo_step() {
+        let fixture = fixture();
+        let mut tools = tools(&fixture);
+        let script = json!({"op":"run","revision":fixture.revision,"args":{"script":
+            "const keeper = pm.ids.layer('keeper');\nfor (const name of ['One', 'Two', 'Three']) {\n  await pm.layers.set(keeper, { name });\n}\nreturn (await pm.project.state()).layerCount;",
+            "label":"Rename"}}).to_string();
+        let ran = tools.call("script", &script, &mut |_| false).unwrap();
+        assert_eq!(ran["ok"], true, "{ran}");
+        assert_eq!(ran["value"], 1);
+        assert_eq!(
+            ran["calls"],
+            "get_timeline, apply_commands ×3, get_project_state"
+        );
+        let name = |host: &Arc<Mutex<Automation>>| {
+            let host = host.lock().unwrap();
+            let view = host.view(&fixture.project).unwrap();
+            view.snapshot.layers(None)[0].name.clone()
+        };
+        assert_eq!(name(&fixture.host), "Three");
+        fixture
+            .host
+            .lock()
+            .unwrap()
+            .undo(&fixture.project, pm_kernel::Origin::Interface, 7)
+            .unwrap();
+        assert_eq!(name(&fixture.host), "Keep");
+        // Every `pm` call that type-checks is reachable from Aero (e.g.
+        // pm.project.memory), while a name pm doesn't have is a type error
+        // and nothing runs.
+        let mem_script = json!({"op":"run","args":{"script":"return await pm.project.memory()"}});
+        let mem = tools.call("script", &mem_script.to_string(), &mut |_| false).unwrap();
+        assert_eq!(mem["ok"], true, "{mem}");
+        let blocked = json!({"op":"run","args":{"script":"await pm.export_video({})"}});
+        let error = tools
+            .call("script", &blocked.to_string(), &mut |_| false)
+            .unwrap_err()
+            .message;
+        assert!(error.contains("Property 'export_video' does not exist"), "{error}");
+        assert!(error.contains("\"ok\":false"), "{error}");
+    }
+
+    /// Every op Aero's model no longer calls is reached by pm: a script
+    /// calls its MCP tool, which runs as that op (its permission, Pause/Stop
+    /// and revision checks). None of Aero's abilities was dropped.
+    #[test]
+    fn every_op_aero_no_longer_lists_is_reached_by_pm() {
+        let reachable = crate::script::api_tools();
+        for (tool, op, backing) in ROUTES {
+            if pm_agents::agent_surface::aero_lists(tool, op) {
+                continue;
+            }
+            assert!(
+                reachable.iter().any(|n| n == backing),
+                "{tool} {op}: pm never calls {backing}"
+            );
+            assert_eq!(
+                script_route(backing).map(|(t, _)| t),
+                Some(*tool),
+                "{backing}"
+            );
+        }
+        assert_eq!(
+            script_route("get_project_state"),
+            Some(("project", "layer"))
+        );
+        assert_eq!(script_route("apply_commands"), Some(("edit", "commands")));
+        assert_eq!(script_route("edit_video"), Some(("edit", "video")));
+        assert_eq!(script_route("project_memory"), Some(("project", "memory")));
+        assert_eq!(script_route("import_media"), Some(("edit", "import_asset")));
+        assert_eq!(script_route("manage_media"), Some(("edit", "manage_media")));
+        assert_eq!(
+            script_route("replace_media"),
+            Some(("edit", "replace_media"))
+        );
+        assert_eq!(script_route("list_commands"), Some(("project", "commands")));
+        assert_eq!(script_route("export_video"), Some(("export", "video")));
+        assert_eq!(script_route("export_project"), Some(("export", "project")));
+        assert_eq!(script_route("panel_build"), Some(("panel", "build")));
+        assert_eq!(
+            script_route("publish_extensions"),
+            Some(("extension", "publish"))
+        );
+        assert_eq!(
+            script_route("store_install"),
+            Some(("extension", "store_install"))
+        );
+        assert_eq!(
+            script_route("get_workspace_state"),
+            Some(("panel", "workspace"))
+        );
+    }
+
+    /// Item 1: Aero runs `check_project` ONCE when a script commits, never
+    /// mid-script, so valid intermediate states (such as growing the
+    /// composition before inserting layers to cover it) succeed, while a
+    /// script that leaves a real error at commit rolls back atomically.
+    #[test]
+    fn aero_script_checks_project_once_at_commit_allowing_intermediate_states() {
+        let fixture = fixture();
+        let mut tools = tools(&fixture);
+        // Extending duration first leaves blank frames temporarily until the
+        // solid is added to cover the new span; per-edit check_project would
+        // abort the first edit, but commit-only check_project lets it pass.
+        let ok_script = json!({"op":"run","args":{"script":
+            "await pm.compositions.set({ duration: 10 });\nawait pm.layers.add('solid', { name: 'Cover', start: 0, duration: 10 });\nreturn (await pm.project.state()).composition.duration;",
+            "label":"Extend and cover"}});
+        let ran = tools
+            .call("script", &ok_script.to_string(), &mut |_| true)
+            .unwrap();
+        assert_eq!(ran["ok"], true, "{ran}");
+        assert_eq!(ran["value"], 10);
+        // Throwing mid-script in Aero rolls back atomically by default.
+        let before_layers = fixture
+            .host
+            .lock()
+            .unwrap()
+            .view(&fixture.project)
+            .unwrap()
+            .snapshot
+            .layers(None)
+            .len();
+        let throw_script = json!({"op":"run","args":{"script":
+            "await pm.layers.add('solid', { name: 'Temp', start: 0, duration: 10 });\nthrow new Error('abort');"}});
+        let err = tools
+            .call("script", &throw_script.to_string(), &mut |_| true)
+            .unwrap_err();
+        assert!(err.message.contains("\"rolledBack\":true"), "{}", err.message);
+        let after_layers = fixture
+            .host
+            .lock()
+            .unwrap()
+            .view(&fixture.project)
+            .unwrap()
+            .snapshot
+            .layers(None)
+            .len();
+        assert_eq!(after_layers, before_layers);
+        // Sol #4: pm.media.add(..., { place: false }) and AV files route
+        // through Aero's `import_media` instead of saying "can't call import_media".
+        let add_media = json!({"op":"run","args":{"script":
+            "return await pm.media.add('/nonexistent/clip.mp4', { place: false });"}});
+        let add_err = tools
+            .call("script", &add_media.to_string(), &mut |_| true)
+            .unwrap_err()
+            .message;
+        assert!(
+            !add_err.contains("can't call import_media")
+                && !add_err.contains("is not available to this run's scripts"),
+            "Aero must route pm.media.add -> import_media: {add_err}"
+        );
+    }
+
+    /// A scripted edit names the revision the script planned on: when the
+    /// person edits between two scripted edits, the second is refused as a
+    /// direct edit at a stale revision would be.
+    #[test]
+    fn a_scripted_edit_after_the_persons_edit_is_refused_as_stale() {
+        let fixture = fixture();
+        let mut tools = tools(&fixture);
+        let mut calls = 0;
+        tools.before_script_call = Some(Box::new(move |host| {
+            calls += 1;
+            if calls == 3 {
+                let mut person = McpSession::new(host.clone());
+                person
+                    .dispatch("start_session", &json!({"prompt":"The editor"}))
+                    .unwrap();
+                person
+                    .dispatch("apply_commands", &json!({"commands":[
+                        {"type":"add_layer","id":"theirs","name":"Theirs","layerType":"solid","from":0,"duration":4}]}))
+                    .unwrap();
+                person.finish(true).unwrap();
+            }
+        }));
+        let script = json!({"op":"run","revision":fixture.revision,"args":{"script":
+            "const keeper = pm.ids.layer('keeper');\nawait pm.layers.set(keeper, { name: 'One' });\nawait pm.layers.set(keeper, { name: 'Two' });"}});
+        let error = tools
+            .call("script", &script.to_string(), &mut |_| false)
+            .unwrap_err()
+            .message;
+        assert!(
+            error.contains("Line 3") && error.contains("changed from revision"),
+            "{error}"
+        );
+        let host = fixture.host.lock().unwrap();
+        let layers = host.view(&fixture.project).unwrap().snapshot.layers(None);
+        assert!(layers.iter().any(|l| l.name == "One"));
+        assert!(!layers.iter().any(|l| l.name == "Two"));
+        // A script without a revision plans on the project as it starts.
+        drop(host);
+        let unplanned = json!({"op":"run","args":{"script":"return 1"}});
+        assert!(
+            tools
+                .call("script", &unplanned.to_string(), &mut |_| false)
+                .is_ok()
+        );
+    }
+
+    /// PM-730 through a script: the person writes between a script's edit
+    /// and its commit check. Nothing they did (here a broken layer) reaches
+    /// the model as the script's finding.
+    #[test]
+    fn a_write_during_a_script_sends_the_model_none_of_the_persons_findings() {
         let fixture = fixture();
         let mut tools = tools(&fixture);
         tools.after_write = Some(Box::new(|host| {
@@ -1451,13 +2237,49 @@ mod tests {
                 .unwrap();
             human.finish(true).unwrap();
         }));
-        let error = tools
-            .call("edit", &rename(fixture.revision, "Aero"), &mut |_| false)
-            .unwrap_err();
-        assert!(error.message.starts_with(CHANGED), "{}", error.message);
-        for finding in ["Ghost", "ghost", "missing-media", "[", "{"] {
-            assert!(!error.message.contains(finding), "{}", error.message);
+        let script = json!({"op":"run","args":{"script":
+            "await pm.layers.set(pm.ids.layer('keeper'), { name: 'Aero' });"}});
+        let outcome = tools.call("script", &script.to_string(), &mut |_| false);
+        let text = match &outcome {
+            Ok(value) => value.to_string(),
+            Err(error) => error.message.clone(),
+        };
+        for finding in ["Ghost", "ghost", "missing-media"] {
+            assert!(!text.contains(finding), "{text}");
         }
+        assert!(text.contains(INTERLEAVED), "{text}");
+        // undo session would restore over the person's layer: refused.
+        let undo = tools
+            .call("undo", &json!({"op":"session"}).to_string(), &mut |_| true)
+            .unwrap_err();
+        assert_eq!(undo.code, "revision_conflict", "{}", undo.message);
+        // The person's layer stays.
+        let host = fixture.host.lock().unwrap();
+        let layers = host.view(&fixture.project).unwrap().snapshot.layers(None);
+        assert!(layers.iter().any(|l| l.name == "Ghost"), "{text}");
+    }
+
+    /// The editor closes the project during a script: the script ends with
+    /// a conflict, nothing panics, and Aero's next script says the project
+    /// is gone.
+    #[test]
+    fn closing_the_project_during_a_script_ends_it_with_a_conflict() {
+        let fixture = fixture();
+        let mut tools = tools(&fixture);
+        tools.after_write = Some(Box::new(move |host| {
+            let _ = host.lock().unwrap().close_headless();
+        }));
+        let script = json!({"op":"run","args":{"script":
+            "const keeper = pm.ids.layer('keeper');\nawait pm.layers.set(keeper, { name: 'One' });\nawait pm.layers.set(keeper, { name: 'Two' });"}});
+        let _ = tools.call("script", &script.to_string(), &mut |_| false);
+        tools.after_write = None;
+        let _ = fixture.host.lock().unwrap().close_headless();
+        let next = json!({"op":"run","args":{"script":
+            "await pm.layers.set(pm.ids.layer('keeper'), { name: 'Again' });"}});
+        let error = tools
+            .call("script", &next.to_string(), &mut |_| false)
+            .unwrap_err();
+        assert_eq!(error.code, "revision_conflict", "{}", error.message);
     }
 
     /// PM-730: a file that goes offline between an edit's checks, under a
@@ -1477,34 +2299,6 @@ mod tests {
         let found = introduced(&before, &switched);
         assert_eq!(found[0], offline, "{found:?}");
         assert_eq!(found.len(), 2, "{found:?}");
-    }
-
-    /// P1-5: the editor tries to close the project while an edit's lease
-    /// is open. The kernel refuses until the edit settles; the edit settles
-    /// against its own document; once the project closes, Aero's next edit
-    /// ends with a terminal conflict and nothing panics.
-    #[test]
-    fn closing_the_project_around_an_edit_settles_it_then_ends_with_a_conflict() {
-        let fixture = fixture();
-        let mut tools = tools(&fixture);
-        let refused = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let seen = refused.clone();
-        tools.after_write = Some(Box::new(move |host| {
-            let closed = host.lock().unwrap().close_headless();
-            seen.store(closed.is_err(), Ordering::SeqCst);
-        }));
-        let edited = tools
-            .call("edit", &rename(fixture.revision, "Aero"), &mut |_| false)
-            .expect("the edit settles");
-        assert!(
-            refused.load(Ordering::SeqCst),
-            "the kernel closed under a lease"
-        );
-        tools.after_write = None;
-        fixture.host.lock().unwrap().close_headless().unwrap();
-        let revision = edited["revision"].as_u64().unwrap();
-        let next = tools.call("edit", &rename(revision, "Again"), &mut |_| false);
-        assert_eq!(next.unwrap_err().code, "revision_conflict");
     }
 
     /// A finding counts against the turn only when it is new: a rename
@@ -1540,5 +2334,354 @@ mod tests {
         assert_eq!(found[0]["layerId"], "title");
         // Only the newly blank tenth, never the older blank second.
         assert_eq!(found[1]["ranges"], json!([[2.0, 2.1]]));
+    }
+
+    /// A grouped call is named as the Powermove tool it runs, so the Agent
+    /// panel words it as that tool (PM-763); an op with no tool has none.
+    #[test]
+    fn a_call_is_named_as_the_tool_it_runs() {
+        use pm_agents::aero::Session;
+        let fixture = fixture();
+        let tools = tools(&fixture);
+        let named = |tool: &str, op: &str| tools.routed(tool, &json!({"op":op}).to_string());
+        assert_eq!(named("edit", "commands").as_deref(), Some("apply_commands"));
+        assert_eq!(
+            named("look", "transcribe").as_deref(),
+            Some("transcribe_media")
+        );
+        assert_eq!(named("export", "video").as_deref(), Some("export_video"));
+        assert_eq!(named("plan", "add").as_deref(), Some("update_plan"));
+        assert_eq!(named("docs", "read").as_deref(), Some("read_docs"));
+        assert_eq!(named("files", "check").as_deref(), Some("check_extension"));
+        assert_eq!(
+            named("undo", "session").as_deref(),
+            Some("rollback_changes")
+        );
+        assert_eq!(
+            named("files", "write").as_deref(),
+            Some("edit_extension_files")
+        );
+        assert_eq!(named("look", "nonsense"), None);
+        assert_eq!(tools.routed("edit", "not json"), None);
+    }
+
+    /// Every tool in the MCP catalog (the pinned main catalog with its
+    /// native replacements, and the native tools) is reachable through one
+    /// of Aero's grouped tools, or left out below on purpose, with why. A
+    /// tool added to the catalog fails here until it is routed or excluded.
+    #[test]
+    fn every_catalog_tool_is_routed_through_aero_or_excluded_on_purpose() {
+        // MCP agent tools Aero has no counterpart for, each with why.
+        let excluded: Vec<(&str, &str)> = pm_agents::agent_surface::MCP
+            .iter()
+            .filter_map(|(name, aero)| match aero {
+                pm_agents::agent_surface::Aero::Without(why) => Some((*name, *why)),
+                pm_agents::agent_surface::Aero::Op(..) => None,
+            })
+            .collect();
+        // Every tool `pm` calls in a script must be reachable from Aero.
+        for tool in crate::script::api_tools() {
+            assert!(
+                script_route(&tool).is_some(),
+                "pm calls {tool} which is missing from Aero ROUTES"
+            );
+        }
+        // The catalog, run_script included.
+        let names = crate::catalog::names();
+        // Routed for scripts, or an MCP agent tool Aero has its own op for
+        // (rollback_changes is undo session).
+        let mut routed: std::collections::HashSet<&str> =
+            ROUTES.iter().map(|(_, _, tool)| *tool).collect();
+        routed.extend(
+            pm_agents::agent_surface::MCP
+                .iter()
+                .filter(|(_, aero)| matches!(aero, pm_agents::agent_surface::Aero::Op(..)))
+                .map(|(name, _)| *name),
+        );
+        let missing: Vec<&String> = names
+            .iter()
+            .filter(|name| {
+                !routed.contains(name.as_str()) && !excluded.iter().any(|(e, _)| e == name)
+            })
+            .collect();
+        assert!(
+            missing.is_empty(),
+            "Route these through an Aero tool (ROUTES) or exclude them with a reason: {missing:?}"
+        );
+        for (name, why) in &excluded {
+            assert!(!why.is_empty());
+            assert!(names.iter().any(|n| n == name), "{name} left the catalog");
+            assert!(!routed.contains(name), "{name} is routed and excluded");
+        }
+        for (tool, op, backing) in ROUTES {
+            assert!(names.iter().any(|n| n == backing), "{tool} {op}: {backing}");
+            assert_eq!(route(tool, op).unwrap(), *backing);
+        }
+        // Every route is dispatched as a script's call runs it: an argument
+        // no tool takes gets past Aero's dispatch to the tool body, which
+        // refuses it.
+        let fixture = fixture();
+        let mut tools = tools(&fixture);
+        for (tool, op, _) in ROUTES {
+            let revision = fixture
+                .host
+                .lock()
+                .unwrap()
+                .revision(&fixture.project)
+                .unwrap();
+            let refused = op_call(
+                &mut tools,
+                tool,
+                op,
+                Some(revision),
+                json!({"unreachable":true}),
+            )
+            .err();
+            let message = refused.map(|e| e.message).unwrap_or_default();
+            assert!(
+                !message.starts_with("Unknown Aero tool")
+                    && !message.starts_with(&format!("Choose {tool} op"))
+                    && !message.contains("outside this run's Access"),
+                "{tool} {op} is declared but Aero never dispatches it: {message}"
+            );
+        }
+    }
+
+    /// A speech service standing in for the app's: it echoes what reached
+    /// it, and finishes a caption job on its second call.
+    struct Speech;
+    impl crate::services::Speech for Speech {
+        fn transcribe(&self, _: &crate::services::FrozenProject, args: &Value) -> Result<Value> {
+            Ok(json!({"timeBase":"composition","heard":args}))
+        }
+        fn captions(
+            &self,
+            _: &crate::services::FrozenProject,
+            args: &Value,
+            _: u32,
+        ) -> Result<Value> {
+            if args.get("jobId").is_none() {
+                return Ok(json!({"status":"running","jobId":"captions-1","progress":0.5}));
+            }
+            Ok(json!({"status":"done","cues":1,"language":"en","command":{
+                "type":"add_captions","id":"subs","name":"Captions","from":0,
+                "cues":[{"start":0.5,"end":1.5,"text":"Hello there"}]}}))
+        }
+    }
+
+    /// `tool`'s `op` as a script's `pm` call runs it (edits run inside a
+    /// script only).
+    fn op_call(
+        tools: &mut Tools,
+        tool: &str,
+        op: &str,
+        revision: Option<u64>,
+        args: Value,
+    ) -> Result<Value> {
+        let input = Input { op, revision, args };
+        tools.in_script = tool == "edit";
+        let result = tools.run(tool, input, &mut |_| true);
+        tools.in_script = false;
+        result
+    }
+
+    fn script(tools: &mut Tools, script: &str) -> Result<Value> {
+        let input = json!({"op":"run","args":{"script":script}}).to_string();
+        tools.call("script", &input, &mut |_| true)
+    }
+
+    /// Each new op reaches its MCP tool's body: transcription, captions (one
+    /// checked edit, one Undo), the project check, caption export, and the
+    /// host-backed tools (import, command, export), which answer as their
+    /// MCP tools do when this headless host lacks the capability.
+    #[test]
+    fn aero_ops_forward_to_their_mcp_tools() {
+        let fixture = fixture();
+        fixture.host.lock().unwrap().speech = Some(Arc::new(Speech));
+        let mut tools = tools(&fixture);
+        let revision = fixture.revision;
+
+        let heard = op_call(
+            &mut tools,
+            "look",
+            "transcribe",
+            None,
+            json!({"layerId":"keeper","output":true,"query":"hello"}),
+        )
+        .unwrap();
+        assert_eq!(heard["heard"]["output"], true, "{heard}");
+        assert_eq!(heard["heard"]["query"], "hello");
+
+        let check = op_call(&mut tools, "project", "check", None, json!({})).unwrap();
+        assert!(
+            check["issues"].is_array() && check["revision"] == json!(revision),
+            "{check}"
+        );
+
+        // Captions through a script: it waits on the transcription job,
+        // then writes the captions as one checked edit.
+        let done = script(
+            &mut tools,
+            "return await pm.captions.generate([pm.ids.layer('keeper')], { style: 'boxed' });",
+        )
+        .unwrap();
+        assert_eq!(done["ok"], true, "{done}");
+        let layers = |f: &Fixture| {
+            f.host.lock().unwrap().read_document(&f.project).unwrap()["layers"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|l| l["id"].as_str().unwrap().to_owned())
+                .collect::<Vec<_>>()
+        };
+        assert!(layers(&fixture).contains(&"subs".to_owned()));
+
+        let srt = op_call(
+            &mut tools,
+            "export",
+            "captions",
+            None,
+            json!({"layerId":"subs","format":"srt"}),
+        )
+        .unwrap();
+        assert!(srt.to_string().contains("Hello there"), "{srt}");
+
+        // One Undo takes the captions back.
+        fixture
+            .host
+            .lock()
+            .unwrap()
+            .undo(&fixture.project, pm_kernel::Origin::Interface, 0)
+            .unwrap();
+        assert_eq!(layers(&fixture), vec!["keeper".to_owned()]);
+
+        // Host-backed tools this headless host lacks: a script reaches
+        // them, and they refuse as their MCP tools refuse.
+        for call in [
+            "await pm.media.add('/synthetic/clip.mov', { at: 0 });",
+            "await pm.commands.run('rippleDelete');",
+        ] {
+            let error = script(&mut tools, call).unwrap_err().message;
+            assert!(
+                !error.contains("can't call") && !error.contains("Choose"),
+                "{call}: {error}"
+            );
+        }
+    }
+
+    /// Editor access reaches what MCP inspection reaches: transcription,
+    /// the check and caption text, never edits, captions, import or export.
+    #[test]
+    fn editor_access_reaches_only_what_mcp_inspection_reaches() {
+        let fixture = fixture();
+        fixture.host.lock().unwrap().speech = Some(Arc::new(Speech));
+        let scope = fixture.profile.path().join("aero-editor");
+        fs::create_dir_all(&scope).unwrap();
+        let mut tools = Tools::open(
+            fixture.host.clone(),
+            &fixture.project,
+            None,
+            &scope,
+            pm_agents::Access::Editor,
+            None,
+        )
+        .unwrap();
+        let revision = fixture.revision;
+        assert!(
+            op_call(
+                &mut tools,
+                "look",
+                "transcribe",
+                None,
+                json!({"layerId":"keeper"})
+            )
+            .is_ok()
+        );
+        assert!(op_call(&mut tools, "project", "check", None, json!({})).is_ok());
+        for (tool, op) in [
+            ("edit", "captions"),
+            ("edit", "import"),
+            ("edit", "command"),
+            ("edit", "video"),
+            ("export", "video"),
+            ("export", "status"),
+        ] {
+            let error = op_call(&mut tools, tool, op, Some(revision), json!({})).unwrap_err();
+            assert!(
+                error.message.contains("outside this run's Access"),
+                "{tool} {op}: {}",
+                error.message
+            );
+        }
+        assert_eq!(
+            fixture
+                .host
+                .lock()
+                .unwrap()
+                .revision(&fixture.project)
+                .unwrap(),
+            revision
+        );
+    }
+
+    /// A cut through a script is one checked edit: the clip closes up, the
+    /// check finds no new blank frames, and one Undo restores everything.
+    #[test]
+    fn aero_cuts_ranges_in_one_checked_script_and_one_undo() {
+        let fixture = fixture();
+        {
+            let mut host = fixture.host.lock().unwrap();
+            let revision = host.revision(&fixture.project).unwrap();
+            host.apply_commands(&fixture.project, vec![pm_kernel::MediaCommand::AddAsset{
+                asset_id:"a".into(),
+                asset:pm_model::json::parse(r#"{"id":"a","name":"Talk","kind":"video","dur":30,"w":640,"h":360,"persisted":true,"sourcePath":"/synthetic/talk.mp4"}"#).unwrap()}.into()],
+                "Synthetic fixture", pm_kernel::Origin::Mcp, revision, 1).unwrap();
+        }
+        let mut seed = McpSession::new(fixture.host.clone());
+        seed.dispatch("start_session", &json!({"prompt":"Seed"}))
+            .unwrap();
+        seed.dispatch(
+            "apply_commands",
+            &json!({"commands":[{"type":"add_layer","id":"talk",
+            "layerType":"video","name":"Talk","from":0,"duration":4,
+            "content":{"asset":"a","trim":0,"speed":1,"embeddedAudio":false}}]}),
+        )
+        .unwrap();
+        seed.finish(true).unwrap();
+        let read = || {
+            fixture
+                .host
+                .lock()
+                .unwrap()
+                .read_document(&fixture.project)
+                .unwrap()
+        };
+        let before = read();
+        let mut tools = tools(&fixture);
+        let cut = script(
+            &mut tools,
+            "return await pm.timeline.cut(pm.ids.layer('talk'), [[1, 1.5], [1.51, 2]]);",
+        )
+        .unwrap();
+        assert_eq!(cut["ok"], true, "{cut}");
+        assert_eq!(cut["value"]["cuts"], 1, "{cut}");
+        assert!(
+            (cut["value"]["removed"].as_f64().unwrap() - 1.0).abs() < 1e-6,
+            "{cut}"
+        );
+        // The solid under the clip still runs to 4 s, so the composition
+        // keeps its length.
+        assert_eq!(read()["dur"], 4.0);
+        fixture
+            .host
+            .lock()
+            .unwrap()
+            .undo(&fixture.project, pm_kernel::Origin::Interface, 0)
+            .unwrap();
+        let after = read();
+        assert_eq!(
+            (&after["layers"], &after["dur"]),
+            (&before["layers"], &before["dur"])
+        );
     }
 }

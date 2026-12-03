@@ -108,7 +108,8 @@ impl Window {
                     && let Some(message) = self.archived.get(&row.message)
                 {
                     trace = json!({"id":row.message,"durationMs":message.value["durationMs"],
-                        "steering":message.value["steering"] == true});
+                        "steering":message.value["steering"] == true,
+                        "stopped":message.value["stopped"] == true});
                 }
                 (
                     format!("history:{}", row.id),
@@ -142,6 +143,7 @@ impl Window {
         value["draft"] = json!({"sent":session.composer_epoch,"citations":session.draft.citations(),"text":text,"selection":[selection.start,selection.end],"armed":session.draft.armed()});
         value["nextMessageId"] = json!(format!("history:message-{}", session.next_message));
         value["starting"] = json!(session.starting);
+        value["queue"] = json!(session.queued());
         value["rows"] = json!({"count":count,"range":[range.start,range.end],"items":items});
         let mut threads = panel.summaries();
         value["threadTitle"] = json!(
@@ -344,6 +346,8 @@ fn retry_turn(
         .filter(|row| row.value["role"] == "user" && row.value["delivery"] == "failed")
         .or_else(|| rows[..end].iter().rev().find(|r| r.value["role"] == "user"))
         .ok_or(Error::Invalid("retry has no user turn"))?;
+    let failed = user.value["delivery"] == "failed";
+    let message = user.id.clone();
     let text = user.value["text"].as_str().unwrap_or_default().to_owned();
     let files = user.value["attachments"]
         .as_array()
@@ -354,8 +358,16 @@ fn retry_turn(
     if let Some(citations) = user.value["citations"].as_array() {
         request_draft.set_citations(citations.clone())?;
     }
-    let saved = std::mem::replace(panel.draft_mut(thread)?, request_draft);
-    let effect = panel.submit(thread, run, request, now);
+    let mut saved = std::mem::replace(panel.draft_mut(thread)?, request_draft);
+    let effect = if failed {
+        panel.resubmit(thread, run, request, now, &message)
+    } else {
+        panel.submit(thread, run, request, now)
+    };
+    // A failed send put its words back in the composer; sent again, they go.
+    if failed && effect.is_ok() && saved.text() == text {
+        saved.clear_after_send();
+    }
     *panel.draft_mut(thread)? = saved;
     effect
 }
@@ -445,12 +457,20 @@ fn dispatch_composer(
                 composing: optional_boolean(key, "composing")?,
                 code_229: false,
             };
-            let draft =
-                if composer && key.name == "Enter" && !key.shift && !key.repeat && !key.composing {
-                    Some(set_submission_text(panel, thread, text, now)?)
-                } else {
-                    None
-                };
+            let submits = key.name == "Enter" && !key.shift && !key.repeat && !key.composing;
+            // Return while a queued message is in the composer saves it in place.
+            if submits && panel.session(thread)?.editing.is_some() {
+                if composer {
+                    set_submission_text(panel, thread, text, now)?;
+                }
+                panel.save_queued_edit(thread, now)?;
+                return Ok(None);
+            }
+            let draft = if composer && submits {
+                Some(set_submission_text(panel, thread, text, now)?)
+            } else {
+                None
+            };
             let outcome = panel.route_composer_key(
                 thread,
                 &key,
@@ -476,8 +496,18 @@ fn dispatch_composer(
             }
             effect
         }
+        "openSettings" if action["section"] == "transcription" => {
+            Some(panel.host_speech_settings(thread)?)
+        }
         "openSettings" => Some(panel.host_settings(thread)?),
         "subscribe" => Some(panel.host_subscribe(thread)?),
+        "submit" if panel.session(thread)?.editing.is_some() => {
+            if composer {
+                set_submission_text(panel, thread, action["text"].as_str(), now)?;
+            }
+            panel.save_queued_edit(thread, now)?;
+            None
+        }
         "submit" => {
             let draft = if composer {
                 Some(set_submission_text(
@@ -500,6 +530,31 @@ fn dispatch_composer(
             Some(effect)
         }
         "stop" => Some(panel.stop(thread)?),
+        // The queue above the composer: each message can be taken back,
+        // edited in the composer (saved in its place) or sent now.
+        "queueRemove" => {
+            panel.remove_queued(thread, string(action, "id")?, now)?;
+            None
+        }
+        "queueEdit" => {
+            panel.edit_queued(thread, string(action, "id")?)?;
+            None
+        }
+        "queueSave" => {
+            panel.save_queued_edit(thread, now)?;
+            None
+        }
+        "queueCancel" => {
+            panel.cancel_queued_edit(thread)?;
+            None
+        }
+        "queueSend" => Some(panel.send_queued_now(
+            thread,
+            string(action, "id")?,
+            context.run,
+            context.request,
+            now,
+        )?),
         "newThread" => {
             panel.new_thread(context.new_thread, now)?;
             None
@@ -676,6 +731,50 @@ mod tests {
     }
     fn panel() -> Panel {
         Panel::load(&mut Memory::default(), "synthetic-project", "thread", 0).unwrap()
+    }
+    /// Try Again on a send that failed sends that same message again: no
+    /// second bubble, and the copy put back in the composer goes with it.
+    #[test]
+    fn try_again_resends_a_failed_message_in_place_and_clears_its_restored_draft() {
+        let mut p = panel();
+        p.draft_mut("thread")
+            .unwrap()
+            .insert_text("Render the intro", 1, false);
+        let draft = p.session("thread").unwrap().draft.clone();
+        let mut sent = p.submit("thread", "run", "request", 2).unwrap();
+        p.track_composer_send(&mut sent, draft).unwrap();
+        let message = sent.message_id().unwrap().to_owned();
+        p.refused_composer_send(&sent).unwrap();
+        p.refuse_admitted_run(&sent, "overloaded", 3).unwrap();
+        let s = p.session("thread").unwrap();
+        assert_eq!(s.conversation.get(&message).unwrap().value["delivery"], "failed");
+        assert_eq!(s.draft.text(), "Render the intro");
+        let catalogs = |_| Catalog::default();
+        let again = dispatch(
+            &mut p,
+            "thread",
+            &json!({"type":"retry","id":format!("history:{message}")}),
+            Context {
+                run: "run-2",
+                request: "request-2",
+                new_thread: "unused",
+                now: 4,
+                popover_open: false,
+                catalogs: &catalogs,
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(again.message_id(), Some(message.as_str()));
+        let s = p.session("thread").unwrap();
+        let asked = s
+            .conversation
+            .values()
+            .filter(|row| row["role"] == "user")
+            .count();
+        assert_eq!(asked, 1);
+        assert!(s.conversation.get(&message).unwrap().value.get("delivery").is_none());
+        assert!(s.draft.text().is_empty());
     }
     #[test]
     fn access_picker_matches_loaded_authority_and_v1_default() {

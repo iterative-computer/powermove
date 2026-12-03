@@ -187,10 +187,36 @@ fn complete(handle: &Handle) -> RunResult {
     }
 }
 
+/// A model's tool call. Aero reads and edits with scripts, so a step that
+/// applies commands or reads the summary is the script that does it.
 fn call(name: &str, op: &str, revision: Option<u64>, args: Value) -> Reply {
-    Reply::Tool {
-        name: name.into(),
-        args: json!({"op":op, "revision":revision,"args":args}),
+    let script = match (name, op) {
+        ("edit", "commands") => {
+            let mut options = serde_json::Map::new();
+            if let Some(label) = args["label"].as_str() {
+                options.insert("label".into(), json!(label));
+            }
+            if let Some(composition) = args["compositionId"].as_str() {
+                options.insert("composition".into(), json!(composition));
+            }
+            Some(format!(
+                "await pm.edit({} as unknown as Command[], {} as {{ label?: string; composition?: CompositionId }});",
+                args["commands"],
+                Value::Object(options)
+            ))
+        }
+        ("project", "summary") => Some("return await pm.project.state();".to_owned()),
+        _ => None,
+    };
+    match script {
+        Some(script) => Reply::Tool {
+            name: "script".into(),
+            args: json!({"op":"run", "revision":revision, "args":{"script": script}}),
+        },
+        None => Reply::Tool {
+            name: name.into(),
+            args: json!({"op":op, "revision":revision,"args":args}),
+        },
     }
 }
 
@@ -460,28 +486,24 @@ fn a_streamed_provider_error_never_reaches_the_panel_trace_or_session_files() {
 #[test]
 fn stale_revisions_and_read_access_leave_the_project_untouched() {
     let fixture = Fixture::new();
-    let data = json!({"op":"commands","revision":fixture.revision + 1,"args":{"commands":[
-        {"type":"set_layer","target":"keeper","patch":{"name":"Wrong"}}
-    ]}})
-    .to_string();
+    let wrong = json!([{"type":"set_layer","target":"keeper","patch":{"name":"Wrong"}}]);
+    let data = edit_script(Some(fixture.revision + 1), wrong.clone());
     let mut tools = fixture.tools(Access::Project);
-    assert!(
-        tools
-            .call("edit", &data, &mut |_| false)
-            .unwrap_err()
-            .to_string()
-            .contains("changed")
-    );
+    let stale = tools
+        .call("script", &data, &mut |_| false)
+        .unwrap_err()
+        .to_string();
+    assert!(stale.contains("changed"), "{stale}");
     tools.finish().unwrap();
     let path = fixture.profile.path().join("direct");
     std::fs::remove_dir_all(path).unwrap();
     let mut read = fixture.tools(Access::Editor);
-    assert!(
-        read.call("edit", &data, &mut |_| true)
-            .unwrap_err()
-            .to_string()
-            .contains("Access")
-    );
+    let data = edit_script(Some(fixture.revision), wrong);
+    let refused = read
+        .call("script", &data, &mut |_| true)
+        .unwrap_err()
+        .to_string();
+    assert!(refused.contains("Access"), "{refused}");
     assert_eq!(
         fixture
             .host
@@ -764,9 +786,9 @@ fn aero_run_streams_sequenced_events_and_answers_the_eval_runner() {
     let replay = ReplayServer::start(vec![
         tool_body(
             "call-1",
-            "edit",
-            json!({"op":"commands","revision":fixture.revision,
-                "args":{"commands":[{"type":"delete_layers","targets":["flub"]}]}}),
+            "script",
+            json!({"op":"run","revision":fixture.revision,
+                "args":{"script":"await pm.layers.remove(pm.ids.layer('flub'));"}}),
         ),
         text_body("Cut the flubbed take."),
     ]);
@@ -788,7 +810,7 @@ fn aero_run_streams_sequenced_events_and_answers_the_eval_runner() {
         .iter()
         .find(|e| e["event"]["type"] == "tool-started")
         .unwrap();
-    assert_eq!(started["event"]["name"], "edit");
+    assert_eq!(started["event"]["name"], "script");
     let call = &started["event"]["callId"];
     assert!(
         events.iter().any(|e| e["event"]["type"] == "tool-finished"
@@ -880,28 +902,30 @@ fn undo_once(fixture: &Fixture) {
 fn a_failed_edit_rolls_back_without_leaving_an_undo_entry() {
     let fixture = Fixture::new();
     let mut tools = fixture.tools(Access::Project);
-    let rename = |revision: u64, target: &str, name: &str| {
-        json!({"op":"commands","revision":revision,"args":{"commands":[
-            {"type":"set_layer","target":target,"patch":{"name":name}}
-        ]}})
-        .to_string()
-    };
     let renamed = tools
         .call(
-            "edit",
-            &rename(fixture.revision, "keeper", "Renamed"),
+            "script",
+            &rename(Some(fixture.revision), "keeper", "Renamed"),
             &mut |_| false,
         )
         .unwrap();
-    let revision = renamed["revision"].as_u64().unwrap();
+    assert_eq!(renamed["ok"], true, "{renamed}");
+    let revision = fixture
+        .host
+        .lock()
+        .unwrap()
+        .revision(&fixture.project)
+        .unwrap();
     // A batch whose second command fails applies nothing.
-    let failing = json!({"op":"commands","revision":revision,"args":{"commands":[
-        {"type":"set_layer","target":"keeper","patch":{"name":"Half applied"}},
-        {"type":"set_layer","target":"no-such-layer","patch":{"name":"Missing"}}
-    ]}})
-    .to_string();
+    let failing = script(
+        Some(revision),
+        r#"await pm.edit([
+  { type: "set_layer", target: "keeper", patch: { name: "Half applied" } },
+  { type: "set_layer", target: "no-such-layer", patch: { name: "Missing" } },
+] as unknown as Command[]);"#,
+    );
     let error = tools
-        .call("edit", &failing, &mut |_| false)
+        .call("script", &failing, &mut |_| false)
         .unwrap_err()
         .to_string();
     assert!(!error.is_empty());
@@ -1111,6 +1135,28 @@ impl pm_mcp::extensions::ExtensionHost for Extensions {
 
 fn args(op: &str, revision: Option<u64>, args: Value) -> String {
     json!({"op":op,"revision":revision,"args":args}).to_string()
+}
+
+/// A `script run` input: `body` planned on `revision`.
+fn script(revision: Option<u64>, body: &str) -> String {
+    args("run", revision, json!({ "script": body }))
+}
+
+/// A script that applies `commands` as they are, with no read first, so it
+/// edits at `revision`.
+fn edit_script(revision: Option<u64>, commands: Value) -> String {
+    script(
+        revision,
+        &format!("await pm.edit({commands} as unknown as Command[]);"),
+    )
+}
+
+/// A script that renames layer `target`.
+fn rename(revision: Option<u64>, target: &str, name: &str) -> String {
+    script(
+        revision,
+        &format!("await pm.layers.set(pm.ids.layer({target:?}), {{ name: {name:?} }});"),
+    )
 }
 
 fn write_extension(tools: &mut Tools, id: &str, source: &str) {
@@ -1359,7 +1405,7 @@ fn a_draft_survives_stop_after_a_compile_error_and_the_next_send() {
                 None,
                 json!({"path":"tint/index.ts","text":"export const draft = 'broken until fixed';"}),
             ),
-            2 => call("extension", "check", None, json!({"id":"tint"})),
+            2 => call("files", "check", None, json!({"id":"tint"})),
             _ => {
                 let _ = holding.lock().unwrap().send(());
                 Reply::Hold
@@ -1448,16 +1494,18 @@ fn undoing_a_publication_keeps_unrelated_drafts() {
     write_extension(&mut tools, "one", "export const one = 1;");
     let published = tools
         .call(
-            "extension",
-            &args(
-                "publish",
+            "script",
+            &script(
                 None,
-                json!({"extensions":[{"id":"one","action":"created","summary":"One"}]}),
+                r#"return await pm.extensions.publish({ extensions: [{ id: "one", action: "created", summary: "One" }] });"#,
             ),
             &mut |_| true,
         )
         .unwrap();
-    let change_set = published["changeSetId"].as_str().unwrap().to_owned();
+    let change_set = published["value"]["changeSetId"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{published}"))
+        .to_owned();
     write_extension(&mut tools, "two", "export const two = 'draft';");
     tools
         .call(
@@ -1479,26 +1527,29 @@ fn undoing_a_publication_keeps_unrelated_drafts() {
 fn session_undo_works_after_a_rejected_batch() {
     let fixture = Fixture::new();
     let mut tools = fixture.tools(Access::Project);
-    let renamed = tools
+    tools
         .call(
-            "edit",
-            &args(
-                "commands",
+            "script",
+            &edit_script(
                 Some(fixture.revision),
-                json!({"commands":[{"type":"set_layer","target":"keeper","patch":{"name":"Renamed"}}]}),
+                json!([{"type":"set_layer","target":"keeper","patch":{"name":"Renamed"}}]),
             ),
             &mut |_| false,
         )
         .unwrap();
-    let revision = renamed["revision"].as_u64().unwrap();
+    let revision = fixture
+        .host
+        .lock()
+        .unwrap()
+        .revision(&fixture.project)
+        .unwrap();
     assert!(
         tools
             .call(
-                "edit",
-                &args(
-                    "commands",
+                "script",
+                &edit_script(
                     Some(revision),
-                    json!({"commands":[{"type":"set_layer","target":"no-such-layer","patch":{"name":"x"}}]}),
+                    json!([{"type":"set_layer","target":"no-such-layer","patch":{"name":"x"}}]),
                 ),
                 &mut |_| false,
             )
@@ -1555,11 +1606,10 @@ fn session_undo_keeps_lone_surrogates_byte_for_byte() {
     let mut tools = fixture.tools_at(&scope, Access::Project);
     tools
         .call(
-            "edit",
-            &args(
-                "commands",
+            "script",
+            &edit_script(
                 Some(revision),
-                json!({"commands":[{"type":"set_layer","target":"keeper","patch":{"name":"Renamed"}}]}),
+                json!([{"type":"set_layer","target":"keeper","patch":{"name":"Renamed"}}]),
             ),
             &mut |_| false,
         )
@@ -1582,15 +1632,15 @@ fn closing_the_project_during_a_run_gives_a_conflict_not_a_panic() {
     let fixture = Fixture::new();
     let mut tools = fixture.tools(Access::Project);
     fixture.host.lock().unwrap().close_headless().unwrap();
-    let _ = tools.call("project", &args("summary", None, json!({})), &mut |_| false);
+    let _ = tools.call(
+        "script",
+        &script(None, "return await pm.project.state();"),
+        &mut |_| false,
+    );
     let error = tools
         .call(
-            "edit",
-            &args(
-                "commands",
-                Some(fixture.revision),
-                json!({"commands":[{"type":"set_layer","target":"keeper","patch":{"name":"x"}}]}),
-            ),
+            "script",
+            &rename(Some(fixture.revision), "keeper", "x"),
             &mut |_| false,
         )
         .unwrap_err();
@@ -2527,11 +2577,11 @@ fn a_fresh_prompt_forgets_what_the_last_turn_introduced() {
     let mut tools = fixture.tools(Access::Project);
     tools
         .call(
-            "edit",
-            &json!({"op":"commands","revision":fixture.revision,"args":{"commands":[
-                {"type":"set_property","target":"flub","path":"opacity","value":0}
-            ]}})
-            .to_string(),
+            "script",
+            &edit_script(
+                Some(fixture.revision),
+                json!([{"type":"set_property","target":"flub","path":"opacity","value":0}]),
+            ),
             &mut |_| false,
         )
         .unwrap();
@@ -3025,7 +3075,7 @@ fn a_turn_on_a_working_project_sends_a_lean_request() {
             on(Chunk::Status(200))?;
             let delta = if sent.len() == 1 {
                 json!({"role":"assistant","tool_calls":[{"index":0,"id":"call_1","type":"function",
-                    "function":{"name":"project","arguments":"{\"op\":\"summary\"}"}}]})
+                    "function":{"name":"script","arguments":"{\"op\":\"run\",\"args\":{\"script\":\"return (await pm.layers.list()).map((l) => l.name);\"}}"}}]})
             } else {
                 json!({"role":"assistant","content":"Hello."})
             };
@@ -3080,8 +3130,10 @@ fn a_turn_on_a_working_project_sends_a_lean_request() {
     let sent = wire.0.lock().unwrap();
     assert_eq!(sent.len(), 2);
     let (first, second) = (sent[0].len(), sent[1].len());
-    assert!(first < 14_000, "first call {first} bytes");
-    assert!(second < 26_000, "follow-up {second} bytes");
+    // Still ~5x leaner than the legacy ~100 KB / ~143 KB requests, even with
+    // all 12 coding-agent tools (shell, files, search, web, questions, agent, skill, mcp).
+    assert!(first < 20_000, "first call {first} bytes");
+    assert!(second < 30_000, "follow-up {second} bytes");
     let body: Value = serde_json::from_slice(&sent[1]).unwrap();
     // The cached prefix: Aero's system prompt first, then the tools, the same on both calls.
     let prefix = |body: &[u8]| {
@@ -3099,6 +3151,160 @@ fn a_turn_on_a_working_project_sends_a_lean_request() {
     ] {
         assert!(!text.contains(brief), "{brief} reached the model");
     }
-    // The summary is the paged index: names to find targets, a next page.
-    assert!(text.contains("Title card 79") && text.contains("nextLayerOffset"));
+    // The script read the layer names it needed to find targets.
+    assert!(text.contains("Title card 79"), "{text}");
+}
+
+/// One experience for every agent (owner, 2026-12-01): an agent connected from
+/// outside, Claude Code and Codex in the app, and Aero get the same
+/// instructions, tool list and `pm` types from one source.
+#[test]
+fn every_agent_gets_the_same_instructions_tools_and_types() {
+    let fixture = Fixture::new();
+    let project = fixture.project.clone();
+    {
+        let mut host = fixture.host.lock().unwrap();
+        host.agent_grants = Some(Arc::new(|token| {
+            (token == "synthetic-grant").then(|| ("synthetic-run".into(), "project".into()))
+        }));
+        host.agent_projects = Some(Arc::new(move |token| {
+            (token == "synthetic-grant").then(|| project.clone())
+        }));
+    }
+    let shared = pm_agents::AGENT_INSTRUCTIONS;
+    // MCP: an external client and an in-app run (its grant token).
+    let mut served = vec![];
+    for in_app in [false, true] {
+        let mut session = McpSession::new(fixture.host.clone());
+        if in_app {
+            session.set_agent_run("synthetic-grant");
+        }
+        let mut rpc = pm_mcp::transport::Rpc::new(session);
+        let mut id = 0;
+        let mut send = |method: &str, params: Value| {
+            id += 1;
+            let reply = rpc
+                .handle(json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}))
+                .unwrap();
+            assert!(reply.get("error").is_none(), "{reply}");
+            reply["result"].clone()
+        };
+        let init = send("initialize", json!({"protocolVersion":"2025-06-18"}));
+        assert_eq!(init["instructions"], shared, "initialize, in app: {in_app}");
+        let tools = send("tools/list", json!({}))["tools"].clone();
+        let mut call = |name: &str, args: Value| {
+            let result = send("tools/call", json!({"name":name,"arguments":args}));
+            assert_eq!(result["isError"], false, "{result}");
+            serde_json::from_str::<Value>(result["content"][0]["text"].as_str().unwrap()).unwrap()
+        };
+        let started = call("start_session", json!({"prompt":"Synthetic"}));
+        assert_eq!(
+            started["instructions"], shared,
+            "start_session, in app: {in_app}"
+        );
+        let types = call(pm_mcp::script::TOOL, json!({"types":["overview"]}));
+        call("finish_session", json!({"commit":false}));
+        served.push((tools, types));
+    }
+    assert_eq!(
+        served[0], served[1],
+        "external and in-app MCP clients differ"
+    );
+    let (tools, types) = &served[0];
+    let names: Vec<&str> = tools
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names[0], pm_mcp::script::TOOL);
+    // In-app Claude Code and Codex: the same instructions open every launch
+    // prompt, and every listed tool is allowed to them.
+    let environment = pm_agents::launch::Environment::current(
+        fixture.profile.path().to_path_buf(),
+        pm_mcp::catalog::names(),
+        pm_mcp::catalog::composition_names(),
+    );
+    for name in &names {
+        assert!(
+            environment.tools.iter().any(|t| t == name),
+            "{name} is not allowed in-app"
+        );
+    }
+    assert!(
+        environment
+            .composition_tools
+            .iter()
+            .any(|t| t == pm_mcp::script::TOOL)
+    );
+    for access in [Access::Editor, Access::Project] {
+        let request = Request {
+            run: "synthetic".into(),
+            prompt: "Synthetic".into(),
+            provider: Provider::Claude,
+            model: None,
+            effort: None,
+            access,
+            approval: Default::default(),
+            computer_consent: false,
+            workspace: fixture.profile.path().to_path_buf(),
+            images: vec![],
+            role: None,
+            files: vec![],
+            project: Some(fixture.project.clone()),
+        };
+        for (provider, prompt) in pm_agents::launch::system_prompts(&environment, &request).unwrap()
+        {
+            assert!(
+                prompt.starts_with(shared),
+                "{provider} ({access:?}) does not open with the shared instructions"
+            );
+        }
+    }
+    // Aero: the same instructions word for word, then its marked addendum,
+    // and the same types through its script tool.
+    for skip_topics in [false, true] {
+        let aero = aero::instructions(skip_topics);
+        let (common, addendum) = aero
+            .split_once("\nAERO ONLY (where Aero differs from every other agent):\n")
+            .unwrap();
+        assert_eq!(common, shared);
+        assert!(addendum.len() < shared.len(), "the addendum is small");
+    }
+    let mut aero_tools = fixture.tools(Access::Project);
+    let aero_types = aero_tools
+        .call(
+            "script",
+            &json!({"op":"types","args":{"types":["overview"]}}).to_string(),
+            &mut |_| true,
+        )
+        .unwrap();
+    assert_eq!(&aero_types, types, "Aero's types differ from MCP's");
+    // Aero has full coding-agent parity with Claude Code & Codex in Project/Computer
+    // while keeping Powermove's tools alongside them.
+    for access in [Access::Project, Access::Computer] {
+        let aero_list = aero::tool_names(access);
+        for required in [
+            "shell",
+            "read_file",
+            "write_file",
+            "edit_file",
+            "glob_files",
+            "grep_files",
+            "web_fetch",
+            "web_search",
+            "ask_user_question",
+            "agent",
+            "skill",
+            "mcp",
+            "script",
+            "look",
+            "export",
+        ] {
+            assert!(
+                aero_list.contains(&required),
+                "Aero ({access:?}) missing required capability {required}: {aero_list:?}"
+            );
+        }
+    }
 }

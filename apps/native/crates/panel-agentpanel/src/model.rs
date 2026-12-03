@@ -83,6 +83,9 @@ pub struct Session {
     pub draft: Draft,
     pub(crate) composer_epoch: u64,
     queued_messages: VecDeque<String>,
+    /// The queued message whose words are in the composer for an edit: it
+    /// keeps its place in the queue and holds the queue until it is saved.
+    pub(crate) editing: Option<String>,
     pub conversation: Rows,
     pub trace: Trace,
     pub run: Option<Run>,
@@ -184,6 +187,7 @@ impl Session {
             draft: restored_draft,
             composer_epoch: 0,
             queued_messages,
+            editing: None,
             conversation,
             trace,
             run: None,
@@ -246,6 +250,84 @@ impl Session {
     }
     pub fn has_queued_messages(&self) -> bool {
         !self.queued_messages.is_empty()
+    }
+    /// What the run is doing, whole, for the toolbar and the launcher: the
+    /// call in flight ("Running bun test titles"), else the host's own
+    /// progress line, else the newest finished thought sentence; empty
+    /// when there is nothing whole to say yet.
+    pub fn live_step(&self) -> String {
+        let rows: Vec<&Value> = self.trace.rows.values().collect();
+        if let Some(tool) = rows
+            .iter()
+            .rev()
+            .find(|r| r["kind"] == "tool" && r["status"] == "running")
+        {
+            let label = tool["label"].as_str().unwrap_or_default().trim();
+            let verb = match label.to_lowercase().as_str() {
+                "run" => "Running",
+                "edit" => "Editing",
+                "read" => "Reading",
+                "write" => "Writing",
+                "search" => "Searching",
+                "search web" => "Searching the web for",
+                "list" => "Listing",
+                "fetch" => "Fetching",
+                _ => label,
+            };
+            let detail = tool["subjectName"]
+                .as_str()
+                .or(tool["detail"].as_str())
+                .filter(|d| Some(*d) != tool["toolName"].as_str())
+                .unwrap_or_default();
+            let detail = detail.split_whitespace().collect::<Vec<_>>().join(" ");
+            return [verb, detail.as_str()]
+                .iter()
+                .filter(|s| !s.is_empty())
+                .copied()
+                .collect::<Vec<_>>()
+                .join(" ");
+        }
+        if !self.activity.is_empty() {
+            return self.activity.clone();
+        }
+        let thought = rows
+            .iter()
+            .rev()
+            .find(|r| r["kind"] == "thought")
+            .and_then(|r| r["label"].as_str())
+            .unwrap_or_default();
+        let flat = thought.split_whitespace().collect::<Vec<_>>().join(" ");
+        // Only a sentence that has ended: never words still arriving.
+        flat.char_indices()
+            .filter(|(i, c)| {
+                matches!(c, '.' | '!' | '?')
+                    && flat[i + 1..].chars().next().is_none_or(char::is_whitespace)
+            })
+            .map(|(i, _)| i)
+            .next()
+            .map(|end| flat[..=end].to_owned())
+            .unwrap_or_default()
+    }
+    /// The queue as the panel lists it above the composer, in sending order.
+    pub fn queued(&self) -> Vec<Value> {
+        self.queued_messages
+            .iter()
+            .filter_map(|id| {
+                let row = self.conversation.get(id)?;
+                Some(json!({
+                    "id": id,
+                    "text": row.value["text"].as_str().unwrap_or_default(),
+                    "attachments": row.value["attachments"].as_array().map_or(0, Vec::len),
+                    "editing": self.editing.as_deref() == Some(id.as_str()),
+                }))
+            })
+            .collect()
+    }
+    fn queued_position(&self, message: &str) -> Result<usize> {
+        self.queued_messages
+            .iter()
+            .position(|id| id == message)
+            .ok_or_else(|| Error::UnknownId(message.into()))
     }
     pub fn disclosure_open(&self, id: &str, live_group: bool) -> bool {
         self.disclosures.get(id).copied().unwrap_or_else(|| {
@@ -412,6 +494,8 @@ pub enum EffectKind {
     SelectProvider(String),
     NewThread,
     OpenSettings,
+    /// Settings › Transcription: a tool needs a speech model.
+    OpenSpeechSettings,
     /// Checkout for Aero's plan, in the browser.
     Subscribe,
     ChooseFiles,
@@ -1036,6 +1120,14 @@ impl Panel {
     }
 
     /// Session-local notices: opening the panel acknowledges finished work.
+    /// The thread's last run was stopped by the person (and none runs now).
+    pub fn last_run_stopped(&self, id: &str) -> bool {
+        self.session(id).is_ok_and(|s| s.run.is_none())
+            && self
+                .archive
+                .thread(id)
+                .is_some_and(|record| record["lastRunStatus"] == "cancelled")
+    }
     pub fn toolbar_notice(&self) -> (bool, bool) {
         let failed = self
             .sessions
@@ -1186,6 +1278,18 @@ impl Panel {
     }
     pub fn submit(&mut self, id: &str, run_id: &str, request_id: &str, now: u64) -> Result<Effect> {
         self.submit_inner(id, run_id, request_id, now, None)
+    }
+    /// Send the composer's words as `message` again (a send that failed):
+    /// the same row, moved to the end, rather than a second bubble.
+    pub(crate) fn resubmit(
+        &mut self,
+        id: &str,
+        run_id: &str,
+        request_id: &str,
+        now: u64,
+        message: &str,
+    ) -> Result<Effect> {
+        self.submit_inner(id, run_id, request_id, now, Some(message))
     }
     fn submit_inner(
         &mut self,
@@ -1363,7 +1467,24 @@ impl Panel {
             .front()
             .cloned()
             .ok_or(Error::Stale)?;
-        let row = session.conversation.get(&message).ok_or(Error::Stale)?;
+        let draft = self.queued_draft(id, &message)?;
+        let saved = std::mem::replace(&mut self.session_mut(id)?.draft, draft);
+        let result = self.submit_inner(id, run, request, now, Some(&message));
+        self.session_mut(id)?.draft = saved;
+        let effect = result?;
+        if matches!(effect.kind, EffectKind::Send { .. }) {
+            self.session_mut(id)?.queued_messages.pop_front();
+        }
+        Ok(effect)
+    }
+
+    /// A queued message's words and attachments, as the composer holds them.
+    fn queued_draft(&self, id: &str, message: &str) -> Result<Draft> {
+        let row = self
+            .session(id)?
+            .conversation
+            .get(message)
+            .ok_or(Error::Stale)?;
         let mut draft = Draft::from_legacy(
             row.value["text"].as_str().unwrap_or_default(),
             row.value["attachments"]
@@ -1373,13 +1494,112 @@ impl Panel {
         if let Some(citations) = row.value["citations"].as_array() {
             draft.set_citations(citations.clone())?;
         }
+        Ok(draft)
+    }
+    /// Take a queued message back before it is sent.
+    pub fn remove_queued(&mut self, id: &str, message: &str, now: u64) -> Result<()> {
+        let session = self.session_mut(id)?;
+        let at = session.queued_position(message)?;
+        session.queued_messages.remove(at);
+        session.conversation.remove(message)?;
+        if session.editing.as_deref() == Some(message) {
+            session.editing = None;
+            session.draft.clear_after_send();
+            session.composer_epoch += 1;
+        }
+        self.defer_save(now);
+        Ok(())
+    }
+    /// Put a queued message's words in the composer to change them. It keeps
+    /// its place, and the queue waits for it, until the edit is saved or
+    /// cancelled. A composer holding other words refuses (nothing is lost).
+    pub fn edit_queued(&mut self, id: &str, message: &str) -> Result<()> {
+        let session = self.session(id)?;
+        session.queued_position(message)?;
+        if session.editing.is_some()
+            || !session.draft.text().is_empty()
+            || session.draft.sendable()
+            || !session.draft.citations().is_empty()
+        {
+            return Err(Error::Busy);
+        }
+        let mut draft = self.queued_draft(id, message)?;
+        let end = draft.text().encode_utf16().count();
+        draft.select_text(end..end)?;
+        let session = self.session_mut(id)?;
+        session.draft = draft;
+        session.editing = Some(message.into());
+        session.composer_epoch += 1;
+        Ok(())
+    }
+    /// The composer's words replace the queued message being edited, in its place.
+    pub fn save_queued_edit(&mut self, id: &str, now: u64) -> Result<()> {
+        let resolve_attachments = self.resolve_attachments_at_send;
+        let session = self.session(id)?;
+        let message = session.editing.clone().ok_or(Error::Stale)?;
+        if !session.draft.sendable() {
+            return Err(Error::Busy);
+        }
+        if let Some(file) = session
+            .draft
+            .attachments()
+            .find(|f| !(f.payload_available() || resolve_attachments && f.stored()))
+        {
+            return Err(Error::MissingPayload(file.id().into()));
+        }
+        let (text, attachments) = session.draft.legacy();
+        let citations = session.draft.citations().to_vec();
+        let session = self.session_mut(id)?;
+        session.conversation.update(&message, |row| {
+            row["text"] = json!(text);
+            row["attachments"] = json!(attachments);
+            row["citations"] = json!(citations);
+        })?;
+        session.editing = None;
+        session.draft.clear_after_send();
+        session.composer_epoch += 1;
+        self.defer_save(now);
+        Ok(())
+    }
+    /// Leave an edit: the queued message keeps its words, the composer empties.
+    pub fn cancel_queued_edit(&mut self, id: &str) -> Result<()> {
+        let session = self.session_mut(id)?;
+        if session.editing.take().is_some() {
+            session.draft.clear_after_send();
+            session.composer_epoch += 1;
+        }
+        Ok(())
+    }
+    /// Send a queued message now. With a turn running it goes into that turn
+    /// (`Send { steer: true }`: the host steers where the harness reads a word
+    /// mid-turn, else restarts the turn with it); idle, it is the next turn.
+    pub fn send_queued_now(
+        &mut self,
+        id: &str,
+        message: &str,
+        run: &str,
+        request: &str,
+        now: u64,
+    ) -> Result<Effect> {
+        let session = self.session(id)?;
+        let at = session.queued_position(message)?;
+        if session.editing.as_deref() == Some(message) || session.needs_answer() {
+            return Err(Error::Busy);
+        }
+        if session.run.is_none() {
+            let session = self.session_mut(id)?;
+            let first = session.queued_messages.remove(at).ok_or(Error::Stale)?;
+            session.queued_messages.push_front(first);
+            return self.submit_queued(id, run, request, now);
+        }
+        let draft = self.queued_draft(id, message)?;
         let saved = std::mem::replace(&mut self.session_mut(id)?.draft, draft);
-        let result = self.submit_inner(id, run, request, now, Some(&message));
+        let result = self.submit_inner(id, run, request, now, Some(message));
         self.session_mut(id)?.draft = saved;
         let effect = result?;
-        if matches!(effect.kind, EffectKind::Send { .. }) {
-            self.session_mut(id)?.queued_messages.pop_front();
-        }
+        self.session_mut(id)?
+            .queued_messages
+            .retain(|queued| queued != message);
         Ok(effect)
     }
 
@@ -1393,6 +1613,7 @@ impl Panel {
             .iter()
             .filter(|(_, session)| {
                 session.has_queued_messages()
+                    && session.editing.is_none()
                     && session.run.is_none()
                     && !session.composer_disabled()
                     && (session.settings.access != Access::Computer || session.computer_consent)
@@ -1647,11 +1868,26 @@ impl Panel {
                 }
             }
             Update::Progress(text) => {
-                s.activity = text.clone();
-                if !text.is_empty() && s.progress.last() != Some(&text) {
-                    s.progress.push(text);
-                    if s.progress.len() > 20 {
-                        s.progress.remove(0);
+                // Codex reports each reasoning delta as progress too; that is
+                // the tail of the thought streaming in, never a whole step.
+                let fragment = s
+                    .trace
+                    .rows
+                    .values()
+                    .filter(|r| r["kind"] == "thought")
+                    .last()
+                    .is_some_and(|r| {
+                        let label = r["label"].as_str().unwrap_or_default();
+                        let flat = label.split_whitespace().collect::<Vec<_>>().join(" ");
+                        !text.is_empty() && flat.ends_with(text.as_str())
+                    });
+                if !fragment {
+                    s.activity = text.clone();
+                    if !text.is_empty() && s.progress.last() != Some(&text) {
+                        s.progress.push(text);
+                        if s.progress.len() > 20 {
+                            s.progress.remove(0);
+                        }
                     }
                 }
             }
@@ -1690,8 +1926,17 @@ impl Panel {
                 for id in held {
                     s.change_question(&id, |q| q["status"] = json!("closed"))?;
                 }
-                // Cancelled runs keep their archived trace. Only actual reply
-                // text or an actionable failure gets its own transcript row.
+                // Cancelled runs keep their archived trace, marked stopped
+                // (the panel folds it behind "Stopped after …"). Only actual
+                // reply text or an actionable failure gets its own row.
+                if cancelled
+                    && let Some(last) = s.conversation.last()
+                    && last.value["role"] == "trace"
+                    && last.value["runId"] == run_id
+                {
+                    let last = last.id.clone();
+                    s.conversation.update(&last, |v| v["stopped"] = json!(true))?;
+                }
                 if !cancelled && (error || !spoke && !text.trim().is_empty()) {
                     s.append(json!({"role":"assistant","text":text,"error":error}))?;
                 }
@@ -2457,6 +2702,10 @@ impl Panel {
     pub fn host_settings(&mut self, thread: &str) -> Result<Effect> {
         let target = self.target(thread)?;
         Ok(self.effect(target, EffectKind::OpenSettings))
+    }
+    pub fn host_speech_settings(&mut self, thread: &str) -> Result<Effect> {
+        let target = self.target(thread)?;
+        Ok(self.effect(target, EffectKind::OpenSpeechSettings))
     }
     /// Aero on Free: Checkout for the plan the account can buy.
     pub fn host_subscribe(&mut self, thread: &str) -> Result<Effect> {

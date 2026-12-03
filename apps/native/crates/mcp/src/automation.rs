@@ -108,6 +108,14 @@ pub trait EngineHook: Send + Sync {
             "engine measured waveform and loudness worker",
         ))
     }
+    fn mix_loudness(
+        &self,
+        _: &crate::media_tools::MixLoudnessRequest,
+    ) -> Result<crate::media_tools::MixLoudness> {
+        Err(Error::unavailable(
+            "engine rendered mix loudness worker",
+        ))
+    }
 }
 /// The running app's panels and workspace (open_panel, get_panel_state,
 /// interact_panel, capture_panel, computer_use_panel, set_panel_layout and the
@@ -216,6 +224,10 @@ pub struct Automation {
     pub extensions: Option<Arc<dyn crate::extensions::ExtensionHost>>,
     pub(crate) completions: HashMap<String, crate::completion::Receipt>,
     pub(crate) completion_owners: HashMap<String, String>,
+    /// Shared read-only realized project JSON cache keyed by
+    /// (project_id, document_id, revision, composition) so parallel media
+    /// probes share one `Arc<Value>` instead of cloning the full project.
+    frozen_cache: std::sync::Mutex<Option<((String, u64, u64, Option<String>), Arc<Value>)>>,
 }
 impl Automation {
     /// `profile` must be an explicit, isolated native destination, never the
@@ -284,7 +296,47 @@ impl Automation {
             completions: Default::default(),
             completion_owners: Default::default(),
             creative: Arc::new(crate::creative::CreativeReader::default()),
+            frozen_cache: std::sync::Mutex::new(None),
         }
+    }
+    pub(crate) fn cached_frozen(
+        &self,
+        key: &(String, u64, u64, Option<String>),
+    ) -> Option<Arc<Value>> {
+        self.frozen_cache
+            .lock()
+            .ok()?
+            .as_ref()
+            .filter(|(k, _)| k == key)
+            .map(|(_, v)| v.clone())
+    }
+    pub(crate) fn store_frozen(&self, key: (String, u64, u64, Option<String>), value: Arc<Value>) {
+        if let Ok(mut slot) = self.frozen_cache.lock() {
+            *slot = Some((key, value));
+        }
+    }
+    /// The name of the step Undo takes back next.
+    pub fn undo_label(&self, id: &str) -> Result<Option<String>> {
+        match &self.backend {
+            Backend::Owned(kernel) => Ok(kernel
+                .project(id)
+                .ok_or_else(|| Error::invalid("Project is not open"))?
+                .store()
+                .history()
+                .peek_undo()
+                .map(|record| record.label.clone())),
+            Backend::App(host) => Ok(host
+                .kernel
+                .published(id)
+                .ok_or_else(|| Error::invalid("Project is not open"))?
+                .history
+                .undo_label
+                .clone()),
+        }
+    }
+    /// The script API's live registry for `project` (the app's when none).
+    pub fn script_registry(&self, project: Option<&str>) -> crate::script::Registry {
+        crate::script::registry(&self.state(), project)
     }
     /// The headless binary's own kernel; none when attached to the app's actor.
     pub fn kernel(&self) -> Option<&Kernel> {
@@ -567,33 +619,41 @@ impl Automation {
     pub fn read_document(&self, id: &str) -> Result<Value> {
         document_json(&self.view(id)?.snapshot)
     }
-    /// The kernel half of `get_workspace_state`; the window adds viewport,
-    /// open projects, extension health, errors and unsaved state.
-    pub fn workspace_state(&self, project: Option<&str>) -> Result<Value> {
-        let state = self.state();
-        let mut effects = Vec::<Value>::new();
-        for entry in state
-            .registries
-            .get("effects")
+    /// The effect definitions `add_effect` takes for `project` (built-ins and
+    /// extensions; the newest registration of an id wins), in registry order.
+    pub fn effects(&self, project: Option<&str>) -> Vec<Value> {
+        // The same selection the script API's typed registry is made from.
+        crate::script::visible(&self.state(), "effects", project)
             .into_iter()
-            .flatten()
-            .filter(|entry| project.map_or(entry.project.is_none(), |id| entry.visible_to(id)))
-        {
-            let effect = json_value(&entry.definition);
-            let row = json!({"id":effect["id"],"label":effect["label"],"group":effect["group"],
-                "parameters":effect["params"].as_array().map(|params| params.iter().map(|p| p["k"].clone()).collect::<Vec<_>>()).unwrap_or_default()});
-            match effects.iter_mut().find(|e| e["id"] == row["id"]) {
-                Some(previous) => *previous = row,
-                None => effects.push(row),
-            }
-        }
-        let extensions = state
+            .map(|(_, definition, _)| definition)
+            .collect()
+    }
+    /// The installed extensions: id, version and whether each is on.
+    pub fn installed_extensions(&self) -> Vec<Value> {
+        self.state()
             .extensions
             .values()
             .filter(|e| e.installed)
-            .map(|e| json!({"id":e.id,"version":e.version,"enabled":e.enabled,"health":null}))
+            .map(|e| json!({"id":e.id,"version":e.version,"enabled":e.enabled}))
+            .collect()
+    }
+    /// The kernel half of `get_workspace_state`; the window adds viewport,
+    /// open projects, extension health, errors and unsaved state.
+    pub fn workspace_state(&self, project: Option<&str>) -> Result<Value> {
+        let effects = self
+            .effects(project)
+            .into_iter()
+            .map(|effect| json!({"id":effect["id"],"label":effect["label"],"group":effect["group"],
+                "parameters":effect["params"].as_array().map(|params| params.iter().map(parameter_summary).collect::<Vec<_>>()).unwrap_or_default()}))
             .collect::<Vec<_>>();
-        drop(state);
+        let extensions = self
+            .installed_extensions()
+            .into_iter()
+            .map(|mut e| {
+                e["health"] = Value::Null;
+                e
+            })
+            .collect::<Vec<_>>();
         let (identity, selection) = match project {
             Some(id) => {
                 let view = self.view(id)?;
@@ -817,46 +877,6 @@ impl Automation {
         )?;
         Ok(())
     }
-    pub(crate) fn begin_checked_edit(
-        &mut self, project: &str, writer: u32, label: &str, revision: u64,
-    ) -> Result<u64> {
-        use pm_kernel::EditCall;
-        let ack = self.call(project, Request::new(
-            Caller::realm(writer, 1, Origin::Mcp),
-            EditCall::MutateBegin { label: label.to_owned() },
-        ).outside_revision(revision))?;
-        match ack.reply {
-            Reply::Mutation(lease) => Ok(lease),
-            _ => Err(Error::kernel(ack.reply)),
-        }
-    }
-
-    /// Commits or aborts the lease. An abort that could not take everything
-    /// back (another writer changed the same values) keeps the work and
-    /// returns the kernel's reason with the revision.
-    pub(crate) fn finish_checked_edit(
-        &mut self, project: &str, writer: u32, lease: u64, commit: bool,
-    ) -> Result<(u64, Option<String>)> {
-        use pm_kernel::EditCall;
-        let call = if commit {
-            EditCall::MutateFinish { lease, ops: Vec::new(), label: None }
-        } else {
-            EditCall::MutateAbort { lease }
-        };
-        let ack = self.call(
-            project, Request::new(Caller::realm(writer, 1, Origin::Mcp), call),
-        )?;
-        let kept = match &ack.notice {
-            Some(pm_kernel::Notice::CommitWithNotice { reason, .. }) => Some(reason.clone()),
-            _ => None,
-        };
-        match &ack.reply {
-            Reply::Bool(true) => Ok((ack.revision, kept)),
-            Reply::Edit(value) if value.ok => Ok((ack.revision, kept)),
-            _ => Err(Error::kernel(ack.reply)),
-        }
-    }
-
     /// [`Self::restore`] from a snapshot in its native form: no JSON
     /// projection, so authored strings (lone surrogates included) come back
     /// byte for byte. Current notes stay, as there.
@@ -1772,4 +1792,67 @@ pub fn composition_snapshot(snapshot: &Snapshot, comp: &str) -> Result<Snapshot>
         )),
         ..snapshot.clone()
     })
+}
+
+/// One effect parameter as an agent needs it before setting it: its key, its
+/// scale and its default (`amount 0–100 =45`, `contrast int -100–100 =0`,
+/// `channel 0 RGB|1 Red|2 Green =0`). Without the scale an agent guessed
+/// 0.35 for a 0–100 vignette and saw nothing change.
+pub(crate) fn parameter_summary(p: &Value) -> Value {
+    let Some(key) = p["k"].as_str() else {
+        return p["k"].clone();
+    };
+    let number = |v: &Value| match v.as_f64() {
+        Some(n) if n.fract() == 0.0 && n.abs() < 1e15 => format!("{}", n as i64),
+        Some(n) => format!("{n}"),
+        None => v.to_string(),
+    };
+    let mut text = key.to_string();
+    if let Some(options) = p["options"].as_array() {
+        let listed = options
+            .iter()
+            .take(8)
+            .map(|o| match o["label"].as_str() {
+                Some(label) if o["v"].as_str() != Some(label) => {
+                    format!("{} {label}", number(&o["v"]))
+                }
+                _ => number(&o["v"]),
+            })
+            .collect::<Vec<_>>()
+            .join("|");
+        let more = if options.len() > 8 { "|…" } else { "" };
+        text += &format!(" {listed}{more}");
+    } else {
+        if p["step"].as_f64() == Some(1.0) {
+            text += " int";
+        } else if let Some(kind) = p["type"].as_str().filter(|t| *t != "number") {
+            text += &format!(" {kind}");
+        }
+        match (
+            p.get("min").filter(|v| v.is_number()),
+            p.get("max").filter(|v| v.is_number()),
+        ) {
+            (Some(a), Some(b)) => text += &format!(" {}–{}", number(a), number(b)),
+            (Some(a), None) => text += &format!(" ≥{}", number(a)),
+            (None, Some(b)) => text += &format!(" ≤{}", number(b)),
+            _ => {}
+        }
+    }
+    match p.get("def") {
+        Some(d) if d.is_number() || d.is_boolean() || d.as_str().is_some_and(|s| s.len() <= 24) => {
+            text += &format!(
+                " ={}",
+                if d.is_string() {
+                    d.as_str().unwrap().to_owned()
+                } else {
+                    number(d)
+                }
+            );
+        }
+        _ => {}
+    }
+    if let Some(unit) = p["unit"].as_str().filter(|u| !u.is_empty()) {
+        text += &format!(" {unit}");
+    }
+    Value::String(text)
 }

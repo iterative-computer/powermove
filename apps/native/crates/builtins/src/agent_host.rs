@@ -581,8 +581,10 @@ pub fn admit(action: &Value, connected: bool, live: bool) -> Result<(), String> 
             "draft" | "focus" | "newThread" | "switchThread" | "deleteThread" | "disclose"
             | "openAttachment" | "removeAttachment" | "citations" | "setProvider" | "setModel"
             | "chooseAnswer" | "typeAnswer" | "keepResult" | "undoResult" | "applyPlan"
-            | "dismissPlan" | "dismissInterrupted" | "openSettings" | "subscribe",
+            | "dismissPlan" | "dismissInterrupted" | "openSettings" | "subscribe" | "queueRemove"
+            | "queueEdit" | "queueSave" | "queueCancel",
         ) => true,
+        Some("queueSend") => connected || live,
         Some("stop" | "stopTask") => true,
         Some("answer") => connected || live,
         Some("submit") => connected || live,
@@ -621,6 +623,26 @@ pub fn sends(action: &Value) -> bool {
             && action["key"]["shiftKey"] != true
             && action["key"]["composing"] != true
             && action["key"]["repeat"] != true
+}
+/// Queue (the line over the composer): behind the running turn, even where
+/// the harness could take the words now.
+pub fn asks_to_queue(action: &Value) -> bool {
+    action["type"] == "submit" && action["queue"] == true
+}
+/// How the running turn takes a word now: `live` (the harness reads it
+/// mid-turn), `restart` (the turn stops and starts again with it), or none.
+pub fn steering(state: &AgentState, thread: &str) -> Value {
+    match state
+        .panel
+        .session(thread)
+        .ok()
+        .and_then(|s| s.run.as_ref())
+    {
+        Some(run) if run.stopping => Value::Null,
+        Some(run) if state.runs.restarts_to_steer(&run.id) => "restart".into(),
+        Some(run) if state.runs.steerable(&run.id) => "live".into(),
+        _ => Value::Null,
+    }
 }
 pub fn queue_composer_send(state: &AgentState, thread: &str) -> Result<bool, String> {
     let session = state.panel.session(thread).map_err(|e| e.to_string())?;

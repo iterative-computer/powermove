@@ -415,7 +415,7 @@
         "kind": "tool-start",
         "itemId": "dynamic",
         "toolName": "read_file",
-        "label": "Read file",
+        "label": "Read",
         "detail": "read_file"
       }
     },

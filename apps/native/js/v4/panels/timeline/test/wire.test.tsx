@@ -151,6 +151,65 @@ test("header actions preserve model enums and composition identity", async () =>
   await root.dispose();
 });
 
+test("Layers / Tracks shows a choice in the tree its click draws and never goes back through an earlier one", async () => {
+  // The native switch takes the tree's value on every publication: a tree
+  // still holding the old mode put the glass back mid-glide (w201).
+  const { root, commits } = recorder();
+  const base = states["rename-and-tabs"]();
+  const sent: { mode: string; applied: () => void }[] = [];
+  const send = (intent: Intent) =>
+    intent.type === "mode"
+      ? new Promise<void>((applied) =>
+          sent.push({ mode: intent.mode, applied }),
+        )
+      : undefined;
+  const at = (mode: "Layers" | "Tracks") =>
+    root.render(<TimelinePanel frame={{ ...base, mode }} send={send} />);
+  const segment = (label: string) =>
+    [...root.host.nodes.values()].find(
+      (n) => n.props.role === "radio" && n.props.label === label,
+    )!;
+  await at("Layers");
+  const seen = commits.length;
+  const checked = () =>
+    segment("Layers").props["aria-checked"] ? "Layers" : "Tracks";
+  // One click: the tree it draws already shows Tracks.
+  await root.drive(segment("Tracks").id, "click");
+  expect(commits.length).toBeGreaterThan(seen);
+  expect(checked()).toBe("Tracks");
+  sent[0].applied();
+  await at("Tracks");
+  await root.flush();
+  expect(checked()).toBe("Tracks");
+  // A quick Tracks then Layers: the host's frame for the first (Tracks)
+  // comes after the second click, and the switch stays on Layers.
+  await root.drive(segment("Layers").id, "click");
+  await root.drive(segment("Tracks").id, "click");
+  await root.drive(segment("Layers").id, "click");
+  expect(checked()).toBe("Layers");
+  sent[1].applied();
+  await at("Layers");
+  sent[2].applied();
+  await at("Tracks");
+  await root.flush();
+  expect(checked()).toBe("Layers");
+  sent[3].applied();
+  await at("Layers");
+  await root.flush();
+  expect(checked()).toBe("Layers");
+  // Set elsewhere (the View menu), the frame leads.
+  await at("Tracks");
+  await root.flush();
+  expect(checked()).toBe("Tracks");
+  expect(sent.map((s) => s.mode)).toEqual([
+    "Tracks",
+    "Layers",
+    "Tracks",
+    "Layers",
+  ]);
+  await root.dispose();
+});
+
 test("header keeps the graph switch and only shows options when the graph is open", async () => {
   const { root } = recorder();
   const actions: Intent[] = [];

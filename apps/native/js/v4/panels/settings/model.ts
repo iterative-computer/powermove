@@ -72,6 +72,8 @@ export interface SpeechModel {
   /** The model transcription runs on now. */
   inUse?: boolean;
   recommended?: boolean;
+  /** Another app on this Mac has it (Handy, Hex): Download clones that copy. */
+  foundIn?: string;
 }
 export interface MemoryNote {
   id: string;
@@ -120,6 +122,8 @@ export interface Publication {
     projects: readonly { id: string; name: string }[];
   } | null;
   multiWindow: boolean;
+  /** This app updates itself: General shows Download Updates Automatically. */
+  updates?: boolean;
   memory?: { enabled: boolean; entries: readonly MemoryNote[] };
   rows?: Row[];
   extensions: readonly Extension[];
@@ -240,7 +244,7 @@ export class SettingsModel {
   get rows(): Row[] {
     const base = [
       ...(this.publication.project ? projectRows() : []),
-      ...generalRows(this.publication.multiWindow),
+      ...generalRows(this.publication.multiWindow, this.publication.updates),
       ...accountRows(),
     ];
     const overrides = new Map(
@@ -342,7 +346,7 @@ export class SettingsModel {
     if (!this.alive || !this.profileSettings) return;
     const epoch = this.epoch;
     await Promise.all(
-      generalRows(this.publication.multiWindow)
+      generalRows(this.publication.multiWindow, this.publication.updates)
         .filter((r) => r.profileKey)
         .map(async (row) => {
           const key = row.profileKey!;

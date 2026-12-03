@@ -1,0 +1,438 @@
+//! Programme loudness as ITU-R BS.1770-4 / EBU R128 measure it: integrated
+//! loudness (LUFS, gated) and loudness range (LU) of what a clip plays, so an
+//! agent can set dialogue and music levels by the number a mixer reads
+//! instead of by sample peaks (a sustained music bed and a voice with pauses
+//! read 6 dB apart by peak while both sat at −28 LUFS).
+
+use std::path::Path;
+
+use crate::error::Result;
+
+/// The 100 ms sub-blocks the gated blocks are made of: K-weighted mean square
+/// summed over channels.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Blocks {
+    /// One per 100 ms of clip time from the clip's start.
+    pub energy: Vec<f64>,
+}
+
+/// Integrated loudness and loudness range.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Loudness {
+    /// LUFS; `None` when every block is under the −70 LUFS gate.
+    pub integrated: Option<f64>,
+    /// LU, from short-term (3 s) loudness, 10th to 95th percentile.
+    pub range: Option<f64>,
+}
+
+/// ITU-R BS.1770-4 Annex 2 4× oversampling true-peak meter (windowed sinc
+/// polyphase FIR, 16 taps per phase, unity DC gain per phase).
+pub struct TruePeak {
+    taps: [[f64; 16]; 4],
+    history: Vec<[f64; 16]>,
+    sample_peak: f64,
+    true_peak: f64,
+}
+
+impl TruePeak {
+    pub fn new(channels: usize) -> Self {
+        let mut taps = [[0.0f64; 16]; 4];
+        taps[0][7] = 1.0;
+        for (phase, row) in taps.iter_mut().enumerate().skip(1) {
+            let f = phase as f64 / 4.0;
+            let mut sum = 0.0;
+            for (k, slot) in row.iter_mut().enumerate() {
+                let x = f - (k as f64 - 7.0);
+                let sinc = (std::f64::consts::PI * x).sin() / (std::f64::consts::PI * x);
+                // 4-term Blackman-Harris window over [-8, +8].
+                let u = (x + 8.0) / 16.0;
+                let w = if (0.0..=1.0).contains(&u) {
+                    let a = 2.0 * std::f64::consts::PI * u;
+                    0.35875 - 0.48829 * a.cos() + 0.14128 * (2.0 * a).cos()
+                        - 0.01168 * (3.0 * a).cos()
+                } else {
+                    0.0
+                };
+                *slot = sinc * w;
+                sum += *slot;
+            }
+            for slot in row.iter_mut() {
+                *slot /= sum;
+            }
+        }
+        Self {
+            taps,
+            history: vec![[0.0; 16]; channels.max(1)],
+            sample_peak: 0.0,
+            true_peak: 0.0,
+        }
+    }
+
+    pub fn push(&mut self, planar: &[&[f32]], frames: usize) {
+        for (c, samples) in planar.iter().enumerate() {
+            let Some(hist) = self.history.get_mut(c) else {
+                break;
+            };
+            for &raw in &samples[..frames] {
+                let x = f64::from(raw);
+                self.sample_peak = self.sample_peak.max(x.abs());
+                hist.copy_within(1..16, 0);
+                hist[15] = x;
+                for phase in &self.taps {
+                    let mut acc = 0.0;
+                    for (h, t) in hist.iter().zip(phase) {
+                        acc += h * t;
+                    }
+                    self.true_peak = self.true_peak.max(acc.abs());
+                }
+            }
+        }
+    }
+
+    /// Flush the tail of the FIR delay line with zeros so peaks near the end
+    /// of the stream are measured.
+    pub fn finish(mut self) -> (f64, f64) {
+        let zeros = vec![0.0f32; 8];
+        let planar: Vec<&[f32]> = (0..self.history.len()).map(|_| zeros.as_slice()).collect();
+        self.push(&planar, 8);
+        (self.true_peak.max(self.sample_peak), self.sample_peak)
+    }
+}
+
+/// Loudness of a rendered composition mix (BS.1770-4 / EBU R128).
+#[derive(Clone, Debug, PartialEq)]
+pub struct MixLoudness {
+    /// Gated integrated loudness in LUFS (`None` when all blocks < −70 LUFS).
+    pub integrated_lufs: Option<f64>,
+    /// Loudness range (LRA) in LU.
+    pub loudness_range_lu: Option<f64>,
+    /// 4× oversampled true peak in dBTP (`None` when silent).
+    pub true_peak_db: Option<f64>,
+    /// Sample peak in dBFS (`None` when silent).
+    pub sample_peak_db: Option<f64>,
+    /// Whether true peak or sample peak reached 0 dBFS / 0 dBTP (linear ≥ 1.0).
+    pub clipping: bool,
+    /// Rendered voice errors, if any.
+    pub errors: Vec<(String, String)>,
+}
+
+fn peak_db(linear: f64) -> Option<f64> {
+    (linear > 1e-10).then(|| 20.0 * linear.log10())
+}
+
+/// Measures the rendered mix of project samples `[first, end)` through the
+/// app's own offline audio render path (`offline::render`).
+pub fn measure_mix(
+    mixer: &mut crate::mixer::Mixer,
+    first: i64,
+    end: i64,
+) -> Result<MixLoudness> {
+    let format = mixer.format();
+    let channels = format.channels();
+    let mut meter = Meter::new(format.sample_rate, channels);
+    let mut peak = TruePeak::new(channels);
+    let mut scratch = vec![Vec::<f32>::new(); channels];
+    let summary = crate::offline::render(mixer, first, end, 4096, |_, inter| {
+        let frames = inter.len() / channels.max(1);
+        for (c, buf) in scratch.iter_mut().enumerate() {
+            buf.clear();
+            buf.reserve(frames);
+            for i in 0..frames {
+                buf.push(inter[i * channels + c]);
+            }
+        }
+        let planar: Vec<&[f32]> = scratch.iter().map(|c| c.as_slice()).collect();
+        meter.push(&planar, frames);
+        peak.push(&planar, frames);
+        Ok(())
+    })?;
+    let blocks = meter.finish();
+    let measured = blocks.loudness(0, usize::MAX);
+    let (true_peak, sample_peak) = peak.finish();
+    Ok(MixLoudness {
+        integrated_lufs: measured.integrated,
+        loudness_range_lu: measured.range,
+        true_peak_db: peak_db(true_peak),
+        sample_peak_db: peak_db(sample_peak),
+        clipping: true_peak >= 1.0 || sample_peak >= 1.0,
+        errors: summary.errors,
+    })
+}
+
+/// One biquad, transposed direct form II.
+#[derive(Clone, Copy)]
+struct Biquad {
+    b: [f64; 3],
+    a: [f64; 2],
+    z: [f64; 2],
+}
+impl Biquad {
+    fn run(&mut self, x: f64) -> f64 {
+        let y = self.b[0] * x + self.z[0];
+        self.z[0] = self.b[1] * x - self.a[0] * y + self.z[1];
+        self.z[1] = self.b[2] * x - self.a[1] * y;
+        y
+    }
+}
+/// The K-weighting pair (high shelf, then high pass) at `rate`, from the
+/// analogue prototype BS.1770 specifies, so 44.1 and 96 kHz read as 48 does.
+fn k_weighting(rate: f64) -> [Biquad; 2] {
+    let shelf = {
+        let (f0, gain, q) = (1681.974450955533, 3.999843853973347, 0.7071752369554196);
+        let k = (std::f64::consts::PI * f0 / rate).tan();
+        let vh = 10f64.powf(gain / 20.);
+        let vb = vh.powf(0.4996667741545416);
+        let a0 = 1. + k / q + k * k;
+        Biquad {
+            b: [
+                (vh + vb * k / q + k * k) / a0,
+                2. * (k * k - vh) / a0,
+                (vh - vb * k / q + k * k) / a0,
+            ],
+            a: [2. * (k * k - 1.) / a0, (1. - k / q + k * k) / a0],
+            z: [0.; 2],
+        }
+    };
+    let high_pass = {
+        let (f0, q) = (38.13547087602444, 0.5003270373238773);
+        let k = (std::f64::consts::PI * f0 / rate).tan();
+        let a0 = 1. + k / q + k * k;
+        Biquad {
+            b: [1., -2., 1.],
+            a: [2. * (k * k - 1.) / a0, (1. - k / q + k * k) / a0],
+            z: [0.; 2],
+        }
+    };
+    [shelf, high_pass]
+}
+
+/// Accumulates planar samples into 100 ms K-weighted sub-blocks.
+pub struct Meter {
+    rate: f64,
+    filters: Vec<[Biquad; 2]>,
+    per_block: usize,
+    filled: usize,
+    sum: f64,
+    blocks: Blocks,
+}
+impl Meter {
+    pub fn new(rate: u32, channels: usize) -> Meter {
+        let rate = f64::from(rate.max(1));
+        Meter {
+            rate,
+            filters: (0..channels.max(1)).map(|_| k_weighting(rate)).collect(),
+            per_block: (rate / 10.).round().max(1.) as usize,
+            filled: 0,
+            sum: 0.,
+            blocks: Blocks::default(),
+        }
+    }
+    /// `planar[c][i]` for `frames` samples. Channels past the second are
+    /// summed with weight 1 (surround weights are not applied).
+    pub fn push(&mut self, planar: &[&[f32]], frames: usize) {
+        for i in 0..frames {
+            for (c, samples) in planar.iter().enumerate() {
+                let Some(filter) = self.filters.get_mut(c) else {
+                    break;
+                };
+                let x = f64::from(samples[i]);
+                let shelved = filter[0].run(x);
+                let y = filter[1].run(shelved);
+                self.sum += y * y;
+            }
+            self.filled += 1;
+            if self.filled == self.per_block {
+                self.blocks.energy.push(self.sum / self.per_block as f64);
+                self.filled = 0;
+                self.sum = 0.;
+            }
+        }
+    }
+    pub fn rate(&self) -> f64 {
+        self.rate
+    }
+    pub fn finish(mut self) -> Blocks {
+        if self.filled * 2 >= self.per_block {
+            self.blocks.energy.push(self.sum / self.filled as f64);
+        }
+        self.blocks
+    }
+}
+
+fn lufs(energy: f64) -> f64 {
+    -0.691 + 10. * energy.max(1e-20).log10()
+}
+
+impl Blocks {
+    /// Loudness of sub-blocks `first..last` (100 ms each): integrated from
+    /// 400 ms blocks every 100 ms, gated at −70 LUFS and 10 LU under the
+    /// ungated mean; range from 3 s blocks every 100 ms, gated at −70 LUFS
+    /// and 20 LU under their mean, 10th to 95th percentile.
+    pub fn loudness(&self, first: usize, last: usize) -> Loudness {
+        let span = &self.energy[first.min(self.energy.len())..last.min(self.energy.len())];
+        let windows = |n: usize| -> Vec<f64> {
+            if span.len() < n {
+                return Vec::new();
+            }
+            span.windows(n)
+                .map(|w| w.iter().sum::<f64>() / n as f64)
+                .collect()
+        };
+        let gated = |blocks: &[f64], relative: f64| -> Vec<f64> {
+            let loud: Vec<f64> = blocks.iter().copied().filter(|z| lufs(*z) > -70.).collect();
+            if loud.is_empty() {
+                return loud;
+            }
+            let mean = loud.iter().sum::<f64>() / loud.len() as f64;
+            let gate = lufs(mean) - relative;
+            loud.into_iter().filter(|z| lufs(*z) > gate).collect()
+        };
+        let momentary = gated(&windows(4), 10.);
+        let integrated = (!momentary.is_empty())
+            .then(|| lufs(momentary.iter().sum::<f64>() / momentary.len() as f64));
+        let mut short: Vec<f64> = gated(&windows(30), 20.).into_iter().map(lufs).collect();
+        short.sort_by(f64::total_cmp);
+        let range = (short.len() >= 2).then(|| {
+            let at = |p: f64| short[((short.len() - 1) as f64 * p).round() as usize];
+            at(0.95) - at(0.10)
+        });
+        Loudness { integrated, range }
+    }
+}
+
+/// The 100 ms sub-blocks of what `streams` of `path` play as the asset's
+/// `timing` places them (clip time from 0), summed over the streams heard.
+pub fn clip_blocks(
+    path: &Path,
+    streams: &[Option<usize>],
+    timing: pm_media::clip::ClipTiming,
+) -> Result<Blocks> {
+    const CHUNK: usize = 1 << 15;
+    let cache = crate::source::SourceCache::new(8 << 20, 0);
+    let result = (|| {
+        let mut total = Blocks::default();
+        for &stream in streams {
+            let source = cache.open_as(path, stream, timing)?;
+            let channels = source.channels();
+            let mut meter = Meter::new(source.sample_rate(), channels);
+            let end = match source.length() {
+                Some(n) => n as i64,
+                None => {
+                    let mut d = pm_media::audio::AudioDecoder::open(path, stream)?;
+                    (crate::waveform::count(&mut d)? as i64 + source.lead()).max(0)
+                }
+            };
+            let mut scratch = vec![vec![0f32; CHUNK]; channels];
+            let mut at = 0i64;
+            while at < end {
+                let len = CHUNK.min((end - at) as usize);
+                let mut out: Vec<&mut [f32]> = scratch.iter_mut().map(|c| &mut c[..]).collect();
+                cache.read(&source, at, len, &mut out, true)?;
+                let planar: Vec<&[f32]> = scratch.iter().map(|c| &c[..len]).collect();
+                meter.push(&planar, len);
+                at += len as i64;
+            }
+            let blocks = meter.finish();
+            if total.energy.len() < blocks.energy.len() {
+                total.energy.resize(blocks.energy.len(), 0.);
+            }
+            for (sum, e) in total.energy.iter_mut().zip(blocks.energy) {
+                *sum += e;
+            }
+        }
+        Ok(total)
+    })();
+    cache.shutdown();
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sine(rate: u32, freq: f64, amplitude: f64, seconds: f64) -> Vec<f32> {
+        (0..(f64::from(rate) * seconds) as usize)
+            .map(|i| {
+                (amplitude * (2. * std::f64::consts::PI * freq * i as f64 / f64::from(rate)).sin())
+                    as f32
+            })
+            .collect()
+    }
+
+    /// BS.1770's reference: a 1 kHz sine at 0 dBFS in one channel (stereo
+    /// meter, the other silent) reads −3.01 LUFS; the K-weighting is the
+    /// same at 44.1 and 48 kHz.
+    #[test]
+    fn a_full_scale_1k_sine_in_one_channel_reads_minus_3_lufs() {
+        for rate in [44_100, 48_000] {
+            let left = sine(rate, 997., 1., 5.);
+            let right = vec![0f32; left.len()];
+            let mut meter = Meter::new(rate, 2);
+            meter.push(&[&left, &right], left.len());
+            let blocks = meter.finish();
+            let integrated = blocks.loudness(0, usize::MAX).integrated.unwrap();
+            assert!((integrated + 3.01).abs() < 0.05, "{rate}: {integrated}");
+        }
+    }
+
+    /// Gating: silence and quiet passages under the relative gate do not pull
+    /// the integrated number down; a steady tone has no loudness range, and a
+    /// tone 10 dB quieter for half the time has about 10 LU.
+    #[test]
+    fn pauses_are_gated_and_range_follows_level_changes() {
+        let rate = 48_000;
+        let mut tone = sine(rate, 997., 0.5, 6.);
+        tone.extend(vec![0f32; rate as usize * 6]);
+        let mut meter = Meter::new(rate, 1);
+        meter.push(&[&tone], tone.len());
+        let with_pause = meter.finish().loudness(0, usize::MAX);
+        let mut meter = Meter::new(rate, 1);
+        let steady = sine(rate, 997., 0.5, 12.);
+        meter.push(&[&steady], steady.len());
+        let steady = meter.finish().loudness(0, usize::MAX);
+        assert!(
+            (with_pause.integrated.unwrap() - steady.integrated.unwrap()).abs() < 0.2,
+            "{with_pause:?} {steady:?}"
+        );
+        assert!(steady.range.unwrap() < 0.5, "{steady:?}");
+        let mut stepped = sine(rate, 997., 0.5, 10.);
+        stepped.extend(sine(rate, 997., 0.5 / 10f64.sqrt(), 10.));
+        let mut meter = Meter::new(rate, 1);
+        meter.push(&[&stepped], stepped.len());
+        let range = meter.finish().loudness(0, usize::MAX).range.unwrap();
+        assert!((range - 10.).abs() < 1.5, "{range}");
+        assert_eq!(Blocks::default().loudness(0, 10).integrated, None);
+    }
+
+    /// 4× oversampling true peak catches inter-sample peaks: an fs/4 sine
+    /// sampled at 45° has sample peak 0.7071 (−3.01 dBFS) but true peak 1.0
+    /// (0.00 dBTP), while a well-sampled 1 kHz sine reads its true amplitude.
+    #[test]
+    fn true_peak_measures_intersample_peaks_and_bandlimited_sine() {
+        let mut tp = TruePeak::new(1);
+        for row in &tp.taps {
+            let sum: f64 = row.iter().sum();
+            assert!((sum - 1.0).abs() < 1e-12, "phase DC gain: {sum}");
+        }
+        let s1k = sine(48_000, 1000.0, 0.5, 0.1);
+        tp.push(&[&s1k], s1k.len());
+        let (true_p, sample_p) = tp.finish();
+        assert!((sample_p - 0.5).abs() < 1e-3, "{sample_p}");
+        assert!((true_p - 0.5).abs() < 5e-3, "{true_p}");
+
+        let fs4: Vec<f32> = (0..4096)
+            .map(|i| {
+                let env = (i.min(4095 - i) as f64 / 32.0).min(1.0);
+                (env * (std::f64::consts::FRAC_PI_2 * i as f64 + std::f64::consts::FRAC_PI_4).sin())
+                    as f32
+            })
+            .collect();
+        let mut tp = TruePeak::new(1);
+        tp.push(&[&fs4], fs4.len());
+        let (true_p, sample_p) = tp.finish();
+        let sample_db = peak_db(sample_p).unwrap();
+        let true_db = peak_db(true_p).unwrap();
+        assert!((sample_db + 3.01).abs() < 0.05, "{sample_db}");
+        assert!(true_db.abs() < 0.05, "expected ~0 dBTP, got {true_db}");
+    }
+}

@@ -8,6 +8,7 @@ import {
   elapsed,
   type Menu,
   type MenuOption,
+  returnHint,
 } from "./view";
 import { fixture, state, states, withRows } from "./fixtures";
 import type { Action, AgentModel, Publication, Row } from "./contract";
@@ -803,13 +804,20 @@ test("a finished turn folds its work behind “Worked for”, and its tool group
   expect(
     has(root, "Agent: The project is blank: 10 seconds, 1920 × 1080."),
   ).toBe(true);
-  expect(has(root, "1 tool call, <1s")).toBe(false);
-  await root.drive(byLabel(root, "Worked for 20s").id, "click");
-  expect(has(root, "1 tool call, <1s")).toBe(true);
-  expect(has(root, "Get project state")).toBe(false);
-  await root.drive(byLabel(root, "1 tool call, <1s").id, "click");
-  // The chip names what it worked on, never only the tool's own id.
-  expect(has(root, "Get project state")).toBe(true);
+  expect(has(root, "Inspected the project, <1s")).toBe(false);
+  // "Worked for" says what the work did, and opens it in place.
+  const fold = byLabel(root, "Worked for 20s, Inspected the project");
+  expect((fold.props.metadata as any).hoverGroup).toBe(true);
+  await root.drive(fold.id, "click");
+  expect(has(root, "Inspected the project, <1s")).toBe(true);
+  const said = () =>
+    root.inspect().nodes.filter((n) => n.text === "Inspected the project").length;
+  // The fold's summary and the group's.
+  expect(said()).toBe(2);
+  await root.drive(byLabel(root, "Inspected the project, <1s").id, "click");
+  // Open, the group lists each call by what it did, never the tool's id.
+  expect(said()).toBe(3);
+  expect(has(root, "get_project_state")).toBe(false);
   // Inline Markdown becomes styled runs of one native text.
   const runs = root
     .inspect()
@@ -847,8 +855,10 @@ test("a running turn shows its timer under the request and keeps its live work o
   p.snapshot.elapsedMs = 5_400;
   await root.render(<AgentView publication={p} send={() => {}} />);
   expect(has(root, "Working for 5s")).toBe(true);
-  expect(has(root, "1 tool call")).toBe(true);
-  expect(has(root, "Get project state")).toBe(true);
+  expect(has(root, "Inspected the project")).toBe(true);
+  // The call in flight keeps its harness's own words, with a spinner.
+  expect(root.inspect().nodes.some((n) => n.text === "Get project state")).toBe(true);
+  expect(has(root, "Get project state is running")).toBe(true);
   assertWire(commits);
   root.dispose();
 });
@@ -1810,9 +1820,12 @@ test("saved stop and empty completion placeholders stay out of the transcript", 
     expect(transcript).toContain(messages[1]!.text);
     expect(transcript).toContain(messages[6]!.text);
     expect(transcript).toContain(messages[7]!.text);
+    // A later turn answered it: only the thread's latest outcome retries.
     expect(
       root.inspect().nodes.filter((n) => n.props.label === "Try Again"),
-    ).toHaveLength(1);
+    ).toHaveLength(0);
+    // A stop ends its turn on a quiet line, never an error.
+    expect(root.inspect().nodes.filter((n) => n.props.label === "Stopped")).toHaveLength(1);
   } finally {
     root.dispose();
   }
@@ -1839,7 +1852,10 @@ test("saved cancelled tasks keep their status and omit generated output", async 
   ]);
   try {
     await root.render(<AgentView publication={publication} send={() => {}} />);
-    await root.drive(byLabel(root, "1 task").id, "click");
+    await root.drive(
+      node(root, (n) => n.type === "button" && n.props.label === "Asked subagents").id,
+      "click",
+    );
     expect(root.inspect().nodes.some((n) => n.text === "Stopped")).toBe(true);
     expect(
       root
@@ -1848,6 +1864,59 @@ test("saved cancelled tasks keep their status and omit generated output", async 
           (n) => n.props.label === "Check the cut" && n.type === "button",
         ),
     ).toBe(false);
+  } finally {
+    root.dispose();
+  }
+});
+
+test("a finished turn whose transcription needs a speech model keeps Open Transcription Settings in view", async () => {
+  const { root } = mount();
+  const actions: unknown[] = [];
+  const trace = { id: "t", durationMs: 1_000, steering: false };
+  const publication = withRows([
+    {
+      id: "history:u",
+      commandId: "history:u",
+      chosen: {},
+      open: false,
+      value: { role: "user", text: "Add captions to the interview." },
+    },
+    {
+      id: "history:t/step-0:speech",
+      commandId: "history:t/step-0:speech",
+      chosen: {},
+      open: false,
+      trace,
+      value: {
+        id: "speech",
+        kind: "tool",
+        toolName: "mcp__powermove__generate_captions",
+        status: "done",
+        outcome: "needs-model",
+        output: '{"status":"model-required","message":"No speech model"}',
+        startedAt: 1000,
+        endedAt: 1400,
+      },
+    },
+    {
+      id: "history:a",
+      commandId: "history:a",
+      chosen: {},
+      open: false,
+      value: {
+        role: "assistant",
+        text: "I need a speech model first. Press Open Transcription Settings to download one.",
+      },
+    },
+  ]);
+  try {
+    await root.render(
+      <AgentView publication={publication} send={(a) => actions.push(a)} />,
+    );
+    // Nothing to expand: the step and its button stay in view.
+    expect(has(root, "Needs a transcription model")).toBe(true);
+    await root.drive(byLabel(root, "Open Transcription Settings").id, "click");
+    expect(actions).toEqual([{ type: "openSettings", section: "transcription" }]);
   } finally {
     root.dispose();
   }
@@ -2067,17 +2136,67 @@ test("a new user message jumps to the end but streaming updates retain position"
   await root.dispose();
 });
 
-test("queued directions are marked on the user bubble", async () => {
-  const { root } = mount();
+test("queued messages wait above the composer, each with Steer, Edit and Remove", async () => {
+  const { root, commits } = mount();
+  const actions: Action[] = [];
   const p = fixture();
   p.snapshot.runId = "run";
-  p.snapshot.rows = { count: 1, range: [0, 1], items: [
-    { id: "user-1", commandId: "", chosen: {}, open: false, value: { role: "user", text: "Keep the logo.", delivery: "queued" } },
+  p.native.steering = "live";
+  p.snapshot.rows = { count: 2, range: [0, 2], items: [
+    { id: "history:message-0", commandId: "", chosen: {}, open: false, value: { role: "user", text: "Keep the logo.", delivery: "queued" } },
+    { id: "history:message-1", commandId: "", chosen: {}, open: false, value: { role: "user", text: "Then export.", delivery: "queued" } },
   ] };
-  await root.render(<AgentView publication={p} send={() => {}} />);
-  expect(root.inspect().nodes.filter((node) => node.text === "Queued for next step")).toHaveLength(1);
-  expect(has(root, "You said: Keep the logo. (Queued for next step)")).toBe(true);
+  p.snapshot.queue = [
+    { id: "message-0", text: "Keep the logo.", attachments: 0, editing: false },
+    { id: "message-1", text: "Then export.\nAt 1080p.", attachments: 2, editing: false },
+  ];
+  await root.render(<AgentView publication={p} send={(a) => void actions.push(a)} />);
+  // Not in the thread: in the queue, in order, by their first line.
+  expect(has(root, "You said: Keep the logo.")).toBe(false);
+  expect(has(root, "Queued 1: Keep the logo.")).toBe(true);
+  expect(has(root, "Queued 2: Then export., 2 files")).toBe(true);
+  const press = (label: string, i = 0) =>
+    root.drive(root.inspect().nodes.filter((n) => n.props.label === label)[i]!.id, "click");
+  await press("Steer", 1);
+  await press("Edit", 0);
+  await press("Remove", 1);
+  expect(actions).toEqual([
+    { type: "queueSend", id: "message-1" },
+    { type: "queueEdit", id: "message-0" },
+    { type: "queueRemove", id: "message-1" },
+  ]);
+  // Where the harness can't take a word mid-turn, it's Send now.
+  p.native.steering = "restart";
+  await root.render(<AgentView publication={{ ...p }} send={(a) => void actions.push(a)} />);
+  expect(has(root, "Steer")).toBe(false);
+  expect(has(root, "Send now")).toBe(true);
+  // Editing: the row says so, Save and Cancel; Return saves (no new turn).
+  p.snapshot.queue = [{ ...p.snapshot.queue[0]!, editing: true }, p.snapshot.queue[1]!];
+  p.snapshot.draft = { ...p.snapshot.draft, text: "Keep the logo still." };
+  actions.length = 0;
+  await root.render(<AgentView publication={{ ...p }} send={(a) => void actions.push(a)} />);
+  expect(root.inspect().nodes.some((n) => n.text === "Editing in the composer…")).toBe(true);
+  expect(root.inspect().nodes.some((n) => n.text === "Return saves this queued message")).toBe(true);
+  expect(has(root, "Edit")).toBe(false);
+  await press("Save");
+  await press("Cancel");
+  expect(actions).toEqual([{ type: "queueSave" }, { type: "queueCancel" }]);
+  assertWire(commits);
   await root.dispose();
+});
+test("while a turn runs, a line over the composer says what Return will do", () => {
+  const s = fixture().snapshot;
+  const n = fixture().native;
+  expect(returnHint(s, n)).toBe(null);
+  s.runId = "run";
+  n.steering = "live";
+  expect(returnHint(s, n)).toBe("Return steers this turn");
+  n.steering = "restart";
+  expect(returnHint(s, n)).toBe("Return queues it for after this turn");
+  n.steering = "live";
+  s.queue = [{ id: "m", text: "Next", attachments: 0, editing: false }];
+  // Behind a queue, Return keeps the order.
+  expect(returnHint(s, n)).toBe("Return queues it for after this turn");
 });
 const harnessCatalog = (models: [string, string][], efforts: string[] = []) => ({
   models,
@@ -2721,4 +2840,62 @@ test("scrolling to the top or bottom of a windowed thread requests earlier or la
   expect(actions).toEqual([{ type: "loadRows", direction: "later" }]);
   assertWire(commits);
   root.dispose();
+});
+test("mid-turn, Queue beside “Return steers this turn” sends the words after the turn", async () => {
+  const { root, commits } = mount();
+  const actions: Action[] = [];
+  const p = fixture();
+  p.snapshot.runId = "run";
+  p.native.steering = "live";
+  p.snapshot.draft = { ...p.snapshot.draft, text: "Then export." };
+  await root.render(<AgentView publication={p} send={(a) => void actions.push(a)} />);
+  expect(root.inspect().nodes.some((n) => n.text === "Return steers this turn")).toBe(true);
+  await root.drive(byLabel(root, "Queue").id, "click");
+  expect(actions.at(-1)).toMatchObject({ type: "submit", text: "Then export.", queue: true });
+  // A harness that can't take a word mid-turn: Return already queues.
+  p.native.steering = "restart";
+  await root.render(<AgentView publication={{ ...p }} send={(a) => void actions.push(a)} />);
+  expect(has(root, "Queue")).toBe(false);
+  expect(root.inspect().nodes.some((n) => n.text === "Return queues it for after this turn")).toBe(true);
+  assertWire(commits);
+  await root.dispose();
+});
+test("a failed send followed by its error card: the card alone says it and offers Try Again", async () => {
+  const { root, commits } = mount();
+  const actions: Action[] = [];
+  const p = withRows([
+    { id: "history:message-0", commandId: "", chosen: {}, open: false,
+      value: { role: "user", text: "Render the intro", delivery: "failed" } },
+    { id: "history:message-1", commandId: "", chosen: {}, open: false,
+      value: { role: "assistant", error: true, text: "The model is overloaded right now. Please try again in a moment." } },
+  ]);
+  await root.render(<AgentView publication={p} send={(a) => void actions.push(a)} />);
+  expect(root.inspect().nodes.some((n) => n.text === "Couldn’t send")).toBe(false);
+  expect(has(root, "Retry")).toBe(false);
+  await root.drive(byLabel(root, "Try Again").id, "click");
+  expect(actions).toEqual([{ type: "retry", id: "history:message-1" }]);
+  assertWire(commits);
+  await root.dispose();
+});
+test("a folded turn keeps the person's steer bubbles; opened, each shows once, in place", async () => {
+  const { root, commits } = mount();
+  const trace = (id: string) => ({ id, durationMs: 9_000, steering: id === "t1" });
+  const row = (id: string, value: Row["value"], tr?: Row["trace"]): Row => ({
+    id, commandId: id, chosen: {}, open: false, value, ...(tr ? { trace: tr } : {}),
+  });
+  const p = withRows([
+    row("history:u", { role: "user", text: "Go" }),
+    row("history:t1/step-0:c", { kind: "tool", toolName: "bash", label: "Run", detail: "ls", status: "done" }, trace("t1")),
+    row("history:s1", { role: "user", text: "Keep the logo still", steering: true }),
+    row("history:t2/step-0:c", { kind: "tool", toolName: "bash", label: "Run", detail: "rg", status: "done" }, trace("t2")),
+    row("history:t2/step-1:a", { kind: "text", text: "Done." }, trace("t2")),
+  ]);
+  await root.render(<AgentView publication={p} send={() => {}} />);
+  const steers = () =>
+    root.inspect().nodes.filter((n) => n.props.label === "You said: Keep the logo still").length;
+  expect(steers()).toBe(1);
+  await root.drive(byLabel(root, "Worked for 9s, Ran 2 commands").id, "click");
+  expect(steers()).toBe(1);
+  assertWire(commits);
+  await root.dispose();
 });

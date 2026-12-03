@@ -326,6 +326,9 @@ struct PreviewSlot {
 
 struct SlotBuffers {
     convert_uniform: wgpu::Buffer,
+    /// The shader's `inexact` mark and its readback (`decided_exactly`).
+    inexact: wgpu::Buffer,
+    inexact_staging: wgpu::Buffer,
     compact_key: Option<(InputFormat, u32, u32)>,
     compact_planes: Vec<CompactPlaneSlot>,
     light: LightSlot,
@@ -402,6 +405,16 @@ impl GpuConverter {
                     visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: false },
                         has_dynamic_offset: false,
                         min_binding_size: None,
                     },
@@ -615,6 +628,20 @@ impl GpuConverter {
                 usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             }),
+            inexact: device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("pm-export convert inexact"),
+                size: 4,
+                usage: wgpu::BufferUsages::STORAGE
+                    | wgpu::BufferUsages::COPY_SRC
+                    | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }),
+            inexact_staging: device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("pm-export convert inexact staging"),
+                size: 4,
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            }),
             compact_key: None,
             compact_planes: Vec::new(),
             light: LightSlot {
@@ -741,8 +768,13 @@ impl GpuConverter {
                     binding: 2,
                     resource: self.dither_buf.as_entire_binding(),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: self.slots[slot].inexact.as_entire_binding(),
+                },
             ],
         });
+        encoder.clear_buffer(&self.slots[slot].inexact, 0, None);
         let clear = wgpu::Operations {
             load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
             store: wgpu::StoreOp::Store,
@@ -804,6 +836,13 @@ impl GpuConverter {
                 )));
             }
         }
+        encoder.copy_buffer_to_buffer(
+            &self.slots[slot].inexact,
+            0,
+            &self.slots[slot].inexact_staging,
+            0,
+            4,
+        );
         Ok(())
     }
 
@@ -1233,6 +1272,19 @@ impl GpuConverter {
         ))
     }
 
+    /// Whether every SDR fit decision of a completed submission was made
+    /// exactly as the CPU makes it. `false`: some value lay within f32 error
+    /// of a codable bound, and the frame must be converted again on the CPU
+    /// ([`convert_on_cpu`]) instead of encoding what the GPU wrote.
+    pub fn decided_exactly(
+        &self,
+        device: &wgpu::Device,
+        sub: &SubmittedGpuConvert,
+    ) -> Result<bool, Error> {
+        let raw = Self::read_mapped_buffer(device, &self.slots[sub.slot].inexact_staging, 4)?;
+        Ok(raw.iter().all(|&b| b == 0))
+    }
+
     /// Reads the tiny HDR `FrameLight` partial-sum buffer (if HDR) and optional
     /// preview thumbnail buffer from a completed `submit_iosurface`.
     pub fn finish_iosurface_aux(
@@ -1505,40 +1557,11 @@ pub fn verify_iosurface_canary(
         InputFormat::X420 => if job.dither { 3.0 / 876.0 } else { 2.0 / 876.0 },
         _ => if job.dither { 3.0 / 219.0 } else { 2.0 / 219.0 },
     };
-    let u = job.uniforms()?;
-    let near_codable_edge = |px: usize, py: usize| -> bool {
-        if job.tags.is_hdr() {
-            return false;
-        }
-        // Check whether any pixel in the 3x4 chroma filter footprint around
-        // (px, py) sits within f32 epsilon of the discontinuous SDR codable
-        // headroom step.
-        let y0 = py.saturating_sub(2);
-        let y1 = (py + 2).min(rh as usize - 1);
-        let x0 = px.saturating_sub(2);
-        let x1 = (px + 2).min(rw as usize - 1);
-        for sy in y0..=y1 {
-            for sx in x0..=x1 {
-                let i = (sy * rw as usize + sx) * 4;
-                let w = [patch[i], patch[i + 1], patch[i + 2], patch[i + 3]];
-                let (rgb, _) = crate::convert::output_rgba(w, job.working, job.alpha);
-                let ycc = crate::convert::rgb_to_ycbcr(rgb);
-                let eps = 2e-4;
-                if (ycc[0] - f64::from(u.luma_lo)).abs() < eps
-                    || (ycc[0] - f64::from(u.luma_hi)).abs() < eps
-                    || (ycc[1] - f64::from(u.chroma_lo)).abs() < eps
-                    || (ycc[1] - f64::from(u.chroma_hi)).abs() < eps
-                    || (ycc[2] - f64::from(u.chroma_lo)).abs() < eps
-                    || (ycc[2] - f64::from(u.chroma_hi)).abs() < eps
-                {
-                    return true;
-                }
-            }
-        }
-        false
-    };
     // Compare interior pixels (away from the 2-px crop filter margin). Every
-    // non-boundary interior pixel must match within `tol`; zero silent errors.
+    // interior pixel must match within `tol`, those at the SDR codable bounds
+    // too: a frame whose fit decisions were not exact is converted on the CPU
+    // (`GpuConverter::decided_exactly`) and never reaches this check, so a
+    // difference at a bound is a real one.
     let mut worst = 0.0f64;
     let mut mismatched = 0usize;
     let mut checked = 0usize;
@@ -1549,9 +1572,6 @@ pub fn verify_iosurface_canary(
             let diff = (0..4)
                 .map(|k| (a[k] - b[k]).abs())
                 .fold(0.0f64, f64::max);
-            if diff > tol && near_codable_edge(x, y) {
-                continue;
-            }
             worst = worst.max(diff);
             if diff > tol {
                 mismatched += 1;
@@ -1560,12 +1580,47 @@ pub fn verify_iosurface_canary(
         }
     }
     if mismatched > 0 {
-        return Err(Error::Verify(format!(
+        return Err(Error::GpuCanary(format!(
             "GPU encoder-input canary failed on frame {} ({mismatched}/{checked} pixels > tol {tol:.4}, worst {worst:.4})",
             job.frame
         )));
     }
     Ok(())
+}
+
+/// The CPU conversion (`convert_tagged`) of the whole working texture
+/// `src_texture`, for a frame whose GPU conversion did not decide exactly
+/// ([`GpuConverter::decided_exactly`]).
+pub fn convert_on_cpu(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    src_texture: &wgpu::Texture,
+    job: &GpuConvertJob,
+) -> Result<EncoderInput, Error> {
+    let rgba = pm_gpu::readback::read_f32_region(
+        device,
+        queue,
+        src_texture,
+        [0, 0, job.width, job.height],
+    )
+    .map_err(|e| Error::Encode(format!("working frame readback: {e}")))?;
+    convert_tagged(
+        &WorkingFrame {
+            width: job.width,
+            height: job.height,
+            rgba: &rgba,
+        },
+        job.format,
+        &ConvertParams {
+            working: job.working,
+            alpha: job.alpha,
+            tags: job.tags,
+            dither: job.dither,
+            frame: job.frame,
+        },
+        job.tags,
+        job.chroma,
+    )
 }
 
 /// Checks whether two `EncoderInput` frames have identical geometry and every

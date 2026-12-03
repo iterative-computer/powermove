@@ -1726,3 +1726,119 @@ fn paired_transition_peers_in_different_compositions_stay_plain_cuts() {
         Some("a")
     );
 }
+
+/// New Composition refuses an empty id and settings no composition can
+/// have, and changes nothing.
+#[test]
+fn create_composition_refuses_impossible_settings() {
+    let mut s = store();
+    let bad = [
+        ("", NewComp::default()),
+        (
+            "C9",
+            NewComp {
+                width: Some(0.0),
+                ..Default::default()
+            },
+        ),
+        (
+            "C9",
+            NewComp {
+                height: Some(f64::NAN),
+                ..Default::default()
+            },
+        ),
+        (
+            "C9",
+            NewComp {
+                fps: Some(0.0),
+                ..Default::default()
+            },
+        ),
+        (
+            "C9",
+            NewComp {
+                duration: Some(-1.0),
+                ..Default::default()
+            },
+        ),
+        (
+            "C9",
+            NewComp {
+                background: Some("red".into()),
+                ..Default::default()
+            },
+        ),
+    ];
+    for (comp_id, settings) in bad {
+        refused(
+            &mut s,
+            CompCommand::Create {
+                comp_id: comp_id.into(),
+                settings,
+            },
+        );
+    }
+}
+
+/// Duplicate Composition pairs the copy's crossfades and A/V links among
+/// the copies, never with the original's clips.
+#[test]
+fn duplicate_composition_remaps_crossfades_and_links() {
+    let mut s = store();
+    let pair = parse(r#"{"id":"C5","name":"Cuts","w":10,"h":10,"fps":30,"dur":4,"layers":[
+        {"id":"a","type":"video","name":"A","from":0,"dur":2,"d":{"asset":"a1","trim":0,"speed":1},"p":{},
+         "transitionOut":{"type":"crossfade","dur":0.5,"paired":"b"},"editLink":{"id":"link-a","phase":0}},
+        {"id":"b","type":"video","name":"B","from":2,"dur":2,"d":{"asset":"a1","trim":2,"speed":1},"p":{},
+         "transitionIn":{"type":"crossfade","dur":0.5,"paired":"a"}},
+        {"id":"a-sound","type":"audio","name":"A sound","from":0,"dur":2,"d":{"asset":"a1","trim":0},"p":{},
+         "editLink":{"id":"link-a","phase":0}}],"comps":{}}"#).unwrap();
+    run(
+        &mut s,
+        CompCommand::AddCopy {
+            comp_id: "C5".into(),
+            composition: pair,
+        },
+    );
+    run(
+        &mut s,
+        CompCommand::Duplicate {
+            comp_id: "C5".into(),
+            new_id: "C6".into(),
+        },
+    );
+    let copy = get(&root(&s), &["comps", "C6", "layers"])
+        .as_array()
+        .unwrap()
+        .clone();
+    let id = |name: &str| {
+        copy.iter()
+            .find(|l| l.get("name").and_then(Value::as_str) == Some(name))
+            .and_then(|l| l.get("id").and_then(Value::as_str))
+            .unwrap()
+            .to_owned()
+    };
+    let by = |name: &str| {
+        copy.iter()
+            .find(|l| l.get("name").and_then(Value::as_str) == Some(name))
+            .unwrap()
+            .clone()
+    };
+    assert_eq!(
+        get(&by("A"), &["transitionOut", "paired"]).as_str(),
+        Some(id("B").as_str())
+    );
+    assert_eq!(
+        get(&by("B"), &["transitionIn", "paired"]).as_str(),
+        Some(id("A").as_str())
+    );
+    let link = get(&by("A"), &["editLink", "id"])
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_ne!(link, "link-a", "the copy's pair has its own link");
+    assert_eq!(
+        get(&by("A sound"), &["editLink", "id"]).as_str(),
+        Some(link.as_str())
+    );
+}

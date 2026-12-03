@@ -9,7 +9,7 @@
 use crate::{Error, Result, json_value, model};
 use pm_kernel::commands::{
     captions::{AddCaptions, CaptionCommand, CaptionEdit, CaptionFormat, CueSource},
-    comps::CompPatch,
+    comps::{CompPatch, NewComp},
     effects::EffectPatch,
     keyframes::{EaseSpec, KeyframeSpec, ReplaceKeyframes, SimplifyScope},
     layers::{AddLayer, LayerPatch, ParentChange},
@@ -33,6 +33,8 @@ pub const OPERATIONS: &[&str] = &[
     "edit_vector",
     "set_layer",
     "set_composition",
+    "add_composition",
+    "duplicate_composition",
     "add_layer",
     "delete_layers",
     "reorder_layer",
@@ -376,34 +378,141 @@ pub fn clean_commands(raw: &[Value]) -> Result<Vec<Value>> {
 }
 
 fn clean_command(raw: &Value, index: usize, atomic: bool) -> Result<Value> {
-        const LIMIT: usize = 1_000_000;
-        let suffix = if atomic { " No commands were applied." } else { "" };
-        let invalid = || Error::invalid(format!("Invalid or oversized command at index {index}.{suffix} Each command must be valid JSON with a supported type and at most {LIMIT} characters."));
-        let source = if let Some(text) = raw.as_str() {
-            if text.encode_utf16().count() > LIMIT { return Err(invalid()); }
-            serde_json::from_str::<Value>(text).map_err(|_| invalid())?
-        } else { raw.clone() };
-        let kind = source["type"].as_str().filter(|k| OPERATIONS.contains(k)).ok_or_else(invalid)?;
-        let fields = crate::catalog::catalog()["commandFields"][kind].as_array().ok_or_else(invalid)?;
-        let mut cleaned = serde_json::Map::new();
-        for key in fields {
-            let key = key.as_str().unwrap();
-            if let Some(value) = source.get(key) {cleaned.insert(key.into(),value.clone());}
+    const LIMIT: usize = 1_000_000;
+    let suffix = if atomic {
+        " No commands were applied."
+    } else {
+        ""
+    };
+    let invalid = || {
+        Error::invalid(format!(
+            "Invalid or oversized command at index {index}.{suffix} Each command must be valid JSON with a supported type and at most {LIMIT} characters."
+        ))
+    };
+    let source = if let Some(text) = raw.as_str() {
+        if text.encode_utf16().count() > LIMIT {
+            return Err(invalid());
         }
-        let mut command = Value::Object(cleaned);
-        let serialized = pm_model::json::to_canonical_string(&model(&command));
-        if serialized.encode_utf16().count() > LIMIT {return Err(invalid());}
-        if ["replace_keyframes", "set_easing"].contains(&kind) && !command["keyframes"].is_array() {return Err(invalid());}
-        if kind == "add_layer" && command.get("from").is_none() {command["from"] = json!(0);}
-        if kind == "create_section" {
-            if !command["section"]["layers"].is_array() {return Err(invalid());}
-            if let Some(section) = command["section"].as_object_mut() {
-                for key in ["__proto__", "prototype", "constructor"] {section.remove(key);}
+        serde_json::from_str::<Value>(text).map_err(|_| invalid())?
+    } else {
+        raw.clone()
+    };
+    let Some(kind) = source["type"].as_str().filter(|k| OPERATIONS.contains(k)) else {
+        let Some(given) = source["type"].as_str() else {
+            return Err(invalid());
+        };
+        let hint = nearest(given, OPERATIONS.iter().copied())
+            .map(|n| format!(" Did you mean {n}?"))
+            .unwrap_or_default();
+        return Err(Error::invalid(format!(
+            "Unknown command type \"{given}\" at index {index}.{suffix}{hint} Types: {}.",
+            OPERATIONS.join(", ")
+        )));
+    };
+    let fields = crate::catalog::catalog()["commandFields"][kind]
+        .as_array()
+        .ok_or_else(invalid)?;
+    // A field the command doesn't take is refused, not dropped: a
+    // misspelt `params` used to apply the effect with every default and
+    // report ok.
+    let unknown = source
+        .as_object()
+        .into_iter()
+        .flatten()
+        .map(|(k, _)| k.as_str())
+        .filter(|k| *k != "type" && !fields.iter().any(|f| f == *k))
+        .collect::<Vec<_>>();
+    if !unknown.is_empty() {
+        let takes = fields
+            .iter()
+            .filter_map(Value::as_str)
+            .filter(|f| *f != "type");
+        let hints = unknown
+            .iter()
+            .filter_map(|k| {
+                nearest(k, takes.clone()).map(|n| format!(" Did you mean {n} for {k}?"))
+            })
+            .collect::<String>();
+        return Err(Error::invalid(format!(
+            "{kind} at index {index} has no field {}.{suffix}{hints} {kind} takes {}.",
+            unknown.join(", "),
+            takes.collect::<Vec<_>>().join(", ")
+        )));
+    }
+    let mut cleaned = serde_json::Map::new();
+    for key in fields {
+        let key = key.as_str().unwrap();
+        if let Some(value) = source.get(key) {
+            cleaned.insert(key.into(), value.clone());
+        }
+    }
+    let mut command = Value::Object(cleaned);
+    let serialized = pm_model::json::to_canonical_string(&model(&command));
+    if serialized.encode_utf16().count() > LIMIT {
+        return Err(invalid());
+    }
+    if ["replace_keyframes", "set_easing"].contains(&kind) && !command["keyframes"].is_array() {
+        return Err(invalid());
+    }
+    if kind == "add_layer" && command.get("from").is_none() {
+        command["from"] = json!(0);
+    }
+    if kind == "create_section" {
+        if !command["section"]["layers"].is_array() {
+            return Err(invalid());
+        }
+        if let Some(section) = command["section"].as_object_mut() {
+            for key in ["__proto__", "prototype", "constructor"] {
+                section.remove(key);
             }
         }
-        if kind == "update_section" && (!truthy(&command["sectionId"]) || command["layers"].as_array().is_none_or(|l| l.is_empty())) {return Err(invalid());}
-        if ["set_property", "replace_keyframes"].contains(&kind) {command["preserveHandEdits"] = json!(command["preserveHandEdits"] != false);}
-        Ok(command)
+    }
+    if kind == "update_section"
+        && (!truthy(&command["sectionId"])
+            || command["layers"].as_array().is_none_or(|l| l.is_empty()))
+    {
+        return Err(invalid());
+    }
+    if ["set_property", "replace_keyframes"].contains(&kind) {
+        command["preserveHandEdits"] = json!(command["preserveHandEdits"] != false);
+    }
+    Ok(command)
+}
+/// The closest name to a misspelt one: a plural/prefix form or at most two
+/// edits away.
+pub(crate) fn nearest<'a>(given: &str, names: impl Iterator<Item = &'a str>) -> Option<&'a str> {
+    fn distance(a: &str, b: &str) -> usize {
+        let b: Vec<char> = b.chars().collect();
+        let mut row: Vec<usize> = (0..=b.len()).collect();
+        for (i, ca) in a.chars().enumerate() {
+            let mut prev = row[0];
+            row[0] = i + 1;
+            for (j, cb) in b.iter().enumerate() {
+                let cur = row[j + 1];
+                row[j + 1] = (prev + usize::from(ca != *cb)).min(row[j] + 1).min(cur + 1);
+                prev = cur;
+            }
+        }
+        row[b.len()]
+    }
+    let lower = given.to_ascii_lowercase();
+    names
+        .map(|n| {
+            let l = n.to_ascii_lowercase();
+            let shared = l
+                .chars()
+                .zip(lower.chars())
+                .take_while(|(a, b)| a == b)
+                .count();
+            let close = l.starts_with(&lower)
+                || lower.starts_with(&l)
+                || (shared >= 4 && shared * 2 >= lower.len().min(l.len()));
+            let score = if close { 0 } else { distance(&lower, &l) };
+            (score, n)
+        })
+        .filter(|(score, n)| *score <= 2.min(n.len() / 2))
+        .min_by_key(|(score, _)| *score)
+        .map(|(_, n)| n)
 }
 fn truthy(value: &Value) -> bool {
     match value {
@@ -758,6 +867,11 @@ fn plan_on(
             }
             "set_content" => {
                 let id = target()?;
+                let kind = p
+                    .layer(&id)
+                    .and_then(|l| l["type"].as_str().map(str::to_owned))
+                    .unwrap_or_default();
+                check_content_keys(&kind, &c["patch"])?;
                 data = json!({"id":id,"keys":c["patch"].as_object().map(|m|m.keys().collect::<Vec<_>>()).unwrap_or_default()});
                 ContentCommand::Set {
                     layer_id: id,
@@ -773,6 +887,32 @@ fn plan_on(
                 }
                 .into()
             }
+            "add_composition" => {
+                let id = text(&c, "id").unwrap_or_else(|| pm_kernel::new_id("C"));
+                let size = |k: &str| c.get(k).map(|_| number(&c, k, 0.)).transpose();
+                data = json!({"id":id});
+                CompCommand::Create {
+                    comp_id: id,
+                    settings: NewComp {
+                        name: text(&c, "name"),
+                        width: size("width")?,
+                        height: size("height")?,
+                        fps: size("fps")?,
+                        duration: size("duration")?,
+                        background: text(&c, "background"),
+                    },
+                }
+                .into()
+            }
+            "duplicate_composition" => {
+                let id = text(&c, "id").unwrap_or_else(|| pm_kernel::new_id("C"));
+                data = json!({"id":id});
+                CompCommand::Duplicate {
+                    comp_id: required(&c, "target")?,
+                    new_id: id,
+                }
+                .into()
+            }
             "add_layer" => {
                 let id = text(&c, "id").unwrap_or_else(|| pm_kernel::new_id("L"));
                 let from = number(&c, "from", 0.)?;
@@ -782,6 +922,7 @@ fn plan_on(
                 {
                     caption_ids(content);
                 }
+                check_content_keys(c["layerType"].as_str().unwrap_or(""), &c["content"])?;
                 data = json!({"id":id});
                 LayerCommand::Add(Box::new(AddLayer {
                     id,
@@ -875,6 +1016,7 @@ fn plan_on(
                 let name = required(&c, "effect")?;
                 let definition = definition(state, "effects", &name)?;
                 for (key, value) in c["parameters"].as_object().into_iter().flatten() {
+                    check_parameter_name(&definition, &name, key)?;
                     check_grade_value(&definition, key, value)?;
                 }
                 let effect_id = pm_kernel::new_id("f");
@@ -955,6 +1097,25 @@ fn plan_on(
                 let transition = if c["transition"].is_null() {
                     None
                 } else {
+                    // `duration` was dropped and the default length used
+                    // (w188): the transition object takes type, dur and p.
+                    let fields = ["type", "dur", "p"];
+                    if let Some(extra) = c["transition"]
+                        .as_object()
+                        .into_iter()
+                        .flatten()
+                        .map(|(k, _)| k.as_str())
+                        .find(|k| !fields.contains(k))
+                    {
+                        let hint = nearest(extra, fields.into_iter().chain(["duration"]))
+                            .map(|n| if n == "duration" { "dur" } else { n })
+                            .map(|n| format!(" Did you mean {n}?"))
+                            .unwrap_or_default();
+                        return Err(Error::invalid(format!(
+                            "set_transition's transition has no field {extra}.{hint} It takes {{type, dur?, p?}}; \
+                             pairedWith on the command makes a dissolve between two clips that meet."
+                        )));
+                    }
                     let name = required(&c["transition"], "type")?;
                     let definition = definition(state, "transitions", &name)?;
                     Some(Box::new(pm_kernel::commands::effects::TransitionSpec {
@@ -1222,7 +1383,9 @@ fn plan_on(
         }
         if mode.is_some() {
             let new_id = match kind.as_str() {
-                "add_marker" | "create_section" => data["id"].as_str(),
+                "add_marker" | "create_section" | "add_composition" | "duplicate_composition" => {
+                    data["id"].as_str()
+                }
                 "add_effect" => data["effectId"].as_str(),
                 _ => None,
             };
@@ -1319,6 +1482,8 @@ pub fn describe(c: &Value) -> String {
         "edit_captions" => "Edit Captions",
         "set_layer" => "Edit layer",
         "set_composition" => "Edit composition",
+        "add_composition" => "New Composition",
+        "duplicate_composition" => "Duplicate Composition",
         "add_layer" => "Add layer",
         "delete_layers" => "Delete",
         "reorder_layer" => "Reorder layer",
@@ -1509,10 +1674,58 @@ fn definition(
     registry: &str,
     id: &str,
 ) -> Result<Value> {
-    state
-        .and_then(|s| s.provider(registry, id))
-        .map(|r| json_value(&r.definition))
-        .ok_or_else(|| Error::unavailable(format!("{registry} runtime definition: {id}")))
+    let Some(state) = state else {
+        return Err(Error::unavailable(format!(
+            "{registry} runtime definition: {id}"
+        )));
+    };
+    match state.provider(registry, id) {
+        Some(r) => Ok(json_value(&r.definition)),
+        None => Err(Error::invalid(unknown_definition(state, registry, id))),
+    }
+}
+/// What to say when an id names no registered effect or transition: the
+/// closest ids, then every id a call may use, so the next call is right.
+fn unknown_definition(state: &pm_kernel::state::StateSnapshot, registry: &str, id: &str) -> String {
+    let fold = |s: &str| {
+        s.chars()
+            .filter(char::is_ascii_alphanumeric)
+            .map(|c| c.to_ascii_lowercase())
+            .collect::<String>()
+    };
+    let mut known: Vec<(String, String)> = Vec::new();
+    for entry in state.registries.get(registry).into_iter().flatten() {
+        let definition = json_value(&entry.definition);
+        let label = definition["label"].as_str().unwrap_or_default().to_owned();
+        match known.iter_mut().find(|(known, _)| *known == entry.id) {
+            Some(row) => row.1 = label,
+            None => known.push((entry.id.clone(), label)),
+        }
+    }
+    let want = fold(id);
+    let close = known
+        .iter()
+        .filter(|(known, label)| {
+            let (known, label) = (fold(known), fold(label));
+            want.len() > 2
+                && (known.contains(&want)
+                    || want.contains(&known)
+                    || label.contains(&want)
+                    || want.contains(&label))
+        })
+        .map(|(id, _)| id.as_str())
+        .collect::<Vec<_>>();
+    let kind = registry.trim_end_matches('s');
+    let mut message = format!("Unknown {kind} \"{id}\".");
+    if !close.is_empty() {
+        message += &format!(" Did you mean {}?", close.join(" or "));
+    }
+    let all = known
+        .iter()
+        .map(|(id, label)| format!("{id} ({label})"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!("{message} Use one of these {registry} ids: {all}.")
 }
 /// The open composition's size, for defaults a definition sizes from it.
 fn comp_size(p: &Doc) -> (f64, f64) {
@@ -1563,6 +1776,69 @@ fn parameters(
 /// definition says `grade: true`): within the range its control offers, one
 /// of its options, whole where it steps by one. A channel's value and each
 /// key are checked. Other effects keep main's free values.
+/// Content is open (extensions keep their own keys there), so only the
+/// usual names from other tools that mean one of a layer's own keys are
+/// refused, with the key to use: `fontSize` on a text layer was stored and
+/// never drawn (w188).
+fn check_content_keys(kind: &str, content: &Value) -> Result<()> {
+    const TEXT: &[(&str, &str)] = &[
+        ("fontSize", "size"),
+        ("fontWeight", "weight"),
+        ("fontFamily", "font"),
+        ("fontStyle", "italic"),
+        ("textAlign", "align"),
+        ("lineHeight", "leading"),
+        ("letterSpacing", "tracking"),
+        ("fill", "color"),
+        ("fillColor", "color"),
+        ("textColor", "color"),
+    ];
+    const SHAPE: &[(&str, &str)] = &[
+        ("width", "w"),
+        ("height", "h"),
+        ("cornerRadius", "radius"),
+        ("fill", "color"),
+        ("fillColor", "color"),
+        ("strokeWidth", "stroke"),
+    ];
+    let aliases = match kind {
+        "text" => TEXT,
+        "shape" => SHAPE,
+        _ => return Ok(()),
+    };
+    let wrong = content
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter_map(|(k, _)| aliases.iter().find(|(alias, _)| alias == k))
+        .map(|(alias, key)| format!("{key}, not {alias}"))
+        .collect::<Vec<_>>();
+    if wrong.is_empty() {
+        return Ok(());
+    }
+    Err(Error::invalid(format!(
+        "A {kind} layer's content takes {}.",
+        wrong.join("; ")
+    )))
+}
+/// An effect parameter the effect doesn't have is refused with the ones it
+/// has, so a guessed name never applies as a silent default.
+fn check_parameter_name(definition: &Value, effect: &str, key: &str) -> Result<()> {
+    let Some(params) = definition["params"].as_array() else {
+        return Ok(());
+    };
+    let names = params.iter().filter_map(|p| p["k"].as_str());
+    if names.clone().any(|k| k == key) {
+        return Ok(());
+    }
+    let hint = nearest(key, names.clone())
+        .map(|n| format!(" Did you mean {n}?"))
+        .unwrap_or_default();
+    Err(Error::invalid(format!(
+        "{effect} has no parameter {key}.{hint} Its parameters: {}.",
+        names.collect::<Vec<_>>().join(", ")
+    )))
+}
 fn check_grade_value(definition: &Value, key: &str, value: &Value) -> Result<()> {
     if definition["grade"] != true {
         return Ok(());
@@ -1608,8 +1884,16 @@ fn check_grade_value(definition: &Value, key: &str, value: &Value) -> Result<()>
             )));
         }
         if param["step"].as_f64() == Some(1.) && n.fract() != 0. {
+            let range = match (min, max) {
+                (Some(a), Some(b)) => format!(" from {a} to {b}"),
+                _ => String::new(),
+            };
+            let default = param["def"]
+                .as_f64()
+                .map(|d| format!(" (default {d})"))
+                .unwrap_or_default();
             return Err(Error::invalid(format!(
-                "{label} takes a whole number, not {n}."
+                "{label} takes a whole number{range}{default}, not {n}."
             )));
         }
         return Ok(());

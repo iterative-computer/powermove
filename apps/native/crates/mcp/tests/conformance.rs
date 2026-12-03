@@ -50,27 +50,17 @@ fn start(s: &mut McpSession) {
 fn project_session_includes_hand_editing_guidance() {
     let fixture = Fixture::new();
     fixture.create();
-    let guide = include_str!("../../../js/compat/api-pack/HANDOFF.md").trim_end();
-    assert!(guide.starts_with("## Leave the project ready for hand editing"));
+    // Every session, whatever its access or context, gets every agent's
+    // instructions word for word; what differs is its situation.
     for args in [
         json!({"prompt":"Make a 5 s title card"}),
         json!({"prompt":"Make a 5 s title card","includeExtensionStaging":true}),
-    ] {
-        let opened = value(fixture.session().call("start_session", args));
-        let instructions = opened["instructions"].as_str().unwrap();
-        assert_eq!(instructions.split_once("\n\n").unwrap().1, guide);
-    }
-    for args in [
         json!({"prompt":"Inspect the composition","access":"editor"}),
         json!({"prompt":"Set up the app","context":"app"}),
     ] {
         let opened = value(fixture.session().call("start_session", args));
-        assert!(
-            !opened["instructions"]
-                .as_str()
-                .unwrap()
-                .contains("Leave the project ready for hand editing")
-        );
+        assert_eq!(opened["instructions"], pm_agents::AGENT_INSTRUCTIONS);
+        assert!(pm_agents::AGENT_INSTRUCTIONS.contains("Leave the project ready for hand editing"));
     }
     let start_tool = catalog::spec("start_session").unwrap();
     assert!(
@@ -107,9 +97,7 @@ fn scripted_agent_commits_a_five_second_title_card_ready_for_hand_editing() {
     // A deterministic agent peer reads the brief and uses the real MCP tools.
     let session = tool("start_session", json!({"prompt":"Make a 5 s title card"}));
     let instructions = session["instructions"].as_str().unwrap();
-    assert!(instructions.contains("## Leave the project ready for hand editing"));
-    assert!(instructions.contains("group_layers"));
-    assert!(instructions.contains("add_marker"));
+    assert!(instructions.contains("Leave the project ready for hand editing"));
     tool("get_project_state", json!({"indexOnly":true}));
     tool(
         "apply_commands",
@@ -211,6 +199,17 @@ fn all_schemas_equal_executed_tag_source() {
         assert!(tool.get("outputSchema").is_none());
     }
 }
+/// What tools/list shows an agent: run_script, then `tools` that a script
+/// can't replace, in catalog order.
+fn agent_listing(tools: Vec<Value>) -> Value {
+    let mut listed = vec![pm_mcp::script::spec()];
+    listed.extend(
+        tools
+            .into_iter()
+            .filter(|t| pm_mcp::script::AGENT_TOOLS.contains(&t["name"].as_str().unwrap_or(""))),
+    );
+    Value::Array(listed)
+}
 #[test]
 fn captured_installed_stdio_pairs_replay_with_owner_3d_contract() {
     let f = Fixture::new();
@@ -273,7 +272,7 @@ fn captured_installed_stdio_pairs_replay_with_owner_3d_contract() {
                     if tool["name"] == "apply_commands" {
                         let description = tool["description"].as_str().unwrap();
                         tool["description"] = json!(format!(
-                            "{description} Use add_marker only when requested or when a few sparse structural cues would help. edit_vector accepts target, action, pathId, animatorId, time (composition seconds) and patch. Vector actions are convertShape, addPath, append, prepend, editPoints, insert, delete, bend, cut, close, open, reverse, outlineStroke, key, setMorph, morphToLayer, morphToGeometry, setStyle, addAnimator, setAnimator, removeAnimator, reorderAnimator, setFollow, staggerChildren. Use zero-based contour and segment indices and stable point IDs. Use set_property or replace_keyframes for Path and animator channels."
+                            "{description} add_composition {{id?, name?, width?, height?, fps?, duration?, background?}} adds an empty composition (the open one's settings fill what is left out); duplicate_composition {{target, id?}} copies one with its layers; neither opens it: pass its id as compositionId to edit or export it. Use add_marker only when requested or when a few sparse structural cues would help. edit_vector accepts target, action, pathId, animatorId, time (composition seconds) and patch. Vector actions are convertShape, addPath, append, prepend, editPoints, insert, delete, bend, cut, close, open, reverse, outlineStroke, key, setMorph, morphToLayer, morphToGeometry, setStyle, addAnimator, setAnimator, removeAnimator, reorderAnimator, setFollow, staggerChildren. Use zero-based contour and segment indices and stable point IDs. Use set_property or replace_keyframes for Path and animator channels."
                         ));
                     }
                     if tool["name"] == "render_frames" {
@@ -292,7 +291,16 @@ fn captured_installed_stdio_pairs_replay_with_owner_3d_contract() {
                 }
                 // The native window tools follow the pinned catalog.
                 tools.extend(catalog::native_tools().iter().cloned());
-                expected["result"]["tools"] = Value::Array(tools);
+                // Agents are listed run_script and the tools a script can't
+                // replace; the rest answer by name.
+                expected["result"]["tools"] = agent_listing(tools);
+                expected
+            } else if pair["request"]["method"] == "initialize"
+                && pair["response"]["result"].is_object()
+            {
+                // Every agent's instructions replace the captured catalog's.
+                let mut expected = pair["response"].clone();
+                expected["result"]["instructions"] = json!(pm_agents::AGENT_INSTRUCTIONS);
                 expected
             } else {
                 pair["response"].clone()
@@ -364,6 +372,16 @@ fn source_bodies_match_state_and_timeline_pages() {
                 .position(|operation| operation == "set_content")
                 .unwrap();
             operations.insert(index + 1, json!("edit_vector"));
+            let index = operations
+                .iter()
+                .position(|operation| operation == "set_composition")
+                .unwrap();
+            for (offset, added) in ["add_composition", "duplicate_composition"]
+                .iter()
+                .enumerate()
+            {
+                operations.insert(index + 1 + offset, json!(added));
+            }
         }
         assert_eq!(actual, expected, "{tool}");
     }
@@ -930,7 +948,7 @@ fn loopback_authentication_catalog_and_descriptor_lifetime() {
     reader.read_line(&mut line).unwrap();
     assert_eq!(
         serde_json::from_str::<Value>(&line).unwrap()["result"],
-        json!(catalog::served_tools())
+        agent_listing(catalog::served_tools())
     );
     drop(reader);
     drop(stream);
@@ -973,7 +991,7 @@ fn binary_proxy_edits_and_disconnect_rolls_back() {
         rpc("initialize", json!({}));
         assert_eq!(
             rpc("tools/list", json!({}))["tools"],
-            json!(catalog::served_tools())
+            agent_listing(catalog::served_tools())
         );
         value(rpc(
             "tools/call",
@@ -1580,4 +1598,77 @@ fn fork_tool_description_explains_the_next_step() {
         .unwrap();
     assert!(!description.contains("extensions array"), "{description}");
     assert!(description.contains("publish_extensions"), "{description}");
+}
+
+/// An agent grades through MCP the way the Color panel does: Color Wheels,
+/// Curves and the other grading effects add by id. An id that names no
+/// effect (an Aero turn tried "curves" and "colorCorrection") is refused as
+/// invalid, never "not available in this build", with the closest ids and
+/// every id it may use.
+#[test]
+fn colour_effects_add_by_id_and_a_wrong_id_names_the_right_ones() {
+    let f = Fixture::new();
+    let id = f.create();
+    let mut s = f.session();
+    start(&mut s);
+    add(&mut s, "clip");
+    value(s.call(
+        "apply_commands",
+        json!({"commands":[
+            {"type":"add_effect","target":"clip","effect":"colorWheels"},
+            {"type":"add_effect","target":"clip","effect":"colorCurves"},
+            {"type":"add_effect","target":"clip","effect":"levels"},
+            {"type":"add_effect","target":"clip","effect":"exposure"},
+            {"type":"add_effect","target":"clip","effect":"colorSpaceTransform"}
+        ]}),
+    ));
+    let project = f.host.lock().unwrap().read_document(&id).unwrap();
+    let layer = project["layers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|layer| layer["id"] == "clip")
+        .unwrap();
+    let kinds = layer["fx"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|fx| fx["type"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        kinds,
+        [
+            "colorWheels",
+            "colorCurves",
+            "levels",
+            "exposure",
+            "colorSpaceTransform"
+        ]
+    );
+    for (wrong, close) in [("curves", "colorCurves"), ("colorCorrection", "color")] {
+        let error = diagnostic(
+            &mut s,
+            "apply_commands",
+            json!({"commands":[{"type":"add_effect","target":"clip","effect":wrong}]}),
+        );
+        assert_eq!(error["code"], "invalid_arguments", "{error}");
+        let message = error["message"].as_str().unwrap();
+        assert!(
+            message.starts_with(&format!("Unknown effect \"{wrong}\". Did you mean ")),
+            "{message}"
+        );
+        assert!(message.contains(&format!(" {close}")), "{message}");
+        assert!(message.contains("colorWheels (Color Wheels)"), "{message}");
+        assert!(message.contains("colorCurves (Color Curves)"), "{message}");
+    }
+    // The list get_workspace_state and Aero's project effects give (the
+    // shell half of get_workspace_state isn't in a headless host).
+    let effects = f.host.lock().unwrap().effects(Some(&id));
+    let listed = effects
+        .iter()
+        .filter_map(|e| e["id"].as_str())
+        .collect::<Vec<_>>();
+    for id in ["colorWheels", "colorCurves", "levels", "applyColorLut"] {
+        assert!(listed.contains(&id), "{id} in {listed:?}");
+    }
 }

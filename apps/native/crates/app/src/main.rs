@@ -16,6 +16,7 @@ mod access;
 mod native_text_selection;
 mod after_open;
 mod agent_coedit;
+mod agent_glow;
 mod agent_clients;
 mod alert;
 mod appearance;
@@ -69,6 +70,7 @@ mod interpret_sheet;
 mod interaction_work;
 mod keyframe_sheets;
 mod poster;
+mod preview;
 
 mod agent_commands;
 mod agent_speech;
@@ -287,17 +289,22 @@ fn profile_refusal(
         }
     };
     let home = home.filter(|h| !h.is_empty()).map(PathBuf::from)?;
-    let product = pm_first_launch::default_paths(&home.join("Library/Application Support"));
+    let support = home.join("Library/Application Support");
     let mine = resolved(&given);
-    [product.native_profile, product.electron_profile]
-        .iter()
-        .any(|p| resolved(p) == mine)
-        .then(|| {
-            format!(
-                "This development build never opens the product's own profile ({}); quitting.",
-                given.display()
-            )
-        })
+    // Both apps' native profiles (Powermove and Powermove Preview) and v1's.
+    [
+        pm_first_launch::beta_profile(&support),
+        support.join(pm_first_launch::preview::PREVIEW.profile_folder),
+        support.join(pm_first_launch::ELECTRON_FOLDER),
+    ]
+    .iter()
+    .any(|p| resolved(p) == mine)
+    .then(|| {
+        format!(
+            "This development build never opens the product's own profile ({}); quitting.",
+            given.display()
+        )
+    })
 }
 
 #[cfg(test)]
@@ -349,13 +356,15 @@ mod profile_guard_tests {
             )
             .is_none()
         );
-        // The product's native and v1 profiles, spelled any way, refuse.
+        // The product's native (Powermove and Preview) and v1 profiles,
+        // spelled any way, refuse.
         let support = home.path().join("Library/Application Support");
         std::fs::create_dir_all(support.join("com.zellzoi.powermove.native-beta")).unwrap();
         let native = support.join("com.zellzoi.powermove.native-beta");
         let roundabout = support.join("Powermove/../com.zellzoi.powermove.native-beta");
         let v1 = support.join("Powermove");
-        for p in [&native, &roundabout, &v1] {
+        let preview = support.join("com.powermove.native.preview");
+        for p in [&native, &roundabout, &v1, &preview] {
             let a = vec![OsString::from("--profile"), p.clone().into_os_string()];
             assert!(
                 super::profile_refusal(&a, Some(MARKED), None, None, h, false).is_some(),
@@ -381,6 +390,8 @@ fn main() -> Result<()> {
         .ok()
         .and_then(|exe| Some(exe.parent()?.parent()?.join("Info.plist")))
         .and_then(|plist| std::fs::read_to_string(plist).ok());
+    // Which app this is (Powermove or Powermove Preview), before any path.
+    preview::identify(info_plist.as_deref());
     {
         if let Some(refusal) = profile_refusal(
             &args,
@@ -495,6 +506,14 @@ fn main() -> Result<()> {
         }
         i += 1;
     }
+    // Powermove Preview: the guard against writing to the main app, and the
+    // copy from it when one is due, before anything opens the profile.
+    preview::start(
+        profile.as_deref(),
+        cfg!(debug_assertions)
+            || profile.is_some()
+            || std::env::var_os("PM_NATIVE_NO_ORIGINAL").is_some(),
+    )?;
     if eval_host {
         anyhow::ensure!(!mcp_mode, "Choose one MCP host mode");
         let profile = profile.context("Supply --profile with an isolated eval profile")?;

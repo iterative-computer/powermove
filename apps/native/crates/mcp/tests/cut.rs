@@ -1,0 +1,542 @@
+//! edit_video cut: several ranges of one clip removed in one write, the
+//! gaps closed, one Undo.
+use pm_kernel::{Command as KernelCommand, MediaCommand, Origin};
+use pm_mcp::services::{FrozenProject, Speech};
+use pm_mcp::{Automation, McpSession, Result};
+use serde_json::{Value, json};
+use std::{
+    path::PathBuf,
+    sync::{Arc, Mutex},
+};
+
+struct Fixture {
+    root: PathBuf,
+    host: Arc<Mutex<Automation>>,
+    id: String,
+}
+impl Fixture {
+    fn new() -> Self {
+        let root = std::env::temp_dir().join(pm_kernel::new_id("mcp-cut"));
+        let mut host = Automation::new(root.clone(), root.join("exports")).unwrap();
+        let id = host
+            .create_project(&json!({"name":"Synthetic cut","duration":20}))
+            .unwrap()["projectId"]
+            .as_str()
+            .unwrap()
+            .into();
+        let fixture = Self {
+            root,
+            host: Arc::new(Mutex::new(host)),
+            id,
+        };
+        fixture.commands(vec![MediaCommand::AddAsset{asset_id:"a".into(),asset:pm_model::json::parse(r#"{"id":"a","name":"Synthetic talk","kind":"video","dur":30,"w":640,"h":360,"persisted":true,"sourcePath":"/synthetic/talk.mp4"}"#).unwrap()}.into()]);
+        fixture
+    }
+    fn commands(&self, commands: Vec<KernelCommand>) {
+        let mut h = self.host.lock().unwrap();
+        let r = h.revision(&self.id).unwrap();
+        h.apply_commands(&self.id, commands, "Synthetic fixture", Origin::Mcp, r, 1)
+            .unwrap();
+    }
+    fn session(&self) -> McpSession {
+        let mut s = McpSession::new(self.host.clone());
+        ok(s.call("start_session", json!({"prompt":"Synthetic cut"})));
+        s
+    }
+    fn read(&self) -> Value {
+        self.host.lock().unwrap().read_document(&self.id).unwrap()
+    }
+    fn layer(&self, id: &str) -> Value {
+        self.read()["layers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|l| l["id"] == id)
+            .cloned()
+            .unwrap_or_else(|| panic!("no layer {id}"))
+    }
+    fn clip(&self, s: &mut McpSession, from: f64, duration: f64) {
+        ok(s.call("apply_commands", json!({"commands":[
+            {"type":"add_layer","id":"clip","layerType":"video","name":"Talk","from":from,"duration":duration,
+             "content":{"asset":"a","trim":1,"speed":1,"embeddedAudio":false}}]})));
+    }
+}
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+fn ok(v: Value) -> Value {
+    assert_eq!(v["isError"], false, "{v}");
+    serde_json::from_str(v["content"][0]["text"].as_str().unwrap()).unwrap()
+}
+fn timing(l: &Value) -> (f64, f64, f64) {
+    let r = |v: f64| (v * 1000.).round() / 1000.;
+    (
+        r(l["from"].as_f64().unwrap()),
+        r(l["dur"].as_f64().unwrap()),
+        r(l["d"]["trim"]["v"].as_f64().unwrap()),
+    )
+}
+
+/// Three ranges, two of them under a frame apart: two cuts, three kept
+/// pieces closed up, later layers moved back by the time cut before them,
+/// a layer spanning the cut left alone, keyframes kept on their frames;
+/// one Undo restores all of it.
+#[test]
+fn a_cut_ripples_the_clip_and_later_layers_in_one_undo() {
+    let f = Fixture::new();
+    let mut s = f.session();
+    f.clip(&mut s, 0., 10.);
+    ok(s.call(
+        "apply_commands",
+        json!({"commands":[
+        {"type":"add_layer","id":"title","layerType":"solid","from":6,"duration":2},
+        {"type":"add_layer","id":"late","layerType":"solid","from":9,"duration":3},
+        {"type":"add_layer","id":"bed","layerType":"solid","from":0,"duration":20},
+        {"type":"replace_keyframes","target":"clip","path":"opacity",
+         "keyframes":[{"time":5,"value":40},{"time":5.5,"value":60}]}]}),
+    ));
+    ok(s.call("finish_session", json!({"commit":true})));
+    let before = f.read();
+
+    let mut s = f.session();
+    let result = ok(s.call(
+        "edit_video",
+        json!({"operation":"cut","layerId":"clip","ranges":[[2,3],[3.02,4],[7,7.5]]}),
+    ));
+    let clip = &result["clip"];
+    assert_eq!(clip["cut"], json!([[2, 4], [7, 7.5]]), "{result}");
+    assert_eq!(clip["removedSeconds"], 2.5);
+    assert_eq!(clip["compositionDuration"], 20.0);
+    let pieces: Vec<String> = clip["pieceIds"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(pieces[0], "clip");
+    let kept: Vec<_> = pieces.iter().map(|id| timing(&f.layer(id))).collect();
+    assert_eq!(kept, vec![(0., 2., 1.), (2., 3., 5.), (5., 2.5, 8.5)]);
+    // The timeline reads each piece's own source range (it read 0 for
+    // every piece: the still trim channel was evaluated, not read).
+    let strips = ok(s.call("get_timeline", json!({})))["strips"].clone();
+    let source: Vec<(f64, f64)> = pieces
+        .iter()
+        .map(|id| {
+            let strip = strips
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|x| x["id"] == id.as_str())
+                .unwrap();
+            (
+                strip["sourceIn"].as_f64().unwrap(),
+                strip["sourceOut"].as_f64().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(source, vec![(1., 3.), (5., 8.), (8.5, 11.)]);
+    // The opacity keys at clip time 5 and 5.5 (composition 5, 5.5) play in
+    // the second piece, which now starts at 2 and shows source from 4.
+    let keys: Vec<f64> = f.layer(&pieces[1])["p"]["opacity"]["kf"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|k| k["t"].as_f64().unwrap())
+        .collect();
+    assert_eq!(keys, vec![1., 1.5]);
+    assert_eq!(f.layer("title")["from"], 4.0);
+    assert_eq!(f.layer("late")["from"], 6.5);
+    assert_eq!(f.layer("bed")["from"], 0.0);
+    ok(s.call("finish_session", json!({"commit":true})));
+
+    f.host
+        .lock()
+        .unwrap()
+        .undo(&f.id, Origin::Interface, 0)
+        .unwrap();
+    let after = f.read();
+    assert_eq!(after["layers"], before["layers"]);
+    assert_eq!(after["dur"], before["dur"]);
+}
+
+/// A clip that ran to the composition's end leaves it shorter by the cut;
+/// a range outside the clip is refused and nothing changes.
+#[test]
+fn a_cut_at_the_end_shortens_the_composition_and_outside_ranges_are_refused() {
+    let f = Fixture::new();
+    let mut s = f.session();
+    f.clip(&mut s, 10., 10.);
+    let before = f.read();
+    let refused = s.call(
+        "edit_video",
+        json!({"operation":"cut","layerId":"clip","ranges":[[12,13],[19,21]]}),
+    );
+    assert_eq!(refused["isError"], true, "{refused}");
+    let message = refused["content"][0]["text"].as_str().unwrap();
+    assert!(message.contains("outside the clip"), "{message}");
+    assert_eq!(f.read(), before);
+
+    let result = ok(s.call(
+        "edit_video",
+        json!({"operation":"cut","layerId":"clip","ranges":[[12,14]]}),
+    ));
+    assert_eq!(result["clip"]["compositionDuration"], 18.0, "{result}");
+    let doc = f.read();
+    assert_eq!(doc["dur"], 18.0);
+    assert!(doc["work"][1].as_f64().unwrap() <= 18.0, "{}", doc["work"]);
+    assert_eq!(timing(&f.layer("clip")), (10., 2., 1.));
+}
+
+/// A speech service with a finished, word-timed transcript of the clip.
+struct Heard;
+impl Speech for Heard {
+    fn transcribe(&self, _: &FrozenProject, _: &Value) -> Result<Value> {
+        unreachable!()
+    }
+    fn captions(&self, _: &FrozenProject, _: &Value, _: u32) -> Result<Value> {
+        unreachable!()
+    }
+    fn words(&self, _: &FrozenProject, _: Option<&str>, layer: &str) -> Option<Vec<(f64, f64)>> {
+        (layer == "clip").then(|| vec![(1.9, 2.3), (3.2, 3.6)])
+    }
+}
+
+/// With a finished transcript of the clip, a cut whose edges fall inside
+/// words keeps or takes each word whole, on whole frames; given words take
+/// its place.
+#[test]
+fn a_transcript_keeps_cut_edges_off_words() {
+    let f = Fixture::new();
+    f.host.lock().unwrap().speech = Some(Arc::new(Heard));
+    let mut s = f.session();
+    f.clip(&mut s, 0., 10.);
+    let result = ok(s.call(
+        "edit_video",
+        json!({"operation":"cut","layerId":"clip","ranges":[[2.0,3.3]]}),
+    ));
+    assert_eq!(result["clip"]["wordsChecked"], 2, "{result}");
+    assert_eq!(result["clip"]["movedOffWords"], 2);
+    assert_eq!(result["clip"]["cut"], json!([[1.9, 3.2]]));
+
+    let given = ok(s.call(
+        "edit_video",
+        json!({"operation":"cut","layerId":"clip","ranges":[[0.5,1.0]],
+               "words":[["so", 0.4, 0.6]]}),
+    ));
+    assert_eq!(given["clip"]["wordsChecked"], 1, "{given}");
+    // A tie takes the word.
+    assert_eq!(given["clip"]["cut"], json!([[0.4, 1]]));
+}
+
+fn ids_of(f: &Fixture, kind: &str) -> Vec<Value> {
+    f.read()["layers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|l| l["type"] == kind)
+        .cloned()
+        .collect()
+}
+
+/// A linked video and audio pair is cut as a pair: the audio loses the same
+/// ranges, and every link still joins one video piece and one audio piece.
+#[test]
+fn a_cut_cuts_the_linked_audio_and_keeps_pairs() {
+    let f = Fixture::new();
+    let mut s = f.session();
+    f.clip(&mut s, 0., 10.);
+    ok(s.call("apply_commands", json!({"commands":[
+        {"type":"add_layer","id":"sound","layerType":"audio","name":"Talk audio","from":0,"duration":10,
+         "content":{"asset":"a","trim":1}}]})));
+    ok(s.call("finish_session", json!({"commit":true})));
+    f.commands(vec![
+        pm_kernel::commands::ProLinkCommand::Link {
+            video_id: "clip".into(),
+            audio_id: "sound".into(),
+            link_id: "pair".into(),
+        }
+        .into(),
+    ]);
+    let mut s = f.session();
+    ok(s.call(
+        "edit_video",
+        json!({"operation":"cut","layerId":"clip","ranges":[[2,4]]}),
+    ));
+    let spans = |kind: &str| {
+        let mut v: Vec<_> = ids_of(&f, kind).iter().map(timing).collect();
+        v.sort_by(|a, b| a.0.total_cmp(&b.0));
+        v
+    };
+    assert_eq!(spans("video"), vec![(0., 2., 1.), (2., 6., 5.)]);
+    assert_eq!(spans("audio"), vec![(0., 2., 1.), (2., 6., 5.)]);
+    let mut links = std::collections::BTreeMap::<String, Vec<String>>::new();
+    for l in ids_of(&f, "video").iter().chain(&ids_of(&f, "audio")) {
+        let link = l["editLink"]["id"]
+            .as_str()
+            .expect("every piece stays linked");
+        links
+            .entry(link.into())
+            .or_default()
+            .push(l["type"].as_str().unwrap().into());
+    }
+    assert_eq!(links.len(), 2, "{links:?}");
+    for members in links.values() {
+        let mut members = members.clone();
+        members.sort();
+        assert_eq!(members, ["audio", "video"], "{links:?}");
+    }
+}
+
+/// The composition never gets shorter than content the cut did not move: a
+/// locked title at the end keeps its frames.
+#[test]
+fn a_cut_never_shortens_past_content_that_stays() {
+    let f = Fixture::new();
+    let mut s = f.session();
+    f.clip(&mut s, 0., 20.);
+    ok(s.call(
+        "apply_commands",
+        json!({"commands":[
+        {"type":"add_layer","id":"title","layerType":"solid","from":18,"duration":2},
+        {"type":"set_layer","target":"title","patch":{"locked":true}}]}),
+    ));
+    ok(s.call(
+        "edit_video",
+        json!({"operation":"cut","layerId":"clip","ranges":[[2,6]]}),
+    ));
+    assert_eq!(f.read()["dur"], 20.0);
+    assert_eq!(f.layer("title")["from"], 18.0);
+}
+
+/// Cutting the whole clip that fills the composition removes it and leaves
+/// the composition as long as it was.
+#[test]
+fn cutting_a_whole_clip_that_fills_the_composition_removes_it() {
+    let f = Fixture::new();
+    let mut s = f.session();
+    f.clip(&mut s, 0., 20.);
+    ok(s.call(
+        "edit_video",
+        json!({"operation":"cut","layerId":"clip","ranges":[[0,20]]}),
+    ));
+    assert!(ids_of(&f, "video").is_empty());
+    assert_eq!(f.read()["dur"], 20.0);
+}
+
+/// A crossfade into the next clip stays paired with whichever piece now
+/// ends the clip; when the cut takes that end, the neighbour's half goes.
+#[test]
+fn a_cut_keeps_crossfades_paired() {
+    for (range, kept) in [(json!([[3, 4]]), true), (json!([[9, 10]]), false)] {
+        let f = Fixture::new();
+        let mut s = f.session();
+        f.clip(&mut s, 0., 10.);
+        ok(s.call("apply_commands", json!({"commands":[
+            {"type":"add_layer","id":"next","layerType":"video","name":"Next","from":10,"duration":5,
+             "content":{"asset":"a","trim":12,"speed":1,"embeddedAudio":false}}]})));
+        ok(s.call("finish_session", json!({"commit":true})));
+        {
+            let mut host = f.host.lock().unwrap();
+            let project = host.read_document(&f.id).unwrap();
+            let raw = json!({"type":"set_transition","layer":"clip","edge":"out","pairedWith":"next",
+                "transition":{"type":"crossfade","dur":0.5}});
+            let cleaned = pm_mcp::commands::clean_commands(&[raw]).unwrap();
+            let state = pm_kernel::state::StateSnapshot::seeded();
+            let batch =
+                pm_mcp::commands::plan_with_definitions(&project, &[], &cleaned, 0., Some(&state))
+                    .unwrap();
+            let revision = host.revision(&f.id).unwrap();
+            host.apply_commands(&f.id, batch.commands, "Crossfade", Origin::Mcp, revision, 7)
+                .unwrap();
+        }
+        assert_eq!(f.layer("next")["transitionIn"]["paired"], "clip");
+        let mut s = f.session();
+        let cut = ok(s.call(
+            "edit_video",
+            json!({"operation":"cut","layerId":"clip","ranges":range}),
+        ));
+        let last = cut["clip"]["pieceIds"]
+            .as_array()
+            .unwrap()
+            .last()
+            .unwrap()
+            .clone();
+        let next = f.layer("next");
+        if kept {
+            assert_eq!(
+                f.layer(last.as_str().unwrap())["transitionOut"]["paired"],
+                "next"
+            );
+            assert_eq!(next["transitionIn"]["paired"], last, "{next}");
+        } else {
+            assert!(next["transitionIn"].is_null(), "{next}");
+        }
+    }
+}
+
+/// A clip that ends a little before the composition (0.4 s here) still
+/// leaves no dead space: the composition shortens by the time cut and keeps
+/// its 0.4 s tail.
+#[test]
+fn a_cut_shortens_the_composition_when_the_clip_ended_last() {
+    let f = Fixture::new();
+    let mut s = f.session();
+    f.clip(&mut s, 0., 19.6);
+    let result = ok(s.call(
+        "edit_video",
+        json!({"operation":"cut","layerId":"clip","ranges":[[2,4]]}),
+    ));
+    assert_eq!(result["clip"]["compositionDuration"], 18.0, "{result}");
+    assert_eq!(f.read()["dur"], 18.0);
+    let end = ids_of(&f, "video")
+        .iter()
+        .map(|l| {
+            let (from, dur, _) = timing(l);
+            from + dur
+        })
+        .fold(0., f64::max);
+    assert!((end - 17.6).abs() < 1e-6, "{end}");
+}
+
+/// A silence cut under generated captions and a full-length grade layer
+/// (w188): the cues after each cut move back with the speech, a cue inside
+/// a cut goes, the grade layer loses the cut time, and the composition ends
+/// where the picture now does instead of showing black.
+#[test]
+fn a_cut_closes_up_captions_and_a_grade_layer_over_it() {
+    let f = Fixture::new();
+    let mut s = f.session();
+    f.clip(&mut s, 0., 20.);
+    ok(s.call(
+        "apply_commands",
+        json!({"commands":[
+        {"type":"add_layer","id":"grade","layerType":"adjustment","name":"Grade","from":0,"duration":20},
+        {"type":"add_captions","id":"subs","cues":[
+            {"start":1,"end":2,"text":"Before the pause."},
+            {"start":4.2,"end":4.8,"text":"Um."},
+            {"start":7,"end":8,"text":"After the pause."}]}]}),
+    ));
+    ok(s.call("finish_session", json!({"commit":true})));
+    let mut s = f.session();
+    let result = ok(s.call(
+        "edit_video",
+        json!({"operation":"cut","layerId":"clip","ranges":[[3,6]]}),
+    ));
+    assert_eq!(result["clip"]["compositionDuration"], 17.0, "{result}");
+    let cues: Vec<(f64, f64, String)> = f.layer("subs")["d"]["cues"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| {
+            (
+                c["start"].as_f64().unwrap(),
+                c["end"].as_f64().unwrap(),
+                c["text"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        cues,
+        vec![
+            (1., 2., "Before the pause.".into()),
+            (4., 5., "After the pause.".into())
+        ]
+    );
+    assert_eq!(f.layer("grade")["dur"], 17.0);
+    assert_eq!(f.read()["dur"], 17.0);
+}
+
+/// check_project counts a captions layer as picture only while a cue is up:
+/// a full-length captions layer over a shorter clip leaves black frames,
+/// and those are reported (w188: they read as "ok").
+#[test]
+fn a_captions_layer_with_no_cue_up_is_no_picture() {
+    let f = Fixture::new();
+    let mut s = f.session();
+    f.clip(&mut s, 0., 10.);
+    ok(s.call(
+        "apply_commands",
+        json!({"commands":[{"type":"set_composition","patch":{"duration":14}},
+        {"type":"add_captions","id":"subs","cues":[{"start":1,"end":2,"text":"Hello."}]},
+        {"type":"set_layer","target":"subs","patch":{"from":0,"duration":14}}]}),
+    ));
+    let check = ok(s.call("check_project", json!({})));
+    let blank = check["issues"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["code"] == "empty-frames")
+        .unwrap_or_else(|| panic!("{check}"));
+    assert_eq!(blank["ranges"], json!([[10, 14]]), "{check}");
+}
+
+/// A clip's own sound takes a gain in place (w188: "Separate embedded audio
+/// before adjusting gain" made raising a voice cut into ten pieces twenty
+/// calls); fades still need the separated audio, and the refusal says so.
+#[test]
+fn a_clips_own_sound_takes_a_gain_in_place() {
+    let f = Fixture::new();
+    let mut s = f.session();
+    ok(s.call(
+        "apply_commands",
+        json!({"commands":[
+        {"type":"add_layer","id":"voice","layerType":"video","name":"Talk","from":0,"duration":10,
+         "content":{"asset":"a","trim":0,"speed":1,"embeddedAudio":true}}]}),
+    ));
+    ok(s.call(
+        "edit_video",
+        json!({"operation":"audio","layerId":"voice","gain":3.5}),
+    ));
+    assert_eq!(f.layer("voice")["d"]["audioGain"]["v"], 3.5);
+    let refused = s.call(
+        "edit_video",
+        json!({"operation":"audio","layerId":"voice","fadeIn":0.5}),
+    );
+    assert_eq!(refused["isError"], true);
+    assert!(
+        refused["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .starts_with("Fades need the clip's audio on its own layer"),
+        "{refused}"
+    );
+}
+
+/// A dissolve between two clips (w188): a `duration` key is refused with
+/// the key it takes instead of being dropped, and get_project_state shows
+/// what set_transition made, so an agent can check it.
+#[test]
+fn transitions_take_dur_and_show_in_the_state() {
+    let f = Fixture::new();
+    let mut s = f.session();
+    f.clip(&mut s, 0., 5.);
+    ok(s.call(
+        "apply_commands",
+        json!({"commands":[{"type":"add_layer","id":"next","layerType":"video","name":"Next","from":5,"duration":5,
+            "content":{"asset":"a","trim":10,"speed":1,"embeddedAudio":false}}]}),
+    ));
+    let refused = s.call(
+        "apply_commands",
+        json!({"commands":[{"type":"set_transition","layer":"next","edge":"in",
+            "transition":{"type":"crossfade","duration":0.5}}]}),
+    );
+    let text = refused["content"][0]["text"].as_str().unwrap();
+    assert!(
+        text.starts_with("set_transition's transition has no field duration. Did you mean dur?"),
+        "{text}"
+    );
+    ok(s.call(
+        "apply_commands",
+        json!({"commands":[{"type":"set_transition","layer":"next","edge":"in","pairedWith":"clip",
+            "transition":{"type":"crossfade","dur":0.5}}]}),
+    ));
+    let state = ok(s.call(
+        "get_project_state",
+        json!({"layerId":"next","propertyLimit":1}),
+    ));
+    let shown = &state["layers"][0]["transitions"]["in"];
+    assert_eq!(shown["type"], "crossfade", "{state}");
+    assert_eq!(shown["dur"], 0.5, "{state}");
+}

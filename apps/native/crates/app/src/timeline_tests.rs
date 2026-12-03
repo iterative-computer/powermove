@@ -38,6 +38,10 @@ pub(crate) struct Recorder {
     /// How often the panel said the time under it moved (scroll, zoom, size).
     pub moved: std::cell::Cell<usize>,
     pub view_facts: std::cell::Cell<usize>,
+    /// The surface's shared edit tool, read as the editor's facts read it.
+    pub edit_tool: RefCell<Option<Rc<std::cell::Cell<pm_panel_timeline::EditTool>>>>,
+    /// The edit tool the editor read when each ruler scrub ended.
+    pub tools_at_scrub_end: RefCell<Vec<pm_panel_timeline::EditTool>>,
     /// Effects dropped from the Effects panel.
     pub effect_drops: RefCell<Vec<crate::timeline_surface::EffectDrop>>,
     /// Finder files and Project items dropped on the timeline.
@@ -92,6 +96,10 @@ impl Delegate for Recording {
     }
     fn scrubbing(&self, on: bool, _: &mut App) {
         self.0.scrubs.borrow_mut().push(on);
+        // The editor publishes its facts here, inside the surface's update.
+        if let (false, Some(tool)) = (on, self.0.edit_tool.borrow().as_ref()) {
+            self.0.tools_at_scrub_end.borrow_mut().push(tool.get());
+        }
     }
     fn view_facts(&self, _: serde_json::Value, _: &mut App) {
         self.0.view_facts.set(self.0.view_facts.get() + 1);
@@ -3143,6 +3151,56 @@ fn ruler_press_and_drag_scrubs_frame_exact_without_editing(cx: &mut TestAppConte
     // release (PM-310: only Properties follows each frame meanwhile).
     assert_eq!(*s.recorder.scrubs.borrow(), [true, false]);
 }
+/// 2.0.9 aborted on a ruler click: a scrub's end reaches the editor from
+/// inside the timeline's own update, and the editor's facts read the edit
+/// tool by reading the timeline. They read the surface's shared tool instead.
+#[gpui::test]
+fn a_ruler_scrub_end_tells_the_editor_the_tool_without_reading_the_timeline(
+    cx: &mut TestAppContext,
+) {
+    use pm_panel_timeline::EditTool;
+    let mut s = stage(cx, 1);
+    let cell = s.surface.read_with(&s.vcx, |t, _| t.edit_tool_cell());
+    *s.recorder.edit_tool.borrow_mut() = Some(cell);
+    s.surface.update(&mut s.vcx, |t, cx| {
+        t.command("timeline.tool:roll", 0., None, false, cx)
+    });
+    s.idle(cx);
+    let origin = s.origin();
+    let column = s.surface.read_with(&s.vcx, |t, _| t.layer_column()) as f32;
+    let at = origin + point(px(column + 100.), px(tokens().metrics.ruler / 2.));
+    s.drag(cx, at, at + point(px(40.), px(0.)), Modifiers::none());
+    assert_eq!(*s.recorder.scrubs.borrow(), [true, false]);
+    assert_eq!(*s.recorder.tools_at_scrub_end.borrow(), [EditTool::Roll]);
+}
+/// A ruler scrub with Split active ends inside the timeline's update as any
+/// other does, and the editor reads Split from the shared tool there, not
+/// from the timeline.
+#[gpui::test]
+fn a_ruler_scrub_with_split_active_reads_the_tool_without_the_timeline(cx: &mut TestAppContext) {
+    use pm_panel_timeline::EditTool;
+    let mut s = stage(cx, 1);
+    let cell = s.surface.read_with(&s.vcx, |t, _| t.edit_tool_cell());
+    *s.recorder.edit_tool.borrow_mut() = Some(cell);
+    s.surface.update(&mut s.vcx, |t, cx| {
+        t.command("timeline.tool:split", 0., None, false, cx)
+    });
+    s.idle(cx);
+    let origin = s.origin();
+    let column = s.surface.read_with(&s.vcx, |t, _| t.layer_column()) as f32;
+    let at = origin + point(px(column + 100.), px(tokens().metrics.ruler / 2.));
+    s.drag(cx, at, at + point(px(40.), px(0.)), Modifiers::none());
+    assert_eq!(*s.recorder.scrubs.borrow(), [true, false]);
+    assert_eq!(*s.recorder.tools_at_scrub_end.borrow(), [EditTool::Split]);
+    assert!(
+        !s.recorder.seeks.borrow().is_empty(),
+        "the scrub moved the time"
+    );
+    assert_eq!(
+        s.surface.read_with(&s.vcx, |t, _| t.edit_tool()),
+        EditTool::Split
+    );
+}
 /// PM-310 scrub: a ruler scrub seeks only when the pointer reaches another
 /// frame. Zoomed in, a frame is many points wide and most moves stay in one:
 /// each seek is the viewer's command, the app's tick and the extensions'
@@ -5654,6 +5712,46 @@ fn g6_pointer_split_in_both_modes_is_one_undo_and_stays_selected(cx: &mut TestAp
         }
         s.undo(cx);
         assert_eq!(s.out_of("a"), 2., "one Undo restores {mode}");
+    }
+}
+
+/// The Split preview's line stands where the click cuts, snapped as the cut
+/// is: to the playhead within reach, else to the pointer's frame.
+#[gpui::test]
+fn the_split_preview_line_stands_where_the_click_cuts(cx: &mut TestAppContext) {
+    for (playhead, aim) in [(Some(1.), 1.02), (None, 0.517)] {
+        let mut s = stage_project(cx, crate::v4_view_tests::strips_json());
+        *s.recorder.time.borrow_mut() = playhead.unwrap_or(0.);
+        s.surface.update(&mut s.vcx, |t, cx| {
+            t.command("timeline.tool:split", 0., None, false, cx)
+        });
+        s.idle(cx);
+        let at = s.at(0, aim);
+        s.vcx.simulate_mouse_move(at, None, Modifiers::none());
+        s.idle(cx);
+        let origin = s.origin();
+        let fps = s.surface.read_with(&s.vcx, |t, _| t.model().index.fps);
+        let expect = playhead.unwrap_or((aim * fps).round() / fps);
+        assert!(
+            playhead.is_some() || (expect - aim).abs() > 1e-3,
+            "a frame away from the pointer"
+        );
+        let (id, time, line) = s
+            .surface
+            .read_with(&s.vcx, |t, cx| t.split_preview(cx))
+            .expect("a line over the bar");
+        assert_eq!((id.as_str(), time), ("a", expect), "aimed at {aim}");
+        let v = s
+            .surface
+            .read_with(&s.vcx, |t, _| t.frame().unwrap().viewport);
+        assert_eq!(line, v.layer_column + (expect - v.scroll_time) * v.pps);
+        assert!((line - f64::from(f32::from(at.x - origin.x))).abs() <= v.pps * 0.05);
+        s.vcx
+            .simulate_mouse_down(at, MouseButton::Left, Modifiers::none());
+        s.vcx
+            .simulate_mouse_up(at, MouseButton::Left, Modifiers::none());
+        s.idle(cx);
+        assert_eq!(s.out_of("a"), time, "the cut lands on the line");
     }
 }
 

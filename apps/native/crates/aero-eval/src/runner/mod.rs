@@ -50,6 +50,8 @@ pub struct Config {
     pub sandbox_read: Vec<PathBuf>,
     /// More roots a confined run may not read (tests add canary folders).
     pub sandbox_protect: Vec<PathBuf>,
+    /// Profile settings seeded into every run (`--setting key=json`).
+    pub settings: Vec<(String, serde_json::Value)>,
 }
 
 impl Config {
@@ -317,7 +319,7 @@ fn execute(
         c.verify()?;
         Some(c)
     };
-    let project_id = collect::seed_profile(task, &cfg.data_root, &dirs)?;
+    let project_id = collect::seed_profile(task, &cfg.data_root, &dirs, &cfg.settings)?;
     let host_env = harness::base_env(&dirs.profile, &dirs.tmp);
     let mut host = mcp::Host::spawn(
         &cfg.mcp_bin,

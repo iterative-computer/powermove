@@ -1,0 +1,268 @@
+use super::*;
+use pm_kernel::state::{Registration, StateOp, StateTransaction};
+
+fn builtin() -> Registry {
+    registry(&StateSnapshot::seeded(), None)
+}
+
+/// The app's state with one extension effect registered for `project`.
+fn with_extension(project: &str) -> StateSnapshot {
+    let definition = json!({"id":"filmHalation","label":"Film Halation","group":"Stylize",
+        "description":"Red glow bleeding around highlights.",
+        "params":[{"k":"amount","label":"Amount","def":40,"min":0,"max":100,"unit":"%"},
+                  {"k":"tint","label":"Tint","def":"#FF5A36","type":"color"},
+                  {"k":"mode","label":"Mode","def":0,"options":[{"v":0,"label":"Soft"},{"v":1,"label":"Hard"}]}],
+        "frag":"void main(){}"});
+    StateSnapshot::seeded()
+        .stage(StateTransaction {
+            expected_revision: None,
+            ops: vec![StateOp::Register {
+                registry: "effects".into(),
+                entry: Registration {
+                    project: Some(project.into()),
+                    token: format!("{}.{}.effects.{}", 7, 1, "filmHalation"),
+                    owner: pm_kernel::tx::Caller::native().writer,
+                    id: "filmHalation".into(),
+                    definition: crate::model(&definition),
+                },
+            }],
+        })
+        .unwrap()
+        .0
+}
+
+#[test]
+fn the_declarations_type_check_in_strict_mode_with_no_any() {
+    let declarations = declarations(&builtin());
+    let errors = pm_runtime_v8::check_declarations(&declarations).unwrap();
+    assert!(errors.is_empty(), "{errors:#?}");
+    for any in [
+        ": any", "<any>", "any[]", " any;", "any |", "| any", "(any)",
+    ] {
+        assert!(!declarations.contains(any), "{any}");
+    }
+}
+
+/// The registry types are the live registry: the built-in effects with
+/// their parameters, and an extension effect installed for the project
+/// (typed parameters, ranges, options), which a script can use only there.
+#[test]
+fn registry_types_match_the_live_registry_including_an_extension_effect() {
+    let state = with_extension("p1");
+    let here = registry(&state, Some("p1"));
+    let elsewhere = registry(&state, Some("p2"));
+    let built_in = pm_fx_defs::catalog::main_effects();
+    for effect in &built_in.effects {
+        assert!(
+            here.declarations
+                .contains(&format!("{}: {{", json!(effect.id))),
+            "{}",
+            effect.id
+        );
+    }
+    for id in ["colorWheels", "colorCurves", "applyColorLut"] {
+        assert!(here.declarations.contains(&json!(id).to_string()), "{id}");
+    }
+    assert!(here.declarations.contains("\"filmHalation\": {"));
+    assert!(here.declarations.contains("amount?: number;"));
+    assert!(here.declarations.contains("tint?: Color;"));
+    assert!(here.declarations.contains("mode?: 0 | 1;"));
+    assert!(
+        here.declarations
+            .contains("Amount · % · 0–100 · default 40")
+    );
+    assert!(!elsewhere.declarations.contains("filmHalation"));
+    // Caption style overrides are typed from the caption engine's defaults.
+    assert!(
+        here.declarations
+            .contains("placement?: \"bottom\" | \"middle\" | \"top\";")
+    );
+    assert!(here.declarations.contains("boxColor?: Color;"));
+    assert!(here.declarations.contains("maxLines?: number;"));
+    assert!(here.declarations.contains("\"c.audioGain\""));
+    let rows = here.data["effects"].as_array().unwrap();
+    let row = rows.iter().find(|r| r["id"] == "filmHalation").unwrap();
+    assert_eq!(row["extension"], true);
+    assert_eq!(row["description"], "Red glow bleeding around highlights.");
+    assert!(
+        overview(&here).contains("filmHalation — Red glow bleeding around highlights. (extension)")
+    );
+    let wrapped = |body: &str| format!("async function __main() {{{body}\n}}");
+    let script = "const [l] = await pm.layers.list();\nawait pm.effects.add(l.id, 'filmHalation', { amount: 80, mode: 1 });";
+    assert!(
+        pm_runtime_v8::type_check(&declarations(&here), &wrapped(script))
+            .unwrap()
+            .is_empty()
+    );
+    let refused = pm_runtime_v8::type_check(&declarations(&elsewhere), &wrapped(script)).unwrap();
+    assert_eq!(refused.len(), 1, "{refused:?}");
+    assert!(
+        refused[0].message.contains("\"filmHalation\""),
+        "{refused:?}"
+    );
+}
+
+/// Every function api.d.ts declares exists in the library, and the library
+/// has nothing undeclared.
+#[test]
+fn the_runtime_pm_is_exactly_the_declared_pm() {
+    let mut declared = vec![];
+    let mut path: Vec<String> = vec![];
+    let mut in_const_ns = false;
+    for line in API_DTS.lines() {
+        let depth = (line.len() - line.trim_start().len()) / 2;
+        let trimmed = line.trim();
+        if trimmed.starts_with("// #topic results") {
+            break;
+        }
+        path.truncate(depth.saturating_sub(1));
+        if let Some(name) = trimmed
+            .strip_prefix("namespace ")
+            .and_then(|r| r.strip_suffix(" {"))
+        {
+            in_const_ns = false;
+            path.push(name.to_owned());
+        } else if let Some(name) = trimmed
+            .strip_prefix("const ")
+            .and_then(|r| r.strip_suffix(": {"))
+        {
+            in_const_ns = true;
+            path.push(name.to_owned());
+        } else if in_const_ns && trimmed == "};" {
+            in_const_ns = false;
+        } else if let Some(sig) = trimmed.strip_prefix("function ") {
+            let name: String = sig.chars().take_while(|c| c.is_alphanumeric()).collect();
+            let mut full = path.clone();
+            full.push(name);
+            declared.push(full.join("."));
+        } else if in_const_ns
+            && !trimmed.is_empty()
+            && !trimmed.starts_with("//")
+            && !trimmed.starts_with("/*")
+            && !trimmed.starts_with('*')
+            && trimmed.contains('(')
+        {
+            let name: String = trimmed.chars().take_while(|c| c.is_alphanumeric()).collect();
+            if !name.is_empty() {
+                let mut full = path.clone();
+                full.push(name);
+                declared.push(full.join("."));
+            }
+        }
+    }
+    declared.sort();
+    declared.dedup(); // overloads (timeline.cut) are one function
+    let api = pm_runtime_v8::ScriptApi {
+        library: library(&builtin()),
+        tools: vec![],
+    };
+    let mut call = |_: &str, _: Value| Ok(Value::Null);
+    let run = pm_runtime_v8::run_script(
+        "const out: string[] = [];\nconst walk = (o: object, at: string) => { for (const [k, v] of Object.entries(o)) { if (typeof v === 'function') out.push(at + k); else if (v && typeof v === 'object') walk(v, at + k + '.'); } };\nwalk(pm, '');\nreturn out.sort();",
+        &api,
+        &pm_runtime_v8::ScriptLimits::default(),
+        &mut call,
+        None,
+        None,
+    );
+    assert!(run.failure.is_none(), "{:?}", run.failure);
+    let runtime: Vec<String> = serde_json::from_str(run.value.as_deref().unwrap()).unwrap();
+    // `pm` itself is a namespace: its own functions are `pm.<name>`.
+    let declared: Vec<String> = declared
+        .into_iter()
+        .map(|d| d.trim_start_matches("pm.").to_owned())
+        .collect();
+    assert_eq!(runtime, declared);
+}
+
+/// Every catalog tool is either reached through `pm` or listed for agents
+/// because a script can't do it; nothing the API calls is unknown.
+#[test]
+fn every_catalog_capability_is_reachable_from_pm_or_listed() {
+    let reachable = api_tools();
+    for name in catalog::names().into_iter().filter(|n| n != TOOL) {
+        assert!(
+            reachable.contains(&name) || AGENT_TOOLS.contains(&name.as_str()),
+            "{name} is neither in pm nor listed for agents"
+        );
+    }
+    for name in &reachable {
+        assert!(catalog::spec(name).is_some(), "{name}");
+    }
+    // Seeing tools whose data a script can use are in both.
+    assert!(reachable.contains(&"media_waveform".to_owned()));
+    // Every typed edit command is a Command in the declarations.
+    for command in catalog::catalog()["commandFields"]
+        .as_object()
+        .unwrap()
+        .keys()
+    {
+        assert!(
+            API_DTS.contains(&format!("type: \"{command}\"")),
+            "{command}"
+        );
+    }
+}
+
+/// The example every agent reads first is a script that type-checks.
+#[test]
+fn the_overview_example_type_checks() {
+    let wrapped = format!("async function __main() {{{LOOP_EXAMPLE}\n}}");
+    let found = pm_runtime_v8::type_check(&declarations(&builtin()), &wrapped).unwrap();
+    assert!(found.is_empty(), "{found:?}");
+}
+
+#[test]
+fn the_overview_is_short_and_names_the_catalog() {
+    let text = overview(&builtin());
+    assert!(text.len() < 16_000, "{}", text.len());
+    for expected in [
+        "Color:",
+        "colorWheels — Lift",
+        "pm.effects:",
+        "add<E extends EffectId>(layer: LayerId",
+        "Transitions:",
+        "Caption presets:",
+        "await pm.media.understand()",
+    ] {
+        assert!(text.contains(expected), "{expected}\n{text}");
+    }
+    // NotYetBuilt stubs are hidden from overview and discoverable via roadmap.
+    assert!(!text.contains("Not yet built"), "{text}");
+    assert!(!text.contains("NotYetBuilt"), "{text}");
+    let roadmap_text = topic(&builtin(), "roadmap").unwrap();
+    for planned in ["pm.color.measure", "pm.timeline.ljCut", "pm.audio.crossfade", "pm.audio.bpm"] {
+        assert!(roadmap_text.contains(planned), "{planned}\n{roadmap_text}");
+    }
+    // The tool listing carries a short pointer, not the full effect catalog.
+    let listed = spec()["description"].as_str().unwrap().to_owned();
+    assert!(listed.len() < 1500, "description too long: {}", listed.len());
+    assert!(listed.contains("types: [\"overview\"]"), "{listed}");
+    assert!(!listed.contains("colorCurves (RGB"), "{listed}");
+    for name in topics() {
+        assert!(topic(&builtin(), name).is_ok(), "{name}");
+    }
+    assert!(
+        topic(&builtin(), "effect:colorCurves")
+            .unwrap()
+            .contains("pm.effects.add(layer, \"colorCurves\"")
+    );
+}
+
+/// The Agent Scripts switch is gone: no setting, no Settings row, no
+/// Experimental section.
+#[test]
+fn no_switch_code_remains() {
+    assert!(!pm_kernel::library::NATIVE_KEYS.contains(&"agentScripts"));
+    let catalogue = include_str!("../../../../js/v4/panels/settings/catalogue.ts");
+    assert!(!catalogue.contains("agentScripts"));
+    assert!(!catalogue.contains("experimental"));
+    for source in [
+        include_str!("../session/script.rs"),
+        include_str!("../aero_tools.rs"),
+        include_str!("../session.rs"),
+    ] {
+        assert!(!source.contains("scripts_enabled"));
+        assert!(!source.contains("Agent Scripts"));
+    }
+}

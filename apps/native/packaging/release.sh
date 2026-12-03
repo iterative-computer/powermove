@@ -14,7 +14,8 @@
 #
 # Inputs (environment):
 #   PM_RELEASE_VERSION   x.y.z, newer than every V1 release (1.3.2 is the last)
-#   PM_RELEASE_CHANNEL   cutover (default, com.zellzoi.powermove) or dev (local proofs only)
+#   PM_RELEASE_CHANNEL   cutover (default, com.zellzoi.powermove), preview (Powermove Preview,
+#                        com.powermove.native.preview, no Sparkle) or dev (local proofs only)
 #   PM_CODESIGN_IDENTITY Developer ID Application identity; or PM_RELEASE_ADHOC=1 (dev bundles only)
 #   SPARKLE_DIR          verified, unpacked Sparkle archive (release-inputs.sh)
 #   PM_SPARKLE_FEED      appcast URL baked into Info.plist (default: the GitHub latest release)
@@ -53,6 +54,9 @@ build)
   cargo_profile=$profile
   [ "$profile" = debug ] && cargo_profile=dev
   export CARGO_PROFILE_RELEASE_DEBUG=line-tables-only
+  # kache (RUSTC_WRAPPER) caching an executable leaves its packed .dSYM with no
+  # DWARF (2.0.9's crash report could not symbolicate): libraries stay cached.
+  export KACHE_CACHE_EXECUTABLES=0
   # require-core: the build fails rather than ship a stub Aero core.
   read -r -a cargo <<< "${PM_CARGO:-cargo}"
   "${cargo[@]}" +1.96.1 build --locked --profile "$cargo_profile" -p pm-native-app --features telemetry,pm-agents/require-core
@@ -61,16 +65,23 @@ build)
   ;;
 app)
   version
-  need CARGO_TARGET_DIR SPARKLE_DIR PM_SPARKLE_PUBLIC_KEY PM_FFMPEG_DIR PM_TRANSCRIBE_RUNTIME
+  need CARGO_TARGET_DIR PM_FFMPEG_DIR PM_TRANSCRIBE_RUNTIME
   release=${CARGO_TARGET_DIR}/${PM_RELEASE_PROFILE:-dist}
   out=${2:?new folder}
   [ -e "$out" ] && { echo "release: $out exists" >&2; exit 1; }
   mkdir -p "$out"
   app="$out/Powermove.app"
+  # Powermove Preview (PM_RELEASE_CHANNEL=preview) is installed by hand: no Sparkle.
+  sparkle=()
+  if [ "$channel" = preview ]; then
+    app="$out/Powermove Preview.app"
+  else
+    need SPARKLE_DIR PM_SPARKLE_PUBLIC_KEY
+    sparkle=(--sparkle-framework "$SPARKLE_DIR/Sparkle.framework" --sparkle-feed "$feed" --sparkle-key "$PM_SPARKLE_PUBLIC_KEY")
+  fi
   package bundle --executable "$release/powermove-native" --destination "$app" \
     --channel "$channel" --version "$PM_RELEASE_VERSION" --build "$PM_RELEASE_VERSION" \
-    --sparkle-framework "$SPARKLE_DIR/Sparkle.framework" \
-    --sparkle-feed "$feed" --sparkle-key "$PM_SPARKLE_PUBLIC_KEY" \
+    ${sparkle[@]+"${sparkle[@]}"} \
     --transcribe-runtime "$PM_TRANSCRIBE_RUNTIME" \
     ${PM_CLAUDE_RUNTIME:+--claude-runtime "$PM_CLAUDE_RUNTIME"} \
     ${PM_CODEX_VENDOR:+--codex-vendor "$PM_CODEX_VENDOR"} \
@@ -86,7 +97,8 @@ app)
   fi
   package verify-helpers "$app"
   package symbols --executable "$release/powermove-native" --destination "$out/symbols" \
-    --version "$PM_RELEASE_VERSION" --build "$PM_RELEASE_VERSION"
+    --version "$PM_RELEASE_VERSION" --build "$PM_RELEASE_VERSION" \
+    $([ "${PM_RELEASE_PROFILE:-dist}" = debug ] && echo --no-line-tables)
   echo "$app"
   ;;
 archive)

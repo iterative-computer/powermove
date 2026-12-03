@@ -1119,3 +1119,201 @@ fn undo_during_an_open_agent_turn_takes_back_the_agents_edits_first() {
     drop(actor);
     std::fs::remove_dir_all(root).unwrap();
 }
+
+/// A scripted write the person's drag holds is dropped when the script's
+/// time runs out: it never lands after the script.
+#[test]
+fn a_held_scripted_write_never_lands_after_the_script() {
+    use pm_kernel::{Caller, GestureCall, Reply, Request};
+    let (root, host, actor, mut session, id) = attached_fixture();
+    let kernel = actor.handle();
+    let ack = kernel
+        .call(
+            &id,
+            Request::new(
+                Caller::native(),
+                GestureCall::Begin {
+                    label: "User drag".into(),
+                },
+            ),
+        )
+        .wait()
+        .unwrap()
+        .unwrap();
+    let Reply::Gesture(gesture) = ack.reply else {
+        panic!("expected gesture");
+    };
+    let ran = session.call(
+        "run_script",
+        json!({"script":"await pm.properties.set(pm.ids.layer('L'), 'opacity', 40);","timeoutSeconds":1}),
+    );
+    // The script is over; now the person lets go.
+    kernel
+        .call(
+            &id,
+            Request::new(Caller::native(), GestureCall::Commit { gesture }),
+        )
+        .wait()
+        .unwrap()
+        .unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(600));
+    let opacity =
+        host.lock().unwrap().read_document(&id).unwrap()["layers"][0]["p"]["opacity"]["v"].clone();
+    assert_ne!(opacity, 40, "a held write landed after the script: {ran}");
+    session.finish(true).unwrap();
+    drop(session);
+    drop(host);
+    drop(actor);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// Pause holds each of a script's calls, as it holds a direct call.
+#[test]
+fn pause_holds_a_scripts_calls() {
+    use std::time::Duration;
+    let (root, host, actor, session, id) = attached_fixture();
+    let app = host.lock().unwrap().coedit_host().unwrap();
+    assert!(app.toggle_pause(&id));
+    let worker = std::thread::spawn(move || {
+        let mut session = session;
+        let ran = session.call(
+            "run_script",
+            json!({"script":"return (await pm.project.state()).layerCount","timeoutSeconds":20}),
+        );
+        (session, ran)
+    });
+    std::thread::sleep(Duration::from_millis(800));
+    assert!(!worker.is_finished(), "a paused run's script went on");
+    app.resume_project(&id);
+    let (mut session, ran) = worker.join().unwrap();
+    assert_eq!(ran["isError"], false, "{ran}");
+    session.finish(true).unwrap();
+    drop(session);
+    drop(host);
+    drop(app);
+    drop(actor);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// Item 2: per-layer scopes for edit_layer_strips / edit_video mean a person's
+/// edit on layer A does not drop a timeline edit on layer B, while an edit on
+/// layer A's owned property is dropped and makes a script throw.
+#[test]
+fn user_edit_on_one_layer_does_not_drop_timeline_edits_on_another_layer() {
+    let (root, host, actor, mut session, id) = attached_fixture();
+    let app = host.lock().unwrap().coedit_host().unwrap();
+    let kernel = app.kernel.clone();
+    // Add a second layer via the agent so the project has layers L and Second.
+    let added = session.call(
+        "run_script",
+        json!({"script":"await pm.layers.add('solid', { name: 'Second', start: 0, duration: 2 });\nreturn (await pm.layers.list()).map((l) => l.id);"}),
+    );
+    assert_eq!(added["isError"], false, "{added}");
+    let out: Value = serde_json::from_str(added["content"][0]["text"].as_str().unwrap()).unwrap();
+    let ids = out["value"].as_array().unwrap();
+    let other_id = ids
+        .iter()
+        .filter_map(Value::as_str)
+        .find(|s| *s != "L")
+        .unwrap()
+        .to_owned();
+    // Person edits layer L's opacity, taking ownership of L's opacity path.
+    kernel
+        .call(
+            &id,
+            pm_kernel::Request::new(
+                pm_kernel::Caller::native(),
+                pm_kernel::Call::Transact {
+                    label: Some("User opacity".into()),
+                    body: pm_kernel::WriteBody::Commands(vec![
+                        pm_kernel::Command::SetStaticOpacity {
+                            layer_id: "L".into(),
+                            value: 55.0,
+                        },
+                    ]),
+                    expected_revision: None,
+                },
+            ),
+        )
+        .wait()
+        .unwrap()
+        .unwrap();
+    // Moving the OTHER layer via edit_layer_strips succeeds (per-layer scope!).
+    let moved = session.call(
+        "run_script",
+        json!({"script": format!("await pm.timeline.move(pm.ids.layer({other_id:?}), {{ delta: 1 }});\nreturn (await pm.layers.get(pm.ids.layer({other_id:?}))).start;")}),
+    );
+    assert_eq!(moved["isError"], false, "{moved}");
+    let moved_out: Value =
+        serde_json::from_str(moved["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(moved_out["value"], 1.0, "{moved_out}");
+    // Attempting to overwrite layer L's user-owned opacity throws (never silent drop).
+    let blocked = session.call(
+        "run_script",
+        json!({"script":"await pm.properties.set(pm.ids.layer('L'), 'opacity', 90);"}),
+    );
+    assert_eq!(blocked["isError"], true, "{blocked}");
+    let blocked_out: Value =
+        serde_json::from_str(blocked["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert!(
+        blocked_out["error"]
+            .as_str()
+            .unwrap()
+            .contains("user owns"),
+        "{blocked_out}"
+    );
+    session.finish(true).unwrap();
+    drop(session);
+    drop(host);
+    drop(app);
+    drop(actor);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// Sol #2: a write paused before dispatch must check the script's deadline and
+/// refuse instead of landing after Resume when the timeout already expired.
+#[test]
+fn a_paused_script_write_past_deadline_never_lands_after_resume() {
+    use std::time::Duration;
+    let (root, host, actor, mut session, id) = attached_fixture();
+    let app = host.lock().unwrap().coedit_host().unwrap();
+    let before = host
+        .lock()
+        .unwrap()
+        .view(&id)
+        .unwrap()
+        .snapshot
+        .layers(None)
+        .len();
+    assert!(app.toggle_pause(&id));
+    let worker = std::thread::spawn(move || {
+        let ran = session.call(
+            "run_script",
+            json!({"script":"await pm.layers.add('solid', { name: 'Late' });","timeoutSeconds":1}),
+        );
+        (session, ran)
+    });
+    // Wait past the 1s script deadline while paused, then resume.
+    std::thread::sleep(Duration::from_millis(1400));
+    app.resume_project(&id);
+    let (mut session, ran) = worker.join().unwrap();
+    assert_eq!(ran["isError"], true, "{ran}");
+    let after = host
+        .lock()
+        .unwrap()
+        .view(&id)
+        .unwrap()
+        .snapshot
+        .layers(None)
+        .len();
+    assert_eq!(
+        after, before,
+        "paused write landed after script deadline expired: {ran}"
+    );
+    session.finish(true).unwrap();
+    drop(session);
+    drop(host);
+    drop(app);
+    drop(actor);
+    std::fs::remove_dir_all(root).unwrap();
+}

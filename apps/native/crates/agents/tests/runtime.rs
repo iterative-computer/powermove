@@ -306,3 +306,89 @@ fn pin_keyed_lookup_survives_app_updates_and_prunes_inactive_versions() {
     assert!(!first.exists());
     assert!(second.exists());
 }
+/// A registry that says the archive's size, as npm's Content-Length does.
+struct Sized(Fake);
+impl Registry for Sized {
+    fn metadata(&mut self, url: &str) -> io::Result<Value> {
+        self.0.metadata(url)
+    }
+    fn download(&mut self, url: &str) -> io::Result<Box<dyn Read>> {
+        self.0.download(url)
+    }
+    fn length(&mut self, _: &str) -> Option<u64> {
+        Some(self.0.archive.len() as u64)
+    }
+}
+#[test]
+fn install_reports_bytes_against_the_total_then_verifies_and_installs() {
+    let t = Temp::new();
+    let (p, f) = fake(Runtime::Claude, "package/claude", b'0');
+    let size = f.archive.len() as u64;
+    let mut phases = vec![];
+    runtime::install_with(
+        &t.0,
+        "app",
+        &p,
+        &mut Sized(f),
+        &mut Version("1.2.3"),
+        &mut |phase| {
+            phases.push(phase);
+            true
+        },
+    )
+    .unwrap();
+    use runtime::Phase::*;
+    assert_eq!(
+        phases.first(),
+        Some(&Downloading {
+            received: 0,
+            total: Some(size)
+        })
+    );
+    assert_eq!(
+        phases[phases.len() - 3..],
+        [
+            Downloading {
+                received: size,
+                total: Some(size)
+            },
+            Verifying,
+            Installing
+        ]
+    );
+}
+#[test]
+fn a_cancelled_download_installs_nothing() {
+    let t = Temp::new();
+    let (p, mut f) = fake(Runtime::Claude, "package/claude", b'0');
+    let error = runtime::install_with(
+        &t.0,
+        "app",
+        &p,
+        &mut f,
+        &mut Version("1.2.3"),
+        &mut |phase| !matches!(phase, runtime::Phase::Downloading { received, .. } if received > 0),
+    )
+    .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+    assert!(!t.0.join("claude").exists());
+    assert_eq!(fs::read_dir(t.0.join(".versions")).unwrap().count(), 0);
+}
+#[test]
+fn a_corrupt_download_is_a_checksum_error() {
+    let t = Temp::new();
+    let (p, mut f) = fake(Runtime::Claude, "package/claude", b'0');
+    let last = f.archive.len() - 1;
+    f.archive[last] ^= 1;
+    let error = runtime::install(&t.0, "app", &p, &mut f, &mut Version("1.2.3")).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    assert!(!t.0.join("claude").exists());
+}
+#[test]
+fn archive_size_reads_the_range_total_or_the_whole_length() {
+    let ranged = "HTTP/2 302\r\ncontent-length: 12\r\nlocation: x\r\n\r\nHTTP/2 206\r\ncontent-length: 1\r\ncontent-range: bytes 0-0/181686834\r\n\r\n";
+    assert_eq!(runtime::archive_size(ranged), Some(181_686_834));
+    let whole = "HTTP/1.0 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: 181686834\r\n\r\n";
+    assert_eq!(runtime::archive_size(whole), Some(181_686_834));
+    assert_eq!(runtime::archive_size("HTTP/2 200\r\n\r\n"), None);
+}

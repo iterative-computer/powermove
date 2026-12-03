@@ -11,6 +11,8 @@ use std::{
 };
 
 mod hold;
+mod script;
+pub(crate) use script::{FrameStore, SHOW as SCRIPT_SHOW, STATE as SCRIPT_STATE};
 #[path = "aero_tools.rs"]
 pub mod aero_tools;
 use hold::PendingHold;
@@ -99,6 +101,9 @@ struct Active {
     /// Private agent focus; never publish this into Interface selection.
     focus: Vec<String>,
     time: f64,
+    /// A private `transport.seek` set `time`: it no longer follows the
+    /// user's playhead (external sessions otherwise track it per call).
+    own_time: bool,
     default_comp: Option<String>,
     focus_comp: Option<String>,
     comp_focus: std::collections::HashMap<Option<String>, Vec<String>>,
@@ -135,6 +140,29 @@ pub struct McpSession {
     panel_lease: Option<crate::panel_lease::Lease>,
     aero_project: Option<String>,
     aero_revision: Option<u64>,
+    /// While a script runs: when its time is up. Its calls wait at most
+    /// until then, and nothing it asked for lands after.
+    script_deadline: Option<std::time::Instant>,
+    /// While a script runs: Aero's Stop flag (if any), polled alongside
+    /// `script_deadline` and `run_revoked()` during waits (pause, exports).
+    script_halt: Option<Arc<std::sync::atomic::AtomicBool>>,
+    /// While a script starts a parallel read: the media and speech tools
+    /// hand back their work in `deferred` (checked and prepared, not run).
+    pub(crate) defer_reads: bool,
+    pub(crate) deferred: Option<Box<dyn FnOnce() -> Result<Value> + Send>>,
+    /// Images the running script showed (`pm.show`), for its result.
+    pub(crate) script_shown: Vec<Value>,
+    /// Host-side image bytes behind opaque frame handles during a script run
+    /// (keeps pixels out of the V8 heap).
+    pub(crate) script_frames: Arc<Mutex<FrameStore>>,
+    /// Per-session bounded scratchpad (`pm.state`), persists across scripts
+    /// in one session and clears when the session ends.
+    pub(crate) script_state: std::collections::BTreeMap<String, Value>,
+    /// The running script's starting focus, restored when it rolls back.
+    pub(crate) script_focus: Option<script::FocusMark>,
+    /// Aero's `edit captions`: a finished caption job hands back its
+    /// command, which Aero writes as its own checked edit.
+    aero_captions: bool,
 }
 fn attach_hold_note(name: &str, result: &mut Value, pending: &mut Option<Value>) {
     let Some(note) = pending.take() else {
@@ -206,7 +234,16 @@ impl McpSession {
             panel_lease: None,
             aero_project: None,
             aero_revision: None,
+            aero_captions: false,
             rolled_back: false,
+            script_deadline: None,
+            script_halt: None,
+            defer_reads: false,
+            deferred: None,
+            script_shown: Vec::new(),
+            script_frames: Arc::new(Mutex::new(FrameStore::default())),
+            script_state: std::collections::BTreeMap::new(),
+            script_focus: None,
         }
     }
     /// Whether this session's close rolled its edits back (the run ended
@@ -214,8 +251,15 @@ impl McpSession {
     pub fn take_rolled_back(&mut self) -> bool {
         std::mem::take(&mut self.rolled_back)
     }
+    /// What an agent sees: `run_script` (typed against this session's live
+    /// registry) and the few tools a script can't replace. Every other tool
+    /// stays callable by name for clients that already use it.
     pub fn tools(&self) -> Value {
-        json!(catalog::served_tools())
+        let mut tools = vec![crate::script::spec_for(&self.script_registry())];
+        tools.extend(catalog::served_tools().into_iter().filter(|t| {
+            crate::script::AGENT_TOOLS.contains(&t["name"].as_str().unwrap_or(""))
+        }));
+        json!(tools)
     }
     pub(crate) fn note_eval_playhead(&mut self, time: f64) {
         if let Some(active) = &mut self.active {
@@ -246,6 +290,9 @@ impl McpSession {
         result
     }
     fn call_tool(&mut self, name: &str, args: Value) -> Value {
+        if name == crate::script::TOOL {
+            return self.call_script(&args);
+        }
         if name == "project_memory" && self.pending.is_none() {
             return match self.project_memory(&args) {
                 Ok(value) => crate::success_model(&value),
@@ -322,9 +369,33 @@ impl McpSession {
             })
         })
     }
+    fn script_halted(&self) -> bool {
+        self.script_halt
+            .as_ref()
+            .is_some_and(|h| h.load(Ordering::Acquire))
+    }
+    /// Whether the person paused this session's project from the toolbar.
+    pub fn is_paused(&self) -> bool {
+        let Some(project) = self.active.as_ref().and_then(|s| s.project.as_deref()) else {
+            return false;
+        };
+        let Ok(host) = self.host.lock() else {
+            return false;
+        };
+        host.coedit_host()
+            .is_some_and(|gate| gate.is_paused(project))
+    }
     /// Called before the app acquires its session-transition fence.
     pub fn wait_for_pause(&self) -> Result<()> {
         if self.agent_token.is_none() {
+            if self.script_late() {
+                return Err(Error::invalid(
+                    "The script ran past its time limit and was stopped.",
+                ));
+            }
+            if self.script_halted() {
+                return Err(Error::invalid("The run stopped, so the script was stopped."));
+            }
             return Ok(());
         }
         if let Some(project) = self.active.as_ref().and_then(|s| s.project.as_deref()) {
@@ -334,7 +405,14 @@ impl McpSession {
                 .map_err(|_| Error::unavailable("MCP host stopped"))?
                 .coedit_host();
             if let Some(gate) = gate {
-                if !gate.wait_if_paused(project, || !self.run_revoked()) {
+                if !gate.wait_if_paused(project, || {
+                    !self.run_revoked() && !self.script_late() && !self.script_halted()
+                }) {
+                    if self.script_late() {
+                        return Err(Error::invalid(
+                            "The script ran past its time limit and was stopped.",
+                        ));
+                    }
                     return Err(Error {
                         code: "agent_paused".into(),
                         message:
@@ -344,6 +422,14 @@ impl McpSession {
                     });
                 }
             }
+        }
+        if self.script_late() {
+            return Err(Error::invalid(
+                "The script ran past its time limit and was stopped.",
+            ));
+        }
+        if self.script_halted() || self.run_revoked() {
+            return Err(Error::invalid("The run stopped, so the script was stopped."));
         }
         Ok(())
     }
@@ -598,7 +684,10 @@ impl McpSession {
                 crate::extensions::fork(extensions.as_ref(), id, args["forkId"].as_str(), &staging)
             };
         }
-        if name == "run_command" && self.agent_token.is_some() {
+        // Every session is an agent's (in-app runs and external MCP clients
+        // alike): the user's view, playhead and playback stay theirs. With
+        // no window, the capability refusal below still comes first.
+        if name == "run_command" && (self.agent_token.is_some() || host.surfaces.is_some()) {
             catalog::validate(name, args)?;
             let command = args["command"].as_str().unwrap_or_default();
             if command == "transport.seek" {
@@ -606,7 +695,9 @@ impl McpSession {
                     .as_f64()
                     .filter(|t| t.is_finite() && *t >= 0.)
                     .ok_or_else(|| Error::invalid("Give a finite private evaluation time."))?;
-                self.active.as_mut().unwrap().time = time;
+                let active = self.active.as_mut().unwrap();
+                active.time = time;
+                active.own_time = true;
                 return Ok(json!({"ran":true,"scope":"agent","time":time}));
             }
             if command.starts_with("viewer.")
@@ -870,7 +961,9 @@ impl McpSession {
             let view = host.view(id)?;
             if self.agent_token.is_none() {
                 session.focus = view.selection.layers().to_vec();
-                session.time = host.playhead(id);
+                if !session.own_time {
+                    session.time = host.playhead(id);
+                }
             } else if catalog::COMPOSITION_TOOLS.contains(&name) {
                 let comp = view.snapshot.open_comp();
                 if session.focus_comp != comp {
@@ -892,9 +985,17 @@ impl McpSession {
             assert_project(session, &host, &id)?;
             let jobs = host.export_jobs.clone();
             let pending = if let Some(job) = args.get("jobId") {
-                let job = job.as_str()
-                    .filter(|_| args.as_object().is_some_and(|o| o.len() == 1))
-                    .ok_or_else(|| Error::invalid("export_video with a jobId takes no other arguments."))?;
+                let job = job
+                    .as_str()
+                    .filter(|_| {
+                        args.as_object().is_some_and(|o| {
+                            o.keys()
+                                .all(|k| k == "jobId" || k == "compositionId")
+                        })
+                    })
+                    .ok_or_else(|| {
+                        Error::invalid("export_video with a jobId takes no other arguments.")
+                    })?;
                 jobs.find(&id, session.document.unwrap(), job, true)?
             } else {
                 catalog::validate(name, args)?;
@@ -914,8 +1015,25 @@ impl McpSession {
                 }
                 pending
             };
+            let grants = host.agent_grants.clone();
             drop(host);
-            let outcome = pending.wait();
+            let outcome = if let Some(deadline) = self.script_deadline {
+                let left = deadline.saturating_duration_since(std::time::Instant::now());
+                let slice = left.min(std::time::Duration::from_secs(2));
+                let halt = self.script_halt.clone();
+                let token = self.agent_token.as_deref();
+                pending.wait_for(slice, || {
+                    std::time::Instant::now() >= deadline
+                        || halt
+                            .as_ref()
+                            .is_some_and(|h| h.load(Ordering::Acquire))
+                        || token
+                            .zip(grants.as_ref())
+                            .is_some_and(|(t, g)| g(t).is_none())
+                })
+            } else {
+                pending.wait()
+            };
             let finished = !matches!(&outcome, Ok((_, false)));
             if finished && !jobs.consume(&pending.id)? {
                 return Err(Error::invalid(
@@ -975,9 +1093,12 @@ impl McpSession {
         });
         if needs_definitions && let Some(engine) = host.engine.clone() {
             let view = host.view(&id)?;
+            // A fence's end clears its target composition: the edit keeps it.
+            let composition = host.composition.clone();
             drop(host);
             engine.prepare_definitions(&id, view.document, view.revision)?;
             host = Automation::fenced(&shared, session.document)?;
+            host.composition = composition;
             assert_project(session, &host, &id)?;
         }
         if ["get_project_state", "get_timeline", "list_media"].contains(&name) {
@@ -1027,6 +1148,13 @@ impl McpSession {
                     "media_contact_sheet" => MediaOperation::ContactSheet,
                     _ => MediaOperation::Waveform,
                 };
+                // A script's parallel probe or waveform runs off this thread.
+                if self.defer_reads && matches!(name, "probe_media" | "media_waveform") {
+                    let job = host.media_job(&id, operation, args)?.1;
+                    drop(host);
+                    self.deferred = Some(Box::new(move || job()?.content()));
+                    return Ok(json!({"deferred": true}));
+                }
                 host.media_tool(&id, operation, args)?.content()
             }
 
@@ -1037,8 +1165,32 @@ impl McpSession {
                     .clone()
                     .ok_or_else(|| Error::unavailable(catalog::backing(name)))?;
                 let frozen = host.freeze(&id)?;
+                // output:true writes into the session's own workspace.
+                let mut args = args.clone();
+                let workspace = session
+                    .workspace
+                    .as_ref()
+                    .map(|root| root.join("artifacts"))
+                    .or_else(|| {
+                        let token = self.agent_token.as_deref()?;
+                        host.agent_workspace.as_ref()?(token)
+                    });
+                if let Some(dir) = workspace.filter(|_| args["output"] == true) {
+                    args["_outputDir"] = json!(dir);
+                }
                 drop(host);
-                speech.transcribe(&frozen, args)
+                if self.defer_reads {
+                    // Off this thread it may wait longer: Stop and the time
+                    // limit end the script, which drops the late result.
+                    if let Some(deadline) = self.script_deadline {
+                        let left = deadline.saturating_duration_since(std::time::Instant::now());
+                        let left = left.min(std::time::Duration::from_secs(60));
+                        args["_waitMs"] = json!(left.as_millis() as u64);
+                    }
+                    self.deferred = Some(Box::new(move || speech.transcribe(&frozen, &args)));
+                    return Ok(json!({"deferred": true}));
+                }
+                speech.transcribe(&frozen, &self.script_wait(&args))
             }
             "generate_captions" => {
                 let speech = host
@@ -1047,15 +1199,26 @@ impl McpSession {
                     .ok_or_else(|| Error::unavailable(catalog::backing(name)))?;
                 let frozen = host.freeze(&id)?;
                 drop(host);
-                let mut result = speech.captions(&frozen, args, self.writer)?;
-                if result["status"] != "done" {
+                let mut result = speech.captions(&frozen, &self.script_wait(args), self.writer)?;
+                if result["status"] != "done" || self.aero_captions {
                     return Ok(result);
+                }
+                if self.script_late() {
+                    return Err(Error::conflict(
+                        "The script's time ran out before the captions were added, so they were not added.",
+                    ));
                 }
                 // The captions land in this run's transaction, as one step.
                 let command = result["command"].take();
-                let label = args["label"].as_str().unwrap_or("Generate Captions");
+                // A job finished by a later `{jobId}` call keeps the label and
+                // composition its first call asked for.
+                let label = result["label"]
+                    .as_str()
+                    .or(args["label"].as_str())
+                    .unwrap_or("Generate Captions")
+                    .to_owned();
                 let mut edit = json!({"commands":[command.clone()],"label":label});
-                if let Some(comp) = args.get("compositionId") {
+                if let Some(comp) = result.get("compositionId").or(args.get("compositionId")) {
                     edit["compositionId"] = comp.clone();
                 }
                 self.dispatch("apply_commands", &edit)?;
@@ -1132,15 +1295,35 @@ impl McpSession {
                 if let Some(report) = &imported.svg_report {
                     result["importReport"] = json!({"notes": report});
                 }
+                // The placement follows the import: it runs at the revision
+                // the asset registration left (an Aero edit names the one
+                // before it), and the reply names the revision it leaves.
+                let aero = self.aero_revision.is_some();
+                let mut place = |this: &mut Self, tool: &str, edit: Value| -> Result<()> {
+                    if aero {
+                        this.aero_revision = result["revision"].as_u64();
+                    }
+                    let placed = this.dispatch(tool, &edit)?;
+                    result["revision"] = placed["revision"].clone();
+                    Ok(())
+                };
                 if let Some(layer) = imported.layer {
                     result["layerId"] = json!(layer);
                 } else if name == "import_media_to_timeline" && imported.kind == "model" {
                     drop(host);
                     let layer = pm_kernel::new_id("layer");
-                    self.dispatch("edit_3d", &json!({"operation":"add_object","id":layer,"name":imported.name,"object":{"source":{"assetId":imported.asset},"useSourceMaterials":true}}))?;
+                    place(
+                        self,
+                        "edit_3d",
+                        json!({"operation":"add_object","id":layer,"name":imported.name,"object":{"source":{"assetId":imported.asset},"useSourceMaterials":true}}),
+                    )?;
                     let at = args["at"].as_f64().unwrap_or(0.);
                     let duration = (project["dur"].as_f64().unwrap_or(5.) - at).max(0.1);
-                    self.dispatch("apply_commands", &json!({"label":"Place 3D Model","commands":[{"type":"set_layer","target":layer,"patch":{"from":at,"duration":duration}}]}))?;
+                    place(
+                        self,
+                        "apply_commands",
+                        json!({"label":"Place 3D Model","commands":[{"type":"set_layer","target":layer,"patch":{"from":at,"duration":duration}}]}),
+                    )?;
                     result["layerId"] = json!(layer);
                 } else if name == "import_media_to_timeline" {
                     let at = args["at"].as_f64().unwrap_or(0.);
@@ -1151,7 +1334,7 @@ impl McpSession {
                             if let Some(comp) = args.get("compositionId") {
                                 commands["compositionId"] = comp.clone();
                             }
-                            self.dispatch("apply_commands", &commands)?;
+                            place(self, "apply_commands", commands)?;
                             result["layerId"] = json!(layer);
                         }
                         None => {
@@ -1196,10 +1379,12 @@ impl McpSession {
                 )
             }
             "manage_media" => {
-                let expected = session
-                    .transaction
-                    .as_ref()
-                    .map_or(session.baseline, |t| t.revision);
+                let expected = self.aero_revision.unwrap_or_else(|| {
+                    session
+                        .transaction
+                        .as_ref()
+                        .map_or(session.baseline, |t| t.revision)
+                });
                 if host.revision(&id)? != expected {
                     return Err(Error::conflict(
                         "The project changed. Read get_project_state before managing media.",
@@ -1338,10 +1523,29 @@ impl McpSession {
                     None
                 };
                 let video = if name == "edit_video" {
+                    // A cut keeps off the words of a finished transcript of
+                    // the clip when the call names none.
+                    let heard = (args["operation"] == "cut" && args.get("words").is_none())
+                        .then(|| {
+                            let speech = host.speech.clone()?;
+                            speech.words(
+                                &host.freeze(&id).ok()?,
+                                args["compositionId"].as_str(),
+                                args["layerId"].as_str()?,
+                            )
+                        })
+                        .flatten();
+                    let mut cut = None;
+                    if let Some(words) = heard {
+                        let mut with = args.clone();
+                        with["words"] =
+                            json!(words.iter().map(|(a, b)| [a, b]).collect::<Vec<_>>());
+                        cut = Some(with);
+                    }
                     Some(crate::video::plan(
                         &p,
                         &id,
-                        args,
+                        cut.as_ref().unwrap_or(args),
                         host.media_registry.as_deref(),
                     )?)
                 } else {
@@ -1567,6 +1771,7 @@ impl McpSession {
             }
             "rollback_changes" => {
                 rollback(session, &mut host, &id, self.writer)?;
+                self.script_state.clear();
                 Ok(json!({"rolledBack":true,"revision":host.revision(&id)?}))
             }
             _ => Err(Error::unavailable(catalog::backing(name))),
@@ -1686,7 +1891,15 @@ impl McpSession {
         if full && view.is_some() {
             result["project"] = json_value(&input);
         }
-        result["instructions"] = json!("Use get_project_state for detailed or paged reads, and tools/list for API docs.");
+        // Every agent's instructions, word for word (pm-agents
+        // agent/instructions.md); what is particular to this session is
+        // its situation.
+        result["instructions"] = json!(pm_agents::AGENT_INSTRUCTIONS);
+        if access == "editor" {
+            result["situation"] = json!(
+                "Planning only: read with run_script and look with render_frames; edits are refused in this session."
+            );
+        }
         let workspace = if !has_workspace {
             None
         } else {
@@ -1703,6 +1916,12 @@ impl McpSession {
                 root.join("api/mcp-tools.json"),
                 TOOL_DOCS.get_or_init(|| json!(catalog::served_tools()).to_string()),
             )?;
+            // The full typed API for this project, to read or search.
+            let registry = host.script_registry(project.as_deref());
+            std::fs::write(
+                root.join("api/pm.d.ts"),
+                crate::script::declarations(&registry),
+            )?;
             result["workspace"] = json!(root);
             result["artifactsDirectory"] = json!(root.join("artifacts"));
             if include_extension_staging {
@@ -1714,18 +1933,10 @@ impl McpSession {
                     "Extension staging is inert: nothing here activates."
                 });
             }
-            let instructions = if context == "app" {
-                "For effect work, iterate with render_effect_lab from the first draft. It works without a project. No project is open. Call create_project (or open_project), then you can add layers and use render_frames. Use finish_session commit:true to keep edits. api/mcp-tools.json lists the tool contract."
+            result["situation"] = json!(if context == "app" {
+                "No project is open. Call create_project (or open_project), then edit with run_script and look with render_frames. For effect work, iterate with render_effect_lab from the first draft. It works without a project."
             } else {
-                "Read get_project_state before edits. Its compositions list includes every composition; pass optional compositionId to composition tools to work inside a precomp without switching the editor. Omit it for the open composition. Use apply_commands for typed, editable commands. finish_session commit:true keeps edits; false or disconnect attempts guarded rollback. api/mcp-tools.json lists the public contract. A tool this build lacks returns an error naming what is missing, so report that instead of retrying. For effect work, iterate with render_effect_lab from the first draft."
-            };
-            result["instructions"] = Value::String(if project.is_some() && access != "editor" {
-                format!(
-                    "{instructions}\n\n{}",
-                    include_str!("../../../js/compat/api-pack/HANDOFF.md").trim_end(),
-                )
-            } else {
-                instructions.into()
+                "api/pm.d.ts in the workspace has the full pm declarations for this project to read or search. finish_session commit:true keeps edits; false or disconnect attempts guarded rollback."
             });
             Some(root)
         };
@@ -1775,6 +1986,7 @@ impl McpSession {
         }
         let steer_epoch = project.as_deref().map_or(0, crate::coedit::steer_epoch);
         self.panel_lease = Some(crate::panel_lease::Lease::new());
+        self.script_state.clear();
         self.active = Some(Active {
             project,
             document,
@@ -1792,6 +2004,7 @@ impl McpSession {
             external_actions: false,
             panel_actions: false,
             time,
+            own_time: false,
             default_comp: default_comp.clone(),
             focus_comp: default_comp,
             comp_focus: Default::default(),
@@ -1810,6 +2023,7 @@ impl McpSession {
             );
         }
         self.panel_lease = None;
+        self.script_state.clear();
         let Some(mut session) = self.active.take() else {
             return Ok(json!({"changed":false}));
         };
@@ -2071,6 +2285,7 @@ fn attach(
     active.baseline = baseline;
     active.observed_revision = baseline;
     active.time = host.playhead(id);
+    active.own_time = false;
     active.focus = view.selection.layers().to_vec();
     active.focus_comp = default_comp.clone();
     active.default_comp = default_comp;

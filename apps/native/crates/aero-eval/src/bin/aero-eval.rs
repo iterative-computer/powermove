@@ -14,7 +14,7 @@ const USAGE: &str = "usage:
   aero-eval list [--data DIR]
   aero-eval run --task ID[,ID…|all] --harness H[,H…] --model M --effort E --mcp-bin PATH --out DIR
                 [--repeats N] [--harness-bin PATH] [--approved \"who, when\"] [--replay REC] [--ablate a,b]
-                [--cohort ID] [--sandbox-read PATH]…
+                [--cohort ID] [--sandbox-read PATH]… [--setting KEY=JSON]…
                 (exit 1 when a replayed run diverged, did not complete or errored)
   aero-eval summarize DIR [--data DIR] [--pricing FILE] [--credit-nano-usd N]
   aero-eval credits --pricing FILE [--credit-nano-usd N] [--runs DIR | --recording REC] [--data DIR]
@@ -145,6 +145,21 @@ fn run(args: &[String]) -> Result<i32, String> {
                     .map(PathBuf::from)
                     .collect(),
                 sandbox_protect: Vec::new(),
+                settings: a
+                    .values("--setting")
+                    .into_iter()
+                    .map(|s| {
+                        let (key, value) = s
+                            .split_once('=')
+                            .filter(|(k, _)| {
+                                !k.is_empty() && k.chars().all(|c| c.is_ascii_alphanumeric())
+                            })
+                            .ok_or("--setting takes key=json")?;
+                        let value =
+                            serde_json::from_str(value).map_err(|_| "--setting takes key=json")?;
+                        Ok((key.to_owned(), value))
+                    })
+                    .collect::<Result<_, &str>>()?,
             };
             for h in &harnesses {
                 runner::guard(*h, &cfg)?;

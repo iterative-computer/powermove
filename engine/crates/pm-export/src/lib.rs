@@ -259,6 +259,11 @@ pub enum Error {
     /// the first; the file is removed and nothing is retried.
     #[error("{}", checked_sentence(.0))]
     Verify(String),
+    /// A sampled frame's GPU encoder-input conversion differed from the CPU
+    /// reference (`gpu_convert::verify_iosurface_canary`). The export is
+    /// written again with CPU conversion (`render::with_encoder_retry`).
+    #[error("encoder input: {0}")]
+    GpuCanary(String),
 }
 
 /// What the person is told when the written file fails its check: one

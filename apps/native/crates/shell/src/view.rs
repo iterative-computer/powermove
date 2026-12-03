@@ -3155,6 +3155,8 @@ impl Editor {
                     .bottom_0()
                     .child(home),
             )
+            // The window's notices (Update installed.) show on Home too.
+            .children(self.integration.as_ref().and_then(|i| i.action_toast(cx)))
     }
 }
 /// Whether a control (a button, field or list) has the keyboard, so Return

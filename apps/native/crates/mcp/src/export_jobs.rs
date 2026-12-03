@@ -257,24 +257,52 @@ impl Pending {
     }
 
     pub fn wait(&self) -> Result<(Value, bool)> {
-        let state = self
+        self.wait_for(self.wait, || false)
+    }
+
+    /// Waits up to `timeout` (and never past the job's overall limit), polling
+    /// `stop` every 50 ms. When `stop()` returns true, cancels the export job
+    /// immediately so a stopped or timed-out script never leaves an orphan
+    /// 20-minute export wait.
+    pub fn wait_for(
+        &self,
+        timeout: Duration,
+        mut stop: impl FnMut() -> bool,
+    ) -> Result<(Value, bool)> {
+        let wait_deadline = Instant::now() + timeout;
+        let mut state = self
             .job
             .result
             .lock()
             .map_err(|_| Error::unavailable("native export result"))?;
-        let left = self.limit.saturating_sub(self.job.started.elapsed());
-        let (state, _) = self
-            .job
-            .done
-            .wait_timeout_while(state, self.wait.min(left), |s| s.is_none())
-            .map_err(|_| Error::unavailable("native export result"))?;
-        if let Some(result) = state.as_ref() {
-            return result.clone().map(|v| (v, true));
-        }
-        if self.job.started.elapsed() >= self.limit {
-            return Err(Error::invalid(
-                "Powermove timed out while running __mcp_export_video. Inspect get_workspace_state or capture_panel before retrying; an edit may already have completed.",
-            ));
+        loop {
+            if let Some(result) = state.as_ref() {
+                return result.clone().map(|v| (v, true));
+            }
+            if stop() {
+                self.job.cancel.store(true, Ordering::Release);
+                return Err(Error::invalid(
+                    "The script stopped or timed out while waiting for export_video; the export was cancelled.",
+                ));
+            }
+            let now = Instant::now();
+            let overall_left = self.limit.saturating_sub(self.job.started.elapsed());
+            if overall_left.is_zero() {
+                return Err(Error::invalid(
+                    "Powermove timed out while running __mcp_export_video. Inspect get_workspace_state or capture_panel before retrying; an edit may already have completed.",
+                ));
+            }
+            let wait_left = wait_deadline.saturating_duration_since(now);
+            if wait_left.is_zero() {
+                break;
+            }
+            let slice = wait_left.min(overall_left).min(Duration::from_millis(50));
+            let (next, _) = self
+                .job
+                .done
+                .wait_timeout_while(state, slice, |s| s.is_none())
+                .map_err(|_| Error::unavailable("native export result"))?;
+            state = next;
         }
         // Progress is an external host callback. It must not prevent the worker
         // from publishing completion or another caller from draining the job.

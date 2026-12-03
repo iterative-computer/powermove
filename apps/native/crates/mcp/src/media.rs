@@ -42,9 +42,12 @@ pub fn layer_for(
             "audio",
             json!({"asset":imported.asset,"trim":0,"gain":1,"fadeIn":0,"fadeOut":0}),
         ),
+        // Video is fitted to the frame (as an insert is), not placed at its
+        // own pixels: 4K in a 1080p composition was a 2× crop (w188).
         "video" => (
             "video",
-            json!({"asset":imported.asset,"trim":0,"speed":1,"embeddedAudio":imported.has_audio,"w":w,"h":h}),
+            json!({"asset":imported.asset,"trim":0,"speed":1,"embeddedAudio":imported.has_audio,
+                "w":p["w"].as_f64().or(w),"h":p["h"].as_f64().or(h),"fit":"contain"}),
         ),
         "image" => ("image", json!({"asset":imported.asset,"w":w,"h":h})),
         _ => return None,

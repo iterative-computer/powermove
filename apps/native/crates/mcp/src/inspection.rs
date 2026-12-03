@@ -454,7 +454,15 @@ pub fn findings(host: &Automation, id: &str, p: Value, stride: Option<usize>) ->
                 continue;
             }
             visible.insert(l["id"].as_str().unwrap_or(""));
-            if !nothing(l) {
+            // A captions layer shows something only while a cue is up: a
+            // full-length captions layer over a cut-short picture is black
+            // frames with no words (w188).
+            let cue_up = l["type"] != "captions"
+                || l["d"]["cues"].as_array().into_iter().flatten().any(|c| {
+                    c["start"].as_f64().is_some_and(|a| a <= time + 1e-6)
+                        && c["end"].as_f64().is_some_and(|b| time < b - 1e-6)
+                });
+            if !nothing(l) && cue_up {
                 covered = true;
             }
         }

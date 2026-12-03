@@ -954,6 +954,7 @@ impl Backend {
                     && !b.extra.is_some_and(|e| e.paused),
                 "upgrade": b.upgrade().map(|p| p.name.clone())}))});
         let needs_answer = session.needs_answer();
+        let steering = crate::agent_host::steering(&state, active);
         // A docked panel fills its dock under the dock's own title; the
         // popover has a fixed width, its own title and the floating ground.
         let presentation = if self.native.facts["agentPopover"] == true {
@@ -962,7 +963,7 @@ impl Backend {
             "docked"
         };
         Ok(
-            json!({"generation":self.identity.generation,"sequence":self.native.agent_link.sequence(),"snapshot":snapshot,"native":{"connection":connection,"signedOut":signed_out,"findingModels":finding_models,"modelGroups":model_groups,"accounts":accounts,"connectedModelName":connected_model_name,"aero":aero,"reason":reason,"presentation":presentation,"atMinimumDockWidth":false,"visible":true,"extensionContext":false,"loadingHistory":false,"dropTarget":false,"needsAnswer":needs_answer,"keyboardFocus":null,"textSelected":false,"hoverRow":null,"increaseContrast":false,"reduceTransparency":false,"reduceMotion":false,"slashCopy":{},"bindings":{"access":"agent.access","model":"agent.model"}}}),
+            json!({"generation":self.identity.generation,"sequence":self.native.agent_link.sequence(),"snapshot":snapshot,"native":{"connection":connection,"signedOut":signed_out,"findingModels":finding_models,"modelGroups":model_groups,"accounts":accounts,"connectedModelName":connected_model_name,"aero":aero,"reason":reason,"presentation":presentation,"atMinimumDockWidth":false,"visible":true,"extensionContext":false,"loadingHistory":false,"dropTarget":false,"needsAnswer":needs_answer,"steering":steering,"keyboardFocus":null,"textSelected":false,"hoverRow":null,"increaseContrast":false,"reduceTransparency":false,"reduceMotion":false,"slashCopy":{},"bindings":{"access":"agent.access","model":"agent.model"}}}),
         )
     }
     pub(crate) fn settings_snapshot(&mut self) -> Result<Value, String> {
@@ -1056,7 +1057,7 @@ impl Backend {
             let fields = self.fields(&json!(["speech.language"]))?;
             language["binding"] = fields["speech.language"].clone();
         }
-        let mut publication = json!({"revision":self.native.settings_sequence,"multiWindow":true,"rows":accounts,"extensions":extensions,"extensionsState":"ready",
+        let mut publication = json!({"revision":self.native.settings_sequence,"multiWindow":true,"updates":self.native.facts["updates"].as_bool().unwrap_or(false),"rows":accounts,"extensions":extensions,"extensionsState":"ready",
             "accountName":self.native.facts["cloud"]["identity"],
             "accountEmail":self.native.facts["cloud"]["email"],
             "speech":speech.as_ref().map(crate::speech::models).unwrap_or_default(),
@@ -2559,7 +2560,9 @@ impl Backend {
                     }
                     crate::agent_host::admit(action, link.available(admission_provider), live)?;
                     let sending = crate::agent_host::sends(action);
-                    let queue = sending && crate::agent_host::queue_composer_send(&state, &thread)?;
+                    let queue = sending
+                        && (live && crate::agent_host::asks_to_queue(action)
+                            || crate::agent_host::queue_composer_send(&state, &thread)?);
                     if sending && !queue && !live && state.panel.active_runs() >= 8 {
                         return Err(
                             "Eight agents are already running. Wait for one to finish.".into()
@@ -2597,6 +2600,36 @@ impl Backend {
                         queue,
                     )
                     .map_err(|e| format!("{e:?}"))?;
+                    // A queued message sent now reaches the turn as a word
+                    // mid-turn where its harness takes one (or, while it
+                    // can't this instant, waits in the queue again); only a
+                    // running `codex exec` turn restarts with it.
+                    let effect = match effect {
+                        Some(mut effect)
+                            if action["type"] == "queueSend"
+                                && matches!(
+                                    effect.kind,
+                                    pm_panel_agentpanel::model::EffectKind::Send {
+                                        steer: true,
+                                        ..
+                                    }
+                                ) =>
+                        {
+                            if !effect
+                                .target
+                                .run
+                                .as_deref()
+                                .is_some_and(|run| state.runs.restarts_to_steer(run))
+                            {
+                                state
+                                    .panel
+                                    .track_live_direction(&mut effect)
+                                    .map_err(|e| format!("{e:?}"))?;
+                            }
+                            Some(effect)
+                        }
+                        effect => effect,
+                    };
                     if action["type"] == "draft"
                         && let Some(text) = action["text"].as_str()
                     {
@@ -2657,6 +2690,9 @@ impl Backend {
                     let mut store = KernelStore::new(self.kernel.clone(), self.application);
                     let operation = match &effect.kind {
                         EffectKind::OpenSettings => Some(("agent.settings", Value::Null)),
+                        EffectKind::OpenSpeechSettings => {
+                            Some(("agent.settings", json!({"section":"transcription"})))
+                        }
                         EffectKind::Subscribe => Some(("agent.subscribe", Value::Null)),
                         EffectKind::Shell(ShellAction::Open) => Some(("agent.open", Value::Null)),
                         EffectKind::Shell(ShellAction::Close) => Some(("agent.close", Value::Null)),
@@ -3000,6 +3036,7 @@ fn profile_key(key: &str) -> bool {
             | "restoreWindows"
             | "openProjectsIn"
             | "shareUsageData"
+            | "autoDownloadUpdates"
     )
 }
 

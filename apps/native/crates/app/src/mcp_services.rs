@@ -1510,7 +1510,6 @@ fn base64(bytes: &[u8]) -> String {
     use base64::Engine;
     base64::engine::general_purpose::STANDARD.encode(bytes)
 }
-const IMPORT_LIMIT: u64 = 512 << 20;
 /// Import Media's kinds and types, plus the 3D models only agents import.
 fn media_type(path: &Path) -> Option<(&'static str, String)> {
     if let Some(found) = pm_builtins::media_import::classify(path) {
@@ -1567,9 +1566,9 @@ impl MediaImporter for EngineJobs {
                 )
             })?
             .len();
-        if size > IMPORT_LIMIT {
-            return Err(Error::invalid("Import local files up to 512 MiB."));
-        }
+        // No size cap: Import Media takes camera originals of any size (a
+        // minute of 4K ProRes HQ is several GiB) and streams them into the
+        // archive; the MCP route imports what a person can.
         if crate::colour::lut_file(path).is_some() {
             return self.import_lut(request, size);
         }
@@ -2162,14 +2161,22 @@ impl MediaRegistry for EngineJobs {
         let Some(published) = self.kernel.published(project) else {
             return MediaState::default();
         };
+        let record = published
+            .snapshot
+            .root()
+            .and_then(|root| root.get("assets")?.get(asset).map(|r| r.to_value()));
         let linked = || {
-            let root = published.snapshot.root()?;
-            let record = root.get("assets")?.get(asset)?.to_value();
+            let record = record.as_ref()?;
             let path = record.get("sourcePath").or_else(|| record.get("path"))?;
             Some(Path::new(&*path.as_js_string()?.to_string_lossy()).is_file())
         };
+        // What the import recorded: an insert keeps a file's sound (it was
+        // always placed silent) and its length.
+        let field = |key: &str| record.as_ref().and_then(|r| r.get(key).cloned());
         MediaState {
             available: published.media.get(asset).is_some() || linked() == Some(true),
+            has_audio: field("hasAudio").and_then(|v| v.as_bool()).unwrap_or(false),
+            duration: field("dur").and_then(|v| v.as_f64()).filter(|d| *d > 0.),
             ..Default::default()
         }
     }
@@ -2557,8 +2564,14 @@ impl EngineHook for EngineJobs {
             .video
             .iter()
             .map(|video| {
+                // How the picture is encoded (log curves included) and turned.
+                let colour = &video.color.interpreted;
                 json!({"index":probe.video_stream,"codec":video.codec.codec,"width":video.width,
-                    "height":video.height,"fps":fps,"alpha":video.alpha.is_some()})
+                    "height":video.height,"fps":fps,"alpha":video.alpha.is_some(),
+                    "rotation":video.rotation.unwrap_or(0.),"variableRate":video.variable_rate,
+                    "color":{"primaries":colour.primaries,"transfer":colour.transfer,
+                        "matrix":colour.matrix,"range":colour.range,"bitDepth":colour.bit_depth,
+                        "hdr":video.color.hdr.as_ref().map(|h| h.label())}})
             })
             .collect();
         let mut audio = vec![];
@@ -2582,6 +2595,98 @@ impl EngineHook for EngineJobs {
             video,
             audio,
             other_streams: other,
+        })
+    }
+    /// Scene changes in a window of source footage: small frames at two a
+    /// second (fewer on long windows) compared by a coarse luma grid and
+    /// histogram; a sharp change starts a new visual state. Picks the longest
+    /// states (up to `maximum`), each at its middle, with when it began.
+    fn scan(&self, r: &pm_mcp::media_tools::ScanRequest) -> Result<pm_mcp::media_tools::Scan> {
+        use pm_mcp::media_tools::{Scan, ScanPick};
+        let span = (r.end - r.start).max(0.);
+        let step = (span / 240.).max(0.5);
+        let times: Vec<f64> = (0..)
+            .map(|i| r.start + i as f64 * step)
+            .take_while(|t| *t < r.end - 1e-3)
+            .collect();
+        if times.is_empty() {
+            return Ok(Scan {
+                picks: vec![],
+                distinct_states: 0,
+            });
+        }
+        let frames = self.source_frames(&r.request, &times, (64, 36))?;
+        // A frame's look: the mean luma of a 4×4 grid and a 16-bin histogram.
+        let look = |(pixels, w, h): &Rgba| -> Vec<f64> {
+            let (w, h) = (*w as usize, *h as usize);
+            let mut grid = vec![0f64; 16];
+            let mut bins = vec![0f64; 16];
+            let mut counts = vec![0f64; 16];
+            for y in 0..h {
+                for x in 0..w {
+                    let at = (y * w + x) * 4;
+                    let Some(p) = pixels.get(at..at + 3) else {
+                        continue;
+                    };
+                    let luma =
+                        (0.2126 * p[0] as f64 + 0.7152 * p[1] as f64 + 0.0722 * p[2] as f64) / 255.;
+                    let cell = (y * 4 / h.max(1)) * 4 + x * 4 / w.max(1);
+                    grid[cell] += luma;
+                    counts[cell] += 1.;
+                    bins[((luma * 16.) as usize).min(15)] += 1.;
+                }
+            }
+            let total = (w * h).max(1) as f64;
+            grid.iter()
+                .zip(&counts)
+                .map(|(sum, n)| sum / n.max(1.))
+                .chain(bins.iter().map(|b| b / total))
+                .collect()
+        };
+        let looks: Vec<Vec<f64>> = frames.iter().map(look).collect();
+        let distance = |a: &[f64], b: &[f64]| {
+            a.iter().zip(b).map(|(x, y)| (x - y).abs()).sum::<f64>() / a.len() as f64
+        };
+        let diffs: Vec<f64> = looks
+            .windows(2)
+            .map(|pair| distance(&pair[0], &pair[1]))
+            .collect();
+        let mean = diffs.iter().sum::<f64>() / diffs.len().max(1) as f64;
+        let spread = (diffs.iter().map(|d| (d - mean).powi(2)).sum::<f64>()
+            / diffs.len().max(1) as f64)
+            .sqrt();
+        let threshold = (mean + 3. * spread).max(0.06);
+        // States between sharp changes: (first frame, last frame).
+        let mut states = vec![];
+        let mut first = 0;
+        for (i, d) in diffs.iter().enumerate() {
+            if *d > threshold {
+                states.push((first, i));
+                first = i + 1;
+            }
+        }
+        states.push((first, times.len() - 1));
+        let starts = |s: usize| {
+            if s == 0 {
+                r.start
+            } else {
+                (times[s - 1] + times[s]) / 2.
+            }
+        };
+        let mut longest: Vec<(usize, usize)> = states.clone();
+        longest.sort_by(|a, b| (b.1 - b.0).cmp(&(a.1 - a.0)).then(a.0.cmp(&b.0)));
+        longest.truncate(r.maximum.max(1));
+        longest.sort();
+        let picks = longest
+            .iter()
+            .map(|&(a, b)| ScanPick {
+                time: (times[a] + times[b]) / 2.,
+                since: (a > 0).then(|| starts(a)),
+            })
+            .collect();
+        Ok(Scan {
+            picks,
+            distinct_states: states.len(),
         })
     }
     fn sample(&self, request: &FrameRequest) -> Result<Vec<Image>> {
@@ -2694,11 +2799,98 @@ impl EngineHook for EngineJobs {
         } else {
             None
         };
+        // Programme loudness of the same window, as a mixer reads it
+        // (BS.1770 gated integrated loudness and loudness range).
+        let blocks =
+            pm_audio::loudness::clip_blocks(&path, &streams, pm_audio::graph::clip_timing(record))
+                .map_err(|_| Error::invalid("This media has no audio."))?;
+        let measured = blocks.loudness(
+            (request.start * 10.).floor().max(0.) as usize,
+            (request.end * 10.).ceil().max(0.) as usize,
+        );
+        let round1 = |v: f64| (v * 10.).round() / 10.;
+        let mut loudness = json!({"peakDb":decibels(peak),"clipping":peak >= 1.,
+            "integratedLufs":measured.integrated.map(round1),
+            "loudnessRangeLu":measured.range.map(round1)});
+        if measured.integrated.is_none() {
+            loudness["note"] = json!("Every 400 ms block is under the −70 LUFS gate: silence.");
+        }
         Ok(Waveform {
-            loudness: json!({"peakDb":decibels(peak),"clipping":peak >= 1.}),
+            loudness,
             silences,
             image: picture,
         })
+    }
+    /// Measures the composition's rendered audio mix through the app's own
+    /// offline mixer and BS.1770 loudness + 4× oversampled true-peak meter.
+    fn mix_loudness(
+        &self,
+        request: &pm_mcp::media_tools::MixLoudnessRequest,
+    ) -> Result<pm_mcp::media_tools::MixLoudness> {
+        const RATE: u32 = 48_000;
+        let published = self.published(&request.request.snapshot)?;
+        let comp_id = published.snapshot.render_comp();
+        let media = crate::media::for_session(
+            &published.snapshot,
+            &published.media,
+            published.path.as_deref(),
+            &crate::media::cache_root(&self.profile),
+        )
+        .map_err(failed)?;
+        let originals = media.catalog.originals;
+        let resolver = move |asset_id: &str| originals.get(asset_id).cloned();
+        let cache = pm_audio::SourceCache::new(64 << 20, 0);
+        let result = (|| -> Result<pm_mcp::media_tools::MixLoudness> {
+            let graph = pm_audio::MixGraph::build(
+                &published.snapshot.document,
+                &comp_id,
+                &mut pm_eval::Evaluator::new(),
+                &cache,
+                &resolver,
+            )
+            .map_err(failed)?;
+            let master_gain = graph.master;
+            let first = (request.start * f64::from(RATE)).round().max(0.0) as i64;
+            let end = (request.end * f64::from(RATE))
+                .round()
+                .max(first as f64) as i64;
+            if end <= first || (graph.voices.is_empty() && graph.problems.is_empty()) {
+                return Ok(pm_mcp::media_tools::MixLoudness {
+                    integrated_lufs: None,
+                    loudness_range_lu: None,
+                    true_peak_db: None,
+                    sample_peak_db: None,
+                    clipping: false,
+                    master_gain,
+                    errors: vec![],
+                });
+            }
+            let mut errors: Vec<(String, String)> = graph
+                .problems
+                .iter()
+                .map(|(voice, _, message)| (voice.clone(), message.clone()))
+                .collect();
+            let mut mixer = pm_audio::Mixer::new(
+                pm_audio::MixFormat::stereo(RATE),
+                published.snapshot.document.clone(),
+                Arc::new(graph),
+                pm_eval::Evaluator::new(),
+                cache.clone(),
+            );
+            let measured = pm_audio::loudness::measure_mix(&mut mixer, first, end).map_err(failed)?;
+            errors.extend(measured.errors);
+            Ok(pm_mcp::media_tools::MixLoudness {
+                integrated_lufs: measured.integrated_lufs,
+                loudness_range_lu: measured.loudness_range_lu,
+                true_peak_db: measured.true_peak_db,
+                sample_peak_db: measured.sample_peak_db,
+                clipping: measured.clipping,
+                master_gain,
+                errors,
+            })
+        })();
+        cache.shutdown();
+        result
     }
 }
 
@@ -3366,7 +3558,7 @@ mod relink_tests {
                 project_id: "p".into(),
                 document_id: published.snapshot.doc_id,
                 revision: published.snapshot.revision,
-                project: project.clone(),
+                project: Arc::new(project.clone()),
             },
             asset: Some(project["assets"]["a"].clone()),
             layer: Some(project["layers"][0].clone()),
@@ -3549,7 +3741,7 @@ mod relink_tests {
                     project_id: "p".into(),
                     document_id: published.snapshot.doc_id,
                     revision: published.revision(),
-                    project,
+                    project: Arc::new(project),
                 },
                 arguments: json!({}),
                 asset: Some(json!({"id": id})),
@@ -3619,7 +3811,7 @@ mod relink_tests {
                     project_id: "p".into(),
                     document_id: published.snapshot.doc_id,
                     revision: published.revision(),
-                    project,
+                    project: Arc::new(project),
                 },
                 path: path.to_owned(),
                 folder: None,
@@ -3721,7 +3913,7 @@ mod relink_tests {
                         project_id: "p".into(),
                         document_id: published.snapshot.doc_id,
                         revision: published.revision(),
-                        project,
+                        project: Arc::new(project),
                     },
                     path: path.to_owned(),
                     folder: None,

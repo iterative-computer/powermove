@@ -235,8 +235,21 @@ fn project_state_with_document(
         .ok_or_else(|| Error::invalid("Missing layers"))?;
     let index_only = a["indexOnly"] == true;
     let offset = count(a, "layerOffset", 0);
-    let limit = count(a, "layerLimit", if index_only { 100 } else { 12 })
-        .clamp(1, if index_only { 200 } else { 50 });
+    let layer_ids: Option<Vec<&str>> = a["layerIds"]
+        .as_array()
+        .map(|arr| arr.iter().filter_map(Value::as_str).collect());
+    let limit = count(
+        a,
+        "layerLimit",
+        if let Some(ids) = &layer_ids {
+            ids.len().max(1)
+        } else if index_only {
+            100
+        } else {
+            12
+        },
+    )
+    .clamp(1, if index_only || layer_ids.is_some() { 200 } else { 50 });
     let search = a["layerSearch"]
         .as_str()
         .unwrap_or("")
@@ -247,6 +260,11 @@ fn project_state_with_document(
         .enumerate()
         .filter(|(_, l)| {
             (a.get("layerId").is_none() || a["layerId"] == l["id"])
+                && layer_ids.as_ref().is_none_or(|ids| {
+                    l["id"]
+                        .as_str()
+                        .is_some_and(|id| ids.contains(&id))
+                })
                 && (search.is_empty()
                     || l["name"]
                         .as_str()
@@ -267,6 +285,13 @@ fn project_state_with_document(
     let mut page = vec![];
     for (index, l) in matching.iter().skip(offset).take(limit) {
         let mut item = json!({"index":index,"id":l["id"],"name":l["name"],"type":l["type"],"from":l["from"],"duration":l["dur"],"visible":l["on"],"locked":l["lock"],"parent":l["parent"],"group":l["group"].as_str(),"blend":l["blend"],"motionBlur":l["mblur"],"color":l["color"]});
+        // Its transitions, so an agent can see what set_transition made
+        // (type, dur, pairing); they were nowhere in the state (w188).
+        for (edge, key) in [("in", "transitionIn"), ("out", "transitionOut")] {
+            if l[key].is_object() {
+                item["transitions"][edge] = l[key].clone();
+            }
+        }
         if !index_only {
             let entries = json_value(
                 &queries
@@ -376,7 +401,15 @@ pub fn timeline_data(
         let mut v = json!({"id":l["id"],"index":i,"name":l["name"],"type":l["type"],"from":from,"end":from+dur,"duration":dur,"startFrame":(from*fps).round(),"endFrame":((from+dur)*fps).round(),"group":l["group"].as_str(),"parent":l["parent"].as_str(),"locked":l["lock"]==true,"protected":l["locked_intent"].as_object().map(|o|o.iter().filter(|(_,v)|!v.is_null()&&v!=&&json!(false)).map(|(k,_)|k.clone()).collect::<Vec<_>>()).unwrap_or_default(),"visible":visible,"solo":l["solo"]==true,"shy":l["shy"]==true,"color":l["color"]});
         if l["type"] == "video" || l["type"] == "audio" {
             let eval = |key: &str, default: f64, mirror: &mut DocumentStore| -> Result<f64> {
-                if l["d"][key].is_object() {
+                let channel = &l["d"][key];
+                let animated = channel["kf"].as_array().is_some_and(|k| !k.is_empty())
+                    || channel["expr"].as_str().is_some_and(|e| !e.is_empty());
+                // A still channel is its value (cut pieces keep their source
+                // offset there); only an animated one is evaluated.
+                if channel.is_object() && !animated {
+                    return Ok(channel["v"].as_f64().unwrap_or(default));
+                }
+                if channel.is_object() {
                     let value = json_value(
                         &mirror
                             .queries()

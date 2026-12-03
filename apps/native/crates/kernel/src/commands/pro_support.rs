@@ -88,13 +88,7 @@ impl Clip {
     pub fn editable(cx: &Cx<'_>, id: &str) -> Result<Self, CommandError> {
         let clip = Self::read(cx, id)?;
         cx.check_lock(&cx.find(id)?, id)?;
-        if cx.origin().is_generated()
-            && clip
-                .value
-                .get("locked_intent")
-                .and_then(Value::as_object)
-                .is_some_and(|m| m.values().any(Value::is_truthy))
-        {
+        if cx.origin().is_generated() && super::properties::timing_locked(&clip.value) {
             return Err(invalid("The clip contains protected hand edits."));
         }
         Ok(clip)

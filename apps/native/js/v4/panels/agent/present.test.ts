@@ -10,6 +10,7 @@ import {
   modelDisplayName,
   slashCopy,
   workDuration,
+  workSummary,
   threadName,
   nestedThreads,
   threadPath,
@@ -93,10 +94,15 @@ test("consecutive calls share one group; prose and questions break it", () => {
   expect(group.label).toBe("2 tool calls");
   expect(group.status).toBe("partial");
   expect(group.meta).toBe("1 failed · 2s");
-  expect(group.summary).toBe("Inspected the project and ran commands");
+  expect(group.summary).toBe("Inspected the project · ran 1 command");
   const edits = rows[3]!;
   if (edits.kind !== "tools") throw new Error("edits");
-  expect(edits.files).toEqual(["b.ts", "c.ts"]);
+  expect(edits.summary).toBe("Edited 2 files");
+  // Each row: the harness's verb in the tense of where it is, and its target.
+  expect(group.details.map((d) => [d.verb, d.target])).toEqual([
+    ["Inspected the project", ""],
+    ["Ran", "ls"],
+  ]);
 });
 test("a finished turn folds its work; the running turn stays open under its timer", () => {
   const trace = { id: "t", durationMs: 150_000, steering: false };
@@ -279,4 +285,105 @@ test("model ids read as names, never with a pm/ or provider prefix", () => {
   expect(modelDisplayName("llama3")).toBe("llama3");
   const error = presentError("model pm/anthropic/claude-opus-5-5 is not available on your plan");
   expect(error.message.includes("pm/")).toBe(false);
+});
+test("a stopped turn folds whole behind “Stopped after”", () => {
+  const trace = { id: "t", durationMs: 8_000, steering: false, stopped: true };
+  const rows = [
+    step("history:u", { role: "user", text: "Go" }),
+    step("history:t/step-0:c", { kind: "tool", toolName: "bash", label: "Run", detail: "ls", status: "done" }, trace),
+  ];
+  const list = entries(withRows(rows).snapshot);
+  expect(list.map((e) => e.kind)).toEqual(["message", "work"]);
+  const work = list[1]!;
+  if (work.kind !== "work") throw new Error("work");
+  expect(work.label).toBe("Stopped after 8s");
+  expect(work.summary).toBe("Ran 1 command");
+  // An error after it (a later send that failed) doesn't unsay the stop.
+  const after = entries(
+    withRows([...rows, step("history:e", { role: "assistant", error: true, text: "Overloaded" })]).snapshot,
+  );
+  expect(after.find((e) => e.kind === "work")).toMatchObject({ label: "Stopped after 8s" });
+});
+test("folded, a turn keeps the person's steers in view, in order", () => {
+  const trace = (id: string) => ({ id, durationMs: 9_000, steering: id !== "t3" });
+  const rows = [
+    step("history:u", { role: "user", text: "Go" }),
+    step("history:t1/step-0:c", { kind: "tool", toolName: "bash", label: "Run", detail: "ls", status: "done" }, trace("t1")),
+    step("history:s1", { role: "user", text: "Keep the logo still", steering: true }),
+    step("history:t2/step-0:c", { kind: "tool", toolName: "bash", label: "Run", detail: "rg", status: "done" }, trace("t2")),
+    step("history:s2", { role: "user", text: "Then export a draft", steering: true }),
+    step("history:t3/step-0:c", { kind: "tool", toolName: "bash", label: "Run", detail: "bun test", status: "done" }, trace("t3")),
+    step("history:t3/step-1:a", { kind: "text", text: "Done." }, trace("t3")),
+  ];
+  const list = entries(withRows(rows).snapshot);
+  const work = list.find((e) => e.kind === "work");
+  if (work?.kind !== "work") throw new Error("work");
+  expect(work.said.map((m) => m.value.text)).toEqual(["Keep the logo still", "Then export a draft"]);
+  expect(work.summary).toBe("Ran 3 commands");
+});
+
+test("composition edits read as layers and the composition, never files (PM-763)", () => {
+  const tool = (toolName: string, output?: unknown, detail = "") => ({
+    kind: "tool",
+    toolName,
+    label: "Edit",
+    detail,
+    status: "done",
+    ...(output === undefined ? {} : { output: JSON.stringify(output) }),
+  });
+  // An Aero turn: its calls are relabeled as the Powermove tools they ran.
+  expect(
+    workSummary([
+      tool("apply_commands", { changedLayerIds: ["a", "b"], newIds: [] }),
+      tool("apply_commands", { changedLayerIds: ["b"], newIds: ["c"] }),
+      tool("transcribe_media"),
+      tool("export_video"),
+    ]),
+  ).toBe("Edited 3 layers · transcribed speech · exported a video");
+  expect(workSummary([tool("mcp__powermove__apply_commands", "not json")])).toBe(
+    "Edited the composition",
+  );
+  expect(workSummary([tool("apply_commands", { changedLayerIds: ["a"], newIds: [] })])).toBe(
+    "Edited 1 layer",
+  );
+  // A harness's file edit is still a file edit.
+  expect(workSummary([tool("Edit", undefined, "src/a.ts")])).toBe("Edited 1 file");
+});
+
+test("Aero's ops read as a person would say them, failed or not (w187)", () => {
+  // As the Aero host traces them: the op's name, its generic label, and the
+  // label the host words itself where the name can't (the previewed effect).
+  const tool = (toolName: string, label: string, status = "done") => ({
+    kind: "tool",
+    toolName,
+    label,
+    status,
+  });
+  const rows = activity([
+    step("c1", tool("render_effect_lab", "Previewed the Color Wheels effect", "error")),
+    step("c2", tool("read_docs", "Read docs")),
+    step("c3", tool("get_timeline", "Get timeline")),
+    step("c4", tool("apply_commands", "Apply commands")),
+    step("c5", tool("list_extensions", "List extensions")),
+    step("c6", tool("list_effects", "List effects")),
+    step("c7", tool("read_extension_files", "Read extension files")),
+  ]);
+  const group = rows[0]!;
+  if (group.kind !== "tools") throw new Error("group");
+  expect(group.details.map((d) => d.verb)).toEqual([
+    "Previewed the Color Wheels effect",
+    "Read the docs",
+    "Read the timeline",
+    "Edited the composition",
+    "Listed extensions",
+    "Listed effects",
+    "Read extension files",
+  ]);
+  expect(group.summary).toBe(
+    "Previewed an effect · read the docs · read the timeline · edited the composition · listed extensions · listed effects · read extension files",
+  );
+  // A lone failed preview never reads as generated images.
+  expect(workSummary([tool("render_effect_lab", "Render effect lab", "error")])).toBe(
+    "Previewed an effect · 1 failed",
+  );
 });

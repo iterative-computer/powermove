@@ -190,6 +190,13 @@ pub(crate) fn models(status: &Value) -> Vec<Value> {
             if let Some(p) = m["progress"].as_f64() {
                 row["progress"] = json!(p);
             }
+            // Another app has it: Download clones that copy instead.
+            if state == "available"
+                && let Some(app) = m["foundIn"].as_str()
+            {
+                row["foundIn"] = json!(app);
+                row["size"] = json!(format!("{detail} · Already in {app}"));
+            }
             if state == "error" {
                 row["error"] = json!(
                     m["error"]
@@ -271,6 +278,15 @@ mod tests {
         assert_eq!(rows[1]["size"], "109 MB of 218 MB");
         assert_eq!(rows[1]["progress"], 0.5);
         assert_eq!(rows[2]["error"], "Network down");
+        // A model another app has says so, and only while it is available.
+        let found = json!({"models":[
+            {"id":"d","name":"D","size":731_000_000u64,"languages":"en","state":"absent","foundIn":"Handy","wordTimestamps":true},
+            {"id":"e","name":"E","size":731_000_000u64,"languages":"en","state":"error","error":"x","foundIn":"Hex","wordTimestamps":true}
+        ]});
+        let found = models(&found);
+        assert_eq!(found[0]["foundIn"], "Handy");
+        assert_eq!(found[0]["size"], "731 MB · English only · Already in Handy");
+        assert!(found[1]["foundIn"].is_null());
         assert_eq!(
             facts(&status["models"][2]),
             "1.8 GB · Many languages · Text only, no timings"

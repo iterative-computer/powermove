@@ -106,6 +106,9 @@ export interface Row {
   error?: string;
   action?: string;
   actionLabel?: string;
+  /** A download under way beside its action (a runtime's first download):
+   *  0–1, or null while the total is unknown or it verifies and installs. */
+  progress?: number | null;
   profileKey?: string;
   // Native Bindings leases are supplied by the host, never invented by a panel.
   binding?: string;
@@ -120,7 +123,9 @@ const choices = (values: (string | [Json, string])[]): Option[] =>
   values.map((v) =>
     typeof v === "string" ? { v, label: v } : { v: v[0], label: v[1] },
   );
-export function generalRows(multiWindow: boolean): Row[] {
+/** Settings › General's rows. `updates`: this app updates itself (a release
+ *  with Sparkle; never Powermove Preview or a development build). */
+export function generalRows(multiWindow: boolean, updates = false): Row[] {
   return [
     {
       id: "appearance",
@@ -212,6 +217,21 @@ export function generalRows(multiWindow: boolean): Row[] {
             value: true,
             profileKey: "restoreWindows",
             detail: "Open only the project you were last working on.",
+          },
+        ]
+      : []),
+    ...(updates
+      ? [
+          {
+            id: "auto-update",
+            section: "general" as const,
+            group: "Updates",
+            label: "Download Updates Automatically",
+            control: "switch" as const,
+            value: true,
+            profileKey: "autoDownloadUpdates",
+            detail:
+              "New versions download in the background and install when you quit.",
           },
         ]
       : []),

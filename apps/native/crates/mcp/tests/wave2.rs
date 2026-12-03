@@ -201,6 +201,13 @@ fn video_every_operation_matches_tagged_body_and_rolls_back() {
             for key in ["dofBlur", "dofFocus"] {
                 inserted["p"][key] = json!({"v": 0, "kf": [], "expr": null});
             }
+            // A placed video is fitted: its box is the frame, the picture
+            // contained in it (w188: 4K in 1080p was a 2× crop).
+            if inserted["type"] == "video" {
+                inserted["d"]["w"] = before["w"].clone();
+                inserted["d"]["h"] = before["h"].clone();
+                inserted["d"]["fit"] = json!("contain");
+            }
         }
         let mut s = f.session();
         let result = ok(s.call("edit_video", args.clone()));
@@ -256,7 +263,9 @@ fn video_rejects_unsafe_edits_without_partial_work() {
         json!({"operation":"trim","layerId":"clip","start":0,"end":8}),
         json!({"operation":"speed","layerId":"clip","speed":2}),
         json!({"operation":"slip","layerId":"clip","sourceIn":29}),
-        json!({"operation":"audio","layerId":"clip","gain":1}),
+        // A fade on a clip's own sound still needs separated audio; its
+        // gain is set in place (w188, cut.rs).
+        json!({"operation":"audio","layerId":"clip","fadeIn":1}),
         json!({"operation":"insert","assetId":"a","from":19,"duration":2}),
     ] {
         let before = f.read();
@@ -599,7 +608,7 @@ fn media_engine_boundaries_match_all_four_tagged_tool_bodies() {
     for r in engine.calls.lock().unwrap().iter() {
         assert_eq!(r.snapshot.project_id, f.id);
         assert_eq!(r.snapshot.revision, before["revision"]);
-        assert_eq!(r.snapshot.project, before);
+        assert_eq!(*r.snapshot.project, before);
     }
 }
 #[test]
@@ -691,7 +700,7 @@ fn export_child_defaults_formats_no_clobber_errors_and_caption_text() {
     assert_eq!(result["fps"], before["fps"]);
     let calls = child.requests.lock().unwrap();
     let r = &calls[0];
-    assert_eq!(r.snapshot.project, before);
+    assert_eq!(*r.snapshot.project, before);
     assert_eq!(r.options.format, "mp4");
     assert_eq!(r.options.range, "all");
     assert!(r.options.audio && r.options.motion_blur && !r.options.alpha);

@@ -178,17 +178,31 @@ pub fn segment_words(
                 || sentence_end(&last.text) && display_length(&text_of(&current)) >= 12
             {
                 groups.push(std::mem::take(&mut current));
-            } else if length > capacity || duration > options.max_duration {
-                let half = current.len().div_ceil(2);
-                let clause = (half..current.len())
-                    .rev()
-                    .find(|&i| clause_end(&current[i].text));
-                match clause {
-                    Some(i) if i < current.len() - 1 => {
+            } else if (length > capacity || duration > options.max_duration)
+                && !(sentence_end(&word.text)
+                    && length <= capacity + capacity / 8
+                    && duration <= options.max_duration + 1.5)
+            {
+                // A word that ends the sentence may overfill the cue a little
+                // rather than leave "Station." to open the next sentence's
+                // cue. Otherwise break at the sentence or clause mark that
+                // leaves the most even halves (at least 12 characters each),
+                // so neither half is an orphaned tail.
+                let total = display_length(&text_of(&current));
+                let split = (0..current.len() - 1)
+                    .filter(|&i| sentence_end(&current[i].text) || clause_end(&current[i].text))
+                    .map(|i| {
+                        let left = display_length(&text_of(&current[..=i]));
+                        (i, left.min(total.saturating_sub(left)))
+                    })
+                    .filter(|&(_, shorter)| shorter >= 12)
+                    .max_by_key(|&(_, shorter)| shorter);
+                match split {
+                    Some((i, _)) => {
                         let rest = current.split_off(i + 1);
                         groups.push(std::mem::replace(&mut current, rest));
                     }
-                    _ => groups.push(std::mem::take(&mut current)),
+                    None => groups.push(std::mem::take(&mut current)),
                 }
             }
         }
@@ -307,5 +321,38 @@ mod tests {
         let cues = segment_words(&words, options, &mut ids());
         assert_eq!(cues[0].text, "one two three four five six,");
         assert!(cues.iter().all(|c| display_length(&c.text) <= 40));
+    }
+    /// What w188's interview captions got wrong: a cue broke inside "the
+    /// International Space Station.", and the orphaned "Station." opened the
+    /// next sentence's cue. Cues now end where sentences do.
+    #[test]
+    fn a_sentence_tail_is_never_orphaned_into_the_next_sentence() {
+        let text = "I have you loud and clear, and welcome aboard the International Space Station. \
+            First, I just want to thank you for taking the time to chat with us today.";
+        let words: Vec<_> = text
+            .split_whitespace()
+            .enumerate()
+            .map(|(i, t)| w(t, 16. + i as f64 * 0.32, 16. + i as f64 * 0.32 + 0.28))
+            .collect();
+        let cues = segment_words(&words, SegmentOptions::default(), &mut ids());
+        let texts: Vec<_> = cues.iter().map(|c| c.text.as_str()).collect();
+        for cue in &texts {
+            let first = cue.split_whitespace().next().unwrap();
+            assert!(
+                !sentence_end(first),
+                "a cue opens with a sentence tail: {texts:?}"
+            );
+            assert!(display_length(cue) <= 84 + 84 / 8, "{texts:?}");
+        }
+        assert!(
+            texts
+                .iter()
+                .any(|t| t.ends_with("International Space Station.")),
+            "{texts:?}"
+        );
+        assert!(
+            texts.last().unwrap().ends_with("chat with us today."),
+            "{texts:?}"
+        );
     }
 }

@@ -114,7 +114,7 @@ fn background_export_allows_another_call_on_the_same_connection() {
         let submitted = session.dispatch("export_video", &json!({"background":true}));
         if submitted
             .as_ref()
-            .is_err_and(|e| e.message == "Unknown arguments.background")
+            .is_err_and(|e| e.message.starts_with("Unknown arguments.background"))
         {
             // Exercise the old path on the baseline, which rejects the opt-in.
             let _ = session.dispatch("export_video", &json!({}));

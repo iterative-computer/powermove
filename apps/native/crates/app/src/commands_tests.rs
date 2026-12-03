@@ -769,6 +769,40 @@ fn timeline_tools_menu_and_shortcuts_switch_tools_in_both_modes(cx: &mut TestApp
     }
 }
 
+/// The timeline's tool changes at once however it changes (C and V,
+/// Timeline ▸ Tools, Escape), before the model behind the timeline is
+/// rebuilt, and the builds that follow keep it.
+#[gpui::test]
+fn the_tool_changes_at_once_by_key_menu_and_escape(cx: &mut TestAppContext) {
+    use EditTool::{Roll, Selection, Split};
+    use pm_panel_timeline::{EditTool, KeyInput, resolve_key};
+
+    let mut s = stage_project(cx, crate::v4_view_tests::strips_json());
+    s.idle(cx);
+    let active = |s: &Stage| s.surface.read_with(&s.vcx, |t, _| t.edit_tool());
+    press(&mut s, cx, "c");
+    assert_eq!(active(&s), Split, "C, before any rebuild");
+    let v = resolve_key(&KeyInput {
+        key: "v",
+        modifiers: Default::default(),
+        repeat: false,
+        in_field: false,
+    })
+    .unwrap();
+    run(&mut s, cx, v.command, &[]);
+    assert_eq!(active(&s), Selection, "V");
+    let menu = pm_shell::menu::timeline_tools();
+    for (command, tool) in [("timeline.tool:roll", Roll), ("timeline.tool:split", Split)] {
+        let item = menu.iter().find(|i| i.command == command).unwrap();
+        run(&mut s, cx, &item.command, &item.args);
+        assert_eq!(active(&s), tool, "{command}");
+    }
+    assert!(s.surface.update(&mut s.vcx, |t, cx| t.cancel(cx)));
+    assert_eq!(active(&s), Selection, "Escape");
+    s.idle(cx);
+    assert_eq!(active(&s), Selection, "the builds that follow keep it");
+}
+
 /// Option-Command-H (After Effects) holds the selected keyframes and lets
 /// them go again.
 #[gpui::test]

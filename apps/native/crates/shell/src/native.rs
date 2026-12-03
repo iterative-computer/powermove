@@ -4215,6 +4215,8 @@ pub struct AgentStatus {
     pub attention: bool,
     pub unread: bool,
     pub failed: bool,
+    /// The run in view's last turn was stopped by the person.
+    pub stopped: bool,
     /// `m:ss` of the run in view, for the tooltip.
     pub elapsed: Option<String>,
     pub background: usize,
@@ -4234,6 +4236,8 @@ impl AgentStatus {
             "Agent needs your answer".into()
         } else if self.failed {
             "Agent run failed".into()
+        } else if self.stopped && !self.working {
+            "Agent run stopped".into()
         } else if self.unread {
             "Agent finished · unread reply".into()
         } else if self.working {
@@ -13025,12 +13029,13 @@ pub fn install_menus() {
 /// process's — in the menu bar. Must run before NSApplication finishes launching.
 pub fn install_identity() {
     use objc2_foundation::{NSBundle, NSProcessInfo};
-    NSProcessInfo::processInfo().setProcessName(&NSString::from_str("Powermove"));
+    let name = crate::menu::app_name();
+    NSProcessInfo::processInfo().setProcessName(&NSString::from_str(name));
     let bundle = NSBundle::mainBundle();
     if let Some(info) = bundle.infoDictionary() {
         let key = NSString::from_str("CFBundleName");
         let named = info.objectForKey(&key).is_some_and(|v| {
-            unsafe { Retained::cast_unchecked::<NSString>(v) }.to_string() == "Powermove"
+            unsafe { Retained::cast_unchecked::<NSString>(v) }.to_string() == name
         });
         // The bundle dictionary is mutable in practice (unbundled executables get
         // a synthesised one); only touch it when it really is.
@@ -13040,7 +13045,7 @@ pub fn install_identity() {
         if !named && mutable {
             unsafe {
                 let _: () =
-                    msg_send![&*info, setObject: &*NSString::from_str("Powermove"), forKey: &*key];
+                    msg_send![&*info, setObject: &*NSString::from_str(name), forKey: &*key];
             }
         }
     }
@@ -13278,7 +13283,13 @@ pub mod viewer_slot {
             objc2_quartz_core::CATransaction::begin();
             objc2_quartz_core::CATransaction::setDisableActions(true);
             let _: () = msg_send![view, setLayer: &*root];
-            let _: () = msg_send![&*root, addSublayer: foreign_types::ForeignTypeRef::as_ptr(content) as *mut AnyObject];
+            // The picture was the slot's layer until now and may carry its
+            // rounded corners (`round`): the root clips the slot from here
+            // on, so the picture keeps every pixel of its own corners.
+            let picture = foreign_types::ForeignTypeRef::as_ptr(content) as *mut AnyObject;
+            let _: () = msg_send![picture, setCornerRadius: 0f64];
+            let _: () = msg_send![picture, setMasksToBounds: false];
+            let _: () = msg_send![&*root, addSublayer: picture];
             objc2_quartz_core::CATransaction::commit();
         }
     }

@@ -280,7 +280,18 @@ pub fn chord_for(command: &str) -> Option<String> {
         .find(|i| i.command == command && i.args.is_empty() && !i.chord.is_empty())
         .map(|i| i.chord)
 }
+/// The app's name in its menu (Powermove, or Powermove Preview) and whether
+/// it takes updates; the app sets it once, before the menu bar is built.
+static APP: std::sync::OnceLock<(&'static str, bool)> = std::sync::OnceLock::new();
+pub fn set_app(name: &'static str, updates: bool) {
+    let _ = APP.set((name, updates));
+}
+/// The app's name (Powermove, or Powermove Preview).
+pub fn app_name() -> &'static str {
+    APP.get().map_or("Powermove", |(name, _)| name)
+}
 pub fn menus() -> Vec<(&'static str, Vec<Item>)> {
+    let (app, updates) = APP.get().copied().unwrap_or(("Powermove", true));
     let eq = equivalents();
     // The menu bar matches these keys itself: the person's key, once they
     // record one (or none, once they remove it), else the item's own.
@@ -303,17 +314,21 @@ pub fn menus() -> Vec<(&'static str, Vec<Item>)> {
     let k = Item::command;
     vec![
         (
-            "Powermove",
-            vec![
-                Item::role("About Powermove", "orderFrontStandardAboutPanel:", ""),
+            app,
+            [
+                Item::role(&format!("About {app}"), "orderFrontStandardAboutPanel:", ""),
                 Item::command("Check for Updates…", "checkForUpdates", ""),
                 Item::command("What’s New…", "whatsNew", ""),
+            ]
+            .into_iter()
+            .filter(|i| updates || i.command != "checkForUpdates")
+            .chain([
                 sep(),
                 m("settings"),
                 sep(),
                 Item::role("Services", "services", ""),
                 sep(),
-                Item::role("Hide Powermove", "hide:", "Command+H"),
+                Item::role(&format!("Hide {app}"), "hide:", "Command+H"),
                 Item::role("Hide Others", "hideOtherApplications:", "Command+Alt+H"),
                 Item::role("Show All", "unhideAllApplications:", ""),
                 sep(),
@@ -322,8 +337,9 @@ pub fn menus() -> Vec<(&'static str, Vec<Item>)> {
                 // question) up (PM-464). The app's quit delegate answers this
                 // action at the end of the responder chain and hands it to the
                 // quit coordinator, which says what holds the quit.
-                Item::role("Quit Powermove", QUIT_ACTION, "Command+Q"),
-            ],
+                Item::role(&format!("Quit {app}"), QUIT_ACTION, "Command+Q"),
+            ])
+            .collect(),
         ),
         (
             "File",

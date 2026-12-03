@@ -12,7 +12,7 @@ pub struct FrozenProject {
     pub project_id: String,
     pub document_id: u64,
     pub revision: u64,
-    pub project: Value,
+    pub project: Arc<Value>,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MediaOperation {
@@ -246,6 +246,17 @@ pub trait Speech: Send + Sync {
     /// transcribes, then `{status:"done", command}` with the `add_captions`
     /// command the session applies in its own transaction.
     fn captions(&self, snapshot: &FrozenProject, args: &Value, owner: u32) -> Result<Value>;
+    /// The word spans (composition seconds) of a finished transcript of what
+    /// layer `layer` of `composition` (None: the open one) plays now, so a
+    /// cut keeps off them; None when none is ready.
+    fn words(
+        &self,
+        _snapshot: &FrozenProject,
+        _composition: Option<&str>,
+        _layer: &str,
+    ) -> Option<Vec<(f64, f64)>> {
+        None
+    }
 }
 /// Reads the durable agent thread archive, whose format the app owns.
 pub trait ThreadArchive: Send + Sync {
@@ -292,11 +303,27 @@ impl ExportChild for NativeExportChild {
 impl Automation {
     pub fn freeze(&self, id: &str) -> Result<FrozenProject> {
         let view = self.view(id)?;
+        let key = (
+            id.to_owned(),
+            view.document,
+            view.revision,
+            self.composition.clone(),
+        );
+        if let Some(cached) = self.cached_frozen(&key) {
+            return Ok(FrozenProject {
+                project_id: key.0,
+                document_id: key.1,
+                revision: key.2,
+                project: cached,
+            });
+        }
+        let project = Arc::new(crate::automation::document_json(&view.snapshot)?);
+        self.store_frozen(key.clone(), project.clone());
         Ok(FrozenProject {
-            project_id: id.into(),
-            document_id: view.document,
-            revision: view.revision,
-            project: crate::automation::document_json(&view.snapshot)?,
+            project_id: key.0,
+            document_id: key.1,
+            revision: key.2,
+            project,
         })
     }
     pub fn render(&self, id: &str, args: &Value) -> Result<ToolOutput> {
@@ -414,10 +441,30 @@ impl Automation {
         operation: MediaOperation,
         args: &Value,
     ) -> Result<ToolOutput> {
+        let (snapshot, job) = self.media_job(id, operation, args)?;
+        let result = job()?;
+        self.check_frozen(&snapshot)?;
+        Ok(result)
+    }
+    /// A media tool's work, checked and prepared against a frozen project,
+    /// to run without the host (a script's parallel read). It reads the
+    /// project as it was when it started.
+    #[allow(clippy::type_complexity)]
+    pub fn media_job(
+        &self,
+        id: &str,
+        operation: MediaOperation,
+        args: &Value,
+    ) -> Result<(
+        FrozenProject,
+        Box<dyn FnOnce() -> Result<ToolOutput> + Send>,
+    )> {
         let snapshot = self.freeze(id)?;
         let p = &snapshot.project;
-        let composition =
-            operation == MediaOperation::ContactSheet && args["target"] == "composition";
+        let composition = matches!(
+            operation,
+            MediaOperation::ContactSheet | MediaOperation::Waveform
+        ) && args["target"] == "composition";
         let (asset, layer) = if composition {
             (None, None)
         } else {
@@ -465,18 +512,18 @@ impl Automation {
                 operation.tool()
             ))
         })?;
-        let result = crate::media_tools::run(
-            engine.as_ref(),
-            &MediaRequest {
-                operation,
-                snapshot: snapshot.clone(),
-                arguments: args.clone(),
-                asset,
-                layer,
-            },
-        )?;
-        self.check_frozen(&snapshot)?;
-        Ok(result)
+        let engine = engine.clone();
+        let request = MediaRequest {
+            operation,
+            snapshot: snapshot.clone(),
+            arguments: args.clone(),
+            asset,
+            layer,
+        };
+        Ok((
+            snapshot,
+            Box::new(move || crate::media_tools::run(engine.as_ref(), &request)),
+        ))
     }
     pub fn export_video(&self, id: &str, args: &Value) -> Result<Value> {
         run_video(self.export_child.as_ref(), &self.video_request(id, args)?)

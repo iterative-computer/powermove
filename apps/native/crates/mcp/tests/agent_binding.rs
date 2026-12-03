@@ -198,10 +198,11 @@ fn an_app_session_that_opens_a_project_can_edit_it_at_once() {
 #[test]
 fn the_app_session_reply_says_how_to_get_a_project() {
     let (_root, _host, _session, started) = app_session();
-    let instructions = started["instructions"].as_str().unwrap();
+    assert_eq!(started["instructions"], pm_agents::AGENT_INSTRUCTIONS);
+    let instructions = started["situation"].as_str().unwrap();
     assert!(
         instructions.contains(
-            "No project is open. Call create_project (or open_project), then you can add layers and use render_frames."
+            "No project is open. Call create_project (or open_project), then edit with run_script and look with render_frames."
         ),
         "{instructions}"
     );

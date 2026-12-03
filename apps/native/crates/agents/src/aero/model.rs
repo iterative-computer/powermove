@@ -378,10 +378,9 @@ fn deliver_live(
             // credential it was sent (P1-6, ABI rule 13).
             let shown: Vec<&str> = all.iter().map(|(_, v)| v.as_str()).collect();
             let safe = safe_failure(code, &failure, &shown);
-            // Aero's backend: the plan can't pay (the contract's 402).
-            if code == 402 {
-                *failed.lock().unwrap() = Some(unpaid_words(&failure).into());
-            }
+            // The turn ends with Powermove's words for the refusal, set
+            // before the core reads it: never its "HTTP 400: {…}" account.
+            *failed.lock().unwrap() = Some(refused_words(code, &failure, &shown));
             return status(remote, fetch, code).and_then(|_| push(remote, fetch, &safe));
         }
         let rest = guard.finish();
@@ -411,6 +410,48 @@ pub(crate) fn unpaid_words(body: &[u8]) -> &'static str {
     }
 }
 
+/// Aero's words for a request Powermove inference refused (any status but
+/// 2xx), in place of the core's raw status line. A refused request's
+/// `reason` code (`invalid_request`'s, such as `image_too_large`) is named
+/// for support when it is a plain identifier.
+pub(crate) fn refused_words(code: u16, body: &[u8], sent: &[&str]) -> String {
+    let value: Value = serde_json::from_slice(body).unwrap_or_default();
+    match (code, value["error"]["code"].as_str()) {
+        (402, _) => unpaid_words(body).into(),
+        (400, Some("unknown_model")) => {
+            "This model isn’t in Powermove’s catalogue anymore. Choose another model for Aero.".into()
+        }
+        (400 | 413, _) => match identifier(&value["error"]["reason"], sent) {
+            Some(reason) => format!(
+                "Powermove couldn’t send this turn to the model (invalid request: {reason}). Try again; if it happens again, start a new thread."
+            ),
+            None => "Powermove couldn’t send this turn to the model. Try again; if it happens again, start a new thread.".into(),
+        },
+        (401 | 403, _) => {
+            "Powermove refused the session. Sign in to Powermove again in Settings › Account.".into()
+        }
+        (429, _) => "Aero is sending requests too quickly. Wait a minute and try again.".into(),
+        (500.., _) => "Powermove inference isn’t available right now. Try again in a moment.".into(),
+        _ => format!("Powermove inference refused the request (HTTP {code}). Try again."),
+    }
+}
+
+/// `value` when it is a plain identifier that repeats none of the request's
+/// header values (a careless server may echo the credential it was sent).
+fn identifier<'a>(value: &'a Value, sent: &[&str]) -> Option<&'a str> {
+    value.as_str().filter(|kind| {
+        !kind.is_empty()
+            && kind.len() <= 48
+            && kind
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"_-.".contains(&b))
+            && !sent.iter().any(|value| {
+                let value = value.trim_start_matches("Bearer ");
+                !value.is_empty() && (value.contains(kind) || kind.contains(value))
+            })
+    })
+}
+
 /// What the core hears of a failed provider response: the status and, when
 /// it is a plain identifier that repeats none of the request's header
 /// values, the provider's error code. Nothing else of its body.
@@ -422,18 +463,7 @@ pub(crate) fn safe_failure(code: u16, body: &[u8], sent: &[&str]) -> Vec<u8> {
         &value["error"],
     ]
     .into_iter()
-    .find_map(Value::as_str)
-    .filter(|kind| {
-        !kind.is_empty()
-            && kind.len() <= 48
-            && kind
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"_-.".contains(&b))
-            && !sent.iter().any(|value| {
-                let value = value.trim_start_matches("Bearer ");
-                !value.is_empty() && (value.contains(kind) || kind.contains(value))
-            })
-    });
+    .find_map(|value| identifier(value, sent));
     let message = match kind {
         Some(kind) => format!("The provider refused the request (HTTP {code}, {kind})."),
         None => format!("The provider refused the request (HTTP {code})."),
@@ -654,11 +684,14 @@ pub(super) fn demo(bytes: &[u8]) -> Reply {
         && let Some(revision) = context["composition"]["revision"].as_u64()
         && let Some(id) = context["layers"][0]["id"].as_str()
     {
+        let script = format!(
+            "await pm.layers.set(pm.ids.layer({}), {{ name: \"Aero demo edit\" }});",
+            json!(id)
+        );
         return Reply::Tool {
-            name: "edit".into(),
-            args: json!({"op":"commands","revision":revision,
-            "args":{"label":"Aero demo edit","commands":[{"type":"set_layer","target":id,
-            "patch":{"name":"Aero demo edit"}}]}}),
+            name: "script".into(),
+            args: json!({"op":"run","revision":revision,
+            "args":{"label":"Aero demo edit","script":script}}),
         };
     }
     Reply::Text("Aero is running on a fake model. Open a project with a layer and choose Project access to try the demo edit.".into())
@@ -784,6 +817,42 @@ pub fn evaluate(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_refused_request_is_told_in_words_with_its_reason_and_never_an_echoed_value() {
+        let sent = ["Bearer secret-token"];
+        assert_eq!(
+            super::refused_words(
+                400,
+                br#"{"error":{"code":"invalid_request","reason":"image_too_large"}}"#,
+                &sent
+            ),
+            "Powermove couldn’t send this turn to the model (invalid request: image_too_large). Try again; if it happens again, start a new thread."
+        );
+        // A reason that is not a plain identifier, or that repeats the
+        // credential, is left out.
+        for body in [
+            &br#"{"error":{"code":"invalid_request","reason":"has spaces"}}"#[..],
+            br#"{"error":{"code":"invalid_request","reason":"secret-token"}}"#,
+            br#"{"error":{"code":"invalid_request"}}"#,
+        ] {
+            assert_eq!(
+                super::refused_words(400, body, &sent),
+                "Powermove couldn’t send this turn to the model. Try again; if it happens again, start a new thread."
+            );
+        }
+        assert!(
+            super::refused_words(400, br#"{"error":{"code":"unknown_model"}}"#, &sent)
+                .contains("Choose another model")
+        );
+        assert!(
+            super::refused_words(402, b"", &sent).starts_with("You’re out of Aerolite credits")
+        );
+        assert!(super::refused_words(503, b"", &sent).contains("isn’t available right now"));
+        for code in [400, 401, 413, 429, 418, 500] {
+            assert!(!super::refused_words(code, b"{}", &sent).contains('{'));
+        }
+    }
+
     #[test]
     fn a_failed_payment_points_to_the_card_and_anything_else_is_spent_credits() {
         assert_eq!(

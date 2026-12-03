@@ -1,6 +1,12 @@
 //! Headless agent services. All runtime and disk work belongs on workers.
 //! OAuth homes are opaque runtime-owned paths, never read or modified here.
+/// The one set of instructions every agent gets, word for word: the MCP
+/// `initialize` reply and start_session (in-app and external clients), the
+/// in-app Claude Code and Codex launch prompts, and Aero's prompt (followed
+/// by its marked addendum, `aero/addendum.md`).
+pub const AGENT_INSTRUCTIONS: &str = include_str!("agent/instructions.md");
 pub mod account;
+pub mod agent_surface;
 pub mod aero;
 pub mod approvals;
 pub mod citations;

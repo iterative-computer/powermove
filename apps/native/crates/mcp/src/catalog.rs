@@ -1,7 +1,7 @@
 //! Owner-pinned main catalog with the two owner-selected Studio 3D contracts.
 //! Tagged data stays available as compatibility evidence.
 use crate::{Error, Result};
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::sync::OnceLock;
 
 pub fn catalog() -> &'static Value {
@@ -74,7 +74,7 @@ pub fn catalog() -> &'static Value {
             if tool["name"] == "apply_commands" {
                 let description = tool["description"].as_str().unwrap();
                 tool["description"] = Value::String(format!(
-                    "{description} Use add_marker only when requested or when a few sparse structural cues would help. edit_vector accepts target, action, pathId, animatorId, time (composition seconds) and patch. Vector actions are {}. Use zero-based contour and segment indices and stable point IDs. Use set_property or replace_keyframes for Path and animator channels.", crate::vector_commands::ACTIONS
+                    "{description} add_composition {{id?, name?, width?, height?, fps?, duration?, background?}} adds an empty composition (the open one's settings fill what is left out); duplicate_composition {{target, id?}} copies one with its layers; neither opens it: pass its id as compositionId to edit or export it. Use add_marker only when requested or when a few sparse structural cues would help. edit_vector accepts target, action, pathId, animatorId, time (composition seconds) and patch. Vector actions are {}. Use zero-based contour and segment indices and stable point IDs. Use set_property or replace_keyframes for Path and animator channels.", crate::vector_commands::ACTIONS
                 ));
             }
             if tool["name"] == "render_frames" {
@@ -91,6 +91,10 @@ pub fn catalog() -> &'static Value {
         }
         transition_fields(&mut value);
         value["commandFields"]["edit_vector"] = serde_json::json!(["type", "target", "action", "pathId", "animatorId", "time", "patch"]);
+        // Several videos in one project: a new or duplicated composition,
+        // which compositionId then targets.
+        value["commandFields"]["add_composition"] = serde_json::json!(["type", "id", "name", "width", "height", "fps", "duration", "background"]);
+        value["commandFields"]["duplicate_composition"] = serde_json::json!(["type", "target", "id"]);
         // Native build tools extend the app subset beside the pinned contract.
         value["app"].as_array_mut().unwrap().extend([
             Value::String("panel_begin".into()),
@@ -168,18 +172,22 @@ pub fn permits(subset: &str, name: &str) -> bool {
         .iter()
         .any(|n| n == name)
 }
-/// Every public tool name.
+/// Every public tool name, run_script included: in-app runs are allowed
+/// these, so they reach scripts as every other agent does.
 pub fn names() -> Vec<String> {
-    tools()
+    let mut names: Vec<String> = tools()
         .iter()
         .chain(native_tools())
         .filter_map(|tool| tool["name"].as_str().map(str::to_owned))
-        .collect()
+        .collect();
+    names.push(crate::script::TOOL.to_owned());
+    names
 }
 /// What an internal Editor run may call: inspection, plus edits that go through
 /// its own session, so the provider's shell and files stay out of reach.
 pub fn composition_names() -> Vec<String> {
     const EDITS: &[&str] = &[
+        crate::script::TOOL,
         "start_session",
         "finish_session",
         "rollback_changes",
@@ -206,8 +214,13 @@ pub fn validate(name: &str, args: &Value) -> Result<()> {
         &spec(name).ok_or_else(|| Error::invalid(format!("Unknown tool: {name}")))?["inputSchema"];
     validate_value(schema, args, "arguments")
 }
+/// Arguments against a tool listing's own schema (one outside the catalog).
+pub fn validate_schema(schema: &Value, args: &Value) -> Result<()> {
+    validate_value(schema, args, "arguments")
+}
 fn validate_value(s: &Value, v: &Value, path: &str) -> Result<()> {
-    let bad = || Error::invalid(format!("Invalid {path}"));
+    // The error says what the schema takes, so the next call can be right.
+    let bad = || Error::invalid(format!("Invalid {path}: expected {}", expected(s)));
     if let Some(variants) = s["oneOf"].as_array()
         && variants
             .iter()
@@ -215,6 +228,14 @@ fn validate_value(s: &Value, v: &Value, path: &str) -> Result<()> {
             .count()
             != 1
     {
+        // An object naming one variant's `type` gets that variant's error.
+        if let Some(kind) = v.get("type").filter(|t| t.is_string())
+            && let Some(variant) = variants
+                .iter()
+                .find(|s| s["properties"]["type"]["enum"] == json!([kind]))
+        {
+            validate_value(variant, v, path)?;
+        }
         return Err(bad());
     }
     let matches = |t: &str| match t {
@@ -244,10 +265,11 @@ fn validate_value(s: &Value, v: &Value, path: &str) -> Result<()> {
     if let Some(o) = v.as_object() {
         if let Some(required) = s["required"].as_array() {
             for k in required {
-                if !o.contains_key(k.as_str().unwrap()) {
+                let k = k.as_str().unwrap();
+                if !o.contains_key(k) {
                     return Err(Error::invalid(format!(
-                        "Missing {path}.{}",
-                        k.as_str().unwrap()
+                        "Missing {path}.{k}: expected {}",
+                        expected(&s["properties"][k])
                     )));
                 }
             }
@@ -256,7 +278,10 @@ fn validate_value(s: &Value, v: &Value, path: &str) -> Result<()> {
             if let Some(child) = s["properties"].get(k) {
                 validate_value(child, value, &format!("{path}.{k}"))?;
             } else if s["additionalProperties"] == false {
-                return Err(Error::invalid(format!("Unknown {path}.{k}")));
+                return Err(Error::invalid(format!(
+                    "Unknown {path}.{k}: expected {}",
+                    expected(s)
+                )));
             }
         }
     }
@@ -296,6 +321,61 @@ fn validate_value(s: &Value, v: &Value, path: &str) -> Result<()> {
         return Err(bad());
     }
     Ok(())
+}
+
+/// A schema in a line: `{type: "solid", color}` for an object (optional
+/// keys end in `?`), `one of …` for variants and enums, else the type and
+/// its bounds.
+fn expected(s: &Value) -> String {
+    if let Some(variants) = s["oneOf"].as_array() {
+        let each = variants.iter().map(expected).collect::<Vec<_>>();
+        return format!("one of {}", each.join(" | "));
+    }
+    if let Some(values) = s["enum"].as_array() {
+        let each = values.iter().map(Value::to_string).collect::<Vec<_>>();
+        return format!("one of {}", each.join(", "));
+    }
+    if let Some(properties) = s["properties"].as_object() {
+        let required = s["required"].as_array().cloned().unwrap_or_default();
+        let fields = properties
+            .iter()
+            .map(|(k, p)| match p["enum"].as_array().map(Vec::as_slice) {
+                Some([only]) => format!("{k}: {only}"),
+                _ if required.contains(&json!(k)) => k.clone(),
+                _ => format!("{k}?"),
+            })
+            .collect::<Vec<_>>();
+        return format!("{{{}}}", fields.join(", "));
+    }
+    let kind = match &s["type"] {
+        Value::String(t) => t.clone(),
+        Value::Array(ts) => ts
+            .iter()
+            .filter_map(Value::as_str)
+            .collect::<Vec<_>>()
+            .join(" or "),
+        _ => "a value".into(),
+    };
+    let mut out = kind;
+    let bound = |a: &str, b: &str| match (s[a].as_f64(), s[b].as_f64()) {
+        (Some(lo), Some(hi)) => Some(format!("{lo} to {hi}")),
+        (Some(lo), None) => Some(format!("at least {lo}")),
+        (None, Some(hi)) => Some(format!("at most {hi}")),
+        (None, None) => None,
+    };
+    if let Some(range) = bound("minimum", "maximum") {
+        out += &format!(" from {range}");
+    }
+    if let Some(range) = bound("minLength", "maxLength") {
+        out += &format!(" of {range} characters");
+    }
+    if let Some(range) = bound("minItems", "maxItems") {
+        out += &format!(" with {range} items");
+    }
+    if let Some(pattern) = s["pattern"].as_str() {
+        out += &format!(" matching {pattern}");
+    }
+    out
 }
 
 /// Tools with concrete bodies/adapters. HOST_BACKED tools need an injected
@@ -481,6 +561,10 @@ pub const COMPOSITION_TOOLS: &[&str] = &[
     "export_video",
     "generate_captions",
     "import_media_to_timeline",
+    "media_waveform",
+    "transcribe_media",
+    "sample_media_frames",
+    "media_contact_sheet",
 ];
 #[cfg(test)]
 mod panel_build_tools_tests {
@@ -512,6 +596,26 @@ mod panel_build_tools_tests {
                 &json!({"build_id":"build", "event":"commit", "row":-1})
             )
             .is_err()
+        );
+    }
+
+    /// A missing argument says what it takes (w188: create_project without
+    /// a name answered only "Missing arguments.name"; open_project's
+    /// recovery sent as a bare string named no shape).
+    #[test]
+    fn a_missing_or_wrong_argument_says_what_it_takes() {
+        let message = |tool: &str, args: Value| validate(tool, &args).unwrap_err().message;
+        assert_eq!(
+            message("create_project", json!({})),
+            "Missing arguments.name: expected string of 1 to 120 characters"
+        );
+        let recovery = message(
+            "open_project",
+            json!({"projectId":"P1","recovery":"recover"}),
+        );
+        assert!(
+            recovery.starts_with("Invalid arguments.recovery: expected {ticket, decision}"),
+            "{recovery}"
         );
     }
 }

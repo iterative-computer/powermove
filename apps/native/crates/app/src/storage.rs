@@ -536,6 +536,8 @@ pub(crate) struct StorageIo {
     pub(crate) generated: Option<u64>,
     pub(crate) electron: Option<std::path::PathBuf>,
     pub(crate) cache_limit: u64,
+    /// Powermove Preview's profile: its copy from the main app.
+    pub(crate) preview: Option<std::path::PathBuf>,
 }
 impl StorageIo {
     pub(crate) fn resolve(self) -> Value {
@@ -543,7 +545,11 @@ impl StorageIo {
             .electron
             .as_deref()
             .is_some_and(pm_kernel::locks::older_electron_running);
-        json!({"rows": rows(self.generated, running, self.cache_limit)})
+        let mut rows = rows(self.generated, running, self.cache_limit);
+        if let Some(profile) = &self.preview {
+            rows.push(crate::preview::storage_row(profile));
+        }
+        json!({"rows": rows})
     }
 }
 impl crate::session::Controller {
@@ -581,6 +587,9 @@ impl crate::session::Controller {
                 .map(|u| u.proxies + u.optimized + u.renders),
             electron: self.electron.clone(),
             cache_limit: self.pro_media.preferences().cache_limit(),
+            preview: pm_first_launch::preview::identity()
+                .preview
+                .then(|| self.profile.clone()),
         }
     }
     /// A Settings › Storage action (`storage.settings`).
@@ -598,6 +607,10 @@ impl crate::session::Controller {
             "storage.recent_work" => {
                 let window = self.settings_window(cx);
                 self.bring_in_recent_work(window, cx);
+            }
+            "storage.preview_copy" if pm_first_launch::preview::identity().preview => {
+                let window = self.settings_window(cx);
+                self.copy_library_from_main(window, cx);
             }
             _ => {
                 if let Some(id) = action.strip_prefix("storage.delete.") {

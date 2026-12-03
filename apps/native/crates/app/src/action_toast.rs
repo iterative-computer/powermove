@@ -17,6 +17,8 @@ pub(crate) struct ToastView {
     /// A second, quiet answer ("Not now"); the toast then sits in the
     /// window's trailing corner instead of its bottom centre.
     decline: Option<Answer>,
+    /// The decline is a close ✕, and the toast stays until it is answered.
+    close: bool,
     hovered: bool,
     motion: pm_shell::motion::Motion<u64>,
 }
@@ -76,6 +78,26 @@ impl ToastView {
         toast
     }
 
+    /// A notice with one action and a close ✕, in the window's trailing
+    /// corner, until one of them is chosen: it never lapses on its own.
+    pub(crate) fn closable(
+        message: String,
+        (action_label, action): (&'static str, impl Fn(&mut App) + 'static),
+        close: impl Fn(&mut App) + 'static,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut toast = Self::build(None, message, Some((action_label, Box::new(action))), cx);
+        toast.decline = Some(("Close", Box::new(close)));
+        toast.close = true;
+        toast.toast = toast.toast.map(|t| t.lasting(Duration::MAX));
+        toast
+    }
+
+    /// Still on screen: not answered, not lapsed.
+    pub(crate) fn live(&self) -> bool {
+        self.toast.is_some()
+    }
+
     fn build(
         icon: Option<&'static str>,
         message: String,
@@ -88,6 +110,10 @@ impl ToastView {
                     .timer(Duration::from_millis(100))
                     .await;
                 let alive = this.update(cx, |v, cx| {
+                    // A closable toast never lapses: nothing to count down.
+                    if v.close {
+                        return false;
+                    }
                     if v.toast
                         .as_mut()
                         .is_some_and(|t| t.update(Instant::now(), v.hovered))
@@ -113,6 +139,7 @@ impl ToastView {
             action,
             action_label,
             decline: None,
+            close: false,
             hovered: false,
             motion: Default::default(),
         }
@@ -144,15 +171,19 @@ impl Render for ToastView {
             }))
         });
         let decline_btn = self.decline.as_ref().map(|(label, _)| {
-            kit.button("toast-decline", *label, Button::Quiet, None, None)
-                .on_click(cx.listener(|v, _, _, cx| {
-                    if v.toast.take().is_some() {
-                        if let Some((_, decline)) = &v.decline {
-                            decline(cx);
-                        }
-                        cx.notify();
+            if self.close {
+                kit.icon_button("toast-decline", "xmark", *label, false)
+            } else {
+                kit.button("toast-decline", *label, Button::Quiet, None, None)
+            }
+            .on_click(cx.listener(|v, _, _, cx| {
+                if v.toast.take().is_some() {
+                    if let Some((_, decline)) = &v.decline {
+                        decline(cx);
                     }
-                }))
+                    cx.notify();
+                }
+            }))
         });
         let corner = decline_btn.is_some();
         let pill = if let Some(decline) = decline_btn {

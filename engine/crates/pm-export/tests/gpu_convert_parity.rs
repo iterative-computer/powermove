@@ -100,6 +100,260 @@ fn wait_done(device: &wgpu::Device, done: &std::sync::atomic::AtomicBool) {
     }
 }
 
+/// Each channel's frame-wide mean absolute difference (normalized samples),
+/// and the worst mean absolute alpha difference over 16 × 16 tiles: a
+/// frame-wide mean hides alpha lost over a small part of the picture.
+fn decoded_difference(a: &pm_export::EncoderInput, b: &pm_export::EncoderInput) -> (f64, f64) {
+    const TILE: usize = 16;
+    let (w, h) = (a.width as usize, a.height as usize);
+    let mut sum = 0.0f64;
+    let mut worst_tile = 0.0f64;
+    for ty in (0..h).step_by(TILE) {
+        for tx in (0..w).step_by(TILE) {
+            let (mut alpha, mut count) = (0.0f64, 0usize);
+            for y in ty..(ty + TILE).min(h) {
+                for x in tx..(tx + TILE).min(w) {
+                    let p = pm_export::convert::sample_ycbcra(a, x, y);
+                    let q = pm_export::convert::sample_ycbcra(b, x, y);
+                    for k in 0..4 {
+                        sum += (p[k] - q[k]).abs();
+                    }
+                    alpha += (p[3] - q[3]).abs();
+                    count += 1;
+                }
+            }
+            worst_tile = worst_tile.max(alpha / count as f64);
+        }
+    }
+    (sum / (w * h * 4) as f64, worst_tile)
+}
+
+/// Decoded GPU and CPU frames may differ by codec noise, never by a tile
+/// whose alpha moved this much on average.
+const MAX_TILE_ALPHA_DIFF: f64 = 0.02;
+
+#[test]
+fn tile_alpha_check_catches_alpha_erased_over_two_percent_of_the_picture() {
+    let (w, h) = (320u32, 180u32);
+    let rgba: Vec<f32> = (0..w * h)
+        .flat_map(|_| [0.4f32 * 0.65, 0.2 * 0.65, 0.3 * 0.65, 0.65])
+        .collect();
+    let convert = |rgba: &[f32]| {
+        convert_tagged(
+            &WorkingFrame {
+                width: w,
+                height: h,
+                rgba,
+            },
+            InputFormat::Y416,
+            &ConvertParams {
+                working: WorkingEncoding::Standard,
+                alpha: AlphaOutput::Straight,
+                tags: ColorTags::Rec709QuickTime,
+                dither: false,
+                frame: 0,
+            },
+            ColorTags::Rec709QuickTime,
+            Chroma::Filtered,
+        )
+        .unwrap()
+    };
+    let whole = convert(&rgba);
+    // Alpha erased over a 32 × 36 block: 2% of the picture (`y416` holds
+    // A, Y′, Cb, Cr per pixel).
+    let mut erased = whole.clone();
+    let PlaneData::U16(samples) = &mut erased.planes[0].data else {
+        panic!("y416 is 16-bit")
+    };
+    for y in 0..36usize {
+        for x in 0..32usize {
+            samples[(y * w as usize + x) * 4] = 0;
+        }
+    }
+    let (mean, worst_tile) = decoded_difference(&erased, &whole);
+    // The frame-wide mean alone (the HEVC alpha cases' bound) accepts it ...
+    assert!(mean <= 0.006, "mean {mean}");
+    // ... the tile check does not.
+    assert!(worst_tile > MAX_TILE_ALPHA_DIFF, "worst tile {worst_tile}");
+}
+
+#[test]
+fn sdr_codable_cutoff_is_decided_by_the_cpu() {
+    let gpu = pm_gpu::Gpu::new("codable cutoff").unwrap();
+    let mut converter = GpuConverter::new(&gpu.device, &gpu.queue);
+    let (width, height) = (32, 32);
+    // Every 4:2:0 block is sited on a grey exactly at the 8-bit luma cutoff
+    // (`convert.rs` `codable`: (1 - 16) / 219 - 2 / 219); the block's other
+    // pixels are out of gamut, so the fit decision moves them by 15 codes.
+    let edge = (-17.0_f64 / 219.0) as f32;
+    let rgba = (0..height)
+        .flat_map(|y| {
+            (0..width).flat_map(move |x| {
+                if x % 2 == 0 && y % 2 == 0 {
+                    [edge, edge, edge, 1.0]
+                } else {
+                    [1.4, 0.15, -0.25, 1.0]
+                }
+            })
+        })
+        .collect::<Vec<_>>();
+    let (texture, view) = upload_rgba32f(&gpu.device, &gpu.queue, width, height, &rgba);
+    let job = GpuConvertJob {
+        format: InputFormat::V420,
+        width,
+        height,
+        working: WorkingEncoding::Standard,
+        alpha: AlphaOutput::None,
+        tags: ColorTags::Rec709QuickTime,
+        chroma: Chroma::Filtered,
+        dither: false,
+        frame: 0,
+    };
+    let cpu = convert_tagged(
+        &WorkingFrame {
+            width,
+            height,
+            rgba: &rgba,
+        },
+        job.format,
+        &ConvertParams {
+            working: job.working,
+            alpha: job.alpha,
+            tags: job.tags,
+            dither: job.dither,
+            frame: job.frame,
+        },
+        job.tags,
+        job.chroma,
+    )
+    .unwrap();
+    let pool = PoolHandle::new(job.format, width, height).unwrap();
+    assert!(converter.probe_iosurface(&gpu.device, &gpu.queue, &pool, job.format, width, height));
+    let buffer = pool.buffer().unwrap();
+    let submitted = converter
+        .submit_iosurface(&gpu.device, &gpu.queue, 0, &view, &job, &buffer, None)
+        .unwrap();
+    wait_done(&gpu.device, &submitted.done);
+    let written = buffer.read(job.format).unwrap();
+    let PlaneData::U8(cpu_y) = &cpu.planes[0].data else {
+        panic!("expected CPU luma")
+    };
+    let PlaneData::U8(gpu_y) = &written.planes[0].data else {
+        panic!("expected GPU luma")
+    };
+    let center = (17 * width + 17) as usize;
+    assert_eq!(cpu_y[center], 86);
+    // The pass knows it could not decide like the CPU ...
+    assert!(!converter.decided_exactly(&gpu.device, &submitted).unwrap());
+    // ... so the export converts the frame on the CPU, from the same pixels.
+    let redone =
+        pm_export::gpu_convert::convert_on_cpu(&gpu.device, &gpu.queue, &texture, &job).unwrap();
+    assert_eq!(redone, cpu);
+    // Had the GPU's guess been encoded, the canary fails it (it no longer
+    // excuses differences at the codable bounds).
+    if gpu_y[center] != cpu_y[center] {
+        let canary = pm_export::gpu_convert::verify_iosurface_canary(
+            &gpu.device,
+            &gpu.queue,
+            &texture,
+            &buffer,
+            &job,
+        );
+        assert!(
+            matches!(canary, Err(pm_export::Error::GpuCanary(_))),
+            "the canary accepted luma {} for {}: {canary:?}",
+            gpu_y[center],
+            cpu_y[center]
+        );
+    }
+    // A picture away from the bounds decides exactly.
+    let plain = make_test_picture(width, height, false, false);
+    let (_, plain_view) = upload_rgba32f(&gpu.device, &gpu.queue, width, height, &plain);
+    let buffer = pool.buffer().unwrap();
+    let submitted = converter
+        .submit_iosurface(&gpu.device, &gpu.queue, 1, &plain_view, &job, &buffer, None)
+        .unwrap();
+    wait_done(&gpu.device, &submitted.done);
+    assert!(converter.decided_exactly(&gpu.device, &submitted).unwrap());
+}
+
+#[test]
+fn export_reuse_redraws_a_follower_when_its_guide_moves() {
+    use pm_export::render::{MediaPaths, Unrestricted, render_frame_reusing};
+    use pm_protocol::color::Precision;
+    use pm_protocol::common::{Size, TICKS_PER_SECOND, Ticks};
+    use serde_json::json;
+
+    let still = |v: f64| json!({ "v": v, "kf": [] });
+    let source = json!({
+        "id": "follow-path", "compId": "follow-path",
+        "w": 96, "h": 64, "fps": 24, "dur": 4, "colorDepth": 16,
+        "layers": [
+            {
+                "id": "follower", "type": "solid", "on": true, "from": 0, "dur": 4,
+                "followPath": { "layerId": "guide", "pathId": "path", "progress": 50 },
+                "d": { "w": 12, "h": 12, "color": "#FFFFFF" },
+                "p": { "scale.x": still(100.0), "scale.y": still(100.0), "opacity": still(100.0) }
+            },
+            {
+                "id": "guide", "type": "shape", "on": false, "from": 0, "dur": 4,
+                "p": {
+                    "position.x": { "v": 10, "kf": [{ "t": 0, "v": 10 }, { "t": 3, "v": 82 }] },
+                    "scale.x": still(100.0), "scale.y": still(100.0),
+                    "position.y": still(0.0), "rotation": still(0.0),
+                    "anchor.x": still(0.0), "anchor.y": still(0.0)
+                },
+                "d": { "paths": [{ "id": "path", "p": {
+                    "x": still(0.0), "y": still(12.0),
+                    "path": { "v": { "contours": [{ "closed": false, "points": [{ "x": 0, "y": 0 }, { "x": 0, "y": 24 }] }] }, "kf": [] }
+                }}] }
+            }
+        ]
+    });
+    let document = pm_model::Document::new(
+        Some(pm_model::canonical::canonical_project(
+            pm_model::json::parse(&source.to_string()).unwrap(),
+        )),
+        1,
+    );
+    let mut request = pm_render::RenderRequest::sized(Size::new(96, 64), Precision::Float16);
+    request.export = true;
+    request.sampling = pm_render::sampling::Sampling::Final;
+    request.output_kind = pm_render::OutputKind::Final;
+    let render = |renderer: &mut pm_render::Renderer, second| {
+        let frame = render_frame_reusing(
+            renderer,
+            &document,
+            "follow-path",
+            Ticks::new(second * TICKS_PER_SECOND).unwrap(),
+            &request,
+            &MediaPaths::default(),
+            &Unrestricted,
+            0,
+            &Default::default(),
+        )
+        .unwrap();
+        assert!(frame.failures.is_empty(), "{:?}", frame.failures);
+        frame.rgba
+    };
+    let mut cached = pm_render::Renderer::headless().unwrap();
+    cached.begin_export_reuse();
+    let mut cold = pm_render::Renderer::headless().unwrap();
+    let mut previous = None;
+    for second in 0..3 {
+        let got = render(&mut cached, second);
+        assert!(
+            got == render(&mut cold, second),
+            "frame at {second} s differs from a cold render"
+        );
+        assert!(
+            previous.as_ref() != Some(&got),
+            "the follower moves with its guide"
+        );
+        previous = Some(got);
+    }
+}
+
 fn make_test_picture(w: u32, h: u32, include_nan: bool, hdr_range: bool) -> Vec<f32> {
     let mut state = 0x2545_f491_4f6c_dd1du64;
     let mut next = || {
@@ -492,6 +746,107 @@ fn end_to_end_videotoolbox_exports_use_zero_copy_gpu_input() {
 }
 
 #[test]
+fn exports_without_a_videotoolbox_pool_convert_on_the_cpu() {
+    use pm_export::pipeline::test_sinks::MemorySink;
+    use pm_export::render::{
+        ExportJob, MediaPaths, Unrestricted, plan_export, render_frame, run_export_into,
+    };
+    use pm_protocol::color::{OutputColor, Precision, QuickTimeTag};
+    use pm_protocol::common::{FrameRate, Size, TICKS_PER_SECOND, TickRange, Ticks};
+    use pm_protocol::priority::{
+        AlphaOutput as WireAlpha, ExportFormat, ExportSettings, QualityTier,
+    };
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+
+    let job = ExportJob {
+        document: Arc::new(bench_document(320, 180, 1.0, false)),
+        composition: "bench-root".into(),
+        settings: ExportSettings {
+            format: ExportFormat::H264,
+            alpha: WireAlpha::None,
+            quality: QualityTier::High,
+            size: Size::new(320, 180),
+            frame_rate: FrameRate::new(24, 1),
+            range: TickRange {
+                start: Ticks::ZERO,
+                end: Ticks::new(TICKS_PER_SECOND / 4).unwrap(),
+            },
+            audio: false,
+            audio_index_playhead: None,
+            motion_blur: false,
+            color: OutputColor::Rec709QuickTime {
+                candidate: QuickTimeTag::Cicp1_13_1,
+            },
+            precision: Precision::Float16,
+            dither: true,
+            draft_from_proxies: false,
+            delivery: Default::default(),
+        },
+        media: Arc::new(MediaPaths::default()),
+        destination: std::path::PathBuf::from("/unused.mp4"),
+        overwrite: pm_export::Overwrite::Fail,
+        mode: None,
+        seed: 1,
+    };
+    let plan = plan_export(&job).unwrap();
+    let spec = plan.spec.clone();
+    let (request, timeline, document) = (
+        plan.request.clone(),
+        plan.timeline.clone(),
+        plan.document.clone(),
+    );
+    let mut renderer = pm_render::Renderer::headless().unwrap();
+    // A sink without a VideoToolbox pool (memory here; the software H.264
+    // encoder alike) gets the CPU's encoder input, sample for sample.
+    let out = run_export_into(
+        &mut renderer,
+        &job,
+        plan,
+        MemorySink::default(),
+        &Unrestricted,
+        &AtomicBool::new(false),
+        &mut |_| {},
+    )
+    .unwrap();
+    assert_eq!(out.frames.len() as u64, spec.frames);
+    for (n, got) in out.frames.iter().enumerate() {
+        let rf = render_frame(
+            &mut renderer,
+            &document,
+            &job.composition,
+            timeline.tick(n as u64),
+            &request,
+            &job.media,
+            &Unrestricted,
+            0,
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        let expected = convert_tagged(
+            &WorkingFrame {
+                width: rf.width,
+                height: rf.height,
+                rgba: &rf.rgba,
+            },
+            spec.input_format(),
+            &ConvertParams {
+                working: spec.working,
+                alpha: spec.alpha,
+                tags: spec.tags,
+                dither: spec.dither_enabled(),
+                frame: n as u32,
+            },
+            spec.tags,
+            Chroma::Filtered,
+        )
+        .unwrap();
+        let (worst, differing, _) = max_diff(got, &expected);
+        assert_eq!((worst, differing), (0, 0), "frame {n}");
+    }
+}
+
+#[test]
 fn end_to_end_decoded_pixels_match_cpu_across_codecs_hdr_and_alpha() {
     use pm_export::mac::reader::decode_frames;
     use pm_export::render::{ExportJob, MediaPaths, Unrestricted, plan_export, render_frame, run_export};
@@ -831,36 +1186,40 @@ fn end_to_end_decoded_pixels_match_cpu_across_codecs_hdr_and_alpha() {
         let cpu_frames = decode_all(&cpu_delivered.path);
         assert_eq!(gpu_frames.len(), cpu_frames.len());
         let mut worst_mean = 0.0f64;
+        let mut worst_tile = 0.0f64;
         for ((gi, gf), (ci, cf)) in gpu_frames.iter().zip(&cpu_frames) {
             assert_eq!(gi, ci);
-            let mut sum = 0.0f64;
-            let count = (gf.width as usize) * (gf.height as usize) * 4;
-            for y in 0..gf.height as usize {
-                for x in 0..gf.width as usize {
-                    let a = pm_export::convert::sample_ycbcra(gf, x, y);
-                    let b = pm_export::convert::sample_ycbcra(cf, x, y);
-                    for k in 0..4 {
-                        sum += (a[k] - b[k]).abs();
-                    }
-                }
-            }
-            let mean = sum / count as f64;
+            let (mean, tile) = decoded_difference(gf, cf);
             worst_mean = worst_mean.max(mean);
+            worst_tile = worst_tile.max(tile);
         }
+        eprintln!(
+            "MEASURE {}: mean {worst_mean:.6}, worst tile alpha {worst_tile:.6}",
+            c.name
+        );
         assert!(
             worst_mean <= c.max_mean_diff,
             "{}: decoded GPU vs CPU mean abs diff {worst_mean:.6} > {}",
             c.name,
             c.max_mean_diff
         );
+        assert!(
+            worst_tile <= MAX_TILE_ALPHA_DIFF,
+            "{}: decoded GPU vs CPU alpha differs by {worst_tile:.6} on average over a 16 × 16 tile",
+            c.name
+        );
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
-fn end_to_end_gpu_banded_equals_whole_frame_bit_for_bit() {
+fn end_to_end_banded_export_converts_on_the_cpu_and_equals_the_cpu_reference() {
+    use pm_export::convert::WorkingFrame;
     use pm_export::mac::reader::decode_frames;
-    use pm_export::render::{ExportJob, GpuGate, MediaPaths, Unrestricted, plan_export, run_export};
+    use pm_export::render::{
+        ExportJob, GpuGate, MediaPaths, Unrestricted, gpu_working_targets_made, plan_export,
+        render_frame, run_export,
+    };
     use pm_protocol::color::{OutputColor, Precision, QuickTimeTag};
     use pm_protocol::common::{FrameRate, Size, TICKS_PER_SECOND, TickRange, Ticks};
     use pm_protocol::priority::{
@@ -924,20 +1283,51 @@ fn end_to_end_gpu_banded_equals_whole_frame_bit_for_bit() {
         seed: 1,
     };
 
-    let whole_job = make_job("whole");
     let banded_job = make_job("banded");
-    let plan = plan_export(&whole_job).unwrap();
+    let plan = plan_export(&banded_job).unwrap();
     let timing = plan.spec.timing().unwrap();
     let format = plan.spec.input_format();
 
-    let whole = run_export(
-        &mut renderer,
-        &whole_job,
-        &Unrestricted,
-        &AtomicBool::new(false),
-        &mut |_| {},
+    // The CPU reference: whole frames, converted on the CPU.
+    let mut cpu_pipe = pm_export::Pipeline::new(
+        plan.spec.clone(),
+        pm_export::mac::VideoToolboxSink::new(&{
+            let mut spec = plan.spec.clone();
+            spec.destination = dir.join("whole_cpu.mov");
+            spec
+        })
+        .unwrap(),
     )
     .unwrap();
+    for n in 0..plan.spec.frames {
+        let rf = render_frame(
+            &mut renderer,
+            &plan.document,
+            &banded_job.composition,
+            plan.timeline.tick(n),
+            &plan.request,
+            &banded_job.media,
+            &Unrestricted,
+            0,
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        cpu_pipe
+            .push_frame_with(
+                &WorkingFrame {
+                    width: rf.width,
+                    height: rf.height,
+                    rgba: &rf.rgba,
+                },
+                Chroma::Filtered,
+            )
+            .unwrap();
+    }
+    let whole = cpu_pipe.finish().unwrap();
+
+    // Every frame admitted in bands: no whole-frame conversion pass after the
+    // last grant, and no whole-frame working target.
+    let targets = gpu_working_targets_made();
     let banded = run_export(
         &mut renderer,
         &banded_job,
@@ -946,7 +1336,15 @@ fn end_to_end_gpu_banded_equals_whole_frame_bit_for_bit() {
         &mut |_| {},
     )
     .unwrap();
-    assert!(whole.report.gpu_encoder_input && banded.report.gpu_encoder_input);
+    assert!(
+        !banded.report.gpu_encoder_input,
+        "banded frames convert on the CPU"
+    );
+    assert_eq!(
+        gpu_working_targets_made(),
+        targets,
+        "a banded export makes no whole-frame target"
+    );
 
     let decode_all = |path: &std::path::Path| {
         let frames = Mutex::new(Vec::new());
@@ -968,7 +1366,10 @@ fn end_to_end_gpu_banded_equals_whole_frame_bit_for_bit() {
     };
     let wf = decode_all(&whole.path);
     let bf = decode_all(&banded.path);
-    assert_eq!(wf, bf, "GPU banded export must be bit-for-bit identical to whole-frame export");
+    assert_eq!(
+        wf, bf,
+        "the banded export must be bit-for-bit identical to the CPU reference"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -1047,8 +1448,8 @@ fn end_to_end_gpu_cancellation_and_codable_boundary_canary() {
     assert!(delivered.report.gpu_encoder_input);
     assert!(delivered.path.is_file());
 
-    // 3. Direct unit check of canary on a solid SDR codable-boundary texture
-    //    (Y' right at luma_hi): must not false-fail.
+    // 3. A solid SDR texture with Y′ right at luma_hi: the pass reports it
+    //    could not decide like the CPU, and the CPU's conversion is used.
     let gpu = pm_gpu::Gpu::new("canary edge").unwrap();
     let mut conv = GpuConverter::new(&gpu.device, &gpu.queue);
     let (w, h) = (32u32, 32u32);
@@ -1073,8 +1474,28 @@ fn end_to_end_gpu_cancellation_and_codable_boundary_canary() {
         .submit_iosurface(&gpu.device, &gpu.queue, 0, &view, &cjob, &pb, None)
         .unwrap();
     wait_done(&gpu.device, &sub.done);
-    pm_export::gpu_convert::verify_iosurface_canary(&gpu.device, &gpu.queue, &tex, &pb, &cjob)
-        .expect("codable-boundary solid must not trigger false canary failure");
+    assert!(!conv.decided_exactly(&gpu.device, &sub).unwrap());
+    let redone =
+        pm_export::gpu_convert::convert_on_cpu(&gpu.device, &gpu.queue, &tex, &cjob).unwrap();
+    let expected = convert_tagged(
+        &WorkingFrame {
+            width: w,
+            height: h,
+            rgba: &rgba,
+        },
+        cjob.format,
+        &ConvertParams {
+            working: cjob.working,
+            alpha: cjob.alpha,
+            tags: cjob.tags,
+            dither: cjob.dither,
+            frame: cjob.frame,
+        },
+        cjob.tags,
+        cjob.chroma,
+    )
+    .unwrap();
+    assert_eq!(redone, expected);
 
     let _ = std::fs::remove_dir_all(&dir);
 }

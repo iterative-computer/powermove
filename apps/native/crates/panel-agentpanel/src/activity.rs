@@ -63,6 +63,14 @@ impl Rows {
     pub(crate) fn position(&self, id: &str) -> Option<usize> {
         self.index.get(id).copied()
     }
+    pub(crate) fn remove(&mut self, id: &str) -> Result<Row> {
+        let at = self.index.remove(id).ok_or(Error::Stale)?;
+        let row = self.order.remove(at);
+        for (index, row) in self.order.iter().enumerate().skip(at) {
+            self.index.insert(row.id.clone(), index);
+        }
+        Ok(row)
+    }
     pub(crate) fn move_to_end(&mut self, id: &str) -> Result<()> {
         let at = *self.index.get(id).ok_or(Error::Stale)?;
         let row = self.order.remove(at);
@@ -198,11 +206,18 @@ impl Trace {
                 self.finish_thought(now)?;
                 if self.rows.get(id).is_some() {
                     self.rows.update(id, |v| {
+                        // A harness that learns which tool a call ran names it.
+                        if let Some(name) = event.get("toolName") {
+                            v["toolName"] = name.clone();
+                        }
                         if let Some(label) = event.get("label") {
                             v["label"] = label.clone();
                         }
                         if let Some(detail) = event.get("detail") {
                             v["detail"] = detail.clone();
+                        }
+                        if let Some(output) = event.get("output") {
+                            v["output"] = output.clone();
                         }
                     })?;
                 } else {
@@ -226,6 +241,9 @@ impl Trace {
                     v["endedAt"] = json!(now);
                     if let Some(output) = event.get("output") {
                         v["output"] = output.clone();
+                    }
+                    if let Some(code) = event.get("exitCode") {
+                        v["exitCode"] = code.clone();
                     }
                     if let Some(outcome) = event.get("outcome") {
                         v["outcome"] = outcome.clone();
@@ -554,7 +572,10 @@ impl TranscriptIndex {
 
 /// Source: shared/media-tools.ts:278–290. A successful transcription tool call
 /// may still be pending, and model-required is a recoverable outcome, not a
-/// completed transcript or an unexplained failure. Keep labels with the view.
+/// completed transcript or an unexplained failure: the view offers Settings ›
+/// Transcription on it. Captions need a model too. Keep labels with the view.
+/// Aero reaches them as `look transcribe` and `edit captions`: only its
+/// model-required answer is read there.
 pub fn media_outcome(tool: &str, output: &Value) -> Option<Value> {
     let tool = tool.trim().to_lowercase();
     let short = if tool.starts_with("mcp__") {
@@ -562,7 +583,8 @@ pub fn media_outcome(tool: &str, output: &Value) -> Option<Value> {
     } else {
         &tool
     };
-    if short != "transcribe_media" {
+    let aero = matches!(short, "look" | "edit");
+    if short != "transcribe_media" && short != "generate_captions" && !aero {
         return None;
     }
     let text = output.as_str()?;
@@ -580,7 +602,7 @@ pub fn media_outcome(tool: &str, output: &Value) -> Option<Value> {
     if status == "model-required" {
         return Some(json!({"state":"needs-model"}));
     }
-    if status != "transcribing" {
+    if aero || status != "transcribing" || short != "transcribe_media" {
         return None;
     }
     let mut value = json!({"state":"pending"});

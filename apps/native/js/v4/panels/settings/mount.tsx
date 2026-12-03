@@ -12,7 +12,7 @@ function settingsSection(value?: string) {
 export async function mount(env: BuiltinEnv): Promise<Mounted> {
   const { platform, host, command, fields, report, root } = env;
   const settingsPublication = (publication: Publication) => {
-    const general = generalRows(publication.multiWindow);
+    const general = generalRows(publication.multiWindow, publication.updates);
     const leases = fields(
       general.filter((row) => row.profileKey).map((row) => row.id),
     );

@@ -25,6 +25,14 @@ use std::{
 const TRANSCRIBE_WAIT: Duration = Duration::from_secs(80);
 const CAPTIONS_WAIT: Duration = Duration::from_secs(60);
 const PAGE_CHARS: usize = 12_000;
+/// How long a call waits for its job. A script's call (`_waitMs`, set by the
+/// session, never by the agent) waits less, so Stop and the script's time
+/// limit reach the script between its calls.
+fn wait_limit(args: &Value, most: Duration) -> Duration {
+    args["_waitMs"]
+        .as_u64()
+        .map_or(most, |ms| Duration::from_millis(ms).min(most))
+}
 
 /// One background job and its eventual answer.
 struct Job<T> {
@@ -73,12 +81,16 @@ impl<T: Clone + Send + 'static> Job<T> {
         answer.clone()
     }
 }
+/// No model can serve the call. The text starts with `{"status":"model-required"`
+/// whichever harness relays it (Aero, Codex, Claude Code), so the agent panel
+/// marks the step and puts an Open Transcription Settings button on it.
 fn model_required(what: &str) -> Error {
+    let message = format!(
+        "No speech model that can {what} is on this Mac yet. Tell the user plainly that you need one: the Open Transcription Settings button on this step opens Settings › Transcription, where they can download it (or use a copy another app already has). Ask them to tell you when it is ready, then call again. Do not retry before then."
+    );
     Error {
         code: MODEL_MISSING.into(),
-        message: format!(
-            "No speech model that can {what} is downloaded yet. Tell the user to download one in Settings › Transcription, and call again once the download finishes. Do not retry before then."
-        ),
+        message: json!({"status":"model-required","message":message}).to_string(),
         backing: None,
     }
 }
@@ -112,18 +124,46 @@ pub fn page(
     transcript: &Transcript,
     clip: Option<&ClipTiming>,
     args: &Value,
-    header: Value,
+    mut header: Value,
 ) -> Value {
     let map = |start: f64, end: f64| match clip {
         Some(clip) => to_composition(clip, start, end),
         None => Some((round(start), round(end))),
     };
-    let segments: Vec<_> = transcript
+    let mut segments: Vec<_> = transcript
         .segments
         .iter()
         .filter(|s| !s.text.trim().is_empty())
         .filter_map(|s| Some((s, map(s.start, s.end)?)))
         .collect();
+    let total = segments.len();
+    // A query keeps the matching segments and `context` on each side; a
+    // gap between kept runs reads as a "…" line.
+    let mut gaps = std::collections::HashSet::new();
+    if let Some(query) = args["query"].as_str().map(str::to_lowercase) {
+        let context = args["context"].as_u64().unwrap_or(1).min(5) as usize;
+        let hits: Vec<usize> = (0..total)
+            .filter(|&i| segments[i].0.text.to_lowercase().contains(&query))
+            .collect();
+        let keep: std::collections::BTreeSet<usize> = hits
+            .iter()
+            .flat_map(|&i| i.saturating_sub(context)..=(i + context).min(total.saturating_sub(1)))
+            .collect();
+        let mut last = None;
+        let mut kept = vec![];
+        for i in keep {
+            if last.is_some_and(|l: usize| i > l + 1) {
+                gaps.insert(kept.len());
+            }
+            kept.push(segments[i]);
+            last = Some(i);
+        }
+        segments = kept;
+        header["matchCount"] = json!(hits.len());
+        if hits.is_empty() {
+            header["note"] = json!("No segment contains the query.");
+        }
+    }
     let cursor = args["cursor"].as_u64().unwrap_or(0) as usize;
     let mut out = header;
     out["timeBase"] = json!(if clip.is_some() {
@@ -133,7 +173,7 @@ pub fn page(
     });
     out["modelId"] = json!(transcript.model_id);
     out["language"] = json!(transcript.language);
-    out["segmentCount"] = json!(segments.len());
+    out["segmentCount"] = json!(total);
     out["cursor"] = json!(cursor);
     let words = args["format"] == "words";
     if words && transcript.timing != "word" {
@@ -144,7 +184,9 @@ pub fn page(
     }
     if segments.is_empty() {
         out[if words { "segments" } else { "text" }] = if words { json!([]) } else { json!("") };
-        out["note"] = json!("No speech detected.");
+        if out["note"].is_null() {
+            out["note"] = json!("No speech detected.");
+        }
         return out;
     }
     let mut used = 0;
@@ -175,7 +217,8 @@ pub fn page(
         let mut lines: Vec<String> = vec![];
         while let Some((segment, (start, end))) = segments.get(index) {
             let line = format!(
-                "[{}–{}] {}",
+                "{}[{}–{}] {}",
+                if gaps.contains(&index) { "…\n" } else { "" },
                 clock(*start),
                 clock(*end),
                 segment.text.trim()
@@ -195,15 +238,153 @@ pub fn page(
     out
 }
 
+/// `transcribe_media` output:true: the whole transcript with word times, as
+/// JSON in the session's workspace (`_outputDir`, which the session sets);
+/// the reply names the file and counts what it holds.
+fn write(
+    transcript: &Transcript,
+    clip: Option<&ClipTiming>,
+    args: &Value,
+    header: Value,
+) -> Result<Value> {
+    let dir = args["_outputDir"].as_str().map(PathBuf::from).ok_or_else(|| {
+        Error::invalid(
+            "This connection has no workspace to write a transcript to. Call without output, or use query.",
+        )
+    })?;
+    let map = |start: f64, end: f64| match clip {
+        Some(clip) => to_composition(clip, start, end),
+        None => Some((round(start), round(end))),
+    };
+    let mut words = 0;
+    let segments: Vec<Value> = transcript
+        .segments
+        .iter()
+        .filter(|s| !s.text.trim().is_empty())
+        .filter_map(|s| {
+            let (start, end) = map(s.start, s.end)?;
+            let list: Vec<Value> = s
+                .words
+                .iter()
+                .filter_map(|w| {
+                    let (a, b) = map(w.start, w.end)?;
+                    Some(json!([w.text.trim(), a, b]))
+                })
+                .collect();
+            words += list.len();
+            Some(json!({"start":start,"end":end,"text":s.text.trim(),"words":list}))
+        })
+        .collect();
+    let time_base = if clip.is_some() {
+        "composition"
+    } else {
+        "source"
+    };
+    let timing = if transcript.timing == "word" {
+        "word"
+    } else {
+        "estimated"
+    };
+    let name: String = header["layer"]
+        .as_str()
+        .or(header["asset"]["id"].as_str())
+        .unwrap_or("media")
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+        .collect();
+    let body = json!({"timeBase":time_base,"modelId":transcript.model_id,"language":transcript.language,
+        "wordTiming":timing,"wordFormat":"[text, start, end]","segments":segments});
+    let path = create_new(
+        &dir,
+        &format!("transcript-{name}"),
+        body.to_string().as_bytes(),
+    )?;
+    let mut out = header;
+    out["path"] = json!(path);
+    out["timeBase"] = json!(time_base);
+    out["wordTiming"] = json!(timing);
+    out["segmentCount"] = json!(segments.len());
+    out["wordCount"] = json!(words);
+    out["note"] =
+        json!("The file is JSON: segments of {start, end, text, words: [text, start, end]}.");
+    Ok(out)
+}
+
+/// `transcribe_media`'s source window for an asset (`start`/`end`, source
+/// seconds), checked once: finite, not negative, and in order.
+fn source_window(args: &Value) -> Result<(Option<f64>, Option<f64>)> {
+    let bound = |key: &str| match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v
+            .as_f64()
+            .filter(|t| t.is_finite() && *t >= 0.)
+            .map(Some)
+            .ok_or_else(|| Error::invalid(format!("{key} must be a time of 0 seconds or more."))),
+    };
+    let (start, end) = (bound("start")?, bound("end")?);
+    if let (Some(a), Some(b)) = (start, end)
+        && b <= a
+    {
+        return Err(Error::invalid("end must come after start."));
+    }
+    Ok((start, end))
+}
+/// Writes `bytes` to a new file `<stem>.json` in `dir` (or `<stem>-2.json`
+/// and on when taken), never through a link and never over a file that is
+/// there: the file is created, not opened.
+fn create_new(dir: &std::path::Path, stem: &str, bytes: &[u8]) -> Result<PathBuf> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::create_dir_all(dir)?;
+    for n in 1..1000 {
+        let name = if n == 1 {
+            format!("{stem}.json")
+        } else {
+            format!("{stem}-{n}.json")
+        };
+        let path = dir.join(name);
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .mode(0o600)
+            .open(&path)
+        {
+            Ok(mut file) => {
+                file.write_all(bytes)?;
+                return Ok(path);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Err(Error::invalid(
+        "The workspace already holds too many transcripts of this media.",
+    ))
+}
+
 type TranscriptJob = Job<Transcript>;
 type CaptionJob = Job<Outcome>;
+/// A transcription job of `path`'s source seconds `start`–`end` (None: the
+/// file's own start or end).
+struct Heard {
+    key: String,
+    path: PathBuf,
+    start: Option<f64>,
+    end: Option<f64>,
+    job: Arc<TranscriptJob>,
+}
 pub struct AgentSpeech {
     kernel: KernelHandle,
     profile: PathBuf,
-    /// By file, span and language: identical calls share one job, and a
-    /// finished transcript answers the next page.
-    transcripts: Mutex<Vec<(String, Arc<TranscriptJob>)>>,
-    captions: Mutex<HashMap<String, Arc<CaptionJob>>>,
+    /// By file, span, language and timing: identical calls share one job,
+    /// and a finished transcript answers the next page and keeps cuts off
+    /// its words.
+    transcripts: Mutex<Vec<Heard>>,
+    /// Each caption job with the call that started it: a later call with
+    /// only `{jobId}` (as the tool tells agents to make) finishes it with
+    /// the style, label and composition it was asked for.
+    captions: Mutex<HashMap<String, (Arc<CaptionJob>, Value)>>,
 }
 impl AgentSpeech {
     pub fn new(kernel: KernelHandle, profile: PathBuf) -> Arc<Self> {
@@ -230,6 +411,7 @@ impl AgentSpeech {
 }
 impl pm_mcp::services::Speech for AgentSpeech {
     fn transcribe(&self, frozen: &FrozenProject, args: &Value) -> Result<Value> {
+        let window = source_window(args)?;
         if !Self::ready(false) {
             return Err(model_required("transcribe speech"));
         }
@@ -278,20 +460,27 @@ impl pm_mcp::services::Speech for AgentSpeech {
                 let [a, b] = clip.visible_source_range();
                 (Some(a).filter(|a| *a > 0.), Some(b).filter(|b| *b > a))
             }
-            None => (args["start"].as_f64(), args["end"].as_f64()),
+            None => window,
         };
         let language = args["language"].as_str().map(str::to_owned);
-        let key = format!("{}|{start:?}|{end:?}|{language:?}", path.display());
+        // Word times run on a model that times each word when one is
+        // installed, whatever model is active.
+        let word_timed = args["format"] == "words" && Self::ready(true);
+        let model = transcription::store()
+            .and_then(|s| s.model_for(word_timed))
+            .map(|(m, _)| m.id)
+            .unwrap_or_default();
+        let key = format!("{}|{start:?}|{end:?}|{language:?}|{model}", path.display());
         let job = {
             let mut jobs = self.transcripts.lock().unwrap_or_else(|e| e.into_inner());
-            let found = jobs.iter().find(|(k, _)| *k == key).map(|(_, j)| j.clone());
+            let found = jobs.iter().find(|h| h.key == key).map(|h| h.job.clone());
             found.unwrap_or_else(|| {
                 let request = transcription::Request {
-                    path,
+                    path: path.clone(),
                     start,
                     end,
                     language,
-                    word_timestamps: false,
+                    word_timestamps: word_timed,
                 };
                 let job = Job::start(0, move |job| {
                     let progress = job.clone();
@@ -299,7 +488,13 @@ impl pm_mcp::services::Speech for AgentSpeech {
                         progress.report(p)
                     })
                 });
-                jobs.push((key.clone(), job.clone()));
+                jobs.push(Heard {
+                    key: key.clone(),
+                    path: path.clone(),
+                    start,
+                    end,
+                    job: job.clone(),
+                });
                 if jobs.len() > 8 {
                     jobs.remove(0);
                 }
@@ -307,24 +502,68 @@ impl pm_mcp::services::Speech for AgentSpeech {
             })
         };
         let header = json!({"asset":{"id":asset,"name":name},"layer":layer});
-        match job.wait(TRANSCRIBE_WAIT) {
+        match job.wait(wait_limit(args, TRANSCRIBE_WAIT)) {
             None => Ok(
                 json!({"status":"transcribing","asset":{"id":asset},"progress":job.progress(),
                 "note":"Transcription is still running in Powermove. Call transcribe_media again with the same arguments to get the transcript; it keeps going in the meantime."}),
             ),
-            Some(Ok(transcript)) => Ok(page(&transcript, clip.as_ref(), args, header)),
+            Some(Ok(transcript)) => {
+                if args["output"] == true {
+                    return write(&transcript, clip.as_ref(), args, header);
+                }
+                Ok(page(&transcript, clip.as_ref(), args, header))
+            }
             Some(Err(failure)) => {
                 self.transcripts
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .retain(|(k, _)| *k != key);
+                    .retain(|h| h.key != key);
                 Err(failed(failure, "transcribe speech"))
             }
         }
     }
+    fn words(
+        &self,
+        frozen: &FrozenProject,
+        composition: Option<&str>,
+        layer: &str,
+    ) -> Option<Vec<(f64, f64)>> {
+        let published = self.published(frozen).ok()?;
+        let (id, comp) = captions_generate::composition(&published, composition)?;
+        let mut target = captions_generate::targets(&comp, &[layer.into()]).pop()?;
+        target.comp = Some(id);
+        let clip = captions_generate::clip_timing(&published, &target).ok()?;
+        let path = captions_generate::originals(&published, &self.profile).remove(&target.asset)?;
+        let [a, b] = clip.visible_source_range();
+        let heard: Vec<_> = self
+            .transcripts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .rev()
+            .filter(|h| {
+                h.path == path
+                    && h.start.unwrap_or(0.) <= a + 1e-3
+                    && h.end.is_none_or(|end| end >= b - 1e-3)
+            })
+            .map(|h| h.job.clone())
+            .collect();
+        let transcript = heard
+            .into_iter()
+            .filter_map(|job| job.wait(Duration::ZERO)?.ok())
+            .find(|t| t.timing == "word")?;
+        Some(
+            transcript
+                .segments
+                .iter()
+                .flat_map(|s| &s.words)
+                .filter_map(|w| to_composition(&clip, w.start, w.end))
+                .collect(),
+        )
+    }
     fn captions(&self, frozen: &FrozenProject, args: &Value, owner: u32) -> Result<Value> {
-        let wait = |id: &str, job: &Arc<CaptionJob>| -> Result<Value> {
-            match job.wait(CAPTIONS_WAIT) {
+        let wait = |id: &str, job: &Arc<CaptionJob>, started: &Value| -> Result<Value> {
+            match job.wait(wait_limit(args, CAPTIONS_WAIT)) {
                 None => Ok(
                     json!({"jobId":id,"status":"running","progress":job.progress(),
                     "message":"Still transcribing. Call generate_captions with this jobId to keep waiting; do not start another generation."}),
@@ -349,38 +588,42 @@ impl pm_mcp::services::Speech for AgentSpeech {
                             if let Some(language) = &language {
                                 command["language"] = json!(language);
                             }
-                            if let Some(style) = args["style"].as_str() {
+                            if let Some(style) = started["style"].as_str() {
                                 command["style"] = json!({"preset":style});
                             }
-                            Ok(
-                                json!({"status":"done","command":command,"cues":count,"language":language}),
-                            )
+                            let mut done = json!({"status":"done","command":command,"cues":count,"language":language});
+                            for key in ["label", "compositionId"] {
+                                if let Some(value) = started.get(key) {
+                                    done[key] = value.clone();
+                                }
+                            }
+                            Ok(done)
                         }
                     }
                 }
             }
         };
         if let Some(id) = args["jobId"].as_str().filter(|s| !s.is_empty()) {
-            let job = self
+            let (job, started) = self
                 .captions
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .get(id)
-                .filter(|j| j.owner == owner)
+                .filter(|(j, _)| j.owner == owner)
                 .cloned()
                 .ok_or_else(|| {
                     Error::invalid(format!(
                         "Unknown caption job {id}. Start one with generate_captions {{ layerIds }}."
                     ))
                 })?;
-            return wait(id, &job);
+            return wait(id, &job, &started);
         }
         if let Some((id, _)) = self
             .captions
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .iter()
-            .find(|(_, j)| j.owner == owner)
+            .find(|(_, (j, _))| j.owner == owner)
         {
             return Err(Error::invalid(format!(
                 "Captions are already being generated (jobId {id}). Call generate_captions with {{ \"jobId\": \"{id}\" }} to keep waiting."
@@ -393,9 +636,12 @@ impl pm_mcp::services::Speech for AgentSpeech {
             .filter_map(|v| v.as_str().map(str::to_owned))
             .collect();
         let published = self.published(frozen)?;
-        let (_, comp) = captions_generate::open_comp(&published)
-            .ok_or_else(|| Error::invalid("Open a composition first."))?;
-        let targets = captions_generate::targets(&comp, &ids);
+        let (id, comp) = captions_generate::composition(&published, args["compositionId"].as_str())
+            .ok_or_else(|| Error::invalid("Choose a composition from get_project_state."))?;
+        let mut targets = captions_generate::targets(&comp, &ids);
+        for target in &mut targets {
+            target.comp = Some(id.clone());
+        }
         if ids.is_empty() || targets.len() != ids.len() {
             return Err(Error::invalid(
                 "generate_captions needs audio or video layer IDs with media, from get_project_state.",
@@ -405,6 +651,12 @@ impl pm_mcp::services::Speech for AgentSpeech {
             return Err(model_required("time each word"));
         }
         let profile = self.profile.clone();
+        let mut started = json!({});
+        for key in ["style", "label", "compositionId"] {
+            if let Some(value) = args.get(key).filter(|v| !v.is_null()) {
+                started[key] = value.clone();
+            }
+        }
         let job = Job::start(owner, move |job| {
             let progress = job.clone();
             captions_generate::generate(
@@ -419,15 +671,88 @@ impl pm_mcp::services::Speech for AgentSpeech {
         self.captions
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(id.clone(), job.clone());
-        wait(&id, &job)
+            .insert(id.clone(), (job.clone(), started.clone()));
+        wait(&id, &job, &started)
     }
 }
 
 #[cfg(test)]
 mod tests {
+    /// A caption job that outlasts its first call is finished by a call with
+    /// only `{jobId}`, as the tool says to make it, and still gets the style,
+    /// label and composition its first call asked for (w188: `boxed` came
+    /// back `classic`).
+    #[test]
+    fn a_caption_job_finished_by_its_job_id_keeps_what_it_was_asked_for() {
+        use pm_mcp::services::Speech;
+        let actor = pm_kernel::KernelActor::spawn(Default::default());
+        let speech = AgentSpeech::new(actor.handle(), std::path::PathBuf::new());
+        let job = Job::start(7, |_| {
+            Ok(captions_generate::Outcome::Captions {
+                cues: json!([{"start":0.5,"end":1.5,"text":"Hello there."}]),
+                count: 1,
+                language: Some("en".into()),
+                name: "talk.mp4 Captions".into(),
+            })
+        });
+        let started = json!({"style":"boxed","label":"Captions","compositionId":"cutdown"});
+        speech
+            .captions
+            .lock()
+            .unwrap()
+            .insert("captions1".into(), (job, started));
+        let frozen = FrozenProject {
+            project_id: "p".into(),
+            document_id: 0,
+            revision: 0,
+            project: std::sync::Arc::new(json!({})),
+        };
+        let done = speech
+            .captions(&frozen, &json!({"jobId":"captions1"}), 7)
+            .unwrap();
+        assert_eq!(done["status"], "done");
+        assert_eq!(done["command"]["style"], json!({"preset":"boxed"}));
+        assert_eq!(done["label"], "Captions");
+        assert_eq!(done["compositionId"], "cutdown");
+        actor.shutdown();
+    }
+    #[test]
+    fn a_scripts_call_waits_at_most_what_the_session_gives_it() {
+        let most = Duration::from_secs(80);
+        assert_eq!(super::wait_limit(&json!({}), most), most);
+        assert_eq!(
+            super::wait_limit(&json!({"_waitMs": 1500}), most),
+            Duration::from_millis(1500)
+        );
+        assert_eq!(super::wait_limit(&json!({"_waitMs": 900_000}), most), most);
+    }
+
     use super::*;
     use pm_transcribe::pipeline::{Segment, Word};
+    /// The no-model answer, as every harness relays it (bare, or after an
+    /// `Error: ` prefix), is what the panel turns into its Settings button.
+    #[test]
+    fn no_model_reads_as_needs_model_in_the_panel() {
+        use pm_panel_agentpanel::activity::media_outcome;
+        let error = model_required("time each word");
+        assert_eq!(error.code, MODEL_MISSING);
+        let answer: Value = serde_json::from_str(&error.message).unwrap();
+        assert!(
+            answer["message"]
+                .as_str()
+                .unwrap()
+                .contains("Open Transcription Settings")
+        );
+        for tool in ["transcribe_media", "mcp__powermove__generate_captions"] {
+            for text in [error.message.clone(), format!("Error: {}", error.message)] {
+                assert_eq!(
+                    media_outcome(tool, &json!(text)),
+                    Some(json!({"state":"needs-model"})),
+                    "{tool}: {text}"
+                );
+            }
+        }
+    }
     fn transcript() -> Transcript {
         let w = |t: &str, s: f64, e: f64| Word {
             text: t.into(),
@@ -475,6 +800,109 @@ mod tests {
         let rest = page(&t, None, &json!({"cursor":1}), json!({}));
         assert_eq!(rest["text"], "[0:09.00–0:09.50] Later");
     }
+    /// query keeps the matching segments and `context` around each, with
+    /// "…" where kept runs are apart; the default page is unchanged.
+    #[test]
+    fn a_query_returns_only_matching_segments() {
+        let mut t = transcript();
+        t.segments.push(Segment {
+            text: "And finally.".into(),
+            start: 12.,
+            end: 13.,
+            words: vec![],
+        });
+        let only = page(&t, None, &json!({"query":"LATER","context":0}), json!({}));
+        assert_eq!(only["matchCount"], 1);
+        assert_eq!(only["segmentCount"], 3);
+        assert_eq!(only["text"], "[0:09.00–0:09.50] Later");
+        let around = page(&t, None, &json!({"query":"hello","context":1}), json!({}));
+        assert_eq!(
+            around["text"],
+            "[0:04.00–0:05.00] Hello there.\n[0:09.00–0:09.50] Later"
+        );
+        let apart = page(&t, None, &json!({"query":".","context":0}), json!({}));
+        assert_eq!(apart["matchCount"], 2, "{apart}");
+        assert_eq!(
+            apart["text"],
+            "[0:04.00–0:05.00] Hello there.\n…\n[0:12.00–0:13.00] And finally."
+        );
+        let none = page(&t, None, &json!({"query":"zebra"}), json!({}));
+        assert_eq!(
+            (&none["matchCount"], &none["text"]),
+            (&json!(0), &json!(""))
+        );
+        assert_eq!(none["note"], "No segment contains the query.");
+    }
+
+    /// output:true writes every segment with its word times to the
+    /// session's workspace and answers with the path and counts only.
+    #[test]
+    fn output_writes_the_transcript_to_the_workspace() {
+        let dir = tempfile::tempdir().unwrap();
+        let args = json!({"output":true,"_outputDir":dir.path()});
+        let out = write(
+            &transcript(),
+            None,
+            &args,
+            json!({"asset":{"id":"a1"},"layer":null}),
+        )
+        .unwrap();
+        assert_eq!(
+            (&out["segmentCount"], &out["wordCount"]),
+            (&json!(2), &json!(3))
+        );
+        assert!(out.get("text").is_none() && out.get("segments").is_none());
+        let file: Value =
+            serde_json::from_slice(&std::fs::read(out["path"].as_str().unwrap()).unwrap()).unwrap();
+        assert_eq!(file["segments"][0]["words"][1], json!(["there.", 4.5, 5.]));
+        assert!(write(&transcript(), None, &json!({"output":true}), json!({})).is_err());
+    }
+
+    /// A reversed or impossible source window is refused before any work
+    /// (w177 review 11).
+    #[test]
+    fn a_reversed_window_is_refused() {
+        assert!(source_window(&json!({"start":5,"end":1})).is_err());
+        assert!(source_window(&json!({"start":-1})).is_err());
+        assert_eq!(
+            source_window(&json!({"start":1,"end":5})).unwrap(),
+            (Some(1.), Some(5.))
+        );
+    }
+
+    /// output never writes through a link planted at its file name, never
+    /// replaces an earlier transcript, and stays in the workspace (w177
+    /// review 4).
+    #[test]
+    fn output_creates_new_files_and_never_follows_links() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = dir.path().join("outside.txt");
+        std::fs::write(&outside, "keep").unwrap();
+        let workspace = dir.path().join("artifacts");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::os::unix::fs::symlink(&outside, workspace.join("transcript-a1.json")).unwrap();
+        let args = json!({"output":true,"_outputDir":workspace});
+        let header = json!({"asset":{"id":"a1"},"layer":null});
+        let first = write(&transcript(), None, &args, header.clone()).unwrap();
+        let second = write(&transcript(), None, &args, header).unwrap();
+        assert_eq!(std::fs::read_to_string(&outside).unwrap(), "keep");
+        let (first, second) = (
+            first["path"].as_str().unwrap(),
+            second["path"].as_str().unwrap(),
+        );
+        assert_ne!(first, second);
+        for path in [first, second] {
+            let path = std::path::Path::new(path);
+            assert_eq!(path.parent().unwrap(), workspace);
+            assert!(
+                !std::fs::symlink_metadata(path)
+                    .unwrap()
+                    .file_type()
+                    .is_symlink()
+            );
+        }
+    }
+
     #[test]
     fn a_job_answers_waiters_once_done() {
         let job = Job::start(7, |job| {

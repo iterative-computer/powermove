@@ -1150,7 +1150,8 @@ fn run_command_and_list_commands_reach_the_projects_window() {
         .iter()
         .filter_map(|t| t["name"].as_str().map(str::to_owned))
         .collect();
-    assert!(listed.contains(&"run_command".into()) && listed.contains(&"list_commands".into()));
+    // Scripts reach them (pm.commands); agents aren't listed them.
+    assert!(listed.contains(&"run_script".into()) && !listed.contains(&"run_command".into()));
     assert!(
         pm_mcp::catalog::tools()
             .iter()
@@ -1724,7 +1725,7 @@ fn aero_repairs_a_compile_error_and_loads_the_published_extension() {
                 "write",
                 json!({"path":"gradient-tint/index.ts","text":"const valid = 1;\nexport default function ( {"}),
             ),
-            2 => tool("extension", "check", json!({"id":"gradient-tint"})),
+            2 => tool("files", "check", json!({"id":"gradient-tint"})),
             3 => {
                 assert!(String::from_utf8_lossy(request).contains("index.ts:2:"));
                 tool(
@@ -1733,21 +1734,22 @@ fn aero_repairs_a_compile_error_and_loads_the_published_extension() {
                     json!({"path":"gradient-tint/index.ts","text":source}),
                 )
             }
-            4 => tool("extension", "check", json!({"id":"gradient-tint"})),
+            4 => tool("files", "check", json!({"id":"gradient-tint"})),
             5 => tool(
-                "extension",
-                "publish",
-                json!({"extensions":[{"id":"gradient-tint","action":"created","summary":"Gradient tint effect"}]}),
+                "script",
+                "run",
+                json!({"script":"return await pm.extensions.publish({ extensions: [{ id: \"gradient-tint\", action: \"created\", summary: \"Gradient tint effect\" }] });"}),
             ),
             6 => {
                 // The publish probe rendered the effect over a reference clip.
                 assert!(text.contains(r#"\"changed\":true"#), "{text}");
                 assert!(text.contains(r#"\"nan\":false"#) && text.contains(r#"\"black\":false"#));
                 let revision = revisions.lock().unwrap().revision("test").unwrap();
+                // The just-published effect is in the script's typed registry.
                 Reply::Tool {
-                    name: "edit".into(),
-                    args: json!({"op":"commands","revision":revision,
-                    "args":{"commands":[{"type":"add_effect","target":"plate","effect":"gradient-tint.effect"}]}}),
+                    name: "script".into(),
+                    args: json!({"op":"run","revision":revision,
+                    "args":{"script":"await pm.effects.add(pm.ids.layer(\"plate\"), \"gradient-tint.effect\", {});"}}),
                 }
             }
             7 if frames => tool("look", "frames", json!({"times":[0.5],"width":160})),
@@ -1853,6 +1855,244 @@ fn aero_repairs_a_compile_error_and_loads_the_published_extension() {
             .any(|row| row["id"] == "gradient-tint.effect" && row["extension"] == "gradient-tint"),
         "{registrations}"
     );
+    drop(handle);
+    drop(jobs);
+}
+
+/// "Colour grade my footage to make it more cinematic" through Aero's real
+/// path (its drive loop, its tools, the app's tool host and renderer), with
+/// the calls a capable model makes knowing only Aero's descriptions and
+/// errors: find the grading effects, preview one on the footage, add Color
+/// Wheels and Color Curves, adjust, look and check. No call fails (an owner's
+/// turn failed eight: guessed effect ids and a string backdrop). Lane runs
+/// pass the app binary as PM_TIMELINE_ENGINE_WORKER for project frames, and
+/// PM_COLOUR_GRADE_STILLS for a folder to keep before/after stills in.
+#[test]
+fn aero_colour_grades_footage_with_no_failed_call() {
+    use base64::Engine as _;
+    use pm_agents::{
+        Access, Event, Provider, RunResult,
+        aero::{self, Model, Options, Reply},
+        launch::Request as Launch,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+
+    let fixture = Fixture::new();
+    let worker = std::env::var_os("PM_TIMELINE_ENGINE_WORKER");
+    let jobs = match &worker {
+        Some(worker) => crate::mcp_services::connect_engine_with_executable(
+            &fixture.tools,
+            Default::default(),
+            Default::default(),
+            worker.into(),
+        ),
+        None => crate::mcp_services::connect_engine(
+            &fixture.tools,
+            Default::default(),
+            Default::default(),
+        ),
+    }
+    .unwrap();
+    let frames = worker.is_some();
+    let clip = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../../engine/fixtures/h264-aac.mp4")
+        .canonicalize()
+        .unwrap();
+    {
+        let mut session = fixture.connection();
+        start(&mut session);
+        session
+            .dispatch(
+                "import_media_to_timeline",
+                &json!({"path":clip.to_str().unwrap(),"at":0}),
+            )
+            .unwrap();
+        session
+            .dispatch("finish_session", &json!({"commit":true}))
+            .unwrap();
+    }
+    let footage = fixture
+        .tools
+        .automation
+        .lock()
+        .unwrap()
+        .read_document("test")
+        .unwrap()["layers"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let still = |name: &str| {
+        let Some(folder) = std::env::var_os("PM_COLOUR_GRADE_STILLS").filter(|_| frames) else {
+            return;
+        };
+        let out = fixture
+            .tools
+            .automation
+            .lock()
+            .unwrap()
+            .render("test", &json!({"times":[0.5],"width":640}))
+            .unwrap();
+        let png = base64::engine::general_purpose::STANDARD
+            .decode(&out.images[0].data)
+            .unwrap();
+        std::fs::write(std::path::Path::new(&folder).join(name), png).unwrap();
+    };
+    still("before.png");
+
+    let scope = fixture.host.profile.join("aero/sessions/grade");
+    let host = fixture.tools.automation.clone();
+    let revisions = host.clone();
+    let step = AtomicUsize::new(0);
+    let layer = footage.clone();
+    let model = Model::fake(move |request| {
+        let tool = |name: &str, op: &str, args: Value| Reply::Tool {
+            name: name.into(),
+            args: json!({"op":op,"args":args}),
+        };
+        let script = |source: String| Reply::Tool {
+            name: "script".into(),
+            args: json!({"op":"run",
+                "revision":revisions.lock().unwrap().revision("test").unwrap(),"args":{"script":source}}),
+        };
+        let text = String::from_utf8_lossy(request);
+        let lab = json!({"effectId":"colorWheels","width":320,"height":180,
+            "backdrop":{"type":"composition","compositionId":"c","time":0.5},
+            "parameterSets":[{},
+                {"temperature":12,"contrast":18,"saturation":88,"liftBlue":0.04,"gainRed":1.06},
+                {"temperature":20,"contrast":28,"saturation":80,"liftBlue":0.06,"gainRed":1.1}]});
+        let mut i = step.fetch_add(1, Ordering::Relaxed);
+        if !frames && i >= 3 {
+            // No project frames in a plain test run: skip the looks.
+            i += 2;
+        }
+        if !frames && i >= 7 {
+            i += 1;
+        }
+        match i {
+            0 => tool("script", "types", json!({"types":["overview"]})),
+            1 => tool("script", "run", json!({"script":"return pm.color.list().map((e) => e.id);"})),
+            2 => {
+                assert!(
+                    text.contains("colorWheels") && text.contains("colorCurves"),
+                    "{text}"
+                );
+                tool("script", "types", json!({"types":["effect:colorWheels"]}))
+            }
+            3 => tool("look", "frames", json!({"times":[0.5],"width":320})),
+            4 => tool("look", "effect_lab", lab.clone()),
+            5 => script(format!(
+                "const clip = pm.ids.layer({});\n\
+                 const wheels = await pm.effects.add(clip, \"colorWheels\", {{ temperature: 12, contrast: 18, saturation: 88, liftBlue: 0.04, gainRed: 1.06 }});\n\
+                 const curves = await pm.effects.add(clip, \"colorCurves\", {{ count: 4, x1: 0.25, y1: 0.2, x2: 0.75, y2: 0.82, x3: 1, y3: 1 }});\n\
+                 return [wheels.id, curves.id];",
+                json!(layer)
+            )),
+            6 => {
+                // The script's reply named the effect ids it added.
+                let document = revisions.lock().unwrap().read_document("test").unwrap();
+                let fx = document["layers"][0]["fx"][0]["id"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned();
+                assert!(text.contains(&fx), "the script's reply names {fx}");
+                script(format!(
+                    "const [wheels] = await pm.effects.get(pm.ids.layer({}), \"colorWheels\");\nawait wheels.set({{ saturation: 92 }});",
+                    json!(layer)
+                ))
+            }
+            7 => tool("look", "frames", json!({"times":[0.5],"width":320})),
+            8 => tool("script", "run", json!({"script":"return await pm.project.check();"})),
+            _ => Reply::Text("Graded the footage with Color Wheels and an S-curve.".into()),
+        }
+    });
+    let report: aero::Report = Arc::new(|_| {});
+    let handle = aero::start(
+        Launch {
+            run: "grade".into(),
+            prompt: "Colour grade my footage to make it more cinematic.".into(),
+            provider: Provider::Aero,
+            model: None,
+            effort: None,
+            access: Access::Project,
+            approval: Default::default(),
+            computer_consent: false,
+            workspace: scope.clone(),
+            images: Vec::new(),
+            role: None,
+            files: Vec::new(),
+            project: Some("test".into()),
+        },
+        "grade".into(),
+        scope,
+        Options {
+            model,
+            wall: Duration::from_secs(90),
+            report: Some(report),
+            ..Options::development()
+        },
+        move |scope| {
+            pm_mcp::session::aero_tools::Tools::open(
+                host,
+                "test",
+                None,
+                scope,
+                Access::Project,
+                None,
+            )
+            .map(|tools| Box::new(tools) as Box<dyn aero::Session>)
+            .map_err(|e| e.to_string())
+        },
+    );
+    let deadline = Instant::now() + Duration::from_secs(100);
+    let mut labels = Vec::new();
+    let mut failed = Vec::new();
+    let result = loop {
+        match handle.try_event() {
+            Ok(Event::Completed { result, .. }) => break result,
+            Ok(Event::Trace { value, .. }) if value["kind"] == "tool-start" => {
+                labels.push(value["label"].as_str().unwrap_or_default().to_owned())
+            }
+            Ok(Event::Trace { value, .. }) if value["kind"] == "tool-end" => {
+                eprintln!("{value}");
+                if value["isError"] == true {
+                    failed.push(value["output"].clone());
+                }
+            }
+            Ok(_) | Err(std::sync::mpsc::TryRecvError::Empty) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(5))
+            }
+            event => panic!("Aero did not complete: {event:?}"),
+        }
+    };
+    assert!(failed.is_empty(), "failed calls: {failed:?}");
+    assert_eq!(
+        result,
+        RunResult::success(
+            "Graded the footage with Color Wheels and an S-curve.".into(),
+            Access::Project
+        )
+    );
+    if frames {
+        assert!(
+            labels
+                .iter()
+                .any(|l| l == "Previewed the Color Wheels effect"),
+            "{labels:?}"
+        );
+    }
+    let document = fixture
+        .tools
+        .automation
+        .lock()
+        .unwrap()
+        .read_document("test")
+        .unwrap();
+    let fx = &document["layers"][0]["fx"];
+    assert_eq!(fx[0]["type"], "colorWheels", "{fx}");
+    assert_eq!(fx[1]["type"], "colorCurves", "{fx}");
+    assert_eq!(fx[0]["p"]["saturation"]["v"], 92, "{fx}");
+    still("after.png");
     drop(handle);
     drop(jobs);
 }
@@ -2064,7 +2304,10 @@ fn a_human_edit_between_reads_never_mislabels_project_state() {
             .reads += 1;
         changed.notify_all();
         let state = tools
-            .call("project", r#"{"op":"summary"}"#, &mut |_| false)
+            .script_read(
+                "get_project_state",
+                json!({"indexOnly":true,"layerLimit":40}),
+            )
             .unwrap();
         let revision = state["revision"].as_u64().unwrap();
         if revision <= base {
@@ -2139,7 +2382,10 @@ fn a_read_before_the_editor_hears_its_ack_is_stamped_with_that_edit() {
         // Committed; the person's log does not have it yet.
         let revision = human_rename(&kernel, &name);
         let state = tools
-            .call("project", r#"{"op":"summary"}"#, &mut |_| false)
+            .script_read(
+                "get_project_state",
+                json!({"indexOnly":true,"layerLimit":40}),
+            )
             .unwrap();
         let text = state.to_string();
         assert_eq!(state["revision"].as_u64(), Some(revision), "{text}");
@@ -2155,6 +2401,85 @@ fn a_read_before_the_editor_hears_its_ack_is_stamped_with_that_edit() {
         }
         log.push((revision, name));
     }
+}
+
+/// An Aero script's import of a PNG registers the asset and places it as one
+/// edit that reports success at the revision it left; importing the same
+/// file again places a second layer and succeeds too (w177 review 2).
+#[test]
+fn aero_imports_media_and_reports_what_it_did() {
+    let fixture = Fixture::new();
+    crate::mcp_services::connect_engine(&fixture.tools, Default::default(), Default::default())
+        .unwrap();
+    let png = fixture.host.profile.join("plate.png");
+    std::fs::write(
+        &png,
+        crate::mcp_services::png(&[200, 40, 40, 255].repeat(16 * 16), 16, 16).unwrap(),
+    )
+    .unwrap();
+    let mut tools = aero_tools(&fixture, "import");
+    for expected in 1..=2 {
+        let revision = fixture.host.kernel.published("test").unwrap().revision();
+        let script = format!(
+            "return await pm.media.add({}, {{ at: 0 }});",
+            json!(png.to_str().unwrap())
+        );
+        let input = json!({"op":"run","revision":revision,"args":{"script":script}}).to_string();
+        let imported = tools.call("script", &input, &mut |_| true).unwrap();
+        assert_eq!(imported["ok"], true, "{imported}");
+        assert_eq!(layers(&fixture), expected, "{imported}");
+    }
+}
+
+/// generate_captions with compositionId finds the clips of that
+/// composition, not the open one's (w177 review 5): with no speech model in
+/// this process it gets as far as asking for one.
+#[test]
+fn captions_find_the_clips_of_the_named_composition() {
+    let fixture = Fixture::new();
+    crate::mcp_services::connect_engine(&fixture.tools, Default::default(), Default::default())
+        .unwrap();
+    fixture.ui(Call::Transact {
+        label: Some("Media".into()),
+        body: WriteBody::Commands(vec![
+            pm_kernel::MediaCommand::AddAsset {
+                asset_id: "talk".into(),
+                asset: model(
+                    &json!({"id":"talk","name":"Talk","kind":"video","dur":10,"w":320,"h":180,
+                "persisted":true,"sourcePath":"/synthetic/talk.mp4"}),
+                ),
+            }
+            .into(),
+        ]),
+        expected_revision: None,
+    });
+    let mut c = fixture.connection();
+    start(&mut c);
+    c.dispatch(
+        "apply_commands",
+        &json!({"commands":[
+        {"type":"add_composition","id":"cutdown","duration":10}]}),
+    )
+    .unwrap();
+    c.dispatch(
+        "apply_commands",
+        &json!({"compositionId":"cutdown","commands":[
+        {"type":"add_layer","id":"clip","layerType":"video","from":0,"duration":5,
+         "content":{"asset":"talk","trim":0,"speed":1}}]}),
+    )
+    .unwrap();
+    let error = c
+        .dispatch(
+            "generate_captions",
+            &json!({"compositionId":"cutdown","layerIds":["clip"]}),
+        )
+        .unwrap_err();
+    assert_eq!(
+        error.code,
+        crate::transcription::MODEL_MISSING,
+        "{}",
+        error.message
+    );
 }
 
 /// P1-5: the project is reopened (a new document under the same id) while
@@ -2189,11 +2514,11 @@ fn reopening_the_project_during_a_run_never_edits_the_new_document() {
             },
         )
         .unwrap();
-    let _ = tools.call("project", r#"{"op":"summary"}"#, &mut |_| false);
-    let edit = json!({"op":"commands","revision":revision,"args":{"commands":[
-        {"type":"set_layer","target":"plate","patch":{"name":"Old run"}}]}})
+    let _ = tools.script_read("get_project_state", json!({}));
+    let edit = json!({"op":"run","revision":revision,"args":{"script":
+        "await pm.layers.set(pm.ids.layer(\"plate\"), { name: \"Old run\" });"}})
     .to_string();
-    let error = tools.call("edit", &edit, &mut |_| false).unwrap_err();
+    let error = tools.call("script", &edit, &mut |_| false).unwrap_err();
     assert_eq!(error.code, "revision_conflict", "{}", error.message);
     let document = document(&fixture.host.kernel.published("test").unwrap());
     assert_ne!(document["layers"][0]["name"], "Old run");
@@ -2346,3 +2671,448 @@ fn locked_library_attach_reports_clean_user_facing_message() {
     second.shutdown();
     first.shutdown();
 }
+
+/// "Here's my footage, make the video" in one script on the real engine:
+/// understand the file, assemble takes, cut a range out of the edit, grade,
+/// title, a music bed, review, and a vertical variant.
+#[test]
+fn a_script_makes_a_video_from_dropped_off_footage() {
+    let f = Fixture::new();
+    let _jobs =
+        crate::mcp_services::connect_engine(&f.tools, Default::default(), Default::default())
+            .unwrap();
+    let clip = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../../engine/fixtures/h264-aac.mp4")
+        .canonicalize()
+        .unwrap();
+    let mut connection = f.connection();
+    connection
+        .invoke(
+            "start_session",
+            json!({"prompt":"Make the video","access":"project","context":"project"}),
+        )
+        .unwrap();
+    let tone = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../../engine/fixtures/tone.wav")
+        .canonicalize()
+        .unwrap();
+    let script = format!(
+        r#"const added = await pm.media.add({path}, {{ place: false }});
+const music = await pm.media.add({tone}, {{ place: false }});
+const [footage] = await pm.media.understand(added.asset, {{ transcript: false }});
+const half = footage.duration / 2;
+const clips = await pm.timeline.assemble([{{ media: added.asset, in: 0, out: half }}, {{ media: added.asset, in: half, out: footage.duration }}]);
+const cut = await pm.timeline.cut([[0.2, 0.4]]);
+const spoken = await pm.timeline.cut([[0.5, 0.9]], {{ words: [{{ text: "kept", start: 0.55, end: 0.85 }}] }});
+await pm.color.grade(clips, {{ look: "cinematic" }});
+const title = await pm.text.title("Dropped off", {{ kind: "lowerThird", subtitle: "Made by a script", duration: 1 }});
+const caps = await pm.captions.add([{{ start: 0.1, end: 0.4, text: "First part" }}, {{ start: 0.7, end: 1.0, text: "Second part" }}], {{ style: "whisper" }});
+const bed = await pm.audio.bed(music.asset, {{ under: 18 }});
+const videos = (await pm.layers.list({{ type: "video" }})).sort((a, b) => a.start - b.start);
+const tones = [bed, await pm.timeline.insert(music.asset, {{ at: 0 }})];
+await pm.audio.set(tones, {{ gain: 0.8 }});
+const gains = (await pm.layers.get(tones)).map((d) => d.properties.find((p) => p.path === "c.gain")?.value);
+const ducked = await pm.audio.duck(bed);
+// Item 5: re-running duck replaces its own earlier keys instead of failing.
+const reducked = await pm.audio.duck(bed, {{ depth: 6 }});
+const [first, second] = videos.map((l) => l.id);
+// Sound can't be retimed yet: the first clip's goes before its speed changes.
+if (videos[0].hasAudio) await pm.layers.remove([await pm.timeline.separateAudio(first)]);
+const beforeSpeed = (await pm.layers.list()).find((l) => l.id === second)!.start;
+const cueBefore = (await pm.captions.cues(caps))[1].start;
+const bedEndBefore = (await pm.layers.list()).find((l) => l.id === bed)!.end;
+const lengthBefore = (await pm.project.state()).composition.duration;
+await pm.timeline.speed(first, 2);
+const afterSpeed = (await pm.layers.list()).find((l) => l.id === second)!.start;
+const cueAfter = (await pm.captions.cues(caps))[1].start;
+const bedEndAfter = (await pm.layers.list()).find((l) => l.id === bed)!.end;
+const lengthAfter = (await pm.project.state()).composition.duration;
+const shots = await pm.media.shots(added.asset);
+// Item 4: real rendered mix loudness + target normalization with re-measure.
+const normalized = await pm.audio.mixLoudness({{ target: -16 }});
+const review = await pm.review({{ frames: false, transcript: false, rubric: {{ flashFrames: 2 }} }});
+const vertical = await pm.compositions.variant({{ name: "Vertical", width: 1080, height: 1920 }});
+const vertInfo = await pm.compositions.with(vertical, async (vp) => {{
+  const size = (await vp.project.state()).composition;
+  const [tall] = await vp.layers.list({{ type: "video" }});
+  const framed = await vp.layers.get(tall.id);
+  const scale = framed.properties.find((p) => p.path === "scale.x")?.value;
+  const box = [framed.content.w, framed.content.h];
+  const capLayer = (await vp.layers.list({{ type: "captions" }}))[0];
+  const capStyle = (await vp.layers.get(capLayer.id)).content.style;
+  const barLayer = (await vp.layers.list({{ type: "solid" }}))[0];
+  const barDetail = await vp.layers.get(barLayer.id);
+  const barW = barDetail.properties.find((p) => p.path === "c.w")?.value;
+  const barX = barDetail.properties.find((p) => p.path === "position.x")?.value;
+  return {{ size, scale, box, capStyle, barW, barX }};
+}});
+const again = await pm.review({{ composition: vertical, frames: false, transcript: false }});
+return {{ footage: {{ duration: footage.duration, orientation: footage.video?.orientation, transfer: footage.video?.color.transfer, channels: footage.audio?.channels, shots: footage.shots.length, thumbnails: footage.thumbnails.length }},
+  clips: clips.length, removed: cut.removed, spokenRemoved: spoken.removed, title: title.bar !== null, bed: bed.length > 0, review: review.findings.map((f) => f.kind), reviewed: review.composition, again: again.composition, vertical,
+  ducked: ducked.dips, reducked: reducked.dips, box: vertInfo.box, gains,
+  ripple: [beforeSpeed, afterSpeed, lengthBefore, lengthAfter, cueBefore, cueAfter, bedEndBefore, bedEndAfter],
+  normalized, reviewLoudness: review.loudness,
+  capMaxLines: (vertInfo.capStyle as {{ maxLines?: number }})?.maxLines ?? null,
+  barRight: Number(vertInfo.barX ?? 0) + Number(vertInfo.barW ?? 0),
+  shots: shots.map((s) => [s.start, s.end, s.flags]), scale: vertInfo.scale, size: [vertInfo.size.width, vertInfo.size.height] }};"#,
+        path = json!(clip.to_str().unwrap()),
+        tone = json!(tone.to_str().unwrap())
+    );
+    let ran = connection
+        .invoke(
+            "run_script",
+            json!({ "script": script, "timeoutSeconds": 240 }),
+        )
+        .unwrap();
+    assert_eq!(ran["isError"], false, "{ran}");
+    let out: Value = serde_json::from_str(ran["content"][0]["text"].as_str().unwrap()).unwrap();
+    let value = &out["value"];
+    assert!(
+        value["footage"]["duration"].as_f64().unwrap() > 0.5,
+        "{out}"
+    );
+    assert_eq!(value["footage"]["orientation"], "landscape", "{out}");
+    assert!(value["footage"]["shots"].as_u64().unwrap() >= 1, "{out}");
+    assert_eq!(
+        value["footage"]["shots"], value["footage"]["thumbnails"],
+        "{out}"
+    );
+    assert!(value["footage"]["transfer"].is_string(), "{out}");
+    assert_eq!(value["clips"], 2, "{out}");
+    assert!(value["removed"].as_f64().unwrap() > 0.15, "{out}");
+    // Only the unspoken edges of [0.5, 0.9] go, never the word inside it.
+    assert!(value["spokenRemoved"].as_f64().unwrap() < 0.1, "{out}");
+    assert_eq!(value["title"], true, "{out}");
+    assert_eq!(value["bed"], true, "{out}");
+    assert_eq!(value["size"], json!([1080, 1920]), "{out}");
+    // Review names what it checked; a review of another composition says so.
+    assert!(value["review"].is_array(), "{out}");
+    assert_eq!(value["again"], value["vertical"], "{out}");
+    assert_ne!(value["reviewed"], value["vertical"], "{out}");
+    // One call sets both clips' gain.
+    let gains = value["gains"].as_array().unwrap();
+    assert!(!gains.is_empty() && gains.iter().all(|g| g == 0.8), "{out}");
+    // Twice the speed: the next clip, spanning caption cues, spanning music bed,
+    // and composition end all move up by the time the first clip gave back.
+    let ripple: Vec<f64> = value["ripple"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_f64().unwrap())
+        .collect();
+    let shift = ripple[0] - ripple[1];
+    assert!(shift > 0.05, "{out}");
+    assert!((ripple[2] - ripple[3] - shift).abs() < 0.05, "{out}");
+    assert!((ripple[4] - ripple[5] - shift).abs() < 0.05, "caption cue ripple: {out}");
+    assert!((ripple[6] - ripple[7] - shift).abs() < 0.05, "music bed ripple: {out}");
+    // Real rendered loudness hits the -16 LUFS target (±1 LU) with truePeakDb.
+    let norm_lufs = value["normalized"]["integratedLufs"].as_f64().unwrap();
+    assert!((norm_lufs + 16.0).abs() <= 1.0, "mixLoudness target: {out}");
+    assert!(value["normalized"]["truePeakDb"].as_f64().is_some(), "{out}");
+    assert_eq!(
+        value["reviewLoudness"]["deliveryLufs"],
+        value["normalized"]["integratedLufs"],
+        "{out}"
+    );
+    // Portrait variant reflows whisper captions (>=2 lines) and clamps bars inside 1080px.
+    assert!(value["capMaxLines"].as_u64().unwrap() >= 2, "{out}");
+    assert!(value["barRight"].as_f64().unwrap() < 1080.0, "{out}");
+    // The bed dips under the clips' sound and re-ducking replaces keys cleanly.
+    assert!(value["ducked"].as_u64().is_some(), "{out}");
+    assert!(value["reducked"].as_u64().is_some(), "{out}");
+    assert_eq!(value["shots"][0][0], 0.0, "{out}");
+    assert_eq!(value["shots"][0][2], Value::Null, "{out}");
+    // The clip's box filled the landscape frame it was inserted into; reframed
+    // in the portrait copy, it scales up to cover that frame.
+    let (w, h) = (
+        value["box"][0].as_f64().unwrap(),
+        value["box"][1].as_f64().unwrap(),
+    );
+    let cover = 100.0 * (1080.0 / w).max(1920.0 / h);
+    assert!(
+        (value["scale"].as_f64().unwrap() - cover).abs() < 0.1,
+        "{out}"
+    );
+    assert!(cover > 100.0, "{out}");
+    assert_eq!(out["undo"], "One Undo step: Agent · Run script.", "{out}");
+}
+
+/// An effect added by a script inside another composition lands there.
+#[test]
+fn a_script_adds_an_effect_inside_another_composition() {
+    // With the engine connected, adding an effect loads definitions between
+    // two fences: the edit still lands in the composition the script uses.
+    let f = Fixture::new();
+    let _jobs = crate::mcp_services::connect_engine(
+        &f.tools,
+        Default::default(),
+        Default::default(),
+    )
+    .unwrap();
+    let mut connection = f.connection();
+    connection
+        .invoke(
+            "start_session",
+            json!({"prompt":"Script","access":"project","context":"project"}),
+        )
+        .unwrap();
+    let ran = connection
+        .invoke(
+            "run_script",
+            json!({"script":"const v = await pm.compositions.add({ name: 'Vertical', width: 1080, height: 1920 });\nreturn await pm.compositions.with(v, async (vp) => {\n  const s = await vp.layers.add('solid', { name: 'Plate' });\n  await vp.effects.add(s, 'blur', { amount: 4 });\n  return (await vp.effects.on(s)).map((e) => e.effect);\n});"}),
+        )
+        .unwrap();
+    assert_eq!(ran["isError"], false, "{ran}");
+    let out: Value = serde_json::from_str(ran["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(out["value"], json!(["blur"]), "{out}");
+}
+
+/// Sol verification: opening an existing saved project makes no load-time
+/// rewrite (fit-on-insert and `hasAudio` never alter saved projects on open).
+#[test]
+fn opening_an_existing_project_makes_no_load_time_rewrite() {
+    let f = Fixture::new();
+    let legacy = json!({
+        "id": "legacy",
+        "name": "Existing project",
+        "compId": "c",
+        "w": 1920,
+        "h": 1080,
+        "fps": 30,
+        "dur": 5,
+        "bg": "#000000",
+        "comps": {},
+        "assets": {
+            "a1": {"id": "a1", "name": "clip.mp4", "kind": "video", "w": 3840, "h": 2160, "fps": 30, "dur": 5, "videoColor": "native"}
+        },
+        "layers": [
+            {"id": "v1", "type": "video", "name": "Legacy 4K", "from": 0, "dur": 5, "on": true,
+             "d": {"asset": "a1", "w": 3840, "h": 2160, "trim": 0, "embeddedAudio": true}}
+        ]
+    });
+    let path = f._root.path().join("legacy.pmv");
+    f.host
+        .open("legacy".into(), SessionSource::New(model(&legacy)))
+        .unwrap();
+    f.host
+        .save(f.host.current().unwrap(), Some(path.clone()))
+        .unwrap();
+    let before_pub = f.host.kernel.published("legacy").unwrap();
+    let before_doc = document(&before_pub);
+    let before_rev = before_pub.revision();
+    assert!(f.host.kernel.close("legacy").wait().unwrap());
+    f.host
+        .open("legacy".into(), SessionSource::File(path))
+        .unwrap();
+    let after_pub = f.host.kernel.published("legacy").unwrap();
+    let after_doc = document(&after_pub);
+    assert_eq!(after_pub.revision(), before_rev);
+    assert_eq!(after_doc["layers"], before_doc["layers"]);
+    assert_eq!(after_doc["assets"], before_doc["assets"]);
+    assert_eq!(after_doc["layers"][0]["d"]["w"], json!(3840));
+    assert_eq!(after_doc["layers"][0]["d"]["h"], json!(2160));
+    assert!(after_doc["layers"][0]["d"].get("fit").is_none());
+    assert!(after_doc["layers"][0]["d"].get("hasAudio").is_none());
+}
+
+/// Owner proof: an Aero run on a scratch profile runs `shell` (real `ffprobe`
+/// on a video clip), reads and edits a file OUTSIDE the extension stage, and
+/// edits the Powermove project with `script`, streaming shell output into the
+/// Agent panel trace.
+#[test]
+fn aero_full_coding_agent_runs_ffprobe_edits_external_file_and_edits_project_with_script() {
+    use pm_agents::aero::{self, Model, Options, Reply};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let f = Fixture::new();
+    let _jobs = crate::mcp_services::connect_engine(
+        &f.tools,
+        Default::default(),
+        Default::default(),
+    )
+    .unwrap();
+    let clip = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../../engine/fixtures/h264-aac.mp4")
+        .canonicalize()
+        .unwrap();
+    let workspace = f._root.path().join("workspace");
+    let notes_dir = workspace.join("notes");
+    std::fs::create_dir_all(&notes_dir).unwrap();
+    let note_file = notes_dir.join("cut-plan.txt");
+    std::fs::write(&note_file, "TITLE: PENDING\nSTATUS: draft\n").unwrap();
+
+    // Locate ffprobe (PM_FFMPEG_DIR/bin/ffprobe or PATH).
+    let ffprobe = std::env::var("PM_FFMPEG_DIR")
+        .ok()
+        .map(|d| PathBuf::from(d).join("bin/ffprobe"))
+        .filter(|p| p.exists())
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| "ffprobe".into());
+    let probe_cmd = format!(
+        "{ffprobe} -v error -select_streams v:0 -show_entries stream=codec_name,width,height -of csv=p=0 {}",
+        clip.display()
+    );
+
+    let step = Arc::new(AtomicUsize::new(0));
+    let probed = Arc::new(Mutex::new(String::new()));
+    let probed_for_model = probed.clone();
+    let options = Options {
+        model: Model::fake(move |body| {
+            let text = String::from_utf8_lossy(body);
+            match step.fetch_add(1, Ordering::SeqCst) {
+                0 => Reply::Tool {
+                    name: "shell".into(),
+                    args: json!({"command": probe_cmd}),
+                },
+                1 => {
+                    // Extract ffprobe output line (e.g. "h264,320,180") from the tool result.
+                    let info = if text.contains("h264") {
+                        "h264-probed"
+                    } else {
+                        "video-probed"
+                    };
+                    *probed_for_model.lock().unwrap() = info.to_owned();
+                    Reply::Tool {
+                        name: "read_file".into(),
+                        args: json!({"path": "notes/cut-plan.txt"}),
+                    }
+                }
+                2 => {
+                    let info = probed_for_model.lock().unwrap().clone();
+                    Reply::Tool {
+                        name: "edit_file".into(),
+                        args: json!({
+                            "path": "notes/cut-plan.txt",
+                            "old_string": "TITLE: PENDING",
+                            "new_string": format!("TITLE: {info}")
+                        }),
+                    }
+                }
+                3 => {
+                    let info = probed_for_model.lock().unwrap().clone();
+                    Reply::Tool {
+                        name: "script".into(),
+                        args: json!({
+                            "op": "run",
+                            "args": {
+                                "script": format!(
+                                    "const id = await pm.text.add({info:?}, {{ name: 'Probed Title', start: 0, duration: 2 }}); return id;"
+                                ),
+                                "label": "Add probed title"
+                            }
+                        }),
+                    }
+                }
+                _ => Reply::Text("Probed clip, updated cut-plan.txt, and added title layer.".into()),
+            }
+        }),
+        skip_gate: true,
+        ..Options::development()
+    };
+
+    let request = pm_agents::launch::Request {
+        run: "aero-proof".into(),
+        prompt: "Probe the clip, update notes/cut-plan.txt, and add a title.".into(),
+        provider: pm_agents::Provider::Aero,
+        model: Some("fake/model".into()),
+        effort: None,
+        access: pm_agents::Access::Project,
+        approval: pm_agents::ApprovalMode::Auto,
+        computer_consent: false,
+        workspace: workspace.clone(),
+        images: vec![],
+        role: None,
+        files: vec![],
+        project: Some("test".into()),
+    };
+    let scope = f._root.path().join("aero/sessions/proof");
+    let tools_host = f.tools.automation.clone();
+    let handle = aero::start(
+        request.clone(),
+        "sess-proof".into(),
+        scope,
+        options,
+        move |session_scope| {
+            pm_mcp::session::aero_tools::Tools::open(
+                tools_host,
+                "test",
+                None,
+                session_scope,
+                request.access,
+                None,
+            )
+            .map(|t| Box::new(t) as Box<dyn aero::Session>)
+            .map_err(|e| e.to_string())
+        },
+    );
+    let mut saw_shell_trace = false;
+    let mut saw_shell_exit_zero = false;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let outcome = loop {
+        assert!(std::time::Instant::now() < deadline, "Aero proof timed out");
+        match handle.try_event() {
+            Ok(pm_agents::Event::Completed { result, .. }) => break result,
+            Ok(pm_agents::Event::Trace { value, .. }) => {
+                if value["kind"] == "tool-start" && value["toolName"] == "shell" {
+                    saw_shell_trace = true;
+                }
+                if value["kind"] == "tool-end" && value["exitCode"] == 0 {
+                    saw_shell_exit_zero = true;
+                }
+            }
+            Ok(_) => {}
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => panic!("Aero handle closed"),
+        }
+    };
+    assert!(
+        matches!(outcome, pm_agents::RunResult::Success { .. }),
+        "{outcome:?}"
+    );
+    assert!(saw_shell_trace, "shell trace event missing");
+    assert!(saw_shell_exit_zero, "ffprobe shell command did not exit 0");
+    let note_after = std::fs::read_to_string(&note_file).unwrap();
+    assert!(
+        note_after.contains("TITLE: h264-probed"),
+        "external file outside extension stage not edited: {note_after}"
+    );
+    let doc = document(&f.host.kernel.published("test").unwrap());
+    assert!(
+        doc["layers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|l| l["name"] == "Probed Title"),
+        "Powermove script edit missing: {doc}"
+    );
+}
+
+/// A running script holds no project fence: opening or closing a project
+/// (an exclusive operation) waits at most for one of its calls.
+#[test]
+fn a_running_script_holds_no_project_fence() {
+    let f = Fixture::new();
+    let mut connection = f.connection();
+    connection
+        .invoke(
+            "start_session",
+            json!({"prompt":"Script","access":"project","context":"project"}),
+        )
+        .unwrap();
+    let script = std::thread::spawn(move || {
+        connection.invoke(
+            "run_script",
+            json!({"script":"const s = await pm.project.state(); const t = Date.now(); while (Date.now() - t < 1500) {} return s.layerCount"}),
+        )
+    });
+    std::thread::sleep(std::time::Duration::from_millis(600));
+    let operation = f.host.try_operation();
+    assert!(operation.is_some(), "the script held the project fence");
+    drop(operation);
+    let ran = script.join().unwrap().unwrap();
+    assert_eq!(ran["isError"], false, "{ran}");
+}
+
+#[path = "mcp_friction_tests.rs"]
+mod friction;

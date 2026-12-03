@@ -32,6 +32,9 @@ struct Params {
 @group(0) @binding(0) var src_tex: texture_2d<f32>;
 @group(0) @binding(1) var<uniform> p: Params;
 @group(0) @binding(2) var<storage, read> dither_tile: array<f32, 4096>;
+// Nonzero when some SDR fit decision lay within f32 error of a codable bound
+// (`fits_codable`): the CPU, which decides in f64, converts that frame again.
+@group(0) @binding(3) var<storage, read_write> inexact: atomic<u32>;
 
 const ALPHA_GUARD: f32 = 0.000244140625; // 1.0 / 4096.0
 const KR709: f32 = 0.2126;
@@ -226,9 +229,22 @@ fn load_clamped(ix: i32, iy: i32) -> vec4<f32> {
     return textureLoad(src_tex, vec2<i32>(cx, cy), 0);
 }
 
-fn fits_codable(ycc: vec3<f32>) -> bool {
-    if (is_nan_f32(ycc.x) || is_nan_f32(ycc.y) || is_nan_f32(ycc.z)) {
+// Whether the stream codes `ycc` (from the extended output `rgb`) as it is.
+// The CPU (`convert.rs`) decides in f64; this pass computes in f32 (fast
+// math), so a value within the error margin of a bound may decide the other
+// way. The decision switches between the extended and the delivered colour
+// (up to 15 codes apart in 8 bits), so such a frame is marked `inexact` and
+// converted again on the CPU rather than written with a guess.
+fn fits_codable(ycc: vec3<f32>, rgb: vec3<f32>) -> bool {
+    if (!is_finite_f32(ycc.x) || !is_finite_f32(ycc.y) || !is_finite_f32(ycc.z)) {
         return false;
+    }
+    let lo = vec3<f32>(p.luma_lo, p.chroma_lo, p.chroma_lo);
+    let hi = vec3<f32>(p.luma_hi, p.chroma_hi, p.chroma_hi);
+    let margin = 2e-5 * (1.0 + abs(rgb.x) + abs(rgb.y) + abs(rgb.z));
+    let near = min(abs(ycc - lo), abs(ycc - hi));
+    if (min(near.x, min(near.y, near.z)) <= margin) {
+        atomicOr(&inexact, 1u);
     }
     return ycc.x >= p.luma_lo && ycc.x <= p.luma_hi
         && ycc.y >= p.chroma_lo && ycc.y <= p.chroma_hi
@@ -253,14 +269,14 @@ fn eval_pixel(ix: i32, iy: i32, sub_h: bool, sub_v: bool) -> vec4<f32> {
         let ext = output_rgba_sdr(w, false);
         ext_ycc = rgb_to_ycbcr_709(ext.rgb);
         ext_a = ext.a;
-        fit = fits_codable(ext_ycc);
+        fit = fits_codable(ext_ycc, ext.rgb);
         if (fit) {
             return vec4<f32>(ext_ycc, ext_a);
         }
     } else {
         let sited_w = textureLoad(src_tex, vec2<i32>(sx, sy), 0);
         let sited_ext = output_rgba_sdr(sited_w, false);
-        fit = fits_codable(rgb_to_ycbcr_709(sited_ext.rgb));
+        fit = fits_codable(rgb_to_ycbcr_709(sited_ext.rgb), sited_ext.rgb);
         if (fit) {
             let ext = output_rgba_sdr(w, false);
             return vec4<f32>(rgb_to_ycbcr_709(ext.rgb), ext.a);

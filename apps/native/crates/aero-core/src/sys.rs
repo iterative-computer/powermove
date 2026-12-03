@@ -224,6 +224,8 @@ pub struct fx_session_open_args {
     pub session_id: fx_str,
     pub journal_json: fx_str,
     pub checkpoint: fx_bytes,
+    pub image_window_images: u64,
+    pub image_window_bytes: u64,
 }
 
 #[repr(C)]

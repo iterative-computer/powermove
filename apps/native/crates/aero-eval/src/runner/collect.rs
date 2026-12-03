@@ -100,7 +100,12 @@ fn mkdirs(d: &RunDirs, rel: &Path) -> Result<(), String> {
 /// v1.2 library (`store/projects.json` row plus `projectMeta.<id>.file`, the
 /// file route of p0-decisions), and the fixture's extensions under
 /// `extensions/`. Returns the project id.
-pub fn seed_profile(task: &Task, data_root: &Path, d: &RunDirs) -> Result<String, String> {
+pub fn seed_profile(
+    task: &Task,
+    data_root: &Path,
+    d: &RunDirs,
+    settings: &[(String, Value)],
+) -> Result<String, String> {
     let fixtures = data_root.join("fixtures");
     let src = fixtures.join(&task.fixture.project);
     let name = src.file_name().ok_or("fixture has no file name")?;
@@ -128,6 +133,9 @@ pub fn seed_profile(task: &Task, data_root: &Path, d: &RunDirs) -> Result<String
         format!("projectMeta.{id}.json"),
         json!({"file": file.display().to_string()}),
     )?;
+    for (key, value) in settings {
+        write(format!("{key}.json"), value.clone())?;
+    }
     for ext in &task.fixture.extensions {
         let from = fixtures.join(ext);
         let name = from.file_name().ok_or("extension has no folder name")?;

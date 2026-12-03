@@ -1287,7 +1287,8 @@ fn an_auto_run_reaches_the_provider_and_shows_what_it_did() {
         panel.click(&worked);
     }
     let text = panel.text();
-    assert!(text.contains("1 tool call"), "{text}");
+    // The group counts what the work did.
+    assert!(text.contains("Ran 1 command"), "{text}");
     let work = panel
         .surface()
         .surface
@@ -1300,8 +1301,9 @@ fn an_auto_run_reaches_the_provider_and_shows_what_it_did() {
     panel.click(&work);
     let text = panel.text();
     let lines: Vec<&str> = text.lines().map(str::trim).collect();
+    // Its row: the verb as done, and the command it ran.
     assert!(
-        lines.contains(&"Run") && lines.contains(&"ls -la"),
+        lines.contains(&"Ran") && lines.contains(&"ls -la"),
         "{text}"
     );
     panel.panels.close();
@@ -2398,11 +2400,13 @@ fn a_connected_model_runs_with_the_powermove_tools_and_streams_its_reply() {
         .map(|t| t["function"]["name"].as_str().unwrap())
         .collect::<Vec<_>>();
     assert_eq!(offered, ["get_project_state"]);
+    // The run's system prompt opens with the instructions every agent shares.
+    let shared = pm_agents::AGENT_INSTRUCTIONS.lines().next().unwrap();
     assert!(
         first["messages"][0]["content"]
             .as_str()
             .unwrap()
-            .contains("powermove tools")
+            .contains(shared)
     );
     let second = &requests[1]["body"]["messages"];
     let calls = &second[2]["tool_calls"][0];

@@ -33,6 +33,10 @@ pub struct Target {
     pub dur: f64,
     /// Constant-rate: `trim` and `speed` give its timing without sampling.
     pub linear: Option<(f64, f64)>,
+    /// The composition it plays in (None: the open one).
+    pub comp: Option<String>,
+    /// That composition's width over its height.
+    pub aspect: f64,
 }
 fn animated(v: &Value) -> bool {
     v.is_object()
@@ -47,6 +51,8 @@ fn number(v: &Value, fallback: f64) -> f64 {
 }
 /// The captionable clips among `ids` (audio or video with media).
 pub fn targets(comp: &Value, ids: &[String]) -> Vec<Target> {
+    let aspect =
+        comp["w"].as_f64().unwrap_or(16.) / comp["h"].as_f64().filter(|h| *h > 0.).unwrap_or(9.);
     comp["layers"]
         .as_array()
         .into_iter()
@@ -69,9 +75,27 @@ pub fn targets(comp: &Value, ids: &[String]) -> Vec<Target> {
                 from: l["from"].as_f64().unwrap_or(0.),
                 dur: l["dur"].as_f64().unwrap_or(0.).max(0.),
                 linear: (!varying).then(|| (number(&d["trim"], 0.), speed)),
+                comp: None,
+                aspect,
             }
         })
         .collect()
+}
+/// Readable cues for the frame they play in: a vertical video takes short
+/// lines (its captions wrapped to five lines across a face at the 16:9
+/// line length, w188), a square one medium ones.
+pub fn segment_options(aspect: f64) -> SegmentOptions {
+    let max_chars_per_line = if aspect <= 0.8 {
+        20
+    } else if aspect < 1.2 {
+        30
+    } else {
+        42
+    };
+    SegmentOptions {
+        max_chars_per_line,
+        ..SegmentOptions::default()
+    }
 }
 /// The open composition as wire JSON and its id.
 pub fn open_comp(published: &Published) -> Option<(String, Value)> {
@@ -82,12 +106,33 @@ pub fn open_comp(published: &Published) -> Option<(String, Value)> {
         serde_json::from_str(&pm_model::json::to_canonical_string(&node.to_value())).ok()?;
     Some((published.snapshot.render_comp(), comp))
 }
+/// The composition an agent names by `compositionId` (the root's id or a
+/// nested one's; without one, the open composition), as the id the
+/// kernel's queries take and its wire JSON.
+pub fn composition(published: &Published, wanted: Option<&str>) -> Option<(String, Value)> {
+    let Some(id) = wanted else {
+        let open = published
+            .snapshot
+            .open_comp()
+            .unwrap_or_else(|| published.snapshot.render_comp());
+        return open_comp(published).map(|(_, comp)| (open, comp));
+    };
+    let root = published.snapshot.root()?;
+    let node = match pm_kernel::model::comp_node(root, Some(id)) {
+        Some(node) => node,
+        None if root.get("compId").and_then(crate::node_string) == Some(id) => root,
+        None => return None,
+    };
+    let comp = serde_json::from_str(&pm_model::json::to_canonical_string(&node.to_value())).ok()?;
+    Some((id.to_owned(), comp))
+}
 /// The clip's composition → source map: two samples when constant, else the
 /// kernel's `sourceTime` at 120 per second (today's sampling rate).
 pub fn clip_timing(published: &Published, target: &Target) -> Result<ClipTiming, Failure> {
-    let comp = published
-        .snapshot
-        .open_comp()
+    let comp = target
+        .comp
+        .clone()
+        .or_else(|| published.snapshot.open_comp())
         .unwrap_or_else(|| published.snapshot.render_comp());
     if let Some((trim, speed)) = target.linear {
         return Ok(ClipTiming::linear(target.from, target.dur, trim, speed));
@@ -214,7 +259,8 @@ pub fn generate(
         return Ok(Outcome::Empty);
     }
     heard.sort_by(|a, b| a.start.total_cmp(&b.start));
-    let cues = segment_words(&heard, SegmentOptions::default(), &mut || {
+    let aspect = targets.first().map_or(16. / 9., |t| t.aspect);
+    let cues = segment_words(&heard, segment_options(aspect), &mut || {
         pm_kernel::new_id("cue")
     });
     let name = match targets {
@@ -553,5 +599,34 @@ mod tests {
         assert_eq!(found[0].index, 0);
         assert_eq!(found[1].linear, None);
         assert!(targets(&comp, &["b".into()]).is_empty());
+    }
+    /// A vertical composition's captions are cut for short lines: w188's
+    /// TikTok cut wrapped a 16:9-length cue to five lines across a face.
+    #[test]
+    fn a_vertical_composition_gets_short_caption_lines() {
+        let text = "Well, I do wonder, you know, when it's, I don't know if you actually \
+            put head to pillow when you're in space";
+        let words: Vec<CaptionWord> = text
+            .split_whitespace()
+            .enumerate()
+            .map(|(i, t)| CaptionWord {
+                text: t.into(),
+                start: i as f64 * 0.3,
+                end: i as f64 * 0.3 + 0.25,
+            })
+            .collect();
+        let comp = json!({"w":1080,"h":1920,"layers":[
+            {"id":"a","type":"video","name":"Talk","from":0,"dur":10,"d":{"asset":"m1"}}]});
+        let found = targets(&comp, &["a".into()]);
+        let cues = segment_words(&words, segment_options(found[0].aspect), &mut || "c".into());
+        assert!(cues.len() >= 3, "{cues:?}");
+        for cue in &cues {
+            assert!(
+                pm_captions::display_length(&cue.text) <= 2 * 20 + 20 / 8,
+                "{}",
+                cue.text
+            );
+        }
+        assert_eq!(segment_options(16. / 9.), SegmentOptions::default());
     }
 }
