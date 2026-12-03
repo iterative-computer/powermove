@@ -77,6 +77,14 @@ pub fn catalog() -> &'static Value {
                     "{description} add_composition {{id?, name?, width?, height?, fps?, duration?, background?}} adds an empty composition (the open one's settings fill what is left out); duplicate_composition {{target, id?}} copies one with its layers; neither opens it; rename_composition {{target, name}} names one (set_composition's name is the project's); delete_composition {{target, fallback?}} removes one with the pre-comp layers that use it (never the last): pass its id as compositionId to edit or export it. Use add_marker only when requested or when a few sparse structural cues would help. edit_vector accepts target, action, pathId, animatorId, time (composition seconds) and patch. Vector actions are {}. Use zero-based contour and segment indices and stable point IDs. Use set_property or replace_keyframes for Path and animator channels.", crate::vector_commands::ACTIONS
                 ));
             }
+            if tool["name"] == "sample_media_frames" {
+                // How much the picture moves across a cut (review's jump cuts, w222).
+                tool["inputSchema"]["properties"].as_object_mut().unwrap().insert("compare".into(), serde_json::json!({
+                    "type":"array","minItems":1,"maxItems":64,
+                    "items":{"type":"array","minItems":2,"maxItems":2,"items":{"type":"number"}},
+                    "description":"Pairs [from, to] of source seconds: returns how much the picture changes between them (change 0–1) instead of images."
+                }));
+            }
             if tool["name"] == "generate_captions" {
                 // Reels show 1–4 words at a time, and a transcript mishears
                 // names: both asked at generation, not cue by cue (w221).

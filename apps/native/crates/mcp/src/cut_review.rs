@@ -350,6 +350,13 @@ pub fn list(p: &Value) -> Vec<Value> {
                 r["source"] = json!([round6(s0), round6(s1)]);
                 r["length"] = json!(round6((s1 - s0) / rate_of(l)));
             }
+            // The two pieces the cut joins (restore puts the media back between them).
+            let other = neighbour(p, l, r["edge"] == "in").map(|n| n["id"].clone());
+            r["joins"] = if r["edge"] == "in" {
+                json!({"out": other, "in": l["id"]})
+            } else {
+                json!({"out": l["id"], "in": other})
+            };
             r["layerId"] = l["id"].clone();
             r["layerName"] = l["name"].clone();
             r["mediaId"] = l["d"]["asset"].clone();
@@ -370,33 +377,35 @@ pub fn list(p: &Value) -> Vec<Value> {
 /// from `l`'s last frame to the start of the piece that begins where it ends
 /// (edge out). None without such a neighbour.
 fn join_source(p: &Value, l: &Value, edge_in: bool) -> Option<(f64, f64)> {
-    let fps = p["fps"].as_f64().filter(|f| *f > 0.).unwrap_or(30.);
-    let half = 0.5 / fps;
     let rate = rate_of(l);
-    let layers = p["layers"].as_array()?;
-    let same = |n: &&Value| {
-        n["id"] != l["id"] && n["type"] == l["type"] && n["d"]["asset"] == l["d"]["asset"]
-    };
+    let n = neighbour(p, l, edge_in)?;
     if edge_in {
-        let at = from_of(l);
-        let n = layers
-            .iter()
-            .filter(same)
-            .find(|n| (end_of(n) - at).abs() <= half)?;
         Some((
             trim_of(n) + n["dur"].as_f64().unwrap_or(0.) * rate_of(n),
             trim_of(l),
         ))
     } else {
-        let at = end_of(l);
-        let n = layers
-            .iter()
-            .filter(same)
-            .find(|n| (from_of(n) - at).abs() <= half)?;
         Some((
             trim_of(l) + l["dur"].as_f64().unwrap_or(0.) * rate,
             trim_of(n),
         ))
+    }
+}
+/// The piece of the same media on the other side of `l`'s join: the one
+/// that ends where `l` begins (edge in) or begins where it ends (edge out).
+fn neighbour<'a>(p: &'a Value, l: &Value, edge_in: bool) -> Option<&'a Value> {
+    let fps = p["fps"].as_f64().filter(|f| *f > 0.).unwrap_or(30.);
+    let half = 0.5 / fps;
+    let same = |n: &&Value| {
+        n["id"] != l["id"] && n["type"] == l["type"] && n["d"]["asset"] == l["d"]["asset"]
+    };
+    let layers = p["layers"].as_array()?;
+    if edge_in {
+        let at = from_of(l);
+        layers.iter().filter(same).find(|n| (end_of(n) - at).abs() <= half)
+    } else {
+        let at = end_of(l);
+        layers.iter().filter(same).find(|n| (from_of(n) - at).abs() <= half)
     }
 }
 

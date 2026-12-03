@@ -83,6 +83,11 @@ pub trait EngineHook: Send + Sync {
     fn sample(&self, _: &crate::media_tools::FrameRequest) -> Result<Vec<crate::services::Image>> {
         Err(Error::unavailable("engine native source-frame decoder"))
     }
+    /// How much the picture changes between each pair of source moments
+    /// (0 the same, 1 entirely different).
+    fn compare_frames(&self, _: &crate::media_tools::CompareRequest) -> Result<Vec<f64>> {
+        Err(Error::unavailable("engine native source-frame comparison"))
+    }
     fn scan(&self, _: &crate::media_tools::ScanRequest) -> Result<crate::media_tools::Scan> {
         Err(Error::unavailable("engine informative source-frame scan"))
     }
@@ -200,6 +205,10 @@ pub struct Automation {
     /// Each project's `pm.state` between an agent's sessions (see
     /// `McpSession::start`), by project and agent run.
     pub(crate) script_states: HashMap<String, std::collections::BTreeMap<String, Value>>,
+    /// Each project's last oversized script result (`pm.result`) between an
+    /// agent's sessions, by project and agent run: an agent reads its pages
+    /// in the next turn, which is a new session.
+    pub(crate) script_overflows: HashMap<String, String>,
     backend: Backend,
     /// See [`Fenced`].
     document_fence: Option<u64>,
@@ -282,6 +291,7 @@ impl Automation {
             composition: None,
             composition_selections: HashMap::new(),
             script_states: HashMap::new(),
+            script_overflows: HashMap::new(),
             profile,
             exports,
             active: None,
@@ -1209,10 +1219,38 @@ impl Automation {
         {
             return Err(Error::invalid("Invalid projectId"));
         }
+        if let Some(choice) = choice {
+            // A decision names this host's pending offer. Without one (its
+            // ticket expired, or a host that stopped made it) the project is
+            // opened again and the decision answers the new offer, if any.
+            let pending = match self.app() {
+                Some(host) => host.pending_choice(id, choice),
+                None => self.pending_opens.resolve(id, choice),
+            };
+            let choice = match pending {
+                Some(choice) => choice,
+                // Open here already: the ticket was spent; refuse it.
+                None if self.session(id).is_ok() => choice.clone(),
+                None => {
+                    let opened = self.open_project_choice(id, None)?;
+                    if opened["recoveryRequired"] != true {
+                        return Ok(opened);
+                    }
+                    let mut choice = choice.clone();
+                    choice["ticket"] = opened["ticket"].clone();
+                    choice
+                }
+            };
+            return match self.app() {
+                Some(host) => host.decide_recovery(id, &choice),
+                None => {
+                    let (ticket, decision) = self.pending_opens.take(id, &choice)?;
+                    let reply = self.shell(ShellCall::DecideRecovery { ticket, decision })?;
+                    self.finish_open(id, reply)
+                }
+            };
+        }
         if let Some(host) = self.app() {
-            if let Some(choice) = choice {
-                return host.decide_recovery(id, choice);
-            }
             if host.current().is_none_or(|session| session.project != id) {
                 return host.open(
                     id.into(),
@@ -1223,11 +1261,6 @@ impl Automation {
                 );
             }
             return self.project_identity(id);
-        }
-        if let Some(choice) = choice {
-            let (ticket, decision) = self.pending_opens.take(id, choice)?;
-            let reply = self.shell(ShellCall::DecideRecovery { ticket, decision })?;
-            return self.finish_open(id, reply);
         }
         if !self.sessions.contains_key(id) {
             let reply = self.shell(ShellCall::PrepareOpen {
@@ -1245,7 +1278,8 @@ impl Automation {
     }
     fn finish_open(&mut self, id: &str, reply: ShellReply) -> Result<Value> {
         if let ShellReply::RecoveryRequired { ticket, recovery } = reply {
-            return Ok(self.pending_opens.required(id, ticket, recovery));
+            let work = pm_kernel::journal::pending_work(&self.profile.join("journals").join(id));
+            return Ok(self.pending_opens.required(id, ticket, recovery, work));
         }
         let report = if let ShellReply::Opened { info, .. } = &reply {
             crate::project_extensions::open_report(&info.extension_bundle, &self.profile).0
@@ -1288,7 +1322,12 @@ impl Automation {
         let sessions = self.sessions.values().cloned().collect::<Vec<_>>();
         for session in sessions {
             let store = self.store(&session.project)?;
-            let call = if store.path().is_some() && store.is_dirty() {
+            // Only a working file of its own is left to recovery; a library
+            // project carrying its source's path closes into the library.
+            let own_file = self
+                .own_file(&session.project, store.path().map(Into::into))
+                .is_some();
+            let call = if own_file && store.is_dirty() {
                 ShellCall::DeferClose(session.clone())
             } else {
                 ShellCall::Close(session.clone())
@@ -1342,6 +1381,15 @@ impl Automation {
             self.script_states.clear();
         }
         self.script_states.insert(key, state);
+    }
+    /// Keeps a session's last oversized result for the next session of its
+    /// project and run (at most 16 are kept).
+    pub(crate) fn keep_script_overflow(&mut self, key: String, whole: Option<String>) {
+        let Some(whole) = whole else { return };
+        if self.script_overflows.len() >= 16 && !self.script_overflows.contains_key(&key) {
+            self.script_overflows.clear();
+        }
+        self.script_overflows.insert(key, whole);
     }
     pub fn save_project(&mut self, id: &str) -> Result<Value> {
         // Pinned main c7f46a056 mcp-project-tools.ts checks filePath before

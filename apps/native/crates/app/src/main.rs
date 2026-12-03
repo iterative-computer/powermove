@@ -88,6 +88,7 @@ mod library_surface;
 mod lifecycle;
 mod mcp;
 mod mcp_extensions;
+mod headless_input;
 mod mcp_services;
 mod media;
 mod media_import;
@@ -96,6 +97,7 @@ mod svg_drop;
 mod svg_source;
 mod media_refresh;
 mod linked_sync;
+mod listen;
 mod media_thumbs;
 mod quick_look;
 mod media_sequence;
@@ -453,6 +455,8 @@ fn main() -> Result<()> {
         || args.first().is_some_and(|a| a == "--studio3d-estimate-probe");
     if !headless {
         platform::route_sigterm();
+    } else if args.iter().any(|a| a == "--powermove-mcp" || a == "--listen") {
+        headless_input::route_signals();
     }
     if args.first().is_some_and(|a| a == "--studio3d-estimate-probe") {
         return studio_estimate_probe::run(&args[1..]);

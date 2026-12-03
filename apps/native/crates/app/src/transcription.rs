@@ -173,6 +173,9 @@ struct Job {
     cancel: Arc<AtomicBool>,
     progress: Box<dyn FnMut(f64) + Send>,
     reply: mpsc::Sender<Result<pipeline::Heard, Failure>>,
+    /// 16 kHz mono samples to hear instead of the request's file (the
+    /// aligner then left to the caller).
+    pcm: Option<Vec<f32>>,
 }
 /// What the worker is asked: a job, or to free its model (at exit).
 enum Ask {
@@ -257,6 +260,30 @@ fn run(
     }
     let model = &mut loaded.as_mut().expect("loaded above").1;
     let tag = model.language(job.language.as_deref());
+    if let Some(samples) = job.pcm.take() {
+        let seconds = samples.len() as f64 / pm_transcribe::runtime::SAMPLE_RATE as f64;
+        let mut recognizer = Engine {
+            model,
+            language: tag,
+            cancel: job.cancel.clone(),
+        };
+        set_qos(false);
+        return pipeline::transcribe_aligned(
+            &mut recognizer,
+            &mut Samples(Some(samples)),
+            pipeline::padded_span(None, None),
+            Some(seconds),
+            Timing::of(&job.model.timing),
+            job.model.lag,
+            None,
+            &job.cancel,
+            &mut job.progress,
+        )
+        .map_err(|e| match e {
+            pipeline::Failure::Cancelled => Failure::Cancelled,
+            pipeline::Failure::Audio(m) | pipeline::Failure::Model(m) => Failure::Failed(m),
+        });
+    }
     let span = pipeline::padded_span(job.request.start, job.request.end);
     let mut audio = Decoded::open(&job.request.path, span.start).map_err(Failure::Failed)?;
     audio.gate = job
@@ -291,6 +318,14 @@ fn run(
         pipeline::Failure::Cancelled => Failure::Cancelled,
         pipeline::Failure::Audio(m) | pipeline::Failure::Model(m) => Failure::Failed(m),
     })
+}
+/// Samples already in memory, handed over in one read.
+struct Samples(Option<Vec<f32>>);
+impl Audio for Samples {
+    fn read(&mut self, out: &mut Vec<f32>) -> Result<bool, String> {
+        out.extend(self.0.take().unwrap_or_default());
+        Ok(false)
+    }
 }
 /// The aligner, loaded once per process (about 380 MB) and kept; `None`
 /// when its file can't be read, so words keep the model's own times.
@@ -624,6 +659,7 @@ pub fn transcribe(
             cancel,
             progress: Box::new(progress),
             reply,
+            pcm: None,
         })))
         .map_err(|_| Failure::Failed("The transcription process stopped. Try again.".into()))?;
     let heard = answer
@@ -641,6 +677,51 @@ pub fn transcribe(
         segments: heard.segments,
         timing: model.timing.clone(),
     })
+}
+
+/// Hears `samples` (16 kHz mono) with the on-device word-timed model on the
+/// worker, whatever the cloud setting: the speech model's own word times,
+/// in seconds from the first sample, for the caller to align.
+pub fn hear(samples: Vec<f32>, cancel: Arc<AtomicBool>) -> Result<Vec<pipeline::Word>, Failure> {
+    let store = store()
+        .ok_or_else(|| Failure::ModelMissing("Transcription isn’t available here.".into()))?;
+    let (model, dir) = store.model_for(true).ok_or_else(|| {
+        Failure::ModelMissing("Listening needs a speech model that times each word.".into())
+    })?;
+    let setting = store.language();
+    let language = decode_language(&model, Some(&setting));
+    let file = dir.join(&model.files[0].name);
+    let (reply, answer) = mpsc::channel();
+    worker()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .send(Ask::Job(Box::new(Job {
+            request: Request {
+                path: PathBuf::new(),
+                start: None,
+                end: None,
+                language: None,
+                word_timestamps: true,
+                background: None,
+            },
+            model,
+            file,
+            aligner: None,
+            language,
+            cancel,
+            progress: Box::new(|_| {}),
+            reply,
+            pcm: Some(samples),
+        })))
+        .map_err(|_| Failure::Failed("The transcription process stopped. Try again.".into()))?;
+    let heard = answer
+        .recv()
+        .map_err(|_| Failure::Failed("The transcription process stopped. Try again.".into()))??;
+    Ok(heard.segments.into_iter().flat_map(|s| s.words).collect())
+}
+/// The word aligner, when it is downloaded (loaded once, kept).
+pub fn word_aligner() -> Option<Arc<pm_transcribe::align::Aligner>> {
+    aligner(&store()?.aligner_file()?)
 }
 
 /// Sends the request's audio to ElevenLabs Scribe with the person's key

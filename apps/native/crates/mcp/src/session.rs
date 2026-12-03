@@ -184,6 +184,9 @@ pub struct McpSession {
     /// While a script runs: Aero's Stop flag (if any), polled alongside
     /// `script_deadline` and `run_revoked()` during waits (pause, exports).
     script_halt: Option<Arc<std::sync::atomic::AtomicBool>>,
+    /// Set by the transport when this connection's client is gone mid-call:
+    /// its script halts and rolls back (w223).
+    connection_lost: Arc<std::sync::atomic::AtomicBool>,
     /// While a script starts a parallel read: the media and speech tools
     /// hand back their work in `deferred` (checked and prepared, not run).
     pub(crate) defer_reads: bool,
@@ -287,6 +290,7 @@ impl McpSession {
             rolled_back: false,
             script_deadline: None,
             script_halt: None,
+            connection_lost: Arc::default(),
             defer_reads: false,
             deferred: None,
             script_shown: Vec::new(),
@@ -421,6 +425,10 @@ impl McpSession {
                     .is_some_and(|grants| grants(token).is_none())
             })
         })
+    }
+    /// See [`crate::transport::ToolConnection::lost_flag`].
+    pub fn connection_lost(&self) -> Arc<std::sync::atomic::AtomicBool> {
+        self.connection_lost.clone()
     }
     fn script_halted(&self) -> bool {
         self.script_halt
@@ -2079,7 +2087,10 @@ impl McpSession {
             .as_deref()
             .and_then(|id| host.script_states.get(&state_key(id, owner.as_deref())).cloned())
             .unwrap_or_default();
-        self.script_overflow = None;
+        // So is the last result too big to hand back (pm.result.page).
+        self.script_overflow = project
+            .as_deref()
+            .and_then(|id| host.script_overflows.get(&state_key(id, owner.as_deref())).cloned());
         self.active = Some(Active {
             project,
             document,
@@ -2122,6 +2133,7 @@ impl McpSession {
             && let Ok(mut host) = self.host.lock()
         {
             host.keep_script_state(state_key(id, active.owner.as_deref()), state);
+            host.keep_script_overflow(state_key(id, active.owner.as_deref()), self.script_overflow.take());
         }
         self.script_overflow = None;
         let Some(mut session) = self.active.take() else {

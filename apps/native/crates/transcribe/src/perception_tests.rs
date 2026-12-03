@@ -322,6 +322,7 @@ fn a_cut_edge_in_a_sounding_word_snaps_onto_quiet_or_is_held() {
             quiet_before,
             quiet_after,
             db,
+            ..
         } => {
             assert_eq!(word, "“beta”");
             assert!(db > -20.);
@@ -746,4 +747,66 @@ fn on_a_noisy_floor_an_edge_snaps_to_the_local_room_tone() {
     assert!(
         !matches!(place_edge(&c, 0.75, true), Placed::Snapped { ref word, .. } if word.contains("room tone"))
     );
+}
+
+/// An edge never moves past the words its cut names: "crazy" runs straight
+/// into a short "um" with quiet just after it; the out edge asked at the
+/// start of "um" would snap onto that quiet (keeping "um"), but with the
+/// cut naming "um" it stays at or before the word's start.
+#[test]
+fn an_edge_never_moves_past_the_words_its_cut_names() {
+    let pcm = sound(3., &[(1.0, 1.5, "voice"), (1.5, 1.56, "voice")]);
+    let (levels, _, quiet) = read(&pcm);
+    let words = [w("crazy", 1.0, 1.5), w("um", 1.5, 1.56)];
+    let same = |t: f64| t;
+    let c = clip(&words, &levels, &quiet, &same);
+    match place_edge(&c, 1.5, true) {
+        Placed::Snapped { to, .. } => assert!(to > 1.56, "{to}"),
+        other => panic!("{other:?}"),
+    }
+    match place_edge_within(&c, 1.5, true, Some(1.5)) {
+        Placed::Snapped { to, .. } | Placed::Tight { to, .. } => assert!(to <= 1.5 + NAMED_SLACK + 1e-6, "{to}"),
+        Placed::Held { quiet_after, .. } => assert!(quiet_after.is_some_and(|t| t > 1.56), "{quiet_after:?}"),
+        Placed::Kept => panic!("an edge in sounding words is never kept"),
+    }
+    // A named word timed onto the quiet after "crazy" plays nothing there:
+    // the edge may snap past its start onto that quiet.
+    let pcm = sound(3., &[(1.0, 1.5, "voice")]);
+    let (levels, _, quiet) = read(&pcm);
+    let words = [w("crazy", 1.0, 1.5), w("um", 1.5, 1.56)];
+    let c = clip(&words, &levels, &quiet, &same);
+    match place_edge_within(&c, 1.49, true, Some(1.5)) {
+        Placed::Snapped { to, .. } => assert!(to > 1.5 && to < 1.6, "{to}"),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// A breath is a run over the room but under speaking level that no word
+/// covers, 0.1 s or more; found from any moment in it or a step beside it.
+#[test]
+fn a_breath_is_found_around_a_moment() {
+    let n = (3. * RATE) as usize;
+    let mut seed = 5u32;
+    let pcm: Vec<f32> = (0..n)
+        .map(|k| {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
+            let noise = (f64::from((seed >> 9) & 0xffff) / 32768. - 1.) as f32;
+            let t = k as f64 / RATE;
+            let voice = if (0.5..1.0).contains(&t) || (1.6..2.2).contains(&t) {
+                0.25 * ((t * 2. * std::f64::consts::PI * 140.).sin() as f32)
+            } else {
+                0.
+            };
+            // A breath 1.2–1.45 s: noise far over the room, well under the voice.
+            let breath = if (1.2..1.45).contains(&t) { noise * 0.01 } else { 0. };
+            noise * 0.0008 + voice + breath
+        })
+        .collect();
+    let (levels, room, _) = read(&pcm);
+    let words = [w("one", 0.5, 1.0), w("two", 1.6, 2.2)];
+    let (a, b) = breath_around(&levels, &room, &words, 1.3).expect("breath");
+    assert!((a - 1.2).abs() <= 0.04 && (b - 1.45).abs() <= 0.04, "{a} {b}");
+    assert_eq!(breath_around(&levels, &room, &words, 1.21), Some((a, b)));
+    assert_eq!(breath_around(&levels, &room, &words, 0.75), None);
+    assert_eq!(breath_around(&levels, &room, &words, 2.6), None);
 }
