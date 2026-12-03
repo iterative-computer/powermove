@@ -116,6 +116,17 @@ fn notes(a: &Value) -> Result<Vec<Note>> {
     }
     Ok(out)
 }
+/// The ranges whose note says they take their words (a filler, restart,
+/// aside or other described cut, not a pause): words said inside them are
+/// what they remove, so they no longer keep the cut's edges off them.
+pub(crate) fn taking(a: &Value) -> Vec<(f64, f64)> {
+    notes(a)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|n| n.kind.as_deref().is_some_and(|k| k != "pause"))
+        .map(|n| n.range)
+        .collect()
+}
 /// The transcript words (`[text, start, end]`, composition seconds) whose
 /// middle falls inside `[a, b]`.
 fn heard(a: &Value, span: (f64, f64)) -> String {

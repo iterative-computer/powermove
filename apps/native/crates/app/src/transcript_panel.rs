@@ -174,6 +174,8 @@ impl Controller {
                 end: None,
                 language: None,
                 word_timestamps: true,
+                // A person opened the panel: ahead of the import queue.
+                background: None,
             };
             let work = cx.background_spawn(async move {
                 let cancel = Arc::new(AtomicBool::new(false));
@@ -478,6 +480,12 @@ fn render(
             let spoken = w.cut.is_none() && now >= w.time && now < w.end;
             let mut word = div()
                 .id(("transcript-word", i))
+                .role(Role::Button)
+                .aria_label(if w.cut.is_some() {
+                    format!("{}, cut", w.text)
+                } else {
+                    w.text.clone()
+                })
                 .rounded(px(m.inner_radius))
                 .text_color(rgb(if w.cut.is_some() { c.muted } else { c.text }))
                 .child(w.text.clone())
@@ -539,6 +547,11 @@ fn render(
         list = list.child(div().text_color(rgb(c.muted)).child(message));
     }
     let has_selection = selection.is_some();
+    // A struck word selected alone: its cut, heard and put back from here.
+    let open_cut = selection
+        .filter(|(a, b)| a == b)
+        .and_then(|(a, _)| rows.get(a))
+        .and_then(|w| w.cut.clone());
     let button = |id: &'static str, label: &'static str| {
         div()
             .id(id)
@@ -556,17 +569,37 @@ fn render(
             .text_color(rgb(if has_selection { c.text } else { c.muted }))
             .child(label)
     };
-    let footer = div()
+    let mut footer = div()
         .flex()
         .items_center()
         .gap(px(m.gap))
         .px(px(m.inset))
-        .pb(px(m.gap))
-        .child(button("transcript-cut", "Cut").on_click(cx.listener(|v, _, _, cx| v.transcript_cut(cx))))
-        .child(
-            button("transcript-ask", "Change…")
-                .on_click(cx.listener(|v, _, window, cx| v.transcript_ask(window, cx))),
-        )
+        .pb(px(m.gap));
+    footer = match open_cut {
+        Some(cut) => {
+            let play = |side: &'static str, cut: String| {
+                move |v: &mut Controller, _: &ClickEvent, _: &mut Window, cx: &mut Context<Controller>| {
+                    v.cut_action(&json!({"type":"cutPlay","side":side,"id":cut}), cx)
+                }
+            };
+            let restore = cut.clone();
+            footer
+                .child(button("transcript-before", "Before").on_click(cx.listener(play("before", cut.clone()))))
+                .child(button("transcript-after", "After").on_click(cx.listener(play("after", cut))))
+                .child(button("transcript-restore", "Restore").on_click(cx.listener(move |v, _, _, cx| {
+                    v.cut_action(&json!({"type":"cutRestore","id":restore}), cx);
+                    v.transcript.selection = None;
+                    v.transcript.anchor = None;
+                })))
+        }
+        None => footer
+            .child(button("transcript-cut", "Cut").on_click(cx.listener(|v, _, _, cx| v.transcript_cut(cx))))
+            .child(
+                button("transcript-ask", "Change…")
+                    .on_click(cx.listener(|v, _, window, cx| v.transcript_ask(window, cx))),
+            ),
+    };
+    let footer = footer
         .child(
             div()
                 .flex_1()

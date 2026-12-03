@@ -839,7 +839,16 @@ fn cut(p: &Value, index: usize, a: &Value, fps: f64, comp_dur: f64) -> Result<Pl
         .ok_or_else(|| {
             Error::invalid("cut needs ranges: 1 to 2000 [start, end] pairs in composition seconds.")
         })?;
-    let words = pairs(&a["words"]).unwrap_or_default();
+    // Words a filler, restart or aside cut takes don't hold its edges off.
+    let taking = crate::cut_review::taking(a);
+    let words: Vec<(f64, f64)> = pairs(&a["words"])
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|(s, e)| {
+            let mid = (s + e) / 2.;
+            !taking.iter().any(|(ra, rb)| mid > *ra && mid < *rb)
+        })
+        .collect();
     let layers = p["layers"].as_array().unwrap();
     let l = &layers[index];
     let id = l["id"].as_str().unwrap_or("").to_owned();

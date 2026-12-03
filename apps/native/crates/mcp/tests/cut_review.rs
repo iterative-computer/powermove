@@ -425,3 +425,23 @@ return { r, listed, back, after: await pm.cuts.list() };
     assert_eq!(after.len(), 1);
     assert_eq!(after[0]["id"], listed[1]["id"]);
 }
+
+/// A filler said between two words with no air around them goes alone: its
+/// own word no longer holds the edges off it, so they never walk out
+/// through the words either side.
+#[test]
+fn a_filler_between_touching_words_takes_only_itself() {
+    let f = Fixture::new();
+    f.talk();
+    let mut s = f.session();
+    let r = ok(s.call(
+        "edit_video",
+        json!({"operation":"cut","layerId":"clip","ranges":[[1.62,2.14]],
+               "notes":[{"kind":"filler","reason":"um","words":"um"}],
+               "words":[["Okay",1.12,1.64],["um",1.64,2.12],["is",2.12,2.28],["this",2.28,2.52]]}),
+    ));
+    let cut = r["clip"]["cut"][0].clone();
+    let (a, b) = (cut[0].as_f64().unwrap(), cut[1].as_f64().unwrap());
+    assert!(a >= 1.64 - 1e-6 && b <= 2.12 + 1e-6, "{cut}");
+    assert!(b - a > 0.4, "{cut}");
+}
