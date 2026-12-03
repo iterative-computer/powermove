@@ -55,18 +55,84 @@ pub fn output_attributes(format: u32) -> Retained<NSDictionary<NSString, AnyObje
 /// A pool of encoder-input buffers of one format and size.
 pub struct Pool {
     pool: CFRetained<CVPixelBufferPool>,
+    /// Live buffers a render-thread request may take ([`Pool::buffer_with_cancel`]).
+    threshold: u32,
 }
 
+// CVPixelBufferPool is documented thread-safe by CoreVideo.
 unsafe impl Send for Pool {}
+unsafe impl Sync for Pool {}
+
+/// Cloneable handle to a [`Pool`] that the render thread can borrow buffers
+/// from while the sink lives on the encoder thread.
+#[derive(Clone)]
+pub struct PoolHandle(std::sync::Arc<Pool>);
+
+impl PoolHandle {
+    pub fn new(format: InputFormat, width: u32, height: u32) -> Result<Self, Error> {
+        Ok(Self(std::sync::Arc::new(Pool::new(format, width, height)?)))
+    }
+
+    pub fn from_pool(pool: std::sync::Arc<Pool>) -> Self {
+        Self(pool)
+    }
+
+    /// See [`Pool::buffer`] (the encoder thread's copy; never waits).
+    pub fn buffer(&self) -> Result<PixelBuffer, Error> {
+        self.0.buffer()
+    }
+
+    /// See [`Pool::buffer_with_cancel`] (the render thread; waits at the threshold).
+    pub fn buffer_with_cancel(
+        &self,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<PixelBuffer, Error> {
+        self.0.buffer_with_cancel(Some(cancel))
+    }
+}
+
+/// Maximum live buffers in one export pool before a render-thread request
+/// waits (2 in-flight GPU frames + the channel + VT's reorder window fit
+/// comfortably under 24).
+const POOL_ALLOCATION_THRESHOLD: u32 = 24;
+/// The pool's live buffers are also capped by bytes, so a huge frame (8192 ×
+/// 8192 `y416` is 512 MiB) holds a few buffers, not 24 ...
+const POOL_BUDGET_BYTES: u64 = 1 << 30;
+/// ... but never fewer than the GPU path keeps moving (two in flight, one in
+/// the channel, one in the encoder).
+const POOL_MIN_THRESHOLD: u32 = 4;
+
+/// How many live buffers of `format` at `width` × `height` the pool allows a
+/// render-thread request.
+pub fn pool_threshold(format: InputFormat, width: u32, height: u32) -> u32 {
+    let bytes: u64 = plane_layout(format, width, height)
+        .iter()
+        .map(|&(samples, rows, wide)| (samples * rows * if wide { 2 } else { 1 }) as u64)
+        .sum();
+    let fit = POOL_BUDGET_BYTES / bytes.max(1);
+    u32::try_from(fit)
+        .unwrap_or(u32::MAX)
+        .clamp(POOL_MIN_THRESHOLD, POOL_ALLOCATION_THRESHOLD)
+}
+
+/// `kCVReturnWouldExceedAllocationThreshold`.
+const WOULD_EXCEED_THRESHOLD: i32 = -6689;
 
 impl Pool {
     pub fn new(format: InputFormat, width: u32, height: u32) -> Result<Self, Error> {
+        let threshold = pool_threshold(format, width, height);
+        let pool_attrs = Dict::new()
+            .cfkey(
+                unsafe { kCVPixelBufferPoolMinimumBufferCountKey },
+                &NSNumber::new_u32(threshold.min(4)),
+            )
+            .build();
         let attrs = surface_attrs(Some(format.code()), Some((width, height)));
         let mut out: *mut CVPixelBufferPool = std::ptr::null_mut();
         let r = unsafe {
             CVPixelBufferPoolCreate(
                 None,
-                None,
+                Some(cf::cf_dict(&pool_attrs)),
                 Some(cf::cf_dict(&attrs)),
                 NonNull::from(&mut out),
             )
@@ -79,9 +145,13 @@ impl Pool {
         }
         Ok(Self {
             pool: unsafe { CFRetained::from_raw(NonNull::new_unchecked(out)) },
+            threshold,
         })
     }
 
+    /// A buffer for the encoder thread's own copy (`video_owned`): never
+    /// waits, since only that thread can make the encoder release the
+    /// buffers it holds (`Sink::idle`).
     pub fn buffer(&self) -> Result<PixelBuffer, Error> {
         let mut out: *mut CVPixelBuffer = std::ptr::null_mut();
         let r = unsafe {
@@ -95,6 +165,47 @@ impl Pool {
         Ok(PixelBuffer(unsafe {
             CFRetained::from_raw(NonNull::new_unchecked(out))
         }))
+    }
+
+    /// A buffer for the render thread (the GPU conversion's target): waits
+    /// while the pool holds its threshold of live buffers, by count and bytes.
+    pub fn buffer_with_cancel(
+        &self,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<PixelBuffer, Error> {
+        let aux = Dict::new()
+            .cfkey(
+                unsafe { kCVPixelBufferPoolAllocationThresholdKey },
+                &NSNumber::new_u32(self.threshold),
+            )
+            .build();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
+                return Err(Error::Cancelled);
+            }
+            let mut out: *mut CVPixelBuffer = std::ptr::null_mut();
+            let r = unsafe {
+                CVPixelBufferPoolCreatePixelBufferWithAuxAttributes(
+                    None,
+                    &self.pool,
+                    Some(cf::cf_dict(&aux)),
+                    NonNull::from(&mut out),
+                )
+            };
+            if r == 0 && !out.is_null() {
+                return Ok(PixelBuffer(unsafe {
+                    CFRetained::from_raw(NonNull::new_unchecked(out))
+                }));
+            }
+            if r == WOULD_EXCEED_THRESHOLD && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+                continue;
+            }
+            return Err(Error::Encode(format!(
+                "CVPixelBufferPoolCreatePixelBufferWithAuxAttributes: {r}"
+            )));
+        }
     }
 }
 
@@ -121,6 +232,11 @@ impl PixelBuffer {
 
     pub fn as_cf(&self) -> &CVPixelBuffer {
         &self.0
+    }
+
+    /// Returns a retained handle to the backing `IOSurface`, if present.
+    pub fn iosurface(&self) -> Option<CFRetained<objc2_io_surface::IOSurfaceRef>> {
+        CVPixelBufferGetIOSurface(Some(&self.0))
     }
 
     fn with_lock<T>(
@@ -269,7 +385,7 @@ impl PixelBuffer {
     /// [`crate::evidence::frame_signature`] gives for [`PixelBuffer::read`].
     pub fn signature(&self, format: InputFormat) -> Result<crate::evidence::FrameSignature, Error> {
         use InputFormat as F;
-        if !matches!(format, F::Y416 | F::V216 | F::V420 | F::X420) {
+        if !matches!(format, F::Y416 | F::V216 | F::V420 | F::X420 | F::V0a8) {
             return Ok(crate::evidence::frame_signature(&self.read(format)?));
         }
         if self.format() != format.code() {
@@ -332,6 +448,15 @@ impl PixelBuffer {
                         1.0,
                     ]
                 }
+                F::V0a8 => {
+                    let ci = (x / 2) * 2;
+                    [
+                        (f64::from(u8_at(0, y, x)) - 16.0) / 219.0,
+                        (f64::from(u8_at(1, y / 2, ci)) - 128.0) / 224.0,
+                        (f64::from(u8_at(1, y / 2, ci + 1)) - 128.0) / 224.0,
+                        f64::from(u8_at(2, y, x)) / 255.0,
+                    ]
+                }
                 _ => {
                     let ci = (x / 2) * 2;
                     [
@@ -342,6 +467,116 @@ impl PixelBuffer {
                     ]
                 }
             }))
+        })
+    }
+
+    /// Reads normalized `(Y', Cb, Cr, A)` for a small pixel rectangle
+    /// `[rx..rx+rw, ry..ry+rh]` in place, without copying the whole frame.
+    pub fn sample_region(
+        &self,
+        format: InputFormat,
+        rx: u32,
+        ry: u32,
+        rw: u32,
+        rh: u32,
+    ) -> Result<Vec<[f64; 4]>, Error> {
+        use InputFormat as F;
+        if self.format() != format.code() {
+            return Err(Error::Verify(format!(
+                "buffer format '{}', expected '{}'",
+                cf::fourcc_str(self.format()),
+                cf::fourcc_str(format.code())
+            )));
+        }
+        let (w, h) = (self.width(), self.height());
+        let (rx, ry, rw, rh) = (rx as usize, ry as usize, rw as usize, rh as usize);
+        if rx + rw > w || ry + rh > h {
+            return Err(Error::Verify("canary sample region out of bounds".into()));
+        }
+        let layout = plane_layout(format, w as u32, h as u32);
+        let planar = layout.len() > 1;
+        self.with_lock(true, |pb| {
+            let mut planes = Vec::with_capacity(layout.len());
+            for (i, &(samples, rows, wide)) in layout.iter().enumerate() {
+                let (base, bpr, got_rows) = Self::geometry(pb, planar, i);
+                let row_bytes = if wide { samples * 2 } else { samples };
+                if base.is_null() || bpr < row_bytes || got_rows != rows {
+                    return Err(Error::Verify(format!(
+                        "plane {i} has an unexpected layout"
+                    )));
+                }
+                planes.push((base as *const u8, bpr));
+            }
+            let u8_at = |p: usize, row: usize, i: usize| {
+                let (base, bpr): (*const u8, usize) = planes[p];
+                unsafe { *base.add(row * bpr + i) }
+            };
+            let u16_at = |p: usize, row: usize, i: usize| {
+                u16::from_le_bytes([u8_at(p, row, 2 * i), u8_at(p, row, 2 * i + 1)])
+            };
+            let mut out = Vec::with_capacity(rw * rh);
+            for dy in 0..rh {
+                let y = ry + dy;
+                for dx in 0..rw {
+                    let x = rx + dx;
+                    let sample = match format {
+                        F::Y416 => {
+                            let i = x * 4;
+                            [
+                                (f64::from(u16_at(0, y, i + 1)) - 4096.0) / 56064.0,
+                                (f64::from(u16_at(0, y, i + 2)) - 32768.0) / 57344.0,
+                                (f64::from(u16_at(0, y, i + 3)) - 32768.0) / 57344.0,
+                                f64::from(u16_at(0, y, i)) / 65535.0,
+                            ]
+                        }
+                        F::V216 => {
+                            let i = (x & !1) * 2;
+                            let luma =
+                                u16_at(0, y, if x.is_multiple_of(2) { i + 1 } else { i + 3 });
+                            [
+                                (f64::from(luma) - 4096.0) / 56064.0,
+                                (f64::from(u16_at(0, y, i)) - 32768.0) / 57344.0,
+                                (f64::from(u16_at(0, y, i + 2)) - 32768.0) / 57344.0,
+                                1.0,
+                            ]
+                        }
+                        F::V420 => {
+                            let ci = (x / 2) * 2;
+                            [
+                                (f64::from(u8_at(0, y, x)) - 16.0) / 219.0,
+                                (f64::from(u8_at(1, y / 2, ci)) - 128.0) / 224.0,
+                                (f64::from(u8_at(1, y / 2, ci + 1)) - 128.0) / 224.0,
+                                1.0,
+                            ]
+                        }
+                        F::V0a8 => {
+                            let ci = (x / 2) * 2;
+                            [
+                                (f64::from(u8_at(0, y, x)) - 16.0) / 219.0,
+                                (f64::from(u8_at(1, y / 2, ci)) - 128.0) / 224.0,
+                                (f64::from(u8_at(1, y / 2, ci + 1)) - 128.0) / 224.0,
+                                f64::from(u8_at(2, y, x)) / 255.0,
+                            ]
+                        }
+                        F::X420 => {
+                            let ci = (x / 2) * 2;
+                            [
+                                (f64::from(u16_at(0, y, x) >> 6) - 64.0) / 876.0,
+                                (f64::from(u16_at(1, y / 2, ci) >> 6) - 512.0) / 896.0,
+                                (f64::from(u16_at(1, y / 2, ci + 1) >> 6) - 512.0) / 896.0,
+                                1.0,
+                            ]
+                        }
+                        other => {
+                            return Err(Error::Verify(format!(
+                                "sample_region does not support {other:?}"
+                            )));
+                        }
+                    };
+                    out.push(sample);
+                }
+            }
+            Ok(out)
         })
     }
 
@@ -457,5 +692,22 @@ pub fn color_constants(
                 kCVImageBufferYCbCrMatrix_ITU_R_709_2,
             ),
         }
+    }
+}
+
+#[cfg(test)]
+mod pool_tests {
+    use super::*;
+
+    #[test]
+    fn the_pool_caps_live_buffers_by_bytes() {
+        // 4K 8-bit 4:2:0 (12 MiB a buffer): the count cap.
+        assert_eq!(pool_threshold(InputFormat::V420, 3840, 2160), 24);
+        // 8K ProRes 4444 input (253 MiB a buffer): the byte cap.
+        assert_eq!(pool_threshold(InputFormat::Y416, 7680, 4320), 4);
+        // 8192 × 8192 `y416` (512 MiB a buffer): never under the GPU path's four.
+        assert_eq!(pool_threshold(InputFormat::Y416, 8192, 8192), 4);
+        // 8192 × 8192 10-bit 4:2:0 (192 MiB): five.
+        assert_eq!(pool_threshold(InputFormat::X420, 8192, 8192), 5);
     }
 }

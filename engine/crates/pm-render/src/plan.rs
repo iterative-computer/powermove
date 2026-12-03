@@ -434,6 +434,10 @@ impl Build<'_> {
             && (self.read_ahead || self.sampling == crate::sampling::Sampling::Playback)
     }
 
+    pub(crate) fn export_reuse(&self) -> bool {
+        self.reuse.as_ref().is_some_and(|r| r.is_export())
+    }
+
     pub(crate) fn camera_preview(&self) -> bool {
         !self.final_output
             && self.sampling == crate::sampling::Sampling::Playback
@@ -497,6 +501,8 @@ pub struct BuildOptions {
     /// Interactive viewer group focus (`RenderRequest::focus_group`).
     pub focus_group: Option<String>,
     pub point_edit_layer: Option<String>,
+    /// Export-scoped build (`RenderRequest::export`): isolated from preview caches.
+    pub export: bool,
 }
 
 /// A bounded source-local material canvas, without its receiving model.
@@ -646,6 +652,7 @@ pub(crate) fn build_reusing<'r>(
                 camera_preview: options3d.plane_camera.is_some(),
                 focus_group: options.focus_group.clone(),
                 point_edit_layer: options.point_edit_layer.clone(),
+                export: options.export,
             },
             !options.final_output && options.sampling == crate::sampling::Sampling::Playback
                 && options3d.plane_camera.is_some(),

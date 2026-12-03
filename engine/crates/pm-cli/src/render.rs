@@ -656,8 +656,8 @@ pub fn run(options: &Options) -> Result<serde_json::Value, Failure> {
         }
     };
     let mut decoder_notice = None;
-    let delivered = pm_export::render::plan_export_for(&job, &renderer)
-        .and_then(|plan| {
+    let delivered = pm_export::render::with_cpu_conversion_retry(&INTERRUPTED, || {
+        pm_export::render::plan_export_for(&job, &renderer).and_then(|plan| {
             if let Some(audio) = &plan.audio {
                 decoder_notice = pm_audio::chromium::fallback_notice(
                     audio
@@ -681,11 +681,12 @@ pub fn run(options: &Options) -> Result<serde_json::Value, Failure> {
                 &mut progress,
             )
         })
-        .map_err(|e| match e {
-            JobError::Unsupported(list) => Failure::Unsupported(list),
-            JobError::Cancelled => Failure::Failed("interrupted; nothing was written".into()),
-            other => Failure::Failed(runner_failure(angle_host.as_deref(), other.to_string())),
-        })?;
+    })
+    .map_err(|e| match e {
+        JobError::Unsupported(list) => Failure::Unsupported(list),
+        JobError::Cancelled => Failure::Failed("interrupted; nothing was written".into()),
+        other => Failure::Failed(runner_failure(angle_host.as_deref(), other.to_string())),
+    })?;
     let r = &delivered.report;
     let seconds = started.elapsed().as_secs_f64();
     Ok(serde_json::json!({

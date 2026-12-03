@@ -5,6 +5,7 @@ import { z } from 'zod';
 import { jsonSchema, tool, type AssistantModelMessage, type JSONValue, type ModelMessage, type SystemModelMessage, type ToolSet, type UserModelMessage } from 'ai';
 import type { AeroModel, Provider } from './catalogue';
 import { IMAGE_LIMITS, imageInfo, imageProblem } from './images';
+import { V2Error } from '../v2-error';
 
 const Text = z.object({ type: z.literal('text'), text: z.string() });
 const Image = z.object({ type: z.literal('image_url'), image_url: z.object({ url: z.string(), detail: z.string().optional() }) });
@@ -63,7 +64,20 @@ export const ChatRequest = z.object({
 }).passthrough();
 export type ChatRequest = z.infer<typeof ChatRequest>;
 
-export class UnsupportedRequest extends Error {}
+/** Why a request that passed the schema can't be sent: the 400's `reason`. */
+export type Unsupported = 'image_url' | 'image_type' | 'image_undecodable' | 'image_too_large' | 'messages_empty' | 'reasoning_effort';
+export class UnsupportedRequest extends Error {
+  constructor(readonly reason: Unsupported) { super(reason); }
+}
+
+/** The 400 for a request Aero can't send, logged by its reason and, for a schema failure, the failing fields' paths
+    and zod codes (never their content). */
+export function invalidRequest(problem: UnsupportedRequest | z.ZodError): V2Error {
+  const reason = problem instanceof UnsupportedRequest ? problem.reason : 'schema';
+  const fields = problem instanceof z.ZodError ? problem.issues.slice(0, 8).map(issue => `${issue.path.join('.')}:${issue.code}`).join(' ') : '';
+  console.warn('aero invalid_request', reason, fields);
+  return new V2Error(400, 'invalid_request', undefined, reason);
+}
 
 /** One replayable reasoning block, as it travels in `reasoning_details`. Only the provider's own fields that
     carry continuity (a signature, redacted data, an encrypted item) go out, and only those come back. */
@@ -85,17 +99,42 @@ function text(content: z.infer<typeof Content> | null | undefined): string {
 
 const IMAGE_TYPES = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp']);
 const DATA_URL = /^data:([a-z]+\/[a-z0-9.+-]+);base64,([A-Za-z0-9+/=]+)$/i;
-function userContent(content: z.infer<typeof Content>, images: { count: number }): UserModelMessage['content'] {
+/** What the model reads in place of an image left out of a long thread. */
+export const IMAGE_LEFT_OUT = '[An earlier image was left out: Aero sends only the newest images of a thread. Look again to see it.]';
+
+/** Keeps the thread's newest images (at most `IMAGE_LIMITS.count`, at most `IMAGE_LIMITS.totalBase64Bytes` together)
+    and turns every older one into a short note, in place. Returns how many were left out. */
+export function leaveOutOldImages(request: ChatRequest): number {
+  let kept = 0;
+  let bytes = 0;
+  let leftOut = 0;
+  for (let m = request.messages.length - 1; m >= 0; m--) {
+    const message = request.messages[m]!;
+    if (message.role !== 'user' || !Array.isArray(message.content)) continue;
+    for (let p = message.content.length - 1; p >= 0; p--) {
+      const part = message.content[p]!;
+      if (part.type !== 'image_url') continue;
+      const size = part.image_url.url.length;
+      if (kept < IMAGE_LIMITS.count && bytes + size <= IMAGE_LIMITS.totalBase64Bytes) { kept++; bytes += size; continue; }
+      message.content[p] = { type: 'text', text: IMAGE_LEFT_OUT };
+      leftOut++;
+    }
+  }
+  return leftOut;
+}
+
+function userContent(content: z.infer<typeof Content>): UserModelMessage['content'] {
   if (typeof content === 'string') return content;
   return content.map((part) => {
     if (part.type === 'text') return { type: 'text' as const, text: part.text };
     // Only inline images: the backend never fetches a URL a client names.
     const match = DATA_URL.exec(part.image_url.url);
-    if (!match) throw new UnsupportedRequest('image');
+    if (!match) throw new UnsupportedRequest('image_url');
     // Images only: a document (a PDF, anything else) is refused, never passed on as a file.
-    if (!IMAGE_TYPES.has(match[1]!.toLowerCase())) throw new UnsupportedRequest('file');
-    // Its own header decides what it is and how big: undecodable, oversized or too many images are refused.
-    if (++images.count > IMAGE_LIMITS.count || imageProblem(match[2]!)) throw new UnsupportedRequest('image');
+    if (!IMAGE_TYPES.has(match[1]!.toLowerCase())) throw new UnsupportedRequest('image_type');
+    // Its own header decides what it is and how big: undecodable or oversized images are refused.
+    const problem = imageProblem(match[2]!);
+    if (problem) throw new UnsupportedRequest(problem === 'too_large' ? 'image_too_large' : 'image_undecodable');
     return { type: 'image' as const, image: match[2]!, mediaType: imageInfo(match[2]!)!.type };
   });
 }
@@ -129,7 +168,7 @@ export function prepare(request: ChatRequest, model: AeroModel, cacheKey: string
   const instructions: SystemModelMessage[] = [];
   const messages: ModelMessage[] = [];
   const toolNames = new Map<string, string>();
-  const images = { count: 0 };
+  leaveOutOldImages(request);
   for (const message of request.messages) {
     switch (message.role) {
       case 'system':
@@ -137,7 +176,7 @@ export function prepare(request: ChatRequest, model: AeroModel, cacheKey: string
         instructions.push({ role: 'system', content: text(message.content) });
         break;
       case 'user':
-        messages.push({ role: 'user', content: userContent(message.content, images) });
+        messages.push({ role: 'user', content: userContent(message.content) });
         break;
       case 'assistant': {
         const content: Exclude<AssistantModelMessage['content'], string> = [];
@@ -162,7 +201,7 @@ export function prepare(request: ChatRequest, model: AeroModel, cacheKey: string
         break;
     }
   }
-  if (messages.length === 0) throw new UnsupportedRequest('messages');
+  if (messages.length === 0) throw new UnsupportedRequest('messages_empty');
   let tools: ToolSet | undefined;
   if (request.tools?.length) {
     tools = {};

@@ -24,7 +24,7 @@ pub struct VideoToolboxSink {
     // stop before `output` removes the temporary file.
     encoder: vt::Encoder,
     writer: Option<writer::Writer>,
-    pool: pixbuf::Pool,
+    pool: pixbuf::PoolHandle,
     output: AtomicOutput,
     spec: ExportSpec,
     evidence: Evidence,
@@ -35,6 +35,8 @@ pub struct VideoToolboxSink {
     /// An HDR export's MaxCLL and MaxFALL so far: the most of its frames'
     /// peaks and of their averages.
     light: Option<crate::convert::FrameLight>,
+    /// Whether any frame arrived through the zero-copy GPU IOSurface path.
+    gpu_encoder_input: bool,
 }
 
 impl VideoToolboxSink {
@@ -63,7 +65,7 @@ impl VideoToolboxSink {
         )?;
         Ok(Self {
             spec: spec.clone(),
-            pool: pixbuf::Pool::new(spec.input_format(), spec.width, spec.height)?,
+            pool: pixbuf::PoolHandle::new(spec.input_format(), spec.width, spec.height)?,
             encoder: vt::Encoder::new(spec, timing)?,
             writer: Some(writer),
             output,
@@ -75,6 +77,7 @@ impl VideoToolboxSink {
             .then(alpha::AlphaDescriptions::default),
             checked: Arc::default(),
             light: None,
+            gpu_encoder_input: false,
         })
     }
 
@@ -135,6 +138,7 @@ impl VideoToolboxSink {
         }
         let mut report = report;
         report.hardware_encoder = self.encoder.hardware;
+        report.gpu_encoder_input = self.gpu_encoder_input;
         report.content_light = light;
         report.bytes = std::fs::metadata(&temp).map(|m| m.len()).unwrap_or(0);
         let path = self.output.commit()?;
@@ -264,6 +268,43 @@ impl Sink for VideoToolboxSink {
                 .get(1)
                 .is_some_and(|c| c.rows < input.planes[0].rows),
         );
+        self.encoder.encode(&buffer, index)?;
+        let samples = self.encoder.take()?;
+        let samples = self.described(samples)?;
+        self.writer().push_video(samples)
+    }
+
+    fn pixel_buffer_pool(&self) -> Option<pixbuf::PoolHandle> {
+        Some(self.pool.clone())
+    }
+
+    fn video_pixel_buffer(
+        &mut self,
+        index: u64,
+        buffer: pixbuf::PixelBuffer,
+        light: Option<crate::convert::FrameLight>,
+    ) -> Result<(), Error> {
+        self.gpu_encoder_input = true;
+        let format = self.spec.input_format();
+        if crate::evidence::sampled_frames(self.spec.frames).contains(&index) {
+            let input = buffer.read(format)?;
+            self.evidence
+                .blocks
+                .extend(crate::evidence::block_means(&input, index));
+        }
+        self.evidence.frames.push(buffer.signature(format)?);
+        if let Some(frame) = light {
+            let all = self.light.get_or_insert_default();
+            all.peak = all.peak.max(frame.peak);
+            all.average = all.average.max(frame.average);
+        }
+        let rows_subsampled = matches!(
+            format,
+            crate::settings::InputFormat::V420
+                | crate::settings::InputFormat::X420
+                | crate::settings::InputFormat::V0a8
+        );
+        buffer.tag(self.spec.tags, self.spec.alpha, rows_subsampled);
         self.encoder.encode(&buffer, index)?;
         let samples = self.encoder.take()?;
         let samples = self.described(samples)?;

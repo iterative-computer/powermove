@@ -12,9 +12,9 @@ import { dataFor } from '../db/client';
 import { modelById } from './catalogue';
 import { ALARM_AFTER_MS, type CallStore, DEADLINES, Meter, retryDelay, settleStored } from './meter';
 import { endpointFor, languageModel } from './providers';
-import { ChatRequest, UnsupportedRequest, prepare } from './translate';
+import { ChatRequest, UnsupportedRequest, invalidRequest, prepare } from './translate';
 import { ChunkEncoder } from './sse';
-import { V2Error } from '../v2-error';
+import { V2Error, v2Body } from '../v2-error';
 import { productionProblems } from '../production';
 import { emitter } from '../telemetry';
 import { pricingOf } from './pricing';
@@ -22,7 +22,7 @@ import { pricingOf } from './pricing';
 /** What the Worker hands the object: the client's request, already validated, and who it is for. */
 export interface CallStart { request: unknown; userId: string; requestId: string; key: string; cacheKey: string }
 
-const refuse = (error: V2Error) => Response.json({ error: { code: error.code } }, { status: error.status });
+const refuse = (error: V2Error) => Response.json(v2Body(error), { status: error.status });
 
 /** The Durable Object state the call uses (a subset of DurableObjectState). */
 export interface CallState { storage: CallStore & { get<T = unknown>(key: string): Promise<T | undefined> }; waitUntil?(promise: Promise<unknown>): void }
@@ -53,12 +53,12 @@ export class AeroCall {
   private async start(request: Request, owner: { token: string; abort: AbortController }, release: () => void): Promise<Response> {
     const start = await request.json() as CallStart;
     const parsed = ChatRequest.safeParse(start.request);
-    if (!parsed.success) throw new V2Error(400, 'invalid_request');
+    if (!parsed.success) throw invalidRequest(parsed.error);
     const model = modelById(parsed.data.model);
     if (!model) throw new V2Error(400, 'unknown_model');
     let prepared;
     try { prepared = prepare(parsed.data, model, start.cacheKey); } catch (error) {
-      if (error instanceof UnsupportedRequest) throw new V2Error(400, 'invalid_request');
+      if (error instanceof UnsupportedRequest) throw invalidRequest(error);
       throw error;
     }
     endpointFor(this.env, model.provider);

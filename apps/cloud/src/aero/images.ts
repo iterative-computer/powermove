@@ -3,8 +3,8 @@
 import type { Provider } from './catalogue';
 
 export type ImageType = 'image/png' | 'image/jpeg' | 'image/gif' | 'image/webp';
-/** Per request: how many images, and how big each may be. */
-export const IMAGE_LIMITS = { count: 20, maxSide: 8000, maxPixels: 40_000_000 } as const;
+/** Per request: how many images go to the provider (the newest; older ones are left out), and how big each may be. */
+export const IMAGE_LIMITS = { count: 20, totalBase64Bytes: 12 * 1024 * 1024, maxSide: 8000, maxPixels: 40_000_000 } as const;
 const sized = (type: ImageType, width: number, height: number) => (width > 0 && height > 0 ? { type, width, height } : null);
 
 /** An image's type and pixel size from its header (PNG, JPEG, GIF, WebP), or null when it is none of those. */

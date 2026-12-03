@@ -200,3 +200,109 @@ impl ExportedSurface {
         })
     }
 }
+
+fn plane_metal_format(format: wgpu::TextureFormat) -> Result<MTLPixelFormat, BridgeOutError> {
+    match format {
+        wgpu::TextureFormat::R8Uint => Ok(MTLPixelFormat::R8Uint),
+        wgpu::TextureFormat::Rg8Uint => Ok(MTLPixelFormat::RG8Uint),
+        wgpu::TextureFormat::R16Uint => Ok(MTLPixelFormat::R16Uint),
+        wgpu::TextureFormat::Rg16Uint => Ok(MTLPixelFormat::RG16Uint),
+        wgpu::TextureFormat::Rgba16Uint => Ok(MTLPixelFormat::RGBA16Uint),
+        wgpu::TextureFormat::Bgra8Unorm => Ok(MTLPixelFormat::BGRA8Unorm),
+        wgpu::TextureFormat::Rgba16Float => Ok(MTLPixelFormat::RGBA16Float),
+        _ => Err(BridgeOutError::Platform(
+            "unsupported IOSurface plane texture format",
+        )),
+    }
+}
+
+/// Adopts `plane` of an existing `IOSurfaceRef` as a zero-copy `wgpu::Texture`
+/// on `device` (Metal). Used by `pm-export` to render encoder-input planes
+/// directly into a `CVPixelBuffer`'s IOSurface without CPU readback or copy.
+pub fn adopt_iosurface_plane(
+    device: &wgpu::Device,
+    iosurface: &IOSurfaceRef,
+    plane: usize,
+    width: u32,
+    height: u32,
+    format: wgpu::TextureFormat,
+    usage: wgpu::TextureUsages,
+) -> Result<wgpu::Texture, BridgeOutError> {
+    if width == 0 || height == 0 || width > 16384 || height > 16384 {
+        return Err(BridgeOutError::Size(Size { width, height }));
+    }
+    let mtl_format = plane_metal_format(format)?;
+    let mut mtl_usage = MTLTextureUsage::empty();
+    if usage.contains(wgpu::TextureUsages::RENDER_ATTACHMENT) {
+        mtl_usage |= MTLTextureUsage::RenderTarget;
+    }
+    if usage.contains(wgpu::TextureUsages::TEXTURE_BINDING) {
+        mtl_usage |= MTLTextureUsage::ShaderRead;
+    }
+    if usage.contains(wgpu::TextureUsages::STORAGE_BINDING) {
+        mtl_usage |= MTLTextureUsage::ShaderWrite;
+    }
+    if mtl_usage.is_empty() {
+        mtl_usage = MTLTextureUsage::RenderTarget;
+    }
+    let raw: Retained<ProtocolObject<dyn MTLTexture>> = {
+        // SAFETY: the hal device outlives this block; the descriptor is fully
+        // initialized before use.
+        let hal = unsafe { device.as_hal::<wgpu_hal::api::Metal>() }
+            .ok_or(BridgeOutError::Platform("not a Metal device"))?;
+        let mtl = hal.raw_device();
+        // SAFETY: 2D single-mip descriptor of a valid format and nonzero size.
+        let desc = unsafe {
+            MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
+                mtl_format,
+                width as usize,
+                height as usize,
+                false,
+            )
+        };
+        desc.setUsage(mtl_usage);
+        desc.setStorageMode(MTLStorageMode::Shared);
+        mtl.newTextureWithDescriptor_iosurface_plane(&desc, iosurface, plane)
+            .ok_or(BridgeOutError::Platform(
+                "newTextureWithDescriptor:iosurface:plane: failed",
+            ))?
+    };
+    // SAFETY: `raw` is a 2D, single-mip, single-layer texture of `format`.
+    let hal_texture = unsafe {
+        wgpu_hal::metal::Device::texture_from_raw(
+            raw,
+            format,
+            MTLTextureType::Type2D,
+            1,
+            1,
+            wgpu_hal::CopyExtent {
+                width,
+                height,
+                depth: 1,
+            },
+            None,
+        )
+    };
+    let descriptor = wgpu::TextureDescriptor {
+        label: Some("export iosurface plane"),
+        size: wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage,
+        view_formats: &[],
+    };
+    // SAFETY: the Metal texture was created with matching usage, format, and size.
+    Ok(unsafe {
+        device.create_texture_from_hal::<wgpu_hal::api::Metal>(
+            hal_texture,
+            &descriptor,
+            wgpu::TextureUses::UNINITIALIZED,
+        )
+    })
+}

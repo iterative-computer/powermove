@@ -132,3 +132,7 @@ required-features = ["engine"]
 
 [[test]]
 name = "temp_ledger"
+
+[[test]]
+name = "gpu_convert_parity"
+required-features = ["engine"]

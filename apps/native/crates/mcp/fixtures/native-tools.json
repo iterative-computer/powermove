@@ -35,6 +35,15 @@
         },
         "args": {
           "type": "array",
+          "items": {
+            "anyOf": [
+              {"type": "string"},
+              {"type": "number"},
+              {"type": "boolean"},
+              {"type": "object"},
+              {"type": "null"}
+            ]
+          },
           "maxItems": 8
         }
       }
