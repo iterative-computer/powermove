@@ -1653,6 +1653,11 @@ impl McpSession {
                                 with["notes"] = notes;
                             }
                             with["words"] = json!([]);
+                            // …but they still choose the whole frame each
+                            // piece ends on (a piece never runs into a word
+                            // its cut takes when stopping a frame earlier
+                            // clips nothing it keeps).
+                            with["roundWords"] = args["words"].clone();
                             // Edges at a tight join's dip get its crossfade.
                             with["tight"] = gate["tight"].clone();
                             with

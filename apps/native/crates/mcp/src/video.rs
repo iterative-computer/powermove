@@ -700,6 +700,22 @@ pub fn cut_spans_taking(
     end: f64,
     fps: f64,
 ) -> Result<(Vec<(f64, f64)>, usize)> {
+    cut_spans_rounding(ranges, words, taken, &[], from, end, fps)
+}
+/// [`cut_spans_taking`] where the edges are already placed (the cut gate's):
+/// `beside` are the kept words, used only to choose which whole frame a
+/// piece ends on, never to move an edge (w234: the gate's cuts reached the
+/// frame rounding with no words, so a piece ran 5 ms into the "So" its cut
+/// took, and its midpoint played).
+pub fn cut_spans_rounding(
+    ranges: &[(f64, f64)],
+    words: &[(f64, f64)],
+    taken: &[(f64, f64)],
+    beside: &[(f64, f64)],
+    from: f64,
+    end: f64,
+    fps: f64,
+) -> Result<(Vec<(f64, f64)>, usize)> {
     const EPS: f64 = 1e-6;
     // Word edges within a millisecond count as touching, not overlapping.
     const TOUCH: f64 = 1e-3;
@@ -769,7 +785,7 @@ pub fn cut_spans_taking(
             let up = kept + frames / fps;
             let down = kept + (frames - 1.) / fps;
             let plays = covered(taken, qa, up);
-            let clips = covered(&words, down, qa);
+            let clips = covered(&words, down, qa) + covered(beside, down, qa);
             if plays > TOUCH && clips < plays && clips <= 0.015 {
                 frames -= 1.;
             }
@@ -1031,7 +1047,21 @@ fn cut(
             taking.iter().any(|(ra, rb)| mid > *ra && mid < *rb)
         })
         .collect();
-    let (spans, moved) = cut_spans_taking(&ranges, &words, &taken, from, end, fps)?;
+    // The gate placed the edges and sends the words apart (`roundWords`):
+    // they choose only the whole frame each piece ends on.
+    let rounding = pairs(&a["roundWords"]).unwrap_or_default();
+    let (taken, beside): (Vec<(f64, f64)>, Vec<(f64, f64)>) = if rounding.is_empty() {
+        (taken, vec![])
+    } else {
+        let taking = crate::cut_review::taking(a);
+        let takes = |(s, e): &(f64, f64)| {
+            let mid = (s + e) / 2.;
+            taking.iter().any(|(ra, rb)| mid > *ra && mid < *rb)
+        };
+        let (t, k): (Vec<_>, Vec<_>) = rounding.into_iter().partition(takes);
+        (taken.into_iter().chain(t).collect(), k)
+    };
+    let (spans, moved) = cut_spans_rounding(&ranges, &words, &taken, &beside, from, end, fps)?;
     if spans.is_empty() {
         return Err(Error::invalid(
             "Every range is shorter than one frame once kept off the words around it, so nothing was cut.",
@@ -1620,6 +1650,23 @@ mod cut_tests {
         // A frame earlier would clip more of the kept word: it runs on.
         let (cut, _) = cut_spans_taking(&[(21.11, 22.)], &[(20.5, 21.105)], &[(21.13, 21.4)], 0., 30., 30.).unwrap();
         assert_eq!(round3(cut[0].0), 21.133, "{cut:?}");
+    }
+
+    /// w234: the gate's placed edges come with no words to move them (only
+    /// to round on): Sol's reel 3 kept "people." (ends 18.48) and cut from
+    /// 18.519, 1 ms before the "So" the cut takes (18.52); the next whole
+    /// frame (18.525) played 5 ms of it, its midpoint by the reference, so
+    /// the piece stops on the frame before, which clips nothing kept.
+    #[test]
+    fn a_gated_cut_rounds_off_the_word_it_takes() {
+        let fps = 29.97;
+        let from = 12.018745;
+        let (cut, _) = cut_spans_rounding(&[(18.519, 20.087)], &[], &[(18.52, 18.59)], &[(18.24, 18.48)], from, 40., fps).unwrap();
+        assert!(cut[0].0 < 18.52, "{cut:?}");
+        assert!(cut[0].0 > 18.48, "{cut:?}");
+        // No words at all: as before, on to the next whole frame.
+        let (cut, _) = cut_spans_rounding(&[(18.519, 20.087)], &[], &[], &[], from, 40., fps).unwrap();
+        assert!(cut[0].0 > 18.52, "{cut:?}");
     }
 
     /// Any ranges, any words: no cut overlaps a word, and every kept piece

@@ -428,7 +428,7 @@
     last: () => resultCall({ op: "last" }).value ?? undefined,
     page: (n) => {
       if (n !== undefined && !(Number.isInteger(n) && n >= 1)) fail(`pm.result.page(n): n is a page number from 1, got ${JSON.stringify(n)}.`);
-      return resultCall({ op: "page", page: n ?? 1 }).text;
+      return resultCall({ op: "page", page: n ?? 1 });
     },
   });
 
@@ -731,7 +731,24 @@
     const captionsClearOf = async (layer, clips) => {
       const comp = openComp();
       const { insets, faces: allFaces } = await insetsOver(clips);
-      if ((!insets.length && !allFaces.length) || !comp?.height) return { insets, faces: allFaces };
+      if (!comp?.height) return { insets, faces: allFaces };
+      if (!insets.length && !allFaces.length) {
+        // Nothing to keep clear of: where the style puts it, said (w234:
+        // reel 1 came back with no `placed`).
+        try {
+          const st = captionStyleOf(await getLayers(layer));
+          const H = comp.height, b = captionBand(st, H);
+          const [lo, hi] = H > comp.width ? [H * 0.12, H * 0.75] : [H * 0.05, H * 0.95];
+          // …inside the platform's safe zone all the same.
+          const by = b.y1 > hi ? hi - b.y1 : b.y0 < lo ? lo - b.y0 : 0;
+          if (Math.abs(by) >= 1) {
+            const moved = { offsetY: Math.round((st.offsetY ?? 0) + by) };
+            await one({ type: "edit_captions", target: layer, op: "style", style: moved });
+            return { insets, faces: allFaces, moved, placed: "inside the safe zone (no face or inset found in the footage)", band: [Math.round(b.y0 + by), Math.round(b.y1 + by)] };
+          }
+          return { insets, faces: allFaces, placed: "where the style puts it (no face or inset found in the footage)", band: [Math.round(b.y0), Math.round(b.y1)] };
+        } catch { return { insets, faces: allFaces, placed: "where the style puts it (no face or inset found in the footage)" }; }
+      }
       const [W, H] = [comp.width, comp.height];
       // A face inside an inset (the caller in a picture-in-picture) is kept
       // clear of as the inset; the faces to place by are the frame's own.
@@ -974,7 +991,7 @@
           sound && o.transcript !== false
             ? (async () => { try { return await pm.media.transcribe({ asset: m.id }); } catch { return null; } })()
             : Promise.resolve(null),
-          sound && o.dialogue ? settled("transcribe_media", { assetId: m.id, perceive: "dialogue" }) : Promise.resolve(null),
+          sound && o.dialogue ? dialogueRaw(m.id) : Promise.resolve(null),
         ]);
         const word = ([text, start, end, speaker]) => ({ text, start: ms(start), end: ms(end), ...(typeof speaker === "number" ? { speaker } : {}) });
         const v = (pr?.video ?? [])[0];
@@ -992,8 +1009,11 @@
           asset: m.id, name: m.name, kind: m.kind, duration: pr?.duration ?? m.duration ?? 0,
           video: v ? { width: w, height: h, fps: v.fps ?? 0, orientation: w > h ? "landscape" : w < h ? "portrait" : "square", rotation, codec: v.codec ?? "", alpha: !!v.alpha, color: encoding(v) } : null,
           audio: a ? { channels: a.channels ?? 0, sampleRate: a.sampleRate ?? 0, integratedLufs: wv?.integratedLufs ?? null, loudnessRangeLu: wv?.loudnessRangeLu ?? null, peakDb: wv?.peakDb ?? null, clipping: wv?.clipping ?? false, silences: wv?.silences ?? [] } : null,
-          transcript: said ? { ...said, segments: said.segments.map((g) => ({ ...g, speaker: null })) } : null,
-          dialogue: perceived ? { ...perceived, words: perceived.words.map(word), holes: perceived.holes.map((h) => ({ ...h, words: h.words.map(word) })) } : null,
+          // Compact unless asked in full (w234: a 75 s clip passed the 16 KB
+          // a script returns): each segment's words are the transcript's
+          // words again, and the read's re-timed words are its words again.
+          transcript: said ? { ...said, segments: said.segments.map(({ words: sw, ...g }) => ({ ...g, ...(o.full ? { words: sw } : {}), speaker: null })) } : null,
+          dialogue: perceived ? (({ lengthened, ...d }) => ({ ...d, ...(o.full ? { lengthened } : {}), words: perceived.words.map(word), holes: perceived.holes.map((h) => ({ ...h, words: h.words.map(word) })) }))(perceived) : null,
           shots,
           thumbnails: shots.map((x) => x.frame),
         };
@@ -1008,6 +1028,11 @@
         }
       };
       await Promise.all(Array.from({ length: Math.min(4, wanted.length) }, runWorker));
+      // A read past what a script returns says where the compact reads are.
+      for (const u of out) {
+        const kb = JSON.stringify(u).length / 1024;
+        if (kb > 12 && (u.transcript || u.dialogue)) u.note = `This read is ${kb.toFixed(1)} KB, more than a script returns with the rest: return the parts you need, or read the words compactly with pm.media.dialogue(asset, { compact: true }) (words as [i, text, start, end], sentence lines and gaps, paged) or pm.media.words(asset, { dialogue: true, start, end }).`;
+      }
       return out;
     };
 
@@ -1223,9 +1248,14 @@
       // the ones asked for here.
       const learned = o?.replace === false ? {} : captionCorrections();
       const replace = { ...learned, ...(isObj(o?.replace) ? o.replace : {}) };
+      // A replace map asked for here is a correction of the words too: the
+      // transcript and the dialogue reads spell them so from now on.
+      if (isObj(o?.replace) && Object.keys(o.replace).length) safeStateSet(CORRECTIONS, { ...captionCorrections(), ...o.replace });
       const r = waitFor("generate_captions", { ...(o?.fromEdit ? { fromEdit: true } : { layerIds: [...clips] }), ...(o?.style ? { style: o.style } : {}), ...(o?.maxWords ? { maxWords: o.maxWords } : {}), ...(Object.keys(replace).length ? { replace } : {}) });
       if (r.status !== "done") fail(r.message ?? `Captions did not finish: ${JSON.stringify(r)}`);
       const layer = needId(r.layerId, "pm.captions.generate");
+      // A size asked for is the most the placement and the fit may use.
+      if (typeof o?.size === "number" && o.size > 0) await one({ type: "edit_captions", target: layer, op: "style", style: { size: o.size } });
       const names = await consistentNames(layer);
       const pictures = o?.fromEdit ? strips().filter((x) => x.type === "video" && x.assetId).map((x) => x.id) : [...clips];
       const placed = o?.avoidInsets === false ? null : await captionsClearOf(layer, pictures);
@@ -1852,12 +1882,62 @@
     // word-timing model, the transcript's words.
     const dialogueRead = async (asset) => {
       try {
-        const d = await settled("transcribe_media", { assetId: asset, perceive: "dialogue" });
+        const d = await dialogueRaw(asset);
         if (Array.isArray(d.words) && d.words.length) return { read: true, words: d.words.map(([text, start, end, speaker]) => ({ text, start, end, ...(typeof speaker === "number" ? { speaker } : {}) })), gaps: d.gaps ?? [], speakers: d.speakers ?? null, overlapped: d.overlapped ?? [] };
       } catch { /* no word-timing model: the transcript below */ }
       return { read: false, words: (await pm.media.transcribe({ asset })).words };
     };
     const dialogueWords = async (asset) => (await dialogueRead(asset)).words;
+    // The dialogue read as the host gives it, its words spelled as
+    // corrected (w234: timeline.transcript showed "INEV" while the captions
+    // said "I interview"): every read, the edit's transcript and the
+    // captions use one corrected word list. Indices and times never change.
+    const dialogueRaw = async (asset) => {
+      const d = await settled("transcribe_media", { assetId: asset, perceive: "dialogue" });
+      if (!Array.isArray(d.words) || !d.words.length) return d;
+      const texts = corrected(d.words.map((w) => w[0]));
+      return texts.every((t, i) => t === d.words[i][0]) ? d : { ...d, words: d.words.map((w, i) => [texts[i], ...w.slice(1)]) };
+    };
+    // Word texts with this run's corrections (heard → said, one word or a
+    // phrase, matched without case or edge punctuation): a phrase said in
+    // more words than were heard puts the rest on its last word; in fewer,
+    // the words left over read "" (their times stay).
+    const corrected = (texts) => {
+      const map = captionCorrections();
+      const bare = (w) => String(w).toLowerCase().replace(/[’‘]/g, "'").replace(/^[^\p{L}\p{N}']+|[^\p{L}\p{N}']+$/gu, "");
+      const rules = Object.keys(map).map((k) => ({ heard: String(k).trim().split(/\s+/).map(bare), said: String(map[k]).trim().split(/\s+/).filter(Boolean) }))
+        .filter((r) => r.heard.length && r.heard.every(Boolean) && r.said.length).sort((x, y) => y.heard.length - x.heard.length);
+      if (!rules.length) return texts;
+      const b = texts.map(bare), out = [...texts];
+      for (let i = 0; i < out.length; i++) {
+        const r = rules.find((r) => r.heard.every((h, j) => b[i + j] === h));
+        if (!r) continue;
+        const k = r.heard.length, m = r.said.length;
+        // Words both sides share at the start and end stay on their own
+        // words ("INEV billionaires" → "I interview billionaires": "I
+        // interview" lands on "INEV"); the rest is spread over the rest.
+        let pre = 0, suf = 0;
+        while (pre < Math.min(k, m) - 1 && bare(r.said[pre]) === r.heard[pre]) pre++;
+        while (suf < Math.min(k, m) - pre - 1 && bare(r.said[m - 1 - suf]) === r.heard[k - 1 - suf]) suf++;
+        const core = r.said.slice(pre, m - suf), kc = k - pre - suf;
+        const saidAt = (j) => {
+          if (j < pre) return r.said[j];
+          if (j >= k - suf) return r.said[m - (k - j)];
+          const c = j - pre;
+          return c < kc - 1 ? (core[c] ?? "") : core.slice(c).join(" ");
+        };
+        for (let j = 0; j < k; j++) {
+          let said = saidAt(j);
+          // The heard word's own punctuation stays when the fix has none.
+          const tail = String(texts[i + j]).match(/[^\p{L}\p{N}']+$/u)?.[0] ?? "";
+          if (said && tail && !/[^\p{L}\p{N}']$/u.test(said)) said += tail;
+          if (said && /^\p{Lu}/u.test(String(texts[i + j])) && j === 0 && /^\p{Ll}/u.test(said) && !/^\p{Lu}/u.test(String(r.said[0]))) said = said[0].toUpperCase() + said.slice(1);
+          out[i + j] = said;
+        }
+        i += k - 1;
+      }
+      return out;
+    };
     // The dialogue read on its own (w230: understand plus the skills ran past
     // the 16 KB a script returns for every agent). compact: words as
     // [i, text, start, end, speaker?] (times to 0.01 s, speaker only with
@@ -1869,7 +1949,7 @@
     const dialogueOf = async (asset, o = {}) => {
       if (typeof asset !== "string" || !asset) fail("pm.media.dialogue(asset, { compact?, cursor? }): a media asset id (pm.media.list()).");
       if (o.cursor !== undefined && !(Number.isInteger(o.cursor) && o.cursor >= 0)) fail(`pm.media.dialogue: cursor is the word index to read from (the last page's nextCursor); got ${JSON.stringify(o.cursor)}.`);
-      const d = await settled("transcribe_media", { assetId: asset, perceive: "dialogue" });
+      const d = await dialogueRaw(asset);
       const word = ([text, start, end, speaker]) => ({ text, start: Number(start.toFixed(3)), end: Number(end.toFixed(3)), ...(typeof speaker === "number" ? { speaker } : {}) });
       if (o.compact === false) return { ...d, words: (d.words ?? []).map(word), holes: (d.holes ?? []).map((h) => ({ ...h, words: (h.words ?? []).map(word) })) };
       const c2 = (x) => (typeof x === "number" ? Math.round(x * 100) / 100 : x);
@@ -1899,29 +1979,19 @@
         cues: (d.cues ?? []).map((c) => [c.fromWord, c.toWord, c.text]),
         holes: (d.holes ?? []).length,
       };
-      // Words a page at a time: from the cursor, as many as fit beside the
-      // rest (a later page carries the words alone).
-      const first = Math.min(o.cursor ?? 0, tuples.length);
-      const page = first > 0 ? { asset, words: [], speakers: voices } : { ...out, words: [] };
-      let room = COMPACT_BUDGET - JSON.stringify(page).length - 400;
-      // At least a page of words, whatever the rest takes (lines first make
-      // way: the words hold the same text).
-      if (room < 4000 && first === 0) {
-        page.lines = [];
-        page.linesLeftOut = out.lines.length;
-        room = COMPACT_BUDGET - JSON.stringify(page).length - 400;
-      }
-      let k = first;
-      for (; k < tuples.length; k++) {
-        const size = JSON.stringify(tuples[k]).length + 1;
-        if (room - size < 0) break;
-        room -= size;
-        page.words.push(tuples[k]);
-      }
-      page.wordsTotal = tuples.length;
-      if (k < tuples.length) {
-        page.nextCursor = k;
-        page.note = `Words ${first}–${k - 1} of ${tuples.length} (the 16 KB a script returns holds a page). Read the next with pm.media.dialogue(asset, { compact: true, cursor: ${k} }), or a span with pm.media.words(asset, { dialogue: true, start, end }) (each tuple starts with its index).${page.linesLeftOut ? " lines were left out to make room: the words hold the same text." : ""}`;
+      // Words a page at a time, each page whole on its own (w234: later
+      // pages held words alone and the first left 138 lines out): from the
+      // cursor, a run of words with the lines, gaps, fillers, restarts and
+      // cues of those words, and the rest of the read.
+      const cursor = Math.min(o.cursor ?? 0, tuples.length);
+      if (!tuples.length || (cursor === 0 && JSON.stringify(out).length <= COMPACT_BUDGET)) return { ...out, wordsTotal: tuples.length };
+      const paged = resultCall({ op: "paginate", value: out, budget: COMPACT_BUDGET, from: cursor });
+      const page = { ...(paged.value ?? { ...out, words: [] }), wordsTotal: tuples.length };
+      if (cursor > 0) page.cursor = cursor;
+      if (typeof paged.next === "number") {
+        const [a, b] = paged.words ?? [cursor, paged.next - 1];
+        page.nextCursor = paged.next;
+        page.note = `Words ${a}–${b} of ${tuples.length}, with their sentence lines, gaps, fillers, restarts and cues (the 16 KB a script returns holds a page). Read the next with pm.media.dialogue(asset, { compact: true, cursor: ${paged.next} }), or a span with pm.media.words(asset, { dialogue: true, start, end }) (each tuple starts with its index).`;
       }
       return page;
     };
@@ -2333,11 +2403,26 @@
         } else if (!asked && gap >= deadAir && voiced >= 0.05) {
           review.push({ kind: "pause", reason: "", words: [L.i, L.i], text: "", why: `The ${sec(gap)} s gap after "${L.text}" holds ${voiced.toFixed(2)} s of sound at speaking level that no word explains: words the transcript missed, or a laugh. Listen; cut it by time (pm.timeline.cut) or name it in pauses if it should go.`, edges: [] });
         } else if (asked ? gap > leave + 0.02 : gap >= deadAir) {
+          let [pa, pb] = [L ? lo + (R ? leave / 2 : leave) : sourceIn, R ? hi - (L ? leave / 2 : leave) : sourceOut];
+          // A word that sounds past its transcript time (or before it) holds
+          // no edge there: the edge moves onto the measured quiet inside the
+          // gap, leaving more air on that side (w234: "action | day", a
+          // 0.44 s pause, was held whole because "action" rings on 0.15 s
+          // past its time, so reels kept pauses of 0.2–0.5 s).
+          if (q && L && R && !(o.exact || asked?.exact) && o.audio !== false) {
+            const slid = (t, dir) => {
+              if (q.quiet(t)) return t;
+              for (let u = t; dir > 0 ? u <= hi : u >= lo; u += dir * q.step) if (q.quiet(u) && q.quiet(u + dir * q.step)) return u + dir * 0.02;
+              return null;
+            };
+            const [sa, sb] = [slid(pa, 1), slid(pb, -1)];
+            if (sa !== null && sb !== null && sb - sa >= 0.08 && (sa > pa + 1e-6 || sb < pb - 1e-6)) [pa, pb] = [Math.max(pa, sa), Math.min(pb, sb)];
+          }
           plan.push({
             asked: !!asked,
             kind: "pause", reason: asked?.reason ?? (asked ? `pause trimmed to ${leave} s` : soundIn(lo, hi) ? `${sec(gap)} s gap holding a sound no word explains (a held um or a breath)` : `${sec(gap)} s of dead air`), words: null, text: "", L, R, leave,
             parts: null, exact: !!(o.exact || asked?.exact),
-            a: L ? lo + (R ? leave / 2 : leave) : sourceIn, b: R ? hi - (L ? leave / 2 : leave) : sourceOut, spanA: [lo, hi], spanB: [lo, hi],
+            a: pa, b: pb, spanA: [lo, hi], spanB: [lo, hi],
           });
         } else if (L && R && gap >= 0.15) shorter.push(gap);
       };
@@ -3186,6 +3271,42 @@
     // A seam's picture change (sample_media_frames compare, 0–1) from which
     // a jump cut shows: the subject moved between the frames either side.
     const JUMP_MOVES = 0.02;
+    // The edit's wording as it plays: a sentence whose first word or two
+    // play and then the edit cuts away (or ends), and an edit that opens on
+    // a back-reference ("like I said") to something it doesn't play.
+    const wordingFindings = (tr, wordsByAsset) => {
+      const out = [];
+      const played = tr.words.filter((w) => !w.cut && String(w.text).trim());
+      if (!played.length) return out;
+      const sentence = new Map();
+      for (const [asset, ws] of wordsByAsset) {
+        const list = ws.map((w, k) => wordOf(w, k)).filter((w) => String(w.text).trim());
+        for (const S of sentencesOf(list)) {
+          const idx = list.filter((w) => w.start >= S.start - 1e-6 && w.end <= S.end + 1e-6).map((w) => w.i);
+          for (const i of idx) sentence.set(`${asset}:${i}`, { idx, text: S.text });
+        }
+      }
+      for (let p = 0; p < played.length; p++) {
+        const w = played[p];
+        const S = sentence.get(`${w.asset}:${w.index}`);
+        if (!S || S.idx[0] !== w.index) continue;
+        let m = 1;
+        while (m < 2 && played[p + m]?.asset === w.asset && played[p + m].index === S.idx[m]) m++;
+        if (m >= S.idx.length - 1) continue;
+        const next = played[p + m];
+        if (next && next.asset === w.asset && S.idx.includes(next.index)) continue;
+        const said = played.slice(p, p + m).map((x) => x.text).join(" ");
+        const end = played[p + m - 1];
+        out.push({ kind: "sentence-start", time: end.end, layer: end.clip,
+          message: `"${said}" plays and then the edit ${next ? "cuts away" : "ends"} at ${end.end.toFixed(2)} s: ${m === 1 ? "it is" : "they are"} the first word${m === 1 ? "" : "s"} of "${S.text}", whose rest doesn't play. Cut ${m === 1 ? "it" : "them"} with the rest (a word cut from ${S.idx[0]}), or keep the sentence.` });
+      }
+      const first = played[0];
+      const opening = played.slice(0, 12).map((x) => x.text).join(" ");
+      const m = BACK_REFERENCE.exec(opening.toLowerCase().replace(/[^a-z' ]/g, " ").replace(/\s+/g, " ").trim());
+      if (m && first.index > 0) out.push({ kind: "back-reference", time: first.start, layer: first.clip,
+        message: `The edit opens on "${m[0].trim()}", which points back to something said before it that it doesn't play: start after it, cut it (a word cut), or open elsewhere.` });
+      return out;
+    };
     const review = async (o) => {
       if (o.composition !== undefined && o.composition !== compId) {
         return pm.compositions.with(o.composition, (p) => p.review({ ...o, composition: undefined }));
@@ -3405,6 +3526,13 @@
           if (q && typeof q === "object" && q.quiet(at - 0.005) && q.quiet(at + 0.005)) continue;
           add("cut-in-word", `${c.name} ${edge === "out" ? "ends" : "starts"} inside "${w.text}".`, edge === "out" ? c.end : c.from, c.id);
         }
+        // The wording as it plays (w234: a reel kept a sentence's "So" and
+        // cut the rest of it, by an agent's own cut): a sentence's first
+        // word or two playing alone before a cut or the end, and an
+        // opening that points back to something the edit leaves out.
+        try {
+          for (const f of wordingFindings(await editTranscript(), wordsByAsset)) add(f.kind, f.message, f.time, f.layer);
+        } catch { /* no transcript to read: the joins above stand */ }
 
       }
       // Real rendered mix loudness (BS.1770 LUFS, true peak, LRA): never max-of-clips, never swallowed.
@@ -3416,7 +3544,9 @@
       let unmeasured = null;
       if (mix.integratedLufs === null) {
         const visual = t.strips.filter((x) => x.type === "video" && x.assetId && x.visible !== false);
-        unmeasured = !sound.length
+        unmeasured = o.loudness === false && sound.length
+          ? "Not measured: loudness: false skipped the mix."
+          : !sound.length
           ? (visual.length
             ? `Nothing to measure: no audio layer, and no video clip plays its own sound (embedded audio is off on ${visual.length === 1 ? visual[0].name : `all ${visual.length} clips`}).`
             : "Nothing to measure: the composition has no clip with sound.")
@@ -3565,10 +3695,10 @@
     const pm = {
       show: (...frames) => {
         const ids = frames.map((f) => frameIds.get(f) ?? fail("pm.show takes frames from pm.look or pm.media.understand."));
-        if (ids.length) raw("script.show", JSON.stringify({ ids }));
+        if (ids.length) raw("script.show", JSON.stringify({ ids, labels: frames.map((f) => String(f.label ?? "")) }));
       },
       review: (o) => review(o ?? {}),
-      help: (topic) => HELP[topic ?? "overview"] ?? fail(`No help topic "${topic}". Topics: ${Object.keys(HELP).filter((t) => !t.startsWith("effect:")).join(", ")}, effect:<id>.`),
+      help: (topic) => HELP[topic ?? "overview"] ?? HELP[String(topic).replace(/^pm\./, "")] ?? HELP[String(topic).replace(/^pm\./, "").split(".")[0]] ?? fail(`No help topic "${topic}". Topics: ${Object.keys(HELP).filter((t) => !t.startsWith("effect:")).join(", ")}, effect:<id>.`),
       state: stateApi,
       result: resultApi,
       skills: skillsApi,
@@ -3585,6 +3715,13 @@
         },
         composition: (id) => (compositions().some((c) => c.id === id) ? id : fail(`No composition "${id}". pm.compositions.list() lists them.`)),
         media: (id) => (media().some((m) => m.id === id) ? id : fail(`No media asset "${id}". pm.media.list() lists them.`)),
+        // A cut of this composition, or of another one (w234: scripts cast
+        // ids read from an earlier result).
+        cut: (id) => {
+          const has = (comp) => (call("get_timeline", { limit: 1, cuts: true, ...(comp ? { compositionId: comp } : {}) }).cuts ?? []).some((c) => c.id === id);
+          if (typeof id === "string" && id && (has(null) || compositions().some((c) => c.id !== currentCompId() && has(c.id)))) return id;
+          return fail(`No cut "${id}" in effect in any composition. pm.cuts.list() lists a composition's cuts (a restored cut leaves the list).`);
+        },
       },
       project: {
         state: async () => {
@@ -3694,7 +3831,63 @@
               out.push({ composition: removed ? null : comp, name, source: [r.start, r.end], duration: 0, clips: [], cut: null, captions: null, voices: null, loudness: null, failed: true, error: String(error?.message ?? error).replace(/^.*?Error: /, "") });
             }
           }
+          await oneCaptionStyle(out.filter((x) => !x.failed && x.captions?.layer));
           return out;
+          // One caption style, size and band across the set (w234: sizes came
+          // out 90/65/81 px and placements differed): the smallest size any
+          // reel fits at, and the band of the reel placements that clears
+          // every reel's faces and insets inside its safe zone (the one most
+          // reels chose first). When no one band clears them all, each keeps
+          // its own band at the shared size, and `shared.note` says so.
+          async function oneCaptionStyle(made) {
+            if (!made.length) return;
+            const KEYS = ["placement", "offsetY", "offsetX", "maxWidth", "maxLines"];
+            const facts = [];
+            for (const r of made) {
+              facts.push(await pm.compositions.with(r.composition, async (p) => {
+                const comp = (await p.project.state()).composition;
+                return { r, st: captionStyleOf(await p.layers.get(r.captions.layer)), cues: await p.captions.cues(r.captions.layer), W: comp.width, H: comp.height };
+              }));
+            }
+            const size = Math.floor(Math.min(...facts.map((f) => f.st.size)) * 100) / 100;
+            const pick = (st) => Object.fromEntries(KEYS.map((k) => [k, st[k] ?? null]));
+            const clear = (f, place) => {
+              const st = { ...f.st, ...place, size };
+              if (!captionFit(st, f.cues, f.W).fits) return false;
+              const b = captionBand(st, f.H);
+              const colW = (f.W * (b.style.maxWidth ?? 80)) / 100, cx = f.W / 2 + (b.style.offsetX ?? 0);
+              const r = { x0: cx - colW / 2, x1: cx + colW / 2, y0: b.y0, y1: b.y1 };
+              const [lo, hi] = f.H > f.W ? [f.H * 0.12, f.H * 0.75] : [f.H * 0.05, f.H * 0.95];
+              if (r.y0 < lo - 1 || r.y1 > hi + 1) return false;
+              const insets = f.r.captions.insets ?? [];
+              const within = (a, q) => a.x0 >= q.x0 - 8 && a.x1 <= q.x1 + 8 && a.y0 >= q.y0 - 8 && a.y1 <= q.y1 + 8;
+              const keep = [...insets, ...(f.r.captions.faces ?? []).filter((a) => !insets.some((q) => within(a, q)))];
+              const m = f.H * 0.03;
+              return !keep.some((q) => q.x0 < r.x1 && r.x0 < q.x1 && q.y0 - m < r.y1 && r.y0 < q.y1 + m);
+            };
+            const bandOf = (f, place) => { const b = captionBand({ ...f.st, ...place, size }, f.H); return [Math.round(b.y0), Math.round(b.y1)]; };
+            const groups = new Map();
+            for (const f of facts) {
+              const key = JSON.stringify(pick(f.st));
+              groups.set(key, [...(groups.get(key) ?? []), f]);
+            }
+            const order = [...groups.values()].sort((a, b) => b.length - a.length);
+            const chosen = order.find((g) => facts.every((f) => clear(f, pick(g[0].st))));
+            const place = chosen ? pick(chosen[0].st) : null;
+            const placed = chosen ? chosen[0].r.captions.placed ?? "where the style puts it" : null;
+            const note = chosen ? null : `No one band clears every reel's faces and insets: each reel keeps its own band, at the shared size ${size} px.`;
+            for (const f of facts) {
+              const patch = { size, ...(place ?? {}) };
+              await pm.compositions.with(f.r.composition, async (p) => {
+                const st = captionStyleOf(await p.layers.get(f.r.captions.layer));
+                if (Object.entries(patch).some(([k, v]) => st[k] !== v)) await p.captions.style(f.r.captions.layer, patch);
+              });
+              const own = place ?? pick(f.st);
+              f.r.captions = { ...f.r.captions, placed: chosen ? placed : f.r.captions.placed ?? "where the style puts it", band: bandOf(f, own),
+                fit: { ...(f.r.captions.fit ?? {}), size, ...(f.st.size > size + 1e-6 ? { shrunk: true, was: f.st.size } : {}) },
+                shared: { size, sameBand: !!chosen, from: chosen ? chosen[0].r.name : null, ...(note ? { note } : {}) } };
+            }
+          }
           async function makeOne(i, r, name, made) {
             // On whole sentences unless asked not to (w227, w232: reels
             // started mid-thought and ended on a dangling "So"): the start
@@ -3798,9 +3991,31 @@
               }
               const loudness = o.loudness === false ? null : await p.audio.mixLoudness({ target: o.loudness ?? -14, maxTruePeakDb: -1 });
               const duration = (await p.project.state()).composition.duration;
+              // The pace as it plays, by the dialogue read's word times (w234:
+              // every round's reels ran loose, and nothing said so): the
+              // median gap inside a sentence and between sentences, against
+              // the dialogue pass's 0.10 s and 0.12–0.18 s.
+              let pacing = null;
+              if (cut) {
+                try {
+                  const tw = (await p.timeline.transcript()).words.filter((w) => !w.cut);
+                  const ins = [], betw = [];
+                  for (let k = 0; k + 1 < tw.length; k++) {
+                    const [a, b] = [tw[k], tw[k + 1]];
+                    const gap = Math.max(0, b.start - a.end);
+                    if (a.clip === b.clip && gap < 0.15) continue;
+                    (/[.?!]["')\]]*$/.test(a.text) ? betw : ins).push(gap);
+                  }
+                  const med = (x) => { const y = [...x].sort((u, v) => u - v); return y.length ? Number(y[Math.floor(y.length / 2)].toFixed(3)) : null; };
+                  pacing = { inside: med(ins), between: med(betw), gaps: [ins.length, betw.length] };
+                  const t = o.tighten ?? {};
+                  const loose = (pacing.inside ?? 0) > 0.145 || (pacing.between ?? 0) > 0.185;
+                  if (loose) pacing.note = `Looser than the reels pace (0.10 s inside a sentence, 0.12–0.18 s between)${t.deadAir !== undefined || t.leave || t.minPiece !== undefined ? `: tighten was asked for ${[t.deadAir !== undefined ? `deadAir ${t.deadAir}` : "", t.leave ? `leave ${t.leave.withinSentence ?? 0.1}/${t.leave.betweenSentences ?? 0.15}` : "", t.minPiece !== undefined ? `minPiece ${t.minPiece}` : ""].filter(Boolean).join(", ")} (the reels defaults are deadAir 0.2, leave 0.10/0.15, minPiece 0.6)` : ": the pauses left are held edges or folded pieces (cut.review, cut.folded)"}.`;
+                } catch { pacing = null; }
+              }
               return { composition: comp, name, source: [start, end], ...(snapped ? { snapped } : {}), ...(extended.length ? { extended } : {}), ...(warnings.length ? { warnings } : {}),
                 ...(trimmed.length ? { trimmed, note: `The reel's ${[...new Set(trimmed.map((w) => w.edge))].join(" and ")} split ${trimmed.map((w) => `"${w.text}" (${w.played} s of ${(w.source[1] - w.source[0]).toFixed(2)} s plays)`).join(", ")}: move the range to take ${trimmed.length === 1 ? "it" : "them"} whole or leave ${trimmed.length === 1 ? "it" : "them"} out.` } : {}),
-                duration, clips, cut, captions, voices, loudness };
+                duration, clips, cut, captions, voices, loudness, ...(pacing ? { pacing } : {}) };
             });
           }
         },
@@ -4281,7 +4496,7 @@
           if (o.dialogue) {
             const args = source(s);
             if (!args.assetId) fail("pm.media.words(source, { dialogue: true }) reads a media asset: pass the clip's asset (layer.asset).");
-            const d = await settled("transcribe_media", { assetId: args.assetId, perceive: "dialogue" });
+            const d = await dialogueRaw(args.assetId);
             // Each word with its index first (w232): the index tighten's cuts
             // and pm.media.dialogue take, also in a span.
             return (d.words ?? []).map((w, i) => (typeof w[3] === "number" ? [i, ...tuple(w), w[3]] : [i, ...tuple(w)])).filter(([, , a, b]) => (o.start === undefined || b > o.start) && (o.end === undefined || a < o.end));

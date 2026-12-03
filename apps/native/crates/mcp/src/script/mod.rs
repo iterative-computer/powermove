@@ -451,6 +451,27 @@ fn member(name: &str) -> Option<String> {
     (!out.is_empty()).then(|| out.join("\n\n"))
 }
 
+/// The namespaces declared in `declare namespace pm` ("reels", "cuts",
+/// "state", …), and its `const` namespaces ("compositions").
+fn pm_namespaces() -> Vec<&'static str> {
+    let Some(at) = API_DTS.find("declare namespace pm {") else {
+        return vec![];
+    };
+    API_DTS[at..]
+        .lines()
+        .skip(1)
+        .take_while(|l| !l.starts_with('}'))
+        .filter(|l| l.starts_with("  ") && !l.starts_with("   "))
+        .filter_map(|l| {
+            let t = l.trim();
+            let rest = t.strip_prefix("namespace ").or_else(|| t.strip_prefix("const "))?;
+            let end = rest.find(|c: char| !c.is_ascii_alphanumeric())?;
+            let name = &rest[..end];
+            (!name.is_empty() && (t.starts_with("namespace ") || rest[end..].starts_with(": {"))).then_some(name)
+        })
+        .collect()
+}
+
 /// Every named topic.
 pub fn topics() -> Vec<&'static str> {
     let mut out: Vec<&str> = sections().into_iter().map(|(n, _)| n).collect();
@@ -475,6 +496,16 @@ pub fn library(registry: &Registry) -> String {
                 format!("{kind}:{}", row["id"].as_str().unwrap_or("")),
                 json!(entry_topic(kind, row)),
             );
+        }
+    }
+    // Every pm namespace by its own name too (w234: pm.help("reels") threw
+    // although the overview lists pm.reels: it sits in the compositions
+    // topic).
+    for name in pm_namespaces() {
+        if !help.contains_key(name)
+            && let Some(text) = member(name)
+        {
+            help.insert(name.to_owned(), json!(text));
         }
     }
     format!(

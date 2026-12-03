@@ -254,6 +254,16 @@ impl McpSession {
     /// The key of a read of an asset's own file that may be kept: the tool,
     /// its arguments and the file's fingerprint. None for anything else.
     pub(crate) fn read_key(&self, name: &str, args: &Value) -> Option<String> {
+        // Rendered frames while the project stands as it was (w234: ten
+        // review frames took 7.8 s, every review): the project's revision
+        // and its open composition name the picture.
+        if name == "render_frames" {
+            let project = self.active.as_ref()?.project.clone()?;
+            let host = self.host.lock().ok()?;
+            let revision = host.revision(&project).ok()?;
+            let open = host.read_document(&project).ok()?["compId"].as_str()?.to_owned();
+            return Some(format!("{name}\n{project}\n{revision}\n{open}\n{args}"));
+        }
         if !KEPT_READS.contains(&name)
             || args.get("layerId").is_some()
             || args["target"] == "composition"
@@ -278,7 +288,8 @@ impl McpSession {
         let ids = args["ids"].as_array().ok_or_else(|| {
             Error::invalid("Show frames that pm.look or pm.media returned.")
         })?;
-        for id in ids {
+        let labels = args["labels"].as_array();
+        for (k, id) in ids.iter().enumerate() {
             if self.script_shown.len() >= SHOWN_MAX {
                 return Err(Error::invalid(format!(
                     "A script hands back at most {SHOWN_MAX} images."
@@ -294,6 +305,10 @@ impl McpSession {
                     "Show frames that pm.look or pm.media returned.",
                 ));
             };
+            let mut image = image;
+            if let Some(label) = labels.and_then(|l| l.get(k)).and_then(Value::as_str) {
+                image["__label"] = json!(label);
+            }
             self.script_shown.push(image);
         }
         Ok(json!({"shown": self.script_shown.len()}))
@@ -334,8 +349,11 @@ impl McpSession {
                     .map_err(|e| Error::invalid(e.to_string()))?
                     .len();
                 if size > STATE_MAX_BYTES {
+                    // Reads are kept by the host (a second read answers at
+                    // once): what to keep instead of a whole read (w234: the
+                    // full dialogue read is 238 KB).
                     return Err(Error::invalid(format!(
-                        "pm.state is limited to {} KB (got {} KB).",
+                        "pm.state is limited to {} KB (got {} KB). Keep ids, indices and your decisions there, not whole reads: media reads are kept by the host, so read them again when needed (pm.media.dialogue(asset, {{ compact: true, cursor }}) pages the dialogue read; pm.media.words(asset, {{ dialogue: true, start, end }}) reads a span).",
                         STATE_MAX_BYTES / 1024,
                         size.div_ceil(1024)
                     )));
@@ -365,6 +383,19 @@ impl McpSession {
     /// `pm.result`: the last value a script returned (whole, even when it was
     /// too big to hand back), parsed (`last`) or as text pages (`page`).
     pub(crate) fn script_result_call(&mut self, args: &Value) -> Result<Value> {
+        // A value paged on its own (pm.media.dialogue's pages): the page
+        // from a word index, and where the next begins.
+        if args["op"] == "paginate" {
+            let budget = args["budget"].as_u64().unwrap_or(RESULT_PAGE_BYTES as u64) as usize;
+            let pages = crate::pages::pages(&args["value"], budget, args["from"].as_i64());
+            let first = pages.first();
+            return Ok(json!({
+                "value": first.map(|p| p.value.clone()),
+                "words": first.and_then(|p| p.words).map(|(a, b)| json!([a, b])),
+                "next": pages.get(1).and_then(|p| p.words).map(|(a, _)| a),
+                "pages": pages.len(),
+            }));
+        }
         let Some(whole) = &self.script_overflow else {
             return match args["op"].as_str() {
                 Some("last") => Ok(json!({"value": null})),
@@ -380,13 +411,13 @@ impl McpSession {
             Some("page") => {
                 let pages = result_pages(whole);
                 let n = args["page"].as_u64().unwrap_or(1).max(1) as usize;
-                let Some(&(from, to)) = pages.get(n - 1) else {
+                let Some(piece) = pages.get(n - 1) else {
                     return Err(Error::invalid(format!(
                         "pm.result.page({n}): the last result has {} page(s).",
                         pages.len()
                     )));
                 };
-                Ok(json!({"page": n, "pages": pages.len(), "text": &whole[from..to]}))
+                Ok(crate::pages::described(piece, n, pages.len()))
             }
             _ => Err(Error::invalid("Unknown pm.result operation.")),
         }
@@ -494,10 +525,46 @@ impl McpSession {
 
     /// The script's result as MCP content: its text, then the images it
     /// showed.
+    /// Each image is also written to the run's artifacts folder and named in
+    /// the result (`shown`: label and path), so an agent whose client
+    /// doesn't pass images on can open the file (w234: a join card came back
+    /// with no path).
     pub(crate) fn with_shown(&mut self, result: &Value) -> Vec<Value> {
-        let text = pm_model::json::to_canonical_string(&crate::model(result));
+        let mut shown = std::mem::take(&mut self.script_shown);
+        let dir = self
+            .active
+            .as_ref()
+            .and_then(|a| a.workspace.as_ref())
+            .map(|w| w.join("artifacts").join("shown"));
+        let mut listed = vec![];
+        for image in &mut shown {
+            let label = image
+                .as_object_mut()
+                .and_then(|o| o.remove("__label"))
+                .and_then(|l| l.as_str().map(str::to_owned));
+            let mut row = json!({"label": label});
+            if let Some(dir) = &dir
+                && let Some(data) = image["data"].as_str()
+            {
+                use base64::Engine as _;
+                let ext = if image["mimeType"].as_str().is_some_and(|m| m.contains("jpeg")) { "jpg" } else { "png" };
+                let path = dir.join(format!("{}.{ext}", pm_kernel::new_id("shown")));
+                if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(data)
+                    && std::fs::create_dir_all(dir).is_ok()
+                    && std::fs::write(&path, bytes).is_ok()
+                {
+                    row["path"] = json!(path);
+                }
+            }
+            listed.push(row);
+        }
+        let mut result = result.clone();
+        if !listed.is_empty() && result.is_object() {
+            result["shown"] = json!(listed);
+        }
+        let text = pm_model::json::to_canonical_string(&crate::model(&result));
         let mut parts = vec![json!({"type":"text","text":text})];
-        parts.append(&mut self.script_shown);
+        parts.extend(shown);
         parts
     }
 
@@ -950,7 +1017,10 @@ impl McpSession {
     pub(crate) fn settle_script(&mut self, script: Script, mut run: ScriptRun) -> Result<Value> {
         let overflow = run.overflow.take();
         // A script that read pm.result (a page of it) leaves it in place.
-        let run_value = run.value.clone().filter(|_| !run.trace.iter().any(|c| c.tool == RESULT));
+        let run_value = run
+            .value
+            .clone()
+            .filter(|_| !run.trace.iter().any(|c| c.tool == RESULT && c.op != "script.result.paginate"));
         // Nothing the script asked for lands after it: a write still held
         // is dropped now.
         self.script_deadline = Some(Instant::now());
@@ -1005,7 +1075,6 @@ impl McpSession {
                     {
                         changed = false;
                         rolled_back = true;
-                        self.script_shown.clear();
                     } else {
                         rollback_blocked = true;
                     }
@@ -1219,19 +1288,10 @@ pub(crate) fn script_value_with_frames(value: Value, frames: &Arc<Mutex<FrameSto
     data
 }
 
-/// Byte ranges of an oversized value's pages, each ending on a char boundary.
-fn result_pages(whole: &str) -> Vec<(usize, usize)> {
-    let mut pages = vec![];
-    let mut from = 0;
-    while from < whole.len() {
-        let mut to = (from + RESULT_PAGE_BYTES).min(whole.len());
-        while !whole.is_char_boundary(to) {
-            to -= 1;
-        }
-        pages.push((from, to));
-        from = to;
-    }
-    pages
+/// An oversized value's pages, each self-contained JSON (crate::pages).
+fn result_pages(whole: &str) -> Vec<crate::pages::Piece> {
+    let value = serde_json::from_str::<Value>(whole).unwrap_or_else(|_| json!(whole));
+    crate::pages::pages(&value, RESULT_PAGE_BYTES, None)
 }
 
 /// What a script gets back in place of a value too big to return: its size,
@@ -1239,12 +1299,12 @@ fn result_pages(whole: &str) -> Vec<(usize, usize)> {
 /// read the rest from the next script.
 fn overflow_page(whole: &str) -> Value {
     let pages = result_pages(whole);
-    let first = pages.first().map_or("", |&(a, b)| &whole[a..b]);
+    let first = pages.first().map_or(Value::Null, |p| crate::pages::described(p, 1, pages.len()));
     let parsed = serde_json::from_str::<Value>(whole).ok();
     let kb = |n: usize| format!("{:.1} KB", n as f64 / 1024.);
     json!({
         "overflow": format!(
-            "The returned value is {}, more than a script can return ({} with its logs). Its outline is below with page 1 of {}. In the next script, `pm.result.last()` gives the whole value back to slice (return only what you need), or `return pm.result.page(2)` reads the next page.",
+            "The returned value is {}, more than a script can return ({} with its logs). Its outline is below with page 1 of {} (each page is the value with its largest list cut to a run of items: `part`, `items`). In the next script, `pm.result.last()` gives the whole value back to slice (return only what you need), or `return pm.result.page(2)` reads the next page.",
             kb(whole.len()),
             kb(pm_runtime_v8::ScriptLimits::default().output_bytes),
             pages.len()
@@ -2240,7 +2300,10 @@ mod tests {
         let mut next = f.session("project");
         let page = next.call(script::TOOL, json!({"script":"return pm.result.page(2);"}));
         assert_eq!(page["isError"], false, "{page}");
-        assert!(result(&page)["value"].as_str().unwrap().contains("word "), "{page}");
+        // Each page parses on its own: the run of items it holds.
+        let held = &result(&page)["value"];
+        assert_eq!(held["page"], 2, "{page}");
+        assert!(held["value"].as_array().unwrap()[0].as_str().unwrap().starts_with("word "), "{page}");
         let last = next.call(
             script::TOOL,
             json!({"script":"return (pm.result.last() as string[]).length;"}),
@@ -3077,7 +3140,9 @@ mod tests {
         assert!(value["pages"].as_u64().unwrap() >= 5, "{value}");
         assert_eq!(value["outline"]["name"], "IMG_6254", "{value}");
         assert!(value["outline"]["words"].as_str().unwrap().starts_with("array of 3000"), "{value}");
-        assert!(value["page1"].as_str().unwrap().len() <= RESULT_PAGE_BYTES);
+        assert!(value["page1"].to_string().len() <= RESULT_PAGE_BYTES + 512);
+        assert_eq!(value["page1"]["value"]["name"], "IMG_6254", "{value}");
+        assert_eq!(value["page1"]["part"], "words", "{value}");
         assert!(out["truncated"].is_null(), "no log was cut: {out}");
         let sliced = session.call(
             script::TOOL,
@@ -3085,8 +3150,9 @@ mod tests {
         );
         assert_eq!(result(&sliced)["value"], 3000, "{sliced}");
         let page = session.call(script::TOOL, json!({"script":"return pm.result.page(2);"}));
-        let text = result(&page)["value"].as_str().unwrap().to_owned();
-        assert!(text.contains("hello"), "{page}");
+        let second = &result(&page)["value"];
+        assert_eq!(second["value"]["name"], "IMG_6254", "{page}");
+        assert_eq!(second["value"]["words"][0][0], "hello", "{page}");
         let past = session.call(script::TOOL, json!({"script":"return pm.result.page(99);"}));
         assert_eq!(past["isError"], true, "{past}");
         assert!(result(&past)["error"].as_str().unwrap().contains("page(s)"), "{past}");
@@ -3100,7 +3166,7 @@ mod tests {
         assert_eq!(result(&again)["value"], "small", "{again}");
         // Reading it (a page, or last) leaves it in place.
         let one = session.call(script::TOOL, json!({"script":"return pm.result.page(1);"}));
-        assert_eq!(result(&one)["value"], r#"{"name":"small","n":1}"#, "{one}");
+        assert_eq!(result(&one)["value"]["value"], json!({"name": "small", "n": 1}), "{one}");
         // A script that returns nothing leaves it.
         session.call(script::TOOL, json!({"script":"const x = 1;"}));
         // The next session of the run still reads it (w222: each agent turn

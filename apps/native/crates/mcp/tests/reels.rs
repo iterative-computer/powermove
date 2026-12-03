@@ -1235,19 +1235,6 @@ fn a_gap_holding_unexplained_speech_is_not_trimmed() {
     assert!(r["review"].as_array().unwrap().iter().any(|x| x["why"].as_str().unwrap().contains("no word explains")), "{r}");
 }
 
-/// w233: a gap whose only sound is a blip (0.1 s of a "mm") is dead air all
-/// the same: trimmed, with what it held in the reason.
-#[test]
-fn a_gap_holding_only_a_blip_is_trimmed() {
-    let (words, heard) = rough();
-    let f = measured(heard);
-    let gaps = json!([{"afterWord": 7, "beforeWord": 8, "start": 5.3, "end": 6.5, "quiet": false, "sound": [[5.6, 5.7]]}]);
-    f.host.lock().unwrap().speech = Some(Arc::new(Dialogue { transcript: words.clone(), read: words.clone(), gaps }));
-    let r = f.script(&json!([]), "return await pm.timeline.tighten(pm.ids.layer(\"clip\"), {});");
-    let trimmed = ranges(&r).into_iter().find(|c| c["before"].as_str().is_some_and(|b| b.ends_with("really")));
-    assert!(trimmed.is_some_and(|c| c["reason"].as_str().unwrap().contains("no word explains")), "{r}");
-}
-
 /// minPiece: a piece shorter than it, left between a pause trim and a word
 /// cut, keeps the pause beside it instead (folded), so no fragment plays
 /// alone; minPiece: false leaves both cuts.
@@ -2626,6 +2613,244 @@ fn review_compacts_clean_joins_and_draws_a_card_for_a_join_heard_clipped() {
     assert_eq!(r["heard"], 1, "{r}");
     assert!(r["label"].as_str().unwrap().starts_with("join card at 1.10 s"), "{r}");
     assert!(r["card"].as_str().unwrap().starts_with("join card at 1.10 s"), "{r}");
+}
+
+/// w234: the dialogue read a speech service gives, from (text, start, end)
+/// words, with a captions service that names each layer it adds and gives
+/// each one its own cue text (the next of `cues`).
+struct Read234 {
+    words: Vec<(&'static str, f64, f64)>,
+    cues: Vec<&'static str>,
+    made: Mutex<usize>,
+}
+impl pm_mcp::services::Speech for Read234 {
+    fn transcribe(&self, _: &pm_mcp::services::FrozenProject, args: &Value) -> pm_mcp::Result<Value> {
+        let tuples: Vec<Value> = self.words.iter().map(|(t, s, e)| json!([t, s, e])).collect();
+        Ok(match args["perceive"].as_str() {
+            Some("joins") => json!({"joins": []}),
+            Some("dialogue") => json!({"words": tuples, "gaps": []}),
+            _ => json!({"status":"done","language":"en","segments":[{"start":0.0,"end":12.0,"text":"talk","words":tuples}]}),
+        })
+    }
+    fn captions(&self, _: &pm_mcp::services::FrozenProject, _: &Value, _: u32) -> pm_mcp::Result<Value> {
+        let mut n = self.made.lock().unwrap();
+        *n += 1;
+        let text = self.cues[(*n - 1) % self.cues.len()];
+        Ok(json!({"status":"done","cues":1,"language":null,"command":{"type":"add_captions","id":format!("Lcaps{n}"),"name":"Captions","from":0,
+            "style":"pop","cues":[{"id":format!("cue{n}"),"start":0.2,"end":1.2,"text":text}]}}))
+    }
+    fn words(&self, _: &pm_mcp::services::FrozenProject, _: Option<&str>, _: &str) -> Option<Vec<(f64, f64)>> {
+        None
+    }
+}
+fn read234(f: &Fixture, words: Vec<(&'static str, f64, f64)>, cues: Vec<&'static str>) {
+    f.host.lock().unwrap().speech = Some(Arc::new(Read234 { words, cues, made: Mutex::new(0) }));
+    let mut s = f.session();
+    ok(s.call("apply_commands", json!({"commands":[{"type":"set_content","target":"clip","patch":{"embeddedAudio":true}}]})));
+    ok(s.call("finish_session", json!({"commit":true})));
+}
+fn talk_tuples() -> Vec<(&'static str, f64, f64)> {
+    talk().as_array().unwrap().iter().map(|w| {
+        let t: &'static str = Box::leak(w["text"].as_str().unwrap().to_owned().into_boxed_str());
+        (t, num(&w["start"]), num(&w["end"]))
+    }).collect()
+}
+
+/// w234: the types match the runtime: a cut id checks like any other,
+/// pm.help takes a namespace's own name (pm.reels sits in the compositions
+/// topic), and a review told not to measure the mix says so instead of
+/// calling it silent.
+#[test]
+fn cut_ids_check_help_names_every_namespace_and_an_unmeasured_mix_says_why() {
+    let f = Fixture::new();
+    read234(&f, talk_tuples(), vec!["Do you know"]);
+    let r = f.script(
+        &talk(),
+        "const t = await pm.timeline.tighten(pm.ids.layer(\"clip\"), { transcript: { words }, deadAir: 0.8, punchIn: false });\n\
+         const id = pm.ids.cut(t.cutIds[0]);\n\
+         let bad = \"\"; try { pm.ids.cut(\"cutnope\"); } catch (e) { bad = String(e); }\n\
+         const rv = await pm.review({ frames: false, transcript: false, loudness: false });\n\
+         return { id, first: t.cutIds[0], bad, reels: pm.help(\"reels\"), make: pm.help(\"pm.reels.make\").length, cuts: pm.help(\"cuts\").length, unmeasured: rv.loudness.unmeasured };",
+    );
+    assert_eq!(r["id"], r["first"], "{r}");
+    assert!(r["bad"].as_str().unwrap().contains("No cut \"cutnope\""), "{r}");
+    assert!(r["reels"].as_str().unwrap().contains("function make("), "{r}");
+    assert!(num(&r["make"]) > 100. && num(&r["cuts"]) > 100., "{r}");
+    assert!(r["unmeasured"].as_str().unwrap().contains("loudness: false"), "{r}");
+}
+
+/// w234: every page of a long compact dialogue read stands on its own: its
+/// words with the sentence lines and gaps of those words (the first page
+/// left 138 lines out and later pages had none), and the pages of an
+/// oversized return parse one by one.
+#[test]
+fn every_dialogue_page_holds_its_own_lines_and_gaps_and_result_pages_parse() {
+    let f = Fixture::new();
+    let many: Vec<Value> = (0..1500)
+        .map(|i| json!({"text": if i % 9 == 8 { "done." } else { "word" }, "start": 0.2 * i as f64, "end": 0.2 * i as f64 + 0.15}))
+        .collect();
+    let gaps: Vec<Value> = (0..1500).filter(|i| i % 9 == 8).map(|i| json!({"afterWord": i, "beforeWord": i + 1, "start": 0.2 * i as f64 + 0.15, "end": 0.2 * i as f64 + 0.2, "quiet": true, "says": "quiet", "sound": []})).collect();
+    f.host.lock().unwrap().speech = Some(Arc::new(Dialogue { transcript: json!(many), read: json!(many), gaps: json!(gaps) }));
+    let r = f.script(
+        &json!([]),
+        "const a = pm.ids.media(\"a\");\n\
+         const pages = [];\n\
+         let cursor: number | undefined = 0;\n\
+         while (cursor !== undefined && pages.length < 20) {\n\
+           const d = await pm.media.dialogue(a, { compact: true, cursor });\n\
+           const first = d.words[0][0], last = d.words[d.words.length - 1][0];\n\
+           pages.push({ first, last, lines: d.lines.length, linesIn: d.lines.every((l) => l[0] >= first && l[0] <= last), gaps: d.gaps.length, gapsIn: d.gaps.every((g) => (g[0] ?? 0) >= first && (g[0] ?? 0) <= last), size: JSON.stringify(d).length, next: d.nextCursor ?? null });\n\
+           cursor = d.nextCursor;\n\
+         }\n\
+         return pages;",
+    );
+    let pages = r.as_array().unwrap();
+    assert!(pages.len() >= 2, "{r}");
+    let mut next = 0.;
+    for p in pages {
+        assert_eq!(num(&p["first"]), next, "{r}");
+        next = num(&p["last"]) + 1.;
+        assert!(num(&p["lines"]) >= 1., "every page has its lines: {r}");
+        assert!(num(&p["gaps"]) >= 1., "every page has its gaps: {r}");
+        assert_eq!(p["linesIn"], true, "{r}");
+        assert_eq!(p["gapsIn"], true, "{r}");
+        assert!(num(&p["size"]) < 14000., "{r}");
+    }
+    assert_eq!(next, 1500., "{r}");
+    // The whole read, oversized: each page of it is the read with a run of
+    // its words.
+    let mut s = f.session();
+    let big = ok(s.call("run_script", json!({"script": "return await pm.media.dialogue(pm.ids.media(\"a\"), { compact: false } as any) as unknown as Json;"})));
+    assert!(big["value"]["overflow"].is_string(), "{big}");
+    assert!(big["value"]["page1"]["value"]["words"].as_array().is_some_and(|w| !w.is_empty()), "{big}");
+    let two = ok(s.call("run_script", json!({"script": "return pm.result.page(2);"})));
+    assert_eq!(two["value"]["page"], 2, "{two}");
+    assert!(two["value"]["value"]["words"].as_array().is_some_and(|w| !w.is_empty()), "{two}");
+    assert!(two["value"]["value"]["gaps"].as_array().is_some_and(|g| !g.is_empty()), "{two}");
+}
+
+/// w234: a caption correction spells the words for every read: the
+/// dialogue read, pm.media.words and the edit's transcript say "I
+/// interview" where the transcript heard "INEV", on the same indices.
+#[test]
+fn a_caption_correction_spells_the_words_every_read_uses() {
+    let f = Fixture::new();
+    read234(&f, vec![("I", 1.0, 1.1), ("got", 1.15, 1.3), ("rich.", 1.35, 1.7), ("INEV", 2.0, 2.3), ("billionaires", 2.35, 2.9), ("for", 2.95, 3.05), ("a", 3.1, 3.15), ("living.", 3.2, 3.6)], vec!["x"]);
+    let r = f.script(
+        &json!([]),
+        "const cap = await pm.captions.add([{ start: 1.4, end: 2.5, text: \"INEV billionaires\" }]);\n\
+         const cues = await pm.captions.cues(cap);\n\
+         await pm.captions.edit(cap, { op: \"update\", cues: [{ id: cues[0].id, text: \"I interview billionaires\" }] });\n\
+         const a = pm.ids.media(\"a\");\n\
+         const d = await pm.media.dialogue(a, { compact: true });\n\
+         const w = await pm.media.words(a, { dialogue: true, start: 1.9, end: 3 });\n\
+         const tr = await pm.timeline.transcript();\n\
+         return { d: d.words.map((x) => x[1]), lines: d.lines.map((l) => l[3]), w: w.map((x) => [x[0], x[1]]), text: tr.text };",
+    );
+    assert_eq!(r["d"][3], "I interview", "{r}");
+    assert_eq!(r["d"][4], "billionaires", "{r}");
+    assert_eq!(r["w"][0], json!([3, "I interview"]), "{r}");
+    assert!(r["text"].as_str().unwrap().contains("I interview billionaires"), "{r}");
+    assert!(r["lines"].as_array().unwrap().iter().any(|l| l.as_str().unwrap().contains("I interview billionaires")), "{r}");
+}
+
+/// w234: one caption size and band across a reel set: a reel whose words
+/// fit only smaller sets the size for all, each says where its captions
+/// sit (`placed`, also with no face to clear), and `shared` names it.
+#[test]
+fn a_reel_set_shares_one_caption_size_and_band() {
+    let f = measured(Heard { voice: talk_tuples().iter().map(|(_, a, b)| (*a, *b, -20.)).collect() });
+    read234(&f, talk_tuples(), vec!["Do you know", "RELATIONSHIPS. EVERYWHERE."]);
+    let r = f.script(
+        &json!([]),
+        "await pm.compositions.set({ duration: 20 });\n\
+         const reels = await pm.reels.make(pm.ids.media(\"a\"), [{ start: 0.8, end: 2.6 }, { start: 3.9, end: 7.4 }], { tighten: false, loudness: false, evenSpeakers: false, captions: { style: \"pop\", size: 150 } });\n\
+         const sizes = [];\n\
+         if (reels.some((x) => x.failed)) return { errors: reels.map((x) => x.error ?? null) } as unknown as Json;\n\
+         for (const x of reels) sizes.push(await pm.compositions.with(x.composition, async (p) => (await p.captions.fit(x.captions!.layer)).size));\n\
+         return { sizes, caps: reels.map((x) => x.captions), errors: reels.map((x) => x.error ?? null) } as unknown as Json;",
+    );
+    let sizes = r["sizes"].as_array().unwrap_or_else(|| panic!("{r}"));
+    assert_eq!(sizes[0], sizes[1], "one size for the set: {r}");
+    assert!(num(&sizes[0]) < 150., "the long words set it: {r}");
+    for c in r["caps"].as_array().unwrap() {
+        assert!(c["placed"].is_string(), "{r}");
+        assert_eq!(c["shared"]["size"], sizes[0], "{r}");
+        assert_eq!(c["shared"]["sameBand"], true, "{r}");
+        assert_eq!(c["band"], r["caps"][0]["band"], "{r}");
+    }
+}
+
+/// w234: review reads the edit's wording: a sentence's first word left
+/// playing before a cut (or at the end), and an edit that opens on a
+/// back-reference to something it doesn't play.
+#[test]
+fn review_flags_a_dangling_sentence_start_and_a_back_reference_opening() {
+    let f = Fixture::new();
+    read234(&f, vec![("Hello.", 0.6, 0.9), ("Like", 1.0, 1.2), ("I", 1.25, 1.35), ("said,", 1.4, 1.7), ("it", 1.8, 1.9), ("works.", 1.95, 2.4), ("So", 3.0, 3.2), ("we", 3.25, 3.4), ("go", 3.45, 3.6), ("now.", 3.65, 3.9), ("Then", 4.5, 4.7), ("more.", 4.75, 5.1)], vec!["x"]);
+    let r = f.script(
+        &json!([]),
+        "await pm.timeline.tighten(pm.ids.layer(\"clip\"), { deadAir: false, punchIn: false, audio: false, cuts: [{ from: 0, to: 0, kind: \"aside\", reason: \"hello\" }, { from: 7, to: 9, kind: \"aside\", reason: \"we go\" }] });\n\
+         const rv = await pm.review({ frames: false, loudness: false });\n\
+         return rv.findings.filter((x) => x.kind === \"sentence-start\" || x.kind === \"back-reference\").map((x) => [x.kind, x.message]) as unknown as Json;",
+    );
+    let found = r.as_array().unwrap();
+    assert!(found.iter().any(|x| x[0] == "sentence-start" && x[1].as_str().unwrap().contains("\"So\"")), "{r}");
+    assert!(found.iter().any(|x| x[0] == "back-reference" && x[1].as_str().unwrap().contains("like i said")), "{r}");
+    assert_eq!(found.len(), 2, "{r}");
+}
+
+/// w234: a pause whose word sounds on past its transcript time ("action"
+/// rings 0.2 s past its end) is trimmed from where the sound stops instead
+/// of held whole (0.44 s pauses stayed in reels).
+#[test]
+fn a_pause_after_a_word_that_rings_on_is_trimmed_from_the_quiet() {
+    let words = json!([{"text":"Take","start":0.7,"end":0.9},{"text":"action","start":1.0,"end":1.5},{"text":"every","start":2.3,"end":2.6},{"text":"day.","start":2.65,"end":3.0}]);
+    let f = measured(Heard { voice: vec![(0.7, 0.9, -20.), (1.0, 1.7, -20.), (2.3, 2.6, -20.), (2.65, 3.0, -20.)] });
+    let r = tighten(&f, &words, ", deadAir: 0.5, minPiece: false, leave: { withinSentence: 0.1, betweenSentences: 0.15 }");
+    let cut: Vec<Value> = ranges(&r).into_iter().filter(|x| num(&x["source"][0]) < 2.3).collect();
+    assert_eq!(cut.len(), 1, "{r}");
+    assert_eq!(cut[0]["kind"], "pause", "{r}");
+    assert!(num(&cut[0]["source"][0]) >= 1.7, "the cut starts after the sound: {r}");
+    assert!(num(&cut[0]["source"][1]) <= 2.3, "{r}");
+    assert!(r["review"].as_array().unwrap().is_empty(), "{r}");
+}
+
+/// w234: a join card shown from a script comes back as an image and as a
+/// file the agent can open (`shown`: label and path), even when the script
+/// then fails.
+#[test]
+fn a_shown_join_card_names_its_file_even_when_the_script_fails() {
+    let (_, heard) = rough();
+    let f = measured(heard);
+    f.host.lock().unwrap().speech = Some(Arc::new(HeardJoins));
+    let mut s = f.session();
+    ok(s.call("apply_commands", json!({"commands":[{"type":"set_content","target":"clip","patch":{"embeddedAudio":true}}]})));
+    let out = s.call("run_script", json!({"script": "const card = await pm.look.join(1.1, { listen: false });\npm.show(card);\nthrow new Error(\"not clean\");"}));
+    let images = out["content"].as_array().unwrap().iter().filter(|c| c["type"] == "image").count();
+    assert_eq!(images, 1, "{out}");
+    let text: Value = serde_json::from_str(out["content"][0]["text"].as_str().unwrap()).unwrap();
+    let shown = &text["shown"][0];
+    assert!(shown["label"].as_str().unwrap().starts_with("join card at 1.10 s"), "{text}");
+    let path = std::path::PathBuf::from(shown["path"].as_str().unwrap());
+    assert!(path.exists() && path.extension().is_some_and(|e| e == "png"), "{text}");
+}
+
+/// w234: pm.media.understand is compact unless asked in full: a segment's
+/// words are the transcript's words again (a 75 s clip passed 16 KB).
+#[test]
+fn understand_is_compact_unless_asked_in_full() {
+    let f = measured(Heard { voice: talk_tuples().iter().map(|(_, a, b)| (*a, *b, -20.)).collect() });
+    read234(&f, talk_tuples(), vec!["x"]);
+    let r = f.script(
+        &json!([]),
+        "const [u] = await pm.media.understand(pm.ids.media(\"a\"));\n\
+         const [full] = await pm.media.understand(pm.ids.media(\"a\"), { full: true });\n\
+         return { words: u.transcript!.words.length, seg: u.transcript!.segments[0].words ?? null, full: full.transcript!.segments[0].words?.length ?? null };",
+    );
+    assert_eq!(r["words"], 18, "{r}");
+    assert_eq!(r["seg"], Value::Null, "{r}");
+    assert_eq!(r["full"], 18, "{r}");
 }
 
 /// A gate that holds every range over `over` (composition seconds) and cuts

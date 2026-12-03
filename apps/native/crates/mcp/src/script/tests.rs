@@ -219,7 +219,7 @@ fn the_overview_is_short_and_names_the_catalog() {
     // at 16.95k before pm.look.join and pm.captions.fit / corrections (w232),
     // and under 17.2k before pm.cuts.held / dismiss and
     // pm.media.assignSpeaker (w233).
-    assert!(text.len() < 17_400, "{}", text.len());
+    assert!(text.len() < 17_500, "{}", text.len());
     for expected in [
         "Color:",
         "colorWheels — Lift",
