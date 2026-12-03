@@ -268,7 +268,7 @@ declare namespace pm {
     function waveform(source: MediaSource, options?: { start?: Seconds; end?: Seconds; silenceThresholdDb?: number; minSilence?: Seconds }): Promise<Waveform>;
     /** Transcribe speech on this Mac (words with times). For a clip, times are composition seconds. Runs in parallel with other reads. */
     function transcribe(source: MediaSource, options?: { start?: Seconds; end?: Seconds; language?: string }): Promise<Transcript>;
-    /** A transcript's words as sentences (closed by . ? ! or …; by pauses of 0.7 s or more when it has no punctuation). Times are the words' own. */
+    /** A transcript's words as sentences (closed by . ? ! or …; by pauses of 0.7 s or more when it has no punctuation, or inside a run-on over 12 s). Times are the words' own. */
     function sentences(words: readonly Word[]): Sentence[];
     /** Move a range onto whole sentences inside it (1 s of slack): it starts on the first sentence that starts in it and ends on the last that ends in it, with 0.12 s of air clear of neighbouring words. Choose reels and excerpts with it: start on a hook, end on a complete thought. */
     function snapToSentences(range: readonly [Seconds, Seconds], words: readonly Word[]): SentenceRange;

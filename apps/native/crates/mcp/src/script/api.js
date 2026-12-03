@@ -165,8 +165,9 @@
     return out;
   };
   // Sentences from timed words: a word ending in . ? ! or … closes one
-  // (titles like "Mr." don't); a transcript with no such marks splits at
-  // pauses of 0.7 s or more.
+  // (titles like "Mr." don't); a transcript with no such marks, or a run-on
+  // over 12 s (fast speech often loses its marks), splits at pauses of 0.7 s
+  // or more.
   const ABBREV = /^(mr|mrs|ms|dr|st|vs|etc|jr|sr|mt|no)\.$/i;
   const sentencesOf = (wlist) => {
     const ws = [...wlist].filter((w) => String(w.text).trim()).sort((a, b) => a.start - b.start);
@@ -183,7 +184,16 @@
       }
     });
     if (cur.length) out.push(cur);
-    return out.map((s) => ({ start: s[0].start, end: s[s.length - 1].end, text: s.map((w) => w.text.trim()).join(" "), words: s.length }));
+    const split = out.flatMap((s) => {
+      if (!marked || s[s.length - 1].end - s[0].start <= 12) return [s];
+      const parts = [[s[0]]];
+      for (let i = 1; i < s.length; i++) {
+        if (s[i].start - s[i - 1].end >= 0.7) parts.push([]);
+        parts[parts.length - 1].push(s[i]);
+      }
+      return parts;
+    });
+    return split.map((s) => ({ start: s[0].start, end: s[s.length - 1].end, text: s.map((w) => w.text.trim()).join(" "), words: s.length }));
   };
   // A range moved onto whole sentences, inside it: it starts on the first
   // sentence that starts in it and ends on the last that ends in it (1 s of

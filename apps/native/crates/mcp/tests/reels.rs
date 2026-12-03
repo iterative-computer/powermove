@@ -332,6 +332,20 @@ fn ranges_snap_to_sentence_boundaries() {
             "Work hard, stay humble."
         ])
     );
+    // Fast speech loses its full stops: a run-on over 12 s breaks at its
+    // pauses of 0.7 s or more, shorter pauses stay inside.
+    let mut run = vec![json!({"text":"Hello.","start":0.0,"end":0.4})];
+    let mut t = 1.0;
+    for i in 0..30 {
+        run.push(json!({"text": format!("w{i}"), "start": t, "end": t + 0.3}));
+        t += if i == 9 || i == 19 { 1.1 } else { 0.5 };
+    }
+    let f = Fixture::new();
+    let r = f.script(
+        &json!(run),
+        "return pm.media.sentences(words).map((s) => s.words);",
+    );
+    assert_eq!(r, json!([1, 10, 10, 10]), "{r}");
 }
 
 /// The reel keeps one clip track: the pieces are the only video layers, on
