@@ -2895,7 +2895,7 @@ fn a_held_filler_is_kept_in_the_project_and_its_dead_air_still_goes() {
     let air: Vec<&Value> = r["ranges"].as_array().unwrap().iter().filter(|x| x["besideHeld"] == true).collect();
     assert_eq!(air.len(), 1, "{r}");
     assert!(air[0]["source"][0].as_f64().unwrap() >= 1.2 && air[0]["source"][1].as_f64().unwrap() <= 2.0, "{r}");
-    assert!(air.iter().all(|x| x["kind"] == "pause" && x["compStart"].is_number() && x.get("start").is_none()), "{r}");
+    assert!(air.iter().all(|x| x["kind"] == "pause" && x["compStart"].is_number() && x["start"] == x["compStart"]), "{r}");
     let held = f.script(&words, "return await pm.cuts.held();");
     assert_eq!(held.as_array().unwrap().len(), 1, "{held}");
     assert_eq!(held[0]["id"], id.as_str(), "{held}");
@@ -2921,7 +2921,7 @@ fn tighten_reports_what_the_timeline_lost_and_labels_range_times() {
     let sum: f64 = ranges.iter().map(|x| x["seconds"].as_f64().unwrap()).sum();
     assert!((t["removed"].as_f64().unwrap() - sum).abs() < 0.02, "{t}");
     for x in ranges {
-        assert!(x.get("start").is_none() && x["compStart"].is_number() && x["compEnd"].is_number(), "{x}");
+        assert!(x["start"] == x["compStart"] && x["compStart"].is_number() && x["compEnd"].is_number(), "{x}");
         // A join inside the clip says where it is now (a head trim has no piece before it).
         assert!(x["at"].is_number() || x["compStart"] == 0, "{x}");
         assert!((x["compStart"].as_f64().unwrap() - (x["source"][0].as_f64().unwrap() - 0.5)).abs() < 0.04, "{x}");
