@@ -8,7 +8,7 @@ description: First cut of talking footage: take out fillers, false starts, retak
 Cuts only. Keep what the speaker meant and the order they said it in. Music, grading, captions, punch-ins and transitions wait for their own request.
 
 ## Read first
-- `pm.media.understand()` on the clip: words with times, silences, shots. Work from the words, never from guessed seconds.
+- `pm.media.understand(asset, { dialogue: true })`: words (with the ones recovered from transcript holes), every gap measured as quiet or as sound no word explains, fillers by word and by sound, retakes with each delivery's level, and abandon cues ("let me start over"). Work from these, never from guessed seconds or silence thresholds. A gap with sound in it is not a pause.
 - Read the whole transcript before cutting. A retake can sit a minute after the first try.
 
 ## What goes
@@ -27,13 +27,14 @@ Cuts only. Keep what the speaker meant and the order they said it in. Music, gra
 - Don't leave a piece under about 1 s stranded between two cuts: it plays as a stutter. Fold it into one cut or keep more around it.
 
 ## How
-- Cut with the words in one script: collect the ranges you chose (fillers, restarts, asides, and each long pause minus the beat you leave) and pass them to `pm.timeline.cut(clip, ranges, { words })` with the transcript's words, so no word is cut into. One cut is one Undo.
-- For a pause from word A's end to word B's start, cut `[A.end + 0.05, B.start - 0.05]` inside a sentence, a little less between sentences, so the beat left matches the numbers above.
-- Every cut has a kind (filler, restart, retake, aside, pause) and a reason in your reply, so the person can find and restore it.
-- When you can't tell a deliberate rephrase from a stumble, leave it and say so.
+- One script, one call: `pm.timeline.cut(clip, ranges, { words })` with every range described as `{ start, end, kind, reason }` (kind: filler, retake, aside, pause). The person reviews them, keeps them or puts any back (`pm.cuts.list()`, `pm.cuts.restore(id)`). Times are composition seconds: add the clip's start minus its `sourceIn` to source times.
+- For a quiet gap from word A's end to word B's start, cut `[A.end + 0.05, B.start - 0.05]` inside a sentence, a little less between sentences, so the beat left matches the numbers above.
+- A retake: cut the earlier deliveries the dialogue read lists, from where each begins to where the next begins.
+- When you can't tell a deliberate rephrase from a stumble, cut it with `check: "unsure"` so it lands under Needs review; a taste call gets `check: "creative"`.
+- An edge that would split a sounding word snaps onto quiet or comes back `held` in the result: settle each held range (move the edge to its `quietBefore`/`quietAfter`, or keep it).
 
 ## Check
-- `pm.review()`: no cut inside a word, no flash frames, the composition ends where the content ends.
+- `pm.review()`: no cut inside a word, no flash frames, the composition ends where the content ends. Its `joins` are every join as heard: the pause across it, a word an edge cuts into, a word played twice. Fix any join with problems.
 - Read the transcript of the result: every sentence whole, no stray word, questions still meet their answers.
 - `pm.look.frames` at a few joins; listen to any join you doubt.
 - Report: seconds removed, cuts by kind, the longest pause left and why.

@@ -22,7 +22,7 @@ A reel is one moment a stranger stops for, follows with no setup and watches to 
 
 ## Cutting
 - Tighter than the long edit: every filler, restart, aside and breath goes; pauses inside the reel come down to about 0.05–0.10 s; keep a beat only before a reveal.
-- `pm.timeline.cut(clip, ranges, { words })` on each reel's clip: pauses of 0.4 s or more come down to about 0.08 s of air either side, with the fillers and restarts in the same call.
+- `pm.timeline.cut(clip, ranges, { words })` on each reel's clip, each range described (`kind`, `reason`): quiet gaps of 0.4 s or more come down to about 0.08 s of air either side, with the fillers and retakes from `pm.media.understand(asset, { dialogue: true })` in the same call.
 - Every kept word plays whole: tight never means a clipped word.
 
 ## Picture
@@ -35,6 +35,6 @@ A reel is one moment a stranger stops for, follows with no setup and watches to 
 
 ## Check
 - Watch the first 3 s as a stranger: if they don't say why to stay, change the opening.
-- `pm.review()`: no cut in a word, no flash frames; captions inside the safe zone on a frame.
+- `pm.review()`: no cut in a word, no flash frames, no join with problems in `joins`; captions inside the safe zone on a frame.
 - `pm.look.frames` at the hook, each punch-in and the last frame.
 - Reply: one sentence per reel on what it is about, its length, and where it comes from in the source.
