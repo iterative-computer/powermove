@@ -108,6 +108,43 @@ pub fn new_project_sheet(
         well.setColor(&crate::dialogs::sheet_layout::native::colour(rgb));
     }
     sheet.swatch("background", "Background", well);
+    // Settings › Project › Color's Output, with its Mastering Peak only for HDR.
+    let choice = |labels: &mut dyn Iterator<Item = String>, selected: usize| {
+        let popup = NSPopUpButton::initWithFrame_pullsDown(
+            NSPopUpButton::alloc(mtm),
+            objc2_foundation::NSRect::ZERO,
+            false,
+        );
+        for label in labels {
+            popup.addItemWithTitle(&NSString::from_str(&label));
+        }
+        popup.selectItemAtIndex(selected as isize);
+        popup.setEnabled(!form.submitting);
+        popup.into_super().into_super()
+    };
+    let output = ProjectOutput::ALL.iter().position(|o| *o == form.output);
+    sheet.control(
+        "output",
+        "Output",
+        choice(
+            &mut ProjectOutput::ALL.iter().map(|o| o.label().to_owned()),
+            output.unwrap_or_default(),
+        ),
+    );
+    let peak = pm_builtins::MASTERING_PEAKS
+        .iter()
+        .position(|p| *p == form.mastering_peak);
+    sheet.control(
+        "masteringPeak",
+        "Mastering Peak",
+        choice(
+            &mut pm_builtins::MASTERING_PEAKS
+                .iter()
+                .map(|p| format!("{p} nits")),
+            peak.unwrap_or_default(),
+        ),
+    );
+    sheet.show_row("masteringPeak", form.output.hdr());
     let (label, create, cancel) = form.buttons();
     sheet.button("cancel", "Cancel", cancel, false, true);
     sheet.button("create", label, create, true, false);

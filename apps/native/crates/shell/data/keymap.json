@@ -1694,16 +1694,6 @@
     "loose": false
   },
   {
-    "id": "K172",
-    "chord": "p",
-    "command": "toolPen",
-    "args": [],
-    "priority": 100,
-    "in_fields": false,
-    "repeat": false,
-    "loose": false
-  },
-  {
     "id": "K166",
     "chord": "g",
     "command": "toolPen",
@@ -1757,6 +1747,16 @@
     "id": "K171",
     "chord": "shift+n",
     "command": "workOut",
+    "args": [],
+    "priority": 100,
+    "in_fields": false,
+    "repeat": false,
+    "loose": false
+  },
+  {
+    "id": "K172",
+    "chord": "p",
+    "command": "timeline.revealProperty:p",
     "args": [],
     "priority": 100,
     "in_fields": false,
@@ -1843,7 +1843,7 @@
   },
   {
     "id": "vector.morphMenu",
-    "chord": "m",
+    "chord": "",
     "command": "vector.morphMenu",
     "args": [],
     "priority": 85,
@@ -1853,7 +1853,7 @@
   },
   {
     "id": "vector.addAnimator",
-    "chord": "shift+a",
+    "chord": "",
     "command": "vector.addAnimator",
     "args": [],
     "priority": 85,
@@ -3112,7 +3112,7 @@
   },
   {
     "id": "vector.canvasMorphMenu",
-    "chord": "m",
+    "chord": "",
     "command": "vector.canvasMorphMenu",
     "args": [],
     "priority": 86,

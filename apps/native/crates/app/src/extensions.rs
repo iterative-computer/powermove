@@ -3327,6 +3327,9 @@ impl Controller {
             host.set_panel(id, false);
         }
     }
+    pub(crate) fn present_page_now(&mut self, cx: &mut Context<Self>) {
+        self.present_page(cx);
+    }
     fn present_page(&mut self, cx: &mut Context<Self>) {
         let Some(host) = &self.extensions.host else {
             return;

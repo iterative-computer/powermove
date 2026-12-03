@@ -465,6 +465,13 @@ impl ProjectLibrary {
                         crate::library_surface::appkit::show_link(link, form);
                     }
                 }
+                "output" | "masteringPeak" => {
+                    let picked = open.popup("output").zip(open.popup("masteringPeak"));
+                    if let Some((output, peak)) = picked {
+                        let _ = form.choose_output(output, peak);
+                    }
+                    open.sheet.show_row("masteringPeak", form.output.hdr());
+                }
                 "resolution" => {
                     let _ =
                         form.choose_preset(open.popup("resolution").filter(|i| *i < PRESET_COUNT));

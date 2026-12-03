@@ -8,10 +8,12 @@
 //!    display (system gamma 1.2), BT.2408's route from HLG to PQ light.
 //! 2. HDR projects stop here and keep [`to_working_light`]: light / 203, with
 //!    SDR reference white (BT.2408) at 1.0 and highlights above it.
-//! 3. An SDR target takes [`crate::perceptual`] by default, from the
-//!    content's peak (the mastering display's, else 1000 cd/m²): an SDR
-//!    project at input ([`to_sdr`]), an HDR project's SDR delivery at output
-//!    (`pm_tone_map_output` in [`wgsl`]); Interpret Footage can choose
+//! 3. HDR video in an SDR project takes [`crate::reference`] by default
+//!    (from the signal itself, as professional editors convert it). An HDR
+//!    still in an SDR project and an HDR project's SDR delivery take
+//!    [`crate::perceptual`] from the content's peak (the mastering
+//!    display's, else 1000 cd/m²): at input ([`to_sdr`]) and at output
+//!    (`pm_tone_map_output` in [`wgsl`]). Interpret Footage can choose
 //!    another method (`crate::cst::tone_to_sdr`). An HDR target below the
 //!    content's peak takes the BT.2390 EETF on each component in the PQ
 //!    domain, with black at zero.
@@ -195,7 +197,8 @@ pub fn bt2020_to_709() -> Mat3 {
 /// ([`crate::perceptual`]), and `pm_tone_map_output(c: vec4<f32>, source: f32,
 /// target: f32)`, which takes a premultiplied E pixel to an SDR target by
 /// `pm_perceptual_sdr` and to an HDR target through the BT.2390 EETF in
-/// BT.2020. The module needs [`crate::wgsl::COLOR`] before it.
+/// BT.2020, and `pm_reference_sdr` ([`crate::reference`]). The module needs
+/// [`crate::wgsl::COLOR`] before it.
 pub fn wgsl() -> String {
     let matrix = |m: Mat3| {
         (0..3)
@@ -289,7 +292,8 @@ fn pm_tone_map_output(c: vec4<f32>, source_peak: f32, target_peak: f32) -> vec4<
         kb = f(KB),
         to_2020 = matrix(conversion(Primaries::Bt709, Primaries::Bt2020).expect("known primaries")),
         to_709 = matrix(bt2020_to_709()),
-        perceptual = crate::perceptual::wgsl() + &crate::apple_log::wgsl(),
+        perceptual =
+            crate::perceptual::wgsl() + &crate::apple_log::wgsl() + &crate::reference::wgsl(),
     )
 }
 

@@ -617,6 +617,8 @@ fn create_real(service: &mut kernel::KernelLibrary) -> pm_kernel::session::Sessi
         .execute(Command::Create(NewProject {
             name: "Launch Film".into(),
             format: format(),
+            output: ProjectOutput::Sdr,
+            mastering_peak: DEFAULT_MASTERING_PEAK,
         }))
         .unwrap()
     else {
@@ -754,6 +756,8 @@ fn service_boundary_validates_inputs_without_creating_slots() {
             fps: f64::NAN,
             ..format()
         },
+        output: ProjectOutput::Sdr,
+        mastering_peak: DEFAULT_MASTERING_PEAK,
     };
     assert!(service.execute(Command::Create(invalid)).is_err());
     for id in ["../other", "", "a/b"] {
@@ -824,6 +828,8 @@ fn real_kernel_rejects_invalid_colour_and_preserves_fractional_rate_and_backgrou
             background: "#AaBbCcDD".into(),
             ..format()
         },
+        output: ProjectOutput::Sdr,
+        mastering_peak: DEFAULT_MASTERING_PEAK,
     };
     let Outcome::Opened(pm_kernel::session::ShellReply::Opened { session, .. }) =
         service.execute(Command::Create(input.clone())).unwrap()
@@ -1221,4 +1227,46 @@ fn a_seeded_duration_shows_two_decimals_and_stays_exact() {
     assert_eq!(made.fps, 30000. / 1001.);
     f.duration = "12.5".into();
     assert_eq!(f.values().unwrap().format.duration, 12.5);
+}
+
+/// New Project's Output: SDR unless picked, and the project is created with
+/// the picked Output and peak in the fields Settings › Project › Color reads.
+#[test]
+fn new_project_creates_with_the_picked_output() {
+    let mut f = NewProjectForm::new("owner".into(), None, &format(), &[]);
+    assert_eq!(f.output, ProjectOutput::Sdr);
+    assert_eq!(f.mastering_peak, DEFAULT_MASTERING_PEAK);
+    // The sheet's menus list Settings' Output labels and peaks in this order.
+    assert_eq!(
+        ProjectOutput::ALL.map(ProjectOutput::label),
+        ["SDR Rec. 709", "HDR PQ", "HDR HLG"]
+    );
+    assert!(f.choose_output(3, 0).is_err() && f.choose_output(0, 9).is_err());
+    let (_dir, actor, mut service) = service();
+    for (index, output) in ProjectOutput::ALL.into_iter().enumerate() {
+        f.choose_output(index, 2).unwrap();
+        let values = f.values().unwrap();
+        assert_eq!((values.output, values.mastering_peak), (output, 2000));
+        let Outcome::Opened(pm_kernel::session::ShellReply::Opened { session, .. }) =
+            service.execute(Command::Create(values)).unwrap()
+        else {
+            panic!("opened");
+        };
+        let published = service.kernel.published(&session.project).unwrap();
+        let root = published.snapshot.document.root().unwrap();
+        assert_eq!(pm_kernel::model::project_output(root), output);
+        let value =
+            pm_model::canonical::realize_project(published.snapshot.document.to_value().unwrap());
+        let peak = value
+            .get("color")
+            .and_then(|c| c.get("masteringPeak"))
+            .and_then(pm_model::Value::as_f64);
+        let depth = value.get("colorDepth").and_then(pm_model::Value::as_f64);
+        if output.hdr() {
+            assert_eq!((peak, depth), (Some(2000.), Some(32.)));
+        } else {
+            assert_eq!((peak, depth), (None, None));
+        }
+    }
+    actor.shutdown();
 }

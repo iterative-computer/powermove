@@ -86,6 +86,7 @@
   };
   const instanceOf = (e) => ("effect" in e && "layer" in e ? { layer: e.layer, id: e.id } : fail("Pass an effect from pm.effects.add or pm.effects.on."));
   const ease = (e) => e;
+  // A checked MediaSource (see `checkArgs`) as tool arguments.
   const source = (s) => ("asset" in s ? { assetId: s.asset } : { layerId: s.clip });
   const words = (segments) => segments.flatMap((s) => (s.words ?? []).map((w) => (Array.isArray(w) ? { text: w[0], start: w[1], end: w[2] } : w)));
   const AV = /\.(mp4|mov|m4v|mkv|webm|avi|mxf|mts|m2ts|mpg|mpeg|3gp|wmv|flv|wav|mp3|aac|m4a|flac|ogg|oga|opus|aif|aiff|caf|wma)$/i;
@@ -246,46 +247,6 @@
     for (let d = 0; d <= 1; d += q.step) if (!q.quiet(t + dir * d)) return d;
     return 1;
   };
-  // Stumbles in a transcript: a phrase of 3+ words (2 when doubled back to
-  // back) said again within 12 s and 12 words before the first delivery
-  // completes a sentence, one word said twice within 3 s, fillers (um, uh…).
-  // Each suggests a cut by word index (inclusive): for a repeat, the first
-  // delivery. A join between two copies of the same word is marked review.
-  const FILLERS = new Set(["um", "uh", "umm", "uhh", "er", "erm", "ah", "hmm", "mm"]);
-  const norm = (t) => String(t).toLowerCase().replace(/[^a-z0-9']/g, "");
-  const stumblesOf = (wlist) => {
-    const ws = wlist.map((w, i) => ({ i, n: norm(w.text), text: String(w.text).trim(), start: w.start, end: w.end })).filter((w) => w.n);
-    const out = [];
-    let past = -1;
-    for (let x = 0; x < ws.length; x++) {
-      if (ws[x].i <= past) continue;
-      if (FILLERS.has(ws[x].n)) {
-        out.push({ from: ws[x].i, to: ws[x].i, kind: "filler", reason: `filler "${ws[x].text}"`, review: false });
-        past = ws[x].i;
-        continue;
-      }
-      for (let y = x + 1; y < ws.length && y - x <= 12 && ws[y].start - ws[x].start <= 12; y++) {
-        let k = 0;
-        while (y + k < ws.length && x + k < y && ws[x + k].n === ws[y + k].n) k++;
-        // A restart abandons the first delivery: one that completes a
-        // sentence ("It is not that. It is this.") is not a restart.
-        const complete = ws.slice(x, y).some((w) => /[.?!…]["'”’)\]]*$/.test(w.text) && !ABBREV.test(w.text));
-        // Two-word repeats are mostly grammar ("it is because it is"), so a
-        // phrase needs three words unless it is doubled back to back.
-        if (!complete && (k >= 3 || (k === 2 && y === x + 2) || (k === 1 && y === x + 1 && ws[y].start - ws[x].end <= 3))) {
-          const before = ws[x - 1];
-          out.push({
-            from: ws[x].i, to: ws[y - 1].i, kind: "retake",
-            reason: k >= 2 ? `"${ws.slice(y, y + k).map((w) => w.text).join(" ")}" is said again; the first delivery goes` : `"${ws[x].text}" is said twice; the first goes`,
-            review: !!before && before.n === ws[y].n,
-          });
-          past = ws[y - 1].i;
-          break;
-        }
-      }
-    }
-    return out;
-  };
   // Sentences from timed words: a word ending in . ? ! or … closes one
   // (titles like "Mr." don't); a transcript with no such marks, or a run-on
   // over 12 s (fast speech often loses its marks), splits at pauses of 0.7 s
@@ -344,6 +305,29 @@
     };
   };
 
+  // A cut range: [start, end] or { start, end, kind, reason, words, check }.
+  // The options' kind/reason/check describe ranges that carry none.
+  const CUT_KINDS = ["pause", "filler", "retake", "aside", "other"];
+  const noted = (ranges, o) => ranges.map((r, i) => {
+    const n = Array.isArray(r) ? {} : (r ?? {});
+    const [s, e] = Array.isArray(r) ? r : [n.start, n.end];
+    if (typeof s !== "number" || typeof e !== "number") fail(`pm.timeline.cut: range ${i} needs start and end seconds ([start, end] or { start, end, kind, reason }).`);
+    const kind = n.kind ?? o?.kind;
+    if (kind !== undefined && !CUT_KINDS.includes(kind)) fail(`pm.timeline.cut: kind is one of ${CUT_KINDS.join(", ")}; got "${kind}".`);
+    const check = n.check ?? o?.check;
+    const note = {};
+    if (kind !== undefined) note.kind = kind;
+    const reason = n.reason ?? o?.reason;
+    if (reason) note.reason = String(reason);
+    if (n.words !== undefined) note.words = String(n.words);
+    if (check) note.check = check === true ? "unsure" : check;
+    return { s, e, note };
+  });
+  // Transcript words keep a pause (or an undescribed range) to its unspoken
+  // parts; a filler, retake or aside cut takes the words it names.
+  const unspokenNoted = (items, wlist) => items.flatMap((it) =>
+    (it.note.kind && it.note.kind !== "pause" ? [[it.s, it.e]] : unspoken([[it.s, it.e]], wlist)).map(([s, e]) => ({ s, e, note: it.note })));
+
   // Per-session scratchpad backed by host `script.state`.
   const stateCall = (args) => JSON.parse(raw("script.state", JSON.stringify(args)));
   const stateApi = Object.freeze({
@@ -364,6 +348,52 @@
   };
   const safeStateSet = (k, v) => {
     try { stateApi.set(k, v); } catch { /* ignore if user filled pm.state */ }
+  };
+
+  // Run-time argument checks: TypeScript's types end at `as any` and at ids
+  // read from text, so every id and MediaSource a pm function takes is
+  // checked before its tool call. A wrong shape names the function, the
+  // parameter, what it expects and what it got (shape only, never values).
+  const shape = (v, deep = true) => {
+    if (v === null) return "null";
+    if (Array.isArray(v)) return deep ? `[${v.slice(0, 3).map((x) => shape(x, false)).join(", ")}${v.length > 3 ? ", …" : ""}]` : "array";
+    if (typeof v !== "object") return typeof v;
+    if (!deep) return "object";
+    const keys = Object.keys(v);
+    return keys.length ? `{ ${keys.slice(0, 6).map((k) => `${k}: ${shape(v[k], false)}`).join(", ")}${keys.length > 6 ? ", …" : ""} }` : "{}";
+  };
+  const isId = (v) => typeof v === "string" && v.length > 0;
+  const isObj = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
+  // The objects pm hands out, recognised by their own fields.
+  const isLayerObj = (v) => isObj(v) && isId(v.id) && typeof v.type === "string" && "start" in v;
+  const isMediaObj = (v) => isObj(v) && isId(v.id) && "kind" in v && "usedBy" in v;
+  const isCompObj = (v) => isObj(v) && isId(v.id) && typeof v.open === "boolean" && "fps" in v;
+  const EXPECT = {
+    layer: "LayerId (a string from pm.layers.list())",
+    media: "MediaId (a string from pm.media.list())",
+    composition: "CompositionId (a string from pm.compositions.list())",
+    source: "{ asset: MediaId } or { clip: LayerId }",
+  };
+  const badArg = (where, kind, v) => fail(`${where}: expected ${EXPECT[kind]}, got ${shape(v)}.`);
+  const asLayer = (where, v) => (isId(v) ? v : isLayerObj(v) ? v.id : badArg(where, "layer", v));
+  const asMedia = (where, v) =>
+    isId(v) ? v : isMediaObj(v) ? v.id : isObj(v) && isId(v.asset) && !("clip" in v) ? v.asset : badArg(where, "media", v);
+  const asComposition = (where, v) => (isId(v) ? v : isCompObj(v) ? v.id : badArg(where, "composition", v));
+  // `lookup(id)` says whether a bare id is a media asset, a layer, or both.
+  const asSource = (where, v, lookup) => {
+    if (isObj(v)) {
+      const a = "asset" in v, c = "clip" in v;
+      if (a && !c && isId(v.asset)) return { asset: v.asset };
+      if (c && !a && isId(v.clip)) return { clip: v.clip };
+      if (!a && !c && isMediaObj(v)) return { asset: v.id };
+      if (!a && !c && isLayerObj(v)) return { clip: v.id };
+    } else if (isId(v)) {
+      const { media: m, layer: l } = lookup(v);
+      if (m && !l) return { asset: v };
+      if (l && !m) return { clip: v };
+      fail(`${where}: "${v}" is ${m ? "both a media asset and a layer" : "neither a media asset nor a layer in this composition"}; pass { asset: id } or { clip: id }.`);
+    }
+    return badArg(where, "source", v);
   };
 
   const deepFreeze = (o) => {
@@ -416,11 +446,12 @@
         if (r.jobId && tool === "generate_captions") args = { jobId: r.jobId };
       }
     };
-    const strips = () => {
+    // A composition's layers: this handle's, or `comp`'s when given.
+    const strips = (comp) => {
       const out = [];
       let offset = 0;
       for (;;) {
-        const page = call("get_timeline", { offset, limit: 500 });
+        const page = call("get_timeline", { offset, limit: 500, ...(comp ? { compositionId: comp } : {}) });
         out.push(...page.strips);
         if (page.nextOffset == null) return out;
         offset = page.nextOffset;
@@ -522,12 +553,14 @@
         const audible = m.kind === "video" || m.kind === "audio";
         const pr = audible ? await parallel("probe_media", { assetId: m.id }) : null;
         const sound = (pr?.audio ?? []).length > 0;
-        const [heard, said] = await Promise.all([
+        const [heard, said, perceived] = await Promise.all([
           sound ? parallel("media_waveform", { assetId: m.id, image: false }).catch(() => null) : Promise.resolve(null),
           sound && o.transcript !== false
             ? (async () => { try { return await pm.media.transcribe({ asset: m.id }); } catch { return null; } })()
             : Promise.resolve(null),
+          sound && o.dialogue ? settled("transcribe_media", { assetId: m.id, perceive: "dialogue" }) : Promise.resolve(null),
         ]);
+        const word = ([text, start, end]) => ({ text, start, end });
         const v = (pr?.video ?? [])[0];
         const a = (pr?.audio ?? [])[0];
         let shots = [];
@@ -542,6 +575,7 @@
           video: v ? { width: w, height: h, fps: v.fps ?? 0, orientation: w > h ? "landscape" : w < h ? "portrait" : "square", rotation, codec: v.codec ?? "", alpha: !!v.alpha, color: encoding(v) } : null,
           audio: a ? { channels: a.channels ?? 0, sampleRate: a.sampleRate ?? 0, integratedLufs: wv?.integratedLufs ?? null, loudnessRangeLu: wv?.loudnessRangeLu ?? null, peakDb: wv?.peakDb ?? null, clipping: wv?.clipping ?? false, silences: wv?.silences ?? [] } : null,
           transcript: said ? { ...said, segments: said.segments.map((g) => ({ ...g, speaker: null })) } : null,
+          dialogue: perceived ? { ...perceived, words: perceived.words.map(word), holes: perceived.holes.map((h) => ({ ...h, words: h.words.map(word) })) } : null,
           shots,
           thumbnails: shots.map((x) => x.frame),
         };
@@ -734,10 +768,10 @@
 
     const cutEdit = async (ranges, o) => {
       const fps = call("get_timeline", { limit: 1 }).fps ?? 30;
-      const pieces = unspoken(ranges, o?.words).filter(([s, e]) => e - s >= 1 / fps);
+      const pieces = unspokenNoted(noted(ranges, o), o?.words).filter(({ s, e }) => e - s >= 1 / fps);
       const all = strips().filter((x) => (x.type === "video" || x.type === "audio") && !x.group);
       const byClip = new Map();
-      for (const [s, e] of pieces) {
+      for (const { s, e, note } of pieces) {
         // Split [s, e] across every overlapping clip along the timeline (e.g.
         // cutting 4-6 s across clips 0-5 and 5-10 cuts 4-5 on the first and
         // 5-6 on the second, leaving nothing behind).
@@ -759,28 +793,44 @@
           const segEnd = Math.min(e, chosen.end);
           if (segEnd - pos >= 1 / fps) {
             const entry = byClip.get(chosen.id) ?? { clip: chosen, ranges: [] };
-            entry.ranges.push([pos, segEnd]);
+            entry.ranges.push({ start: pos, end: segEnd, ...note });
             byClip.set(chosen.id, entry);
           }
           pos = segEnd;
         }
       }
       let removed = 0, cuts = 0, duration = call("get_timeline", { limit: 1 }).duration ?? 0;
-      const clips = [];
+      const clips = [], cutIds = [], snapped = [], held = [];
       for (const { clip, ranges: mine } of [...byClip.values()].sort((a, b) => b.clip.from - a.clip.from)) {
         let r;
         try {
-          r = await pm.timeline.cut(clip.id, mine, o);
+          // Already kept to the unspoken parts above: the clip's cut must
+          // not narrow a filler again.
+          r = await cutClip(clip.id, mine, o, false);
         } catch (error) {
-          if (/nothing was cut/.test(String(error))) continue;
+          if (/nothing was cut/i.test(String(error))) continue;
           throw error;
         }
         removed += r.removed;
         cuts += r.cuts;
         duration = r.duration;
         clips.push(...r.clips);
+        cutIds.push(...r.cutIds);
+        snapped.push(...r.snapped);
+        held.push(...r.held);
       }
-      return { removed, cuts, clips, duration };
+      return { removed, cuts, clips, duration, cutIds, snapped, held };
+    };
+    const cutClip = async (clip, ranges, o, narrow = true) => {
+      const fps = call("get_timeline", { limit: 1 }).fps ?? 30;
+      const items = noted(ranges, o);
+      const keep = (narrow ? unspokenNoted(items, o?.words) : items).filter(({ s, e }) => e - s >= 1 / fps);
+      if (!keep.length) return { removed: 0, cuts: 0, clips: [clip], duration: call("get_timeline", { limit: 1 }).duration ?? 0, cutIds: [], snapped: [], held: [] };
+      const r = video({
+        operation: "cut", layerId: clip, ranges: keep.map(({ s, e }) => [s, e]), notes: keep.map(({ note }) => note),
+        ...(o?.words ? { words: o.words.map((w) => [w.text, w.start, w.end]) } : {}),
+      });
+      return { removed: r.removedSeconds ?? 0, cuts: (r.cut ?? []).length, clips: r.pieceIds ?? [], duration: r.compositionDuration ?? 0, cutIds: r.cutIds ?? [], snapped: r.snapped ?? [], held: r.held ?? [] };
     };
 
     // Talking footage tightened the way an editor does it, by words: cuts
@@ -791,7 +841,7 @@
     // punch-in. Returns exactly what was taken out, each with a kind and a
     // reason.
     const TRANSFORM = ["scale.x", "scale.y", "position.x", "position.y"];
-    const CUT_KINDS = ["filler", "retake", "aside"];
+    const WORD_KINDS = ["filler", "retake", "aside", "other"];
     const measureQuiet = (asset, start, end) =>
       pm.media.waveform({ asset }, { start: Math.max(0, start), end, levels: true, minSilence: 0.3 })
         .then((w) => (w.levels ? quietOf(w.levels) : "no levels came back"), (e) => String(e?.message ?? e));
@@ -826,7 +876,7 @@
       for (const c of o.cuts ?? []) {
         if (!Number.isInteger(c.from) || !Number.isInteger(c.to) || c.to < c.from) fail(`A cut names words by index, from ≤ to; got ${JSON.stringify(c)}.`);
         const kind = c.kind ?? "retake";
-        if (!CUT_KINDS.includes(kind)) fail(`A cut's kind is ${CUT_KINDS.join(", ")}; got ${kind}.`);
+        if (!WORD_KINDS.includes(kind)) fail(`A cut's kind is ${WORD_KINDS.join(", ")}; got ${kind}.`);
         const mine = words.filter((w) => w.i >= c.from && w.i <= c.to);
         if (!mine.length) {
           review.push({ kind, reason: c.reason ?? "", words: [c.from, c.to], text: "", why: "None of these words play in this clip." });
@@ -849,7 +899,7 @@
           const leave = specs[0].leave ?? fallback;
           plan.push({
             kind: specs[0].kind, reason: [...new Set(specs.map((x) => x.reason).filter(Boolean))].join("; ") || `${specs[0].kind} removed`,
-            words: [gone[0].i, gone[gone.length - 1].i], text: textOf(gone), L, R, leave,
+            words: [gone[0].i, gone[gone.length - 1].i], text: textOf(gone), L, R, leave, check: specs.find((x) => x.check)?.check,
             a: L ? Math.min(lo + (R ? leave / 2 : leave), gone[0].start) : sourceIn, b: R ? Math.max(hi - (L ? leave / 2 : leave), gone[gone.length - 1].end) : sourceOut,
             spanA: [lo, gone[0].start], spanB: [gone[gone.length - 1].end, hi],
           });
@@ -917,17 +967,27 @@
         }
         placed.push({ ...p, a, b, near });
       }
-      const base = { removed: 0, cuts: 0, clips: [clipId], duration: call("get_timeline", { limit: 1 }).duration ?? 0, ranges: [], review, shortest: fmt(s.duration), jumps: [], punchedIn: [], littleDeadSpace: true };
+      const base = { removed: 0, cuts: 0, cutIds: [], clips: [clipId], duration: call("get_timeline", { limit: 1 }).duration ?? 0, ranges: [], review, shortest: fmt(s.duration), jumps: [], punchedIn: [], littleDeadSpace: true };
       const keptNote = shorter.length ? ` ${shorter.length} shorter pause${shorter.length === 1 ? "" : "s"} (under ${deadAir} s, ${sec(shorter.reduce((n, g) => n + g, 0))} s) ${shorter.length === 1 ? "is the speaker's rhythm and stays" : "are the speaker's rhythm and stay"}.` : "";
-      const reviewNote = review.length ? ` ${review.length} join${review.length === 1 ? " needs" : "s need"} review (see review).` : "";
+      const reviewNote = () => (review.length ? ` ${review.length} join${review.length === 1 ? " needs" : "s need"} review (see review).` : "");
       if (!words.length) return { ...base, summary: `${s.name} has no speech, so nothing was tightened.${audioNote}` };
-      if (!placed.length) return { ...base, summary: `There was little dead space: nothing was cut.${keptNote}${reviewNote}${audioNote}` };
+      if (!placed.length) return { ...base, summary: `There was little dead space: nothing was cut.${keptNote}${reviewNote()}${audioNote}` };
       const compWords = words.filter((w) => !cutAt.has(w.i)).map((w) => [w.text, toComp(w.start), toComp(w.end)]);
-      const r = video({ operation: "cut", layerId: clipId, ranges: placed.map((p) => [toComp(p.a), toComp(p.b)]), words: compWords });
+      // Each cut is recorded with its kind and reason for the person's review.
+      const r = video({
+        operation: "cut", layerId: clipId, ranges: placed.map((p) => [toComp(p.a), toComp(p.b)]), words: compWords,
+        notes: placed.map((p) => ({ kind: p.kind, reason: p.reason, ...(p.text ? { words: p.text } : {}), ...(p.check ? { check: p.check } : {}) })),
+      });
+
       const spans = r.cut ?? [];
-      const ranges = placed.map((p) => {
-        const [ca, cb] = [toComp(p.a), toComp(p.b)];
-        const [sa, sb] = spans.find(([x, y]) => x < cb - 1e-3 && y > ca + 1e-3) ?? [ca, cb];
+      const overlap = (p) => ([x, y]) => x < toComp(p.b) - 1e-3 && y > toComp(p.a) + 1e-3;
+      // A range the cut held (an edge would split a sounding word) goes to review.
+      for (const p of placed.filter((p) => !spans.some(overlap(p)))) {
+        const h = (r.held ?? []).find((h) => h.range && h.range[0] < toComp(p.b) && h.range[1] > toComp(p.a));
+        review.push({ kind: p.kind, reason: p.reason, words: p.words, text: p.text, why: `The cut held it: ${h?.note ?? "an edge would split a sounding word"}.` });
+      }
+      const ranges = placed.filter((p) => spans.some(overlap(p))).map((p) => {
+        const [sa, sb] = spans.find(overlap(p));
         const [a, b] = [toSource(sa), toSource(sb)];
         return {
           kind: p.kind, reason: p.reason, words: p.words, text: p.text, start: fmt(sa), end: fmt(sb), seconds: fmt(sb - sa), source: [fmt(a), fmt(b)],
@@ -975,54 +1035,19 @@
       const pauses = ranges.filter((x) => x.kind === "pause"), others = ranges.filter((x) => x.kind !== "pause");
       const little = total(pauses) < 0.05 * s.duration;
       const count = (kind) => others.filter((x) => x.kind === kind).length;
-      const kinds = CUT_KINDS.filter(count).map((kind) => `${count(kind)} ${kind}${count(kind) === 1 ? "" : "s"}`).join(", ");
+      const kinds = WORD_KINDS.filter(count).map((kind) => `${count(kind)} ${kind}${count(kind) === 1 ? "" : "s"}`).join(", ");
       const what = `${pauses.length ? `trimmed ${pauses.length} pause${pauses.length === 1 ? "" : "s"} of dead air (${sec(total(pauses))} s of ${sec(s.duration)} s)` : "trimmed no pauses"}` +
         (others.length ? ` and cut ${kinds} (${sec(total(others))} s)` : "");
       const near = ranges.filter((x) => x.nearSpeech !== undefined).length;
       const jumpCount = jumps.filter((j) => j.jump).length;
       return {
-        removed: fmt(total(ranges)), cuts: ranges.length, clips: pieces.map((x) => x.id), duration: r.compositionDuration ?? 0,
+        removed: fmt(total(ranges)), cuts: ranges.length, clips: pieces.map((x) => x.id), duration: r.compositionDuration ?? 0, cutIds: r.cutIds ?? [],
         ranges, review, shortest: fmt(Number.isFinite(shortest) ? shortest : 0), jumps, punchedIn, littleDeadSpace: little,
         summary: `${little ? "There was little dead space: " : ""}${little ? what : what[0].toUpperCase() + what.slice(1)}.${keptNote}` +
           (punchedIn.length ? ` Every other piece is punched in to ${pi.scale}% so the ${jumpCount} jump cut${jumpCount === 1 ? "" : "s"} read as intended.` : "") +
           (skipped ? ` ${skipped} piece${skipped === 1 ? " has" : "s have"} animated scale or position, so no punch-in was set there.` : "") +
-          (near ? ` ${near} edge${near === 1 ? " sits" : "s sit"} within 0.06 s of speech (nearSpeech).` : "") + reviewNote + audioNote,
+          (near ? ` ${near} edge${near === 1 ? " sits" : "s sit"} within 0.06 s of speech (nearSpeech).` : "") + reviewNote() + audioNote,
       };
-    };
-
-    // Every join as heard: for back-to-back pieces of one file, the quiet
-    // left across the join, whether an edge cuts into sound (a clipped word)
-    // and how soon the voice comes in after the picture cut.
-    const joins = async () => {
-      const t = call("get_timeline", { limit: 500 });
-      const fps = t.fps ?? 30;
-      const clips = t.strips.filter((x) => (x.type === "video" || x.type === "audio") && x.assetId && x.visible !== false && typeof x.sourceIn === "number");
-      const pairs = [];
-      for (const a of clips) {
-        const b = clips.find((x) => x !== a && x.assetId === a.assetId && x.type === a.type && Math.abs(x.from - a.end) < 1.5 / fps);
-        if (b) pairs.push([a, b]);
-      }
-      const assets = [...new Set(pairs.map(([a]) => a.assetId))];
-      const quiet = new Map(await Promise.all(assets.map(async (id) => {
-        const mine = pairs.filter(([a]) => a.assetId === id).flat();
-        return [id, await measureQuiet(id, Math.min(...mine.map((x) => x.sourceIn)) - 2.5, Math.max(...mine.map((x) => x.sourceOut)) + 2.5)];
-      })));
-      return pairs.sort((x, y) => x[1].from - y[1].from).map(([a, b]) => {
-        const q = quiet.get(a.assetId);
-        const at = Number(b.from.toFixed(3));
-        if (typeof q === "string") return { at, gap: null, voiceEntry: null, clips: null, ok: false, note: `The audio could not be measured (${q}).` };
-        const [out, inn] = [a.sourceOut, b.sourceIn];
-        const tail = toSpeech(q, out - 0.005, -1), head = toSpeech(q, inn + 0.005, 1);
-        const cutsOut = !q.quiet(out - 0.015) && !q.quiet(out + 0.005), cutsIn = !q.quiet(inn - 0.005) && !q.quiet(inn + 0.015);
-        const clipped = cutsOut && cutsIn ? "both" : cutsOut ? "out" : cutsIn ? "in" : null;
-        const gap = Number(((cutsOut ? 0 : tail) + (cutsIn ? 0 : head)).toFixed(3));
-        const notes = [];
-        if (clipped) notes.push(`the ${clipped === "both" ? "out and in edges cut" : clipped === "out" ? "out edge cuts" : "in edge cuts"} into sound (a clipped word or breath)`);
-        if (gap > 0.6) notes.push(`${gap} s of quiet is left across the join`);
-        // Under a frame, allowing for the 10 ms the levels are measured in.
-        if (!cutsIn && head < 1 / fps - 0.011) notes.push("the voice comes in on the cut frame");
-        return { at, gap, voiceEntry: cutsIn ? 0 : Number(head.toFixed(3)), clips: clipped, outDb: q.at(out - 0.005), inDb: q.at(inn + 0.005), ok: !notes.length, note: notes.join("; ") };
-      });
     };
 
     const grade = async (clips, o) => {
@@ -1166,23 +1191,23 @@
       // Jump cuts: back-to-back pieces of the same footage that skip source
       // time at the same framing. The frames on both sides show whether it
       // is one continuous shot.
-      const joins = [];
+      const seams = [];
       if (rubric.jumpCuts !== false) {
         const vids = clips.filter((x) => x.type === "video" && x.assetId && typeof x.sourceIn === "number" && typeof x.sourceOut === "number");
         for (const a of vids) {
           const b = vids.find((x) => x !== a && x.assetId === a.assetId && Math.abs(x.from - a.end) < 1.5 / fps);
-          if (b && Math.abs(b.sourceIn - a.sourceOut) >= 1 / fps) joins.push([a, b]);
+          if (b && Math.abs(b.sourceIn - a.sourceOut) >= 1 / fps) seams.push([a, b]);
         }
       }
-      if (joins.length) {
-        const framing = new Map((await getLayers([...new Set(joins.flat().map((x) => x.id))])).map((d) => [
+      if (seams.length) {
+        const framing = new Map((await getLayers([...new Set(seams.flat().map((x) => x.id))])).map((d) => [
           d.id,
           JSON.stringify(TRANSFORM.map((path) => {
             const p = d.properties.find((x) => x.path === path);
             return p ? [p.value, p.keyframes.length ? p.keyframes : null, p.expression] : null;
           })),
         ]));
-        for (const [a, b] of joins.sort((x, y) => x[1].from - y[1].from)) {
+        for (const [a, b] of seams.sort((x, y) => x[1].from - y[1].from)) {
           if (framing.get(a.id) !== framing.get(b.id)) continue;
           const skip = Number((b.sourceIn - a.sourceOut).toFixed(2));
           add("jump-cut", `Jump cut at ${b.from.toFixed(2)} s: ${a.name} to ${b.name} ${skip >= 0 ? `skips ${skip}` : `goes back ${-skip}`} s of the same footage at the same framing. If it is one continuous shot, punch in on every other piece (pm.timeline.tighten does) or cover the cut.`, b.from, b.id, skip, null);
@@ -1213,6 +1238,7 @@
       const sound = t.strips.filter((x) => x.assetId && x.visible !== false && (x.type === "audio" || x.embeddedAudio)).sort((a, b) => a.from - b.from);
       // Cuts inside words: transcribe in parallel, skip music-only clips, and
       // never silently swallow transcription failures into empty lists.
+      let joins = [];
       if (o.transcript !== false && sound.length) {
         const beds = Array.isArray(safeStateGet("__music_beds")) ? safeStateGet("__music_beds") : [];
         const audioOnlyIds = sound.filter((c) => c.type === "audio").map((c) => c.id);
@@ -1254,6 +1280,11 @@
           if (q && typeof q === "object" && q.quiet(at - 0.005) && q.quiet(at + 0.005)) continue;
           add("cut-in-word", `${c.name} ${edge === "out" ? "ends" : "starts"} inside "${w.text}".`, edge === "out" ? c.end : c.from, c.id);
         }
+        // Every join as heard (pause, edge in a sounding word, voice entry, doubled words).
+        if (speechClips.length) {
+          joins = (await settled("transcribe_media", { perceive: "joins", compositionId: currentCompId() })).joins ?? [];
+          for (const j of joins) if (j.doubled) add("other", `The join at ${j.at.toFixed(2)} s plays "${j.doubled}" on both sides.`, j.at, j.inLayer);
+        }
       }
       // Real rendered mix loudness (BS.1770 LUFS, true peak, LRA): never max-of-clips, never swallowed.
       const mix = sound.length ? await measureMix({}) : { integratedLufs: null, truePeakDb: null, loudnessRangeLu: null, peakDb: null, clipping: false, note: null };
@@ -1290,6 +1321,7 @@
         composition: currentCompId(),
         duration: compDur,
         findings,
+        joins,
         loudness: {
           integratedLufs: mix.integratedLufs,
           deliveryLufs,
@@ -1379,7 +1411,16 @@
       help: (topic) => HELP[topic ?? "overview"] ?? fail(`No help topic "${topic}". Topics: ${Object.keys(HELP).filter((t) => !t.startsWith("effect:")).join(", ")}, effect:<id>.`),
       state: stateApi,
       ids: {
-        layer: (id) => (strips().some((s) => s.id === id) ? id : fail(`No layer "${id}" in this composition. pm.layers.list() lists them.`)),
+        // Layer ids are the project's: a layer of another composition is a
+        // real id (compositions.with works in it). This handle's
+        // composition is read first, the others only for an id not in it.
+        layer: (id) => {
+          if (strips().some((s) => s.id === id)) return id;
+          const all = compositions();
+          const here = compId ?? all.find((c) => c.open)?.id;
+          if (all.some((c) => c.id !== here && strips(c.id).some((s) => s.id === id))) return id;
+          return fail(`No layer "${id}" in any composition. pm.layers.list() lists a composition's layers (pm.compositions.with(id, …) for another one).`);
+        },
         composition: (id) => (compositions().some((c) => c.id === id) ? id : fail(`No composition "${id}". pm.compositions.list() lists them.`)),
         media: (id) => (media().some((m) => m.id === id) ? id : fail(`No media asset "${id}". pm.media.list() lists them.`)),
       },
@@ -1391,7 +1432,8 @@
           const comps = s.compositions ?? [];
           const own = (compId !== null ? comps.find((x) => x.id === compId) : comps.find((x) => x.open)) ?? comps[0];
           return {
-            revision: c.revision, projectId: c.id, playhead: c.playhead, selection: s.selection?.layers ?? [], layerCount: s.layerCount,
+            revision: c.revision, projectId: s.projectId ?? c.id, playhead: c.playhead, selection: s.selection?.layers ?? [], layerCount: s.layerCount,
+            compositionChanged: s.compositionChanged?.message ?? null,
             composition: { id: own?.id ?? c.id, name: own?.name ?? c.name, width: c.width, height: c.height, fps: c.fps, duration: c.duration, background: typeof c.background === "string" ? c.background : "", workArea: c.workArea ?? null },
             markers: markers.map((m) => ({ time: m.t ?? m.time ?? 0, name: m.name ?? "" })),
           };
@@ -1450,6 +1492,17 @@
         },
         select: async (ids, o) => void call("select_layers", { layerIds: [...ids], ...(o?.add ? { add: true } : {}) }),
       },
+      cuts: {
+        list: async () => (call("get_timeline", { limit: 1, cuts: true }).cuts ?? []).map((c) => ({
+          id: c.id, kind: c.kind, reason: c.reason ?? "", words: c.words ?? "", check: c.check ?? null,
+          time: c.time, length: c.length, source: c.source, media: c.mediaId ?? null, clip: c.layerId, kept: c.state === "kept",
+        })),
+        restore: async (id) => {
+          if (typeof id !== "string" || !id) fail("pm.cuts.restore(id): give a cut id from pm.cuts.list().");
+          const r = video({ operation: "restore_cut", cutId: id });
+          return { restored: r.restored, seconds: r.seconds, at: r.at, clip: r.layerId ?? null, joined: r.joined === true, duration: r.compositionDuration };
+        },
+      },
       timeline: {
         assemble: async (takes, o = {}) => {
           const gap = typeof o.gaps === "number" ? o.gaps : 0;
@@ -1474,14 +1527,9 @@
         split: async (clip, at) => needId(video({ operation: "split", layerId: clip, at }).tailId, "pm.timeline.split"),
         cut: async (clip, ranges, o) => {
           if (Array.isArray(clip)) return cutEdit(clip, ranges);
-          const fps = call("get_timeline", { limit: 1 }).fps ?? 30;
-          const keep = unspoken(ranges, o?.words).filter(([s, e]) => e - s >= 1 / fps);
-          if (!keep.length) return { removed: 0, cuts: 0, clips: [clip], duration: call("get_timeline", { limit: 1 }).duration ?? 0 };
-          const r = video({ operation: "cut", layerId: clip, ranges: keep, ...(o?.words ? { words: o.words.map((w) => [w.text, w.start, w.end]) } : {}) });
-          return { removed: r.removedSeconds ?? 0, cuts: (r.cut ?? []).length, clips: r.pieceIds ?? [], duration: r.compositionDuration ?? 0 };
+          return cutClip(clip, ranges, o);
         },
         tighten: async (clip, o) => tighten(clip, o ?? {}),
-        joins: async () => joins(),
         trim: async (clip, e) => {
           const s = strips().find((x) => x.id === clip) ?? fail(`No layer "${clip}".`);
           void call("edit_video", { operation: "trim", layerId: clip, start: e.start ?? s.from, end: e.end ?? s.end });
@@ -1763,7 +1811,6 @@
           return { asset: needId(r.assetId, "pm.media.add"), layer: r.layerId ?? null };
         },
         probe: async (s) => probe(await parallel("probe_media", source(s))),
-        stumbles: (ws) => stumblesOf(ws),
         snapToSentences: (range, ws) => snapSentences(range, ws),
         waveform: async (s, o) => wave(await parallel("media_waveform", { ...source(s), image: false, ...(o ?? {}) })),
         transcribe: async (s, o) => {
@@ -1801,7 +1848,13 @@
             const batch = times.slice(i, i + 5);
             const r = call("render_frames", { times: [...batch], ...(o.width ? { width: o.width } : {}) });
             const at = r.times ?? batch;
-            out.push(...framesOf(r, (j) => ({ label: `frame at ${at[j]} s`, time: at[j] })));
+            // Times past the end show the last frame, which says so.
+            const past = r.pastEnd;
+            const label = (t) =>
+              past && t === past.lastFrame
+                ? `frame at ${t} s (the last frame: ${past.asked.join(", ")} s ${past.asked.length === 1 ? "is" : "are"} past the ${past.duration} s end)`
+                : `frame at ${t} s`;
+            out.push(...framesOf(r, (j) => ({ label: label(at[j]), time: at[j] })));
           }
           return out;
         },
@@ -1877,7 +1930,99 @@
         return (r.results ?? []).map((x) => ({ ok: x.ok !== false, data: x.data ?? {} }));
       },
     };
+    checkArgs(pm, (id) => ({ media: media().some((m) => m.id === id), layer: strips().some((s) => s.id === id) }));
     return deepFreeze(pm);
+  };
+
+  // Each pm function's id parameters: "name:kind" by position, or
+  // { name: { key: kind } } for an options object. Kinds: layer, layers (one
+  // or a list), layerList, layerOrRanges, media, mediaList, medias (one or a list), source,
+  // sourceOrComposition, composition; "?" allows undefined (and null).
+  const ARGS = {
+    "layers.get": ["ids:layers"], "layers.set": ["ids:layers"], "layers.remove": ["ids:layers"],
+    "layers.group": ["ids:layerList"], "layers.ungroup": ["groups:layerList"], "layers.moveToGroup": ["ids:layerList", "group:layer?"],
+    "layers.reorder": ["id:layer"], "layers.reframe": ["clip:layer"], "layers.select": ["ids:layerList"],
+    "timeline.split": ["clip:layer"], "timeline.cut": ["clip:layerOrRanges"], "timeline.trim": ["clip:layer"], "timeline.slip": ["clip:layer"],
+    "timeline.remap": ["clip:layer"], "timeline.speed": ["clip:layer"], "timeline.remove": ["clip:layer"], "timeline.separateAudio": ["clip:layer"],
+    "timeline.move": ["clips:layers"], "timeline.duplicate": ["clips:layerList"], "timeline.sequence": ["clips:layerList"],
+    "timeline.align": ["clips:layerList"], "timeline.closeGap": ["clips:layerList"], "timeline.restack": ["clips:layerList", "anchor:layer"],
+    "timeline.insert": ["asset:media"],
+    "properties.set": ["layer:layer"], "properties.expression": ["layer:layer"],
+    "keyframes.set": ["layer:layer"], "keyframes.simplify": ["layers:layerList?"],
+    "effects.add": ["layer:layer"], "effects.on": ["layer:layer"], "effects.get": ["layer:layer"],
+    "color.grade": ["clips:layerList"], "color.lut": ["layer:layer"],
+    "transitions.set": ["clip:layer", "edge", "transition", { options: { with: "layer" } }], "transitions.clear": ["clip:layer"],
+    "text.set": ["layer:layer"],
+    "captions.generate": ["clips:layerList"], "captions.cues": ["layer:layer"], "captions.style": ["layer:layer"],
+    "captions.edit": ["layer:layer"], "captions.exportText": ["layer:layer"],
+    "media.understand": ["assets:medias?"], "media.shots": ["asset:media"], "media.rename": ["asset:media"],
+    "media.replace": ["asset:media"], "media.remove": ["assets:mediaList"],
+    "media.probe": ["source:source"], "media.waveform": ["source:source"], "media.transcribe": ["source:source"], "media.query": ["source:source"],
+    "audio.bed": ["music:media"], "audio.duck": ["music:layer"], "audio.set": ["clips:layers"], "audio.loudness": ["source:source"],
+    "audio.mixLoudness": [{ options: { composition: "composition" } }],
+    "look.sheet": ["of:sourceOrComposition"], "look.source": ["of:source"],
+    "extensions.updateSvg": ["layer:layer"],
+    "compositions.with": ["id:composition"], "compositions.duplicate": ["id:composition"],
+    "compositions.variant": [{ options: { from: "composition" } }],
+    "exports.video": [{ options: { composition: "composition" } }],
+    "review": [{ options: { composition: "composition" } }],
+    "edit": ["commands", { options: { composition: "composition" } }],
+  };
+  const checkArgs = (pm, lookup) => {
+    const one = (fn, param, kind, v) => {
+      const where = `${fn}(${param})`;
+      const optional = kind.endsWith("?");
+      const k = optional ? kind.slice(0, -1) : kind;
+      if (optional && (v === undefined || v === null)) return v;
+      const each = (base) => {
+        if (!Array.isArray(v)) fail(`${where}: expected a list of ${EXPECT[base]}, got ${shape(v)}.`);
+        return v.map((x, i) => one(fn, `${param}[${i}]`, base, x));
+      };
+      switch (k) {
+        case "layer": return asLayer(where, v);
+        case "layers": return Array.isArray(v) ? each("layer") : asLayer(where, v);
+        case "layerList": return each("layer");
+        // pm.timeline.cut(ranges) cuts across the composition.
+        case "layerOrRanges": return Array.isArray(v) ? v : asLayer(where, v);
+        case "media": return asMedia(where, v);
+        case "medias": return Array.isArray(v) ? each("media") : asMedia(where, v);
+        case "mediaList": return each("media");
+        case "composition": return asComposition(where, v);
+        case "source": return asSource(where, v, lookup);
+        case "sourceOrComposition": return v === "composition" ? v : asSource(where, v, lookup);
+      }
+      return fail(`pm: no argument kind "${kind}".`);
+    };
+    for (const [path, specs] of Object.entries(ARGS)) {
+      const parts = path.split(".");
+      const holder = parts.length === 1 ? pm : pm[parts[0]];
+      const name = parts.at(-1);
+      const fn = holder?.[name];
+      if (typeof fn !== "function") fail(`pm: no function pm.${path} to check.`);
+      holder[name] = (...args) => {
+        try {
+          specs.forEach((spec, i) => {
+            if (typeof spec === "string") {
+              const [param, kind] = spec.split(":");
+              if (kind) args[i] = one(`pm.${path}`, param, kind, args[i]);
+            } else {
+              const [[param, keys]] = Object.entries(spec);
+              const o = args[i];
+              if (o === undefined || o === null) return;
+              if (!isObj(o)) fail(`pm.${path}(${param}): expected an options object, got ${shape(o)}.`);
+              const fixed = { ...o };
+              for (const [key, kind] of Object.entries(keys)) {
+                if (fixed[key] !== undefined) fixed[key] = one(`pm.${path}`, `${param}.${key}`, kind, fixed[key]);
+              }
+              args[i] = fixed;
+            }
+          });
+        } catch (error) {
+          return Promise.reject(error);
+        }
+        return fn(...args);
+      };
+    }
   };
 
   globalThis.pm = makePm(null);

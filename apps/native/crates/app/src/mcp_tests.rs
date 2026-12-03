@@ -3116,3 +3116,182 @@ fn a_running_script_holds_no_project_fence() {
 
 #[path = "mcp_friction_tests.rs"]
 mod friction;
+
+/// An iPhone-style clip: HEVC Main 10, BT.2020 HLG, 3840×2160 stored and
+/// turned to portrait by its display matrix, 60 fps, made with the engine's
+/// FFmpeg (VideoToolbox). `None` where that FFmpeg is not installed.
+fn iphone_hlg_clip(folder: &std::path::Path) -> Option<std::path::PathBuf> {
+    let ffmpeg = std::path::PathBuf::from(std::env::var_os("PM_FFMPEG_DIR")?).join("bin/ffmpeg");
+    let stored = folder.join("stored.mov");
+    let clip = folder.join("IMG_0001.MOV");
+    let run = |args: &[&str]| {
+        std::process::Command::new(&ffmpeg)
+            .args(["-hide_banner", "-loglevel", "error", "-y"])
+            .args(args)
+            .status()
+            .is_ok_and(|s| s.success())
+    };
+    let made = run(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc2=s=3840x2160:r=60:d=2",
+        "-vf",
+        "format=p010le",
+        "-c:v",
+        "hevc_videotoolbox",
+        "-profile:v",
+        "main10",
+        "-b:v",
+        "20M",
+        "-tag:v",
+        "hvc1",
+        "-color_primaries",
+        "bt2020",
+        "-color_trc",
+        "arib-std-b67",
+        "-colorspace",
+        "bt2020nc",
+        stored.to_str()?,
+    ]) && run(&[
+        "-display_rotation",
+        "-90",
+        "-i",
+        stored.to_str()?,
+        "-c",
+        "copy",
+        "-bsf:v",
+        "hevc_metadata=colour_primaries=9:transfer_characteristics=18:matrix_coefficients=9",
+        "-color_primaries",
+        "bt2020",
+        "-color_trc",
+        "arib-std-b67",
+        "-colorspace",
+        "bt2020nc",
+        clip.to_str()?,
+    ]);
+    made.then_some(clip)
+}
+
+/// A script looks at a portrait 60 fps composition holding an iPhone HLG 4K
+/// clip (a user's render_frames failed inside a script): times past the end
+/// show the last frame and say so, every width comes back, and the person
+/// editing while frames render (a 4K HLG frame takes seconds) does not fail
+/// the look. Lane runs pass the app binary as PM_TIMELINE_ENGINE_WORKER
+/// (project frames need the engine worker).
+#[test]
+fn a_script_looks_at_a_portrait_hlg_composition() {
+    let Some(worker) = std::env::var_os("PM_TIMELINE_ENGINE_WORKER") else {
+        return;
+    };
+    let folder = tempfile::tempdir().unwrap();
+    let Some(clip) = iphone_hlg_clip(folder.path()) else {
+        return;
+    };
+    let fixture = Fixture::new();
+    let _jobs = crate::mcp_services::connect_engine_with_executable(
+        &fixture.tools,
+        Default::default(),
+        Default::default(),
+        worker.into(),
+    )
+    .unwrap();
+    let mut s = fixture.connection();
+    start(&mut s);
+    s.dispatch(
+        "apply_commands",
+        &json!({"commands":[{"type":"set_composition","patch":{"width":1080,"height":1920,"fps":60,"duration":2}}]}),
+    )
+    .unwrap();
+    let placed = s
+        .dispatch(
+            "import_media_to_timeline",
+            &json!({"path":clip.to_str().unwrap(),"at":0}),
+        )
+        .unwrap();
+    // The asset's size is its display size: portrait, as the phone shows it
+    // (its stored 3840×2160 squashed it into a landscape box).
+    let asset = &fixture
+        .tools
+        .automation
+        .lock()
+        .unwrap()
+        .read_document("test")
+        .unwrap()["assets"][placed["assetId"].as_str().unwrap()];
+    assert_eq!(
+        (asset["w"].as_f64(), asset["h"].as_f64()),
+        (Some(2160.), Some(3840.)),
+        "{asset}"
+    );
+    let mut run = |script: &str| {
+        let ran = s
+            .invoke(
+                "run_script",
+                json!({ "script": script, "timeoutSeconds": 240 }),
+            )
+            .unwrap();
+        let out: Value = serde_json::from_str(ran["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(ran["isError"], false, "{out}");
+        out["value"].clone()
+    };
+    // The person keeps editing while the frames render (each 4K HLG frame
+    // takes a while): the look still comes back.
+    let host = fixture.host.clone();
+    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let editing = done.clone();
+    let editor = std::thread::spawn(move || {
+        let mut edits = 0;
+        while !editing.load(std::sync::atomic::Ordering::Acquire) {
+            std::thread::sleep(std::time::Duration::from_millis(150));
+            host.kernel
+                .call_blocking(
+                    "test",
+                    Request::new(
+                        Caller::native(),
+                        Call::Transact {
+                            label: Some("Person's edit".into()),
+                            body: WriteBody::Commands(vec![
+                                CompCommand::Set {
+                                    patch: Box::new(pm_kernel::commands::comps::CompPatch {
+                                        background: Some(format!("#2020{:02x}", edits % 256)),
+                                        ..Default::default()
+                                    }),
+                                }
+                                .into(),
+                            ]),
+                            expected_revision: None,
+                        },
+                    ),
+                )
+                .unwrap();
+            edits += 1;
+        }
+        edits
+    });
+    let looked = run(
+        "const f = await pm.look.frames([0.25, 0.75, 1.25, 1.75], { width: 1080 }); return f.length;",
+    );
+    done.store(true, std::sync::atomic::Ordering::Release);
+    assert!(editor.join().unwrap() > 0);
+    assert_eq!(looked, 4);
+    // Past the end: the last frame (1.983 s at 60 fps), never a blank one at
+    // the end itself, and the label says what was asked.
+    let past = run(
+        "const f = await pm.look.frames([10, 90, 180, 300]); return f.map((x) => [x.time, x.label]);",
+    );
+    assert_eq!(past.as_array().unwrap().len(), 1, "{past}");
+    assert!(
+        (past[0][0].as_f64().unwrap() - 119. / 60.).abs() < 1e-3,
+        "{past}"
+    );
+    assert!(
+        past[0][1].as_str().unwrap().contains("the last frame"),
+        "{past}"
+    );
+    for width in [640, 1080, 3840] {
+        let n = run(&format!(
+            "return (await pm.look.frames([1], {{ width: {width} }})).length;"
+        ));
+        assert_eq!(n, 1, "width {width}");
+    }
+}

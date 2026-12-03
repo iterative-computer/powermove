@@ -5,7 +5,7 @@
  * slash-commands.ts and the conversation's copy).
  */
 import type { Json } from "../../src/protocol";
-import type { Row, Snapshot, ThreadSummary } from "./contract";
+import type { CutKind, ReviewCut, Row, Snapshot, ThreadSummary } from "./contract";
 
 type Obj = Record<string, Json>;
 const obj = (v: unknown): Obj =>
@@ -379,6 +379,64 @@ export interface ToolDetail {
   progress?: string;
   /** A transcription tool found no speech model: offer Settings › Transcription. */
   needsModel?: boolean;
+  /** A failed script in plain words; its whole reply stays in `output`. */
+  failure?: ScriptFailure;
+}
+/** What a failed `run_script` came to: the error, and the call that failed
+ * (its label, op and argument shape) when a call failed. */
+export interface ScriptFailure {
+  error: string;
+  /** "Line 3", when the error names the script's line. */
+  line: string;
+  call: string;
+  op: string;
+  args: string;
+  calls: number;
+}
+/** A tool's reply as an object: the JSON itself, an MCP content list, or
+ * JSON after a harness's prefix ("Error: {…}"). */
+function replyObject(output: string): Obj | undefined {
+  const text = output.trim();
+  const parse = (s: string): unknown => {
+    try {
+      return JSON.parse(s);
+    } catch {
+      return undefined;
+    }
+  };
+  let value = parse(text);
+  if (value === undefined && text.indexOf("{") > 0) value = parse(text.slice(text.indexOf("{")));
+  if (Array.isArray(value)) {
+    const part = value.find((p) => obj(p).type === "text");
+    value = part ? parse(str(obj(part).text)) : undefined;
+  }
+  return value && typeof value === "object" && !Array.isArray(value) ? (value as Obj) : undefined;
+}
+/** A failed script's reply (`{ok:false, error, failedCall, trace}`), in
+ * words a person reads; any other output is not one. */
+export function scriptFailure(output: string): ScriptFailure | undefined {
+  const reply = replyObject(output);
+  if (!reply || reply.ok !== false || !Array.isArray(reply.trace) || !str(reply.error)) return undefined;
+  const failed = reply.failedCall ? obj(reply.failedCall) : undefined;
+  const whole = str(reply.error).trim();
+  const line = /^Line (\d+):/.exec(whole)?.[1];
+  // The call's own message; else the error without its "Line n:" and
+  // "Call #n (op, args …):" prefixes, which the rows below say.
+  const error =
+    str(failed?.error).trim() ||
+    whole
+      .replace(/^Line \d+:\s*/, "")
+      .replace(/^(?:Uncaught\s+)?(?:Error:\s*)?/, "")
+      .replace(/^Call #\d+ \([^,]+, args [\s\S]*?\):\s*/, "");
+  const shape = failed?.argsShape;
+  return {
+    error,
+    line: line ? `Line ${line}` : "",
+    call: str(failed?.label),
+    op: str(failed?.op) || str(failed?.tool),
+    args: shape === undefined || shape === null ? "" : JSON.stringify(shape),
+    calls: reply.trace.length,
+  };
 }
 export interface ToolsRow {
   kind: "tools";
@@ -477,6 +535,7 @@ function groupedToolRow(work: Step[]): ToolsRow {
       const name = short(v.toolName);
       const thread = obj(v.thread);
       const task = v.task ? obj(v.task) : undefined;
+      const failure = v.status === "error" ? scriptFailure(str(v.output)) : undefined;
       return {
         sourceId: s.row.id,
         rowId: s.row.commandId,
@@ -509,6 +568,7 @@ function groupedToolRow(work: Step[]): ToolsRow {
         ...(num(v.exitCode) !== undefined ? { exitCode: num(v.exitCode) } : {}),
         ...(task ? { task, progress: str(task.progress) } : {}),
         ...(v.outcome === "needs-model" ? { needsModel: true } : {}),
+        ...(failure ? { failure } : {}),
       };
     })
     .filter((d) => !!d.label);
@@ -1386,4 +1446,44 @@ export function providerName(provider: string) {
     : provider === "claude"
       ? "Claude"
       : "ChatGPT";
+}
+
+/** Review Cuts: cuts the agent asked a person to check come first (in time
+ * order); the rest are safe edits, grouped by kind with what they removed. */
+export interface CutGroup {
+  kind: CutKind;
+  cuts: ReviewCut[];
+  summary: string;
+}
+const CUT_NOUN: Record<CutKind, [string, string]> = {
+  pause: ["pause", "pauses"],
+  filler: ["filler", "fillers"],
+  retake: ["restart", "restarts"],
+  aside: ["aside", "asides"],
+  other: ["other cut", "other cuts"],
+};
+const CUT_ORDER: CutKind[] = ["pause", "filler", "retake", "aside", "other"];
+export function seconds(s: number) {
+  return `${(Math.round(s * 10) / 10).toFixed(1)} s`;
+}
+export function cutSummary(kind: CutKind, cuts: readonly ReviewCut[]) {
+  const total = cuts.reduce((sum, c) => sum + c.length, 0);
+  const [one, many] = CUT_NOUN[kind] ?? CUT_NOUN.other;
+  return `Removed ${cuts.length} ${cuts.length === 1 ? one : many} · ${seconds(total)}`;
+}
+/** One cut's line: what it took out, or its kind for a pause. */
+export function cutLabel(c: ReviewCut) {
+  const words = c.words.trim();
+  if (words) return `“${words}”`;
+  const [one] = CUT_NOUN[c.kind] ?? CUT_NOUN.other;
+  return `${one[0].toUpperCase()}${one.slice(1)} · ${seconds(c.length)}`;
+}
+export function cutGroups(cuts: readonly ReviewCut[]): { needs: ReviewCut[]; safe: CutGroup[] } {
+  const byTime = [...cuts].sort((a, b) => a.time - b.time);
+  const needs = byTime.filter((c) => c.check !== null && c.check !== undefined);
+  const safe = CUT_ORDER.map((kind) => {
+    const mine = byTime.filter((c) => !c.check && (CUT_NOUN[c.kind] ? c.kind : "other") === kind);
+    return { kind, cuts: mine, summary: cutSummary(kind, mine) };
+  }).filter((g) => g.cuts.length > 0);
+  return { needs, safe };
 }

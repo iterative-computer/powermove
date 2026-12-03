@@ -543,9 +543,19 @@ fn render_times_defaults_dedup_clamp_selection_and_images_match_tag() {
         json!({"times":[]}),
         json!({"times":[0,20,20,100,1.23456],"width":160}),
     ] {
-        let expected = oracle(
+        let mut expected = oracle(
             json!({"tool":"render_frames","project":before,"arguments":args,"selection":["selected"],"image":PNG}),
         );
+        // v1 clamped times past the end to the end itself, after every layer
+        // (a blank frame); they show the last frame and say so.
+        if args["times"]
+            .as_array()
+            .is_some_and(|t| t.contains(&json!(100)))
+        {
+            expected["result"]["times"][1] = json!(19.966);
+            expected["result"]["pastEnd"] =
+                json!({"asked":[20,100],"lastFrame":19.966,"duration":20});
+        }
         let raw = s.call("render_frames", args);
         assert_eq!(ok(raw.clone()), expected["result"]);
         assert_eq!(

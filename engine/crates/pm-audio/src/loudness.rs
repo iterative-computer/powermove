@@ -311,8 +311,7 @@ pub fn clip_blocks(
     let cache = crate::source::SourceCache::new(8 << 20, 0);
     let result = (|| {
         let mut total = Blocks::default();
-        for &stream in streams {
-            let source = cache.open_as(path, stream, timing)?;
+        for (stream, source) in cache.open_heard(path, streams, timing)? {
             let channels = source.channels();
             let mut meter = Meter::new(source.sample_rate(), channels);
             let end = match source.length() {

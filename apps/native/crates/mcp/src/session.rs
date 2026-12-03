@@ -160,6 +160,9 @@ pub struct McpSession {
     pub(crate) script_state: std::collections::BTreeMap<String, Value>,
     /// The running script's starting focus, restored when it rolls back.
     pub(crate) script_focus: Option<script::FocusMark>,
+    /// The open composition (id, name) at this session's last read: a read
+    /// after the person opens another one says so.
+    pub(crate) seen_comp: Option<(String, String)>,
     /// Aero's `edit captions`: a finished caption job hands back its
     /// command, which Aero writes as its own checked edit.
     aero_captions: bool,
@@ -244,6 +247,7 @@ impl McpSession {
             script_frames: Arc::new(Mutex::new(FrameStore::default())),
             script_state: std::collections::BTreeMap::new(),
             script_focus: None,
+            seen_comp: None,
         }
     }
     /// Whether this session's close rolled its edits back (the run ended
@@ -1102,7 +1106,7 @@ impl McpSession {
             assert_project(session, &host, &id)?;
         }
         if ["get_project_state", "get_timeline", "list_media"].contains(&name) {
-            let result = if name == "get_project_state" {
+            let mut result = if name == "get_project_state" {
                 views::project_state_at(
                     &host,
                     &id,
@@ -1121,6 +1125,14 @@ impl McpSession {
                 views::timeline(&host, &id, args)?
             };
             if name == "get_project_state" {
+                if args.get("compositionId").is_none() {
+                    let now = views::open_composition(&host, &id)?;
+                    if let Some(changed) = views::composition_change(self.seen_comp.as_ref(), &now)
+                    {
+                        result["compositionChanged"] = changed;
+                    }
+                    self.seen_comp = Some(now);
+                }
                 session.known_layers.extend(
                     result["layers"]
                         .as_array()
@@ -1523,31 +1535,46 @@ impl McpSession {
                     None
                 };
                 let video = if name == "edit_video" {
-                    // A cut keeps off the words of a finished transcript of
-                    // the clip when the call names none.
-                    let heard = (args["operation"] == "cut" && args.get("words").is_none())
-                        .then(|| {
-                            let speech = host.speech.clone()?;
-                            speech.words(
-                                &host.freeze(&id).ok()?,
-                                args["compositionId"].as_str(),
-                                args["layerId"].as_str()?,
-                            )
-                        })
+                    // The cut gate: no edge splits a sounding word. Its
+                    // ranges replace the call's.
+                    let gate = (args["operation"] == "cut")
+                        .then(|| host.speech.clone()?.gate_cut(&host.freeze(&id).ok()?, args))
                         .flatten();
-                    let mut cut = None;
-                    if let Some(words) = heard {
-                        let mut with = args.clone();
-                        with["words"] =
-                            json!(words.iter().map(|(a, b)| [a, b]).collect::<Vec<_>>());
-                        cut = Some(with);
+                    if let Some(gate) = &gate
+                        && gate["ranges"].as_array().is_some_and(|r| r.is_empty())
+                    {
+                        return Err(Error::invalid(format!(
+                            "Nothing was cut: every range has an edge in a sounding word with no quiet within 0.12 s. held: {}",
+                            gate["held"]
+                        )));
                     }
-                    Some(crate::video::plan(
+                    // Without the gate a cut removes exactly the ranges asked
+                    // (PM-768: the app's transcript words once grew cuts).
+                    let cut = gate.as_ref().map(|gate| {
+                        let mut with = args.clone();
+                        with["ranges"] = gate["ranges"].clone();
+                        // Each gated range keeps its note (kind, reason,
+                        // words) for the cut's record.
+                        if let Some(notes) = crate::cut_review::realign(args, &gate["ranges"]) {
+                            with["notes"] = notes;
+                        }
+                        with["words"] = json!([]);
+                        with
+                    });
+                    let mut plan = crate::video::plan(
                         &p,
                         &id,
                         cut.as_ref().unwrap_or(args),
                         host.media_registry.as_deref(),
-                    )?)
+                    )?;
+                    if let Some(gate) = gate {
+                        for key in ["snapped", "held"] {
+                            if gate[key].as_array().is_some_and(|a| !a.is_empty()) {
+                                plan.clip[key] = gate[key].clone();
+                            }
+                        }
+                    }
+                    Some(plan)
                 } else {
                     None
                 };
@@ -2142,7 +2169,7 @@ impl McpSession {
         };
         library_boundary(active, host)?;
         if operation == "create" {
-            let result=host.create_project(&json!({"name":name()?,"width":a["w"],"height":a["h"],"fps":a["fps"],"duration":a["dur"]}))?;
+            let result=host.create_project(&json!({"name":name()?,"width":a["w"],"height":a["h"],"fps":a["fps"],"duration":a["dur"],"output":a["output"],"masteringPeak":a["masteringPeak"]}))?;
             active.committed = true;
             if let Some(created) = result["projectId"].as_str() {
                 attach(

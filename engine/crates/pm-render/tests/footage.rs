@@ -1,7 +1,8 @@
 //! Footage as interpreted, through the renderer (plan sections 9 and 13):
 //!
-//! - HDR10 and HLG sources tone mapped with the BT.2390 EETF equal the f64
-//!   oracle (`pm_color::tonemap`) applied to the same decode;
+//! - HDR10 and HLG sources take the reference conversion by default and
+//!   equal its f64 oracle (`pm_color::reference`) applied to the same
+//!   decode;
 //! - interlaced sources (4:2:2 8- and 10-bit, 4:2:0, 4:1:1) at field rate
 //!   equal FFmpeg's bwdif (`mode=send_field`) run on the same decode and
 //!   converted with the same matrix and chroma filter, and at frame rate
@@ -22,7 +23,7 @@
 mod support;
 
 use pm_color::chroma::{Factors, Plane, upsample};
-use pm_color::tonemap::{HdrSignal, bt2020_to_709, to_sdr};
+use pm_color::tonemap::{HdrSignal, bt2020_to_709};
 use pm_color::ycbcr::Matrix;
 use pm_media::decode::service::{DecodeService, MediaSource, ServiceConfig};
 use pm_media::frame::DecodedFrame;
@@ -185,8 +186,10 @@ fn max_diff(ours: &[f32], want: &[[f64; 3]]) -> f64 {
 }
 
 /// Interpret Footage › Tone Mapping: an HDR source in an SDR project takes
-/// the method chosen for it, each against `pm_color::cst::tone_to_sdr` on
-/// the decoded frame; Automatic is perceptual, the same bits as choosing it.
+/// the method chosen for it, each against `pm_color::cst::tone_to_sdr` (the
+/// reference conversion against `pm_color::reference::to_sdr`) on the
+/// decoded frame; Automatic is the reference conversion, the same bits as
+/// choosing it.
 #[test]
 fn an_hdr_source_takes_the_tone_mapping_chosen_for_it() {
     for (file, transfer) in [("hdr/hdr10.mov", "pq"), ("hdr/hlg.mov", "hlg")] {
@@ -212,9 +215,9 @@ fn an_hdr_source_takes_the_tone_mapping_chosen_for_it() {
         };
         let automatic = draw(None);
         assert_eq!(
-            draw(Some("perceptual")),
+            draw(Some("reference")),
             automatic,
-            "{file}: Automatic is perceptual"
+            "{file}: Automatic is the reference conversion"
         );
         assert_ne!(draw(Some("bt2390")), automatic, "{file}");
         let n = src.select(ticks(0.13).get()).unwrap();
@@ -225,6 +228,11 @@ fn an_hdr_source_takes_the_tone_mapping_chosen_for_it() {
             let want: Vec<[f64; 3]> = rgb
                 .iter()
                 .map(|code| {
+                    if *name == "reference" {
+                        let code = code.map(|v| v.clamp(0., 1.));
+                        return pm_color::reference::to_sdr(signal, code, &bt2020_to_709())
+                            .map(pm_color::transfer::display_encode);
+                    }
                     let nits =
                         pm_color::tonemap::to_working_light(signal, code.map(|v| v.clamp(0., 1.)))
                             .map(|l| l * pm_color::tonemap::SDR_WHITE);
@@ -367,8 +375,10 @@ fn an_hdr_clip_is_tone_mapped_only_when_the_output_is_sdr() {
     }
 }
 
+/// HDR video in an SDR project takes the reference conversion by default,
+/// against `pm_color::reference` on the decoded frame.
 #[test]
-fn hdr_sources_are_tone_mapped_with_bt2390() {
+fn hdr_sources_take_the_reference_conversion() {
     for (file, signal) in [
         ("hdr/hdr10.mov", HdrSignal::Pq),
         ("hdr/hlg.mov", HdrSignal::Hlg),
@@ -377,7 +387,10 @@ fn hdr_sources_are_tone_mapped_with_bt2390() {
         let src = MediaSource::open(&path).unwrap();
         let v = src.probe.video.as_ref().unwrap();
         let reading = resolve_video(v, &Interpretation::default());
-        let tm = reading.tone_map.expect("tone mapped");
+        assert_eq!(
+            reading.tone_map.expect("tone mapped").method,
+            pm_media::interpret::REFERENCE_TONE_MAPPING
+        );
         let (w, h) = (v.width, v.height);
         // Without overrides HDR routes to the legacy renderer (today's
         // Chromium handling is not measured yet); interpreted, it is drawn.
@@ -402,10 +415,9 @@ fn hdr_sources_are_tone_mapped_with_bt2390() {
         let want: Vec<[f64; 3]> = frame_rgb(&f, reading.siting.value, reading.matrix.value)
             .into_iter()
             .map(|rgb| {
-                to_sdr(
+                pm_color::reference::to_sdr(
                     signal,
                     rgb.map(|v| v.clamp(0.0, 1.0)),
-                    tm.peak_nits,
                     &bt2020_to_709(),
                 )
                 .map(pm_color::transfer::display_encode)

@@ -1,6 +1,10 @@
-import { expect, test } from "bun:test";
+import { describe, expect, test } from "bun:test";
+import type { ReviewCut } from "./contract";
 import {
   activity,
+  cutGroups,
+  cutLabel,
+  cutSummary,
   breakable,
   durationLabel,
   entries,
@@ -8,6 +12,7 @@ import {
   markdown,
   presentError,
   modelDisplayName,
+  scriptFailure,
   slashCopy,
   workDuration,
   workSummary,
@@ -15,7 +20,7 @@ import {
   nestedThreads,
   threadPath,
 } from "./present";
-import { withRows } from "./fixtures";
+import { FAILED_SCRIPT, withRows } from "./fixtures";
 import type { Row } from "./contract";
 
 const step = (id: string, value: Row["value"], trace?: Row["trace"]): Row => ({
@@ -386,4 +391,78 @@ test("Aero's ops read as a person would say them, failed or not (w187)", () => {
   expect(workSummary([tool("render_effect_lab", "Render effect lab", "error")])).toBe(
     "Previewed an effect · 1 failed",
   );
+});
+
+test("a failed script reads as its error, the failing call and its argument shape", () => {
+  const plain = {
+    error: "Supply assetId or layerId.",
+    line: "Line 3",
+    call: "Sample source frames",
+    op: "sample_media_frames",
+    args: '{"times":[10,90,180,300],"quality":"small"}',
+    calls: 2,
+  };
+  expect(scriptFailure(FAILED_SCRIPT)).toEqual(plain);
+  // The same reply from Claude Code (an MCP content list) or after a
+  // harness's prefix.
+  expect(scriptFailure(JSON.stringify([{ type: "text", text: FAILED_SCRIPT }]))).toEqual(plain);
+  expect(scriptFailure(`Error: ${FAILED_SCRIPT}`)).toEqual(plain);
+  // A throw in the script itself has no failing call: only its words.
+  const threw = JSON.stringify({ ok: false, trace: [], error: "Line 2: Error: pm.look.source(of): expected { asset: MediaId } or { clip: LayerId }, got { id: string }.", calls: "none" });
+  expect(scriptFailure(threw)).toEqual({ error: "pm.look.source(of): expected { asset: MediaId } or { clip: LayerId }, got { id: string }.", line: "Line 2", call: "", op: "", args: "", calls: 0 });
+  // Anything else is not a failed script.
+  expect(scriptFailure('{"ok":true,"trace":[]}')).toBeUndefined();
+  expect(scriptFailure("Permission denied")).toBeUndefined();
+  expect(scriptFailure('{"error":"x"}')).toBeUndefined();
+});
+
+test("calls a turn left unfinished (continued, no endedAt) never read as failed or as a negative time", () => {
+  const rows = activity([
+    step("s1", { kind: "tool", toolName: "mcp__powermove__run_script", label: "Run script", status: "done", startedAt: 1000, endedAt: 1400 }),
+    step("r1", { kind: "tool", toolName: "mcp__powermove__render_frames", label: "Render frames", detail: "Cwc6zcaq", status: "continued", startedAt: 5000 }),
+    step("s2", { kind: "tool", toolName: "mcp__powermove__run_script", label: "Run script", status: "continued", startedAt: 9000 }),
+  ]);
+  const group = rows[0]!;
+  if (group.kind !== "tools") throw new Error("group");
+  expect(group.status).toBe("done");
+  expect(group.failedCount).toBe(0);
+  expect(group.meta).not.toContain("failed");
+  expect(group.meta).not.toContain("-");
+  expect(group.tooltip).not.toContain("Failed");
+  const continued = group.details.filter((d) => d.status === "continued");
+  expect(continued).toHaveLength(2);
+  for (const d of continued) {
+    expect(d.span).toBe("");
+    expect(d.failure).toBeUndefined();
+  }
+  // Out of order clocks never make a negative time either.
+  const skewed = activity([step("x", { kind: "tool", toolName: "bash", label: "Run", status: "done", startedAt: 5000, endedAt: 1000 })])[0]!;
+  if (skewed.kind !== "tools") throw new Error("skewed");
+  expect(skewed.details[0]!.span).toBe("");
+  expect(skewed.meta).toBe("");
+});
+
+describe("Review Cuts groups", () => {
+  const cut = (id: string, kind: ReviewCut["kind"], time: number, length: number, extra: Partial<ReviewCut> = {}): ReviewCut => ({
+    id, kind, time, length, reason: "", words: "", check: null, layerId: "v", ...extra,
+  });
+  test("checks come first; the rest group by kind with what they removed", () => {
+    const { needs, safe } = cutGroups([
+      cut("c3", "pause", 9, 1.24),
+      cut("c1", "pause", 2, 0.8),
+      cut("c2", "retake", 5, 1.5, { check: "unsure", words: "we went" }),
+      cut("c4", "filler", 7, 0.3, { words: "um" }),
+      cut("c5", "filler", 8, 0.25, { words: "uh" }),
+    ]);
+    expect(needs.map((c) => c.id)).toEqual(["c2"]);
+    expect(safe.map((g) => [g.kind, g.cuts.map((c) => c.id), g.summary])).toEqual([
+      ["pause", ["c1", "c3"], "Removed 2 pauses · 2.0 s"],
+      ["filler", ["c4", "c5"], "Removed 2 fillers · 0.6 s"],
+    ]);
+  });
+  test("a cut reads as its words, or its kind and length", () => {
+    expect(cutLabel(cut("a", "filler", 0, 0.3, { words: "um" }))).toBe("“um”");
+    expect(cutLabel(cut("b", "pause", 0, 1.26))).toBe("Pause · 1.3 s");
+    expect(cutSummary("retake", [cut("c", "retake", 0, 1)])).toBe("Removed 1 restart · 1.0 s");
+  });
 });

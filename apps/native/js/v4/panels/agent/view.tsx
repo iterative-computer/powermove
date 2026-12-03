@@ -15,11 +15,14 @@ import type {
   AgentModel,
   NativeFacts,
   Publication,
+  ReviewCut,
   Row,
   Snapshot,
 } from "./contract";
 import {
   ACCESS,
+  cutGroups,
+  cutLabel,
   FAMILY_SYMBOL,
   breakable,
   activity,
@@ -42,6 +45,7 @@ import {
   type Entry,
   type Message,
   type Run,
+  type ScriptFailure,
   type ToolDetail,
   type ToolsRow,
   modelDisplayName,
@@ -2162,6 +2166,156 @@ function Result({
     </div>
   );
 }
+/** Review Cuts: what the agent cut, so nothing is lost unseen. Cuts it
+ * wants checked come first; the rest are safe edits grouped by kind, each
+ * group kept at once. Opening a cut moves the playhead to its join and
+ * offers Before / After (a second either side), Keep and Restore. */
+function CutReview({
+  cuts,
+  send,
+  local,
+}: {
+  cuts: ReviewCut[];
+  send: Send;
+  local: Local;
+}) {
+  const { needs, safe } = cutGroups(cuts);
+  return (
+    <div role="group" label="Review cuts" style={card}>
+      <text style={strong}>Review cuts</text>
+      {needs.length > 0 && (
+        <div role="list" label="Needs review" style={column}>
+          <text style={{ ...faint, fontWeight: t("typography.semibold_weight") }}>
+            Needs review
+          </text>
+          {needs.map((c) => (
+            <CutLine key={c.id} c={c} send={send} local={local} />
+          ))}
+        </div>
+      )}
+      {safe.length > 0 && (
+        <div role="list" label="Safe edits" style={column}>
+          <text style={{ ...faint, fontWeight: t("typography.semibold_weight") }}>
+            Safe edits
+          </text>
+          {safe.map((g) => {
+            const key = `cuts:${g.kind}`;
+            const open = local.open[key] ?? false;
+            return (
+              <div key={g.kind} role="group" label={g.summary} style={column}>
+                <div style={{ ...row, gap: t("metrics.gap") }}>
+                  <button
+                    id={`cut-group-${g.kind}`}
+                    role="button"
+                    label={g.summary}
+                    aria-expanded={open}
+                    tabIndex={0}
+                    onClick={() => local.toggle(key, !open)}
+                    metadata={{ hoverGroup: true, hoverStyle: { background: t("colors.hover") } }}
+                    style={{
+                      ...target,
+                      ...row,
+                      flexGrow: 1,
+                      ...shrink,
+                      height: t("metrics.hit"),
+                      borderRadius: t("metrics.inner_radius"),
+                    }}
+                  >
+                    <div style={glyphColumn}>
+                      <Chevron open={open} />
+                    </div>
+                    <text style={{ ...quiet, ...shrink, whiteSpace: "nowrap", textOverflow: "ellipsis" }}>
+                      {g.summary}
+                    </text>
+                  </button>
+                  <UI.PushButton
+                    label="Keep All"
+                    style={cardControl}
+                    onClick={() => send({ type: "cutKeep", ids: g.cuts.map((c) => c.id) })}
+                  />
+                </div>
+                {open && (
+                  <div role="list" label={`${g.summary}, each`} metadata={{ reveal: true }} style={column}>
+                    {g.cuts.map((c) => (
+                      <CutLine key={c.id} c={c} send={send} local={local} />
+                    ))}
+                  </div>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      )}
+    </div>
+  );
+}
+function CutLine({ c, send, local }: { key?: string; c: ReviewCut; send: Send; local: Local }) {
+  const key = `cut:${c.id}`;
+  const open = local.open[key] ?? false;
+  const label = cutLabel(c);
+  return (
+    <div role="listitem" label={label} style={column}>
+      <button
+        id={`cut-${c.id}`}
+        role="button"
+        label={`${label}${c.reason ? `, ${c.reason}` : ""}`}
+        aria-expanded={open}
+        tabIndex={0}
+        onClick={() => {
+          local.toggle(key, !open);
+          if (!open) send({ type: "cutOpen", id: c.id });
+        }}
+        metadata={{ hoverGroup: true, hoverStyle: { background: t("colors.hover") } }}
+        style={{
+          ...target,
+          ...row,
+          height: t("metrics.hit"),
+          paddingRight: t("metrics.gap"),
+          borderRadius: t("metrics.inner_radius"),
+        }}
+      >
+        <div style={glyphColumn}>
+          <Chevron open={open} />
+        </div>
+        <text style={{ ...quiet, ...shrink, whiteSpace: "nowrap", textOverflow: "ellipsis", color: t("colors.text") }}>
+          {label}
+        </text>
+        <div style={{ flexGrow: 1 }} />
+        <text style={{ ...faint, flexShrink: 0, paddingLeft: t("metrics.gap"), fontVariantNumeric: "tabular-nums" }}>
+          {elapsed(c.time * 1000)}
+        </text>
+      </button>
+      {open && (
+        <div metadata={{ reveal: true }} style={{ ...column, gap: t("metrics.text_padding"), paddingLeft: t("metrics.hit") }}>
+          {c.reason && <text style={{ ...faint, ...shrink }}>{c.reason}</text>}
+          <div style={{ ...row, gap: t("metrics.text_padding") }}>
+            <UI.PushButton
+              label="Before"
+              style={cardControl}
+              onClick={() => send({ type: "cutPlay", id: c.id, side: "before" })}
+            />
+            <UI.PushButton
+              label="After"
+              style={cardControl}
+              onClick={() => send({ type: "cutPlay", id: c.id, side: "after" })}
+            />
+            <div style={{ flexGrow: 1 }} />
+            <UI.PushButton
+              label="Restore"
+              style={cardControl}
+              onClick={() => send({ type: "cutRestore", id: c.id })}
+            />
+            <UI.PushButton
+              label="Keep"
+              style={cardControl}
+              onClick={() => send({ type: "cutKeep", ids: [c.id] })}
+            />
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
 function Trail({
   m,
   s,
@@ -2415,6 +2569,7 @@ function ToolLine({
     : !!(call || d.output || (failed && d.exitCode));
   const auto = (!!d.task && failed) || (thought && d.status === "running");
   const open = expandable && (local.open[k] ?? auto);
+  const traceOpen = local.open[`${k}:trace`] ?? false;
   const symbol =
     d.task && d.status !== "running"
       ? d.task.status === "cancelled"
@@ -2572,7 +2727,24 @@ function ToolLine({
                   <QuoteSource id={d.sourceId} text={call} code style={codeText} />
                 </div>
               )}
-              {d.output && (
+              {d.failure && <ScriptFailureLines id={d.sourceId} f={d.failure} well={well} />}
+              {d.failure && (
+                <button
+                  role="button"
+                  label={traceOpen ? "Hide trace" : "Trace"}
+                  aria-expanded={traceOpen}
+                  tabIndex={0}
+                  onClick={() => local.toggle(`${k}:trace`, !traceOpen)}
+                  metadata={{ hoverGroup: true, hoverStyle: { background: t("colors.hover") } }}
+                  style={{ ...target, ...row, gap: t("metrics.gap"), minHeight: t("metrics.hit"), borderRadius: t("metrics.inner_radius") }}
+                >
+                  <Chevron open={traceOpen} />
+                  <text style={faint}>
+                    {`Trace · ${d.failure.calls} ${d.failure.calls === 1 ? "call" : "calls"}`}
+                  </text>
+                </button>
+              )}
+              {d.output && (!d.failure || traceOpen) && (
                 <div style={well}>
                   <QuoteSource
                     id={d.sourceId}
@@ -2596,6 +2768,29 @@ function ToolLine({
         </div>
       )}
     </div>
+  );
+}
+
+/** A failed script in plain words: what went wrong, then the call that
+ * failed (its label and op, at the script's line) and the shape of what it
+ * was given. */
+function ScriptFailureLines({ id, f, well }: { id: string; f: ScriptFailure; well: Style }) {
+  const where = [f.line, f.call, f.op].filter(Boolean).join(" · ");
+  return (
+    <>
+      <QuoteSource id={id} text={f.error} style={{ ...quiet, color: t("colors.danger") }} />
+      {where && <text style={{ ...faint, ...shrink }}>{where}</text>}
+      {f.args && (
+        <div style={well}>
+          <QuoteSource
+            id={id}
+            text={f.args.length > 600 ? `${f.args.slice(0, 600)}…` : f.args}
+            code
+            style={codeText}
+          />
+        </div>
+      )}
+    </>
   );
 }
 
@@ -3466,8 +3661,8 @@ function Composer({
         label: spent.resets ? `Out of credits until ${spent.resets}.` : "Out of credits this month.",
         value: "",
       });
-      if (spent.extraUsage) options.push({ kind: "action", label: "Add Extra Usage…", value: "providers:" });
-      if (spent.upgrade) options.push({ kind: "action", label: `Upgrade to ${spent.upgrade}…`, value: "providers:" });
+      if (spent.extraUsage) options.push({ kind: "action", label: "Add Extra Usage…", value: "account:" });
+      if (spent.upgrade) options.push({ kind: "action", label: `Upgrade to ${spent.upgrade}…`, value: "account:" });
     }
     options.push({ kind: "add", label: "Providers…", value: "providers:" });
     // Aero's usage monitor (credits, plan, reset day) once the backend has
@@ -3529,6 +3724,9 @@ function Composer({
       if (kind === "subscribe") {
         setOpenPicker(null);
         send({ type: "subscribe" });
+      } else if (kind === "account") {
+        setOpenPicker(null);
+        send({ type: "openSettings", section: "account" });
       } else if (kind === "providers") {
         setOpenPicker(null);
         send({ type: "openSettings" });
@@ -4436,6 +4634,11 @@ export function AgentView({
                   } : undefined}
                 />
               ))}
+            {/* Any agent's cuts, this panel's runs or one connected from
+                outside (an empty thread), wait here for review. */}
+            {!setup && s.runId === null && s.cutReview && s.cutReview.cuts.length > 0 && (
+              <CutReview cuts={s.cutReview.cuts} send={send} local={local} />
+            )}
             {s.stopError && (
               <div
                 role="status"

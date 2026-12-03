@@ -167,6 +167,9 @@ pub struct AudioProbe {
     pub channel_layout: Option<String>,
     pub sample_format: Option<String>,
     pub priming: Option<Priming>,
+    /// This FFmpeg build can decode it (not Apple's spatial APAC track).
+    #[serde(skip)]
+    pub decodable: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -513,6 +516,7 @@ fn audio_probe(path: &Path, input: &Input, i: usize, container: &str) -> AudioPr
                 rate,
                 (*par).initial_padding as i64,
             ),
+            decodable: input.decodable(i),
             codec,
             sample_rate: rate,
             channels: (*par).ch_layout.nb_channels,

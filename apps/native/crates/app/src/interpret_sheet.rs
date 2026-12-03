@@ -212,10 +212,12 @@ fn matte_hex(matte: [f64; 3]) -> String {
 }
 
 /// Tone Mapping's choices (an HDR source in an SDR project): the Color
-/// Space Transform's labels, stored by pm-media's names.
+/// Space Transform's labels, then the reference conversion, stored by
+/// pm-media's names.
 fn tones() -> Vec<(&'static str, &'static str)> {
     pm_color::cst::TONE_MAPPING
         .into_iter()
+        .chain(["Reference (pro editors' HDR to SDR)"])
         .zip(pm_media::interpret::TONE_MAPPING)
         .collect()
 }
@@ -255,19 +257,17 @@ pub fn surface(
     );
     matrix.enabled = video;
     range.enabled = video;
-    // An HDR or camera log source drawn in an SDR project: perceptual (HDR
-    // and the other logs) or Apple's Rec.709 look (Apple Log and Apple Log
-    // 2) unless chosen here.
+    // An HDR or camera log source drawn in an SDR project: the reference
+    // conversion (PQ and HLG video), Apple's Rec.709 look (Apple Log and
+    // Apple Log 2) or perceptual (the other logs) unless chosen here.
     let choices = tones();
     let tone_read = reading.and_then(|r| r.tone_map);
-    let apple_log = tone_read.is_some_and(|t| t.transfer == Transfer::AppleLog);
-    let automatic = Origin::Default {
-        rule: if apple_log {
-            "Apple Log to Rec.709, as Apple's LUT".into()
-        } else {
-            "Perceptual, to SDR white".into()
-        },
+    let rule = match tone_read.map(|t| t.transfer) {
+        Some(Transfer::AppleLog) => "Apple Log to Rec.709, as Apple's LUT",
+        Some(Transfer::Pq | Transfer::Hlg) => "Reference, as pro editors convert HDR to SDR",
+        _ => "Perceptual, to SDR white",
     };
+    let automatic = Origin::Default { rule: rule.into() };
     let names = pm_media::interpret::TONE_MAPPING;
     let mut tone = popup(
         "toneMapping",

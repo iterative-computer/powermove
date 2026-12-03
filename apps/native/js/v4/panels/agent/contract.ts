@@ -13,6 +13,17 @@ export interface Row {
    * whether it was steering (the view folds a finished turn's work). */
   trace?: { id: string; durationMs: number | null; steering: boolean; stopped?: boolean };
 }
+export type CutKind = "pause" | "filler" | "retake" | "aside" | "other";
+export interface ReviewCut {
+  id: string;
+  kind: CutKind;
+  reason: string;
+  words: string;
+  check: "unsure" | "creative" | null;
+  time: number;
+  length: number;
+  layerId: string;
+}
 export interface ThreadSummary {
   parentId?: string | null;
   kind?: string | null;
@@ -109,6 +120,9 @@ export interface Snapshot {
     choices: { id: string; value: string | null }[];
   };
   rows: { count: number; range: [number, number]; items: Row[] };
+  /** Cuts in the open composition still waiting for review (time: where the
+   * join sits now), and how many were kept. */
+  cutReview?: { cuts: ReviewCut[]; kept: number } | null;
 }
 /** These facts belong to the shell/provider/native input coordinator, not Panel. */
 export interface NativeFacts {
@@ -188,15 +202,14 @@ export type Action =
         | "pickRegion"
         | "stop"
         | "newThread"
-        | "openSettings"
         | "subscribe"
         | "applyPlan"
         | "keepResult"
         | "undoResult"
         | "connect";
     }
-  /** Settings › Transcription, from a step that needs a speech model. */
-  | { type: "openSettings"; section: "transcription" }
+  /** Settings › Providers (default), Account, or Transcription (from a step that needs a speech model). */
+  | { type: "openSettings"; section?: "providers" | "account" | "transcription" }
   /** Try Again: the request before this failed turn (or the last one). */
   | { type: "retry"; id?: string }
   | {
@@ -229,6 +242,12 @@ export type Action =
   | { type: "answer"; step: string; skip: boolean }
   | { type: "artifact"; path: string; import: boolean }
   | { type: "openMedia"; path: string; reveal: boolean }
+  /** Review Cuts: open one (the playhead jumps to its join), hear it as it
+   * was or as joined, keep cuts, or put one back (its own Undo). */
+  | { type: "cutOpen"; id: string }
+  | { type: "cutPlay"; id: string; side: "before" | "after" }
+  | { type: "cutKeep"; ids: string[] }
+  | { type: "cutRestore"; id: string }
   | { type: "loadRows"; direction: "earlier" | "later" | "latest" };
 export interface Publication {
   generation: number;

@@ -110,6 +110,7 @@ const EXPLAINED = new Set([
   "media.backgroundRender",
   "media.backgroundDelay",
   "timeline.skimming",
+  "speech.onImport",
   "cloud-media",
   "media.proxyCreate",
   "media.renderLimit",
@@ -343,6 +344,7 @@ function Group({
   symbol,
   muted,
   untitled,
+  note,
   children,
 }: {
   title: string;
@@ -350,6 +352,7 @@ function Group({
   muted?: boolean;
   /** The card's one row says what the title would (Appearance). */
   untitled?: boolean;
+  note?: string;
   children: ComponentChildren;
   key?: string;
 }) {
@@ -372,6 +375,11 @@ function Group({
         ) : heading}
       </div>}
       <UI.FormGroup label={title}>{children}</UI.FormGroup>
+      {note ? (
+        <div metadata={{ settingsLayout: "note" }}>
+          <Copy secondary>{note}</Copy>
+        </div>
+      ) : null}
     </div>
   );
 }
@@ -1316,8 +1324,8 @@ function SectionContent({
   );
   const rows = searching ? listed.slice(0, SEARCH_ROWS) : listed;
   const groups = [...new Set(rows.map((row) => row.group))];
-  // The recommended models first (Parakeet Unified EN, then Cohere, as
-  // onboarding lists them), then the rest in catalogue order.
+  // The recommended models first (Parakeet Ultra, Parakeet Unified EN, then
+  // Cohere, as onboarding lists them), then the rest in catalogue order.
   const speech = model.publication.speech
     .filter(
       (item) =>
@@ -1337,10 +1345,22 @@ function SectionContent({
       {section === "project" && !model.query.trim() ? (
         <ProjectHeader model={model} bindings={bindings} window={window} />
       ) : null}
+      {section === "providers" && !searching ? (
+        <div metadata={{ settingsLayout: "note" }}>
+          <Copy secondary>
+            Accounts and API keys used by Powermove’s built-in Agent.
+          </Copy>
+        </div>
+      ) : null}
       {groups.map((group) => (
         <Group
           key={group}
           title={group}
+          note={
+            !searching && section === "agents" && group === "MCP Server (External Agent Apps)"
+              ? "Add Powermove’s MCP server to external agent apps so they can control Powermove. To sign in for Powermove’s built-in Agent, use Providers."
+              : undefined
+          }
           untitled={
             rows.filter((row) => row.group === group).length === 1 &&
             rows.find((row) => row.group === group)?.label === group
@@ -1361,7 +1381,7 @@ function SectionContent({
       <More count={listed.length - rows.length} title={copy.title} />
       {section === "project" && <MemoryNotes model={model} />}
       {section === "transcription" && speech.length > 0 && (
-        <Group title="Models">
+        <Group title="Models" note={model.publication.speechNote ?? undefined}>
           {speech.map((item) => (
             <SpeechRow key={item.id} item={item} model={model} />
           ))}

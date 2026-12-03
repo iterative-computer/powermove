@@ -1628,7 +1628,17 @@ impl MediaImporter for EngineJobs {
             image_size
                 .or(still_size)
                 .map(|d| f64::from(d[i]))
-                .or_else(|| video.map(|video| f64::from([video.width, video.height][i])))
+                // As the Project panel's import and the renderer's texture:
+                // the display size (clean aperture, pixel aspect, rotation),
+                // so a portrait phone clip is portrait.
+                .or_else(|| {
+                    video.map(|video| {
+                        let reading =
+                            pm_media::interpret::resolve_video(video, &Default::default());
+                        let (w, h) = reading.display_size((video.width, video.height));
+                        f64::from([w, h][i])
+                    })
+                })
         });
         let duration = probe
             .as_ref()

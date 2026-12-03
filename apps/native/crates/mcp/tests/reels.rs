@@ -1,8 +1,8 @@
 //! Reels from talking footage through `run_script`: pm.timeline.tighten cuts
 //! by transcript words, trims dead air to a leave, places every edge on
-//! measured quiet (or hands it back for review) and punches in on jump cuts;
-//! pm.media.stumbles finds restarts; pm.timeline.joins audits each join as
-//! heard; pm.media.snapToSentences keeps reel ranges on whole sentences;
+//! measured quiet (or hands it back for review), records each cut for review
+//! and punches in on jump cuts; pm.media.snapToSentences keeps reel ranges on
+//! whole sentences;
 //! pm.review flags jump cuts and captions outside the vertical safe zone.
 use pm_kernel::{MediaCommand, Origin};
 use pm_mcp::{Automation, McpSession};
@@ -388,92 +388,25 @@ fn edges_that_cannot_leave_sound_come_back_for_review() {
     );
 }
 
-/// Restarts: a phrase said again (the first delivery goes, twice for a
-/// double restart), one word said twice, fillers; a join that would meet
-/// the same word is marked for review. Plain speech has none.
+/// Every cut tighten makes is recorded for the person's review with its kind,
+/// reason and the words it took (pm.cuts), and the result names them.
 #[test]
-fn stumbles_suggest_cutting_the_first_delivery() {
-    let said = "the second thing is the second thing the second thing is that you track it and that that changes um everything we we we went home";
-    let words: Vec<Value> = said
-        .split(' ')
-        .enumerate()
-        .map(|(i, t)| json!({"text": t, "start": i as f64 * 0.4, "end": i as f64 * 0.4 + 0.3}))
-        .collect();
-    let f = Fixture::new();
-    let r = f.script(&json!(words), "return pm.media.stumbles(words);");
-    let found: Vec<_> = r
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|x| {
-            (
-                num(&x["from"]) as usize,
-                num(&x["to"]) as usize,
-                x["kind"].as_str().unwrap().to_owned(),
-                x["review"] == true,
-            )
-        })
-        .collect();
-    assert_eq!(
-        found,
-        vec![
-            (0, 3, "retake".into(), false),
-            (4, 6, "retake".into(), false),
-            (16, 16, "retake".into(), false),
-            (19, 19, "filler".into(), false),
-            (21, 21, "retake".into(), false),
-            (22, 22, "retake".into(), true),
-        ],
-        "{r}"
-    );
-    let plain = f.script(&talk(), "return pm.media.stumbles(words);");
-    assert_eq!(plain, json!([]), "{plain}");
-    // Parallel sentences and ordinary grammar are not restarts.
-    let parallel: Vec<Value> =
-        "It is not because they are lazy. It is because it is big. I want I want to go."
-            .split(' ')
-            .enumerate()
-            .map(|(i, t)| json!({"text": t, "start": i as f64 * 0.4, "end": i as f64 * 0.4 + 0.3}))
-            .collect();
-    let r = f.script(
-        &json!(parallel),
-        "return pm.media.stumbles(words).map((s) => [s.from, s.to]);",
-    );
-    assert_eq!(r, json!([[13, 14]]), "only the doubled \"I want\": {r}");
-}
-
-/// The join audit hears each join: after tighten, the quiet left matches
-/// the leave and no edge cuts into sound; a cut made inside a word shows up
-/// as a clipped join.
-#[test]
-fn joins_report_the_air_left_and_clipped_words() {
+fn cuts_are_recorded_for_review_with_kind_and_reason() {
     let (words, heard) = rough();
     let f = measured(heard);
     let r = f.script(
         &words,
-        "await pm.timeline.tighten(pm.ids.layer(\"clip\"), { transcript: { words }, punchIn: false });\nreturn await pm.timeline.joins();",
+        "const t = await pm.timeline.tighten(pm.ids.layer(\"clip\"), { transcript: { words }, punchIn: false, cuts: [{ from: 6, to: 6, kind: \"filler\", reason: \"filler um\" }] });\n\
+         return { t, cuts: (await pm.cuts.list()).map((c) => [c.kind, c.reason, c.words]) };",
     );
-    let joins = r.as_array().unwrap();
-    assert_eq!(joins.len(), 2, "{r}");
-    for j in joins {
-        assert_eq!(j["ok"], true, "{j}");
-        assert!(j["clips"].is_null(), "{j}");
-        assert!((0.08..=0.2).contains(&num(&j["gap"])), "{j}");
-    }
-
-    let (words, heard) = rough();
-    let f = measured(heard);
-    // Inside "really" (source 5.0–5.1).
-    let r = f.script(
-        &words,
-        "await pm.timeline.cut(pm.ids.layer(\"clip\"), [[4.5, 4.6]]);\nreturn await pm.timeline.joins();",
-    );
-    let j = &r[0];
-    assert_eq!(j["clips"], "both", "{r}");
-    assert_eq!(j["ok"], false);
+    let ids = r["t"]["cutIds"].as_array().unwrap();
+    assert_eq!(ids.len(), num(&r["t"]["cuts"]) as usize, "{r}");
+    let cuts = r["cuts"].as_array().unwrap();
+    assert!(cuts.contains(&json!(["filler", "filler um", "um"])), "{r}");
     assert!(
-        j["note"].as_str().unwrap().contains("cut into sound"),
-        "{j}"
+        cuts.iter()
+            .any(|c| c[0] == "pause" && c[1].as_str().unwrap().contains("dead air")),
+        "{r}"
     );
 }
 

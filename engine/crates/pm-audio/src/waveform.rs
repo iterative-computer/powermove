@@ -119,10 +119,11 @@ pub fn clip_levels(
     const CHUNK: usize = 1 << 15;
     let cache = crate::source::SourceCache::new(8 << 20, 0);
     let result = (|| {
-        let sources = streams
-            .iter()
-            .map(|&stream| cache.open_as(path, stream, timing))
-            .collect::<Result<Vec<_>>>()?;
+        let sources: Vec<_> = cache
+            .open_heard(path, streams, timing)?
+            .into_iter()
+            .map(|(_, source)| source)
+            .collect();
         let first = sources
             .first()
             .ok_or_else(|| AudioError::Media(pm_media::MediaError::invalid("no audio stream")))?;

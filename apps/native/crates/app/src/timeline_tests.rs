@@ -38,6 +38,8 @@ pub(crate) struct Recorder {
     /// How often the panel said the time under it moved (scroll, zoom, size).
     pub moved: std::cell::Cell<usize>,
     pub view_facts: std::cell::Cell<usize>,
+    /// The edit tools the editor heard the timeline change to.
+    pub tool_changes: RefCell<Vec<pm_panel_timeline::EditTool>>,
     /// The surface's shared edit tool, read as the editor's facts read it.
     pub edit_tool: RefCell<Option<Rc<std::cell::Cell<pm_panel_timeline::EditTool>>>>,
     /// The edit tool the editor read when each ruler scrub ended.
@@ -56,6 +58,9 @@ impl Delegate for Recording {
         self.0.audio_gain_previews.borrow_mut().push(message);
     }
     fn audio_peaks(&self, _: &App) -> Option<([f64; 2], i64, bool)> { *self.0.audio.borrow() }
+    fn edit_tool_changed(&self, tool: pm_panel_timeline::EditTool, _: &mut App) {
+        self.0.tool_changes.borrow_mut().push(tool);
+    }
     // G3_VIEW_SNAPSHOT_BEGIN
     fn tracks_view(&self, view: std::sync::Arc<pm_panel_timeline::TimelineModel>, _: &mut App) {
         if let Some(runtime) = self.0.runtime.borrow().as_ref() {
@@ -3173,9 +3178,9 @@ fn a_ruler_scrub_end_tells_the_editor_the_tool_without_reading_the_timeline(
     assert_eq!(*s.recorder.scrubs.borrow(), [true, false]);
     assert_eq!(*s.recorder.tools_at_scrub_end.borrow(), [EditTool::Roll]);
 }
-/// A ruler scrub with Split active ends inside the timeline's update as any
-/// other does, and the editor reads Split from the shared tool there, not
-/// from the timeline.
+/// The toolbar's Select slot shows the Split tool: a ruler scrub with Split
+/// active ends inside the timeline's update as any other does, and the
+/// editor reads Split from the shared tool there, not from the timeline.
 #[gpui::test]
 fn a_ruler_scrub_with_split_active_reads_the_tool_without_the_timeline(cx: &mut TestAppContext) {
     use pm_panel_timeline::EditTool;
@@ -3186,6 +3191,11 @@ fn a_ruler_scrub_with_split_active_reads_the_tool_without_the_timeline(cx: &mut 
         t.command("timeline.tool:split", 0., None, false, cx)
     });
     s.idle(cx);
+    assert_eq!(
+        *s.recorder.tool_changes.borrow(),
+        [EditTool::Split],
+        "the slot hears Split"
+    );
     let origin = s.origin();
     let column = s.surface.read_with(&s.vcx, |t, _| t.layer_column()) as f32;
     let at = origin + point(px(column + 100.), px(tokens().metrics.ruler / 2.));

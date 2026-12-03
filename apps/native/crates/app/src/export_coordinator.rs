@@ -132,6 +132,16 @@ fn cancellers() -> &'static Mutex<std::collections::HashMap<u64, Canceller>> {
 pub(crate) fn holding_export_inputs() -> bool {
     !cancellers().lock().unwrap().is_empty()
 }
+/// Whether any export runs or waits now (a window's, an agent's or the
+/// render queue's): background work holds off meanwhile.
+pub(crate) fn exporting() -> bool {
+    holding_export_inputs()
+        || tasks()
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|t| t.kind == TaskKind::Export && !t.state.terminal())
+}
 
 /// Background Tasks ▸ Cancel. False if no running export has that task.
 pub fn cancel_export(id: pm_promedia::tasks::TaskId) -> bool {

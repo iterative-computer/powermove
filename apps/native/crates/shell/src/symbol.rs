@@ -209,6 +209,7 @@ pub fn panel_symbol(id: &str) -> &'static str {
         "takes" => "square.stack.3d.up",
         "workspaces" => "rectangle.3.group",
         "captions" => "captions.bubble",
+        "transcript" => "textformat",
         "mixer" => "speaker.wave.2",
         "easing" => "point.topleft.down.to.point.bottomright.curvepath",
         "color" => "paintpalette",

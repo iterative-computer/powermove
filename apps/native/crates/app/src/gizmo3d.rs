@@ -2968,6 +2968,14 @@ impl GizmoSurface {
     /// - a trackpad's two-finger scroll orbits, ⇧ pans, ⌃ zooms (⌘ and ⌥
     ///   zoom too, as before), and a pinch zooms.
     /// In camera view the camera itself moves, stored once the input pauses.
+    /// Whether a scroll belongs to the 3D view rather than the 2D viewer.
+    pub(super) fn studio_wheel_owned(&self, _cx: &mut Context<Self>) -> bool {
+        self.studio.scene.is_some()
+            && (self.studio.fly.is_some()
+                || self.studio.nav.is_some()
+                || self.studio.free_look
+                || self.studio.cam_nav.is_some())
+    }
     pub(super) fn studio_wheel(
         &mut self,
         event: &ScrollWheelEvent,

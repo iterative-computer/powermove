@@ -248,7 +248,10 @@ pub fn sample_times(
             .map(|t| {
                 let resolved = if *t < 0. { duration + t } else { *t };
                 if !resolved.is_finite() || resolved < -1e-6 || resolved > duration + 1e-6 {
-                    return Err(Error::invalid(format!("Time {t}s is outside the media.")));
+                    return Err(Error::invalid(format!(
+                        "Time {t}s is outside the media: it runs 0–{} s.",
+                        round(duration, 3)
+                    )));
                 }
                 Ok(round(clamp(resolved), 3))
             })

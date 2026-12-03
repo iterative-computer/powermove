@@ -595,10 +595,186 @@ mod mac {
         }
         Err(format!("timed out at stage {stage}, ready={ready}, opened={opened}").into())
     }
+    /// Regression test: with per-panel renderers enabled, the primary stage
+    /// WebView hides `[data-pm-contribution]` at `opacity: 0`. `capture_panel_png`
+    /// must capture the per-panel renderer (non-blank pixels) and
+    /// `read_contribution` must return its text and control bounds.
+    pub fn panel_renderer_capture() -> std::result::Result<(), Box<dyn std::error::Error>> {
+        use objc2_app_kit::{NSBackingStoreType, NSView, NSWindow, NSWindowStyleMask};
+        use objc2_foundation::{NSPoint, NSRect, NSSize};
+        let mtm = MainThreadMarker::new().ok_or("main thread")?;
+        let app = NSApplication::sharedApplication(mtm);
+        app.setActivationPolicy(NSApplicationActivationPolicy::Prohibited);
+        let window = unsafe {
+            NSWindow::initWithContentRect_styleMask_backing_defer(
+                NSWindow::alloc(mtm),
+                NSRect::new(NSPoint::new(-12000., -12000.), NSSize::new(640., 480.)),
+                NSWindowStyleMask::Borderless,
+                NSBackingStoreType::Buffered,
+                false,
+            )
+        };
+        unsafe { window.setReleasedWhenClosed(false) };
+        let root = window.contentView().ok_or("content view")?;
+        let editor = NSView::initWithFrame(
+            NSView::alloc(mtm),
+            NSRect::new(NSPoint::ZERO, NSSize::new(640., 480.)),
+        );
+        root.addSubview(&editor);
+
+        let (feedback, _messages) = mpsc::channel();
+        let page = Rc::new(Page(feedback, RefCell::new(vec![])));
+        let mut web = MacDomHost::new_remote_dom(
+            mtm,
+            Trust::Trusted,
+            page.clone(),
+            &mut StoreDataStores::default(),
+            PAGE_BUNDLE,
+        )?;
+        let viewport = Rect::new(0., 0., 640., 480.);
+        let body = Rect::new(320., 40., 280., 200.);
+        let id = "synthetic.panel";
+        web.create(PanelSpec {
+            id: 1,
+            label: "Extension panels".into(),
+        })?;
+        web.begin_background_job(false)?;
+        web.install_below(&root, &editor);
+        web.enable_panel_renderers(&root, &editor, PanelSnapshotCache::default());
+        web.attach(
+            1,
+            PanelSlot {
+                bounds: viewport,
+                clip: viewport,
+            },
+        )?;
+        web.present(viewport)?;
+
+        let pump = |app: &NSApplication| {
+            let until = NSDate::dateWithTimeIntervalSinceNow(0.01);
+            while let Some(event) = unsafe {
+                app.nextEventMatchingMask_untilDate_inMode_dequeue(
+                    NSEventMask::Any,
+                    Some(&until),
+                    NSDefaultRunLoopMode,
+                    true,
+                )
+            } {
+                app.sendEvent(&event);
+            }
+        };
+
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let mut ready = false;
+        while Instant::now() < deadline && !ready {
+            pump(&app);
+            for event in page.1.borrow_mut().drain(..) {
+                if matches!(event, HostEvent::Ready { .. }) {
+                    ready = true;
+                }
+            }
+        }
+        if !ready {
+            return Err("stage page did not become ready".into());
+        }
+
+        web.apply(
+            1,
+            1,
+            json!({
+                "version": 1,
+                "session": {"panel": "fixture", "generation": 1},
+                "seq": 1,
+                "caused_by": null,
+                "ops": [
+                    {"op":"create","id":10,"kind":"element","name":"section","namespace":null},
+                    {"op":"attribute","id":10,"name":"data-pm-contribution","namespace":null,"value":id},
+                    {"op":"attribute","id":10,"name":"style","namespace":null,"value":"background:#238662!important;color:#ffffff;padding:16px;min-height:160px;visibility:visible"},
+                    {"op":"create","id":11,"kind":"element","name":"button","namespace":null},
+                    {"op":"create","id":12,"kind":"text","name":"","namespace":null},
+                    {"op":"text","id":12,"value":"Render check"},
+                    {"op":"insert","parent":11,"id":12,"before":null},
+                    {"op":"insert","parent":10,"id":11,"before":null},
+                    {"op":"insert","parent":4,"id":10,"before":null}
+                ]
+            }),
+        )?;
+
+        let placements = vec![(id.to_owned(), body, body)];
+        while Instant::now() < deadline {
+            pump(&app);
+            let _ = page.1.borrow_mut().drain(..);
+            web.present_panel_renderers(&placements);
+            web.service_panel_renderers();
+            web.present_panel_renderers(&placements);
+            if web.panel_capture_ready(id, body) {
+                break;
+            }
+        }
+        if !web.panel_capture_ready(id, body) {
+            return Err("per-panel renderer never became ready for capture".into());
+        }
+
+        let ticket = web.capture_panel_png(id, body)?;
+        let mut bytes = None;
+        while Instant::now() < deadline && bytes.is_none() {
+            pump(&app);
+            bytes = ticket.try_take();
+        }
+        let bytes = bytes.ok_or("panel capture timed out")??;
+        let mut decoder = png::Decoder::new(std::io::Cursor::new(&bytes));
+        decoder.set_transformations(png::Transformations::ALPHA | png::Transformations::STRIP_16);
+        let mut reader = decoder.read_info()?;
+        let mut rgba = vec![0u8; reader.output_buffer_size().ok_or("png size")?];
+        let info = reader.next_frame(&mut rgba)?;
+        rgba.truncate(info.buffer_size());
+        let green_pixels = rgba
+            .chunks_exact(4)
+            .filter(|p| p[3] > 200 && p[0] < 80 && p[1] > 100 && p[2] > 60 && p[2] < 140)
+            .count();
+        if green_pixels < 100 {
+            return Err(format!(
+                "capture_panel_png came back blank (green_pixels={green_pixels}, {}x{})",
+                info.width, info.height
+            )
+            .into());
+        }
+
+        let read_ticket = web.read_contribution(id)?;
+        let mut read = None;
+        while Instant::now() < deadline && read.is_none() {
+            pump(&app);
+            read = read_ticket.try_take();
+        }
+        let read = read.ok_or("read_contribution timed out")??;
+        let has_button = read["controls"]
+            .as_array()
+            .is_some_and(|controls| {
+                controls.iter().any(|c| {
+                    c["role"] == "button"
+                        && c["label"] == "Render check"
+                        && c["bounds"]["width"].as_f64().unwrap_or(0.) > 0.
+                })
+            });
+        if !has_button {
+            return Err(format!("read_contribution missed button: {read}").into());
+        }
+
+        web.present_panel_renderers(&[]);
+        web.end_background_job();
+        drop(web);
+        window.close();
+        println!("panel_renderer_capture: ok ({green_pixels} painted pixels)");
+        Ok(())
+    }
 }
 fn main() {
     #[cfg(target_os = "macos")]
-    if let Err(error) = objc2::rc::autoreleasepool(|_| mac::stage_ground().and_then(|_| mac::run())) {
+    if let Err(error) = objc2::rc::autoreleasepool(|_| {
+        mac::stage_ground()
+            .and_then(|_| mac::panel_renderer_capture())
+            .and_then(|_| mac::run())
+    }) {
         eprintln!("{error}");
         std::process::exit(1);
     }

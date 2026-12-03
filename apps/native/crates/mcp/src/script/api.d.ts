@@ -56,13 +56,14 @@ declare namespace pm {
 
   /** Check ids read outside the script (a tool result, the person's message): each must exist now. */
   namespace ids {
+    /** A layer of any composition in the project (ids are project-wide); act on one in another composition through pm.compositions.with. */
     function layer(id: string): LayerId;
     function composition(id: string): CompositionId;
     function media(id: string): MediaId;
   }
 
   namespace project {
-    /** The open composition, its size, rate, duration, playhead, selection, markers and the project revision. */
+    /** The open composition, its size, rate, duration, playhead, selection, markers and the project revision (one counter for the whole project: it jumps when anything changes, in any composition). Without compositions.with, pm follows the open composition: if the person opens another while you work, the next read says so in compositionChanged. */
     function state(): Promise<ProjectState>;
     /** Lint: blank spans, layers that never show, offline media, clips past their media, clipping audio. Run before finishing. */
     function check(): Promise<ProjectCheck>;
@@ -82,7 +83,7 @@ declare namespace pm {
     duplicate(id: CompositionId, newId?: string): Promise<CompositionId>;
     /** Change the composition being worked on (size, rate, duration, background, work area, audio gain…). */
     set(patch: CompositionPatch): Promise<void>;
-    /** Run `fn` with a composition-scoped `pm` handle (safe under `Promise.all`): every read and edit through that handle targets `id`, without opening it in the editor. */
+    /** Run `fn` with a composition-scoped `pm` handle (safe under `Promise.all`): every read and edit through that handle (layers, captions, edits, looks, reviews) targets `id`, without opening it in the editor. Use the handle it passes, not the outer `pm`: the outer one stays on the open composition. */
     with<T>(id: CompositionId, fn: (pm: ScopedPm) => Promise<T> | T): Promise<T>;
     /** A variant of a composition (an alternative cut or another aspect): a copy at the new size with footage reframed to cover it, portrait captions reflowed, centred titles re-centred, lower-third bars clamped to safe margins, and overlays keeping their distance from their nearest edge. Edit it with compositions.with(); export it with pm.exports.video({ composition }). */
     variant(options: { name: string; width?: number; height?: number; from?: CompositionId }): Promise<CompositionId>;
@@ -122,19 +123,24 @@ declare namespace pm {
   }
 
   // #topic timeline
+  /** The cuts made in this composition, as the person reviews them. */
+  namespace cuts {
+    /** Every recorded cut, in time order: kind, reason, words removed, check, where its join is now, and whether the person kept it. */
+    function list(): Promise<Cut[]>;
+    /** Put one cut back as its own Undo step: its media returns and everything after it opens up. */
+    function restore(id: CutId): Promise<Restored>;
+  }
   namespace timeline {
     /** Lay takes end to end from `at` (default 0): each is a media asset from `in` to `out` (source seconds; default the whole file), fitted to the frame. gaps "close" (default) or seconds between takes. The composition grows to fit. Returns the clips in order. */
     function assemble(takes: readonly Take[], options?: { at?: Seconds; gaps?: "close" | Seconds }): Promise<LayerId[]>;
-    /** Remove composition-time ranges from the edit: the clip under each range is cut and everything after it closes up (one Undo). With transcript words (composition time), only the parts of the ranges where nobody speaks are removed: no word is cut or cut into. */
-    function cut(ranges: readonly (readonly [Seconds, Seconds])[], options?: { words?: readonly Word[] }): Promise<CutResult>;
+    /** Remove composition-time ranges from the edit: the clip under each range is cut and everything after it closes up (one Undo). Describe every cut ({ start, end, kind, reason, words?, check? }, or kind/reason in options for them all): the person reviews them, keeps them or puts any one back. With transcript words (composition time), pause (and undescribed) ranges keep to where nobody speaks; filler, retake and aside ranges take their words, and no edge falls inside a word. */
+    function cut(ranges: readonly CutRange[], options?: CutOptions): Promise<CutResult>;
     /** Split a clip at a composition time; returns the new tail clip. */
     function split(clip: LayerId, at: Seconds): Promise<LayerId>;
-    /** Remove composition-time ranges from a clip and ripple what follows (one Undo). With the transcript's words, only the unspoken parts of the ranges go: no word is cut or cut into. */
-    function cut(clip: LayerId, ranges: readonly (readonly [Seconds, Seconds])[], options?: { words?: readonly Word[] }): Promise<CutResult>;
-    /** Tighten talking footage by words (one Undo). `cuts` name transcript words to drop by index (from..to inclusive, with a kind and a one-line reason); `pauses` name the word a pause follows and the air to `leave`. Without one, dead air of `deadAir` (1 s) or more comes down to `leave` (0.10 s inside a sentence, 0.15 s between); shorter pauses are the speaker's rhythm and stay. Every edge is placed on measured quiet (snapped at most 0.12 s); one it can't place safely comes back in `review` with the measurement. Jump cuts inside one shot get an alternating punch-in (110% about `focus`); pass `shots` (pm.media.shots starts) so real shot changes aren't jumps. Returns every cut with its kind, reason and words. */
+    /** Remove composition-time ranges from a clip and ripple what follows (one Undo), each described as in cut(ranges). An edge that would split a sounding word moves onto measured quiet (`snapped`) or its range is not cut (`held`, with the measurement). */
+    function cut(clip: LayerId, ranges: readonly CutRange[], options?: CutOptions): Promise<CutResult>;
+    /** Tighten talking footage by words (one Undo). `cuts` name transcript words to drop by index (from..to inclusive, with a kind and a one-line reason); `pauses` name the word a pause follows and the air to `leave`. Without one, dead air of `deadAir` (1 s) or more comes down to `leave` (0.10 s inside a sentence, 0.15 s between); shorter pauses are the speaker's rhythm and stay. Every edge is placed on measured quiet (snapped at most 0.12 s); one it can't place safely comes back in `review` with the measurement. Jump cuts inside one shot get an alternating punch-in (110% about `focus`); pass `shots` (pm.media.shots starts) so real shot changes aren't jumps. Returns every cut with its kind, reason and words; each is recorded for the person's review (pm.cuts). Check the joins with pm.review(). */
     function tighten(clip: LayerId, options?: TightenOptions): Promise<TightenResult>;
-    /** Every join between back-to-back pieces of one file, as heard: quiet left across it, an edge that cuts into sound, how soon the voice comes in after the cut. Check it before finishing. */
-    function joins(): Promise<Join[]>;
     /** Trim or extend a clip within its source: new composition start and/or end. */
     function trim(clip: LayerId, edges: { start?: Seconds; end?: Seconds }): Promise<void>;
     /** Change which part of the source plays, without moving the clip. */
@@ -259,7 +265,7 @@ declare namespace pm {
   // #topic media
   namespace media {
     /** Everything about footage in one call, per asset (all of them when none given): duration, size, rate, orientation, colour encoding (log or HDR included), loudness and silences, a word-timed transcript, shots with a frame each, and thumbnails. Runs in parallel; a second call on the same files answers at once. */
-    function understand(assets?: MediaId | readonly MediaId[], options?: { transcript?: boolean; shots?: boolean }): Promise<Understanding[]>;
+    function understand(assets?: MediaId | readonly MediaId[], options?: { transcript?: boolean; shots?: boolean; dialogue?: boolean }): Promise<Understanding[]>;
     /** The project's media with ids, kind, duration, status and where each is used. */
     function list(): Promise<MediaAsset[]>;
     /** Import a file (video, audio, image, SVG, model, LUT) and, unless `place: false`, place it at `at`; placed video and audio are fitted to the composition. Folders (keeping their structure) and de-duplication by hash come with drop-off import (w190 phase 1). */
@@ -272,8 +278,6 @@ declare namespace pm {
     function transcribe(source: MediaSource, options?: { start?: Seconds; end?: Seconds; language?: string }): Promise<Transcript>;
     /** Move a range onto whole sentences inside it (1 s of slack): it starts on the first sentence that starts in it and ends on the last that ends in it, with 0.12 s of air clear of neighbouring words. Choose reels and excerpts with it: start on a hook, end on a complete thought. */
     function snapToSentences(range: Span, words: readonly Word[]): Snapped;
-    /** Restarts, repeats and fillers in a transcript, as cuts for tighten (word indices): a phrase of 3+ words said again within 12 s / 12 words before the first delivery completes a sentence, a word said twice within 3 s (the first delivery goes), um/uh. `review: true` where the join would meet the same word. */
-    function stumbles(words: readonly Word[]): Stumble[];
     /** Lines of a file's or clip's transcript that match text or a pattern, with `context` lines around each (default 1). */
     function query(source: MediaSource, pattern: string | RegExp, options?: { context?: number }): Promise<TranscriptMatch[]>;
     /** A video file's shots: where each begins and ends, a representative time and a frame. Exposure/blur flags and faces come with the media index. */
@@ -314,7 +318,7 @@ declare namespace pm {
   // #topic look
   /** Frames to look at, as handles: pm.show them to see them. */
   namespace look {
-    /** Render frames of the composition (or the one compositions.with targets) at these times (rendered five at a time). */
+    /** Render frames of the composition (or the one compositions.with targets) at these times (rendered five at a time). Times at or past the end show the last frame once, and its label says so; width is a maximum (default 720), never above the composition's own. */
     function frames(times: readonly Seconds[], options?: { width?: number }): Promise<FrameHandle[]>;
     /** One contact sheet of a clip, an asset or the whole composition. */
     function sheet(of: MediaSource | "composition", options?: { count?: number; columns?: number; start?: Seconds; end?: Seconds }): Promise<FrameHandle>;
@@ -425,6 +429,8 @@ interface Understanding {
   video: { width: number; height: number; fps: number; orientation: "landscape" | "portrait" | "square"; rotation: number; codec: string; alpha: boolean; color: ColorEncoding } | null;
   audio: { channels: number; sampleRate: number; integratedLufs: number | null; loudnessRangeLu: number | null; peakDb: number | null; clipping: boolean; silences: [Seconds, Seconds][] } | null;
   transcript: (Transcript & { segments: { start: Seconds; end: Seconds; text: string; words: Word[]; speaker: string | null }[] }) | null;
+  /** With `dialogue: true`: what the recording holds around its words, measured for cutting dialogue (source seconds). Read once per file and kept. */
+  dialogue: Dialogue | null;
   /** Distinct visual states (up to 8), each from where it began, with a frame. */
   shots: Shot[];
   thumbnails: FrameHandle[];
@@ -445,6 +451,8 @@ interface Review {
   composition: CompositionId;
   duration: Seconds;
   findings: Finding[];
+  /** Every join of the composition as heard (with `transcript`): check your own cuts with it. */
+  joins: Join[];
   /** `unmeasured` says why integratedLufs is null: no clip plays sound, or the rendered mix is silent. */
   loudness: { integratedLufs: number | null; deliveryLufs: number | null; truePeakDb: number | null; loudnessRangeLu: number | null; peakDb: number | null; unmeasured: string | null };
 }
@@ -452,9 +460,13 @@ interface TranscriptMatch { start: Seconds; end: Seconds; text: string; before: 
 /** A shot: from where it begins to the next; `time` is a representative moment. Flags and faces are null until the media index has them. */
 interface Shot { start: Seconds; end: Seconds; time: Seconds; frame: FrameHandle; flags: null; faces: null }
 interface ProjectState {
+  /** The project's revision: one counter for the whole project, never one composition's. Every value written to the project adds one, whoever writes it: your edits, the person's (a slider drag writes one per step, so hundreds), the app's. It only grows and can jump far between reads: a jump only means changes landed somewhere in the project, not that your composition changed. */
   revision: number;
   projectId: string;
+  /** The composition this pm works in: the open one, or the one compositions.with targets. Its id is the one pm.compositions.list() lists. */
   composition: { id: CompositionId; name: string; width: number; height: number; fps: number; duration: Seconds; background: string; workArea: [Seconds, Seconds] | null };
+  /** Set when the open composition changed since this session's last read (the person opened another tab, or a command did): which one it was and which it is now, in words. null otherwise. The script's result says it too. */
+  compositionChanged: string | null;
   playhead: Seconds;
   selection: LayerId[];
   layerCount: number;
@@ -525,21 +537,65 @@ interface AddLayerOptions { name?: string; start?: Seconds; duration?: Seconds; 
 interface LayerPatch { name?: string; start?: Seconds; duration?: Seconds; visible?: boolean; locked?: boolean; shy?: boolean; solo?: boolean; blend?: BlendMode; motionBlur?: boolean; parent?: LayerId | null; color?: Color; threeD?: boolean; matteSource?: LayerId | null }
 interface Word { text: string; start: Seconds; end: Seconds }
 /** What a cut removed: seconds, how many ranges, the clip's pieces in order, and the composition's new length. */
-interface CutResult { removed: Seconds; cuts: number; clips: LayerId[]; duration: Seconds }
-/** A suggested cut from pm.media.stumbles: pass it to tighten's cuts (or decide against it). */
-interface Stumble { from: number; to: number; kind: "filler" | "retake"; reason: string; review: boolean }
+interface CutResult {
+  removed: Seconds; cuts: number; clips: LayerId[]; duration: Seconds;
+  /** The recorded cuts (pm.cuts.list() reads them back). */
+  cutIds: CutId[];
+  /** Edges moved (at most 0.12 s) onto measured quiet because they would have split a sounding word. */
+  snapped: { range: [Seconds, Seconds]; edge: "start" | "end"; from: Seconds; to: Seconds; note: string }[];
+  /** Ranges not cut: an edge would split a sounding word and no quiet is within 0.12 s. Decide: move the edge to quietBefore/quietAfter, or keep the range. */
+  held: { range: [Seconds, Seconds]; edge: "start" | "end"; at: Seconds; sounding: string; db: number; quietBefore: Seconds | null; quietAfter: Seconds | null; note: string }[];
+}
+/** What a recording holds around its words. Times are source seconds; word indices point into `words`. Levels are dBFS. */
+interface Dialogue {
+  /** The room's level, where speech sits, and the level from which sound counts as speaking. */
+  room: { roomDb: number; speechDb: number; soundDb: number };
+  /** The transcript's words with the words recovered from its holes, in time order. */
+  words: Word[];
+  /** Each gap of 0.4 s or more: quiet, or sound at speaking level that no word explains (a word the transcript missed). Don't cut sound as a pause. */
+  gaps: { afterWord: number | null; beforeWord: number | null; start: Seconds; end: Seconds; quiet: boolean; says: string; sound: [Seconds, Seconds][] }[];
+  /** Stretches of 1 s or more with speech but no words, read again on their own; their words are in `words`. */
+  holes: { start: Seconds; end: Seconds; words: Word[] }[];
+  /** Fillers: written by the transcript, or heard (a held, voiced, level-pitched sound no word explains, or a short word drawn out). */
+  fillers: { start: Seconds; end: Seconds; by: "transcript" | "sound"; text: string | null; word: number | null; confidence: number; pitchHz: number | null; levelDb: number }[];
+  /** Phrases said again within about 12 s / 12 words (restart), single-word stumbles within 3 s, and the same word twice (repeat). Each delivery runs to where the next begins. Usually keep the last and cut the earlier ones; the choice is yours. */
+  retakes: { kind: "restart" | "stumble" | "repeat"; phrase: string; deliveries: { fromWord: number; toWord: number; start: Seconds; end: Seconds; text: string; levelDb: number | null }[] }[];
+  /** Words a speaker says when abandoning a take ("let me start over", "sorry", "hold on"). */
+  cues: { text: string; fromWord: number; toWord: number; start: Seconds; end: Seconds }[];
+}
+/** One join of a composition as heard. */
+interface Join {
+  at: Seconds; outLayer: LayerId; inLayer: LayerId;
+  /** Quiet heard across the join: after the last sound and before the next. */
+  pause: Seconds; airAfter: Seconds; airBefore: Seconds;
+  outWords: string; inWords: string;
+  /** A word an edge cuts into while it sounds. */
+  edgeInWord: { out: string | null; in: string | null };
+  /** Seconds from the picture cut to the first word (video clips). */
+  voiceIn: Seconds | null;
+  /** Words played on both sides of the join ("cat" ‖ "cat", or a cut-off word finished). */
+  doubled: string | null;
+  problems: string[];
+}
+type CutId = string;
+type CutKind = "pause" | "filler" | "retake" | "aside" | "other";
+/** [start, end], or a described range. reason: one line in your words. check: "unsure", or "creative" for a taste call, puts it under Needs review. */
+type CutRange = readonly [Seconds, Seconds] | { start: Seconds; end: Seconds; kind?: CutKind; reason?: string; words?: string; check?: "unsure" | "creative" };
+interface CutOptions { words?: readonly Word[]; kind?: CutKind; reason?: string; check?: "unsure" | "creative" }
+/** A recorded cut: time is where its join sits now (composition seconds); source is the media seconds it removed. */
+/** A cut put back: its seconds return at `at`; joined: the pieces either side are one clip again. */
+interface Restored { restored: CutId; seconds: Seconds; at: Seconds; clip: LayerId | null; joined: boolean; duration: Seconds }
+interface Cut { id: CutId; kind: CutKind; reason: string; words: string; check: "unsure" | "creative" | null; time: Seconds; length: Seconds; source: [Seconds, Seconds]; media: MediaId | null; clip: LayerId; kept: boolean }
 /** A cut by transcript word index (inclusive), with a kind, a one-line reason and the air to `leave` at the join (default by sentence). */
-interface WordCut { from: number; to: number; kind?: "filler" | "retake" | "aside"; reason?: string; leave?: Seconds; review?: boolean }
+interface WordCut { from: number; to: number; kind?: Exclude<CutKind, "pause">; reason?: string; leave?: Seconds; check?: "unsure" | "creative" }
 /** `transcript`: the clip's media transcript (word indices refer to it; transcribed when left out). `audio: false` places edges on word times alone. */
 interface TightenOptions { transcript?: { words: readonly Word[] }; cuts?: readonly WordCut[]; pauses?: readonly { after: number; leave: Seconds; reason?: string }[]; deadAir?: Seconds | false; leave?: { withinSentence?: Seconds; betweenSentences?: Seconds }; punchIn?: false | { scale?: number; focus?: readonly [number, number] }; shots?: readonly Seconds[]; audio?: false }
 /** One cut: its kind and reason, the words it took (indices and text), composition time before the cut, source seconds, the words either side, the air left at the join, and `nearSpeech` when an edge sits within 0.06 s of speech, closer than the air asked for. */
-interface RemovedRange { kind: "pause" | "filler" | "retake" | "aside"; reason: string; words: [number, number] | null; text: string; start: Seconds; end: Seconds; seconds: Seconds; source: [Seconds, Seconds]; before: string; after: string; left: Seconds; nearSpeech?: Seconds }
+interface RemovedRange { kind: CutKind; reason: string; words: [number, number] | null; text: string; start: Seconds; end: Seconds; seconds: Seconds; source: [Seconds, Seconds]; before: string; after: string; left: Seconds; nearSpeech?: Seconds }
 /** A cut or pause tighten did not apply, why, and what was measured (dBFS). */
 interface NeedsReview { kind: string; reason: string; words: [number, number] | null; text: string; why: string; measured?: { startDb: number | null; endDb: number | null; floorDb: number; quietBelowDb: number } }
 /** What tighten did (tell the person), what it handed back, the pieces in order on the clip's track, the shortest piece, each cut (a jump or a shot change) and the punched-in pieces. */
-interface TightenResult { removed: Seconds; cuts: number; clips: LayerId[]; duration: Seconds; ranges: RemovedRange[]; review: NeedsReview[]; shortest: Seconds; jumps: { at: Seconds; jump: boolean }[]; punchedIn: LayerId[]; littleDeadSpace: boolean; summary: string }
-/** One join as heard: seconds of quiet left across it, voice entry after the cut, which edge cuts into sound, edge levels (dBFS), and what's wrong in `note`. */
-interface Join { at: Seconds; gap: Seconds | null; voiceEntry: Seconds | null; clips: "out" | "in" | "both" | null; outDb?: number | null; inDb?: number | null; ok: boolean; note: string }
+interface TightenResult { removed: Seconds; cuts: number; clips: LayerId[]; duration: Seconds; cutIds: CutId[]; ranges: RemovedRange[]; review: NeedsReview[]; shortest: Seconds; jumps: { at: Seconds; jump: boolean }[]; punchedIn: LayerId[]; littleDeadSpace: boolean; summary: string }
 /** A [start, end] range in seconds. */
 type Span = readonly [Seconds, Seconds];
 interface Snapped { start: Seconds; end: Seconds; sentences: number; first: string; last: string; text: string }
@@ -557,7 +613,8 @@ type CaptionEdit =
   | { op: "import"; text: string; format?: "srt" | "vtt" | "auto"; replace?: boolean };
 interface CaptionsResult { layer: LayerId; cues: number }
 interface MediaAsset { id: MediaId; name: string; kind: string; duration: Seconds | null; status: string; path: string | null; usedBy: LayerId[] }
-type MediaSource = { asset: MediaId } | { clip: LayerId };
+/** What a media read looks at: an asset ({ asset }) or a clip ({ clip }). A MediaAsset from pm.media.list(), a Layer from pm.layers.list() or a bare id works too. Ids are checked when the script runs: a wrong shape throws before any tool call. */
+type MediaSource = { asset: MediaId } | { clip: LayerId } | MediaId | LayerId | MediaAsset | Layer;
 interface ImportResult { asset: MediaId; layer: LayerId | null }
 interface MediaProbe { duration: Seconds; container: string; bitrateKbps: number | null; video: { codec: string; width: number; height: number; fps: number; alpha: boolean } | null; audio: { codec: string; channels: number; sampleRate: number } | null; raw: JsonObject }
 /** Silent ranges (a clip's in composition seconds), BS.1770 integrated loudness (LUFS) and loudness range (LU) of the window (after the clip's gain), the peak in dBFS and whether it clips. */

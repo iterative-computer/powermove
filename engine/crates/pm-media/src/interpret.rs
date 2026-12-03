@@ -25,7 +25,7 @@
 //!   "frameRate": 23.976, "frameRateRational": [24000, 1001],  (or "frameRate": [24000, 1001])
 //!   "fieldOrder": "topFirst" | "bottomFirst" | "progressive",
 //!   "toneMapping": "none" | "bt2390" | "bt2390Luminance" | "bt2390Saturation" | "bt2446a" | "bt2446c" |
-//!     "perceptual" | "appleLogRec709",
+//!     "perceptual" | "appleLogRec709" | "reference",
 //!   "pixelAspect": [10, 11],
 //!   "cleanAperture": true,
 //!   "gainMap": "hdr" | "sdrBase"
@@ -109,9 +109,10 @@ pub struct Interpretation {
     /// Which picture of a still with a gain map is read: the HDR picture
     /// (the default) or its SDR base only.
     pub gain_map: Option<crate::image::Rendition>,
-    /// How an HDR or Apple Log source is tone mapped into an SDR project
-    /// ([`TONE_MAPPING`], an index of `pm_color::cst::TONE_MAPPING`);
-    /// `None` is the source's default ([`default_tone_mapping`]).
+    /// How an HDR or camera log source is tone mapped into an SDR project
+    /// (an index of [`TONE_MAPPING`]: `pm_color::cst::TONE_MAPPING`'s, then
+    /// [`REFERENCE_TONE_MAPPING`]); `None` is the source's default
+    /// ([`default_tone_mapping`]).
     pub tone_mapping: Option<u32>,
     /// Set when the frames come from a converted copy of the asset's
     /// original (a proxy or optimized media): the original's own reading,
@@ -373,12 +374,14 @@ impl Interpretation {
 }
 
 /// The stored names of the tone mappings, in
-/// `pm_color::cst::TONE_MAPPING`'s order: `perceptual` is the default
-/// for PQ and HLG (owner decision HDR-2) and for S-Log3, V-Log, LogC3 and
-/// LogC4 (as Resolve's Color Space Transform tone maps a camera log),
-/// `appleLogRec709` for Apple Log and Apple Log 2. A project that stored a
-/// choice keeps it; `none` keeps a log's scene light.
-pub const TONE_MAPPING: [&str; 8] = [
+/// `pm_color::cst::TONE_MAPPING`'s order, then `reference`
+/// (`pm_color::reference`), the default for PQ and HLG video (owner
+/// decision 2026-12-02: as professional editors convert it). `perceptual`
+/// is the default for PQ and HLG stills (owner decision HDR-2) and for
+/// S-Log3, V-Log, LogC3 and LogC4 (as a colour space transform tone maps a
+/// camera log), `appleLogRec709` for Apple Log and Apple Log 2. A project
+/// that stored a choice keeps it; `none` keeps a log's scene light.
+pub const TONE_MAPPING: [&str; 9] = [
     "none",
     "bt2390",
     "bt2390Luminance",
@@ -387,24 +390,27 @@ pub const TONE_MAPPING: [&str; 8] = [
     "bt2446c",
     "perceptual",
     "appleLogRec709",
+    "reference",
 ];
 
-/// The tone mapping an HDR source takes when Interpret Footage chose none.
+/// Perceptual: the tone mapping an HDR still or a camera log other than
+/// Apple's takes when Interpret Footage chose none.
 pub const DEFAULT_TONE_MAPPING: u32 = 6;
 /// The look an Apple Log source takes in an SDR project when Interpret
 /// Footage chose none: Apple's Rec.709 conversion (`pm_color::apple_log`).
 pub const APPLE_LOG_TONE_MAPPING: u32 = 7;
+/// The reference conversion (`pm_color::reference`): what PQ and HLG video
+/// takes in an SDR project when Interpret Footage chose none.
+pub const REFERENCE_TONE_MAPPING: u32 = 8;
 
-/// The tone mapping a source with `transfer` takes in an SDR project when
-/// Interpret Footage chose none; `None` when it draws as it reads.
+/// The tone mapping a video source with `transfer` takes in an SDR project
+/// when Interpret Footage chose none; `None` when it draws as it reads.
 pub fn default_tone_mapping(transfer: Transfer) -> Option<u32> {
     match transfer {
-        Transfer::Pq
-        | Transfer::Hlg
-        | Transfer::SLog3
-        | Transfer::VLog
-        | Transfer::LogC3
-        | Transfer::LogC4 => Some(DEFAULT_TONE_MAPPING),
+        Transfer::Pq | Transfer::Hlg => Some(REFERENCE_TONE_MAPPING),
+        Transfer::SLog3 | Transfer::VLog | Transfer::LogC3 | Transfer::LogC4 => {
+            Some(DEFAULT_TONE_MAPPING)
+        }
         Transfer::AppleLog => Some(APPLE_LOG_TONE_MAPPING),
         _ => None,
     }
@@ -478,8 +484,9 @@ pub struct ToneMap {
     /// Peak luminance of the HDR content in cd/m² (L_HDR): 1000 for HLG;
     /// for PQ the mastering display's maximum when tagged, else 1000.
     pub peak_nits: f64,
-    /// `pm_color::cst::TONE_MAPPING` index: [`DEFAULT_TONE_MAPPING`]
-    /// (perceptual) unless Interpret Footage chose another.
+    /// [`TONE_MAPPING`] index: [`REFERENCE_TONE_MAPPING`] for PQ and HLG
+    /// video, [`DEFAULT_TONE_MAPPING`] (perceptual) for HDR stills and the
+    /// camera logs other than Apple's, unless Interpret Footage chose another.
     pub method: u32,
 }
 
@@ -565,7 +572,7 @@ fn hdr_tone_map(transfer: Transfer, mastering: Option<&MasteringDisplay>) -> Opt
         Transfer::Hlg => Some(ToneMap {
             transfer,
             peak_nits: 1000.0,
-            method: DEFAULT_TONE_MAPPING,
+            method: REFERENCE_TONE_MAPPING,
         }),
         Transfer::Pq => Some(ToneMap {
             transfer,
@@ -573,7 +580,7 @@ fn hdr_tone_map(transfer: Transfer, mastering: Option<&MasteringDisplay>) -> Opt
                 .and_then(|m| m.max_luminance)
                 .filter(|l| l.is_finite() && *l >= 100.0)
                 .map_or(1000.0, |l| l.min(10000.0)),
-            method: DEFAULT_TONE_MAPPING,
+            method: REFERENCE_TONE_MAPPING,
         }),
         camera if pm_color::camera_log::is_log(camera) => Some(ToneMap {
             transfer,
@@ -745,7 +752,16 @@ pub fn resolve_still(
     let transfer = field(transfer.0, transfer.1, interp.transfer);
     StillReading {
         primaries: field(primaries.0, primaries.1, interp.primaries),
-        tone_map: hdr_tone_map(transfer.value, None),
+        // HDR stills keep perceptual: the reference conversion is measured
+        // on video.
+        tone_map: hdr_tone_map(transfer.value, None).map(|t| ToneMap {
+            method: if t.method == REFERENCE_TONE_MAPPING {
+                DEFAULT_TONE_MAPPING
+            } else {
+                t.method
+            },
+            ..t
+        }),
         transfer,
         alpha: field(alpha.0, alpha.1, alpha_over.filter(|_| has_alpha)),
     }
