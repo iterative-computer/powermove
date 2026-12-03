@@ -1183,6 +1183,8 @@
       return held.map((h) => ({ ...h, now: [now(h.range[0]), now(h.range[1])], atNow: now(h.at), quietNow: [maybe(h.quietBefore), maybe(h.quietAfter)] }));
     };
 
+    // The cuts in effect, as one string: what a listening pass listened to.
+    const cutSig = () => (call("get_timeline", { limit: 1, cuts: true }).cuts ?? []).map((c) => `${c.id}@${c.time}`).join(",");
     // The clips that play media, in time order (one asset, or all).
     const playing = (asset) => strips()
       .filter((x) => (x.type === "video" || x.type === "audio") && x.assetId && (!asset || x.assetId === asset) && x.visible !== false && typeof x.sourceIn === "number")
@@ -1298,7 +1300,29 @@
         });
       }
       out.sort((a, b) => a.start - b.start);
-      return { words: out, text: out.map((w) => w.text).join(" "), duration: call("get_timeline", { limit: 1 }).duration ?? 0 };
+      // What the last listening pass heard (pm.review({ listen: true })),
+      // while the cuts are still those it listened to: a word inside a
+      // window it heard that it didn't hear there plays nothing of itself (a
+      // 40 ms "Um" timed onto the tail of "crazy."), so it is left out of the
+      // text, with heard: false (w227).
+      const lastListen = safeStateGet(`__listened:${currentCompId()}`);
+      if (lastListen && lastListen.sig === cutSig()) {
+        const tok = (t) => String(t).toLowerCase().replace(/[^a-z0-9']/g, "");
+        for (const w of out) {
+          const win = lastListen.windows.find((x) => w.start >= x.w[0] + 0.2 && w.end <= x.w[1] - 0.2);
+          if (!win) continue;
+          const said = new Set(win.heard.split(/\s+/).map(tok));
+          // Listening placed it nowhere, or didn't hear a word too short to
+          // be one (under 80 ms); a longer word it missed may be its own miss.
+          if (win.unplaced.includes(w.text) || (!said.has(tok(w.text)) && w.end - w.start < 0.08)) {
+            w.heard = false;
+            w.listened = `listening heard "${win.heard}" here`;
+          }
+        }
+      }
+      const heard = out.filter((w) => w.heard !== false);
+      const unheard = out.filter((w) => w.heard === false);
+      return { words: out, text: heard.map((w) => w.text).join(" "), duration: call("get_timeline", { limit: 1 }).duration ?? 0, ...(unheard.length ? { unheard: unheard.map((w) => ({ index: w.index, text: w.text, start: w.start, why: `not heard when the joins were listened to (${w.listened}): the transcript's time for it holds another word's sound or quiet` })) } : {}) };
     };
     // The nearest quiet either side of a source moment (within 0.75 s).
     const quietNear = (q, t) => {
@@ -2032,6 +2056,11 @@
         joins = read.joins ?? [];
         if (read.listened) {
           listened = read.listened;
+          // Kept for pm.timeline.transcript while these cuts stand.
+          safeStateSet(`__listened:${currentCompId()}`, {
+            sig: cutSig(),
+            windows: (read.joins ?? []).filter((j) => Array.isArray(j.listen?.window)).map((j) => ({ w: j.listen.window, heard: String(j.listen.heard ?? ""), unplaced: j.listen.unplaced ?? [] })),
+          });
           if (typeof listened.ms?.total === "number") took.listen = listened.ms.total;
           // A join that doesn't sound clean, by ear.
           for (const j of joins) {

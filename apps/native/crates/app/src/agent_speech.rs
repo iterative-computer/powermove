@@ -947,6 +947,29 @@ impl AgentSpeech {
                     }
                 }
             }
+            // Between the cut's words and a kept word close beside them, an
+            // edge on sound goes to the lowest point between them (w227: "um
+            // today" cut into "today", whose transcript start is late).
+            let mut dipped = [false; 2];
+            if hold.is_none() {
+                for (side, edge) in [("start", 0), ("end", 1)] {
+                    let limit = named.and_then(|n| if edge == 0 { n.0 } else { n.1 });
+                    if let Some((to, here, low)) = p::onto_dip(&gate, range[edge], edge == 0, limit, keep[edge].as_f64()) {
+                        // A tight join's crossfade goes with its edge (round
+                        // 4: the dip search put it at 17.20, in the "t" of
+                        // "today", 9 dB over the low at 17.17).
+                        if tight_edge[edge]
+                            && let Some(t) = tight.iter_mut().rev().find(|t| t["at"].as_f64().is_some_and(|x| (x - range[edge]).abs() < 1e-6))
+                        {
+                            t["at"] = json!(to);
+                        }
+                        snapped.push(json!({"range":[round(a), round(b)],"edge":side,"from":round(range[edge]),"to":round(to),
+                            "note":format!("{side} moved {:.3} s to the lowest point between the cut's words and the word kept beside them ({low:.1} dBFS; it sat on {here:.1})", (to - range[edge]).abs())}));
+                        range[edge] = to;
+                        dipped[edge] = true;
+                    }
+                }
+            }
             // A join takes a breath whole or leaves it whole, never half.
             let mode = args["notes"][i]["breaths"].as_str().filter(|m| *m == "take" || *m == "keep");
             if hold.is_none()
@@ -959,7 +982,7 @@ impl AgentSpeech {
                     clip.from + k * frame
                 };
                 for edge in [0, 1] {
-                    if tight_edge[edge] {
+                    if tight_edge[edge] || dipped[edge] {
                         continue;
                     }
                     let s = clip.source(range[edge]);

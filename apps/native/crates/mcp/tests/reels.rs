@@ -1763,3 +1763,56 @@ fn a_same_word_join_is_heard_before_it_is_kept() {
     let why = back["t"]["review"][0]["why"].as_str().unwrap();
     assert!(why.contains("didn't sound clean by ear (clipped:is"), "{why}");
 }
+
+/// A dialogue read with a 40 ms "Um" timed onto the tail of "crazy." and
+/// listening that hears the window around the composition's first join
+/// without it.
+struct Listened;
+fn listened_words() -> Value {
+    json!([["which", 1.0, 1.3], ["is", 1.35, 1.5], ["crazy.", 1.55, 2.0], ["Um", 2.02, 2.06], ["anyways,", 2.5, 3.0], ["if", 3.6, 3.7], ["you", 3.75, 3.9], ["want.", 3.95, 4.4], ["So", 5.5, 5.7], ["go.", 5.75, 6.1]])
+}
+impl pm_mcp::services::Speech for Listened {
+    fn transcribe(&self, _: &pm_mcp::services::FrozenProject, args: &Value) -> pm_mcp::Result<Value> {
+        match args["perceive"].as_str() {
+            Some("dialogue") => Ok(json!({"words": listened_words(), "gaps": []})),
+            Some("joins") => Ok(json!({"joins": [{"at": 1.9, "problems": [], "outWords": "crazy. Um", "inWords": "if you want.",
+                "listen": {"verdict": "clean", "window": [0.4, 3.3], "heard": "which is crazy. If you want.", "expected": "which is crazy. Um if you want."}}],
+                "listened": {"joins": 1, "verdicts": {"clean": 1}, "reused": 0}})),
+            _ => Err(pm_mcp::Error::invalid("no transcription in this test")),
+        }
+    }
+    fn captions(&self, _: &pm_mcp::services::FrozenProject, _: &Value, _: u32) -> pm_mcp::Result<Value> {
+        unreachable!()
+    }
+    fn words(&self, _: &pm_mcp::services::FrozenProject, _: Option<&str>, _: &str) -> Option<Vec<(f64, f64)>> {
+        None
+    }
+}
+
+/// w227: the edit's transcript agrees with listening: a 40 ms "Um" the last
+/// listening pass didn't hear at its join is left out of the text (heard:
+/// false, in unheard); before any listening, and once the cuts change, it
+/// reads as the transcript has it.
+#[test]
+fn the_edit_transcript_leaves_out_a_word_listening_did_not_hear() {
+    let f = Fixture::new();
+    f.host.lock().unwrap().speech = Some(Arc::new(Listened));
+    let mut s = f.session();
+    ok(s.call("apply_commands", json!({"commands":[{"type":"set_content","target":"clip","patch":{"embeddedAudio":true}}]})));
+    ok(s.call("finish_session", json!({"commit":true})));
+    let r = f.script(
+        &json!([]),
+        "await pm.timeline.tighten(pm.ids.layer(\"clip\"), { deadAir: false, minPiece: false, listen: false, cuts: [{ from: 4, to: 4, kind: \"filler\", reason: \"anyways\" }] });\n\
+         const before = await pm.timeline.transcript();\n\
+         await pm.review({ listen: true, frames: false, loudness: false });\n\
+         const after = await pm.timeline.transcript();\n\
+         await pm.timeline.rippleDelete({ start: 4.8, end: 5.0, kind: \"pause\", reason: \"air\" });\n\
+         const changed = await pm.timeline.transcript();\n\
+         return { before: before.text, after: after.text, unheard: after.unheard ?? [], um: after.words.find((w) => w.text === \"Um\"), changed: changed.text };",
+    );
+    assert!(r["before"].as_str().unwrap().contains("crazy. Um"), "{r}");
+    assert!(!r["after"].as_str().unwrap().contains("Um"), "{r}");
+    assert_eq!(r["um"]["heard"], false, "{r}");
+    assert_eq!(r["unheard"][0]["text"], "Um", "{r}");
+    assert!(r["changed"].as_str().unwrap().contains("crazy. Um"), "{r}");
+}

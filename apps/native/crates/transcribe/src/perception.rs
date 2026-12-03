@@ -1397,6 +1397,58 @@ pub fn place_edge(clip: &Clip, at: f64, out: bool) -> Placed {
 /// How far past the words a cut names its edge may move (word times are
 /// aligned to the sound, within about this much).
 pub const NAMED_SLACK: f64 = 0.02;
+/// How far over the lowest point between a cut's words and the kept word
+/// beside them an edge may sit before it moves there (dB).
+pub const DIP_GAIN_DB: f64 = 4.;
+/// An edge between the words a cut takes and the kept word beside them,
+/// where they sit close (under 0.4 s apart by their times): when the level
+/// at the edge is [`DIP_GAIN_DB`] or more over the lowest point between
+/// them, the edge goes to that point (w227: "um today" was cut 0.02 s into
+/// "today", whose transcript time starts late, and again on the sounding
+/// tail of "um"). `named` is where the cut's words begin (out edge) or end
+/// (in edge), `kept` where the kept word ends (out) or begins (in),
+/// composition seconds. Returns (where, level at the edge, level there).
+pub fn onto_dip(
+    clip: &Clip,
+    at: f64,
+    out: bool,
+    named: Option<f64>,
+    kept: Option<f64>,
+) -> Option<(f64, f64, f64)> {
+    let (n, k) = (named?, kept?);
+    let (lo, hi) = if out { (k, n) } else { (n, k) };
+    // An edge already on quiet is where it should be.
+    if clip.quiet_at((clip.source)(at)) {
+        return None;
+    }
+    if clip.levels.rms.is_empty() || hi - lo > 0.4 || hi < lo - 1e-6 {
+        return None;
+    }
+    // The peak of each step (a consonant's onset or a word's tail shows in
+    // it where the RMS smooths it away), step by step in the source; the
+    // lowest step's side toward the cut is the place.
+    let peak = |i: usize| db(f64::from(clip.levels.peak.get(i).copied().unwrap_or(0.)));
+    let (lo, hi) = (lo.min(at), hi.max(at));
+    let (s_lo, s_hi) = ((clip.source)(lo).max(0.), (clip.source)(hi).max(0.));
+    let comp = |s: f64| if s_hi > s_lo { lo + (s - s_lo) * (hi - lo) / (s_hi - s_lo) } else { lo };
+    let step = clip.levels.step;
+    let mut best = (at, f64::MAX);
+    let (first, last) = (clip.levels.index(s_lo), clip.levels.index(s_hi));
+    for i in first..=last {
+        let d = peak(i);
+        // The earliest of equal lows for an in edge, the latest for an out
+        // edge: the most of the kept word's approach stays.
+        if d < best.1 - 1e-9 || (out && (d - best.1).abs() <= 1e-9) {
+            // The low step's side toward the cut: all of it stays with the
+            // kept word's approach.
+            let edge = if out { i as f64 + 1. } else { i as f64 };
+            best = (comp((edge * step).clamp(s_lo, s_hi)), d);
+        }
+    }
+    let level = |t: f64| peak(clip.levels.index((clip.source)(t).max(0.)));
+    let here = level(at);
+    (here - best.1 >= DIP_GAIN_DB && (best.0 - at).abs() > step / 4.).then_some((best.0, here, best.1))
+}
 /// `place_edge` for a range that names words: `limit` is where its first
 /// word starts (an out edge never moves later) or its last word ends (an in
 /// edge never moves earlier), composition seconds, so the cut never keeps a

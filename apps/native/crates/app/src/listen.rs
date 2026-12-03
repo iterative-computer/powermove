@@ -30,6 +30,9 @@ const STRETCH: f64 = 0.6;
 const GAP: f64 = 0.6;
 /// Context either side of a word read again from its own recording.
 const CONTEXT: f64 = 0.3;
+/// Verdicts of joins heard in this process, by what was heard (the window's
+/// sound and the words expected in it); the last 512.
+static HEARD: std::sync::Mutex<Vec<(u64, Value)>> = std::sync::Mutex::new(Vec::new());
 
 /// A clip whose words can be expected: its media and timing.
 pub struct Piece<'a> {
@@ -201,21 +204,60 @@ pub fn joins(
         }
     };
     let render_ms = ms(lap);
-    // One job: every window, a little silence between.
+    // A join heard before, with the same sound around it and the same words
+    // expected, keeps its verdict: a later review hears only what changed
+    // (w227: every pass took about 11 s).
+    let keys: Vec<u64> = windows
+        .iter()
+        .zip(&sound)
+        .zip(joins.iter())
+        .map(|((&(a, b), pcm), join)| {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            for x in pcm {
+                x.to_bits().hash(&mut h);
+            }
+            ((join["at"].as_f64().unwrap_or(0.) - a) * 1000.)
+                .round()
+                .to_bits()
+                .hash(&mut h);
+            for w in played.iter().filter(|w| w.said.start < b && w.said.end > a) {
+                w.said.text.hash(&mut h);
+                ((w.said.start - a) * 1000.).round().to_bits().hash(&mut h);
+                ((w.said.kept) * 1000.).round().to_bits().hash(&mut h);
+            }
+            h.finish()
+        })
+        .collect();
+    let cached: Vec<Option<Value>> = {
+        let heard = HEARD.lock().unwrap_or_else(|e| e.into_inner());
+        keys.iter()
+            .map(|k| heard.iter().find(|(x, _)| x == k).map(|(_, v)| v.clone()))
+            .collect()
+    };
+    let reused = cached.iter().filter(|c| c.is_some()).count();
+    // One job: every window not heard before, a little silence between.
     let lap = Instant::now();
     let gap = vec![0f32; (GAP * RATE) as usize];
     let mut batch = vec![];
-    let mut offsets = vec![];
-    for s in &sound {
+    let mut offsets = vec![f64::NAN; sound.len()];
+    for (k, s) in sound.iter().enumerate() {
+        if cached[k].is_some() {
+            continue;
+        }
         batch.extend_from_slice(&gap);
-        offsets.push(batch.len() as f64 / RATE);
+        offsets[k] = batch.len() as f64 / RATE;
         batch.extend_from_slice(s);
     }
     batch.extend_from_slice(&gap);
-    let heard_all = match transcription::hear(batch, Arc::new(AtomicBool::new(false))) {
-        Ok(w) => w,
-        Err(e) => {
-            return json!({"joins": joins.len(), "error": format!("Listening needs the speech model: {e}")});
+    let heard_all = if reused == joins.len() {
+        vec![]
+    } else {
+        match transcription::hear(batch, Arc::new(AtomicBool::new(false))) {
+            Ok(w) => w,
+            Err(e) => {
+                return json!({"joins": joins.len(), "error": format!("Listening needs the speech model: {e}")});
+            }
         }
     };
     let hear_ms = ms(lap);
@@ -224,115 +266,129 @@ pub fn joins(
     let mut counts: HashMap<String, usize> = HashMap::new();
     for (k, join) in joins.iter_mut().enumerate() {
         let (a, b) = windows[k];
-        let at = join["at"].as_f64().unwrap_or(0.) - a;
-        let len = sound[k].len() as f64 / RATE;
-        let mut heard: Vec<Word> = heard_all
-            .iter()
-            .filter(|w| {
-                let mid = (w.start + w.end) / 2. - offsets[k];
-                (-0.05..len + 0.05).contains(&mid)
-            })
-            .map(|w| Word {
-                text: w.text.clone(),
-                start: (w.start - offsets[k]).max(0.),
-                end: (w.end - offsets[k]).min(len),
-                confidence: w.confidence,
-            })
-            .collect();
-        let mut here: Vec<&Played> = played
-            .iter()
-            .filter(|w| w.said.start < b && w.said.end > a)
-            .collect();
-        let mut expected: Vec<Said> = here
-            .iter()
-            .map(|w| Said {
-                start: w.said.start - a,
-                end: w.said.end - a,
-                ..w.said.clone()
-            })
-            .collect();
-        let mut unplaced: Vec<String> = vec![];
-        let mut fits = vec![None; expected.len()];
-        let mut reference: Vec<Option<LetterFit>> = vec![None; expected.len()];
-        if let Some(aligner) = &aligner {
-            let em = aligner.emissions(&sound[k]);
-            align::refine(&em, &mut heard);
-            let texts: Vec<&str> = expected.iter().map(|w| w.text.as_str()).collect();
-            fits = align::letter_fits(&em, &texts);
-            // A word near the cut that scores low is read again in its own
-            // recording, uncut: a speaker's own soft edge is not the cut's.
-            for (i, w) in here.iter().enumerate() {
-                let near =
-                    expected[i].end >= at - l::NEAR_CUT && expected[i].start <= at + l::NEAR_CUT;
-                let weak = if expected[i].kept < l::HALF_KEPT {
-                    l::SOFT
-                } else {
-                    l::LOW
-                };
-                let suspect =
-                    fits[i].is_none_or(|f| f.head < weak || f.tail < weak || f.score < l::GARBLED);
-                if !near || !suspect || fits[i].is_none() {
-                    continue;
-                }
-                let from = (w.source.0 - CONTEXT).max(0.);
-                if let Some(pcm) = crate::dialogue::pcm(&w.path, from, w.source.1 + CONTEXT) {
-                    reference[i] =
-                        align::letter_fits(&aligner.emissions(&pcm), &[w.said.text.as_str()])[0];
-                }
-            }
-            // A word nobody hears that doesn't sound like itself in its own
-            // recording either has the wrong times in the transcript: it
-            // can't be expected here, and forcing it would push its
-            // neighbours.
-            let said = |i: usize| {
-                heard
+        let mut v = match cached[k].clone() {
+            Some(hit) => hit,
+            None => {
+                let at = join["at"].as_f64().unwrap_or(0.) - a;
+                let len = sound[k].len() as f64 / RATE;
+                let mut heard: Vec<Word> = heard_all
                     .iter()
-                    .any(|h| p::token(&h.text) == p::token(&expected[i].text))
-            };
-            let misplaced: Vec<usize> = (0..expected.len())
-                .filter(|&i| reference[i].is_some_and(|r| r.score < l::LOW) && !said(i))
-                .collect();
-            if !misplaced.is_empty() {
-                unplaced = misplaced
-                    .iter()
-                    .map(|&i| expected[i].text.clone())
+                    .filter(|w| {
+                        let mid = (w.start + w.end) / 2. - offsets[k];
+                        (-0.05..len + 0.05).contains(&mid)
+                    })
+                    .map(|w| Word {
+                        text: w.text.clone(),
+                        start: (w.start - offsets[k]).max(0.),
+                        end: (w.end - offsets[k]).min(len),
+                        confidence: w.confidence,
+                    })
                     .collect();
-                for &i in misplaced.iter().rev() {
-                    expected.remove(i);
-                    here.remove(i);
-                    reference.remove(i);
+                let mut here: Vec<&Played> = played
+                    .iter()
+                    .filter(|w| w.said.start < b && w.said.end > a)
+                    .collect();
+                let mut expected: Vec<Said> = here
+                    .iter()
+                    .map(|w| Said {
+                        start: w.said.start - a,
+                        end: w.said.end - a,
+                        ..w.said.clone()
+                    })
+                    .collect();
+                let mut unplaced: Vec<String> = vec![];
+                let mut fits = vec![None; expected.len()];
+                let mut reference: Vec<Option<LetterFit>> = vec![None; expected.len()];
+                if let Some(aligner) = &aligner {
+                    let em = aligner.emissions(&sound[k]);
+                    align::refine(&em, &mut heard);
+                    let texts: Vec<&str> = expected.iter().map(|w| w.text.as_str()).collect();
+                    fits = align::letter_fits(&em, &texts);
+                    // A word near the cut that scores low is read again in its own
+                    // recording, uncut: a speaker's own soft edge is not the cut's.
+                    for (i, w) in here.iter().enumerate() {
+                        let near = expected[i].end >= at - l::NEAR_CUT
+                            && expected[i].start <= at + l::NEAR_CUT;
+                        let weak = if expected[i].kept < l::HALF_KEPT {
+                            l::SOFT
+                        } else {
+                            l::LOW
+                        };
+                        let suspect = fits[i]
+                            .is_none_or(|f| f.head < weak || f.tail < weak || f.score < l::GARBLED);
+                        if !near || !suspect || fits[i].is_none() {
+                            continue;
+                        }
+                        let from = (w.source.0 - CONTEXT).max(0.);
+                        if let Some(pcm) = crate::dialogue::pcm(&w.path, from, w.source.1 + CONTEXT)
+                        {
+                            reference[i] = align::letter_fits(
+                                &aligner.emissions(&pcm),
+                                &[w.said.text.as_str()],
+                            )[0];
+                        }
+                    }
+                    // A word nobody hears that doesn't sound like itself in its own
+                    // recording either has the wrong times in the transcript: it
+                    // can't be expected here, and forcing it would push its
+                    // neighbours.
+                    let said = |i: usize| {
+                        heard
+                            .iter()
+                            .any(|h| p::token(&h.text) == p::token(&expected[i].text))
+                    };
+                    let misplaced: Vec<usize> = (0..expected.len())
+                        .filter(|&i| reference[i].is_some_and(|r| r.score < l::LOW) && !said(i))
+                        .collect();
+                    if !misplaced.is_empty() {
+                        unplaced = misplaced
+                            .iter()
+                            .map(|&i| expected[i].text.clone())
+                            .collect();
+                        for &i in misplaced.iter().rev() {
+                            expected.remove(i);
+                            here.remove(i);
+                            reference.remove(i);
+                        }
+                        let texts: Vec<&str> = expected.iter().map(|w| w.text.as_str()).collect();
+                        fits = align::letter_fits(&em, &texts);
+                    }
                 }
-                let texts: Vec<&str> = expected.iter().map(|w| w.text.as_str()).collect();
-                fits = align::letter_fits(&em, &texts);
+                let audio = &join["audio"];
+                let breaths: Vec<(f64, f64)> = audio["breaths"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|x| x["touchesCut"] == true)
+                    .filter_map(|x| Some((at + x["start"].as_f64()?, at + x["end"].as_f64()?)))
+                    .collect();
+                let clicks: Vec<f64> = audio["clicks"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|x| Some(at + x["at"].as_f64()?))
+                    .collect();
+                let mut v = l::verdict(&l::Join {
+                    at,
+                    expected: &expected,
+                    heard: &heard,
+                    fits: &fits,
+                    reference: &reference,
+                    breaths: &breaths,
+                    clicks: &clicks,
+                });
+                if !unplaced.is_empty() {
+                    v["unplaced"] = json!(unplaced);
+                }
+                let mut heard = HEARD.lock().unwrap_or_else(|e| e.into_inner());
+                if heard.len() >= 512 {
+                    heard.remove(0);
+                }
+                heard.push((keys[k], v.clone()));
+                v
             }
-        }
-        let audio = &join["audio"];
-        let breaths: Vec<(f64, f64)> = audio["breaths"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|x| x["touchesCut"] == true)
-            .filter_map(|x| Some((at + x["start"].as_f64()?, at + x["end"].as_f64()?)))
-            .collect();
-        let clicks: Vec<f64> = audio["clicks"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|x| Some(at + x["at"].as_f64()?))
-            .collect();
-        let mut v = l::verdict(&l::Join {
-            at,
-            expected: &expected,
-            heard: &heard,
-            fits: &fits,
-            reference: &reference,
-            breaths: &breaths,
-            clicks: &clicks,
-        });
+        };
         v["window"] = json!([r2(a), r2(b)]);
-        if !unplaced.is_empty() {
-            v["unplaced"] = json!(unplaced);
-        }
         let verdict = v["verdict"].as_str().unwrap_or("clean").to_owned();
         *counts
             .entry(verdict.split(':').next().unwrap_or("clean").to_owned())
@@ -363,6 +419,7 @@ pub fn joins(
         "joins": joins.len(),
         "verdicts": counts,
         "aligned": aligner.is_some(),
+        "reused": reused,
         "ms": {"render": render_ms, "hear": hear_ms, "align": ms(lap), "total": ms(started)},
     })
 }

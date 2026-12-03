@@ -729,8 +729,8 @@ interface Cut { id: CutId; kind: CutKind; reason: string; words: string; check: 
 /** A composition-time range rippleDelete removes, described like any cut. */
 interface RippleRange { start: Seconds; end: Seconds; kind?: CutKind; reason: string; words?: string; check?: "unsure" | "creative" }
 /** One word the edit plays: composition times, the dialogue read's word index, source seconds and the clip playing it. */
-interface EditWord { text: string; start: Seconds; end: Seconds; index: number; source: [Seconds, Seconds]; clip: LayerId; asset: MediaId }
-interface EditTranscript { words: EditWord[]; text: string; duration: Seconds }
+interface EditWord { text: string; start: Seconds; end: Seconds; index: number; source: [Seconds, Seconds]; clip: LayerId; asset: MediaId ; /** false: listening didn't hear it (see unheard) */ heard?: false }
+interface EditTranscript { words: EditWord[]; /** the words that sound, in order (a word with heard: false is left out) */ text: string; duration: Seconds; /** words the last pm.review({ listen: true }) didn't hear at their join (while the same cuts stand): they play nothing of themselves */ unheard?: { index: number; text: string; start: Seconds; why: string }[] }
 interface CutPart { kind: CutKind; reason: string; words: string; check?: "unsure" | "creative" | null }
 /** A cut by transcript word index (inclusive), with a kind, a one-line reason and the air to `leave` at the join (default by sentence). */
 interface WordCut { from: number; to: number; kind?: Exclude<CutKind, "pause">; reason?: string; leave?: Seconds; check?: "unsure" | "creative"; exact?: boolean }

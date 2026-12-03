@@ -948,3 +948,59 @@ fn restart_groups_say_which_joins_can_go_on_the_same_word_and_overlaps_merge() {
     assert_eq!(first.deliveries, [0, 1]);
     assert!(first.capable && first.runs_together, "{first:?}");
 }
+
+/// w227 "um today": "um" sounds to 1.55 s and "today" from 1.62 s, but the
+/// transcript has "um" end at 1.50 and "today" start at 1.70. An in edge
+/// left 0.05 s before the timed "today" (1.65, in its sound) or one on the
+/// tail of "um" (1.53) goes to the lowest point between them; one already
+/// there stays, and so does an edge with real air around it.
+#[test]
+fn an_edge_between_close_words_goes_to_the_lowest_point_between_them() {
+    let pcm = sound(3., &[(1.0, 1.55, "voice"), (1.62, 2.0, "voice")]);
+    let (levels, _, quiet) = read(&pcm);
+    let words = [w("um", 1.0, 1.5), w("today", 1.7, 2.0)];
+    let same = |t: f64| t;
+    let c = clip(&words, &levels, &quiet, &same);
+    for at in [1.65, 1.53] {
+        let (to, here, low) = onto_dip(&c, at, false, Some(1.5), Some(1.7)).unwrap_or_else(|| panic!("{at} stays"));
+        assert!(to > 1.55 && to < 1.62, "{at} → {to}");
+        assert!(here - low >= DIP_GAIN_DB, "{here} {low}");
+    }
+    assert!(onto_dip(&c, 1.58, false, Some(1.5), Some(1.7)).is_none());
+    // Out edge, mirrored: "today" kept before a cut "um".
+    let pcm = sound(3., &[(1.0, 1.4, "voice"), (1.47, 2.0, "voice")]);
+    let (levels, _, quiet) = read(&pcm);
+    let words = [w("today", 1.0, 1.35), w("um", 1.52, 2.0)];
+    let c = clip(&words, &levels, &quiet, &same);
+    let (to, _, _) = onto_dip(&c, 1.49, true, Some(1.52), Some(1.35)).expect("moves");
+    assert!(to > 1.4 && to < 1.47, "{to}");
+    // Words 0.6 s apart: their air is the speaker's, not a dip to find.
+    assert!(onto_dip(&c, 1.49, true, Some(1.95), Some(1.35)).is_none());
+}
+
+/// The IMG_6254 "um → today" join as round 4 measured it (peak dBFS per
+/// 20 ms): "um" fading to −16 by 17.12, −31 at 17.18–17.20, the "t" of
+/// "today" at −25 from 17.20, voiced from 17.24. The transcript has "um" to
+/// 17.12 and "today" from 17.18; tighten's in edge at 17.20 sat on the "t"
+/// (listening: clipped:today). It goes into the low before it.
+#[test]
+fn the_um_today_in_edge_goes_before_the_t() {
+    let n = (18.0 * RATE) as usize;
+    let env = |t: f64| -> f64 {
+        let at = [(16.88, -60.), (16.9, -12.), (17.08, -15.), (17.12, -16.), (17.14, -20.), (17.16, -25.), (17.18, -31.), (17.2, -25.), (17.22, -31.), (17.24, -20.), (17.28, -8.), (17.4, -8.), (17.42, -60.)];
+        let i = at.iter().rposition(|(x, _)| *x <= t).unwrap_or(0);
+        if t < at[0].0 { -70. } else { at[i].1 }
+    };
+    let pcm: Vec<f32> = (0..n)
+        .map(|k| {
+            let t = k as f64 / RATE;
+            (10f64.powf(env(t) / 20.) * (t * 2. * std::f64::consts::PI * 180.).sin()) as f32
+        })
+        .collect();
+    let (levels, _, quiet) = read(&pcm);
+    let words = [w("um", 16.9, 17.12), w("today", 17.18, 17.34)];
+    let same = |t: f64| t;
+    let c = clip(&words, &levels, &quiet, &same);
+    let (to, _, _) = onto_dip(&c, 17.2, false, Some(17.12), Some(17.18)).expect("the edge on the t moves");
+    assert!(to >= 17.16 && to < 17.2, "{to}");
+}

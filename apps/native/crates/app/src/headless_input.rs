@@ -8,6 +8,7 @@
 //! recovery. Here a signal closes the input, and the host takes the path it
 //! takes at end-of-file: clients rolled back, exports drained, projects closed.
 use std::io::Read;
+use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::mpsc;
 use std::time::Duration;
 
@@ -17,37 +18,57 @@ static STOP: std::sync::OnceLock<mpsc::SyncSender<Option<Vec<u8>>>> = std::sync:
 /// holding the host, or an export, can outlast the signal's sender).
 const CLOSE_LIMIT: Duration = Duration::from_secs(15);
 
-/// Call first in `main`, before any thread exists: every thread inherits the
-/// signals blocked, and one waits for them. A process that never takes
+/// Call first in `main`: TERM, INT and HUP go to one thread, which logs who
+/// sent them and closes the input. A process that never takes
 /// [`stdin`] (a client proxy) still ends at once, as before.
 pub fn route_signals() {
     crate::platform::ignore_user_signals();
-    // SAFETY: plain signal-set calls on a local set, before other threads.
-    let set = unsafe {
-        let mut set: libc::sigset_t = std::mem::zeroed();
-        libc::sigemptyset(&mut set);
+    // A handler that notes the signal and who sent it (`si_pid`, w227: an
+    // eval host got TERM mid-run and nothing said from where) and wakes the
+    // thread below through a pipe; everything else happens on that thread.
+    let mut fds = [0 as libc::c_int; 2];
+    // SAFETY: a plain pipe; the handler below only writes one byte to it.
+    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+        return;
+    }
+    WAKE.store(fds[1], Ordering::SeqCst);
+    // SAFETY: installs an async-signal-safe handler (atomics and write(2)).
+    unsafe {
+        let mut action: libc::sigaction = std::mem::zeroed();
+        action.sa_sigaction = on_signal as usize;
+        action.sa_flags = libc::SA_SIGINFO | libc::SA_RESTART;
+        libc::sigemptyset(&mut action.sa_mask);
         for signal in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
-            libc::sigaddset(&mut set, signal);
+            libc::sigaction(signal, &action, std::ptr::null_mut());
         }
-        libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
-        set
-    };
+    }
+    let read = fds[0];
     let _ = std::thread::Builder::new()
         .name("pm-host-signals".into())
         .spawn(move || {
             let mut heard = false;
             loop {
-                let mut signal = 0;
-                // SAFETY: waits on the blocked set built above.
-                if unsafe { libc::sigwait(&set, &mut signal) } != 0 {
+                let mut byte = 0u8;
+                // SAFETY: reads one byte from the pipe made above.
+                let n = unsafe { libc::read(read, (&raw mut byte).cast(), 1) };
+                if n != 1 {
                     continue;
                 }
+                let signal = SIGNAL.load(Ordering::SeqCst);
+                let sender = SENDER.load(Ordering::SeqCst);
                 // A second signal, or nothing to close: end now.
                 let Some(stop) = STOP.get().filter(|_| !heard) else {
+                    eprintln!(
+                        "Powermove host: signal {signal} from {}; ending now",
+                        who(sender)
+                    );
                     crate::quit_limit::stop_jobs_and_exit(0);
                 };
                 heard = true;
-                eprintln!("Powermove host: signal {signal}, closing its projects");
+                eprintln!(
+                    "Powermove host: signal {signal} from {}, closing its projects",
+                    who(sender)
+                );
                 let _ = stop.try_send(None);
                 std::thread::spawn(|| {
                     std::thread::sleep(CLOSE_LIMIT);
@@ -56,6 +77,48 @@ pub fn route_signals() {
                 });
             }
         });
+}
+static WAKE: AtomicI32 = AtomicI32::new(-1);
+static SIGNAL: AtomicI32 = AtomicI32::new(0);
+static SENDER: AtomicI32 = AtomicI32::new(0);
+extern "C" fn on_signal(signal: libc::c_int, info: *mut libc::siginfo_t, _: *mut libc::c_void) {
+    // SAFETY: the kernel passes a valid siginfo for an SA_SIGINFO handler.
+    let pid = if info.is_null() {
+        0
+    } else {
+        unsafe { (*info).si_pid }
+    };
+    SIGNAL.store(signal, Ordering::SeqCst);
+    SENDER.store(pid, Ordering::SeqCst);
+    let byte = 1u8;
+    // SAFETY: write(2) is async-signal-safe; the pipe outlives the process.
+    unsafe { libc::write(WAKE.load(Ordering::SeqCst), (&raw const byte).cast(), 1) };
+}
+/// "pid 123 (/path/of/it, parent 45)" for a signal's sender, as far as it
+/// can still be read.
+fn who(pid: libc::c_int) -> String {
+    if pid <= 0 {
+        return "an unknown sender (the kernel or a terminal)".into();
+    }
+    let mut path = [0u8; 4096];
+    // SAFETY: proc_pidpath writes at most the buffer's length.
+    let n = unsafe { libc::proc_pidpath(pid, path.as_mut_ptr().cast(), path.len() as u32) };
+    let name = if n > 0 {
+        String::from_utf8_lossy(&path[..n as usize]).into_owned()
+    } else {
+        "gone".into()
+    };
+    // SAFETY: a plain struct out-parameter for proc_pidinfo.
+    let parent = unsafe {
+        let mut info: libc::proc_bsdinfo = std::mem::zeroed();
+        let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+        (libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 0, (&raw mut info).cast(), size) == size)
+            .then_some(info.pbi_ppid)
+    };
+    match parent {
+        Some(ppid) => format!("pid {pid} ({name}, parent {ppid})"),
+        None => format!("pid {pid} ({name})"),
+    }
 }
 
 /// The host's stdin. It reads as end-of-file once stdin ends or a signal
