@@ -868,22 +868,23 @@
         const mid = (c.start + c.end) / 2;
         const piece = pf.find((p) => p.from <= mid + 1e-3 && p.end > mid - 1e-3);
         // In a mostly clear lower band (set.lowerOnly, w247) only a face
-        // moves a cue, and only within the safe zone's lower half (never
-        // over the head).
+        // moves a cue; a cue in the lower half moves within it when it can
+        // (never over the head unless the whole lower half is taken).
         const keep = piece ? (set.lowerOnly ? piece.faces : [...piece.insets, ...piece.faces]) : [];
         // Only a face or inset the band runs into, not one it sits just under.
         if (!keep.length || !bandHits(bandRect(st, W, H), keep, H, 0.01)) continue;
         // Never onto a face (w245: a cue moved onto the speaker's mouth): the
         // faces of every piece playing within half a second of it count too.
         const faces = pf.filter((p) => p.from < c.end + 0.5 && p.end > c.start - 0.5).flatMap((p) => p.faces);
-        const clearAt = [];
+        let clearAt = [];
         for (let k = 1; k <= 80; k++) {
           for (const s of [1, -1]) {
             const r = bandRect(st, W, H, s * k * H * 0.01);
-            if (set.lowerOnly && (r.y0 + r.y1) / 2 < (lo + hi) / 2) continue;
             if (r.y0 >= lo - 1 && r.y1 <= hi + 1 && !bandHits(r, [...keep, ...faces], H)) clearAt.push(Math.round(s * k * H * 0.01));
           }
         }
+        const low = (dy) => { const r = bandRect(st, W, H, dy); return (r.y0 + r.y1) / 2 >= (lo + hi) / 2; };
+        if (low(0) && clearAt.some(low)) clearAt = clearAt.filter(low);
         if (!clearAt.length) over.push({ cue: c.id, at: Number(c.start.toFixed(3)), text: c.text });
         else moved.push({ cue: c.id, start: c.start, end: c.end, by: clearAt[0], clearAt: new Set(clearAt), text: c.text });
       }
@@ -2702,15 +2703,23 @@
         let l;
         try { l = await settled("transcribe_media", { assetId: h.mediaId, perceive: "locate", word: k }); } catch { continue; }
         const n = l?.[side];
-        const b = n?.joined ? n.boundary ?? n.spectral : null;
-        if (!b || typeof b.at !== "number") continue;
+        // Apart with no quiet between (a noisy room's gap): the middle of
+        // the gap first, then where its spectrum turns.
+        const gap = !n?.joined && Array.isArray(n?.gap) ? { at: (n.gap[0] + n.gap[1]) / 2, by: "gap", strength: Number((n.gap[1] - n.gap[0]).toFixed(3)) } : null;
+        if (!n?.joined && !gap) continue;
+        // The change of sound first (a dip, a hiss), then the strongest
+        // turns of the spectrum (w247: the strongest can sit inside the
+        // filler's last consonant; listening says which one keeps it out).
+        const cands = [gap, n.boundary, ...(Array.isArray(n.turns) ? n.turns : [n.spectral])].filter((b) => b && typeof b.at === "number");
         const end = side === "after";
-        const src = end ? [h.source[0], b.at] : [b.at, h.source[1]];
-        if (!(src[1] - src[0] > 0.05)) continue;
-        const how = b.by === "spectrum" ? `the spectrum turns (${b.strength} dB)` : b.by === "dip" ? `a ${b.strength} dB dip` : "the voice turns into a hiss";
-        out.push({ take: `"${h.text}" only, keeping "${n.word}": cut where ${how} between them (${r3(b.at)} s), crossfaded ${Math.round(RUN_IN_FADE * 1000)} ms, kept only if both ears hear "${n.word}" whole`,
-          source: src.map(r3), fade: RUN_IN_FADE, fadeEdge: end ? "end" : "start", keeps: n.word, twoEars: true, boundary: { at: r3(b.at), by: b.by, strength: b.strength },
-          asset: h.mediaId, kind: h.kind ?? "filler", reason: h.reason ?? "filler said in one breath with the next word", words: h.text, held: h.id, composition: h.composition });
+        for (const b of cands.filter((x, k) => cands.findIndex((y) => Math.abs(y.at - x.at) < 0.01) === k)) {
+          const src = end ? [h.source[0], b.at] : [b.at, h.source[1]];
+          if (!(src[1] - src[0] > 0.05)) continue;
+          const how = b.by === "gap" ? `the middle of the ${b.strength} s with no quiet` : b.by === "spectrum" ? `the spectrum turns (${b.strength} dB)` : b.by === "dip" ? `a ${b.strength} dB dip` : "the voice turns into a hiss";
+          out.push({ take: `"${h.text}" only, keeping "${n.word}": cut where ${how} between them (${r3(b.at)} s), crossfaded ${Math.round(RUN_IN_FADE * 1000)} ms, kept only if both ears hear "${n.word}" whole`,
+            source: src.map(r3), fade: RUN_IN_FADE, fadeEdge: end ? "end" : "start", keeps: n.word, twoEars: true, boundary: { at: r3(b.at), by: b.by, strength: b.strength },
+            asset: h.mediaId, kind: h.kind ?? "filler", reason: h.reason ?? "filler said in one breath with the next word", words: h.text, held: h.id, composition: h.composition });
+        }
       }
       return out;
     };

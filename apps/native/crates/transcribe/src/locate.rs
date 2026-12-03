@@ -582,9 +582,18 @@ pub const SPECTRAL_MIN_DB: f64 = 3.;
 /// level left out (the room's noise moves it). None when no point changes
 /// by [`SPECTRAL_MIN_DB`]. `pcm` starts at second 0.
 pub fn spectral_boundary(pcm: &[f32], rate: f64, lo: f64, hi: f64) -> Option<Boundary> {
+    spectral_turns(pcm, rate, lo, hi, 1).into_iter().next()
+}
+/// The places between `lo` and `hi` s where the spectrum's shape turns, as
+/// [`spectral_boundary`] reads them: up to `n` turns of at least
+/// [`SPECTRAL_MIN_DB`], at least [`TURN_APART`] s apart, strongest first
+/// (w247: in "Like I'm" the strongest turn was into the /k/ of "like", so a
+/// cut there left the /k/ playing; the turn out of it, into "I'm", was the
+/// next strongest).
+pub fn spectral_turns(pcm: &[f32], rate: f64, lo: f64, hi: f64, n: usize) -> Vec<Boundary> {
     let fr = frames(pcm, rate, lo - 0.035, hi + 0.035);
     if fr.len() < 6 {
-        return None;
+        return vec![];
     }
     let mean = |s: &[Frame]| {
         let mut m = [0f32; BANDS];
@@ -595,19 +604,27 @@ pub fn spectral_boundary(pcm: &[f32], rate: f64, lo: f64, hi: f64) -> Option<Bou
         }
         m
     };
-    let mut best: Option<Boundary> = None;
+    let mut all: Vec<Boundary> = vec![];
     for k in 3..=fr.len() - 3 {
         let t = (fr[k - 1].t + fr[k].t) / 2.;
         if t < lo - 1e-9 || t > hi + 1e-9 {
             continue;
         }
         let d = distance(&mean(&fr[k - 3..k]), &mean(&fr[k..k + 3]));
-        if best.as_ref().is_none_or(|b| d > b.strength) {
-            best = Some(Boundary { at: r3(t), by: "spectrum", strength: r2(d) });
+        all.push(Boundary { at: r3(t), by: "spectrum", strength: r2(d) });
+    }
+    all.retain(|b| b.strength >= SPECTRAL_MIN_DB);
+    all.sort_by(|a, b| b.strength.total_cmp(&a.strength));
+    let mut out: Vec<Boundary> = vec![];
+    for b in all {
+        if out.len() < n && out.iter().all(|o| (o.at - b.at).abs() >= TURN_APART) {
+            out.push(b);
         }
     }
-    best.filter(|b| b.strength >= SPECTRAL_MIN_DB)
+    out
 }
+/// Turns closer than this (s) are one.
+pub const TURN_APART: f64 = 0.03;
 
 #[cfg(test)]
 mod tests {
@@ -719,6 +736,16 @@ mod tests {
         hiss(&mut flat, 0., 1.2, 0.03);
         voice(&mut flat, 0.2, 0.8, 120., UH, UH, 0.2);
         assert_eq!(spectral_boundary(&flat, RATE, 0.4, 0.6), None);
+        // A third vowel 0.1 s on: two turns, apart, the vowel change each.
+        let mut three = room(1.2);
+        hiss(&mut three, 0., 1.2, 0.03);
+        voice(&mut three, 0.2, 0.505, 120., AH, AH, 0.2);
+        voice(&mut three, 0.495, 0.605, 120., EE, EE, 0.2);
+        voice(&mut three, 0.595, 0.9, 120., UH, UH, 0.2);
+        let turns = spectral_turns(&three, RATE, 0.4, 0.7, 3);
+        assert!(turns.len() >= 2, "{turns:?}");
+        assert!(turns.iter().any(|t| (t.at - 0.5).abs() <= 0.02) && turns.iter().any(|t| (t.at - 0.6).abs() <= 0.02), "{turns:?}");
+        assert!(turns.windows(2).all(|w| w[0].strength >= w[1].strength && (w[0].at - w[1].at).abs() >= TURN_APART), "{turns:?}");
     }
     #[test]
     fn a_hesitation_written_as_a_word_is_heard_as_a_filler() {

@@ -616,18 +616,30 @@ impl AgentSpeech {
         for (side, other) in [("before", i.checked_sub(1)), ("after", Some(i + 1))] {
             let Some(o) = other.and_then(|k| words.get(k)) else { continue };
             let (x, y) = if side == "before" { (o.end, l.start + a) } else { (l.end + a, o.start) };
-            out[side] = if quiet_between(x - 0.01, y + 0.01) || y - x > 0.08 {
+            out[side] = if quiet_between(x - 0.01, y + 0.01) {
                 json!({"word": o.text.trim(), "joined": false})
+            } else if y - x > 0.08 {
+                // Apart, but no quiet between them (a noisy room, w247): the
+                // gap and where the spectrum turns in it, for a cut there
+                // that listening must pass.
+                let turns: Vec<Value> = loc::spectral_turns(&pcm, 16_000., x - a, y - a, 3)
+                    .into_iter()
+                    .map(|b| json!({"at": r3(b.at + a), "by": b.by, "strength": b.strength}))
+                    .collect();
+                json!({"word": o.text.trim(), "joined": false, "gap": [r3(x), r3(y)], "turns": turns,
+                    "note": "apart but with no quiet between them: gap is the sound between them, turns where its spectrum turns"})
             } else {
                 // Over a noisy room there may be no dip and no hiss (w247:
                 // "uh, most", "Like I'm" over street noise): where the
                 // spectrum turns most between them, for a crossfaded cut
                 // listening must pass.
                 let (lo, hi) = (x.min(y) - 0.08, x.max(y) + 0.08);
-                let spectral = loc::spectral_boundary(&pcm, 16_000., lo - a, hi - a)
-                    .map(|b| json!({"at": r3(b.at + a), "by": b.by, "strength": b.strength}));
-                json!({"word": o.text.trim(), "joined": true, "boundary": edge((x + y) / 2.), "spectral": spectral,
-                    "note": "said in one breath: boundary is where the sound changes between them (a dip, or voicing into a hiss), null when it runs straight through; spectral is where the spectrum's shape turns most between them (over room noise too), null when it never turns"})
+                let turns: Vec<Value> = loc::spectral_turns(&pcm, 16_000., lo - a, hi - a, 3)
+                    .into_iter()
+                    .map(|b| json!({"at": r3(b.at + a), "by": b.by, "strength": b.strength}))
+                    .collect();
+                json!({"word": o.text.trim(), "joined": true, "boundary": edge((x + y) / 2.), "spectral": turns.first(), "turns": turns,
+                    "note": "said in one breath: boundary is where the sound changes between them (a dip, or voicing into a hiss), null when it runs straight through; spectral is where the spectrum's shape turns most between them (over room noise too), null when it never turns; turns are the strongest few such turns, strongest first"})
             };
         }
         Ok(out)
