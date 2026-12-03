@@ -792,7 +792,8 @@
       for (let k = 0; k < todo.length; k += 6) {
         await Promise.all(todo.slice(k, k + 6).map(async (x) => {
           const a = x.sourceIn, b = typeof x.sourceOut === "number" ? x.sourceOut : x.sourceIn + x.duration * (x.speed ?? 1);
-          const r = await parallel("sample_media_frames", { assetId: x.assetId, start: a, end: b, count, insets: true }).catch(() => null);
+          const r = await parallel("sample_media_frames", { assetId: x.assetId, start: a, end: b, count, insets: true })
+            .catch(() => (count > 1 ? parallel("sample_media_frames", { assetId: x.assetId, start: a, end: b, count: 1, insets: true }).catch(() => null) : null));
           const old = pieceOf(cache, x);
           if (old) cache.splice(cache.indexOf(old), 1);
           cache.push({ asset: x.assetId, src: [r3(a), r3(b)], n: count, faces: (r?.faces ?? []).map(rect), insets: (r?.insets ?? []).map(rect) });

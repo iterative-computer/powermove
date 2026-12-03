@@ -2116,11 +2116,12 @@ fn restart_talk() -> Value {
 struct RestartEar {
     held: Vec<&'static str>,
     verdicts: Mutex<Vec<&'static str>>,
+    retakes: Value,
 }
 impl pm_mcp::services::Speech for RestartEar {
     fn transcribe(&self, _: &pm_mcp::services::FrozenProject, args: &Value) -> pm_mcp::Result<Value> {
         match args["perceive"].as_str() {
-            Some("dialogue") => Ok(json!({"words": restart_talk(), "gaps": []})),
+            Some("dialogue") => Ok(json!({"words": restart_talk(), "gaps": [], "retakes": self.retakes})),
             Some("joins") => {
                 let mut q = self.verdicts.lock().unwrap();
                 let joins: Vec<Value> = args["at"].as_array().into_iter().flatten().map(|t| {
@@ -2181,7 +2182,7 @@ impl pm_mcp::services::Speech for RestartEar {
 }
 fn restart_run(held: Vec<&'static str>, verdicts: Vec<&'static str>, body: &str) -> Value {
     let f = Fixture::new();
-    f.host.lock().unwrap().speech = Some(Arc::new(RestartEar { held, verdicts: Mutex::new(verdicts) }));
+    f.host.lock().unwrap().speech = Some(Arc::new(RestartEar { held, verdicts: Mutex::new(verdicts), retakes: json!([]) }));
     f.script(&json!([]), &format!("{body}\nreturn {{ t, cuts: await pm.cuts.list(), duration: (await pm.compositions.list())[0].duration }};"))
 }
 
@@ -3281,11 +3282,15 @@ fn understand_is_compact_unless_asked_in_full() {
         &json!([]),
         "const [u] = await pm.media.understand(pm.ids.media(\"a\"));\n\
          const [full] = await pm.media.understand(pm.ids.media(\"a\"), { full: true });\n\
-         return { words: u.transcript!.words.length, seg: u.transcript!.segments[0].words ?? null, full: full.transcript!.segments[0].words?.length ?? null };",
+         return { compact: u.compact, seg: u.transcript!.segments![0], words: full.transcript!.words.length, full: full.transcript!.segments[0].words?.length ?? null, size: JSON.stringify(u).length };",
     );
+    // w245: compact by default (the transcript as lines, the read as its
+    // restarts and fillers with counts), everything with full: true.
+    assert!(r["compact"].is_string(), "{r}");
+    assert!(r["seg"].is_array() && r["seg"][2].is_string(), "{r}");
     assert_eq!(r["words"], 18, "{r}");
-    assert_eq!(r["seg"], Value::Null, "{r}");
     assert_eq!(r["full"], 18, "{r}");
+    assert!(num(&r["size"]) < 16000., "{r}");
 }
 
 /// A gate that holds every range over `over` (composition seconds) and cuts
@@ -3850,4 +3855,149 @@ fn a_voice_step_at_one_join_is_eased_there() {
     assert!((first.last().unwrap() - 1.365).abs() < 0.01 && (first[0] - 1.).abs() < 1e-6, "{r}");
     assert!((second[0] - 0.733).abs() < 0.01 && (second.last().unwrap() - 1.).abs() < 1e-6, "{r}");
     assert!(r["summary"].as_str().unwrap().contains("voice step"), "{r}");
+}
+
+
+/// w245: reels.make cuts the read's restarts that no cut names (the first
+/// "That" of "That that"), says so in `restarts`, and returns compact by
+/// default; a low-confidence repeat stays, and `restarts: false` cuts none.
+#[test]
+fn a_reel_cuts_the_reads_restarts_no_cut_names() {
+    let f = Fixture::new();
+    f.host.lock().unwrap().speech = Some(Arc::new(RestartEar { held: vec![], verdicts: Mutex::new(vec![]), retakes: json!([
+        {"kind": "repeat", "phrase": "That", "confidence": "high", "deliveries": [{"fromWord": 6, "toWord": 6, "start": 4.5, "end": 4.7, "text": "That"}, {"fromWord": 7, "toWord": 7, "start": 4.72, "end": 4.9, "text": "that"}]},
+        {"kind": "repeat", "phrase": "you can", "confidence": "low", "deliveries": [{"fromWord": 8, "toWord": 9, "text": "you can"}, {"fromWord": 8, "toWord": 9, "text": "you can"}]}
+    ]) }));
+    let r = f.script(
+        &json!([]),
+        "const reels = await pm.reels.make(pm.ids.media(\"a\"), [{ start: 4.2, end: 6.2, snap: false, name: \"on\" }, { start: 4.2, end: 6.2, snap: false, restarts: false, name: \"off\" }], { fill: false, captions: false, loudness: false, evenSpeakers: false, frames: false });\n\
+         return reels;",
+    );
+    assert_eq!(r[0]["restarts"], json!([{"words": [6, 6], "text": "That", "source": [4.5, 4.7], "kind": "repeat"}]), "{r}");
+    assert!(num(&r[0]["cut"]["cuts"]) >= 1., "{r}");
+    assert!(r[0]["cut"]["ranges"].as_array().unwrap().iter().any(|x| x["kind"] == "retake"), "{r}");
+    assert!(r[1]["restarts"].is_null(), "{r}");
+    assert!(r[1]["cut"]["ranges"].as_array().unwrap().iter().all(|x| x["kind"] != "retake"), "{r}");
+    // Compact by default: each join keeps what an agent acts on.
+    assert!(r[0]["compact"].is_string(), "{r}");
+    for j in r[0]["cut"]["joins"].as_array().unwrap() {
+        assert!(j.get("faceJump").is_none(), "{r}");
+    }
+}
+
+/// A gate that holds every range but an exact one, offering the dip it
+/// measured (4.2 dB under the speech).
+struct HoldsWithDip;
+impl pm_mcp::services::Speech for HoldsWithDip {
+    fn transcribe(&self, _: &pm_mcp::services::FrozenProject, args: &Value) -> pm_mcp::Result<Value> {
+        match args["perceive"].as_str() {
+            Some("joins") => Ok(json!({"joins": args["at"].as_array().into_iter().flatten().map(|t| json!({"at": t, "problems": [], "listen": {"verdict": "clean", "heard": "it is"}})).collect::<Vec<_>>()})),
+            _ => Err(pm_mcp::Error::invalid("no transcription in this test")),
+        }
+    }
+    fn captions(&self, _: &pm_mcp::services::FrozenProject, _: &Value, _: u32) -> pm_mcp::Result<Value> {
+        unreachable!()
+    }
+    fn words(&self, _: &pm_mcp::services::FrozenProject, _: Option<&str>, _: &str) -> Option<Vec<(f64, f64)>> {
+        None
+    }
+    fn gate_cut(&self, _: &pm_mcp::services::FrozenProject, args: &Value) -> Option<Value> {
+        let (mut kept, mut held) = (vec![], vec![]);
+        for (i, r) in args["ranges"].as_array()?.iter().enumerate() {
+            let a = r[0].as_f64()?;
+            if args["exact"] == true || args["notes"][i]["exact"] == true {
+                kept.push(r.clone());
+            } else {
+                held.push(json!({"range": r, "edge": "start", "at": a, "sounding": "“It” and “is” where they run together", "db": -21.0,
+                    "quietBefore": a - 0.3, "quietAfter": null, "dip": {"at": a + 0.01, "db": -31.0, "belowDb": 4.2}, "note": "held for the test"}));
+            }
+        }
+        Some(json!({"ranges": kept, "snapped": [], "held": held}))
+    }
+}
+
+/// w245: a reel settles its own held cut when an option needs no choice of
+/// words (the exact cut at the measured dip), listens to it, and says so;
+/// nothing is left held. settle: false leaves it for the agent.
+#[test]
+fn a_reel_settles_its_own_held_cut_at_the_measured_dip() {
+    let f = Fixture::new();
+    f.host.lock().unwrap().speech = Some(Arc::new(HoldsWithDip));
+    let r = f.script(
+        &talk(),
+        "const reels = await pm.reels.make(pm.ids.media(\"a\"), [{ start: 0.8, end: 7.4, snap: false, cuts: [{ from: 12, to: 12, kind: \"filler\", reason: \"is\" }] }], { fill: false, tighten: { transcript: { words }, deadAir: false }, captions: false, loudness: false, evenSpeakers: false, frames: false });\n\
+         const left = await pm.cuts.held(reels[0].composition);\n\
+         const kept = await pm.reels.make(pm.ids.media(\"a\"), [{ start: 0.8, end: 7.4, snap: false, cuts: [{ from: 12, to: 12, kind: \"filler\", reason: \"is\" }] }], { fill: false, tighten: { transcript: { words }, deadAir: false }, captions: false, loudness: false, evenSpeakers: false, frames: false, settle: false });\n\
+         return { reel: reels[0], left: left.length, kept: kept[0], keptLeft: (await pm.cuts.held(kept[0].composition)).length };",
+    );
+    let settled = r["reel"]["settled"].as_array().unwrap();
+    assert_eq!(settled.len(), 1, "{r}");
+    assert!(settled[0]["take"].as_str().unwrap().contains("lowest point"), "{r}");
+    assert_eq!(settled[0]["heard"], "clean", "{r}");
+    assert_eq!(r["left"], 0, "{r}");
+    assert!(r["reel"]["held"].is_null(), "{r}");
+    assert!(r["kept"]["settled"].is_null(), "{r}");
+    assert_eq!(r["keptLeft"], 1, "{r}");
+}
+
+/// w245: a looser pace asked of a reel is brought to the reels' own, and said.
+#[test]
+fn a_reel_keeps_a_reels_pace() {
+    let f = measured(Heard { voice: talk_tuples().iter().map(|(_, a, b)| (*a, *b, -20.)).collect() });
+    let r = f.script(
+        &talk(),
+        "const reels = await pm.reels.make(pm.ids.media(\"a\"), [{ start: 0.8, end: 7.4, snap: false }], { fill: false, tighten: { transcript: { words }, deadAir: 0.36, minPiece: 1.1 }, captions: false, loudness: false, evenSpeakers: false, frames: false });\n\
+         return reels[0];",
+    );
+    let capped = r["paceCapped"].as_str().unwrap();
+    assert!(capped.contains("deadAir 0.36 → 0.2") && capped.contains("minPiece 1.1 → 0.6"), "{r}");
+}
+
+/// w245: with lock, the band goes to the clear stretch between the faces
+/// of every piece (a low face in one piece, a high one in the other), not
+/// the least-covered band that still crosses one; a band asked onto a face
+/// goes to the nearest clear place and says so.
+#[test]
+fn a_locked_band_sits_clear_of_every_face() {
+    let f = Fixture::new();
+    f.host.lock().unwrap().engine = Some(Arc::new(FaceOverInset));
+    let r = f.script(
+        &talk(),
+        "await pm.timeline.tighten(pm.ids.layer(\"clip\"), { transcript: { words }, deadAir: false, minPiece: false, punchIn: false, audio: false, cuts: [{ from: 6, to: 8, kind: \"retake\", reason: \"retake\" }] });\n\
+         const pieces = await pm.layers.list({ type: \"video\" });\n\
+         const late = pieces.find((p) => p.sourceIn > 4)!;\n\
+         const cap = await pm.captions.add([{ start: 0.6, end: 1.5, text: \"Do you know\" }, { start: late.start + 0.2, end: late.start + 1, text: \"asking people.\" }], { style: \"pop\" });\n\
+         const placed = await pm.captions.place(cap, { lock: true });\n\
+         const asked = await pm.captions.place(cap, { lock: true, band: { y: 0.62 } });\n\
+         return { placed, asked };",
+    );
+    // In composition pixels (the 16:9 picture fits 420–1500 px): the face
+    // 474–636, the inset from 1338.
+    for k in ["placed", "asked"] {
+        let b = &r[k]["band"];
+        let (y0, y1) = (num(&b[0]), num(&b[1]));
+        assert!(y0 >= 636. && y1 <= 1338., "{k} band {y0}–{y1} crosses the face or the inset: {r}");
+        assert_eq!(r[k]["clear"], true, "{r}");
+    }
+    assert!(r["asked"]["askedMoved"].is_string(), "{r}");
+}
+
+/// A face high in the frame and a guest's inset low across the caption column (16:9 footage).
+struct FaceOverInset;
+impl pm_mcp::EngineHook for FaceOverInset {
+    fn capture(&self, _: &pm_mcp::CaptureRequest) -> pm_mcp::Result<Value> {
+        unreachable!()
+    }
+    fn resolve_media(&self, r: &pm_mcp::services::MediaRequest) -> pm_mcp::Result<pm_mcp::media_tools::MediaSource> {
+        PieceFaces.resolve_media(r)
+    }
+    fn probe(&self, r: &pm_mcp::services::MediaRequest, m: &pm_mcp::media_tools::MediaSource) -> pm_mcp::Result<pm_mcp::media_tools::Probe> {
+        PieceFaces.probe(r, m)
+    }
+    fn insets(&self, _: &pm_mcp::media_tools::FrameRequest) -> pm_mcp::Result<Vec<[f64; 4]>> {
+        Ok(vec![[0.55, 0.85, 0.95, 0.98]])
+    }
+    fn faces(&self, _: &pm_mcp::media_tools::FrameRequest) -> pm_mcp::Result<Vec<[f64; 4]>> {
+        Ok(vec![[0.25, 0.05, 0.75, 0.2]])
+    }
 }
