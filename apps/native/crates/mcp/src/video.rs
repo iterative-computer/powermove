@@ -629,7 +629,9 @@ pub fn cut_spans(
                 "Each range needs start < end; got [{a}, {b}]."
             )));
         }
-        if a < from - EPS || b > end + EPS {
+        // Past the clip by under a frame (a range to the media's own end
+        // when the clip ends on a frame) is the clip's edge.
+        if a < from - frame - EPS || b > end + frame + EPS {
             return Err(Error::invalid(format!(
                 "Range [{a}, {b}] is outside the clip, which plays from {from} to {end} s in the composition. Give composition-time ranges inside it."
             )));
