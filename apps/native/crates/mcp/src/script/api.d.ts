@@ -37,9 +37,12 @@ declare namespace pm {
   /** Help on a topic: "overview", "roadmap", a namespace ("effects", "timeline"…), or "effect:<id>". The same text as run_script types. */
   function help(topic?: string): string;
   /** Hand frames back with the script's result so you see them (at most 16 per script; bytes stay host-side behind opaque ids): each comes back as an image, and the result's `shown` names its label and the file it was written to, to open when images don't reach you. A script that fails still shows them. */
-  function show(...frames: readonly FrameHandle[]): void;
+  /** Never fails the script: past 16 images (or a frame not from pm.look/pm.media) the rest are left out, with a `warning` (logged too). */
+  function show(...frames: readonly FrameHandle[]): ShowResult;
   /** Check the edit like an editor before delivery: flash frames, blank or offline spans, jump cuts (same footage, same framing), vertical captions outside the safe zone, cuts inside words (parallel transcription, skips music-only clips), rendered mix loudness (LUFS, true peak, LRA) and clipping, clips past their media; each problem with a frame to look at. Pass `transcript: false` to skip cut-in-word checks; failures are thrown rather than swallowed. */
   function review(options?: ReviewOptions): Promise<Review>;
+  /** A video or audio clip (the same as pm.layers.isClip): `(await pm.layers.list()).filter(pm.isClip)`, or `pm.layers.list({ clips: true })`. */
+  function isClip<L extends Layer>(layer: L): layer is L & ClipLayer;
   /** A line on this call's progress channel while the script runs (the agent's client shows it); `done`/`total` count steps. */
   function progress(message: string, done?: number, total?: number): void;
   /** Not yet built: run a named change set (its own Undo step, with its layers) inside a pass. */
@@ -47,21 +50,25 @@ declare namespace pm {
   /** Not yet built: this message's context pins (playhead, in/out range, selected clips, a point in the viewer). */
   const context: NotYetBuilt<"pm.context(): the pins captured when the person sent the message (w190 phase 3)">;
 
-  /** Small scratchpad (64 KB, 128 keys) for this project and agent run: kept across scripts, sessions and connections; a failed script's changes roll back. */
+  /** Scratchpad for this project and agent run, kept across scripts, sessions and connections (a failed script's changes roll back). Small values share 64 KB and 128 keys; a value over 8 KB (a whole read, a Reel, up to 32 MB) is kept whole by reference and does not count. A set never fails the script: what cannot be kept comes back as `{ ok: false, warning }` (logged too) and the edits stay. */
   namespace state {
     /** What was stored (typed reads too: `pm.state.get<DialogueCompact>(key)`). */
     function get<T = Json>(key: string): T | undefined;
     /** Store any JSON-serialisable value, typed reads included (a DialogueCompact, a Reel); functions and frames are not stored. */
-    function set(key: string, value: unknown): void;
+    function set(key: string, value: unknown): StateSet;
     function remove(key: string): void;
     function keys(): string[];
     function clear(): void;
   }
 
-  /** A script returns at most 16 KB with its logs. A bigger value comes back as an outline (each part's size) with its first page, and is kept until a later one overflows: read it here from the next script, in this session or a later one of the same agent run on this project. Keep what you need small (pm.media.words, pm.state) rather than returning whole reads. */
+  /** A script returns at most 16 KB with its logs. A bigger value comes back as an outline (each part's size) with its first page. Every returned value is kept with its id (`resultId` in the script's result; the run's last 12): read it here from a later script, in this session or a later one of the same agent run on this project. Keep what you need small (pm.media.words, pm.state) rather than returning whole reads. */
   namespace result {
     /** The last oversized returned value, whole: slice it and return only what you need (undefined when none overflowed in this agent run). */
     function last<T = Json>(): T | undefined;
+    /** A kept returned value by its `resultId` (from 1), or counted back from the last (-1 is the last, -2 the one before): two-step slicing across scripts. */
+    function get<T = Json>(id: number): T | undefined;
+    /** The kept results' ids, oldest first. */
+    function ids(): number[];
     /** Page `n` (from 1; about 12 KB each) of the last oversized value: the value itself with its largest list cut to a run of items, so each page stands alone (a dialogue read pages by word, with each page's sentence lines, gaps, fillers and restarts). */
     function page<T = Json>(n?: number): ResultPage<T>;
   }
@@ -511,6 +518,8 @@ declare namespace pm {
 
 // #topic results
 /** One page of an oversized value: `value` is the value with the list named by `part` cut to its `items` (first and last position, of `of`); a dialogue read's page names its first and last word index (`words`). */
+interface StateSet { ok: boolean; /** kept whole beside the state (over 8 KB) */ byReference?: true; bytes?: number; /** why it was not kept (also logged); the script goes on */ warning?: string }
+interface ShowResult { shown: number; /** frames left out (past 16, or not a frame) */ dropped?: number; warning?: string }
 interface ResultPage<T = Json> { page: number; pages: number; part?: string; items?: [number, number]; of?: number; words?: [number, number]; value: T }
 /** A frame to look at: pm.show(frame) hands it back with the script's result. */
 type FrameHandle = { readonly label: string; readonly time: Seconds | null; readonly __kind: "frame" };
@@ -545,7 +554,7 @@ interface ReviewOptions { composition?: CompositionId; frames?: boolean; transcr
 interface Rubric { loudnessLufs?: number; loudnessTolerance?: number; peakDb?: number; flashFrames?: number; jumpCuts?: boolean; captionSafeZone?: boolean }
 /** One problem pm.review found: what, when, which layers, the measured value against its target, and frames to look at. */
 /** sentence-start: a sentence's first word or two play and the edit cuts away or ends; back-reference: the edit opens on "like I said" or the like, pointing at something it doesn't play. */
-interface Finding { kind: "flash-frame" | "blank" | "offline-media" | "past-media" | "hidden-layer" | "cut-in-word" | "heard-join" | "jump-cut" | "caption-safe-zone" | "caption-fit" | "loudness" | "clipping" | "tail" | "sentence-start" | "back-reference" | "other"; message: string; time: Seconds | null; layers: LayerId[]; measured: number | null; target: number | null; frames: FrameHandle[] }
+interface Finding { kind: "flash-frame" | "blank" | "offline-media" | "past-media" | "hidden-layer" | "cut-in-word" | "heard-join" | "jump-cut" | "caption-safe-zone" | "caption-fit" | "loudness" | "clipping" | "tail" | "sentence-start" | "back-reference" | "other"; message: string; time: Seconds | null; /** the same as time (the name tighten and joins use) */ at: Seconds | null; layers: LayerId[]; measured: number | null; target: number | null; frames: FrameHandle[] }
 /** `transport.*` act on this session's private evaluation time only, never the user's playhead or playback. */
 type ScriptCommandId = "transport.play" | "transport.pause" | "transport.seek" | "transport.loop" | "workArea.set" | "precompose.selection" | "composition.new" | "footage.interpret" | "color.importCdlFile" | "color.exportCdlFile";
 /** Options for measuring (and optionally normalizing) the rendered composition audio mix. */
@@ -558,7 +567,7 @@ interface Review {
   composition: CompositionId;
   duration: Seconds;
   findings: Finding[];
-  /** Every join of the composition as heard (with `transcript`): check your own cuts with it. Compact: only those with a problem. */
+  /** Every join of the composition as heard (with `transcript`): check your own cuts with it. Compact: only those with a problem, without their sound measures (audio is null; listen keeps verdict, confidence, heard and expected), so 20 flagged joins fit a script's return. */
   joins: Join[];
   /** The compact form: joins lists only those with a problem, and joinsClean counts the rest. */
   compact?: true; joinsClean?: number; note?: string;
@@ -596,7 +605,7 @@ interface ProjectMemory { [section: string]: Json }
 interface Composition { id: CompositionId; name: string; width: number; height: number; fps: number; duration: Seconds; open: boolean }
 interface CompositionOptions { id?: string; name?: string; width?: number; height?: number; fps?: number; duration?: Seconds; background?: Color }
 interface CompositionPatch { name?: string; width?: number; height?: number; fps?: number; duration?: Seconds; background?: Color; workArea?: [Seconds, Seconds]; audioGain?: number; /** The master limiter's true-peak ceiling in dBTP (−24 to 0), the mix's last stage; null turns it off. */ audioLimit?: number | null; colorDepth?: 8 | 16 | 32; shutter?: number }
-interface LayerFilter { type?: LayerType | readonly LayerType[]; name?: string | RegExp; at?: Seconds; group?: LayerId }
+interface LayerFilter { type?: LayerType | readonly LayerType[]; name?: string | RegExp; at?: Seconds; group?: LayerId; /** only video and audio clips (as pm.layers.isClip) */ clips?: boolean }
 /** One layer as the timeline shows it. Times are composition seconds. */
 interface Layer {
   id: LayerId;
@@ -625,7 +634,7 @@ type ExportVideoOpts = Omit<ToolArgs["export_video"], "jobId" | "compositionId">
 type CaptionEdited = { corrections?: Replace } | undefined;
 type ClipType = "video" | "audio";
 /** A layer filter by clip type: the layers come back as clips. */
-type ClipFilter = LayerFilter & { type: ClipType | readonly ClipType[] };
+type ClipFilter = (LayerFilter & { type: ClipType | readonly ClipType[] }) | (LayerFilter & { clips: true });
 /** A clip: a video or audio layer playing media, where it plays in it always known. */
 interface ClipLayer extends Layer { type: ClipType; asset: MediaId; sourceIn: Seconds; sourceOut: Seconds; speed: number }
 interface PropertyState { path: string; value: Json; keyframes: { time: Seconds; value: Json }[]; expression: string | null }
@@ -859,7 +868,7 @@ interface CutApplied { applied: boolean; take: string | null; cutIds: CutId[]; r
 interface Restored { restored: CutId; seconds: Seconds; at: Seconds; clip: LayerId | null; joined: boolean; duration: Seconds }
 /** parts: what one cut removed when ranges of several kinds met (each its own kind, reason and words). */
 /** `joins`: the pieces either side of the cut's join (out ends there, in begins there; null at a clip's end). `approved`: the person approved it in review (false until then); every listed cut is in effect. */
-interface Cut { id: CutId; kind: CutKind; reason: string; words: string; check: "unsure" | "creative" | null; time: Seconds; length: Seconds; source: [Seconds, Seconds]; media: MediaId | null; clip: LayerId; joins: { out: LayerId | null; in: LayerId | null }; approved: boolean; parts?: CutPart[];
+interface Cut { id: CutId; kind: CutKind; reason: string; words: string; check: "unsure" | "creative" | null; /** the join's composition time now */ time: Seconds; /** the same as time (the name tighten, joins and review use) */ at: Seconds; length: Seconds; source: [Seconds, Seconds]; media: MediaId | null; clip: LayerId; joins: { out: LayerId | null; in: LayerId | null }; approved: boolean; parts?: CutPart[];
   /** Joined on the same word said twice with no quiet between (first delivery's onset to the matching onset of the second; r, offset s apart). */
   sameWord?: { word: string; r: number; offset: Seconds } }
 /** A composition-time range rippleDelete removes, described like any cut. */
@@ -877,7 +886,7 @@ interface TightenOptions { transcript?: { words: readonly (Word | WordTuple | Pl
 interface RemovedRange { kind: CutKind; reason: string; words: [number, number] | null; text: string; /** the media removed (source seconds) */ source: [Seconds, Seconds]; /** where it was in the composition when cut (composition seconds before the cuts closed up) */ compStart: Seconds; compEnd: Seconds; /** @deprecated compStart (composition seconds before the cuts closed up, not source time) */ start: Seconds; /** @deprecated compEnd */ end: Seconds; /** where its join sits now (composition seconds; null when no piece ends there) */ at: Seconds | null; seconds: Seconds; /** dead air trimmed beside a held cut */ besideHeld?: true; /** an edge sits in a word said over another voice (its times are a weak read): listen there */ overlap?: string; /** the air this join was given and why (natural rhythm: "a question lands", "mid-thought", …) */ leave?: Seconds; paced?: string; before: string; after: string; left: Seconds; nearSpeech?: Seconds; parts?: (CutPart & { wordRange: [number, number] })[]; exact?: true; edges?: { edge: "start" | "end"; db: number | null; quiet: boolean; sounding: string | null }[]; keptWords?: { words: number[]; text: string; /** the ones of them that sound at speaking level (also in review) */ sounding: number[]; /** why the others play nothing of themselves */ note?: string }; sameWord?: { word: string; r: number; offset: Seconds } ; /** what listening heard at this join (clean, clipped:<word>, breath-cut, …); null when it couldn't listen */ heard?: string | null; /** the edge moved off a word listening heard clipped */ widened?: { side: "in" | "out"; by: Seconds; was: string }; /** the air asked (leave) that the words beside the join leave no room for */ airShort?: Seconds; /** a restart: the way it was cut and every candidate's verdict */ restart?: RestartChoice }
 /** A cut or pause tighten did not apply, why, what was measured (dBFS), and each edge it couldn't place with the nearest quiet either side (source seconds; atNow / quietNow in composition time after the cut): cut there with pm.timeline.cut, or pass exact. */
 /** `options` for a held cut: cut exactly at the lowest point between the words (`source`, and `now` in composition time, with its dB), or take the word it runs into as well (`cut`, a WordCut for tighten). `keptWords`: words a cut named that still play. */
-interface NeedsReview { kind: string; reason: string; words: [number, number] | null; text: string; why: string; /** its id among the project's held cuts (pm.cuts.held()), kept until settled (pm.cuts.apply) or dismissed (pm.cuts.dismiss) */ held?: HeldId; /** a held restart: every way to cut it and its verdict (cut one by its source range) */ alternatives?: RestartTry[]; sameWord?: { word: string; r: number; offset: Seconds; capable: false }; options?: HeldOption[]; keptWords?: { words: number[]; text: string }; parts?: (CutPart & { wordRange: [number, number] })[]; measured?: { startDb: number | null; endDb: number | null; floorDb: number; quietBelowDb: number }; edges?: { edge: "start" | "end"; at: Seconds | null; db: number | null; quietBefore: Seconds | null; quietAfter: Seconds | null; atNow: Seconds | null; quietNow: [Seconds | null, Seconds | null]; dip?: { at: Seconds | null; db: number; belowDb: number } }[] }
+interface NeedsReview { kind: string; reason: string; words: [number, number] | null; text: string; why: string; /** the media range it is about (source seconds), when known */ source?: [Seconds, Seconds]; /** its id among the project's held cuts (pm.cuts.held()), kept until settled (pm.cuts.apply) or dismissed (pm.cuts.dismiss) */ held?: HeldId; /** a held restart: every way to cut it and its verdict (cut one by its source range) */ alternatives?: RestartTry[]; sameWord?: { word: string; r: number; offset: Seconds; capable: false }; options?: HeldOption[]; keptWords?: { words: number[]; text: string }; parts?: (CutPart & { wordRange: [number, number] })[]; measured?: { startDb: number | null; endDb: number | null; floorDb: number; quietBelowDb: number }; edges?: { edge: "start" | "end"; at: Seconds | null; db: number | null; quietBefore: Seconds | null; quietAfter: Seconds | null; atNow: Seconds | null; quietNow: [Seconds | null, Seconds | null]; dip?: { at: Seconds | null; db: number; belowDb: number } }[] }
 /** What tighten did (tell the person), what it handed back, the pieces in order on the clip's track, the shortest piece, each cut (a jump or a shot change) and the punched-in pieces. */
 interface TightenResult { /** short pieces left holding a word you kept (keep), rather than folded into a long pause (source seconds) */ shortKept?: { source: Seconds; piece: Seconds; text: string; why: string }[]; /** what the clip plays less now, from the committed timeline */ removed: Seconds; /** the ranges' own sum, when it differs from removed (an edge moved, a cut put back) */ rangesTotal?: Seconds; cuts: number; clips: LayerId[]; duration: Seconds; cutIds: CutId[]; ranges: RemovedRange[]; review: NeedsReview[]; shortest: Seconds; jumps: { at: Seconds; jump: boolean }[]; punchedIn: LayerId[]; littleDeadSpace: boolean; folded: ({ /** source seconds (as `at`, kept for older scripts); `ranges` are in composition seconds */ source: Seconds; at: Seconds; pause: Seconds; piece: Seconds; text: string; joined: string } | { source: Seconds; at: Seconds; piece: Seconds; text: string; /** a piece with no complete word worth keeping went with the cuts either side, as one range of this kind */ into: CutKind; cut: true })[]; joinedTaken: { word: number; text: string; with: string }[]; /** conjunctions said in one breath with a filler and kept (joined: "take" never takes one a cut doesn't name) */ joinedKept?: { word: number; text: string; with: string; why: string }[]; /** how each join between the pieces was hidden, from the picture either side */ joins: JoinHidden[]; /** composition times of the joins dissolved */ dissolved: Seconds[]; /** the sound at each join as the join read hears it, and what was done (clip gain, a bridging crossfade) */ sound?: JoinSound[]; rhythm: "natural" | "even"; /** every join heard before returning: verdict counts, joins widened and put back */ listened?: { joins: number; heard: Record<string, number>; widened: { text: string; side: "in" | "out"; by: Seconds; heard: string }[]; restored: { text: string; heard: string }[] }; summary: string }
 /** A join between two pieces and how its picture jump was hidden: a punch-in (or back out) on the face where the jump shows, a 2–4 frame dissolve where the head barely moves on a static frame (or a punch would leave a framing under 1.2 s), or nothing (invisible, a cutaway over it, a new shot). `faceJump`: how far the face moved over its width; `shift`: how far the picture slid (share of the frame); `change`: its 8×8 grid change (0–1). */

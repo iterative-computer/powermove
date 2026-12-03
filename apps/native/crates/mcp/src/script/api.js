@@ -164,6 +164,8 @@
     }
     if (f.at !== undefined && !(l.start <= f.at && f.at < l.end)) return false;
     if (f.group !== undefined && l.group !== f.group) return false;
+    // clips: true keeps video and audio clips (w242: agents asked for it).
+    if (f.clips === true && !(typeof l.asset === "string" && (l.type === "video" || l.type === "audio") && typeof l.sourceIn === "number")) return false;
     return true;
   };
   const unspoken = (ranges, wlist) => {
@@ -417,9 +419,17 @@
   const stateApi = Object.freeze({
     get: (key) => {
       const r = stateCall({ op: "get", key });
+      if (r.warning) console.warn(r.warning);
       return r.found ? r.value : undefined;
     },
-    set: (key, value) => void stateCall({ op: "set", key, value }),
+    // Never throws (w242): a value it cannot keep comes back with a warning,
+    // logged too, and the script's edits stay.
+    set: (key, value) => {
+      let r;
+      try { r = stateCall({ op: "set", key, value: value === undefined ? null : value }); } catch (e) { r = { ok: false, warning: `pm.state.set: ${String(e?.message ?? e).replace(/^.*?Error: /, "")}` }; }
+      if (r?.warning) console.warn(r.warning);
+      return r;
+    },
     remove: (key) => void stateCall({ op: "remove", key }),
     keys: () => stateCall({ op: "keys" }).keys ?? [],
     clear: () => void stateCall({ op: "clear" }),
@@ -428,6 +438,11 @@
   const resultCall = (args) => JSON.parse(raw("script.result", JSON.stringify(args)));
   const resultApi = Object.freeze({
     last: () => resultCall({ op: "last" }).value ?? undefined,
+    get: (id) => {
+      if (!Number.isInteger(id) || id === 0) fail(`pm.result.get(id): id is a resultId from 1, or -1 for the last, got ${JSON.stringify(id)}.`);
+      return resultCall({ op: "get", id }).value ?? undefined;
+    },
+    ids: () => resultCall({ op: "ids" }).ids ?? [],
     page: (n) => {
       if (n !== undefined && !(Number.isInteger(n) && n >= 1)) fail(`pm.result.page(n): n is a page number from 1, got ${JSON.stringify(n)}.`);
       return resultCall({ op: "page", page: n ?? 1 });
@@ -2175,6 +2190,8 @@
           if (ts.length) src = [Math.min(...ts), Math.max(...ts)];
         }
         if (!src || !(src[1] >= src[0])) continue;
+        // The item's media range, typed as NeedsReview.source (w242).
+        if (!Array.isArray(it.source)) it.source = [Number(src[0].toFixed(3)), Number(src[1].toFixed(3))];
         rows.push({ it, item: { kind: it.kind, reason: it.reason ?? "", text: it.text ?? "", words: it.words ?? null, source: [Number(src[0].toFixed(3)), Number(src[1].toFixed(3))], why: it.why ?? "",
           ...(it.options ? { options: it.options } : {}), ...(it.alternatives ? { alternatives: it.alternatives } : {}), ...(it.heard ? { heard: it.heard } : {}) } });
       }
@@ -4057,7 +4074,7 @@
         : null;
       const findings = [];
       const add = (kind, message, time, layerId, measured, target) =>
-        findings.push({ kind, message, time: time ?? null, layers: Array.isArray(layerId) ? layerId : layerId ? [layerId] : [], measured: measured ?? null, target: target ?? null, frames: [] });
+        findings.push({ kind, message, time: time ?? null, at: time ?? null, layers: Array.isArray(layerId) ? layerId : layerId ? [layerId] : [], measured: measured ?? null, target: target ?? null, frames: [] });
       const check = call("check_project", {});
       const KIND = {
         "no-visuals": "blank", "empty-frames": "blank",
@@ -4313,15 +4330,29 @@
       // in full, the rest counted.
       const flaggedJoin = (j) => (j.problems?.length ?? 0) > 0 || (j.listen && j.listen.verdict !== "clean") || !!j.doubled;
       const compact = o.compact ?? (JSON.stringify({ findings, joins, listened }).length > 12000);
-      const shown = compact ? joins.filter(flaggedJoin) : joins;
+      // Compact joins carry what to act on (where, the words, the problems,
+      // the verdict), not the measures behind them (w242: 20 flagged joins
+      // passed 16 KB even compact). Their problems already say what the
+      // sound measures found.
+      const slimJoin = (j) => ({
+        at: j.at, outLayer: j.outLayer, inLayer: j.inLayer, outSource: j.outSource, inSource: j.inSource,
+        pause: j.pause, airAfter: j.airAfter, airBefore: j.airBefore, outWords: j.outWords, inWords: j.inWords,
+        edgeInWord: j.edgeInWord, voiceIn: j.voiceIn, doubled: j.doubled, problems: j.problems, audio: null,
+        ...(j.tight ? { tight: { crossfade: j.tight.crossfade, note: j.tight.note } } : {}),
+        ...(j.sameWord ? { sameWord: j.sameWord } : {}),
+        ...(j.listen ? { listen: { verdict: j.listen.verdict, confidence: j.listen.confidence, ...(j.listen.heard !== undefined ? { heard: j.listen.heard } : {}), ...(j.listen.expected !== undefined ? { expected: j.listen.expected } : {}) } } : {}),
+      });
+      const shown = compact ? joins.filter(flaggedJoin).map(slimJoin) : joins;
       return {
         ...(cached.length ? { cached } : {}),
         ok: findings.length === 0,
         composition: currentCompId(),
         duration: compDur,
-        findings,
+        // Compact: a finding at a listed join says what and where; how to
+        // fix it is said once in the note.
+        findings: compact ? findings.map((f) => f.kind === "heard-join" ? { ...f, message: f.message.replace(/ Move the edge onto the quiet.*$/, "") } : f) : findings,
         joins: shown,
-        ...(compact ? { compact: true, joinsClean: joins.length - shown.length, note: `${joins.length - shown.length} of ${joins.length} joins are clean and counted, not listed (compact); every join with a problem is in joins. review({ compact: false }) lists them all${o.compact === undefined ? " (it would pass the 16 KB a script returns: read it with pm.result.last() or pm.result.page(n) in the next script)" : ""}.` } : {}),
+        ...(compact ? { compact: true, joinsClean: joins.length - shown.length, note: `${joins.length - shown.length} of ${joins.length} joins are clean and counted, not listed (compact); every join with a problem is in joins, without its sound measures (audio, the listen details). A join heard not clean: move its edge onto the quiet beside the word (pm.cuts.adjust with the cut id), or restore the cut (pm.cuts.restore). review({ compact: false }) lists them all whole${o.compact === undefined ? " (it would pass the 16 KB a script returns: read it with pm.result.last() or pm.result.page(n) in the next script)" : ""}.` } : {}),
         ...(listened ? { listened } : {}),
         took,
         loudness: {
@@ -4410,10 +4441,17 @@
 
     const pm = {
       show: (...frames) => {
-        const ids = frames.map((f) => frameIds.get(f) ?? fail("pm.show takes frames from pm.look or pm.media.understand."));
-        if (ids.length) raw("script.show", JSON.stringify({ ids, labels: frames.map((f) => String(f.label ?? "")) }));
+        // Never throws (w242): what cannot be shown is a warning.
+        const ids = frames.map((f) => frameIds.get(f) ?? "");
+        if (!ids.length) return { shown: 0 };
+        let r;
+        try { r = JSON.parse(raw("script.show", JSON.stringify({ ids, labels: frames.map((f) => String(f?.label ?? "")) }))); } catch (e) { r = { warning: `pm.show: ${String(e?.message ?? e).replace(/^.*?Error: /, "")}` }; }
+        if (r?.warning) console.warn(r.warning);
+        return r;
       },
       review: (o) => review(o ?? {}),
+      // Where agents look for it first (w242): the same as pm.layers.isClip.
+      isClip: (l) => isObj(l) && typeof l.asset === "string" && (l.type === "video" || l.type === "audio") && typeof l.sourceIn === "number",
       progress: (message, done, total) => progress(message, done, total),
       help: (topic) => HELP[topic ?? "overview"] ?? HELP[String(topic).replace(/^pm\./, "")] ?? HELP[String(topic).replace(/^pm\./, "").split(".")[0]] ?? fail(`No help topic "${topic}". Topics: ${Object.keys(HELP).filter((t) => !t.startsWith("effect:")).join(", ")}, effect:<id>.`),
       state: stateApi,
@@ -4840,7 +4878,7 @@
       cuts: {
         list: async () => (call("get_timeline", { limit: 1, cuts: true }).cuts ?? []).map((c) => ({
           id: c.id, kind: c.kind, reason: c.reason ?? "", words: c.words ?? "", check: c.check ?? null,
-          time: c.time, length: c.length, source: c.source, media: c.mediaId ?? null, clip: c.layerId,
+          time: c.time, at: c.time, length: c.length, source: c.source, media: c.mediaId ?? null, clip: c.layerId,
           joins: { out: c.joins?.out ?? null, in: c.joins?.in ?? null }, approved: c.state === "kept",
           ...(Array.isArray(c.parts) && c.parts.length ? { parts: c.parts } : {}),
           ...(c.tight?.sameWord ? { sameWord: { word: c.tight.sameWord.word, r: c.tight.sameWord.r, offset: c.tight.sameWord.offset } } : {}),

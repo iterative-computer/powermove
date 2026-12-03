@@ -20,6 +20,9 @@ const BY_WORD: &[&str] = &[
     "cues",
     "lengthened",
     "holes",
+    // Word indices said over another voice (w242: the whole list rode on
+    // every page): each on its word's page.
+    "overlapped",
 ];
 
 fn size(v: &Value) -> usize {
@@ -114,6 +117,7 @@ fn word_start(w: &Value) -> Option<f64> {
 fn item_word(key: &str, item: &Value) -> (Option<i64>, Option<f64>) {
     let num = |v: Option<&Value>| v.and_then(Value::as_i64);
     let index = match item {
+        Value::Number(n) => n.as_i64(),
         Value::Array(t) => num(t.first()).or_else(|| num(t.get(1))),
         Value::Object(o) => match key {
             "gaps" => num(o.get("afterWord")).or_else(|| num(o.get("beforeWord"))),
@@ -139,6 +143,16 @@ fn item_word(key: &str, item: &Value) -> (Option<i64>, Option<f64>) {
     (index, time)
 }
 
+/// What stands in for a part on another page: never an empty list.
+fn elsewhere(x: &Value) -> String {
+    match x {
+        Value::Array(a) => format!("<{} items, on another page>", a.len()),
+        Value::Object(o) => format!("<{} keys, on another page>", o.len()),
+        Value::String(t) => format!("<text, {} chars, on another page>", t.chars().count()),
+        other => format!("<{} bytes, on another page>", size(other)),
+    }
+}
+
 /// The scalars of an object (and of the objects along `path`): the frame a
 /// page keeps when everything else went on earlier pages.
 fn bare(v: &Value, path: &[Value]) -> Value {
@@ -150,6 +164,10 @@ fn bare(v: &Value, path: &[Value]) -> Value {
                     out.insert(k.clone(), bare(x, &path[1..]));
                 } else if !x.is_array() && !x.is_object() && size(x) <= 200 {
                     out.insert(k.clone(), x.clone());
+                } else {
+                    // Said, never blanked (w242: a list left out read as `[]`,
+                    // so agents took pm.skills.list() for empty).
+                    out.insert(k.clone(), json!(elsewhere(x)));
                 }
             }
             Value::Object(out)
@@ -276,7 +294,19 @@ pub fn pages(value: &Value, budget: usize, from: Option<i64>) -> Vec<Piece> {
     let mut out = vec![];
     // The rest of the value on pages of its own first when it is large.
     let frame = if size(&skeleton) > budget / 2 {
-        out.extend(pages(&skeleton, budget, None));
+        // The rest's pages say where the split list (and a dialogue read's
+        // lists beside its words) went, rather than showing them empty.
+        let mut rest = skeleton.clone();
+        *at_mut(&mut rest, &path).unwrap() =
+            json!(format!("<{} items of {}, on the pages that follow>", list.len(), path_text(&path)));
+        if dialogue && let Some(parent) = at_mut(&mut rest, parent_path) {
+            for key in BY_WORD {
+                if parent.get(*key).is_some_and(Value::is_array) {
+                    parent[*key] = json!("<with their words, on the pages that follow>");
+                }
+            }
+        }
+        out.extend(pages(&rest, budget, None));
         bare(&skeleton, &path)
     } else {
         skeleton
@@ -433,6 +463,20 @@ mod tests {
             n += ws.len();
         }
         assert_eq!(n, 1200);
+        // Overlapped words (plain indices) sit on their word's page only.
+        let mut with = v.clone();
+        with["overlapped"] = json!([3, 4, 700, 1100]);
+        let ps = pages(&with, 6000, None);
+        let mut seen = vec![];
+        for p in &ps {
+            let (a, b) = p.words.unwrap();
+            for i in p.value["overlapped"].as_array().unwrap() {
+                let i = i.as_i64().unwrap();
+                assert!(i >= a && i <= b, "{i} on page {a}..{b}");
+                seen.push(i);
+            }
+        }
+        assert_eq!(seen, [3, 4, 700, 1100]);
         // From a word index: the words and lines before it are left out.
         let from = pages(&v, 6000, Some(505));
         assert_eq!(from[0].words.unwrap().0, 505);
@@ -443,6 +487,44 @@ mod tests {
                 .iter()
                 .all(|l| l[0].as_i64().unwrap() >= 505)
         );
+    }
+
+    /// w242: a list split off on a later level of paging read as `[]` on
+    /// page 1 (an agent took pm.skills.list() for empty). Every list is on
+    /// a page whole or in runs, and no page shows one as empty.
+    #[test]
+    fn no_page_shows_a_list_it_split_off_as_empty() {
+        let skills: Vec<Value> = (0..11)
+            .map(|i| json!({"name": format!("skill-{i}"), "description": "d".repeat(150), "source": "stock", "bytes": 4000}))
+            .collect();
+        let words: Vec<Value> = (0..1177).map(|i| json!([i, "word", i as f64 * 0.3, i as f64 * 0.3 + 0.2])).collect();
+        let v = json!({
+            "assets": [{"id": "a", "name": "IMG.MOV"}, {"id": "b", "name": "x"}],
+            "guide": "g".repeat(11_000),
+            "skills": skills,
+            "understanding": [{"asset": "a", "transcript": {"text": "t".repeat(6000), "words": words.clone()}, "dialogue": {"words": words, "gaps": (0..63).map(|i| json!([i * 10, i * 10 + 1, 1.0, 1.5, "quiet"])).collect::<Vec<_>>()}}],
+        });
+        let ps = pages(&v, 12 * 1024, None);
+        let mut names = std::collections::BTreeSet::new();
+        for p in &ps {
+            let text = p.value.to_string();
+            assert!(!text.contains("\"skills\":[]"), "a page shows skills empty: {}", &text[..text.len().min(400)]);
+            if let Some(a) = p.value.get("skills").and_then(Value::as_array) {
+                for s in a {
+                    names.insert(s["name"].as_str().unwrap().to_owned());
+                }
+            }
+            // The text pieces of the rest, too.
+            if let Some(t) = p.value.get("text").and_then(Value::as_str) {
+                assert!(!t.contains("\"skills\":[]"), "{t}");
+                for i in 0..11 {
+                    if t.contains(&format!("\"skill-{i}\"")) {
+                        names.insert(format!("skill-{i}"));
+                    }
+                }
+            }
+        }
+        assert_eq!(names.len(), 11, "every skill is on a page");
     }
 
     #[test]

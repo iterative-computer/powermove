@@ -1454,6 +1454,56 @@ impl Automation {
             .cloned()
             .or_else(|| std::fs::read_to_string(self.script_side_file("results", key)).ok())
     }
+    /// A `pm.state` value too big to keep inline: kept whole in the
+    /// profile beside the state, which holds a reference to it (w242: a
+    /// 162 KB understand read failed the set and rolled the script back).
+    pub(crate) fn keep_state_value(&self, key: &str, name: &str, text: &str) -> Option<String> {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (key, name, text).hash(&mut h);
+        let id = format!("{:016x}", h.finish());
+        let file = self.script_side_file("state-values", &id);
+        std::fs::create_dir_all(file.parent()?).ok()?;
+        std::fs::write(&file, text).ok()?;
+        Some(id)
+    }
+    pub(crate) fn state_value(&self, id: &str) -> Option<Value> {
+        let text = std::fs::read_to_string(self.script_side_file("state-values", id)).ok()?;
+        serde_json::from_str(&text).ok()
+    }
+    /// Keeps a script's returned value as one of the run's last results
+    /// (`pm.result.get(id)`), and returns its id: the run's results count
+    /// up from 1. At most `RESULTS_KEPT` are kept, within `RESULTS_BYTES`.
+    pub(crate) fn keep_script_result(&mut self, key: &str, value: &str) -> u64 {
+        const RESULTS_KEPT: usize = 12;
+        const RESULTS_BYTES: usize = 16 * 1024 * 1024;
+        let file = self.script_side_file("results-kept", key);
+        let mut kept: Vec<(u64, String)> = std::fs::read_to_string(&file)
+            .ok()
+            .and_then(|t| serde_json::from_str(&t).ok())
+            .unwrap_or_default();
+        let id = kept.last().map_or(1, |(n, _)| n + 1);
+        kept.push((id, value.to_owned()));
+        while kept.len() > RESULTS_KEPT
+            || (kept.len() > 1 && kept.iter().map(|(_, v)| v.len()).sum::<usize>() > RESULTS_BYTES)
+        {
+            kept.remove(0);
+        }
+        if let Some(dir) = file.parent()
+            && std::fs::create_dir_all(dir).is_ok()
+            && let Ok(text) = serde_json::to_string(&kept)
+        {
+            let _ = std::fs::write(&file, text);
+        }
+        id
+    }
+    /// The run's kept results, oldest first, by id.
+    pub(crate) fn script_results(&self, key: &str) -> Vec<(u64, String)> {
+        std::fs::read_to_string(self.script_side_file("results-kept", key))
+            .ok()
+            .and_then(|t| serde_json::from_str(&t).ok())
+            .unwrap_or_default()
+    }
     fn script_side_file(&self, kind: &str, key: &str) -> PathBuf {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();

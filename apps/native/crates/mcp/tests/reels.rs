@@ -2846,6 +2846,60 @@ fn review_compacts_clean_joins_and_draws_a_card_for_a_join_heard_clipped() {
     assert!(r["card"].as_str().unwrap().starts_with("join card at 1.10 s"), "{r}");
 }
 
+/// A speech service whose join audit flags every one of 20 joins, each with
+/// the full sound measures and listen details a real audit carries.
+struct FlaggedJoins;
+impl pm_mcp::services::Speech for FlaggedJoins {
+    fn transcribe(&self, _: &pm_mcp::services::FrozenProject, args: &Value) -> pm_mcp::Result<Value> {
+        let tuples: Vec<Value> = talk().as_array().unwrap().iter().map(|w| json!([w["text"], w["start"], w["end"]])).collect();
+        Ok(match args["perceive"].as_str() {
+            Some("joins") => {
+                let word = json!({"kept": 0.6, "heardAs": "people", "asr": "fragment", "edgeScore": -3.4, "recordedEdgeScore": -0.4, "text": "people", "start": 1.0, "end": 1.4});
+                let joins: Vec<Value> = (0..20)
+                    .map(|k| json!({"at": 0.2 + 0.3 * k as f64, "outLayer": "clip", "inLayer": "clip", "outSource": 1.0 + k as f64, "inSource": 1.5 + k as f64,
+                        "pause": 0.1, "airAfter": 0.05, "airBefore": 0.05,
+                        "outWords": "asking all the people", "inWords": "because like I said", "edgeInWord": {"out": "people", "in": null}, "voiceIn": 0.12, "doubled": null,
+                        "problems": ["the out edge cuts into “people” while it sounds", "a breath is cut in two (−32 dB at the edge)", "heard: clipped \"people\""],
+                        "audio": {"outLevelDb": -18.2, "inLevelDb": -21.9, "stepDb": 3.7, "roomOutDb": -52.1, "roomInDb": -49.3, "roomStepDb": 2.8, "breath": {"side": "out", "db": -32.0, "split": true}, "click": null, "tone": {"outHz": 182.0, "inHz": 176.0}, "curve": (0..40).map(|i| -40.0 + i as f64 * 0.5).collect::<Vec<_>>()},
+                        "listen": {"verdict": "clipped:people", "confidence": 0.81, "heard": "asking all the peop because like I said", "expected": "asking all the people because like I said", "flags": ["fragment", "edge"],
+                            "words": {"out": word, "in": word}, "nearCutMismatches": 2, "nearCutScore": -2.9, "window": [0.0, 2.0],
+                            "judges": {"ear": "clipped:people", "secondEar": "clipped:people", "levels": "clipped:people", "words": "clean", "agree": false, "why": "the ear and the levels agree"}}}))
+                    .collect();
+                json!({"joins": joins, "listened": {"joins": 20, "verdicts": {"clipped": 20}}})
+            }
+            Some("dialogue") => json!({"words": tuples, "gaps": []}),
+            _ => json!({"status":"done","language":"en","segments":[{"start":0.0,"end":12.0,"text":"talk","words":tuples}]}),
+        })
+    }
+    fn captions(&self, _: &pm_mcp::services::FrozenProject, _: &Value, _: u32) -> pm_mcp::Result<Value> {
+        unreachable!()
+    }
+    fn words(&self, _: &pm_mcp::services::FrozenProject, _: Option<&str>, _: &str) -> Option<Vec<(f64, f64)>> {
+        None
+    }
+}
+
+/// w242: a compact review of 20 joins that all have problems fits what one
+/// script returns (it passed 16 KB even compact), each join with what to act on.
+#[test]
+fn a_compact_review_of_twenty_flagged_joins_fits_one_return() {
+    let (_, heard) = rough();
+    let f = measured(heard);
+    f.host.lock().unwrap().speech = Some(Arc::new(FlaggedJoins));
+    let mut s = f.session();
+    ok(s.call("apply_commands", json!({"commands":[{"type":"set_content","target":"clip","patch":{"embeddedAudio":true}}]})));
+    ok(s.call("finish_session", json!({"commit":true})));
+    let r = f.script(
+        &json!([]),
+        "const rv = await pm.review({ listen: true, frames: false, loudness: false, cards: false, compact: true });\n\
+         return { bytes: JSON.stringify(rv).length, joins: rv.joins.length, first: rv.joins[0] };",
+    );
+    assert_eq!(r["joins"], 20, "{r}");
+    assert!(num(&r["bytes"]) < 14_000.0, "{r}");
+    assert_eq!(r["first"]["listen"]["verdict"], "clipped:people", "{r}");
+    assert_eq!(r["first"]["problems"].as_array().unwrap().len(), 3, "{r}");
+}
+
 /// w234: the dialogue read a speech service gives, from (text, start, end)
 /// words, with a captions service that names each layer it adds and gives
 /// each one its own cue text (the next of `cues`).
