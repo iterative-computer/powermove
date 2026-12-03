@@ -3661,8 +3661,8 @@ function Composer({
         label: spent.resets ? `Out of credits until ${spent.resets}.` : "Out of credits this month.",
         value: "",
       });
-      if (spent.extraUsage) options.push({ kind: "action", label: "Add Extra Usage…", value: "providers:" });
-      if (spent.upgrade) options.push({ kind: "action", label: `Upgrade to ${spent.upgrade}…`, value: "providers:" });
+      if (spent.extraUsage) options.push({ kind: "action", label: "Add Extra Usage…", value: "account:" });
+      if (spent.upgrade) options.push({ kind: "action", label: `Upgrade to ${spent.upgrade}…`, value: "account:" });
     }
     options.push({ kind: "add", label: "Providers…", value: "providers:" });
     // Aero's usage monitor (credits, plan, reset day) once the backend has
@@ -3724,6 +3724,9 @@ function Composer({
       if (kind === "subscribe") {
         setOpenPicker(null);
         send({ type: "subscribe" });
+      } else if (kind === "account") {
+        setOpenPicker(null);
+        send({ type: "openSettings", section: "account" });
       } else if (kind === "providers") {
         setOpenPicker(null);
         send({ type: "openSettings" });

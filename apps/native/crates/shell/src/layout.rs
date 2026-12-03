@@ -2140,8 +2140,8 @@ fn side_group_heights(
             }
         })
         .collect();
-    // Properties follows its content even when it is the only group in the
-    // column. Its saved splitter height also takes precedence over spare space.
+    // Properties follows its content while another open panel shares the
+    // column; its saved splitter height also takes precedence over spare space.
     let fills_column = |g: &Group| !g.collapsed && g.size.is_none() && !is_properties(g.active());
     let gaps = t.metrics.dock_gap * groups.len().saturating_sub(1) as f32;
     let available = (viewport_height - gaps).max(0.);
@@ -2257,10 +2257,13 @@ fn side_group_heights(
         && let Some(last) = groups
             .iter()
             .rposition(|g| !g.collapsed && !is_properties(g.active()))
+            .or_else(|| groups.iter().rposition(|g| !g.collapsed))
     {
         // When Properties is the only fluid group (e.g. Design's right dock),
         // give spare height to the last open companion panel instead of leaving
-        // empty space below it.
+        // empty space below it. With no companion (Properties alone in its
+        // column), Properties itself fills the column: a column never ends in
+        // a bare gap below its last panel.
         heights[last] += extra;
     }
     // An oversized saved height would hide the panel's own bottom and
@@ -2332,15 +2335,24 @@ fn agent_floor_follows_the_composer_even_after_resizing() {
 #[test]
 fn properties_tracks_content_until_its_splitter_is_resized() {
     let t = Tokens::new(pm_design::Scheme::Dark, Default::default());
-    let mut groups = [Group {
-        tabs: vec!["inspector".into()],
-        active: 0,
-        collapsed: false,
-        size: None,
-    }];
+    // A companion below takes the spare height, so Properties keeps its own.
+    let mut groups = [
+        Group {
+            tabs: vec!["inspector".into()],
+            active: 0,
+            collapsed: false,
+            size: None,
+        },
+        Group {
+            tabs: vec!["fxbrowser".into()],
+            active: 0,
+            collapsed: false,
+            size: Some(200.),
+        },
+    ];
     let height = |groups: &[Group], measured, bases| {
         side_group_heights(
-            groups, 700., 800., &t,
+            groups, 1000., 800., &t,
             &BTreeMap::from([("inspector".into(), measured)]), &bases,
         )[0]
     };
@@ -2353,6 +2365,43 @@ fn properties_tracks_content_until_its_splitter_is_resized() {
     assert_eq!(height(&groups, 140., bases), 290.);
     groups[0].size = Some(310.);
     assert_eq!(height(&groups, 500., BTreeMap::new()), 310.);
+}
+
+#[cfg(test)]
+#[test]
+fn properties_alone_in_a_column_fills_it() {
+    let t = Tokens::new(pm_design::Scheme::Dark, Default::default());
+    let inspector = Group {
+        tabs: vec!["inspector".into()],
+        active: 0,
+        collapsed: false,
+        size: None,
+    };
+    let natural = BTreeMap::from([("inspector".into(), 180.)]);
+    let viewport = 960.;
+    let fill = |groups: &[Group], bases: &BTreeMap<String, f32>| {
+        side_group_heights(groups, viewport, 1050., &t, &natural, bases)
+    };
+    // Alone: no bare column below short content.
+    assert_eq!(fill(&[inspector.clone()], &BTreeMap::new()), [viewport]);
+    // A basis or size saved beside a panel that has since left still fills.
+    let bases = BTreeMap::from([("inspector".into(), 290.)]);
+    assert_eq!(fill(&[inspector.clone()], &bases), [viewport]);
+    let sized = Group { size: Some(310.), ..inspector.clone() };
+    assert_eq!(fill(&[sized], &BTreeMap::new()), [viewport]);
+    // Beside a folded panel, Properties takes the room above its header.
+    let folded = Group {
+        tabs: vec!["fxbrowser".into()],
+        active: 0,
+        collapsed: true,
+        size: None,
+    };
+    let h = fill(&[inspector, folded], &BTreeMap::new());
+    assert!(
+        (h[0] + h[1] + t.metrics.dock_gap - viewport).abs() < 0.01,
+        "column should fill viewport {viewport}, got {h:?}"
+    );
+    assert_eq!(h[1], t.metrics.header);
 }
 
 #[cfg(test)]

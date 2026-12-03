@@ -27,6 +27,63 @@ fn home() -> Option<PathBuf> {
     }
     std::env::var_os("HOME").map(PathBuf::from)
 }
+fn executable(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+}
+/// Discovers a `claude` CLI binary for registering Powermove in Claude Code:
+/// Powermove's own managed/bundled runtime first, then the user's installed
+/// Claude Code CLI (macOS GUI apps do not inherit the user's shell PATH).
+fn claude_binary(profile: &Path, home: &Path) -> Option<PathBuf> {
+    let environment = pm_agents::launch::Environment::current(profile.to_owned(), vec![], vec![]);
+    if let Some(claude) = environment.binary(pm_agents::runtime::Runtime::Claude) {
+        return Some(claude);
+    }
+    let home_candidates = [
+        home.join(".local/bin/claude"),
+        home.join(".claude/local/claude"),
+        home.join(".volta/bin/claude"),
+        home.join(".bun/bin/claude"),
+        home.join(".npm-global/bin/claude"),
+        home.join(".asdf/shims/claude"),
+    ];
+    let path_candidates = std::env::var_os("PATH")
+        .into_iter()
+        .flat_map(|p| std::env::split_paths(&p).collect::<Vec<_>>())
+        .map(|dir| dir.join("claude"));
+    let system_candidates = [
+        PathBuf::from("/opt/homebrew/bin/claude"),
+        PathBuf::from("/usr/local/bin/claude"),
+    ];
+    home_candidates
+        .into_iter()
+        .chain(path_candidates)
+        .chain(system_candidates)
+        .find(|path| executable(path))
+}
+fn claude_path(claude: &Path) -> String {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    let mut push = |dir: PathBuf| {
+        if !dir.as_os_str().is_empty() && !dirs.contains(&dir) {
+            dirs.push(dir);
+        }
+    };
+    if let Some(parent) = claude.parent() {
+        push(parent.to_owned());
+    }
+    if let Some(path) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path) {
+            push(dir);
+        }
+    }
+    for standard in ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"] {
+        push(PathBuf::from(standard));
+    }
+    std::env::join_paths(dirs)
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned()
+}
 /// `pm-mcp` registration for this app and profile.
 pub fn registration(
     profile: &Path,
@@ -42,9 +99,11 @@ pub fn registration(
     )
     .map_err(|e| e.to_string())?;
     // Claude Code edits its own settings through its CLI, run with this home.
-    let environment = pm_agents::launch::Environment::current(profile.to_owned(), vec![], vec![]);
-    if let Some(claude) = environment.binary(pm_agents::runtime::Runtime::Claude) {
-        let vars = BTreeMap::from([("HOME".to_owned(), home.display().to_string())]);
+    if let Some(claude) = claude_binary(profile, home) {
+        let vars = BTreeMap::from([
+            ("HOME".to_owned(), home.display().to_string()),
+            ("PATH".to_owned(), claude_path(&claude)),
+        ]);
         registration.claude_cli = Some(Arc::new(pm_mcp::registration_cli::NativeClaudeCli::new(
             claude,
             home.to_owned(),
@@ -114,6 +173,7 @@ struct Clients {
     profile: PathBuf,
     info: Value,
     notes: BTreeMap<String, String>,
+    errors: BTreeMap<String, String>,
     busy: Option<String>,
     revision: u64,
 }
@@ -126,6 +186,7 @@ pub fn init(profile: PathBuf, cx: &mut App) {
         profile,
         info: Value::Null,
         notes: BTreeMap::new(),
+        errors: BTreeMap::new(),
         busy: None,
         revision: 1,
     });
@@ -168,7 +229,7 @@ pub fn fact(cx: &App) -> Value {
     let Some(c) = cx.try_global::<Clients>() else {
         return Value::Null;
     };
-    json!({"revision":c.revision,"clients":c.info["clients"],"notes":c.notes,"busy":c.busy})
+    json!({"revision":c.revision,"clients":c.info["clients"],"notes":c.notes,"errors":c.errors,"busy":c.busy})
 }
 /// A row's Add Powermove / Remove. Adding to Claude asks first.
 pub fn request(id: String, add: bool, window: Retained<NSWindow>, cx: &mut App) {
@@ -211,6 +272,8 @@ pub fn request(id: String, add: bool, window: Retained<NSWindow>, cx: &mut App) 
 fn run(id: String, add: bool, cx: &mut App) {
     let clients = cx.global_mut::<Clients>();
     clients.busy = Some(id.clone());
+    clients.errors.remove(&id);
+    clients.notes.remove(&id);
     let profile = clients.profile.clone();
     changed(cx);
     let task = cx.background_executor().spawn({
@@ -218,11 +281,20 @@ fn run(id: String, add: bool, cx: &mut App) {
         async move { system(&profile).and_then(|r| change(&r, &id, add)) }
     });
     cx.spawn(async move |cx: &mut AsyncApp| {
-        let note = task.await.unwrap_or_else(|e| e);
+        let result = task.await;
         cx.update(|cx| {
             let clients = cx.global_mut::<Clients>();
             clients.busy = None;
-            clients.notes.insert(id, note);
+            match result {
+                Ok(note) => {
+                    clients.errors.remove(&id);
+                    clients.notes.insert(id, note);
+                }
+                Err(error) => {
+                    clients.notes.remove(&id);
+                    clients.errors.insert(id, error);
+                }
+            }
             refresh(cx);
         });
     })
@@ -248,5 +320,70 @@ pub fn copy_setup(cx: &mut App) {
             .notes
             .insert("other".into(), "Copied.".into());
         changed(cx);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{change, registration};
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn claude_code_registration_uses_installed_cli_without_managed_runtime() {
+        let home = tempfile::tempdir().unwrap();
+        let profile = tempfile::tempdir().unwrap();
+        let applications = home.path().join("Applications");
+        let bin_dir = home.path().join(".local/bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let fake_claude = bin_dir.join("claude");
+        std::fs::write(
+            &fake_claude,
+            r#"#!/bin/sh
+set -eu
+cfg="$HOME/.claude.json"
+cmd="${1:-}"
+sub="${2:-}"
+if [ "$cmd" != "mcp" ]; then exit 2; fi
+if [ "$sub" = "add" ]; then
+  /usr/bin/python3 -c '
+import json, os, sys
+cfg = os.path.join(os.environ["HOME"], ".claude.json")
+data = json.load(open(cfg)) if os.path.exists(cfg) else {}
+idx = sys.argv.index("--")
+exe, flag = sys.argv[idx + 1], sys.argv[idx + 2]
+data.setdefault("mcpServers", {})["powermove"] = {"type": "stdio", "command": exe, "args": [flag], "env": {}}
+json.dump(data, open(cfg, "w"))
+' "$@"
+elif [ "$sub" = "remove" ]; then
+  /usr/bin/python3 -c '
+import json, os
+cfg = os.path.join(os.environ["HOME"], ".claude.json")
+data = json.load(open(cfg)) if os.path.exists(cfg) else {}
+data.get("mcpServers", {}).pop("powermove", None)
+json.dump(data, open(cfg, "w"))
+'
+else
+  exit 2
+fi
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(home.path().join(".claude.json"), "{}\n").unwrap();
+
+        let exe = std::path::PathBuf::from("/Applications/Powermove.app/Contents/MacOS/Powermove");
+        let r = registration(profile.path(), home.path(), &applications, exe).unwrap();
+        assert!(r.claude_cli.is_some());
+        change(&r, "claude-code", true).unwrap();
+        let after_add: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(home.path().join(".claude.json")).unwrap())
+                .unwrap();
+        assert!(after_add["mcpServers"]["powermove"].is_object());
+
+        assert_eq!(change(&r, "claude-code", false).unwrap(), "Removed.");
+        let after_remove: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(home.path().join(".claude.json")).unwrap())
+                .unwrap();
+        assert!(after_remove["mcpServers"].get("powermove").is_none());
     }
 }

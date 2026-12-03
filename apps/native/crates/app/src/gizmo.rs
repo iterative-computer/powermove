@@ -113,6 +113,15 @@ impl ZoomInput {
         })
     }
 }
+/// A trackpad's two-finger drag with no modifier held: it pans the viewer.
+/// Modified drags zoom (⌘ ⌃ ⌥) or pan sideways (⇧), and a mouse wheel's
+/// line steps zoom.
+pub(crate) fn trackpad_pan(event: &ScrollWheelEvent) -> bool {
+    let m = event.modifiers;
+    matches!(event.delta, ScrollDelta::Pixels(_))
+        && !(m.control || m.platform || m.alt || m.shift)
+        && event.touch_phase != TouchPhase::Cancelled
+}
 /// The viewer's zoom and pan. The pointer owns them from its first event until
 /// their write lands: publications in between carry older values.
 #[derive(Debug)]
@@ -2607,7 +2616,15 @@ impl GizmoSurface {
         unsafe { let _: () = objc2::msg_send![objc2::class!(CATransaction), commit]; }
     }
     fn on_wheel(&mut self, event: &ScrollWheelEvent, line: Pixels, cx: &mut Context<Self>) {
-        if event.is_momentum || self.zoom_input.owns_pinch() {
+        if self.zoom_input.owns_pinch() {
+            return;
+        }
+        // A two-finger drag keeps gliding after the fingers lift, like any Mac
+        // canvas; every other wheel use stops at the last real event.
+        if event.is_momentum {
+            if trackpad_pan(event) && !self.studio_flying() && !self.studio_wheel_owned(cx) {
+                self.pan_view(event.delta.pixel_delta(line), cx);
+            }
             return;
         }
         // Flying: the wheel changes speed, a notch (or ~20 pt) a step.
@@ -2659,18 +2676,26 @@ impl GizmoSurface {
         let (dx, dy) = (f32::from(delta.x) as f64, f32::from(delta.y) as f64);
         if let Some(change) = self.zoom_input.wheel(event) {
             self.zoom_view(change, cx);
+        } else if trackpad_pan(event) {
+            // A two-finger drag moves the picture with the fingers.
+            self.pan_view(delta, cx);
         } else if m.shift {
-            // A plain two-finger scroll leaves the view where it is.
+            // A mouse wheel with ⇧ pans sideways.
             let by = if dx == 0. {
                 point(dy, 0.)
             } else {
                 point(dx, dy)
             };
-            let by = point(px(by.x as f32), px(by.y as f32));
-            self.host.navigate(Navigate::Pan(by), cx);
-            // The outline is drawn over the picture: it moves with the view.
-            self.draw(cx);
+            self.pan_view(point(px(by.x as f32), px(by.y as f32)), cx);
         }
+    }
+    fn pan_view(&mut self, by: Point<Pixels>, cx: &mut Context<Self>) {
+        if by.x == px(0.) && by.y == px(0.) {
+            return;
+        }
+        self.host.navigate(Navigate::Pan(by), cx);
+        // The outline is drawn over the picture: it moves with the view.
+        self.draw(cx);
     }
     fn on_move(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
         if self.studio_flying() {

@@ -322,6 +322,33 @@ impl Controller {
         if !imported.is_empty() {
             self.proxies_on_import(&imported);
         }
+        self.transcribe_imported();
+    }
+    /// Transcribe Speech on Import: the project's clips as resolved now; the
+    /// service queues those that are new since it last looked.
+    fn transcribe_imported(&self) {
+        let (Some(service), Some(session)) = (crate::transcripts::get(), self.session.as_ref())
+        else {
+            return;
+        };
+        let assets = self
+            .published
+            .as_ref()
+            .and_then(|p| p.snapshot.root())
+            .and_then(|r| r.get("assets"));
+        let media = self
+            .media_base
+            .originals
+            .iter()
+            .map(|(id, path)| {
+                let kind = assets
+                    .and_then(|a| a.get(id)?.get("kind"))
+                    .and_then(crate::node_string)
+                    .unwrap_or_default();
+                (id.clone(), kind.to_owned(), path.clone())
+            })
+            .collect();
+        service.observe(&session.project, media);
     }
     /// The catalog the viewer reads: the resolver's, with the open
     /// project's proxies, optimized media and Always Play Original.
