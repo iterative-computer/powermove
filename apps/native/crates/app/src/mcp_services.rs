@@ -1406,6 +1406,51 @@ fn frame(
         resources,
     )
 }
+/// How many frames an agent's look renders at once: each is its own engine
+/// job (a child process that opens, seeks and decodes its media), so they
+/// run side by side instead of one after another.
+const FRAMES_AT_ONCE: usize = 4;
+/// Frames of `published` at `times` for an agent's look, in order, rendered
+/// [`FRAMES_AT_ONCE`] at a time. Past `budget` no new frames start and those
+/// finished are returned (at least one round).
+#[allow(clippy::too_many_arguments)]
+fn frames_side_by_side(
+    jobs: &EngineJobs,
+    published: &Arc<Published>,
+    fps: f64,
+    times: &[f64],
+    size: Size,
+    capture: Capture,
+    resources: &Resources,
+    budget: Option<Duration>,
+) -> AnyResult<Vec<Vec<u8>>> {
+    let started = Instant::now();
+    let mut out = Vec::with_capacity(times.len());
+    for round in times.chunks(FRAMES_AT_ONCE) {
+        if !out.is_empty() && budget.is_some_and(|b| started.elapsed() > b) {
+            break;
+        }
+        let rendered: Vec<AnyResult<Vec<u8>>> = std::thread::scope(|s| {
+            let running: Vec<_> = round
+                .iter()
+                .map(|&time| {
+                    let resources = resources.clone();
+                    s.spawn(move || {
+                        frame(jobs, published, fps, time, size, MCP_LOOK, &never, capture, resources)
+                    })
+                })
+                .collect();
+            running
+                .into_iter()
+                .map(|r| r.join().unwrap_or_else(|_| Err(anyhow::anyhow!("A frame render failed."))))
+                .collect()
+        });
+        for bytes in rendered {
+            out.push(bytes?);
+        }
+    }
+    Ok(out)
+}
 #[allow(clippy::too_many_arguments)]
 fn frame_with(
     jobs: &EngineJobs,
@@ -2528,26 +2573,24 @@ impl EngineHook for EngineJobs {
         let width = (w * scale).round().max(2.0) as u32;
         let height = (h * scale).round().max(2.0) as u32;
         std::fs::create_dir_all(&self.cache)?;
-        let mut images = vec![];
-        for time in &request.times {
-            let size = Size::new(width, height);
-            let bytes =
-                // render_frames is a look at the project: offline media draws
-                // the Media Offline card. Nothing caches these stills.
-                frame(
-                    self,
-                    &published,
-                    fps,
-                    *time,
-                    size,
-                    MCP_LOOK,
-                    &never,
-                    Capture::AgentStill,
-                    self.resources(&published, true, &never).map_err(failed)?,
-                )
-                .map_err(failed)?;
-            images.push(format!("data:image/png;base64,{}", base64(&bytes)));
-        }
+        // render_frames is a look at the project: offline media draws the
+        // Media Offline card. Nothing caches these stills.
+        let resources = self.resources(&published, true, &never).map_err(failed)?;
+        let size = Size::new(width, height);
+        let images: Vec<String> = frames_side_by_side(
+            self,
+            &published,
+            fps,
+            &request.times,
+            size,
+            Capture::AgentStill,
+            &resources,
+            None,
+        )
+        .map_err(failed)?
+        .iter()
+        .map(|bytes| format!("data:image/png;base64,{}", base64(bytes)))
+        .collect();
         Ok(json!({"times":request.times,"images":images}))
     }
     fn resolve_media(&self, request: &MediaRequest) -> Result<MediaSource> {
@@ -2719,26 +2762,23 @@ impl EngineHook for EngineJobs {
         let fps = frozen.project["fps"].as_f64().unwrap_or(30.);
         let size = Size::new(request.plan.cell_width, request.plan.cell_height);
         std::fs::create_dir_all(&self.cache)?;
-        let started = Instant::now();
-        let mut cells = vec![];
-        for cell in &request.cells {
-            if !cells.is_empty() && started.elapsed() > Duration::from_secs(45) {
-                break;
-            }
-            let bytes = frame(
-                self,
-                &published,
-                fps,
-                cell.source,
-                size,
-                MCP_LOOK,
-                &never,
-                Capture::Sheet,
-                self.resources(&published, true, &never).map_err(failed)?,
-            )
-            .map_err(failed)?;
-            cells.push(decode_png(&bytes).map_err(failed)?);
-        }
+        let resources = self.resources(&published, true, &never).map_err(failed)?;
+        let times: Vec<f64> = request.cells.iter().map(|c| c.source).collect();
+        let cells = frames_side_by_side(
+            self,
+            &published,
+            fps,
+            &times,
+            size,
+            Capture::Sheet,
+            &resources,
+            Some(Duration::from_secs(45)),
+        )
+        .map_err(failed)?
+        .iter()
+        .map(|bytes| decode_png(bytes))
+        .collect::<AnyResult<Vec<_>>>()
+        .map_err(failed)?;
         let aspect = request.plan.cell_width as f64 / request.plan.cell_height as f64;
         let plan = pm_mcp::media_tools::plan_sheet(
             cells.len(),

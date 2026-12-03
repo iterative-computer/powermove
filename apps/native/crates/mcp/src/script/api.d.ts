@@ -57,7 +57,7 @@ declare namespace pm {
   /** A script returns at most 16 KB with its logs. A bigger value comes back as an outline (each part's size) with its first page, and is kept until a later one overflows: read it here from the next script. Keep what you need small (pm.media.words, pm.state) rather than returning whole reads. */
   namespace result {
     /** The last oversized returned value, whole: slice it and return only what you need (undefined when none overflowed in this session). */
-    function last<T extends Json = Json>(): T | undefined;
+    function last<T = Json>(): T | undefined;
     /** Page `n` (from 1; pages are 12 KB) of the last oversized value as JSON text. */
     function page(n?: number): string;
   }
@@ -136,7 +136,7 @@ declare namespace pm {
     /** Every recorded cut, in time order: kind, reason, words removed, check, where its join is now, and whether the person kept it. */
     function list(): Promise<Cut[]>;
     /** Describe a cut you made by hand (split, trim, ripple) so the person can review and restore it like any other: `at` is the join's composition time (where the later piece begins); the removed media is read from the pieces either side. Recording a join again revises its description. Returns the cut's id. */
-    function record(cut: { at: Seconds; kind: CutKind; reason: string; words?: string; check?: "unsure" | "creative"; clip?: LayerId }): Promise<CutId>;
+    function record(cut: HandCut): Promise<CutId>;
     /** Put one cut back as its own Undo step: its media returns and everything after it opens up. */
     function restore(id: CutId): Promise<Restored>;
   }
@@ -182,7 +182,7 @@ declare namespace pm {
   // #topic properties
   namespace properties {
     /** Set a property now (static) or as a keyframe at `time`. Paths: "opacity", "position.x", "scale.x", "rotation", "c.volume"…, or "<effect instance id>.<param key>". Pass `preserveHandEdits: false` only after an explicit human steer asking to overwrite a hand-edited value. */
-    function set(layer: LayerId, path: PropertyPath | EffectParamPath, value: number | string | boolean, options?: { time?: Seconds; mode?: "auto" | "static" | "keyframe"; ease?: Ease; hold?: boolean; preserveHandEdits?: boolean }): Promise<void>;
+    function set(layer: LayerId, path: PropertyPath | EffectParamPath, value: number | string | boolean, options?: PropertySetOptions): Promise<void>;
     /** Drive a property with an expression (null removes it). */
     function expression(layer: LayerId, path: PropertyPath | EffectParamPath, expression: string | null): Promise<void>;
   }
@@ -283,7 +283,7 @@ declare namespace pm {
     /** Silent ranges, integrated loudness (LUFS), loudness range, peak and clipping. Runs in parallel with other reads. */
     function waveform(source: MediaSource, options?: WaveformOptions): Promise<Waveform>;
     /** The transcript's words as compact `[text, start, end]` tuples (times to the millisecond; a clip's in composition seconds): about 25 bytes a word, small enough to return whole or keep in pm.state. `dialogue: true` reads the asset's dialogue words instead (the transcript's plus those recovered from its holes; source seconds). start/end narrow it. */
-    function words(source: MediaSource, options?: { start?: Seconds; end?: Seconds; dialogue?: boolean }): Promise<WordTuple[]>;
+    function words(source: MediaSource, options?: WordsOptions): Promise<WordTuple[]>;
     /** Transcribe speech on this Mac (words with times). For a clip, times are composition seconds. Runs in parallel with other reads. */
     function transcribe(source: MediaSource, options?: { start?: Seconds; end?: Seconds; language?: string }): Promise<Transcript>;
     /** Lines of a file's or clip's transcript that match text or a pattern, with `context` lines around each (default 1). */
@@ -644,6 +644,11 @@ interface WaveformOptions {
 }
 /** A word as `[text, start, end]`. */
 type WordTuple = [string, Seconds, Seconds];
+/** pm.properties.set: a keyframe at `time` (composition seconds) or a static value. */
+interface PropertySetOptions { time?: Seconds; mode?: "auto" | "static" | "keyframe"; ease?: Ease; hold?: boolean; preserveHandEdits?: boolean }
+interface WordsOptions { start?: Seconds; end?: Seconds; dialogue?: boolean }
+/** A cut made by hand: `at` is where the later piece begins; `clip` picks that piece when several begin there. */
+interface HandCut { at: Seconds; kind: CutKind; reason: string; words?: string; check?: "unsure" | "creative"; clip?: LayerId }
 interface Transcript { text: string; words: Word[]; segments: { start: Seconds; end: Seconds; text: string; words: Word[] }[]; language: string | null }
 interface Marker { time: Seconds; name: string }
 interface ExportResult { status: string; path: string | null; [key: string]: Json }
