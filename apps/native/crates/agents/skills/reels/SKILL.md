@@ -42,6 +42,6 @@ A reel is one moment a stranger stops for, follows with no setup and watches to 
 
 ## Check
 - Watch the first 3 s as a stranger: if they don't say why to stay, change the opening.
-- `pm.review()`: no cut in a word, no flash frames, no join with problems in `joins`, no caption-fit finding, no `sentence-start` (a sentence's first word left playing before a cut or the end: cut it with the rest) and no `back-reference` opening; captions inside the safe zone on a frame. `pm.review({ listen: true })` hears every join (compact: only the flagged ones listed); each heard-join finding's first frame is a join card, and `pm.look.join(cutId)` draws one for any join: the levels, the cut and the words heard there.
+- `pm.review()`: no cut in a word, no flash frames, no join with problems in `joins`, no caption-fit finding, no `sentence-start` (a sentence's first word left playing before a cut or the end: cut it with the rest) and no `back-reference` opening; captions inside the safe zone on a frame. `pm.review({ listen: true })` hears every join (compact: only the flagged ones listed), and `pm.review({ joins: [cutId] })` re-hears just the ones you changed; each heard-join finding's first frame is a join card, and `pm.look.join(cutId)` draws one for any join: the levels, the cut and the words heard there.
 - `pm.look.frames` at the hook, each punch-in and the last frame.
 - Reply: one sentence per reel on what it is about, its length, and where it comes from in the source.

@@ -1790,15 +1790,31 @@
       const frame = speed / fps;
       if (moved[0] && !exactEdge[0] && Math.abs(landed[0] - sa) > frame / 2 + 1e-3 && Math.sign(landed[0] - sa) === Math.sign(wasA - sa)) pulled.push({ edge: "out", asked: Number(sa.toFixed(3)), landed: landed[0], word: L?.text ?? null });
       if (moved[1] && !exactEdge[1] && Math.abs(landed[1] - sb) > frame / 2 + 1e-3 && Math.sign(landed[1] - sb) === Math.sign(wasB - sb)) pulled.push({ edge: "in", asked: Number(sb.toFixed(3)), landed: landed[1], word: R?.text ?? null });
-      // A pulled-back edge leads the result (w237: agents read the top line
-      // and missed it further down).
+      // An edge placed exactly that lands at speaking level cuts into a
+      // sound (w237: Sol's "lowest level" in-edge sat 30 ms into "never" at
+      // -21.8 dBFS): said, with the level.
+      const sounding = [];
+      if (moved.some((m, k) => m && exactEdge[k])) {
+        const q = await measureQuiet(asset, Math.min(...landed) - 1.5, Math.max(...landed) + 1.5).catch(() => null);
+        if (q && typeof q === "object") {
+          for (const [k, edge] of [[0, "out"], [1, "in"]]) {
+            const db = moved[k] && exactEdge[k] ? q.at(landed[k]) : null;
+            if (typeof db === "number" && db >= q.sound) sounding.push({ edge, at: landed[k], db: Number(db.toFixed(1)), speechDb: Number(q.sound.toFixed(1)) });
+          }
+        }
+      }
+      // A pulled-back edge or one in sound leads the result (w237: agents
+      // read the top line and missed it further down).
+      const warnings = [
+        ...pulled.map((p) => `The gate pulled the ${p.edge} edge back to ${p.landed} s (asked ${p.asked} s) onto the quiet it measured${p.word ? `, so "${p.word}" may still be clipped` : ""}: listen, or pass exact: true to place it where asked.`),
+        ...sounding.map((x) => `The ${x.edge} edge at ${x.at} s is in sound (${x.db} dBFS, speech from ${x.speechDb}): a word may be clipped there; listen (pm.review({ joins: [id] })) or move it onto quiet.`),
+      ];
       return {
         adjusted: true,
-        ...(pulled.length ? {
-          pulledBack: pulled, stillClipped: true,
-          warning: pulled.map((p) => `The gate pulled the ${p.edge} edge back to ${p.landed} s (asked ${p.asked} s) onto the quiet it measured${p.word ? `, so "${p.word}" may still be clipped` : ""}: listen, or pass exact: true to place it where asked.`).join(" "),
-        } : {}),
-        id: (r.cutIds ?? [])[0] ?? id, source: landed, was: c.source, at: Number(x.toFixed(3)), seconds: Number((y - x).toFixed(3)),
+        ...(warnings.length ? { warning: warnings.join(" ") } : {}),
+        ...(pulled.length ? { pulledBack: pulled, stillClipped: true } : {}),
+        ...(sounding.length ? { sounding } : {}),
+        id: (r.cutIds ?? [])[0] ?? id, kind: note.kind, reason: note.reason, words: note.words ?? "", source: landed, was: c.source, at: Number(x.toFixed(3)), seconds: Number((y - x).toFixed(3)),
         left: Number(((L ? Math.max(0, landed[0] - L.end) : 0) + (R ? Math.max(0, R.start - landed[1]) : 0)).toFixed(3)),
         ...(crossed.length ? { crossed } : {}),
         ...(onFrames.length ? { onFrames, framesNote: onFrames.map((f) => `The ${f.edge} edge landed at ${f.landed} s, ${Math.abs(f.by)} s ${f.by > 0 ? "later" : "earlier"} than asked (${f.asked} s): ${Math.abs(f.by) < 1 / fps ? "cuts sit on whole frames" : "the gate placed it on measured quiet"}; it moved ${f.moved} s in all.`).join(" ") } : {}),

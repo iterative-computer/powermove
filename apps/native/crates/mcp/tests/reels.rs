@@ -3075,3 +3075,22 @@ fn restoring_neighbouring_cuts_leaves_one_clip() {
     assert_eq!(r["left"], 0, "{r}");
     assert_eq!(r["clips"].as_array().unwrap().len(), 1, "{r}");
 }
+
+/// w237: an adjusted cut keeps its words and reason, in pm.cuts.list and in
+/// what adjust returns.
+#[test]
+fn an_adjusted_cut_keeps_its_words_and_reason() {
+    let f = Fixture::new();
+    let r = f.script(
+        &talk(),
+        "await pm.timeline.tighten(pm.ids.layer(\"clip\"), { transcript: { words }, deadAir: false, punchIn: false, audio: false, cuts: [{ from: 9, to: 9, kind: \"filler\", reason: \"asking, said twice\" }] });\n\
+         const [c] = await pm.cuts.list();\n\
+         const adj = await pm.cuts.adjust(c.id, { inEdge: 0.02, exact: true });\n\
+         const [after] = await pm.cuts.list();\n\
+         return { before: [c.words, c.reason], adj: [adj.words ?? null, adj.reason ?? null], after: [after.words, after.reason, after.id === c.id] } as unknown as Json;",
+    );
+    assert_eq!(r["after"][0], r["before"][0], "{r}");
+    assert_eq!(r["after"][1], "asking, said twice", "{r}");
+    assert_eq!(r["after"][2], true, "{r}");
+    assert_eq!(r["adj"][1], "asking, said twice", "{r}");
+}
