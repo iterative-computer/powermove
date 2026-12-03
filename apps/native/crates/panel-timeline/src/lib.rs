@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 pub mod agent_ink;
+pub mod changes;
 mod behaviour;
 mod client;
 pub mod footer;

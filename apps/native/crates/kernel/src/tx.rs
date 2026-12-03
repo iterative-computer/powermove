@@ -297,6 +297,13 @@ pub enum HistoryCall {
         keep_mine: bool,
         label: String,
     },
+    /// What a turn's writers changed, read from history: `{before, paths}`,
+    /// the document as it was before the oldest step of theirs still applied
+    /// (`null` when none is), and the paths their steps wrote, oldest first.
+    /// Reads only; no history or document change.
+    TurnBefore {
+        writers: Vec<Writer>,
+    },
     /// Group this writer's segments without crossing another writer's entry.
     SquashSegments {
         mark: ActorHistoryMark,
@@ -1001,7 +1008,7 @@ impl Project {
                 | Call::Workspace(_)
                 | Call::Memory(_)
                 | Call::ReconcileMissingDefinitions { .. }
-                | Call::History(HistoryCall::Mark)
+                | Call::History(HistoryCall::Mark | HistoryCall::TurnBefore { .. })
         );
         let before_revision = self.revision();
         let before_history =
@@ -1853,6 +1860,7 @@ impl Project {
                 keep_mine,
                 label,
             } => self.undo_writers(caller, &writers, keep_mine, &label, None),
+            HistoryCall::TurnBefore { writers } => self.turn_before(&writers),
             HistoryCall::SquashSegments {
                 mark,
                 label,
@@ -1965,6 +1973,55 @@ impl Project {
             }
         };
         Handled::reply(self.ack(txid, None, None, reply))
+    }
+
+    /// [`HistoryCall::TurnBefore`]: the applied records from the oldest one
+    /// `targets` wrote are undone on a copy of the document, newest first.
+    fn turn_before(&self, targets: &[Writer]) -> Reply {
+        let history = self.store.history();
+        let records = &history.records()[..history.applied()];
+        let owned = |r: &crate::history::HistoryRecord| {
+            r.is_document()
+                && self
+                    .record_writers
+                    .get(&r.id)
+                    .is_some_and(|w| targets.contains(w))
+        };
+        let Some(first) = records.iter().position(owned) else {
+            return Reply::Workspace(Value::Null);
+        };
+        let revision = self.revision() + 1;
+        let mut before = self.store.current().root().cloned();
+        for record in records[first..].iter().rev() {
+            for op in record.inverse.iter() {
+                match crate::document::apply_one(before, &op, revision) {
+                    Ok((node, _)) => before = node,
+                    Err(e) => return Reply::Throw(KernelError::Guard(e.to_string())),
+                }
+            }
+        }
+        let paths = records[first..]
+            .iter()
+            .filter(|r| owned(r))
+            .flat_map(|r| r.forward.iter())
+            .map(|op| {
+                Value::Array(
+                    op.path()
+                        .iter()
+                        .map(|p| Value::String(p.property_key()))
+                        .collect::<Vec<_>>()
+                        .into(),
+                )
+            })
+            .collect::<Vec<_>>();
+        Reply::Workspace(Value::Object(
+            [
+                ("before".into(), before.map_or(Value::Null, |n| n.to_value())),
+                ("paths".into(), Value::Array(paths.into())),
+            ]
+            .into_iter()
+            .collect(),
+        ))
     }
 
     fn undo_writers(
