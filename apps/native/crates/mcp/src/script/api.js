@@ -784,12 +784,18 @@
       // One frame each (a piece is one framing), read off the script's
       // thread four at a time (w238: 38 reads of 3 frames one after another
       // took 31 s of a reel set; the face finder runs about 0.4 s a frame).
-      const todo = pieces.filter((x) => !pieceOf(cache, x));
+      // count: frames read per piece (w245: one frame missed a face that
+      // moved, and a caption moved onto the mouth); a piece read with fewer
+      // is read again.
+      const count = Math.max(1, Math.min(4, o.count ?? 1));
+      const todo = pieces.filter((x) => (pieceOf(cache, x)?.n ?? 1) < count || !pieceOf(cache, x));
       for (let k = 0; k < todo.length; k += 6) {
         await Promise.all(todo.slice(k, k + 6).map(async (x) => {
           const a = x.sourceIn, b = typeof x.sourceOut === "number" ? x.sourceOut : x.sourceIn + x.duration * (x.speed ?? 1);
-          const r = await parallel("sample_media_frames", { assetId: x.assetId, start: a, end: b, count: 1, insets: true }).catch(() => null);
-          cache.push({ asset: x.assetId, src: [r3(a), r3(b)], faces: (r?.faces ?? []).map(rect), insets: (r?.insets ?? []).map(rect) });
+          const r = await parallel("sample_media_frames", { assetId: x.assetId, start: a, end: b, count, insets: true }).catch(() => null);
+          const old = pieceOf(cache, x);
+          if (old) cache.splice(cache.indexOf(old), 1);
+          cache.push({ asset: x.assetId, src: [r3(a), r3(b)], n: count, faces: (r?.faces ?? []).map(rect), insets: (r?.insets ?? []).map(rect) });
           grew = true;
         }));
       }
@@ -843,11 +849,14 @@
         const keep = piece ? [...piece.insets, ...piece.faces] : [];
         // Only a face or inset the band runs into, not one it sits just under.
         if (!keep.length || !bandHits(bandRect(st, W, H), keep, H, 0.01)) continue;
+        // Never onto a face (w245: a cue moved onto the speaker's mouth): the
+        // faces of every piece playing within half a second of it count too.
+        const faces = pf.filter((p) => p.from < c.end + 0.5 && p.end > c.start - 0.5).flatMap((p) => p.faces);
         const clearAt = [];
         for (let k = 1; k <= 80; k++) {
           for (const s of [1, -1]) {
             const r = bandRect(st, W, H, s * k * H * 0.01);
-            if (r.y0 >= lo - 1 && r.y1 <= hi + 1 && !bandHits(r, keep, H)) clearAt.push(Math.round(s * k * H * 0.01));
+            if (r.y0 >= lo - 1 && r.y1 <= hi + 1 && !bandHits(r, [...keep, ...faces], H)) clearAt.push(Math.round(s * k * H * 0.01));
           }
         }
         if (!clearAt.length) over.push({ cue: c.id, at: Number(c.start.toFixed(3)), text: c.text });
@@ -902,6 +911,49 @@
     // the fewest seconds of faces and insets, nearest the style's own
     // place), "upper" (the same above the middle), or { y } (the band's top,
     // pixels or a fraction of the height).
+    // The largest clear stretch of the safe zone for a set of captions
+    // layers (w245), each { st, pf, W, H }: every face and inset across
+    // each layer's pieces that the caption column crosses is kept off by
+    // CLEAR_MARGIN of the height. Where one stretch fits the band in every
+    // layer, all share it; else each layer takes its own largest. The band
+    // sits in the stretch's lower part (a third of the spare room above
+    // it). Null when a layer has no stretch the band fits in.
+    const CLEAR_MARGIN = 0.025;
+    const clearBands = (facts, W, H, lo, hi) => {
+      const freeOf = (f) => {
+        const r = bandRect(f.st, W, H), m = H * CLEAR_MARGIN;
+        const obs = f.pf.flatMap((q) => [...q.faces, ...q.insets]).filter((q) => q.x0 < r.x1 && r.x0 < q.x1).map((q) => [q.y0 - m, q.y1 + m]).sort((a, b) => a[0] - b[0]);
+        const free = [];
+        let y = lo;
+        for (const [a, b] of obs) { if (a > y) free.push([y, Math.min(a, hi)]); y = Math.max(y, b); if (y >= hi) break; }
+        if (y < hi) free.push([y, hi]);
+        return free.filter(([a, b]) => b - a > 1);
+      };
+      const heightOf = (f) => { const r = bandRect(f.st, W, H); return r.y1 - r.y0; };
+      const frees = facts.map(freeOf);
+      if (!facts.some((f) => f.pf.some((q) => q.faces.length || q.insets.length))) return null;
+      const placeIn = (f, [a, b]) => {
+        const h = heightOf(f), y0 = a + (b - a - h) / 3;
+        return { dy: Math.round(y0 - bandRect(f.st, W, H).y0), clearance: Math.round(Math.min(y0 - a, b - y0 - h)) };
+      };
+      // One stretch every layer shares.
+      let common = frees[0];
+      for (const fr of frees.slice(1)) common = common.flatMap(([a, b]) => fr.map(([c, d]) => [Math.max(a, c), Math.min(b, d)]).filter(([x, y]) => y > x));
+      const need = Math.max(...facts.map(heightOf));
+      const shared = common.filter(([a, b]) => b - a >= need).sort((x, y) => (y[1] - y[0]) - (x[1] - x[0]))[0];
+      const dy = [], clearance = [];
+      if (shared) {
+        for (const [k, f] of facts.entries()) { const pl = placeIn(f, shared); dy[k] = pl.dy; clearance[k] = pl.clearance + Math.round(H * CLEAR_MARGIN); }
+        return { shared: true, dy, clearance };
+      }
+      for (const [k, f] of facts.entries()) {
+        const own = frees[k].filter(([a, b]) => b - a >= heightOf(f)).sort((x, y) => (y[1] - y[0]) - (x[1] - x[0]))[0];
+        if (!own) return null;
+        const pl = placeIn(f, own);
+        dy[k] = pl.dy; clearance[k] = pl.clearance + Math.round(H * CLEAR_MARGIN);
+      }
+      return { shared: false, dy, clearance };
+    };
     const chooseBand = (facts, pref = "lower") => {
       const { W, H } = facts[0];
       const [lo, hi] = safeZone(W, H);
@@ -1281,9 +1333,41 @@
       // A read past what a script returns says where the compact reads are.
       for (const u of out) {
         const kb = JSON.stringify(u).length / 1024;
-        if (kb > 12 && (u.transcript || u.dialogue)) u.note = `This read is ${kb.toFixed(1)} KB, more than a script returns with the rest: return the parts you need, or read the words compactly with pm.media.dialogue(asset, { compact: true }) (words as [i, text, start, end], sentence lines and gaps, paged) or pm.media.words(asset, { dialogue: true, start, end }).`;
+        if (o.full && kb > 12 && (u.transcript || u.dialogue)) u.note = `This read is ${kb.toFixed(1)} KB, more than a script returns with the rest: return the parts you need, or read the words compactly with pm.media.dialogue(asset, { compact: true }) (words as [i, text, start, end], sentence lines and gaps, paged) or pm.media.words(asset, { dialogue: true, start, end }).`;
       }
-      return out;
+      // Compact unless asked in full (w245: a 5-minute interview read 160 KB,
+      // ten times what a script returns): the transcript as lines, the
+      // dialogue read as its restarts and fillers by word index with counts;
+      // its words page with pm.media.dialogue(asset, { compact: true }).
+      return o.full ? out : out.map((u) => compactUnderstanding(u, Math.floor(UNDERSTAND_BUDGET / Math.max(1, out.length))));
+    };
+    const UNDERSTAND_BUDGET = 14000;
+    const compactUnderstanding = (u, budget) => {
+      const r2 = (x) => (typeof x === "number" ? Math.round(x * 100) / 100 : x);
+      const t = u.transcript, d = u.dialogue;
+      const c = {
+        ...u, ...(u.audio ? { audio: { ...u.audio, silences: (u.audio.silences ?? []).slice(0, 12) } } : {}),
+        transcript: t ? { language: t.language ?? null, text: t.text ?? (t.segments ?? []).map((g) => g.text).join(" "), segments: (t.segments ?? []).map((g) => [r2(g.start), r2(g.end), String(g.text ?? "").trim()]) } : null,
+        dialogue: d ? {
+          asset: u.asset, room: d.room ?? null, speakers: d.speakers ?? null, words: (d.words ?? []).length,
+          restarts: (d.retakes ?? []).map((r) => ({ kind: r.kind, phrase: r.phrase, deliveries: (r.deliveries ?? []).map((x) => [x.fromWord, x.toWord]), ...(r.confidence ? { confidence: r.confidence } : {}) })),
+          fillers: (d.fillers ?? []).map((f) => [f.word ?? null, f.text ?? null, r2(f.start), r2(f.end), f.by ?? null]),
+          gaps: (d.gaps ?? []).length, holes: (d.holes ?? []).length,
+          more: `The read's ${(d.words ?? []).length} words: pm.media.dialogue("${u.asset}", { compact: true }) (paged, [i, text, start, end]) or pm.media.words("${u.asset}", { dialogue: true, start, end }); everything with understand(…, { full: true }).`,
+        } : null,
+        compact: "pass { full: true } for the transcript's words and the whole dialogue read",
+      };
+      const size = () => JSON.stringify(c).length;
+      if (c.transcript && size() > budget) {
+        delete c.transcript.segments;
+        c.transcript.more = "Lines with times: pm.media.transcribe({ asset }) or understand(…, { full: true }).";
+      }
+      if (c.transcript && size() > budget) {
+        const keep = Math.max(200, c.transcript.text.length - (size() - budget));
+        c.transcript.text = `${c.transcript.text.slice(0, keep)}…`;
+        c.transcript.more = `The text is cut at ${keep} characters; read it whole with pm.media.transcribe({ asset }) or understand(…, { full: true }).`;
+      }
+      return c;
     };
 
     const speech = async (except) => {
@@ -1600,7 +1684,28 @@
     // said in the result (`captions`).
     const withReflow = async (result) => {
       const captions = await reflowCaptions();
-      return captions && isObj(result) ? { ...result, captions } : result;
+      const tail = await tailGuard();
+      const out = captions && isObj(result) ? { ...result, captions } : result;
+      return tail && isObj(out) ? { ...out, blankTail: tail, ...(typeof out.duration === "number" ? { duration: call("get_timeline", { limit: 1 }).duration ?? out.duration } : {}) } : out;
+    };
+    // No blank tail after an edit (w245: cuts.adjust left 13 ms of black
+    // three rounds running): when the picture ends before the composition
+    // and only captions or the media's own sound run past it, the
+    // composition ends on its last frame of picture. Checked after every
+    // cut, adjust, apply, restore and ripple. The trimmed seconds, or null.
+    const tailGuard = async () => {
+      const st = strips();
+      const pics = st.filter((x) => x.type === "video" && x.assetId);
+      if (!pics.length) return null;
+      const fps = call("get_timeline", { limit: 1 }).fps ?? 30;
+      const lastPicture = pics.reduce((m, x) => Math.max(m, x.end ?? 0), 0);
+      const duration = call("get_timeline", { limit: 1 }).duration ?? 0;
+      const over = duration - lastPicture;
+      if (!(over > 1e-4) || over > 2) return null;
+      // Something else meant to play after the picture (a title, a card) stays.
+      if (st.some((x) => (x.end ?? 0) > lastPicture + 0.5 / fps && !(x.type === "captions" || (x.type === "audio" && x.assetId) || (x.type === "video" && x.assetId)))) return null;
+      try { await edit([{ type: "set_composition", patch: { duration: Number(lastPicture.toFixed(6)) } }]); } catch { return null; }
+      return Number(over.toFixed(4));
     };
 
     // Spelling corrections made to captions in this agent run, heard →
@@ -2201,6 +2306,12 @@
       // leave it be (an exact or pinned edge is cut where it is).
       const holding = inClip.filter((w) => !((exactEdge[0] || !moved[0]) && w === L) && !((exactEdge[1] || !moved[1]) && w === R));
       // The out edge not asked about is exactly where the join was.
+      // The joins after it, heard before and after (w245: a ripple exposed
+      // a clipped word at a later join and nothing said so).
+      const laterCuts = cuts.filter((k) => k.id !== id && typeof k.time === "number" && k.time > (c.time ?? at) + 1e-3).sort((u, v) => u.time - v.time).slice(0, DOWNSTREAM_JOINS);
+      const hearAt = async (ats) => { if (!ats.length) return []; try { return (await settled("transcribe_media", { perceive: "joins", compositionId: currentCompId(), listen: true, at: ats })).joins ?? []; } catch { return null; } };
+      const verdictOf = (j) => j?.listen?.verdict ?? null;
+      const before = o.downstream === false ? null : await hearAt(laterCuts.map((k) => Number(k.time.toFixed(3))));
       const r = video({ operation: "cut", layerId: host.id, ranges: [[moved[0] ? comp(sa) : Math.max(host.from, at), comp(sb)]], words: holding.map((w) => [w.text, comp(w.start), comp(w.end)]), notes: [note] });
       const toSrc = (t) => Number((host.sourceIn + (t - host.from) * speed).toFixed(3));
       if (!(r.cut ?? []).length) {
@@ -2241,6 +2352,16 @@
         }
         if (commands.length) await edit(commands);
       }
+      let downstream = null;
+      if (before && laterCuts.length) {
+        const nowCuts = call("get_timeline", { limit: 1, cuts: true }).cuts ?? [];
+        const now = laterCuts.map((k) => nowCuts.find((x) => x.id === k.id)).filter(Boolean);
+        const after = await hearAt(now.map((k) => Number(k.time.toFixed(3))));
+        if (after) downstream = now.map((k, j) => {
+          const was = verdictOf(before[laterCuts.findIndex((x) => x.id === k.id)]), is = verdictOf(after[j]);
+          return { cut: k.id, at: Number(k.time.toFixed(3)), words: k.words ?? "", before: was, after: is, ...(was !== is ? { changed: true } : {}) };
+        });
+      }
       let trimmedTail = null;
       const tl1 = call("get_timeline", { limit: 1 });
       if (endedOnContent && (tl1.duration ?? 0) - contentEnd() > 1e-4) {
@@ -2271,6 +2392,7 @@
       const warnings = [
         ...pulled.map((p) => `The gate pulled the ${p.edge} edge back to ${p.landed} s (asked ${p.asked} s) onto the quiet it measured${p.word ? `, so "${p.word}" may still be clipped` : ""}: listen, or pass exact: true to place it where asked.`),
         ...sounding.map((x) => `The ${x.edge} edge at ${x.at} s is in sound (${x.db} dBFS, speech from ${x.speechDb}): a word may be clipped there; listen (pm.review({ joins: [id] })) or move it onto quiet.`),
+        ...(downstream ?? []).filter((d) => d.changed && /^(clipped|doubled|garbled)/.test(d.after ?? "")).map((d) => `The join at ${d.at} s after it now sounds ${d.after} (was ${d.before ?? "unheard"}): listen to it (pm.review({ joins: ["${d.cut}"] })).`),
       ];
       return {
         adjusted: true,
@@ -2282,7 +2404,7 @@
         ...(crossed.length ? { crossed } : {}),
         ...(onFrames.length ? { onFrames, framesNote: onFrames.map((f) => `The ${f.edge} edge landed at ${f.landed} s, ${Math.abs(f.by)} s ${f.by > 0 ? "later" : "earlier"} than asked (${f.asked} s): ${Math.abs(f.by) < 1 / fps ? "cuts sit on whole frames" : "the gate placed it on measured quiet"}; it moved ${f.moved} s in all.`).join(" ") } : {}),
         ...(dips.length ? { dips } : {}), ...(reframed ? { framing: `${reframed} piece${reframed === 1 ? "" : "s"} kept the framing ${reframed === 1 ? "its" : "their"} media had (adjust adds no punch-ins)` } : {}),
-        ...(trimmedTail ? { trimmedTail } : {}),
+        ...(trimmedTail ? { trimmedTail } : {}), ...(downstream?.length ? { downstream } : {}),
         ...(r.snapped?.length ? { snapped: r.snapped } : {}), ...(r.edges?.length ? { edges: r.edges } : {}), duration: trimmedTail ? call("get_timeline", { limit: 1 }).duration ?? null : r.compositionDuration ?? null,
       };
     };
@@ -2353,6 +2475,27 @@
     // agents mapped source times to clips by hand): an exact cut at the
     // option's source range on whatever clip plays it now, or the option's
     // word cut through tighten on the piece that holds those words.
+    // A join a cut outside tighten made (pm.cuts.apply) that plays one
+    // framing straight into the same framing is a jump cut: the media's
+    // pieces get their joins hidden again, as tighten lays them (punch-ins
+    // alternating where the face jumps, dissolves where it barely moves).
+    // Null when no join at `at` jumps.
+    const relayJoins = async (asset, at) => {
+      const fps = call("get_timeline", { limit: 1 }).fps ?? 30;
+      const pieces = strips().filter((x) => x.type === "video" && x.assetId === asset && typeof x.sourceIn === "number").sort((a, b) => a.from - b.from);
+      if (pieces.length < 2 || typeof at !== "number") return null;
+      const k = pieces.findIndex((x) => Math.abs(x.from - at) < 1.5 / fps);
+      if (k < 1 || Math.abs(pieces[k - 1].end - pieces[k].from) > 1.5 / fps) return null;
+      const ds = new Map((await getLayers([pieces[k - 1].id, pieces[k].id])).map((d) => [d.id, d]));
+      const tf = (id) => TRANSFORM.map((path) => ds.get(id)?.properties.find((x) => x.path === path)?.value);
+      const [ta, tb] = [tf(pieces[k - 1].id), tf(pieces[k].id)];
+      const same = ta.every((v, j) => typeof v === "number" && typeof tb[j] === "number" && Math.abs(v - tb[j]) < 1e-3);
+      if (!same || isObj(ds.get(pieces[k - 1].id)?.transitions?.out)) return null;
+      try {
+        const h = await hideJoins(pieces[0], pieces, { shots: [], fps });
+        return { relaid: true, punchedIn: h.punchedIn?.length ?? 0, dissolved: h.dissolved?.length ?? 0 };
+      } catch (e) { return { relaid: false, why: String(e?.message ?? e) }; }
+    };
     const applyOption = async (opt) => {
       const usage = "pm.cuts.apply(option): pass one of a held review item's options or restart alternatives as it came back (review[i].options[k] or review[i].alternatives[k]).";
       if (!isObj(opt) || (!Array.isArray(opt.source) && !isObj(opt.cut))) fail(usage);
@@ -2415,19 +2558,22 @@
         // that comes out clipped, doubled or garbled puts it back, and the
         // held cut stays for the person.
         let heard = null;
-        if (applied && typeof opt.fade === "number" && at !== null) {
+        if (applied && (typeof opt.fade === "number" || opt.listen === true) && at !== null) {
           try {
             const j = ((await settled("transcribe_media", { perceive: "joins", compositionId: currentCompId(), listen: true, at: [at] })).joins ?? [])[0];
             heard = j?.listen?.verdict ?? null;
           } catch { heard = null; }
           if (heard && /^(clipped|doubled|garbled)/.test(heard)) {
             for (const id of [...cutIds].reverse()) { try { video({ operation: "restore_cut", cutId: id }); } catch { /* restored already */ } }
-            return { applied: false, take: opt.take ?? null, cutIds: [], source: [a, b], heard, removed: 0, why: `The crossfaded cut was heard ${heard.replace(":", ": ")}, so it was put back and the held cut stays. Keep "${opt.words ?? "it"}", or take "${opt.keeps ?? "the word beside it"}" with it (the item's other option).`, duration: call("get_timeline", { limit: 1 }).duration ?? 0 };
+            return { applied: false, take: opt.take ?? null, cutIds: [], source: [a, b], heard, removed: 0, putBack: true, why: typeof opt.fade === "number" ? `The crossfaded cut was heard ${heard.replace(":", ": ")}, so it was put back and the held cut stays. Keep "${opt.words ?? "it"}", or take "${opt.keeps ?? "the word beside it"}" with it (the item's other option).` : `The cut was heard ${heard.replace(":", ": ")}, so it was put back and the held cut stays.`, duration: call("get_timeline", { limit: 1 }).duration ?? 0 };
           }
         }
         if (applied) settleHeld(opt.held);
+        // The join it made is hidden as tighten hides its own (w245: apply
+        // left a jump cut that review raised and only realternate fixed).
+        const relaid = applied && opt.relay !== false ? await relayJoins(asset, at) : null;
         const trimmed = Math.abs(parts[0].a - a) > 2e-3 || Math.abs(parts[parts.length - 1].b - b) > 2e-3 || parts.length > 1;
-        return { applied, take: opt.take ?? opt.does ?? null, cutIds, source: [a, b], ...(heard ? { heard } : {}), ...(trimmed ? { cutSource: parts.map((p) => [Number(p.a.toFixed(3)), Number(p.b.toFixed(3))]), note: "Cuts since had taken part of this range; the part that still played was cut." } : {}), at, removed: Number(removed.toFixed(3)), ...(edges.length ? { edges } : {}), ...(held.length ? { held } : {}), duration };
+        return { applied, take: opt.take ?? opt.does ?? null, cutIds, source: [a, b], ...(heard ? { heard } : {}), ...(relaid ? { joins: relaid } : {}), ...(trimmed ? { cutSource: parts.map((p) => [Number(p.a.toFixed(3)), Number(p.b.toFixed(3))]), note: "Cuts since had taken part of this range; the part that still played was cut." } : {}), at, removed: Number(removed.toFixed(3)), ...(edges.length ? { edges } : {}), ...(held.length ? { held } : {}), duration };
       }
       // A word cut: the words by their source times when the option has them
       // (indices into whichever words tighten read), else by index.
@@ -2461,6 +2607,8 @@
     // not words the transcript missed.
     const BLIP_SOUND = 0.2;
     const DISPOSABLE = new Set(["and", "but", "so", "or", "like", "um", "uh", "er", "erm", "ah", "well"]);
+    // A word said twice for emphasis ("very, very"), not a restart (w245).
+    const EMPHASIS_WORDS = /^(very|really|so|super|too|much|far|way|many|more|never|ever)$/;
     // Of those, the ones that carry a sentence's meaning (joined: "take" leaves them).
     const CONJUNCTIONS = new Set(["and", "but", "so", "or", "because", "cause"]);
     // A kept word's release (a stop's burst after its closure, a decay) may
@@ -2471,6 +2619,12 @@
     // A held edge's exact-cut option needs its lowest point this far (dB)
     // under the speech either side.
     const HELD_DIP_DB = 3;
+    // A reel's pauses: dead air from this long, pieces down to this short (w245).
+    const REEL_DEAD_AIR = 0.2, REEL_MIN_PIECE = 0.6;
+    // Frames read per piece for a reel's faces and insets (w245).
+    const REEL_FACE_FRAMES = 3;
+    // The joins after an adjusted cut heard again (w245).
+    const DOWNSTREAM_JOINS = 2;
     // The crossfade across a held filler cut where it runs into a word kept (s).
     const RUN_IN_FADE = 0.03;
     // The asset's words as the dialogue read gives them (aligned, brought
@@ -4920,6 +5074,8 @@
           for (const [i, r] of ranges.entries()) if (!(Number.isFinite(r.start) && Number.isFinite(r.end) && r.end > r.start)) fail(`pm.reels.make: range ${i} needs start < end (source seconds).`);
           // The dialogue read's words with their indices (the ones cuts name).
           const allWords = (await dialogueWords(asset).catch(() => [])).map((w, k) => wordOf(w, k)).filter((w) => String(w.text).trim());
+          // The read's restarts, cut in each reel unless a cut names them (w245).
+          const readRetakes = o.restarts === false ? [] : ((await dialogueRaw(asset).catch(() => ({}))).retakes ?? []);
           // Each reel stands on its own (w230: one reel's failure rolled back
           // the whole batch): a reel that fails is taken out again and
           // reported (`failed`, with the error); the others stay.
@@ -4940,7 +5096,10 @@
           await oneCaptionStyle(out.filter((x) => !x.failed && x.captions?.layer));
           if (shown.length) pm.show(...shown);
           if (o.quick) for (const x of out) if (!x.failed) x.quick = "Made without listening to the joins: run pm.review({ listen: true }) on each reel (pm.compositions.with) before export.";
-          return out;
+          // Compact unless asked in full (w245: three reels returned 45 KB,
+          // past the 16 KB a script returns): each range, join and review
+          // item keeps what an agent acts on; `full: true` keeps everything.
+          return o.full ? out : out.map(compactReel);
           // One caption style, size and band across the set (w234: sizes came
           // out 90/65/81 px and placements differed; w238: one reel's went
           // above the guest): the smallest size any reel fits at, and one
@@ -4958,7 +5117,7 @@
               facts.push(await pm.compositions.with(r.composition, async (p) => {
                 const comp = (await p.project.state()).composition;
                 return { r, st: captionStyleOf(await p.layers.get(r.captions.layer)), cues: await p.captions.cues(r.captions.layer), W: comp.width, H: comp.height,
-                  pf: avoid ? await p[INTERNAL].pieceFaces() : [] };
+                  pf: avoid ? await p[INTERNAL].pieceFaces({ count: REEL_FACE_FRAMES }) : [] };
               }));
             }
             const size = Math.floor(Math.min(...facts.map((f) => f.st.size)) * 100) / 100;
@@ -4975,16 +5134,28 @@
             // 13–25% of the height), or the band asked for (captions.band).
             const total = facts.reduce((n, f) => n + f.cues.reduce((m, c) => m + c.end - c.start, 0), 0);
             const best = chooseBand(facts.map((f) => ({ ...f, st: styled(f) })), o.captions?.band ?? "lower");
-            const patch = { size, ...Object.fromEntries(Object.entries(own).filter(([, v]) => v !== null)), offsetY: Math.round((own.offsetY ?? 0) + best.dy) };
-            const band = bandRect({ ...facts[0].st, ...patch }, W, H);
-            const where = `one band for the set at ${Math.round(band.y0)}–${Math.round(band.y1)} px (${Math.round((100 * band.y0) / H)}–${Math.round((100 * band.y1) / H)}% of the height)`;
+            const basePatch = { size, ...Object.fromEntries(Object.entries(own).filter(([, v]) => v !== null)) };
+            // The clear band (w245: the least-covered band still sat on a face
+            // for 13 s, and one cue moved onto a mouth): every face and inset
+            // read across each reel's pieces (several frames a piece, in the
+            // reel's own framing, punch-ins too) is kept off with a margin, and
+            // the band goes in the largest stretch of the safe zone between
+            // them. One band for the set where one stretch clears every reel,
+            // else one per reel; each is locked there, so no cue moves. A band
+            // asked for (captions.band { y }) stays as asked.
+            const clear = avoid && !isObj(o.captions?.band) ? clearBands(facts.map((f) => ({ ...f, st: styled(f) })), W, H, lo, hi) : null;
+            const patchOf = (f) => ({ ...basePatch, offsetY: Math.round((own.offsetY ?? 0) + (clear ? clear.dy[facts.indexOf(f)] : best.dy)) });
+            const bandOf = (f) => bandRect({ ...f.st, ...patchOf(f) }, W, H);
+            const pct = (y) => Math.round((100 * y) / H);
+            const whereOf = (f) => { const b = bandOf(f); return `${clear && !clear.shared ? "this reel's own band" : "one band for the set"} at ${Math.round(b.y0)}–${Math.round(b.y1)} px (${pct(b.y0)}–${pct(b.y1)}% of the height)${clear ? `, clear of every face and inset read in ${clear.shared ? "the reels" : "it"}` : ""}`; };
             for (const f of facts) {
+              const patch = patchOf(f), band = bandOf(f), where = whereOf(f);
               const res = await pm.compositions.with(f.r.composition, async (p) => {
                 const stNow = captionStyleOf(await p.layers.get(f.r.captions.layer));
                 if (Object.entries(patch).some(([k, v]) => stNow[k] !== v)) await p.captions.style(f.r.captions.layer, patch);
                 // From the middle of the frame (w242: a base left elsewhere
                 // put the drawn band away from the one placed names).
-                const set = { baseY: H / 2, lock: o.captions?.lock === true || !avoid, band: o.captions?.band ?? "lower" };
+                const set = { baseY: H / 2, lock: o.captions?.lock === true || !avoid || !!clear, band: o.captions?.band ?? "lower" };
                 const placed = await p[INTERNAL].placeCuesByFace(f.r.captions.layer, set);
                 p[INTERNAL].keepPlacement(set, f.r.captions.layer);
                 // The placement on a frame (w238): where a cue moved, else
@@ -4998,14 +5169,88 @@
                 return { ...placed, frame };
               });
               const facesIn = f.pf.reduce((n, q) => n + q.faces.length, 0), insetsIn = f.pf.reduce((n, q) => n + q.insets.length, 0);
-              f.r.captions = { ...f.r.captions, placed: where, band: [Math.round(band.y0), Math.round(band.y1)],
+              // What the band overlaps as the reel plays (each cue against the
+              // faces and insets read in its own piece, framed as it plays).
+              const overSeconds = f.cues.reduce((m, c) => {
+                const mid = (c.start + c.end) / 2;
+                const piece = f.pf.find((q) => q.from <= mid + 1e-3 && q.end > mid - 1e-3);
+                return m + (piece && bandHits(band, [...piece.faces, ...piece.insets], H, 0) ? c.end - c.start : 0);
+              }, 0);
+              f.r.captions = { ...f.r.captions, placed: where, band: [Math.round(band.y0), Math.round(band.y1)], overlap: { seconds: Number(overSeconds.toFixed(2)), of: Number(f.cues.reduce((m, c) => m + c.end - c.start, 0).toFixed(2)), ...(clear ? { clearance: clear.clearance[facts.indexOf(f)] } : {}) },
                 fit: { ...(f.r.captions.fit ?? {}), size, ...(f.st.size > size + 1e-6 ? { shrunk: true, was: f.st.size } : {}) },
                 ...(res.moved.length ? { movedCues: res.moved } : {}),
                 ...(res.over.length ? { over: res.over, note: `${res.over.length} cue${res.over.length === 1 ? "" : "s"} play over a face or inset with no clear band in the safe zone (over): check the frame and move them by hand.` } : {}),
-                shared: { size, sameBand: true, from: null, covered: best.covered, of: Number(total.toFixed(2)), ...(facesIn || insetsIn ? {} : { note: "No face or inset found in this reel's pieces." }) },
+                shared: { size, sameBand: !clear || clear.shared, from: null, covered: clear ? Number(overSeconds.toFixed(2)) : best.covered, of: Number(total.toFixed(2)), ...(facesIn || insetsIn ? {} : { note: "No face or inset found in this reel's pieces." }) },
                 ...(res.frame ? { frame: res.frame.label } : {}) };
               if (res.frame) shown.push(res.frame);
             }
+          }
+          // A held cut's option reels.make may take on its own (w245): an
+          // exact cut at a measured dip, a filler taken with the filler it
+          // runs into, or a crossfade the listener already heard clean.
+          function compactReel(x) {
+            if (!x || x.failed) return x;
+            const cut = (s, n) => (typeof s === "string" && s.length > n ? `${s.slice(0, n - 1)}…` : s);
+            const pick = (obj, keys) => Object.fromEntries(keys.filter((k) => obj[k] !== undefined).map((k) => [k, obj[k]]));
+            const c = x.cut;
+            return {
+              ...x,
+              ...(c ? { cut: {
+                ...pick(c, ["removed", "rangesTotal", "cuts", "clips", "duration", "cutIds", "shortest", "jumps", "punchedIn", "littleDeadSpace", "folded", "joinedTaken", "joinedKept", "dissolved", "insetKept", "rhythm", "listened", "summary", "shortKept"]),
+                ranges: (c.ranges ?? []).map((g) => ({ ...pick(g, ["kind", "words", "source", "compStart", "compEnd", "start", "end", "at", "seconds", "left", "heard", "besideHeld", "airShort"]), reason: cut(g.reason, 100), text: cut(g.text, 60), before: cut(g.before, 30), after: cut(g.after, 30) })),
+                review: (c.review ?? []).map((g) => ({ ...pick(g, ["kind", "words", "source", "held", "options", "alternatives", "sameWord", "keptWords"]), reason: cut(g.reason, 100), text: cut(g.text, 60), why: cut(g.why, 240) })),
+                joins: (c.joins ?? []).map((j) => ({ ...pick(j, ["at", "source", "pieces", "did", "frames"]), why: cut(j.why, 80) })),
+                ...(c.sound ? { sound: c.sound.filter((j) => (j.did ?? []).length) } : {}),
+              } } : {}),
+              ...(x.captions ? { captions: { ...x.captions, ...(x.captions.movedCues?.length > 6 ? { movedCues: x.captions.movedCues.slice(0, 6), movedCount: x.captions.movedCues.length } : {}) } } : {}),
+              compact: "pass { full: true } for every range, join and measurement",
+            };
+          }
+          function settleable(x) {
+            if (!isObj(x)) return false;
+            if (typeof x.fade === "number") return x.heard === "clean";
+            if (Array.isArray(x.source) && x.exact) return typeof x.belowDb === "number" && x.belowDb >= HELD_DIP_DB;
+            if (isObj(x.cut)) return !x.note && String(x.take ?? "").split(/\s+/).filter(Boolean).every((t) => FILLER_WORDS.test(sayKey(t)) || sayKey(t) === "like");
+            return false;
+          }
+          // The named words cut from the quietest point before them to the
+          // quietest point after them (w245: "never," 59.08 in snaptik is
+          // timed 0.18 s after its /n/, so the gate found speech at its
+          // edge; the dips at 58.88 and 59.46 sit 10 dB under the speech).
+          // Out edges on the composition's frames; both under speaking level.
+          async function widenedOption(p, h) {
+            if (!Array.isArray(h.words) || h.kind === "pause") return null;
+            const byI = new Map(allWords.map((w) => [w.i, w]));
+            const first = byI.get(h.words[0]), last = byI.get(h.words[1]);
+            if (!first || !last) return null;
+            const L = allWords.filter((w) => w.i < first.i).pop(), R = allWords.find((w) => w.i > last.i);
+            const outLo = L ? Math.max(L.start + 0.6 * (L.end - L.start), first.start - 0.3) : first.start - 0.3;
+            const outHi = first.start + 0.3 * (first.end - first.start);
+            const inLo = last.start + 0.7 * (last.end - last.start);
+            const inHi = R ? Math.min(R.start + 0.02, last.end + 0.3) : last.end + 0.3;
+            if (!(outHi > outLo && inHi > inLo)) return null;
+            const q = await measureQuiet(asset, outLo - 0.6, inHi + 0.6);
+            if (!q || typeof q !== "object") return null;
+            const lv = (t) => Math.max(...[t - 0.01, t, t + 0.01].map((u) => q.at(u) ?? 0));
+            const fps = (await p.project.state()).composition.fps ?? 30;
+            let best = null;
+            for (let s = outLo; s <= outHi + 1e-9; s += 0.005) {
+              const t = p.timeline.toComposition(s);
+              if (typeof t !== "number") continue;
+              const sf = s + (Math.round(t * fps) / fps - t);
+              if (sf < outLo - 0.02 || sf > outHi + 0.02) continue;
+              const db = lv(sf);
+              if (!best || db < best.db - 1e-9) best = { at: sf, db };
+            }
+            let bestIn = null;
+            for (let s = inLo; s <= inHi + 1e-9; s += 0.005) {
+              const db = lv(s);
+              if (!bestIn || db < bestIn.db - 1e-9) bestIn = { at: s, db };
+            }
+            if (!best || !bestIn || best.db > q.sound - 4 || bestIn.db > q.sound - 4 || bestIn.at - best.at < 0.08) return null;
+            const r3 = (x) => Number(x.toFixed(3));
+            return { take: `"${h.text}" from the quietest point before it (${r3(best.at)} s, ${best.db.toFixed(1)} dBFS) to the one after it (${r3(bestIn.at)} s, ${bestIn.db.toFixed(1)} dBFS)`,
+              source: [r3(best.at), r3(bestIn.at)], exact: true, asset, kind: h.kind ?? "retake", reason: h.reason ?? "held cut settled at the dips either side", ...(h.text ? { words: h.text } : {}), held: h.id, composition: h.composition };
           }
           async function makeOne(i, r, name, made) {
             // On whole sentences unless asked not to (w227, w232: reels
@@ -5068,6 +5313,40 @@
                 c.from = k;
               }
             }
+            // The read's restarts inside the reel that no cut names are cut
+            // (w245: "that that" and "never, I never" played in every round-10
+            // reel the agent didn't name them in): each delivery before the
+            // last one said the same way, as a restart (its other ways to cut
+            // are tried and listened to). Low-confidence repeats (a phrase
+            // said again on purpose) and doubled intensifiers ("very, very")
+            // stay; `restarts: false` (per reel or for the set) cuts none.
+            const restarts = [];
+            if ((r.restarts ?? o.restarts) !== false && readRetakes.length && ws.length) {
+              const byI = new Map(ws.map((w) => [w.i, w]));
+              const locked = new Set([...(o.tighten?.keep ?? []), ...(r.keep ?? []), ...cuts.flatMap((c) => c.keep ?? [])]);
+              const named = (k) => cuts.some((c) => k >= c.from && k <= c.to);
+              const norm = (t) => String(t ?? "").split(/\s+/).map(sayKey).filter(Boolean).join(" ");
+              for (const rt of readRetakes) {
+                const ds = (rt.deliveries ?? []).filter((d) => Number.isInteger(d.fromWord) && Number.isInteger(d.toWord) && d.toWord >= d.fromWord);
+                if (rt.confidence === "low" || ds.length < 2 || !["restart", "repeat", "stumble"].includes(rt.kind)) continue;
+                const phrase = norm(rt.phrase);
+                if (!phrase || (rt.kind === "repeat" && EMPHASIS_WORDS.test(phrase))) continue;
+                // The kept delivery: the last one that says the phrase.
+                let keepAt = -1;
+                ds.forEach((d, k) => { if (norm(d.text).startsWith(phrase.split(" ")[0])) keepAt = k; });
+                if (keepAt < 1) continue;
+                for (const d of ds.slice(0, keepAt)) {
+                  const idx = [];
+                  for (let k = d.fromWord; k <= d.toWord; k++) if (byI.has(k)) idx.push(k);
+                  if (!idx.length || idx.some((k) => named(k) || locked.has(k))) continue;
+                  const [w0, w1] = [byI.get(idx[0]), byI.get(idx[idx.length - 1])];
+                  if (w0.start < start - 1e-3 || w1.end > end + 1e-3) continue;
+                  const text = idx.map((k) => byI.get(k).text).join(" ");
+                  cuts.push({ from: idx[0], to: idx[idx.length - 1], kind: "restart", reason: `"${text}" said again right after (the read's ${rt.kind})` });
+                  restarts.push({ words: [idx[0], idx[idx.length - 1]], text, source: [fmt3(w0.start), fmt3(w1.end)], kind: rt.kind });
+                }
+              }
+            }
             // A reel that begins on a back-reference ("like I said") leans on
             // what the viewer never saw: said, so the opening can change.
             {
@@ -5092,12 +5371,52 @@
               // 0.6 s stands between two cuts (at 1 s, folding kept the pauses).
               // quick: no listening to the joins (the gate's measured quiet
               // still places every edge); review listens after.
+              // A reel keeps a reel's pace (w245: Sol asked deadAir 0.36 and
+              // minPiece 1.1, and its reels ran 0.22/0.36 s): a looser ask is
+              // brought down to the reels' own and said (paceCapped).
+              const asked = isObj(o.tighten) ? o.tighten : {};
+              const paceCapped = [];
+              const tt = { ...asked };
+              if (typeof tt.deadAir === "number" && tt.deadAir > REEL_DEAD_AIR) { paceCapped.push(`deadAir ${tt.deadAir} → ${REEL_DEAD_AIR}`); tt.deadAir = REEL_DEAD_AIR; }
+              if (typeof tt.minPiece === "number" && tt.minPiece > REEL_MIN_PIECE) { paceCapped.push(`minPiece ${tt.minPiece} → ${REEL_MIN_PIECE}`); tt.minPiece = REEL_MIN_PIECE; }
               const cut = o.tighten === false ? null : await p.timeline.tighten(clip, {
-                deadAir: 0.2, minPiece: 0.6,
-                ...(o.quick ? { listen: false } : {}), ...(o.tighten ?? {}), ...(cuts.length ? { cuts } : {}),
+                deadAir: REEL_DEAD_AIR, minPiece: REEL_MIN_PIECE,
+                ...(o.quick ? { listen: false } : {}), ...tt, ...(cuts.length ? { cuts } : {}),
               });
+              // The reel settles its own holds (w245: round 10 left 3–5 held
+              // cuts per reel set for the agent to settle one by one): each
+              // held cut tries its options that need no taste (an exact cut
+              // at a measured dip, a filler taken with the filler it runs
+              // into, a crossfade already heard clean), then a cut from the
+              // quietest point before the named words to the quietest point
+              // after them. Every one is listened to and put back unless
+              // heard clean; what still holds is said with what was tried.
+              const settledHolds = [], stillHeld = [];
+              if (cut && o.settle !== false && !o.quick) {
+                let items = [];
+                try { items = await p.cuts.held(); } catch { items = []; }
+                for (const h of items) {
+                  const tried = [];
+                  const opts = (h.options ?? []).filter(settleable);
+                  try { const wide = await widenedOption(p, h); if (wide) opts.push(wide); } catch { /* no levels: options only */ }
+                  let done = null;
+                  for (const opt of opts) {
+                    let res;
+                    try { res = await p.cuts.apply({ ...opt, listen: true }); } catch (e) { tried.push({ take: opt.take, error: String(e?.message ?? e).replace(/^.*?Error: /, "") }); continue; }
+                    tried.push({ take: opt.take, applied: !!res.applied, ...(res.heard ? { heard: res.heard } : {}) });
+                    if (res.applied) { done = { text: h.text, source: h.source, take: opt.take, heard: res.heard ?? null }; break; }
+                  }
+                  if (done) settledHolds.push(done);
+                  else stillHeld.push({ id: h.id, text: h.text, source: h.source, why: String(h.why ?? "").slice(0, 240), ...(tried.length ? { tried } : { tried: "no option cuts it without a choice of words: listen and keep it, or pick an option (pm.cuts.held())" }) });
+                }
+                if (settledHolds.length) progress(`Reel ${i + 1}: settled ${settledHolds.length} held cut${settledHolds.length === 1 ? "" : "s"}`);
+              }
               progress(`Reel ${i + 1}: cut (${cut?.cuts ?? 0} cuts); captions and levels`);
               let clips = cut?.clips?.length ? cut.clips : [clip];
+              if (settledHolds.length) {
+                const left = (await p.layers.list({ type: "video" })).filter((x) => x.asset === asset).sort((x, y) => x.start - y.start).map((x) => x.id);
+                if (left.length) clips = left;
+              }
               // The reel ends on its last frame of footage: nothing after it
               // on black, and the captions end there too (w227).
               {
@@ -5160,14 +5479,17 @@
                   }
                   const med = (x) => { const y = [...x].sort((u, v) => u - v); return y.length ? Number(y[Math.floor(y.length / 2)].toFixed(3)) : null; };
                   pacing = { inside: med(ins), between: med(betw), gaps: [ins.length, betw.length] };
-                  const t = o.tighten ?? {};
+                  const t = tt;
                   const loose = (pacing.inside ?? 0) > 0.145 || (pacing.between ?? 0) > 0.185;
                   if (loose) pacing.note = `Looser than the reels pace (0.10 s inside a sentence, 0.12–0.18 s between)${t.deadAir !== undefined || t.leave || t.minPiece !== undefined ? `: tighten was asked for ${[t.deadAir !== undefined ? `deadAir ${t.deadAir}` : "", t.leave ? `leave ${t.leave.withinSentence ?? 0.1}/${t.leave.betweenSentences ?? 0.15}` : "", t.minPiece !== undefined ? `minPiece ${t.minPiece}` : ""].filter(Boolean).join(", ")} (the reels defaults are deadAir 0.2, the natural leave around 0.10/0.15, minPiece 0.6)` : ": the pauses left are held edges or folded pieces (cut.review, cut.folded)"}.`;
                 } catch { pacing = null; }
               }
               return { composition: comp, name, source: [start, end], ...(snapped ? { snapped } : {}), ...(extended.length ? { extended } : {}), ...(warnings.length ? { warnings } : {}),
                 ...(trimmed.length ? { trimmed, note: `The reel's ${[...new Set(trimmed.map((w) => w.edge))].join(" and ")} split ${trimmed.map((w) => `"${w.text}" (${w.played} s of ${(w.source[1] - w.source[0]).toFixed(2)} s plays)`).join(", ")}: move the range to take ${trimmed.length === 1 ? "it" : "them"} whole or leave ${trimmed.length === 1 ? "it" : "them"} out.` } : {}),
-                duration, clips, cut, captions, voices, loudness, ...(pacing ? { pacing } : {}) };
+                duration, clips, cut, captions, voices, loudness, ...(pacing ? { pacing } : {}),
+                ...(restarts.length ? { restarts } : {}), ...(settledHolds.length ? { settled: settledHolds } : {}), ...(stillHeld.length ? { held: stillHeld } : {}),
+                ...(cut?.listened?.restored?.length ? { putBack: cut.listened.restored.map((x) => ({ text: x.text, heard: x.heard })) } : {}),
+                ...(paceCapped.length ? { paceCapped: `The reel's pace was kept: ${paceCapped.join(", ")} (reels leave about 0.10 s inside a sentence and 0.12–0.18 s between).` } : {}) };
             });
           }
         },
@@ -5321,7 +5643,8 @@
           const r = await cutEdit([{ start: d.start, end: d.end, kind: d.kind ?? "other", reason: d.reason, ...(d.words !== undefined ? { words: d.words } : {}), ...(d.check !== undefined ? { check: d.check } : {}), exact: true }]);
           if (!r.cuts) fail(`No clip plays between ${d.start} and ${d.end} s, so nothing was deleted.`);
           const { snapped, held, ...rest } = r;
-          return rest;
+          const tail = await tailGuard();
+          return tail ? { ...rest, blankTail: tail } : rest;
         },
         trim: async (clip, e) => {
           const s = strips().find((x) => x.id === clip) ?? fail(`No layer "${clip}".`);
@@ -5998,7 +6321,7 @@
       },
     };
     Object.defineProperty(pm, INTERNAL, { enumerable: false, value: Object.freeze({
-      pieceFaces: () => pieceFaces(),
+      pieceFaces: (o) => pieceFaces(o),
       placeCuesByFace: (layer, set) => placeCuesByFace(layer, set ?? {}),
       keepPlacement: (set, layer) => { const rec = safeStateGet(captionsEditKey()); if (isObj(rec)) safeStateSet(captionsEditKey(), { ...rec, set }); if (layer) safeStateSet(placeKey(layer), set); },
     }) });
