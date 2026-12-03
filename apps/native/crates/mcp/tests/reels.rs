@@ -2478,7 +2478,8 @@ fn the_edit_transcript_marks_a_cut_word_still_overlapping() {
         "await pm.timeline.cut(pm.ids.layer(\"clip\"), [{ start: 3.8, end: 3.97, kind: \"filler\", reason: \"test\", words: \"rich\", exact: true }]);\n\
          return await pm.timeline.transcript();",
     );
-    let rich: Vec<&Value> = r["words"].as_array().unwrap().iter().filter(|w| w["text"] == "rich").collect();
+    assert!(r["words"].as_array().unwrap().iter().all(|w| w["text"] != "rich"), "{r}");
+    let rich: Vec<&Value> = r["cut"].as_array().unwrap().iter().filter(|w| w["text"] == "rich").collect();
     assert_eq!(rich.len(), 1, "{r}");
     assert_eq!(rich[0]["cut"], true, "{r}");
     assert!(!r["text"].as_str().unwrap().contains("rich"), "{r}");
@@ -3303,12 +3304,14 @@ fn the_transcript_keeps_a_same_word_join_and_drops_a_silent_named_word() {
          await pm.timeline.cut(clip, [{ start: 3.06, end: 3.7, kind: \"filler\", reason: \"Um\", words: \"Um\", exact: true }]);\n\
          await pm.timeline.cut(clip, [{ start: 1.35, end: 1.53, kind: \"retake\", reason: \"that that\", words: \"that\", exact: true }]);\n\
          const tr = await pm.timeline.transcript();\n\
-         return { text: tr.text, cut: tr.words.filter((w) => w.cut).map((w) => w.text) } as unknown as Json;",
+         return { text: tr.text, cut: (tr.cut ?? []).map((w) => w.text), words: tr.words.map((w) => w.text).join(\" \") } as unknown as Json;",
     );
     let text = r["text"].as_str().unwrap();
     assert!(text.contains("believer that you"), "{r}");
     assert!(!text.contains("Um"), "{r}");
     assert_eq!(r["cut"], json!(["Um"]), "{r}");
+    // w241: words read as text does (agents join them): no "Um".
+    assert_eq!(r["words"], r["text"], "{r}");
 }
 
 /// w237: assembled takes start and run whole frames (a reel rebuilt from

@@ -2573,8 +2573,13 @@
         w.cut = true;
         w.cutId = c.id;
       }
+      // `words` is what plays, as `text` reads it (w241: agents joined
+      // words into their own text and read the cut "Um" back, four rounds
+      // running); the words a cut names that still overlap a piece are
+      // listed apart (`cut`).
       const shown = out.filter((w) => !w.cut);
-      return { words: out, text: shown.map((w) => w.text).join(" "), duration: call("get_timeline", { limit: 1 }).duration ?? 0, ...(unheard.length ? { unheard: unheard.map((w) => ({ index: w.index, text: w.text, start: w.start, confidence: "low", why: `not heard when the joins were listened to (${w.listened}): the transcript's time for it may hold another word's sound or quiet; it stays in the text, low-confidence` })) } : {}) };
+      const gone = out.filter((w) => w.cut);
+      return { words: shown, ...(gone.length ? { cut: gone } : {}), text: shown.map((w) => w.text).join(" "), duration: call("get_timeline", { limit: 1 }).duration ?? 0, ...(unheard.length ? { unheard: unheard.map((w) => ({ index: w.index, text: w.text, start: w.start, confidence: "low", why: `not heard when the joins were listened to (${w.listened}): the transcript's time for it may hold another word's sound or quiet; it stays in the text, low-confidence` })) } : {}) };
     };
     // The nearest quiet either side of a source moment (within 0.75 s).
     const quietNear = (q, t) => {
