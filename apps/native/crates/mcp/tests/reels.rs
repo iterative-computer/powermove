@@ -4001,3 +4001,17 @@ impl pm_mcp::EngineHook for FaceOverInset {
         Ok(vec![[0.25, 0.05, 0.75, 0.2]])
     }
 }
+
+/// w245: with `voice: true` (reels' default) a pause is measured between
+/// the voices: the read timed "So" and "then" touching, but the voice of
+/// "So" ends 0.35 s before "then" starts, so that air comes down to the
+/// leave like any pause.
+#[test]
+fn a_pause_is_measured_between_the_voices() {
+    let words = vec![("So", 1.0, 1.4), ("then", 1.42, 2.0), ("we", 2.02, 2.3), ("went.", 2.32, 2.8), ("Fine.", 3.0, 3.5)];
+    let f = measured(Heard { voice: vec![(1.0, 1.25, -20.), (1.6, 2.0, -20.), (2.02, 2.3, -20.), (2.32, 2.8, -20.), (3.0, 3.5, -20.)] });
+    read234(&f, words, vec!["x"]);
+    let r = f.script(&json!([]), "const t = await pm.timeline.tighten(pm.ids.layer(\"clip\"), { deadAir: 0.2, minPiece: false, voice: true, punchIn: false });\nconst plain = 0;\nreturn t;");
+    let ranges = r["ranges"].as_array().unwrap();
+    assert!(ranges.iter().any(|x| x["reason"].as_str().unwrap_or("").contains("between the voices")), "{r}");
+}
