@@ -2958,3 +2958,120 @@ fn assign_speaker_is_kept_with_the_media() {
     let doc = f.host.lock().unwrap().read_document(&f.id).unwrap();
     assert_eq!(doc["assets"]["a"]["speakers"], json!([{"start": 1.25, "end": 1.8, "speaker": 0, "text": "today we"}]), "{doc}");
 }
+
+/// w237: a held option applies whatever cuts came since: only the part of
+/// its range that still plays is cut (`cutSource`), one nothing of which
+/// plays settles with nothing cut (`already`), and one that is a whole piece
+/// between two joins is cut as one with the cuts either side.
+#[test]
+fn a_held_option_cuts_only_what_still_plays() {
+    let f = Fixture::new();
+    let r = f.script(
+        &json!([]),
+        "const clip = pm.ids.layer(\"clip\"), asset = pm.ids.media(\"a\");\n\
+         await pm.timeline.cut(clip, [{ start: 2.0, end: 3.0, kind: \"pause\", reason: \"air\", exact: true }]);\n\
+         const part = await pm.cuts.apply({ take: \"uh only\", source: [3.0, 4.0], exact: true, asset, kind: \"filler\", reason: \"uh\" });\n\
+         const gone = await pm.cuts.apply({ take: \"uh only\", source: [2.6, 3.4], exact: true, asset, kind: \"filler\", reason: \"uh\" });\n\
+         await pm.cuts.apply({ take: \"air\", source: [4.5, 5.0], exact: true, asset, kind: \"pause\", reason: \"air\" });\n\
+         const whole = await pm.cuts.apply({ take: \"all\", source: [3.9, 4.6], exact: true, asset, kind: \"filler\", reason: \"uh\" });\n\
+         const cuts = await pm.cuts.list();\n\
+         return { part, gone, whole, cuts: cuts.map((c) => c.source), clips: (await pm.layers.list({ type: \"video\" })).length } as unknown as Json;",
+    );
+    assert_eq!(r["part"]["applied"], true, "{r}");
+    let cs = &r["part"]["cutSource"][0];
+    assert!((num(&cs[0]) - 3.5).abs() < 0.04 && (num(&cs[1]) - 4.0).abs() < 0.04, "{r}");
+    assert_eq!(r["gone"]["already"], true, "{r}");
+    assert_eq!(r["whole"]["applied"], true, "{r}");
+    let cuts = r["cuts"].as_array().unwrap();
+    assert_eq!(cuts.len(), 1, "one cut where the piece was: {r}");
+    assert!((num(&cuts[0][0]) - 2.5).abs() < 0.04 && (num(&cuts[0][1]) - 5.0).abs() < 0.04, "{r}");
+    assert_eq!(r["clips"], 2, "{r}");
+}
+
+/// w237: `joined: "take"` never takes a conjunction that carries the
+/// sentence ("simple, but um it changed"): the filler goes back to review
+/// with "but" kept (`joinedKept`) unless a cut names it.
+#[test]
+fn a_joined_take_keeps_the_conjunction() {
+    let words = json!([{"text":"It","start":1.0,"end":1.2},{"text":"is","start":1.25,"end":1.4},{"text":"simple,","start":1.45,"end":1.9},
+        {"text":"but","start":2.0,"end":2.15},{"text":"um","start":2.15,"end":2.4},{"text":"it","start":2.6,"end":2.7},{"text":"changed.","start":2.75,"end":3.2}]);
+    let f = measured(Heard { voice: vec![(1.0, 1.4, -20.), (1.45, 1.9, -20.), (2.0, 2.4, -20.), (2.6, 3.2, -20.)] });
+    let r = tighten(&f, &words, ", deadAir: false, minPiece: false, joined: \"take\", cuts: [{ from: 4, to: 4, kind: \"filler\", reason: \"um\" }]");
+    assert_eq!(r["joinedTaken"], json!([]), "{r}");
+    assert_eq!(r["joinedKept"][0]["text"], "but", "{r}");
+    assert!(r["summary"].as_str().unwrap().contains("joinedKept"), "{r}");
+}
+
+/// w237: the transcript reads what plays. A same-word join names "that"
+/// once and takes the first delivery: the second still reads. A word a cut
+/// names that plays whole with no sound at speaking level (its sound went
+/// with the cut) doesn't.
+#[test]
+fn the_transcript_keeps_a_same_word_join_and_drops_a_silent_named_word() {
+    let f = measured(Heard { voice: vec![(1.0, 1.8, -20.), (1.85, 2.15, -20.), (2.2, 2.8, -20.), (3.0, 3.5, -20.), (4.3, 4.8, -20.)] });
+    read234(&f, vec![("I'm", 1.0, 1.3), ("a", 1.32, 1.36), ("believer", 1.38, 1.8), ("that", 1.85, 2.0), ("that", 2.0, 2.15), ("you", 2.2, 2.4), ("do.", 2.45, 2.8),
+        ("Crazy.", 3.0, 3.5), ("Um", 3.5, 3.56), ("anyways", 4.3, 4.8)], vec!["x"]);
+    let r = f.script(
+        &json!([]),
+        "const clip = pm.ids.layer(\"clip\");\n\
+         await pm.timeline.cut(clip, [{ start: 3.06, end: 3.7, kind: \"filler\", reason: \"Um\", words: \"Um\", exact: true }]);\n\
+         await pm.timeline.cut(clip, [{ start: 1.35, end: 1.53, kind: \"retake\", reason: \"that that\", words: \"that\", exact: true }]);\n\
+         const tr = await pm.timeline.transcript();\n\
+         return { text: tr.text, cut: tr.words.filter((w) => w.cut).map((w) => w.text) } as unknown as Json;",
+    );
+    let text = r["text"].as_str().unwrap();
+    assert!(text.contains("believer that you"), "{r}");
+    assert!(!text.contains("Um"), "{r}");
+    assert_eq!(r["cut"], json!(["Um"]), "{r}");
+}
+
+/// w237: assembled takes start and run whole frames (a reel rebuilt from
+/// source ranges ran 124.975 frames a piece).
+#[test]
+fn assembled_takes_sit_on_whole_frames() {
+    let f = Fixture::new();
+    let r = f.script(
+        &json!([]),
+        "const a = pm.ids.media(\"a\");\n\
+         const ids = await pm.timeline.assemble([{ media: a, in: 20.0, out: 21.17 }, { media: a, in: 30, out: 31.013 }], { at: 12 });\n\
+         const fps = (await pm.project.state()).composition.fps;\n\
+         return { fps, clips: (await pm.layers.list()).filter((l) => ids.includes(l.id)).map((l) => [l.start, l.duration]) } as unknown as Json;",
+    );
+    let fps = num(&r["fps"]);
+    for c in r["clips"].as_array().unwrap() {
+        for v in [num(&c[0]), num(&c[1])] {
+            assert!((v * fps - (v * fps).round()).abs() < 1e-3, "{r}");
+        }
+    }
+}
+
+/// w237: review re-hears only the joins asked (`joins`: cut ids), and an id
+/// that isn't a cut here says so.
+#[test]
+fn review_joins_takes_cut_ids() {
+    let f = Fixture::new();
+    let r = f.script(
+        &json!([]),
+        "let bad = \"\"; try { await pm.review({ joins: [\"cutnope\"] }); } catch (e) { bad = String(e); }\n\
+         return { bad };",
+    );
+    assert!(r["bad"].as_str().unwrap().contains("No cut \"cutnope\""), "{r}");
+}
+
+/// w237: putting back two cuts beside one piece leaves one clip, even when
+/// the first restore put its piece on whole frames (its far end moved under
+/// half a frame): "Could not reconnect the two adjacent edits".
+#[test]
+fn restoring_neighbouring_cuts_leaves_one_clip() {
+    let f = Fixture::new();
+    let r = f.script(
+        &json!([]),
+        "const clip = pm.ids.layer(\"clip\");\n\
+         await pm.timeline.cut(clip, [{ start: 2.013, end: 2.5, kind: \"pause\", reason: \"a\", exact: true }, { start: 2.6, end: 3.111, kind: \"pause\", reason: \"b\", exact: true }]);\n\
+         const cuts = await pm.cuts.list();\n\
+         for (const c of cuts) await pm.cuts.restore(c.id);\n\
+         return { left: (await pm.cuts.list()).length, clips: (await pm.layers.list({ type: \"video\" })).map((l) => [l.sourceIn, l.sourceOut]) } as unknown as Json;",
+    );
+    assert_eq!(r["left"], 0, "{r}");
+    assert_eq!(r["clips"].as_array().unwrap().len(), 1, "{r}");
+}

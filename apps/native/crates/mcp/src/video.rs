@@ -1524,6 +1524,20 @@ mod cut_tests {
             .collect()
     }
 
+    /// w237: an edge the gate put inside a word its cut takes (on a frame,
+    /// 20 ms into "So") goes back a frame when that clips nothing kept, so
+    /// the piece before never ends in that word (a reel ended on "So").
+    #[test]
+    fn a_piece_never_ends_inside_a_word_its_cut_takes() {
+        let people = (4.70, 4.94);
+        let so = (4.98, 5.05);
+        let (cut, _) = cut_spans_rounding(&[(5.0, 6.0)], &[], &[so], &[people], 0., 10., 30.).unwrap();
+        assert!(cut[0].0 <= so.0 + 1e-6 && cut[0].0 >= people.1 - 1e-6, "{cut:?}");
+        // Going back would clip the kept word: the edge stays where it is.
+        let (cut, _) = cut_spans_rounding(&[(5.0, 6.0)], &[], &[so], &[(4.70, 4.99)], 0., 10., 30.).unwrap();
+        assert_eq!(round3(cut[0].0), 5.0, "{cut:?}");
+    }
+
     /// Ranges under a frame apart merge; overlapping ones merge; a cut ends
     /// exactly where asked and starts on the next whole frame of the piece
     /// before it.

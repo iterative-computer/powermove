@@ -1606,15 +1606,14 @@
       .sort((a, b) => a.from - b.from);
     // The parts of a source range [a, b] that still play, one per piece (the
     // pictures' pieces when the media has them: a linked sound piece is cut
-    // with its picture). `whole`: the part is the whole piece, a join either
-    // side.
+    // with its picture).
     const playingParts = (asset, a, b) => {
       const fps = call("get_timeline", { limit: 1 }).fps ?? 30;
       const all = playing(asset);
       const type = all.some((x) => x.type === "video") ? "video" : "audio";
       return all.filter((x) => x.type === type).map((x) => {
         const sp = x.speed ?? 1, out = x.sourceOut ?? x.sourceIn + x.duration * sp;
-        return { host: x, a: Math.max(a, x.sourceIn), b: Math.min(b, out), whole: a <= x.sourceIn + 1e-3 && b >= out - 1e-3 };
+        return { host: x, a: Math.max(a, x.sourceIn), b: Math.min(b, out) };
       }).filter((p) => p.b - p.a >= (p.host.speed ?? 1) / fps - 1e-6);
     };
     // A held option as it stands now (w237: the pass's own dead-air cuts
@@ -1884,13 +1883,16 @@
         for (const p of [...parts].sort((x, y) => y.host.from - x.host.from)) {
           let host = p.host, lo = p.a, hi = p.b;
           const notes = [];
-          if (p.whole) {
-            // The whole piece between two joins: cut as one with the cuts at
-            // those joins (put back, then cut again with their own ids,
-            // kinds and reasons), so no empty piece is left.
-            const touching = (call("get_timeline", { limit: 1, cuts: true }).cuts ?? [])
-              .filter((c) => (c.mediaId ?? asset) === asset && Array.isArray(c.source) && c.source[1] >= p.a - 0.02 && c.source[0] <= p.b + 0.02)
-              .sort((x, y) => y.time - x.time);
+          // A part that meets a cut at its piece's join is cut as one with
+          // that cut (put back, then cut again with its own id, kind and
+          // reason): no empty piece is left, and no second cut stacks on
+          // one join (two records there can't be put back one at a time).
+          const hostOut = p.host.sourceOut ?? p.host.sourceIn + p.host.duration * (p.host.speed ?? 1);
+          const touching = (call("get_timeline", { limit: 1, cuts: true }).cuts ?? [])
+            .filter((c) => (c.mediaId ?? asset) === asset && Array.isArray(c.source)
+              && ((p.a <= p.host.sourceIn + 2e-3 && Math.abs(c.source[1] - p.a) < 0.02) || (p.b >= hostOut - 2e-3 && Math.abs(c.source[0] - p.b) < 0.02)))
+            .sort((x, y) => y.time - x.time);
+          if (touching.length) {
             for (const c of touching) {
               video({ operation: "restore_cut", cutId: c.id });
               lo = Math.min(lo, c.source[0]);
@@ -2627,7 +2629,7 @@
         for (const item of review) for (const e of item.edges ?? []) Object.assign(e, { atNow: nowOf(e.at), quietNow: [nowOf(e.quietBefore), nowOf(e.quietAfter)] });
       };
       stampNow([]);
-      const base = { removed: 0, cuts: 0, cutIds: [], clips: [clipId], duration: call("get_timeline", { limit: 1 }).duration ?? 0, ranges: [], review, shortest: fmt(s.duration), jumps: [], punchedIn: [], littleDeadSpace: true, folded: [], joinedTaken: [] };
+      const base = { removed: 0, cuts: 0, cutIds: [], clips: [clipId], duration: call("get_timeline", { limit: 1 }).duration ?? 0, ranges: [], review, shortest: fmt(s.duration), jumps: [], punchedIn: [], littleDeadSpace: true, folded: [], joinedTaken: [], ...(joinedKept.length ? { joinedKept } : {}) };
       const keptNote = !shorter.length ? ""
         : Number.isFinite(deadAir)
           ? ` ${shorter.length} shorter pause${shorter.length === 1 ? "" : "s"} (under ${deadAir} s, ${sec(shorter.reduce((n, g) => n + g, 0))} s) ${shorter.length === 1 ? "is the speaker's rhythm and stays" : "are the speaker's rhythm and stay"}.`
@@ -2707,7 +2709,7 @@
       if (!words.length) return { ...base, summary: `${s.name} has no speech, so nothing was tightened.${audioNote}` };
       if (!placed.length) {
         holdReview(s, review, words);
-        return { ...base, folded, summary: `There was little dead space: nothing was cut.${keptNote}${reviewNote()}${audioNote}` };
+        return { ...base, folded, summary: `There was little dead space: nothing was cut.${keptNote}${joinedKept.length ? ` ${joinedKept.map((x) => `"${x.text}"`).join(", ")} said in one breath with a filler ${joinedKept.length === 1 ? "was" : "were"} kept: a conjunction carries the sentence (joinedKept; name it in a cut to take it).` : ""}${reviewNote()}${audioNote}` };
       }
       // Every word, the cut ones too: the gate sees where a filler runs
       // into the next word (the cut's own words don't hold its edges off:

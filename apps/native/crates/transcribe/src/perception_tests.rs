@@ -194,6 +194,26 @@ fn fillers_are_found_by_word_and_by_sound() {
 }
 
 #[test]
+fn a_word_dropped_before_its_clause_restarts_is_a_stumble() {
+    // w237: "So just like never, [pause] I never stop going." Only the first
+    // "never" goes; "I" plays once, before the second.
+    let said = [("So", 0.0, 0.08), ("just", 0.14, 0.28), ("like", 0.34, 0.48), ("never,", 0.66, 0.88), ("I", 1.12, 1.24), ("never", 1.38, 1.62), ("stop", 1.72, 1.92), ("going.", 2.0, 2.26)];
+    let words: Vec<Word> = said.iter().map(|(t, a, b)| w(t, *a, *b)).collect();
+    let levels = Levels::from_pcm(&sound(3., &[(0., 3., "voice")]), RATE);
+    let groups = retakes(&words, &levels);
+    let g = groups.iter().find(|g| g.phrase.starts_with("never")).expect("the dropped never");
+    assert_eq!(g.kind, "stumble", "{groups:#?}");
+    assert_eq!(g.deliveries[0].text, "never,", "{groups:#?}");
+    // With no pause or comma after the first, the rule doesn't fire (the
+    // two-word restart "He never he never" is the phrase the read finds).
+    let plain: Vec<Word> = [("He", 0.0, 0.1), ("never", 0.12, 0.3), ("he", 0.32, 0.4), ("never", 0.42, 0.6), ("went.", 0.62, 0.9)]
+        .iter()
+        .map(|(t, a, b)| w(t, *a, *b))
+        .collect();
+    assert!(retakes(&plain, &levels).iter().all(|g| !g.phrase.starts_with("never")));
+}
+
+#[test]
 fn restarts_retakes_stumbles_and_cues_are_located() {
     let text = "So what I, what I started... So what I started doing is crypt cryptography. Okay, okay. Sorry, let me start over.";
     let words: Vec<Word> = text
