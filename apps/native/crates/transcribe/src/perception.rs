@@ -246,9 +246,63 @@ fn timeline(words: &[Word]) -> Vec<usize> {
 /// quarter second or more of quiet at a word's start, or after its sound
 /// began, is a wait the timing covers, not the word: some models time each
 /// word up to the next one's start, which hides the pause (and any filler)
-/// after it. A word quiet throughout keeps its times. Returns the words and
-/// how many moved.
+/// after it. A word quiet throughout keeps its times. A word timed late or
+/// short (its sound starts up to `REACH_SOUND` before its start, or runs on
+/// past its end, unbroken) takes that sound, up to the next word either
+/// side: so the read, the cut and the gate all see one set of word edges on
+/// the measured sound. Returns the words and how many moved.
 pub fn on_sound(words: &[Word], levels: &Levels, quiet: &[bool]) -> (Vec<Word>, usize) {
+    let (mut out, mut moved) = brought_in(words, levels, quiet);
+    if levels.rms.is_empty() || quiet.is_empty() {
+        return (out, moved);
+    }
+    let step = levels.step;
+    let order = timeline(&out);
+    let quiet_at = |t: f64| {
+        let i = ((t / step).floor().max(0.) as usize).min(quiet.len() - 1);
+        quiet[i]
+    };
+    for (k, &i) in order.iter().enumerate() {
+        let before = k.checked_sub(1).map(|j| out[order[j]].end);
+        let after = order.get(k + 1).map(|&j| out[j].start);
+        let w = out[i].clone();
+        let mut start = w.start;
+        // Back from the start through unbroken sound to the quiet before it.
+        if !quiet_at(w.start + step / 2.) {
+            let floor = before.unwrap_or(0.).max(w.start - REACH_SOUND);
+            let mut t = w.start;
+            while t - step >= floor - 1e-9 && !quiet_at(t - step / 2.) {
+                t -= step;
+            }
+            if quiet_at(t - step / 2.) && t < w.start - 1e-9 {
+                start = t;
+            }
+        }
+        let mut end = w.end;
+        if !quiet_at(w.end - step / 2.) {
+            let ceiling = after.unwrap_or(levels.duration()).min(w.end + REACH_SOUND);
+            let mut t = w.end;
+            while t + step <= ceiling + 1e-9 && !quiet_at(t + step / 2.) {
+                t += step;
+            }
+            if quiet_at(t + step / 2.) && t > w.end + 1e-9 {
+                end = t;
+            }
+        }
+        if start != w.start || end != w.end {
+            if out[i] == words[i] {
+                moved += 1;
+            }
+            out[i].start = r3(start);
+            out[i].end = r3(end);
+        }
+    }
+    (out, moved)
+}
+/// How far a word's start or end reaches out to sound its timing missed.
+pub const REACH_SOUND: f64 = 0.15;
+/// `on_sound`'s first half: quiet at a word's edges taken off it.
+fn brought_in(words: &[Word], levels: &Levels, quiet: &[bool]) -> (Vec<Word>, usize) {
     const EDGE_QUIET: f64 = 0.25;
     const MIN_WORD: f64 = 0.05;
     let step = levels.step;

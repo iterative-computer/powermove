@@ -507,3 +507,31 @@ fn a_join_says_how_it_sounds_breaths_clicks_and_level_jumps() {
     assert_eq!(j["audio"]["voiceEnds"], "clean", "{j}");
     assert!(j["audio"]["levelJumpDb"].as_f64().unwrap().abs() < 1., "{j}");
 }
+
+#[test]
+fn a_word_timed_late_or_short_takes_its_sound_up_to_its_neighbours() {
+    // "um" sounds 1.00–1.40 but is read at 1.12–1.40; "today" sounds
+    // 1.60–2.00 but is read at 1.60–1.86; "so" read late by more than the
+    // reach (sound from 3.00, read at 3.30) keeps its start.
+    let pcm = sound(
+        5.,
+        &[(0.2, 0.6, "voice"), (1.0, 1.4, "voice"), (1.6, 2.0, "voice"), (3.0, 3.6, "voice")],
+    );
+    let (levels, _, quiet) = read(&pcm);
+    let words = [
+        w("guys,", 0.2, 0.6),
+        w("um", 1.12, 1.4),
+        w("today", 1.6, 1.86),
+        w("so", 3.3, 3.6),
+    ];
+    let (moved, n) = on_sound(&words, &levels, &quiet);
+    assert!((moved[1].start - 1.0).abs() <= 0.03, "{:?}", moved[1]);
+    assert!((moved[2].end - 2.0).abs() <= 0.03, "{:?}", moved[2]);
+    assert_eq!(moved[3].start, 3.3, "{:?}", moved[3]);
+    assert_eq!(moved[0], words[0]);
+    assert_eq!(n, 2);
+    // Read again, the words stay where they are.
+    let (again, m) = on_sound(&moved, &levels, &quiet);
+    assert_eq!(again, moved);
+    assert_eq!(m, 0);
+}
