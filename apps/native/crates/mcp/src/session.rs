@@ -1607,6 +1607,7 @@ impl McpSession {
                             clip: json!({"layerId": args["layerId"], "pieceIds": [args["layerId"]], "cut": [],
                                 "removedSeconds": 0, "cutIds": [], "compositionDuration": p["dur"],
                                 "held": gate["held"], "snapped": gate.get("snapped").cloned().unwrap_or(json!([])),
+                                "alternatives": gate.get("alternatives").cloned().unwrap_or(json!([])),
                                 "edges": gate.get("edges").cloned().unwrap_or(json!([])),
                                 "note": "Nothing was cut: every range has an edge in a sounding word with no quiet within 0.12 s (held)."}),
                         })
@@ -1626,20 +1627,29 @@ impl McpSession {
                             let end = clip
                                 .and_then(|l| Some(l["from"].as_f64()? + l["dur"].as_f64()?))
                                 .unwrap_or(f64::INFINITY);
-                            let inside: Vec<Value> = gate["ranges"]
-                                .as_array()
-                                .into_iter()
-                                .flatten()
-                                .filter_map(|r| {
-                                    let (a, b) = (r[0].as_f64()?, r[1].as_f64()?);
-                                    let (a, b) = (a.max(from), b.min(end));
-                                    (b > a).then(|| json!([a, b]))
-                                })
-                                .collect();
+                            // The gate says which note each of its ranges
+                            // goes with (a restart's winning candidate has its
+                            // own words); else by overlap.
+                            let given = gate["notes"].as_array().filter(|n| Some(n.len()) == gate["ranges"].as_array().map(Vec::len));
+                            let (mut inside, mut inside_notes) = (vec![], vec![]);
+                            for (i, r) in gate["ranges"].as_array().into_iter().flatten().enumerate() {
+                                let (Some(a), Some(b)) = (r[0].as_f64(), r[1].as_f64()) else { continue };
+                                let (a, b) = (a.max(from), b.min(end));
+                                if b > a {
+                                    inside.push(json!([a, b]));
+                                    if let Some(n) = given {
+                                        inside_notes.push(n[i].clone());
+                                    }
+                                }
+                            }
                             with["ranges"] = json!(inside);
                             // Each gated range keeps its note (kind, reason,
                             // words) for the cut's record.
-                            if let Some(notes) = crate::cut_review::realign(args, &with["ranges"]) {
+                            let source = match given {
+                                Some(_) => json!({"ranges": with["ranges"], "notes": inside_notes, "words": args["words"]}),
+                                None => args.clone(),
+                            };
+                            if let Some(notes) = crate::cut_review::realign(&source, &with["ranges"]) {
                                 with["notes"] = notes;
                             }
                             with["words"] = json!([]);
@@ -1654,7 +1664,7 @@ impl McpSession {
                             host.media_registry.as_deref(),
                         )?;
                         if let Some(gate) = gate {
-                            for key in ["snapped", "held", "edges", "sameWord"] {
+                            for key in ["snapped", "held", "edges", "sameWord", "alternatives"] {
                                 if gate[key].as_array().is_some_and(|a| !a.is_empty()) {
                                     plan.clip[key] = gate[key].clone();
                                 }

@@ -71,6 +71,12 @@ class Restarts(unittest.TestCase):
         self.assertEqual(c["restartsLeft"], 0)
         self.assertEqual(c["repeatFlags"], [])
 
+    def test_gone_when_the_second_copy_is_cut(self):
+        # "so i so i started": keeping the first "so i" and cutting the second plays it once.
+        c = run(doc([(0.95, 2.5), (3.9, 4.4), (5.38, 6.6)]))
+        self.assertEqual(c["restartsLeft"], 0)
+        self.assertEqual(c["repeatFlags"], [])
+
     def test_repeat_flag_reads_the_edit(self):
         self.assertEqual(run(doc(EVERYTHING))["repeatFlags"][0]["text"], "so i so i")
 

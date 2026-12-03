@@ -320,8 +320,10 @@
     const n = Array.isArray(r) ? {} : (r ?? {});
     const [s, e] = Array.isArray(r) ? r : [n.start, n.end];
     if (typeof s !== "number" || typeof e !== "number") fail(`pm.timeline.cut: range ${i} needs start and end seconds ([start, end] or { start, end, kind, reason }).`);
-    const kind = n.kind ?? o?.kind;
-    if (kind !== undefined && !CUT_KINDS.includes(kind)) fail(`pm.timeline.cut: kind is one of ${CUT_KINDS.join(", ")}; got "${kind}".`);
+    // "restart" is a retake that the gate tries other ways to cut (w229).
+    const asked = n.kind ?? o?.kind;
+    if (asked !== undefined && asked !== "restart" && !CUT_KINDS.includes(asked)) fail(`pm.timeline.cut: kind is one of ${CUT_KINDS.join(", ")} or restart; got "${asked}".`);
+    const kind = asked === "restart" ? "retake" : asked;
     const check = n.check ?? o?.check;
     const note = {};
     if (kind !== undefined) note.kind = kind;
@@ -1243,16 +1245,108 @@
       const keep = (narrow ? unspokenNoted(items, o?.words) : items).filter(({ s, e }) => e - s >= 1 / fps);
       if (!keep.length) return withHeld({ removed: 0, cuts: 0, clips: [clip], duration: call("get_timeline", { limit: 1 }).duration ?? 0, cutIds: [], snapped: [], held: [], spans: [], edges: [] });
       const strip = strips().find((x) => x.id === clip);
+      // A restart (kind restart or retake) on media with a dialogue read goes
+      // to the gate with its other ways to cut behind it (w229), each placed
+      // in turn; the one cut is heard, and the next placed one tried when it
+      // doesn't sound clean.
+      const restartItems = [];
+      if (strip?.assetId && typeof strip.sourceIn === "number" && keep.some(({ note }) => note.kind === "retake") && o?.alternatives !== false) {
+        const read = await dialogueRead(strip.assetId).catch(() => null);
+        if (read?.read) {
+          const sp = strip.speed ?? 1, toSrc = (t) => strip.sourceIn + (t - strip.from) * sp, toComp = (x) => strip.from + (x - strip.sourceIn) / sp;
+          const ws = read.words.map((w, i) => ({ i, text: String(w.text).trim(), start: w.start, end: w.end })).filter((w) => w.text);
+          const mid = (w) => (w.start + w.end) / 2;
+          const inside = (w) => keep.some(({ s: a, e: b }) => mid(w) > toSrc(a) && mid(w) < toSrc(b));
+          const ctx = { byIndex: new Map(ws.map((w) => [w.i, w])), cut: (i) => inside(ws.find((w) => w.i === i) ?? { start: -1, end: -1 }), ends: new Set(sentencesOf(ws).map((x) => x.end)),
+            frame: (x) => toSrc(Math.round((toComp(x) - strip.from) * fps) / fps + strip.from) };
+          for (const item of keep) {
+            if (item.note.kind !== "retake" || item.note.exact) continue;
+            const [sa, sb] = [toSrc(item.s), toSrc(item.e)];
+            const gone = ws.filter((w) => mid(w) > sa && mid(w) < sb);
+            const L = ws.filter((w) => mid(w) <= sa).pop() ?? null, R = ws.find((w) => mid(w) >= sb) ?? null;
+            const p = { kind: "retake", reason: item.note.reason ?? "restart", gone, L, R, a: sa, b: sb, leave: 0.1 };
+            const cands = restartCandidates(p, ctx);
+            if (!cands || cands.length < 2) continue;
+            const noteFor = (c, comp, spd) => ({ ...item.note, words: c.text, reason: c.reason, named: [comp(c.gone[0].start), comp(c.gone[c.gone.length - 1].end)], keep: [comp(c.L.end), comp(c.R.start)],
+              ...(c.alt === "b" ? {} : { parts: null }), alt: c.alt, sameWord: c.alt === "b", ...(c.dip ? { dipJoin: c.dip.map(comp) } : {}) });
+            [item.s, item.e] = [toComp(cands[0].a), toComp(cands[0].b)];
+            item.note = { ...noteFor(cands[0], toComp, sp), alternatives: cands.slice(1).map((c) => ({ range: [toComp(c.a), toComp(c.b)], ...noteFor(c, toComp, sp) })) };
+            restartItems.push({ item, cands, noteFor, words: ws });
+          }
+        }
+      }
       const r = video({
         operation: "cut", layerId: clip, ranges: keep.map(({ s, e }) => [s, e]), notes: keep.map(({ note }) => note),
         ...(o?.words ? { words: o.words.map((w) => [w.text, w.start, w.end]) } : {}),
       });
+      const restarts = restartItems.length ? await settleRestarts(r, restartItems, strip, fps) : [];
       // Held ranges also in source seconds (stable across later cuts) and in
       // composition time now that the cut has closed up (cutEdit recounts
       // across clips).
       const toSource = (t) => (strip ? Number(((strip.sourceIn ?? 0) + (t - strip.from) * (strip.speed ?? 1)).toFixed(3)) : null);
       const held = (r.held ?? []).map((h) => ({ ...h, source: [toSource(h.range[0]), toSource(h.range[1])], atSource: toSource(h.at) }));
-      return withHeld({ removed: r.removedSeconds ?? 0, cuts: (r.cut ?? []).length, clips: r.pieceIds ?? [], duration: r.compositionDuration ?? 0, cutIds: r.cutIds ?? [], snapped: r.snapped ?? [], held: placeNow(held, r.cut ?? []), spans: r.cut ?? [], edges: r.edges ?? [], ...(r.sameWord?.length ? { sameWord: r.sameWord } : {}) });
+      const swaps = new Map(restarts.filter((x) => x.replaced).map((x) => x.replaced));
+      const changed = swaps.size > 0;
+      return withHeld({ removed: r.removedSeconds ?? 0, cuts: (r.cut ?? []).length - [...swaps.values()].filter((v) => !v).length, clips: changed ? strips().filter((x) => x.assetId === strip?.assetId && x.type === strip?.type).map((x) => x.id) : r.pieceIds ?? [], duration: changed ? call("get_timeline", { limit: 1 }).duration ?? 0 : r.compositionDuration ?? 0,
+        cutIds: (r.cutIds ?? []).map((id) => (swaps.has(id) ? swaps.get(id) : id)).filter(Boolean), snapped: r.snapped ?? [], held: placeNow(held, r.cut ?? []), spans: r.cut ?? [], edges: r.edges ?? [], ...(r.sameWord?.length ? { sameWord: r.sameWord } : {}), ...(restarts.length ? { restarts } : {}) });
+    };
+    // pm.timeline.cut's restarts after the gate (w229): which candidate each
+    // cut, heard at its join; one not heard clean gives way to the next
+    // candidate the gate placed (put back and cut again), and a restart with
+    // none clean is put back, with every candidate's verdict.
+    const settleRestarts = async (r, items, strip, fps) => {
+      const out = [];
+      const spans = r.cut ?? [];
+      const now = (t) => Number((t - spans.filter(([, b]) => b <= t + 1e-6).reduce((n, [a, b]) => n + b - a, 0)).toFixed(3));
+      const hear = async (at) => {
+        try { return (await settled("transcribe_media", { perceive: "joins", compositionId: currentCompId(), listen: true, at })).joins ?? []; } catch { return null; }
+      };
+      const cutsAt = () => call("get_timeline", { limit: 1, cuts: true }).cuts ?? [];
+      // Latest first, so a later cut done again moves no earlier join.
+      for (const it of [...items].sort((x, y) => y.item.s - x.item.s)) {
+        const e = (r.alternatives ?? []).find((x) => Math.abs(x.range[0] - it.item.s) < 6e-3 && Math.abs(x.range[1] - it.item.e) < 6e-3);
+        if (!e) continue;
+        const byAlt = (alt) => it.cands.find((c) => c.alt === (alt === "a" ? "b" : alt));
+        const rows = (e.tried ?? []).filter((t) => byAlt(t.alt)).map((t) => ({ ...restartRow(byAlt(t.alt), t.placed ? "placed" : `held: ${String(t.why ?? "the gate held it").replace(/\.+$/, "")}`), ...(t.alt === "a" ? { alt: "a", does: RESTART_DOES.a } : {}), placed: !!t.placed }));
+        const entry = { range: e.range, won: e.won ?? null, does: e.won ? RESTART_DOES[e.won] : null, tried: rows };
+        out.push(entry);
+        if (!e.won) continue;
+        const wonRow = rows.find((x) => x.alt === e.won);
+        const placedAt = (e.tried.find((t) => t.alt === e.won) ?? {}).placed;
+        const span = placedAt && spans.find(([a, b]) => a < placedAt[1] - 1e-3 && b > placedAt[0] + 1e-3);
+        if (!span) continue;
+        let c = cutsAt().find((x) => Math.abs(x.time - now(span[0])) < 0.02);
+        const heard = c && (await hear([c.time]));
+        if (!heard) continue;
+        const v = heard.find((x) => Math.abs(x.at - c.time) < 0.02)?.listen?.verdict ?? null;
+        if (wonRow && v) wonRow.verdict = `cut; heard ${v}`;
+        if (!/^(clipped|doubled|garbled)/.test(v ?? "clean")) continue;
+        let cutId = c.id, won = null;
+        const was = c.id;
+        for (const row of rows.slice(rows.indexOf(wonRow) + 1).filter((x) => x.placed && x.alt !== "a")) {
+          const k = byAlt(row.alt);
+          if (cutId) video({ operation: "restore_cut", cutId });
+          cutId = null;
+          const host = strips().find((y) => y.assetId === strip.assetId && y.type === strip.type && typeof y.sourceIn === "number" && y.sourceIn <= k.a + 1e-6 && (y.sourceOut ?? y.sourceIn + y.duration * (y.speed ?? 1)) >= k.b - 1e-6);
+          if (!host) { row.verdict = "held when cut again: no clip plays it now"; continue; }
+          const sp = host.speed ?? 1, comp = (t) => host.from + (t - host.sourceIn) / sp;
+          const rr = video({ operation: "cut", layerId: host.id, ranges: [[comp(k.a), comp(k.b)]], words: it.words.map((w) => [w.text, comp(w.start), comp(w.end)]), notes: [it.noteFor(k, comp, sp)] });
+          if (!(rr.cut ?? []).length) { row.verdict = `held when cut again: ${String((rr.held ?? [])[0]?.note ?? "").replace(/\.+$/, "")}`; continue; }
+          cutId = (rr.cutIds ?? [])[0] ?? null;
+          c = cutsAt().find((x) => x.id === cutId);
+          const vk = c ? ((await hear([c.time])) ?? []).find((x) => Math.abs(x.at - c.time) < 0.02)?.listen?.verdict ?? null : null;
+          row.verdict = vk ? `cut; heard ${vk}` : "cut; not heard";
+          if (!/^(clipped|doubled|garbled)/.test(vk ?? "clean")) { won = row.alt; break; }
+        }
+        if (won) {
+          Object.assign(entry, { won, does: RESTART_DOES[won], replaced: [was, cutId] });
+          continue;
+        }
+        if (cutId) video({ operation: "restore_cut", cutId });
+        Object.assign(entry, { won: null, does: null, putBack: true, replaced: [was, null], why: `No way to cut this restart sounded clean, so it was put back: ${rows.map((x) => `(${x.alt}) ${x.does}: ${x.verdict}`).join("; ")}.` });
+      }
+      for (const x of out) for (const row of x.tried) delete row.placed;
+      return out;
     };
     // Composition times as they are after `spans` (composition seconds before
     // any of them) closed up.
@@ -1532,6 +1626,103 @@
     const measureQuiet = (asset, start, end) =>
       pm.media.waveform({ asset }, { start: Math.max(0, start), end, levels: true, minSilence: 0.3 })
         .then((w) => (w.levels ? quietOf(w.levels) : "no levels came back"), (e) => String(e?.message ?? e));
+    // A restart's ways to cut (w229), in order of preference: (a) the same-
+    // word join (the gate makes it when the first delivery runs into the
+    // second with no quiet), (b) the first delivery from the word boundary
+    // before it, (c) the second delivery's repeat instead, keeping a clean
+    // first, (d) the whole false start back to where its phrase begins, and
+    // (e) the deepest point between the deliveries. One that drops a word the
+    // speaker never says again goes after those that keep every word.
+    const RESTART_DOES = {
+      a: "join the two deliveries on the same word",
+      b: "cut the first delivery",
+      c: "cut the second delivery's repeat, keeping the first",
+      d: "cut the whole false start, back to where its phrase begins",
+      e: "cut at the deepest point between the deliveries",
+    };
+    // Words a first delivery may add that still fit before the second's
+    // continuation ("I actually | I read now" → "I actually read now").
+    const INSERTABLE = new Set(["actually", "really", "just", "also", "even", "still", "literally", "basically", "honestly", "definitely", "totally", "probably", "truly", "seriously", "genuinely", "usually"]);
+    const CONTRACTED = { ill: "i", im: "i", ive: "i", id: "i", youll: "you", youre: "you", youve: "you", youd: "you", theyre: "they", theyll: "they", theyve: "they", itll: "it", its: "it", thats: "that", whats: "what", theres: "there", heres: "here", lets: "let", weve: "we", dont: "do", doesnt: "does", didnt: "did", cant: "can", wont: "will", isnt: "is", wanna: "want", gonna: "going" };
+    // A word as said: lower case, letters only, a contraction as the word it starts with.
+    const sayKey = (t) => {
+      const k = String(t ?? "").toLowerCase().replace(/[^a-z0-9']/g, "").replace(/'/g, "");
+      return CONTRACTED[k] ?? k;
+    };
+    const FILLER_WORDS = /^(um|uh|uhm|er|erm|ah|hmm|mm)$/;
+    // The candidates for a restart cut `p` ({ kind, reason, gone: the first
+    // delivery's words, L / R: the kept words either side, a, b: its source
+    // range, leave }), in the order to try them; null when it isn't a restart
+    // with a second delivery to measure against. ctx: { byIndex (word index
+    // to word, source seconds), cut(i) (a word another cut takes), ends (a
+    // sentence-ending word's end), frame(source → source on a frame) }.
+    const restartCandidates = (p, ctx) => {
+      if (p.kind !== "retake" || p.exact || !p.gone?.length || !p.L || !p.R) return null;
+      const { byIndex, cut, ends, frame } = ctx;
+      const D1 = p.gone;
+      // The second delivery: the kept words from R on, a few past the first's length.
+      const D2 = [];
+      for (let i = p.R.i; D2.length < D1.length + 4; i++) {
+        const w = byIndex.get(i);
+        if (!w || cut(i)) break;
+        D2.push(w);
+      }
+      const before = [];
+      for (let i = p.L.i; before.length < 6; i--) {
+        const w = byIndex.get(i);
+        if (!w || cut(i)) break;
+        before.unshift(w);
+      }
+      const said = new Set([...before, ...D2].map((w) => sayKey(w.text)));
+      // The words a candidate drops that are said nowhere else nearby (a
+      // filler or a disposable joiner is no loss).
+      const lostOf = (gone) => gone.filter((w) => !DISPOSABLE.has(sayKey(w.text)) && !FILLER_WORDS.test(sayKey(w.text)) && !said.has(sayKey(w.text))).map((w) => w.text);
+      const half = (p.leave ?? 0.1) / 2;
+      const text = (list) => list.map((w) => w.text).join(" ");
+      const cands = [{ alt: "b", a: p.a, b: p.b, gone: D1, L: p.L, R: p.R, text: text(D1), reason: p.reason, lost: lostOf(D1) }];
+      // (c) Keep the first delivery and cut the second's repeat of it: only
+      // when the first is clean (no word doubled inside it, not broken off
+      // into a longer word the second says) and what it adds past the
+      // repeat still fits before the second's next words.
+      const k0 = (w) => sayKey(w?.text);
+      const last = D1[D1.length - 1];
+      const clean = D1.every((w, k) => !k || k0(w) !== k0(D1[k - 1]))
+        && !D2.some((w) => k0(w).length > k0(last).length + 2 && k0(w).startsWith(k0(last)));
+      if (clean && k0(D1[0]) && k0(D1[0]) === k0(D2[0])) {
+        let k = 1;
+        while (k < D1.length && k < D2.length && k0(D1[k]) === k0(D2[k])) k++;
+        const next = D2[k];
+        if (next && D1.slice(k).every((w) => INSERTABLE.has(k0(w)))) {
+          const head = D2.slice(0, k);
+          cands.push({ alt: "c", a: frame(Math.min(last.end + half, head[0].start)), b: frame(Math.max(next.start - half, head[k - 1].end)), gone: head, L: last, R: next, text: text(head),
+            reason: `${p.reason} (the second delivery's "${text(head)}" cut instead, keeping the first)`, lost: [], keepsFirst: true });
+        }
+      }
+      // (d) Back to where the phrase begins: a sentence or clause end, or a
+      // pause of 0.15 s or more.
+      let start = D1[0];
+      for (let n = 0; n < 6; n++) {
+        const prev = byIndex.get(start.i - 1);
+        if (!prev || cut(prev.i) || ends.has(prev.end) || /[,;:]$/.test(prev.text) || start.start - prev.end >= 0.15) break;
+        start = prev;
+      }
+      const L = start !== D1[0] ? byIndex.get(start.i - 1) : null;
+      if (L && !cut(L.i)) {
+        const gone = [];
+        for (let i = start.i; i <= last.i; i++) if (byIndex.get(i)) gone.push(byIndex.get(i));
+        cands.push({ alt: "d", a: frame(Math.min(L.end + half, start.start)), b: p.b, gone, L, R: p.R, text: text(gone),
+          reason: `${p.reason} (the whole false start, from "${start.text}")`, lost: lostOf(gone) });
+      }
+      // (e) The deepest point anywhere between the deliveries (the gate
+      // measures it; a join there is crossfaded).
+      cands.push({ alt: "e", a: p.a, b: p.b, gone: D1, L: p.L, R: p.R, text: text(D1), reason: p.reason, lost: lostOf(D1),
+        dip: [Math.max((last.start + last.end) / 2, last.end - 0.08), Math.min((p.R.start + p.R.end) / 2, p.R.start + 0.08)] });
+      // Every word kept goes first, then the rest, each group in order.
+      const ordered = [...cands.filter((c) => !c.lost.length), ...cands.filter((c) => c.lost.length)];
+      return ordered;
+    };
+    // One candidate's verdict for the person: what it does and how it went.
+    const restartRow = (c, verdict) => ({ alt: c.alt, does: RESTART_DOES[c.alt], cuts: c.text, source: [Number(c.a.toFixed(3)), Number(c.b.toFixed(3))], ...(c.lost?.length ? { drops: c.lost.join(" ") } : {}), verdict });
     const tighten = async (clipId, o = {}) => {
       const fps = call("get_timeline", { limit: 1 }).fps ?? 30;
       const s = strips().find((x) => x.id === clipId) ?? fail(`No layer "${clipId}".`);
@@ -1582,8 +1773,9 @@
       const cutAt = new Map();
       for (const c of o.cuts ?? []) {
         if (!Number.isInteger(c.from) || !Number.isInteger(c.to) || c.to < c.from) fail(`A cut names words by index, from ≤ to; got ${JSON.stringify(c)}.`);
-        const kind = c.kind ?? "retake";
-        if (!WORD_KINDS.includes(kind)) fail(`A cut's kind is ${WORD_KINDS.join(", ")}; got ${kind}.`);
+        // "restart" is a retake whose other ways to cut are tried (w229).
+        const kind = c.kind === "restart" ? "retake" : c.kind ?? "retake";
+        if (!WORD_KINDS.includes(kind)) fail(`A cut's kind is ${WORD_KINDS.join(", ")} or restart; got ${kind}.`);
         const mine = words.filter((w) => w.i >= c.from && w.i <= c.to);
         if (!mine.length) {
           review.push({ kind, reason: c.reason ?? "", words: [c.from, c.to], text: "", why: "None of these words play in this clip." });
@@ -1760,6 +1952,9 @@
       const minPiece = o.minPiece === false ? 0 : o.minPiece ?? 1;
       if (!(minPiece >= 0 && minPiece <= 5)) fail(`minPiece is the shortest piece to leave between cuts, 0–5 s (about 1 s is usual) or false; got ${o.minPiece}.`);
       const folded = [];
+      // What a restart's candidates are measured on (w229).
+      const byIndex = new Map(words.map((w) => [w.i, w]));
+      const rctx = { byIndex, cut: (i) => cutAt.has(i), ends, frame: (x) => toSource(Math.round((toComp(x) - s.from) * fps) / fps + s.from) };
       for (let again = true; again && minPiece > 0; ) {
         again = false;
         placed.sort((x, y) => x.a - y.a);
@@ -1780,6 +1975,9 @@
           // No pause to keep instead: a piece with no complete word worth
           // keeping (a stranded "Like", a breath) goes with the cuts either
           // side, as one range (w227).
+          // A restart that can keep its first delivery (c) may keep what
+          // plays before it: no strand to fold until the gate places it.
+          if (gated && [x, y].some((p) => restartCandidates(p, rctx)?.[0]?.alt === "c")) continue;
           const inPiece = words.filter((w) => !cutAt.has(w.i) && w.end > x.b + 1e-3 && w.start < y.a - 1e-3);
           const whole = inPiece.filter((w) => w.start >= x.b - 1e-3 && w.end <= y.a + 1e-3);
           if (whole.some((w) => !DISPOSABLE.has(w.text.toLowerCase().replace(/[^a-z']/g, "")))) continue;
@@ -1812,34 +2010,77 @@
       // into the next word (the cut's own words don't hold its edges off:
       // its ranges take them).
       const compWords = words.map((w) => [w.text, toComp(w.start), toComp(w.end)]);
+      // A cut's note for the gate, in the composition times `comp` gives.
+      const noteOf = (p, comp = toComp, sp = speed) => ({
+        kind: p.kind, reason: p.reason, ...(p.text ? { words: p.text } : {}), ...(p.check ? { check: p.check } : {}),
+        ...(p.exact ? { exact: true } : {}), ...(p.parts ? { parts: p.parts.map(({ wordRange, ...x }) => x) } : {}),
+        // The gate keeps every edge outside the words this cut names, and
+        // takes or keeps a breath at the join whole.
+        ...(p.gone ? { named: [comp(p.gone[0].start), comp(p.gone[p.gone.length - 1].end)] } : {}),
+        // …and never moves an edge into the words either side it keeps.
+        keep: [p.L ? comp(p.L.end) : null, p.R ? comp(p.R.start) : null],
+        // …and leaves at least the air asked beside them (w227: pauses
+        // trimmed to 0.06 / 0.10 s came out "left 0.00").
+        air: [p.L ? (p.R ? p.leave / 2 : p.leave) / sp : null, p.R ? (p.L ? p.leave / 2 : p.leave) / sp : null],
+        // A pause trimmed to the air asked for keeps that air: no breath
+        // move takes it (w227: leave 0.35 came out 0.16).
+        ...(breaths && !p.asked ? { breaths } : {}),
+      });
+      // A restart's candidates (w229): the cut goes to the gate with the
+      // others behind it, each placed in turn; the first placed is cut.
+      const candidateOf = (p, c) => ({ ...p, a: c.a, b: c.b, gone: c.gone, L: c.L, R: c.R, text: c.text, words: [c.gone[0].i, c.gone[c.gone.length - 1].i], reason: c.reason, parts: c.alt === "b" ? p.primaryParts : null });
+      const candNote = (p, c, comp = toComp, sp = speed) => ({ ...noteOf(candidateOf(p, c), comp, sp), parts: c.alt === "b" && p.primaryParts ? p.primaryParts.map(({ wordRange, ...x }) => x) : null,
+        alt: c.alt, sameWord: c.alt === "b", ...(c.dip ? { dipJoin: c.dip.map(comp) } : {}) });
+      // The words a candidate takes become the cut's (the first delivery's go back).
+      const adopt = (p, c) => {
+        const spec = cutAt.get(p.gone[0].i) ?? { kind: p.kind, reason: p.reason };
+        for (const w of p.gone) cutAt.delete(w.i);
+        for (const w of c.gone) cutAt.set(w.i, spec);
+        Object.assign(p, candidateOf(p, c), { won: c });
+      };
+      if (gated && o.alternatives !== false) {
+        for (const p of placed) {
+          const cands = restartCandidates(p, rctx);
+          if (cands && cands.length > 1) Object.assign(p, { cands, primaryParts: p.parts ?? null });
+        }
+        for (const p of placed.filter((p) => p.cands)) adopt(p, p.cands[0]);
+      }
       // Every range inside the clip: a cut on its first or last word (a word
       // that starts before the clip) stops at the clip's edge (w230).
       for (const p of placed) [p.a, p.b] = [Math.max(p.a, sourceIn), Math.min(p.b, sourceOut)];
       // Each cut is recorded with its kind and reason for the person's review.
       const r = video({
         operation: "cut", layerId: clipId, ranges: placed.map((p) => [toComp(p.a), toComp(p.b)]), words: compWords,
-        notes: placed.map((p) => ({
-          kind: p.kind, reason: p.reason, ...(p.text ? { words: p.text } : {}), ...(p.check ? { check: p.check } : {}),
-          ...(p.exact ? { exact: true } : {}), ...(p.parts ? { parts: p.parts.map(({ wordRange, ...x }) => x) } : {}),
-          // The gate keeps every edge outside the words this cut names, and
-          // takes or keeps a breath at the join whole.
-          ...(p.gone ? { named: [toComp(p.gone[0].start), toComp(p.gone[p.gone.length - 1].end)] } : {}),
-          // …and never moves an edge into the words either side it keeps.
-          keep: [p.L ? toComp(p.L.end) : null, p.R ? toComp(p.R.start) : null],
-          // …and leaves at least the air asked beside them (w227: pauses
-          // trimmed to 0.06 / 0.10 s came out "left 0.00").
-          air: [p.L ? (p.R ? p.leave / 2 : p.leave) / speed : null, p.R ? (p.L ? p.leave / 2 : p.leave) / speed : null],
-          // A pause trimmed to the air asked for keeps that air: no breath
-          // move takes it (w227: leave 0.35 came out 0.16).
-          ...(breaths && !p.asked ? { breaths } : {}),
-        })),
+        notes: placed.map((p) => (p.cands ? { ...candNote(p, p.cands[0]), alternatives: p.cands.slice(1).map((c) => ({ range: [toComp(c.a), toComp(c.b)], ...candNote(p, c) })) } : noteOf(p))),
       });
+      // Which candidate each restart's gate placed (the rest stay behind it
+      // for listening), and every candidate's verdict.
+      for (const p of placed.filter((p) => p.cands)) {
+        const e = (r.alternatives ?? []).find((x) => Math.abs(x.range[0] - toComp(p.a)) < 6e-3 && Math.abs(x.range[1] - toComp(p.b)) < 6e-3);
+        if (!e) continue;
+        const byAlt = (alt) => p.cands.find((c) => c.alt === (alt === "a" ? "b" : alt));
+        const rows = [];
+        for (const t of e.tried ?? []) {
+          const c = byAlt(t.alt);
+          if (!c) continue;
+          rows.push({ ...restartRow(c, t.placed ? "placed" : `held: ${String(t.why ?? "the gate held it").replace(/\.+$/, "")}`), ...(t.alt === "a" ? { alt: "a", does: RESTART_DOES.a } : {}), placed: !!t.placed, cand: c });
+        }
+        p.rows = rows;
+        if (e.won) {
+          const w = byAlt(e.won);
+          if (w && w !== p.won) adopt(p, w);
+          p.wonAlt = e.won;
+        }
+      }
 
       const spans = r.cut ?? [];
       const overlap = (p) => ([x, y]) => x < toComp(p.b) - 1e-3 && y > toComp(p.a) + 1e-3;
       // A range the cut held (an edge would split a sounding word) goes to review.
       for (const p of placed.filter((p) => !spans.some(overlap(p)))) {
         const h = (r.held ?? []).find((h) => h.range && h.range[0] < toComp(p.b) && h.range[1] > toComp(p.a));
+        // A held restart is told as asked, with every candidate's verdict.
+        const primary = p.cands?.find((c) => c.alt === "b");
+        if (primary && primary !== p.won) adopt(p, primary);
         const src = (t) => (typeof t === "number" ? fmt(toSource(t)) : null);
         // What the agent can do instead: cut at the lowest point between the
         // words (exact, with its measurement), or take the word the filler
@@ -1862,8 +2103,9 @@
           options.push({ take: h?.edge === "end" ? `${p.text} ${near.text}` : `${near.text} ${p.text}`, cut: { from, to, kind: p.kind, reason: `${p.reason} (with "${near.text}", said in one breath with it)` }, quietAt: src(h?.edge === "end" ? h.quietAfter : h?.quietBefore), asset: s.assetId, span: [fmt(span[0]), fmt(span[1])] });
         }
         review.push({
-          kind: p.kind, reason: p.reason, words: p.words, text: p.text, ...(p.parts ? { parts: p.parts } : {}), why: `The cut held it: ${(h?.note ?? "an edge would split a sounding word").replace(/\.+$/, "")}.${h?.sameWord?.note ? ` ${h.sameWord.note}` : ""}${!options.length && plain.length ? ` No clean cut: ${plain.join(", and ")}. Keep "${p.text || p.kind}".` : ""}`,
+          kind: p.kind, reason: p.reason, words: p.words, text: p.text, ...(p.parts ? { parts: p.parts } : {}), why: `The cut held it: ${(h?.note ?? "an edge would split a sounding word").replace(/\.+$/, "")}.${h?.sameWord?.note ? ` ${h.sameWord.note}` : ""}${p.rows ? ` No other way to cut this restart placed safely either: ${p.rows.slice(1).map((x) => `(${x.alt}) ${x.does}: ${x.verdict}`).join("; ")} (alternatives).` : ""}${!options.length && plain.length ? ` No clean cut: ${plain.join(", and ")}. Keep "${p.text || p.kind}".` : ""}`,
           ...(h?.sameWord ? { sameWord: { word: h.sameWord.word, r: h.sameWord.r, offset: h.sameWord.offset, capable: false } } : {}),
+          ...(p.rows ? { alternatives: p.rows.map(({ cand, placed, ...x }) => x) } : {}),
           edges: h ? [{ edge: h.edge, at: src(h.at), db: h.db ?? null, quietBefore: src(h.quietBefore), quietAfter: src(h.quietAfter), ...(h.dip ? { dip: { at: src(h.dip.at), db: h.dip.db, belowDb: h.dip.belowDb } } : {}) }] : [heldEdge("start", p.a), heldEdge("end", p.b)],
           ...(options.length ? { options } : {}),
         });
@@ -1897,7 +2139,8 @@
         return [];
       });
       const keptAll = [];
-      const ranges = placed.filter((p) => spans.some(overlap(p))).map((p) => {
+      const rangePlans = placed.filter((p) => spans.some(overlap(p)));
+      const ranges = rangePlans.map((p) => {
         const [sa, sb] = spans.find(overlap(p));
         const [a, b] = [toSource(sa), toSource(sb)];
         // Joined on the same word said twice (the gate's sameWord).
@@ -1931,6 +2174,14 @@
       // word is widened on that word's side (pm.cuts.adjust, through the
       // gate) and heard again, up to twice, else put back. Each range says
       // what was heard; the ones changed or put back go to review.
+      // Each restart's range says which candidate was cut and how every one fared.
+      const restartOf = new Map();
+      ranges.forEach((x, k) => {
+        const p = rangePlans[k];
+        if (!p.rows) return;
+        restartOf.set(x, p);
+        x.restart = { won: p.wonAlt, does: RESTART_DOES[p.wonAlt], tried: p.rows.map(({ cand, placed, ...y }) => y) };
+      });
       const restoredIds = [];
       const swapped = new Map();
       const listening = { joins: 0, widened: [], restored: [], heard: {} };
@@ -1944,37 +2195,15 @@
         if (heardJoins) {
           listening.joins = heardJoins.length;
           let cutsNow = cutsAt();
-          for (const x of [...ranges].sort((a, b) => b.start - a.start)) {
-            const t = joinNow(x.start);
-            const j = heardJoins.find((y) => Math.abs(y.at - t) < 0.02);
-            let v = j?.listen?.verdict ?? null;
-            x.heard = v;
-            if (v) listening.heard[v.split(":")[0]] = (listening.heard[v.split(":")[0]] ?? 0) + 1;
-            if (x.sameWord) x.sameWord.heard = v;
-            if (!v || v === "clean") continue;
-            let c = cutsNow.find((y) => Math.abs(y.time - t) < 0.02);
-            if (!c) continue;
-            const putBack = (why) => {
-              video({ operation: "restore_cut", cutId: c.id });
-              restoredIds.push(c.id);
-              ranges.splice(ranges.indexOf(x), 1);
-              listening.restored.push({ text: x.text || x.kind, heard: v });
-              review.push({ kind: x.kind, reason: x.reason, words: x.words, text: x.text, why, ...(x.sameWord ? { sameWord: { ...x.sameWord } } : {}), heard: v, edges: [] });
-              cutsNow = cutsAt();
-            };
-            if (x.sameWord) {
-              putBack(`The same-word join on "${x.sameWord.word}" (r ${x.sameWord.r}, offset ${x.sameWord.offset} s) didn't sound clean by ear (${v}${j.listen.heard ? `, heard "${j.listen.heard}"` : ""}), so the cut was put back. Leave it, or cut by hand where you hear the restart.`);
-              continue;
-            }
-            if (!v.startsWith("clipped:")) continue;
-            // Widen on the clipped word's side: an in edge earlier, an out edge later.
+          // A join heard clipping a word is widened on that word's side (an
+          // in edge earlier, an out edge later) and heard again, up to twice.
+          // Re-placed on the clipped word's side: first onto the measured
+          // quiet before that word's sound (exactly, w230: "today" and
+          // "fire." stayed clipped while the gate snapped a 0.04 s nudge
+          // back), then wider by 0.04 s through the gate, heard each time.
+          const widen = async (x, c, v, j) => {
             const word = tok(v.slice(8));
             const inSide = tok(j.listen.words?.in?.word) === word || (tok(j.listen.words?.out?.word) !== word && tok(j.inWords?.split(" ")[0]) === word);
-            const first = v;
-            // Re-placed on the clipped word's side: first onto the measured
-            // quiet before that word's sound (exactly, w230: "today" and
-            // "fire." stayed clipped while the gate snapped a 0.04 s nudge
-            // back), then wider by 0.04 s through the gate, heard each time.
             const sideOf = (src) => (inSide ? src[1] : src[0]);
             const startAt = sideOf(c.source);
             const goneW = (x.words ?? null) && words.filter((w) => w.i >= x.words[0] && w.i <= x.words[1]);
@@ -2010,6 +2239,129 @@
               if (fixed) how = plan[plan.length - 1];
             }
             const movedBy = Number(Math.abs(sideOf(c.source) - startAt).toFixed(3));
+            return { c, v, tries, fixed, inSide, movedBy, how, back: startAt - sideOf(c.source) };
+          };
+          // A restart's next candidate, cut where the gate places it now (the
+          // one in force put back first): its cut and join, or held.
+          const recut = (cutId, p, k) => {
+            if (cutId) video({ operation: "restore_cut", cutId });
+            const host = strips().find((y) => y.assetId === s.assetId && y.type === s.type && typeof y.sourceIn === "number" && y.sourceIn <= k.a + 1e-6
+              && (y.sourceOut ?? y.sourceIn + y.duration * (y.speed ?? 1)) >= k.b - 1e-6);
+            if (!host) return { held: { note: "no clip plays that part of the media now" } };
+            const sp = host.speed ?? 1, comp = (t) => host.from + (t - host.sourceIn) / sp;
+            const toSrc = (t) => Number((host.sourceIn + (t - host.from) * sp).toFixed(3));
+            const rr = video({ operation: "cut", layerId: host.id, ranges: [[comp(k.a), comp(k.b)]], words: words.map((w) => [w.text, comp(w.start), comp(w.end)]), notes: [candNote(p, k, comp, sp)] });
+            if (!(rr.cut ?? []).length) return { held: (rr.held ?? [])[0] ?? { note: "the gate held it" } };
+            return { id: (rr.cutIds ?? [])[0] ?? null, source: [toSrc(rr.cut[0][0]), toSrc(rr.cut[0][1])], sameWord: (rr.sameWord ?? [])[0] ?? null };
+          };
+          for (const x of [...ranges].sort((a, b) => b.start - a.start)) {
+            const t = joinNow(x.start);
+            const j = heardJoins.find((y) => Math.abs(y.at - t) < 0.02);
+            let v = j?.listen?.verdict ?? null;
+            x.heard = v;
+            if (v) listening.heard[v.split(":")[0]] = (listening.heard[v.split(":")[0]] ?? 0) + 1;
+            if (x.sameWord) x.sameWord.heard = v;
+            const rp = restartOf.get(x);
+            const row = rp && x.restart.tried.find((y) => y.alt === rp.wonAlt);
+            if (row && v) row.verdict = `cut; heard ${v}`;
+            // A restart fails by ear when a word is clipped, doubled or
+            // garbled, or when a word it names still sounds (keptWords); a
+            // breath or a click at its join doesn't send it back.
+            const keptLoud = rp && x.keptWords?.sounding?.length ? x.keptWords : null;
+            if (rp && keptLoud) {
+              v = `kept:${words.find((w) => w.i === keptLoud.sounding[0])?.text ?? "word"}`;
+              row.verdict = `cut; "${textOf(words.filter((w) => keptLoud.sounding.includes(w.i)))}" still sounds`;
+            }
+            if (rp && !/^(clipped|doubled|garbled|kept)/.test(v ?? "clean")) continue;
+            if (!v || v === "clean") continue;
+            let c = cutsNow.find((y) => Math.abs(y.time - t) < 0.02);
+            if (!c) continue;
+            const putBack = (why) => {
+              video({ operation: "restore_cut", cutId: c.id });
+              restoredIds.push(c.id);
+              ranges.splice(ranges.indexOf(x), 1);
+              listening.restored.push({ text: x.text || x.kind, heard: v });
+              review.push({ kind: x.kind, reason: x.reason, words: x.words, text: x.text, why, ...(x.sameWord ? { sameWord: { ...x.sameWord } } : {}), heard: v, edges: [] });
+              cutsNow = cutsAt();
+            };
+            if (rp) {
+              // A restart (w229): a clipped join is widened first; then the
+              // next candidate the gate placed is cut and heard, in order;
+              // the first heard clean stays. None: the restart is held, with
+              // every candidate's verdict.
+              const first = v;
+              if (!x.sameWord && v.startsWith("clipped:")) {
+                const w = await widen(x, c, v, j);
+                ({ c, v } = w);
+                x.heard = v;
+                if (w.fixed) {
+                  listening.widened.push({ text: x.text || x.kind, side: w.inSide ? "in" : "out", by: w.movedBy, onto: w.how, heard: v });
+                  x.widened = { side: w.inSide ? "in" : "out", by: w.movedBy, onto: w.how, was: first };
+                  row.verdict = `cut; heard ${first}, clean after moving the ${w.inSide ? "in" : "out"} edge ${w.movedBy} s`;
+                  continue;
+                }
+                if (w.movedBy) row.verdict = `cut; heard ${first}, still ${v} after moving the edge ${w.movedBy} s`;
+              }
+              let cutId = c.id, won = null;
+              const next = rp.rows.slice(rp.rows.indexOf(rp.rows.find((y) => y.alt === rp.wonAlt)) + 1).filter((y) => y.placed && y.alt !== "a");
+              for (const y of next) {
+                const row2 = x.restart.tried.find((z) => z.alt === y.alt);
+                const got = recut(cutId, rp, y.cand);
+                cutsNow = cutsAt();
+                if (!got.id) {
+                  if (cutId) swapped.set(cutId, null);
+                  cutId = null;
+                  row2.verdict = `held when cut again: ${String(got.held?.note ?? "").replace(/\.+$/, "")}`;
+                  continue;
+                }
+                if (cutId) swapped.set(cutId, got.id);
+                cutId = got.id;
+                const cNow = cutsNow.find((z) => z.id === got.id);
+                let heardK = null;
+                try { heardK = cNow ? (await hear([cNow.time])).find((z) => Math.abs(z.at - cNow.time) < 0.02) : null; } catch { /* unheard */ }
+                const vk = heardK?.listen?.verdict ?? null;
+                row2.verdict = vk ? `cut; heard ${vk}` : "cut; not heard";
+                if (!/^(clipped|doubled|garbled)/.test(vk ?? "clean")) {
+                  won = { y, got, vk };
+                  break;
+                }
+              }
+              if (won) {
+                if (keptLoud) review.splice(0, review.length, ...review.filter((y) => y.keptWords !== keptLoud));
+                adopt(rp, won.y.cand);
+                rp.wonAlt = won.y.alt;
+                Object.assign(x, { text: rp.text, words: rp.words, reason: rp.reason, source: won.got.source, heard: won.vk });
+                x.restart.won = won.y.alt;
+                x.restart.does = RESTART_DOES[won.y.alt];
+                if (won.got.sameWord) x.sameWord = { word: won.got.sameWord.word, r: won.got.sameWord.r, offset: won.got.sameWord.offset, heard: won.vk };
+                else delete x.sameWord;
+                delete x.keptWords;
+                listening.switched = [...(listening.switched ?? []), { text: x.text, to: won.y.alt, was: first }];
+                continue;
+              }
+              if (cutId) {
+                video({ operation: "restore_cut", cutId });
+                restoredIds.push(cutId);
+              }
+              cutsNow = cutsAt();
+              ranges.splice(ranges.indexOf(x), 1);
+              const primary = rp.cands.find((k) => k.alt === "b");
+              if (primary && primary !== rp.won) adopt(rp, primary);
+              if (keptLoud) review.splice(0, review.length, ...review.filter((y) => y.keptWords !== keptLoud));
+              listening.restored.push({ text: rp.text || x.kind, heard: first });
+              review.push({ kind: x.kind, reason: rp.reason, words: rp.words, text: rp.text, heard: first, edges: [], alternatives: x.restart.tried,
+                why: `No way to cut this restart sounded clean, so it was put back: ${x.restart.tried.map((y) => `(${y.alt}) ${y.does}: ${y.verdict}`).join("; ")} (alternatives). Pick one (each has its source range), or cut by hand where you hear the restart.` });
+              continue;
+            }
+            if (x.sameWord) {
+              putBack(`The same-word join on "${x.sameWord.word}" (r ${x.sameWord.r}, offset ${x.sameWord.offset} s) didn't sound clean by ear (${v}${j.listen.heard ? `, heard "${j.listen.heard}"` : ""}), so the cut was put back. Leave it, or cut by hand where you hear the restart.`);
+              continue;
+            }
+            if (!v.startsWith("clipped:")) continue;
+            const first = v;
+            const w = await widen(x, c, v, j);
+            ({ c, v } = w);
+            const { fixed, inSide, movedBy, how } = w;
             x.heard = v;
             if (fixed) {
               listening.widened.push({ text: x.text || x.kind, side: inSide ? "in" : "out", by: movedBy, onto: how, heard: v });
@@ -2022,13 +2374,13 @@
               // clip is the ear's call), on its first edges, for review.
               if (movedBy) {
                 try {
-                  const back = await adjustCut(c.id, inSide ? { inEdge: startAt - sideOf(c.source), exact: true } : { outEdge: startAt - sideOf(c.source), exact: true });
+                  const back = await adjustCut(c.id, inSide ? { inEdge: w.back, exact: true } : { outEdge: w.back, exact: true });
                   if (back.adjusted && back.id) { if (back.id !== c.id) swapped.set(c.id, back.id); Object.assign(x, { source: back.source, left: back.left ?? x.left }); }
                 } catch { /* stays widened */ }
               }
               x.heard = first;
-              review.push({ kind: x.kind, reason: x.reason, words: x.words, text: x.text, heard: first, edges: [],
-                why: `Listening heard ${first.replace("clipped:", "\"")}" clipped at this join${movedBy ? ` (moving the ${inSide ? "in" : "out"} edge up to ${movedBy} s toward quiet didn't change that, so it is back where the gate put it)` : " and found no quiet to move the edge onto"}. Still clipped: listen, and nudge it with pm.cuts.adjust (exact) or restore it.`, stillClipped: true });
+              review.push({ kind: x.kind, reason: x.reason, words: x.words, text: x.text, heard: first, edges: [], stillClipped: true,
+                why: `Listening heard ${first.replace("clipped:", "\"")}" clipped at this join${movedBy ? ` (moving the ${inSide ? "in" : "out"} edge up to ${movedBy} s toward quiet didn't change that, so it is back where the gate put it)` : " and found no quiet to move the edge onto"}. Still clipped: listen, and nudge it with pm.cuts.adjust (exact) or restore it.` });
               listening.flagged = (listening.flagged ?? 0) + 1;
             }
           }
@@ -2081,9 +2433,10 @@
       const near = ranges.filter((x) => x.nearSpeech !== undefined).length;
       const airShort = ranges.filter((x) => x.airShort !== undefined).length;
       const sameCount = ranges.filter((x) => x.sameWord).length;
+      const otherWay = ranges.filter((x) => x.restart && x.restart.won !== "a" && x.restart.won !== "b");
       const jumpCount = jumps.filter((j) => j.jump).length;
       return {
-        removed: fmt(total(ranges)), cuts: ranges.length, clips: pieces.map((x) => x.id), duration: restoredIds.length || swapped.size ? call("get_timeline", { limit: 1 }).duration ?? 0 : r.compositionDuration ?? 0, cutIds: (r.cutIds ?? []).map((id) => { let k = id; for (let n = 0; swapped.has(k) && swapped.get(k) !== k && n < 64; n++) k = swapped.get(k); return k; }).filter((id) => !restoredIds.includes(id)),
+        removed: fmt(total(ranges)), cuts: ranges.length, clips: pieces.map((x) => x.id), duration: restoredIds.length || swapped.size ? call("get_timeline", { limit: 1 }).duration ?? 0 : r.compositionDuration ?? 0, cutIds: (r.cutIds ?? []).map((id) => { let k = id; for (let n = 0; swapped.has(k) && swapped.get(k) !== k && n < 64; n++) k = swapped.get(k); return k; }).filter((id) => id && !restoredIds.includes(id)),
         ...(listening.joins ? { listened: listening } : {}),
         ranges, review, shortest: fmt(Number.isFinite(shortest) ? shortest : 0), jumps, punchedIn, littleDeadSpace: little, folded, joinedTaken,
         summary: `${little ? "There was little dead space: " : ""}${little ? what : what[0].toUpperCase() + what.slice(1)}.${keptNote}` +
@@ -2093,6 +2446,7 @@
           (punchedIn.length ? ` Every other piece is punched in to ${pi.scale}% so the ${jumpCount} jump cut${jumpCount === 1 ? "" : "s"} read as intended.` : "") +
           (skipped ? ` ${skipped} piece${skipped === 1 ? " has" : "s have"} animated scale or position, so no punch-in was set there.` : "") +
           (sameCount ? ` ${sameCount} restart${sameCount === 1 ? " said" : "s said"} on the same word with no quiet between ${sameCount === 1 ? "was" : "were"} joined on that word (sameWord).` : "") +
+          (otherWay.length ? ` ${otherWay.length} restart${otherWay.length === 1 ? " was" : "s were"} cut another way: ${otherWay.map((x) => `"${x.text}" (${x.restart.won}: ${x.restart.does})`).join(", ")} (restart).` : "") +
           (near ? ` ${near} edge${near === 1 ? " sits" : "s sit"} within 0.06 s of speech (nearSpeech).` : "") +
           (listening.joins ? ` Heard every join: ${Object.entries(listening.heard).map(([k, n]) => `${n} ${k}`).join(", ")}${listening.widened.length ? `; ${listening.widened.length} widened after a clipped word (${listening.widened.map((w) => `"${w.text}"`).join(", ")})` : ""}${listening.restored.length ? `; ${listening.restored.length} put back (${listening.restored.map((w) => `"${w.text}"`).join(", ")})` : ""} (listened).` : "") +
           (airShort ? ` ${airShort} join${airShort === 1 ? " has" : "s have"} less air than asked: the words beside ${airShort === 1 ? "it" : "them"} leave no room (airShort).` : "") + reviewNote() + audioNote,

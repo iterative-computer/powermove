@@ -651,6 +651,10 @@ pub struct Retake {
     /// the same word: whether they match on their sound (`same_word_joins`).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub same_word: Vec<SameWordJoin>,
+    /// The ways to cut it, in the order the cut gate tries them
+    /// (`restart_candidates`), read from the words and quiet alone.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub candidates: Vec<RestartCandidate>,
 }
 /// A cut of saying `deliveries[0]` up to saying `deliveries[1]` (indices in
 /// the group), both beginning with `word`: `capable` when the two match on
@@ -667,6 +671,10 @@ pub struct SameWordJoin {
     pub capable: bool,
     pub runs_together: bool,
 }
+/// A pause before a clause begun again on its first word, for it to read
+/// as a restart (seconds).
+pub const RESTART_PAUSE: f64 = 0.3;
+const RESTARTED_CLAUSE: &str = "begun again on the same word after a pause: the first saying was dropped after a word or few. The second saying, or the first kept with the second's repeat cut (candidate c), reads whole.";
 const POSSIBLY_DELIBERATE: &str = "repeat (possibly deliberate): the first saying finished its sentence before the phrase came back, as a clarification or emphasis does. Listen before cutting.";
 /// Restarts as retake groups: each saying with its words and level. A
 /// first saying runs to where the next begins (what a cut of it takes);
@@ -740,6 +748,7 @@ pub fn retakes(words: &[Word], levels: &Levels) -> Vec<Retake> {
                 confidence: if ran_on { "low" } else { "high" },
                 note: ran_on.then_some(POSSIBLY_DELIBERATE),
                 same_word: vec![],
+                candidates: vec![],
             },
             r.next,
         ));
@@ -768,10 +777,54 @@ pub fn retakes(words: &[Word], levels: &Levels) -> Vec<Retake> {
                         confidence: "high",
                         note: None,
                         same_word: vec![],
+                        candidates: vec![],
                     },
                     k + 1,
                 ));
             }
+        }
+    }
+    // A clause begun, dropped after a word or three, and begun again on the
+    // same word after a pause ("I actually … I read now"): a restart.
+    for k in 0..order.len() {
+        let key = |i: usize| uncontract(&token(&words[order[i]].text)).to_owned();
+        if key(k).is_empty() || is_filler(&key(k)) {
+            continue;
+        }
+        for j in k + 2..(k + 5).min(order.len()) {
+            if key(j) != key(k) {
+                continue;
+            }
+            let (a, b) = (&words[order[j - 1]], &words[order[j]]);
+            let pause = b.start - a.end;
+            if pause < RESTART_PAUSE
+                || b.start - words[order[k]].end > STUMBLE_WITHIN_SECONDS
+                || order[k..j].iter().any(|&i| closes(&words[i].text))
+            {
+                break;
+            }
+            let covered = groups.iter().any(|(g, _)| {
+                g.deliveries.iter().any(|d| {
+                    d.start <= words[order[k]].start + 1e-6 && d.end >= words[order[k]].end - 1e-6
+                        || d.start <= b.start + 1e-6 && d.end >= b.end - 1e-6
+                })
+            });
+            if !covered {
+                let again = (j + (j - k)).min(order.len());
+                groups.push((
+                    Retake {
+                        kind: "restart",
+                        phrase: words[order[k]].text.trim().to_owned(),
+                        deliveries: vec![delivery(k, j), delivery(j, again)],
+                        confidence: "high",
+                        note: Some(RESTARTED_CLAUSE),
+                        same_word: vec![],
+                        candidates: vec![],
+                    },
+                    j,
+                ));
+            }
+            break;
         }
     }
     let mut out: Vec<Retake> = groups.into_iter().map(|(g, _)| g).collect();
@@ -860,6 +913,115 @@ pub fn same_word_joins(
                 runs_together: !(quiet_before(a) && quiet_before(b)),
             });
         }
+    }
+}
+/// One way to cut a restart, as the dialogue read lists it in advance
+/// (no listening; the gate places and listening hears the one cut).
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RestartCandidate {
+    /// a: join on the same word, b: cut the first delivery, c: cut the
+    /// second's repeat keeping the first, d: the whole false start back to
+    /// its phrase's start, e: at the deepest point between the deliveries.
+    pub alt: &'static str,
+    pub does: &'static str,
+    /// What it cuts (source seconds, between the words either side; e ends
+    /// where the gate finds the dip, at most this far).
+    pub cut: [f64; 2],
+    pub text: String,
+    /// What plays across the join once it's cut.
+    pub reads: String,
+    /// Every word it drops is said again nearby (or is a filler or joiner).
+    pub keeps_every_word: bool,
+    /// Quiet in the gap at each edge (a and e cut where words run together).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub quiet: Option<[bool; 2]>,
+}
+/// Words a first delivery may add that still fit before the second's
+/// continuation ("I actually | I read now" → "I actually read now").
+const INSERTABLE: &[&str] = &[
+    "actually", "really", "just", "also", "even", "still", "literally", "basically", "honestly",
+    "definitely", "totally", "probably", "truly", "seriously", "genuinely", "usually",
+];
+/// Joiners and fillers whose loss nobody hears.
+const JOINERS: &[&str] = &["and", "but", "so", "or", "like", "um", "uh", "uhm", "er", "erm", "ah", "well", "hmm", "mm"];
+/// For each retake group, the ways to cut its first saying up to its
+/// second, in the order the cut gate tries them: the same-word join (when
+/// the sayings start on one word and match), the first saying, the
+/// second's repeat keeping a clean first, the whole false start back to
+/// where its phrase begins, and the deepest point between them; those that
+/// keep every word first.
+pub fn restart_candidates(groups: &mut [Retake], words: &[Word], levels: &Levels, quiet: &[bool]) {
+    let order = timeline(words);
+    let pos = |w: usize| order.iter().position(|&i| i == w);
+    let key = |k: usize| uncontract(&token(&words[order[k]].text)).to_owned();
+    let quiet_in = |a: f64, b: f64| {
+        !levels.rms.is_empty() && (levels.index(a.min(b).max(0.))..=levels.index(a.max(b).max(0.))).any(|i| quiet.get(i) == Some(&true))
+    };
+    let text = |a: usize, b: usize| order[a..b].iter().map(|&i| words[i].text.trim()).collect::<Vec<_>>().join(" ");
+    let gap = |a: usize, b: usize| (words[order[a]].end + words[order[b]].start) / 2.;
+    for g in groups.iter_mut() {
+        if g.deliveries.len() < 2 {
+            continue;
+        }
+        let (Some(f0), Some(f1), Some(s0), Some(s1)) = (
+            pos(g.deliveries[0].from_word),
+            pos(g.deliveries[0].to_word),
+            pos(g.deliveries[1].from_word),
+            pos(g.deliveries[1].to_word),
+        ) else {
+            continue;
+        };
+        if f0 == 0 || s0 != f1 + 1 {
+            continue;
+        }
+        let n = order.len();
+        let near: std::collections::HashSet<String> =
+            (f0.saturating_sub(6)..f0).chain(s0..(s1 + 5).min(n)).map(key).collect();
+        let keeps = |a: usize, b: usize| (a..b).all(|k| JOINERS.contains(&key(k).as_str()) || near.contains(&key(k)));
+        let reads = |before: usize, after: usize| format!("{} | {}", text(before.saturating_sub(2), before + 1), text(after, (after + 3).min(n)));
+        let mut out = vec![];
+        let capable = g.same_word.iter().find(|j| j.deliveries == [0, 1]);
+        if let Some(j) = capable.filter(|j| j.capable && j.runs_together) {
+            out.push(RestartCandidate { alt: "a", does: "join the two deliveries on the same word", cut: [r3(words[order[f0]].start), r3(words[order[f0]].start + j.offset)],
+                text: text(f0, s0), reads: reads(f0 - 1, s0), keeps_every_word: keeps(f0, s0), quiet: None });
+        }
+        out.push(RestartCandidate { alt: "b", does: "cut the first delivery", cut: [r3(gap(f0 - 1, f0)), r3(gap(f1, s0))], text: text(f0, s0), reads: reads(f0 - 1, s0),
+            keeps_every_word: keeps(f0, s0), quiet: Some([quiet_in(words[order[f0 - 1]].end, words[order[f0]].start), quiet_in(words[order[f1]].end, words[order[s0]].start)]) });
+        // c: the first is clean (no word doubled in it) and starts as the
+        // second does; what it adds past their shared start fits before the
+        // second's next word.
+        let clean = (f0 + 1..=f1).all(|k| key(k) != key(k - 1));
+        if clean && key(f0) == key(s0) {
+            let mut k = 1;
+            while f0 + k <= f1 && s0 + k < n && key(f0 + k) == key(s0 + k) {
+                k += 1;
+            }
+            if s0 + k < n && (f0 + k..=f1).all(|i| INSERTABLE.contains(&key(i).as_str())) {
+                out.push(RestartCandidate { alt: "c", does: "cut the second delivery's repeat, keeping the first", cut: [r3(gap(f1, s0)), r3(gap(s0 + k - 1, s0 + k))],
+                    text: text(s0, s0 + k), reads: reads(f1, s0 + k), keeps_every_word: true,
+                    quiet: Some([quiet_in(words[order[f1]].end, words[order[s0]].start), quiet_in(words[order[s0 + k - 1]].end, words[order[s0 + k]].start)]) });
+            }
+        }
+        // d: back to where the phrase begins.
+        let mut start = f0;
+        while start > 0 && f0 - start < 6 {
+            let (prev, here) = (&words[order[start - 1]], &words[order[start]]);
+            if closes(&prev.text) || prev.text.trim().ends_with([',', ';', ':']) || here.start - prev.end >= 0.15 {
+                break;
+            }
+            start -= 1;
+        }
+        if start < f0 && start > 0 {
+            out.push(RestartCandidate { alt: "d", does: "cut the whole false start, back to where its phrase begins", cut: [r3(gap(start - 1, start)), r3(gap(f1, s0))],
+                text: text(start, s0), reads: reads(start - 1, s0), keeps_every_word: keeps(start, s0),
+                quiet: Some([quiet_in(words[order[start - 1]].end, words[order[start]].start), quiet_in(words[order[f1]].end, words[order[s0]].start)]) });
+        }
+        out.push(RestartCandidate { alt: "e", does: "cut at the deepest point between the deliveries", cut: [r3(gap(f0 - 1, f0)), r3(words[order[s0]].start)], text: text(f0, s0), reads: reads(f0 - 1, s0),
+            keeps_every_word: keeps(f0, s0), quiet: None });
+        // Every word kept first, each group in order.
+        out.sort_by_key(|c| !c.keeps_every_word);
+        g.candidates = out;
     }
 }
 /// A word that ends a sentence ("kitchen.", "right?"); trailing off
@@ -1303,6 +1465,17 @@ fn deepest_dip(
         comp(start + cut as f64 / PCM_RATE)
     };
     Some((t, dip, below, near))
+}
+/// A restart's dip candidate wants its deepest point at least this far (dB)
+/// under the speech either side (a tight join at an edge wants
+/// `DIP_BELOW_DB`; this one is heard before it is kept).
+pub const RESTART_DIP_BELOW_DB: f64 = 3.;
+/// The deepest point anywhere between two source moments, for joining a
+/// restart's first delivery onto its second (w229): its moment
+/// (composition seconds, on a zero crossing), level (dBFS) and depth under
+/// the speech either side. None without sound to read.
+pub fn best_dip_between(clip: &Clip, lo: f64, hi: f64) -> Option<(f64, f64, f64)> {
+    deepest_dip(clip, &[(lo.min(hi), lo.max(hi))], &[], false).map(|(t, d, below, _)| (t, d, below))
 }
 /// The local room tone sits at least this far under the local speech…
 pub const ROOM_UNDER_DB: f64 = 10.;

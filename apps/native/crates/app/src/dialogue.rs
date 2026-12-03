@@ -18,7 +18,7 @@ use std::{
 };
 
 /// Bump when what a reading holds or how it is measured changes.
-const VERSION: u32 = 7;
+const VERSION: u32 = 8;
 const RATE: f64 = 16000.;
 /// At most this many stretches are read again per file.
 const MOST_HOLES: usize = 200;
@@ -234,6 +234,7 @@ pub fn reading(
         (x < y && x < pcm.len()).then(|| pcm[x..y.min(pcm.len())].to_vec())
     };
     p::same_word_joins(&mut retakes, &words, levels, &sound.quiet, &read);
+    p::restart_candidates(&mut retakes, &words, levels, &sound.quiet);
     let cues = p::cues(&words);
     // Who says each word (speaker separation on the file's own sound).
     let speakers = pm_transcribe::speakers::speakers(&words, &pcm, RATE);

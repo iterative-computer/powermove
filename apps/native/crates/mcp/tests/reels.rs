@@ -1931,6 +1931,153 @@ fn a_caption_only_tail_is_flagged_and_captions_trim() {
     assert!(r["cues"].as_array().unwrap().iter().all(|c| c["end"].as_f64().unwrap() <= 11.5 + 1e-9), "{r}");
 }
 
+/// A talk with two restarts (source seconds): "So I actually … I read now."
+/// (the clause begun again on "I" after a pause) and "That that you can
+/// see." (the same word twice, run together).
+fn restart_talk() -> Value {
+    json!([["So", 1.0, 1.2], ["I", 1.3, 1.4], ["actually", 1.45, 1.9], ["I", 2.7, 2.8], ["read", 2.9, 3.2], ["now.", 3.25, 3.6],
+        ["That", 4.5, 4.7], ["that", 4.72, 4.9], ["you", 4.95, 5.1], ["can", 5.15, 5.4], ["see.", 5.45, 5.9], ["It", 7.0, 7.2], ["works.", 7.25, 7.8]])
+}
+/// The cut gate's restart protocol with a dialogue read of restart_talk():
+/// a range (or candidate) whose `alt` is in `held` is held, every other is
+/// placed where asked; the first placed is cut and every candidate reported.
+/// Listening answers each join asked about from `verdicts` in turn (then
+/// "clean").
+struct RestartEar {
+    held: Vec<&'static str>,
+    verdicts: Mutex<Vec<&'static str>>,
+}
+impl pm_mcp::services::Speech for RestartEar {
+    fn transcribe(&self, _: &pm_mcp::services::FrozenProject, args: &Value) -> pm_mcp::Result<Value> {
+        match args["perceive"].as_str() {
+            Some("dialogue") => Ok(json!({"words": restart_talk(), "gaps": []})),
+            Some("joins") => {
+                let mut q = self.verdicts.lock().unwrap();
+                let joins: Vec<Value> = args["at"].as_array().into_iter().flatten().map(|t| {
+                    let v = if q.is_empty() { "clean" } else { q.remove(0) };
+                    json!({"at": t, "problems": [], "inWords": "you can", "listen": {"verdict": v, "heard": "that you can", "words": {"out": {"word": "now."}, "in": {"word": "that"}}}})
+                }).collect();
+                Ok(json!({"joins": joins}))
+            }
+            _ => Err(pm_mcp::Error::invalid("no transcription in this test")),
+        }
+    }
+    fn captions(&self, _: &pm_mcp::services::FrozenProject, _: &Value, _: u32) -> pm_mcp::Result<Value> {
+        unreachable!()
+    }
+    fn words(&self, _: &pm_mcp::services::FrozenProject, _: Option<&str>, _: &str) -> Option<Vec<(f64, f64)>> {
+        None
+    }
+    fn gate_cut(&self, _: &pm_mcp::services::FrozenProject, args: &Value) -> Option<Value> {
+        let held_alt = |a: &Value| a.as_str().is_some_and(|a| self.held.contains(&a));
+        let (mut kept, mut notes, mut held, mut alternatives) = (vec![], vec![], vec![], vec![]);
+        for (i, r) in args["ranges"].as_array()?.iter().enumerate() {
+            let note = &args["notes"][i];
+            let bare = |n: &Value| {
+                let mut n = n.clone();
+                if let Some(o) = n.as_object_mut() {
+                    o.remove("alternatives");
+                }
+                n
+            };
+            let mut outs = vec![(note["alt"].clone(), r.clone(), bare(note))];
+            for a in note["alternatives"].as_array().into_iter().flatten() {
+                let mut n = bare(note);
+                for (k, v) in a.as_object().unwrap() {
+                    if k != "range" {
+                        n[k] = v.clone();
+                    }
+                }
+                outs.push((a["alt"].clone(), a["range"].clone(), n));
+            }
+            let win = outs.iter().position(|o| !held_alt(&o.0));
+            let tried: Vec<Value> = outs.iter().map(|o| json!({"alt": o.0, "range": o.1,
+                "placed": if held_alt(&o.0) { Value::Null } else { o.1.clone() },
+                "why": if held_alt(&o.0) { json!("held for the test.") } else { Value::Null }})).collect();
+            if note["alternatives"].is_array() {
+                alternatives.push(json!({"range": r, "won": win.map(|k| outs[k].0.clone()), "tried": tried}));
+            }
+            match win {
+                Some(k) => {
+                    kept.push(outs[k].1.clone());
+                    notes.push(outs[k].2.clone());
+                }
+                None => held.push(json!({"range": r, "edge": "end", "at": r[1], "sounding": "“that”", "db": -20.0,
+                    "quietBefore": null, "quietAfter": null, "note": "held for the test", "alternatives": tried})),
+            }
+        }
+        Some(json!({"ranges": kept, "held": held, "snapped": [], "edges": [], "tight": [], "notes": notes, "alternatives": alternatives}))
+    }
+}
+fn restart_run(held: Vec<&'static str>, verdicts: Vec<&'static str>, body: &str) -> Value {
+    let f = Fixture::new();
+    f.host.lock().unwrap().speech = Some(Arc::new(RestartEar { held, verdicts: Mutex::new(verdicts) }));
+    f.script(&json!([]), &format!("{body}\nreturn {{ t, cuts: await pm.cuts.list(), duration: (await pm.compositions.list())[0].duration }};"))
+}
+
+/// w229: a restart whose first delivery says a word the second never does
+/// ("I actually … I read now") keeps it: the second delivery's repeat is
+/// cut instead (c), ahead of cutting the first (b), which would drop
+/// "actually".
+#[test]
+fn a_restart_keeps_a_clean_first_delivery_and_cuts_the_repeat() {
+    let r = restart_run(vec![], vec![], "const t = await pm.timeline.tighten(pm.ids.layer(\"clip\"), { deadAir: false, minPiece: false, cuts: [{ from: 1, to: 2, kind: \"retake\", reason: \"begun again\" }] });");
+    let x = &r["t"]["ranges"][0];
+    assert_eq!(x["restart"]["won"], "c", "{r}");
+    assert_eq!(x["text"], "I", "{r}");
+    let tried: Vec<&str> = x["restart"]["tried"].as_array().unwrap().iter().map(|y| y["alt"].as_str().unwrap()).collect();
+    assert_eq!(tried, ["c", "b", "e"], "{r}");
+    assert_eq!(x["restart"]["tried"][1]["drops"], "actually", "{r}");
+    let src = &r["cuts"][0]["source"];
+    assert!(num(&src[0]) > 1.9 && num(&src[1]) > 2.8 && num(&src[1]) < 2.9, "{r}");
+    assert!(r["t"]["summary"].as_str().unwrap().contains("cut another way"), "{r}");
+}
+
+/// w229: candidates go to the gate in order; the first placed is cut and
+/// heard; one heard not clean gives way to the next placed one, cut again
+/// and heard; every candidate's verdict is on the range.
+#[test]
+fn a_restart_tries_the_next_candidate_when_one_does_not_sound_clean() {
+    let body = "const t = await pm.timeline.tighten(pm.ids.layer(\"clip\"), { deadAir: false, minPiece: false, cuts: [{ from: 6, to: 6, kind: \"retake\", reason: \"that that\" }] });";
+    let r = restart_run(vec!["b"], vec!["doubled:that", "clean"], body);
+    let x = &r["t"]["ranges"][0];
+    assert_eq!(x["restart"]["won"], "e", "{r}");
+    let tried = x["restart"]["tried"].as_array().unwrap();
+    assert_eq!(tried[0]["alt"], "b", "{r}");
+    assert!(tried[0]["verdict"].as_str().unwrap().starts_with("held"), "{r}");
+    assert_eq!(tried[1]["alt"], "c", "{r}");
+    assert_eq!(tried[1]["verdict"], "cut; heard doubled:that", "{r}");
+    assert_eq!(tried[2]["verdict"], "cut; heard clean", "{r}");
+    assert_eq!(r["cuts"].as_array().unwrap().len(), 1, "{r}");
+    assert_eq!(r["t"]["cutIds"][0], r["cuts"][0]["id"], "{r}");
+    // None sounds clean: the restart is put back, held with every verdict.
+    let back = restart_run(vec!["b"], vec!["doubled:that"; 4], body);
+    assert!(back["cuts"].as_array().unwrap().is_empty(), "{back}");
+    assert_eq!(back["t"]["cutIds"], json!([]), "{back}");
+    assert!((num(&back["duration"]) - 11.5).abs() < 1e-6, "{back}");
+    let item = back["t"]["review"].as_array().unwrap().iter().find(|y| y["alternatives"].is_array()).expect("held restart");
+    assert!(item["why"].as_str().unwrap().contains("No way to cut this restart sounded clean"), "{back}");
+    assert_eq!(item["text"], "That", "{back}");
+    assert_eq!(item["alternatives"].as_array().unwrap().len(), 3, "{back}");
+    // Every candidate held by the gate: review lists each with why.
+    let none = restart_run(vec!["b", "c", "e"], vec![], body);
+    let item = none["t"]["review"].as_array().unwrap().iter().find(|y| y["alternatives"].is_array()).expect("held restart");
+    assert!(item["why"].as_str().unwrap().contains("No other way to cut this restart placed safely"), "{none}");
+    assert!(none["cuts"].as_array().unwrap().is_empty(), "{none}");
+}
+
+/// w229: pm.timeline.cut takes kind "restart" (recorded as a retake): the
+/// range goes to the gate with its candidates and the one cut is heard.
+#[test]
+fn a_restart_cut_by_time_tries_its_candidates() {
+    let r = restart_run(vec!["b"], vec![], "const t = await pm.timeline.cut(pm.ids.layer(\"clip\"), [{ start: 3.98, end: 4.21, kind: \"restart\", reason: \"that that\" }]);");
+    assert_eq!(r["t"]["restarts"][0]["won"], "c", "{r}");
+    assert_eq!(r["cuts"][0]["kind"], "retake", "{r}");
+    assert_eq!(r["cuts"].as_array().unwrap().len(), 1, "{r}");
+    let src = &r["cuts"][0]["source"];
+    assert!(num(&src[0]) > 4.7 && num(&src[1]) < 4.96, "{r}");
+}
+
 /// w230: a cut keeps its id for life. pm.cuts.adjust moves only the edge
 /// asked about (exact: true too), keeps the pieces end to end on the
 /// composition's frames, and a second adjust finds the cut by the same id.

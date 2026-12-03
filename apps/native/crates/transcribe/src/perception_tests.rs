@@ -1004,3 +1004,40 @@ fn the_um_today_in_edge_goes_before_the_t() {
     let (to, _, _) = onto_dip(&c, 17.2, false, Some(17.12), Some(17.18)).expect("the edge on the t moves");
     assert!(to >= 17.16 && to < 17.2, "{to}");
 }
+
+/// w229: a clause begun again on its first word after a pause ("so I
+/// actually … I read now.") is a restart group, and the group lists its
+/// ways to cut in the gate's order: keeping the clean first delivery and
+/// cutting the second's "I" (c) keeps every word, so it comes before
+/// cutting the first (b), the whole false start (d) and the dip (e), which
+/// drop "actually".
+#[test]
+fn a_restarted_clause_lists_its_candidates_keeping_every_word_first() {
+    let pcm = sound(5., &[(0., 0.3, "voice"), (0.5, 0.8, "voice"), (0.85, 0.95, "voice"), (1.0, 1.4, "voice"), (2.2, 2.3, "voice"), (2.45, 2.7, "voice"), (2.75, 3.1, "voice")]);
+    let (levels, _, quiet) = read(&pcm);
+    let words = [
+        w("Well.", 0., 0.3),
+        w("so", 0.5, 0.8),
+        w("I", 0.85, 0.95),
+        w("actually", 1.0, 1.4),
+        w("I", 2.2, 2.3),
+        w("read", 2.45, 2.7),
+        w("now.", 2.75, 3.1),
+    ];
+    let mut groups = retakes(&words, &levels);
+    let g = groups.iter().position(|g| g.kind == "restart").expect("restart group");
+    assert_eq!(groups[g].deliveries[0].text, "I actually", "{groups:#?}");
+    assert_eq!(groups[g].deliveries[1].text, "I read", "{groups:#?}");
+    restart_candidates(&mut groups, &words, &levels, &quiet);
+    let alts: Vec<&str> = groups[g].candidates.iter().map(|c| c.alt).collect();
+    assert_eq!(alts, ["c", "b", "d", "e"], "{groups:#?}");
+    let c = &groups[g].candidates[0];
+    assert_eq!(c.text, "I");
+    assert!(c.keeps_every_word && c.quiet == Some([true, true]), "{c:?}");
+    assert!(c.cut[0] > 1.4 && c.cut[0] < 2.2 && c.cut[1] > 2.3 && c.cut[1] < 2.45, "{c:?}");
+    assert_eq!(c.reads, "so I actually | read now.");
+    assert_eq!(groups[g].candidates[2].text, "so I actually");
+    // Said in one sentence with no pause before the second "I", it's no restart.
+    let plain = [w("I", 0., 0.1), w("think", 0.15, 0.4), w("I", 0.45, 0.55), w("can.", 0.6, 0.9)];
+    assert!(retakes(&plain, &levels).is_empty());
+}

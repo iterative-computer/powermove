@@ -867,56 +867,87 @@ impl AgentSpeech {
             fps,
             pcm: Some(&pcm),
         };
-        let (mut kept, mut snapped, mut held, mut tight, mut edges, mut same_word) =
-            (vec![], vec![], vec![], vec![], vec![], vec![]);
-        for (i, r) in args["ranges"].as_array().into_iter().flatten().enumerate() {
-            let Some(r) = r.as_array() else { continue };
-            let at = r.len().saturating_sub(2);
-            let (Some(a), Some(b)) = (
-                r.get(at).and_then(Value::as_f64),
-                r.get(at + 1).and_then(Value::as_f64),
-            ) else {
-                continue;
+        // One range placed on the sound (`note`: its kind, named words, kept
+        // words, air, breaths, sameWord, and for a restart's dip candidate
+        // `dipJoin`): where its edges landed and what moved them, or why it
+        // is held.
+        let exact_all = args["exact"] == true;
+        let place = |a: f64, b: f64, note: &Value| -> Placement {
+            let mut out = Placement {
+                range: [a, b],
+                snapped: vec![],
+                tight: vec![],
+                edges: vec![],
+                hold: None,
+                same: None,
             };
+            let (snapped, tight) = (&mut out.snapped, &mut out.tight);
             let mut range = [a, b];
             // A pinned edge stays exactly where asked (pm.cuts.adjust moving
             // the other edge of a cut: the one not asked about never moves).
-            let pin = [args["notes"][i]["pin"][0] == true, args["notes"][i]["pin"][1] == true];
+            let pin = [note["pin"][0] == true, note["pin"][1] == true];
             // An exact range is cut where asked; the level at each edge
             // says what the agent chose to cut through.
-            if args["exact"] == true || args["notes"][i]["exact"] == true || pin == [true, true] {
+            if exact_all || note["exact"] == true || pin == [true, true] {
                 for (side, at) in [("start", a), ("end", b)] {
                     let s = clip.source(at);
-                    edges.push(json!({"range":[round(a), round(b)],"edge":side,"at":round(at),
+                    out.edges.push(json!({"range":[round(a), round(b)],"edge":side,"at":round(at),
                         "db":(sound.levels.db_at_time(s) * 10.).round() / 10.,"quiet":gate.quiet_at(s),
                         "sounding":gate.sounding(s)}));
                 }
-                kept.push(json!([a, b]));
-                continue;
+                return out;
             }
             let mut hold = None;
-            // What this range's edges add to the reports (undone if it is
-            // joined on the same word instead).
-            let (tight_from, snapped_from) = (tight.len(), snapped.len());
             // Where the words this range names begin and end (composition
             // seconds): its edges never move past them into the words.
-            let named = args["notes"][i]["named"].as_array().map(|n| {
+            let named = note["named"].as_array().map(|n| {
                 (n.first().and_then(Value::as_f64), n.get(1).and_then(Value::as_f64))
             });
             // The kept words either side (where the one before ends, the one
             // after starts): no edge moves into them.
-            let keep = &args["notes"][i]["keep"];
+            let keep = &note["keep"];
             let mut tight_edge = [false; 2];
             for (side, at) in [("start", a), ("end", b)] {
                 if pin[usize::from(side == "end")] {
                     let s = clip.source(at);
-                    edges.push(json!({"range":[round(a), round(b)],"edge":side,"at":round(at),
+                    out.edges.push(json!({"range":[round(a), round(b)],"edge":side,"at":round(at),
                         "db":(sound.levels.db_at_time(s) * 10.).round() / 10.,"quiet":gate.quiet_at(s),
                         "sounding":gate.sounding(s),"pinned":true}));
                 }
             }
+            // A restart's dip candidate (w229): the edge into the second
+            // delivery goes to the deepest point anywhere between the two
+            // deliveries, crossfaded, when it sits far enough under the
+            // speech; else the candidate is held.
+            if let Some(span) = note["dipJoin"].as_array() {
+                let (Some(lo), Some(hi)) = (span.first().and_then(Value::as_f64), span.get(1).and_then(Value::as_f64)) else {
+                    out.hold = Some(json!({"range":[round(a), round(b)],"edge":"end","at":round(b),"sounding":null,"db":null,"quietBefore":null,"quietAfter":null,
+                        "note":"No span between the deliveries to search for a dip."}));
+                    return out;
+                };
+                match p::best_dip_between(&gate, clip.source(lo), clip.source(hi)) {
+                    Some((to, dip_db, below_db)) if below_db >= p::RESTART_DIP_BELOW_DB && to > range[0] + 1. / fps => {
+                        let fade = 2. * p::JOIN_FADE;
+                        snapped.push(json!({"range":[round(a), round(b)],"edge":"end","from":round(range[1]),"to":round(to),
+                            "crossfade":fade,"dipDb":dip_db,"belowDb":below_db,
+                            "note":format!("end moved to the deepest point between the deliveries ({dip_db:.1} dBFS, {below_db:.1} dB under the speech either side), on a zero crossing, with a {:.0} ms crossfade", fade * 1000.)}));
+                        tight.push(json!({"at":to,"crossfade":fade,"dipDb":dip_db,"belowDb":below_db}));
+                        range[1] = to;
+                        tight_edge[1] = true;
+                    }
+                    found => {
+                        let note = match found {
+                            Some((to, dip_db, below_db)) => format!("The deepest point between the deliveries ({:.3} s, {dip_db:.1} dBFS) is only {below_db:.1} dB under the speech either side; a join there wants {:.0} dB or more.", to, p::RESTART_DIP_BELOW_DB),
+                            None => "There is no sound to measure a dip between the deliveries.".to_owned(),
+                        };
+                        out.hold = Some(json!({"range":[round(a), round(b)],"edge":"end","at":round(b),"sounding":null,"db":null,"quietBefore":null,"quietAfter":null,
+                            "dip":found.map(|(t, d, below)| json!({"at":round(t),"db":d,"belowDb":below})),"note":note}));
+                        return out;
+                    }
+                }
+            }
             for (side, edge) in [("start", 0), ("end", 1)] {
-                if pin[edge] {
+                if tight_edge[edge] || pin[edge] {
                     continue;
                 }
                 let limit = named.and_then(|n| if edge == 0 { n.0 } else { n.1 });
@@ -941,6 +972,20 @@ impl AgentSpeech {
                             "note":if word.starts_with("the dip") { format!("{side} moved {:.2} s to {word}", (to - range[edge]).abs()) } else { format!("{side} moved {:.2} s onto quiet, off {word}", (to - range[edge]).abs()) }}));
                         range[edge] = to;
                     }
+                    // A restart's dip candidate takes the dip at its other
+                    // edge too, at the same depth (w229: "mean the the only"
+                    // ran together at the start).
+                    p::Placed::Held { dip: Some((to, dip_db, below_db)), .. }
+                        if note["dipJoin"].is_array() && below_db >= p::RESTART_DIP_BELOW_DB && (to - range[1 - edge]).abs() > 1. / fps =>
+                    {
+                        let fade = 2. * p::JOIN_FADE;
+                        snapped.push(json!({"range":[round(a), round(b)],"edge":side,"from":round(range[edge]),"to":to,
+                            "crossfade":fade,"dipDb":dip_db,"belowDb":below_db,
+                            "note":format!("{side} moved {:.3} s to the lowest point where the words run together ({dip_db:.1} dBFS, {below_db:.1} dB under the speech either side), with a {:.0} ms crossfade", (to - range[edge]).abs(), fade * 1000.)}));
+                        tight.push(json!({"at":to,"crossfade":fade,"dipDb":dip_db,"belowDb":below_db}));
+                        range[edge] = to;
+                        tight_edge[edge] = true;
+                    }
                     p::Placed::Held {
                         word,
                         db,
@@ -961,13 +1006,16 @@ impl AgentSpeech {
                     }
                 }
             }
+            // A dip-joined edge stays where the dip is.
+            // A pinned edge (pm.cuts.adjust's edge not asked about) too.
+            let fixed = [pin[0], note["dipJoin"].is_array() || pin[1]];
             // Between the cut's words and a kept word close beside them, an
             // edge on sound goes to the lowest point between them (w227: "um
             // today" cut into "today", whose transcript start is late).
             let mut dipped = [false; 2];
             if hold.is_none() {
                 for (side, edge) in [("start", 0), ("end", 1)] {
-                    if pin[edge] {
+                    if fixed[edge] {
                         continue;
                     }
                     let limit = named.and_then(|n| if edge == 0 { n.0 } else { n.1 });
@@ -988,7 +1036,7 @@ impl AgentSpeech {
                 }
             }
             // A join takes a breath whole or leaves it whole, never half.
-            let mode = args["notes"][i]["breaths"].as_str().filter(|m| *m == "take" || *m == "keep");
+            let mode = note["breaths"].as_str().filter(|m| *m == "take" || *m == "keep");
             let mut breathed = [false; 2];
             // The words this range takes don't cover a breath (w230: a
             // breath under a cut filler's timing read as a word here and as
@@ -1016,7 +1064,7 @@ impl AgentSpeech {
                     clip.from + k * frame
                 };
                 for edge in [0, 1] {
-                    if tight_edge[edge] || dipped[edge] || pin[edge] {
+                    if tight_edge[edge] || dipped[edge] || fixed[edge] {
                         continue;
                     }
                     let s = clip.source(range[edge]);
@@ -1046,13 +1094,13 @@ impl AgentSpeech {
             // that is at speaking level (a word's own sound) or past the cut's
             // words. A dip edge between close words keeps its place.
             if hold.is_none() {
-                let air = &args["notes"][i]["air"];
+                let air = &note["air"];
                 for (side, edge) in [("start", 0), ("end", 1)] {
                     let (Some(k), Some(min)) = (keep[edge].as_f64(), air[edge].as_f64()) else {
                         continue;
                     };
                     // A breath taken or kept whole is not split again for air.
-                    if dipped[edge] || pin[edge] || breathed[edge] || min <= 0. {
+                    if dipped[edge] || fixed[edge] || breathed[edge] || min <= 0. {
                         continue;
                     }
                     let target = if edge == 0 { k + min } else { k - min };
@@ -1106,7 +1154,7 @@ impl AgentSpeech {
             // from the first delivery's onset to the matching onset of the
             // second plays the word once, whole (`sameWord: false` holds).
             if let Some(h) = hold.as_mut()
-                && args["notes"][i]["sameWord"] != false
+                && note["sameWord"] != false
             {
                 let span = (
                     named.and_then(|n| n.0).map_or(clip.source(a), |n| clip.source(n)),
@@ -1114,11 +1162,11 @@ impl AgentSpeech {
                 );
                 match same_word_join(&gate, &clip, &words, span) {
                     Some(Ok((x, y, found))) => {
-                        tight.truncate(tight_from);
-                        snapped.truncate(snapped_from);
+                        tight.clear();
+                        snapped.clear();
                         let fade = 2. * p::JOIN_FADE;
                         tight.push(json!({"at":y,"crossfade":fade,"dipDb":null,"belowDb":null,"sameWord":found}));
-                        same_word.push(json!({"range":[round(a), round(b)],"to":[round(x), round(y)],"crossfade":fade,
+                        out.same = Some(json!({"range":[round(a), round(b)],"to":[round(x), round(y)],"crossfade":fade,
                             "word":found["word"],"r":found["r"],"offset":found["offset"],
                             "note":format!("Joined on the same word: “{}” said twice with no quiet between; cut from the first delivery's onset to the matching onset of the second ({:.3} s later, r {}), so it plays once, whole, crossfaded {:.0} ms.",
                                 found["word"].as_str().unwrap_or(""), found["offset"].as_f64().unwrap_or(0.), found["r"], fade * 1000.)}));
@@ -1129,21 +1177,112 @@ impl AgentSpeech {
                     None => {}
                 }
             }
-            if let Some(h) = hold {
-                held.push(h);
-            } else if range[1] - range[0] >= 1. / fps - 1e-6 {
-                kept.push(json!([range[0], range[1]]));
-            } else {
+            if hold.is_none() && range[1] - range[0] < 1. / fps - 1e-6 {
                 // The edges met: nothing would be cut. Said, never dropped.
-                held.push(json!({"range":[round(a), round(b)],"edge":"both","at":round(range[0]),
+                hold = Some(json!({"range":[round(a), round(b)],"edge":"both","at":round(range[0]),
                     "sounding":null,"db":null,"quietBefore":null,"quietAfter":null,
                     "note":format!("The edges met at {:.3} s once placed on the sound, so nothing would be cut (the words are shorter than the quiet around them, or timed off their sound). Cut it exactly where you hear it, or keep it.", range[0])}));
             }
+            out.range = range;
+            out.hold = hold;
+            out
+        };
+        // The note a kept range is recorded with: the asked one, or the
+        // winning candidate's (its words, kind and reason), without the
+        // candidate list.
+        let bare = |n: &Value| {
+            let mut n = n.clone();
+            if let Some(o) = n.as_object_mut() {
+                o.remove("alternatives");
+                o.remove("dipJoin");
+            }
+            n
+        };
+        let (mut kept, mut snapped, mut held, mut tight, mut edges, mut same_word, mut notes, mut alternatives) =
+            (vec![], vec![], vec![], vec![], vec![], vec![], vec![], vec![]);
+        for (i, r) in args["ranges"].as_array().into_iter().flatten().enumerate() {
+            let Some(r) = r.as_array() else { continue };
+            let at = r.len().saturating_sub(2);
+            let (Some(a), Some(b)) = (
+                r.get(at).and_then(Value::as_f64),
+                r.get(at + 1).and_then(Value::as_f64),
+            ) else {
+                continue;
+            };
+            let note = &args["notes"][i];
+            // A restart's other ways to cut (w229), in order: each is placed
+            // the same way; the first that places safely is cut, and every
+            // one's verdict is reported (`alternatives`).
+            let mut outcomes = vec![(note["alt"].clone(), place(a, b, note), bare(note), [a, b])];
+            for alt in note["alternatives"].as_array().into_iter().flatten() {
+                let (Some(x), Some(y)) = (alt["range"][0].as_f64(), alt["range"][1].as_f64()) else {
+                    continue;
+                };
+                let mut n = bare(note);
+                for (k, v) in alt.as_object().into_iter().flatten() {
+                    if k != "range" {
+                        n[k] = v.clone();
+                    }
+                }
+                outcomes.push((alt["alt"].clone(), place(x, y, &n), bare(&n), [x, y]));
+            }
+            let win = outcomes.iter().position(|o| o.1.hold.is_none());
+            let mut listed = None;
+            if outcomes.len() > 1 {
+                let mut tried = vec![];
+                for (alt, o, _, r) in &outcomes {
+                    // The asked range tries the same-word join itself when it is held.
+                    let joined = o.same.is_some();
+                    tried.push(json!({"alt": if joined { json!("a") } else { alt.clone() }, "range":[round(r[0]), round(r[1])],
+                        "placed": o.hold.is_none().then(|| json!([o.range[0], o.range[1]])),
+                        "why": o.hold.as_ref().map(|h| h["note"].clone()).unwrap_or(Value::Null),
+                        "dip": o.hold.as_ref().map(|h| h["dip"].clone()).unwrap_or(Value::Null)}));
+                    if let Some(miss) = o.hold.as_ref().map(|h| &h["sameWord"]).filter(|m| m.is_object()) {
+                        tried.push(json!({"alt":"a","range":[round(r[0]), round(r[1])],"placed":null,"why":miss["note"],"sameWord":miss}));
+                    }
+                }
+                listed = Some(Value::Array(tried.clone()));
+                alternatives.push(json!({"range":[a, b],"won": win.map(|k| tried_alt(&outcomes[k])),"tried":tried}));
+            }
+            match win {
+                Some(k) => {
+                    let (_, o, n, _) = outcomes.swap_remove(k);
+                    snapped.extend(o.snapped);
+                    tight.extend(o.tight);
+                    edges.extend(o.edges);
+                    same_word.extend(o.same);
+                    kept.push(json!([o.range[0], o.range[1]]));
+                    notes.push(n);
+                }
+                None => {
+                    let (_, o, _, _) = outcomes.swap_remove(0);
+                    let mut h = o.hold.unwrap_or(Value::Null);
+                    if let Some(list) = listed {
+                        h["alternatives"] = list;
+                    }
+                    held.push(h);
+                }
+            }
         }
         Some(
-            json!({"ranges": kept, "snapped": snapped, "held": held, "tight": tight, "edges": edges, "sameWord": same_word}),
+            json!({"ranges": kept, "snapped": snapped, "held": held, "tight": tight, "edges": edges, "sameWord": same_word,
+                "notes": notes, "alternatives": alternatives}),
         )
     }
+}
+/// The candidate a placement won as (the same-word join when the asked
+/// range made one).
+fn tried_alt(o: &(Value, Placement, Value, [f64; 2])) -> Value {
+    if o.1.same.is_some() { json!("a") } else { o.0.clone() }
+}
+/// One range as the cut gate placed it.
+struct Placement {
+    range: [f64; 2],
+    snapped: Vec<Value>,
+    tight: Vec<Value>,
+    edges: Vec<Value>,
+    hold: Option<Value>,
+    same: Option<Value>,
 }
 /// A range that removes the first of two deliveries of one word (or the
 /// first saying of a phrase that starts on it) and keeps the second, joined
