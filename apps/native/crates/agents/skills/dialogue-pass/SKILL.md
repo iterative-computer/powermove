@@ -39,4 +39,5 @@ Cuts only. Keep what the speaker meant and the order they said it in. Music, gra
 - `pm.review()`: no cut inside a word, no flash frames, the composition ends where the content ends. Its `joins` are every join as heard: the pause across it, a word an edge cuts into, a word played twice. Fix any join with problems.
 - Read the transcript of the result: every sentence whole, no stray word, questions still meet their answers.
 - `pm.look.frames` at a few joins; listen to any join you doubt.
+- Finish with `pm.review({ listen: true })` and fix any clipped or doubled joins: it renders each join, hears it again and says which word sounds clipped, doubled or garbled.
 - Report: seconds removed, cuts by kind, the longest pause left and why.

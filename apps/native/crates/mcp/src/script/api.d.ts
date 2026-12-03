@@ -39,7 +39,7 @@ declare namespace pm {
   /** Hand frames back with the script's result so you see them (at most 16 per script; bytes stay host-side behind opaque ids). */
   function show(...frames: readonly FrameHandle[]): void;
   /** Check the edit like an editor before delivery: flash frames, blank or offline spans, jump cuts (same footage, same framing), vertical captions outside the safe zone, cuts inside words (parallel transcription, skips music-only clips), rendered mix loudness (LUFS, true peak, LRA) and clipping, clips past their media; each problem with a frame to look at. Pass `transcript: false` to skip cut-in-word checks; failures are thrown rather than swallowed. */
-  function review(options?: { composition?: CompositionId; frames?: boolean; transcript?: boolean; loudness?: boolean; rubric?: Rubric }): Promise<Review>;
+  function review(options?: { composition?: CompositionId; frames?: boolean; transcript?: boolean; loudness?: boolean; listen?: boolean; rubric?: Rubric }): Promise<Review>;
   /** Not yet built: run a named change set (its own Undo step, with its layers) inside a pass. */
   const change: NotYetBuilt<"pm.change(label, why, fn): named Undo steps inside a pass (w190 phase 3)">;
   /** Not yet built: this message's context pins (playhead, in/out range, selected clips, a point in the viewer). */
@@ -494,7 +494,7 @@ interface Understanding {
 /** The targets pm.review checks against (defaults: loudness −16 LUFS ±3, peaks under −1 dBFS, flash frames under 3 frames, jump cuts and vertical caption safe zone checked). */
 interface Rubric { loudnessLufs?: number; loudnessTolerance?: number; peakDb?: number; flashFrames?: number; jumpCuts?: boolean; captionSafeZone?: boolean }
 /** One problem pm.review found: what, when, which layers, the measured value against its target, and frames to look at. */
-interface Finding { kind: "flash-frame" | "blank" | "offline-media" | "past-media" | "hidden-layer" | "cut-in-word" | "jump-cut" | "caption-safe-zone" | "loudness" | "clipping" | "other"; message: string; time: Seconds | null; layers: LayerId[]; measured: number | null; target: number | null; frames: FrameHandle[] }
+interface Finding { kind: "flash-frame" | "blank" | "offline-media" | "past-media" | "hidden-layer" | "cut-in-word" | "heard-join" | "jump-cut" | "caption-safe-zone" | "loudness" | "clipping" | "other"; message: string; time: Seconds | null; layers: LayerId[]; measured: number | null; target: number | null; frames: FrameHandle[] }
 /** `transport.*` act on this session's private evaluation time only, never the user's playhead or playback. */
 type ScriptCommandId = "transport.play" | "transport.pause" | "transport.seek" | "transport.loop" | "workArea.set" | "precompose.selection" | "composition.new" | "footage.interpret" | "color.importCdlFile" | "color.exportCdlFile";
 /** Options for measuring (and optionally normalizing) the rendered composition audio mix. */
@@ -509,6 +509,8 @@ interface Review {
   findings: Finding[];
   /** Every join of the composition as heard (with `transcript`): check your own cuts with it. */
   joins: Join[];
+  /** With `listen: true`: how many joins got each verdict and the ms it took (render, hear, align), or why it could not listen (`error`). */
+  listened?: { joins: number; verdicts?: Record<string, number>; aligned?: boolean; ms?: Record<string, number>; error?: string };
   /** Milliseconds per check (check, jumpCuts, captions, transcript, frames; loudness renders alongside them) and in total. Skip what you don't need: transcript: false, loudness: false, frames: false. */
   took: Record<string, number>;
   /** `unmeasured` says why integratedLufs is null: no clip plays sound, or the rendered mix is silent. */
@@ -649,7 +651,19 @@ interface Join {
   tight?: { crossfade: Seconds; dipDb: number | null; belowDb: number | null; note: string };
   /** What the join sounds like, to judge it without hearing it (null when the sound can't be read). Its problems are in `problems` too. */
   audio: JoinAudio | null;
+  /** With review({ listen: true }): the join as the speech model hears it in the rendered mix. A verdict that isn't clean is in `problems` and review's findings ("heard-join"). */
+  listen?: JoinListen;
 }
+/** A join heard again: the mix about 1 s either side of the cut (`window`, composition seconds) transcribed on this Mac and forced through the word aligner, against the words that should play there. */
+interface JoinListen {
+  /** clean; clipped:<word> (an edge took part of it: missing, heard as a fragment, or its cut letters score far under the same word in its own recording); doubled:<word> (heard on both sides of the cut); garbled (words at the cut heard as others); breath-cut (a breath the cut splits, with no word on it); click. */
+  verdict: string; confidence: number;
+  heard: string; expected: string; flags: string[];
+  /** The words either side of the cut: kept (share played, by transcript times), heardAs, asr (heard, fragment, near, other, missing), edgeScore (mean log-probability of the letters at the cut; near 0 is spoken, under -3 is missing) against recordedEdgeScore (the same word uncut). */
+  words: { out?: JoinHeardWord; in?: JoinHeardWord };
+  nearCutMismatches: number; nearCutScore: number | null; window: [Seconds, Seconds];
+}
+interface JoinHeardWord { word: string; kept: number; heardAs: string | null; asr: string; edgeScore: number | null; recordedEdgeScore: number | null; drop: number | null; score: number | null }
 /** A join's sound: levels are dBFS, times composition seconds from the cut (negative before it). */
 interface JoinAudio {
   /** Loudness every `step` s for 0.3 s either side: `out` ends at the cut, `in` starts there (null past the file's ends). Room tone sits near the low end, speech near the top. */

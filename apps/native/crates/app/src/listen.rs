@@ -1,0 +1,303 @@
+//! Listening to a composition's joins (`pm.review({ listen: true })`): the
+//! mix around each cut is rendered, every window is heard again in one job
+//! by the on-device speech model, each window goes through the word
+//! aligner, and what is heard is set against the words that should play
+//! there ([`pm_transcribe::listen`]). A clipped word, a doubled word, a cut
+//! breath or garbled words at a join are found by ear, not by the
+//! transcript's times alone.
+use crate::{dialogue::Linear, transcription};
+use pm_kernel::Published;
+use pm_transcribe::{
+    align::{self, LetterFit},
+    listen::{self as l, Cut, Said},
+    perception as p,
+    pipeline::{Resampler, Word},
+};
+use serde_json::{Value, json};
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+    sync::{Arc, atomic::AtomicBool},
+    time::Instant,
+};
+
+const RATE: f64 = 16_000.;
+/// Seconds listened to either side of a cut (out to the nearest gap
+/// between words, at most [`STRETCH`] further).
+const SPAN: f64 = 1.;
+const STRETCH: f64 = 0.6;
+/// Silence between windows in the one transcription job.
+const GAP: f64 = 0.6;
+/// Context either side of a word read again from its own recording.
+const CONTEXT: f64 = 0.3;
+
+/// A clip whose words can be expected: its media and timing.
+pub struct Piece<'a> {
+    pub path: &'a PathBuf,
+    pub clip: Linear,
+}
+/// A word the composition plays, composition seconds, with where it comes
+/// from.
+struct Played {
+    said: Said,
+    path: PathBuf,
+    source: (f64, f64),
+}
+fn played(pieces: &[Piece], words: &HashMap<PathBuf, Arc<crate::dialogue::Reading>>) -> Vec<Played> {
+    let mut out: Vec<Played> = vec![];
+    for piece in pieces {
+        let Some(reading) = words.get(piece.path) else { continue };
+        let c = piece.clip;
+        let (s0, s1) = (c.trim, c.source(c.from + c.dur));
+        for w in reading.words.iter().filter(|w| p::spoken(w)) {
+            if w.end <= s0 || w.start >= s1 {
+                continue;
+            }
+            let (a, b) = (w.start.max(s0), w.end.min(s1));
+            let kept = (b - a) / (w.end - w.start).max(1e-6);
+            if kept < 0.1 {
+                continue;
+            }
+            let cut = if w.start < s0 - 0.005 {
+                Cut::Start
+            } else if w.end > s1 + 0.005 {
+                Cut::End
+            } else {
+                Cut::Whole
+            };
+            out.push(Played {
+                said: Said {
+                    text: w.text.trim().to_owned(),
+                    start: c.composition(a),
+                    end: c.composition(b),
+                    kept,
+                    cut,
+                },
+                path: piece.path.clone(),
+                source: (w.start, w.end),
+            });
+        }
+    }
+    out.sort_by(|a, b| a.said.start.total_cmp(&b.said.start));
+    // A picture and its separated sound play the same words once.
+    out.dedup_by(|b, a| p::token(&a.said.text) == p::token(&b.said.text) && (a.said.start - b.said.start).abs() < 0.02);
+    out
+}
+/// The composition's mix over each span (composition seconds), 16 kHz mono.
+fn render(published: &Published, profile: &Path, comp: &str, spans: &[(f64, f64)]) -> Result<Vec<Vec<f32>>, String> {
+    const MIX: u32 = 48_000;
+    let media = crate::media::for_session(
+        &published.snapshot,
+        &published.media,
+        published.path.as_deref(),
+        &crate::media::cache_root(profile),
+    )
+    .map_err(|e| e.to_string())?;
+    let originals = media.catalog.originals;
+    let resolver = move |asset_id: &str| originals.get(asset_id).cloned();
+    let cache = pm_audio::SourceCache::new(64 << 20, 0);
+    let result = (|| -> Result<Vec<Vec<f32>>, String> {
+        let graph = pm_audio::MixGraph::build(
+            &published.snapshot.document,
+            comp,
+            &mut pm_eval::Evaluator::new(),
+            &cache,
+            &resolver,
+        )
+        .map_err(|e| e.to_string())?;
+        let mut mixer = pm_audio::Mixer::new(
+            pm_audio::MixFormat::stereo(MIX),
+            published.snapshot.document.clone(),
+            Arc::new(graph),
+            pm_eval::Evaluator::new(),
+            cache.clone(),
+        );
+        spans
+            .iter()
+            .map(|&(a, b)| {
+                let (first, end) = ((a * f64::from(MIX)).round() as i64, (b * f64::from(MIX)).round() as i64);
+                let mut resampler = Resampler::new(MIX);
+                let mut out = Vec::with_capacity(((b - a) * RATE) as usize + 64);
+                let mut planes = vec![vec![], vec![]];
+                pm_audio::offline::render(&mut mixer, first, end, 4096, |_, inter| {
+                    for (c, plane) in planes.iter_mut().enumerate() {
+                        plane.clear();
+                        plane.extend(inter.iter().skip(c).step_by(2).copied());
+                    }
+                    resampler.push(&planes, &mut out);
+                    Ok(())
+                })
+                .map_err(|e| e.to_string())?;
+                resampler.finish(&mut out);
+                out.truncate(((b - a) * RATE).round() as usize);
+                Ok(out)
+            })
+            .collect()
+    })();
+    cache.shutdown();
+    result
+}
+fn ms(t: Instant) -> u64 {
+    t.elapsed().as_millis() as u64
+}
+fn r2(v: f64) -> f64 {
+    (v * 100.).round() / 100.
+}
+/// Listens to every join in `joins` (each gets `listen`, and a problem for
+/// any join that does not sound clean); returns what it took.
+#[allow(clippy::too_many_arguments)]
+pub fn joins(
+    published: &Published,
+    profile: &Path,
+    comp: &str,
+    duration: f64,
+    pieces: &[Piece],
+    words: &HashMap<PathBuf, Arc<crate::dialogue::Reading>>,
+    joins: &mut [Value],
+) -> Value {
+    let started = Instant::now();
+    if joins.is_empty() {
+        return json!({"joins": 0, "ms": 0});
+    }
+    let played = played(pieces, words);
+    // Each window: a second either side of the cut, out to a gap.
+    let windows: Vec<(f64, f64)> = joins
+        .iter()
+        .map(|j| {
+            let at = j["at"].as_f64().unwrap_or(0.);
+            let (mut a, mut b) = ((at - SPAN).max(0.), (at + SPAN).min(duration.max(at)));
+            for w in &played {
+                if w.said.start < a && w.said.end > a && a - w.said.start <= STRETCH {
+                    a = (w.said.start - 0.05).max(0.);
+                }
+                if w.said.start < b && w.said.end > b && w.said.end - b <= STRETCH {
+                    b = (w.said.end + 0.05).min(duration.max(at));
+                }
+            }
+            (a, b)
+        })
+        .collect();
+    let lap = Instant::now();
+    let sound = match render(published, profile, comp, &windows) {
+        Ok(s) => s,
+        Err(e) => return json!({"joins": joins.len(), "error": format!("The mix could not be rendered: {e}")}),
+    };
+    let render_ms = ms(lap);
+    // One job: every window, a little silence between.
+    let lap = Instant::now();
+    let gap = vec![0f32; (GAP * RATE) as usize];
+    let mut batch = vec![];
+    let mut offsets = vec![];
+    for s in &sound {
+        batch.extend_from_slice(&gap);
+        offsets.push(batch.len() as f64 / RATE);
+        batch.extend_from_slice(s);
+    }
+    batch.extend_from_slice(&gap);
+    let heard_all = match transcription::hear(batch, Arc::new(AtomicBool::new(false))) {
+        Ok(w) => w,
+        Err(e) => return json!({"joins": joins.len(), "error": format!("Listening needs the speech model: {e}")}),
+    };
+    let hear_ms = ms(lap);
+    let lap = Instant::now();
+    let aligner = transcription::word_aligner();
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    for (k, join) in joins.iter_mut().enumerate() {
+        let (a, b) = windows[k];
+        let at = join["at"].as_f64().unwrap_or(0.) - a;
+        let len = sound[k].len() as f64 / RATE;
+        let mut heard: Vec<Word> = heard_all
+            .iter()
+            .filter(|w| {
+                let mid = (w.start + w.end) / 2. - offsets[k];
+                (-0.05..len + 0.05).contains(&mid)
+            })
+            .map(|w| Word {
+                text: w.text.clone(),
+                start: (w.start - offsets[k]).max(0.),
+                end: (w.end - offsets[k]).min(len),
+                confidence: w.confidence,
+            })
+            .collect();
+        let here: Vec<&Played> = played.iter().filter(|w| w.said.start < b && w.said.end > a).collect();
+        let expected: Vec<Said> = here
+            .iter()
+            .map(|w| Said {
+                start: w.said.start - a,
+                end: w.said.end - a,
+                ..w.said.clone()
+            })
+            .collect();
+        let mut fits = vec![None; expected.len()];
+        let mut reference: Vec<Option<LetterFit>> = vec![None; expected.len()];
+        if let Some(aligner) = &aligner {
+            let em = aligner.emissions(&sound[k]);
+            align::refine(&em, &mut heard);
+            let texts: Vec<&str> = expected.iter().map(|w| w.text.as_str()).collect();
+            fits = align::letter_fits(&em, &texts);
+            // A word near the cut that scores low is read again in its own
+            // recording, uncut: a speaker's own soft edge is not the cut's.
+            for (i, w) in here.iter().enumerate() {
+                let near = expected[i].end >= at - l::NEAR_CUT && expected[i].start <= at + l::NEAR_CUT;
+                let suspect = fits[i].is_none_or(|f| f.head < l::LOW || f.tail < l::LOW || f.score < l::GARBLED);
+                if !near || !suspect || fits[i].is_none() {
+                    continue;
+                }
+                let from = (w.source.0 - CONTEXT).max(0.);
+                if let Some(pcm) = crate::dialogue::pcm(&w.path, from, w.source.1 + CONTEXT) {
+                    reference[i] = align::letter_fits(&aligner.emissions(&pcm), &[w.said.text.as_str()])[0];
+                }
+            }
+        }
+        let audio = &join["audio"];
+        let breaths: Vec<(f64, f64)> = audio["breaths"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|x| x["touchesCut"] == true)
+            .filter_map(|x| Some((at + x["start"].as_f64()?, at + x["end"].as_f64()?)))
+            .collect();
+        let clicks: Vec<f64> = audio["clicks"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|x| Some(at + x["at"].as_f64()?))
+            .collect();
+        let mut v = l::verdict(&l::Join {
+            at,
+            expected: &expected,
+            heard: &heard,
+            fits: &fits,
+            reference: &reference,
+            breaths: &breaths,
+            clicks: &clicks,
+        });
+        v["window"] = json!([r2(a), r2(b)]);
+        let verdict = v["verdict"].as_str().unwrap_or("clean").to_owned();
+        *counts.entry(verdict.split(':').next().unwrap_or("clean").to_owned()).or_default() += 1;
+        if verdict != "clean" {
+            let (kind, word) = verdict.split_once(':').unwrap_or((&verdict, ""));
+            let problem = match kind {
+                "clipped" => format!("heard: “{word}” sounds clipped at the cut (heard “{}”)", v["heard"].as_str().unwrap_or("")),
+                "doubled" => format!("heard: “{word}” plays on both sides of the cut"),
+                "garbled" => format!(
+                    "heard: the words at the cut come out as “{}”, not “{}”",
+                    v["heard"].as_str().unwrap_or(""),
+                    v["expected"].as_str().unwrap_or("")
+                ),
+                "breath-cut" => "heard: a breath plays cut off at the cut".to_owned(),
+                _ => "heard: a click at the cut".to_owned(),
+            };
+            if let Some(problems) = join["problems"].as_array_mut() {
+                problems.push(json!(problem));
+            }
+        }
+        join["listen"] = v;
+    }
+    json!({
+        "joins": joins.len(),
+        "verdicts": counts,
+        "aligned": aligner.is_some(),
+        "ms": {"render": render_ms, "hear": hear_ms, "align": ms(lap), "total": ms(started)},
+    })
+}
