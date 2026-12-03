@@ -488,7 +488,8 @@ fn chosen_ranges_go_with_the_pauses_and_are_reported() {
 }
 
 /// The engine's audio measurement, as the app's worker reports it: the
-/// voice stops at 1.0 s and starts again at 3.0 s (source seconds).
+/// voice stops at 1.5 s and starts again at 3.5 s, and pauses 0.6 s at 5.0 s
+/// (source seconds).
 struct Quiet;
 impl pm_mcp::EngineHook for Quiet {
     fn capture(&self, _: &pm_mcp::CaptureRequest) -> pm_mcp::Result<Value> {
@@ -527,7 +528,7 @@ impl pm_mcp::EngineHook for Quiet {
         assert_eq!(r.threshold_db, -40.);
         Ok(pm_mcp::media_tools::Waveform {
             loudness: json!({}),
-            silences: vec![[1.5, 3.5]],
+            silences: vec![[1.5, 3.5], [5.0, 5.6]],
             image: None,
         })
     }
@@ -540,7 +541,10 @@ impl pm_mcp::EngineHook for Quiet {
 #[test]
 fn pauses_are_measured_where_the_audio_goes_quiet() {
     // "one" really ends at source 1.5 s; its time runs on past the silence to 3.6 s.
-    let words = json!([{"text":"one","start":0.7,"end":3.6},{"text":"two.","start":3.7,"end":4.3}]);
+    // "three" is timed to end early and "four." to start late: 0.8 s apart by
+    // word times, 0.6 s of measured silence.
+    let words = json!([{"text":"one","start":0.7,"end":3.6},{"text":"two.","start":3.7,"end":4.3},
+        {"text":"three","start":4.5,"end":4.95},{"text":"four.","start":5.75,"end":6.2}]);
     let tighten = |f: &Fixture, audio: &str| {
         f.script(
             &words,
@@ -560,18 +564,20 @@ fn pauses_are_measured_where_the_audio_goes_quiet() {
     f.host.lock().unwrap().engine = Some(Arc::new(Quiet));
     let off = tighten(&f, ", audio: false");
     let cut = spans(&off);
-    assert!(
-        cut.iter().all(|(a, _)| *a > 3.5),
-        "only the tail goes: {off}"
-    );
+    // By word times alone: no pause after "one", and the 0.8 s word gap
+    // (really 0.6 s of silence) is cut.
+    assert!(cut.iter().all(|(a, _)| *a > 3.5), "{off}");
+    assert!((4.5..4.65).contains(&cut[0].0), "{off}");
     let f = Fixture::new();
     f.host.lock().unwrap().engine = Some(Arc::new(Quiet));
     let on = tighten(&f, "");
-    // Composition time = source − 0.5: the voice stops at 1.0; "two." starts at 3.2.
+    // Composition time = source − 0.5: the voice stops at 1.0 and resumes at
+    // 3.0 ("two." is timed from 3.2); the 0.6 s pause stays; the tail goes.
     let cut = spans(&on);
     assert_eq!(cut.len(), 2, "{on}");
     assert!((1.08..=1.16).contains(&cut[0].0), "{on}");
-    assert!((3.0..=3.1).contains(&cut[0].1), "{on}");
+    assert!((2.84..=2.9).contains(&cut[0].1), "{on}");
+    assert!(cut[1].0 > 5.7, "{on}");
     assert!(
         !on["summary"]
             .as_str()

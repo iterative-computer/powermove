@@ -164,6 +164,28 @@
     }
     return out;
   };
+  // Word edges aligned to where the audio goes quiet (silences of 0.3 s or
+  // more at -40 dB, same time base as the words): speech models stretch a
+  // word over the pause after it or start the next one late. A word that
+  // ends within 0.3 s of a silence (or inside it) ends where it starts; one
+  // that starts inside or within 0.3 s after it starts where it ends; one
+  // timed across a whole silence is split there, keeping its larger side.
+  // Words wholly inside a silence are left as they are.
+  const fitToAudio = (wlist, silences) => {
+    const ws = wlist.map((w) => ({ ...w })).sort((a, b) => a.start - b.start);
+    for (const [q0, q1] of silences) {
+      const across = ws.find((w) => w.start < q0 - 1e-3 && w.end > q1 + 1e-3);
+      if (across) {
+        if (q0 - across.start >= across.end - q1) across.end = q0;
+        else across.start = q1;
+      }
+      const before = ws.filter((w) => w.start < q0 - 1e-3).pop();
+      if (before && before.end >= q0 - 0.3 && before.end <= q1 + 1e-3 && !ws.some((w) => w.start > before.end && w.start < q0)) before.end = q0;
+      const after = ws.find((w) => w.start >= q0 - 1e-3 && w.end > q1 + 1e-3);
+      if (after && after.start <= q1 + 0.3 && !ws.some((w) => w !== after && w.end > q1 && w.end < after.start)) after.start = q1;
+    }
+    return ws;
+  };
   // Sentences from timed words: a word ending in . ? ! or … closes one
   // (titles like "Mr." don't); a transcript with no such marks, or a run-on
   // over 12 s (fast speech often loses its marks), splits at pauses of 0.7 s
@@ -689,18 +711,10 @@
           : pm.media.waveform({ asset: s.assetId }, { start: sourceIn, end: toSource(s.end), silenceThresholdDb: -40, minSilence: 0.3 })
             .then((w) => w.silences.map(([a, b]) => [toComp(a), toComp(b)]), (e) => String(e?.message ?? e)),
       ]);
-      const words = heard
-        .map((w) => ({ text: String(w.text).trim(), start: toComp(w.start), end: toComp(w.end) }))
-        .filter((w) => w.text && w.end > s.from + 1e-3 && w.start < s.end - 1e-3)
-        .sort((a, b) => a.start - b.start);
-      for (const w of words) {
-        for (const [q0, q1] of Array.isArray(quiet) ? quiet : []) {
-          if (w.start < q0 - 1e-3 && w.end > q0 + 1e-3 && w.end <= q1 + 1e-3) w.end = q0;
-          else if (w.start >= q0 - 1e-3 && w.start < q1 - 1e-3 && w.end > q1 + 1e-3) w.start = q1;
-          // Over the whole silence (no word holds 0.3 s of it): keep the larger side.
-          else if (w.start < q0 - 1e-3 && w.end > q1 + 1e-3) [w.start, w.end] = q0 - w.start >= w.end - q1 ? [w.start, q0] : [q1, w.end];
-        }
-      }
+      const words = fitToAudio(
+        heard.map((w) => ({ text: String(w.text).trim(), start: toComp(w.start), end: toComp(w.end) })).filter((w) => w.text),
+        Array.isArray(quiet) ? quiet : [],
+      ).filter((w) => w.end > s.from + 1e-3 && w.start < s.end - 1e-3);
       const audioNote = typeof quiet === "string" ? ` The audio could not be measured (${quiet}), so pauses come from word times alone.` : "";
       const ranges = [];
       const kept = [];
@@ -998,7 +1012,15 @@
           return !isMusicOnly(c, audioDetails.get(c.id), beds);
         });
         const uniqueAssets = [...new Set(speechClips.map((c) => c.assetId))];
-        const transcribed = await Promise.all(uniqueAssets.map(async (assetId) => [assetId, (await pm.media.transcribe({ asset: assetId })).words]));
+        // Word times aligned to the measured audio, as tighten cuts them; a
+        // file whose audio can't be measured is checked on its word times.
+        const transcribed = await Promise.all(uniqueAssets.map(async (assetId) => {
+          const [t, quiet] = await Promise.all([
+            pm.media.transcribe({ asset: assetId }),
+            pm.media.waveform({ asset: assetId }, { silenceThresholdDb: -40, minSilence: 0.3 }).then((w) => w.silences, () => []),
+          ]);
+          return [assetId, fitToAudio(t.words, quiet)];
+        }));
         const wordsByAsset = new Map(transcribed);
         for (const c of speechClips) {
           for (const [edge, at] of [["out", c.sourceOut], ["in", c.sourceIn]]) {
