@@ -534,7 +534,7 @@ pub mod native {
             }) else {
                 return;
             };
-            if row.hidden.replace(!shown) == !shown {
+            if row.hidden.replace(!shown) != shown {
                 return;
             }
             for view in row.views() {
