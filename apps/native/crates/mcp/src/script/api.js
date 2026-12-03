@@ -147,9 +147,11 @@
     };
     if (s.assetId !== undefined) {
       l.asset = s.assetId;
-      l.sourceIn = s.sourceIn;
-      l.sourceOut = s.sourceOut;
-      l.speed = s.speed;
+      // A clip always says where in its media it plays (w238: agents'
+      // types read sourceIn/sourceOut as possibly undefined).
+      l.sourceIn = s.sourceIn ?? 0;
+      l.speed = s.speed ?? 1;
+      l.sourceOut = typeof s.sourceOut === "number" ? s.sourceOut : Number((l.sourceIn + (s.duration ?? 0) * l.speed).toFixed(6));
       l.hasAudio = s.type === "audio" || !!s.embeddedAudio;
     }
     return l;
@@ -487,6 +489,8 @@
     return badArg(where, "source", v);
   };
 
+  // Helpers one composition's handle lends reels.make for another (not API).
+  const INTERNAL = "__internal";
   const deepFreeze = (o) => {
     for (const v of Object.values(o)) if (v && typeof v === "object") deepFreeze(v);
     return Object.freeze(o);
@@ -514,6 +518,12 @@
           reject,
         });
       });
+    // A line on the script's progress channel while it runs (w238: reels.make
+    // ran 3 minutes silent): the agent's client shows it as the call's
+    // progress. Hosts without one ignore it.
+    const progress = (message, done, total) => {
+      try { raw("script.progress", JSON.stringify({ message: String(message), ...(typeof done === "number" ? { done } : {}), ...(typeof total === "number" ? { total } : {}) })); } catch { /* no progress channel here */ }
+    };
     const settled = async (tool, args) => {
       for (;;) {
         const r = await parallel(tool, args);
@@ -721,6 +731,116 @@
       };
       return { insets: mergeAll(out), faces: mergeAll(faces) };
     };
+    // Faces and insets under each video piece of the edit, in composition
+    // pixels (w238: one union over a reel's whole media span put a guest's
+    // face everywhere, so its captions went above it for the whole reel).
+    // Each piece's own frames are sampled once and kept by media range in
+    // pm.state, so a re-flow after an adjust reads them without sampling.
+    const FACE_CACHE = "__piece_faces";
+    const faceCache = () => { const v = safeStateGet(FACE_CACHE); return Array.isArray(v) ? v : []; };
+    const pieceOf = (cache, x) => {
+      const a = x.sourceIn, b = typeof x.sourceOut === "number" ? x.sourceOut : x.sourceIn + x.duration * (x.speed ?? 1);
+      return cache.find((c) => c.asset === x.assetId && Math.min(b, c.src[1]) - Math.max(a, c.src[0]) >= 0.6 * (b - a) - 1e-3);
+    };
+    const videoPieces = () => strips().filter((x) => x.type === "video" && x.assetId && x.visible !== false && typeof x.sourceIn === "number").sort((a, b) => a.from - b.from);
+    const pieceFaces = async (o = {}) => {
+      const comp = openComp();
+      if (!comp?.width) return [];
+      const pieces = videoPieces();
+      const cache = faceCache();
+      if (o.cachedOnly && pieces.some((x) => !pieceOf(cache, x))) return null;
+      let grew = false;
+      const r3 = (v) => Number(v.toFixed(3));
+      const rect = (q) => ({ x0: r3(q.x0), y0: r3(q.y0), x1: r3(q.x1), y1: r3(q.y1) });
+      for (const x of pieces) {
+        if (pieceOf(cache, x)) continue;
+        const a = x.sourceIn, b = typeof x.sourceOut === "number" ? x.sourceOut : x.sourceIn + x.duration * (x.speed ?? 1);
+        let r = null;
+        try { r = call("sample_media_frames", { assetId: x.assetId, start: a, end: b, count: 3, insets: true }); } catch { r = null; }
+        cache.push({ asset: x.assetId, src: [r3(a), r3(b)], faces: (r?.faces ?? []).map(rect), insets: (r?.insets ?? []).map(rect) });
+        grew = true;
+      }
+      if (grew) safeStateSet(FACE_CACHE, cache.slice(-120));
+      const details = new Map((pieces.length ? await getLayers(pieces.map((x) => x.id)) : []).map((d) => [d.id, d]));
+      return pieces.map((x) => {
+        const hit = pieceOf(cache, x), d = details.get(x.id);
+        if (!hit || !d) return { id: x.id, from: x.from, end: x.end, faces: [], insets: [] };
+        const v = (path, dflt) => { const q = d.properties.find((p) => p.path === path)?.value; return typeof q === "number" ? q : dflt; };
+        const [px, py, sx, sy] = [v("position.x", comp.width / 2), v("position.y", comp.height / 2), v("scale.x", 100) / 100, v("scale.y", 100) / 100];
+        let vw, vh;
+        try { [vw, vh] = pictureSize(d.content ?? {}, comp.width, comp.height); } catch { return { id: x.id, from: x.from, end: x.end, faces: [], insets: [] }; }
+        const place = (q) => ({ x0: Math.round(Math.max(0, px + (q.x0 - 0.5) * vw * sx)), y0: Math.round(Math.max(0, py + (q.y0 - 0.5) * vh * sy)),
+          x1: Math.round(Math.min(comp.width, px + (q.x1 - 0.5) * vw * sx)), y1: Math.round(Math.min(comp.height, py + (q.y1 - 0.5) * vh * sy)) });
+        const ok = (q) => q.x1 > q.x0 && q.y1 > q.y0;
+        const insets = hit.insets.map(place).filter(ok);
+        const within = (f, q) => f.x0 >= q.x0 - 8 && f.x1 <= q.x1 + 8 && f.y0 >= q.y0 - 8 && f.y1 <= q.y1 + 8;
+        return { id: x.id, from: x.from, end: x.end, faces: hit.faces.map(place).filter(ok).filter((f) => !insets.some((q) => within(f, q))), insets };
+      });
+    };
+    // The band a captions style draws (composition pixels), shifted by dy.
+    const bandRect = (st, W, H, dy = 0) => {
+      const b = captionBand(st, H);
+      const colW = (W * (b.style.maxWidth ?? 80)) / 100, cx = W / 2 + (b.style.offsetX ?? 0);
+      return { x0: cx - colW / 2, x1: cx + colW / 2, y0: b.y0 + dy, y1: b.y1 + dy };
+    };
+    const safeZone = (W, H) => (H > W ? [H * 0.12, H * 0.75] : [H * 0.05, H * 0.95]);
+    const bandHits = (r, list, H) => list.some((q) => q.x0 < r.x1 && r.x0 < q.x1 && q.y0 - H * 0.03 < r.y1 && r.y0 < q.y1 + H * 0.03);
+    // Per cue, not per layer (w238): the captions keep their band, and only
+    // a cue that plays while a face or inset is in that band moves, to the
+    // nearest band clear of it inside the safe zone (hold keyframes on the
+    // layer's position.y, so the set keeps one band). Returns the moves.
+    const placeCuesByFace = async (layer, set = {}) => {
+      const comp = openComp();
+      if (!comp?.height) return { moved: [], over: [] };
+      const [W, H] = [comp.width, comp.height];
+      const d = await getLayers(layer);
+      const st = captionStyleOf(d);
+      const cues = await pm.captions.cues(layer);
+      const pf = await pieceFaces();
+      const [lo, hi] = safeZone(W, H);
+      const prop = d.properties.find((p) => p.path === "position.y");
+      const base = typeof set.baseY === "number" ? set.baseY : (prop?.keyframes?.length ? prop.keyframes[0].value : prop?.value) ?? H / 2;
+      const moved = [], over = [];
+      for (const c of cues) {
+        const mid = (c.start + c.end) / 2;
+        const piece = pf.find((p) => p.from <= mid + 1e-3 && p.end > mid - 1e-3);
+        const keep = piece ? [...piece.insets, ...piece.faces] : [];
+        if (!keep.length || !bandHits(bandRect(st, W, H), keep, H)) continue;
+        let dy = null;
+        for (let k = 1; k <= 80 && dy === null; k++) {
+          for (const s of [1, -1]) {
+            const r = bandRect(st, W, H, s * k * H * 0.01);
+            if (r.y0 < lo - 1 || r.y1 > hi + 1 || bandHits(r, keep, H)) continue;
+            dy = Math.round(s * k * H * 0.01);
+            break;
+          }
+        }
+        if (dy === null) over.push({ cue: c.id, at: Number(c.start.toFixed(3)), text: c.text });
+        else moved.push({ cue: c.id, start: c.start, end: c.end, by: dy, text: c.text });
+      }
+      // One hold key per change of band.
+      const keys = [];
+      let y = base, t = 0;
+      const put = (time, value) => {
+        if (Math.abs(value - y) < 0.5) return;
+        if (!keys.length && time > 1e-4) keys.push({ time: 0, value: base, hold: true });
+        keys.push({ time: Number(time.toFixed(4)), value, hold: true });
+        y = value;
+      };
+      for (const m of moved) {
+        if (m.start > t + 1e-3) put(t, base);
+        put(m.start, base + m.by);
+        t = m.end;
+      }
+      put(t, base);
+      const keyed = (prop?.keyframes?.length ?? 0) > 0;
+      if (keys.length) await pm.keyframes.set(layer, "position.y", keys);
+      else if (keyed) {
+        await pm.keyframes.set(layer, "position.y", []);
+        await pm.properties.set(layer, "position.y", base, { mode: "static" });
+      }
+      return { moved: moved.map((m) => ({ cue: m.cue, at: Number(m.start.toFixed(3)), by: m.by, text: m.text })), over, baseY: base };
+    };
     // Places a captions layer's band clear of the faces and insets in the
     // footage, inside the frame's safe zone (w232: captions sat on the chin
     // or far above the face, and reels.make only noted it): below the face
@@ -860,10 +980,10 @@
       const [W, H, dur] = [comp.width, comp.height, comp.duration];
       const ids = [];
       const legend = [];
-      const box = async (name, x0, y0, x1, y1, color, opacity) => {
+      const box = async (name, x0, y0, x1, y1, color, opacity, span = [0, dur]) => {
         const [w, h] = [Math.round(Math.min(W, x1) - Math.max(0, x0)), Math.round(Math.min(H, y1) - Math.max(0, y0))];
-        if (w < 1 || h < 1) return;
-        ids.push(await pm.layers.add("solid", { name: `Preview: ${name}`, start: 0, duration: dur, index: 0,
+        if (w < 1 || h < 1 || !(span[1] - span[0] > 1e-3)) return;
+        ids.push(await pm.layers.add("solid", { name: `Preview: ${name}`, start: span[0], duration: span[1] - span[0], index: 0,
           properties: { "c.w": w, "c.h": h, "c.color": color, "position.x": Math.round(Math.max(0, x0)), "position.y": Math.round(Math.max(0, y0)), opacity } }));
       };
       if (H > W) {
@@ -880,15 +1000,31 @@
         const caps = all.filter((x) => x.type === "captions" && x.visible !== false);
         for (const d of caps.length ? await getLayers(caps.map((x) => x.id)) : []) {
           const band = captionBand(captionStyleOf(d), H);
-          const shift = (d.properties.find((x) => x.path === "position.y")?.value ?? H / 2) - H / 2;
           const colW = (W * (band.style.maxWidth ?? 80)) / 100, cx = W / 2 + (band.style.offsetX ?? 0);
-          await box(`captions band of ${d.name}`, cx - colW / 2, band.y0 + shift, cx + colW / 2, band.y1 + shift, "#FFD60A", 35);
+          // A band moved per cue (hold keys on position.y) is drawn where it
+          // is at each time.
+          const py = d.properties.find((x) => x.path === "position.y");
+          const keys = (py?.keyframes ?? []).filter((k) => typeof k.value === "number");
+          const spans = keys.length ? keys.map((k, i) => ({ y: k.value, span: [Math.max(0, i ? k.time : 0), i + 1 < keys.length ? keys[i + 1].time : dur] })) : [{ y: typeof py?.value === "number" ? py.value : H / 2, span: [0, dur] }];
+          for (const q of spans) await box(`captions band of ${d.name}`, cx - colW / 2, band.y0 + q.y - H / 2, cx + colW / 2, band.y1 + q.y - H / 2, "#FFD60A", 35, q.span);
         }
         if (caps.length) legend.push("each captions band in yellow");
-        const pictures = all.filter((x) => x.type === "video" && x.assetId).map((x) => x.id);
-        const { insets, faces } = pictures.length ? await insetsOver(pictures) : { insets: [], faces: [] };
-        for (const r of [...insets, ...faces]) await box(insets.includes(r) ? "inset" : "face", r.x0, r.y0, r.x1, r.y1, "#0A84FF", 35);
-        if (insets.length || faces.length) legend.push(`${faces.length} face${faces.length === 1 ? "" : "s"} and ${insets.length} inset${insets.length === 1 ? "" : "s"} in blue`);
+        // Each piece's own faces when they were read (reels.make), else
+        // the union over the footage.
+        const perPiece = await pieceFaces({ cachedOnly: true }).catch(() => null);
+        let nf = 0, ni = 0;
+        if (perPiece) {
+          for (const q of perPiece) {
+            for (const r of q.insets) { ni++; await box("inset", r.x0, r.y0, r.x1, r.y1, "#0A84FF", 35, [q.from, q.end]); }
+            for (const r of q.faces) { nf++; await box("face", r.x0, r.y0, r.x1, r.y1, "#0A84FF", 35, [q.from, q.end]); }
+          }
+        } else {
+          const pictures = all.filter((x) => x.type === "video" && x.assetId).map((x) => x.id);
+          const { insets, faces } = pictures.length ? await insetsOver(pictures) : { insets: [], faces: [] };
+          for (const r of [...insets, ...faces]) await box(insets.includes(r) ? "inset" : "face", r.x0, r.y0, r.x1, r.y1, "#0A84FF", 35);
+          [nf, ni] = [faces.length, insets.length];
+        }
+        if (nf || ni) legend.push(`faces and insets in blue${perPiece ? " (each piece's own)" : ""}`);
       }
       return { ids, legend: `a preview overlay (${legend.join("; ")})` };
     };
@@ -1259,6 +1395,9 @@
       const names = await consistentNames(layer);
       const pictures = o?.fromEdit ? strips().filter((x) => x.type === "video" && x.assetId).map((x) => x.id) : [...clips];
       const placed = o?.avoidInsets === false ? null : await captionsClearOf(layer, pictures);
+      // Captions of the edit follow it (w238): cuts.adjust, restore and apply
+      // re-flow them from the words that play, keeping hand edits.
+      if (o?.fromEdit) safeStateSet(captionsEditKey(), { layer, ...(o?.maxWords ? { maxWords: o.maxWords } : {}), ...(o?.replace === false ? { replace: false } : isObj(o?.replace) ? { replace: o.replace } : {}) });
       // Every cue's longest word fits the column, highlight and all, or the
       // captions come down until it does.
       const fit = await fitCaptions(layer).catch(() => null);
@@ -1266,19 +1405,145 @@
         ...(placed?.insets?.length ? { insets: placed.insets } : {}), ...(placed?.faces?.length ? { faces: placed.faces } : {}), ...(placed?.moved ? { moved: placed.moved } : {}), ...(placed?.placed ? { placed: placed.placed } : {}), ...(placed?.band ? { band: placed.band } : {}),
         ...(fit ? { fit } : {}), ...(placed?.note || fit?.note ? { note: [placed?.note, fit?.note].filter(Boolean).join(" ") } : {}) };
     };
+    // Captions generated from the edit, per composition: the layer and how
+    // it was made; hand edits to cues, by the media words under them.
+    const captionsEditKey = () => `__captions_edit:${currentCompId()}`;
+    const handKey = () => `__caption_hand:${currentCompId()}`;
+    const handEdits = () => { const v = safeStateGet(handKey()); return Array.isArray(v) ? v : []; };
+    const cueKey = (t) => String(t).toLowerCase().replace(/[’‘]/g, "'").replace(/[^\p{L}\p{N}' ]/gu, "").replace(/\s+/g, " ").trim();
+    // The media and source time a composition time plays (the picture's
+    // clip first).
+    const sourceAt = (t, all) => {
+      const x = all.filter((s) => (s.type === "video" || s.type === "audio") && s.assetId && typeof s.sourceIn === "number" && s.from <= t + 1e-3 && s.end > t + 1e-3)
+        .sort((a, b) => (a.type === "video" ? 0 : 1) - (b.type === "video" ? 0 : 1))[0];
+      return x ? { asset: x.assetId, t: Number((x.sourceIn + (t - x.from) * (x.speed ?? 1)).toFixed(3)) } : null;
+    };
+    const rememberHandEdit = (layerId, was, text) => {
+      const all = strips();
+      const a = sourceAt(was.start, all), b = sourceAt(Math.max(was.start, was.end - 0.01), all);
+      if (!a) return;
+      const list = handEdits();
+      const prior = list.find((h) => h.asset === a.asset && Math.abs(h.src[0] - a.t) < 0.05 && cueKey(h.said) === cueKey(was.text));
+      if (prior) prior.said = String(text).trim();
+      else list.push({ asset: a.asset, src: [a.t, b?.asset === a.asset ? b.t : a.t], heard: String(was.text).trim(), said: String(text).trim() });
+      safeStateSet(handKey(), list.slice(-300));
+    };
+    // Captions generated from the edit, made again from the words that play
+    // now (after cuts.adjust, restore or apply): the same layer and style,
+    // each hand-edited cue kept where its words still play as they did
+    // (same media start, same words), the per-cue placement made again.
+    const reflowCaptions = async () => {
+      const rec = safeStateGet(captionsEditKey());
+      if (!isObj(rec) || typeof rec.layer !== "string") return null;
+      if (!strips().some((x) => x.id === rec.layer && x.type === "captions")) return null;
+      const before = await pm.captions.cues(rec.layer);
+      const replace = rec.replace === false ? {} : { ...captionCorrections(), ...(isObj(rec.replace) ? rec.replace : {}) };
+      let r;
+      try {
+        r = waitFor("generate_captions", { fromEdit: true, into: rec.layer, ...(rec.maxWords ? { maxWords: rec.maxWords } : {}), ...(Object.keys(replace).length ? { replace } : {}) });
+      } catch (e) {
+        return { layer: rec.layer, reflowed: false, note: `The captions could not be made again from the edit (${String(e?.message ?? e).replace(/^.*?Error: /, "")}): they show the words as they were. Check them (pm.captions.cues).` };
+      }
+      if (r.status !== "done") return { layer: rec.layer, reflowed: false, note: "No words play in the edit now: the captions were left as they were." };
+      const fresh = await pm.captions.cues(rec.layer);
+      const now = strips();
+      const hand = handEdits();
+      const kept = [], used = new Set(), fixes = [];
+      for (const c of fresh) {
+        const a = sourceAt(c.start, now);
+        if (!a) continue;
+        const k = hand.findIndex((h, i) => !used.has(i) && h.asset === a.asset && Math.abs(h.src[0] - a.t) < 0.06 && cueKey(h.heard) === cueKey(c.text));
+        if (k < 0) continue;
+        used.add(k);
+        fixes.push({ id: c.id, text: hand[k].said });
+        kept.push(hand[k].said);
+      }
+      if (fixes.length) await one({ type: "edit_captions", target: rec.layer, op: "update", cues: fixes });
+      const dropped = hand.filter((h, i) => !used.has(i) && before.some((c) => cueKey(c.text) === cueKey(h.said))).map((h) => h.said);
+      await consistentNames(rec.layer);
+      const placed = isObj(rec.set) ? await placeCuesByFace(rec.layer, rec.set).catch(() => null) : null;
+      const after = fixes.length ? await pm.captions.cues(rec.layer) : fresh;
+      const changed = after.length !== before.length || after.some((c, i) => cueKey(c.text) !== cueKey(before[i]?.text ?? "") || Math.abs(c.start - (before[i]?.start ?? -1)) > 1e-3);
+      return { layer: rec.layer, reflowed: true, changed, cues: after.length, was: before.length, ...(kept.length ? { handEdits: kept } : {}),
+        ...(dropped.length ? { droppedHandEdits: dropped, note: `Hand edits whose words no longer play as they did were not carried over: ${dropped.map((t) => JSON.stringify(t)).join(", ")}.` } : {}),
+        ...(placed?.moved?.length ? { moved: placed.moved.length } : {}) };
+    };
+    // After an edit that changes what plays: captions of the edit re-flow,
+    // said in the result (`captions`).
+    const withReflow = async (result) => {
+      const captions = await reflowCaptions();
+      return captions && isObj(result) ? { ...result, captions } : result;
+    };
+
     // Spelling corrections made to captions in this agent run, heard →
-    // said: a cue's words changed one for one (or the whole cue when its
-    // word count changed), kept in pm.state for the next generate.
+    // said, kept in pm.state for the next generate and the transcript. Only
+    // a true respelling is one (w238: whole-cue rewrites were saved as
+    // in→It's, can→can't, at→that and then rewrote timeline.transcript):
+    // the words a cue edit changes, found by a word diff, where what was
+    // heard is not everyday words ("umbility", "INEV") and what was said is
+    // not the same word inflected (can → can't, Lord → Lord's). Words added
+    // or removed, and rewordings of common words, stay in that cue only.
     const CORRECTIONS = "__caption_replace";
     const captionCorrections = () => { const v = safeStateGet(CORRECTIONS); return isObj(v) ? v : {}; };
+    const COMMON_WORDS = new Set(("a an the and but or so if as at by in on of to for with from up out off over into onto about than then that this these those it its it's is are was "
+      + "were be been being am do does did done doing have has had having can could would should will shall may might must i i'm i've i'll i'd me my mine we "
+      + "we're our us you you're your he he's him his she she's her they they're them their theirs there there's here what what's who whom whose how why when "
+      + "where which not no yes yeah just like well oh um uh ah er all some any one two very really get got go goes going gone know think say says said mean "
+      + "make made want see look come take give tell let let's thing things way also too now still even only much many more most other another such own same "
+      + "every each both few because while until though although whether again ever never always sometimes something nothing everything someone anyone "
+      + "people time year years day life good great right okay ok sure lot little big new old first last next back down").split(" "));
+    const INFLECTIONS = ["'s", "s", "es", "n't", "'re", "'ve", "'ll", "'d", "ed", "d", "ing", "ly", "er", "est"];
+    const isRespelling = (heard, said) => {
+      const key = (w) => String(w).toLowerCase().replace(/[’‘]/g, "'").replace(/^[^\p{L}\p{N}']+|[^\p{L}\p{N}']+$/gu, "");
+      const h = heard.map(key).filter(Boolean), s = said.map(key).filter(Boolean);
+      if (!h.length || !s.length) return false;
+      if (h.join(" ") === s.join(" ")) return false;
+      if (h.every((w) => COMMON_WORDS.has(w))) return false;
+      if (h.length === 1 && s.length === 1) {
+        const [x, y] = h[0].length <= s[0].length ? [h[0], s[0]] : [s[0], h[0]];
+        if (y.startsWith(x) && INFLECTIONS.includes(y.slice(x.length))) return false;
+      }
+      return true;
+    };
+    // The changed runs between two cue texts: [heard words, said words].
+    const wordDiff = (before, after) => {
+      const key = (w) => String(w).toLowerCase().replace(/[’‘]/g, "'").replace(/^[^\p{L}\p{N}']+|[^\p{L}\p{N}']+$/gu, "");
+      const a = String(before).trim().split(/\s+/).filter(Boolean), b = String(after).trim().split(/\s+/).filter(Boolean);
+      const L = Array.from({ length: a.length + 1 }, () => new Array(b.length + 1).fill(0));
+      for (let i = a.length - 1; i >= 0; i--) for (let j = b.length - 1; j >= 0; j--) L[i][j] = key(a[i]) === key(b[j]) ? L[i + 1][j + 1] + 1 : Math.max(L[i + 1][j], L[i][j + 1]);
+      const runs = [];
+      let i = 0, j = 0, cur = null;
+      const flush = () => { if (cur && (cur[0].length || cur[1].length)) runs.push(cur); cur = null; };
+      while (i < a.length || j < b.length) {
+        if (i < a.length && j < b.length && key(a[i]) === key(b[j])) { flush(); i++; j++; continue; }
+        cur ??= [[], []];
+        if (j >= b.length || (i < a.length && L[i + 1][j] >= L[i][j + 1])) cur[0].push(a[i++]);
+        else cur[1].push(b[j++]);
+      }
+      flush();
+      return runs;
+    };
     const learnCorrections = (before, after) => {
       const bare = (w) => String(w).replace(/^[^\p{L}\p{N}']+|[^\p{L}\p{N}']+$/gu, "");
-      const a = String(before).trim().split(/\s+/), b = String(after).trim().split(/\s+/);
       const out = {};
-      if (a.length === b.length) a.forEach((w, k) => { if (bare(w) && bare(w).toLowerCase() !== bare(b[k]).toLowerCase()) out[bare(w)] = bare(b[k]); });
-      else if (String(before).trim() && String(after).trim()) out[String(before).trim()] = String(after).trim();
-      if (!Object.keys(out).length) return;
+      for (const [heard, said] of wordDiff(before, after)) {
+        if (!isRespelling(heard, said)) continue;
+        const k = heard.map(bare).filter(Boolean).join(" "), v = said.map(bare).filter(Boolean).join(" ");
+        if (k && v) out[k] = v;
+      }
+      if (!Object.keys(out).length) return {};
       safeStateSet(CORRECTIONS, { ...captionCorrections(), ...out });
+      return out;
+    };
+    const forgetCorrections = (heard) => {
+      const all = captionCorrections();
+      const want = (Array.isArray(heard) ? heard : [heard]).map((h) => String(h).trim().toLowerCase());
+      if (!want.length || want.some((h) => !h)) fail("pm.captions.corrections.remove(heard | heard[]): the heard words of corrections pm.captions.corrections() lists.");
+      const removed = Object.keys(all).filter((k) => want.includes(k.trim().toLowerCase()));
+      const missing = want.filter((h) => !removed.some((k) => k.trim().toLowerCase() === h));
+      if (missing.length) fail(`No correction for ${missing.map((h) => JSON.stringify(h)).join(", ")}. The corrections are: ${Object.keys(all).map((k) => JSON.stringify(k)).join(", ") || "none"}.`);
+      safeStateSet(CORRECTIONS, Object.fromEntries(Object.entries(all).filter(([k]) => !removed.includes(k))));
+      return { removed, corrections: captionCorrections() };
     };
     // A name written two ways in one captions layer ("Snaptik", "snaptik")
     // takes the form it has most mid-sentence (where only a name is
@@ -1339,48 +1604,86 @@
         const linear = (db) => Number(Math.pow(10, db / 20).toFixed(4));
         sp.levelsDb.forEach((l, i) => out.speakers.push({ asset, speaker: i, levelDb: l, gainDb: Number(gainDb[i].toFixed(1)), talkSeconds: sp.talkSeconds[i] }));
         const words = read.words.filter((w) => typeof w.speaker === "number");
-        for (const c of sounding.filter((x) => x.assetId === asset)) {
+        // The words as they play, piece by piece in timeline order (only the
+        // words each piece plays, w231: a turn keyed off a word past the cut
+        // ramped the gain over "living.").
+        const pieces = sounding.filter((x) => x.assetId === asset).sort((x, y) => x.from - y.from);
+        const srcOut = (c) => (typeof c.sourceOut === "number" ? c.sourceOut : (c.sourceIn ?? 0) + c.duration * (c.speed ?? 1));
+        const played = pieces.flatMap((c) => words.filter((w) => (w.start + w.end) / 2 > (c.sourceIn ?? 0) && (w.start + w.end) / 2 < srcOut(c)).map((w) => ({ ...w, clip: c })));
+        // A speaker "turn" of a word or two under 0.5 s at a run's edge is a
+        // slip of the speaker read, not a turn: it keeps the voice around it.
+        for (let changed = true; changed; ) {
+          changed = false;
+          const runs = [];
+          for (const w of played) (runs.length && runs[runs.length - 1].speaker === w.speaker ? runs[runs.length - 1].words.push(w) : runs.push({ speaker: w.speaker, words: [w] }));
+          for (let k = 0; k < runs.length && runs.length > 1; k++) {
+            const r = runs[k], talk = r.words.reduce((n, w) => n + (w.end - w.start), 0);
+            if (r.words.length > 2 || talk >= 0.5) continue;
+            const to = (runs[k - 1] ?? runs[k + 1]).speaker;
+            for (const w of r.words) w.speaker = to;
+            changed = true;
+            break;
+          }
+        }
+        const runs = [];
+        for (const w of played) (runs.length && runs[runs.length - 1].speaker === w.speaker ? runs[runs.length - 1].words.push(w) : runs.push({ speaker: w.speaker, words: [w] }));
+        // Each turn's gain from how loud it is where it plays (w238: a 10 dB
+        // drop at a handoff, Sol reel 2: one speaker-wide gain per voice put
+        // a quiet or mis-read turn far from the voice before it): the
+        // speakers' levels in these pieces are brought to their mean, and a
+        // turn of 0.4 s or more comes to its speaker's level (by at most
+        // 6 dB). Without a measurement, the dialogue read's speaker levels.
+        const lo = Math.min(...played.map((w) => w.start), Infinity), hi = Math.max(...played.map((w) => w.end), -Infinity);
+        const q = played.length ? await measureQuiet(asset, lo - 0.1, hi + 0.1).catch(() => null) : null;
+        const levelOf = (list) => {
+          if (!q || typeof q !== "object") return null;
+          let sum = 0, n = 0;
+          for (const w of list) for (let t = w.start; t < w.end; t += q.step) { const v = q.at(t); if (v !== null && v > q.thr) { sum += Math.pow(10, v / 10); n++; } }
+          return n >= 8 ? 10 * Math.log10(sum / n) : null;
+        };
+        const talkOf = (list) => list.reduce((n, w) => n + (w.end - w.start), 0);
+        const spkLevel = new Map();
+        for (const k of new Set(runs.map((r) => r.speaker))) spkLevel.set(k, levelOf(played.filter((w) => w.speaker === k)));
+        // A target asked for is in the dialogue read's levels: its gains.
+        const measured = typeof o.targetDb !== "number" && [...spkLevel.values()].every((v) => v !== null) && spkLevel.size > 0;
+        const mean = measured ? [...spkLevel.values()].reduce((a, b) => a + b, 0) / spkLevel.size : null;
+        const clamp = (v, m) => Math.max(-m, Math.min(m, v));
+        for (const r of runs) {
+          if (!measured) { r.gainDb = gainDb[r.speaker]; continue; }
+          const spk = clamp(mean - spkLevel.get(r.speaker), SPEAKER_GAIN_MAX_DB);
+          const own = talkOf(r.words) >= 0.4 ? levelOf(r.words) : null;
+          r.gainDb = clamp(spk + (own === null ? 0 : clamp(spkLevel.get(r.speaker) - own, 6)), SPEAKER_GAIN_MAX_DB);
+        }
+        if (measured) {
+          out.speakers = out.speakers.filter((x) => x.asset !== asset);
+          for (const [k, lv] of spkLevel) out.speakers.push({ asset, speaker: k, levelDb: Number(lv.toFixed(1)), gainDb: Number(clamp(mean - lv, SPEAKER_GAIN_MAX_DB).toFixed(1)), talkSeconds: Number(talkOf(played.filter((w) => w.speaker === k)).toFixed(2)) });
+          out.turns = (out.turns ?? 0) + runs.length;
+        }
+        for (const w of played) w.gainDb = runs.find((r) => r.words.includes(w)).gainDb;
+        for (const c of pieces) {
           const path = c.type === "audio" ? "c.gain" : "c.audioGain";
           const speed = c.speed ?? 1;
           const at = (src) => c.from + (src - (c.sourceIn ?? 0)) / speed;
-          // Only the words this clip plays (w231: a turn keyed off a word past
-          // the cut ramped the gain down over "living." at the clip's end, a
-          // 4–7 dB jump heard as clipped), and a speaker "turn" of a word or
-          // two under 0.5 s at a run's edge is a slip of the speaker read, not
-          // a turn: it keeps the voice around it.
-          const mine = words.filter((w) => (w.start + w.end) / 2 > (c.sourceIn ?? 0) && (w.start + w.end) / 2 < (c.sourceOut ?? Infinity)).map((w) => ({ ...w }));
+          const mine = played.filter((w) => w.clip === c);
           if (!mine.length) continue;
-          for (let changed = true; changed; ) {
-            changed = false;
-            const runs = [];
-            for (const w of mine) (runs.length && runs[runs.length - 1].speaker === w.speaker ? runs[runs.length - 1].words.push(w) : runs.push({ speaker: w.speaker, words: [w] }));
-            for (let k = 0; k < runs.length && runs.length > 1; k++) {
-              const r = runs[k], talk = r.words.reduce((n, w) => n + (w.end - w.start), 0);
-              if (r.words.length > 2 || talk >= 0.5) continue;
-              const to = (runs[k - 1] ?? runs[k + 1]).speaker;
-              for (const w of r.words) w.speaker = to;
-              changed = true;
-              break;
-            }
-          }
-          // Turns: where the speaker changes, the middle of the gap.
+          // Turns: where the gain changes, the middle of the gap.
           const turns = [];
           for (let i = 1; i < mine.length; i++) {
-            if (mine[i].speaker !== mine[i - 1].speaker) turns.push({ at: at((mine[i - 1].end + mine[i].start) / 2), half: Math.min(0.04, Math.max(0.005, (mine[i].start - mine[i - 1].end) / 2 / speed)), to: mine[i].speaker });
+            if (Math.abs(mine[i].gainDb - mine[i - 1].gainDb) > 0.05) turns.push({ at: at((mine[i - 1].end + mine[i].start) / 2), half: Math.min(0.04, Math.max(0.005, (mine[i].start - mine[i - 1].end) / 2 / speed)), to: mine[i].gainDb });
           }
           out.clips++;
           if (!turns.length) {
             await pm.keyframes.set(c.id, path, []);
-            await pm.properties.set(c.id, path, linear(gainDb[mine[0].speaker]), { mode: "static" });
+            await pm.properties.set(c.id, path, linear(mine[0].gainDb), { mode: "static" });
             continue;
           }
-          let keys = [{ time: c.from, value: linear(gainDb[mine[0].speaker]) }];
-          let was = mine[0].speaker;
+          let keys = [{ time: c.from, value: linear(mine[0].gainDb) }];
+          let was = mine[0].gainDb;
           for (const t of turns) {
-            keys.push({ time: t.at - t.half, value: linear(gainDb[was]) }, { time: t.at + t.half, value: linear(gainDb[t.to]) });
+            keys.push({ time: t.at - t.half, value: linear(was) }, { time: t.at + t.half, value: linear(t.to) });
             was = t.to;
           }
-          keys.push({ time: c.end, value: linear(gainDb[was]) });
+          keys.push({ time: c.end, value: linear(was) });
           keys = keys.filter((k) => k.time >= c.from - 1e-6 && k.time <= c.end + 1e-6).map((k) => ({ time: Number(k.time.toFixed(3)), value: k.value }));
           await pm.keyframes.set(c.id, path, keys);
           out.keyed++;
@@ -3698,6 +4001,7 @@
         if (ids.length) raw("script.show", JSON.stringify({ ids, labels: frames.map((f) => String(f.label ?? "")) }));
       },
       review: (o) => review(o ?? {}),
+      progress: (message, done, total) => progress(message, done, total),
       help: (topic) => HELP[topic ?? "overview"] ?? HELP[String(topic).replace(/^pm\./, "")] ?? HELP[String(topic).replace(/^pm\./, "").split(".")[0]] ?? fail(`No help topic "${topic}". Topics: ${Object.keys(HELP).filter((t) => !t.startsWith("effect:")).join(", ")}, effect:<id>.`),
       state: stateApi,
       result: resultApi,
@@ -3823,6 +4127,7 @@
           for (const [i, r] of ranges.entries()) {
             const name = r.name ?? `Reel ${i + 1}`;
             let comp = null;
+            progress(`Reel ${i + 1} of ${ranges.length}: ${name}`, i, ranges.length);
             try {
               out.push(await makeOne(i, r, name, (c) => { comp = c; }));
             } catch (error) {
@@ -3831,61 +4136,87 @@
               out.push({ composition: removed ? null : comp, name, source: [r.start, r.end], duration: 0, clips: [], cut: null, captions: null, voices: null, loudness: null, failed: true, error: String(error?.message ?? error).replace(/^.*?Error: /, "") });
             }
           }
+          const shown = [];
+          progress(`Captions: one band across ${out.filter((x) => !x.failed && x.captions?.layer).length} reels`);
           await oneCaptionStyle(out.filter((x) => !x.failed && x.captions?.layer));
+          if (shown.length) pm.show(...shown);
+          if (o.quick) for (const x of out) if (!x.failed) x.quick = "Made without listening to the joins: run pm.review({ listen: true }) on each reel (pm.compositions.with) before export.";
           return out;
           // One caption style, size and band across the set (w234: sizes came
-          // out 90/65/81 px and placements differed): the smallest size any
-          // reel fits at, and the band of the reel placements that clears
-          // every reel's faces and insets inside its safe zone (the one most
-          // reels chose first). When no one band clears them all, each keeps
-          // its own band at the shared size, and `shared.note` says so.
+          // out 90/65/81 px and placements differed; w238: one reel's went
+          // above the guest): the smallest size any reel fits at, and one
+          // shared band, the one under the fewest seconds of faces and
+          // insets across every reel's cues (nearest the style's own place
+          // among equals). A cue that plays while a face or inset is in that
+          // band moves alone (per cue, not per reel), to the nearest clear
+          // band; `captions.moved` lists them and each reel's frame shows
+          // the placement with the overlay.
           async function oneCaptionStyle(made) {
             if (!made.length) return;
-            const KEYS = ["placement", "offsetY", "offsetX", "maxWidth", "maxLines"];
+            const avoid = o.captions?.avoidInsets !== false;
             const facts = [];
             for (const r of made) {
               facts.push(await pm.compositions.with(r.composition, async (p) => {
                 const comp = (await p.project.state()).composition;
-                return { r, st: captionStyleOf(await p.layers.get(r.captions.layer)), cues: await p.captions.cues(r.captions.layer), W: comp.width, H: comp.height };
+                return { r, st: captionStyleOf(await p.layers.get(r.captions.layer)), cues: await p.captions.cues(r.captions.layer), W: comp.width, H: comp.height,
+                  pf: avoid ? await p[INTERNAL].pieceFaces() : [] };
               }));
             }
             const size = Math.floor(Math.min(...facts.map((f) => f.st.size)) * 100) / 100;
+            const KEYS = ["placement", "offsetY", "offsetX", "maxWidth", "maxLines"];
             const pick = (st) => Object.fromEntries(KEYS.map((k) => [k, st[k] ?? null]));
-            const clear = (f, place) => {
-              const st = { ...f.st, ...place, size };
-              if (!captionFit(st, f.cues, f.W).fits) return false;
-              const b = captionBand(st, f.H);
-              const colW = (f.W * (b.style.maxWidth ?? 80)) / 100, cx = f.W / 2 + (b.style.offsetX ?? 0);
-              const r = { x0: cx - colW / 2, x1: cx + colW / 2, y0: b.y0, y1: b.y1 };
-              const [lo, hi] = f.H > f.W ? [f.H * 0.12, f.H * 0.75] : [f.H * 0.05, f.H * 0.95];
-              if (r.y0 < lo - 1 || r.y1 > hi + 1) return false;
-              const insets = f.r.captions.insets ?? [];
-              const within = (a, q) => a.x0 >= q.x0 - 8 && a.x1 <= q.x1 + 8 && a.y0 >= q.y0 - 8 && a.y1 <= q.y1 + 8;
-              const keep = [...insets, ...(f.r.captions.faces ?? []).filter((a) => !insets.some((q) => within(a, q)))];
-              const m = f.H * 0.03;
-              return !keep.some((q) => q.x0 < r.x1 && r.x0 < q.x1 && q.y0 - m < r.y1 && r.y0 < q.y1 + m);
-            };
-            const bandOf = (f, place) => { const b = captionBand({ ...f.st, ...place, size }, f.H); return [Math.round(b.y0), Math.round(b.y1)]; };
+            // The style's own place (the most reels' own), at the shared size.
             const groups = new Map();
-            for (const f of facts) {
-              const key = JSON.stringify(pick(f.st));
-              groups.set(key, [...(groups.get(key) ?? []), f]);
+            for (const f of facts) groups.set(JSON.stringify(pick(f.st)), [...(groups.get(JSON.stringify(pick(f.st))) ?? []), f]);
+            const own = pick([...groups.values()].sort((x, y) => y.length - x.length)[0][0].st);
+            const { W, H } = facts[0];
+            const [lo, hi] = safeZone(W, H);
+            const styled = (f) => ({ ...f.st, ...own, size });
+            // Seconds of cues whose piece has a face or inset in the band at dy.
+            const covered = (dy) => facts.reduce((n, f) => n + f.cues.reduce((m, c) => {
+              const mid = (c.start + c.end) / 2;
+              const piece = f.pf.find((q) => q.from <= mid + 1e-3 && q.end > mid - 1e-3);
+              const keep = piece ? [...piece.insets, ...piece.faces] : [];
+              return m + (keep.length && bandHits(bandRect(styled(f), f.W, f.H, dy), keep, f.H) ? c.end - c.start : 0);
+            }, 0), 0);
+            const cands = [];
+            for (let k = -60; k <= 60; k++) {
+              const dy = Math.round(k * H * 0.01);
+              const r = bandRect(styled(facts[0]), W, H, dy);
+              if (r.y0 < lo - 1 || r.y1 > hi + 1) continue;
+              const fits = facts.every((f) => captionFit(styled(f), f.cues, f.W).fits);
+              if (!fits) continue;
+              cands.push({ dy, covered: Number(covered(dy).toFixed(2)) });
             }
-            const order = [...groups.values()].sort((a, b) => b.length - a.length);
-            const chosen = order.find((g) => facts.every((f) => clear(f, pick(g[0].st))));
-            const place = chosen ? pick(chosen[0].st) : null;
-            const placed = chosen ? chosen[0].r.captions.placed ?? "where the style puts it" : null;
-            const note = chosen ? null : `No one band clears every reel's faces and insets: each reel keeps its own band, at the shared size ${size} px.`;
+            const total = facts.reduce((n, f) => n + f.cues.reduce((m, c) => m + c.end - c.start, 0), 0);
+            const best = cands.sort((x, y) => (Math.round(x.covered / 0.25) - Math.round(y.covered / 0.25)) || (Math.abs(x.dy) - Math.abs(y.dy)) || (y.dy - x.dy))[0] ?? { dy: 0, covered: null };
+            const patch = { size, ...Object.fromEntries(Object.entries(own).filter(([, v]) => v !== null)), offsetY: Math.round((own.offsetY ?? 0) + best.dy) };
+            const band = bandRect({ ...facts[0].st, ...patch }, W, H);
+            const where = `one band for the set at ${Math.round(band.y0)}–${Math.round(band.y1)} px (${Math.round((100 * band.y0) / H)}–${Math.round((100 * band.y1) / H)}% of the height)`;
             for (const f of facts) {
-              const patch = { size, ...(place ?? {}) };
-              await pm.compositions.with(f.r.composition, async (p) => {
-                const st = captionStyleOf(await p.layers.get(f.r.captions.layer));
-                if (Object.entries(patch).some(([k, v]) => st[k] !== v)) await p.captions.style(f.r.captions.layer, patch);
+              const res = await pm.compositions.with(f.r.composition, async (p) => {
+                const stNow = captionStyleOf(await p.layers.get(f.r.captions.layer));
+                if (Object.entries(patch).some(([k, v]) => stNow[k] !== v)) await p.captions.style(f.r.captions.layer, patch);
+                const placed = avoid ? await p[INTERNAL].placeCuesByFace(f.r.captions.layer) : { moved: [], over: [] };
+                if (avoid) p[INTERNAL].keepPlacement({ baseY: placed.baseY });
+                // The placement on a frame (w238): where a cue moved, else
+                // the first cue, with the safe zone, bands and faces tinted.
+                let frame = null;
+                if (o.frames !== false && f.cues.length) {
+                  const c = placed.moved[0] ?? f.cues[Math.min(1, f.cues.length - 1)];
+                  const at = Number(((placed.moved[0] ? c.at : c.start) + 0.05).toFixed(3));
+                  try { frame = (await p.look.frames([at], { overlay: "captions", width: 360 }))[0] ?? null; } catch { frame = null; }
+                }
+                return { ...placed, frame };
               });
-              const own = place ?? pick(f.st);
-              f.r.captions = { ...f.r.captions, placed: chosen ? placed : f.r.captions.placed ?? "where the style puts it", band: bandOf(f, own),
+              const facesIn = f.pf.reduce((n, q) => n + q.faces.length, 0), insetsIn = f.pf.reduce((n, q) => n + q.insets.length, 0);
+              f.r.captions = { ...f.r.captions, placed: where, band: [Math.round(band.y0), Math.round(band.y1)],
                 fit: { ...(f.r.captions.fit ?? {}), size, ...(f.st.size > size + 1e-6 ? { shrunk: true, was: f.st.size } : {}) },
-                shared: { size, sameBand: !!chosen, from: chosen ? chosen[0].r.name : null, ...(note ? { note } : {}) } };
+                ...(res.moved.length ? { movedCues: res.moved } : {}),
+                ...(res.over.length ? { over: res.over, note: `${res.over.length} cue${res.over.length === 1 ? "" : "s"} play over a face or inset with no clear band in the safe zone (over): check the frame and move them by hand.` } : {}),
+                shared: { size, sameBand: true, from: null, covered: best.covered, of: Number(total.toFixed(2)), ...(facesIn || insetsIn ? {} : { note: "No face or inset found in this reel's pieces." }) },
+                ...(res.frame ? { frame: res.frame.label } : {}) };
+              if (res.frame) shown.push(res.frame);
             }
           }
           async function makeOne(i, r, name, made) {
@@ -3971,10 +4302,13 @@
               // against 0.10 inside a sentence and 0.12–0.18 between): every
               // pause of 0.2 s or more comes down to it, and a piece down to
               // 0.6 s stands between two cuts (at 1 s, folding kept the pauses).
+              // quick: no listening to the joins (the gate's measured quiet
+              // still places every edge); review listens after.
               const cut = o.tighten === false ? null : await p.timeline.tighten(clip, {
                 deadAir: 0.2, leave: { withinSentence: 0.1, betweenSentences: 0.15 }, punchIn: { scale: 110 }, minPiece: 0.6,
-                ...(o.tighten ?? {}), ...(cuts.length ? { cuts } : {}),
+                ...(o.quick ? { listen: false } : {}), ...(o.tighten ?? {}), ...(cuts.length ? { cuts } : {}),
               });
+              progress(`Reel ${i + 1}: cut (${cut?.cuts ?? 0} cuts); captions and levels`);
               const clips = cut?.clips?.length ? cut.clips : [clip];
               // The reel ends on its last frame of footage: nothing after it
               // on black, and the captions end there too (w227).
@@ -3983,7 +4317,8 @@
                 const now = (await p.project.state()).composition.duration;
                 if (lastPicture > 0 && now - lastPicture > 1e-6) await p.compositions.set({ duration: lastPicture });
               }
-              const captions = o.captions === false ? null : await p.captions.generate(clips, { fromEdit: true, style: "pop", maxWords: 3, ...(o.captions ?? {}) });
+              // Placed for the whole set afterwards (one band, per-cue moves).
+              const captions = o.captions === false ? null : await p.captions.generate(clips, { fromEdit: true, style: "pop", maxWords: 3, ...(o.captions ?? {}), avoidInsets: false });
               // Two voices (an interview) at one level before the mix is set.
               let voices = null;
               if (o.evenSpeakers !== false) {
@@ -4025,6 +4360,7 @@
         where: async (test) => (await layers()).filter(test),
         find: async (name) => (await layers()).find((l) => l.name.toLowerCase() === name.toLowerCase()) ?? (await layers()).find((l) => l.name.toLowerCase().includes(name.toLowerCase())),
         get: (idOrIds) => getLayers(idOrIds),
+        isClip: (l) => isObj(l) && typeof l.asset === "string" && (l.type === "video" || l.type === "audio") && typeof l.sourceIn === "number",
         add: async (type, o = {}) => {
           const r = await one({
             type: "add_layer", layerType: type, ...(o.name ? { name: o.name } : {}), ...(o.start !== undefined ? { from: o.start } : {}), ...(o.duration !== undefined ? { duration: o.duration } : {}),
@@ -4074,8 +4410,8 @@
           const note = { kind: cut.kind ?? "other", reason: cut.reason, ...(cut.words !== undefined ? { words: cut.words } : {}), ...(cut.check !== undefined ? { check: cut.check } : {}) };
           return video({ operation: "record_cut", layerId: clip, notes: [note] }).cutId;
         },
-        adjust: async (id, o) => adjustCut(id, o),
-        apply: async (option) => applyOption(option),
+        adjust: async (id, o) => withReflow(await adjustCut(id, o)),
+        apply: async (option) => withReflow(await applyOption(option)),
         held: async (composition) => heldList(composition),
         dismiss: async (ids) => {
           const list = (Array.isArray(ids) ? ids : [ids]).filter((x) => typeof x === "string" && x);
@@ -4085,7 +4421,7 @@
         restore: async (id) => {
           if (typeof id !== "string" || !id) fail("pm.cuts.restore(id): give a cut id from pm.cuts.list().");
           const r = video({ operation: "restore_cut", cutId: id });
-          return { restored: r.restored, seconds: r.seconds, at: r.at, clip: r.layerId ?? null, joined: r.joined === true, duration: r.compositionDuration };
+          return withReflow({ restored: r.restored, seconds: r.seconds, at: r.at, clip: r.layerId ?? null, joined: r.joined === true, duration: r.compositionDuration });
         },
       },
       timeline: {
@@ -4115,7 +4451,7 @@
           const { spans, edges, ...r } = await cutClip(clip, ranges, o);
           return edges.length ? { ...r, edges } : r;
         },
-        tighten: async (clip, o) => tighten(clip, o ?? {}),
+        tighten: async (clip, o) => withReflow(await tighten(clip, o ?? {})),
         toComposition: (sourceTime, clip) => {
           if (typeof sourceTime !== "number" || !Number.isFinite(sourceTime)) fail("pm.timeline.toComposition(sourceTime, clip?): source seconds of the clip's media.");
           let asset = null;
@@ -4415,14 +4751,22 @@
         },
         style: async (layerId, style) => void (await one({ type: "edit_captions", target: layerId, op: "style", style: typeof style === "string" ? { preset: style } : style })),
         edit: async (layerId, e) => {
-          // A cue's text corrected by hand is kept as a correction for the
-          // next generate (pm.captions.corrections()).
+          // A cue's text changed by hand stays that cue's (it follows the
+          // edit when captions re-flow); only a true respelling is kept as a
+          // correction for the next generate (pm.captions.corrections()).
           const fixes = e?.op === "update" && Array.isArray(e.cues) ? e.cues.filter((c) => typeof c?.text === "string" && c.id) : [];
-          const before = fixes.length ? new Map((await pm.captions.cues(layerId)).map((c) => [c.id, c.text])) : new Map();
+          const before = fixes.length ? new Map((await pm.captions.cues(layerId)).map((c) => [c.id, c])) : new Map();
           await one({ type: "edit_captions", target: layerId, ...e });
-          for (const c of fixes) if (before.has(c.id)) learnCorrections(before.get(c.id), c.text);
+          const learned = {};
+          for (const c of fixes) {
+            const was = before.get(c.id);
+            if (!was || String(was.text).trim() === String(c.text).trim()) continue;
+            Object.assign(learned, learnCorrections(was.text, c.text));
+            rememberHandEdit(layerId, was, c.text);
+          }
+          return Object.keys(learned).length ? { corrections: learned } : undefined;
         },
-        corrections: async () => ({ ...captionCorrections() }),
+        corrections: Object.assign(async () => ({ ...captionCorrections() }), { remove: async (heard) => forgetCorrections(heard) }),
         fit: async (layerId) => {
           const comp = openComp() ?? fail("No composition is open.");
           const [d] = await getLayers([layerId]);
@@ -4592,10 +4936,21 @@
       },
       exports: {
         video: async (o = {}) => {
-          const { composition, ...rest } = o;
+          // `path`: the file's name (and format, from .mp4/.mov/.webm); files
+          // land in the project's export folder, which `path` in the result
+          // gives in full.
+          const { composition, path, ...rest } = o;
+          if (path !== undefined) {
+            if (typeof path !== "string" || !path.trim()) fail("pm.exports.video({ path }): a file name such as \"Reel 1.mp4\".");
+            const m = /^(.*?)(?:\.(mp4|mov|webm))?$/i.exec(path.trim().split("/").pop());
+            if (m[1] && rest.name === undefined) rest.name = m[1].slice(0, 120);
+            if (m[2] && rest.format === undefined) rest.format = { mp4: "mp4", mov: "prores", webm: "webm" }[m[2].toLowerCase()];
+          }
           let r = call("export_video", composition ? { ...rest, compositionId: composition } : rest);
           while (r.status === "running" && r.jobId) r = call("export_video", { jobId: r.jobId });
-          return { ...r, status: r.status ?? "done", path: r.path ?? r.file ?? null };
+          const out = r.path ?? r.file ?? null;
+          const asked = typeof path === "string" && path.includes("/") ? path.trim() : null;
+          return { ...r, status: r.status ?? "done", path: out, ...(asked && out && asked !== out ? { note: `Exports are written to the project's export folder: the file is ${out} (asked ${asked}).` } : {}) };
         },
         project: (o) => run("export_project", o ?? {}),
       },
@@ -4777,6 +5132,11 @@
         return (r.results ?? []).map((x) => ({ ok: x.ok !== false, data: x.data ?? {} }));
       },
     };
+    Object.defineProperty(pm, INTERNAL, { enumerable: false, value: Object.freeze({
+      pieceFaces: () => pieceFaces(),
+      placeCuesByFace: (layer) => placeCuesByFace(layer, {}),
+      keepPlacement: (set) => { const rec = safeStateGet(captionsEditKey()); if (isObj(rec)) safeStateSet(captionsEditKey(), { ...rec, set }); },
+    }) });
     checkArgs(pm, (id) => ({ media: media().some((m) => m.id === id), layer: strips().some((s) => s.id === id) }));
     return deepFreeze(pm);
   };

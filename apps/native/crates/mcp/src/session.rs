@@ -193,6 +193,9 @@ pub struct McpSession {
     pub(crate) deferred: Option<Box<dyn FnOnce() -> Result<Value> + Send>>,
     /// Images the running script showed (`pm.show`), for its result.
     pub(crate) script_shown: Vec<Value>,
+    /// Where the running call's progress lines go (`pm.progress`): the
+    /// transport sets it around a call whose client asked for progress.
+    pub(crate) progress_sink: Option<Box<dyn FnMut(Value) + Send>>,
     /// Host-side image bytes behind opaque frame handles during a script run
     /// (keeps pixels out of the V8 heap).
     pub(crate) script_frames: Arc<Mutex<FrameStore>>,
@@ -294,6 +297,7 @@ impl McpSession {
             defer_reads: false,
             deferred: None,
             script_shown: Vec::new(),
+            progress_sink: None,
             script_frames: Arc::new(Mutex::new(FrameStore::default())),
             script_state: std::collections::BTreeMap::new(),
             script_overflow: None,
@@ -1278,7 +1282,12 @@ impl McpSession {
                     ));
                 }
                 // The captions land in this run's transaction, as one step.
-                let command = result["command"].take();
+                let mut command = result["command"].take();
+                // `into`: the edit's words again in an existing captions
+                // layer (its style kept), after the edit under it changed.
+                if let Some(into) = args["into"].as_str().filter(|_| args["fromEdit"] == true) {
+                    command = json!({"type":"edit_captions","target":into,"op":"replace","cues":command["cues"].take()});
+                }
                 // A job finished by a later `{jobId}` call keeps the label and
                 // composition its first call asked for.
                 let label = result["label"]
@@ -1291,7 +1300,8 @@ impl McpSession {
                     edit["compositionId"] = comp.clone();
                 }
                 self.dispatch("apply_commands", &edit)?;
-                Ok(json!({"status":"done","layerId":command["id"],
+                let layer = command.get("target").unwrap_or(&command["id"]).clone();
+                Ok(json!({"status":"done","layerId":layer,
                     "cues":result["cues"],"language":result["language"]}))
             }
             "import_media" | "replace_media" | "import_media_to_timeline" => {

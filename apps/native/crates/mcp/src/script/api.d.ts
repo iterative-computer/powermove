@@ -40,6 +40,8 @@ declare namespace pm {
   function show(...frames: readonly FrameHandle[]): void;
   /** Check the edit like an editor before delivery: flash frames, blank or offline spans, jump cuts (same footage, same framing), vertical captions outside the safe zone, cuts inside words (parallel transcription, skips music-only clips), rendered mix loudness (LUFS, true peak, LRA) and clipping, clips past their media; each problem with a frame to look at. Pass `transcript: false` to skip cut-in-word checks; failures are thrown rather than swallowed. */
   function review(options?: ReviewOptions): Promise<Review>;
+  /** A line on this call's progress channel while the script runs (the agent's client shows it); `done`/`total` count steps. */
+  function progress(message: string, done?: number, total?: number): void;
   /** Not yet built: run a named change set (its own Undo step, with its layers) inside a pass. */
   const change: NotYetBuilt<"pm.change(label, why, fn): named Undo steps inside a pass (w190 phase 3)">;
   /** Not yet built: this message's context pins (playhead, in/out range, selected clips, a point in the viewer). */
@@ -47,8 +49,10 @@ declare namespace pm {
 
   /** Small scratchpad (64 KB, 128 keys) for this project and agent run: kept across scripts, sessions and connections; a failed script's changes roll back. */
   namespace state {
-    function get<T extends Json = Json>(key: string): T | undefined;
-    function set(key: string, value: Json): void;
+    /** What was stored (typed reads too: `pm.state.get<DialogueCompact>(key)`). */
+    function get<T = Json>(key: string): T | undefined;
+    /** Store any JSON-serialisable value, typed reads included (a DialogueCompact, a Reel); functions and frames are not stored. */
+    function set(key: string, value: unknown): void;
     function remove(key: string): void;
     function keys(): string[];
     function clear(): void;
@@ -112,16 +116,20 @@ declare namespace pm {
   };
 
   namespace reels {
-    /** Each range (source seconds, whole sentences) becomes a 9:16 composition: filled, tightened (the dialogue pass's pacing: pauses of 0.2 s or more down to 0.10 s inside a sentence and 0.15 s between; the range's word `cuts`; punch-ins), captioned (pop, 3 words; one size and band across the set, the smallest any reel fits at: `captions.shared`, `captions.placed`; pass `captions: { style, size }` once for the set), voices evened (evenSpeakers) and at -14 LUFS; options override or skip (false) each step. Returns what tighten cut (`cut.ranges`, `cut.review`) any words an end splits (`trimmed`), and `warnings` (a back-reference opening, a mid-sentence start). Each reel stands on its own: one that fails comes back with `failed: true` and its `error`, and the others are made. */
+    /** Each range (source seconds, whole sentences) becomes a 9:16 composition: filled, tightened (the dialogue pass's pacing: pauses of 0.2 s or more down to 0.10 s inside a sentence and 0.15 s between; the range's word `cuts`; punch-ins), captioned (pop, 3 words; one size and one band across the set, the smallest any reel fits at, and only a cue playing while a face or inset is in that band moves: `captions.shared`, `captions.placed`, `captions.movedCues`, one frame per reel with the overlay pm.show'd; pass `captions: { style, size }` once for the set; they re-flow after cuts.adjust/restore/apply), voices evened (evenSpeakers) and at -14 LUFS; options override or skip (false) each step; `quick: true` skips listening to the joins (review with listen after). Each reel's steps stream on the call's progress channel. Returns what tighten cut (`cut.ranges`, `cut.review`) any words an end splits (`trimmed`), and `warnings` (a back-reference opening, a mid-sentence start). Each reel stands on its own: one that fails comes back with `failed: true` and its `error`, and the others are made. */
     function make(asset: MediaId, reels: readonly ReelRange[], options?: ReelOpts): Promise<Reel[]>;
   }
 
   // #topic layers
   namespace layers {
     /** Every layer, topmost first, with timing, source range and links; filter by type, name or time. */
+    function list(filter: LayerFilter & { type: ClipType | readonly ClipType[] }): Promise<ClipLayer[]>;
     function list(filter?: LayerFilter): Promise<Layer[]>;
-    /** The layers a test keeps: `pm.layers.where(l => l.type === "video" && l.duration > 2)`. */
+    /** The layers a test keeps: `pm.layers.where(l => l.type === "video" && l.duration > 2)`; with a type guard, typed (`pm.layers.where(pm.layers.isClip)`). */
+    function where<T extends Layer>(test: (layer: Layer) => layer is T): Promise<T[]>;
     function where(test: (layer: Layer) => boolean): Promise<Layer[]>;
+    /** A video or audio clip: its media and the source range it plays are known (`sourceIn`, `sourceOut`, `speed`). Narrows a Layer or LayerDetail. */
+    function isClip<L extends Layer>(layer: L): layer is L & ClipLayer;
     /** The first layer whose name matches (case-insensitive), if any. */
     function find(name: string): Promise<Layer | undefined>;
     /** One layer in full: its properties with values and keyframes, effects, transitions and content. */
@@ -305,10 +313,10 @@ declare namespace pm {
     function cues(layer: LayerId): Promise<Cue[]>;
     /** Restyle captions: a preset and/or overrides. */
     function style(layer: LayerId, style: CaptionStyleInput): Promise<void>;
-    /** Edit cues: replace, insert, update, delete, merge, split, move or import. Text updated by hand is kept as a correction for the next generate. */
-    function edit(layer: LayerId, edit: CaptionEdit): Promise<void>;
-    /** This run's caption corrections, heard → said. */
-    function corrections(): Promise<Replace>;
+    /** Edit cues: replace, insert, update, delete, merge, split, move or import. A cue's text changed by hand stays that cue's (captions made fromEdit keep it when they re-flow after cuts.adjust/restore/apply, while its words still play); only a respelling of words the transcript misheard ("umbility" → "humility") is kept as a correction for later generates and the transcript (`corrections` in the result), never a rewording (in → It's, can → can't). */
+    function edit(layer: LayerId, edit: CaptionEdit): Promise<{ corrections?: Replace } | undefined>;
+    /** This run's caption corrections, heard → said; `.remove(heard)` takes one or more out (the transcript and later generates spell those words as heard again). */
+    const corrections: { (): Promise<Replace>; remove(heard: string | readonly string[]): Promise<{ removed: string[]; corrections: Replace }> };
     /** Whether every cue fits the column, highlight and all, and the size it fits at. */
     function fit(layer: LayerId): Promise<CaptionFit>;
     /** The captions as SRT or WebVTT text. */
@@ -410,7 +418,7 @@ declare namespace pm {
   // #topic exports
   namespace exports {
     /** Render the composition to MP4, ProRes or WebM with its audio; waits until the file is written. */
-    function video(options?: Omit<ToolArgs["export_video"], "jobId" | "compositionId"> & { composition?: CompositionId }): Promise<ExportResult>;
+    function video(options?: Omit<ToolArgs["export_video"], "jobId" | "compositionId"> & { composition?: CompositionId; /** The file's name ("Reel 1.mp4"; .mp4/.mov/.webm sets the format): files land in the project's export folder, and the result's `path` is the whole path. */ path?: string }): Promise<ExportResult>;
     /** Package a portable .pmv copy with its original media. */
     function project(options?: ToolArgs["export_project"]): Promise<JsonObject>;
   }
@@ -608,6 +616,9 @@ interface Layer {
   speed?: number;
   hasAudio?: boolean;
 }
+type ClipType = "video" | "audio";
+/** A clip: a video or audio layer playing media, where it plays in it always known. */
+interface ClipLayer extends Layer { type: ClipType; asset: MediaId; sourceIn: Seconds; sourceOut: Seconds; speed: number }
 interface PropertyState { path: string; value: Json; keyframes: { time: Seconds; value: Json }[]; expression: string | null }
 interface LayerDetail extends Layer {
   properties: PropertyState[];
@@ -877,7 +888,10 @@ type CaptionEdit =
   | { op: "import"; text: string; format?: "srt" | "vtt" | "auto"; replace?: boolean };
 interface CaptionsResult { layer: LayerId; cues: number; /** Insets found in the footage (composition pixels). */ insets?: { x0: number; y0: number; x1: number; y1: number }[]; /** Faces found in the footage (composition pixels): captions keep clear of them too. */ faces?: { x0: number; y0: number; x1: number; y1: number }[]; /** Where the captions moved to keep clear of them (offsetY; maxLines, offsetX and maxWidth for one line or a column beside an inset; size when that needed it). */ moved?: { offsetY: number; maxLines?: number; offsetX?: number; maxWidth?: number; size?: number }; /** where the band went (below the face, …) and its top and bottom in pixels */ placed?: string; band?: [number, number]; /** the replace map applied (corrections from this run under those asked) */ replace?: { [heard: string]: string }; /** names made consistent */ names?: { from: string; to: string }[]; /** the size every cue fits at; shrunk when the longest word didn't fit */ fit?: { size: number; was?: number; column: number; shrunk: boolean; word?: string; note?: string };
   /** pm.reels.make: the one size every reel of the set shows its captions at (the smallest any fits at), and whether they share one band (`from` the reel whose band it is); `note` when no one band clears every reel's faces and insets. */
-  shared?: { size: number; sameBand: boolean; from: string | null; note?: string }; note?: string }
+  shared?: { size: number; sameBand: boolean; from: string | null; /** seconds of the set's cues with a face or inset in the shared band (each moved), of all cue seconds */ covered?: number | null; of?: number; note?: string };
+  /** pm.reels.make: cues that moved off the shared band while a face or inset was in it (`by` px, + down), and cues with no clear band (`over`). */
+  movedCues?: { cue: CueId; at: Seconds; by: number; text: string }[]; over?: { cue: CueId; at: Seconds; text: string }[];
+  /** pm.reels.make: the label of the placement frame shown (pm.show) */ frame?: string; note?: string }
 interface ReelRange { start: Seconds; end: Seconds; name?: string; cuts?: readonly WordCut[]; /** false: exactly as given, not snapped to whole sentences */ snap?: boolean }
 interface Variant { name: string; width?: number; height?: number; from?: CompositionId }
 interface CaptionAddOptions { name?: string; style?: CaptionStyleInput; language?: string }
@@ -900,8 +914,9 @@ type Clips = LayerId | readonly LayerId[];
 /** `targetDb`: the speech level every voice comes to (default: the mean of theirs). */
 interface EvenSpeakers { targetDb?: number }
 /** What pm.audio.evenSpeakers set: each speaker's measured level and gain, the clips it set and how many got ramps at speaker changes. */
-interface VoicesEvened { speakers: { asset: MediaId; speaker: number; levelDb: number; gainDb: number; talkSeconds: Seconds }[]; clips: number; keyed: number; note?: string }
-interface ReelOpts { width?: number; height?: number; /** false keeps the footage letterboxed instead of filling the frame. */ fill?: boolean; tighten?: TightenOptions | false; captions?: CaptionGen | false; /** false leaves two voices as recorded. */ evenSpeakers?: boolean; loudness?: number | false; /** false: ranges as given (default: each ends on a sentence's end, and starts on its sentence's start when that is within 4 s, else off any word with a warning; `snapped` says how). Either way a range never ends on a sentence's first word or two. */ snap?: boolean }
+/** Each speaker's level where these clips play it and the gain that brings it to the speakers' mean; every turn of 0.4 s or more also comes to its speaker's level (by at most 6 dB), so a handoff never jumps. `turns`: speaker turns levelled. */
+interface VoicesEvened { speakers: { asset: MediaId; speaker: number; levelDb: number; gainDb: number; talkSeconds: Seconds }[]; clips: number; keyed: number; turns?: number; note?: string }
+interface ReelOpts { width?: number; height?: number; /** false keeps the footage letterboxed instead of filling the frame. */ fill?: boolean; tighten?: TightenOptions | false; captions?: CaptionGen | false; /** false leaves two voices as recorded. */ evenSpeakers?: boolean; loudness?: number | false; /** true: no listening to the joins (faster; review with listen after). */ quick?: boolean; /** false: no placement frame per reel. */ frames?: boolean; /** false: ranges as given (default: each ends on a sentence's end, and starts on its sentence's start when that is within 4 s, else off any word with a warning; `snapped` says how). Either way a range never ends on a sentence's first word or two. */ snap?: boolean }
 /** Something a reel's wording leans on: it opens on a back-reference ("like I said"), starts partway into a sentence whose start is more than 4 s back, or its range ended on a sentence's first words (left out). */
 interface ReelWarning { kind: "back-reference" | "mid-sentence" | "dangling-end"; at: Seconds; text: string; why: string }
 interface Reel { composition: CompositionId; name: string; /** the media range it plays, after snapping */ source: [Seconds, Seconds]; snapped?: { asked: [Seconds, Seconds]; to: [Seconds, Seconds]; /** seconds each edge moved (+ later) */ moved: [Seconds, Seconds]; first?: string; last?: string }; /** cuts that took a sentence's first word too, which would have played alone before them (the rest of its sentence cut) */ extended?: { word: number; text: string; cut: [number, number] }[]; warnings?: ReelWarning[]; /** words the range's start or end splits (part of them plays), with a note */ trimmed?: { text: string; source: [Seconds, Seconds]; edge: "start" | "end"; played: Seconds }[]; note?: string; duration: Seconds; clips: LayerId[]; cut: TightenResult | null; captions: CaptionsResult | null; voices: VoicesEvened | null; loudness: MixLoudness | null;

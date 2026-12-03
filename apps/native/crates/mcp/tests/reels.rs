@@ -2544,7 +2544,10 @@ fn captions_that_run_off_the_frame_are_found_and_corrections_are_kept() {
          const clear = (await pm.review({ frames: false, transcript: false, loudness: false })).findings.filter((x) => x.kind === \"caption-fit\").length;\n\
          const cues = await pm.captions.cues(cap);\n\
          await pm.captions.edit(cap, { op: \"update\", cues: [{ id: cues[2].id, text: \"I interview billionaires\" }, { id: cues[3].id, text: \"his humility\" }] });\n\
-         return { before, flagged, after, clear, corrections: await pm.captions.corrections() };",
+         await pm.captions.edit(cap, { op: \"update\", cues: [{ id: cues[1].id, text: \"relationships, they can't\" }, { id: cues[3].id, text: \"its humility\" }] });\n\
+         const all = await pm.captions.corrections();\n\
+         const removed = await pm.captions.corrections.remove(\"umbility\");\n\
+         return { before, flagged, after, clear, corrections: all, removed };",
     );
     assert_eq!(r["before"]["fits"], false, "{r}");
     assert_eq!(r["before"]["word"], "RELATIONSHIPS.", "{r}");
@@ -2552,7 +2555,123 @@ fn captions_that_run_off_the_frame_are_found_and_corrections_are_kept() {
     assert!(r["flagged"][0].as_str().unwrap().contains("RELATIONSHIPS."), "{r}");
     assert_eq!(r["after"]["fits"], true, "{r}");
     assert_eq!(r["clear"], 0, "{r}");
-    assert_eq!(r["corrections"], json!({"INEV billionaires": "I interview billionaires", "umbility": "humility"}), "{r}");
+    // w238: only the respelled words are corrections; rewording common
+    // words (his → its) or adding words stays in its cue.
+    assert_eq!(r["corrections"], json!({"INEV": "I interview", "umbility": "humility"}), "{r}");
+    assert_eq!(r["removed"]["removed"], json!(["umbility"]), "{r}");
+    assert_eq!(r["removed"]["corrections"], json!({"INEV": "I interview"}), "{r}");
+}
+
+/// Captions made from the edit, cue by cue as the fake speech service
+/// hands them out; the second generate (the re-flow) is asked `into` the
+/// same layer.
+struct EditCaptions {
+    asked: Mutex<Vec<Value>>,
+}
+impl pm_mcp::services::Speech for EditCaptions {
+    fn transcribe(&self, _: &pm_mcp::services::FrozenProject, _: &Value) -> pm_mcp::Result<Value> {
+        Err(pm_mcp::Error::invalid("no transcription in this test"))
+    }
+    fn captions(&self, _: &pm_mcp::services::FrozenProject, args: &Value, _: u32) -> pm_mcp::Result<Value> {
+        let mut asked = self.asked.lock().unwrap();
+        asked.push(args.clone());
+        // After the restore, "I got rich" plays again between the two.
+        let cues = if asked.len() == 1 {
+            json!([{"id":"c1","start":0.5,"end":2.0,"text":"do you know who I am?"},{"id":"c2","start":2.0,"end":3.0,"text":"asking people."}])
+        } else {
+            json!([{"id":"d1","start":0.5,"end":2.0,"text":"Do you know who I am?"},{"id":"d2","start":3.5,"end":4.2,"text":"I got rich"},{"id":"d3","start":4.2,"end":5.4,"text":"asking people."}])
+        };
+        Ok(json!({"status":"done","cues":2,"language":null,"command":{"type":"add_captions","id":"Lcaps","name":"Captions","from":0,"cues":cues}}))
+    }
+    fn words(&self, _: &pm_mcp::services::FrozenProject, _: Option<&str>, _: &str) -> Option<Vec<(f64, f64)>> {
+        None
+    }
+}
+
+/// w238: captions generated from the edit follow it. A restore re-flows them
+/// into the same layer from the words that play, and a cue edited by hand
+/// keeps its text where its words still play as they did; a rewording is
+/// not a correction.
+#[test]
+fn captions_from_the_edit_reflow_after_a_restore_keeping_hand_edits() {
+    let f = Fixture::new();
+    let speech = Arc::new(EditCaptions { asked: Mutex::new(vec![]) });
+    f.host.lock().unwrap().speech = Some(speech.clone());
+    let r = f.script(
+        &talk(),
+        "const t = await pm.timeline.tighten(pm.ids.layer(\"clip\"), { transcript: { words }, deadAir: false, minPiece: false, punchIn: false, cuts: [{ from: 6, to: 8, kind: \"retake\", reason: \"retake\" }] });\n\
+         const caps = await pm.captions.generate([], { fromEdit: true, style: \"pop\" });\n\
+         const cues = await pm.captions.cues(caps.layer);\n\
+         const edited = await pm.captions.edit(caps.layer, { op: \"update\", cues: [{ id: cues[0].id, text: \"Do you know who I am??\" }] });\n\
+         const cut = (await pm.cuts.list())[0];\n\
+         const restored = await pm.cuts.restore(cut.id);\n\
+         return { edited: edited ?? null, restored, after: await pm.captions.cues(caps.layer), corrections: await pm.captions.corrections(), layers: (await pm.layers.list({ type: \"captions\" })).length };",
+    );
+    let asked = speech.asked.lock().unwrap().clone();
+    assert_eq!(asked.len(), 2, "{asked:?}");
+    assert_eq!(asked[1]["into"], "Lcaps", "{asked:?}");
+    assert_eq!(asked[1]["fromEdit"], true, "{asked:?}");
+    assert_eq!(r["edited"], Value::Null, "{r}");
+    assert_eq!(r["corrections"], json!({}), "{r}");
+    assert_eq!(r["layers"], 1, "{r}");
+    let c = &r["restored"]["captions"];
+    assert_eq!(c["reflowed"], true, "{r}");
+    assert_eq!(c["layer"], "Lcaps", "{r}");
+    assert_eq!(c["cues"], 3, "{r}");
+    assert_eq!(c["handEdits"], json!(["Do you know who I am??"]), "{r}");
+    let texts: Vec<&str> = r["after"].as_array().unwrap().iter().map(|c| c["text"].as_str().unwrap()).collect();
+    assert_eq!(texts, ["Do you know who I am??", "I got rich", "asking people."], "{r}");
+}
+
+/// Faces under each piece: a low face in the first piece's frames, a high
+/// one in the second's (source times past 4.3 s).
+struct PieceFaces;
+impl pm_mcp::MediaEngine for PieceFaces {
+    fn capture(&self, _: &pm_mcp::CaptureRequest) -> pm_mcp::Result<Value> {
+        unreachable!()
+    }
+    fn resolve_media(&self, _: &pm_mcp::services::MediaRequest) -> pm_mcp::Result<pm_mcp::media_tools::MediaSource> {
+        Ok(pm_mcp::media_tools::MediaSource { asset: json!({"id":"a","name":"Synthetic talk","kind":"video"}), duration: Some(60.), proxy: false, layer: None })
+    }
+    fn probe(&self, _: &pm_mcp::services::MediaRequest, _: &pm_mcp::media_tools::MediaSource) -> pm_mcp::Result<pm_mcp::media_tools::Probe> {
+        Ok(pm_mcp::media_tools::Probe { format: Some("mov/mp4".into()), duration: Some(60.), start: 0., bitrate_kbps: None,
+            video: vec![json!({"index":0,"codec":"h264","width":1080,"height":1920,"fps":30})], audio: vec![], other_streams: 0 })
+    }
+    fn insets(&self, _: &pm_mcp::media_tools::FrameRequest) -> pm_mcp::Result<Vec<[f64; 4]>> {
+        Ok(vec![])
+    }
+    fn faces(&self, r: &pm_mcp::media_tools::FrameRequest) -> pm_mcp::Result<Vec<[f64; 4]>> {
+        let late = r.frames.first().is_some_and(|f| f.source > 4.3);
+        Ok(vec![if late { [0.25, 0.1, 0.75, 0.3] } else { [0.25, 0.45, 0.75, 0.62] }])
+    }
+}
+
+/// w238: captions keep one band, and only a cue playing while a face is in
+/// that band moves (hold keys on the layer's position.y): per cue, not per
+/// layer.
+#[test]
+fn only_cues_over_a_face_move_off_the_band() {
+    let f = Fixture::new();
+    f.host.lock().unwrap().engine = Some(Arc::new(PieceFaces));
+    let r = f.script(
+        &talk(),
+        "await pm.timeline.tighten(pm.ids.layer(\"clip\"), { transcript: { words }, deadAir: false, minPiece: false, punchIn: false, audio: false, cuts: [{ from: 6, to: 8, kind: \"retake\", reason: \"retake\" }] });\n\
+         const pieces = await pm.layers.list({ type: \"video\" });\n\
+         const late = pieces.find((p) => p.sourceIn > 4)!;\n\
+         const cap = await pm.captions.add([{ start: 0.6, end: 1.5, text: \"Do you know\" }, { start: late.start + 0.2, end: late.start + 1, text: \"asking people.\" }], { style: \"pop\" });\n\
+         const placed = await (pm as any).__internal.placeCuesByFace(cap);\n\
+         const y = (await pm.layers.get(cap)).properties.find((p) => p.path === \"position.y\")!;\n\
+         return { placed, keys: y.keyframes, late: late.start };",
+    );
+    let moved = r["placed"]["moved"].as_array().unwrap();
+    assert_eq!(moved.len(), 1, "{r}");
+    assert_eq!(moved[0]["text"], "Do you know", "{r}");
+    assert!(num(&moved[0]["by"]).abs() > 0., "{r}");
+    assert_eq!(r["placed"]["over"], json!([]), "{r}");
+    let keys = r["keys"].as_array().unwrap();
+    assert!(keys.len() >= 2, "{r}");
+    let last = keys.last().unwrap();
+    assert!((num(&last["value"]) - num(&r["placed"]["baseY"])).abs() < 0.5, "{r}");
 }
 
 /// A speech service whose join audit hears one join clipped among clean ones.
