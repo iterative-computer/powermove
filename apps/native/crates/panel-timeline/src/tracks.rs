@@ -382,14 +382,17 @@ impl Ord for Total {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct LaneDelta {
     pub video: isize,
     pub audio: isize,
     pub captions: isize,
 }
 impl LaneDelta {
-    fn get(self, area: Area) -> isize {
+    pub fn is_zero(self) -> bool {
+        self.video == 0 && self.audio == 0 && self.captions == 0
+    }
+    pub fn get(self, area: Area) -> isize {
         match area {
             Area::Video => self.video,
             Area::Audio => self.audio,

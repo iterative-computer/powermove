@@ -1488,3 +1488,75 @@ fn open_layer_opens_precomp_and_focuses_nested_groups_like_compositions() {
         .collect();
     assert_eq!(row_layers, vec!["pre", "g1", "outside"]);
 }
+
+#[test]
+fn tracks_v4_select_mute_solo_and_va_section_divider() {
+    let value = parse(
+        r##"{
+        "id":"P","compId":"C","w":1920,"h":1080,"fps":30,"dur":10,"work":[0,10],"comps":{},"assets":{},
+        "layers":[
+            {"id":"v1","name":"Video 1","type":"solid","from":0,"dur":5,"track":0,"on":true,"d":{"color":"#ff0000","w":100,"h":100},"p":{}},
+            {"id":"a1","name":"Audio 1","type":"audio","from":0,"dur":5,"track":0,"on":true,"d":{"asset":"aud"},"p":{}}
+        ]
+    }"##,
+    )
+    .unwrap();
+    let actor = KernelActor::spawn(KernelConfig::default());
+    block_on(actor.handle().open("P", OpenSource::Untitled(value)))
+        .unwrap()
+        .unwrap();
+    let mut c = TimelineClient::new(actor.handle(), "P", Caller::native()).unwrap();
+    dispatch(&mut c, json!({"type":"mode","mode":"Tracks"})).unwrap();
+    let frame = v4::window(&mut c, 0, 10).unwrap();
+    let rows = frame["window"]["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["track"], "V1");
+    assert_eq!(rows[0]["sectionStart"], false);
+    assert_eq!(rows[1]["track"], "A1");
+    assert_eq!(rows[1]["sectionStart"], true);
+    assert_eq!(rows[1]["solo"], false);
+
+    // Click track header V1 -> selects all clips on V1 and marks V1 selected.
+    dispatch(
+        &mut c,
+        json!({"type":"selectRow","id":rows[0]["id"],"modifiers":{}}),
+    )
+    .unwrap();
+    assert_eq!(c.model.selection.layers(), &["v1"]);
+    let frame = v4::window(&mut c, 0, 10).unwrap();
+    assert_eq!(frame["window"]["rows"][0]["selected"], true);
+
+    // Click Mute & Solo on A1 through v4 dispatch.
+    let a1_id = rows[1]["id"].as_str().unwrap().to_owned();
+    dispatch(&mut c, json!({"type":"switch","id":a1_id,"name":"mute"})).unwrap();
+    assert!(!c.model.index.layer("a1").unwrap().visible);
+    dispatch(&mut c, json!({"type":"switch","id":a1_id,"name":"solo"})).unwrap();
+    assert!(c.model.index.layer("a1").unwrap().solo);
+    let frame = v4::window(&mut c, 0, 10).unwrap();
+    assert_eq!(frame["window"]["rows"][1]["enabled"], false);
+    assert_eq!(frame["window"]["rows"][1]["solo"], true);
+
+    // Scene paints continuous Video / Audio horizon divider at the top of A1.
+    let tokens = Tokens::new(Scheme::Dark, Accessibility::default());
+    let scene = paint::Scene::from_model(&c.model, &Presentation, &tokens, 0.).unwrap();
+    let painted = scene
+        .prepare(
+            paint::Viewport {
+                width: 960.,
+                height: 300.,
+                layer_column: 266.,
+                scroll_time: 0.,
+                scroll_y: 0.,
+                pps: 60.,
+            },
+            &tokens,
+        )
+        .unwrap();
+    let divider = painted
+        .ops
+        .iter()
+        .find(|op| op.id == "track-area-divider")
+        .expect("Video/Audio divider op");
+    assert_eq!(divider.bounds.x, 0.);
+    assert_eq!(divider.bounds.width, 960.);
+}
