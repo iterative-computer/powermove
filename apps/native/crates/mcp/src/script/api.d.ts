@@ -130,8 +130,6 @@ declare namespace pm {
     function cut(ranges: readonly (readonly [Seconds, Seconds])[], options?: { words?: readonly Word[] }): Promise<CutResult>;
     /** Split a clip at a composition time; returns the new tail clip. */
     function split(clip: LayerId, at: Seconds): Promise<LayerId>;
-    /** Every join of a composition (default: the open one) as heard: the pause, an edge cutting into a sounding word, the voice's entry after a picture cut, words played on both sides. Check your own cuts with it. */
-    function joins(options?: { composition?: CompositionId }): Promise<{ composition: CompositionId; joins: Join[]; summary: string }>;
     /** Remove composition-time ranges from a clip and ripple what follows (one Undo). With the transcript's words, only the unspoken parts of the ranges go: no word is cut or cut into. An edge that would split a sounding word moves onto measured quiet (`snapped`) or its range is not cut (`held`, with the measurement). */
     function cut(clip: LayerId, ranges: readonly (readonly [Seconds, Seconds])[], options?: { words?: readonly Word[] }): Promise<CutResult>;
     /** Trim or extend a clip within its source: new composition start and/or end. */
@@ -258,7 +256,7 @@ declare namespace pm {
   // #topic media
   namespace media {
     /** Everything about footage in one call, per asset (all of them when none given): duration, size, rate, orientation, colour encoding (log or HDR included), loudness and silences, a word-timed transcript, shots with a frame each, and thumbnails. Runs in parallel; a second call on the same files answers at once. */
-    function understand(assets?: MediaId | readonly MediaId[], options?: { transcript?: boolean; shots?: boolean }): Promise<Understanding[]>;
+    function understand(assets?: MediaId | readonly MediaId[], options?: { transcript?: boolean; shots?: boolean; dialogue?: boolean }): Promise<Understanding[]>;
     /** The project's media with ids, kind, duration, status and where each is used. */
     function list(): Promise<MediaAsset[]>;
     /** Import a file (video, audio, image, SVG, model, LUT) and, unless `place: false`, place it at `at`; placed video and audio are fitted to the composition. Folders (keeping their structure) and de-duplication by hash come with drop-off import (w190 phase 1). */
@@ -269,8 +267,6 @@ declare namespace pm {
     function waveform(source: MediaSource, options?: { start?: Seconds; end?: Seconds; silenceThresholdDb?: number; minSilence?: Seconds }): Promise<Waveform>;
     /** Transcribe speech on this Mac (words with times). For a clip, times are composition seconds. Runs in parallel with other reads. */
     function transcribe(source: MediaSource, options?: { start?: Seconds; end?: Seconds; language?: string }): Promise<Transcript>;
-    /** What a recording holds around its words, measured for cutting dialogue: gaps (quiet or sound no word explains), recovered words, fillers by word and by sound, restarts and retakes with each delivery's level, retake cues. Read once per file and kept: later calls answer at once. */
-    function dialogue(source: MediaSource, options?: { language?: string }): Promise<Dialogue>;
     /** Lines of a file's or clip's transcript that match text or a pattern, with `context` lines around each (default 1). */
     function query(source: MediaSource, pattern: string | RegExp, options?: { context?: number }): Promise<TranscriptMatch[]>;
     /** A video file's shots: where each begins and ends, a representative time and a frame. Exposure/blur flags and faces come with the media index. */
@@ -422,6 +418,8 @@ interface Understanding {
   video: { width: number; height: number; fps: number; orientation: "landscape" | "portrait" | "square"; rotation: number; codec: string; alpha: boolean; color: ColorEncoding } | null;
   audio: { channels: number; sampleRate: number; integratedLufs: number | null; loudnessRangeLu: number | null; peakDb: number | null; clipping: boolean; silences: [Seconds, Seconds][] } | null;
   transcript: (Transcript & { segments: { start: Seconds; end: Seconds; text: string; words: Word[]; speaker: string | null }[] }) | null;
+  /** With `dialogue: true`: what the recording holds around its words, measured for cutting dialogue (source seconds). Read once per file and kept. */
+  dialogue: Dialogue | null;
   /** Distinct visual states (up to 8), each from where it began, with a frame. */
   shots: Shot[];
   thumbnails: FrameHandle[];
@@ -442,6 +440,8 @@ interface Review {
   composition: CompositionId;
   duration: Seconds;
   findings: Finding[];
+  /** Every join of the composition as heard (with `transcript`): check your own cuts with it. */
+  joins: Join[];
   /** `unmeasured` says why integratedLufs is null: no clip plays sound, or the rendered mix is silent. */
   loudness: { integratedLufs: number | null; deliveryLufs: number | null; truePeakDb: number | null; loudnessRangeLu: number | null; peakDb: number | null; unmeasured: string | null };
 }
@@ -533,7 +533,7 @@ interface CutResult {
   /** Ranges not cut: an edge would split a sounding word and no quiet is within 0.12 s. Decide: move the edge to quietBefore/quietAfter, or keep the range. */
   held: { range: [Seconds, Seconds]; edge: "start" | "end"; at: Seconds; sounding: string; db: number; quietBefore: Seconds | null; quietAfter: Seconds | null; note: string }[];
 }
-/** What a recording holds around its words. Times are source seconds for an asset, composition seconds for a clip; word indices point into `words`. Levels are dBFS. */
+/** What a recording holds around its words. Times are source seconds; word indices point into `words`. Levels are dBFS. */
 interface Dialogue {
   /** The room's level, where speech sits, and the level from which sound counts as speaking. */
   room: { roomDb: number; speechDb: number; soundDb: number };
@@ -549,7 +549,6 @@ interface Dialogue {
   retakes: { kind: "restart" | "stumble" | "repeat"; phrase: string; deliveries: { fromWord: number; toWord: number; start: Seconds; end: Seconds; text: string; levelDb: number | null }[] }[];
   /** Words a speaker says when abandoning a take ("let me start over", "sorry", "hold on"). */
   cues: { text: string; fromWord: number; toWord: number; start: Seconds; end: Seconds }[];
-  timeBase: "source" | "composition";
 }
 /** One join of a composition as heard. */
 interface Join {

@@ -6,7 +6,7 @@
 //! on its own and the words heard go back into the transcript.
 use crate::transcription::{self, Transcript};
 use pm_transcribe::{
-    perception::{self as p, Levels, Room, Run},
+    perception::{self as p, Levels, Room},
     pipeline::{Segment, Word},
 };
 use serde_json::{Value, json};
@@ -389,11 +389,95 @@ pub fn in_composition(value: &Value, clip: Linear) -> Value {
     for key in ["gaps", "holes", "fillers", "retakes", "cues"] {
         if let Some(a) = out[key].as_array_mut() {
             a.retain(|item| match item.get("deliveries").and_then(Value::as_array) {
-                Some(d) => d.iter().any(shown),
+                Some(d) => d.iter().any(&shown),
                 None => shown(item),
             });
         }
     }
     walk(&mut out, &map, "");
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A 16 kHz mono WAV: quiet, with a tone from 1 s to 2 s.
+    fn wav(path: &Path, seconds: f64) {
+        let n = (seconds * RATE) as usize;
+        let samples: Vec<i16> = (0..n)
+            .map(|i| {
+                let t = i as f64 / RATE;
+                if (1.0..2.0).contains(&t) {
+                    ((2. * std::f64::consts::PI * 150. * t).sin() * 9000.) as i16
+                } else {
+                    0
+                }
+            })
+            .collect();
+        let data = (n * 2) as u32;
+        let mut b = vec![];
+        b.extend_from_slice(b"RIFF");
+        b.extend_from_slice(&(36 + data).to_le_bytes());
+        b.extend_from_slice(b"WAVEfmt ");
+        b.extend_from_slice(&16u32.to_le_bytes());
+        b.extend_from_slice(&1u16.to_le_bytes());
+        b.extend_from_slice(&1u16.to_le_bytes());
+        b.extend_from_slice(&16000u32.to_le_bytes());
+        b.extend_from_slice(&32000u32.to_le_bytes());
+        b.extend_from_slice(&2u16.to_le_bytes());
+        b.extend_from_slice(&16u16.to_le_bytes());
+        b.extend_from_slice(b"data");
+        b.extend_from_slice(&data.to_le_bytes());
+        for s in samples {
+            b.extend_from_slice(&s.to_le_bytes());
+        }
+        std::fs::write(path, b).unwrap();
+    }
+
+    /// A file's sound is decoded once: the next read answers from memory,
+    /// and after a restart (memory empty) from the disk, in milliseconds.
+    #[test]
+    fn a_files_sound_is_read_once_and_kept_on_disk() {
+        let dir = std::env::temp_dir().join(pm_kernel::new_id("dialogue-cache"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let media = dir.join("talk.wav");
+        wav(&media, 3.);
+        let profile = dir.join("profile");
+        let first = sound(&media, &profile).unwrap();
+        assert_eq!(first.levels.rms.len(), 150);
+        assert!(first.quiet[25] && !first.quiet[75], "{:?}", first.room);
+        assert!(Arc::ptr_eq(&first, &sound(&media, &profile).unwrap()));
+        let id = identity(&media).unwrap();
+        CACHE.lock().unwrap().as_mut().unwrap().remove(&id);
+        let started = std::time::Instant::now();
+        let again = sound(&media, &profile).unwrap();
+        assert!(started.elapsed() < std::time::Duration::from_millis(200));
+        assert_eq!(again.levels, first.levels);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A reading in a clip's composition seconds: times move with the clip,
+    /// and what the clip doesn't show is left out.
+    #[test]
+    fn a_reading_maps_to_a_clips_composition_time() {
+        let reading = json!({
+            "words": [["one", 1.0, 1.4], ["two", 9.0, 9.4]],
+            "gaps": [{"start": 1.4, "end": 2.0, "sound": [[1.5, 1.7]]}, {"start": 9.4, "end": 10.0, "sound": []}],
+            "holes": [{"start": 1.4, "end": 2.0, "words": [["uh", 1.5, 1.7]]}],
+            "fillers": [{"start": 1.5, "end": 1.7}],
+            "retakes": [{"deliveries": [{"start": 1.0, "end": 1.4}, {"start": 9.0, "end": 9.4}]}],
+            "cues": [{"start": 9.0, "end": 9.4}],
+        });
+        // The clip plays source 1–5 s at composition 10–14 s.
+        let clip = Linear { from: 10., dur: 4., trim: 1., speed: 1. };
+        let out = in_composition(&reading, clip);
+        assert_eq!(out["words"][0], json!(["one", 10.0, 10.4]));
+        assert_eq!(out["gaps"].as_array().unwrap().len(), 1);
+        assert_eq!(out["gaps"][0]["sound"], json!([[10.5, 10.7]]));
+        assert_eq!(out["holes"][0]["words"][0], json!(["uh", 10.5, 10.7]));
+        assert_eq!(out["fillers"][0]["start"], 10.5);
+        assert_eq!(out["retakes"][0]["deliveries"][0]["start"], 10.0);
+        assert_eq!(out["cues"], json!([]));
+    }
 }

@@ -461,6 +461,24 @@ impl AgentSpeech {
         (key, job)
     }
 }
+type FileReading = (Arc<crate::dialogue::Reading>, Arc<crate::dialogue::Sound>);
+/// One side of a join: the file's words and sound at `edge` (source seconds).
+fn side<'a>(
+    readings: &'a HashMap<PathBuf, FileReading>,
+    path: &PathBuf,
+    rate: f64,
+    edge: f64,
+) -> pm_transcribe::perception::Side<'a> {
+    let (reading, sound) = &readings[path];
+    pm_transcribe::perception::Side {
+        words: &reading.words,
+        levels: &sound.levels,
+        room: &sound.room,
+        quiet: &sound.quiet,
+        edge,
+        rate,
+    }
+}
 /// Dialogue perception: `transcribe_media` with `perceive` and the cut gate.
 impl AgentSpeech {
     /// The words of a finished, word-timed transcript of the whole file, or
@@ -611,7 +629,7 @@ impl AgentSpeech {
             }
         }
         pairs.sort_by(|x, y| x.1.2.from.total_cmp(&y.1.2.from));
-        let mut readings = HashMap::new();
+        let mut readings: HashMap<PathBuf, FileReading> = HashMap::new();
         for (a, b) in &pairs {
             for path in [&a.3, &b.3] {
                 if readings.contains_key(path) {
@@ -631,18 +649,10 @@ impl AgentSpeech {
             .iter()
             .map(|(a, b)| {
                 let at = a.2.from + a.2.dur;
-                let side = |piece: &(String, bool, crate::dialogue::Linear, PathBuf), edge: f64| {
-                    let (reading, sound) = &readings[&piece.3];
-                    p::Side {
-                        words: &reading.words,
-                        levels: &sound.levels,
-                        room: &sound.room,
-                        quiet: &sound.quiet,
-                        edge,
-                        rate: piece.2.speed,
-                    }
-                };
-                let mut join = p::join(&side(a, a.2.source(at)), &side(b, b.2.trim));
+                let mut join = p::join(
+                    &side(&readings, &a.3, a.2.speed, a.2.source(at)),
+                    &side(&readings, &b.3, b.2.speed, b.2.trim),
+                );
                 join["at"] = json!(round(at));
                 join["outLayer"] = json!(a.0);
                 join["inLayer"] = json!(b.0);

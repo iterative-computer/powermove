@@ -391,12 +391,14 @@
         const audible = m.kind === "video" || m.kind === "audio";
         const pr = audible ? await parallel("probe_media", { assetId: m.id }) : null;
         const sound = (pr?.audio ?? []).length > 0;
-        const [heard, said] = await Promise.all([
+        const [heard, said, perceived] = await Promise.all([
           sound ? parallel("media_waveform", { assetId: m.id, image: false }).catch(() => null) : Promise.resolve(null),
           sound && o.transcript !== false
             ? (async () => { try { return await pm.media.transcribe({ asset: m.id }); } catch { return null; } })()
             : Promise.resolve(null),
+          sound && o.dialogue ? settled("transcribe_media", { assetId: m.id, perceive: "dialogue" }) : Promise.resolve(null),
         ]);
+        const word = ([text, start, end]) => ({ text, start, end });
         const v = (pr?.video ?? [])[0];
         const a = (pr?.audio ?? [])[0];
         let shots = [];
@@ -411,6 +413,7 @@
           video: v ? { width: w, height: h, fps: v.fps ?? 0, orientation: w > h ? "landscape" : w < h ? "portrait" : "square", rotation, codec: v.codec ?? "", alpha: !!v.alpha, color: encoding(v) } : null,
           audio: a ? { channels: a.channels ?? 0, sampleRate: a.sampleRate ?? 0, integratedLufs: wv?.integratedLufs ?? null, loudnessRangeLu: wv?.loudnessRangeLu ?? null, peakDb: wv?.peakDb ?? null, clipping: wv?.clipping ?? false, silences: wv?.silences ?? [] } : null,
           transcript: said ? { ...said, segments: said.segments.map((g) => ({ ...g, speaker: null })) } : null,
+          dialogue: perceived ? { ...perceived, words: perceived.words.map(word), holes: perceived.holes.map((h) => ({ ...h, words: h.words.map(word) })) } : null,
           shots,
           thumbnails: shots.map((x) => x.frame),
         };
@@ -795,6 +798,7 @@
       const sound = t.strips.filter((x) => x.assetId && x.visible !== false && (x.type === "audio" || x.embeddedAudio)).sort((a, b) => a.from - b.from);
       // Cuts inside words: transcribe in parallel, skip music-only clips, and
       // never silently swallow transcription failures into empty lists.
+      let joins = [];
       if (o.transcript !== false && sound.length) {
         const beds = Array.isArray(safeStateGet("__music_beds")) ? safeStateGet("__music_beds") : [];
         const audioOnlyIds = sound.filter((c) => c.type === "audio").map((c) => c.id);
@@ -815,6 +819,11 @@
             const w = (wordsByAsset.get(c.assetId) ?? []).find((w) => w.start + 0.03 < at && at < w.end - 0.03);
             if (w) add("cut-in-word", `${c.name} ${edge === "out" ? "ends" : "starts"} inside "${w.text}".`, edge === "out" ? c.end : c.from, c.id);
           }
+        }
+        // Every join as heard (pause, edge in a sounding word, voice entry, doubled words).
+        if (speechClips.length) {
+          joins = (await settled("transcribe_media", { perceive: "joins", compositionId: currentCompId() })).joins ?? [];
+          for (const j of joins) if (j.doubled) add("other", `The join at ${j.at.toFixed(2)} s plays "${j.doubled}" on both sides.`, j.at, j.inLayer);
         }
       }
       // Real rendered mix loudness (BS.1770 LUFS, true peak, LRA): never max-of-clips, never swallowed.
@@ -852,6 +861,7 @@
         composition: currentCompId(),
         duration: compDur,
         findings,
+        joins,
         loudness: {
           integratedLufs: mix.integratedLufs,
           deliveryLufs,
@@ -1044,7 +1054,6 @@
           return clips;
         },
         split: async (clip, at) => needId(video({ operation: "split", layerId: clip, at }).tailId, "pm.timeline.split"),
-        joins: async (o = {}) => settled("transcribe_media", { perceive: "joins", ...(o.composition ? { compositionId: o.composition } : {}) }),
         cut: async (clip, ranges, o) => {
           if (Array.isArray(clip)) return cutEdit(clip, ranges);
           const fps = call("get_timeline", { limit: 1 }).fps ?? 30;
@@ -1349,11 +1358,6 @@
           }
           return { text: segments.map((g) => g.text.trim()).join(" "), words: segments.flatMap((g) => g.words), segments, language };
         },
-        dialogue: async (s, o = {}) => {
-          const r = await settled("transcribe_media", { ...source(s), perceive: "dialogue", ...(o.language ? { language: o.language } : {}) });
-          const word = ([text, start, end]) => ({ text, start, end });
-          return { ...r, words: (r.words ?? []).map(word), holes: (r.holes ?? []).map((h) => ({ ...h, words: h.words.map(word) })) };
-        },
         replace: async (asset, path) => void call("replace_media", { assetId: asset, path }),
         rename: async (asset, name) => void call("manage_media", { operation: "rename", assetIds: [asset], name }),
         remove: async (assets) => void call("manage_media", { operation: "delete", assetIds: [...assets] }),
@@ -1484,7 +1488,7 @@
     "captions.edit": ["layer:layer"], "captions.exportText": ["layer:layer"],
     "media.understand": ["assets:medias?"], "media.shots": ["asset:media"], "media.rename": ["asset:media"],
     "media.replace": ["asset:media"], "media.remove": ["assets:mediaList"],
-    "media.probe": ["source:source"], "media.waveform": ["source:source"], "media.transcribe": ["source:source"], "media.dialogue": ["source:source"], "media.query": ["source:source"],
+    "media.probe": ["source:source"], "media.waveform": ["source:source"], "media.transcribe": ["source:source"], "media.query": ["source:source"],
     "audio.bed": ["music:media"], "audio.duck": ["music:layer"], "audio.set": ["clips:layers"], "audio.loudness": ["source:source"],
     "audio.mixLoudness": [{ options: { composition: "composition" } }],
     "look.sheet": ["of:sourceOrComposition"], "look.source": ["of:source"],
