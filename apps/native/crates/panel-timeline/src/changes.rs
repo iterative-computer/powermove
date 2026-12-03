@@ -162,19 +162,23 @@ pub enum Variant {
     Fold,
 }
 
-/// The kind's quiet colour.
+/// The kind's colour: a pause the pale grey of a rim's light, the others
+/// their label hue's luminous foot (filler yellow, retake orange, aside
+/// violet).
 pub fn kind_color(kind: &str, t: &Tokens) -> u32 {
     let l = t.colors.labels;
-    match kind {
+    let hue = match kind {
         "filler" => l.yellow,
         "retake" => l.orange,
         "aside" => l.violet,
-        _ => l.gray,
-    }
+        // Pauses are most of a cleanup: the quietest, a pale grey.
+        _ => return t.strip(l.gray, StripState::Hover).ring.0,
+    };
+    t.strip(hue, StripState::Rest).bottom
 }
 
 /// The least width an open ghost takes, in points.
-const OPEN_LEAST: f64 = 40.;
+const OPEN_LEAST: f64 = 56.;
 /// An open fold's least room, in points.
 const FOLD_LEAST: f64 = 12.;
 const PIN_STEM: f64 = 2.;
@@ -194,6 +198,13 @@ fn clips(frame: &Frame) -> HashMap<&str, &Op> {
 /// The width an open fold makes room for.
 pub fn fold_width(ghost: &Ghost, frame: &Frame) -> f64 {
     (ghost.length * frame.viewport.pps).max(FOLD_LEAST)
+}
+
+/// Opens the timeline at ghost `g`'s join by the width it takes.
+pub fn fold_at(frame: &mut Frame, g: &Ghost) {
+    let x = frame.viewport.x(g.time);
+    let width = fold_width(g, frame);
+    fold(frame, x, width);
 }
 
 /// Opens the timeline at `x` by `width` points: what stands after it moves
@@ -386,8 +397,12 @@ pub fn ops(
             out.push(dot);
         }
     }
-    // Ghosts.
-    for g in &review.ghosts {
+    // Ghosts; the one under the pointer or opened last, over the others.
+    let lifted = |g: &&Ghost| {
+        looking.open.as_deref() == Some(g.id.as_str()) || looking.hover.as_deref() == Some(g.id.as_str())
+    };
+    let ghosts = review.ghosts.iter().filter(|g| !lifted(g)).chain(review.ghosts.iter().filter(lifted));
+    for g in ghosts {
         let Some(op) = clips.get(g.layer.as_str()) else { continue };
         let b = op.bounds;
         let x = v.x(g.time);
@@ -468,6 +483,14 @@ pub fn ops(
             }
         }
     }
+    // Everything stays inside the tracks, as the clips do.
+    if let Some(area) = clips.values().find_map(|o| o.clip) {
+        for op in &mut out {
+            if op.clip.is_none() {
+                op.clip = Some(area);
+            }
+        }
+    }
     out
 }
 
@@ -483,10 +506,11 @@ fn slab(g: &Ghost, clip: &Op, r: Rect, over: bool, tint: u32, t: &Tokens) -> Vec
         ground.decorative = true;
         out.push(ground);
     }
-    let material = t.strip(clip.color, StripState::Disabled);
+    // The clip's own glass, thinned: the footage that was there.
+    let material = t.strip(clip.color, StripState::Rest);
     let mut body = Op::new(format!("ghost:{}", g.id), "clip", r, clip.color);
     body.radius = radius;
-    body.opacity = 0.42;
+    body.opacity = 0.36;
     body.detail = json!({
         "top": material.top, "bottom": material.bottom,
         "ring": tint, "ringAlpha": 0.0, "ringWidth": 1.0,
@@ -513,7 +537,7 @@ fn slab(g: &Ghost, clip: &Op, r: Rect, over: bool, tint: u32, t: &Tokens) -> Vec
             format!("ghost-text:{}", g.id),
             "text",
             Rect::new(r.x + inset, r.y, r.width - 2. * inset, r.height),
-            t.colors.secondary,
+            t.colors.text,
         );
         let words = g.words.trim();
         text.text = Some(if words.is_empty() {
