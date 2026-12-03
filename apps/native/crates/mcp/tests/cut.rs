@@ -759,3 +759,62 @@ fn a_clip_ending_between_frames_leaves_no_black_tail() {
     let dur = f.read()["dur"].as_f64().unwrap();
     assert!((dur - last(&f)).abs() < 1e-6, "{dur} vs {}", last(&f));
 }
+
+/// Every layer on the composition's frames, and the pieces of one media
+/// either butting exactly or a whole frame or more apart: no part-frame gap
+/// or overlap (review hears and sees those as black flashes, w227).
+fn assert_on_frames(f: &Fixture, after: &str) {
+    let doc = f.read();
+    let fps = doc["fps"].as_f64().unwrap_or(30.);
+    let grid = |t: f64| ((t * fps) - (t * fps).round()).abs() < 1e-6;
+    let mut clips: Vec<(f64, f64, String)> = vec![];
+    for l in doc["layers"].as_array().unwrap() {
+        let (from, dur) = (l["from"].as_f64().unwrap(), l["dur"].as_f64().unwrap());
+        assert!(grid(from) && grid(from + dur), "after {after}: {} at {from}+{dur} is off the frame grid", l["id"]);
+        if l["type"] == "video" {
+            clips.push((from, from + dur, l["id"].as_str().unwrap().into()));
+        }
+    }
+    clips.sort_by(|a, b| a.0.total_cmp(&b.0));
+    for w in clips.windows(2) {
+        let gap = w[1].0 - w[0].1;
+        assert!(gap.abs() < 1e-6 || gap >= 1. / fps - 1e-6, "after {after}: {} to {} leaves {gap} s", w[0].2, w[1].2);
+    }
+}
+
+/// w227: rippleDelete and trim at off-frame times, a cut over two clips, a
+/// split and a move: after every edit each layer starts and ends on a frame
+/// and the closed-up clips butt exactly.
+#[test]
+fn every_edit_lands_on_whole_frames_and_closes_butt_exactly() {
+    let f = Fixture::new();
+    let mut s = f.session();
+    ok(s.call("apply_commands", json!({"commands":[
+        {"type":"add_layer","id":"one","layerType":"video","name":"Talk","from":0,"duration":5,
+         "content":{"asset":"a","trim":1,"speed":1,"embeddedAudio":false}},
+        {"type":"add_layer","id":"two","layerType":"video","name":"Talk","from":5,"duration":5,
+         "content":{"asset":"a","trim":8,"speed":1,"embeddedAudio":false}},
+        {"type":"add_layer","id":"three","layerType":"video","name":"Talk","from":10,"duration":4,
+         "content":{"asset":"a","trim":15,"speed":1,"embeddedAudio":false}}]})));
+    ok(s.call("finish_session", json!({"commit":true})));
+    assert_on_frames(&f, "setup");
+    let run = |body: &str, what: &str| {
+        let mut s = f.session();
+        let out = ok(s.call("run_script", json!({"script": body})));
+        assert_eq!(out["ok"], true, "{what}: {out}");
+        ok(s.call("finish_session", json!({"commit":true})));
+        assert_on_frames(&f, what);
+        out["value"].clone()
+    };
+    // Across the join of two clips, both ends between frames.
+    run("return await pm.timeline.rippleDelete({ start: 4.0123, end: 5.4567, kind: \"other\", reason: \"test\" });", "a ripple delete over two clips");
+    // Inside one clip, between frames.
+    run("return await pm.timeline.rippleDelete({ start: 1.2345, end: 2.0011, kind: \"other\", reason: \"test\" });", "a ripple delete in one clip");
+    run("return await pm.timeline.cut(pm.ids.layer(\"three\"), [[9.3337, 9.871], [10.4, 10.9999]], { kind: \"other\", reason: \"test\" });", "a cut with two ranges");
+    run("return await pm.timeline.trim(pm.ids.layer(\"one\"), { end: 1.0 + 0.0137 });", "a trim at an off-frame time");
+    run("const ls = (await pm.layers.list({ type: \"video\" })).sort((a, b) => a.start - b.start); return await pm.timeline.split(ls[ls.length - 1].id, ls[ls.length - 1].start + 0.517);", "a split");
+    let mut s = f.session();
+    ok(s.call("edit_video", json!({"operation":"move","layerId":"one","from":0.0123})));
+    ok(s.call("finish_session", json!({"commit":true})));
+    assert_on_frames(&f, "a move");
+}

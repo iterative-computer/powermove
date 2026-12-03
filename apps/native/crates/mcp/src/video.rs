@@ -346,9 +346,10 @@ pub fn plan(
         }
         clip["layerId"] = l["id"].clone();
         match op {
-            "cut" => return cut(p, index, a, fps, comp_dur),
+            "cut" => return cut(p, index, a, fps, comp_dur, &source_dur),
             "move" => {
-                let at = n(a, "from", 0.)?;
+                // Every edit lands on the composition's frames (w227).
+                let at = (n(a, "from", 0.)? * fps).round() / fps;
                 if at + dur > comp_dur + 1e-6 {
                     return Err(Error::invalid(
                         "Extend the composition before moving beyond its end.",
@@ -383,6 +384,24 @@ pub fn plan(
                     }
                     _ => asked_stop,
                 };
+                // On the composition's frames, as every edit (w227): the
+                // nearest one, or the one inside the media or the
+                // composition when the nearest would pass them.
+                let on = |t: f64| (t * fps).round() / fps;
+                let start = if on(start) < start.min(first.max(0.)) - 1e-6 {
+                    (start * fps - 1e-6).ceil() / fps
+                } else {
+                    on(start)
+                };
+                let limit = comp_dur.min(match last {
+                    Some(last) if asked_stop > end => last.max(end),
+                    _ => f64::INFINITY,
+                });
+                let stop = if on(stop) > limit + 1e-6 {
+                    (stop * fps + 1e-6).floor() / fps
+                } else {
+                    on(stop)
+                };
                 if asked_stop > comp_dur + 1e-6 || stop - start < 1. / fps - 1e-6 {
                     return Err(Error::invalid(
                         "Trim must retain at least one frame inside the composition.",
@@ -390,7 +409,9 @@ pub fn plan(
                 }
                 let offset = start - from;
                 let source_in = (trim + offset * rate).max(0.);
-                if start > asked_start + 1e-6 || stop < asked_stop - 1e-6 {
+                let held_by_media = (asked_start < from && asked_start < first - 1e-6)
+                    || (asked_stop > end && last.is_some_and(|l| asked_stop > l.max(end) + 1e-6));
+                if held_by_media {
                     clip["note"] = json!(format!(
                         "The media holds {:.3}–{:.3} s here, so the clip runs {:.3}–{:.3} s (asked {:.3}–{:.3} s).",
                         first.max(0.),
@@ -419,7 +440,7 @@ pub fn plan(
                 l["d"]["trim"] = prop(at);
             }
             "split" => {
-                let at = n(a, "at", 0.)?;
+                let at = (n(a, "at", 0.)? * fps).round() / fps;
                 if at - from < 1. / fps - 1e-6 || end - at < 1. / fps - 1e-6 {
                     return Err(Error::invalid(
                         "Split must leave at least one frame on each side.",
@@ -780,6 +801,59 @@ fn plain_timing(l: &Value) -> Result<(f64, f64)> {
 /// played before the ripple.
 type Piece = (Value, f64, f64);
 
+fn end_of_layer(l: &Value) -> f64 {
+    l["from"].as_f64().unwrap_or(0.) + l["dur"].as_f64().unwrap_or(0.)
+}
+/// Every kept piece on the composition's frames: each starts on a frame
+/// (the ripple places them end to end from the clip's start) and the last
+/// one, which runs to the clip's old end, is a whole number of frames too:
+/// to the nearest frame, or the frame before when the media has nothing
+/// after it. A clip that started between frames starts on the nearest one.
+fn on_frames(
+    clip: &Value,
+    kept: &mut [Piece],
+    fps: f64,
+    source_dur: &dyn Fn(&str) -> Option<f64>,
+) {
+    const EPS: f64 = 1e-6;
+    let frame = 1. / fps;
+    let on = |t: f64| (t * fps).round() / fps;
+    let rate = if clip["type"] == "video" {
+        scalar(&clip["d"]["speed"], 1.)
+    } else {
+        1.
+    };
+    let media = source_dur(clip["d"]["asset"].as_str().unwrap_or(""));
+    let mut at: Option<f64> = None;
+    let n = kept.len();
+    for (i, (piece, _, _)) in kept.iter_mut().enumerate() {
+        let from = piece["from"].as_f64().unwrap_or(0.);
+        let dur = piece["dur"].as_f64().unwrap_or(0.);
+        // End to end from the first piece's frame.
+        let start = at.unwrap_or_else(|| on(from));
+        let mut frames = ((dur * fps) - EPS).ceil().max(1.);
+        if i + 1 == n || (dur * fps - (dur * fps).round()).abs() > 1e-4 {
+            frames = (dur * fps).round().max(1.);
+            let trim = scalar(&piece["d"]["trim"], 0.);
+            if media.is_some_and(|m| trim + frames * frame * rate > m + 1e-4) {
+                frames = (dur * fps + EPS).floor().max(1.);
+            }
+        }
+        let shifted = start - from;
+        if shifted.abs() > EPS {
+            piece["from"] = json!(start);
+            if piece["editLink"].is_object() {
+                let phase = piece["editLink"]["phase"].as_f64().unwrap_or(0.);
+                piece["editLink"]["phase"] = json!(phase + shifted);
+            }
+        }
+        if (frames * frame - dur).abs() > EPS {
+            piece["dur"] = json!(frames * frame);
+        }
+        at = Some(start + frames * frame);
+    }
+}
+
 /// One clip cut by `spans` (composition seconds): its kept pieces, each
 /// placed where the ripple puts it, as (piece, start, stop) in clip order.
 /// The first piece keeps the clip's id; a piece keeps the clip's incoming or
@@ -867,7 +941,14 @@ fn pieces(
 /// and a group carries its members). When what moved ended last, the
 /// composition shortens by the time cut (its tail kept), never past content
 /// that stayed.
-fn cut(p: &Value, index: usize, a: &Value, fps: f64, comp_dur: f64) -> Result<Plan> {
+fn cut(
+    p: &Value,
+    index: usize,
+    a: &Value,
+    fps: f64,
+    comp_dur: f64,
+    source_dur: &dyn Fn(&str) -> Option<f64>,
+) -> Result<Plan> {
     let pairs = |v: &Value| -> Option<Vec<(f64, f64)>> {
         v.as_array()?
             .iter()
@@ -932,8 +1013,17 @@ fn cut(p: &Value, index: usize, a: &Value, fps: f64, comp_dur: f64) -> Result<Pl
         .collect();
     let mut cut_layers: Vec<(Value, Vec<Piece>)> = vec![];
     for clip in std::iter::once(l).chain(partner) {
-        cut_layers.push((clip.clone(), pieces(clip, layers, &spans, &shift)?));
+        let mut kept = pieces(clip, layers, &spans, &shift)?;
+        on_frames(clip, &mut kept, fps, source_dur);
+        cut_layers.push((clip.clone(), kept));
     }
+    // Where the clip's sound and picture now end: what played after it
+    // closes up onto that frame exactly (no part-frame gap or overlap, w227).
+    let new_end = cut_layers[0]
+        .1
+        .last()
+        .map_or(from, |(piece, _, _)| end_of_layer(piece));
+    let tail_delta = new_end - end;
     // Each removed span is recorded on the piece beside its join, on both
     // halves of a linked pair, for review, Keep and Restore.
     let now = std::time::SystemTime::now()
@@ -1107,8 +1197,14 @@ fn cut(p: &Value, index: usize, a: &Value, fps: f64, comp_dur: f64) -> Result<Pl
     };
     let mut by_delta: Vec<(f64, Vec<String>)> = vec![];
     for layer in layers.iter().filter(|l| moves(l) && !carried(l)) {
-        // A layer inside the clip's time closes up by whole frames.
-        let delta = -(shift(layer["from"].as_f64().unwrap_or(0.)) * fps).round() / fps;
+        // A layer after the clip closes up onto its new end; one inside the
+        // clip's time by whole frames.
+        let at = layer["from"].as_f64().unwrap_or(0.);
+        let delta = if at >= end - 1e-6 {
+            tail_delta
+        } else {
+            -(shift(at) * fps).round() / fps
+        };
         let lid = layer["id"].as_str().unwrap().to_owned();
         match by_delta.iter_mut().find(|(d, _)| (*d - delta).abs() < 1e-9) {
             Some((_, ids)) => ids.push(lid),
