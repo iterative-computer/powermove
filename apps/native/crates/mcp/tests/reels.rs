@@ -4168,7 +4168,7 @@ impl pm_mcp::services::Speech for SelfCheck {
             Some("locate") => json!({"asset": "a", "word": args["word"], "text": "is", "start": 6.6, "end": 6.75, "by": "energy",
                 "after": {"word": "simple.", "joined": true, "boundary": null, "spectral": {"at": 6.78, "by": "spectrum", "strength": 5.2},
                     "turns": [{"at": 6.78, "by": "spectrum", "strength": 5.2}, {"at": 6.72, "by": "spectrum", "strength": 4.1}]},
-                "before": {"word": "It", "joined": false}}),
+                "before": {"word": "It", "joined": false, "gap": [6.55, 6.6]}}),
             Some("dialogue") => json!({"words": tuples, "gaps": []}),
             _ => json!({"status":"done","language":"en","segments":[{"start":0.0,"end":12.0,"text":"talk","words":tuples}]}),
         })
@@ -4270,11 +4270,13 @@ fn a_noisy_rooms_held_filler_is_cut_where_the_spectrum_turns_if_both_ears_agree(
              const turns = held[0].options.filter((o) => o.twoEars);\n\
              const opt = turns[0];\n\
              const a = await pm.cuts.apply(opt);\n\
-             return { opt, turns: turns.map((o) => o.source?.[1]), a, left: (await pm.cuts.held()).length };",
+             return { opt, turns: turns.map((o) => o.source?.[1]), froms: turns.map((o) => o.source?.[0]), a, left: (await pm.cuts.held()).length };",
         );
         assert_eq!(r["opt"]["boundary"]["by"], "spectrum", "{r}");
-        // Each turn is its own option, strongest first.
-        assert_eq!(r["turns"], json!([6.78, 6.72]), "{r}");
+        // Each turn is its own option, strongest first; then the gap before
+        // "is" (apart from "It", no quiet between), cut from its middle.
+        assert_eq!(r["turns"], json!([6.78, 6.72, num(&r["turns"][2])]), "{r}");
+        assert_eq!(r["froms"][2], 6.575, "{r}");
         assert_eq!(r["opt"]["source"][1], 6.78, "{r}");
         assert_eq!(r["opt"]["fadeEdge"], "end", "{r}");
         assert_eq!(r["a"]["applied"], applied, "{second:?}: {r}");
